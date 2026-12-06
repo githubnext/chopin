@@ -446,7 +446,8 @@ describe("Agent connection ownership", () => {
 			code: "sign-in-required",
 			message: "The Chopin browser sign-in that connected member to this document ended, so "
 				+ "the connection was released. Sign in to Chopin at https://chopin.test in a browser as "
-				+ "member, then connect again.",
+				+ "member, then connect again. An app with its own sign-in to Chopin, which that sign-out "
+				+ "ended, signs in again first.",
 		});
 		expect((await raw.closed).code).toBe(LINK_CLOSE.unauthorized);
 		expect(server.attachments.attached(channel.id)).toBe(false);

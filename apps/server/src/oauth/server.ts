@@ -185,6 +185,14 @@ export class AuthorizationPending extends Error {
 	}
 }
 
+/** What a client that registered no name is called. */
+const UNNAMED_APP = "An unnamed app";
+
+/** A client's name inside a sentence: an unnamed one's starts in lower case there. */
+function midSentence(name: string): string {
+	return name === UNNAMED_APP ? "an unnamed app" : name;
+}
+
 /** How long a client waits before it asks again while a person's refusal is pending. */
 export const PENDING_RETRY_S = 60;
 
@@ -662,7 +670,7 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 			.map(([name, value]) => `<input type="hidden" name="${name}" value="${escaped(value)}">`)
 			.join("");
 		let name = escaped(authorization.client.name);
-		let body = `<h1>Connect ${name} to Chopin?</h1>
+		let body = `<h1>Connect ${escaped(midSentence(authorization.client.name))} to Chopin?</h1>
 <p>${name} will act as <strong>${escaped(authenticated.user.login)}</strong> at ${
 			escaped(resourceWords(authorization.resource))
 		}. It will be able to:</p>
@@ -680,7 +688,7 @@ ${
 <button type="submit" name="decision" value="deny">Cancel</button>
 <button type="submit" name="decision" value="approve" class="primary">Approve</button>
 </form>`;
-		return page(`Connect ${authorization.client.name}`, body, 200, [target.origin]);
+		return page(`Connect ${midSentence(authorization.client.name)}`, body, 200, [target.origin]);
 	}
 
 	/** A resource as the consent pages name it: its address, and for the agent link what it is. */
@@ -821,7 +829,7 @@ ${
 			: "";
 		let now = clock();
 		let client = {
-			name: name || "An unnamed app",
+			name: name || UNNAMED_APP,
 			redirectUris: codes ? [...new Set(uris as string[])] : [],
 			...(device ? { device: true as const } : {}),
 		};
@@ -1328,7 +1336,7 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 	): Response {
 		let shown = `${code.slice(0, 4)}-${code.slice(4)}`;
 		let name = escaped(waiting.clientName);
-		let body = `<h1>Connect ${name} on another device?</h1>
+		let body = `<h1>Connect ${escaped(midSentence(waiting.clientName))} on another device?</h1>
 <p>${name} will act as <strong>${escaped(authenticated.user.login)}</strong> at ${
 			escaped(resourceWords(waiting.resource))
 		}. It will be able to:</p>
@@ -1347,7 +1355,7 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 <button type="submit" name="decision" value="deny">Cancel</button>
 <button type="submit" name="decision" value="approve" class="primary">Approve</button>
 </form>`;
-		return page(`Connect ${waiting.clientName}`, body, 200, [origin]);
+		return page(`Connect ${midSentence(waiting.clientName)}`, body, 200, [origin]);
 	}
 
 	router.on("GET", "/oauth/device", (request, url) =>
