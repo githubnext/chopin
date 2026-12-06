@@ -514,6 +514,8 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 	for (let [name, value] of Object.entries(launch.env)) {
 		if (value === undefined || /^(https?|all|no)_proxy$/i.test(name)) continue;
 		if (WINDOWS_ONLY.has(name.toUpperCase())) continue;
+		// What the guest does before its agent is the spec's alone: no launch's own variables say it.
+		if (/^CHOPIN_GUEST_/i.test(name)) continue;
 		environment[name] = reached(guest(value));
 	}
 	let home = snapshot?.home ?? (launch.agentHome ? real(launch.agentHome) : "/tmp/home");
