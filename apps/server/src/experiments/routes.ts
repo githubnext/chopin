@@ -2692,8 +2692,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		for (let document of documents) told.set(document.id, document.repositoryId);
 		if (told.size) dispatched.set(connection.machineId, told);
 		else dispatched.delete(connection.machineId);
+		let said = documents.map(document => document.id).join(",");
+		if (plannersSaid.get(connection.id) !== said) {
+			plannersSaid.set(connection.id, said);
+			console.info(
+				`chopin-debug: planners for ${connection.id} machine=${connection.machineId} at=${
+					new Date().toISOString()
+				} `
+					+ `[${said}] admitted=${
+						JSON.stringify(poolQueue.admittedTo(connection.machineId).map(item => item.id))
+					} `
+					+ `waiting=${JSON.stringify(poolQueue.waiting().map(item => item.id))}`,
+			);
+		}
 		return documents.map(({ id, url }) => ({ id, url }));
 	}
+	let plannersSaid = new Map<string, string>();
 
 	/** The top document of `documentId` (itself, or its parent), unless it is gone or archived. */
 	async function documentOf(documentId: string) {
@@ -3177,6 +3191,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let last = !connections.machine(machineId).length;
 		let pooled = isPool(connection);
 		let farewell = farewells.delete(connection.id);
+		console.info(
+			`chopin-debug: connection ended ${connection.id} machine=${machineId} at=${
+				new Date().toISOString()
+			} `
+				+ `last=${last} pooled=${pooled} farewell=${farewell} others=${
+					connections.machine(machineId).length
+				}`,
+		);
 		let ended = (async () => {
 			// Whether a pool machine with no connection left is waited for is decided first, however
 			// its connection ended, before anything of it stops (`waitedFor`).
@@ -4592,6 +4614,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				input.label,
 				[],
 				about,
+			);
+			console.info(
+				`chopin-debug: connection opened ${opened.connection.id} machine=${machine.id} at=${
+					new Date().toISOString()
+				} `
+					+ `connections=${connections.machine(machine.id).length} guests=${!!about.guests} `
+					+ `runner=${JSON.stringify(runnerStates?.get(machine.id) ?? null).slice(0, 300)}`,
 			);
 			await implementation?.place(opened.connection, going).catch(error =>
 				console.error(`chopin: could not give machine ${machine.id} its builds back -`, error)
@@ -8761,6 +8790,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (draining) await poolDrained(connection.machineId);
 	}
 	async function disconnect(connection: Connection) {
+		console.info(
+			`chopin-debug: goodbye ${connection.id} machine=${connection.machineId} at=${
+				new Date().toISOString()
+			}`,
+		);
 		if (isPool(connection)) farewells.add(connection.id);
 		connections.revoke(connection.id);
 		let gone = !connections.machine(connection.machineId).length;

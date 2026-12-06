@@ -1334,6 +1334,12 @@ export class PlannerAttachments {
 	}
 
 	#detached(hold: Hold, link: AgentLink, suspended = false): void {
+		console.info(
+			`chopin-debug: link detached ${hold.channelId} machine=${hold.machineId} at=${
+				new Date().toISOString()
+			} `
+				+ `suspended=${suspended} current=${hold.link === link} unsaved=${link.unsaved}`,
+		);
 		if (hold.link !== link) {
 			if (suspended) link.terminate();
 			return;
