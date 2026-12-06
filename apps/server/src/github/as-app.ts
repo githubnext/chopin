@@ -65,6 +65,18 @@ export type PullRequestRefs = {
 		epoch?: number;
 		until: number;
 	}): Promise<boolean>;
+	/**
+	 * Holds the branch longer, until `until`, only while `holder` still holds it unbroken for the
+	 * same document and epoch: false once its hold lapsed, even if nobody holds the branch now.
+	 */
+	renew(input: {
+		repositoryId: string;
+		ref: string;
+		holder: string;
+		documentId: string;
+		epoch?: number;
+		until: number;
+	}): Promise<boolean>;
 	/** Nothing reached GitHub, or GitHub answered: lets the branch go. */
 	release(input: { repositoryId: string; ref: string; holder: string }): Promise<void>;
 	/** GitHub's answer was lost: the hold stays until it lapses, and claims stay as they were. */
@@ -96,6 +108,13 @@ export function storedPullRequestRefs(
 		dropPullRequestBranch: input => store.dropPullRequestBranch(lease(), input),
 		take: ({ until, ...input }) =>
 			store.take(lease(), {
+				...input,
+				operation: "pull-request",
+				now: clock(),
+				until: new Date(until),
+			}),
+		renew: ({ until, ...input }) =>
+			store.renew(lease(), {
 				...input,
 				operation: "pull-request",
 				now: clock(),
@@ -732,15 +751,17 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 			}/${randomUUID()}`;
 		/** Until when the hold is surely this call's, unbroken since it was taken. */
 		let heldUntil = 0;
-		let take = async () => {
+		/** Takes the branch, or with `again`, only renews this call's hold while it is unbroken. */
+		let take = async (again = false) => {
 			let until = clock() + BRANCH_HOLD_MS;
-			let taken = await deps.refs.take({
+			let hold = {
 				...key,
 				holder,
 				documentId: actor.documentId,
 				...(epoch === undefined ? {} : { epoch }),
 				until,
-			});
+			};
+			let taken = await (again ? deps.refs.renew(hold) : deps.refs.take(hold));
 			if (taken) heldUntil = until;
 			return taken;
 		};
@@ -756,7 +777,7 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 			// A hold that lapsed even for a moment may have let another write through: nothing is sent.
 			// Nor is it sent with less of the hold left than the write can take.
 			if (
-				clock() >= heldUntil || !await take() || (deps.live && !await deps.live())
+				clock() >= heldUntil || !await take(true) || (deps.live && !await deps.live())
 				|| clock() + DISPATCH_MARGIN_MS > heldUntil
 			) throw new HoldLapsed();
 			lost = true;

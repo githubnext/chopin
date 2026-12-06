@@ -1106,6 +1106,13 @@ export interface DocumentRefStore {
 	 * operation and epoch, while its hold is unexpired and unsettled, only moves `until` later.
 	 */
 	take(lease: Lease, hold: RefHold & { now: Date; until: Date }): Promise<boolean>;
+	/**
+	 * Moves `until` later for `hold`'s holder while it still holds `ref` unbroken: the same document,
+	 * operation and epoch, unexpired at `now` and unsettled. Otherwise false, and never takes the
+	 * branch anew, as `take` would once the hold was gone, so a hold that lapsed, even for a moment,
+	 * is never renewed as if it hadn't.
+	 */
+	renew(lease: Lease, hold: RefHold & { now: Date; until: Date }): Promise<boolean>;
 	/** Nothing of the operation reached GitHub, or GitHub refused it: lets the branch go. */
 	release(lease: Lease, input: RepositoryRef & { holder: string }): Promise<void>;
 	/**

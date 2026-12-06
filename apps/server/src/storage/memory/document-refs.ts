@@ -70,6 +70,17 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 		this.#holds.set(key(hold), { ...kept, until: new Date(hold.until), resolved: false });
 		return true;
 	}
+	async renew(lease: Lease, hold: RefHold & { now: Date; until: Date }) {
+		this.deps.assertLease(lease);
+		let held = this.#holds.get(key(hold));
+		if (
+			!held || held.holder !== hold.holder || held.resolved || held.until <= hold.now
+			|| held.documentId !== hold.documentId || held.operation !== hold.operation
+			|| held.epoch !== hold.epoch
+		) return false;
+		if (hold.until > held.until) held.until = new Date(hold.until);
+		return true;
+	}
 	async release(lease: Lease, input: RepositoryRef & { holder: string }) {
 		this.deps.assertLease(lease);
 		if (this.#held(input)) this.#holds.delete(key(input));

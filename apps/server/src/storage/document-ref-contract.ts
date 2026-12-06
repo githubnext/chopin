@@ -263,6 +263,68 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("a renewal holds the branch longer only while its holder's hold is unbroken, and never takes it anew", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { first, second, repositoryId, ref, lease } = await twoDocuments(storage);
+				let refs = storage.documentRefs;
+				let at = { repositoryId, ref };
+				let holder = await held(storage, lease, at, first, "pull-request", 1);
+				let mine = {
+					...at,
+					holder,
+					documentId: first,
+					operation: "pull-request" as const,
+					epoch: 1,
+				};
+				let theirs = {
+					...at,
+					holder: contractId("push"),
+					documentId: second,
+					operation: "create" as const,
+				};
+				expect(await refs.renew(lease, { ...mine, now: NOW, until: LATER })).toBe(true);
+				// Held until LATER now: past its first time, nobody else takes it.
+				expect(await refs.take(lease, { ...theirs, now: SOON, until: LATER })).toBe(false);
+				// Not for another document, operation or epoch.
+				for (
+					let changed of [
+						{ documentId: second },
+						{ operation: "delete" as const },
+						{ epoch: 2 },
+					]
+				) {
+					expect(await refs.renew(lease, { ...mine, ...changed, now: NOW, until: LATER })).toBe(
+						false,
+					);
+				}
+				// Not once its time passed.
+				expect(await refs.renew(lease, { ...mine, now: LATER, until: LATER })).toBe(false);
+				// Not once it was let go, though nobody holds the branch: that is taking it anew.
+				await refs.release(lease, { ...at, holder });
+				expect(await refs.renew(lease, { ...mine, now: NOW, until: LATER })).toBe(false);
+				expect(await refs.take(lease, { ...theirs, now: NOW, until: SOON })).toBe(true);
+				// Not once another holder took it over after its time.
+				let late = { ...at, ref: `${ref}-late` };
+				let lapsed = await held(storage, lease, late, first, "pull-request", 1);
+				expect(
+					await refs.take(lease, { ...theirs, ...late, now: LATER, until: LATER }),
+				).toBe(true);
+				expect(
+					await refs.renew(lease, { ...mine, ...late, holder: lapsed, now: NOW, until: LATER }),
+				).toBe(false);
+				// Not once its outcome was settled.
+				let lost = { ...at, ref: `${ref}-lost` };
+				let settled = await held(storage, lease, lost, first, "pull-request", 1);
+				await refs.unknown(lease, { ...lost, holder: settled });
+				expect(
+					await refs.renew(lease, { ...mine, ...lost, holder: settled, now: NOW, until: LATER }),
+				).toBe(false);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("a delete ends the document's record and its own pull-request branches only", async () => {
 			let storage = await openedStorage(factory);
 			try {
