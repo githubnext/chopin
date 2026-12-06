@@ -4,7 +4,7 @@ import { renderToStaticMarkup as render } from "react-dom/server";
 import { INTERNAL } from "@chopin/protocol/plain-words";
 
 import { offersSavedPoints } from "./chat";
-import { restoreSaid, SAVED_POINTS_NOTE, SavedPointsList, savedPointTime } from "./saved-points";
+import { restoreSaid, SAVED_POINTS_NOTE, SavedPointsList } from "./saved-points";
 
 import type { ReactElement } from "react";
 
@@ -30,7 +30,7 @@ let points = {
 test("the menu lists the Planner's saved points newest first, says which it restored, and keeps the latest out of reach", () => {
 	let menu = open(<SavedPointsList onRestore={() => {}} points={points} timeZone="UTC" />);
 	expect(words(menu)).toBe(
-		`${SAVED_POINTS_NOTE} Dec 6, 11:05 AM restored Dec 6, 10:01 AM Latest Dec 6, 10:42 AM Dec 6, 10:01 AM`,
+		`${SAVED_POINTS_NOTE} Saved point 3 · Dec 6, 11:05 AM restored saved point 1 Latest Saved point 2 · Dec 6, 10:42 AM Saved point 1 · Dec 6, 10:01 AM`,
 	);
 	let items = [...menu.matchAll(/<div[^>]*role="menuitem"[^>]*>/g)].map(([item]) => item);
 	expect(items).toHaveLength(3);
@@ -43,14 +43,12 @@ test("a restore asked for says the Planner continues from it at its next message
 		<SavedPointsList
 			onRestore={() => {}}
 			points={{ ...points, restoring: 1 }}
-			said={restoreSaid({ restoring: savedPointTime(points.savedPoints[0]!.savedAt, "UTC") })}
+			said={restoreSaid({ restoring: 1 })}
 			timeZone="UTC"
 		/>,
 	);
-	expect(words(menu)).toContain("Dec 6, 10:01 AM Next message");
-	expect(words(menu)).toContain(
-		"chopin continues from the saved point of Dec 6, 10:01 AM at its next message.",
-	);
+	expect(words(menu)).toContain("Saved point 1 · Dec 6, 10:01 AM Next message");
+	expect(words(menu)).toContain("chopin starts again from saved point 1 at its next message.");
 	expect(menu).toContain('role="status"');
 	expect([...menu.matchAll(/aria-disabled="true"/g)]).toHaveLength(0);
 });
@@ -78,7 +76,7 @@ test("each refusal says what happened and what to do, in plain words", () => {
 			restoreSaid({ refused: "planner-busy" }),
 			restoreSaid({ refused: "saved-points-busy" }),
 			restoreSaid({ refused: "snapshot-images-off" }),
-			restoreSaid({ restoring: "Dec 6, 10:01 AM" }),
+			restoreSaid({ restoring: 1 }),
 		]
 	) {
 		expect([said, INTERNAL.test(said)]).toEqual([said, false]);

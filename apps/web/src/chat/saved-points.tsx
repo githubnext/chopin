@@ -55,7 +55,7 @@ export function restoreSavedPoint(
 
 /** What the menu says above the saved points. */
 export const SAVED_POINTS_NOTE =
-	`Restore ${PLANNER_NAME}'s files to a saved point. It continues from there at its next message, and later saved points are kept.`;
+	`Restore ${PLANNER_NAME}'s files to a saved point. It starts again from there at its next message, and later saved points are kept. Programs it had running don't carry over.`;
 
 /** A saved point's time in the reader's own time zone, as `Dec 6, 10:42 AM`. */
 export function savedPointTime(savedAt: string, timeZone?: string) {
@@ -70,10 +70,10 @@ export function savedPointTime(savedAt: string, timeZone?: string) {
 
 /** What restoring a saved point came to, in words for the person who asked. */
 export function restoreSaid(
-	outcome: { restoring: string } | { latest: true } | { refused: string },
+	outcome: { restoring: number } | { latest: true } | { refused: string },
 ) {
 	if ("restoring" in outcome) {
-		return `${PLANNER_NAME} continues from the saved point of ${outcome.restoring} at its next message.`;
+		return `${PLANNER_NAME} starts again from saved point ${outcome.restoring} at its next message.`;
 	}
 	if ("latest" in outcome) return `That is ${PLANNER_NAME}'s latest saved point already.`;
 	switch (outcome.refused) {
@@ -99,16 +99,13 @@ export function SavedPointsList(
 		onRestore: (generation: number) => void;
 	},
 ) {
-	let at = new Map(
-		points.savedPoints.map(point => [point.generation, savedPointTime(point.savedAt, timeZone)]),
-	);
 	return (
 		<Menu.Group>
 			<Menu.GroupLabel className="composer-os-note">{SAVED_POINTS_NOTE}</Menu.GroupLabel>
 			{points.savedPoints.toReversed().map(point => {
 				let latest = point.generation === points.latest;
 				let restoring = point.generation === points.restoring;
-				let from = point.restoredFrom === undefined ? undefined : at.get(point.restoredFrom);
+				let from = point.restoredFrom;
 				return (
 					<Menu.Item
 						className="app-menu-item composer-os-item composer-saved-point"
@@ -117,8 +114,10 @@ export function SavedPointsList(
 						key={point.generation}
 						onClick={() => onRestore(point.generation)}
 					>
-						<span>{at.get(point.generation)}</span>
-						{from && <span className="composer-saved-point-detail">restored {from}</span>}
+						<span>Saved point {point.generation} · {savedPointTime(point.savedAt, timeZone)}</span>
+						{from !== undefined && (
+							<span className="composer-saved-point-detail">restored saved point {from}</span>
+						)}
 						{latest && <span className="composer-saved-point-detail">Latest</span>}
 						{restoring && <span className="composer-saved-point-detail">Next message</span>}
 					</Menu.Item>
@@ -142,13 +141,12 @@ export function SavedPointsChip({ document, disabled }: { document: string; disa
 	}, [refresh]);
 	if (!points?.savedPoints.length) return null;
 	let restore = async (generation: number) => {
-		let time = points.savedPoints.find(point => point.generation === generation)?.savedAt;
 		try {
 			let answer = await restoreSavedPoint(document, generation);
 			setSaid(
 				answer.latest !== undefined
 					? restoreSaid({ latest: true })
-					: restoreSaid({ restoring: time ? savedPointTime(time) : "that time" }),
+					: restoreSaid({ restoring: generation }),
 			);
 		} catch (error) {
 			setSaid(restoreSaid({ refused: error instanceof ApiError ? error.message : "" }));
