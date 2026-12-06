@@ -435,7 +435,7 @@ function said(text: string): string | undefined {
 export type Addressed = Chat.Room;
 
 type Admitted =
-	| { planner?: Wire.Planner }
+	| { planner?: Wire.Planner; reservation?: Chat.Reservation }
 	| { refused: string; code?: "planner-not-attached" };
 
 /**
@@ -450,6 +450,7 @@ type Admitted =
 async function admit(
 	msg: { to?: unknown },
 	context: Addressed | undefined,
+	handle: string,
 ): Promise<Admitted> {
 	if (msg.to === undefined) return {};
 	if (msg.to !== "planner" || !context) {
@@ -470,6 +471,13 @@ async function admit(
 		let unattached = context.config.agent ? await context.plannerNotAttached?.() : undefined;
 		if (unattached) return { refused: unattached.message, code: "planner-not-attached" };
 		admitted = Chat.admission(context);
+		// Held from here until its turn starts: a turn Chopin starts while the note is saved, such as
+		// a background job's, never takes its place once the person is told it runs.
+		if (admitted === "running") {
+			let reservation = Chat.reserveTurn(context, handle);
+			if (reservation) return { planner: admitted, reservation };
+			admitted = "busy";
+		}
 	}
 	if (admitted === "busy") {
 		return {
@@ -515,10 +523,11 @@ export async function start(
 		return refuse("invalid", err instanceof Error ? err.message : "could not mark that passage");
 	}
 
-	let admitted = await admit(msg, context);
+	let admitted = await admit(msg, context, ws.data.handle);
 	if ("refused" in admitted) {
 		return refuse(msg.to === "planner" ? "busy" : "invalid", admitted.refused, admitted.code);
 	}
+	let { reservation } = admitted;
 
 	let first = Store.note(ws.data.handle, text, admitted.planner ? "planner" : undefined);
 	let record: Record = { id: ulid(), status: "open", passage, notes: [first] };
@@ -535,9 +544,13 @@ export async function start(
 		// The passage travels separately, and a card with nothing to highlight is
 		// what the room sees until it arrives — so it goes now, not on the next edit.
 		Service.anchors(plan, server, roomId);
-		if (context && admitted.planner) await send(context, record.id, first);
+		if (context && admitted.planner) await send(context, record.id, first, reservation);
+		else reservation?.release();
 	};
-	return Service.persist(plan).then(finish);
+	return Service.persist(plan).then(finish, error => {
+		reservation?.release();
+		throw error;
+	});
 }
 
 /** Add to an open thread. */
@@ -561,10 +574,11 @@ export async function respond(
 	let text = said(msg.text);
 	if (!text) return refuse("invalid", "A comment needs something in it.");
 
-	let admitted = await admit(msg, context);
+	let admitted = await admit(msg, context, ws.data.handle);
 	if ("refused" in admitted) {
 		return refuse(msg.to === "planner" ? "busy" : "invalid", admitted.refused, admitted.code);
 	}
+	let { reservation } = admitted;
 
 	let outcome = Store.reply(
 		plan.comments,
@@ -575,6 +589,7 @@ export async function respond(
 		admitted.planner ? "planner" : undefined,
 	);
 	if (!outcome.ok) {
+		reservation?.release();
 		return reply(ws, msg.rid, { kind: "comment:reply", ts: 0, id: msg.id, ...outcome });
 	}
 
@@ -589,9 +604,13 @@ export async function respond(
 			...(admitted.planner ? { planner: admitted.planner } : {}),
 		});
 		relay(ws, { kind: "comment:said", ts: 0, id: msg.id, note: outcome.note });
-		if (context && admitted.planner) await send(context, msg.id, outcome.note);
+		if (context && admitted.planner) await send(context, msg.id, outcome.note, reservation);
+		else reservation?.release();
 	};
-	return Service.persist(plan).then(finish);
+	return Service.persist(plan).then(finish, error => {
+		reservation?.release();
+		throw error;
+	});
 }
 
 /** Tell everyone whether the Planner is on a thread, and why it stopped if it did not finish. */
@@ -625,14 +644,20 @@ async function send(
 	context: Addressed,
 	id: string,
 	note: Wire.Note,
+	reservation?: Chat.Reservation,
 ): Promise<void> {
 	let { plan, root } = context;
-	if (!context.config.agent) return announce(context, id, false, "off");
+	if (!context.config.agent) {
+		reservation?.release();
+		return announce(context, id, false, "off");
+	}
 
 	let record = plan.threads.get(id);
-	if (!record || record.status !== "open") return;
+	if (!record || record.status !== "open") return reservation?.release();
 	let { text, said, about } = turn(context, record, note.text);
 	about.asked = true;
+	// Held for it since it was admitted (`admit`): its turn starts in that hold.
+	if (reservation) about.reservation = reservation;
 	// The turn runs on the AI accounts of whoever sent the note to the Planner.
 	if (context.person) about.payer = context.person;
 	try {
@@ -640,6 +665,7 @@ async function send(
 			? root.instruct(Store.speaker(note), text, said, about)
 			: Chat.instruct(context, Store.speaker(note), text, said, about));
 	} catch (err) {
+		reservation?.release();
 		console.error("[comments] could not send a comment to the Planner:", err);
 		return announce(context, id, working(plan, id, root), "failed");
 	}
