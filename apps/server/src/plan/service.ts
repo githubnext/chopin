@@ -250,6 +250,10 @@ type Persistence = Backend & {
 	committedSidecar: JsonValue;
 	/** The revision and sequence this process last wrote a checkpoint for. */
 	checkpointed?: { revision: number; sequence: number };
+	/** The last sequence the stored checkpoint covers: the journal holds what follows it. */
+	journalFrom: number;
+	/** When the first commit the stored checkpoint doesn't cover was made (`performance.now()`). */
+	uncheckpointedSince?: number;
 	closing: boolean;
 	/** The member whose batch is committing, for derived work that follows their edit. */
 	editor?: string;
@@ -488,7 +492,12 @@ function capture(plan: Plan, chat?: ChatView, projected?: string, opening = fals
 	let source = projected ?? room.project(plan.document);
 	return {
 		...(plan.document.titleKey !== undefined && !opening
-			? { title: displayTitle(documentTitleText(parse(source)) ?? "") }
+			? {
+				title: displayTitle(
+					documentTitleText(projected === undefined ? room.parsed(plan.document) : parse(source))
+						?? "",
+				),
+			}
 			: {}),
 		revision: plan.revision,
 		epoch: plan.document.epoch,
@@ -1033,14 +1042,36 @@ export async function initial(
 	}
 }
 
+/**
+ * When a document is checkpointed while it is edited. Its journal already holds every update it
+ * acknowledged, so a checkpoint only bounds what an opening replays; and each one writes the whole
+ * document again (its source, Yjs state and sidecar). So it waits for edits to pause, or for the
+ * journal to grow old or long, instead of following every batch twice a second while people type.
+ */
+export const CHECKPOINT_IDLE_MS = 2_000;
+export const CHECKPOINT_MAX_AGE_MS = 30_000;
+export const CHECKPOINT_MAX_UPDATES = 100;
+
+/**
+ * How long after a commit its document is checkpointed: `journal` updates follow the stored
+ * checkpoint, the first of them `age` ms ago.
+ */
+export function checkpointDelay(journal: number, age: number): number {
+	if (journal >= CHECKPOINT_MAX_UPDATES) return 0;
+	return Math.max(0, Math.min(CHECKPOINT_IDLE_MS, CHECKPOINT_MAX_AGE_MS - age));
+}
+
 function scheduleCheckpoint(plan: Plan): void {
 	let durable = plan.persistence;
-	if (durable.closing || durable.checkpointTimer) return;
+	if (durable.closing) return;
+	let now = performance.now();
+	durable.uncheckpointedSince ??= now;
+	if (durable.checkpointTimer) clearTimeout(durable.checkpointTimer);
 	durable.checkpointTimer = setTimeout(() => {
 		durable.checkpointTimer = undefined;
-		let checkpoint = () => checkpointHosted(plan);
+		let checkpoint = () => checkpointIfStale(plan);
 		plan.flushing = plan.flushing.then(checkpoint, checkpoint);
-	}, 500);
+	}, checkpointDelay(durable.sequence - durable.journalFrom, now - durable.uncheckpointedSince));
 }
 
 async function commitHosted(
@@ -1305,7 +1336,10 @@ export function tellRepositoryUnanswered(
 /** A checkpoint of what is committed, unless this process already wrote one of exactly that. */
 async function checkpointIfStale(plan: Plan): Promise<void> {
 	let { checkpointed, revision, sequence } = plan.persistence;
-	if (checkpointed?.revision === revision && checkpointed.sequence === sequence) return;
+	if (checkpointed?.revision === revision && checkpointed.sequence === sequence) {
+		plan.persistence.uncheckpointedSince = undefined;
+		return;
+	}
 	await checkpointHosted(plan);
 }
 
@@ -1328,6 +1362,8 @@ async function checkpointHosted(plan: Plan): Promise<void> {
 			createdAt: new Date(),
 		});
 		durable.checkpointed = written;
+		durable.journalFrom = written.sequence;
+		if (durable.sequence === written.sequence) durable.uncheckpointedSince = undefined;
 		plan.document.checkpoint = new Uint8Array(durable.committedDocument);
 	} catch (err) {
 		durable.fatal(err);
@@ -1373,6 +1409,9 @@ async function replaceHosted(plan: Plan, operationId: string, captured: Captured
 		}
 		announceUnanswered(plan, openCards);
 		plan.document.checkpoint = new Uint8Array(captured.document);
+		// The replacement is stored whole, so nothing before it is left to replay.
+		durable.journalFrom = durable.sequence;
+		durable.uncheckpointedSince = undefined;
 		if (durable.checkpointTimer) clearTimeout(durable.checkpointTimer);
 		durable.checkpointTimer = undefined;
 	} catch (err) {
@@ -1863,6 +1902,7 @@ export async function open(
 		committedTitle: loaded.channel.title,
 		revision: loaded.channel.revision,
 		sequence: loaded.latestSequence,
+		journalFrom: loaded.snapshot?.throughSequence ?? 0,
 		checkpointTimer: undefined,
 		closing: false,
 	};
@@ -2315,13 +2355,13 @@ export async function publishStaged(
 	) {
 		if (
 			plan.document.titleKey !== undefined
-			&& documentTitleText(parse(room.project(candidate.document))) !== undefined
+			&& documentTitleText(room.parsed(candidate.document)) !== undefined
 		) {
 			room.trackTitle(candidate.document);
 		}
 		let normalized = room.enableTitle(
 			candidate.document,
-			documentTitleText(parse(room.project(plan.document))) ?? plan.persistence.committedTitle,
+			documentTitleText(room.parsed(plan.document)) ?? plan.persistence.committedTitle,
 		);
 		if (normalized) {
 			mutation = {
@@ -2874,7 +2914,7 @@ export function placeInvestigationReference(
 				agent: true,
 			});
 			// Marked only once the update that created the card has been relayed.
-			let index = parse(room.project(plan.document)).children.findIndex(node =>
+			let index = room.parsed(plan.document).children.findIndex(node =>
 				node.type === "mdxJsxFlowElement" && node.name === "Investigation"
 				&& node.attributes.some(item => "name" in item && item.name === "id" && item.value === id)
 			);

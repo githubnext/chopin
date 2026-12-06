@@ -1,4 +1,4 @@
-import { limits, parse, ulid } from "@chopin/dialect";
+import { limits, ulid } from "@chopin/dialect";
 import { MERMAID_LANGUAGE, SEECODE_LANGUAGE } from "@chopin/dialect/dialect";
 import * as Question from "@chopin/question";
 import * as Y from "yjs";
@@ -37,7 +37,7 @@ export type AskNear = { near: { index: number; digest: string } };
 function nearBlock(plan: Plan, near: AskNear["near"]) {
 	let index = room.resolveBlock(plan.document, near);
 	if (index === undefined) return undefined;
-	let block = parse(room.project(plan.document)).children[index];
+	let block = room.parsed(plan.document).children[index];
 	if (
 		!block || block.type === "mdxJsxFlowElement"
 			&& (block.name === "Questionnaire" || block.name === "Decision")
@@ -59,7 +59,7 @@ function captureScopes(
 		let key = primary && !primary.orphaned ? room.resolveAnchor(plan.document, primary) : undefined;
 		if (key) scopes.set(key, { scope: record.followUp.scope, target });
 	}
-	let blocks = parse(room.project(plan.document)).children;
+	let blocks = room.parsed(plan.document).children;
 	let digests = room.digests(plan.document);
 	return anchors.map((related, index) => {
 		let at = placement.blocks[index]?.[0];
@@ -187,7 +187,7 @@ function cardBlocks(
 function blockBeforeCard(plan: Plan, record: Record): number | undefined {
 	let widget = room.questionnaireIndex(plan.document, record.id);
 	if (widget === undefined) return undefined;
-	let blocks = parse(room.project(plan.document)).children;
+	let blocks = room.parsed(plan.document).children;
 	let beside = (block: (typeof blocks)[number]) =>
 		block.type === "table"
 		|| block.type === "code" && (block.lang === SEECODE_LANGUAGE || block.lang === MERMAID_LANGUAGE)

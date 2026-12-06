@@ -219,11 +219,23 @@ function seed(target: Document, source: string, validated = false): void {
 	if (failure) throw failure;
 }
 
+/**
+ * What `project` and `parsed` found for each state of an editor, which no longer changes once
+ * committed. One batch reads its document several times (validation before and after, block
+ * digests, the revision check, what is saved and its title), and converting the whole document is
+ * most of what a batch costs, so each state is converted and parsed once.
+ */
+const projections = new WeakMap<object, string>();
+const trees = new WeakMap<object, Root>();
+
 /** Canonical MDX for the current shared state. Throws if it is not valid. */
 export function project(target: Document): string {
+	let state = target.editor.getEditorState();
+	let known = projections.get(state);
+	if (known !== undefined) return known;
 	let source = "";
 	let failure: unknown;
-	target.editor.getEditorState().read(() => {
+	state.read(() => {
 		try {
 			let tree = $exportPlanTree({ registry: schema() });
 			// Empty root paragraphs hold a shared caret but are not addressable MDX blocks.
@@ -237,7 +249,19 @@ export function project(target: Document): string {
 		}
 	});
 	if (failure) throw failure;
+	projections.set(state, source);
 	return source;
+}
+
+/** `parse(project(target))`: a copy of its own for each caller, which it may change. */
+export function parsed(target: Document): Root {
+	let state = target.editor.getEditorState();
+	let tree = trees.get(state);
+	if (!tree) {
+		tree = parse(project(target));
+		trees.set(state, tree);
+	}
+	return structuredClone(tree);
 }
 
 /**
@@ -401,7 +425,7 @@ export async function apply(
 	open = 0,
 ): Promise<Applied> {
 	if (updates.length === 0) return { ok: true, seq: target.seq, researchProjections: [] };
-	let before = parse(project(target)).children;
+	let before = parsed(target).children;
 	let beforeState = target.editor.getEditorState();
 	let beforeTitle = target.titleKey === undefined ? undefined : beforeState.read(
 		() => $getNodeByKey(target.titleKey!)?.getTextContent(),
@@ -418,7 +442,7 @@ export async function apply(
 	await settle();
 
 	try {
-		let after = parse(project(target)).children;
+		let after = parsed(target).children;
 		// Title normalization restores this node's position and H1 tag after validation.
 		let afterTitle = target.titleKey === undefined
 			? undefined
@@ -714,7 +738,7 @@ export function fitsOrShrinks(before: string, after: string): boolean {
  * to be too large.
  */
 export function fitsQuestionnaires(target: Document, values: Questionnaire[]): boolean {
-	let tree = parse(project(target));
+	let tree = parsed(target);
 	tree.children.push(...values.map(value => questionnaireElement(value)));
 	return fits(serialize(tree));
 }
@@ -964,7 +988,7 @@ export function digests(target: Document): string[] {
 	let state = target.editor.getEditorState();
 	let known = digested.get(state);
 	if (known) return [...known];
-	let found = parse(project(target)).children.map(node =>
+	let found = parsed(target).children.map(node =>
 		digest(serialize({ type: "root", children: [node] }))
 	);
 	digested.set(state, found);
@@ -976,7 +1000,7 @@ function bodyBlocks(target: Document) {
 		let first = $getRoot().getFirstChild();
 		return $isHeadingNode(first) && first.getTag() === "h1" && first.getKey() === target.titleKey;
 	});
-	return parse(project(target)).children.slice(protectedTitle ? 1 : 0);
+	return parsed(target).children.slice(protectedTitle ? 1 : 0);
 }
 
 /** Whether the authored body contains prose rather than only decision widgets. */
@@ -993,7 +1017,7 @@ export function hasProse(target: Document): boolean {
  * no section, and such a card stays where it was put.
  */
 export function firstSection(target: Document): { index: number; digest: string } | undefined {
-	let blocks = parse(project(target)).children;
+	let blocks = parsed(target).children;
 	let body = blocks[0]?.type === "heading" && blocks[0].depth === 1 ? 1 : 0;
 	let index = blocks.findIndex((node, at) => at >= body && node.type === "heading");
 	if (index < 0) {

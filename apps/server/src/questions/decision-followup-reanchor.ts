@@ -1,4 +1,3 @@
-import { parse } from "@chopin/dialect";
 import { MERMAID_LANGUAGE, SEECODE_LANGUAGE } from "@chopin/dialect/dialect";
 import * as Room from "../plan/room";
 import type { Plan } from "../plan/service";
@@ -11,7 +10,7 @@ export function reanchorScopes(plan: Plan, updates: Placement[]): string[] {
 		let record = plan.records.get(update.widget);
 		return record?.origin === "planner" && record.followUp ? [record.followUp.scope] : [];
 	}));
-	let blocks = parse(Room.project(plan.document)).children;
+	let blocks = Room.parsed(plan.document).children;
 	let digests = Room.digests(plan.document);
 	let errors: string[] = [];
 	for (let scope of scopes) {
