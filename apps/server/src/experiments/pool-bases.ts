@@ -36,8 +36,6 @@ export const BASE_ACTIVE_MS = 7 * 24 * 60 * 60_000;
  * between are built together by the next, so no repository's pushes take the pool's spare machines.
  */
 export const BASE_PUSH_EVERY_MS = 15 * 60_000;
-/** How many of a key's pushes are remembered, so a push delivered again builds nothing. */
-const PUSHES_KEPT = 64;
 
 /** A helper's digest of an image: the lowercase hex of a SHA-256. */
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -229,8 +227,6 @@ export class BaseBuilds {
 	#failed = new Map<string, number>();
 	/** Keys whose build running now started before a change asked for another (`rebuild`). */
 	#again = new Set<string>();
-	/** Each key's pushes already acted on, newest last (`rebuild`). */
-	#pushed = new Map<string, string[]>();
 	/** When a builder last took a build, by key: a build a push asks for starts 15 minutes after. */
 	#started = new Map<string, number>();
 
@@ -293,26 +289,27 @@ export class BaseBuilds {
 	 * changed its blueprint or a lockfile: `key`'s base is built again, however recent, and a build
 	 * that left no base is tried again at once. One waiting already builds the latest commit, as its
 	 * builder reads the default branch's head as it takes it; a build running now is followed by one
-	 * more. The current base serves meanwhile.
+	 * more. A new build starts no sooner than `BASE_PUSH_EVERY_MS` after the last build of `key`
+	 * started, here or, as storage says (`lastStart`), on another process. The current base serves
+	 * meanwhile. Each push reaches this once (`MachineStore.takeBasePushes`).
 	 */
-	rebuild(key: BaseKey, repository: RepositoryName, push: string): boolean {
+	rebuild(key: BaseKey, repository: RepositoryName, lastStart?: Date) {
 		let text = keyText(key);
-		// The same push delivered again, or replayed, builds nothing more.
-		let pushed = this.#pushed.get(text) ?? [];
-		if (pushed.includes(push)) return false;
-		this.#pushed.set(text, [...pushed, push].slice(-PUSHES_KEPT));
+		if (lastStart && lastStart.getTime() > (this.#started.get(text) ?? -Infinity)) {
+			this.#started.set(text, lastStart.getTime());
+		}
 		this.#failed.delete(text);
 		let waiting = this.#waits.get(text);
 		if (waiting) {
 			waiting.repository = { ...repository };
 			waiting.pushes = (waiting.pushes ?? 0) + 1;
-			return true;
+			return;
 		}
 		let held = [...this.#building.values()].find(value => keyText(value.key) === text);
 		if (held) {
 			held.repository = { ...repository };
 			this.#again.add(text);
-			return true;
+			return;
 		}
 		this.#waits.set(text, {
 			key: { ...key },
@@ -322,7 +319,6 @@ export class BaseBuilds {
 			notBefore: this.#nextPush(text),
 			pushes: 1,
 		});
-		return true;
 	}
 
 	/** When a build a push asks for of key `text` may start: 15 minutes after a builder last took one. */

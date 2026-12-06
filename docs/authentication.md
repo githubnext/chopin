@@ -427,7 +427,7 @@ To turn it on, set up the webhook as [Set up the webhook](#set-up-the-webhook) d
 
 To confirm that it works, push a change to `.atomic/blueprint.yaml` on the default branch of a repository whose Planners ran on a pool machine this week. The push's delivery under **Recent deliveries** shows `202` with `{"result":"rebuilding"}`, and the pool's demand lists a base build for the repository.
 
-Chopin reads only which files a push changed. It ignores pushes to other branches and tags, a branch deleted, and a push to a repository whose Planners didn't ask for a base in the last 7 days. GitHub doesn't redeliver a failed delivery: a push missed during a deploy's hand-over is built by the daily pass once the base is a day old.
+Chopin reads only which files a push changed. It ignores pushes to other branches and tags, a branch deleted, and a push to a repository whose Planners didn't ask for a base in the last 7 days. Any Chopin server process can take the delivery: it keeps the push in the database, and the process holding the writer lease builds from it. If storage doesn't answer, Chopin answers `503`; GitHub doesn't redeliver it, so redeliver it from **Recent deliveries**, or the daily pass builds the base once it is a day old.
 
 ### How Chopin checks a revocation
 

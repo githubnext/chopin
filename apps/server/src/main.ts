@@ -4607,7 +4607,7 @@ let hostedAuth = registerAuthRoutes(router, {
 		}
 	},
 	onGitHubRevoked: (userId, before) => experiments?.userEnded(userId, before),
-	onBaseChanged: async (repository, push) => experiments?.rebuildBases(repository, push),
+	onBaseChanged: async (repository, push) => experiments?.recordBasePush(repository, push),
 	// Background work that waited for its payer to sign in goes on.
 	onSignedIn: userId => {
 		let channels = signedOutWork.get(userId);

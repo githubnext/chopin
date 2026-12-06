@@ -2365,9 +2365,9 @@ describe("the pool", () => {
 			}),
 		]);
 		expect(
-			await world.runtime!.rebuildBases(
+			await world.runtime!.recordBasePush(
 				{ id: channel.repositoryId, owner: "octo-org", name: "score" },
-				"1".repeat(40),
+				`${"a".repeat(40)}..${"b".repeat(40)}`,
 			),
 		).toBe(1);
 	});

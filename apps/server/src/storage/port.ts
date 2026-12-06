@@ -20,6 +20,7 @@ import type {
 	BackgroundJobPage,
 	BaseAsk,
 	BaseBuild,
+	BasePush,
 	BaseRecorded,
 	BuilderLeaseRecord,
 	BuildHold,
@@ -501,6 +502,23 @@ export interface MachineStore {
 	baseAsked(lease: Lease, ask: BaseAsk): Promise<void>;
 	/** The bases asked for at or after `since`, of `repositoryId` only where it is given. */
 	baseAsks(since: Date, repositoryId?: string): Promise<BaseAsk[]>;
+	/**
+	 * Keep `push` for the writer to build from (`takeBasePushes`), by any process: `recorded` for the
+	 * one call that kept it, `duplicate` where the same push of the repository was kept before (a
+	 * delivery again, or a replay), `unasked` where no Planner asked for one of its bases at or after
+	 * `since`, and nothing is kept.
+	 */
+	basePushed(push: BasePush, since: Date): Promise<"recorded" | "duplicate" | "unasked">;
+	/**
+	 * The pushes kept and not taken yet, oldest first, each taken once, under `lease` at `now`; taken
+	 * pushes older than `forgetBefore` are forgotten.
+	 */
+	takeBasePushes(lease: Lease, now: Date, forgetBefore: Date): Promise<BasePush[]>;
+	/**
+	 * When a builder lease of each of `repositoryId`'s OS and pool image was last written: when its
+	 * last build started, on any process.
+	 */
+	baseStarts(repositoryId: string): Promise<Array<{ os: PoolOs; image: string; startedAt: Date }>>;
 	/** Spend a pool machine at `now`: true only for the call that spent it. Spent is final. */
 	spend(lease: Lease, id: string, now: Date): Promise<boolean>;
 	/**

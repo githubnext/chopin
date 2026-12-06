@@ -6572,29 +6572,60 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		});
 	}
 	/**
-	 * A push to `repository`'s default branch changed what its bases are made from: each base of it a
-	 * Planner asked for in the last 7 days is built again (`BaseBuilds.rebuild`), the current one
-	 * serving meanwhile, once for each push (`push`, its `before..after` commits). Resolves with how
-	 * many; `undefined` where base builds are off.
+	 * A push to `repository`'s default branch changed what its bases are made from (`push`, its
+	 * `before..after` commits): kept in storage once, by whichever process GitHub delivered it to,
+	 * where a Planner asked for one of the repository's bases in the last 7 days, and built from by the
+	 * writer (`takeBasePushes`), at once where this process is the writer. Resolves with 1 for the
+	 * delivery that kept it, 0 for any other; `undefined` where base builds are off.
 	 */
-	async function rebuildBases(
+	async function recordBasePush(
 		repository: { id: string; owner: string; name: string },
 		push: string,
 	) {
 		if (!baseBuilds) return undefined;
-		let since = new Date(auth.clock().getTime() - BASE_ACTIVE_MS);
-		let asks = await auth.storage.machines.baseAsks(since, repository.id);
-		let asked = 0;
-		for (let ask of asks) {
-			let built = baseBuilds.rebuild(
-				{ repositoryId: ask.repositoryId, os: ask.os, image: ask.image },
-				{ owner: repository.owner, name: repository.name },
-				push,
-			);
-			if (built) asked++;
+		let now = auth.clock();
+		let kept = await auth.storage.machines.basePushed({
+			repositoryId: repository.id,
+			push,
+			repositoryOwner: repository.owner,
+			repositoryName: repository.name,
+			receivedAt: now,
+		}, new Date(now.getTime() - BASE_ACTIVE_MS));
+		if (kept !== "recorded") return 0;
+		await takeBasePushes().catch(error =>
+			console.error("chopin: could not take the pushes kept for bases -", error)
+		);
+		return 1;
+	}
+	/**
+	 * On the writer: each push kept and not taken yet builds again each base of its repository a
+	 * Planner asked for in the last 7 days (`BaseBuilds.rebuild`), no sooner than 15 minutes after
+	 * that base's last build started on any process. Each push is taken once.
+	 */
+	async function takeBasePushes() {
+		if (!baseBuilds) return;
+		let now = auth.clock();
+		let pushes = await auth.storage.machines.takeBasePushes(
+			options.lease(),
+			now,
+			new Date(now.getTime() - BASE_ACTIVE_MS),
+		);
+		let since = new Date(now.getTime() - BASE_ACTIVE_MS);
+		for (let push of pushes) {
+			let [asks, starts] = await Promise.all([
+				auth.storage.machines.baseAsks(since, push.repositoryId),
+				auth.storage.machines.baseStarts(push.repositoryId),
+			]);
+			for (let ask of asks) {
+				let started = starts.find(start => start.os === ask.os && start.image === ask.image);
+				baseBuilds.rebuild(
+					{ repositoryId: ask.repositoryId, os: ask.os, image: ask.image },
+					{ owner: push.repositoryOwner, name: push.repositoryName },
+					started?.startedAt,
+				);
+			}
 		}
-		if (asked) connections.wakePool();
-		return asked;
+		if (pushes.length) connections.wakePool();
 	}
 	/**
 	 * Once an hour at most: each base a Planner asked for in the last 7 days is built again once it is
@@ -9693,6 +9724,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await readPoolPaired();
 		await readPoolRunners();
 		logUnplaceable();
+		await takeBasePushes().catch(error =>
+			console.error("chopin: could not take the pushes kept for bases -", error)
+		);
 		await refreshActiveBases().catch(error =>
 			console.error("chopin: could not ask for the day's base builds -", error)
 		);
@@ -9819,7 +9853,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		 * and whether one is being built.
 		 */
 		requestBase,
-		rebuildBases,
+		recordBasePush,
 		machineMay,
 		/**
 		 * A build of a document ended: that build's (`buildId`) run logins and GitHub tokens end at

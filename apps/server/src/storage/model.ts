@@ -590,6 +590,18 @@ export type BaseRecorded = "recorded" | "already" | "refused";
  * still its builder, unspent and unrevoked).
  */
 export type BaseBuild = { lease: BuilderLeaseRecord; base?: SnapshotBase; open: boolean };
+/**
+ * A push to a repository's default branch that changed what its bases are made from, as the GitHub
+ * App's webhook delivered it: by the commits it moved the branch from and to (`push`,
+ * `before..after`, from the signed body).
+ */
+export type BasePush = {
+	repositoryId: string;
+	push: string;
+	repositoryOwner: string;
+	repositoryName: string;
+	receivedAt: Date;
+};
 /** A Planner's last ask for a repository's base on one OS and pool image, and the repository's name then. */
 export type BaseAsk = {
 	repositoryId: string;

@@ -990,10 +990,10 @@ describe("a push to the GitHub App's webhook", () => {
 		expect(await deliver()).toEqual({ status: 503, retry: "1" });
 	});
 
-	it("answers 503 to come back, asking for nothing, on a process that no longer holds the writer lease", async () => {
+	it("keeps a push on a process that doesn't hold the writer lease, for the writer to build from", async () => {
 		let { asked, deliver, writer } = pushes();
 		writer.is = false;
-		expect((await deliver(push())).status).toBe(503);
-		expect(asked).toEqual([]);
+		expect(await deliver(push())).toEqual({ status: 202, body: { result: "rebuilding" } });
+		expect(asked).toEqual([SCORE]);
 	});
 });

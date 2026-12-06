@@ -10,6 +10,7 @@ import {
 } from "../model";
 import type {
 	BaseAsk,
+	BasePush,
 	BaseRecorded,
 	BuilderLeaseRecord,
 	CreateMachine,
@@ -959,6 +960,59 @@ export class PostgresMachineStore implements MachineStore {
 				ORDER BY repository_id, os, image
 			`;
 			return rows.map(row => ({ ...row, askedAt: new Date(row.askedAt) }));
+		});
+	}
+	basePushed(push: BasePush, since: Date) {
+		return this.run("keep a push for its bases", async () => {
+			let kept = await this.sql<{ kept: boolean }[]>`
+				INSERT INTO snapshot_base_pushes
+					(repository_id, push, repository_owner, repository_name, received_at)
+				SELECT ${push.repositoryId}, ${push.push}, ${push.repositoryOwner}, ${push.repositoryName},
+					${push.receivedAt}
+				WHERE EXISTS (
+					SELECT 1 FROM snapshot_base_asks
+					WHERE repository_id = ${push.repositoryId} AND asked_at >= ${since}
+				)
+				ON CONFLICT (repository_id, push) DO NOTHING
+				RETURNING true AS kept
+			`;
+			if (kept.length) return "recorded" as const;
+			let [found] = await this.sql`
+				SELECT 1 FROM snapshot_base_pushes
+				WHERE repository_id = ${push.repositoryId} AND push = ${push.push}
+			`;
+			return found ? "duplicate" as const : "unasked" as const;
+		});
+	}
+	takeBasePushes(lease: Lease, now: Date, forgetBefore: Date) {
+		return this.run("take the pushes kept for bases", () =>
+			this.sql.begin(async transaction => {
+				await this.fence(transaction, lease);
+				await transaction`
+					DELETE FROM snapshot_base_pushes
+					WHERE taken_at IS NOT NULL AND received_at < ${forgetBefore}
+				`;
+				let rows = await transaction<
+					(Omit<BasePush, "receivedAt"> & { receivedAt: Date | string })[]
+				>`
+					UPDATE snapshot_base_pushes SET taken_at = ${now}
+					WHERE taken_at IS NULL
+					RETURNING repository_id AS "repositoryId", push, repository_owner AS "repositoryOwner",
+						repository_name AS "repositoryName", received_at AS "receivedAt"
+				`;
+				return rows
+					.map(row => ({ ...row, receivedAt: new Date(row.receivedAt) }))
+					.toSorted((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime());
+			}));
+	}
+	baseStarts(repositoryId: string) {
+		return this.run("read when bases' builds started", async () => {
+			let rows = await this.sql<{ os: PoolOs; image: string; startedAt: Date | string }[]>`
+				SELECT os, image, max(leased_at) AS "startedAt" FROM builder_leases
+				WHERE repository_id = ${repositoryId}
+				GROUP BY os, image
+			`;
+			return rows.map(row => ({ ...row, startedAt: new Date(row.startedAt) }));
 		});
 	}
 	currentBase(repositoryId: string, os: PoolOs, image: string) {
