@@ -158,6 +158,11 @@ export type PlanState = {
 	restored?: boolean;
 	/** Whether document edits are awaiting acknowledgement, read live from the provider. */
 	unsaved?: boolean;
+	/**
+	 * So much is unsaved that the document takes no edits until enough of it is saved
+	 * (`PlanProvider.paused`), for the host to say why it can't be edited.
+	 */
+	paused?: boolean;
 	/** Why the document was last replaced, if it was. */
 	reset?: Plan.Reset["reason"];
 	/**
@@ -384,6 +389,7 @@ export function PlanEditor(
 			resume(value);
 		});
 		value.on("restored", () => setState(prev => ({ ...prev, restored: true })));
+		value.on("paused", paused => setState(prev => ({ ...prev, paused })));
 		value.on("sync", synced => {
 			let editor = bindingRef.current?.editor;
 			let empty = synced && editor ? isEmpty(editor) : undefined;
@@ -424,7 +430,7 @@ export function PlanEditor(
 		connection !== undefined && connection !== "connected",
 		wire?.restarting,
 	) !== "none";
-	let blocked = offline || !!busy || !!readOnly || !state.synced;
+	let blocked = offline || !!busy || !!readOnly || !state.synced || !!state.paused;
 	let locked = blocked || editMode === "reading";
 
 	// Where a reader last tapped, so that choosing Edit can put the caret there.

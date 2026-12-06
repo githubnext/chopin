@@ -987,6 +987,44 @@ describe("delivering local edits", () => {
 		expect(provider.unsaved).toBe(true);
 	});
 
+	it(
+		"takes no more edits past 64 MiB unsaved, and takes them again only below 48 MiB",
+		async () => {
+			jest.useFakeTimers();
+			let room = server(() => true);
+			let doc = new Y.Doc();
+			let provider = new PlanProvider({ wire: room.transport, doc });
+			await provider.connect();
+			let paused: boolean[] = [];
+			provider.on("paused", value => paused.push(value));
+			let text = doc.getText("typed");
+
+			// 4 MiB pasted and deleted again, 16 times, none of it acknowledged: past 64 MiB with the last.
+			for (let i = 0; i < 16; i++) {
+				text.insert(0, String.fromCharCode(97 + i).repeat(4 * 1024 * 1024));
+				text.delete(0, text.length);
+				jest.advanceTimersByTime(20);
+				expect(provider.paused).toBe(i === 15);
+			}
+			expect(paused).toEqual([true]);
+
+			// Saved a paste and its deletion at a time: still paused at 48 MiB, resumed at 44 MiB.
+			let acked = 0;
+			let save = () => {
+				let frame = room.received[acked++]!;
+				room.transport.emit("plan:ack", { kind: "plan:ack", id: frame.id });
+				jest.advanceTimersByTime(20);
+			};
+			while (acked < 8) save();
+			expect(paused).toEqual([true]);
+			while (!paused.includes(false)) save();
+			expect(acked).toBeGreaterThan(8);
+			expect(paused).toEqual([true, false]);
+			expect(provider.unsaved).toBe(true);
+		},
+		60_000,
+	);
+
 	it("sends each keystroke within one send interval while acknowledgements flow, as before", async () => {
 		jest.useFakeTimers();
 		// Each acknowledged 80 ms after it was sent.

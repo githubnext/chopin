@@ -764,4 +764,47 @@ describe("sending a large backlog again after an outage", () => {
 		},
 		60_000,
 	);
+
+	it(
+		"pauses an editor pasting through a three-minute stall once 64 MiB is unsaved, and loses nothing after",
+		async () => {
+			jest.useFakeTimers();
+			let room = server();
+			room.open();
+			let doc = new Y.Doc();
+			let provider = new PlanProvider({ wire: room.transport, doc });
+			await provider.connect();
+			let paused: boolean[] = [];
+			provider.on("paused", value => paused.push(value));
+			let text = doc.getText("typed");
+
+			// 400 KiB pasted and deleted, and a word typed, every 400 ms for three minutes while nothing is let
+			// in, as a person does until the editor stops taking input.
+			room.stall();
+			let held = 0;
+			for (let step = 0; step < 450; step++) {
+				if (provider.paused) {
+					held++;
+				} else {
+					let at = text.length;
+					text.insert(at, String.fromCharCode(97 + (step % 26)).repeat(400 * 1024));
+					text.delete(at, 400 * 1024);
+					text.insert(text.length, `w${step} `);
+				}
+				await run(400);
+			}
+			expect(paused).toEqual([true]);
+			expect(held).toBeGreaterThan(200);
+
+			room.open();
+			await run(300_000);
+
+			expect(paused).toEqual([true, false]);
+			expect(room.closed).toEqual([]);
+			expect(room.early).toBe(0);
+			expect(provider.unsaved).toBe(false);
+			expect(room.doc.getText("typed").toString()).toBe(text.toString());
+		},
+		300_000,
+	);
 });
