@@ -227,6 +227,11 @@ ch_start "$partial" "$work/agent.sock" 2400
 python3 "$qga" "$work/agent.sock" wait 900 || { cat "$work/ch.log" >&2; fail "the guest agent didn't answer on COM1 within 900 s under Cloud Hypervisor."; }
 os="$(python3 "$qga" "$work/agent.sock" call guest-get-osinfo)"
 say "running: $os"
+# Windows makes the isolation sessions each launch runs in from Windows 11 26H2, build 26300.9550, on: the rule chopin's
+# Windows launches hold to (apps/connector/src/windows-mxc.ts, probeMxc).
+build="$(guest_ps "$work/agent.sock" '$v = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion"; "$($v.CurrentBuild).$($v.UBR)"' 2>/dev/null | tr -d '\r' | tail -1)" || true
+[[ "$build" =~ ^([0-9]+)\.([0-9]+)$ ]] && (( BASH_REMATCH[1] > 26300 || (BASH_REMATCH[1] == 26300 && BASH_REMATCH[2] >= 9550) )) ||
+  fail "the guest runs Windows build ${build:-unknown}, and a Planner's guest needs Windows 11 Enterprise 26H2, build 26300.9550 or later, where Windows makes the isolation sessions each launch runs in."
 frozen="$(python3 "$qga" "$work/agent.sock" call guest-fsfreeze-freeze)" || fail "VSS couldn't freeze the guest's volumes."
 thawed="$(python3 "$qga" "$work/agent.sock" call guest-fsfreeze-thaw)" || fail "the thaw after a freeze of $frozen volumes failed."
 [[ "$frozen" =~ ^[1-9][0-9]*$ && "$thawed" == "$frozen" ]] || fail "VSS froze $frozen volumes and thawed $thawed."
@@ -256,15 +261,22 @@ checks=(
   '(Get-ItemProperty HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging -ErrorAction SilentlyContinue).EnableScriptBlockLogging -eq 0 ~~ PowerShell logs script blocks'
   'Test-Path "C:\Program Files\Chopin Guest\identity.ps1" ~~ identity.ps1 isn'"'"'t installed'
   '-not (Get-ItemProperty HKLM:\SOFTWARE\Chopin\Guest -ErrorAction SilentlyContinue).Chain ~~ the image already belongs to a chain'
+  '(Get-Content C:\ProgramData\chopin-guest\launch-account-probe -ErrorAction SilentlyContinue) -eq "refused" ~~ the first-boot task didn'"'"'t show that a launch account can create nothing directly in C:\ProgramData'
+  '(Get-Acl C:\ProgramData\agent-desktop -ErrorAction Stop).GetSecurityDescriptorSddlForm("Owner, Access") -eq "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)" ~~ C:\ProgramData\agent-desktop isn'"'"'t the administrators'"'"' alone, as chopin windows setup makes it'
+  '@(Get-ChildItem -Force C:\ProgramData\agent-desktop -ErrorAction Stop | Where-Object { $u = $null; try { $u = Get-LocalUser -SID $_.Name -ErrorAction Stop } catch { }; -not $u -or (Get-LocalGroupMember -SID S-1-5-32-586 -ErrorAction SilentlyContinue).SID.Value -contains $_.Name }).Count -eq 0 ~~ C:\ProgramData\agent-desktop holds the folder of a launch account or of an account that is gone'
+  '(Get-WindowsOptionalFeature -Online -FeatureName Containers-HNS).State -eq "Enabled" ~~ the Windows feature Containers-HNS isn'"'"'t on'
+  '(Get-WindowsOptionalFeature -Online -FeatureName Client-ProjFS).State -eq "Enabled" ~~ the Windows feature Client-ProjFS isn'"'"'t on'
+  '(Get-SmbClientConfiguration).BlockNTLM ~~ Windows doesn'"'"'t refuse NTLM sign-ins to file shares'
+  '-not (Get-Service ChopinSessionHelper -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files\Chopin\*.exe") ~~ a program of chopin'"'"'s is installed, which the image holds none of'
 )
 failed="$(guest_ps "$work/agent.sock" 'Get-Content -LiteralPath C:\ProgramData\chopin-guest\first-boot-failed -ErrorAction SilentlyContinue' 2>/dev/null)" || true
-[[ -z "$failed" ]] || fail "the first-boot task failed under QEMU: $failed (its log is C:\\ProgramData\\chopin-guest\\first-boot.log in the image)."
+[[ -z "$failed" ]] || fail "the first-boot task failed: $failed (its log is C:\\ProgramData\\chopin-guest\\first-boot.log in the image)."
 bad=()
 for check in "${checks[@]}"; do
   guest_ps "$work/agent.sock" "if (${check% ~~ *}) { exit 0 } else { exit 1 }" > /dev/null || bad+=("${check#* ~~ }")
 done
 (( ${#bad[@]} == 0 )) || fail "the guest failed its checks: $(IFS=';'; echo "${bad[*]}")."
-say "checks passed: agent allow list, TRIM, no cloud agent or provisioning files, administrator password replaced, page file on C: encrypted, no hibernation file, crash dump, error-report dump or script block log, no automatic updates, time zone, viostor boot driver, system disk write cache, sshd, identity.ps1, no chain"
+say "checks passed: agent allow list, TRIM, no cloud agent or provisioning files, administrator password replaced, page file on C: encrypted, no hibernation file, crash dump, error-report dump or script block log, no automatic updates, time zone, viostor boot driver, system disk write cache, sshd, identity.ps1, no chain, launch accounts refused in C:\ProgramData, agent-desktop's folder the administrators', Containers-HNS and Client-ProjFS on, NTLM to file shares refused, no program of chopin's"
 
 # The activation. For this step only, the guest gets a fixed address on the tap and a way out to Azure's KMS on TCP 1688,
 # which it asks by address; then its KMS host is set to Azure KMS's first address, the guest's address goes, and its
@@ -365,7 +377,10 @@ python3 - "$output" "$digest" "$os" > "$output.json" <<'PY'
 import json, os, sys
 path, digest, osinfo = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
 st = os.stat(path)
+# launchAccounts: this conversion checked that a launch account can create nothing directly in C:\ProgramData, and
+# that the image holds what chopin's setup makes; a conversion that didn't check it doesn't say so.
 print(json.dumps({"image": os.path.basename(path), "sha256": digest, "sizeBytes": st.st_size,
-                  "allocatedBytes": st.st_blocks * 512, "windows": {k: osinfo.get(k) for k in ("pretty-name", "version", "kernel-release")}}, indent=2))
+                  "allocatedBytes": st.st_blocks * 512, "windows": {k: osinfo.get(k) for k in ("pretty-name", "version", "kernel-release")},
+                  "launchAccounts": "refused"}, indent=2))
 PY
 say "wrote $output ($(du -h "$output" | cut -f1) allocated), SHA-256 $digest"
