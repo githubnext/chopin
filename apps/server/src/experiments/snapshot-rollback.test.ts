@@ -3,6 +3,7 @@ import { generateKeyPairSync } from "node:crypto";
 
 import type {
 	SnapshotGeneration,
+	SnapshotMemory,
 	SnapshotState,
 	SnapshotView,
 	StoredMachine,
@@ -173,6 +174,60 @@ describe("recording a restore", () => {
 			text:
 				"chopin's files were restored to saved point 1, from 2026-12-06 10:01 UTC. Later saved points are kept.",
 		}]);
+	});
+
+	test("records the restored saved point without its memory image, so no later wake resumes the old processes", () => {
+		let image: SnapshotMemory = {
+			memory: { digest: "6".repeat(64), bytes: 1 << 30 },
+			state: { digest: "7".repeat(64), bytes: 1 << 20 },
+			config: { digest: "8".repeat(64) },
+			document: "doc",
+			terminal: true,
+			compatibility: {
+				cpuModel: "genoa-turin-1",
+				cpuFeatures: "a".repeat(64),
+				vmm: "b".repeat(64),
+				snapshotFormat: 1,
+				firmware: "c".repeat(64),
+				toolsDisk: null,
+				devices: "f".repeat(64),
+				memoryBytes: 1 << 30,
+			},
+			reseeds: true,
+			authority: { requester: "alice", repositoryId: "repo", credentialSet: "planner-v1" },
+			keyVersion: 1,
+		};
+		let asked: SnapshotState = { ...state, rollback: { record: { ...saved(1), memory: image } } };
+		let recorded = finishRollback(
+			{ ...view, state: asked, machine: runner },
+			"doc",
+			asked,
+			candidate,
+			now,
+		);
+		expect(recorded.result).toBe("recorded");
+		expect(recorded.state?.head?.aliasedFrom).toBe(1);
+		expect(recorded.state?.head).not.toHaveProperty("memory");
+		// The next wake, rollback done, finds no memory to resume.
+		let woken = prepareSnapshotWake(
+			{ ...view, state: { ...recorded.state!, machineId: "earlier" }, machine: runner },
+			"doc",
+			{
+				id: "base",
+				repositoryId: "repo",
+				digest: "b".repeat(64),
+				machineId: "builder",
+				contentId: "base-" + "a".repeat(32),
+				rawSha256: "1".repeat(64),
+				compactSha256: "2".repeat(64),
+			},
+			{ runner: image.compatibility, authority: image.authority },
+		);
+		expect(woken.consume).toBeUndefined();
+		expect(woken.result).toMatchObject({
+			kind: "ready",
+			memory: { resume: "disk", reason: { code: "no-memory" } },
+		});
 	});
 
 	test("ends the ask with a notice where the store holds something else", () => {
