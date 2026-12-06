@@ -2622,11 +2622,11 @@ async function forgetRow(context: RowContext, entry: string): Promise<void> {
 }
 
 /**
- * Marks the person's message whose turn starts now as running, once the row that says what its turn
- * needs is saved: written here unless what started the turn saved it already, with the message
- * marked (`rowKept`: a send, an MCP caller's instruction, a Retry, or the line). A row that could not
- * be saved leaves it unmarked: the turn runs, and a process that dies under it says so rather than
- * sending it back.
+ * Marks the person's message whose turn starts now as running, with the row that says what its turn
+ * needs: written here unless what started the turn saved it already, with the message marked
+ * (`rowKept`: a send, an MCP caller's instruction, a Retry, or the line). A row that could not be
+ * saved still leaves it marked: the turn runs, and a process that dies under it says the reply was
+ * cut off rather than sending it back, as it has no row to send it back by.
  */
 async function markRunning(
 	context: Room,
@@ -2676,7 +2676,10 @@ function runningRow(
 	};
 }
 
-/** Saves a running turn's row; false where it could not be, and the turn runs unmarked. */
+/**
+ * Saves a running turn's row; false where it could not be. The message is marked running all the same
+ * (`markEntry`): a process that dies under the turn says its reply was cut off, never nothing.
+ */
 async function keepRow(context: Room, row: Queued): Promise<boolean> {
 	try {
 		await saveRow(context, row);
