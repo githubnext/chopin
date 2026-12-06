@@ -1645,10 +1645,16 @@ export class Sessions {
 	/**
 	 * GitHub still took a token of `userId`'s when Chopin asked it at `askedAt`, about a revocation
 	 * GitHub's App webhook reported: a pending refusal of theirs begun before then ends
-	 * (`GitHubRefusalStore.settle`), as the writer. A refusal, or one pending since, stays.
+	 * (`GitHubRefusalStore.settle`), as the writer. A refusal, or one pending since, stays. False,
+	 * changing nothing, past the writer lease while one of theirs is pending; throws where storage
+	 * can't settle it, so the delivery that found it can be taken again.
 	 */
-	async revocationStale(userId: string, askedAt: Date): Promise<void> {
-		await this.#settle(userId, askedAt);
+	async revocationStale(userId: string, askedAt: Date): Promise<boolean> {
+		if (this.#options.writer?.() === false) {
+			return !await this.#storage.githubRefusals.pending(userId);
+		}
+		await this.#storage.githubRefusals.settle(userId, askedAt, this.#fence());
+		return true;
 	}
 
 	/** `GitHubRefusalStore.settle`, as the writer; said in the log where it can't be recorded. */
