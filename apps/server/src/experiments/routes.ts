@@ -7364,16 +7364,29 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * Ends a copy that can't go on, spending its copier, and says why: its time is up, or an operator
 	 * revoked the signer of the saved point it copies, which no copier then copies.
 	 */
-	async function copyEnded(copy: { id: string; machineId: string }, why: "expired" | "failed") {
-		await auth.storage.machines.endCopy(options.lease(), copy.id, copy.machineId, why);
+	async function copyEnded(
+		copy: { id: string; machineId: string },
+		why: "expired" | "failed" | "access",
+	) {
+		await auth.storage.machines.endCopy(
+			options.lease(),
+			copy.id,
+			copy.machineId,
+			why === "expired" ? "expired" : "failed",
+		);
 		return copyEndedAnswer(why);
 	}
-	/** A copier told its copy ended: `expired` past its time, `failed` for its saved point's signer. */
-	function copyEndedAnswer(why: "expired" | "failed") {
+	/**
+	 * A copier told its copy ended: `expired` past its time, `failed` for its saved point's signer,
+	 * `access` where the fork's starter can't be confirmed to read its repository any more.
+	 */
+	function copyEndedAnswer(why: "expired" | "failed" | "access") {
 		return json({
 			error: "fork-copy-ended",
 			message: why === "expired"
 				? "This copy's time ran out, so Chopin ended it. The fork waits for another copier."
+				: why === "access"
+				? "Chopin couldn't confirm that the person who started this fork can still read its repository, so it ended this copy."
 				: "An operator revoked the machine that signed the saved point this copy is for, so Chopin doesn't copy it.",
 		}, 409);
 	}
@@ -7402,6 +7415,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let open = await auth.storage.machines.openCopy(machine.id);
 		if (open && !(open.leftMs > 0)) return await copyEnded(open, "expired");
 		if (open?.signerRevoked) return await copyEnded(open, "failed");
+		// A copy asked for again is handed out again only while its starter still reads the repository,
+		// as when it was leased.
+		if (open) {
+			let destination = await auth.storage.channels.get(open.destination);
+			if (!destination || !await forkerReads(destination, open.fork.by)) {
+				return await copyEnded(open, "access");
+			}
+		}
 		for (let waiting of open ? [] : await auth.storage.machines.copiesWaiting()) {
 			let destination = await auth.storage.channels.get(waiting.destination);
 			if (!destination || !await forkerReads(destination, waiting.fork.by)) continue;
