@@ -214,13 +214,18 @@ export type SaveDecisionAnswer = {
  * One editing session in a document's history and the source it left behind.
  * Consecutive edits by the same author within the idle gap extend one session.
  */
+/** A person whose edits a version holds. */
+export type DocumentVersionAuthor = { id: string; login: string; avatarUrl?: string };
+
 export type DocumentVersion = {
 	id: string;
 	channelId: string;
-	/** The person whose edits these were; absent when Chopin itself wrote them. */
+	/** The first person whose edits these were; absent when Chopin itself wrote them. */
 	authorId?: string;
 	authorLogin?: string;
 	authorAvatarUrl?: string;
+	/** Everyone whose edits these were, in the order of their first edit; empty for Chopin's. */
+	authors: DocumentVersionAuthor[];
 	revision: number;
 	sourceHash: string;
 	startedAt: Date;
@@ -233,13 +238,24 @@ export type StoredDocumentVersion = DocumentVersion & { source: string };
 
 export type RecordDocumentVersion = {
 	channelId: string;
+	/** The person whose edits these are; absent when Chopin itself made them. */
 	authorId?: string;
+	/** Everyone whose edits these are, in the order of their first edit; `[authorId]` if absent. */
+	authorIds?: string[];
 	revision: number;
 	source: string;
 	sourceHash: string;
+	/** When the first of these edits was made; `now` if absent. */
+	startedAt?: Date;
+	/** When the last of these edits was made. */
 	now: Date;
-	/** Edits by the same author closer together than this extend the latest session. */
+	/**
+	 * Edits closer together than this extend the latest session when they are of the same kind:
+	 * people's, whoever made them, or Chopin's own.
+	 */
 	idleMs: number;
+	/** A session that began longer ago than this is not extended; no limit if absent. */
+	spanMs?: number;
 	/** Never extends the latest session, as for a restore. */
 	newSession?: boolean;
 };
