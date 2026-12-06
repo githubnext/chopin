@@ -380,7 +380,8 @@ export function resourcePool(options: {
 			builds: builds(),
 			...holding.size ? { held: held() } : {},
 			// Chopin admits a document's builds beside its Planner only while every launch has its own
-			// share, the Planner's floor and a build ended first among them (`PoolCap.shared`).
+			// share, the Planner's memory reclaimed last and a build ended first among them, unless it
+			// lowers its own score (`PoolCap.shared`).
 			...cap?.shared?.() && !why ? { sharedBudget: true as const } : {},
 		};
 	};
@@ -477,9 +478,9 @@ export function sharesWords(shares: { own: boolean; why?: string } | undefined, 
 		}.`;
 	}
 	let floor = Math.min(PLANNER_FLOOR_BYTES / MIB, Math.floor(limitMib / 4));
-	return ` Each launch has its own share of it: a Planner keeps at least ${
+	return ` Each launch has its own share of it: a Planner's first ${
 		gib(floor)
-	}, and a build is stopped first if memory runs out.`;
+	} are reclaimed last, and a build is stopped first if memory runs out, unless it lowers its own out-of-memory score.`;
 }
 
 /** `mib` as a person reads it: `16 GiB`, `1.5 GiB`. */
