@@ -1541,6 +1541,43 @@ describe("Agent connection client keeping an armed turn when its server stops wi
 		]);
 	});
 
+	it("keeps open a host call an armed turn makes as its link starts to close, for the process that takes the turn back to answer", async () => {
+		// The client's own socket, so the test can start its close before the close event arrives.
+		let sockets: WebSocket[] = [];
+		let Original = globalThis.WebSocket;
+		globalThis.WebSocket = class extends Original {
+			constructor(...args: ConstructorParameters<typeof WebSocket>) {
+				super(...args);
+				sockets.push(this);
+			}
+		} as typeof WebSocket;
+		let gate = Promise.withResolvers<void>();
+		let results: HostToolResult[] = [];
+		let handlers: AgentHandlers = {
+			async turn(context) {
+				context.emit({ type: "text-delta", id: "x", delta: "a" });
+				await gate.promise;
+				results.push(await context.callHostTool("edit_plan", {}));
+			},
+		};
+		let started = armed(handlers);
+		let { server, client } = await started.finally(() => {
+			globalThis.WebSocket = Original;
+		});
+		await frames(server, 1);
+		// The link is closing but has not closed: the call's frame goes nowhere now, and is kept.
+		sockets[0]!.close(4000, "gone");
+		gate.resolve();
+		let resumption = (await client.resumption)!;
+		expect(results).toEqual([]);
+		await takeBack(server, handlers, resumption, 1);
+		let resent = await frames(server, 1);
+		expect(summary(resent)).toEqual([["host-tool-call", 2, "edit_plan"]]);
+		answer(server, resent);
+		await until(() => results.length > 0);
+		expect(results).toEqual([{ output: "edit_plan", isError: false }]);
+	});
+
 	it("keeps only the frames after the server's latest turn-applied, and sends those when the turn is taken back", async () => {
 		let { gates, context, handlers } = script();
 		let { server, client } = await armed(handlers);
@@ -1609,6 +1646,8 @@ describe("Agent connection client keeping an armed turn when its server stops wi
 		let resumption = (await client.resumption)!;
 		let turn = await context;
 		await until(() => turn.signal.aborted);
+		// Given up, it keeps none of its frames for anyone.
+		expect(resumption.turns.get("s/t")?.frames?.kept).toBeUndefined();
 		gates[1].resolve();
 		await until(() => results.length > 0);
 		expect(results[0]).toEqual({ output: { error: "The turn was aborted." }, isError: true });
