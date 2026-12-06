@@ -76,6 +76,27 @@ export type Record = {
 	 * (`retry`). Cleared once a turn for the thread is accepted again.
 	 */
 	failed?: true;
+	/**
+	 * The note sent to the Planner here whose turn this process's stop kept from starting, before
+	 * anything of it was sent: the next writer sends it, once (`resume`). Never with `failed`.
+	 */
+	resend?: Resend;
+};
+
+/**
+ * A note kept to send again after a writer's stop, and whose turn it is: its sender's, on their
+ * account and sign-in, as it would have run.
+ */
+export type Resend = {
+	/** `pending` until a writer takes it, once, durably and before anything is sent (`picked`). */
+	state: "pending" | "picked";
+	/** The note's id. */
+	note: string;
+	userId: string;
+	handle: string;
+	/** The sign-in it was sent from, which its turn is run for. */
+	sessionId?: string;
+	repository: Chat.Room["repository"];
 };
 
 /** A record as it was stored before notes named their author. */
@@ -603,8 +624,13 @@ export async function respond(
 	}
 
 	Store.typing(plan.comments, msg.id, ws.data.client, ws.data.handle, false);
-	// A turn for the thread is accepted again: it is no longer the one that failed.
-	if (admitted.planner === "running") delete plan.threads.get(msg.id)?.failed;
+	// A turn for the thread is accepted again: it is no longer the one that failed, and a note kept
+	// to send again after a stop is answered by this one instead.
+	if (admitted.planner === "running") {
+		let record = plan.threads.get(msg.id);
+		delete record?.failed;
+		if (record?.resend?.state === "pending") delete record.resend;
+	}
 	let finish = async () => {
 		reply(ws, msg.rid, {
 			kind: "comment:reply",
@@ -656,6 +682,7 @@ async function send(
 	id: string,
 	note: Wire.Note,
 	reservation?: Chat.Reservation,
+	options: { waits?: boolean } = {},
 ): Promise<void> {
 	let { plan, root } = context;
 	if (!context.config.agent) {
@@ -666,7 +693,8 @@ async function send(
 	let record = plan.threads.get(id);
 	if (!record || record.status !== "open") return reservation?.release();
 	let { text, said, about } = turn(context, record, note.text);
-	about.asked = true;
+	// A note kept to send again waits behind a turn that runs; one a person sends now is refused.
+	if (!options.waits) about.asked = true;
 	// Held for it since it was admitted (`admit`): its turn starts in that hold.
 	if (reservation) about.reservation = reservation;
 	// The turn runs on the AI accounts of whoever sent the note to the Planner.
@@ -742,13 +770,133 @@ async function ended(
 	// note it was accepted for unanswered: that is a failure, as one that ran and failed is.
 	let failed = outcome.status === "failed"
 		|| (outcome.status === "skipped" && record?.status === "open");
+	// This process's turn for a note kept to send again is over, however it ended.
+	let resent = takenHere(plan).delete(id);
+	// One this process's stop kept from starting, with nothing of it sent, waits for the next writer,
+	// in the same write that records the stop; not one that was already taken once.
+	if (failed && outcome.unsent && !resent && keepToSendAgain(context, id)) {
+		await Service.persist(plan).catch(err =>
+			console.error("[comments] could not save a comment to send again:", err)
+		);
+		return announce(context, id, false);
+	}
 	let reason = outcome.status === "stopped"
 		? "stopped" as const
 		: failed
 		? "failed" as const
 		: undefined;
 	if (failed) await keepFailed(context, id);
+	else if (record?.resend) {
+		delete record.resend;
+		await Service.persist(plan).catch(err =>
+			console.error("[comments] could not save that a comment was sent again:", err)
+		);
+	}
 	announce(context, id, false, reason);
+}
+
+/** The threads whose kept note this process took (`resume`), each until its turn ends. */
+const taken = new WeakMap<Plan, Set<string>>();
+
+function takenHere(plan: Plan): Set<string> {
+	let threads = taken.get(plan);
+	if (!threads) taken.set(plan, threads = new Set());
+	return threads;
+}
+
+/**
+ * Keep the last note sent to the Planner on an open thread to send again, for whoever sent it.
+ * Set at once, so the stop's own commit of the plan carries it if nothing else saves it first. Not
+ * for a child's note, which runs on its root's Chat, nor without a sender to run it for.
+ */
+function keepToSendAgain(context: Addressed, id: string): boolean {
+	let record = context.plan.threads.get(id);
+	let person = context.person;
+	if (!record || record.status !== "open" || record.failed || context.root || !person) return false;
+	let note = record.notes.findLast(value => value.to === "planner");
+	if (!note) return false;
+	record.resend = {
+		state: "pending",
+		note: note.id,
+		userId: person.userId,
+		handle: person.handle,
+		...(context.claimantSessionId ? { sessionId: context.claimantSessionId } : {}),
+		repository: context.repository,
+	};
+	return true;
+}
+
+/** Whether any thread keeps a note to send again. */
+export function resending(plan: Plan): boolean {
+	return [...plan.threads.values()].some(record => record.resend);
+}
+
+/**
+ * Send each note a writer's stop kept from its turn (`Record.resend`), once, for whoever sent it:
+ * `open` gives the Chat as theirs. A note another process took and never finished fails, with
+ * Retry, since it may have been sent. One whose thread was resolved, or that a later note to the
+ * Planner answers, is forgotten. Before it is sent its sender must still be able to write to the
+ * repository and still be signed in; it waits while that can't be told, or while no Planner is
+ * attached, and fails, with Retry, when they can't. Taken in a write of its own before anything is
+ * sent, which a writer whose lease has moved on cannot make: it then sends nothing.
+ */
+export async function resume(plan: Plan, open: (mark: Resend) => Addressed): Promise<void> {
+	for (let record of plan.threads.values()) {
+		if (record.resend && !takenHere(plan).has(record.id)) await resendOne(plan, record.id, open);
+	}
+}
+
+async function resendOne(
+	plan: Plan,
+	id: string,
+	open: (mark: Resend) => Addressed,
+): Promise<void> {
+	let record = plan.threads.get(id);
+	let mark = record?.resend;
+	if (!record || !mark) return;
+	let context = open(mark);
+	let still = () => record.resend === mark && !takenHere(plan).has(id);
+	let forget = async () => {
+		if (!still()) return;
+		delete record.resend;
+		await Service.persist(plan).catch(err =>
+			console.error("[comments] could not forget a comment kept to send again:", err)
+		);
+	};
+	let failNow = async () => {
+		if (!still()) return;
+		await keepFailed(context, id);
+		announce(context, id, false, "failed");
+	};
+	if (record.status !== "open") return forget();
+	if (mark.state === "picked") return failNow();
+	let note = record.notes.find(value => value.id === mark.note);
+	if (!note || record.notes.findLast(value => value.to === "planner") !== note) return forget();
+	if (!context.config.agent) return;
+	let writes = context.writes
+		? await context.writes(mark.userId, mark.sessionId, mark.handle).catch(() => undefined)
+		: true;
+	let signedIn = context.signedIn
+		? await context.signedIn(mark.userId, mark.sessionId).catch(() => undefined)
+		: "live";
+	if (writes === undefined || signedIn === undefined || signedIn === "pending") return;
+	if (writes === false || signedIn !== "live") return failNow();
+	if (await context.plannerNotAttached?.()) return;
+	if (!still() || record.status !== "open") return;
+	// Held for it from here when nothing runs; otherwise it waits behind the turn that does.
+	let reservation = Chat.admission(context) === "running" ? Chat.reserveTurn(context) : undefined;
+	takenHere(plan).add(id);
+	record.resend = { ...mark, state: "picked" };
+	try {
+		await Service.persist(plan);
+	} catch (err) {
+		takenHere(plan).delete(id);
+		if (record.resend?.state === "picked") record.resend = mark;
+		reservation?.release();
+		console.error("[comments] could not take a comment to send again:", err);
+		return;
+	}
+	await send(context, id, note, reservation, { waits: !reservation });
 }
 
 /**
@@ -757,7 +905,9 @@ async function ended(
  */
 async function keepFailed(context: Addressed, id: string): Promise<void> {
 	let record = context.plan.threads.get(id);
-	if (!record || record.status !== "open" || record.failed) return;
+	if (!record || record.status !== "open" || (record.failed && !record.resend)) return;
+	// Never both: a thread offering Retry keeps nothing to send again.
+	delete record.resend;
 	record.failed = true;
 	await Service.persist(context.plan).catch(err =>
 		console.error("[comments] could not save that a comment's turn failed:", err)
