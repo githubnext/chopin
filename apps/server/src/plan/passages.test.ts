@@ -253,6 +253,8 @@ describe("what keeping every passage in place costs", () => {
 
 	it("hashes the document once for all of its passages, not once for each", async () => {
 		let reference = await plan();
+		// Hashed before the edit, as marking the passages below hashes the subject.
+		room.digests(reference.document);
 		retype(reference.document, 1, "60 seconds", "60 whole seconds");
 		let once = hashed(() => room.digests(reference.document));
 

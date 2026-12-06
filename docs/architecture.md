@@ -124,7 +124,7 @@ flowchart LR
 
 Edits and room opening work as follows:
 
-- **Human edits:** Batched over 5 ms on the server, validated through headless Lexical, and committed to PostgreSQL under the writer lease before emitting `plan:ack` and broadcasting `plan:update`. Invalid batches rebuild from the last valid state under a new Yjs epoch (`plan:reset`).
+- **Human edits:** Batched over 5 ms on the server, validated through headless Lexical, and committed to PostgreSQL under the writer lease before emitting `plan:ack` and broadcasting `plan:update`. A batch that changes only paragraphs of plain prose converts and validates just those paragraphs when the server can show that matches converting the whole document: it converted the state before the batch itself, every block of that state lines up with its source, and the document holds no footnote definitions and no components it can't read. Otherwise, and for any other batch, the server converts the whole document. Invalid batches rebuild from the last valid state under a new Yjs epoch (`plan:reset`).
 - **Planner edits (`edit_plan`):** Staged structurally against the Markdown Abstract Syntax Tree (MDAST), checked against the MDX dialect, round-tripped through Lexical (preserving unchanged nodes, selections, and undo history), committed to PostgreSQL, and broadcast with change highlights.
 - **Opening a room:** Sends document state (`plan:open`) first, yields one event-loop turn, and then sends Decisions, comments, and Chat so documents never block on long Chat histories.
 
