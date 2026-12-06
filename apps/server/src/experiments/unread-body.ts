@@ -22,6 +22,17 @@ const TYPE_WORDS: Partial<Record<string, string>> = {
 };
 
 /**
+ * A schema's literal values as a message shows them, strings quoted as JSON quotes them, a bigint as
+ * its digits; undefined for none, or for one no message can show, such as a symbol.
+ */
+function shown(values: readonly unknown[]) {
+	let said = values.map(value =>
+		typeof value === "bigint" ? `${value}` : JSON.stringify(value) as string | undefined
+	);
+	return said.length && said.every(Boolean) ? said.join(", ") : undefined;
+}
+
+/**
  * What a field a request got wrong needs, from what the route's own schema says (a type, a size,
  * the values it takes), never from what was sent. It is safe only while those are public and fixed:
  * a schema whose allowed values or bounds came from one tenant's data would show them to anyone.
@@ -40,8 +51,10 @@ function fieldNeeds(issue: z.core.$ZodIssue): string {
 				? `needs ${side} ${bound} ${bound === 1 ? "item" : "items"}`
 				: `needs to be ${side} ${bound}`;
 		}
-		case "invalid_value":
-			return `takes one of ${issue.values.map(value => JSON.stringify(value)).join(", ")}`;
+		case "invalid_value": {
+			let values = shown(issue.values);
+			return values ? `takes one of ${values}` : "isn't accepted";
+		}
 		case "invalid_format":
 			// A pattern's own expression is nothing a caller could act on.
 			return issue.format === "regex"
@@ -51,10 +64,8 @@ function fieldNeeds(issue: z.core.$ZodIssue): string {
 			return `needs a multiple of ${Number(issue.divisor)}`;
 		case "invalid_union": {
 			// A discriminated union's discriminator that names no form: the values that do.
-			let named = (issue as { options?: readonly unknown[] }).options;
-			return named?.length
-				? `takes one of ${named.map(value => JSON.stringify(value)).join(", ")}`
-				: "doesn't fit any form it takes";
+			let values = shown((issue as { options?: readonly unknown[] }).options ?? []);
+			return values ? `takes one of ${values}` : "doesn't fit any form it takes";
 		}
 		case "custom":
 			// A check of the schema's own says what it needs in fixed words of the schema's (`params.needs`).
@@ -182,6 +193,8 @@ function unwrapped(schema: z.core.$ZodType | undefined): z.core.$ZodType | undef
 		case "prefault":
 		case "nonoptional":
 		case "readonly":
+		// A catch takes what fails its schema, but a check after it can still name a field inside.
+		case "catch":
 			return unwrapped((def as z.core.$ZodOptionalDef).innerType);
 		case "pipe":
 			return unwrapped((def as z.core.$ZodPipeDef).in);
