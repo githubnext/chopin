@@ -646,6 +646,20 @@ export type BaseAsk = {
 	repositoryName: string;
 	askedAt: Date;
 };
+
+/** An earlier runner of a runner key, as a waking runner's fence reads it (`MachineStore.earlierRunners`). */
+export type EarlierRunner = {
+	id: string;
+	/** Whether it is spent, so every credential Chopin's issuers handed it has ended. */
+	spent: boolean;
+	/**
+	 * The writer lease's fencing token it was leased under; none when a release that doesn't record
+	 * it leased it.
+	 */
+	leaseFencing?: number;
+	/** Whether the writer that leased it recorded every GitHub App token it handed it ended. */
+	tokensEnded: boolean;
+};
 export const POOL_IMAGE_CHALLENGE_CAP = 2_000;
 export const POOL_IMAGE_MACHINE_CHALLENGE_CAP = 4;
 export const POOL_IMAGE_NONCE_QUARANTINE_MS = (6 * 60 + 5) * 60_000;

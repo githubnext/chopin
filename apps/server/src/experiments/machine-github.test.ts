@@ -722,6 +722,49 @@ describe("an App installation token for a launch on a machine", () => {
 		}]);
 	});
 
+	it("counts as in flight from before its machine's gate until it is kept, and as possibly minted when GitHub's answer is lost", async () => {
+		let events: string[] = [];
+		let issued = {
+			kept: () => true,
+			add: () => void events.push("add"),
+			revoke: () => {},
+			minting: () => {
+				events.push("minting");
+				return { done: () => void events.push("done"), unknown: () => void events.push("unknown") };
+			},
+		};
+		let value = deps(app()).value;
+		let gated = {
+			...value,
+			issued,
+			machineMay: async () => {
+				events.push("gate");
+				return true;
+			},
+		};
+		await launchGitHubToken(gated, MACHINE, {
+			repository: "octo-org/score",
+			purpose: "planner",
+			document: "D_1",
+		});
+		expect(events).toEqual(["minting", "gate", "add", "done"]);
+		events.length = 0;
+		let lost = await launchGitHubToken(
+			{
+				...gated,
+				signer: {
+					mint: async () => {
+						throw new Error("socket hang up");
+					},
+				},
+			},
+			MACHINE,
+			{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
+		).then(() => undefined, (caught: unknown) => caught);
+		expect((lost as Error).message).toBe("socket hang up");
+		expect(events).toEqual(["minting", "gate", "unknown", "done"]);
+	});
+
 	it("goes to no one, and is revoked at once, when its machine is disconnected while it is minted", async () => {
 		for (let purpose of ["run", "planner"] as const) {
 			let github = app();

@@ -6418,6 +6418,8 @@ const CONNECTOR_ROUTES = {
 	"POST /api/connector/planner": "probe",
 	"POST /api/connector/planner/kept": "writes nothing, and hands back only which disks may go",
 	"POST /api/connector/planner/failure": "probe",
+	"POST /api/connector/planner/fence":
+		"writes nothing, and hands back only whether the asking runner's own key's earlier runners have ended (`runnerFence`)",
 	"POST /api/connector/mcp-token": "probe",
 	"POST /api/connector/ai-launch": "probe",
 	"POST /api/connector/ai-launch/end": "only ends a launch",
@@ -11299,4 +11301,60 @@ test("an AI launch's credential is exchanged for a model relay token on the mach
 		error: "invalid_grant",
 		chopin_error: "starter-cannot-push",
 	});
+});
+
+test("a runner woken from saved memory gets no network when its own standing ends while its earlier runners are read", async () => {
+	let context = await setup(undefined, { implementations: noBuilds });
+	let document = context.documentId;
+	let runner = await context.pairRunner(document);
+	let fence = () =>
+		context.request("/api/connector/planner/fence", { document }, undefined, runner.machineToken);
+	expect(await (await fence()).json()).toEqual({ open: true });
+	// The lookup leaves the asking runner out, so it can't see that runner spent meanwhile; the read after it does.
+	let earlier = context.storage.machines.earlierRunners.bind(context.storage.machines);
+	context.storage.machines.earlierRunners = async (key, exceptId) => {
+		let found = await earlier(key, exceptId);
+		expect(await context.storage.machines.spend(context.lease, runner.machine, new Date())).toBe(
+			true,
+		);
+		return found;
+	};
+	let refused = await fence();
+	expect(refused.status).not.toBe(200);
+	expect(await refused.text()).not.toContain("open");
+});
+
+test("a runner woken from saved memory gets the network only once each earlier runner of its key is spent and its App tokens are known ended", async () => {
+	let before = await setup(undefined, { implementations: noBuilds });
+	let document = before.documentId;
+	let fence = (context: Awaited<ReturnType<typeof setup>>, token: string) =>
+		context.request("/api/connector/planner/fence", { document }, undefined, token);
+	let first = await before.pairRunner(document);
+	// The first runner of a key has none before it.
+	expect(await (await fence(before, first.machineToken)).json()).toEqual({ open: true });
+	// Spent under this writer lease, which handed it no App token: the key's next runner, read by the
+	// server as it starts, may have the network.
+	expect(await before.storage.machines.spend(before.lease, first.machine, new Date())).toBe(true);
+	let second = await before.pairRunner(document, "alice", "pool-linux-2");
+	let same = await setup({ storage: before.storage, lease: before.lease }, {
+		implementations: noBuilds,
+	});
+	expect(await (await fence(same, second.machineToken)).json()).toEqual({ open: true });
+	// Once another writer holds the lease, what the first was handed can't be vouched for until a
+	// writer that knew its tokens recorded them ended.
+	expect(await before.storage.leases.release(before.lease)).toBe(true);
+	let next = await before.storage.leases.acquire(before.lease.name, crypto.randomUUID(), 60_000);
+	expect(next?.fencing).not.toBe(before.lease.fencing);
+	let after = await setup({ storage: before.storage, lease: next }, { implementations: noBuilds });
+	expect(await (await fence(after, second.machineToken)).json()).toEqual({
+		open: false,
+		waiting: "earlier-runner-tokens",
+		runner: first.machine,
+		retryAfterMs: 5_000,
+	});
+	// The new writer can't record them: only the one that leased the runner knows its tokens.
+	expect(await after.storage.machines.markTokensEnded(next!, first.machine)).toBe(false);
+	// Only the runner leased for the document asks; a pool machine leased for nothing gets nothing.
+	let idle = await after.pairPool("pool-linux-3");
+	expect((await fence(after, idle.machineToken)).status).toBe(404);
 });

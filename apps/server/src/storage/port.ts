@@ -61,6 +61,7 @@ import type {
 	DecisionSeen,
 	DocumentRefOwner,
 	DocumentVersion,
+	EarlierRunner,
 	EnqueueBackgroundJob,
 	FailBackgroundJob,
 	FixChannelOsInput,
@@ -658,6 +659,18 @@ export interface MachineStore {
 	): Promise<void>;
 	/** Spend a pool machine at `now`: true only for the call that spent it. Spent is final. */
 	spend(lease: Lease, id: string, now: Date): Promise<boolean>;
+	/**
+	 * Every machine but `exceptId` ever leased under runner key `key`, for a waking runner's fence:
+	 * whether it is spent, the writer lease's fencing token it was leased under, and whether its tokens
+	 * were recorded ended (`markTokensEnded`).
+	 */
+	earlierRunners(key: string, exceptId: string): Promise<EarlierRunner[]>;
+	/**
+	 * Records that every GitHub App token handed to the spent runner `id` has ended, written under
+	 * `lease` and only while `lease` is the writer lease the runner was leased under, the one writer
+	 * that knows them all: true only for the call that recorded it.
+	 */
+	markTokensEnded(lease: Lease, id: string): Promise<boolean>;
 	/**
 	 * Writes what storage keeps of a pool machine's Planner (`record`), only while the number of the
 	 * turn begun there last is still `ifTurn` (none: no turn recorded yet), so a write decided from an

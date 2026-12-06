@@ -68,8 +68,12 @@ export type LaunchGitHub = {
 	user(id: string): Promise<{ id: string; login: string } | undefined>;
 	/** Hears who each token went out for, by user ID. */
 	remember?: (userId: string, identity: GitHubIdentity) => void;
-	/** Keeps every token minted, to revoke at GitHub once what it is for is over. */
-	issued?: Pick<IssuedTokens, "add" | "kept" | "revoke">;
+	/**
+	 * Keeps every token minted, to revoke at GitHub once what it is for is over, and counts each mint in
+	 * flight (`minting`), so a runner's tokens are never taken as ended while a mint for it can still
+	 * yield one.
+	 */
+	issued?: Pick<IssuedTokens, "add" | "kept" | "revoke"> & Partial<Pick<IssuedTokens, "minting">>;
 	/** The runs this process saw end, as each ended: one that ends while its token is minted gets none. */
 	endedRuns?: { mark(): number; endedSince(runId: string, mark: number): boolean };
 	/**
@@ -237,6 +241,21 @@ export async function launchGitHubToken(
 	machine: StoredMachine,
 	request: LaunchRequest,
 ): Promise<LaunchGrant | { ok: true }> {
+	// In flight from before the gate a spent machine fails until its token is kept or none came of it.
+	let minting = deps.issued?.minting?.(machine.id);
+	try {
+		return await launchToken(deps, machine, request, minting);
+	} finally {
+		minting?.done();
+	}
+}
+
+async function launchToken(
+	deps: LaunchGitHub,
+	machine: StoredMachine,
+	request: LaunchRequest,
+	minting: { unknown(): void } | undefined,
+): Promise<LaunchGrant | { ok: true }> {
 	let [owner, name, extra] = request.repository.split("/");
 	if (!owner || !name || extra !== undefined) fail("invalid-request");
 	let repository = `${owner}/${name}`;
@@ -355,6 +374,8 @@ export async function launchGitHubToken(
 		launchPermissions(wanted, installation.permissions, !!deps.workflowEdits?.(repository)),
 	).catch((error: unknown) => {
 		if (error instanceof SignerRefusal) fail("app-cannot-push", error.message);
+		// GitHub may have minted a token whose answer was lost.
+		minting?.unknown();
 		throw error;
 	});
 	// Kept before anything else is awaited, so the end of its run, whenever it comes, finds it.
