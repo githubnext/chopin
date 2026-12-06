@@ -291,7 +291,7 @@ export type MxcSandboxOptions = {
 	lxcExec: string;
 	/** What launches run their programs from, read-only and first on their PATH (see `mxcTools`). */
 	tools: { path: string[]; reads: string[]; keys: string[] };
-	/** The MXC release lxc-exec is, and its SHA-256, which `--prepare` records. */
+	/** The MXC release lxc-exec is, and its SHA-256, which `init` records. */
 	mxc: { version: string; sha256: string };
 	refused?: (host: string, port: number, why: string) => void;
 	/** Starts lxc-exec; for tests. */

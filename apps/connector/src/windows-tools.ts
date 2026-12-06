@@ -477,7 +477,7 @@ export type WindowsToolsOptions = {
 	/** Ends the sessions chopins that are gone left running, before what their builds left is cleared. */
 	sweep?: () => Promise<void>;
 	/**
-	 * A pool machine prepared for its image (`--prepare`): it builds no directory, and refuses to
+	 * A pool machine prepared for its image (`chopin init`): it builds no directory, and refuses to
 	 * start when one isn't there.
 	 */
 	prepared?: boolean;

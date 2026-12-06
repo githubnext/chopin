@@ -61,7 +61,10 @@ export const EXCEPTIONS = {
 		runs: "the start of an error chopin prints, quoted in chopin-cli.md's troubleshooting table",
 	},
 	cliUndocumented: {
-		"--dev-programs": "a developer option of `windows setup`, described in `chopin help`",
+		"--dev-programs":
+			"a developer option of `windows setup` for chopin's own Windows tests, kept out of `chopin help`",
+		"--service":
+			"how the service `connect --install-service` installs runs chopin, never typed by a person, kept out of `chopin help`",
 	},
 	serverEnvUndocumented: {
 		APPDATA: "an operating system variable",
@@ -725,6 +728,8 @@ function cliFacts(): Facts["cli"] {
 		for (let name of match[1]!.matchAll(/"([a-z][a-z-]*)"/g)) options.set(`--${name[1]}`, command);
 	}
 	let windows = read("apps/connector/src/windows-setup.ts");
+	// `--help` is a command of its own, and works after any command too.
+	if (commands.has("--help")) options.set("--help", "every command");
 	let listed = /WINDOWS_OPTIONS\s*=\s*(?:new Set\()?\[([^\]]*)\]/.exec(windows)?.[1] ?? "";
 	for (let name of listed.matchAll(/"(--[a-z-]+)"/g)) options.set(name[1]!, "windows setup");
 	let help = /const HELP = \[([\s\S]*?)\]\.join/.exec(main)?.[1] ?? "";

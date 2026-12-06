@@ -20,7 +20,7 @@ A launch's `localhost` and `127.0.0.1` are private to its own network namespace,
 
 ## What a pool machine's image needs
 
-Ubuntu 24.04 restricts unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`). Before running `chopin connect --prepare`, configure the base Linux image as `root`.
+Ubuntu 24.04 restricts unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`). Before running `chopin init`, configure the base Linux image as `root`.
 
 ### Before you begin
 
@@ -101,7 +101,7 @@ Before pairing or connecting, `chopin` runs `lxc-exec --available-backends` to v
 
 Stage tools during image creation so VM boots pair immediately without downloading packages.
 
-1. During image build, run `chopin connect --prepare` with `CHOPIN_URL` and the pool's agent, Planner, `--env`, `--install`, `--install-from`, `--sandbox-host`, and non-size `--capability` flags. The command installs MXC (if absent at `/opt/chopin/mxc`), runs the start check, builds every agent's tools directory, records checksums and versions, and saves settings without pairing or contacting Chopin.
+1. During image build, run `chopin init` with `CHOPIN_URL` and the pool's agent, Planner, `--env`, `--install`, `--install-from`, `--sandbox-host`, and non-size `--capability` flags. The command installs MXC (if absent at `/opt/chopin/mxc`), runs the start check, builds every agent's tools directory, records checksums and versions, and saves settings without pairing or contacting Chopin.
 2. At VM boot, run the connector with only attestation, name, size capability, and service installation flags:
 
    ```bash
@@ -115,7 +115,7 @@ Stage tools during image creation so VM boots pair immediately without downloadi
    - `VM_NAME`: the unique name for this pool runner VM.
    - `CORES`: the VM's vCPU core count (so one image serves every runner size).
 
-   A prepared boot installs nothing. It refuses to start if given other settings, if `chopin` or MXC changed since `--prepare`, or if tools or `--install-from` are missing or modified. `--install-service` also refuses if another `chopin` connector is already running in the same `CHOPIN_HOME`.
+   A prepared boot installs nothing. It refuses to start if given other settings, if `chopin` or MXC changed since `chopin init`, or if tools or `--install-from` are missing or modified. `--install-service` also refuses if another `chopin` connector is already running in the same `CHOPIN_HOME`.
 3. Verify the running service and sandbox readiness with `chopin status`.
 
 ## Its CPU and memory share

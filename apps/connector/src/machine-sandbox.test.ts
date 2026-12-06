@@ -99,7 +99,7 @@ test("a prepared Windows pool image's boot installs no MXC: it starts nothing wh
 			prepared: true,
 		}).then(() => undefined, (error: unknown) => error as Error);
 	let refusal =
-		`This pool machine was prepared for its image, which installs nothing as it starts, and has no MXC ${MXC_RELEASE.version}. Make the image again with chopin connect --pool --prepare.`;
+		`This pool machine was prepared for its image, which installs nothing as it starts, and has no MXC ${MXC_RELEASE.version}. Make the image again with chopin init.`;
 	try {
 		expect((await open())?.message).toBe(refusal);
 		expect(existsSync(join(directory, "mxc"))).toBe(false);

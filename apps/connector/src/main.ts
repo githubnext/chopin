@@ -153,7 +153,9 @@ async function securedState(injected: Injected) {
 /** `status [--json]`: this machine's chopin, pairing, connectors, service and log. */
 async function statusCommand(args: string[], injected: Injected = {}) {
 	let parsed = parseArgs(args, { flags: ["json"] });
-	if (parsed.positional.length || parsed.rest) throw new Error(`Usage: ${SELF} status [--json]`);
+	if (parsed.positional.length || parsed.rest) {
+		throw new UsageError(`${SELF} status takes only --json.`);
+	}
 	let directory = stateDirectory();
 	let chosen = await chosenServer();
 	let report = await collectStatus({
@@ -358,7 +360,7 @@ export function refusalWords(host: string, port: number, why: string) {
 		return `An agent's sandbox was kept from reaching ${entry}, which --sandbox-host can't allow.`;
 	}
 	return `An agent's sandbox was kept from reaching ${entry}. To allow it, add --sandbox-host `
-		+ `${allowed} where this machine's image is prepared (${SELF} connect --prepare).`;
+		+ `${allowed} where this machine's image is prepared (${SELF} init).`;
 }
 
 /** The settings a connect may be given, which a prepared image's boot is given none of. */
@@ -366,8 +368,8 @@ const SETTINGS_LISTS = ["env", "sandbox-host", "install", "planner-install", "ca
 const SETTINGS_OPTIONS = ["planner-command", "agent", "install-from"];
 
 /**
- * `--prepare` stages a pool machine's image: it takes nothing that pairs, names the machine or
- * installs a service, which its boot does.
+ * `init` stages a pool machine's image: it takes nothing that pairs, names the machine or
+ * installs a service, which its boot's `connect` does.
  */
 function refusePrepareWith(parsed: ReturnType<typeof parseArgs>) {
 	let refused = [
@@ -376,15 +378,15 @@ function refusePrepareWith(parsed: ReturnType<typeof parseArgs>) {
 	];
 	if (refused.length) {
 		throw new UsageError(
-			`--prepare pairs nothing and installs no service, so it takes no ${
+			`${SELF} init pairs nothing and installs no service, so it takes no ${
 				refused.map(name => `--${name}`).join(" or ")
-			}.`,
+			}: give it to ${SELF} connect at boot.`,
 		);
 	}
 }
 
 /**
- * A prepared image's boot runs on what `--prepare` saved, and is given no settings of its own but
+ * A prepared image's boot runs on what `init` saved, and is given no settings of its own but
  * `--capability`: one image serves every pool size, so the size a machine was made for
  * (`size:<cores>`) comes as it boots.
  */
@@ -400,17 +402,17 @@ function refusePreparedWith(parsed: ReturnType<typeof parseArgs>) {
 		throw new UsageError(
 			`This pool machine was prepared for its image and runs on the settings saved then, so it takes no ${
 				given.join(" or ")
-			}. Make the image again with ${SELF} connect --pool --prepare to change them.`,
+			}. Make the image again with ${SELF} init to change them.`,
 		);
 	}
 }
 
 /**
- * Refuses to start a prepared image's machine whose staged files aren't the ones `--prepare`
+ * Refuses to start a prepared image's machine whose staged files aren't the ones `init`
  * recorded: another chopin, or a different `--install-from` folder. Nothing is paired.
  */
 async function checkPrepared(record: PreparedPool, installFrom: string | undefined) {
-	let again = `Make the image again with ${SELF} connect --pool --prepare.`;
+	let again = `Make the image again with ${SELF} init.`;
 	if (record.version !== VERSION) {
 		throw new Error(
 			`This pool machine's image was prepared by chopin ${record.version}, and this is chopin ${VERSION}, so nothing started. ${again}`,
@@ -430,28 +432,41 @@ async function checkPrepared(record: PreparedPool, installFrom: string | undefin
 	}
 }
 
-export async function connect(args: string[], injected: Injected = {}) {
+/**
+ * `chopin connect`, which pairs this machine and runs Chopin's work; or, with `mode` "init",
+ * `chopin init`, which stages a pool machine's image with the same settings and pairs nothing.
+ */
+export async function connect(
+	args: string[],
+	injected: Injected = {},
+	mode: "connect" | "init" = "connect",
+) {
 	let parsed = parseArgs(args, {
-		// `--pool`, which every connect is, is taken and changes nothing.
-		flags: ["service", "install-service", "pool", "prepare"],
+		flags: ["service", "install-service"],
 		options: ["planner-command", "name", "agent", "install-from", "attest", "attest-client-id"],
 		lists: ["env", "sandbox-host", "install", "planner-install", "capability"],
 	});
 	// A pool machine's connect takes no checkout: every launch clones its own repository.
-	if (parsed.positional.length) throw new UsageError(USAGE);
+	if (parsed.positional.length) {
+		throw new UsageError(
+			`${SELF} ${mode} takes no ${
+				shownText(JSON.stringify(parsed.positional[0]))
+			} before --. ${NAME_AN_AGENT}`,
+		);
+	}
 	let service = parsed.flags.has("service");
 	let directory = stateDirectory();
 	let config = await readConfig(directory);
 	let saved = service ? config.service?.settings : undefined;
 	/**
-	 * `--prepare`, as a pool machine's image is made: everything connect would fetch or build is
-	 * staged, with the settings given, and nothing is paired or installed (see `preparedRecord`).
+	 * `init`, as a pool machine's image is made: everything connect would fetch or build is staged,
+	 * with the settings given, and nothing is paired or installed (see `preparedRecord`).
 	 */
-	let preparing = parsed.flags.has("prepare");
+	let preparing = mode === "init";
 	if (preparing) refusePrepareWith(parsed);
 	/**
-	 * The settings a prepared image's boot runs on (`connect --pool --attest … --install-service`, given
-	 * no settings of its own): what `--prepare` saved. A boot given settings is refused, so the image
+	 * The settings a prepared image's boot runs on (`connect --attest … --install-service`, given
+	 * no settings of its own): what `init` saved. A boot given settings is refused, so the image
 	 * stays the one place they come from.
 	 */
 	let prepared = !service && !preparing && config.connect?.prepared ? config.connect : undefined;
@@ -503,6 +518,9 @@ export async function connect(args: string[], injected: Injected = {}) {
 		!Array.isArray(command) || !command.length
 		|| command.some(item => typeof item !== "string" || !item)
 	) {
+		if (!given) {
+			throw new UsageError(`${SELF} ${mode} needs an agent. ${NAME_AN_AGENT}`);
+		}
 		throw new Error(USAGE);
 	}
 	let plannerLine = parsed.options.get("planner-command");
@@ -525,13 +543,13 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let installFrom = given ? given.installFrom : installFolder(parsed.options.get("install-from"));
 	// What a prepared image staged is what this chopin finds, or nothing is paired.
 	/**
-	 * What `--prepare` staged for the settings this runs on: a prepared image's boot, or the service it
+	 * What `init` staged for the settings this runs on: a prepared image's boot, or the service it
 	 * installed, which runs on the same. Either refuses to start when what is staged changed.
 	 */
 	let staged = (saved ?? prepared)?.prepared;
 	if (staged) await checkPrepared(staged, installFrom);
 	if (installFrom !== undefined && !agentInstall?.length && !plannerInstall?.length) {
-		throw new Error(
+		throw new UsageError(
 			"--install-from names a folder for the commands of --install and --planner-install to read, "
 				+ "and this connect has neither.",
 		);
@@ -548,7 +566,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 	if (service && process.platform === "win32") appendOutput(logPath("win32", directory));
 	let url = given?.server ?? await server();
 	// A pool machine names the one size it was made for, whatever ran it: a connect or its service.
-	// An image serves every size: `--prepare` needs none, and its boot gives it.
+	// An image serves every size: `init` needs none, and its boot gives it.
 	if (!preparing) checkPoolSize(capabilities);
 	// The service runs what a terminal's connect saves, by the full paths this shell found.
 	let saving = service ? { command, plannerCommand } : {
@@ -557,7 +575,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 			? await savedCommand(plannerCommand, process.cwd())
 			: plannerCommand,
 	};
-	/** What `--prepare` staged, kept with the settings it was staged for. */
+	/** What `init` staged, kept with the settings it was staged for. */
 	let preparedRecord = staged;
 	let save = () =>
 		updateConfig(directory, value => {
@@ -687,7 +705,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 			await release?.();
 		}
 		output.say(
-			`✓ Prepared this pool machine for its image: MXC ${preparedRecord.mxc.version}, its agents' tools and its settings for ${url}. Nothing was paired. At boot, ${SELF} connect --pool --attest <audience> --name <name> --install-service --capability size:<cores> pairs it and runs these settings.`,
+			`✓ Prepared this pool machine for its image: MXC ${preparedRecord.mxc.version}, its agents' tools and its settings for ${url}. Nothing was paired. At boot, ${SELF} connect --attest AUDIENCE --name MACHINE_NAME --capability size:CORES --install-service (or CHOPIN_POOL_KEY=PAIRING_KEY in place of --attest) pairs it and runs these settings.`,
 		);
 		return;
 	}
@@ -916,7 +934,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 					if (!announced) {
 						output.connected();
 						output.say(output.style.dim(sandboxLabel(report)));
-						output.say(output.style.dim(resourcesWords(pool, uncapped)));
+						output.say(output.style.dim(resourcesWords(pool, uncapped, { installing })));
 						// Only a connect that got this far saves its settings, which the service runs.
 						if (!service) await save();
 						// It leaves once connected, asking for no work, then the service installs.
@@ -1093,10 +1111,18 @@ async function installCommand(options: {
 	);
 }
 
-const USAGE = `Usage: CHOPIN_URL=https://your-instance ${SELF} connect [--name MACHINE_NAME] `
-	+ "[--attest AUDIENCE [--attest-client-id CLIENT_ID]] --capability size:CORES "
-	+ "[--capability LABEL]... [--planner-command COMMAND] [--env KEY=VALUE]... "
-	+ "[--install-service] [--agent AGENT_ID [-- ARG...] | -- ACP_COMMAND...]";
+/** What a usage error ends with: where every command and option is described. */
+const HELP_HINT = `Run \`${SELF} help\` for every command and option.`;
+
+/** How `connect` is told which agent runs its launches. */
+const NAME_AN_AGENT = `Name a built-in agent with ${
+	AGENTS.map(agent => `--agent ${agent.id}`).join(" or ")
+}, or put an Agent Client Protocol (ACP) agent's command after --.`;
+
+const USAGE = `Usage: CHOPIN_URL=https://your-instance ${SELF} connect [--name MACHINE_NAME]\n`
+	+ "  [--attest AUDIENCE [--attest-client-id CLIENT_ID]] --capability size:CORES\n"
+	+ "  [--capability LABEL]... [--planner-command COMMAND] [--env KEY=VALUE]...\n"
+	+ "  [--install-service] [--agent AGENT_ID [-- ARG...] | -- ACP_COMMAND...]";
 
 const HELP = [
 	`Usage: ${SELF} <command>`,
@@ -1108,15 +1134,19 @@ const HELP = [
 	"sandbox; Windows uses an MXC isolation session.",
 	"",
 	"Commands:",
+	"  init [OPTIONS] [--agent AGENT_ID [-- ARG...] | -- ACP_COMMAND...]",
+	"      Stages this pool machine's image: installs MXC, checks that launches run",
+	"      isolated, builds the agents' tools, and saves the settings connect runs",
+	"      at boot. Pairs nothing, installs no service, and contacts no server.",
 	"  connect [OPTIONS] [--agent AGENT_ID [-- ARG...] | -- ACP_COMMAND...]",
 	"      Pairs this machine into Chopin's pool if needed and runs Agent Client",
-	"      Protocol (ACP) launches placed on it. Pass --agent or -- ACP_COMMAND...",
-	"      unless running --service or booting a prepared image.",
+	"      Protocol (ACP) launches placed on it. On a machine init staged, pass",
+	"      only the connect-only options and --capability size:CORES.",
 	"  status [--json]",
 	"      Shows chopin version, server URL, pairing state, sandbox support, active",
 	"      connector, recent startup failures, service status, and log path. If",
 	"      --json is set, prints JSON.",
-	"  windows setup --for LOCAL_USER [--block-ntlm] [--dev-programs DIRECTORY]",
+	"  windows setup --for LOCAL_USER",
 	"      Runs one-time elevated Windows setup (administrator shell or SYSTEM) for",
 	"      LOCAL_USER (a non-administrator local user): installs the session helper",
 	"      and checkout projection, turns on Host Networking Service",
@@ -1126,28 +1156,22 @@ const HELP = [
 	"  version, -v, --version",
 	"      Prints the chopin version.",
 	"  help, -h, --help",
-	"      Prints this help text.",
+	"      Prints this help text, as --help or -h after any command does.",
 	"",
-	"Connect options:",
+	"Options for init and connect:",
 	`  --agent AGENT_ID              Built-in agent recipe (${
 		AGENTS.map(agent => agent.id).join(", ")
 	}). Pass`,
 	"                                extra arguments after --, or omit --agent and",
 	"                                pass a custom ACP command after --.",
-	"  --capability size:CORES       Required once (except with --prepare). Pool",
-	"                                machine size in CPU cores (positive integer).",
+	"  --capability size:CORES       Pool machine size in CPU cores (positive",
+	"                                integer). Required once by connect; init takes",
+	"                                none, as one image serves every size.",
 	"  --capability LABEL            Repeatable. Extra machine capability (for",
 	"                                example, tool:cuda). chopin adds OS and",
 	"                                architecture labels (such as os:linux or",
 	"                                os:windows, and arch:x64) automatically and",
 	"                                refuses os:* or arch:* here.",
-	"  --name MACHINE_NAME           Machine label used when pairing. Default: host",
-	"                                name.",
-	"  --attest AUDIENCE             Pairs an Azure virtual machine (VM) using its",
-	"                                managed identity token for AUDIENCE. Mutually",
-	"                                exclusive with CHOPIN_POOL_KEY.",
-	"  --attest-client-id CLIENT_ID  User-assigned managed identity client ID for",
-	"                                --attest. Requires --attest.",
 	"  --planner-command COMMAND     Command that runs document Planners here.",
 	"  --env KEY=VALUE               Repeatable. Saves a non-secret environment",
 	"                                variable in config.json for every launch's",
@@ -1162,33 +1186,27 @@ const HELP = [
 	"  --sandbox-host HOST           Repeatable. Allows sandboxed agents to reach",
 	"                                HOST, *.HOST, or HOST:PORT beyond the built-in",
 	"                                allowlist.",
-	"  --prepare                     If set, stages a pool machine image (installs",
-	"                                MXC, verifies isolation, builds tools, and",
-	"                                saves settings) without pairing, installing a",
-	"                                service, or contacting Chopin. At boot, pass",
-	"                                only pairing, naming, --capability, and",
-	"                                --install-service options.",
+	"",
+	"Options for connect only:",
+	"  --name MACHINE_NAME           Machine label used when pairing. Default: host",
+	"                                name.",
+	"  --attest AUDIENCE             Pairs an Azure virtual machine (VM) using its",
+	"                                managed identity token for AUDIENCE. Mutually",
+	"                                exclusive with CHOPIN_POOL_KEY.",
+	"  --attest-client-id CLIENT_ID  User-assigned managed identity client ID for",
+	"                                --attest. Requires --attest.",
 	"  --install-service             If set, checks that the agent answers within 30",
 	"                                seconds, connects once, installs a background",
 	"                                service (systemd on Linux or Task Scheduler on",
 	"                                Windows), and exits.",
-	"  --service                     Internal. If set, runs the configuration saved",
-	"                                by --install-service. Takes no other arguments.",
-	"  --pool                        Accepted for compatibility; every connect joins",
-	"                                the pool.",
 	"",
 	"Windows setup options:",
 	"  --for LOCAL_USER              Required. Non-administrator local user chopin",
 	"                                runs as.",
-	"  --block-ntlm                  Accepted for compatibility; NTLM sign-ins to",
-	"                                file shares stay refused.",
-	"  --dev-programs DIRECTORY      Developer option. Installs helper binaries from",
-	"                                an absolute local directory instead of a",
-	"                                release.",
 	"",
 	"Environment:",
-	"  CHOPIN_URL       Chopin server origin (HTTPS, or HTTP on loopback) for",
-	`                   connect; saved for status and the service. Default:`,
+	"  CHOPIN_URL       Chopin server origin (HTTPS, or HTTP on loopback) for init",
+	`                   and connect; saved for status and the service. Default:`,
 	`                   ${DEFAULT_URL}.`,
 	"  CHOPIN_HOME      State directory for machine token, locks, and launch or",
 	"                   Planner folders. Default: $XDG_STATE_HOME/chopin/connector",
@@ -1198,7 +1216,7 @@ const HELP = [
 	"",
 	"Examples:",
 	"  Stage a pool machine image:",
-	`    CHOPIN_URL=https://chopin.example ${SELF} connect --prepare --agent atomic`,
+	`    CHOPIN_URL=https://chopin.example ${SELF} init --agent atomic`,
 	"",
 	"  Boot and register a prepared 8-core Azure VM:",
 	`    ${SELF} connect --attest AUDIENCE --name linux-01 --capability size:8 \\`,
@@ -1206,11 +1224,11 @@ const HELP = [
 	"",
 	"Exit codes:",
 	"  0     The command succeeded.",
-	"  1     A runtime failure, unknown command, missing agent command, or invalid",
-	"        option value occurred (including extra arguments with --service, or",
-	"        --install-from without --install or --planner-install).",
-	"  2     The parser refused the arguments: unknown option, missing value, an",
-	"        option --prepare or a prepared boot doesn't take, --attest with",
+	"  1     A runtime failure or an invalid option value occurred.",
+	"  2     The command was called wrongly: no command or an unknown one, an",
+	"        unknown option, a missing value, no agent for init or connect, extra",
+	"        arguments, --install-from without --install or --planner-install, an",
+	"        option init or a prepared boot doesn't take, --attest with",
 	"        CHOPIN_POOL_KEY, or invalid windows setup arguments.",
 	"  130   Interrupted by a second Ctrl+C while stopping.",
 	"  3010  windows setup enabled a Windows feature that requires a reboot; restart",
@@ -1232,11 +1250,17 @@ type Command = {
 
 /** Every command `chopin` takes, by its name, and what each does with the state folder. */
 export const COMMANDS: Record<string, Command> = {
+	init: { run: (args, injected) => connect(args, injected, "init"), state: true },
 	connect: { run: connect, state: true },
 	status: { run: statusCommand, state: true },
 	windows: {
 		// It sets this machine up, elevated, with nothing to stand in for it: never from a test.
 		run: async args => {
+			// `chopin windows` alone asks what it does.
+			if (!args.length) {
+				console.log(HELP);
+				return;
+			}
 			refuseUnderTest(
 				"set this machine up (chopin windows)",
 				"Nothing stands in for it: its tests call windowsCommand directly, on a machine CI makes "
@@ -1275,14 +1299,27 @@ function endedWith(message: string) {
 	].join("\n");
 }
 
+/** Whether a command's own words, before any `--` and what follows it, ask for the help. */
+function askedForHelp(args: string[]) {
+	let own = args.indexOf("--") < 0 ? args : args.slice(0, args.indexOf("--"));
+	return own.some(word => word === "--help" || word === "-h");
+}
+
 export async function runCli(argv: string[], injected: Injected = {}) {
 	let [mode, ...args] = argv;
 	try {
 		let command = mode === undefined ? undefined : COMMANDS[ALIASES[mode] ?? mode];
 		if (!command || !Object.hasOwn(COMMANDS, ALIASES[mode!] ?? mode!)) {
-			// The help as it is laid out, after the command given as the terminal shows it.
-			createOutput().error(mode ? `Unknown command: ${shownText(mode)}\n\n${HELP}` : HELP);
-			setExitCode(1);
+			// No command shows the help; an unknown one says so in one line, as the terminal shows it.
+			createOutput().error(
+				mode === undefined ? HELP : `Unknown command: ${shownText(mode)}. ${HELP_HINT}`,
+			);
+			setExitCode(2);
+			return;
+		}
+		// `--help` or `-h` with any command shows the help, and does nothing else.
+		if (askedForHelp(args)) {
+			console.log(HELP);
 			return;
 		}
 		// The state folder it names is made private, and what it keeps checked, before the command
@@ -1291,10 +1328,10 @@ export async function runCli(argv: string[], injected: Injected = {}) {
 		await command.run(args, injected);
 	} catch (error) {
 		if (!(error instanceof Error && error.name === "AbortError")) {
-			createOutput().error(
-				connectorMessage(error)
-					?? (error instanceof Error ? endedWith(error.message) : "Connector failed"),
-			);
+			let said = connectorMessage(error)
+				?? (error instanceof Error ? endedWith(error.message) : "Connector failed");
+			// A mistake in how a command was called ends by saying where every option is described.
+			createOutput().error(error instanceof UsageError ? `${said}\n${HELP_HINT}` : said);
 			setExitCode(error instanceof UsageError ? 2 : 1);
 		}
 	}

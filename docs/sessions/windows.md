@@ -33,7 +33,7 @@ Network access and host services follow these rules:
 
 ### Tools
 
-`chopin` never runs host Node.js or Git. During `--prepare`, it builds a read-only tools folder (`C:\ProgramData\chopin-APP_ID\tools\ready\KEY`) inside a staging isolation session (`tools\stage\`) containing SHA-256-verified x64 Node.js `24.22.3` (`NODE_WINDOWS_RELEASE`), x64 Git for Windows `2.56.1.2` (`GIT_WINDOWS_RELEASE`), and the pinned agent (`@github/copilot@1.0.114`, `@bastani/atomic@0.10.31` with `@bastani/atomic-acp@0.0.30`, or PowerShell 5.1 `--install` commands). Only verified regular files (no symlinks, reparse points, or external hard links) copy into `ready\KEY`. Large multi-toolchain recipes (about 80,000 files) take about 9 minutes on first publish under Windows Defender; if you add a Defender exclusion, scope it strictly to `tools\ready\`, never `tools\stage\` or `launches\`.
+`chopin` never runs host Node.js or Git. During `chopin init`, it builds a read-only tools folder (`C:\ProgramData\chopin-APP_ID\tools\ready\KEY`) inside a staging isolation session (`tools\stage\`) containing SHA-256-verified x64 Node.js `24.22.3` (`NODE_WINDOWS_RELEASE`), x64 Git for Windows `2.56.1.2` (`GIT_WINDOWS_RELEASE`), and the pinned agent (`@github/copilot@1.0.114`, `@bastani/atomic@0.10.31` with `@bastani/atomic-acp@0.0.30`, or PowerShell 5.1 `--install` commands). Only verified regular files (no symlinks, reparse points, or external hard links) copy into `ready\KEY`. Large multi-toolchain recipes (about 80,000 files) take about 9 minutes on first publish under Windows Defender; if you add a Defender exclusion, scope it strictly to `tools\ready\`, never `tools\stage\` or `launches\`.
 
 ### CPU and memory share
 
@@ -64,8 +64,8 @@ You need the following:
    chopin windows setup --for LOCAL_USER
    ```
 
-   Replace `LOCAL_USER` with the dedicated non-administrator local username (domain, Microsoft, unknown, and Administrator accounts are refused). Setup hardens `C:\Program Files\Chopin`, verifies and installs the bundled `chopin-session-helper` and `chopin-checkout-projection`, enables `Containers-HNS` and `Client-ProjFS`, blocks NTLM file shares by default (`--block-ntlm` is accepted as a no-op), and verifies HNS network creation. If a Windows feature requires a reboot, setup exits `3010`; restart Windows, then run the same command again.
-3. Signed in interactively as `LOCAL_USER`, stage the image by running `chopin connect --prepare` with `CHOPIN_URL` and your agent, Planner, and tool flags. The command installs MXC (`BASE_DIR\mxc`), builds tools directories, and saves settings without pairing.
+   Replace `LOCAL_USER` with the dedicated non-administrator local username (domain, Microsoft, unknown, and Administrator accounts are refused). Setup hardens `C:\Program Files\Chopin`, verifies and installs the bundled `chopin-session-helper` and `chopin-checkout-projection`, enables `Containers-HNS` and `Client-ProjFS`, blocks NTLM file shares, and verifies HNS network creation. If a Windows feature requires a reboot, setup exits `3010`; restart Windows, then run the same command again.
+3. Signed in interactively as `LOCAL_USER`, stage the image by running `chopin init` with `CHOPIN_URL` and your agent, Planner, and tool flags. The command installs MXC (`BASE_DIR\mxc`), builds tools directories, and saves settings without pairing.
 4. At VM boot, run the connector as `LOCAL_USER` with attestation, name, size capability, and service installation flags:
 
    ```powershell

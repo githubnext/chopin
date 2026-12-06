@@ -417,7 +417,7 @@ test("the test harness pairs and connects as a pool machine, saying it runs gues
 	let home = await scratch("chopin-home-");
 	let chopin = fakeChopin();
 	let connected = cli(
-		["connect", "--pool", "--capability", "size:8", "--", "agent"],
+		["connect", "--capability", "size:8", "--", "agent"],
 		home,
 		chopin.url,
 		{ CHOPIN_POOL_KEY: POOL_KEY },

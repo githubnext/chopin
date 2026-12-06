@@ -137,7 +137,7 @@ const CASES: Array<{
 		run: () => connect({ args: ["--capability", "size:8", "--", "missing-for-sure"] }),
 		says: [
 			"chopin runs missing-for-sure in an MXC sandbox of its own and doesn't know how to install it",
-			"Add --install '<the command that installs it>'",
+			"Add --install 'COMMAND', where COMMAND installs missing-for-sure into the sandbox's tools",
 		],
 	},
 ];
