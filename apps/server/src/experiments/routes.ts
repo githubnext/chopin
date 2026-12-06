@@ -9252,18 +9252,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	async function reportedResources(connection: Connection, request: Request) {
 		let report = parseResourcesReport(name => request.headers.get(name) ?? undefined);
-		// What storage keeps of the machine where this connection speaks for it: what it reports, or,
-		// where it reports none, what it opened with, which a write storage refused as it opened
-		// still owes.
-		let kept = report ?? connection.about?.resources;
+		// Storage keeps what the machine's newest connection applies: what it reported last, or what
+		// it opened with, which a write storage refused as it opened still owes.
 		let speaks = () => connections.newest(connection.machineId)?.id === connection.id;
-		let stored = () =>
+		let stored = (kept: ResourcesReport | undefined) =>
 			resourcesSaved.has(connection.machineId)
 			&& sameResources(kept, resourcesSaved.get(connection.machineId));
 		let waiting = resourcesWaiting.get(connection) ?? 0;
 		if (
 			!waiting && (!report || sameResources(report, connection.about?.resources))
-			&& (!speaks() || stored())
+			&& (!speaks() || stored(connection.about?.resources))
 		) return;
 		resourcesWaiting.set(connection, waiting + 1);
 		try {
@@ -9274,15 +9272,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					connections.resized(connection.id);
 				}
 				// Only its machine's newest connection speaks for it in storage: an older one still
-				// polling says what it held.
-				if (!speaks() || stored()) return;
+				// polling says what it held. What it applies is read here, after any report ahead of this.
+				let keeping = connection.about?.resources;
+				if (!speaks() || stored(keeping)) return;
 				try {
 					await auth.storage.machines.reportResources(
 						connection.machineId,
-						kept,
+						keeping,
 						connection.tokenHash,
 					);
-					resourcesSaved.set(connection.machineId, kept);
+					resourcesSaved.set(connection.machineId, keeping);
 				} catch (error) {
 					console.error(
 						`chopin: could not record the resources of machine ${connection.machineId} -`,
