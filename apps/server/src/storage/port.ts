@@ -197,12 +197,21 @@ export interface RevocationOwedStore {
 	/**
 	 * Keeps `credentials`, the grant GitHub gave the attempt that recorded `claim`, sealed in place of
 	 * what was owed, with no claim, before that grant is revoked: a revocation that fails then is tried
-	 * again with it. Only while `claim` is still what is recorded; under the writer lease.
+	 * again with it. Only while `claim` is still exactly what is recorded, which only its attempt
+	 * made: so with or without the writer lease, as an attempt keeps what it learned though its
+	 * process has let the lease go meanwhile.
 	 */
-	restage(
+	restage(sessionId: string, claim: Uint8Array, credentials: SessionCredentials): Promise<boolean>;
+	/**
+	 * Takes over `from`, a claim on `sessionId`'s refresh token at `revision` that an attempt made and
+	 * recorded no outcome of, for `to`, a new attempt's: only while `from` is still exactly what is
+	 * recorded. Under the writer lease; true where it took it over.
+	 */
+	reclaim(
 		sessionId: string,
-		claim: Uint8Array,
-		credentials: SessionCredentials,
+		revision: number,
+		from: Uint8Array,
+		to: Uint8Array,
 		lease: Lease,
 	): Promise<boolean>;
 	/** Puts `sessionId` off until `nextAt`, counting the attempt that failed. Under the writer lease. */

@@ -9,7 +9,7 @@ import { WriterLease } from "../storage/writer-lease";
 import { AuthorizationEnded, plannerWork, REST_QUIET_MS, Sessions } from "./session";
 
 import type { GitHubTokenGrant } from "../github/client";
-import type { StoredWebSession } from "../storage/model";
+import type { Lease, StoredWebSession } from "../storage/model";
 import type { CredentialVault } from "./sealing";
 import type { LeaseStore, StorageAdapter } from "../storage/port";
 
@@ -4091,7 +4091,7 @@ describe("revocations owed for ended sign-ins", () => {
 		expect((await storage.revocationsOwed.count()).count).toBe(0);
 	});
 
-	it("never presents a refresh token a renewal presented, though the answer was lost with its process", async () => {
+	it("presents a refresh token a renewal claimed, whose answer died with its process, only once that renewal had its time, and takes GitHub's refusal as the end", async () => {
 		let storage = new MemoryStorage();
 		let now = new Date("2026-08-13T12:00:00.000Z");
 		let clock = () => now;
@@ -4124,13 +4124,19 @@ describe("revocations owed for ended sign-ins", () => {
 			revoked,
 		});
 		expect(await next.restoreSealed()).toBe(1);
-		now = new Date(now.getTime() + 120_000);
+		now = new Date(now.getTime() + 60_000);
 		expect(await next.revoke(request)).toBe(issued.id);
 		await next.revocations();
-		// Claimed by that renewal, it is presented nowhere: a pass removes it without asking GitHub, as
-		// the grant that renewal got died with its process.
-		expect(await next.revokeOwed()).toBe(1);
+		// Claimed by that renewal, it is left to it for a while: presented nowhere, and never taken for
+		// done.
+		expect(await next.revokeOwed()).toBe(0);
 		expect(asked).toEqual(["ghr_laptop"]);
+		expect((await storage.revocationsOwed.count()).count).toBe(1);
+		// Nothing recorded that renewal's outcome since: the claim is taken over and the token
+		// presented. GitHub refuses it, as that renewal spent it, which ends what is owed.
+		now = new Date(now.getTime() + 2 * 60_000);
+		expect(await next.revokeOwed()).toBe(1);
+		expect(asked).toEqual(["ghr_laptop", "ghr_laptop"]);
 		expect((await storage.revocationsOwed.count()).count).toBe(0);
 	});
 });
@@ -4591,6 +4597,131 @@ describe("refresh tokens presented to GitHub, across processes", () => {
 		await sessions.revokeOwed();
 		expect([asked, revoked]).toEqual([["ghr_laptop", "ghr_rotated_1"], ["ghu_rotated_2"]]);
 		expect((await storage.revocationsOwed.count()).count).toBe(0);
+	});
+
+	it("keep what a revocation's refresh gets as its writer drains, though GitHub can't revoke it, for the next writer", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let asked: string[] = [];
+		let revoked: string[] = [];
+		let failing = true;
+		let reached = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		let options = (lease: Lease) => ({
+			persistence,
+			lease: () => lease,
+			refresh: async (refreshToken: string) => {
+				asked.push(refreshToken);
+				let given = await github.refresh(refreshToken);
+				reached.resolve();
+				await answer.promise;
+				return given;
+			},
+			revokeToken: async (token: string) => {
+				if (failing) throw new GitHubError("GitHub didn't revoke the token", 502);
+				revoked.push(token);
+			},
+		});
+		let held = (await storage.leases.acquire("writer", "leaving", 60_000))!;
+		let leaving = new Sessions(storage, true, clock, options(held));
+		let issued = await leaving.issue("U_test", github.grant("laptop"));
+		let cookie = issued.cookie.split(";", 1)[0]!;
+		let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+		let paused = spyOn(Bun, "sleep").mockImplementation(async () => {});
+		let warned = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			// Signed out with its access token run out: revoked by a refresh, which GitHub answers as
+			// the writer drains, while GitHub's revocation is down.
+			now = new Date(now.getTime() + grant.accessExpiresIn * 1_000 + 60_000);
+			expect(await leaving.revoke(request)).toBe(issued.id);
+			await reached.promise;
+			leaving.stopRefreshing();
+			let settling = leaving.settled(5_000);
+			setTimeout(() => answer.resolve(), 20);
+			await settling;
+			// The lease goes, and the next writer takes it once GitHub's revocation is back.
+			await storage.leases.release(held);
+			await leaving.revocations();
+			failing = false;
+			let next = new Sessions(
+				storage,
+				true,
+				clock,
+				options((await storage.leases.acquire("writer", "next", 60_000))!),
+			);
+			expect(await next.revokeOwed()).toBe(1);
+			expect([asked, revoked]).toEqual([["ghr_laptop"], ["ghu_rotated_1"]]);
+			expect((await storage.revocationsOwed.count()).count).toBe(0);
+		} finally {
+			paused.mockRestore();
+			warned.mockRestore();
+		}
+	});
+
+	it("keep what a renewal gets for a sign-in that ended meanwhile, though its writer lost the lease and GitHub can't revoke it", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let asked: string[] = [];
+		let revoked: string[] = [];
+		let failing = true;
+		let reached = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		let options = (lease: Lease) => ({
+			persistence,
+			lease: () => lease,
+			refresh: async (refreshToken: string) => {
+				asked.push(refreshToken);
+				let given = await github.refresh(refreshToken);
+				reached.resolve();
+				await answer.promise;
+				return given;
+			},
+			revokeToken: async (token: string) => {
+				if (failing) throw new GitHubError("GitHub didn't revoke the token", 502);
+				revoked.push(token);
+			},
+		});
+		let held = (await storage.leases.acquire("writer", "leaving", 60_000))!;
+		let leaving = new Sessions(storage, true, clock, options(held));
+		let issued = await leaving.issue("U_test", github.grant("laptop"));
+		let cookie = issued.cookie.split(";", 1)[0]!;
+		let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+		let paused = spyOn(Bun, "sleep").mockImplementation(async () => {});
+		let warned = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			// GitHub renews its token near its end, and the browser signs out before the answer comes,
+			// while GitHub's revocation is down.
+			now = new Date(now.getTime() + grant.accessExpiresIn * 1_000 - 60_000);
+			let renewing = leaving.resolve(issued.id).catch(() => undefined);
+			await reached.promise;
+			expect(await leaving.revoke(request)).toBe(issued.id);
+			// The writer loses the lease before the answer comes, and another takes it.
+			await storage.leases.release(held);
+			let next = new Sessions(
+				storage,
+				true,
+				clock,
+				options((await storage.leases.acquire("writer", "next", 60_000))!),
+			);
+			answer.resolve();
+			await renewing;
+			await leaving.revocations();
+			// GitHub's revocation is back: the next writer revokes what the renewal got.
+			failing = false;
+			now = new Date(now.getTime() + 60 * 60_000);
+			expect(await next.revokeOwed()).toBe(1);
+			expect([asked, revoked]).toEqual([["ghr_laptop"], ["ghu_rotated_1"]]);
+			expect((await storage.revocationsOwed.count()).count).toBe(0);
+		} finally {
+			paused.mockRestore();
+			warned.mockRestore();
+		}
 	});
 
 	it("act on no owed revocation as a pass read it, once a grant was kept in its place since", async () => {

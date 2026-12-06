@@ -802,8 +802,7 @@ export class MemoryStorage implements StorageAdapter {
 			let owed = this.#owed.get(sessionId);
 			if (owed?.presented && Buffer.from(owed.presented).equals(claim)) delete owed.presented;
 		},
-		restage: async (sessionId, claim, credentials, lease) => {
-			this.#assertLease(lease);
+		restage: async (sessionId, claim, credentials) => {
 			let owed = this.#owed.get(sessionId);
 			if (!owed?.presented || !Buffer.from(owed.presented).equals(claim)) return false;
 			delete owed.presented;
@@ -812,6 +811,18 @@ export class MemoryStorage implements StorageAdapter {
 				secretHash: bytes(credentials.secretHash),
 				ciphertext: bytes(credentials.ciphertext),
 			};
+			return true;
+		},
+		reclaim: async (sessionId, revision, from, to, lease) => {
+			this.#assertLease(lease);
+			let owed = this.#owed.get(sessionId);
+			if (
+				owed?.credentials.revision !== revision || !owed.presented
+				|| !Buffer.from(owed.presented).equals(from)
+			) {
+				return false;
+			}
+			owed.presented = bytes(to);
 			return true;
 		},
 		failed: async (sessionId, nextAt, lease) => {

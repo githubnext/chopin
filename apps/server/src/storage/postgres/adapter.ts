@@ -1371,15 +1371,24 @@ export class PostgresStorage implements StorageAdapter {
 					WHERE session_id = ${sessionId} AND presented = ${claim}
 				`;
 			}),
-		restage: (sessionId, claim, credentials, lease) =>
-			this.#run("keep a grant to revoke", () =>
+		restage: (sessionId, claim, credentials) =>
+			this.#run("keep a grant to revoke", async () => {
+				let updated = await this.#sql<{ sessionId: string }[]>`
+					UPDATE revocations_owed
+					SET secret_hash = ${credentials.secretHash}, ciphertext = ${credentials.ciphertext},
+						revision = ${credentials.revision}, presented = NULL
+					WHERE session_id = ${sessionId} AND presented = ${claim}
+					RETURNING session_id AS "sessionId"
+				`;
+				return updated.length > 0;
+			}),
+		reclaim: (sessionId, revision, from, to, lease) =>
+			this.#run("take over a revocation's claim", () =>
 				this.#sql.begin(async transaction => {
 					await this.#assertLease(transaction, lease);
 					let updated = await transaction<{ sessionId: string }[]>`
-						UPDATE revocations_owed
-						SET secret_hash = ${credentials.secretHash}, ciphertext = ${credentials.ciphertext},
-							revision = ${credentials.revision}, presented = NULL
-						WHERE session_id = ${sessionId} AND presented = ${claim}
+						UPDATE revocations_owed SET presented = ${to}
+						WHERE session_id = ${sessionId} AND revision = ${revision} AND presented = ${from}
 						RETURNING session_id AS "sessionId"
 					`;
 					return updated.length > 0;
