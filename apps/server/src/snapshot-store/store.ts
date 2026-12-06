@@ -124,7 +124,6 @@ type Listed = {
 
 type Fetch = (input: string, init?: BunFetchRequestInit) => Promise<Response>;
 
-/** An answer from Azure, read whole. */
 /** An answer, its body read whole, or only its first `cap` bytes and more (`whole: false`) when asked. */
 type Answer = {
 	status: number;
