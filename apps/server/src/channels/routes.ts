@@ -1,4 +1,5 @@
-import { displayTitle } from "@chopin/dialect";
+import { z } from "zod";
+import { displayTitle, normalizeDocumentTitle, validDocumentTitleText } from "@chopin/dialect";
 import * as Plan from "../plan/service";
 import { mayDeleteDocument } from "@chopin/protocol/document-delete";
 import { documentPath } from "@chopin/protocol/document-url";
@@ -6,6 +7,7 @@ import { MAX_GITHUB_REFERENCES, parseGitHubReferenceKey } from "@chopin/protocol
 
 import { ownOrigin } from "../auth/config";
 import { withOs } from "../experiments/needs";
+import { unreadBody } from "../experiments/unread-body";
 import { GitHubError } from "../github/client";
 import { StorageError } from "../storage/errors";
 
@@ -152,6 +154,12 @@ async function requestedBody(request: Request): Promise<Record<string, unknown> 
 		return undefined;
 	}
 }
+
+/** What a request to make a document may say: its title, and the OS its Planner runs on. */
+const createdDocument = z.object({
+	title: z.string().refine(validDocumentTitleText).optional(),
+	os: z.enum(["linux", "windows"]).optional(),
+});
 
 function titleOf(
 	body: Record<string, unknown> | undefined,
@@ -374,21 +382,21 @@ export function registerChannelRoutes(
 				if (!repo.permissions.push && !repo.permissions.admin) {
 					return json({ error: "repository write access is required" }, 403);
 				}
-				let body = await requestedBody(request);
-				let title = titleOf(body, true);
-				if (!title.valid) {
-					return json({ error: "title must be a string" }, 400);
+				let asked = createdDocument.safeParse(await requestedBody(request));
+				if (!asked.success) {
+					return json(
+						{ error: "invalid-request", message: unreadBody(asked.error, createdDocument) },
+						400,
+					);
 				}
 				// The OS its Planner runs on, the pool's default unless asked for: it may change until its
 				// Planner starts.
-				let os = body?.os;
-				if (os !== undefined && os !== "linux" && os !== "windows") {
-					return json({ error: "os must be linux or windows" }, 400);
-				}
+				let { os } = asked.data;
+				let title = asked.data.title === undefined
+					? undefined
+					: normalizeDocumentTitle(asked.data.title);
 				let channel: ChannelRecord | undefined;
-				let candidates = title.title === undefined
-					? documentTitles(options.random)
-					: [title.title];
+				let candidates = title === undefined ? documentTitles(options.random) : [title];
 				for (let candidate of candidates) {
 					try {
 						channel = await auth.storage.channels.create({
@@ -405,7 +413,7 @@ export function registerChannelRoutes(
 						break;
 					} catch (err) {
 						if (
-							title.title !== undefined || !(err instanceof StorageError)
+							title !== undefined || !(err instanceof StorageError)
 							|| err.failure !== "conflict"
 						) {
 							throw err;
