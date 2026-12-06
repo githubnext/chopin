@@ -540,7 +540,35 @@ test("only an operator mints a pool pairing key, signed in or with their own Git
 			body: { label: "pool-linux-3", ttlMinutes: 61 },
 			cookie: context.alice.cookie,
 		})).status,
-	).toBe(409);
+	).toBe(400);
+	// A body that doesn't fit says which fields didn't, and never echoes a value sent.
+	let misnamed = await send(context, "POST", "/api/pool/scaler-tokens", {
+		body: { label: "scaler-secret-label" },
+		cookie: context.alice.cookie,
+	});
+	expect(misnamed.status).toBe(400);
+	let said = await misnamed.json() as { error: string; message: string };
+	expect(said.error).toBe("invalid-request");
+	expect(said.message).toBe(
+		"The request body doesn't fit this route: name: Invalid input: expected string, received "
+			+ 'undefined; Unrecognized key: "label".',
+	);
+	expect(said.message).not.toContain("scaler-secret-label");
+	let unread = (await context.router.handle(
+		new Request("https://chopin.test/api/pool/status-tokens", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				cookie: context.alice.cookie.split(";")[0]!,
+				origin: context.config.origin,
+			},
+			body: "{name",
+		}),
+	))!;
+	expect([unread.status, await unread.json()]).toEqual([400, {
+		error: "invalid-request",
+		message: "The request body isn't JSON.",
+	}]);
 	// Without operators, there is no pool to manage.
 	let none = await setup();
 	let disabled = await send(none, "POST", "/api/pool/pairing-keys", {
@@ -599,7 +627,7 @@ test("a pool machine pairs once with an operator's key for its label, owned by n
 		undefined,
 		(await again.json()).token,
 	);
-	expect(legacy.status).toBe(409);
+	expect(legacy.status).toBe(400);
 	expect((await legacy.json()).error).toBe("invalid-request");
 	// A pool machine never has a checkout of its own.
 	expect(
@@ -610,7 +638,7 @@ test("a pool machine pairs once with an operator's key for its label, owned by n
 			repository: "org/repo",
 			commit: "a".repeat(40),
 		})).status,
-	).toBe(409);
+	).toBe(400);
 	// A person's own machine pairs no more, in the browser or with a person's key.
 	for (
 		let body of [
@@ -2343,7 +2371,7 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 	let odds = ["pool-vm-2", `${unpaired} `, `${rg}/providers/microsoft.compute/virtualmachines/a b`];
 	for (let odd of odds) {
 		let refused = await fence(odd);
-		expect(refused.status, odd).toBe(409);
+		expect(refused.status, odd).toBe(400);
 		expect((await refused.json()).error, odd).toBe("invalid-request");
 	}
 	expect((await fence(unpaired.toUpperCase())).status).toBe(204);
@@ -2579,7 +2607,7 @@ test("an operator's probe takes no body or {}, names the protocol header it lack
 		expect((await probe(context, machine.machineToken, protocol, body)).status, body).toBe(200);
 	}
 	let fields = await probe(context, paired.machineToken, protocol, '{"machine":"other"}');
-	expect([fields.status, await fields.json()]).toEqual([409, {
+	expect([fields.status, await fields.json()]).toEqual([400, {
 		error: "invalid-request",
 		message: "This route takes no fields: send no body, or {}.",
 	}]);
@@ -2783,7 +2811,7 @@ test("an operator sets each OS's runner size from its ladder; everyone reads the
 	expect((await context.storage.pool.sizes()).windows.cores).toBe(16);
 	// Only each OS's ladder: Linux 2 to 32, Windows 4 to 32; and only an operator.
 	for (let body of [{ windows: 2 }, { linux: 12 }, { linux: 64 }, { windows: "8" }, { macos: 8 }]) {
-		expect(await (await sizes(body)).json()).toEqual({ error: "invalid-request" });
+		expect(await (await sizes(body)).json()).toMatchObject({ error: "invalid-request" });
 	}
 	expect((await sizes({ linux: 8 }, context.bob.cookie)).status).toBe(403);
 	expect(await context.storage.pool.sizes()).toMatchObject({
@@ -2853,7 +2881,7 @@ test("the composer's OS menu sets only a document's OS, keeping its other needs,
 	// Unchanged, nothing is said.
 	await set({ os: "linux" });
 	expect(told).toHaveLength(3);
-	expect(await set({ os: "macos" })).toEqual({ error: "invalid-request" });
+	expect(await set({ os: "macos" })).toMatchObject({ error: "invalid-request" });
 	// A server without a pool says nothing of runners.
 	let solo = await setup();
 	expect(await solo.runtime.runnerStatus(solo.documentId)).toBeUndefined();
@@ -3757,8 +3785,8 @@ test("only a connector whose agents run in microVMs connects, and why one can't 
 	// A paired machine whose connector finds it can't run them tells Chopin before it exits.
 	let capability = (body: unknown, token = paired.machineToken) =>
 		request("/api/connector/capability", body, undefined, token, CURRENT);
-	expect((await capability({ reason: "" })).status).toBe(409);
-	expect((await capability({ reason: "x", extra: true })).status).toBe(409);
+	expect((await capability({ reason: "" })).status).toBe(400);
+	expect((await capability({ reason: "x", extra: true })).status).toBe(400);
 	expect(
 		(await capability({ reason: "macOS has no hypervisor NVX can use." }, "chopin_m_nobody"))
 			.status,
@@ -3862,8 +3890,8 @@ test("a machine may forget the Planner disk of a document archived, gone or rese
 	expect(await (await kept([{ id: reset, reset: first }])).json())
 		.toEqual({ forget: [], reset: [reset] });
 	expect((await kept(disks(documentId), "chopin_m_nobody")).status).toBe(401);
-	expect((await kept("all")).status).toBe(409);
-	expect((await kept([documentId])).status).toBe(409);
+	expect((await kept("all")).status).toBe(400);
+	expect((await kept([documentId])).status).toBe(400);
 });
 
 test("the pool's list reports the chopin release each connected machine runs", async () => {
@@ -5277,7 +5305,7 @@ test("a protocol 7 connector gets the App's token for the run it claimed, as the
 	});
 	expect(minted).toHaveLength(read + 1);
 	// A run names what it is for; one with no purpose is an older connector's, which names nothing.
-	expect(await (await token({ repository: "org/repo", run: id })).json()).toEqual({
+	expect(await (await token({ repository: "org/repo", run: id })).json()).toMatchObject({
 		error: "invalid-request",
 	});
 });

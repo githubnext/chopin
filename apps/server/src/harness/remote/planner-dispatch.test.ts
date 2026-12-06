@@ -608,7 +608,7 @@ describe("a Planner backend that keeps failing to start", () => {
 			) {
 				let refused = await laptop.report(withLines(bad));
 				expect({ status: refused.status, body: await refused.json() })
-					.toEqual({ status: 409, body: { error: "invalid-request" } });
+					.toMatchObject({ status: 400, body: { error: "invalid-request" } });
 			}
 			// A token the connector should have masked is masked again before the log.
 			let lines = [
@@ -971,7 +971,7 @@ describe("a Planner backend that keeps failing to start", () => {
 				failure: {},
 			}]
 		) {
-			expect((await laptop.report(body)).status).toBe(409);
+			expect((await laptop.report(body)).status).toBe(400);
 		}
 	});
 });

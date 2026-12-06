@@ -3474,16 +3474,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					: error instanceof z.ZodError || error instanceof SyntaxError
 					? "invalid-request"
 					: "unavailable";
+				let message = error instanceof ExperimentError && error.message !== code
+					? error.message
+					: unreadBody(error);
 				return json(
 					{
 						error: code,
-						...(error instanceof ExperimentError && error.message !== code
-							? { message: error.message }
-							: {}),
+						...(message ? { message } : {}),
 						...(code === CONNECTOR_UPDATE_REQUIRED ? versions : {}),
 					},
-					code === "authentication-required"
-						|| code.startsWith("machine-") && code !== "machine-leased"
+					code === "invalid-request"
+						? 400
+						: code === "authentication-required"
+								|| code.startsWith("machine-") && code !== "machine-leased"
 						? 401
 						: code.includes("forbidden") || code === "pool-key-invalid"
 								|| code === "operator-required" || code === "scaler-required"
@@ -8057,4 +8060,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			position: (id: string) => poolQueue.position(id),
 		},
 	};
+}
+
+/**
+ * Why a request's body was refused, in words a caller can act on: the fields that didn't parse and
+ * what each needed (up to three, as Zod words them, never a value sent), or that it wasn't JSON.
+ */
+function unreadBody(error: unknown) {
+	if (error instanceof SyntaxError) return "The request body isn't JSON.";
+	if (!(error instanceof z.ZodError)) return undefined;
+	let issues = error.issues.slice(0, 3).map(issue =>
+		`${issue.path.length ? `${issue.path.join(".")}: ` : ""}${issue.message}`
+	);
+	return `The request body doesn't fit this route: ${issues.join("; ")}.`.slice(0, 400);
 }
