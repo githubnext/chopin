@@ -452,7 +452,7 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 			}
 		});
 
-		it("keeps the memory image a generation was saved with, lists it with the generation, and gives a rollback's new head a copy", async () => {
+		it("keeps the memory image a generation was saved with and lists it with the generation", async () => {
 			let storage = await openedStorage(factory);
 			try {
 				let { channelId, lease, base, runner } = await wokenDocument(storage);
@@ -483,22 +483,22 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 					generation: number,
 					change: { memory?: SnapshotMemory; aliasedFrom?: number },
 				) =>
-					storage.machines.editSnapshots(lease, channelId, runner.machine.id, ({ state }) => ({
-						result: true,
-						state: {
-							...state!,
-							head: { ...state!.head!, generation, ...change },
-						},
-					}));
+					storage.machines.editSnapshots(lease, channelId, runner.machine.id, ({ state }) => {
+						let { memory: _, ...files } = state!.head!;
+						return {
+							result: true,
+							state: { ...state!, head: { ...files, generation, ...change } },
+						};
+					});
 				expect(await advance(2, { memory })).toBe(true);
 				let listed = await storage.machines.snapshotGenerations(channelId);
 				let [first, second] = listed!.generations;
 				expect(first!.memory).toBeUndefined();
 				expect(second!.memory).toEqual(memory);
-				expect(await advance(3, { memory: second!.memory!, aliasedFrom: 2 })).toBe(true);
+				expect(await advance(3, { aliasedFrom: 2 })).toBe(true);
 				let after = await storage.machines.snapshotGenerations(channelId);
 				expect(after!.generations.map(saved => [saved.generation, saved.aliasedFrom, saved.memory]))
-					.toEqual([[1, undefined, undefined], [2, undefined, memory], [3, 2, memory]]);
+					.toEqual([[1, undefined, undefined], [2, undefined, memory], [3, 2, undefined]]);
 			} finally {
 				await storage.close();
 			}
