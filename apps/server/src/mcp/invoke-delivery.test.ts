@@ -159,6 +159,28 @@ test("an instruction that reaches a stopping process while a turn runs is not gi
 	expect(call.posted()).toHaveLength(1);
 });
 
+test("an instruction a stopping process can't save in line keeps nothing: its entry is saved only after its row", async () => {
+	let h = harness();
+	let instruction = "Save my row first.";
+	let call = keyed(h, instruction);
+	// What each save of the transcript held: an entry saved before its row would wait for a turn
+	// no process starts, while a retry finds it posted and answers it was delivered.
+	let saved: string[] = [];
+	h.context.persist = async () => void saved.push(...h.chat.entries.map(entry => entry.text));
+	h.line.put = async () => {
+		throw new Error("storage unavailable");
+	};
+	Chat.holdStarts();
+	try {
+		await expect(call.invoke()).rejects.toThrow("storage unavailable");
+	} finally {
+		Chat.holdStarts(false);
+	}
+	expect(saved).not.toContain(instruction);
+	expect(call.posted()).toHaveLength(0);
+	expect(await savedLine(h)).toEqual([]);
+});
+
 test("an instruction whose running turn ends while it is saved, with a job taking the Chat, waits in line, and the job gives way to it", async () => {
 	let h = harness();
 	let instruction = "Read my instruction.";
