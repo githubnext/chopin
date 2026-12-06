@@ -38,6 +38,8 @@ export function githubRevocationContract(name: string, factory: StorageFactory) 
 					first: false,
 				});
 				expect(await storage.githubRefusals.refusedAt(id)).toBeUndefined();
+				// Their sign-in lifted the refusal, which is still when GitHub last refused them.
+				expect(await storage.githubRefusals.lastRefusedAt(id)).toEqual(AT);
 				expect(await storage.githubRefusals.revocation(delivery)).toEqual({
 					userId: id,
 					at: AT,
