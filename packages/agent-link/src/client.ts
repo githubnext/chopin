@@ -589,6 +589,11 @@ function abandon(state: TurnState): void {
 	if (!state.handover || state.handover.abandoned) return;
 	clearTimeout(state.handover.timer);
 	state.handover.abandoned = true;
+	// Nothing takes its frames now, however long a caller keeps the resumption that holds it.
+	if (state.frames) {
+		state.frames.kept = undefined;
+		state.frames.size = 0;
+	}
 	state.controller.abort();
 }
 
@@ -758,8 +763,9 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 					state.calls.delete(toolCallId);
 					return Promise.reject(error);
 				}
-				// A handed-over turn keeps the call for the process that takes the turn back.
-				if (!sent && !state.handover) {
+				// A handed-over turn keeps the call for the process that takes the turn back, and so does
+				// an armed one whose link is closing: its frame is kept, and the close hands it over.
+				if (!sent && !state.handover && !(state.armed !== undefined && state.frames?.kept)) {
 					state.calls.delete(toolCallId);
 					return Promise.resolve(hostFailure(LINK_CLOSED));
 				}
