@@ -3224,10 +3224,11 @@ describe("refresh tokens bound to a client's key with DPoP", () => {
 				.status,
 		).toBe(200);
 		let key = await proofKey();
+		let redemptionProof = await proof(key, harness.clock.now);
 		let redeemed = await harness.handle(
 			"/oauth/token",
 			form({ grant_type: DEVICE, client_id: clientId, device_code: started.device_code }, {
-				dpop: await proof(key, harness.clock.now),
+				dpop: redemptionProof,
 			}),
 		);
 		expect(redeemed.status).toBe(200);
@@ -3258,6 +3259,40 @@ describe("refresh tokens bound to a client's key with DPoP", () => {
 			}),
 		);
 		expect(bound.status).toBe(200);
+		let latest = ((await bound.json()) as { refresh_token: string }).refresh_token;
+
+		// The device code sent again with the proof that redeemed it is refused as a reused proof, and
+		// changes nothing: the grant stands.
+		let replayed = await harness.handle(
+			"/oauth/token",
+			form({ grant_type: DEVICE, client_id: clientId, device_code: started.device_code }, {
+				dpop: redemptionProof,
+			}),
+		);
+		expect(await replayed.json()).toMatchObject({ error: "invalid_dpop_proof" });
+		let still = await harness.handle(
+			"/oauth/token",
+			form({ grant_type: "refresh_token", client_id: clientId, refresh_token: latest }, {
+				dpop: await proof(key, harness.clock.now),
+			}),
+		);
+		expect(still.status).toBe(200);
+		// With a new proof, a second redemption still ends the grant, as a reused code does.
+		let reused = await harness.handle(
+			"/oauth/token",
+			form({ grant_type: DEVICE, client_id: clientId, device_code: started.device_code }, {
+				dpop: await proof(key, harness.clock.now),
+			}),
+		);
+		expect(await reused.json()).toMatchObject({ error: "invalid_grant" });
+		let after = ((await still.json()) as { refresh_token: string }).refresh_token;
+		let ended = await harness.handle(
+			"/oauth/token",
+			form({ grant_type: "refresh_token", client_id: clientId, refresh_token: after }, {
+				dpop: await proof(key, harness.clock.now),
+			}),
+		);
+		expect(await ended.json()).toMatchObject({ error: "invalid_grant" });
 	});
 
 	it("binds Ed25519 keys under either algorithm name", async () => {
