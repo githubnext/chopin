@@ -321,6 +321,42 @@ test("signing out everywhere signs nobody out when another tab has signed this b
 	});
 });
 
+test("a try that waited while Chopin restarted and then found another account says the earlier try may have signed them out", async ({ baseURL, page }) => {
+	let handle = person();
+	let other = person();
+	await authenticate(page, handle, baseURL!);
+	await open(page, "/runners");
+	await expect(page.getByRole("heading", { name: "Runners", level: 1 })).toBeFocused();
+	await page.getByRole("complementary", { name: "Projects" }).getByRole("button", { name: handle })
+		.click();
+	await page.getByRole("menuitem", { name: "Sign out everywhere…" }).click();
+	let dialog = page.getByRole("dialog", { name: "Sign out everywhere?" });
+	// The first try is answered 503, as by a server that may have written before it failed; while
+	// the browser waits, another tab signs it in as someone else.
+	let refused = 0;
+	await page.route(
+		url => url.pathname === "/auth/logout" && url.searchParams.has("everywhere"),
+		async route => {
+			if (refused++ === 0) {
+				await authenticate(await page.context().newPage(), other, baseURL!);
+				await route.fulfill({
+					status: 503,
+					headers: { "retry-after": "1", "content-type": "application/json" },
+					body: JSON.stringify({ error: "storage is unavailable" }),
+				});
+			} else await route.continue();
+		},
+	);
+	await dialog.getByRole("button", { name: "Sign out everywhere" }).click();
+	await expect(dialog.getByRole("alert")).toHaveText(
+		`This browser is signed in to another account now, so this try signed nobody out. An earlier try may already have signed @${handle} out everywhere: to be sure, sign in as @${handle}, then choose Sign out everywhere again.`,
+	);
+	expect(refused).toBe(2);
+	expect(await (await page.request.get("/api/session")).json()).toMatchObject({
+		user: { login: other },
+	});
+});
+
 test("Connected apps shows an app connected while it's open, within a minute", async ({ baseURL, browser, page }) => {
 	let handle = person();
 	await authenticate(page, handle, baseURL!);

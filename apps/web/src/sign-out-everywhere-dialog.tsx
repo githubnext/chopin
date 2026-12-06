@@ -13,8 +13,15 @@ export type SignOutEverywhere = (options: {
 	onWait: (milliseconds: number) => void;
 }) => Promise<void>;
 
-/** What went wrong, in words, and whether the try may have reached Chopin and signed out anyway. */
-export function everywhereFailure(reason: unknown): { message: string; reached: boolean } {
+/**
+ * What went wrong, in words, and whether the try may have reached Chopin and signed out anyway.
+ * `earlier` is a try before this one that may have reached Chopin (a wait while it restarted, a
+ * failure that got no answer): what this try's answer says is only of this try.
+ */
+export function everywhereFailure(
+	reason: unknown,
+	{ earlier = false, login }: { earlier?: boolean; login: string },
+): { message: string; reached: boolean } {
 	if (!(reason instanceof Api.ApiError)) {
 		return {
 			message:
@@ -31,8 +38,9 @@ export function everywhereFailure(reason: unknown): { message: string; reached: 
 	}
 	if (reason.status === 409) {
 		return {
-			message:
-				"This browser is signed in to another account now, so Chopin didn't sign anyone out. Reload the page to see which account it is.",
+			message: earlier
+				? `This browser is signed in to another account now, so this try signed nobody out. An earlier try may already have signed @${login} out everywhere: to be sure, sign in as @${login}, then choose Sign out everywhere again.`
+				: "This browser is signed in to another account now, so Chopin didn't sign anyone out. Reload the page to see which account it is.",
 			reached: false,
 		};
 	}
@@ -102,10 +110,18 @@ export function SignOutEverywhereDialog(
 		setRunning(true);
 		setError(undefined);
 		setWaiting(undefined);
+		// A wait means a server answered 503, which may have come after it wrote (`Api.logout`).
+		let waited = false;
 		try {
-			await signOut({ retried: reached.current, onWait: setWaiting });
+			await signOut({
+				retried: reached.current,
+				onWait: milliseconds => {
+					waited = true;
+					setWaiting(milliseconds);
+				},
+			});
 		} catch (reason) {
-			let failure = everywhereFailure(reason);
+			let failure = everywhereFailure(reason, { earlier: reached.current || waited, login });
 			reached.current ||= failure.reached;
 			let status = reason instanceof Api.ApiError ? reason.status : undefined;
 			setError({
