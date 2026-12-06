@@ -68,6 +68,28 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 			}
 		});
 
+		test("without a time, judges a credential's expiry on the store's own clock as it reads it", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { credential, machineId, channelId, tokenHash } = await paired(storage);
+				// The store's clock: the database's, or this process's where storage is kept in it.
+				let now = (await storage.now?.() ?? new Date()).getTime();
+				let live = credential(new Date(now + 60_000));
+				let ended = credential(new Date(now - 1_000));
+				await storage.plannerCredentials.put(live);
+				await storage.plannerCredentials.put(ended);
+				expect(await storage.plannerCredentials.find(live.digest)).toEqual(live);
+				expect(await storage.plannerCredentials.find(ended.digest)).toBeUndefined();
+				expect((await storage.plannerCredentials.standing(live.digest, tokenHash))?.credential)
+					.toEqual(live);
+				expect(await storage.plannerCredentials.standing(ended.digest, tokenHash))
+					.toBeUndefined();
+				expect(await storage.plannerCredentials.forDocument(machineId, channelId)).toEqual([live]);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("reads a credential with its machine's token and its document's archive and reset, together", async () => {
 			let storage = await openedStorage(factory);
 			try {
