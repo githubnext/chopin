@@ -11,6 +11,7 @@ import { GitHubReferences } from "../github/references";
 import { Router } from "../http/router";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { registerChannelRoutes } from "./routes";
+import * as WebApi from "../../../web/src/api";
 import { DocumentDeletion } from "./deletion";
 import { testLease } from "../storage/contract-support";
 
@@ -473,6 +474,40 @@ describe("channel routes", () => {
 		// Both fields may be left out: Chopin names it, on the pool's default OS.
 		let defaults = await sent("{}");
 		expect(defaults![0]).toBe(201);
+	});
+
+	it("takes every body the web app sends to make a document, the only caller of this route", async () => {
+		// Chopin's MCP create_document and orchestrate, and the agents that call them, make documents in
+		// storage; this route's one caller is the web app's createChannel, as it sends its requests.
+		let { router, storage, cookie } = await setup();
+		let fetched = globalThis.fetch;
+		let sent: unknown[] = [];
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			sent.push(JSON.parse(String(init?.body)));
+			let headers = new Headers(init?.headers);
+			headers.set("origin", "https://chopin.test");
+			return (await router.handle(request(String(input), cookie, { ...init, headers })))!;
+		}) as typeof fetch;
+		try {
+			for (
+				let [title, os] of [
+					[undefined, undefined],
+					["Desktop app", undefined],
+					[undefined, "windows"],
+					["Server app", "linux"],
+				] as const
+			) {
+				let made = await WebApi.createChannel("octo-org", "score", title, os);
+				expect((await storage.channels.get(made.channel.id))?.id).toBe(made.channel.id);
+			}
+		} finally {
+			globalThis.fetch = fetched;
+		}
+		// What it sent: the two fields this route takes, and nothing else.
+		expect(sent).toEqual([{}, { title: "Desktop app" }, { os: "windows" }, {
+			title: "Server app",
+			os: "linux",
+		}]);
 	});
 
 	it("exposes child parents without accepting them on top-level creation", async () => {
