@@ -106,6 +106,15 @@ test("setup names its steps in order, so a failure can say what is left, and alw
 	// It blocks NTLM sign-ins unasked, and has nothing that would put them back.
 	expect(SETUP_SCRIPT).toContain("\tBlock\n}\nfunction Block {");
 	expect(SETUP_SCRIPT).toContain("SmbShare\\Set-SmbClientConfiguration -BlockNTLM $true -Force");
+	// It leaves the setting as it is only where Windows says, as a boolean, that it refuses them
+	// already, and the Projected File System only where its feature is Enabled: a read that fails
+	// stops setup, and anything else is turned on.
+	expect(SETUP_SCRIPT).toContain(
+		"if ($c.BlockNTLM -is [bool] -and $c.BlockNTLM) { Say 'ntlm-was-blocked' } else {",
+	);
+	expect(SETUP_SCRIPT).toContain(
+		"if ((Dism\\Get-WindowsOptionalFeature -Online -FeatureName Client-ProjFS).State -eq 'Enabled') { Say 'projfs-on' } else {",
+	);
 	expect(SETUP_SCRIPT).not.toMatch(
 		/-BlockNTLM \$false|Reset-SmbClientConfiguration|BlockNTLMServerExceptionList/,
 	);
