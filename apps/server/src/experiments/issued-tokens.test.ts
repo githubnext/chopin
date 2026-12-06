@@ -234,3 +234,18 @@ test("a machine whose token was replaced has every token it asked for with anoth
 	await Bun.sleep(10);
 	expect(revoked.sort()).toEqual(["ghs_late", "ghs_other"]);
 });
+
+test("a watch notes an end that would revoke a token for what it watches, revokes nothing, and notes nothing once stopped", async () => {
+	let { tokens, revoked } = registry();
+	let run = tokens.watch({ machineId: "M_1", run: "A", user: "bob" });
+	let other = tokens.watch({ machineId: "M_1", run: "B", user: "alice" });
+	tokens.endedOn("A", "M_2");
+	expect([run.ended(), other.ended()]).toEqual([false, false]);
+	tokens.endedOn("A", "M_1");
+	expect([run.ended(), other.ended()]).toEqual([true, false]);
+	other.stop();
+	tokens.userEnded("alice");
+	expect(other.ended()).toBe(false);
+	await Bun.sleep(10);
+	expect(revoked).toEqual([]);
+});

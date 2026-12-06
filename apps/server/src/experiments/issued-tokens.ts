@@ -36,6 +36,9 @@ export type IssuedToken = {
 	issuedAt?: number;
 };
 
+/** What a token is for, as the ends that revoke it name it: all of an issued token but itself. */
+export type TokenFor = Omit<IssuedToken, "token" | "expiresAt">;
+
 export type IssuedTokens = ReturnType<typeof issuedTokens>;
 
 /**
@@ -63,6 +66,8 @@ export function issuedTokens(options: {
 	retryMs?: number;
 }) {
 	let held = new Map<string, IssuedToken>();
+	/** What tokens about to be handed out are for, each noting whether it ended meanwhile (`watch`). */
+	let watched = new Set<{ item: TokenFor; ended: boolean }>();
 	let retryMs = options.retryMs ?? RETRY_MS;
 	let prune = () => {
 		for (let [token, item] of held) if (item.expiresAt <= Date.now()) held.delete(token);
@@ -78,7 +83,8 @@ export function issuedTokens(options: {
 			}
 		}
 	};
-	let revokeAll = (which: (item: IssuedToken) => boolean) => {
+	let revokeAll = (which: (item: TokenFor) => boolean) => {
+		for (let watch of watched) if (which(watch.item)) watch.ended = true;
 		for (let item of held.values()) if (which(item)) void revoking(item);
 	};
 	let ended = (run: string) => revokeAll(item => item.run === run);
@@ -118,6 +124,22 @@ export function issuedTokens(options: {
 		 */
 		kept(token: string): boolean {
 			return held.has(token);
+		},
+		/**
+		 * Watches what a token about to be handed out is for, from now until `stop`: an end that would
+		 * revoke a token kept for it marks it `ended`, and revokes nothing. Asked with nothing awaited
+		 * between the answer and handing the token out, it covers every end this process hears from
+		 * the call on.
+		 */
+		watch(item: TokenFor): { ended(): boolean; stop(): void } {
+			let watch = { item, ended: false };
+			watched.add(watch);
+			return {
+				ended: () => watch.ended,
+				stop: () => {
+					watched.delete(watch);
+				},
+			};
 		},
 		/** Revokes one token now, as one minted for a run that ended meanwhile. */
 		revoke(token: string) {
