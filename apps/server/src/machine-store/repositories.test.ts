@@ -238,39 +238,65 @@ describe("repository database logins", () => {
 			.toBe(true);
 	});
 
-	test("leave a run's login alone when a refused ask finds it renewed after its own renewal", async () => {
-		let { storage, server, stores, paired, launch, now, lease } = await setup();
+	test("end a run's renewed login when its last check fails, and hand nothing out", async () => {
+		let { storage, server, stores, paired, launch, now } = await setup();
 		let laptop = await paired("doc-1");
 		let slot = { kind: "run" as const, documentId: "doc-1", runId: "run-1" };
 		let first = await stores.open(launch(laptop.id, "repo-a", slot));
-		// The run is there as the ask starts; by its last check another Chopin process has renewed
-		// the login after this ask did, and the run has left.
+		// The ask renews the login, and its last check can't say where the run is.
 		let checks = 0;
-		let moving = {
+		let unsure = {
 			...launch(laptop.id, "repo-a", slot),
 			current: async () => {
 				if (checks++ === 0) return true;
-				let kept = (await storage.repositoryLogins.get(first.login))!;
-				expect(
-					await storage.repositoryLogins.put(
-						lease,
-						{ ...kept, revision: kept.revision + 1 },
-						kept.revision,
-					),
-				).toBe(true);
-				return false;
+				throw new Error("storage didn't answer");
 			},
 		};
-		await expect(stores.open(moving)).rejects.toThrow(
-			"Chopin no longer runs this launch on this machine",
-		);
+		await expect(stores.open(unsure)).rejects.toThrow("storage didn't answer");
 		expect(checks).toBe(2);
+		expect(await storage.repositoryLogins.bySlot("run:run-1")).toBeUndefined();
 		expect(server.admits(first.login, first.password, repositoryStoreName("repo-a"), now()))
-			.toBe(true);
-		let again = await stores.open(launch(laptop.id, "repo-a", slot));
-		expect(again.login).toBe(first.login);
-		expect(again.password).toBe(first.password);
+			.toBe(false);
 	});
+
+	for (let last of ["refuses", "fails"] as const) {
+		test(`leave a run's login alone when an ask whose last check ${last} finds it renewed after its own renewal`, async () => {
+			let { storage, server, stores, paired, launch, now, lease } = await setup();
+			let laptop = await paired("doc-1");
+			let slot = { kind: "run" as const, documentId: "doc-1", runId: "run-1" };
+			let first = await stores.open(launch(laptop.id, "repo-a", slot));
+			// The run is there as the ask starts; by its last check another Chopin process has renewed
+			// the login after this ask did.
+			let checks = 0;
+			let moving = {
+				...launch(laptop.id, "repo-a", slot),
+				current: async () => {
+					if (checks++ === 0) return true;
+					let kept = (await storage.repositoryLogins.get(first.login))!;
+					expect(
+						await storage.repositoryLogins.put(
+							lease,
+							{ ...kept, revision: kept.revision + 1 },
+							kept.revision,
+						),
+					).toBe(true);
+					if (last === "fails") throw new Error("storage didn't answer");
+					return false;
+				},
+			};
+			await expect(stores.open(moving)).rejects.toThrow(
+				last === "fails"
+					? "storage didn't answer"
+					: "Chopin no longer runs this launch on this machine",
+			);
+			expect(checks).toBe(2);
+			expect(server.admits(first.login, first.password, repositoryStoreName("repo-a"), now()))
+				.toBe(true);
+			let again = await stores.open(launch(laptop.id, "repo-a", slot));
+			expect(again.login).toBe(first.login);
+			expect(again.password).toBe(first.password);
+		});
+	}
 
 	test("drop a login's role once its deadline passed, and give it back unchanged to its launch asking again", async () => {
 		let { server, stores, paired, launch, advance, now } = await setup();

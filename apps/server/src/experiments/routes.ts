@@ -4300,11 +4300,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			machineId: machine.id,
 			repositoryId: channel.repositoryId,
 			slot: { kind: "run", documentId: live.documentId, runId: live.runId },
-			// The same check again, as the login of another machine would end: the run may have moved
-			// there since this ask was let in.
+			// The same check again, as the login of another machine would end and as this one's is handed
+			// out: the run may have moved since this ask was let in. The machine's token is read first and
+			// the run's own record last, so nothing read after it can let a moved or ended run's ask through.
 			current: async () => {
+				if (
+					!sameToken(
+						await machineRefusal(() => auth.machines.current(machine.id)),
+						machine.tokenHash,
+					)
+				) fail("machine-revoked");
 				try {
-					let now = await liveRun(mcpSources, machine, asked.run, "repository-login");
+					let now = await liveRun(mcpSources, machine, asked.run, "repository-login", live.userId);
 					return now.runId === live.runId && now.documentId === live.documentId;
 				} catch (error) {
 					if (error instanceof ExperimentError) return false;
@@ -4340,6 +4347,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await auth.machines.seen(machine);
 		return machineStoreAnswer(async () => {
 			let opened = await stores.open(launch);
+			if (launch.slot.kind === "run") {
+				// Its last check read the machine's token, then the run (`current`): nothing more is read
+				// before it is handed out, here or as `route` answers.
+				askedAs.delete(request);
+				return json(opened);
+			}
 			// Its machine's token replaced while it was made, the login ends, as that token's
 			// issuers ended the others (`launchIssuers`).
 			if (

@@ -441,25 +441,35 @@ export async function mintMcpToken(
  * whoever started it, on their own machine or a teammate's. Throws otherwise. Chopin has the run on
  * `machine` only while the run's own record names it now: neither the connection that was handed
  * the credential nor a document's runner lease places a run there.
+ *
+ * Given `starter`, whom an earlier check found the run acts for, the machine's gate is asked first
+ * and the run's own record read last: a run that moves or ends while the machine is read is refused.
  */
 export async function liveRun(
 	sources: Pick<McpTokenSources, "runCredential" | "run" | "machineMay">,
 	machine: { id: string },
 	credential: string,
 	purpose: CredentialPurpose,
+	starter?: string,
 ): Promise<{ runId: string; documentId: string; userId: string }> {
 	let named = sources.runCredential(credential);
 	if (!named || (named.machineId !== undefined && named.machineId !== machine.id)) {
 		fail("credential-invalid", "That run credential isn't one Chopin gave this machine.");
 	}
+	if (
+		starter !== undefined
+		&& !await sources.machineMay(machine.id, purpose, named.documentId, starter)
+	) fail("run-unknown", "Chopin has no such run on this machine now.");
 	let run = await sources.run(named.runId, named.documentId);
 	if (
 		!run || run.machineId !== machine.id
 		|| (run.documentId !== undefined && run.documentId !== named.documentId)
+		|| (starter !== undefined && run.starter !== starter)
 	) fail("run-unknown", "Chopin has no such run on this machine now.");
-	if (!await sources.machineMay(machine.id, purpose, named.documentId, run.starter)) {
-		fail("run-unknown", "Chopin has no such run on this machine now.");
-	}
+	if (
+		starter === undefined
+		&& !await sources.machineMay(machine.id, purpose, named.documentId, run.starter)
+	) fail("run-unknown", "Chopin has no such run on this machine now.");
 	return { runId: named.runId, documentId: named.documentId, userId: run.starter };
 }
 
