@@ -4508,16 +4508,17 @@ describe("refresh tokens presented to GitHub, across processes", () => {
 		}
 	});
 
-	it("stay owed while GitHub answers a revocation 422 and still knows the token, and go once it doesn't", async () => {
+	it("stay owed while GitHub answers a revocation 422 and still knows the token, and go once GitHub revokes it", async () => {
 		let storage = new MemoryStorage();
 		let now = new Date("2026-08-13T12:00:00.000Z");
 		let clock = () => now;
 		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
 		let known = true;
+		let deleting = 422;
 		let client = new GitHubClient({
 			fetch: (async (_: string | URL | Request, init?: RequestInit) => {
 				// Validation failed, or the endpoint has been spammed: nothing said of the token.
-				if (init?.method === "DELETE") return new Response(null, { status: 422 });
+				if (init?.method === "DELETE") return new Response(null, { status: deleting });
 				return known
 					? Response.json({ token: "ghu_laptop", user: { login: "mona" } })
 					: new Response(null, { status: 404 });
@@ -4541,8 +4542,8 @@ describe("refresh tokens presented to GitHub, across processes", () => {
 			await sessions.revocations();
 			expect(await sessions.revokeOwed()).toBe(0);
 			expect((await storage.revocationsOwed.count()).count).toBe(1);
-			// GitHub's check no longer knows the token: the next pass takes it as revoked.
-			known = false;
+			// GitHub revokes it: the next pass is done with it.
+			deleting = 204;
 			now = new Date(now.getTime() + 2 * 60 * 60_000);
 			expect(await sessions.revokeOwed()).toBe(1);
 			expect((await storage.revocationsOwed.count()).count).toBe(0);
@@ -4550,6 +4551,47 @@ describe("refresh tokens presented to GitHub, across processes", () => {
 			paused.mockRestore();
 			warned.mockRestore();
 		}
+	});
+
+	it("stay owed where GitHub no longer knows an access token that ran out as it was revoked, and are revoked by the refresh token", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let asked: string[] = [];
+		let revoked: string[] = [];
+		let lease = (await storage.leases.acquire("writer", "only", 60_000))!;
+		let sessions = new Sessions(storage, true, clock, {
+			persistence,
+			lease: () => lease,
+			refresh: async refreshToken => {
+				asked.push(refreshToken);
+				return github.refresh(refreshToken);
+			},
+			revokeToken: async token => {
+				// The token runs out as GitHub is asked: GitHub no longer knows it, though its grant's
+				// refresh token still works.
+				if (token === "ghu_laptop") {
+					now = new Date(now.getTime() + 2 * 60_000);
+					return "unknown";
+				}
+				revoked.push(token);
+				return "revoked";
+			},
+		});
+		let issued = await sessions.issue("U_test", github.grant("laptop"));
+		let cookie = issued.cookie.split(";", 1)[0]!;
+		let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+		// Signed out a minute before its access token runs out.
+		now = new Date(now.getTime() + grant.accessExpiresIn * 1_000 - 60_000);
+		expect(await sessions.revoke(request)).toBe(issued.id);
+		await sessions.revocations();
+		expect((await storage.revocationsOwed.count()).count).toBe(1);
+		// A pass revokes it by its refresh token: what that gives is revoked.
+		expect(await sessions.revokeOwed()).toBe(1);
+		expect([asked, revoked]).toEqual([["ghr_laptop"], ["ghu_rotated_1"]]);
+		expect((await storage.revocationsOwed.count()).count).toBe(0);
 	});
 
 	it("act on no owed revocation as a pass read it, once a grant was kept in its place since", async () => {
