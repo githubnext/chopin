@@ -376,15 +376,16 @@ export class PlannerDisconnectedError extends Error {
 }
 
 /**
- * The link closed for good under a running turn, as when its machine's connector restarts: its
- * session isn't kept for the client, so what it had open went with it. Chat ends the turn as
+ * The link closed for good under a running turn, as when its machine's connector restarts, or
+ * was gone as a turn would start there: its session isn't kept for the client, so what it had open
+ * went with it. Chat ends the turn as
  * dropped, as for `PlannerDisconnectedError`, and its words stay Chopin's own, so a job it cut keeps
  * them as its reason.
  */
 export class PlannerLinkClosedError extends ChopinTurnError {
 	readonly disconnected = true as const;
-	constructor() {
-		super("The machine disconnected during the turn.");
+	constructor(message = "The machine disconnected during the turn.") {
+		super(message);
 	}
 }
 

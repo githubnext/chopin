@@ -1,4 +1,5 @@
 import { attachedLink, remotePlanner } from "./registry";
+import { PlannerLinkClosedError } from "./link";
 
 import type { HarnessV1, HarnessV1Session, HarnessV1StartOptions } from "@ai-sdk/harness";
 import type { AgentLink } from "./link";
@@ -18,7 +19,8 @@ export function attachedTarget(sessionId: string): RemoteTarget {
 		);
 	}
 	let link = attachedLink(planner.channelId);
-	if (!link) throw new Error("No machine is connected to this document.");
+	// Its machine's link closed before the turn could start there, as a turn's does under it.
+	if (!link) throw new PlannerLinkClosedError("No machine is connected to this document.");
 	return { link, planner };
 }
 
