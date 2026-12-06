@@ -468,14 +468,11 @@ describe("the GitHub App's webhook", () => {
 		taking.resolve();
 		await Bun.sleep(10);
 		expect(await storage.githubRefusals.refusedAt("U_alice")).toEqual(now);
-		// Taken; its sign-ins' end is slow.
-		expect(await post()).toEqual({
-			status: 503,
-			body: { error: "the refusal is recorded, and its sign-ins are still ending" },
-		});
-		ending.resolve();
+		// Taken, and its sign-ins gone from storage and this process, though telling of their end is
+		// slow: a redelivery confirms it.
 		expect(await post()).toEqual({ status: 200, body: { result: "already handled" } });
 		expect(sessions.signedIn("U_alice")).toBe(false);
+		ending.resolve();
 	});
 
 	it("takes a delivery once: redelivered after they signed in again, it ends nothing", async () => {
@@ -519,7 +516,7 @@ describe("the GitHub App's webhook", () => {
 		expect(revoked).toEqual([]);
 	});
 
-	it("takes nothing where a sign-in of theirs begins or is refreshed between GitHub's answer and the take", async () => {
+	it("refuses nothing where a sign-in of theirs begins or is refreshed between GitHub's answer and the take, and holds a refreshed one pending", async () => {
 		let { storage, github, signIn, deliver, advance, auth, ended } = setup();
 		let first = await signIn("alice");
 		github.revoke("alice");
@@ -532,11 +529,12 @@ describe("the GitHub App's webhook", () => {
 			return take(...taking);
 		};
 		let response = await deliver("github_app_authorization", revocation("alice"));
-		expect(response.status).toBe(503);
+		// Signed in after GitHub was asked: nothing is taken, refused or held.
+		expect([response.status, await response.json()]).toEqual([202, { result: "stale" }]);
 		expect(await storage.githubRefusals.revocation(DELIVERY)).toBeUndefined();
 		expect(again).toBeDefined();
 		expect(auth.sessions.signedIn("U_alice")).toBe(true);
-		expect(await storage.githubRefusals.refusedAt("U_alice")).toBeUndefined();
+		expect(await storage.githubRefusals.status("U_alice")).toEqual({});
 		expect(ended).toEqual([]);
 
 		// Refreshed instead: its stored revision moves on before the take.
@@ -553,9 +551,13 @@ describe("the GitHub App's webhook", () => {
 			return otherTake(...taking);
 		};
 		let refreshed = await other.deliver("github_app_authorization", revocation("alice"));
-		expect(refreshed.status).toBe(503);
+		// GitHub's no said nothing of the refreshed sign-in: held pending, nothing refused.
+		expect([refreshed.status, await refreshed.json()]).toEqual([202, { result: "pending" }]);
 		expect(await other.storage.githubRefusals.revocation(DELIVERY)).toBeUndefined();
 		expect(await other.storage.githubRefusals.refusedAt("U_alice")).toBeUndefined();
+		expect((await other.storage.githubRefusals.pending("U_alice"))?.cause).toBe(
+			"webhook-unconfirmed",
+		);
 		expect(first).toBeDefined();
 	});
 
@@ -670,10 +672,12 @@ describe("the GitHub App's webhook", () => {
 		let again = await signIn("alice");
 		answer.resolve();
 		// Her sign-ins changed while GitHub was asked: its no says nothing of them, and nothing is
-		// taken. Redelivered, the delivery finds her new token taken.
+		// taken or held, as she signed in after it was asked. Redelivered, the delivery finds her new
+		// token taken.
 		let response = await delivered;
-		expect(response.status).toBe(503);
+		expect([response.status, await response.json()]).toEqual([202, { result: "stale" }]);
 		expect(await storage.githubRefusals.revocation(DELIVERY)).toBeUndefined();
+		expect(await storage.githubRefusals.pending("U_alice")).toBeUndefined();
 		let redelivered = await deliver("github_app_authorization", revocation("alice"));
 		expect(await redelivered.json()).toEqual({ result: "stale" });
 		expect(again).toBeDefined();
@@ -682,19 +686,40 @@ describe("the GitHub App's webhook", () => {
 		expect(ended).toEqual([]);
 	});
 
-	it("answers 503 and takes nothing while GitHub can't say whether it takes their token", async () => {
+	it("holds the person pending while GitHub can't say whether it takes their token, and refuses them once it can", async () => {
 		let { storage, github, signIn, deliver, auth } = setup();
 		await signIn("alice");
 		github.revoke("alice");
 		github.down = true;
 		let response = await deliver("github_app_authorization", revocation("alice"));
-		expect(response.status).toBe(503);
-		expect(response.headers.get("retry-after")).toBe("1");
+		// Taken, not confirmed: nothing new is minted on their word, and what runs goes on.
+		expect([response.status, await response.json()]).toEqual([202, { result: "pending" }]);
 		expect(await storage.githubRefusals.revocation(DELIVERY)).toBeUndefined();
+		expect(await storage.githubRefusals.status("U_alice")).toMatchObject({
+			pending: { cause: "webhook-unconfirmed" },
+		});
 		expect(auth.sessions.signedIn("U_alice")).toBe(true);
+		// A redelivery once GitHub answers confirms it.
 		github.down = false;
 		expect(await (await deliver("github_app_authorization", revocation("alice"))).json())
 			.toEqual({ result: "refused" });
+		expect(await storage.githubRefusals.pending("U_alice")).toBeUndefined();
+		expect(auth.sessions.signedIn("U_alice")).toBe(false);
+	});
+
+	it("leaves a pending revocation GitHub never redelivers to the writer's pending sweep, which refuses the person once GitHub says", async () => {
+		let { storage, github, signIn, deliver, auth, ended } = setup();
+		await signIn("alice");
+		github.revoke("alice");
+		github.down = true;
+		expect((await deliver("github_app_authorization", revocation("alice"))).status).toBe(202);
+		github.down = false;
+		await auth.sessions.settlePending();
+		expect(await storage.githubRefusals.refusedAt("U_alice")).toBeDefined();
+		expect(await storage.githubRefusals.pending("U_alice")).toBeUndefined();
+		await auth.sessions.refusalEnds();
+		expect(auth.sessions.signedIn("U_alice")).toBe(false);
+		expect(ended.map(end => end.because)).toEqual(["refused"]);
 	});
 
 	it("answers and ignores other events, other actions and people it doesn't know", async () => {

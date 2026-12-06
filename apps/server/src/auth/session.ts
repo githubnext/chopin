@@ -68,6 +68,8 @@ const UNSURE = {
 	"storage-unanswered": "storage didn't say in time",
 	"github-unanswered": "GitHub didn't say in time whether their authorization stands",
 	"refresh-under-way": "a refresh of theirs is under way",
+	"webhook-unconfirmed":
+		"GitHub's webhook said they revoked the App, which GitHub couldn't confirm yet",
 } as const;
 type UnsureCause = keyof typeof UNSURE;
 
@@ -1626,6 +1628,18 @@ export class Sessions {
 	async #pend(userId: string, askedAt: Date, cause: string): Promise<void> {
 		if (this.#options.writer?.() === false) return;
 		await this.#storage.githubRefusals.pend(userId, askedAt, cause, this.#fence());
+	}
+
+	/**
+	 * GitHub's App webhook said `userId` revoked the App, which GitHub couldn't confirm from what
+	 * Chopin asked it at `askedAt`: recorded as their pending refusal, as the writer, so nothing new
+	 * is minted on their word until the pending sweep (`settlePending`) has GitHub's answer. False,
+	 * recording nothing, past the writer lease; throws where storage can't record it.
+	 */
+	async revokedUnconfirmed(userId: string, askedAt: Date): Promise<boolean> {
+		if (this.#options.writer?.() === false) return false;
+		await this.#pend(userId, askedAt, "webhook-unconfirmed");
+		return true;
 	}
 
 	/** `GitHubRefusalStore.settle`, as the writer; said in the log where it can't be recorded. */
