@@ -2086,6 +2086,55 @@ test("a build whose machine comes back without it after a restart ends as stoppe
 	}
 });
 
+test("a running build whose connector starts again without it, as after a crash, ends as stopped responding a heartbeat's allowance after its machine connects again, not after the whole window", async () => {
+	let context = await setup();
+	let clock = clockFor(context);
+	try {
+		let { connection } = await running(context);
+		let after = async (ms: number) => {
+			await clock.advance(ms);
+			await context.implementations.sweep();
+			return context.plan.builds.at(-1)!;
+		};
+		expect(await after(5_000)).toMatchObject({ state: "running" });
+		// Its connector was killed and its service started it again: a new process registers the
+		// machine on a connection of its own, and has no build to renew. Its old connection still
+		// counts until it is heard of no more.
+		await reconnect(context, connection.machineToken);
+		expect(await after(50_000)).toMatchObject({ state: "running" });
+		expect(await after(10_000)).toMatchObject({
+			state: "failed",
+			error: "Your local agent stopped responding.",
+		});
+	} finally {
+		setSystemTime();
+		await Plan.close(context.plan);
+	}
+});
+
+test("a running build its connector renews on the machine's new connection carries on, however long its old one still counts", async () => {
+	let context = await setup();
+	let clock = clockFor(context);
+	try {
+		let { connection, built } = await running(context);
+		let second = await reconnect(context, connection.machineToken);
+		let hint = { id: built.id, documentId: context.plan.id };
+		for (let beat = 0; beat < 6; beat++) {
+			await clock.advance(30_000);
+			expect(await tool(context, second.token, "renew_implementation_build", hint))
+				.toEqual({ accepted: true });
+			await context.implementations.sweep();
+		}
+		expect(context.plan.builds.at(-1)).toMatchObject({
+			state: "running",
+			connectionId: second.connection.id,
+		});
+	} finally {
+		setSystemTime();
+		await Plan.close(context.plan);
+	}
+});
+
 test("a running build whose machine never comes back from a blip ends as disconnected once the window has passed", async () => {
 	let context = await setup({ resumeMs: 120_000 });
 	let clock = clockFor(context);

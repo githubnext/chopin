@@ -64,13 +64,13 @@ The starter can select **Stop** on the build at any time, including while it is 
 
 When a claimed build ends, Chopin releases the graph lock and unlocks the document. The following table summarizes each build outcome (where `LOGIN` is the starter's GitHub login):
 
-| Outcome                  | Meaning                                                                                           |
-| ------------------------ | ------------------------------------------------------------------------------------------------- |
-| **Built**                | All tasks completed and whole-graph verification passed.                                          |
-| **Stopped by @LOGIN**    | Stopped manually; existing commits and PRs stay intact.                                           |
-| **Blocked**              | Agent recorded a task blocker and ended its turn.                                                 |
-| **Build failed**         | Run errored or its pool VM stayed unreachable past `CHOPIN_BUILD_RESUME_MS` (default 10 minutes). |
-| **Returned for changes** | Agent called `request_revision` so the plan can be revised.                                       |
+| Outcome                  | Meaning                                                                                                                                                                                                        |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Built**                | All tasks completed and whole-graph verification passed.                                                                                                                                                       |
+| **Stopped by @LOGIN**    | Stopped manually; existing commits and PRs stay intact.                                                                                                                                                        |
+| **Blocked**              | Agent recorded a task blocker and ended its turn.                                                                                                                                                              |
+| **Build failed**         | Run errored, its pool VM stayed unreachable past `CHOPIN_BUILD_RESUME_MS` (default 10 minutes), or its VM's `chopin` connector started again without the build (it ends a minute after the VM connects again). |
+| **Returned for changes** | Agent called `request_revision` so the plan can be revised.                                                                                                                                                    |
 
 Build duration, Planner handoffs, and boundaries follow these rules:
 

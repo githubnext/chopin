@@ -499,6 +499,10 @@ export class Connections {
 		let opened = this.machine(machineId).map(value => this.#opened.get(value.id) ?? this.now());
 		return opened.length ? Math.min(...opened) : undefined;
 	}
+	/** When a live connection opened, as this process heard it. */
+	openedAt(id: string): number | undefined {
+		return this.#opened.get(id);
+	}
 	/** What a machine last said about itself while this server ran, connected or not. */
 	about(machineId: string): About | undefined {
 		return this.#about.get(machineId);
