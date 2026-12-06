@@ -140,7 +140,12 @@ import {
 import type { BaseKey, BaseWait, RepositoryName } from "./pool-bases";
 import { checkpointFingerprint, signBaseRecord, signWakeRecord } from "./snapshot-checkpoint";
 import { beginSnapshotAlias, canPublishAlias, finishSnapshotAlias } from "./snapshot-alias";
-import { readAliasCandidate, readAliasPreparation } from "../snapshot-store/checkpoint-head";
+import {
+	readAliasCandidate,
+	readAliasPreparation,
+	readRollbackCandidate,
+} from "../snapshot-store/checkpoint-head";
+import { finishRollback, requestRollback } from "./snapshot-rollback";
 import {
 	acknowledgeSnapshot,
 	markSnapshotLoss,
@@ -890,6 +895,9 @@ async function noFields(request: Request) {
 /** What a route that hands out a document's saved files says while snapshot images are off. */
 const SNAPSHOT_IMAGES_OFF = "Snapshot images are off on this Chopin: a document's saved files need "
 	+ "SNAPSHOT_IMAGES=on as well as SNAPSHOT_STORE_URL.";
+/** What a person's saved points routes say while snapshot images are off: theirs to ask for. */
+const SAVED_POINTS_OFF = "Snapshot images are off on this Chopin, so its Planners keep no saved "
+	+ "points. Ask its operator to set SNAPSHOT_IMAGES=on as well as SNAPSHOT_STORE_URL.";
 /** What a route that needs the snapshot store says while snapshots are off. */
 const SNAPSHOTS_OFF = "This Chopin has no snapshot store: SNAPSHOT_STORE_URL is unset, "
 	+ "or its server's log says why it couldn't use it.";
@@ -4315,6 +4323,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 								|| code === "attestation-required"
 						? 403
 						: code === "not-found" || code === "pool-disabled" || code === "attestation-disabled"
+								|| code === "snapshot-images-off"
 						? 404
 						: code === "pool-labels-invalid"
 						? 422
@@ -6340,6 +6349,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			...grant,
 			chain: wake.chain,
 			...(wake.turn === undefined ? {} : { turn: wake.turn }),
+			// The saved point the record names is restored and published as the generation after `head`.
+			...(wake.rollback ? { rollback: wake.rollback } : {}),
 			record: signWakeRecord(
 				images.signing,
 				{ document: channel.id, ...wake },
@@ -6451,6 +6462,92 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			postSnapshotNotices(channel.id, outcome.state);
 		}
 		return outcome?.result ?? "changed";
+	}
+
+	/**
+	 * A waking machine says it restored saved point `from`, the one its wake named, and published it
+	 * as `generation`, the next generation of the Planner's chain. Chopin reads the store's head and
+	 * records it only while `from` is still the saved point asked for, and only where the head holds
+	 * exactly its content and signed record, and answers `{ generation }`; the same report again, once
+	 * recorded, gets the same answer. A report of a restore a person has since replaced changes
+	 * nothing (`snapshot-rollback-changed`).
+	 */
+	route("POST", "/api/connector/snapshot-store/rollback", async request => {
+		let store = options.snapshotStore;
+		if (!store) fail("not-found", SNAPSHOTS_OFF);
+		compatible(request, auth.config.origin, recommended);
+		microvmsOnly(request, auth.config.origin, recommended);
+		let machine = await machineOf(request);
+		if (
+			!sameToken(await machineRefusal(() => auth.machines.current(machine.id)), machine.tokenHash)
+		) fail("machine-revoked");
+		if (!auth.config.snapshotImages) fail("not-found", SNAPSHOT_IMAGES_OFF);
+		let input = z.strictObject({
+			planner: z.string().min(1).max(1024),
+			from: z.number().int().positive(),
+			generation: z.number().int().positive(),
+		}).parse(await body(request));
+		let { channel } = await snapshotPlanner(machine, input.planner);
+		let view = await readSnapshotAliasState(channel.id, machine.id);
+		let state = view?.state;
+		if (!view || !state?.head || !view.machine || !sameToken(view.machine, machine.tokenHash)) {
+			return snapshotRollbackChanged();
+		}
+		if (!state.rollback) {
+			return state.head.generation === input.generation && state.head.aliasedFrom === input.from
+				? json({ generation: input.generation })
+				: snapshotRollbackChanged();
+		}
+		// The restore this machine was given, not one a person asked for since.
+		if (state.rollback.record.generation !== input.from) return snapshotRollbackChanged();
+		let read = await store.documentReader(channel.repositoryId, channel.id);
+		if (!read) return snapshotPending();
+		let candidate = await readRollbackCandidate(state.chain, {
+			source: {
+				...state.rollback.record,
+				...(state.baseContent ? { baseContent: state.baseContent } : {}),
+			},
+			head: state.head.generation,
+			generation: input.generation,
+		}, read);
+		let { issued } = await snapshotPlanner(machine, input.planner);
+		let outcome = await auth.storage.machines.editSnapshots(
+			options.lease(),
+			channel.id,
+			machine.id,
+			locked => {
+				if (
+					!locked.machine || !machineMayOf(locked.machine, channel.id)
+					|| !sameToken(locked.machine, machine.tokenHash)
+				) return { result: { result: "changed" as const, state: undefined } };
+				let decision = finishRollback(locked, channel.id, state, candidate, auth.clock().getTime());
+				return { ...decision, result: { result: decision.result, state: decision.state } };
+			},
+			{ credential: issued },
+		);
+		if (outcome?.result === "recorded" || outcome?.result === "skipped") {
+			postSnapshotNotices(channel.id, outcome.state);
+		}
+		if (outcome?.result === "recorded") return json({ generation: input.generation });
+		if (outcome?.result === "unreachable") return snapshotPending();
+		if (outcome?.result === "skipped") {
+			console.error(
+				`chopin: snapshot rollback not verified machine=${machine.id} document=${channel.id} generation=${input.generation}`,
+			);
+			return json({
+				error: "snapshot-rollback-unavailable",
+				message:
+					"Chopin couldn't verify the restored saved point in the snapshot store, so the Planner continues from its latest saved point.",
+			}, 409);
+		}
+		return snapshotRollbackChanged();
+	});
+	function snapshotRollbackChanged() {
+		return json({
+			error: "snapshot-rollback-changed",
+			message:
+				"The saved point to restore changed, or this machine no longer runs the Planner. Ask for the Planner's files again.",
+		}, 409);
 	}
 
 	route("POST", "/api/connector/snapshot-store/alias", async request => {
@@ -8257,6 +8354,108 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			false,
 		);
 		return json(await placement(session.user.id, channel));
+	});
+	/**
+	 * The saved points of a document's Planner: each generation its current chain recorded, oldest
+	 * first, when it was saved, the turn it was saved after, and the saved point it restored where it
+	 * was a restore; `latest` is the newest, and `restoring` the one a person asked to restore that the
+	 * Planner's next wake restores.
+	 */
+	route("GET", "/api/channels/:channelId/agent/saved-points", async (request, params) => {
+		let { channel } = await access(
+			await auth.sessions.authenticate(request),
+			params.channelId,
+			false,
+		);
+		if (!options.snapshotStore || !auth.config.snapshotImages) {
+			fail("snapshot-images-off", SAVED_POINTS_OFF);
+		}
+		let found = await auth.storage.machines.snapshotGenerations(channel.id);
+		if (!found) fail("not-found");
+		let restoring = await auth.storage.machines.editSnapshots(
+			options.lease(),
+			channel.id,
+			undefined,
+			view => ({
+				result: view.state?.chain === view.chain
+					? view.state.rollback?.record.generation
+					: undefined,
+			}),
+		);
+		return json({
+			savedPoints: found.generations.map(saved => ({
+				generation: saved.generation,
+				savedAt: new Date(saved.recordedAt).toISOString(),
+				turn: saved.turn,
+				...(saved.aliasedFrom === undefined ? {} : { restoredFrom: saved.aliasedFrom }),
+			})),
+			...(found.generations.length ? { latest: found.generations.at(-1)!.generation } : {}),
+			...(restoring === undefined ? {} : { restoring }),
+		});
+	});
+	/**
+	 * A writer restores a document's Planner to one of its saved points (`generation`, from
+	 * `GET .../agent/saved-points`). Its runner is let go the usual way, saving its latest files
+	 * first, so every later saved point stays too; the Planner's next wake, from a message or a build,
+	 * restores it and records it as the newest saved point. Nothing is leased for it. Answers `202`
+	 * with `{ restoring }`, or `200` with `{ latest }` where it is the latest saved point already (which
+	 * withdraws a restore that waited). Refused while the Planner is in a turn (`409 planner-busy`).
+	 */
+	route("POST", "/api/channels/:channelId/agent/rollback", async (request, params) => {
+		let { channel } = await access(
+			await auth.sessions.authenticate(request),
+			params.channelId,
+			true,
+		);
+		if (!options.snapshotStore || !auth.config.snapshotImages) {
+			fail("snapshot-images-off", SAVED_POINTS_OFF);
+		}
+		let { generation } = fit(
+			z.object({ generation: z.number().int().min(1) }).strict(),
+			await body(request),
+		);
+		if (options.attachments?.()?.busy(channel.id)) {
+			return json({
+				error: "planner-busy",
+				message:
+					"The Planner is in a turn. Wait for it to finish, or stop it, then restore the saved point.",
+			}, 409);
+		}
+		let found = await auth.storage.machines.snapshotGenerations(channel.id);
+		let target = found?.generations.find(saved => saved.generation === generation);
+		let unknown = () =>
+			json({
+				error: "saved-point-not-found",
+				message:
+					`This document's Planner has no saved point ${generation}. List them with GET /api/channels/${channel.id}/agent/saved-points.`,
+			}, 404);
+		if (!found || !target) return unknown();
+		let asked = await auth.storage.machines.editSnapshots(
+			options.lease(),
+			channel.id,
+			undefined,
+			view => requestRollback(view, found.chain, target),
+		);
+		if (asked === "current") return json({ latest: generation });
+		if (asked === "busy") {
+			let busy = json({
+				error: "saved-points-busy",
+				message:
+					"Chopin is settling this Planner's saved files: a lost machine's last save, or a cleanup of the snapshot store. Ask again shortly.",
+			}, 409);
+			busy.headers.set("retry-after", "30");
+			return busy;
+		}
+		if (asked !== "requested") return unknown();
+		// Its runner goes the usual way: its latest files saved first, then let go.
+		await connections.locked("pool", async () => {
+			for (let [runner, state] of Array.from(runnerStates ?? [])) {
+				if (runnerDocument(state) !== channel.id) continue;
+				await runnerEvent(runner, { type: "unused" });
+				await runnerEvent(runner, { type: "tick" });
+			}
+		});
+		return json({ restoring: generation }, 202);
 	});
 	/**
 	 * A writer sets the capability labels a document needs of a machine that takes a teammate's or

@@ -537,6 +537,59 @@ The following table lists what the snapshot store's routes answer, and the serve
 
   If the store has one newer generation that Chopin didn't accept, the restored files can become a new generation. The connector calls `POST /api/connector/snapshot-store/alias` with `action: "begin"` before publishing and `action: "finish"` after. Chopin checks the saved files' references and signature against the original record before accepting the result. It keeps the original signer.
 
+  A Planner's saved points can be listed and restored through two routes, for clients of Chopin's API. Anyone who can read the document can list them; restoring one needs write access. While snapshot images are off, both routes answer `404 snapshot-images-off`.
+
+  To list a document's saved points, run:
+
+  ```bash
+  curl --fail-with-body -sS https://CHOPIN_HOST/api/channels/DOCUMENT_ID/agent/saved-points \
+    -H "Cookie: $CHOPIN_COOKIE"
+  ```
+
+  The answer lists them oldest first, under `savedPoints`, such as:
+
+  <!-- dprint-ignore -->
+  ```json
+  {
+    "savedPoints": [
+      { "generation": 1, "savedAt": "2026-12-06T10:01:12.000Z", "turn": "TURN_ID" },
+      { "generation": 2, "savedAt": "2026-12-06T10:20:40.000Z", "turn": "TURN_ID" },
+      { "generation": 3, "savedAt": "2026-12-06T10:31:05.000Z", "turn": "TURN_ID", "restoredFrom": 1 }
+    ],
+    "latest": 3
+  }
+  ```
+
+  Each saved point has its `generation`, when it was saved (`savedAt`), and the Planner turn it was saved after (`turn`). A saved point that was itself a restore names the one it restored (`restoredFrom`). `latest` names the newest, and `restoring` names a restore that waits for the Planner's next wake.
+
+  To restore one, a writer sends its generation:
+
+  ```bash
+  curl --fail-with-body -sS -X POST https://CHOPIN_HOST/api/channels/DOCUMENT_ID/agent/rollback \
+    -H "Cookie: $CHOPIN_COOKIE" -H "Origin: https://CHOPIN_HOST" \
+    -H "Content-Type: application/json" -d '{"generation": GENERATION}'
+  ```
+
+  Replace the following:
+
+  - `CHOPIN_HOST`: your server's host name. The `Origin` header must be Chopin's own address.
+  - `DOCUMENT_ID`: the document's ID.
+  - `GENERATION`: a saved point's `generation`.
+  - `CHOPIN_COOKIE`: a signed-in session cookie as `NAME=VALUE`, from the browser's cookies for `CHOPIN_HOST`: copy its name and value as the browser shows them, such as `__Host-chopin_session=VALUE` over HTTPS, `chopin_session=VALUE` over plain `http://`, or `chopin_session_PORT=VALUE` with `AUTH_MODE=local`, where `PORT` is its port. It signs in as you, so keep it as secret as a password.
+
+  With `--fail-with-body` (curl 7.76 or later), curl prints Chopin's refusal, which says what to change.
+
+  Chopin answers `202 {"restoring": GENERATION}`. It lets the Planner's runner go the usual way, so the runner saves its latest files first, and every later saved point stays. The Planner's next wake, from a message or a build, restores that saved point and records it as the newest. Asking for the latest saved point answers `200 {"latest": GENERATION}` and withdraws a restore that waited. Chopin refuses a restore in these cases:
+
+  - `409 planner-busy`: the Planner is in a turn. Wait for it to finish, or stop it.
+  - `404 saved-point-not-found`: the generation isn't a saved point of the Planner's current chain. List them again.
+  - `409 saved-points-busy`, with `Retry-After: 30`: a lost machine's last save or a cleanup is settling. Ask again after the wait.
+  - `404 snapshot-images-off`: snapshot images are off on this Chopin. Its operator sets `SNAPSHOT_IMAGES=on`.
+
+  Chat names the saved point restored and when it was saved.
+
+  The wake answer for a restore carries `rollback: { "head": N }`, where `N` is Chopin's newest generation, and its record names the saved point to restore. The connector restores it with `atomic snapshots host rollback`, which publishes it as generation `N + 1`, or `N + 2` over one save Chopin never accepted. The connector then calls `POST /api/connector/snapshot-store/rollback` with `planner`, the saved point it restored as `from`, and that `generation`. A report of a restore a writer has since replaced changes nothing (`409 snapshot-rollback-changed`). Chopin reads the store's head and records it only when it holds exactly the saved point's content and signed record. Otherwise Chat says the restore couldn't be verified, and the Planner continues from its latest saved point.
+
   If a machine disappears before confirming its last save, Chopin checks for that save with a separate read-only credential. If it can't reach the store, the next wake retries. While that check is pending, the route returns `503 snapshot-settlement-pending` and doesn't authorize a restore. If Azure refuses a storage credential, the route returns `503 snapshot-store-unavailable`.
 
   If you revoke a machine with `POST /api/pool/machines/MACHINE_ID/revoke`, where `MACHINE_ID` is the machine's ID, while snapshot images are on, Chopin blocks fresh grants for files it signed. Retiring a drained machine doesn't block its saved files. If Chopin can't find the pinned starting image, or if its signer is revoked, the Planner doesn't start. Chat explains how to reset it. A live chain keeps the starting image it was created with, even when the repository has a newer base.
