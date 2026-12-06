@@ -3933,7 +3933,8 @@ function cleanSessions(): void {
 		// needs. An archived document keeps its chain. A misconfiguration the startup check, or the last
 		// sweep, logged isn't logged again.
 		if (writerLease.held) {
-			// Data keys a rotated wrapping key wrapped move under today's, a batch each sweep.
+			// Data keys a rotated wrapping key wrapped move under today's, up to 500 each 5-minute pass:
+			// this runs every SESSION_CLEANUP_MS, unlike the hourly snapshot store sweep below.
 			await snapshotKeys?.rewrap(heldLease()).catch(err => {
 				console.error(
 					`chopin: could not rewrap snapshot keys: ${
