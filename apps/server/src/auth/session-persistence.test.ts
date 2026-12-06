@@ -3905,6 +3905,62 @@ describe("GitHub's refusals, ordered on the database's clock", () => {
 		expect(taking.signInAgain(browser(octo))).toBe(false);
 	});
 
+	it("keeps a sign-in sealed before the database's clock was used as sealed before, though it moves to a new origin and is refreshed, so a refusal since still keeps it out", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		// An earlier release sealed mona's sign-in on a clock two minutes ahead, saying nothing of it.
+		let seal = CredentialSealer.prototype.seal;
+		let sealing = spyOn(CredentialSealer.prototype, "seal").mockImplementation(
+			function(this: CredentialSealer, aad, value) {
+				let { clock: _clock, ...earlier } = value as Record<string, unknown>;
+				return seal.call(this, aad, earlier);
+			},
+		);
+		let issued: Awaited<ReturnType<Sessions["issue"]>>;
+		try {
+			issued = await new Sessions(storage, true, () => new Date(now.getTime() + 2 * 60_000), {
+				persistence,
+			}).issue("U_test", github.grant("mona"));
+		} finally {
+			sealing.mockRestore();
+		}
+		let request = new Request(`${persistence.origin}/api/session`, {
+			headers: { cookie: issued.cookie.split(";", 1)[0]! },
+		});
+		// This release, at a new origin, opens it for its browser, storing it again under that origin,
+		// and refreshes it, storing it again.
+		let moved = {
+			...persistence,
+			origin: "https://chopin.example.com",
+			previousOrigins: [persistence.origin],
+		};
+		let serving = new Sessions(storage, true, clock, {
+			persistence: moved,
+			refresh: github.refresh,
+		});
+		let held = (await serving.authenticate(request))!;
+		expect((await storage.sessions.get(issued.id, now))?.credentials?.revision).toBe(2);
+		await serving.use(held, async token => {
+			if (token === "ghu_mona") throw new GitHubError("Bad credentials", 401);
+			return token;
+		});
+		expect((await storage.sessions.get(issued.id, now))?.credentials?.revision).toBe(3);
+		// GitHub refused her a minute after that release's clock said she signed in, and a sign-in
+		// elsewhere lifted it.
+		now = new Date(now.getTime() + 60_000);
+		expect(await storage.githubRefusals.refuse("U_test", now, new Date(now.getTime() + 60_000)))
+			.toBe(true);
+		now = new Date(now.getTime() + 2 * 60_000);
+		await storage.githubRefusals.signedIn("U_test", now);
+		let next = new Sessions(storage, true, clock, { persistence: moved });
+		expect(await next.restoreSealed()).toBe(0);
+		expect(await next.authenticate(request)).toBeUndefined();
+		expect(next.signInAgain(request)).toBe(true);
+	});
+
 	it("records a refusal pending 24 hours by the database's clock, though this process's clock runs an hour ahead", async () => {
 		let { storage, clock, advance } = await laptopAndPhone();
 		// The database's clock, which every process reads alike, an hour behind this one's.
