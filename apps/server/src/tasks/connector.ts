@@ -275,8 +275,12 @@ export function implementationConnector(
 	} = {},
 ) {
 	let mayTake = options.mayTake ?? (async (connection: Connection) => isPool(connection));
-	/** When this process started; a build it never connected may still resume until the window ends. */
-	let started = Date.now();
+	/**
+	 * When this process started, on the clock that only moves forward: a build it never connected may
+	 * still resume until the window ends, and a step of the wall clock neither ends it sooner nor
+	 * keeps it later.
+	 */
+	let started = performance.now();
 	let resumeMs = options.resumeMs ?? RESUME_MS;
 	/**
 	 * Whether a build was claimed before this process started, by a connection it never knew, and
@@ -295,10 +299,11 @@ export function implementationConnector(
 	let resuming = (build: BuildRequest) => {
 		if (
 			!build.resumable || connections.known(build.connectionId)
-			|| !["starting", "running"].includes(build.state) || Date.now() >= started + resumeMs
+			|| !["starting", "running"].includes(build.state)
+			|| performance.now() - started >= resumeMs
 		) return false;
-		let back = build.machineId ? connections.connectedSince(build.machineId) : undefined;
-		return back === undefined || Date.now() < back + RECONNECTED_MS;
+		let back = build.machineId ? connections.connectedFor(build.machineId) : undefined;
+		return back === undefined || back < RECONNECTED_MS;
 	};
 	/**
 	 * What the agent of a build or rebuild is told when its repository's workflow edits weren't
