@@ -571,7 +571,7 @@ The following table lists what the snapshot store's routes answer, and the serve
   - A prefix whose listing Chopin can't fully read keeps everything, and so does a document whose recorded manifest Chopin can't read, or that differs from the one it recorded.
   - A top-level name starting with `_` is never a repository's.
   - On an account with a hierarchical namespace, Chopin deletes the files first, then the empty folders, deepest first, and a deleted document's own folder last. A folder that something was written to since stays.
-  - Nothing is deleted for its age, and no clock decides what is deleted.
+  - No Planner's saved file is deleted for its age, and no clock decides which are deleted. Only the snapshot probe's own check files go after a day.
 
   When a cleanup fails, Chopin logs one line, `chopin: could not sweep the snapshot store:` and the reason:
 
