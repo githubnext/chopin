@@ -900,6 +900,16 @@ export class PostgresStorage implements StorageAdapter {
 			`;
 				return rows.map(session);
 			}),
+		signedIn: (userId, now) =>
+			this.#run("read whether a person is signed in", async () => {
+				let [found] = await this.#sql<{ id: string }[]>`
+				SELECT id
+				FROM web_sessions
+				WHERE user_id = ${userId} AND expires_at > ${now} AND signed_out_at IS NULL
+				LIMIT 1
+			`;
+				return !!found;
+			}),
 		rotate: (id, expectedRevision, credentials, lease) =>
 			this.#run("rotate session credentials", async () => {
 				if (credentials.revision !== expectedRevision + 1) {

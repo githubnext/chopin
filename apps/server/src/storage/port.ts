@@ -180,6 +180,11 @@ export interface SessionStore {
 	 */
 	sealedOf(userId: string, now: Date, limit: number): Promise<StoredWebSession[]>;
 	/**
+	 * Whether `userId` has a login unexpired at `now` that no browser signed out of, refused or not.
+	 * A login kept after its sign-out for work resting on it (`signOut`) doesn't count.
+	 */
+	signedIn(userId: string, now: Date): Promise<boolean>;
+	/**
 	 * Replaces a login's credentials if storage still keeps `expectedRevision` of them. With `lease`, it
 	 * does so only while that lease is held, checked in the same transaction; once the lease has passed,
 	 * it rotates nothing and throws unavailable.

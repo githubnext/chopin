@@ -5,6 +5,7 @@ import { z } from "zod";
 import { type DocumentRoom, documentTools } from "../agent/tools";
 import { type HostedRepository, repositoryTools } from "../agent/repository";
 import { jobTools, scopedJobTools } from "../agent/job-tools";
+import { READ_TOOLS } from "../agent/job-scope";
 import { createScopedTools } from "../agent/scoped-tools";
 import { threadNoteTool } from "../agent/thread-note-tool";
 import type { ConversationPlan } from "@chopin/protocol";
@@ -79,6 +80,8 @@ function reporting(tools: ToolSet, room: DocumentRoom, toolSignal?: AbortSignal)
 					let output: Awaited<ReturnType<typeof execute>>;
 					let stops = [options.abortSignal, toolSignal].filter(signal => signal !== undefined);
 					try {
+						// A call that may change something runs only once Chat has saved that it may.
+						if (!READ_TOOLS.has(name)) await room.plan.chat?.beforeWrite?.();
 						output = await execute(
 							input,
 							toolSignal ? { ...options, abortSignal: AbortSignal.any(stops) } : options,

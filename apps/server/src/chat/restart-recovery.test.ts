@@ -110,7 +110,9 @@ for (let reported of [true, false]) {
 				: "- refine_decision: No result: a restart interrupted the turn before this call reported one. It may have been applied.",
 		);
 		expect(prompt).toContain("Do not repeat a call that took effect");
-		expect(prompt).not.toContain("write the plan");
+		// Whatever the saved session holds, the message is given again, once, after what became of it.
+		expect(prompt.split("write the plan")).toHaveLength(2);
+		expect(prompt.endsWith("@ana: write the plan")).toBe(true);
 		// What the cut attempt wrote stays: the reply goes on after it.
 		expect(next.chat.entries.map(entry => entry.text)).toContain("Writing");
 	});

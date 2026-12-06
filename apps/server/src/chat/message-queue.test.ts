@@ -55,6 +55,11 @@ function entryOf(h: ReturnType<typeof harness>, id: string): Wire.Entry {
 	return found;
 }
 
+/** Whose messages the saved rows are, in order. */
+function rowSenders(h: ReturnType<typeof harness>): string[] {
+	return [...h.line.rows.values()].map(row => row.handle).sort();
+}
+
 function unread(h: ReturnType<typeof harness>): string[] {
 	return h.chat.entries.filter(entry => /did not read/.test(entry.text)).map(entry => entry.text);
 }
@@ -306,7 +311,8 @@ test("a row left behind by a failed delete never starts a message whose entry no
 	expect(frames).toEqual([
 		expect.objectContaining({ kind: "session:error", code: "temporarily-unavailable" }),
 	]);
-	expect(h.line.rows.size).toBe(1);
+	// Its row, and the row of the turn running, which goes as that turn ends.
+	expect(rowSenders(h)).toEqual(["ana", "bo"]);
 	h.context.persist = persist;
 	h.emit("session.idle");
 	await until(() => !h.chat.busy);
@@ -324,7 +330,8 @@ test("a row left behind by a failed delete never starts a message whose entry no
 	h.context.writes = async userId => userId !== "U_cy";
 	h.emit("session.idle");
 	await until(() => !h.chat.busy && unread(h).length === 1);
-	expect(h.line.rows.size).toBe(2);
+	// Each turn's row too, its delete failing as its turn ended.
+	expect(rowSenders(h)).toEqual(["ana", "ana", "bo", "cy"]);
 
 	// The next process starts neither, and lets both rows go.
 	let after = await reopened(h);

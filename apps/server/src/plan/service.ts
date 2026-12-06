@@ -140,6 +140,11 @@ export type Backend = {
 	/** Product documents enforce a leading title; standalone domain rooms remain generic. */
 	documentTitles?: boolean;
 	/**
+	 * Whether the Planner's harness keeps the agent's session, so a reply cut off after it called a
+	 * write can be gone on with (`Chat.RestoreOptions.continues`).
+	 */
+	continuesCutTurns?: boolean;
+	/**
 	 * A document's room has opened: a rebuilt remote Planner hold waits again, for its client, for
 	 * the answers to the questions it left open there.
 	 */
@@ -1776,6 +1781,7 @@ export async function open(
 			...(sidecar.transcriptSeq !== undefined ? { lastSeq: sidecar.transcriptSeq } : {}),
 			// A turn the process before handed over is the root's alone: a child has no Chat.
 			...(loaded.channel.parentChannelId ? {} : { handed: handedTurn(id) }),
+			...(backend.continuesCutTurns ? { continues: true } : {}),
 		});
 
 	let plan: Plan = {
