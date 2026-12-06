@@ -591,7 +591,7 @@ The following table lists what the snapshot store's routes answer, and the serve
   - `CHOPIN_HOST`: your server's host name. The `Origin` header must be Chopin's own address.
   - `DOCUMENT_ID`: the document's ID.
   - `GENERATION`: a saved point's `generation`.
-  - `CHOPIN_COOKIE`: a signed-in session cookie as `NAME=VALUE`, from the browser's cookies for `CHOPIN_HOST`: `__Host-chopin_session=VALUE` over HTTPS, or `chopin_session=VALUE` on a local `http://` server. It signs in as you, so keep it as secret as a password.
+  - `CHOPIN_COOKIE`: a signed-in session cookie as `NAME=VALUE`, from the browser's cookies for `CHOPIN_HOST`: `__Host-chopin_session=VALUE` over HTTPS, or `chopin_session_PORT=VALUE` on a local `http://` server, where `PORT` is its port. It signs in as you, so keep it as secret as a password.
 
   With `--fail-with-body` (curl 7.76 or later), curl prints Chopin's refusal, which says what to change.
 
