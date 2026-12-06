@@ -285,10 +285,10 @@ export type WindowsSandboxOptions = {
 	pool: ResourcePool;
 	/** The pinned `wxc-exec.exe`. */
 	wxcExec: string;
-	/** Its MXC release and SHA-256, which `staged` names for `--prepare` to record. */
+	/** Its MXC release and SHA-256, which `staged` names for `init` to record. */
 	mxc?: { version: string; sha256: string };
 	/**
-	 * A pool machine prepared for its image (`--prepare`): it builds no tools directory, and refuses
+	 * A pool machine prepared for its image (`chopin init`): it builds no tools directory, and refuses
 	 * to open without each one it needs.
 	 */
 	prepared?: boolean;

@@ -616,7 +616,7 @@ describe("windowsToolsStore", () => {
 		expect([booted.builds, booted.downloads]).toEqual([[], []]);
 		let bare = await store({ write: installs, prepared: true });
 		await expect(bare.tools.ready()).rejects.toThrow(
-			"This pool machine was prepared for its image, which installs nothing as it starts, and has no my-agent's tools. Make the image again with chopin connect --pool --prepare.",
+			"This pool machine was prepared for its image, which installs nothing as it starts, and has no my-agent's tools. Make the image again with chopin init.",
 		);
 		expect([bare.builds, bare.downloads]).toEqual([[], []]);
 		expect(await readdir(join(bare.root, "stage"))).toEqual([]);

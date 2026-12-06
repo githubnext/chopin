@@ -26,7 +26,7 @@ export type MxcTools = {
 	path: string[];
 	/** Every folder a launch reads its programs from. */
 	reads: string[];
-	/** What each folder was made from, for `--prepare` to record and a later start to check. */
+	/** What each folder was made from, for `init` to record and a later start to check. */
 	keys: string[];
 };
 
@@ -46,7 +46,7 @@ export async function mxcTools(
 		building?: (recipe: ImageRecipe) => void;
 		run?: MxcToolsRunner;
 		/**
-		 * Builds nothing: every tool must be there, as `--prepare` built them for a machine image, whose
+		 * Builds nothing: every tool must be there, as `init` built them for a machine image, whose
 		 * boot installs nothing.
 		 */
 		prepared?: boolean;
@@ -211,5 +211,5 @@ export const runInstall: MxcToolsRunner = build =>
 
 /** Says that a machine image's boot, which installs nothing, found `what` missing. */
 export function notPrepared(what: string) {
-	return `This pool machine was prepared for its image, which installs nothing as it starts, and has no ${what}. Make the image again with chopin connect --pool --prepare.`;
+	return `This pool machine was prepared for its image, which installs nothing as it starts, and has no ${what}. Make the image again with chopin init.`;
 }

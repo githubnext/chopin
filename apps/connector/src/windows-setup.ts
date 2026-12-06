@@ -232,7 +232,7 @@ export type WindowsCommand = {
 export const WINDOWS_USAGE = "Usage (run as administrator): chopin windows setup --for LOCAL_USER";
 
 /** The options `chopin windows setup` takes. */
-const WINDOWS_OPTIONS = new Set(["--for", "--dev-programs", "--block-ntlm"]);
+const WINDOWS_OPTIONS = new Set(["--for", "--dev-programs"]);
 
 /**
  * Reads `chopin windows …`'s arguments, refusing any it doesn't take, or takes twice, as a mistake
@@ -264,8 +264,7 @@ export function parseWindowsCommand(args: string[]): WindowsCommand {
 		);
 	}
 	rest = rest.filter((_, index) => index !== named && index !== named + 1);
-	// `--block-ntlm`, which setup always does, is taken and changes nothing.
-	if (rest.length > 1 || rest.length === 1 && rest[0] !== "--block-ntlm") throw usage();
+	if (rest.length) throw usage();
 	return { action, ...devPrograms ? { devPrograms } : {}, forUser: user };
 }
 

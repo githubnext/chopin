@@ -1,7 +1,7 @@
 /**
  * A Chopin with a pool of its own, for tests whose work runs on pool machines: its own database and
  * port, so no other test's work lands on its machines, nor theirs on its own. An operator mints each
- * machine's pairing key; the machine pairs with it (`connect --pool`), and work reaches it through
+ * machine's pairing key; the machine pairs with it (`connect`), and work reaches it through
  * the pool's line on a document's runner, as on a deployment with no person's machines.
  *
  * `poolTest` gives each worker one (`pool`), and its tests that Chopin as their `baseURL`: a worker
@@ -266,7 +266,6 @@ export async function poolMachine(
 		let child = spawn("bun", [
 			join(ROOT, "apps/connector/src/testing/chopin-on-host.ts"),
 			"connect",
-			"--pool",
 			"--name",
 			label,
 			"--capability",

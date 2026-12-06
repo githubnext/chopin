@@ -537,6 +537,7 @@ test("every command either keeps nothing in the state folder, saying why, or is 
 	}
 	expect(Object.keys(COMMANDS).filter(name => COMMANDS[name]!.state === true).sort()).toEqual([
 		"connect",
+		"init",
 		"status",
 	]);
 });

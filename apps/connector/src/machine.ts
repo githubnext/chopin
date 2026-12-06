@@ -95,7 +95,7 @@ const MESSAGES: Record<string, string> = {
 const POOL_KEY = /^chopin_pk_[A-Za-z0-9_-]{43}$/;
 
 /**
- * The pool pairing key from CHOPIN_POOL_KEY, which pairs a pool machine once (`--pool`), then cleared
+ * The pool pairing key from CHOPIN_POOL_KEY, which pairs a pool machine once, then cleared
  * so no process this one starts inherits it. It is never taken from the command line, where other
  * users of the machine could read it, and never saved. Something that isn't one is refused before
  * Chopin is asked.
@@ -105,9 +105,10 @@ export function poolKey(): string {
 	delete process.env.CHOPIN_POOL_KEY;
 	if (key === undefined) {
 		throw new Error(
-			"--pool pairs this machine into Chopin's pool with a pool pairing key in CHOPIN_POOL_KEY, "
+			"This machine pairs into Chopin's pool with a one-time pool pairing key in CHOPIN_POOL_KEY, "
 				+ "which isn't set. Have an operator of this Chopin make one for this machine's label, "
-				+ "then run this command again with it there.",
+				+ "then run this command again with it there; on an Azure VM, pair with --attest AUDIENCE "
+				+ "instead.",
 		);
 	}
 	if (!POOL_KEY.test(key)) {

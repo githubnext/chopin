@@ -84,7 +84,12 @@ For Linux pool machines that use image snapshots, see [Pair Azure pool machines 
 
 Extra arguments after `--` pass through to the agent (for example, `chopin connect --agent atomic -- --model openai/gpt-5.5`). Builds use the document's Chat model choice wherever offered (see [Which model a build runs](implementation-lifecycle.md#which-model-a-build-runs)).
 
-To install a custom ACP agent or Planner backend, pass repeatable `--install 'COMMAND'` or `--planner-install 'COMMAND'` options (each one complete command; Linux runs in POSIX `sh`, Windows in PowerShell 5.1) and optional `--install-from DIRECTORY` (where `DIRECTORY` is a host folder mounted read-only at `/install-from` during the tools build only; symlinks are refused).
+To install a custom ACP agent or Planner backend, pass repeatable `--install 'COMMAND'` or `--planner-install 'COMMAND'` options (each one complete command; Linux runs in POSIX `sh`, Windows in PowerShell 5.1) and optional `--install-from DIRECTORY` (where `DIRECTORY` is a host folder mounted read-only at `/install-from` on Linux, or copied to `$env:CHOPIN_INSTALL_FROM` on Windows, during the tools build only; symlinks are refused).
+
+Each install command runs once, while `chopin` builds the sandbox's tools:
+
+- `chopin`'s pinned Node.js and npm are on `PATH`, and `npm_config_prefix` points at the tools, so `npm install -g PACKAGE` installs `PACKAGE` there.
+- The program that `--agent`, the command after `--`, or `--planner-command` names must end up on the tools' `PATH`. `chopin` refuses a command whose program none of the install commands provides, before it pairs or builds anything.
 
 ## Install and prepare pool VM images
 
@@ -122,18 +127,18 @@ Complete the prerequisite setup for your VM's operating system:
 - **Linux (x86_64):** Install `bubblewrap`, `slirp4netns`, `uidmap`, root-owned Microsoft eXecution Container (MXC) `lxc-exec`, and the two AppArmor profiles (`mxc-lxc-exec`, `mxc-bwrap`). No hardware virtualization is required. See [Linux pool sandboxes (MXC)](sessions/linux.md#what-a-pool-machines-image-needs).
 - **Windows (x64, Windows 11 26H2+):** Create a dedicated non-administrator local user with Local Security Authority (LSA) secret auto-logon, then run `chopin windows setup --for LOCAL_USER` (where `LOCAL_USER` is that local username) from an elevated shell. Setup installs the session helper and Projected File System (ProjFS) checkout projection, turns on Host Networking Service (`Containers-HNS`) and `Client-ProjFS`, and refuses NT LAN Manager (NTLM) sign-ins to file shares machine-wide (exiting `3010` when Windows must restart). See [Windows pool sessions (MXC)](sessions/windows.md#pool-machines).
 
-### 2. Stage the image (`--prepare`)
+### 2. Stage the image (`chopin init`)
 
-Run `chopin connect --prepare` during image build with `CHOPIN_URL` and all agent, Planner, `--env`, `--install`, `--install-from`, `--sandbox-host`, and non-size `--capability` flags:
+During the image build, run `chopin init` with `CHOPIN_URL` and every agent, Planner, `--env`, `--install`, `--install-from`, `--sandbox-host`, and non-size `--capability` option:
 
 ```sh
-CHOPIN_URL=https://chopin.example chopin connect --prepare \
+CHOPIN_URL=https://chopin.example chopin init \
   --agent atomic \
   --planner-command "my-planner" \
   --capability tool:cuda
 ```
 
-`--prepare` installs MXC, runs the sandbox start check, builds every agent's tools directory, and saves settings without pairing or contacting the server.
+`chopin init` installs MXC, runs the sandbox start check, builds every agent's tools directory, and saves the settings `chopin connect` runs at boot. It pairs nothing, installs no service, and doesn't contact the server.
 
 ### 3. Boot and join the pool
 
@@ -154,7 +159,6 @@ Replace `CLIENT_ID` with the user-assigned managed identity client ID and `PAIRI
 Boot registration follows these rules:
 
 - `--install-service` checks that the agent answers within 30 seconds, pairs the VM, connects once asking for no work (so no runner is leased to a run that would leave with it), and installs and starts the background service (delegated `systemd` user service on Linux; Task Scheduler sign-in task on Windows), which takes the work.
-- `--pool` (on `connect`) and `--block-ntlm` (on `windows setup`) are always on by default and accepted as silent no-ops for one release while existing image scripts drop them.
 - A revoked or retired pool VM stops its service and never re-pairs itself.
 
 ## Sandbox
@@ -176,31 +180,33 @@ The following table summarizes the `chopin` CLI commands and options:
 
 | Command                                                                                                                         | What it does                                                                                                                                   |
 | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `chopin connect --prepare [OPTIONS]`                                                                                            | Stage MXC, run sandbox checks, build agent tools, and save settings for an image (pairs nothing).                                              |
+| `chopin init [OPTIONS]`                                                                                                         | Stage MXC, run sandbox checks, build agent tools, and save the settings for an image (pairs nothing).                                          |
 | `chopin connect --attest AUDIENCE [--attest-client-id CLIENT_ID] --name MACHINE_NAME --capability size:CORES --install-service` | Pair an Azure pool VM by managed identity, connect, and install the background service.                                                        |
 | `CHOPIN_POOL_KEY=… chopin connect --name MACHINE_NAME --capability size:CORES --install-service`                                | Pair a pool VM with an operator one-time key, connect, and install the background service.                                                     |
-| `chopin connect … --agent AGENT_ID`                                                                                             | Use a built-in agent (`copilot` or `atomic`), or pass a custom ACP command after `--`.                                                         |
-| `chopin connect … --planner-command COMMAND`                                                                                    | Set the Planner backend command for `HARNESS=remote` servers.                                                                                  |
-| `chopin connect … --capability LABEL`                                                                                           | Advertise a capability label (`size:CORES`, `tool:cuda`; repeatable).                                                                          |
-| `chopin connect … --env KEY=VALUE`                                                                                              | Pass an extra non-secret environment variable to launches (`PATH` and `CHOPIN_*` forbidden; repeatable).                                       |
-| `chopin connect … --install COMMAND` / `--planner-install COMMAND`                                                              | Build commands for custom agents or Planners (repeatable).                                                                                     |
-| `chopin connect … --install-from DIRECTORY`                                                                                     | Host folder mounted read-only at `/install-from` during tools build.                                                                           |
-| `chopin connect … --sandbox-host HOST`                                                                                          | Allow an extra outbound host or `HOST:PORT` through the proxy (repeatable).                                                                    |
+| `chopin init` or `chopin connect` `… --agent AGENT_ID`                                                                          | Use a built-in agent (`copilot` or `atomic`), or pass a custom ACP command after `--`.                                                         |
+| `… --planner-command COMMAND`                                                                                                   | Set the Planner backend command for `HARNESS=remote` servers.                                                                                  |
+| `… --capability LABEL`                                                                                                          | Advertise a capability label (`tool:cuda`; repeatable). `connect` also takes the machine's `size:CORES`.                                       |
+| `… --env KEY=VALUE`                                                                                                             | Pass an extra non-secret environment variable to launches (`PATH` and `CHOPIN_*` forbidden; repeatable).                                       |
+| `… --install COMMAND` / `--planner-install COMMAND`                                                                             | Build commands for custom agents or Planners (repeatable).                                                                                     |
+| `… --install-from DIRECTORY`                                                                                                    | Host folder the install commands read during the tools build (`/install-from` on Linux).                                                       |
+| `… --sandbox-host HOST`                                                                                                         | Allow an extra outbound host or `HOST:PORT` through the proxy (repeatable).                                                                    |
 | `chopin status [--json]`                                                                                                        | Show server, pairing, connector, service, sandbox, capabilities, and log path.                                                                 |
 | `chopin windows setup --for LOCAL_USER`                                                                                         | Windows: install the session helper and checkout projection for `LOCAL_USER`, turn on HNS and ProjFS, and refuse NTLM sign-ins to file shares. |
-| `chopin version` / `chopin help`                                                                                                | Print version or CLI help.                                                                                                                     |
+| `chopin version` / `chopin help`                                                                                                | Print the version, or the CLI help (also `--help` or `-h` after any command).                                                                  |
+
+The options that start with `…` work on both `chopin init` and `chopin connect`. A machine that `chopin init` staged runs on the settings it saved: at boot, give `chopin connect` only `--name`, `--attest`, `--attest-client-id`, `--capability size:CORES`, and `--install-service`.
 
 ### Exit codes
 
 `chopin` exits with one of these codes, as `chopin help` lists them:
 
-| Code   | Meaning                                                                                                                                                                                                 |
-| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `0`    | The command succeeded.                                                                                                                                                                                  |
-| `1`    | A runtime failure, an unknown command, a missing agent command, or an invalid option value, including extra arguments with `--service`, or `--install-from` without `--install` or `--planner-install`. |
-| `2`    | The parser refused the arguments: an unknown option, a missing value, an option `--prepare` or a prepared boot doesn't take, `--attest` with `CHOPIN_POOL_KEY`, or invalid `windows setup` arguments.   |
-| `130`  | A second Ctrl+C interrupted the command while it was stopping.                                                                                                                                          |
-| `3010` | `windows setup` enabled a Windows feature that needs a reboot. Restart, then run the same command again.                                                                                                |
+| Code   | Meaning                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`    | The command succeeded.                                                                                                                                                                                                                                                                                                                                                                       |
+| `1`    | A runtime failure or an invalid option value.                                                                                                                                                                                                                                                                                                                                                |
+| `2`    | The command was called wrongly: no command or an unknown one, an unknown option, a missing value, no agent for `init` or `connect`, extra arguments, `--install-from` without `--install` or `--planner-install`, an option `init` or a prepared boot doesn't take, `--attest` with `CHOPIN_POOL_KEY`, or invalid `windows setup` arguments. Run `chopin help` for every command and option. |
+| `130`  | A second Ctrl+C interrupted the command while it was stopping.                                                                                                                                                                                                                                                                                                                               |
+| `3010` | `windows setup` enabled a Windows feature that needs a reboot. Restart, then run the same command again.                                                                                                                                                                                                                                                                                     |
 
 ### Server URL and state folder
 
@@ -243,22 +249,24 @@ When a document's Planner fails to start repeatedly, Chat shows **This session c
 
 The following table lists common `chopin` CLI errors and how to resolve them:
 
-| Message starts with                                           | What to do                                                                                                 |
-| ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `curl or wget is required`                                    | Install `curl`, then re-run the installer.                                                                 |
-| `could not download`                                          | Check network access and `HTTPS_PROXY`, then retry.                                                        |
-| `… isn't writable by you`                                     | Fix ownership on the install folder, then retry.                                                           |
-| `… is not on your PATH`                                       | Add the printed directory to `PATH`.                                                                       |
-| `… can't run Chopin's work`                                   | Read the printed reason. Linux pool VMs need x86_64 with MXC/AppArmor; Windows needs Windows 11 26H2+ x64. |
-| `chopin runs … of its own and doesn't know how to install it` | Add `--install 'COMMAND'` (or `--planner-install 'COMMAND'`) during `--prepare`.                           |
-| `Can't reach Chopin at …`                                     | Check `CHOPIN_URL`, network connectivity, and proxy settings.                                              |
-| `… pool pairing key in CHOPIN_POOL_KEY, which isn't set`      | Set `CHOPIN_POOL_KEY` to an operator-minted key, or pass `--attest AUDIENCE` on Azure.                     |
-| `Chopin refused the pool pairing key`                         | Key was spent, expired, or minted for another label; mint a new one.                                       |
-| `… speaks connector protocol …`                               | Rebuild the pool VM image with the `chopin` version named in the message.                                  |
-| `… didn't answer ACP initialize`                              | Agent failed to start inside its sandbox; check `--install` commands and `chopin.log`.                     |
-| `Couldn't build …`                                            | Fix the failing `--install`, `--planner-install`, or `--install-from` folder and rebuild.                  |
-| `… has no …`                                                  | Install command didn't place the expected executable on `PATH` inside the tools folder.                    |
-| `This machine is already paired with …`                       | `--name` applies only on first pairing; replace the VM or pair a new machine.                              |
+| Message starts with                                             | What to do                                                                                                 |
+| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `Unknown command: …`                                            | Run `chopin help` to see the commands.                                                                     |
+| `chopin init needs an agent` or `chopin connect needs an agent` | Add `--agent copilot` or `--agent atomic`, or put your ACP agent's command after `--`.                     |
+| `curl or wget is required`                                      | Install `curl`, then re-run the installer.                                                                 |
+| `could not download`                                            | Check network access and `HTTPS_PROXY`, then retry.                                                        |
+| `… isn't writable by you`                                       | Fix ownership on the install folder, then retry.                                                           |
+| `… is not on your PATH`                                         | Add the printed directory to `PATH`.                                                                       |
+| `… can't run Chopin's work`                                     | Read the printed reason. Linux pool VMs need x86_64 with MXC/AppArmor; Windows needs Windows 11 26H2+ x64. |
+| `chopin runs … of its own and doesn't know how to install it`   | Add `--install 'COMMAND'` (or `--planner-install 'COMMAND'`) to `chopin init`.                             |
+| `Can't reach Chopin at …`                                       | Check `CHOPIN_URL`, network connectivity, and proxy settings.                                              |
+| `… pool pairing key in CHOPIN_POOL_KEY, which isn't set`        | Set `CHOPIN_POOL_KEY` to an operator-minted key, or pass `--attest AUDIENCE` on Azure.                     |
+| `Chopin refused the pool pairing key`                           | Key was spent, expired, or minted for another label; mint a new one.                                       |
+| `… speaks connector protocol …`                                 | Rebuild the pool VM image with the `chopin` version named in the message.                                  |
+| `… didn't answer ACP initialize`                                | Agent failed to start inside its sandbox; check `--install` commands and `chopin.log`.                     |
+| `Couldn't build …`                                              | Fix the failing `--install`, `--planner-install`, or `--install-from` folder and rebuild.                  |
+| `… has no …`                                                    | Install command didn't place the expected executable on `PATH` inside the tools folder.                    |
+| `This machine is already paired with …`                         | `--name` applies only on first pairing; replace the VM or pair a new machine.                              |
 
 When an agent never starts because its sandbox couldn't start it, `… didn't answer ACP initialize` gives MXC's error in full (up to 2,000 characters), not cut to 200: what failed, the call that failed and its code (a Windows HRESULT also includes its Win32 error, as in `0x8007065f, Win32 error 1631 ERROR_CREATE_FAILED`), and what MXC says to do.
 

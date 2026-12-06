@@ -19,6 +19,10 @@ import { installService, type ServiceHost } from "./service";
 import { collectStatus, formatStatus } from "./status";
 import { CONNECTOR_PROTOCOL, VERSION } from "./version";
 import { refusalWords, runCli } from "./main";
+import { SELF } from "./machine";
+
+/** What every mistake in how a command was called ends with. */
+const HINT = `Run \`${SELF} help\` for every command and option.`;
 import { hostRecipes, hostSandbox, SUPPORTED_HOST } from "./testing/host-sandbox";
 import { recordingHost } from "./testing/service-host";
 import { git, lockWorkspace } from "./workspace";
@@ -145,8 +149,10 @@ async function connect(
 		process.execPath,
 		"--no-env-file",
 		join(import.meta.dir, "testing", "chopin-on-host.ts"),
-		"connect",
-		...args ?? ["--capability", "size:8", "--", "agent"],
+		// `init` is its own command; anything else is connect's arguments.
+		...args?.[0] === "init"
+			? args
+			: ["connect", ...args ?? ["--capability", "size:8", "--", "agent"]],
 	], {
 		// Outside any checkout, as a pool machine's service runs.
 		cwd: scratch,
@@ -179,11 +185,11 @@ async function connect(
 	}
 }
 
-test("connect --pool pairs with the pool pairing key from its environment, never a browser, saves no key, and says on every request what the machine is", async () => {
+test("connect pairs with the pool pairing key from its environment, never a browser, saves no key, and says on every request what the machine is", async () => {
 	let key = `chopin_pk_${"K".repeat(43)}`;
 	let started = await connect(
 		"nothing",
-		["--pool", "--capability", "tool:cuda", "--capability", "size:8", "--", "agent"],
+		["--capability", "tool:cuda", "--capability", "size:8", "--", "agent"],
 		undefined,
 		{ CHOPIN_POOL_KEY: key },
 	);
@@ -256,27 +262,28 @@ test("a machine paired into the pool connects as a pool machine, and saves that 
 		);
 	});
 	expect(refused.code).toBe(2);
-	expect(refused.stderr).toStartWith("Usage: ");
+	expect(refused.stderr).toContain("connect takes no ");
+	expect(refused.stderr).toContain("Name a built-in agent with --agent copilot or --agent atomic");
 	expect(refused.requests).toEqual([]);
 });
 
 test("connect takes no checkout or --sandbox-write, which a person's machine took, and pairs with nothing but a pool pairing key or its VM's identity, before it asks Chopin anything", async () => {
 	let key = `chopin_pk_${"K".repeat(43)}`;
-	let given = await connect("pairing", ["--pool", await checkout(), "--", "agent"], undefined, {
+	let given = await connect("pairing", [await checkout(), "--", "agent"], undefined, {
 		CHOPIN_POOL_KEY: key,
 	});
 	expect(given.code).toBe(2);
-	expect(given.stderr).toStartWith("Usage: ");
+	expect(given.stderr).toContain("connect takes no ");
 	let writes = await connect(
 		"pairing",
-		["--pool", "--sandbox-write", scratch, "--", "agent"],
+		["--sandbox-write", scratch, "--", "agent"],
 		undefined,
 		{ CHOPIN_POOL_KEY: key },
 	);
 	expect(writes.stderr).toContain("Unknown option: --sandbox-write");
 	let none = await connect(
 		"pairing",
-		["--pool", "--capability", "size:8", "--", "agent"],
+		["--capability", "size:8", "--", "agent"],
 		undefined,
 		{
 			CHOPIN_POOL_KEY: "",
@@ -284,13 +291,13 @@ test("connect takes no checkout or --sandbox-write, which a person's machine too
 	);
 	expect(none.code).toBe(1);
 	expect(none.stderr).toContain("pool pairing key in CHOPIN_POOL_KEY, which isn't set");
-	let wrong = await connect("pairing", ["--pool", "--", "agent"], undefined, {
+	let wrong = await connect("pairing", ["--", "agent"], undefined, {
 		CHOPIN_POOL_KEY: `chopin_k_${"K".repeat(43)}`,
 	});
 	expect(wrong.stderr).toContain("CHOPIN_POOL_KEY isn't a pool pairing key");
 	let attested = await connect(
 		"pairing",
-		["--pool", "--attest", "api://chopin-pool", "--", "agent"],
+		["--attest", "api://chopin-pool", "--", "agent"],
 		undefined,
 		{
 			CHOPIN_POOL_KEY: key,
@@ -299,7 +306,7 @@ test("connect takes no checkout or --sandbox-write, which a person's machine too
 	expect(attested.stderr).toContain("give one of them");
 	let unattested = await connect(
 		"pairing",
-		["--pool", "--attest-client-id", "pool-client", "--", "agent"],
+		["--attest-client-id", "pool-client", "--", "agent"],
 		undefined,
 		{ CHOPIN_POOL_KEY: key },
 	);
@@ -313,11 +320,10 @@ test("connect takes no checkout or --sandbox-write, which a person's machine too
 	}
 });
 
-test("connect --pool --prepare stages a pool machine's image with the settings given, and pairs nothing, installs no service and asks Chopin nothing", async () => {
+test("init stages a pool machine's image with the settings given, and pairs nothing, installs no service and asks Chopin nothing", async () => {
 	// One image serves every pool size: the size comes as it boots.
 	let prepared = await connect("nothing", [
-		"--pool",
-		"--prepare",
+		"init",
 		"--capability",
 		"tool:cuda",
 		"--env",
@@ -341,8 +347,7 @@ test("connect --pool --prepare stages a pool machine's image with the settings g
 	let again = await connect(
 		"nothing",
 		[
-			"--pool",
-			"--prepare",
+			"init",
 			"--capability",
 			"tool:cuda",
 			"--env",
@@ -359,8 +364,7 @@ test("connect --pool --prepare stages a pool machine's image with the settings g
 		let refused of [["--install-service"], ["--attest", "api://chopin-pool"], ["--name", "pool-1"]]
 	) {
 		let said = await connect("nothing", [
-			"--pool",
-			"--prepare",
+			"init",
 			"--capability",
 			"size:8",
 			...refused,
@@ -369,7 +373,7 @@ test("connect --pool --prepare stages a pool machine's image with the settings g
 		]);
 		expect(said.code).toBe(2);
 		expect(said.stderr).toContain(
-			`--prepare pairs nothing and installs no service, so it takes no ${refused[0]}`,
+			`${SELF} init pairs nothing and installs no service, so it takes no ${refused[0]}`,
 		);
 		expect(said.requests).toEqual([]);
 	}
@@ -405,7 +409,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 	// doesn't start.
 	let unsized = await connect(
 		"nothing",
-		["--pool"],
+		[],
 		undefined,
 		{ CHOPIN_POOL_KEY: key },
 		prepare(VERSION),
@@ -414,7 +418,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 	expect(unsized.stderr).toContain("exactly one --capability size:<cores>");
 	let booted = await connect(
 		"nothing",
-		["--pool", "--capability", "size:8"],
+		["--capability", "size:8"],
 		undefined,
 		{ CHOPIN_POOL_KEY: key },
 		prepare(VERSION),
@@ -435,7 +439,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 	// Settings of its own are refused: the image is where they come from.
 	let given = await connect(
 		"nothing",
-		["--pool", "--env", "OTHER=1", "--", "agent"],
+		["--env", "OTHER=1", "--", "agent"],
 		undefined,
 		{ CHOPIN_POOL_KEY: key },
 		prepare(VERSION),
@@ -447,7 +451,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 	// Another chopin, or a folder its tools were built from that changed since: nothing starts.
 	let older = await connect(
 		"nothing",
-		["--pool", "--capability", "size:8"],
+		["--capability", "size:8"],
 		undefined,
 		{ CHOPIN_POOL_KEY: key },
 		prepare("0.0.1"),
@@ -459,7 +463,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 	let folder = await mkdtemp(join(scratch, "install-from-"));
 	let changed = await connect(
 		"nothing",
-		["--pool", "--capability", "size:8"],
+		["--capability", "size:8"],
 		undefined,
 		{ CHOPIN_POOL_KEY: key },
 		prepare(VERSION, folder),
@@ -477,7 +481,7 @@ test("a refused host is told with how to allow it, the host's loopback as its po
 		"An agent's sandbox was kept from reaching registry.corp.example:443. To allow it, add "
 			+ "--sandbox-host registry.corp.example where this machine's image is prepared (",
 	);
-	expect(listed).toEndWith(" connect --prepare).");
+	expect(listed).toEndWith(" init).");
 	expect(refusalWords("Registry.Corp.Example.", 8443, "not listed")).toContain(
 		"--sandbox-host registry.corp.example:8443 where",
 	);
@@ -645,7 +649,7 @@ test("connect --agent with an id it doesn't know lists the ones it does, before 
 	expect(unknown.code).toBe(2);
 	expect(unknown.stderr).toBe(
 		"There is no built-in agent claude-code. Use --agent with one of: copilot, atomic; or "
-			+ "give any other ACP agent's command after --.\n",
+			+ `give any other ACP agent's command after --.\n${HINT}\n`,
 	);
 	expect(unknown.requests).toEqual([]);
 });
@@ -992,8 +996,8 @@ test.skipIf(process.platform === "win32")(
 		expect(unknown.code).toBe(1);
 		expect(unknown.stderr).toBe(
 			"chopin runs my-agent in an MXC sandbox of its own and doesn't know how to install it there. "
-				+ "Add --install '<the command that installs it>', such as --install 'npm install -g "
-				+ "my-agent', then run this command again.\n",
+				+ "Add --install 'COMMAND', where COMMAND installs my-agent into the sandbox's tools (for an "
+				+ "npm package, --install 'npm install -g PACKAGE'), then run this command again.\n",
 		);
 		expect(unknown.requests).toEqual([]);
 		let installed = await connect(
@@ -1075,10 +1079,10 @@ test.skipIf(process.platform === "win32")(
 			"--agent",
 			"copilot",
 		]);
-		expect(unread.code).toBe(1);
+		expect(unread.code).toBe(2);
 		expect(unread.stderr).toBe(
 			"--install-from names a folder for the commands of --install and --planner-install to read, "
-				+ "and this connect has neither.\n",
+				+ `and this connect has neither.\n${HINT}\n`,
 		);
 		expect(unread.requests).toEqual([]);
 	},
@@ -1245,8 +1249,10 @@ test("what a person's own machine took is gone: its commands are unknown, and it
 	try {
 		for (let command of ["pair", "unpair", "update", "service"]) {
 			let ran = await run([command]);
-			expect(ran.code, command).toBe(1);
-			expect(ran.said, command).toStartWith(`Unknown command: ${command}\n\nUsage:`);
+			expect(ran.code, command).toBe(2);
+			expect(ran.said, command).toBe(
+				`Unknown command: ${command}. ${HINT}\n`,
+			);
 		}
 		let agent = ["--capability", "size:8", "--", "agent"];
 		for (
@@ -1263,19 +1269,25 @@ test("what a person's own machine took is gone: its commands are unknown, and it
 				["--no-planner-spare"],
 				["--allow-downgrade"],
 				["--yes"],
+				// Every connect joins the pool, and an image is staged by init.
+				["--pool"],
+				["--prepare"],
 			]
 		) {
 			let ran = await run(["connect", ...given, ...agent]);
 			expect(ran.code, given[0]).toBe(2);
-			expect(ran.said, given[0]).toBe(`Unknown option: ${given[0]}\n`);
+			expect(ran.said, given[0]).toBe(`Unknown option: ${given[0]}\n${HINT}\n`);
 		}
 		let status = await run(["status", "--base-dir", directory]);
-		expect(status).toEqual({ code: 2, said: "Unknown option: --base-dir\n" });
+		expect(status).toEqual({ code: 2, said: `Unknown option: --base-dir\n${HINT}\n` });
 		// An agent's command comes only after --: CHOPIN_ACP_COMMAND says nothing.
 		process.env.CHOPIN_ACP_COMMAND = JSON.stringify(["agent"]);
 		let unnamed = await run(["connect", "--capability", "size:8"]);
-		expect(unnamed.code).toBe(1);
-		expect(unnamed.said).toStartWith("Usage: CHOPIN_URL=https://your-instance");
+		expect(unnamed.code).toBe(2);
+		expect(unnamed.said).toBe(
+			`${SELF} connect needs an agent. Name a built-in agent with --agent copilot or --agent atomic, or `
+				+ `put an Agent Client Protocol (ACP) agent's command after --.\n${HINT}\n`,
+		);
 		// Nothing was paired, saved, opened or asked of the service manager.
 		expect(opened).toBe(0);
 		expect(calls).toEqual([]);
@@ -1298,28 +1310,7 @@ test("what a person's own machine took is gone: its commands are unknown, and it
 	}
 });
 
-test("--pool, which every connect is, is taken and changes nothing", async () => {
-	let pooled = await connect("nothing", ["--pool", "--capability", "size:8", "--", "agent"]);
-	let plain = await connect("nothing", ["--capability", "size:8", "--", "agent"]);
-	for (let run of [pooled, plain]) {
-		expect(run.code, run.stderr).toBe(0);
-		// It paired into the pool, and registered as a pool machine.
-		expect(run.bodies[0]).toEqual([
-			"/api/connector/pairings",
-			{ label: expect.any(String), pool: true, key: POOL_KEY },
-		]);
-		expect(run.about[0]![CONNECTOR_POOL_HEADER]).toBe("1");
-	}
-	let saved = async (run: typeof plain) => {
-		let { server, ...settings } =
-			JSON.parse(await readFile(join(run.directory, "config.json"), "utf8")).connect;
-		expect(server).toBe(run.url);
-		return settings;
-	};
-	expect(await saved(pooled)).toEqual(await saved(plain));
-});
-
-test("an unknown command is named as the terminal shows it, before the help as it is laid out", async () => {
+test("an unknown command is named as the terminal shows it, pointing at the help, and no command shows the help as it is laid out", async () => {
 	let said = "";
 	let write = process.stderr.write.bind(process.stderr);
 	process.stderr.write = ((chunk: string | Uint8Array) => {
@@ -1330,13 +1321,47 @@ test("an unknown command is named as the terminal shows it, before the help as i
 		let { host, calls } = recordingHost(await mkdtemp(join(scratch, "home-")));
 		await runCli(["no-such\x1b[2J"], { host });
 		expect(calls).toEqual([]);
-		expect(process.exitCode).toBe(1);
-		expect(said).toStartWith("Unknown command: no-such\n\nUsage:");
+		expect(process.exitCode).toBe(2);
+		expect(said).toStartWith("Unknown command: no-such. Run `");
 		expect(said).not.toContain("\x1b[2J");
+		said = "";
+		await runCli([], { host });
+		expect(process.exitCode).toBe(2);
+		expect(said).toStartWith("Usage:");
 		// The help keeps its indentation.
 		expect(said).toMatch(/\n {2}\S/);
 	} finally {
 		process.stderr.write = write;
+		process.exitCode = 0;
+	}
+});
+
+test("--help or -h with any command, or chopin windows alone, shows the help and does nothing else", async () => {
+	let shown = "";
+	let log = console.log;
+	console.log = (text: string) => {
+		shown += `${text}\n`;
+	};
+	try {
+		let { host, calls } = recordingHost(await mkdtemp(join(scratch, "home-")));
+		for (
+			let argv of [
+				["connect", "--help"],
+				["init", "-h", "--agent", "atomic"],
+				["status", "--help"],
+				["windows", "setup", "--help"],
+				["windows"],
+			]
+		) {
+			shown = "";
+			process.exitCode = 0;
+			await runCli(argv, { host });
+			expect(process.exitCode, argv.join(" ")).toBe(0);
+			expect(shown, argv.join(" ")).toStartWith(`Usage: ${SELF} <command>`);
+		}
+		expect(calls).toEqual([]);
+	} finally {
+		console.log = log;
 		process.exitCode = 0;
 	}
 });
@@ -1380,7 +1405,7 @@ test(
 		let before = { state: process.env.CHOPIN_HOME, url: process.env.CHOPIN_URL };
 		process.env.CHOPIN_HOME = directory;
 		delete process.env.CHOPIN_URL;
-		// What the image's --prepare saved, with an agent that answers its start check.
+		// What the image's init saved, with an agent that answers its start check.
 		let write = (version: string) =>
 			writeFile(
 				join(directory, "config.json"),

@@ -566,6 +566,10 @@ describe("holding the pool to its limits", () => {
 		expect(resourcesWords(resourcePool({ host: HOST, uncapped: "old-service" }))).toContain(
 			"together: chopin's service was installed by an older chopin, without Delegate=yes. To hold them to it, run chopin as its service: chopin connect --install-service.",
 		);
+		// `connect --install-service` is installing that service: it doesn't tell its person to run itself.
+		expect(resourcesWords(terminal, undefined, { installing: true })).toEndWith(
+			"together: chopin doesn't run as its background service. The service this command installs holds them to it.",
+		);
 		expect(
 			resourcesWords(resourcePool({ host: HOST, uncapped: "cgroup-failed" }), "EACCES"),
 		).toContain("together: chopin couldn't make its agents' cgroup (EACCES).");

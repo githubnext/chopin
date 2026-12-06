@@ -23,7 +23,10 @@ function facts(overrides: Partial<Facts> = {}): Facts {
 		scripts: new Map([["", new Set(["ci", "types", "dev"])]]),
 		cli: {
 			commands: new Set(["connect", "status", "help"]),
-			options: new Map([["--prepare", "connect"], ["--json", "status"], ["--service", "connect"]]),
+			options: new Map([["--prepare", "connect"], ["--json", "status"], [
+				"--install-service",
+				"connect",
+			]]),
 			exitCodes: ["0", "1"],
 			environment: ["CHOPIN_URL"],
 		},
@@ -136,15 +139,15 @@ test("chopin commands and options are the connector's, and its guide names every
 	expect(messages(problems)).toEqual([
 		"docs/chopin-cli.md:1: names `--capability`, which no `chopin` command accepts "
 		+ "(apps/connector/src/main.ts's parseArgs and windows-setup.ts's WINDOWS_OPTIONS accept "
-		+ "--json, --prepare, --service). Fix the name.",
+		+ "--install-service, --json, --prepare). Fix the name.",
 		"docs/chopin-cli.md:3: runs `chopin pair`, but apps/connector/src/main.ts's COMMANDS has no "
 		+ "`pair` (it has connect, status, help). Name a command that exists.",
 		"docs/chopin-cli.md:4: names `--agent`, which no `chopin` command accepts "
 		+ "(apps/connector/src/main.ts's parseArgs and windows-setup.ts's WINDOWS_OPTIONS accept "
-		+ "--json, --prepare, --service). Fix the name.",
+		+ "--install-service, --json, --prepare). Fix the name.",
 		"docs/chopin-cli.md:6: runs `chopin forget`, but apps/connector/src/main.ts's COMMANDS has no "
 		+ "`forget` (it has connect, status, help). Name a command that exists.",
-		"docs/chopin-cli.md:1: never names `--service`, which `chopin connect` accepts "
+		"docs/chopin-cli.md:1: never names `--install-service`, which `chopin connect` accepts "
 		+ "(apps/connector/src/main.ts). Document it, or add it to EXCEPTIONS.cliUndocumented with the "
 		+ "reason.",
 		"docs/chopin-cli.md:1: has no row for exit code `1`, which `chopin help` lists "

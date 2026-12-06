@@ -4,7 +4,7 @@
 #   & ([scriptblock]::Create((irm https://github.com/githubnext/chopin/releases/latest/download/install.ps1))) 0.2.0
 #
 # It installs chopin and runs nothing of it. A pool machine's image downloads its pinned chopin
-# itself, and runs `chopin windows setup --for <user>` and `chopin connect --pool` as its own steps.
+# itself, and runs `chopin windows setup --for <user>` and `chopin init` and `chopin connect` as its own steps.
 #
 # CHOPIN_VERSION              the version to install, like the argument (default: the newest release)
 # CHOPIN_VERIFY_ATTESTATION   0 skips `gh attestation verify`, which otherwise runs when gh is installed

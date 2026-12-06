@@ -72,7 +72,7 @@ export function recipeFor(
 	if (recipe) return [program, recipe];
 	let where = process.platform === "win32" ? "a Windows session" : "an MXC sandbox";
 	throw new NoRecipe(
-		`chopin runs ${program} in ${where} of its own and doesn't know how to install it there. Add ${option} '<the command that installs it>', such as ${option} 'npm install -g ${program}', then run this command again.`,
+		`chopin runs ${program} in ${where} of its own and doesn't know how to install it there. Add ${option} 'COMMAND', where COMMAND installs ${program} into the sandbox's tools (for an npm package, ${option} 'npm install -g PACKAGE'), then run this command again.`,
 	);
 }
 
@@ -195,7 +195,7 @@ export async function openMachineSandbox(options: {
 	/** What Windows says of the sign-in chopin runs in; asked of Windows unless a test says. */
 	signIn?: () => Promise<WindowsSignIn>;
 	/**
-	 * A pool machine prepared for its image (`--prepare`): it installs and builds nothing, and refuses
+	 * A pool machine prepared for its image (`chopin init`): it installs and builds nothing, and refuses
 	 * to start when what it needs isn't staged.
 	 */
 	prepared?: boolean;
@@ -346,7 +346,7 @@ async function openWindowsSandbox(
 	if (signIn) {
 		for (let line of poolSignInWords(signIn)) output.error(line);
 	}
-	// A prepared image's MXC is the one `--prepare` installed, the pinned one, or nothing starts.
+	// A prepared image's MXC is the one `init` installed, the pinned one, or nothing starts.
 	let wxcExec = options.prepared
 		? installedWxcExec(options.directory, arch)
 		: await ensureMxc(options.directory, arch, fetchTo, unpack, {

@@ -102,10 +102,6 @@ test("chopin windows takes setup whole, for a local user, and refuses an argumen
 		devPrograms: "C:\\build",
 		forUser: "chopin",
 	});
-	// Setup always refuses NTLM sign-ins to file shares: --block-ntlm is taken, and changes nothing.
-	expect(parseWindowsCommand(["setup", "--for", "chopin", "--block-ntlm"])).toEqual(
-		parseWindowsCommand(["setup", "--for", "chopin"]),
-	);
 	for (let user of [".\\chopin", "VM1\\chopin", "chopin pool"]) {
 		expect(parseWindowsCommand(["setup", "--for", user])).toEqual({
 			action: "setup",
@@ -116,9 +112,7 @@ test("chopin windows takes setup whole, for a local user, and refuses an argumen
 		let args of [
 			[],
 			["setup"],
-			["setup", "--block-ntlm"],
 			["setup", "--dev-programs", "C:\\build"],
-			["setup", "--for", "chopin", "--block-ntlm", "--block-ntlm"],
 			["setup", "--for", "chopin", "pool"],
 			["setup", "--for"],
 			["setup", "--for", "a", "--for", "b"],
@@ -139,13 +133,15 @@ test("chopin windows takes setup whole, for a local user, and refuses an argumen
 			["--said", "C:\\x"],
 			["--base-dir", "C:\\x"],
 			["--force"],
+			// Setup always refuses NTLM sign-ins to file shares: there is nothing to ask for.
+			["--block-ntlm"],
 		]
 	) {
 		expect(refusal(["setup", "--for", "chopin", option!, ...value])).toBe(
 			`Unknown option: ${option}`,
 		);
 	}
-	for (let user of ["--block-ntlm", "a/b", "a\\b\\c", "x".repeat(21), "", "a@b", 'a"b']) {
+	for (let user of ["a/b", "a\\b\\c", "x".repeat(21), "", "a@b", 'a"b']) {
 		expect(refusal(["setup", "--for", user])).toContain("isn't a local account's name");
 	}
 	expect(refusal(["setup", "--dev-programs"])).toStartWith("--dev-programs takes");
@@ -186,7 +182,7 @@ test("setup that turned on Containers-HNS asks for a restart, says to run it aga
 		],
 	});
 	// Run again, it is the command as it was given, so it runs where it ran, for whom it ran.
-	let given = parseWindowsCommand(["setup", "--for", "chopin", "--block-ntlm"]);
+	let given = parseWindowsCommand(["setup", "--for", "chopin"]);
 	expect(setupCommand(given)).toBe("chopin windows setup --for chopin");
 	expect(
 		elevatedOutcome(

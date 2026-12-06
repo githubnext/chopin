@@ -437,6 +437,8 @@ function buildsWords(count: number) {
 export function resourcesWords(
 	pool: Pick<ResourcePool, "host" | "applied" | "builds">,
 	detail?: string,
+	/** `installing`: said by `connect --install-service`, whose service then holds them. */
+	options: { installing?: boolean } = {},
 ) {
 	let applied = pool.applied();
 	let { planner, build } = applied.sizes!;
@@ -462,7 +464,9 @@ export function resourcesWords(
 		detail ? ` (${detail})` : ""
 	}.${
 		service
-			? " To hold them to it, run chopin as its service: chopin connect --install-service."
+			? options.installing
+				? " The service this command installs holds them to it."
+				: " To hold them to it, run chopin as its service: chopin connect --install-service."
 			: ""
 	}`;
 }

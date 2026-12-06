@@ -50,14 +50,14 @@ export type ConnectSettings = {
 	 */
 	attest?: string;
 	/**
-	 * What `chopin connect --pool --prepare` staged for these settings, as a machine image is made: a
+	 * What `chopin init` staged for these settings, as a machine image is made: a
 	 * connect at the image's boot runs on them, given no settings of its own, and refuses to start
 	 * when what is staged differs from what was recorded.
 	 */
 	prepared?: PreparedPool;
 };
 
-/** What `--prepare` staged: by which chopin, the MXC program, and the folder the installs read. */
+/** What `init` staged: by which chopin, the MXC program, and the folder the installs read. */
 export type PreparedPool = {
 	/** The chopin version that prepared it. */
 	version: string;

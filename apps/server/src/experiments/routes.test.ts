@@ -756,7 +756,7 @@ test(
 				return await context.router.handle(request) ?? new Response(null, { status: 404 });
 			},
 		});
-		/** `connect --pool` with a fresh key, as a pool image boots, with `labels` as its capabilities. */
+		/** `connect` with a fresh key, as a pool image boots, with `labels` as its capabilities. */
 		async function boot(labels: string[]) {
 			let key = (await (await send(context, "POST", "/api/pool/pairing-keys", {
 				body: { label: "pool-labelled" },
@@ -769,7 +769,6 @@ test(
 					"--no-env-file",
 					join(import.meta.dir, "../../../connector/src/testing/chopin-on-host.ts"),
 					"connect",
-					"--pool",
 					"--name",
 					"pool-labelled",
 					...labels.flatMap(label => ["--capability", label]),
@@ -3571,7 +3570,6 @@ test(
 			"--no-env-file",
 			join(import.meta.dir, "../../../connector/src/testing/chopin-on-host.ts"),
 			"connect",
-			"--pool",
 			"--name",
 			"pool-linux-1",
 			"--capability",
