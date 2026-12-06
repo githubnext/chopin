@@ -191,6 +191,7 @@ import {
 	POOL_BUILDER_LIFE_MS,
 	POOL_RUNNER_RECOVERY_MS,
 	POOL_RUNNER_RELEASE_MS,
+	readableBack,
 	restore,
 	runnerCloseWhy,
 	runnerDocument,
@@ -1138,7 +1139,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * Read a machine's row back, apart from the line's lock, so a slow database holds no other
 	 * machine's admission. Then, under the lock, and only while the machine still waits for this read
-	 * back, its runner, where it is a spare here, becomes what storage holds; its next poll takes
+	 * back, its runner, where it is no live runner here, isn't spent and owes nothing, becomes what
+	 * storage holds, a drain mark included; its next poll takes
 	 * work again. A runner that changed here since the read began, or whose machine was lost or
 	 * revoked, or is being revoked, keeps what it is now, and the machine waits for a read back begun
 	 * after that. A read that fails leaves it waiting: the next poll reads again.
@@ -1152,8 +1154,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			await connections.locked("pool", async () => {
 				if (unread.get(machineId) !== waiting) return;
 				if ((runnerChanges.get(machineId) ?? 0) !== before || revoking.has(machineId)) return;
-				// Only over a spare here: never one holding a lease, owing anything, draining or gone.
-				if (live && spare(runnerOf(machineId))) {
+				// Never over a live runner, a spent one, or one owing anything here.
+				if (live && readableBack(runnerOf(machineId))) {
 					runners().set(machineId, storedRunner(live));
 					runnerChanged(machineId);
 				}
@@ -3335,6 +3337,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * nothing until it is read back (`readBack`).
 	 */
 	async function admitPool(connection: Connection): Promise<boolean> {
+		// One whose lease write may have landed is read back, even while it drains.
+		readBackDone(connection.machineId);
 		// A machine that drains takes nothing new, but what it let go of still ends there now.
 		if (connection.about?.draining) {
 			await connections.locked("pool", () => settlePool());
