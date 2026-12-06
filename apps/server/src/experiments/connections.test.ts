@@ -133,7 +133,7 @@ test("a surge of pool machines all connect, each with no more than a few connect
 
 test("a pool machine's connection that expired leaves room for a new one", () => {
 	let now = 0;
-	let connections = new Connections(() => now);
+	let connections = new Connections(() => now, undefined, undefined, () => now);
 	for (let index = 0; index < POOL_MACHINE_CONNECTIONS; index++) poolConnect(connections, "pool-0");
 	expect(poolConnect(connections, "pool-0")).toBe("connection-limit");
 	now += 91_000;
@@ -156,7 +156,7 @@ test("a person's machines keep their own limit together, which the pool's connec
 
 test("a pool machine refused for its live connections is told to try again as its oldest one expires", () => {
 	let now = 0;
-	let connections = new Connections(() => now);
+	let connections = new Connections(() => now, undefined, undefined, () => now);
 	for (let index = 0; index < POOL_MACHINE_CONNECTIONS; index++) {
 		poolConnect(connections, "pool-0");
 		now += 10_000;
@@ -405,4 +405,27 @@ test("a machine's newest connection is the one it opened last, and how long it h
 	now += 70_000;
 	elapsed += 10_000;
 	expect(connections.connectedFor("machine")).toBe(15_000);
+});
+
+test("a connection lives as long as it is heard from on the clock that only moves forward, whatever steps the wall clock takes", () => {
+	let now = 10_000_000;
+	let elapsed = 0;
+	let connections = new Connections(() => now, undefined, undefined, () => elapsed);
+	let older = shared(connections, 1);
+	elapsed += 1_000;
+	// The wall clock steps an hour back before the machine opens another, which its connector polls.
+	now -= 60 * 60_000;
+	let newer = shared(connections, 1);
+	// Then ten minutes on: by the wall clock both would be long unheard.
+	now += 10 * 60_000;
+	elapsed += 60_000;
+	connections.touch(newer);
+	expect(connections.get(older.id)?.id).toBe(older.id);
+	expect(connections.get(newer.id)?.id).toBe(newer.id);
+	// Once the older has gone unheard for its life on that clock, it is gone, and the one heard
+	// from stays the newest.
+	elapsed += 35_000;
+	expect(connections.get(older.id)).toBeUndefined();
+	expect(connections.newest("machine")?.id).toBe(newer.id);
+	expect(connections.fresh(newer)).toBe(true);
 });

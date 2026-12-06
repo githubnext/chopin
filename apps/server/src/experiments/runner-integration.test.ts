@@ -2609,6 +2609,11 @@ describe("a deploy during Planner credential withdrawal", () => {
 for (let eager of [false, true]) {
 	it(`waits for Planner withdrawal started by ${eager ? "an opening connection" : "an experiment sweep"}`, async () => {
 		let env = await poolServer();
+		// This process's clock that only moves forward, which only the test moves: a connection lives
+		// on it.
+		let base = Math.floor(performance.now());
+		let elapsed = 0;
+		let monotonic = spyOn(performance, "now").mockImplementation(() => base + elapsed);
 		let store = env.storage.plannerCredentials;
 		let remove = store.deleteForMachine.bind(store);
 		let reached = Promise.withResolvers<void>();
@@ -2630,7 +2635,8 @@ for (let eager of [false, true]) {
 				return remove(...args);
 			};
 			let connections = env.runtime.connections;
-			connections.newest(machine.id)!.expiresAt = 0;
+			// Its connection goes unheard past its life.
+			elapsed += 91_000;
 			let finished = false;
 			let next = eager ? await env.connectPool("pool-2") : undefined;
 			sweeping = (eager ? connections.stopExpiring()! : env.runtime.sweep()).then(() => {
@@ -2641,7 +2647,7 @@ for (let eager of [false, true]) {
 			expect(finished).toBe(false);
 			if (next) {
 				let connection = connections.newest(next.id)!;
-				connection.expiresAt = 0;
+				elapsed += 91_000;
 				await env.connectPool("pool-3");
 				expect(connections.endedAt(connection.id)).toBeUndefined();
 			}
@@ -2649,6 +2655,7 @@ for (let eager of [false, true]) {
 			await sweeping;
 			expect(await store.forDocument(machine.id, doc, new Date())).toEqual([]);
 		} finally {
+			monotonic.mockRestore();
 			resume.resolve();
 			await sweeping?.catch(() => {});
 			await env.cleanup();
@@ -3316,8 +3323,11 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 			// Within the recovery time nothing of it moves, whatever else the line does.
 			await other.pollWork(1000);
 			expect(env.notices.map(([, text]) => text)).not.toContain(DROPPED);
-			// The wall clock steps two hours back, as the recovery time passes.
+			// The wall clock steps two hours back, as the recovery time passes; the other machine is
+			// heard from meanwhile, as its connector polls.
 			env.advance(-2 * 60 * 60_000);
+			elapsed = POOL_RUNNER_RECOVERY_MS / 2;
+			await other.pollWork(1000);
 			elapsed = POOL_RUNNER_RECOVERY_MS + 1_000;
 			await other.pollWork(1000);
 			expect(env.notices.map(([, text]) => text)).toContain(DROPPED);
