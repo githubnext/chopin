@@ -16,7 +16,8 @@ import { serveLauncher } from "./guest-launcher";
 import {
 	createStartVm,
 	helperStream,
-	startVm,
+	openGuestMachines,
+	type StartVm,
 	vmCleanups,
 	VmRefused,
 	type VmSession,
@@ -113,6 +114,10 @@ function helper(
 const request = { imageId: "planner-1", cpus: 2, memoryMiB: 2048, tap: true, launchId: "launch-1" };
 const started = { ok: true, op: "start-vm", slot: 0, proxy: "http://172.29.0.1:3128" };
 const busy = { ok: false, op: "stop-vm", code: "busy" };
+
+/** Starts a machine as the connector does, its launches written down in a folder of their own. */
+const startVm: StartVm = (path, given, signal) =>
+	createStartVm(vmCleanups(recordFolder()))(path, given, signal);
 
 /** A record folder of its own, removed after the test. */
 function recordFolder() {
@@ -306,6 +311,42 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 		await session.stop(new AbortController().signal);
 		expect(existsSync(file)).toBe(false);
 	});
+
+	test(
+		"a machine its connector handed off and then stopped is taken down as the next connector opens its guest machines",
+		async () => {
+			let folder = recordFolder();
+			let first = helper([started]);
+			let machines = await openGuestMachines({
+				folder,
+				helper: first.path,
+				cpus: 2,
+				memoryMiB: 2048,
+			});
+			expect(first.asked).toEqual([]);
+			let session = await machines.startVm(first.path, request, new AbortController().signal);
+			// Its connector stops here, the machine handed off and still running.
+			let next = helper([started]);
+			let reopened = await openGuestMachines({
+				folder,
+				helper: next.path,
+				cpus: 2,
+				memoryMiB: 2048,
+			});
+			expect(next.asked).toEqual([{ op: "stop-vm", imageId: "planner-1", launchId: "launch-1" }]);
+			expect(readdirSync(folder)).toEqual([]);
+			// The next connector's machines start on that disk as usual.
+			let again = await reopened.startVm(
+				next.path,
+				{ ...request, launchId: "launch-2" },
+				new AbortController().signal,
+			);
+			expect(next.asked.filter(item => item.op === "start-vm")).toHaveLength(1);
+			await again.stop(new AbortController().signal);
+			// The stand-in for the stopped connector's own streams.
+			await session.stop(AbortSignal.abort());
+		},
+	);
 
 	test("a late cleanup of an earlier launch never forgets the launch after it", async () => {
 		let kept = vmCleanups(recordFolder());
