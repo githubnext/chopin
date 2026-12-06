@@ -19,6 +19,10 @@ function copy(value: PlannerCredential): PlannerCredential {
 
 export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 	#credentials = new Map<string, PlannerCredential>();
+	/** The credentials handed out for `machineId`, live or not, as their rows stand. */
+	onMachine(machineId: string): PlannerCredential[] {
+		return [...this.#credentials.values()].filter(value => value.machineId === machineId);
+	}
 	constructor(
 		private deps: {
 			assertLease: (lease: Lease) => void;

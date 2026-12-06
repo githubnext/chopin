@@ -4,6 +4,7 @@ import { MACHINE_TOKEN_ISSUE_MS, MACHINE_TOKEN_PENDING_MS } from "@chopin/protoc
 
 import { machineUser } from "../storage/model";
 import type { Lease, PoolImageChallengeUse, StoredMachine } from "../storage/model";
+import type { PoolWorkRevoke } from "../storage/pool-work";
 import type { MachineWithRefusal, StorageAdapter } from "../storage/port";
 
 /** Contact is recorded at most this often, so a polling connector does not write on every call. */
@@ -317,6 +318,36 @@ export class Machines {
 			await this.#storage.machines.revokePool(lease, id, now, this.#asking(token, now)),
 			found => found.owner.kind === "pool",
 		);
+	}
+
+	/**
+	 * Revoke live pool machine `id`, as `revokePool` does, only while the work storage records on it
+	 * hashes to `expectWorkHash` (`PoolWork`): else nothing is revoked, and the work as it is now is
+	 * answered. With `signer`, its snapshot signer goes with it. A revocation that happens ends the
+	 * machine here and runs its cutoff, as `revokePool`'s does; where that fails, the answer carries
+	 * it (`cutoff`) beside the work it ended.
+	 */
+	async revokePoolIfWork(
+		id: string,
+		expectWorkHash: string,
+		signer: boolean,
+	): Promise<PoolWorkRevoke & { cutoff?: MachineCutoffError }> {
+		let lease = (this.#options.lease ?? noLease)();
+		let answer = await this.#storage.machines.revokePoolIfWork(
+			lease,
+			id,
+			this.#clock(),
+			expectWorkHash,
+			signer,
+		);
+		if (!answer.revoked) return answer;
+		try {
+			await this.#revoked(id, true, found => found.owner.kind === "pool");
+		} catch (error) {
+			if (error instanceof MachineCutoffError) return { ...answer, cutoff: error };
+			throw error;
+		}
+		return answer;
 	}
 
 	/** What a write `token` asks for checks the machine's tokens against, `now`. */

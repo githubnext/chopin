@@ -32,6 +32,7 @@ import type {
 	WantedBase,
 } from "../model";
 import type { MachineStore, MachineWithRefusal } from "../port";
+import { inventoryTime, poolWorkOf, type PoolWorkRevoke, type PoolWorkRow } from "../pool-work";
 
 function copy(value: StoredMachine): StoredMachine {
 	return structuredClone(value);
@@ -95,6 +96,8 @@ export class MemoryMachineStore implements MachineStore {
 			machine: StoredMachine,
 			document: string,
 		) => boolean = () => false,
+		/** The work other stores record on a machine (`PoolWorkRow`), all but its runner lease. */
+		private workOn: (machineId: string) => PoolWorkRow[] = () => [],
 	) {}
 	async create(
 		input: CreateMachine,
@@ -732,6 +735,37 @@ export class MemoryMachineStore implements MachineStore {
 			return false;
 		}
 		return this.#revoke(found, now);
+	}
+	async poolWork(id: string) {
+		let found = this.#machines.get(id);
+		if (!found || found.owner.kind !== "pool" || found.revokedAt) return undefined;
+		return poolWorkOf(this.#poolWorkRows(found));
+	}
+	async revokePoolIfWork(
+		lease: Lease,
+		id: string,
+		now: Date,
+		expectWorkHash: string,
+		signer: boolean,
+	): Promise<PoolWorkRevoke> {
+		this.assertLease(lease);
+		let found = this.#machines.get(id);
+		if (!found || found.owner.kind !== "pool" || found.revokedAt) {
+			return { revoked: false, reason: "not-found" };
+		}
+		let work = poolWorkOf(this.#poolWorkRows(found));
+		if (work.workHash !== expectWorkHash) {
+			return { revoked: false, reason: "work-changed", ...work };
+		}
+		if (signer) found.snapshotSignerRevokedAt ??= new Date(now);
+		this.#revoke(found, now);
+		return { revoked: true, ...work };
+	}
+	#poolWorkRows(found: StoredMachine): PoolWorkRow[] {
+		let lease = found.lease
+			? [{ id: `lease:${found.lease.document}@${inventoryTime(found.lease.at)}`, active: true }]
+			: [];
+		return [...this.workOn(found.id), ...lease];
 	}
 	#revoke(found: StoredMachine, now: Date) {
 		delete found.credentials;

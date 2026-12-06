@@ -15,6 +15,10 @@ function copy(value: StoredPlannerLinkHold): StoredPlannerLinkHold {
 
 export class MemoryPlannerLinkHoldStore implements PlannerLinkHoldStore {
 	#holds = new Map<string, StoredPlannerLinkHold>();
+	/** The holds a paired machine's delegated login owns, on `machineId`. */
+	onMachine(machineId: string): StoredPlannerLinkHold[] {
+		return [...this.#holds.values()].filter(value => value.machineId === machineId);
+	}
 	constructor(
 		private deps: {
 			channelExists: (id: string) => boolean;

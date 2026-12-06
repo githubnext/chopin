@@ -9,6 +9,7 @@ import { decisionInboxContract } from "./decision-inbox-contract";
 import { deletionContract } from "./deletion-contract";
 import { versionContract } from "./version-contract";
 import { machineContract } from "./machine-contract";
+import { poolWorkContract } from "./pool-work-contract";
 import { plannerAttachmentContract } from "./planner-attachment-contract";
 import { plannerHoldContract } from "./planner-hold-contract";
 import { plannerModelChoiceContract } from "./planner-model-choice-contract";
@@ -75,6 +76,7 @@ export function storageContract(name: string, factory: Factory): void {
 	deletionContract(name, factory);
 	versionContract(name, factory);
 	machineContract(name, factory);
+	poolWorkContract(name, factory);
 	childChannelContract(name, factory);
 	createdFromContract(name, factory);
 	plannerAttachmentContract(name, factory);
