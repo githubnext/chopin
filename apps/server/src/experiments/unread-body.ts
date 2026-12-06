@@ -99,9 +99,9 @@ function found(
 			if (named.length === 1) {
 				let [index] = named as [number];
 				return issue.errors[index]!.flatMap(inner => found(inner, options[index]))
-					.map(({ issue: inner, named }) => ({
-						issue: { ...inner, path: [...issue.path, ...inner.path] },
-						named,
+					.map(said => ({
+						...said,
+						issue: { ...said.issue, path: [...issue.path, ...said.issue.path] },
 					}));
 			}
 			let forms = formsOf(options);
@@ -129,23 +129,38 @@ function formsOf(options: readonly z.core.$ZodType[]) {
 	return said.length <= 200 ? said : undefined;
 }
 
-/** What `schema` declares at `path`, through its objects' own fields and its lists' items only. */
+/**
+ * What `schema` declares at `path`, through its objects' own fields, its lists' items, and the forms
+ * of a union, where one of them declares the rest of the path: zod reports the issues of the one form
+ * a body fits but for its checks, such as a size, as they are, with no union around them.
+ */
 function declared(
 	schema: z.core.$ZodType | undefined,
 	path: readonly PropertyKey[],
 ): z.core.$ZodType | undefined {
-	let at = schema;
-	for (let part of path) {
-		let def = unwrapped(at)?._zod.def;
-		if (def?.type === "object") {
+	if (!schema || !path.length) return schema;
+	let [part, ...rest] = path;
+	let def = unwrapped(schema)?._zod.def;
+	switch (def?.type) {
+		case "object": {
 			let { shape } = def as z.core.$ZodObjectDef;
-			at = typeof part === "string" && Object.hasOwn(shape, part) ? shape[part] : undefined;
-		} else if (def?.type === "array") {
-			at = typeof part === "number" ? (def as z.core.$ZodArrayDef).element : undefined;
-		} else at = undefined;
-		if (!at) return undefined;
+			return typeof part === "string" && Object.hasOwn(shape, part)
+				? declared(shape[part], rest)
+				: undefined;
+		}
+		case "array":
+			return typeof part === "number"
+				? declared((def as z.core.$ZodArrayDef).element, rest)
+				: undefined;
+		case "union":
+			for (let option of (def as z.core.$ZodUnionDef).options) {
+				let found = declared(option, path);
+				if (found) return found;
+			}
+			return undefined;
+		default:
+			return undefined;
 	}
-	return at;
 }
 
 /** `schema` without what only wraps it: optional, nullable, a default, a transform after it. */

@@ -198,6 +198,22 @@ describe("which fields are named", () => {
 		z.object({ labels: z.record(z.string(), z.number()) }).strict(),
 		z.object({ os: z.enum(["linux", "windows"]) }).strict(),
 	]);
+	const sized = z.union([
+		z.object({
+			needs: z.array(z.string().max(100)).max(64),
+			labels: z.record(z.string(), z.string().max(3)).optional(),
+		}).strict(),
+		z.object({ os: z.enum(["linux", "windows"]) }).strict(),
+	]);
+	const nested = z.union([
+		z.object({
+			asked: z.union([
+				z.object({ needs: z.array(z.string()) }).strict(),
+				z.object({ os: z.string() }).strict(),
+			]),
+		}).strict(),
+		z.object({ other: z.string() }).strict(),
+	]);
 	const cases: Array<[string, z.ZodType, unknown, string]> = [
 		[
 			"a path of three, an index among them",
@@ -232,6 +248,28 @@ describe("which fields are named", () => {
 			'`os` takes one of "linux", "windows"',
 		],
 		["two unnamed fields, said once", keyed, { first: "x", second: "y" }, "a field needs a number"],
+		[
+			"a size in the one form the body fits",
+			sized,
+			{ needs: ["x".repeat(101)] },
+			"`needs.0` needs at most 100 characters",
+		],
+		[
+			"a count in the one form the body fits",
+			sized,
+			{ needs: Array(65).fill("a") },
+			"`needs` needs at most 64 items",
+		],
+		["a key the request chose, sized in the one form the body fits", sized, {
+			needs: [],
+			labels: { privateLabel: "long" },
+		}, "a field needs at most 3 characters"],
+		[
+			"the forms of a field in the one form the body names",
+			nested,
+			{ asked: {} },
+			"`asked` needs one of these forms: `{ needs }` or `{ os }`",
+		],
 	];
 	for (let [what, schema, body, said] of cases) {
 		test(what, () => expect(told(schema, body)).toBe(refused(said)));

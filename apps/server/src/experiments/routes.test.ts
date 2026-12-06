@@ -635,6 +635,9 @@ test("a request whose body isn't there, isn't an object or fits no form says wha
 	expect(await refusal("PUT", needs, { os: "macos" })).toEqual(
 		refused('The request doesn\'t fit this route: `os` takes one of "linux", "windows".'),
 	);
+	expect(await refusal("PUT", needs, { needs: ["x".repeat(101)] })).toEqual(
+		refused("The request doesn't fit this route: `needs.0` needs at most 100 characters."),
+	);
 	expect(await refusal("PUT", needs, {})).toEqual(
 		refused(
 			"The request doesn't fit this route: the body needs one of these forms: `{ needs }` or `{ os }`.",
