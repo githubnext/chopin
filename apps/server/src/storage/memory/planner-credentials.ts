@@ -31,6 +31,11 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 			document: (id: string) => { archivedAt?: Date; plannerResetAt?: Date } | undefined;
 			/** When the person was last signed out everywhere, if ever. */
 			signedOutEverywhereAt: (userId: string) => Date | undefined;
+			/**
+			 * Whether login `id` is stored, of `userId`, unexpired at `at` (now where none is given) and
+			 * still has its cookie.
+			 */
+			loginBrowsed: (id: string, userId: string | undefined, at: Date | undefined) => boolean;
 		},
 	) {}
 
@@ -43,7 +48,7 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 		let at = this.deps.signedOutEverywhereAt(value.requester);
 		return !at || !!value.createdAt && value.createdAt > at;
 	}
-	async put(credential: PlannerCredential) {
+	async put(credential: PlannerCredential, authorizedBy?: string) {
 		if (!this.deps.machineExists(credential.machineId)) {
 			throw missing(`machine ${credential.machineId} does not exist`);
 		}
@@ -60,6 +65,10 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 			&& !this.deps.machineHolds(credential.machineId, credential.machineTokenHash)
 		) return false;
 		if (!this.#stands(credential)) return false;
+		if (
+			authorizedBy !== undefined
+			&& !this.deps.loginBrowsed(authorizedBy, credential.requester, credential.createdAt)
+		) return false;
 		this.#credentials.set(key, copy(credential));
 		return true;
 	}

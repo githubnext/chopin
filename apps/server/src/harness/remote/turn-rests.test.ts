@@ -6,7 +6,7 @@ import { MemoryStorage } from "../../storage/memory/adapter";
 import { plannerWorkRunning, restTurn } from "./turn-rests";
 
 import type { HostedAuth } from "../../auth/routes";
-import type { RestTurn } from "../../storage/model";
+import type { LoginRest, RestTurn } from "../../storage/model";
 
 const ORIGIN = "https://chopin.test";
 const DOCUMENT = "D_turns";
@@ -14,7 +14,7 @@ const DOCUMENT = "D_turns";
 const START = { session: "S_planner", turn: "T_1" };
 const SESSION_LAUNCH = { channelId: DOCUMENT, owner: "session:S_planner" };
 
-async function people() {
+async function people(running?: (rest: LoginRest) => boolean) {
 	let storage = new MemoryStorage();
 	let now = new Date("2026-08-13T12:00:00.000Z");
 	let clock = () => now;
@@ -23,6 +23,7 @@ async function people() {
 	}
 	let sessions = new Sessions(storage, true, clock, {
 		persistence: { key: new Uint8Array(32).fill(7), origin: ORIGIN, clientId: "test-app" },
+		...(running ? { workRunning: running } : {}),
 	});
 	let signIn = async (login: string) => {
 		let issued = await sessions.issue(`U_${login}`, {
@@ -81,6 +82,43 @@ describe("a Planner turn's rests", () => {
 			"@owner signed out of Chopin, so their Planner starts no new turn. "
 				+ `They can sign in again at ${ORIGIN} to start new work.`,
 		);
+	});
+
+	it("serves a payer's held sign-in to their launch only for the turn resting on it, never the session's next turn, a replaced launch of theirs still live", async () => {
+		// The turn the session runs now, as its link says.
+		let current = "T_1";
+		let { sessions, owner, payer } = await people(rest => rest.turn.turn === current);
+		let attachments = {
+			owner: () => ({ userId: "U_owner", login: "owner", ownerSessionId: owner.id }),
+		};
+		await restTurn(attachments, sessions, ORIGIN, DOCUMENT, { ...START, payer: "U_payer" });
+		await sessions.revoke(payer.request);
+		expect(sessions.held(payer.id)).toBe(true);
+		let token = githubSignIn({ sessions } as unknown as HostedAuth);
+		// Every launch of the payer's for this session, the one replaced by a renewal too, names the
+		// session alone: while the turn resting on the held sign-in runs, it is that turn's.
+		expect(await token({ userId: "U_payer", ...SESSION_LAUNCH })).toBe("ghu_payer");
+		// The session's next turn, the owner's: the payer's sign-in has nothing resting on it, and goes.
+		current = "T_2";
+		expect(await restTurn(attachments, sessions, ORIGIN, DOCUMENT, { ...START, turn: "T_2" }))
+			.toBeUndefined();
+		expect(sessions.held(payer.id)).toBe(false);
+		expect(await token({ userId: "U_payer", ...SESSION_LAUNCH })).toBeUndefined();
+	});
+
+	it("serves a held sign-in to nothing once the turn resting on it is no longer the one its session runs", async () => {
+		let current = "T_1";
+		let { sessions, owner } = await people(rest => rest.turn.turn === current);
+		let attachments = {
+			owner: () => ({ userId: "U_owner", login: "owner", ownerSessionId: owner.id }),
+		};
+		await restTurn(attachments, sessions, ORIGIN, DOCUMENT, START);
+		await sessions.revoke(owner.request);
+		let token = githubSignIn({ sessions } as unknown as HostedAuth);
+		expect(await token({ userId: "U_owner", ...SESSION_LAUNCH })).toBe("ghu_owner");
+		// The session moved on to a turn that couldn't rest anywhere: it isn't T_1's to use.
+		current = "T_2";
+		expect(await token({ userId: "U_owner", ...SESSION_LAUNCH })).toBeUndefined();
 	});
 
 	it("rests a machine's Planner's turn on whichever live sign-in its person has", async () => {

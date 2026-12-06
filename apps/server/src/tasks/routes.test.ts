@@ -224,6 +224,43 @@ test("while a build runs, a member's Convert to draft is refused with why until 
 	}
 });
 
+test("a build its person was signed out everywhere since goes no further: a running report is refused, and its end is still told", async () => {
+	let context = await setup();
+	try {
+		let connection = await paired(context);
+		let built = await (await context.call(context.path, {
+			planRevision: 0,
+			graphVersion: 1,
+			graphRevision: 1,
+		})).json();
+		await tool(context, connection.token, "claim_implementation_build", { id: built.id });
+		// Signed out everywhere after the build was asked for, by the clock builds keep their time by.
+		await context.storage.sessions.deleteForUser("U_test", new Date(Date.now() + 1), context.lease);
+		let words =
+			"invalid-state: @test was signed out of Chopin everywhere, so this run goes no further.";
+		let running = await tool(context, connection.token, "report_implementation_build", {
+			id: built.id,
+			state: "running",
+			session: "acp-session",
+		});
+		expect(running.isError).toBe(true);
+		expect(running.content[0].text).toStartWith(words);
+		let renewed = await tool(context, connection.token, "renew_implementation_build", {
+			id: built.id,
+		});
+		expect(renewed.content[0].text).toStartWith(words);
+		let failed = await tool(context, connection.token, "report_implementation_build", {
+			id: built.id,
+			state: "failed",
+			error: "Stopped.",
+		});
+		expect(failed.isError).toBeUndefined();
+		expect(context.plan.builds.find(build => build.id === built.id)?.state).toBe("failed");
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
 test("a rebuild that runs holds Convert to draft as a first build does", async () => {
 	let { context, rebuild } = await rebuilding();
 	let mark = () =>

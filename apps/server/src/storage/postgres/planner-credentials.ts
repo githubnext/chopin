@@ -47,7 +47,7 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 		private run: <T>(action: string, execute: () => Promise<T>) => Promise<T>,
 		private fence: Fence,
 	) {}
-	put(credential: PlannerCredential) {
+	put(credential: PlannerCredential, authorizedBy?: string) {
 		return this.run("save a Planner credential", () =>
 			this.sql.begin(async transaction => {
 				// Shared, so replacing the machine's token, or revoking it, waits for this to commit,
@@ -74,6 +74,18 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 						) AS cut
 					`;
 					if (cut!.cut) return false;
+				}
+				// The login it was authorized with still has its cookie: a browser's sign-out of it,
+				// which locks its row, comes before this or after it.
+				if (authorizedBy !== undefined) {
+					let [login] = await transaction<{ id: string }[]>`
+						SELECT id FROM web_sessions
+						WHERE id = ${authorizedBy} AND user_id = ${credential.requester ?? null}
+							AND expires_at > ${credential.createdAt ?? new Date()}
+							AND signed_out_at IS NULL
+						FOR SHARE
+					`;
+					if (!login) return false;
 				}
 				await transaction`
 					INSERT INTO planner_credentials (

@@ -1155,10 +1155,13 @@ export class Sessions {
 			&& (this.#options.workRunning?.(rest) ?? true);
 		for (let id of [...this.#held.keys(), ...this.#signingOut]) {
 			let current = this.#sessions.get(id);
-			if (current?.session.userId !== userId || !this.#rests.get(id)?.some(serves)) continue;
+			let rest = current?.session.userId === userId ? this.#rests.get(id)?.find(serves) : undefined;
+			if (!rest) continue;
 			let resolved = await this.resolve(id);
-			// Its turn may have ended, or let go of it, while it was resolved: then it serves nothing.
-			if (resolved && this.#rests.get(id)?.some(serves)) return resolved;
+			// That very rest still serves once it is resolved: its turn may have ended, or let go of it,
+			// meanwhile, and then it serves nothing.
+			let still = this.#rests.get(id)?.find(other => other.restId === rest.restId);
+			if (resolved && still && serves(still)) return resolved;
 		}
 		return undefined;
 	}

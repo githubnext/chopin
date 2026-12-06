@@ -345,6 +345,11 @@ export class MemoryStorage implements StorageAdapter {
 			};
 		},
 		signedOutEverywhereAt: userId => this.#everywhere.get(userId),
+		loginBrowsed: (id, userId, at) => {
+			let login = this.#sessions.get(id);
+			return !!login && login.userId === userId && login.expiresAt > (at ?? new Date())
+				&& !login.signedOutAt;
+		},
 	});
 	readonly plannerCredentials: PlannerCredentialStore = this.#plannerCredentials;
 	readonly machineDatabases: MachineDatabaseStore = new MemoryMachineDatabaseStore({
