@@ -1154,8 +1154,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			await connections.locked("pool", async () => {
 				if (unread.get(machineId) !== waiting) return;
 				if ((runnerChanges.get(machineId) ?? 0) !== before || revoking.has(machineId)) return;
-				// Never over a live runner, a spent one, or one owing anything here.
-				if (live && readableBack(runnerOf(machineId))) {
+				// Never over a live runner, a spent one, or one owing anything here; and never from a row
+				// that holds a builder lease, which only the pool's start reads back, with storage's clock.
+				if (live && !live.builder && readableBack(runnerOf(machineId))) {
 					runners().set(machineId, storedRunner(live));
 					runnerChanged(machineId);
 				}
