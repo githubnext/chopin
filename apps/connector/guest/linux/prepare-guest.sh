@@ -20,6 +20,9 @@
 #     a crashed process's memory, credentials included, never lands on the disk;
 #   - the kernel zeroing every page it frees (init_on_free=1), so a credential a launch held doesn't
 #     linger in free memory, where root in the guest or a memory checkpoint could find it;
+#   - no cache flushes from the root file system (barrier=0): each one would cost an fsync of the disk
+#     image on the host, whose local disk is scratch; the host's checkpoint, which clones the image
+#     with every write the guest completed, is where a save becomes durable;
 #   - no file system check of /boot and /boot/efi at boot, which avoids Ubuntu's race between
 #     that check and udev that can stop a boot in emergency mode;
 #   - cloud-init off from the next boot on, so a woken guest doesn't run first-boot setup again.
@@ -174,10 +177,11 @@ GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT init_on_free=1"
 EOF
 update-grub
 
-say "skipping the boot-time check of /boot and /boot/efi"
+say "skipping the boot-time check of /boot and /boot/efi, and the root file system's flushes"
 awk 'BEGIN { OFS = "\t" }
 	/^[[:space:]]*#/ || NF < 6 { print; next }
 	$2 == "/boot" || $2 == "/boot/efi" { $6 = 0 }
+	$2 == "/" && $3 == "ext4" && $4 !~ /(^|,)barrier=0(,|$)/ { $4 = $4 ",barrier=0" }
 	{ print }' /etc/fstab > /etc/fstab.chopin
 cat /etc/fstab.chopin > /etc/fstab
 rm -f /etc/fstab.chopin

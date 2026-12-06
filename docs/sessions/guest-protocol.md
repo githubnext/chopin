@@ -34,6 +34,7 @@ Run `apps/connector/guest/linux/prepare-guest.sh` once, as root, inside an Ubunt
 - Turns swap off and masks `swap.target`, so credentials in `/run/chopin` never reach the disk.
 - Turns crash dumps off: apport is disabled, `kernel.core_pattern` pipes cores to `/bin/false`, and `systemd-coredump` stores nothing, so a crashed process's memory, credentials included, never reaches the disk.
 - Adds `init_on_free=1` to the kernel command line (`/etc/default/grub.d/90-chopin.cfg`), so the kernel zeroes every page it frees and a credential a launch held doesn't linger in free memory.
+- Mounts the root file system with `barrier=0`, so the guest sends its disk no cache flushes. Each flush would cost an `fsync` of the disk image on the host, whose local disk is scratch. A save becomes durable at the host's checkpoint, which clones the image with every write the guest completed; a host crash loses what the guest wrote after the last checkpoint, with or without flushes.
 - Sets the boot-time check of `/boot` and `/boot/efi` to `0` in `/etc/fstab`, which avoids a race between that check and udev that can stop a boot in emergency mode.
 - Turns cloud-init off from the next boot on.
 
