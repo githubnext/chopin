@@ -2041,15 +2041,15 @@ export class Sessions {
 				throw new GitHubTokenError("GitHub's answer about this person is being recorded", 503);
 			}
 			askedAt = this.#clock();
+			// `stored`: storage still keeps the revision this login is at, no other process rotated it,
+			// and no renewal presented its refresh token yet. Recorded as presented there before GitHub
+			// is asked: a token another process may have spent isn't presented again, by any process.
+			// Written as the renewal's own write is, unfenced: what it records holds whoever then holds
+			// the lease.
 			let grant = await whileStill("github-refresh", {
-				// Storage still keeps the revision this login is at, no other process rotated it, and no
-				// renewal presented its refresh token yet. Recorded as presented there before GitHub is
-				// asked: a token another process may have spent isn't presented again, by any process.
 				stored: async () => {
 					if (!this.#key) return true;
 					if (!this.#refreshing || this.#options.writer?.() === false) return false;
-					// Written as the renewal's own write is, unfenced: what it records holds whoever then
-					// holds the lease.
 					marked = await this.#storage.sessions.present(id, current.revision, claim!);
 					if (marked) this.#markedHere.set(id, settledMark.promise);
 					return marked;
