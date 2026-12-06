@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import { answerBy, askOnce, askWithin, PlannerAsks } from "../harness/remote/attachments";
 import { userAndChannel } from "../storage/contract-support";
 import { MemoryStorage } from "../storage/memory/adapter";
 import {
@@ -632,6 +633,40 @@ describe("admitting a Build plan press while the Planner sleeps", () => {
 		});
 		expect(admitted).toEqual({ kind: "refused", refusal });
 		expect(await w.holds.view(w.channelId)).toBeUndefined();
+	});
+
+	test("keeps a press while asking for its Planner still waits on a Planner coming back after a restart", async () => {
+		let w = await world();
+		let asks = new PlannerAsks();
+		// The document's Planner is coming back in a long hand-over window, which the ask waits out.
+		let back = Promise.withResolvers<boolean>();
+		let returning = {
+			attached: () => false,
+			reconnecting: () => true,
+			resumed: () => back.promise,
+		};
+		try {
+			let admitted = w.holds.admit({
+				press: press(w),
+				current: () => 4,
+				// As the press asks: within a Planner request's bound (here 100 ms).
+				ask: async () =>
+					void await askWithin(
+						signal =>
+							asks.ask(
+								w.channelId,
+								() => askOnce(returning, w.channelId, async () => {}, async () => false),
+								signal,
+							),
+						answerBy(performance.now(), 100),
+					),
+				refusal: async () => ({ reason: "reconnecting", message: "Reconnecting." }),
+			});
+			let answered = await Promise.race([admitted, Bun.sleep(1_000).then(() => "still asking")]);
+			expect(answered).toMatchObject({ kind: "held", held: { id: "press-1", state: "waiting" } });
+		} finally {
+			back.resolve(false);
+		}
 	});
 
 	test("keeps the revision the presser saw when an edit lands while it is admitted", async () => {
