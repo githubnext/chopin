@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { type BaseCheckpoint, runBaseBuild } from "./base-build";
 import { engineCheckpoint } from "./base-engine";
 import {
@@ -965,7 +965,7 @@ test.skipIf(process.platform !== "linux")(
 		expect(built.staging, "the build's private folder goes").toEqual([]);
 		// Every engine call ran in the build's one private folder, made in the staging folder for this build.
 		expect(new Set(built.folders).size).toBe(1);
-		expect(built.folders[0]).toMatch(new RegExp(`^${built.dir}/staging/[^/]+$`));
+		expect(dirname(built.folders[0]!)).toBe(join(built.dir, "staging"));
 		expect(built.log).toContain("stop");
 	},
 	20_000,
