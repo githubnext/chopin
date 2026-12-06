@@ -315,55 +315,61 @@ test.skipIf(!run)(
 	() => {
 		let locks = "C:\\ProgramData\\agent-desktop";
 		let mine = join(locks, me);
-		elevated({ action: "setup", from: PROGRAMS!, programs: programs() });
-		// As agent-desktop keeps it, with a lock in it, and a link someone left in the parent: kept, and setup changes no
-		// access, so what the link leads to is untouched.
-		writeFileSync(join(mine, "interaction.lock"), "");
-		let target = mkdtempSync(join(tmpdir(), "chopin-locks-target-"));
-		let before = access(target);
 		let link = join(locks, "S-1-5-21-1-2-3-9999");
-		execFileSync("cmd.exe", ["/c", "mklink", "/J", link, target]);
-		expect(elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result.failed)
-			.toBeNull();
-		expect(existsSync(join(mine, "interaction.lock"))).toBe(true);
-		expect(access(target)).toBe(before);
-		execFileSync("cmd.exe", ["/c", "rmdir", link]);
-		rmSync(target, { recursive: true, force: true });
-		// A parent every account may add to: refused, saying how to fix it, and left as it is.
-		execFileSync("icacls.exe", [locks, "/grant", "*S-1-5-32-545:(AD)", "/q"]);
-		let open = elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result;
-		expect(open.failed).toBe("locks");
-		expect(open.error).toContain("isn't the Administrators' alone");
-		expect(access(locks)).toMatch(/BUILTIN\\Users:\([^)]*AD[^)]*\)/);
-		execFileSync("icacls.exe", [locks, "/remove:g", "*S-1-5-32-545", "/q"]);
-		execFileSync("icacls.exe", [locks, "/grant", "*S-1-5-32-545:(RX)", "/q"]);
-		expect(elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result.failed)
-			.toBeNull();
-		// The person's folder with access agent-desktop refuses: refused, and left as it is.
-		execFileSync("icacls.exe", [mine, "/grant", "*S-1-5-32-545:(OI)(CI)F", "/q"]);
-		let refused = elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result;
-		expect(refused.failed).toBe("locks");
-		expect(refused.error).toContain("its access isn't theirs alone");
-		expect(access(mine)).toContain("BUILTIN\\Users:(OI)(CI)(F)");
-		// Theirs but with no access for them, or someone else's: refused too.
-		execFileSync("icacls.exe", [mine, "/remove:g", "*S-1-5-32-545", `*${me}`, "/q"]);
-		expect(elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result.failed).toBe(
-			"locks",
-		);
-		execFileSync("icacls.exe", [mine, "/setowner", "*S-1-5-18", "/q"]);
-		expect(elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result.failed).toBe(
-			"locks",
-		);
-		expect(powershell(`(Get-Acl -LiteralPath '${mine}').Owner`)).toBe("NT AUTHORITY\\SYSTEM");
-		// Once an administrator removes it, setup makes it again, the person's alone.
-		execFileSync("cmd.exe", ["/c", "rmdir", "/s", "/q", mine]);
-		expect(elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result.failed)
-			.toBeNull();
-		expect(powershell(`(Get-Acl -LiteralPath '${mine}').Sddl`)).toMatch(
-			new RegExp(
-				`^O:${me}G:[^:]+D:PAI\\(A;OICI;FA;;;SY\\)\\(A;OICI;FA;;;BA\\)\\(A;OICI;FA;;;${me}\\)$`,
-			),
-		);
+		let target = mkdtempSync(join(tmpdir(), "chopin-locks-target-"));
+		let setup = () => elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result;
+		try {
+			expect(setup().failed).toBeNull();
+			// As agent-desktop keeps it, with a lock in it, and a link someone left in the parent: kept, run after run,
+			// and setup changes no access, so what the link leads to is untouched.
+			writeFileSync(join(mine, "interaction.lock"), "");
+			let before = access(target);
+			execFileSync("cmd.exe", ["/c", "mklink", "/J", link, target]);
+			expect(setup().failed).toBeNull();
+			expect(setup().failed).toBeNull();
+			expect(existsSync(join(mine, "interaction.lock"))).toBe(true);
+			expect(access(target)).toBe(before);
+			// A parent every account may add to: refused, saying how to fix it, and left as it is.
+			execFileSync("icacls.exe", [locks, "/grant", "*S-1-5-32-545:(AD)", "/q"]);
+			let open = setup();
+			expect(open.failed).toBe("locks");
+			expect(open.error).toContain("isn't the Administrators' alone");
+			expect(access(locks)).toMatch(/BUILTIN\\Users:\([^)]*AD[^)]*\)/);
+			execFileSync("icacls.exe", [locks, "/remove:g", "*S-1-5-32-545", "/q"]);
+			execFileSync("icacls.exe", [locks, "/grant", "*S-1-5-32-545:(RX)", "/q"]);
+			expect(setup().failed).toBeNull();
+			// The person's folder with access agent-desktop refuses: refused, and left as it is.
+			execFileSync("icacls.exe", [mine, "/grant", "*S-1-5-32-545:(OI)(CI)F", "/q"]);
+			let refused = setup();
+			expect(refused.failed).toBe("locks");
+			expect(refused.error).toContain("its access isn't theirs alone");
+			expect(access(mine)).toContain("BUILTIN\\Users:(OI)(CI)(F)");
+			execFileSync("icacls.exe", [mine, "/remove:g", "*S-1-5-32-545", "/q"]);
+			// Their full access only for what is in it (inherit-only), or none at all: refused too.
+			execFileSync("icacls.exe", [mine, "/remove:g", `*${me}`, "/q"]);
+			execFileSync("icacls.exe", [mine, "/grant", `*${me}:(OI)(CI)(IO)F`, "/q"]);
+			expect(setup().failed).toBe("locks");
+			execFileSync("icacls.exe", [mine, "/remove:g", `*${me}`, "/q"]);
+			expect(setup().failed).toBe("locks");
+			// Someone else's: refused too.
+			execFileSync("icacls.exe", [mine, "/setowner", "*S-1-5-18", "/q"]);
+			expect(setup().failed).toBe("locks");
+			expect(powershell(`(Get-Acl -LiteralPath '${mine}').Owner`)).toBe("NT AUTHORITY\\SYSTEM");
+			// Once an administrator removes it, setup makes it again, the person's alone.
+			execFileSync("cmd.exe", ["/c", "rmdir", "/s", "/q", mine]);
+			expect(setup().failed).toBeNull();
+			expect(powershell(`(Get-Acl -LiteralPath '${mine}').Sddl`)).toMatch(
+				new RegExp(
+					`^O:${me}G:[^:]+D:PAI\\(A;OICI;FA;;;SY\\)\\(A;OICI;FA;;;BA\\)\\(A;OICI;FA;;;${me}\\)$`,
+				),
+			);
+		} finally {
+			// Whatever failed, the rest of the suite starts from the folders as setup makes them.
+			spawnSync("cmd.exe", ["/c", "rmdir", link]);
+			rmSync(target, { recursive: true, force: true });
+			spawnSync("cmd.exe", ["/c", "rmdir", "/s", "/q", locks]);
+			expect(setup().failed).toBeNull();
+		}
 	},
 	600_000,
 );
