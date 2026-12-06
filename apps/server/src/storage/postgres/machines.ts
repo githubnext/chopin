@@ -1610,10 +1610,12 @@ export class PostgresMachineStore implements MachineStore {
 				this.sql.begin(async transaction => {
 					await this.fence(transaction, lease);
 					await transaction`
-					INSERT INTO snapshot_storage (document, repository_id, bytes, objects, epoch)
-					VALUES (${usage.document}, ${usage.repositoryId}, ${usage.bytes}, ${usage.objects}, ${epoch})
+					INSERT INTO snapshot_storage (document, repository_id, bytes, objects, epoch, measured_at)
+					VALUES (${usage.document}, ${usage.repositoryId}, ${usage.bytes}, ${usage.objects}, ${epoch},
+						clock_timestamp())
 					ON CONFLICT (document) DO UPDATE SET repository_id = EXCLUDED.repository_id,
-						bytes = EXCLUDED.bytes, objects = EXCLUDED.objects, epoch = EXCLUDED.epoch
+						bytes = EXCLUDED.bytes, objects = EXCLUDED.objects, epoch = EXCLUDED.epoch,
+						measured_at = EXCLUDED.measured_at
 					WHERE snapshot_storage.epoch < EXCLUDED.epoch
 				`;
 				}),
@@ -1622,13 +1624,24 @@ export class PostgresMachineStore implements MachineStore {
 	snapshotUsage() {
 		return this.run("read the snapshot storage of documents", async () => {
 			let rows = await this.sql<
-				{ document: string; repositoryId: string; bytes: string; objects: number }[]
+				{
+					document: string;
+					repositoryId: string;
+					bytes: string;
+					objects: number;
+					measuredAt: Date | string;
+				}[]
 			>`
-				SELECT s.document, s.repository_id AS "repositoryId", s.bytes::text AS bytes, s.objects
+				SELECT s.document, s.repository_id AS "repositoryId", s.bytes::text AS bytes, s.objects,
+					s.measured_at AS "measuredAt"
 				FROM snapshot_storage s JOIN channels c ON c.id = s.document
 				ORDER BY s.bytes DESC, s.document
 			`;
-			return rows.map(row => ({ ...row, bytes: Number(row.bytes) }));
+			return rows.map(row => ({
+				...row,
+				bytes: Number(row.bytes),
+				measuredAt: new Date(row.measuredAt),
+			}));
 		});
 	}
 	revokeSnapshotSigner(lease: Lease, id: string, now: Date) {

@@ -597,7 +597,7 @@ describe("what Chopin logs of its snapshot store", () => {
 /**
  * A container as Azure lists it, by name and last change, answers a read of a blob written with a
  * body, and a delete of one of them only as it was listed (its ETag); every other request is a
- * managed identity's token. `refuseDeletes` answers each delete with a 500 instead.
+ * managed identity's token. `failing.deletes` answers each delete with that status instead.
  */
 function container(
 	blobs: Record<string, number | { at: number; body: string }>,
@@ -613,7 +613,7 @@ function container(
 	);
 	let versions = new Map([...left.keys()].map(name => [name, 1]));
 	let deleted: string[] = [];
-	let failing = { deletes: false };
+	let failing: { deletes: number | false } = { deletes: false };
 	let etag = (name: string) => `"0x${versions.get(name)}"`;
 	/** Writes `name` again, as a SAS still live would: its ETag and time change. */
 	let write = (name: string, at: number, body?: string) => {
@@ -626,7 +626,7 @@ function container(
 		let parsed = new URL(url);
 		let name = decodeURIComponent(parsed.pathname.split("/").slice(2).join("/"));
 		if (init?.method === "DELETE") {
-			if (failing.deletes) return new Response(null, { status: 500 });
+			if (failing.deletes) return new Response(null, { status: failing.deletes });
 			let match = new Headers(init.headers).get("if-match");
 			if (!left.has(name)) return new Response(null, { status: 404 });
 			if (!match || match !== etag(name)) return new Response(null, { status: 412 });
@@ -979,7 +979,7 @@ describe("the snapshot store's sweep", () => {
 		let clock = now;
 		let storage = collections();
 		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => clock });
-		azure.failing.deletes = true;
+		azure.failing.deletes = 500;
 		await expect(store.sweep(...storage.args)).rejects.toThrow("didn't answer a delete");
 		expect(storage.plans.get("repo/gone")).toEqual([{
 			name: "repo/gone/manifests/a.json",
@@ -999,6 +999,82 @@ describe("the snapshot store's sweep", () => {
 		expect(await store.sweep(...next.args)).toBe(1);
 		expect(azure.deleted).toEqual(["repo/gone/manifests/a.json"]);
 		expect(next.ended[0]).toBe("7");
+	});
+
+	test("ends a collection whose deletes Azure refuses outright, so the document's writes go on, and tries again an hour later", async () => {
+		let azure = container({ "repo/gone/manifests/a.json": now, "repo/gone/manifests/b.json": now });
+		let clock = now;
+		let storage = collections();
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => clock });
+		azure.failing.deletes = 403;
+		await expect(store.sweep(...storage.args)).rejects.toThrow(
+			"Give Chopin's managed identity the Storage Blob Data Contributor role on the container snapshots",
+		);
+		expect(storage.ended).toEqual(["repo/gone"]);
+		expect(azure.deleted).toEqual([]);
+		// Not a minute later, as for a collection left unfinished: the next sweep is an hour on.
+		clock = now + 60_000;
+		expect(await store.sweep(...collections().args)).toBe(0);
+		azure.failing.deletes = false;
+		clock = now + SNAPSHOT_SWEEP_MS;
+		expect(await store.sweep(...collections().args)).toBe(2);
+	});
+
+	test("deletes at most 1,000 blobs in one collection, and the rest at the next sweep", async () => {
+		let blobs: Record<string, number> = {};
+		for (let i = 0; i < 1_001; i++) blobs[`repo/gone/manifests/${i}.json`] = now;
+		let azure = container(blobs);
+		let clock = now;
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => clock });
+		let storage = collections();
+		expect(await store.sweep(...storage.args)).toBe(1_000);
+		expect(storage.plans.get("repo/gone")).toHaveLength(1_000);
+		expect(storage.ended).toEqual(["repo/gone"]);
+		clock = now + SNAPSHOT_SWEEP_MS;
+		expect(await store.sweep(...collections().args)).toBe(1);
+	});
+
+	test("keeps a blob written after the listing, which no plan names", async () => {
+		let azure = container({ "repo/gone/manifests/a.json": now });
+		let store = new SnapshotStore(config, {
+			fetch: async (url, init) => {
+				if (init?.method === "DELETE") azure.write(`repo/gone/${data("late")}`, now);
+				return azure.fetch(url, init);
+			},
+			now: () => now,
+		});
+		expect(await store.sweep(...collections().args)).toBe(1);
+		expect(azure.has(`repo/gone/${data("late")}`)).toBe(true);
+	});
+
+	test("keeps everything when a kept manifest names an object outside the document's own prefix", async () => {
+		for (let outside of ["../other/data/sha256/ab/ab", "/repo/other/x", "data//x"]) {
+			let kept = manifest("snap-1", [data("a"), outside]);
+			let azure = container({
+				"repo/doc/manifests/snap-1.json": { at: now, body: kept.body },
+				[`repo/doc/${data("a")}`]: now,
+				[`repo/doc/${data("b")}`]: now,
+			});
+			let storage = collections({
+				documents: {
+					"repo/doc": {
+						chain: "planner-0",
+						generations: [{
+							chain: "planner-0",
+							generation: 1,
+							snapshotId: "snap-1",
+							manifestSha256: kept.sha256,
+						}],
+					},
+				},
+			});
+			let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+			expect([outside, await store.sweep(...storage.args), azure.deleted]).toEqual([
+				outside,
+				0,
+				[],
+			]);
+		}
 	});
 
 	test("finishes a plan whose blobs went or were written since, and keeps the ones written since", async () => {

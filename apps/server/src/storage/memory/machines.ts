@@ -898,7 +898,7 @@ export class MemoryMachineStore implements MachineStore {
 		this.assertLease(lease);
 		let found = this.#usage.get(usage.document);
 		if (found && found.epoch >= epoch) return;
-		this.#usage.set(usage.document, { ...usage, epoch });
+		this.#usage.set(usage.document, { ...usage, epoch, measuredAt: new Date() });
 	}
 	async snapshotUsage(): Promise<SnapshotUsage[]> {
 		return [...this.#usage.values()]

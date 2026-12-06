@@ -726,6 +726,8 @@ export type SnapshotUsage = {
 	repositoryId: string;
 	bytes: number;
 	objects: number;
+	/** When storage's clock says it was measured, as read back; for operators, never judged. */
+	measuredAt?: Date;
 };
 export const POOL_IMAGE_CHALLENGE_CAP = 2_000;
 export const POOL_IMAGE_MACHINE_CHALLENGE_CAP = 4;
