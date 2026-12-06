@@ -1640,6 +1640,7 @@ test("a failed build's report that Chopin didn't hear is sent again until it lan
 	);
 	expect(reports).toHaveLength(2);
 	// The same report, which Chopin takes once whichever try it hears.
+	expect(reports[0]!.idempotencyKey).toEqual(expect.stringMatching(/^.+$/));
 	expect(reports[1]!.idempotencyKey).toBe(reports[0]!.idempotencyKey);
 	expect(calls.at(-1)).toEqual(["report_implementation_build", {
 		id,
