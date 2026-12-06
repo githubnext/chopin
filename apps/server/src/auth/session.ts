@@ -403,6 +403,19 @@ function claimFor(token: string): Uint8Array {
 	return claim;
 }
 
+/**
+ * A grant GitHub gave for an ended login, by a refresh its attempt claimed (`claim`, at the login's
+ * `revision`), with what seals it where that login's revocation is owed.
+ */
+type OwedGrant = {
+	session: WebSession;
+	secretHash: Uint8Array;
+	revision: number;
+	claim: Uint8Array;
+	grant: GitHubTokenGrant;
+	authorizedAt: Date | undefined;
+};
+
 /** How many owed revocations a pass of `revokeOwed` works through, at most. */
 const OWED_AT_ONCE = 20;
 /** How long an owed revocation that failed waits before it is tried again, doubling up to the most. */
@@ -544,6 +557,12 @@ export class Sessions {
 	 * that renewal has kept its claim or cleared it.
 	 */
 	readonly #markedHere = new Map<string, Promise<void>>();
+	/**
+	 * Grants GitHub gave this process for ended logins that storage couldn't keep where their
+	 * revocation is owed, nor GitHub revoke yet, by login: each held here until a pass of
+	 * `revokeOwed` keeps it there and revokes it, rather than its claim being taken for done.
+	 */
+	readonly #unkept = new Map<string, OwedGrant>();
 	/** `sweep`'s pass over what storage owes for ended logins, while it runs. */
 	#owing: Promise<void> | undefined;
 	readonly #revocations = new Map<string, Promise<boolean>>();
@@ -2153,23 +2172,22 @@ export class Sessions {
 			let lease = unheld && marked && sealing && this.#options.writer?.() !== false
 				? this.#options.lease?.()
 				: undefined;
-			if (lease) {
-				await this.#keepOwed(
-					current.session,
-					current.secretHash,
-					current.revision,
-					{
-						grant: unheld!,
-						authorizedAt: current.authorizedAt,
-					},
-					claim!,
-					lease,
-					sealing,
-				);
-			}
+			let owed: OwedGrant | undefined = lease
+				? {
+					session: current.session,
+					secretHash: current.secretHash,
+					revision: current.revision,
+					claim: claim!,
+					grant: unheld!,
+					authorizedAt: current.authorizedAt,
+				}
+				: undefined;
+			let kept = owed && await this.#keepOwed(owed, lease!, sealing);
 			if (marked && this.#markedHere.get(id) === settledMark.promise) this.#markedHere.delete(id);
 			settledMark.resolve();
-			if (unheld) this.#revokeToken(current.user.login, unheld.accessToken);
+			if (owed && kept === "failed") {
+				this.#tracked(current.user.login, () => this.#revokeUnkept(owed));
+			} else if (unheld) this.#revokeToken(current.user.login, unheld.accessToken);
 			renewal.resolve();
 		}
 	}
@@ -3026,6 +3044,25 @@ export class Sessions {
 	/** Revokes one owed login's grant; true once nothing is owed for it. Throws to try again later. */
 	async #revokeOwedOne(owed: OwedRevocation, lease: Lease): Promise<boolean> {
 		let id = owed.session.id;
+		// The grant this process got by the claim storage records, which storage couldn't keep then:
+		// kept now, then revoked; until then, held here, and the claim isn't taken for done.
+		let held = this.#unkept.get(id);
+		if (
+			held && owed.presented && equal(held.claim, owed.presented)
+			&& held.revision === owed.credentials.revision
+		) {
+			let kept = await this.#keepOwed(held, lease, undefined);
+			if (kept === "kept") this.#unkept.delete(id);
+			await this.#revoked(held.grant.accessToken);
+			this.#unkept.delete(id);
+			return this.#storage.revocationsOwed.done(
+				id,
+				kept === "kept"
+					? { revision: held.revision + 1 }
+					: { revision: held.revision, claim: held.claim },
+				lease,
+			);
+		}
 		// Only what was read is done with: a grant kept in its place since, or a claim made since,
 		// stays owed for the next pass.
 		let covered = {
@@ -3094,20 +3131,21 @@ export class Sessions {
 			return false;
 		}
 		// Kept where it is owed before it is revoked. Where storage can't keep it now, it is revoked
-		// from here alone.
-		let kept = await this.#keepOwed(
+		// from here, and held here until it is.
+		let owed: OwedGrant = {
 			session,
 			secretHash,
 			revision,
-			{ grant, authorizedAt: tokens.authorizedAt },
 			claim,
-			lease,
-			sealing,
-		);
-		await this.#revoked(grant.accessToken);
+			grant,
+			authorizedAt: tokens.authorizedAt,
+		};
+		let kept = await this.#keepOwed(owed, lease, sealing);
+		if (kept === "failed") await this.#revokeUnkept(owed);
+		else await this.#revoked(grant.accessToken);
 		await this.#storage.revocationsOwed.done(
 			id,
-			kept ? { revision: revision + 1 } : { revision, claim },
+			kept === "kept" ? { revision: revision + 1 } : { revision, claim },
 			lease,
 		);
 		return true;
@@ -3120,16 +3158,12 @@ export class Sessions {
 	 * doesn't owe it under `claim`, or can't keep it now, which is warned of.
 	 */
 	async #keepOwed(
-		session: WebSession,
-		secretHash: Uint8Array,
-		revision: number,
-		answer: { grant: GitHubTokenGrant; authorizedAt: Date | undefined },
-		claim: Uint8Array,
+		owed: OwedGrant,
 		lease: Lease,
 		sealing: PreparedSeal | undefined,
-	): Promise<boolean> {
+	): Promise<"kept" | "not owed" | "failed"> {
 		let now = this.#clock();
-		let { grant } = answer;
+		let { session, secretHash, revision, claim, grant } = owed;
 		try {
 			let credentials = await this.#encrypt({
 				session,
@@ -3139,9 +3173,10 @@ export class Sessions {
 				refreshToken: grant.refreshToken,
 				refreshExpiresAt: new Date(now.getTime() + grant.refreshExpiresIn * 1_000),
 				revision: revision + 1,
-				authorizedAt: answer.authorizedAt ?? new Date(session.createdAt),
+				authorizedAt: owed.authorizedAt ?? new Date(session.createdAt),
 			}, sealing);
-			return await this.#storage.revocationsOwed.restage(session.id, claim, credentials, lease);
+			let kept = await this.#storage.revocationsOwed.restage(session.id, claim, credentials, lease);
+			return kept ? "kept" : "not owed";
 		} catch (error) {
 			console.warn(
 				`[sessions] could not keep the grant that revokes an ended sign-in ${
@@ -3149,7 +3184,20 @@ export class Sessions {
 				}…; revoking it now -`,
 				error instanceof Error ? error.message : String(error),
 			);
-			return false;
+			return "failed";
+		}
+	}
+
+	/**
+	 * Revokes `owed.grant` at GitHub, which storage couldn't keep: held here (`#unkept`) where GitHub
+	 * fails too, for the writer's next pass to keep and revoke.
+	 */
+	async #revokeUnkept(owed: OwedGrant): Promise<void> {
+		try {
+			await this.#revoked(owed.grant.accessToken);
+		} catch (error) {
+			this.#unkept.set(owed.session.id, owed);
+			throw error;
 		}
 	}
 
