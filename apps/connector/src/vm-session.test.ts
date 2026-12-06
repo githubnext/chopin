@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
@@ -12,7 +13,14 @@ import { connect, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serveLauncher } from "./guest-launcher";
-import { createStartVm, helperStream, startVm, vmCleanups, VmRefused } from "./vm-session";
+import {
+	createStartVm,
+	helperStream,
+	startVm,
+	vmCleanups,
+	VmRefused,
+	type VmSession,
+} from "./vm-session";
 
 const TMPFS_MAGIC = 0x01021994;
 const linux = process.platform === "linux" && existsSync("/dev/shm")
@@ -104,6 +112,26 @@ function helper(
 
 const request = { imageId: "planner-1", cpus: 2, memoryMiB: 2048, tap: true, launchId: "launch-1" };
 const started = { ok: true, op: "start-vm", slot: 0, proxy: "http://172.29.0.1:3128" };
+const busy = { ok: false, op: "stop-vm", code: "busy" };
+
+/** A record folder of its own, removed after the test. */
+function recordFolder() {
+	let folder = mkdtempSync(join(tmpdir(), "chopin-vm-cleanups-"));
+	cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
+	return folder;
+}
+
+/** The launches kept in `folder`, where moving one on to `state` fails as a full disk would. */
+function failingMove(folder: string, state: "running" | "stopping") {
+	let kept = vmCleanups(folder);
+	return {
+		...kept,
+		move(imageId: string, launchId: string, to: "running" | "stopping") {
+			if (to === state) throw new Error("No space left on the device.");
+			kept.move(imageId, launchId, to);
+		},
+	};
+}
 
 describe.skipIf(!linux)("a guest machine started through the pool image helper", () => {
 	test("is reached only through the helper, its launcher answering, and stops in order", async () => {
@@ -231,11 +259,15 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 		let folder = mkdtempSync(join(tmpdir(), "chopin-vm-cleanups-"));
 		cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
 		let owed = vmCleanups(folder);
-		owed.record("planner-1", "launch-1", "starting");
+		owed.begin("planner-1", "launch-1");
 		// A stop that didn't see its machine down owes the same cleanup.
-		owed.record("builder-2", "launch-9", "stopping");
+		owed.begin("builder-2", "launch-9");
+		owed.move("builder-2", "launch-9", "stopping");
 		// A machine whose session answered is its engine's: settle leaves it alone.
-		owed.record("planner-3", "launch-3", "running");
+		owed.begin("planner-3", "launch-3");
+		owed.move("planner-3", "launch-3", "running");
+		// What can't be read as a launch is left for someone to look at.
+		writeFileSync(join(folder, "planner-4.launch"), "{");
 		let { path, asked } = helper([], [{ ok: true, op: "stop-vm" }, {
 			ok: false,
 			op: "stop-vm",
@@ -249,6 +281,7 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 		// One confirmed, one still owed (which one depends on the folder's order).
 		expect([owed.owed("planner-1"), owed.owed("builder-2")].filter(Boolean)).toHaveLength(1);
 		expect(asked.some(item => item.imageId === "planner-3")).toBe(false);
+		expect(readFileSync(join(folder, "planner-4.launch"), "utf8")).toBe("{");
 	});
 
 	test("a start is written down before the helper is asked, and forgotten only once its machine is down", async () => {
@@ -269,6 +302,98 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 		});
 		await session.stop(new AbortController().signal);
 		expect(existsSync(file)).toBe(false);
+	});
+
+	test("a late cleanup of an earlier launch never forgets the launch after it", async () => {
+		let kept = vmCleanups(recordFolder());
+		let first = helper(["lost"], [busy, busy, busy]);
+		let error = await createStartVm(kept)(first.path, request, new AbortController().signal)
+			.catch(e => e);
+		expect((error as VmRefused).code).toBe("cleanup-unconfirmed");
+		// The next start confirms launch-1 down first, and launch-2 runs.
+		let next = helper([started]);
+		let session = await createStartVm(kept)(
+			next.path,
+			{ ...request, launchId: "launch-2" },
+			new AbortController().signal,
+		);
+		expect(kept.find("planner-1")).toEqual({ launchId: "launch-2", state: "running" });
+		// The first caller's cleanup comes late, and the helper confirms launch-1 down again.
+		await (error as VmRefused).cleanup!(new AbortController().signal);
+		expect(kept.find("planner-1")).toEqual({ launchId: "launch-2", state: "running" });
+		await session.stop(new AbortController().signal);
+		expect(kept.find("planner-1")).toBeUndefined();
+	}, 20_000);
+
+	test("starts of one disk take turns: one while another runs starts nothing", async () => {
+		let kept = vmCleanups(recordFolder());
+		let { path, asked } = helper([started, started]);
+		let start = createStartVm(kept);
+		let [one, two] = await Promise.allSettled([
+			start(path, request, new AbortController().signal),
+			start(path, { ...request, launchId: "launch-2" }, new AbortController().signal),
+		]);
+		expect(two.status === "rejected" && (two.reason as VmRefused).code).toBe("vm-running");
+		// The second never took the first one down as if its start were unfinished.
+		expect(asked.filter(item => item.op !== "vsock").map(item => item.op)).toEqual(["start-vm"]);
+		expect(kept.find("planner-1")).toEqual({ launchId: "launch-1", state: "running" });
+		await (one as PromiseFulfilledResult<VmSession>).value.stop(new AbortController().signal);
+	});
+
+	test("a machine whose start can't be written down as running is taken down, not kept", async () => {
+		let folder = recordFolder();
+		let { path, asked } = helper([started]);
+		let error = await createStartVm(failingMove(folder, "running"))(
+			path,
+			request,
+			new AbortController().signal,
+		).catch(e => e);
+		expect((error as VmRefused).code).toBe("launch-unrecorded");
+		expect(asked.map(item => item.op)).toEqual(["start-vm", "vsock", "vsock", "stop-vm"]);
+		expect(readdirSync(folder)).toEqual([]);
+	});
+
+	test("a stop that can't write down what it owes still stops, and says so if it fails", async () => {
+		let folder = recordFolder();
+		let kept = failingMove(folder, "stopping");
+		let { path, asked } = helper([started], [busy]);
+		let session = await createStartVm(kept)(path, request, new AbortController().signal);
+		let error = await session.stop(new AbortController().signal).catch(e => e);
+		expect((error as VmRefused).code).toBe("stop-unrecorded");
+		expect(asked.filter(item => item.op === "stop-vm")).toHaveLength(1);
+		expect(kept.find("planner-1")).toEqual({ launchId: "launch-1", state: "running" });
+		// Tried again, the helper confirms it down, and it is forgotten.
+		await session.stop(new AbortController().signal);
+		expect(readdirSync(folder)).toEqual([]);
+	});
+
+	test("what can't be read as a launch is never replaced, and no machine starts on that disk", async () => {
+		for (
+			let [what, make] of [
+				["broken", (file: string) => writeFileSync(file, "{")],
+				[
+					"unknown state",
+					(file: string) =>
+						writeFileSync(file, JSON.stringify({ launchId: "launch-0", state: "paused" })),
+				],
+				["not a file", (file: string) => mkdirSync(file)],
+			] as const
+		) {
+			let folder = recordFolder();
+			let file = join(folder, "planner-1.launch");
+			make(file);
+			let before = readdirSync(folder, { recursive: true });
+			let { path, asked } = helper([started]);
+			let error = await createStartVm(vmCleanups(folder))(
+				path,
+				request,
+				new AbortController().signal,
+			).catch(e => e);
+			expect((error as VmRefused).code, what).toBe("launch-unreadable");
+			expect(asked, what).toEqual([]);
+			expect(readdirSync(folder, { recursive: true }), what).toEqual(before);
+			if (what !== "not a file") expect(readFileSync(file, "utf8")).not.toContain("launch-1");
+		}
 	});
 
 	test("a start with an id that isn't plain, or that can't be written down, asks the helper nothing", async () => {

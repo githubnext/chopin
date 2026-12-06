@@ -1,7 +1,7 @@
-import { mkdirSync, readdirSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { join } from "node:path";
-import { readOwn, writeOwn } from "./ai-agent";
+import { writeOwn } from "./ai-agent";
 import { GuestAgent, GuestChannelError, GuestLauncher } from "./guest-channel";
 import { CREDENTIALS_ROOT, GUEST_AGENT_PORT, LAUNCHER_PORT } from "./guest-protocol";
 import { later } from "./background";
@@ -226,48 +226,98 @@ export function helperStream(
  * the launch it started there and how far it got. A start is written down before the helper is
  * asked (`starting`), so a connector that stops anywhere after still knows it; it is `running` once
  * its session answers and `stopping` once its stop begins, and is forgotten only once the helper
- * confirms the machine down, or refuses the start in a way that leaves nothing behind. A launch
- * `starting` or `stopping` owes a cleanup: a later start of the same image runs it first, and
- * `settle` runs every one owed, as at the connector's start. A `running` one is its engine's: no
- * other machine starts on that image's disk meanwhile, and `settle` leaves it be.
+ * confirms the machine down, or refuses the start in a way that leaves nothing behind. Each change
+ * names the launch it is about and is made only where that launch is still the one written down, so
+ * a late cleanup of an earlier launch never touches a later one's. A launch `starting` or `stopping`
+ * owes a cleanup: a later start of the same image runs it first, and `settle` runs every one owed,
+ * as at the connector's start. A `running` one is its engine's: no other machine starts on that
+ * image's disk meanwhile, and `settle` leaves it be. What is there but can't be read as a launch is
+ * never replaced: no machine starts on that image's disk until someone looks.
  */
 export function vmCleanups(folder: string) {
 	let path = (imageId: string) => {
 		if (!LAUNCH_ID.test(imageId)) throw new VmRefused("malformed", "That isn't an image id.");
 		return join(folder, `${imageId}.launch`);
 	};
-	let read = (imageId: string) => {
-		let text = readOwn(path(imageId));
+	let unreadable = () =>
+		new VmRefused(
+			"launch-unreadable",
+			"What the connector wrote down of this disk's guest machine can't be read, so none starts on it.",
+		);
+	/** The launch written down for `imageId` and how far it got; nothing where none is written. */
+	let find = (imageId: string): { launchId: string; state: LaunchState } | undefined => {
+		let file = path(imageId);
+		let stat;
+		try {
+			stat = lstatSync(file, { throwIfNoEntry: false });
+		} catch (error) {
+			// A folder on the way that is a file holds no launch.
+			if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return undefined;
+			throw unreadable();
+		}
+		if (!stat) return undefined;
 		let record: unknown;
 		try {
-			record = text === undefined ? undefined : JSON.parse(text);
-		} catch {
-			return undefined;
-		}
+			record = stat.isFile() ? JSON.parse(readFileSync(file, "utf8")) : undefined;
+		} catch {}
 		let { launchId, state } = (record ?? {}) as { launchId?: unknown; state?: unknown };
-		return typeof launchId === "string" && LAUNCH_ID.test(launchId)
-				&& (state === "starting" || state === "running" || state === "stopping")
-			? { launchId, state }
-			: undefined;
+		if (
+			typeof launchId === "string" && LAUNCH_ID.test(launchId)
+			&& (state === "starting" || state === "running" || state === "stopping")
+		) {
+			return { launchId, state };
+		}
+		throw unreadable();
 	};
-	let clear = (imageId: string) => rmSync(path(imageId), { force: true });
+	let write = (imageId: string, launchId: string, state: LaunchState) => {
+		if (!LAUNCH_ID.test(launchId)) throw new VmRefused("malformed", "That isn't a launch id.");
+		let file = path(imageId);
+		mkdirSync(folder, { recursive: true, mode: 0o700 });
+		writeOwn(file, JSON.stringify({ launchId, state }));
+	};
+	let unrecorded = () =>
+		new VmRefused("launch-unrecorded", "That launch isn't the one written down for this disk.");
 	/** The launch of `imageId` that may still run and owes its cleanup. */
 	let owed = (imageId: string) => {
-		let record = read(imageId);
+		let record = find(imageId);
 		return record && record.state !== "running" ? record.launchId : undefined;
 	};
+	let clear = (imageId: string, launchId: string) => {
+		if (find(imageId)?.launchId === launchId) rmSync(path(imageId), { force: true });
+	};
+	let turns = new Map<string, Promise<void>>();
+	/** Runs `work` once every earlier one for `imageId` is over: one at a time per image. */
+	let serial = async <T>(imageId: string, work: () => Promise<T>): Promise<T> => {
+		let before = turns.get(imageId);
+		let done!: () => void;
+		let mine = new Promise<void>(resolve => {
+			done = resolve;
+		});
+		turns.set(imageId, mine);
+		try {
+			await before;
+			return await work();
+		} finally {
+			done();
+			if (turns.get(imageId) === mine) turns.delete(imageId);
+		}
+	};
 	return {
-		/** The launch written down for `imageId`, and how far it got. */
-		find: read,
+		find,
 		owed,
-		clear,
-		/** Writes `launchId` down for `imageId`; it throws, and nothing should start, if it can't. */
-		record(imageId: string, launchId: string, state: LaunchState) {
-			let file = path(imageId);
-			if (!LAUNCH_ID.test(launchId)) throw new VmRefused("malformed", "That isn't a launch id.");
-			mkdirSync(folder, { recursive: true, mode: 0o700 });
-			writeOwn(file, JSON.stringify({ launchId, state }));
+		serial,
+		/** Writes `launchId` down for `imageId` as `starting`, only where nothing is written. */
+		begin(imageId: string, launchId: string) {
+			if (find(imageId)) throw unrecorded();
+			write(imageId, launchId, "starting");
 		},
+		/** Moves `launchId` of `imageId` on to `state`, only where it is the launch written down. */
+		move(imageId: string, launchId: string, state: "running" | "stopping") {
+			if (find(imageId)?.launchId !== launchId) throw unrecorded();
+			write(imageId, launchId, state);
+		},
+		/** Forgets `launchId` of `imageId`, only where it is the launch written down. */
+		clear,
 		/** Runs every cleanup owed through `helper`; a confirmed one is forgotten, the rest kept. */
 		async settle(helper: string) {
 			let entries = (() => {
@@ -277,13 +327,21 @@ export function vmCleanups(folder: string) {
 					return [];
 				}
 			})();
-			let images = entries.filter(entry => entry.isFile() && entry.name.endsWith(".launch")).map(
+			let images = entries.filter(entry => entry.name.endsWith(".launch")).map(
 				entry => entry.name.slice(0, -".launch".length),
 			).filter(id => LAUNCH_ID.test(id));
 			for (let imageId of images) {
-				let launch = owed(imageId);
-				if (!launch) continue;
-				await stopMachine(helper, imageId, launch).then(() => clear(imageId), () => {});
+				await serial(imageId, async () => {
+					let launch: string | undefined;
+					try {
+						launch = owed(imageId);
+					} catch {
+						// Can't be read: left as it is, for someone to look at.
+						return;
+					}
+					if (!launch) return;
+					await stopMachine(helper, imageId, launch).then(() => clear(imageId, launch), () => {});
+				});
 			}
 		},
 	};
@@ -297,7 +355,10 @@ const LAUNCH_ID = /^[A-Za-z0-9._-]{1,64}$/;
 
 /** Starts guest machines as `startVm` does, keeping what a failed start owes in `cleanups`. */
 export function createStartVm(cleanups?: ReturnType<typeof vmCleanups>): StartVm {
-	return (helper, request, signal) => startMachine(helper, request, signal, cleanups);
+	return (helper, request, signal) =>
+		cleanups
+			? cleanups.serial(request.imageId, () => startMachine(helper, request, signal, cleanups))
+			: startMachine(helper, request, signal);
 }
 
 /**
@@ -316,22 +377,28 @@ async function startMachine(
 	if (!LAUNCH_ID.test(imageId) || !LAUNCH_ID.test(launchId)) {
 		throw new VmRefused("malformed", "A guest machine needs a plain image id and launch id.");
 	}
-	let unrecorded = () =>
+	let unrecorded = (cause?: unknown) =>
 		new VmRefused(
 			"launch-unrecorded",
-			"The connector couldn't read or write down its guest machines, so none starts.",
+			"The connector couldn't write down its guest machine, so none runs.",
+			undefined,
+			{ cause },
 		);
-	// Once the helper confirms this launch down, or that its start left nothing, it is forgotten.
-	let forget = () => {
+	/**
+	 * Forgets `launch` once the helper confirmed it down, or that its start left nothing: only where it
+	 * is still the launch written down, and a record that won't go only costs one more stop.
+	 */
+	let forgetting = (launch: string) => () => {
 		try {
-			cleanups?.clear(imageId);
+			cleanups?.clear(imageId, launch);
 		} catch {}
 	};
+	let forget = forgetting(launchId);
 	let earlier: ReturnType<ReturnType<typeof vmCleanups>["find"]>;
 	try {
 		earlier = cleanups?.find(imageId);
-	} catch {
-		throw unrecorded();
+	} catch (error) {
+		throw error instanceof VmRefused ? error : unrecorded(error);
 	}
 	if (earlier?.state === "running") {
 		throw new VmRefused(
@@ -344,7 +411,7 @@ async function startMachine(
 	if (earlier) {
 		let launch = earlier.launchId;
 		let owed = (cleanupSignal: AbortSignal) =>
-			stopMachine(helper, imageId, launch, cleanupSignal).then(forget);
+			stopMachine(helper, imageId, launch, cleanupSignal).then(forgetting(launch));
 		try {
 			await owed(AbortSignal.timeout(SHUTDOWN_MS + 30_000));
 		} catch {
@@ -357,9 +424,9 @@ async function startMachine(
 	}
 	// Written down before the helper is asked, so a connector that stops anywhere after still knows it.
 	try {
-		cleanups?.record(imageId, launchId, "starting");
-	} catch {
-		throw unrecorded();
+		cleanups?.begin(imageId, launchId);
+	} catch (error) {
+		throw unrecorded(error);
 	}
 	let ask = () =>
 		imageHelperReply(helper, {
@@ -449,10 +516,15 @@ async function startMachine(
 				: new VmRefused("guest-unreachable", "The guest machine's launcher didn't answer."),
 		);
 	}
-	// Its session answers: it is the engine's now, which may attach to it again after a restart.
+	// Its session answers: it is its engine's now, once that is written down; a machine that can't
+	// be is taken down rather than left looking like an unfinished start.
 	try {
-		cleanups?.record(imageId, launchId, "running");
-	} catch {}
+		cleanups?.move(imageId, launchId, "running");
+	} catch (error) {
+		launcher.close();
+		agent.close();
+		throw await undo(unrecorded(error));
+	}
 	let stopping: Promise<void> | undefined;
 	let stopped = false;
 	return {
@@ -469,10 +541,14 @@ async function startMachine(
 			if (stopped) return Promise.resolve();
 			return stopping ??= (async () => {
 				try {
-					// From here the machine owes its cleanup, should this stop not see it through.
+					// From here the machine owes its cleanup, should this stop not see it through; a stop
+					// goes on even where that can't be written down, and says so if it fails.
+					let written = true;
 					try {
-						cleanups?.record(imageId, launchId, "stopping");
-					} catch {}
+						cleanups?.move(imageId, launchId, "stopping");
+					} catch {
+						written = false;
+					}
 					// The guest's own shutdown, unless the caller can't wait for it.
 					if (!stopSignal.aborted) {
 						await Promise.race([
@@ -486,7 +562,17 @@ async function startMachine(
 					}
 					launcher!.close();
 					agent!.close();
-					await stopMachine(helper, imageId, launchId);
+					try {
+						await stopMachine(helper, imageId, launchId);
+					} catch (error) {
+						if (written) throw error;
+						throw new VmRefused(
+							"stop-unrecorded",
+							"The guest machine isn't confirmed down, and the connector couldn't write down that it owes its stop, so nothing else will take it down: stop it again.",
+							undefined,
+							{ cause: error },
+						);
+					}
 					stopped = true;
 					forget();
 				} finally {
