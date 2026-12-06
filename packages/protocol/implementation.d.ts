@@ -148,6 +148,16 @@ export type PlanStateView = {
 	checking?: true;
 };
 
+/**
+ * A build waiting in the pool's line only for the room its document's Planner holds on the
+ * document's machine, which the two share: the Planner gives it up once it stops, at once when it
+ * is idle with its last reply saved. `replying` while its reply runs or waits on a question.
+ * `unsaved` while, between replies, it keeps files its last reply didn't save on that machine: it
+ * keeps its room until a reply saves them, or until the machine closes at `closesAt`, when they are
+ * dropped and the build moves to another machine.
+ */
+export type WaitingForPlanner = { replying?: true; unsaved?: true; closesAt?: string };
+
 export type ImplementationSnapshot = {
 	revision: number;
 	planRevision: number;
@@ -198,12 +208,8 @@ export type ImplementationSnapshot = {
 	 * there before this one, and `running` the builds the machine holds now.
 	 */
 	waitingForDocument?: { title?: string; ahead?: number; running?: number };
-	/**
-	 * `build` waits in the line only for the room its document's Planner holds on the document's
-	 * machine, which the Planner gives up once it is idle with its work saved. `unsaved` while the
-	 * Planner keeps files it hasn't saved there: it keeps its room until it saves them.
-	 */
-	waitingForPlanner?: { unsaved?: true };
+	/** `build` waits in the line only for the room its document's Planner holds on its machine. */
+	waitingForPlanner?: WaitingForPlanner;
 	/**
 	 * Whether the plan is a draft or ready to build, as a pull request is a draft or ready for
 	 * review; absent while the document's plan was never marked, which builds as it always did.

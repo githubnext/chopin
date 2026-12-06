@@ -39,6 +39,7 @@ import type {
 	RepositoryPage,
 } from "../github/client";
 import type { DraftBuildStarter, DraftedBuild } from "../tasks/start-build";
+import type { WaitingForPlanner } from "@chopin/protocol/implementation";
 
 const NOW = new Date("2026-11-20T12:00:00.000Z");
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
@@ -199,7 +200,7 @@ async function setupBuildFixture(options: {
 		ahead: 0,
 		places: new Map<string, number>(),
 		/** The builds that wait only for their document's Planner's room on its runner. */
-		planner: new Map<string, { unsaved?: true }>(),
+		planner: new Map<string, WaitingForPlanner>(),
 	};
 
 	/** The documents builds reach, by id: this one, and any a test adds. */
@@ -713,19 +714,20 @@ describe("MCP build_plan and shared build starter", () => {
 		let queued = await ctx.call({ id: ctx.channel.id });
 		expect(queued.result?.structuredContent).not.toHaveProperty("waitingForPlanner");
 		let buildId = ctx.opened.plan.builds.at(-1)!.id;
-		ctx.line.planner.set(buildId, { unsaved: true });
+		let planner = { unsaved: true as const, closesAt: "2026-11-20T23:40:00.000Z" };
+		ctx.line.planner.set(buildId, planner);
 		let repeat = await ctx.call({ id: ctx.channel.id });
 		expect(repeat.result?.structuredContent).toMatchObject({
 			status: "already-building",
 			position: 2,
 			machine: "Chopin pool",
-			waitingForPlanner: { unsaved: true },
+			waitingForPlanner: planner,
 		});
 		let read = await ctx.tool("read_implementation", { id: ctx.channel.id });
 		expect(read.result?.structuredContent?.waiting).toEqual({
 			position: 2,
 			machine: "Chopin pool",
-			waitingForPlanner: { unsaved: true },
+			waitingForPlanner: planner,
 		});
 	});
 

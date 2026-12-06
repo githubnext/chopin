@@ -47,6 +47,7 @@ import type {
 	ImplementationSnapshot,
 	LiveSnapshot,
 	PlanStateView,
+	WaitingForPlanner,
 } from "@chopin/protocol/implementation";
 
 type History = ImplementationSnapshot["lifecycle"]["history"][number];
@@ -750,24 +751,28 @@ describe("living document sync", () => {
 		expect(startingHint(snapshot({ build: line }))).toBe("Starts when a machine is free");
 	});
 
-	it("explains a first build waiting in the line for its document's Planner to give it room", () => {
+	it("explains a first build waiting in the line for its document's Planner, and what to do", () => {
 		let line = { ...build("queued"), connectionId: "pool" };
-		let waiting = { ahead: 0 };
-		expect(
-			startingHint(snapshot({ build: line, waitingForDocument: waiting, waitingForPlanner: {} })),
-		)
-			.toBe("Starts when this document’s Planner gives it room on its machine");
-		expect(
+		let waits = (waitingForPlanner: WaitingForPlanner, now?: number) =>
 			startingHint(
-				snapshot({
-					build: line,
-					waitingForDocument: waiting,
-					waitingForPlanner: { unsaved: true },
-				}),
-			),
-		).toBe(
-			"Starts when this document’s Planner saves its files. Files it never saves are dropped "
-				+ "when its machine closes, 12 hours after the machine started",
+				snapshot({ build: line, waitingForDocument: { ahead: 0 }, waitingForPlanner }),
+				now,
+			);
+		expect(waits({ replying: true })).toBe(
+			"Starts when this document’s Planner finishes its reply. They share one machine, and the "
+				+ "Planner starts again the next time you use it",
+		);
+		expect(waits({})).toBe(
+			"Starts when this document’s Planner stops. They share one machine, and the Planner "
+				+ "starts again the next time you use it",
+		);
+		let now = Date.parse("2026-12-06T10:00:00Z");
+		let closesAt = "2026-12-06T21:40:00Z";
+		expect(waits({ unsaved: true, closesAt }, now)).toBe(
+			"Starts when this document’s Planner saves the files its last reply left on its machine. "
+				+ "Its next reply may save them: send it a message, or stop the build. Otherwise "
+				+ `they’re dropped at ${clockTime(Date.parse(closesAt), now)}, when its machine closes, `
+				+ "and the build moves to another machine",
 		);
 	});
 

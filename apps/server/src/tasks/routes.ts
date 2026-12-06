@@ -29,6 +29,7 @@ import type {
 	HeldBuild,
 	ImplementationSnapshot,
 	PlanSource,
+	WaitingForPlanner,
 } from "@chopin/protocol/implementation";
 
 type Options = {
@@ -93,7 +94,7 @@ type Options = {
 		endCopy(build: BuildRequest, documentId: string): Promise<boolean>;
 		requeue(buildId: string): void;
 		position(id: string): number | undefined;
-		waitingForPlanner?(id: string): { unsaved?: true } | undefined;
+		waitingForPlanner?(id: string): WaitingForPlanner | undefined;
 	};
 };
 let planStateSchema = z.object({
