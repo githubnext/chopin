@@ -40,6 +40,7 @@ bun run test:postgres       # PostgreSQL contract and lifecycle tests
 bun run e2e                 # Chromium system integration suite
 bun run e2e:ui              # Playwright UI mode
 bun run e2e:browsers        # install Chromium once
+sudo bun node_modules/@playwright/test/cli.js install-deps chromium  # Linux: Chromium's system libraries, once
 bun run design:behavior     # Playwright design behavior and contrast suite
 bun run diagrams:test       # Playwright diagram gallery suite
 bun run types               # TypeScript checks of every tracked TypeScript file (packages, E2E, scripts, evals, skills)
