@@ -5189,45 +5189,59 @@ test("a build that stops as usual during the last read of its machine's token ge
 });
 
 test("a build whose starter GitHub refuses while its token is minted gets no token, and the one minted is revoked", async () => {
-	let { app, minted, revoked } = fakeApp(new Set(["bob"]));
-	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
-	let { storage, request, pairRunner } = await setup(undefined, {
-		app,
-		implementations: () =>
-			({
-				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
-				going: async () => [],
-				place: async () => {},
-				connected: async () => {},
-			}) as unknown as ImplementationConnector,
-	});
-	await storage.channels.create({
-		id: "D",
-		repositoryId: "repo",
-		repositoryOwner: "org",
-		repositoryName: "repo",
-		title: "D",
-		createdBy: "bob",
-		now: new Date(),
-	});
-	let connection = await pairRunner("D", "bob");
-	builds.set("D build", { repository: "org/repo", starter: "bob", machineId: connection.machine });
-	// Another server stores GitHub's refusal of bob while this one mints the build's token.
-	let writeToken = app.writeToken.bind(app);
-	app.writeToken = async (...args) => {
-		let token = await writeToken(...args);
-		expect(await storage.githubRefusals.refuse("bob", new Date(), new Date())).toBe(true);
-		return token;
-	};
-	let issued = await request(
-		"/api/connector/github-token",
-		{ repository: "org/repo", purpose: "run", run: "build", document: "D" },
-		undefined,
-		connection.machineToken,
-	);
-	expect(await issued.json()).toMatchObject({ error: "starter-cannot-push" });
-	for (let tries = 0; !revoked.length && tries < 100; tries++) await Bun.sleep(5);
-	expect(revoked).toEqual([`ghs_${minted.length}`]);
+	for (let signedInAgain of [false, true]) {
+		let { app, minted, revoked } = fakeApp(new Set(["bob"]));
+		let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+		let { storage, request, pairRunner } = await setup(undefined, {
+			app,
+			implementations: () =>
+				({
+					build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+					going: async () => [],
+					place: async () => {},
+					connected: async () => {},
+				}) as unknown as ImplementationConnector,
+		});
+		await storage.channels.create({
+			id: "D",
+			repositoryId: "repo",
+			repositoryOwner: "org",
+			repositoryName: "repo",
+			title: "D",
+			createdBy: "bob",
+			now: new Date(),
+		});
+		let connection = await pairRunner("D", "bob");
+		builds.set("D build", {
+			repository: "org/repo",
+			starter: "bob",
+			machineId: connection.machine,
+		});
+		// Another server stores GitHub's refusal of bob while this one mints the build's token, and
+		// may hear bob sign in again before the token would go out, which lifts the refusal.
+		let writeToken = app.writeToken.bind(app);
+		app.writeToken = async (...args) => {
+			let token = await writeToken(...args);
+			let at = new Date();
+			expect(await storage.githubRefusals.refuse("bob", at, at)).toBe(true);
+			if (signedInAgain) {
+				await storage.githubRefusals.signedIn("bob", new Date(at.getTime() + 1));
+				expect(await storage.githubRefusals.refusedAt("bob")).toBeUndefined();
+			}
+			return token;
+		};
+		let issued = await request(
+			"/api/connector/github-token",
+			{ repository: "org/repo", purpose: "run", run: "build", document: "D" },
+			undefined,
+			connection.machineToken,
+		);
+		expect(await issued.json(), `signed in again: ${signedInAgain}`).toMatchObject({
+			error: "starter-cannot-push",
+		});
+		for (let tries = 0; !revoked.length && tries < 100; tries++) await Bun.sleep(5);
+		expect(revoked).toEqual([`ghs_${minted.length}`]);
+	}
 });
 
 test("a run gets no token once Chopin can't vouch for its starter, signed out", async () => {
@@ -5549,6 +5563,9 @@ test("no token is minted for a person whose authorization GitHub revoked, until 
 					expect(await sessions.forUser("bob")).toBeUndefined();
 					expect(await auth.storage.githubRefusals.refusedAt("bob")).toBeDefined();
 					refusing.delete("bob");
+					// They sign in again after the refusal, not in the same millisecond, which can't tell
+					// which came first and counts as refused.
+					world.clock.offset += 1;
 					await sessions.issue("bob", {
 						accessToken: "token",
 						accessExpiresIn: 3600,
