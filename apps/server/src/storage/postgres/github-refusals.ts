@@ -177,7 +177,12 @@ export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 				ON CONFLICT (user_id) DO UPDATE SET
 					-- The refusal it lifts is still when GitHub last refused them.
 					last_refused_at = COALESCE(github_refusals.last_refused_at, github_refusals.refused_at),
-					refused_at = NULL,
+					-- Only a refusal recorded before its authorization's exchange began: one at or after it
+					-- stands, as the sign-in may rest on the authorization GitHub refused.
+					refused_at = CASE
+						WHEN github_refusals.refused_at < EXCLUDED.signed_in_at THEN NULL
+						ELSE github_refusals.refused_at
+					END,
 					signed_in_at = GREATEST(github_refusals.signed_in_at, EXCLUDED.signed_in_at),
 					-- Only one begun before it: at the same moment, which came first can't be told.
 					pending_since = CASE

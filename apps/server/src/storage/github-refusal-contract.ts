@@ -32,10 +32,17 @@ export function githubRefusalContract(name: string, factory: StorageFactory) {
 				await storage.githubRefusals.signedIn(id, SIGNED_IN);
 				expect(await storage.githubRefusals.refuse(id, LATER, SIGNED_IN)).toBe(false);
 
-				// When GitHub last refused them is kept once a sign-in lifts the refusal, and never moves
-				// back.
+				// A refusal recorded after a sign-in's code began to be exchanged stands: that sign-in may
+				// rest on the authorization GitHub refused.
+				await storage.githubRefusals.signedIn(id, new Date(LATER.getTime() - 1));
+				expect(await storage.githubRefusals.refusedAt(id)).toEqual(LATER);
+				// One begun in the same millisecond can't tell which came first: the refusal stands.
+				await storage.githubRefusals.signedIn(id, LATER);
+				expect(await storage.githubRefusals.refusedAt(id)).toEqual(LATER);
 				await storage.githubRefusals.signedIn(id, new Date(LATER.getTime() + 1));
 				expect(await storage.githubRefusals.refusedAt(id)).toBeUndefined();
+				// When GitHub last refused them is kept once a sign-in lifts the refusal, and never moves
+				// back.
 				expect(await storage.githubRefusals.lastRefusedAt(id)).toEqual(LATER);
 				expect(await storage.githubRefusals.refuse(id, AT, new Date(LATER.getTime() + 1))).toBe(
 					true,
@@ -182,13 +189,13 @@ export function githubRefusalContract(name: string, factory: StorageFactory) {
 				expect(await refusals.refusedAt(id)).toBeUndefined();
 				expect(await refusals.refusePending(id, AT, LATER, lease)).toBe(true);
 				expect(await refusals.status(id)).toEqual({ refusedAt: LATER });
-				// Settled meanwhile: nothing is pending to record.
-				await refusals.signedIn(id, SIGNED_IN_AGAIN);
-				await refusals.pend(id, new Date(SIGNED_IN_AGAIN.getTime() + 1), "GitHub didn't answer");
-				await refusals.settle(id, LATER);
-				expect(
-					await refusals.refusePending(id, new Date(SIGNED_IN_AGAIN.getTime() + 1), LATER, lease),
-				).toBe(false);
+				// A sign-in on an authorization given after the refusal lifts it; a pending refusal begun
+				// after that, settled meanwhile, leaves nothing pending to record.
+				let after = (ms: number) => new Date(LATER.getTime() + ms);
+				await refusals.signedIn(id, after(1));
+				await refusals.pend(id, after(2), "GitHub didn't answer");
+				await refusals.settle(id, after(3));
+				expect(await refusals.refusePending(id, after(2), after(4), lease)).toBe(false);
 				expect(await refusals.status(id)).toEqual({});
 			} finally {
 				await storage.close();
@@ -233,6 +240,39 @@ export function githubRefusalContract(name: string, factory: StorageFactory) {
 				expect(await refusals.pending(id)).toBeDefined();
 				await refusals.settle(id, LATER, lease);
 				expect(await refusals.pending(id)).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("creates a login only where no refusal came at or after its authorization", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let id = `U_${crypto.randomUUID()}`;
+				await storage.users.put({ id, login: id, avatarUrl: "", now: SIGNED_IN });
+				await storage.githubRefusals.refuse(id, AT, AT);
+				// A newer sign-in lifts the refusal; the lasting cutoff stays.
+				await storage.githubRefusals.signedIn(id, LATER);
+				let login = (authorizedAt: Date) =>
+					storage.sessions.createAuthorized({
+						id: crypto.randomUUID(),
+						userId: id,
+						createdAt: LATER,
+						expiresAt: new Date(LATER.getTime() + 60_000),
+					}, authorizedAt);
+				expect(await login(new Date(AT.getTime() - 1))).toBe(false);
+				expect(await login(AT)).toBe(false);
+				expect(await login(new Date(AT.getTime() + 1))).toBe(true);
+				let unknown = `U_${crypto.randomUUID()}`;
+				await storage.users.put({ id: unknown, login: unknown, avatarUrl: "", now: SIGNED_IN });
+				expect(
+					await storage.sessions.createAuthorized({
+						id: crypto.randomUUID(),
+						userId: unknown,
+						createdAt: AT,
+						expiresAt: LATER,
+					}, AT),
+				).toBe(true);
 			} finally {
 				await storage.close();
 			}

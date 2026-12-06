@@ -158,6 +158,15 @@ if (url) {
 				refusedAt: refused,
 				lastRefusedAt: refused,
 			});
+			// A login on an authorization given by then is never made.
+			expect(
+				await storage.sessions.createAuthorized({
+					id: crypto.randomUUID(),
+					userId: id,
+					createdAt: new Date(refused.getTime() + 1_000),
+					expiresAt: new Date(refused.getTime() + 3_600_000),
+				}, refused),
+			).toBe(false);
 			await storage.githubRefusals.signedIn(id, new Date(refused.getTime() + 60_000));
 			expect(await storage.githubRefusals.refusal(id)).toEqual({ lastRefusedAt: refused });
 			// An earlier refusal recorded later never moves it back.

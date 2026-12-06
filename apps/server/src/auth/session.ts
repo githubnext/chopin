@@ -183,6 +183,11 @@ type MemorySession = {
 	 * passed. A refusal GitHub gives it later says nothing about a sign-in of theirs after this.
 	 */
 	validAt: Date;
+	/**
+	 * When GitHub gave the authorization it rests on: its code began to be exchanged, or, restored,
+	 * no later than its sign-in. Refreshing it keeps it.
+	 */
+	authorizedAt: Date;
 	/** A delegated login's GitHub token comes from here instead of its own refresh token. */
 	source?: DelegatedSource;
 };
@@ -376,6 +381,17 @@ function attempt(value: unknown): StoredAttempt | undefined {
 	return stored;
 }
 
+/**
+ * GitHub refused the person's authorization while a sign-in on it was under way: that sign-in is
+ * refused, and the next one, on a new authorization, goes through.
+ */
+export class AuthorizationEnded extends Error {
+	constructor() {
+		super("GitHub ended the authorization this sign-in used while it was under way");
+		this.name = "AuthorizationEnded";
+	}
+}
+
 /** Browser sessions with optional encrypted persistence and process-local Planner access. */
 export class Sessions {
 	readonly #storage: StorageAdapter;
@@ -440,7 +456,17 @@ export class Sessions {
 		}`;
 	}
 
-	async issue(userId: string, grant: GitHubTokenGrant): Promise<IssuedSession> {
+	/**
+	 * A new login of `userId` on `grant`, which GitHub gave by `authorizedAt`: when its code began
+	 * to be exchanged, or now. A refusal of theirs Chopin recorded since then stands, and this login
+	 * is never made, even where a newer sign-in cleared that refusal first: it is refused
+	 * (`AuthorizationEnded`) before anything holds it, so they sign in again.
+	 */
+	async issue(
+		userId: string,
+		grant: GitHubTokenGrant,
+		authorizedAt?: Date,
+	): Promise<IssuedSession> {
 		let id = crypto.randomUUID();
 		let secret = random(SECRET_BYTES);
 		let createdAt = this.#clock();
@@ -448,12 +474,21 @@ export class Sessions {
 		let user = await this.#storage.users.get(userId);
 		if (!user) throw new Error("cannot create a session for a missing user");
 		// Signing in is GitHub authorizing them anew.
-		await this.#storage.githubRefusals.signedIn(userId, createdAt);
-		this.#refusedAlone.delete(userId);
+		await this.#storage.githubRefusals.signedIn(userId, authorizedAt ?? createdAt);
 		let session = { id, userId, expiresAt, createdAt };
 		let current = this.#fromGrant(session, user, hash(secret), grant, 1, createdAt);
+		if (authorizedAt) current.authorizedAt = new Date(authorizedAt);
 		let credentials = this.#key ? await this.#encrypt(current) : undefined;
-		await this.#storage.sessions.create({ ...session, ...(credentials ? { credentials } : {}) });
+		let stored = { ...session, ...(credentials ? { credentials } : {}) };
+		// GitHub refused them at or after this sign-in's authorization was given, as a newer sign-in
+		// may have lifted since: it is refused before anything holds it, and they sign in again. A tie
+		// can't tell which came first, and is refused.
+		if (authorizedAt) {
+			if (!await this.#storage.sessions.createAuthorized(stored, authorizedAt)) {
+				throw new AuthorizationEnded();
+			}
+		} else await this.#storage.sessions.create(stored);
+		this.#refusedAlone.delete(userId);
 		this.#sessions.set(id, current);
 		return {
 			id,
@@ -687,6 +722,7 @@ export class Sessions {
 					accessExpiresAt: current.accessExpiresAt.getTime(),
 					refreshToken: current.refreshToken,
 					refreshExpiresAt: current.refreshExpiresAt.getTime(),
+					authorizedAt: current.authorizedAt.getTime(),
 				},
 			),
 		};
@@ -735,6 +771,13 @@ export class Sessions {
 			users.set(id, found);
 			return found;
 		};
+		// And when GitHub last refused each, once.
+		let refusals = new Map<string, Promise<Date | undefined>>();
+		let lastRefused = (id: string) => {
+			let found = refusals.get(id) ?? this.#storage.githubRefusals.lastRefusedAt(id);
+			refusals.set(id, found);
+			return found;
+		};
 		let opened: (MemorySession | undefined)[] = [];
 		// Each login is opened whole or not at all: one that can't be opened is left to its browser,
 		// and every other is still restored, checked again and told.
@@ -746,6 +789,7 @@ export class Sessions {
 					true,
 					await user(stored.userId),
 					false,
+					{ last: await lastRefused(stored.userId) },
 				);
 			} catch (error) {
 				console.warn(
@@ -859,6 +903,8 @@ export class Sessions {
 		retry = true,
 		known?: UserRecord,
 		keep = true,
+		/** When GitHub last refused its person, as already read. */
+		refused?: { last?: Date },
 	): Promise<MemorySession | undefined> {
 		let id = stored.id;
 		if (!stored.credentials) return undefined;
@@ -902,7 +948,20 @@ export class Sessions {
 			revision: credentials.revision,
 			// Nothing kept says when GitHub last took it, so no later than its sign-in.
 			validAt: new Date(session.createdAt),
+			// Kept with its tokens; one stored before that was authorized no later than its sign-in.
+			authorizedAt: new Date(
+				typeof value.authorizedAt === "number" && Number.isSafeInteger(value.authorizedAt)
+					? value.authorizedAt
+					: session.createdAt.getTime(),
+			),
 		};
+		// GitHub refused an authorization of theirs given by then: whatever lifted that refusal since
+		// is a newer authorization, which this login doesn't rest on, so no process takes it back.
+		let lastRefused = refused
+			? refused.last
+			: await this.#storage.githubRefusals.lastRefusedAt(session.userId);
+		if (lastRefused && lastRefused >= current.authorizedAt) return undefined;
+		if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) return undefined;
 		if (moved) {
 			// Stored again under the current origin as the next revision: one concurrent move wins,
 			// and a loser reads whatever the winner stored.
@@ -1200,6 +1259,7 @@ export class Sessions {
 				current.revision + 1,
 				refreshedAt,
 			);
+			replacement.authorizedAt = current.authorizedAt;
 			if (this.#key) {
 				try {
 					let saved = await this.#storage.sessions.rotate(
@@ -1728,6 +1788,7 @@ export class Sessions {
 			refreshExpiresAt: new Date(now.getTime() + grant.refreshExpiresIn * 1_000),
 			revision,
 			validAt: new Date(now),
+			authorizedAt: new Date(now),
 		};
 	}
 

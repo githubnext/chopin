@@ -259,6 +259,94 @@ describe("hosted authentication routes", () => {
 		expect(signedIn).toEqual([(await new FakeGitHub().user("token")).id]);
 	});
 
+	it("refuses a sign-in whose authorization GitHub ended while it was exchanged, and the next one ends the refusal", async () => {
+		let storage = new MemoryStorage();
+		let github = new FakeGitHub();
+		let now = new Date("2026-09-01T09:00:00.000Z");
+		let signedIn: string[] = [];
+		let router = new Router();
+		registerAuthRoutes(router, {
+			config: CONFIG,
+			storage,
+			github,
+			clock: () => now,
+			onSignedIn: userId => signedIn.push(userId),
+		});
+		expect((await callback(router)).status).toBe(303);
+		let exchange = github.exchange.bind(github);
+		github.exchange = async input => {
+			now = new Date("2026-09-01T09:00:01.000Z");
+			// GitHub's word that they revoked the App reaches Chopin meanwhile.
+			await storage.githubRefusals.refuse("U_octocat", now, now);
+			now = new Date("2026-09-01T09:00:02.000Z");
+			return exchange(input);
+		};
+		let refused = await callback(router);
+		expect(refused.status).toBe(409);
+		expect(await refused.text()).toContain("Sign in again");
+		expect(cookies(refused).some(cookie => cookie.startsWith("__Host-chopin_session="))).toBe(
+			false,
+		);
+		expect(signedIn).toHaveLength(1);
+		expect(await storage.githubRefusals.refusedAt("U_octocat")).toEqual(
+			new Date("2026-09-01T09:00:01.000Z"),
+		);
+		github.exchange = exchange;
+		now = new Date("2026-09-01T09:00:03.000Z");
+		expect((await callback(router)).status).toBe(303);
+		expect(await storage.githubRefusals.refusedAt("U_octocat")).toBeUndefined();
+		expect(signedIn).toHaveLength(2);
+	});
+
+	it("refuses an older sign-in GitHub's refusal caught mid-exchange even after a newer one lifted the refusal", async () => {
+		let storage = new MemoryStorage();
+		let github = new FakeGitHub();
+		let now = new Date("2026-09-01T09:00:00.000Z");
+		let signedIn: string[] = [];
+		let router = new Router();
+		registerAuthRoutes(router, {
+			config: CONFIG,
+			storage,
+			github,
+			clock: () => now,
+			onSignedIn: userId => signedIn.push(userId),
+		});
+		expect((await callback(router)).status).toBe(303);
+		let exchange = github.exchange.bind(github);
+		let newer: Response | undefined;
+		github.exchange = async input => {
+			// GitHub's word that they revoked the App reaches Chopin while this code is exchanged...
+			now = new Date("2026-09-01T09:00:01.000Z");
+			await storage.githubRefusals.refuse("U_octocat", now, now);
+			// ...and they authorize it again and finish a newer sign-in first, lifting the refusal.
+			github.exchange = exchange;
+			now = new Date("2026-09-01T09:00:02.000Z");
+			newer = await callback(router);
+			return exchange(input);
+		};
+		let older = await callback(router);
+		expect(newer?.status).toBe(303);
+		expect(await storage.githubRefusals.refusedAt("U_octocat")).toBeUndefined();
+		expect(older.status).toBe(409);
+		expect(cookies(older).some(cookie => cookie.startsWith("__Host-chopin_session="))).toBe(false);
+		expect(signedIn).toHaveLength(2);
+	});
+
+	it("refuses a sign-in whose code began to be exchanged in the same millisecond GitHub's refusal was recorded", async () => {
+		let storage = new MemoryStorage();
+		let github = new FakeGitHub();
+		let now = new Date("2026-09-01T09:00:00.000Z");
+		let router = new Router();
+		registerAuthRoutes(router, { config: CONFIG, storage, github, clock: () => now });
+		expect((await callback(router)).status).toBe(303);
+		now = new Date("2026-09-01T09:00:01.000Z");
+		await storage.githubRefusals.refuse("U_octocat", now, now);
+		// The exchange begins at the refusal's very time: which came first can't be told.
+		expect((await callback(router)).status).toBe(409);
+		now = new Date("2026-09-01T09:00:01.001Z");
+		expect((await callback(router)).status).toBe(303);
+	});
+
 	it("rechecks identity and current admission when restoring a persisted login", async () => {
 		for (let reason of ["identity", "policy", "unavailable"]) {
 			let storage = new MemoryStorage();
