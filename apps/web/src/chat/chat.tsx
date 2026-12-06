@@ -1893,6 +1893,9 @@ export function Chat(
 					}
 					: undefined}
 				light={light}
+				savedPoints={runner?.fixed && runner.os === "linux" && !readonly && !archived
+					? { document: room, disabled: connectionNotice !== "none" }
+					: undefined}
 				chopin={agent ? { disabled: !draftable || sending, onAsk: askChopin } : undefined}
 				banner={leadNode
 					? { id: bannerId, node: leadNode, invalid: slot.lead === "send" }
