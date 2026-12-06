@@ -107,6 +107,8 @@ export class EditorClient {
 		{ resolve: (frame: Frame) => void; reject: (error: Error) => void }
 	>();
 	readonly #outbox = new Map<string, Uint8Array>();
+	/** When each outbox entry's first edit was made, as a count, as the provider keeps it. */
+	readonly #made = new Map<string, number>();
 	/** The words each merged outbox entry carries, by its id: an entry not here carries one. */
 	readonly #carries = new Map<string, string[]>();
 	readonly #sentAt = new Map<string, number>();
@@ -135,7 +137,9 @@ export class EditorClient {
 		this.#options = options;
 		this.marker = options.marker;
 		this.#peer.onLocal(update => {
-			let id = `${this.marker}-${this.#counter++}`;
+			let made = this.#counter++;
+			let id = `${this.marker}-${made}`;
+			this.#made.set(id, made);
 			this.#madeAt.set(id, performance.now());
 			this.#outbox.set(id, update);
 			this.maxOutbox = Math.max(this.maxOutbox, this.#outbox.size);
@@ -431,6 +435,7 @@ export class EditorClient {
 		if (this.#epoch !== undefined && this.#epoch !== epoch) {
 			this.resets.push({ at: performance.now(), reason: "replaced" });
 			this.#outbox.clear();
+			this.#made.clear();
 			this.#carries.clear();
 		}
 		this.#epoch = epoch;
@@ -439,7 +444,7 @@ export class EditorClient {
 		this.#synced = true;
 		if (loss) loss.reopenedAt = performance.now();
 		this.#intake = [];
-		this.#queue = this.#merge([...this.#outbox.keys()]);
+		this.#queue = this.#merge(this.#inOrder(this.#outbox.keys()));
 		this.#pump();
 		for (let release of this.#waiting.splice(0)) release();
 	}
@@ -481,7 +486,7 @@ export class EditorClient {
 	#resend(): void {
 		if (!this.#synced) return;
 		let queued = new Set(this.#queue);
-		let overdue = [...this.#outbox.keys()].filter(id =>
+		let overdue = this.#inOrder(this.#outbox.keys()).filter(id =>
 			!queued.has(id) && performance.now() - (this.#sentAt.get(id) ?? 0) > RESEND_MS
 		);
 		for (let group of this.#group(overdue)) {
@@ -547,27 +552,27 @@ export class EditorClient {
 	}
 
 	/**
-	 * Replaces the outbox entries `group` with one merged entry in its first part's place, so the
-	 * outbox stays in the order the edits were made, as the provider does, and returns the id that
-	 * holds it.
+	 * Replaces the outbox entries `group` with one merged entry, as old as its first part, as the
+	 * provider does, and returns the id that holds it.
 	 */
 	#combine(group: string[]): string {
 		if (group.length === 1) return group[0]!;
 		let id = `${this.marker}-merged-${this.#counter++}`;
-		let merged = Y.mergeUpdates(group.map(part => this.#outbox.get(part)!));
+		this.#outbox.set(id, Y.mergeUpdates(group.map(part => this.#outbox.get(part)!)));
+		this.#made.set(id, Math.min(...group.map(part => this.#made.get(part)!)));
 		this.#carries.set(id, group.flatMap(part => this.#carries.get(part) ?? [part]));
 		for (let part of group) {
+			this.#outbox.delete(part);
+			this.#made.delete(part);
 			this.#carries.delete(part);
 			this.#sentAt.delete(part);
 		}
-		let parts = new Set(group);
-		let entries = [...this.#outbox];
-		this.#outbox.clear();
-		for (let [key, update] of entries) {
-			if (key === group[0]) this.#outbox.set(id, merged);
-			else if (!parts.has(key)) this.#outbox.set(key, update);
-		}
 		return id;
+	}
+
+	/** `ids` in the order their edits were made, which is the order an open sends them in. */
+	#inOrder(ids: Iterable<string>): string[] {
+		return [...ids].sort((a, b) => this.#made.get(a)! - this.#made.get(b)!);
 	}
 
 	#receive(raw: string): void {
@@ -593,6 +598,7 @@ export class EditorClient {
 				if (letIn >= 0) this.#intake.splice(0, letIn + 1);
 				let queued = this.#queue.indexOf(id);
 				if (queued >= 0) this.#queue.splice(queued, 1);
+				this.#made.delete(id);
 				if (this.#outbox.delete(id)) {
 					let words = this.#carries.get(id) ?? [id];
 					this.#carries.delete(id);

@@ -677,4 +677,40 @@ describe("sending a large backlog again after an outage", () => {
 		},
 		60_000,
 	);
+
+	it(
+		"keeps every edit through three minutes of a connection that stays up with nothing let in, and saves them all after",
+		async () => {
+			jest.useFakeTimers();
+			let room = server();
+			room.open();
+			let doc = new Y.Doc();
+			let provider = new PlanProvider({ wire: room.transport, doc });
+			await provider.connect();
+			let text = doc.getText("typed");
+			let most = 0;
+
+			// A word every 100 ms, and every 2 s a 100 KiB paste deleted again, while nothing is let in.
+			room.stall();
+			for (let step = 0; step < 1_800; step++) {
+				text.insert(text.length, `w${step} `);
+				if (step % 20 === 0) {
+					let at = text.length;
+					text.insert(at, String.fromCharCode(97 + (step % 26)).repeat(100 * 1024));
+					text.delete(at, 100 * 1024);
+				}
+				await run(100);
+				most = Math.max(most, room.intake());
+			}
+			room.open();
+			await run(120_000);
+
+			expect(room.closed).toEqual([]);
+			expect(most).toBeLessThanOrEqual(4 * 1024 * 1024);
+			expect(provider.unsaved).toBe(false);
+			expect(room.early).toBe(0);
+			expect(room.doc.getText("typed").toString()).toBe(text.toString());
+		},
+		120_000,
+	);
 });
