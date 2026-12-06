@@ -33,6 +33,14 @@ function github(answers: Record<string, [number, unknown?]>) {
 	return { client, calls };
 }
 
+/** GitHub's answer minting a token that reads octo-org/score's contents. */
+const READ_ANSWER = {
+	token: "ghs_reads",
+	expires_at: "2026-11-12T13:00:00Z",
+	permissions: { contents: "read", metadata: "read" },
+	repositories: [{ id: 4321, name: "score" }],
+};
+
 /** GitHub's answer minting a token that writes, naming `repositories` and granting `permissions`. */
 function writeAnswer(repositories: unknown, permissions: unknown) {
 	return {
@@ -129,6 +137,7 @@ describe("the GitHub App acting as itself", () => {
 				token: "ghs_minted",
 				expires_at: "2026-11-12T13:00:00Z",
 				permissions: { contents: "read", metadata: "read" },
+				repositories: [{ id: 4321, name: "score" }],
 			}],
 		});
 		expect(await client.token("77", "score", { contents: "read", metadata: "read" })).toEqual({
@@ -145,7 +154,37 @@ describe("the GitHub App acting as itself", () => {
 		await expect(client.token("77", "score", writes)).rejects.toThrow(
 			"A token that can write is minted by the signer alone",
 		);
+		// Asked for nothing, GitHub would give every permission the installation has.
+		await expect(client.token("77", "score", {})).rejects.toThrow(
+			"A token that only reads asks for what it reads",
+		);
 		expect(calls).toHaveLength(1);
+	});
+
+	it("gives back a token that only reads whose answer grants more, names another repository, or has no expiry", async () => {
+		for (
+			let [change, refusal] of [
+				[{ permissions: { contents: "write", metadata: "read" } }, "other permissions than asked"],
+				[
+					{ permissions: { contents: "read", metadata: "read", administration: "write" } },
+					"other permissions than asked",
+				],
+				[{ permissions: undefined }, "other permissions than asked"],
+				[{ repositories: [{ id: 999, name: "other" }] }, "for another repository"],
+				[{ repositories: undefined }, "for another repository"],
+				[{ expires_at: undefined }, "invalid installation token"],
+				[{ expires_at: "soon" }, "invalid installation token"],
+			] as const
+		) {
+			let given = github({
+				"POST /app/installations/77/access_tokens": [201, { ...READ_ANSWER, ...change }],
+				"DELETE /installation/token": [204],
+			});
+			await expect(given.client.token("77", "Score", { contents: "read" })).rejects.toThrow(
+				refusal,
+			);
+			expect(given.calls.at(-1)).toMatchObject({ method: "DELETE", bearer: "ghs_reads" });
+		}
 	});
 
 	it("mints a token that writes for one repository by GitHub's number, and gives back one for any other", async () => {
@@ -219,12 +258,41 @@ describe("the GitHub App acting as itself", () => {
 		);
 	});
 
+	it("gives back a token that writes whose answer says no usable expiry, and returns none whose answer has no token", async () => {
+		for (let expiry of [undefined, "", "soon", 1_700_000_000]) {
+			let given = github({
+				"POST /app/installations/77/access_tokens": [201, {
+					...writeAnswer([{ id: 4321 }], { contents: "write", metadata: "read" }),
+					expires_at: expiry,
+				}],
+				"DELETE /installation/token": [204],
+			});
+			await expect(given.client.writeToken("77", 4321, { contents: "write" })).rejects.toThrow(
+				"GitHub returned an invalid installation token",
+			);
+			expect(given.calls.at(-1)).toMatchObject({ method: "DELETE", bearer: "ghs_write" });
+		}
+		for (let token of [undefined, "", 42]) {
+			let given = github({
+				"POST /app/installations/77/access_tokens": [201, {
+					...writeAnswer([{ id: 4321 }], { contents: "write", metadata: "read" }),
+					token,
+				}],
+			});
+			await expect(given.client.writeToken("77", 4321, { contents: "write" })).rejects.toThrow(
+				"GitHub returned an invalid installation token",
+			);
+			expect(given.calls.map(call => call.method)).toEqual(["POST"]);
+		}
+	});
+
 	it("finds GitHub's number for a repository only while its node ID is the one recorded, giving its reader back", async () => {
 		let answers: Record<string, [number, unknown?]> = {
 			"POST /app/installations/77/access_tokens": [201, {
 				token: "ghs_reader",
 				expires_at: "2026-11-12T13:00:00Z",
 				permissions: { metadata: "read" },
+				repositories: [{ id: 4321, name: "score" }],
 			}],
 			"GET /repos/octo-org/score": [200, { id: 4321, node_id: "R_score" }],
 			"DELETE /installation/token": [204],
@@ -373,6 +441,38 @@ describe("the GitHub App acting as itself", () => {
 		);
 	});
 
+	it("gives back a token that reads members whose answer grants anything more, and asks nothing with it", async () => {
+		for (
+			let granted of [
+				{ members: "write" },
+				{ members: "read", contents: "read" },
+				{ metadata: "read" },
+				undefined,
+			]
+		) {
+			let { client, calls } = github({
+				"GET /orgs/octo-org/installation": [200, {
+					id: 88,
+					suspended_at: null,
+					permissions: { members: "read" },
+				}],
+				"POST /app/installations/88/access_tokens": [201, {
+					token: "ghs_members",
+					expires_at: "2026-11-12T13:00:00Z",
+					permissions: granted,
+				}],
+				"DELETE /installation/token": [204],
+			});
+			await expect(client.memberOf("octo-org", "alice")).rejects.toThrow(
+				"GitHub returned a token with other permissions than asked",
+			);
+			expect(calls.map(call => `${call.method} ${call.path}`).slice(1)).toEqual([
+				"POST /app/installations/88/access_tokens",
+				"DELETE /installation/token",
+			]);
+		}
+	});
+
 	it("can't say whether someone is a member where GitHub's answer isn't a membership", async () => {
 		let { client } = github({
 			"GET /orgs/octo-org/installation": [200, {
@@ -380,7 +480,11 @@ describe("the GitHub App acting as itself", () => {
 				suspended_at: null,
 				permissions: { members: "read" },
 			}],
-			"POST /app/installations/88/access_tokens": [201, { token: "ghs_members" }],
+			"POST /app/installations/88/access_tokens": [201, {
+				token: "ghs_members",
+				expires_at: "2026-11-12T13:00:00Z",
+				permissions: { members: "read", metadata: "read" },
+			}],
 			"DELETE /installation/token": [204],
 			"GET /orgs/octo-org/memberships/alice": [200, "<html>active</html>"],
 			"GET /orgs/octo-org/memberships/bob": [200, { state: "active", role: "owner" }],
@@ -407,7 +511,11 @@ describe("the GitHub App acting as itself", () => {
 				suspended_at: null,
 				permissions: { members: "read" },
 			}],
-			"POST /app/installations/88/access_tokens": [201, { token: "ghs_members" }],
+			"POST /app/installations/88/access_tokens": [201, {
+				token: "ghs_members",
+				expires_at: "2026-11-12T13:00:00Z",
+				permissions: { members: "read", metadata: "read" },
+			}],
 			"DELETE /installation/token": [204],
 			"GET /orgs/octo-org/teams/core": [200, {
 				id: 2001,

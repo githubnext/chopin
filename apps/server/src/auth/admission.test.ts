@@ -431,7 +431,11 @@ function answering(given: AdmissionCase) {
 			return new Response(null, { status: 204 });
 		}
 		if (method === "POST" && path === "/app/installations/77/access_tokens") {
-			return Response.json({ token: "ghs_case" }, { status: 201 });
+			return Response.json({
+				token: "ghs_case",
+				expires_at: "2026-11-12T13:00:00Z",
+				permissions: { members: "read" },
+			}, { status: 201 });
 		}
 		if (/^\/orgs\/[^/]+\/installation$/.test(path)) {
 			return Response.json({ id: 77, suspended_at: null, permissions: { members: "read" } });
