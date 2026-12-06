@@ -16,7 +16,7 @@ import {
 import { revokeGitHubToken } from "./github-token";
 import { GUEST_NO_PROXY } from "./launch-spec";
 import { redirectedRevocation, withGitHubApi } from "./testing/github-api";
-import type { GuestLaunches, GuestOutput, VmSession } from "./vm-session";
+import { type GuestLaunches, type GuestOutput, VmRefused, type VmSession } from "./vm-session";
 
 const LEASE = "11111111-2222-4333-8444-555555555555";
 const BASE = "66666666-7777-4888-8999-aaaaaaaaaaaa";
@@ -84,7 +84,7 @@ function steps(
 	options: {
 		launches?: GuestLaunches;
 		disk?: string;
-		startVm?: "refused";
+		startVm?: "refused" | "unconfirmed";
 		cloneLeft?: number;
 		revoke?: "refused" | "github";
 	} = {},
@@ -107,6 +107,18 @@ function steps(
 			async startVm(helper, request) {
 				log.push(`startVm ${helper} ${JSON.stringify(request)}`);
 				if (options.startVm === "refused") throw new Error("The helper refused start-vm.");
+				if (options.startVm === "unconfirmed") {
+					let tries = 0;
+					throw new VmRefused(
+						"cleanup-unconfirmed",
+						"The machine the start may have started isn't confirmed down.",
+						async () => {
+							log.push("cleanup");
+							// The first try still can't confirm it; the next one does.
+							if (++tries === 1) throw new VmRefused("busy", "The helper is busy.");
+						},
+					);
+				}
 				return session(log, launches);
 			},
 		},
@@ -341,6 +353,30 @@ test("a disk the helper names otherwise, or a machine that won't start, still ha
 	let { built } = steps(log, { disk: "another-base" });
 	await build(built);
 	expect(log.some(entry => entry.startsWith("startVm"))).toBe(false);
+});
+
+test("a start that couldn't confirm its machine down has that cleaned up before the disk is let go, and never after it fails", async () => {
+	let log: string[] = [];
+	let { built } = steps(log, { startVm: "unconfirmed" });
+	let runtime = guestBaseRuntime(built);
+	expect(
+		await runBaseBuild({
+			leaseId: LEASE,
+			deadline: performance.now() + 60 * 60_000,
+			signal: new AbortController().signal,
+			runtime,
+		}),
+	).toBe("failed");
+	// Its first cleanup failed: the disk is kept, as the helper would refuse to let it go.
+	expect(log).toContain("cleanup");
+	expect(log).not.toContain("helper detach");
+	// The next teardown tries the cleanup again, then lets the disk go.
+	log.length = 0;
+	await runtime.detach();
+	expect(log.filter(entry => entry === "cleanup" || entry === "helper detach")).toEqual([
+		"cleanup",
+		"helper detach",
+	]);
 });
 
 test("a checkout credential that has run out puts nothing in the guest", async () => {

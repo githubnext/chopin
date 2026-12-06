@@ -21,7 +21,13 @@ import { gitCredentials, revokeGitHubToken } from "./github-token";
 import { delay } from "./reconnect";
 import { GUEST_NO_PROXY, guestRepositoryPath } from "./launch-spec";
 import { askImageHelper } from "./pool-image-helper";
-import type { GuestEnded, GuestLaunches, GuestMachines, VmSession } from "./vm-session";
+import {
+	type GuestEnded,
+	type GuestLaunches,
+	type GuestMachines,
+	VmRefused,
+	type VmSession,
+} from "./vm-session";
 
 /** The search path of every step the builder runs in a guest machine. */
 export const GUEST_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -162,6 +168,8 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 	let launch = (step: string) => `base-${job.leaseId}-${step}`;
 	let created = false;
 	let session: VmSession | undefined;
+	/** A start that failed and couldn't confirm its machine down: run before the disk is let go. */
+	let cleanup: ((signal: AbortSignal) => Promise<void>) | undefined;
 	let running = () => {
 		if (!session) throw new Error("The base build's guest machine isn't running.");
 		return session;
@@ -172,13 +180,18 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 			created = true;
 			let disk = await askHelper({ op: "create-disk", lease: job.lease }, signal);
 			if (disk.imageId !== slot) throw new Error("The image helper returned the wrong base disk.");
-			session = await guests.startVm(steps.helper, {
-				imageId: slot,
-				cpus: guests.cpus,
-				memoryMiB: guests.memoryMiB,
-				tap: true,
-				launchId: launch("vm"),
-			}, signal);
+			try {
+				session = await guests.startVm(steps.helper, {
+					imageId: slot,
+					cpus: guests.cpus,
+					memoryMiB: guests.memoryMiB,
+					tap: true,
+					launchId: launch("vm"),
+				}, signal);
+			} catch (error) {
+				if (error instanceof VmRefused) cleanup = error.cleanup;
+				throw error;
+			}
 		},
 		async clone(signal) {
 			let vm = running();
@@ -252,6 +265,8 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 		async detach() {
 			try {
 				await session?.stop(AbortSignal.timeout(CLEANUP_MS));
+				// The helper lets no disk go while its machine may still run.
+				await cleanup?.(AbortSignal.timeout(CLEANUP_MS));
 				if (created) {
 					await askHelper({ op: "detach", imageId: slot }, AbortSignal.timeout(CLEANUP_MS));
 				}
