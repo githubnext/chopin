@@ -4350,6 +4350,53 @@ describe("the pool", () => {
 		).toBe("consumed before");
 	});
 
+	it("resumes nothing whose signing machine an operator revoked while its key was opened, and keeps the image consumed", async () => {
+		let store = fakeSnapshotStore();
+		let local = localWrapper(new Uint8Array(32).fill(7));
+		let opening: (() => Promise<void>) | undefined;
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: {
+				...local,
+				unwrap: async (wrapped, wrapperId, context) => {
+					if (context.includes("\0memory\0")) await opening?.();
+					return local.unwrap(wrapped, wrapperId, context);
+				},
+			},
+		});
+		let { first, second, send, storage, channel } = world;
+		await savePoolImage(world, store.objects);
+		await second.poll([]);
+		await withMemory(world);
+		opening = async () => {
+			opening = undefined;
+			// The machine that signed the saved point is revoked after the wake's write consumed its image.
+			expect(
+				(await send(`/api/pool/machines/${first.id}/revoke`, { login: "member", body: {} })).status,
+			).toBe(
+				200,
+			);
+		};
+		let answer = await (await send("/api/connector/snapshot-store", {
+			bearer: second.token,
+			headers: CONNECTOR,
+			body: { planner: await second.credential(), runner: MEMORY_RUNNER },
+		})).json();
+		expect(answer.memory).toEqual({ resume: "disk", reason: { code: "quarantined" } });
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		expect(
+			await storage.machines.editSnapshots(lease, channel.id, undefined, () => ({
+				result: "no write",
+				consume: {
+					digest: "6".repeat(64),
+					machineId: "M_x",
+					consumed: made => made ? "consumed" : "consumed before",
+				},
+			})),
+		).toBe("consumed before");
+	});
+
 	it("boots the disk for a rollback, whose saved point starts from its files, and consumes nothing", async () => {
 		let store = fakeSnapshotStore();
 		let world = await pooled(undefined, {

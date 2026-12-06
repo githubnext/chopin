@@ -7365,10 +7365,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	async function memoryKey(
 		documentId: string,
-		decided: { resume: "memory"; image: SnapshotMemory } | {
-			resume: "disk";
-			reason: DiskBootReason;
-		} | undefined,
+		decided:
+			| { resume: "memory"; image: SnapshotMemory; signer: string }
+			| { resume: "disk"; reason: DiskBootReason }
+			| undefined,
 	): Promise<
 		| { resume: "memory"; key: SnapshotDataKey; attested: AttestedMemory }
 		| { resume: "disk"; reason: DiskBootReason }
@@ -7389,6 +7389,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!key) return { resume: "disk", reason: { code: "keys-unavailable" } };
 		if (key.version !== image.keyVersion) {
 			return { resume: "disk", reason: { code: "key-retired" } };
+		}
+		// The machine whose helper signed the image, read again now that its key is open: an operator who revoked
+		// it since the wake's write keeps its image from being resumed, which stays consumed.
+		let signer = await auth.storage.machines.get(decided.signer).catch(() => undefined);
+		if (!signer || signer.snapshotSignerRevokedAt) {
+			return { resume: "disk", reason: { code: "quarantined" } };
 		}
 		return {
 			resume: "memory",
