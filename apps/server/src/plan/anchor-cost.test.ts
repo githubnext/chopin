@@ -1,7 +1,7 @@
 /**
- * What carrying comment and decision anchors through an edit costs: the document's blocks are read
- * once for the batch, however many threads and decisions it carries, so an edit costs no more as a
- * document gathers comments.
+ * What carrying comment and decision anchors through an edit reads: the document's blocks once for
+ * the batch, however many threads and decisions it carries. Each thread still costs its own anchors'
+ * work; what no longer grows with the threads is reading the whole document again for each one.
  */
 
 import { describe, expect, it, spyOn } from "bun:test";
@@ -78,8 +78,14 @@ describe("carrying anchors through an edit", () => {
 				} finally {
 					roots.mockRestore();
 				}
-				// Every thread is still on its paragraph.
-				expect([...plan.threads.values()].filter(record => record.passage.drifted)).toEqual([]);
+				// Every thread is still on its own paragraph: the one after the title, then one each.
+				let places = [...plan.threads.values()].map(record => ({
+					drifted: !!record.passage.drifted,
+					block: Room.blockNamedBy(plan.document, record.passage.blocks[0]!),
+				}));
+				expect(places).toEqual(
+					Array.from({ length: threads }, (_, index) => ({ drifted: false, block: 1 + index })),
+				);
 			} finally {
 				await close();
 			}
