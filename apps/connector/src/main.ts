@@ -1275,11 +1275,22 @@ const HELP = [
 	"        and re-run the same command.",
 ].join("\n");
 
-/** A help block's lines as `command`'s help shows them: init pairs nothing, so no pairing key. */
+/**
+ * A help block's lines as `command`'s help shows them. init takes no size and pairs nothing, so its
+ * help leaves out `--capability size:CORES` and the pairing key.
+ */
 function shownFor(command: string, title: string, blocks: Map<string, string[]>) {
 	let lines = blocks.get(title) ?? [];
-	let key = lines.findIndex(line => line.startsWith("  CHOPIN_POOL_KEY"));
-	return command === "init" && title === "Environment:" && key >= 0 ? lines.slice(0, key) : lines;
+	if (command !== "init") return lines;
+	let left = (start: string) => {
+		let at = lines.findIndex(line => line.startsWith(start));
+		if (at < 0) return;
+		let end = lines.findIndex((line, index) => index > at && /^ {2}\S/.test(line));
+		lines = [...lines.slice(0, at), ...end < 0 ? [] : lines.slice(end)];
+	};
+	left("  --capability size:CORES");
+	left("  CHOPIN_POOL_KEY");
+	return lines;
 }
 
 /** The help's blocks, each a titled section ("Commands:", "Exit codes:") with its lines. */
@@ -1320,7 +1331,16 @@ export function commandHelp(command: string) {
 		`Usage: ${SELF} ${usage!.trim()}`,
 		"",
 		...about.map(line => line.trim()),
-		...(sections[command] ?? []).flatMap(title => ["", title, ...shownFor(command, title, blocks)]),
+		...(sections[command] ?? []).flatMap(title => [
+			"",
+			// One command's help says what it takes, not which other command shares it.
+			title === "Options for init and connect:"
+				? "Options:"
+				: title === "Options for connect only:"
+				? "Options for pairing at boot:"
+				: title,
+			...shownFor(command, title, blocks),
+		]),
 		...example.length ? ["", "Example:", ...example] : [],
 		"",
 		"Exit codes:",
