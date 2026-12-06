@@ -46,6 +46,33 @@ describe("the Vite development network", () => {
 	});
 });
 
+describe("the production build's warnings", () => {
+	let webRoot = resolve(import.meta.dir);
+
+	it('reports no sourcemap error for a copied element\'s "use client" line', async () => {
+		let warnings: string[] = [];
+		await build({
+			configFile: false,
+			logLevel: "silent",
+			root: webRoot,
+			plugins: [react(), tsconfigPaths({ projects: [resolve(webRoot, "tsconfig.json")] })],
+			build: {
+				write: false,
+				rollupOptions: {
+					input: [
+						resolve(webRoot, "src/components/hooks/use-copy-to-clipboard.ts"),
+						resolve(webRoot, "src/components/ui/input-group.tsx"),
+					],
+					onwarn(warning) {
+						warnings.push(`${warning.code}: ${warning.message}`);
+					},
+				},
+			},
+		});
+		expect(warnings).toEqual([]);
+	});
+});
+
 describe("copied assistant-ui elements' stylesheet", () => {
 	let webRoot = resolve(import.meta.dir);
 
