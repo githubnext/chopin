@@ -238,24 +238,43 @@ export class GuestLauncher {
 		);
 		socket.on("data", (chunk: Buffer) => {
 			try {
-				for (let line of this.#lines.push(chunk)) this.#receive(parseFromGuest(line));
+				this.#unread.push(...this.#lines.push(chunk));
 			} catch (error) {
-				close(
-					error instanceof GuestChannelError
-						? error
-						: new GuestChannelError(
-							"protocol",
-							`The guest broke the protocol: ${(error as Error).message}`,
-							undefined,
-							{ cause: error },
-						),
-				);
+				this.#broke(error);
+				return;
 			}
+			this.#handle();
 		});
 		socket.resume();
 	}
 
 	#close: (error: GuestChannelError) => void;
+	/** Lines read from the guest and not handled yet, which wait while the channel is paused. */
+	#unread: Buffer[] = [];
+	#paused = false;
+
+	#handle() {
+		try {
+			while (!this.#paused && this.#unread.length) {
+				this.#receive(parseFromGuest(this.#unread.shift()!));
+			}
+		} catch (error) {
+			this.#broke(error);
+		}
+	}
+
+	#broke(error: unknown) {
+		this.#close(
+			error instanceof GuestChannelError
+				? error
+				: new GuestChannelError(
+					"protocol",
+					`The guest broke the protocol: ${(error as Error).message}`,
+					undefined,
+					{ cause: error },
+				),
+		);
+	}
 
 	#receive(message: Reply | GuestEvent) {
 		if ("event" in message) return this.#event(message);
@@ -386,7 +405,7 @@ export class GuestLauncher {
 	}
 
 	/**
-	 * Closes `launch`'s stdin once exactly `at` bytes of it are written; otherwise leaves it open.
+	 * Closes `launch`'s stdin once exactly `at` bytes of it are written; otherwise changes nothing.
 	 * Answers what the launcher holds: whether it closed, and how much was written.
 	 */
 	async closeInput(launch: string, at: number) {
@@ -447,6 +466,24 @@ export class GuestLauncher {
 	async list() {
 		let reply = await this.#ask({ op: "list" });
 		return (reply as { launches: LaunchState[] }).launches;
+	}
+
+	/**
+	 * Hands on nothing more of what the guest sends, and stops reading it, until `resume`, so its
+	 * launcher holds this channel's output meanwhile, as much of it as its tail keeps; an attach
+	 * reports the rest as skipped. Answers wait as well, so pause only a channel that carries nothing
+	 * but attaches.
+	 */
+	pause() {
+		this.#paused = true;
+		this.#socket.pause();
+	}
+
+	/** Hands on what the guest sent, and reads on. */
+	resume() {
+		this.#paused = false;
+		this.#handle();
+		if (!this.#paused) this.#socket.resume();
 	}
 
 	/** Ends the channel; the guest's launches keep running. */

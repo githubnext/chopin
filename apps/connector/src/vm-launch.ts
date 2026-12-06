@@ -7,9 +7,9 @@ import type { Spawned } from "./sandbox";
 
 /**
  * A process in a guest machine, started through the guest's launcher and returned as a `Spawned`,
- * as a sandbox's `spawn` returns one. It opens a connection to the launcher of its own and, when
- * that connection breaks, opens another and attaches again from the offsets it reached, so its
- * stdout and stderr carry each byte once and in order, and its stdin reaches the process whole.
+ * as a sandbox's `spawn` returns one. It opens connections to the launcher of its own and, when one
+ * breaks, opens another and attaches again from the offsets it reached, so its stdout and stderr
+ * carry each byte once and in order, and its stdin reaches the process whole.
  */
 
 /** What a guest launch needs of its machine: a new connection to the guest's launcher, each time. */
@@ -35,22 +35,46 @@ export const NEVER_STARTED = 125;
 const RECONNECT_MS = 60_000;
 /** How long it waits between two tries. */
 const RETRY_MS = 1_000;
+/** How often it asks again whether a launch it stopped has ended. */
+const STOPPED_POLL_MS = 100;
 
-/** Whether `error` is the connection to the launcher breaking, which another connection may mend. */
+/**
+ * Whether `error` is the connection to the launcher breaking, which another connection may mend. A
+ * launcher that refused, speaks another version or broke the protocol answers a new one the same.
+ */
 function broken(error: unknown) {
-	return error instanceof GuestChannelError && error.code !== "refused"
-		&& error.code !== "version";
+	return error instanceof GuestChannelError
+		&& (error.code === "unreachable" || error.code === "timeout" || error.code === "closed");
+}
+
+/** An answer no launcher keeping the protocol gives: `words` say what it answered. */
+function untrue(words: string) {
+	return new GuestChannelError(
+		"protocol",
+		`The guest's launcher ${words}, which no launcher keeping the protocol answers.`,
+	);
+}
+
+function wait(ms: number) {
+	return new Promise<void>(resolve =>
+		later("wait to ask a guest's launcher again", ms, () => resolve())
+	);
 }
 
 /**
  * Starts `launch` in the guest as `launchId` and answers at once. Its credential `files` are put
- * first; `workload` comes once the launcher started the process, and a launch the guest couldn't
- * start ends with exit code 125 and why on its stderr. `exit` and `close` come after every byte the
- * launcher held of its output, and the launch is forgotten then. A guest that stops answering for
- * good, or whose launcher no longer knows the launch, ends it with one `error` and then `exit` and
- * `close` with no code and no signal. Bytes of its output the launcher no longer held are reported
- * with `skipped` (stream, from, to), never made up. `kill` sends SIGKILL for SIGKILL and SIGTERM
- * for any other signal. Its `pid` is unset: the guest's process numbers mean nothing on this host.
+ * first; `workload` comes once the launcher started the process, and its stdin is written only
+ * then. A launch the guest couldn't start ends with exit code 125 and why on its stderr, once the
+ * guest confirmed it holds nothing of it: a process started after all, its start's answer lost, is
+ * stopped, and the launch is forgotten with its files. A guest that can't confirm that ends it as a
+ * lost guest does. `exit` and `close` come after every byte the launcher held of its output, and the
+ * launch is forgotten then. Output nobody reads waits in the guest, once a stream holds its
+ * high-water mark here, as a process's pipe would; bytes the launcher no longer held by then are
+ * reported with `skipped` (stream, from, to), never made up. A guest that stops answering for good,
+ * whose launcher no longer knows the launch, or whose launcher answers what no launcher keeping the
+ * protocol does, ends it with one `error` and then `exit` and `close` with no code and no signal.
+ * `kill` sends SIGKILL for SIGKILL and SIGTERM for any other signal. Its `pid` is unset: the guest's
+ * process numbers mean nothing on this host.
  */
 export function spawnInGuest(
 	session: GuestLaunchSession,
@@ -60,13 +84,17 @@ export function spawnInGuest(
 ): Spawned {
 	let done = new AbortController();
 	let started = false;
-	/** Whether a credential file may be in the guest, which forgetting the launch removes. */
-	let put = false;
+	/** Whether a put or the start may have reached the guest, so the guest may hold the launch. */
+	let sent = false;
+	let forgotten = false;
 	let ended = false;
 	let pendingSignal: "SIGTERM" | "SIGKILL" | undefined;
 	let next: Offsets = { stdout: 0, stderr: 0 };
 	let written = 0;
 	let accepted = 0;
+	/** Settles once the start did: the stdin is written only to a launch that started. */
+	let launched = Promise.withResolvers<void>();
+	launched.promise.catch(() => {});
 
 	let child = Object.assign(new EventEmitter(), {
 		stdin: null as Writable | null,
@@ -83,7 +111,7 @@ export function spawnInGuest(
 			}
 			background(
 				"signal a launch in a guest",
-				withLauncher(guest => guest.signal(launchId, mapped)),
+				control.run(guest => guest.signal(launchId, mapped)),
 			);
 			return true;
 		},
@@ -92,8 +120,9 @@ export function spawnInGuest(
 	/**
 	 * A connection to the launcher for one kind of work, opened when a step needs one and opened again
 	 * once it broke. Steps that run at once share one opening; a step that fails closes only the
-	 * connection it ran on. The stdin has a lane of its own, so a process that leaves its stdin unread
-	 * long enough for a write to time out breaks only that lane, never the output's.
+	 * connection it ran on. The output has a lane of its own because it pauses while nobody reads, and
+	 * the stdin has one because a process that leaves its stdin unread long enough for a write to time
+	 * out breaks that lane, never another.
 	 */
 	let lane = () => {
 		let open: GuestLauncher | undefined;
@@ -125,6 +154,11 @@ export function spawnInGuest(
 						guest = await connect();
 						return await step(guest, progressed);
 					} catch (error) {
+						// A connection that failed for anything but a refusal is of no more use.
+						if (!(error instanceof GuestChannelError && error.code === "refused")) {
+							if (guest && open === guest) open = undefined;
+							guest?.close();
+						}
 						failingSince ??= performance.now();
 						if (
 							!broken(error) || performance.now() - failingSince >= RECONNECT_MS
@@ -132,11 +166,7 @@ export function spawnInGuest(
 						) {
 							throw error;
 						}
-						if (guest && open === guest) open = undefined;
-						guest?.close();
-						await new Promise<void>(resolve =>
-							later("reach a guest's launcher again", RETRY_MS, () => resolve())
-						);
+						await wait(RETRY_MS);
 					}
 				}
 			},
@@ -146,21 +176,47 @@ export function spawnInGuest(
 			},
 		};
 	};
-	let main = lane();
+	let control = lane();
+	let output = lane();
 	let stdin = lane();
-	let withLauncher = main.run;
 
-	/** Lets the launcher drop the ended launch, then lets go of the connection. */
+	/** Lets the launcher drop the ended launch, then lets go of the connections. */
 	let forget = async () => {
 		try {
-			if (started || put) await withLauncher(guest => guest.forget(launchId));
+			if (sent && !forgotten) await control.run(guest => guest.forget(launchId));
 		} catch {
 			// The launcher forgets it when it restarts, and the guest's memory goes when its machine stops.
 		} finally {
 			done.abort();
-			main.close();
+			control.close();
+			output.close();
 			stdin.close();
 		}
+	};
+
+	/**
+	 * Leaves nothing in the guest of a launch whose start failed: a process started after all, its
+	 * start's answer lost, is stopped, then the launch is forgotten with its credential files. Answers
+	 * whether a process had to be stopped; throws when the guest can't confirm it holds nothing.
+	 */
+	let settle = async () => {
+		let stopped = false;
+		let until = performance.now() + RECONNECT_MS;
+		await control.run(async guest => {
+			for (;;) {
+				try {
+					return await guest.forget(launchId);
+				} catch (error) {
+					let running = error instanceof GuestChannelError && error.refusal === "running";
+					if (!running || performance.now() >= until) throw error;
+				}
+				stopped = true;
+				await guest.signal(launchId, "SIGKILL");
+				await wait(STOPPED_POLL_MS);
+			}
+		});
+		forgotten = true;
+		return stopped;
 	};
 
 	let end = (how: Ended, error?: unknown) => {
@@ -194,28 +250,40 @@ export function spawnInGuest(
 				accepted += chunk.length;
 				background(
 					"write to a launch's stdin in a guest",
-					stdin.run(async guest => {
-						// Sent again after a broken connection, bytes the launcher wrote already are skipped.
-						while (written < from + chunk.length) {
-							let at = Math.max(written, from);
-							let piece = chunk.subarray(at - from, at - from + MAX_CHUNK);
-							written = (await guest.input(launchId, at, piece)).written;
-						}
-					}).then(() => callback(), error => callback(error as Error)),
+					launched.promise.then(() =>
+						stdin.run(async (guest, progressed) => {
+							// Sent again after a broken connection, bytes the launcher wrote already are skipped.
+							while (written < from + chunk.length) {
+								let at = Math.max(written, from);
+								let piece = chunk.subarray(at - from, at - from + MAX_CHUNK);
+								let now = (await guest.input(launchId, at, piece)).written;
+								if (now <= at || now > at + piece.length) {
+									throw untrue(
+										`answered bytes ${at} to ${at + piece.length} of the stdin with ${now} written`,
+									);
+								}
+								written = now;
+								progressed();
+							}
+						})
+					).then(() => callback(), error => callback(error as Error)),
 				);
 			},
 			final(callback) {
 				background(
 					"close a launch's stdin in a guest",
-					stdin.run(async guest => {
-						let input = await guest.closeInput(launchId, accepted);
-						if (!input.closed) {
-							throw new GuestChannelError(
-								"protocol",
-								"The guest's launcher didn't close the stdin after every byte.",
-							);
-						}
-					}).then(() => callback(), error => callback(error as Error)),
+					launched.promise.then(() =>
+						stdin.run(async guest => {
+							let input = await guest.closeInput(launchId, accepted);
+							if (!input.closed || input.written !== accepted) {
+								throw untrue(
+									`answered closing the stdin after ${accepted} bytes with ${input.written} written, ${
+										input.closed ? "closed" : "open"
+									}`,
+								);
+							}
+						})
+					).then(() => callback(), error => callback(error as Error)),
 				);
 			},
 		});
@@ -225,40 +293,80 @@ export function spawnInGuest(
 		child.stdin = input;
 	}
 
-	let output = (stream: Stream, data: Buffer, offset: number) => {
+	/** The output lane's connection, paused while a stream holds its high-water mark. */
+	let hearing: GuestLauncher | undefined;
+	let full = new Set<Stream>();
+
+	let deliver = (stream: Stream, data: Buffer, offset: number) => {
 		next[stream] = offset + data.length;
-		child[stream].write(data);
+		if (child[stream].write(data) || full.has(stream)) return;
+		// What comes next waits in the guest, as much of it as the launcher's tail keeps, until it drains.
+		full.add(stream);
+		hearing?.pause();
+		child[stream].once("drain", () => {
+			full.delete(stream);
+			if (!full.size) hearing?.resume();
+		});
 	};
 
 	/** Hears the launch's output and end from `next` on, attaching again whenever a connection breaks. */
 	let attend = async () => {
-		let how = await withLauncher(async (guest, progressed) => {
+		let how = await output.run(async (guest, progressed) => {
 			let exited = Promise.withResolvers<Ended>();
 			let lost = guest.closed.then(error => {
 				throw error;
 			});
 			lost.catch(() => {});
+			hearing = guest;
 			await guest.attach(launchId, { ...next }, {
-				output,
+				output: deliver,
 				skipped(stream, from, to) {
 					next[stream] = to;
 					child.emit("skipped", stream, from, to);
 				},
 				exit: ended => exited.resolve(ended),
 			});
+			if (full.size) guest.pause();
 			progressed();
 			return Promise.race([exited.promise, lost]);
 		});
 		end(how);
 	};
 
+	/**
+	 * Ends a launch whose start failed with `why`: with exit code 125 once the guest confirmed it holds
+	 * nothing of it, and as a lost guest otherwise.
+	 */
+	let unstarted = async (why: unknown) => {
+		let stopped = false;
+		try {
+			if (sent) stopped = await settle();
+		} catch (error) {
+			return end(
+				{ code: null, signal: null },
+				new Error(
+					`The guest may still run the launch, or hold its credential files: its start failed (${
+						(why as Error).message
+					}), and so did stopping and forgetting it (${(error as Error).message}).`,
+					{ cause: error },
+				),
+			);
+		}
+		child.stderr.write(`The guest couldn't start the launch: ${(why as Error).message}\n`);
+		if (stopped) {
+			child.stderr.write("It had started after all, its answer lost, and was stopped.\n");
+		}
+		end({ code: NEVER_STARTED, signal: null });
+	};
+
 	let start = async () => {
 		try {
-			await withLauncher(async guest => {
+			await control.run(async guest => {
 				for (let [name, data] of Object.entries(launch.files ?? {})) {
-					put = true;
+					sent = true;
 					await guest.put(launchId, name, data);
 				}
+				sent = true;
 				await guest.start(launchId, {
 					argv: launch.argv,
 					env: launch.env,
@@ -267,10 +375,11 @@ export function spawnInGuest(
 				});
 			});
 		} catch (error) {
-			child.stderr.write(`The guest couldn't start the launch: ${(error as Error).message}\n`);
-			return end({ code: NEVER_STARTED, signal: null });
+			launched.reject(new Error("The launch never started, so its stdin takes nothing."));
+			return unstarted(error);
 		}
 		started = true;
+		launched.resolve();
 		child.emit("workload");
 		if (pendingSignal) child.kill(pendingSignal);
 		try {

@@ -101,6 +101,8 @@ type Launch = {
 	readers: Map<Connection, Offsets & { exitSent: boolean }>;
 	/** Its stdin, when it was started with one: how much of it was written, and whether it closed. */
 	input?: { written: number; closed: boolean };
+	/** Settles once the last write to its stdin, or close of it, did: they take turns. */
+	writing: Promise<unknown>;
 };
 
 type Connection = { socket: Socket; waiting: boolean };
@@ -120,6 +122,16 @@ function openInput(launch: Launch) {
 	if (launch.input.closed) throw new Refused("no-input", `Launch ${launch.id}'s stdin is closed.`);
 	if (launch.ended) throw new Refused("ended", `Launch ${launch.id} has ended.`);
 	return launch.input;
+}
+
+/**
+ * Runs `step` on `launch`'s stdin once every write and close before it settled, so a request sent
+ * again sees what the pipe took of the one before it.
+ */
+function inTurn<T>(launch: Launch, step: () => Promise<T>) {
+	let turn = launch.writing.then(step);
+	launch.writing = turn.catch(() => {});
+	return turn;
 }
 
 /** What the host is told of `launch`. */
@@ -252,6 +264,7 @@ export function serveLauncher(
 			tails: { stdout: new Tail(), stderr: new Tail() },
 			readers: new Map(),
 			...request.stdin === "pipe" ? { input: { written: 0, closed: false } } : {},
+			writing: Promise.resolve(),
 		};
 		launches.set(current.id, current);
 		try {
@@ -363,6 +376,8 @@ export function serveLauncher(
 				);
 				return { id: request.id, ok: true };
 			case "forget": {
+				// A start still under way settles first, so no process it starts goes untracked.
+				await launches.get(request.launch)?.started?.catch(() => {});
 				let launch = launches.get(request.launch);
 				if (launch && !launch.ended && launch.pid) {
 					throw new Refused("running", `Launch ${request.launch} still runs; signal it first.`);
@@ -380,31 +395,44 @@ export function serveLauncher(
 				};
 			case "input": {
 				let launch = await known(request.launch);
-				let input = openInput(launch);
-				// Bytes are written once, at their offset: what was written already is skipped, and bytes
-				// past a gap wait for the host to send what comes first.
 				let data = Buffer.from(request.data, "base64");
-				let fresh = request.offset <= input.written
-					? data.subarray(input.written - request.offset)
-					: Buffer.alloc(0);
-				if (fresh.length) {
-					input.written += fresh.length;
-					// The answer waits until the process's pipe took the bytes: a host never has more than
-					// one request's bytes waiting here.
-					await new Promise<void>(resolve => launch.child!.stdin!.write(fresh, () => resolve()));
-				}
-				return { id: request.id, ok: true, input: { ...input } };
+				return await inTurn(launch, async () => {
+					let input = openInput(launch);
+					// Bytes are written once, at their offset: what was written already is skipped, and bytes
+					// past a gap wait for the host to send what comes first.
+					let fresh = request.offset <= input.written
+						? data.subarray(input.written - request.offset)
+						: Buffer.alloc(0);
+					if (fresh.length) {
+						// They count as written once the process's pipe took them: a host never has more than
+						// one request's bytes waiting here.
+						let failed = await new Promise<Error | null | undefined>(resolve =>
+							launch.child!.stdin!.write(fresh, resolve)
+						);
+						if (failed) {
+							input.closed = true;
+							throw new Refused(
+								"no-input",
+								`Launch ${launch.id}'s process closed its stdin after ${input.written} bytes.`,
+							);
+						}
+						input.written += fresh.length;
+					}
+					return { id: request.id, ok: true, input: { ...input } } satisfies Reply;
+				});
 			}
 			case "close-input": {
 				let launch = await known(request.launch);
-				let input = launch.input;
-				if (!input) throw new Refused("no-input", `Launch ${request.launch} has no stdin.`);
-				// Only at the offset the host names, so no byte it sent before goes missing.
-				if (!input.closed && request.at === input.written) {
-					input.closed = true;
-					launch.child!.stdin!.end();
-				}
-				return { id: request.id, ok: true, input: { ...input } };
+				return await inTurn(launch, async () => {
+					let input = launch.input;
+					if (!input) throw new Refused("no-input", `Launch ${request.launch} has no stdin.`);
+					// Only at the offset the host names, so no byte it sent before goes missing.
+					if (!input.closed && request.at === input.written) {
+						input.closed = true;
+						launch.child!.stdin!.end();
+					}
+					return { id: request.id, ok: true, input: { ...input } } satisfies Reply;
+				});
 			}
 			case "identity": {
 				let changed = identities.then(() => applyIdentity(request.chain, request.hostname, log));
