@@ -961,9 +961,9 @@ export interface GitHubRefusalStore {
 	refusedAmong(userIds: readonly string[]): Promise<Map<string, Date>>;
 	/**
 	 * They signed in on an authorization GitHub gave them by `at`, when its code began to be
-	 * exchanged: a refusal recorded before then ends, and a pending one begun no later than `at`; a
-	 * refusal recorded at or after it stands, as that sign-in may rest on the authorization GitHub
-	 * refused (a tie can't tell, so it stands).
+	 * exchanged: a refusal recorded strictly before then ends, and so does a pending one begun
+	 * strictly before then; one recorded or begun at or after it stands, as that sign-in may rest on
+	 * the authorization GitHub refused (a tie can't tell which came first, so it stands).
 	 */
 	signedIn(userId: string, at: Date): Promise<void>;
 	/**
