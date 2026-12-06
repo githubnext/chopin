@@ -104,6 +104,21 @@ describe("a tab whose socket sent more than the intake holds", () => {
 		expect(overflowed.size).toBe(9);
 	});
 
+	it("counts toward a person's 8 only their tabs still kept, not those let go by the overall limit or by time", () => {
+		let time = clock();
+		let overflowed = new Overflowed({ limit: 10, now: time.now });
+		for (let i = 0; i < 8; i++) overflowed.add({ ...tab, room: `a-${i}` });
+		// Ten others' tabs push all of hers out.
+		for (let i = 0; i < 10; i++) overflowed.add({ ...tab, principalId: `U_${i}` });
+		for (let i = 0; i < 8; i++) overflowed.add({ ...tab, room: `b-${i}` });
+		for (let i = 0; i < 8; i++) expect(overflowed.left({ ...tab, room: `b-${i}` })).toBeDefined();
+		// Her time passes, the tabs are read and let go, and eight new ones are all kept.
+		time.pass(60_000);
+		for (let i = 0; i < 8; i++) expect(overflowed.left({ ...tab, room: `b-${i}` })).toBeUndefined();
+		for (let i = 0; i < 8; i++) overflowed.add({ ...tab, room: `c-${i}` });
+		for (let i = 0; i < 8; i++) expect(overflowed.left({ ...tab, room: `c-${i}` })).toBeDefined();
+	});
+
 	it("takes a page's build only as a page names it, short, and no build otherwise", () => {
 		expect(buildOf("/assets/index-Bx3k_9aZ.js")).toBe("/assets/index-Bx3k_9aZ.js");
 		for (
