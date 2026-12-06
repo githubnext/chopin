@@ -147,6 +147,50 @@ function card(id: string, status: string) {
 
 if (url) {
 	storageContract("postgres", () => new PostgresStorage(url));
+	it("writes no Chat row for a commit that keeps the Chat storage holds, and keeps the rows true", async () => {
+		let storage = new PostgresStorage(url);
+		await storage.migrate();
+		let sql = new SQL(url);
+		try {
+			let { channelId, lease } = await userAndChannel(storage);
+			let entry = (id: string) => ({
+				id,
+				author: { kind: "member", handle: "mona" },
+				text: id,
+				ts: 1,
+			});
+			let commit = (expectedRevision: number, sidecar: JsonValue, transcriptKept?: true) =>
+				storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision,
+					operationId: crypto.randomUUID(),
+					epoch: "epoch",
+					update: new Uint8Array([expectedRevision + 1]),
+					sidecar,
+					...(transcriptKept ? { transcriptKept } : {}),
+					events: [],
+					now: new Date(),
+				});
+			await commit(0, { version: 1, revision: 1, transcript: [entry("a"), entry("b")] });
+			// Each row's version: an update of a row, even to the same values, gives it a new one.
+			let versions = () =>
+				sql<{ id: string; xmin: string }[]>`
+					SELECT id, xmin::text AS xmin FROM chat_entries WHERE channel_id = ${channelId} ORDER BY id
+				`;
+			let before = await versions();
+			// Whatever the sidecar given carries: storage's own rows are the Chat.
+			await commit(1, { version: 1, revision: 2, transcript: [entry("x")] }, true);
+			expect(await versions()).toEqual(before);
+			let [state] = await sql<{ revision: number }[]>`
+				SELECT transcript_revision AS revision FROM channel_state WHERE channel_id = ${channelId}
+			`;
+			expect(Number(state?.revision)).toBe(2);
+		} finally {
+			await sql.close();
+			await storage.close();
+		}
+	});
 	it("fails a checkpoint or replacement whose sidecar can't be written with the mapped storage error", async () => {
 		let storage = new PostgresStorage(url);
 		await storage.migrate();

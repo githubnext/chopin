@@ -2401,6 +2401,89 @@ export function storageContract(name: string, factory: Factory): void {
 			}
 		});
 
+		it("keeps the Chat it holds for a commit that says so, and saves the rest of the sidecar", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let said = (id: string, text: string) => ({
+					id,
+					author: { kind: "member", handle: "mona" },
+					text,
+					ts: 1,
+				});
+				let held = [said("a", "first"), said("b", "second")];
+				let commit = (expectedRevision: number, sidecar: JsonValue, transcriptKept?: true) =>
+					storage.collaboration.commit({
+						channelId,
+						lease,
+						expectedRevision,
+						operationId: id("operation"),
+						epoch: "epoch-1",
+						update: new Uint8Array([expectedRevision + 1]),
+						sidecar,
+						...(transcriptKept ? { transcriptKept } : {}),
+						events: [],
+						now: new Date("2026-01-04T03:04:05.000Z"),
+					});
+				await commit(0, { version: 1, revision: 1, transcript: held });
+				// A document edit says its sidecar's Chat is the one stored: whatever it carries, the stored one stays.
+				await commit(1, { version: 1, revision: 2, transcript: [said("x", "not saved")] }, true);
+				let whole = (await storage.collaboration.load(channelId, new Date()))!;
+				expect(whole.sidecar).toEqual({ version: 1, revision: 2, transcript: held });
+				let lean = (await storage.collaboration.load(channelId, new Date(), true))!;
+				expect(lean.transcriptRows).toBe(true);
+				expect(lean.sidecar).toEqual({ version: 1, revision: 2 });
+				expect(await storage.collaboration.transcript(channelId, 2)).toEqual(held);
+				// Chat's own save still writes its Chat.
+				await commit(2, { version: 1, revision: 3, transcript: [held[0]!] });
+				expect((await storage.collaboration.load(channelId, new Date()))!.sidecar)
+					.toEqual({ version: 1, revision: 3, transcript: [held[0]] });
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps the Chat of a document never saved since its checkpoint for a commit that says so", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let at = new Date("2026-01-04T03:04:05.000Z");
+				let held = [{ id: "m1", author: { kind: "member", handle: "mona" }, text: "Hi", ts: 1 }];
+				// Its Chat is only in the checkpoint's sidecar: no save has written its rows.
+				await storage.collaboration.checkpoint({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					generation: id("generation"),
+					revision: 0,
+					throughSequence: 0,
+					epoch: "epoch-1",
+					source: "# Plan\n",
+					sourceHash: "hash-0",
+					document: new Uint8Array([1]),
+					sidecar: { version: 1, transcript: held },
+					createdAt: at,
+				});
+				await storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					operationId: id("operation"),
+					epoch: "epoch-1",
+					update: new Uint8Array([2]),
+					sidecar: { version: 1, revision: 1, transcript: held },
+					transcriptKept: true,
+					events: [],
+					now: at,
+				});
+				expect((await storage.collaboration.load(channelId, at))!.sidecar)
+					.toEqual({ version: 1, revision: 1, transcript: held });
+				expect(await storage.collaboration.transcript(channelId, 1)).toEqual(held);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("keeps every string a sidecar holds, NULs and lone surrogates too, in its rows and beside them", async () => {
 			let storage = await opened(factory);
 			try {

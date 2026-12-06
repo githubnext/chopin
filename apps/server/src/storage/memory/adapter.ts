@@ -1577,7 +1577,9 @@ export class MemoryStorage implements StorageAdapter {
 		let sequence = this.#sequences.get(input.channelId) ?? 1;
 		let revision = found.revision + 1;
 		let title = input.title ?? found.title;
-		let sidecar = input.sidecar;
+		let sidecar = input.transcriptKept && input.sidecar !== undefined
+			? this.#keptTranscript(input.channelId, input.sidecar)
+			: input.sidecar;
 		if (input.finalizeTitleReceipt && sidecar !== undefined) {
 			sidecar = finalizeTitleReceipt(sidecar, { ...found, title, revision });
 		}
@@ -1632,6 +1634,21 @@ export class MemoryStorage implements StorageAdapter {
 		};
 		operations.set(input.operationId, result);
 		return Promise.resolve(result);
+	}
+
+	/** `sidecar` with the transcript this channel's stored sidecar holds, where it holds one. */
+	#keptTranscript(channelId: string, sidecar: JsonValue): JsonValue {
+		let stored = this.#sidecars.get(channelId) ?? this.#snapshots.get(channelId)?.sidecar;
+		let transcript = stored && typeof stored === "object" && !Array.isArray(stored)
+			? (stored as Record<string, JsonValue>).transcript
+			: undefined;
+		if (
+			!Array.isArray(transcript) || !sidecar || typeof sidecar !== "object"
+			|| Array.isArray(sidecar)
+		) {
+			return sidecar;
+		}
+		return { ...sidecar, transcript };
 	}
 
 	#checkpoint(input: SaveCheckpoint): Promise<void> {
