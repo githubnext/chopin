@@ -86,6 +86,8 @@ export type PlannerChannel = {
 	tellChat?: TellChat;
 	/** An answer to a reader's reaction: no tools, isolated on every harness. */
 	reader?: true;
+	/** Set only on a thread's Chat: what its session is, in the log. */
+	thread?: true;
 	/**
 	 * Who caused the turn starting now, read as the session opens and as each turn starts: under
 	 * `HARNESS=remote` a session's AI launch is that person's (see `RemotePlanner.payer`).
@@ -404,6 +406,13 @@ export async function openPlannerSession(
 			let held: RemotePlanner = {
 				channelId: channel.room.id,
 				isolated,
+				kind: job
+					? `job:${job.kind}`
+					: channel.reader
+					? "reaction"
+					: channel.thread
+					? "thread"
+					: "chat",
 				...(channel.payer ? { payer: channel.payer } : {}),
 				...(channel.sent ? { sent: channel.sent } : {}),
 				...(opensOn.model || opensOn.thinkingLevel ? { choice: opensOn } : {}),

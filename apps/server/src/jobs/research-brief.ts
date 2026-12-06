@@ -97,6 +97,7 @@ async function generate(
 			token: () => credential.token,
 			maxAiCredits: MAX_AI_CREDITS,
 			aborted,
+			job: "research-brief",
 		});
 		close = opened.close;
 		let result = await Promise.race([

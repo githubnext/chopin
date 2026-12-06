@@ -118,7 +118,7 @@ describe("openPlannerSession", () => {
 		let session = opened.value;
 		let registered = remotePlanner(sessionId)!;
 		try {
-			expect(registered).toMatchObject({ channelId: room.room.id, isolated: false });
+			expect(registered).toMatchObject({ channelId: room.room.id, isolated: false, kind: "chat" });
 			await session.stream("prompt", new AbortController().signal);
 			expect(instructions).toContain("You run in a member's own session on their machine");
 			expect(instructions).toContain("BOOTSTRAP");
@@ -169,7 +169,11 @@ describe("openPlannerSession", () => {
 			instructions: workspace => plannerInstructions("owner/repo", undefined, workspace),
 		}, deps);
 		if (!opened.ok) throw new Error("Planner unavailable");
-		expect(remotePlanner(sessionId)).toMatchObject({ channelId: "channel", isolated: true });
+		expect(remotePlanner(sessionId)).toMatchObject({
+			channelId: "channel",
+			isolated: true,
+			kind: "job:heading",
+		});
 		expect(remotePlanner(sessionId)!.humanInput).toBeUndefined();
 		expect(opened.value.inputs).toBeUndefined();
 		expect(opened.value.activeTools).toEqual(BACKGROUND_TOOL_NAMES.heading);
@@ -237,6 +241,28 @@ describe("openPlannerSession", () => {
 		}
 	});
 
+	it("says a thread's remote session is a thread's", async () => {
+		let { owner, channel, deps } = fixture();
+		let sessionId = "";
+		deps.agent = {
+			createSession: async (options: { sessionId: string }) => {
+				sessionId = options.sessionId;
+				return { destroy: async () => {} };
+			},
+			stream: async () => {},
+		} as never;
+		let opened = await openPlannerSession(owner, {
+			...channel,
+			room: { id: "channel", plan: {}, server: {} } as never,
+			harness: "remote",
+			thread: true,
+			instructions: "Plan it",
+		}, deps);
+		if (!opened.ok) throw new Error("Planner unavailable");
+		expect(remotePlanner(sessionId)).toMatchObject({ isolated: false, kind: "thread" });
+		await opened.value.destroy();
+	});
+
 	it("keeps a remote reader's answer isolated, so its client can offer no tool of its own", async () => {
 		let { owner, channel, deps } = fixture();
 		let sessionId = "";
@@ -256,7 +282,11 @@ describe("openPlannerSession", () => {
 			instructions: "Answer the reaction",
 		}, deps);
 		if (!opened.ok) throw new Error("Planner unavailable");
-		expect(remotePlanner(sessionId)).toMatchObject({ channelId: "channel", isolated: true });
+		expect(remotePlanner(sessionId)).toMatchObject({
+			channelId: "channel",
+			isolated: true,
+			kind: "reaction",
+		});
 		expect(remotePlanner(sessionId)!.humanInput).toBeUndefined();
 		expect(opened.value.inputs).toBeUndefined();
 		expect(opened.value.rebind).toBeUndefined();

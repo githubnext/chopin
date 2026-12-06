@@ -4,6 +4,7 @@ import { registerCredential } from "../harness/harnesses";
 import { registerRemotePlanner } from "../harness/remote/registry";
 
 import type { Payer } from "../ai/payer";
+import type { WorkerKind } from "../harness/remote/registry";
 import type { JobExecutionCredential } from "./registry";
 
 export type WorkerSandbox = Awaited<ReturnType<typeof createJustBashNetworkSandboxSession>>;
@@ -66,6 +67,8 @@ export async function openWorkerSession<Session extends Destroyable>(
 		 * nobody asked for runs no model there.
 		 */
 		payer?: Payer;
+		/** The worker's job, named in the log of the session it runs in. */
+		job?: WorkerKind;
 	},
 ): Promise<WorkerSession<Session>> {
 	let openSandbox = options.openSandbox ?? (() => createJustBashNetworkSandboxSession());
@@ -76,6 +79,7 @@ export async function openWorkerSession<Session extends Destroyable>(
 	let unregister = registerRemotePlanner(sessionId, {
 		channelId: options.channelId,
 		isolated: true,
+		kind: options.job ? `worker:${options.job}` : "worker",
 		...(payer ? { payer: () => payer } : {}),
 	});
 	let session: Session | undefined;
