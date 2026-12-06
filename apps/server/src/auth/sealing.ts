@@ -283,6 +283,7 @@ export class CredentialSealer {
 	async warm(envelope: Uint8Array): Promise<boolean> {
 		if (envelope[0] !== VAULT_VERSION) return false;
 		let parts = this.#verified(envelope);
+		this.#drop(this.#clock());
 		let kept = this.#unwrapped.get(
 			`${parts.keyId}\n${Buffer.from(parts.wrapped).toString("base64")}`,
 		);
