@@ -611,7 +611,7 @@ To seal stored credentials under a Key Vault key:
      ```
 
    Replace `SUBSCRIPTION_ID` with your subscription's ID and `PRINCIPAL_ID` with the managed identity's object (principal) ID.
-3. Set `CREDENTIAL_KEY_VAULT_KEY` to the key's identifier without its version, such as `https://VAULT.vault.azure.net/keys/chopin-credentials`, leave `CREDENTIAL_SEAL` unset, and deploy. Every process can now open credentials sealed under the key, and still seals new ones with `SESSION_ENCRYPTION_KEY`.
+3. Set `CREDENTIAL_KEY_VAULT_KEY` to the key's identifier without its version, such as `https://VAULT.vault.azure.net/keys/chopin-credentials`, leave `CREDENTIAL_SEAL` unset, and deploy. The server doesn't start with a version in it: new credentials are sealed under the key's newest version, so a version would pin them all to one. Every process can now open credentials sealed under the key, and still seals new ones with `SESSION_ENCRYPTION_KEY`.
 4. Wait for the deploy to finish, so that no process without `CREDENTIAL_KEY_VAULT_KEY` is still running. Such a process can't open a credential sealed under the key.
 5. Set `CREDENTIAL_SEAL=key-vault`, and deploy. Each credential Chopin stores or updates from then on is sealed under the key. Credentials stored earlier stay as they are and keep opening.
 
