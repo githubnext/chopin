@@ -33,9 +33,11 @@ export type HandedChat = {
 	 * Kept as the turn ran (`turn-reattach`), not handed over: its client sends every frame again, so
 	 * the process that takes it back writes its reply again in new entries, in place of those the
 	 * process that was killed wrote. Those are the agent's entries after `afterSeq`, the sequence the
-	 * transcript had given out when the turn was sent.
+	 * transcript had given out when the turn was sent. `documentChat` says it is a turn of the
+	 * document's own Chat, as every turn armed now is: an earlier release armed a thread's turns too,
+	 * which only the thread could take back.
 	 */
-	rebuild?: { afterSeq: number };
+	rebuild?: { afterSeq: number; documentChat?: true };
 };
 
 /**

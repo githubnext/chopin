@@ -1420,6 +1420,74 @@ describe("a remote turn armed as it started, whose process is killed", () => {
 		expect(said(third.context)).toEqual(said(next.context));
 	});
 
+	for (
+		let [kind, legacy] of [
+			[
+				"answers a thread's message copied into Chat",
+				(chat: Record<string, any>, mirrored: string) => {
+					chat.request = { ...chat.request, entryId: mirrored };
+				},
+			],
+			[
+				"answers no message, and doesn't say it is the document's",
+				(chat: Record<string, any>) => {
+					delete chat.request;
+					delete chat.rebuild.documentChat;
+				},
+			],
+		] as const
+	) {
+		it(`is not taken back from a hold an earlier release kept, whose turn ${kind}`, async () => {
+			let a = await armed();
+			// A thread's message sent with Also send to Chat, which Chat holds a copy of.
+			let context = Threads.bindTopLevel(a.first.context);
+			let socket = {
+				data: { handle: "member", principalId: "U_member" },
+				send() {},
+			} as unknown as Socket;
+			let root = crypto.randomUUID();
+			for (
+				let [requestId, text, thread] of [[root, "The rollout.", undefined], [
+					crypto.randomUUID(),
+					"Agreed.",
+					root,
+				]]
+			) {
+				await Threads.sendMessage(context, socket, {
+					kind: "chat:send",
+					rid: crypto.randomUUID(),
+					requestId,
+					text,
+					to: "room",
+					...(thread ? { thread, alsoToChat: true } : {}),
+					ts: 0,
+				} as never);
+			}
+			await until(() => a.first.context.chat.entries.some(entry => entry.fromThread === root));
+			let mirrored = a.first.context.chat.entries.find(entry => entry.fromThread === root)!.id;
+			await write(a.raw, a.client, a.first.plan.revision);
+			await a.first.kill();
+			a.raw.socket.close();
+			await until(() => !a.first.context.chat.busy);
+			// What an earlier release, which armed a thread's turn too, would have kept of it.
+			let { storage } = a.linked;
+			let row = (await storage.plannerHolds.get(a.linked.channel.id))!;
+			let held = row.sessions.find(session => session.id === a.session)!.turn!;
+			legacy(held.chat as Record<string, any>, mirrored);
+			let lease = (await storage.leases.acquire("chopin:writer", "earlier", 60_000))! as Lease;
+			await storage.plannerHolds.put(lease, row);
+			await storage.leases.release(lease);
+
+			let next = await takeOver(a);
+			expect(handedTurn(a.linked.channel.id)?.state).not.toBe("waiting");
+			await next.browserReturns();
+			let back = await resume(a, next);
+			expect(await back.next("resumed")).toMatchObject({ turns: [] });
+			await until(() => !next.context.chat.busy);
+			expect(said(next.context).filter(text => text.includes("Writing"))).toHaveLength(1);
+		});
+	}
+
 	it("is not armed in a thread, whose turn only the thread could take back", async () => {
 		let a = await armed();
 		a.client.tools();

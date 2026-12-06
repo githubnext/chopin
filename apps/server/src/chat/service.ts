@@ -561,7 +561,7 @@ export function armedChat(chat: Chat, turn: string): HandedChat | undefined {
 		captured: [...chat.captured ?? []],
 		entries: [],
 		guard: guard([], []),
-		rebuild: { afterSeq: chat.armed.afterSeq },
+		rebuild: { afterSeq: chat.armed.afterSeq, documentChat: true },
 	};
 }
 
@@ -1522,6 +1522,19 @@ function rebuiltEntries(entries: readonly Wire.Entry[], afterSeq: number): strin
 }
 
 /**
+ * Whether a turn kept as it ran (`turn-reattach`) is one of the document's own Chat, which alone
+ * takes a turn back: the message it answers is the document's, not a thread's that Chat holds a copy
+ * of; and one that answers none says so (`documentChat`), as a hold an earlier release kept, which
+ * armed a thread's turns too, doesn't.
+ */
+function documentTurn(entries: readonly Wire.Entry[], half: HandedChat): boolean {
+	let request = half.request;
+	if (!request) return half.rebuild?.documentChat === true;
+	let asked = entries.find(entry => entry.id === request.entryId);
+	return asked !== undefined && asked.fromThread === undefined;
+}
+
+/**
  * Marks the end of the armed turn `armed` as saved with the reply: on the message it answered, or
  * else on its last entry, or, for a turn that answered none and wrote nothing, on the transcript's
  * last entry. Written by the save that keeps the reply whole, so a process that takes over after
@@ -1577,7 +1590,7 @@ export function restore(
 	// must still be there; a turn handed over goes on in the very entries the guard says it left.
 	let adopting = handed?.state === "waiting" && half !== undefined
 		&& (rebuild
-			? (!half.request || entries.some(entry => entry.id === half.request!.entryId))
+			? documentTurn(entries, half)
 				&& !entries.some(entry => (entry as MemberEntry).endedTurn === handed.held.id)
 			: guard(entries, half.entries) === half.guard);
 	if (handed && !adopting) handed.refuse();
