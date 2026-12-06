@@ -548,19 +548,15 @@ The following table lists what the snapshot store's routes answer, and the serve
 
   The answer lists them oldest first, under `savedPoints`, such as:
 
+  <!-- dprint-ignore -->
   ```json
   {
-  	"savedPoints": [
-  		{ "generation": 1, "savedAt": "2026-12-06T10:01:12.000Z", "turn": "TURN_ID" },
-  		{ "generation": 2, "savedAt": "2026-12-06T10:20:40.000Z", "turn": "TURN_ID" },
-  		{
-  			"generation": 3,
-  			"savedAt": "2026-12-06T10:31:05.000Z",
-  			"turn": "TURN_ID",
-  			"restoredFrom": 1
-  		}
-  	],
-  	"latest": 3
+    "savedPoints": [
+      { "generation": 1, "savedAt": "2026-12-06T10:01:12.000Z", "turn": "TURN_ID" },
+      { "generation": 2, "savedAt": "2026-12-06T10:20:40.000Z", "turn": "TURN_ID" },
+      { "generation": 3, "savedAt": "2026-12-06T10:31:05.000Z", "turn": "TURN_ID", "restoredFrom": 1 }
+    ],
+    "latest": 3
   }
   ```
 
