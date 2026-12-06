@@ -672,6 +672,12 @@ Turn snapshot images and encryption on together, before Planners save files. A P
 
 Each repository has a base key too, which its starting images (bases) are sealed under. Chopin hands it to the repository's builder, which makes the base, and to the pool machines that run the repository's Planners, which read it, never to another repository's. It is bound to the repository's ID and to a deployment ID that Chopin makes once, at random, and keeps in its database. Restoring the database restores the deployment ID. A backup of the wrapping key opens nothing without the database, and the database opens nothing without the wrapping key. If the database keeps base keys but its deployment ID is gone, as after a partial restore, Chopin refuses to start and says to restore `snapshot_deployment` from the same backup. Documents' keys aren't bound to the deployment ID, so a database that kept only documents' keys before base keys existed starts, and gets its ID with its next key.
 
+To restore just that table from a custom-format backup (`pg_dump --format=custom`), run this, replacing `BACKUP_FILE` with the backup's path:
+
+```bash
+pg_restore --data-only --table=snapshot_deployment --dbname="$DATABASE_URL" BACKUP_FILE
+```
+
 > [!CAUTION]
 > If you lose the wrapping key, the Key Vault key or the secret's file, no Planner's saved files can be read again. Back it up where you back up `SESSION_ENCRYPTION_KEY`.
 
