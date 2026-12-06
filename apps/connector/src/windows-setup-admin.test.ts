@@ -42,9 +42,17 @@ afterAll(() => {
 	if (work) rmSync(work, { recursive: true, force: true });
 });
 
+/**
+ * What Windows' own PowerShell says to `script`, with its own modules: a PSModulePath a newer
+ * PowerShell left, as a CI step's shell does, keeps it from loading Microsoft.PowerShell.Security.
+ */
 function powershell(script: string) {
+	let env = Object.fromEntries(
+		Object.entries(process.env).filter(([name]) => name.toLowerCase() !== "psmodulepath"),
+	);
 	return execFileSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", script], {
 		encoding: "utf8",
+		env,
 	}).trim();
 }
 
