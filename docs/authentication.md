@@ -136,13 +136,14 @@ The following rules govern token lifetime, origin checks, and revocation:
 | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/.well-known/oauth-protected-resource/mcp`          | Protected Resource Metadata ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)): `resource` is exactly `APP_ORIGIN/mcp`, the authorization server is `APP_ORIGIN`, and the scopes offered are `documents:read documents:write`. Also served at the root form. |
 | `/.well-known/oauth-authorization-server`            | Authorization server metadata ([RFC 8414](https://www.rfc-editor.org/rfc/rfc8414)), every scope included                                                                                                                                                       |
-| `POST /oauth/register`                               | Dynamic client registration ([RFC 7591](https://www.rfc-editor.org/rfc/rfc7591)) for public apps with HTTPS or loopback redirect URIs                                                                                                                          |
+| `POST /oauth/register`                               | Dynamic client registration ([RFC 7591](https://www.rfc-editor.org/rfc/rfc7591)) for public apps with HTTPS or loopback redirect URIs, or with none and the device grant                                                                                       |
 | `GET`/`POST /oauth/authorize`                        | The consent page, after a GitHub sign-in from the last 10 minutes                                                                                                                                                                                              |
 | `POST /oauth/token`                                  | Authorization codes with Proof Key for Code Exchange (PKCE) S256, rotating refresh tokens, device codes, and token exchange for pool launches (see [Launch tokens by token exchange](#launch-tokens-by-token-exchange))                                        |
 | `POST /oauth/revoke`                                 | Ends a grant and every token it issued ([RFC 7009](https://www.rfc-editor.org/rfc/rfc7009))                                                                                                                                                                    |
 | `/.well-known/oauth-protected-resource/api/v1/agent` | Protected Resource Metadata of the agent link: `resource` is exactly `APP_ORIGIN/api/v1/agent`, and its one scope is `planner:attach`. See [The agent link and the device grant](#the-agent-link-and-the-device-grant).                                        |
-| `POST /oauth/device_authorization`                   | Starts a device sign-in ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) for a client registered with the device grant                                                                                                                                     |
+| `POST /oauth/device_authorization`                   | Starts a device sign-in ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) for a client registered with the device grant, for `APP_ORIGIN/api/v1/agent` or `APP_ORIGIN/mcp`; without `resource`, for `/mcp`                                                  |
 | `GET`/`POST /oauth/device`                           | The page where a person enters a device's code, after a GitHub sign-in from the last 10 minutes                                                                                                                                                                |
+| `POST /oauth/device/decide`                          | Where the page's **Approve** and **Cancel** go                                                                                                                                                                                                                 |
 
 The following rules govern challenges, scopes, approvals, grants, and tokens:
 
@@ -238,7 +239,7 @@ When Chopin can't tell whether GitHub refused a person, it records a pending ref
 
 - Chopin mints no new token for the person's work on machines: launch MCP tokens, GitHub tokens and model relay tokens are refused with `503` and a message that GitHub couldn't confirm the person's authorization. Connectors ask again later.
 - No new AI launch is made on the person's AI accounts, for a run, a Planner turn or a remote link: each is refused with a message that GitHub hasn't confirmed their sign-in yet, and is tried again. After GitHub's refusal is recorded, none is made until they sign in again.
-- MCP apps the person connected with OAuth, and agent link clients, wait as well. Approving a new app answers `temporarily_unavailable`, and approving a device's code says to try again in a few minutes. A device's poll for an approved code answers like a code below. An agent link connection answers `503` with `Retry-After: 60`. The token endpoint answers `503` `temporarily_unavailable` with `Retry-After: 60` for a code or a refresh token, never `invalid_grant`, so the app keeps its refresh token, and the code or refresh token stays as it was. A refresh token used again past its grace still ends the grant. `/mcp` answers `503` with `Retry-After: 60` for the person's access tokens.
+- MCP apps the person connected with OAuth, and agent link clients, wait as well. Approving a new app answers `temporarily_unavailable`, and approving a device's code says to try again in a few minutes. A device's poll for a code the person already approved answers `503` `temporarily_unavailable` with `Retry-After: 60`, and the code stays redeemable until it expires. An agent link connection answers `503` with `Retry-After: 60`. The token endpoint answers `503` `temporarily_unavailable` with `Retry-After: 60` for a code or a refresh token, never `invalid_grant`, so the app keeps its refresh token, and the code or refresh token stays as it was. A refresh token used again past its grace still ends the grant. `/mcp` answers `503` with `Retry-After: 60` for the person's access tokens.
 - Nothing ends while the refusal is pending: the person's browser sign-ins keep working, launch tokens and AI launches handed out before keep working until they're renewed or end, and the person's OAuth grants work again once the pending refusal is cleared.
 
 Every 5 minutes, the server that holds the writer lease asks GitHub again about each person with a pending refusal. It waits longer each time GitHub can't say, from 5 minutes up to 1 hour. A sign-in whose access token has less than 5 minutes left is refreshed to ask, as its next use would be.
@@ -275,13 +276,36 @@ The following rules govern the agent link's sign-in:
 
 A client without a browser signs a person in with the device grant ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) in these steps:
 
-1. Register at `POST /oauth/register` with `grant_types` holding `urn:ietf:params:oauth:grant-type:device_code` and `refresh_token`, and no `redirect_uris`. Such a client can't use `/oauth/authorize`.
-2. Send `client_id` and `resource=APP_ORIGIN/api/v1/agent` to `POST /oauth/device_authorization`.
-3. Show the person the answer's `user_code`, such as `BCDF-GHJK`, and its `verification_uri`, `APP_ORIGIN/oauth/device`.
-4. Every `interval` seconds, send `grant_type=urn:ietf:params:oauth:grant-type:device_code`, `client_id`, and `device_code` to `POST /oauth/token`, and act on the answer:
+1. Register at `POST /oauth/register` with a JSON body, with `grant_types` holding `urn:ietf:params:oauth:grant-type:device_code` and `refresh_token`, no `redirect_uris`, and a `client_name`, which the person sees when they approve. Such a client can't use `/oauth/authorize`. For example:
+
+   ```bash
+   curl -X POST "APP_ORIGIN/oauth/register" -H "content-type: application/json" \
+     -d '{"client_name":"CLIENT_NAME","grant_types":["urn:ietf:params:oauth:grant-type:device_code","refresh_token"]}'
+   ```
+
+   The answer is `201` with the `client_id` to use next. Replace `APP_ORIGIN` with Chopin's address and `CLIENT_NAME` with your app's name.
+2. Send `client_id` and `resource=APP_ORIGIN/api/v1/agent` to `POST /oauth/device_authorization`, form-encoded, as the token endpoint takes them too. Without `resource`, the sign-in is for `/mcp`, and its token can't attach. For example:
+
+   ```bash
+   curl -X POST "APP_ORIGIN/oauth/device_authorization" \
+     --data-urlencode "client_id=CLIENT_ID" --data-urlencode "resource=APP_ORIGIN/api/v1/agent"
+   ```
+
+   Replace `CLIENT_ID` with the `client_id` from step 1.
+3. Show the person the answer's `user_code`, such as `BCDF-GHJK`, and its `verification_uri`, `APP_ORIGIN/oauth/device`. The answer's `verification_uri_complete` has the code filled in, for a link or a QR code.
+4. Every `interval` seconds, send `grant_type=urn:ietf:params:oauth:grant-type:device_code`, `client_id`, and `device_code` to `POST /oauth/token`, form-encoded, and act on the answer. For example:
+
+   ```bash
+   curl -X POST "APP_ORIGIN/oauth/token" \
+     --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:device_code" \
+     --data-urlencode "client_id=CLIENT_ID" --data-urlencode "device_code=DEVICE_CODE"
+   ```
+
+   Replace `DEVICE_CODE` with the `device_code` from step 2. Act on each answer:
    - `authorization_pending`: poll again after the same interval.
    - `slow_down`: add 5 seconds to the interval, then poll again. The answer's `interval` says the new one.
-   - Tokens: stop polling, and use them.
+   - `temporarily_unavailable` (`503`, with `Retry-After`): the person approved, but GitHub hasn't confirmed their authorization of Chopin yet (see [Pending refusals](#pending-refusals)). Keep the same `device_code`, and poll again after `Retry-After` seconds, until the code expires.
+   - Tokens: stop polling, and use them. Check that the answer has `token_type` `Bearer` and `scope` `planner:attach`.
    - Any other error, such as `access_denied`, `expired_token`, or `invalid_grant`: stop polling. The sign-in is over; start a new one to try again.
 
 The person approves the sign-in in these steps:

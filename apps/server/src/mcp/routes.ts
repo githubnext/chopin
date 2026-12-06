@@ -74,8 +74,10 @@ function challenge(auth: Pick<HostedAuth, "config" | "oauth">, request: Request)
 	let description = token === undefined
 		? `Sign in at ${origin} to use these tools.`
 		: claimsAccessToken(token)
-		? `This app's sign-in to ${new URL(origin).host} has ended or expired. Sign in at ${origin}, `
-			+ "or connect the app again."
+		? `This app's sign-in to ${
+			new URL(origin).host
+		} has ended or expired, or is for another of its `
+			+ `services. Sign in at ${origin}, or connect the app again.`
 		: claimsMcpToken(token) || token.startsWith("chopin_")
 		? "This launch's Chopin token is no longer valid."
 		: `Your ${new URL(origin).host} session has expired. Sign in again at ${origin}.`;

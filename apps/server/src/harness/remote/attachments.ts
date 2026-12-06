@@ -1511,6 +1511,7 @@ function signInEndedRefusal(origin: string, login: string): AttachRefusal {
 		code: "sign-in-required",
 		message: `The Chopin browser sign-in that connected ${login} to this document ended, so the `
 			+ `connection was released. Sign in to Chopin at ${origin} in a browser as ${login}, then `
-			+ `connect again.`,
+			+ `connect again. An app with its own sign-in to Chopin, which that sign-out ended, signs in `
+			+ `again first.`,
 	};
 }

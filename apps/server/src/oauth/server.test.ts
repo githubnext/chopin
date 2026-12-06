@@ -2411,6 +2411,31 @@ describe("the device authorization grant and the agent link resource", () => {
 		expect(await decided.text()).toContain("couldn&#39;t confirm");
 	});
 
+	it("names an app that gave no name in lower case inside the page's question, and tells /mcp an agent link token is for another service", async () => {
+		let harness = setup();
+		let device = deviceFlow(harness);
+		let clientId = await device.registerDevice({ client_name: undefined });
+		let started = await device.start(clientId);
+		let { cookie } = await device.signInAt(started.verification_uri_complete);
+		let shown = await harness.handle("/oauth/device", {
+			method: "POST",
+			headers: { cookie, origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams({ user_code: started.user_code }),
+		});
+		let page = await shown.text();
+		expect(page).toContain("<h1>Connect an unnamed app on another device?</h1>");
+		expect(page).toContain("<title>Connect an unnamed app");
+		let fields = await device.lookUp(cookie, started.user_code);
+		expect((await device.decide(cookie, fields, "approve")).status).toBe(200);
+		harness.clock.advance(10_000);
+		let tokens = (await (await device.poll(clientId, started.device_code)).json()) as {
+			access_token: string;
+		};
+		let refused = await harness.mcp(tokens.access_token, LIST);
+		expect(refused.status).toBe(401);
+		expect(refused.headers.get("www-authenticate")).toContain("or is for another of its services");
+	});
+
 	it("never signs in a device whose code the person cancelled", async () => {
 		let harness = setup();
 		let device = deviceFlow(harness);
