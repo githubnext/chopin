@@ -798,3 +798,64 @@ test("a plain request's proxy authentication never reaches its destination", asy
 	expect(heard.toLowerCase()).not.toContain("proxy-connection");
 	expect(heard).not.toContain(secret);
 });
+
+test("a plain request whose secret is its own header goes on alone: its body by its length, and nothing sent after it", async () => {
+	let heard = "";
+	let upstream = createServer(socket => {
+		socket.on("data", data => {
+			heard += data.toString("latin1");
+		});
+		// Answers once the request's body is in, then closes.
+		setTimeout(() => socket.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"), 100);
+	}).listen(0, "127.0.0.1");
+	servers.push(upstream);
+	let port = (upstream.address() as { port: number }).port;
+	let launches = launchSecrets();
+	let proxy = await startProxy({
+		hosts: [`127.0.0.1:${port}`],
+		launches,
+		secretIn: "authorization",
+	});
+	proxies.push(proxy);
+	let secret = launches.issue();
+	let first = `POST http://host.chopin.internal:${port}/a HTTP/1.1\r\nhost: x\r\n${
+		authorization(secret)
+	}content-length: 5\r\n\r\nhello`;
+	// A second request, pipelined, with a secret that was never checked.
+	let second = `GET http://host.chopin.internal:${port}/b HTTP/1.1\r\nhost: x\r\n${
+		authorization("not-checked")
+	}\r\n\r\n`;
+	let answer = await ask(proxy, [first + second, "more after it"]);
+	expect(answer).toContain("HTTP/1.1 200 OK");
+	expect(heard).toStartWith("POST /a HTTP/1.1\r\n");
+	expect(heard).toEndWith("\r\n\r\nhello");
+	expect(heard).not.toContain("GET /b");
+	expect(heard).not.toContain("not-checked");
+	expect(heard.toLowerCase()).not.toContain("proxy-authorization");
+	// A body of any other framing, or an upgrade, isn't taken: it could carry a request unchecked.
+	for (
+		let header of [
+			"transfer-encoding: chunked",
+			"content-length: 1\r\ncontent-length: 2",
+			"connection: upgrade\r\nupgrade: websocket",
+		]
+	) {
+		let refused = await ask(
+			proxy,
+			`POST http://host.chopin.internal:${port}/c HTTP/1.1\r\nhost: x\r\n${
+				authorization(secret)
+			}${header}\r\n\r\n`,
+		);
+		expect(refused, header).toStartWith("HTTP/1.1 411 Length Required");
+	}
+	// A body that comes in pieces after its head goes on to its length, and the request after it doesn't.
+	heard = "";
+	let head = `POST http://host.chopin.internal:${port}/d HTTP/1.1\r\nhost: x\r\n${
+		authorization(secret)
+	}content-length: 11\r\n\r\n`;
+	let pieces = await ask(proxy, [`${head}hel`, "lo wor", `ld${second}`]);
+	expect(pieces).toContain("HTTP/1.1 200 OK");
+	expect(heard).toStartWith("POST /d HTTP/1.1\r\n");
+	expect(heard).toEndWith("\r\n\r\nhello world");
+	expect(heard).not.toContain("not-checked");
+});

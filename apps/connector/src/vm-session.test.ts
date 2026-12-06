@@ -18,6 +18,7 @@ import {
 	createStartVm,
 	helperStream,
 	openGuestMachines,
+	relayStream,
 	type StartVm,
 	vmCleanups,
 	VmRefused,
@@ -946,6 +947,8 @@ describe.skipIf(!linux)("a guest machine's own proxy", () => {
 		);
 		let secret = session.secrets![0]!;
 		expect(session.proxy).toBe(`http://chopin:${secret}@127.0.0.2:${port}`);
+		// A save scans for it as clients send it too.
+		expect(session.secrets).toEqual([secret, Buffer.from(`chopin:${secret}`).toString("base64")]);
 		let connectTo = `CONNECT host.chopin.internal:${echoPort} HTTP/1.1\r\nhost: x\r\n`;
 		let auth = `proxy-authorization: Basic ${
 			Buffer.from(`chopin:${secret}`).toString("base64")
@@ -991,6 +994,57 @@ describe.skipIf(!linux)("a guest machine's own proxy", () => {
 });
 
 describe.skipIf(!linux)("a relay into a guest machine", () => {
+	/** A helper that answers each relay request as `answer` says for its try, or never. */
+	function relays(answer: (tries: number) => Record<string, unknown> | undefined) {
+		let folder = mkdtempSync(join(tmpdir(), "chopin-relay-"));
+		let path = join(folder, "helper.sock");
+		let tries = { count: 0 };
+		let sockets = new Set<Socket>();
+		let server = createServer(socket => {
+			sockets.add(socket);
+			socket.once("data", () => {
+				let said = answer(++tries.count);
+				if (said) socket.end(`${JSON.stringify(said)}\n`);
+			});
+		}).listen(path);
+		cleanups.push(
+			() => {
+				for (let socket of sockets) socket.destroy();
+				return new Promise<void>(resolve => server.close(() => resolve()));
+			},
+			() => rmSync(folder, { recursive: true, force: true }),
+		);
+		return { path, tries };
+	}
+	const relay = { op: "vsock", imageId: "image-1", port: 1002, launchId: "launch-1" } as const;
+	const busy = { ok: false, op: "vsock", code: "busy" };
+
+	test("ends within its whole wait, a last try that never answers included", async () => {
+		// Busy twice, then no answer: the third try has only what the wait has left, not a try's own 10 s.
+		let { path, tries } = relays(count => count <= 2 ? busy : undefined);
+		let at = performance.now();
+		let error = await relayStream(path, relay, new AbortController().signal, 1_500).catch(e => e);
+		let took = performance.now() - at;
+		expect((error as VmRefused).code).toBe("timeout");
+		expect(tries.count).toBe(3);
+		expect(took).toBeGreaterThan(1_400);
+		expect(took).toBeLessThan(2_500);
+	});
+
+	test("stops waiting to ask again as soon as its caller gives up", async () => {
+		let { path, tries } = relays(() => busy);
+		let gives = new AbortController();
+		let asking = relayStream(path, relay, gives.signal).catch(e => e);
+		// Asked at once and after 250 ms; the next try would be 500 ms after that.
+		await Bun.sleep(400);
+		let at = performance.now();
+		gives.abort(new Error("Given up."));
+		let error = await asking;
+		expect((error as Error).message).toBe("Given up.");
+		expect(performance.now() - at).toBeLessThan(100);
+		expect(tries.count).toBe(2);
+	});
+
 	test("is asked for again while the helper can't open one yet, and not for anything else", async () => {
 		let busy = { ok: false, op: "vsock", code: "busy" };
 		let refused = { ok: false, op: "vsock", code: "guest-refused" };
@@ -1013,5 +1067,36 @@ describe.skipIf(!linux)("a relay into a guest machine", () => {
 		let error = await startVm(other.path, request, new AbortController().signal).catch(e => e);
 		expect((error as VmRefused).code).toBe("other-launch");
 		expect(other.asked.filter(item => item.op === "vsock")).toHaveLength(1);
+	});
+});
+
+describe.skipIf(!linux)("a guest machine's proxy address", () => {
+	test("is served at the port the helper named, port 80 included, and never on every address", async () => {
+		// Every address, or every host's: refused as an answer it can't use, and the machine taken down.
+		for (let address of ["http://0.0.0.0:3128", "http://255.255.255.255:3128"]) {
+			let { path, asked } = helper([{ ...started, proxy: address }]);
+			let error = await createStartVm(vmCleanups(recordFolder()), { hosts: [] })(
+				path,
+				request,
+				new AbortController().signal,
+			).catch(e => e);
+			expect((error as VmRefused).code, address).toBe("malformed");
+			expect(asked.map(item => item.op), address).toEqual(["start-vm", "stop-vm"]);
+		}
+		// Port 80, which a URL keeps as no port: listened on as 80, or refused trying, never elsewhere.
+		let { path } = helper([{ ...started, proxy: "http://127.0.0.2:80" }]);
+		let answer = await createStartVm(vmCleanups(recordFolder()), { hosts: [] })(
+			path,
+			request,
+			new AbortController().signal,
+		).catch(e => e);
+		if (answer instanceof Error) {
+			expect((answer as VmRefused).code).toBe("proxy-unavailable");
+			let code = ((answer as Error).cause as NodeJS.ErrnoException).code ?? "";
+			expect(["EACCES", "EADDRINUSE"]).toContain(code);
+		} else {
+			expect((answer as VmSession).proxy).toEndWith("@127.0.0.2:80");
+			await (answer as VmSession).stop(new AbortController().signal);
+		}
 	});
 });
