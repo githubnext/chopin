@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
 	admits,
 	adoptable,
+	awaitsConnection,
 	closingAt,
 	live,
 	nothingStarted,
@@ -84,6 +85,48 @@ describe("a pool runner", () => {
 			[deadline + 50_000, { type: "tick" }],
 		], away);
 		expect(back.state).toMatchObject({ vm: "closing", closeWhy: "start-deadline" });
+	});
+
+	test("is waited for once its connector said goodbye as its machine's last connection ended, while what began there is its Planner alone: never a build, a silent connection, nor once gone", () => {
+		let attached = run([
+			[0, { ...LEASE, kind: "planner" }],
+			[1, { type: "planner-attached", saved: true }],
+		]).state;
+		// Connected, it is its machine's: nothing is waited for.
+		expect(awaitsConnection(attached, true)).toBe(false);
+		let away = run([[2, { type: "disconnected" }]], attached).state;
+		expect(awaitsConnection(away, true)).toBe(true);
+		// A connection that went silent, its connector saying nothing, may be a VM lost.
+		expect(awaitsConnection(away, false)).toBe(false);
+		// Its connector back on the same VM: it takes the runner up.
+		expect(run([[3, { type: "connected" }]], away).state).toMatchObject({
+			vm: "open",
+			connected: true,
+		});
+		// A build that began there ends with its connector's process.
+		let building = run([
+			[0, { ...LEASE, kind: "run" }],
+			[1, { type: "run-started" }],
+			[2, { type: "disconnected" }],
+		]).state;
+		expect(awaitsConnection(building, true)).toBe(false);
+		// Read back after a server's restart, it may be waited for too.
+		let read = restore({
+			lease: { key: "document:d", document: "d", userId: "u", at: 0 },
+			spent: false,
+			draining: false,
+			connected: false,
+		}, 10);
+		expect(awaitsConnection(read, true)).toBe(true);
+		expect(awaitsConnection(run([[11, { type: "connected" }]], read).state, true)).toBe(false);
+		// Past the recovery time it is gone, and gone is never waited for.
+		let gone = run([[2 + POOL_RUNNER_RECOVERY_MS, { type: "tick" }]], away).state;
+		expect(gone).toMatchObject({ gone: "away", closeWhy: "gone" });
+		expect(awaitsConnection(gone, true)).toBe(false);
+		expect(awaitsConnection(spareRunner(false), true)).toBe(false);
+		// One where nothing began is waited for however its connection ended.
+		let leased = run([[0, { ...LEASE, kind: "planner" }], [1, { type: "disconnected" }]]).state;
+		expect(awaitsConnection(leased, false)).toBe(true);
 	});
 
 	test("holds what its Planner hasn't saved while its record says so: a turn running or ended unsaved, or read back unsaved after a restart", () => {

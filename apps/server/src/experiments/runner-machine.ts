@@ -94,8 +94,9 @@ export type RunnerState = {
 	started: boolean;
 	quietSince?: number;
 	/**
-	 * A launch of its document began here (`RunnerFacts.claimed`): it is never waited for once its
-	 * machine's connection ends (`nothingStarted`).
+	 * A launch of its document began here (`RunnerFacts.claimed`): once its machine's last connection
+	 * ends, it is waited for only where its connector said goodbye and what began there is its
+	 * Planner alone (`awaitsConnection`).
 	 */
 	claimed?: true;
 	/** When its Planner last attached here, which the server's log of its close says. */
@@ -537,6 +538,23 @@ export function launched(state: RunnerState): boolean {
 export function nothingStarted(state: RunnerState): boolean {
 	return state.vm === "open" && !state.started && !state.claimed && !state.gone
 		&& state.loadedAt === undefined;
+}
+
+/**
+ * Whether a VM whose machine's last connection ended is waited for, away for
+ * `POOL_RUNNER_RECOVERY_MS`, for the same machine's next connection to take it up: nothing of its
+ * document began there (`nothingStarted`), however the connection ended; or its connector said
+ * goodbye as it ended it (`farewell`), as it does as it stops, and what began there is its Planner
+ * alone. A connector's restart (`systemctl --user restart chopin`) ends its Planner with its process
+ * but leaves the VM, and the image its files are on, where they were: its next connection starts
+ * the Planner again there, on those files. A connection that went silent may be a VM lost, so is
+ * not waited for then, nor is a build or investigation that began there, which ends with its
+ * connector's process, nor a runner gone or being spent.
+ */
+export function awaitsConnection(state: RunnerState, farewell: boolean): boolean {
+	if (nothingStarted(state)) return true;
+	return farewell && live(state) && !state.connected && !state.gone && !spending(state)
+		&& state.runs === 0;
 }
 
 /**

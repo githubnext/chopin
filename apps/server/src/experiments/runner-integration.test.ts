@@ -279,6 +279,16 @@ const poolHeaders = (draining = false) => ({
 	...draining ? { [CONNECTOR_DRAINING_HEADER]: "1" } : {},
 });
 
+/** Its connector's process ends, its Planner's with it: the link drops, then the connection. */
+async function connectorStops(
+	vm: { disconnect: () => Promise<void> },
+	link: { socket: { close: () => void } },
+) {
+	link.socket.close();
+	await vm.disconnect();
+	await Bun.sleep(30);
+}
+
 /** A runner whose attached Planner ran one turn, ended and said not saved, with no settle since. */
 async function unsavedTurn(env: Awaited<ReturnType<typeof poolServer>>) {
 	let m1 = await env.connectPool("pool-1");
@@ -1866,7 +1876,7 @@ describe("why a session starts again, or waits, as a code", () => {
 			expect(await env.runtime.plannerStarting(doc)).toMatchObject({ machineId: m2.id });
 			expect((await env.runtime.plannerStarting(doc))?.again).toBeUndefined();
 			// Its machine is lost.
-			await m2.disconnect();
+			await m2.lose();
 			await Bun.sleep(20);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
@@ -2351,7 +2361,7 @@ describe("an unused document's Planner with files it hasn't saved", () => {
 		let env = await poolServer();
 		try {
 			let { m1 } = await unsaved(env);
-			await m1.disconnect();
+			await m1.lose();
 			await pass(env, 60_000);
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ closeWhy: "gone", gone: "lost" });
 			expect(env.notices).toEqual([[env.channel.id, NOTICES["machine-lost-unsaved"]()]]);
@@ -2588,6 +2598,215 @@ describe("a boot's one-shot connection, as `chopin connect --install-service` ma
 			expect((await other.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([doc]);
 			expect((await env.runtime.plannerStarting(doc))?.failure).toBeUndefined();
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
+describe("a pool runner whose connector restarts on the same VM (`systemctl --user restart chopin`)", () => {
+	const DROPPED = NOTICES["machine-lost-unsaved"]();
+
+	/** A runner whose Planner ended a turn, its files not saved. */
+	async function idleUnsaved(env: Awaited<ReturnType<typeof poolServer>>) {
+		let { m1, link, session } = await unsavedTurn(env);
+		let turn = session.doPromptTurn({ prompt: "edit", skills: [], tools: [], emit: () => {} });
+		let { turn: id } = await link.next("turn");
+		link.send({ type: "turn-end", session: "s1", turn: id, status: "finished" });
+		await turn;
+		link.send({
+			type: "flushed",
+			session: "s1",
+			turn: id,
+			flushed: false,
+			snapshot: null,
+			omitted: [],
+		});
+		await Bun.sleep(20);
+		await env.req("GET", "/api/pool/demand", { login: "member" });
+		expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved: false });
+		return { m1, link };
+	}
+
+	it("idle with files it hasn't saved: the runner stays leased, the Planner starts again on that VM and saves there, and nothing is dropped", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let { m1, link } = await idleUnsaved(env);
+			let other = await env.connectPool("pool-other");
+			await connectorStops(m1, link);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "open",
+				connected: false,
+				saved: false,
+			});
+			expect(env.runtime.runnerState(m1.id).gone).toBeUndefined();
+			// Meanwhile no other VM is given its Planner.
+			expect((await other.poll([])).planners ?? []).toEqual([]);
+			// Its service is back a few seconds later, and is told to start the Planner again.
+			env.advance(5_000);
+			await m1.reconnect();
+			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+			let again = await m1.backend(AGENT_FEATURES.portableIdle);
+			await again.next("attached");
+			await m1.poll([doc]);
+			let started = again.next("start").then(start =>
+				again.send({ type: "started", session: start.session })
+			);
+			let session = await env.server.links.at(-1)!.startSession("s1", {
+				channelId: doc,
+				isolated: false,
+			});
+			await started;
+			let turn = session.doPromptTurn({ prompt: "go on", skills: [], tools: [], emit: () => {} });
+			let { turn: id } = await again.next("turn");
+			again.send({ type: "turn-end", session: "s1", turn: id, status: "finished" });
+			await turn;
+			again.send({
+				type: "flushed",
+				session: "s1",
+				turn: id,
+				flushed: true,
+				snapshot: null,
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "open",
+				connected: true,
+				planner: "idle",
+				saved: true,
+			});
+			expect(env.runtime.runnerState(other.id).vm).toBe("spare");
+			expect(env.notices.map(([, text]) => text)).not.toContain(DROPPED);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("mid-turn: the turn ends with its Planner's process, the runner stays leased, and the Planner starts again on that VM", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let { m1, link, session } = await unsavedTurn(env);
+			let handle = await session.doPromptTurn({
+				prompt: "long",
+				skills: [],
+				tools: [],
+				emit: () => {},
+			});
+			let turn = Promise.resolve(handle.done).catch(() => {});
+			await link.next("turn");
+			await m1.poll([doc]);
+			await connectorStops(m1, link);
+			await turn;
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", connected: false });
+			expect(env.runtime.runnerState(m1.id).gone).toBeUndefined();
+			env.advance(5_000);
+			await m1.reconnect();
+			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+			let again = await m1.backend(AGENT_FEATURES.portableIdle);
+			await again.next("attached");
+			await m1.poll([doc]);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", connected: true });
+			expect(env.runtime.runnerState(m1.id).planner).not.toBe("none");
+			expect(env.notices.map(([, text]) => text)).not.toContain(DROPPED);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("a Planner whose link outlives its connector's restart stays attached there, and nothing moves", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let { m1 } = await idleUnsaved(env);
+			await m1.disconnect();
+			await Bun.sleep(30);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", connected: false });
+			expect(env.server.attachments.attached(doc)).toBe(true);
+			env.advance(5_000);
+			await m1.reconnect();
+			await m1.poll([doc]);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "open",
+				connected: true,
+				planner: "idle",
+				saved: false,
+			});
+			expect(env.server.attachments.attached(doc)).toBe(true);
+			expect(env.notices).toEqual([]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("a VM that doesn't connect again within the recovery time is lost: what its Planner hadn't saved is dropped, saying so, and the Planner goes to another VM", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let { m1, link } = await idleUnsaved(env);
+			await connectorStops(m1, link);
+			env.advance(POOL_RUNNER_RECOVERY_MS - 1_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", connected: false });
+			env.advance(2_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			await Bun.sleep(20);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ closeWhy: "gone", gone: "away" });
+			expect(env.notices.map(([, text]) => text)).toContain(DROPPED);
+			let other = await env.connectPool("pool-other");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+			expect((await other.poll([], 300)).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+			// Back too late, it is told to stop, and takes nothing.
+			await m1.reconnect();
+			expect((await m1.poll([])).planners ?? []).toEqual([]);
+			expect(env.runtime.runnerState(m1.id).vm).toBe("spent");
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("a connection that goes silent, its connector saying nothing, may be a VM lost: it is lost at once, as before", async () => {
+		let env = await poolServer();
+		try {
+			let { m1 } = await idleUnsaved(env);
+			await m1.lose();
+			await Bun.sleep(30);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ closeWhy: "gone", gone: "lost" });
+			expect(env.notices.map(([, text]) => text)).toContain(DROPPED);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("a build running there ends with its connector's process: the machine is lost at once, as before", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			env.builds.set("b1", { state: "queued", connectionId: POOL_CHOICE });
+			await env.runtime.pool.asked({
+				id: "b1",
+				user: "U_member",
+				repositoryId: env.channel.repositoryId,
+				createdAt: new Date(env.now()).toISOString(),
+			} as never, doc);
+			let m1 = await env.connectPool("pool-1");
+			await m1.pollWork();
+			expect(env.builds.get("b1")!.connectionId).not.toBe(POOL_CHOICE);
+			env.builds.set("b1", { ...env.builds.get("b1")!, state: "running" });
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", runs: 1 });
+			await m1.disconnect();
+			await Bun.sleep(30);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ closeWhy: "gone", gone: "lost" });
 		} finally {
 			await env.cleanup();
 		}

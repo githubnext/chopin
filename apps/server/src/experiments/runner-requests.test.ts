@@ -393,7 +393,7 @@ test("a request isn't lost when the attached runner goes away during admission",
 		};
 		let asked = env.runtime.plannerAsked(doc, "chat-send", "U_member");
 		await checking.promise;
-		await old.disconnect();
+		await old.lose();
 		await link.next("refused");
 		await env.req("GET", "/api/pool/demand", { login: "member" });
 		resume.resolve();

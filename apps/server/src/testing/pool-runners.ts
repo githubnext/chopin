@@ -370,6 +370,12 @@ export async function poolServer(opts: {
 				});
 				return answered((await res.json()).result.content[0].text);
 			},
+			/** Its VM is lost: its connection ends without its connector's goodbye, as one that expires. */
+			lose: async () => {
+				for (let connection of runtime.connections.machine(machine.id)) {
+					await runtime.connections.revoke(connection.id);
+				}
+			},
 			disconnect: async () => {
 				await req("POST", "/connector/mcp", {
 					token: conn,
