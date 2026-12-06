@@ -71,24 +71,29 @@ if (url) {
 					FOR EACH ROW EXECUTE FUNCTION ${pause}();
 			`);
 			await control`SELECT pg_advisory_lock(${key[0]}, ${key[1]})`;
-			let waiting = async (where: string) =>
-				Number(
-					(await sql.unsafe(`
-						SELECT count(*) AS count FROM pg_locks
-						WHERE locktype = 'advisory' AND NOT granted
-							AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-							AND ${where}
-					`))[0].count,
-				) > 0;
-			let ours = `classid = ${key[0]} AND objid = ${key[1]} AND objsubid = 2`;
+			/** The backend of the write held at the test's lock, once it waits there. */
+			let held = async () =>
+				(await sql<{ pid: number }[]>`
+					SELECT pid FROM pg_locks
+					WHERE locktype = 'advisory' AND NOT granted
+						AND classid = ${key[0]} AND objid = ${key[1]} AND objsubid = 2
+				`)[0]?.pid;
+			/** Whether some backend waits for `pid`'s transaction. */
+			let blockedBy = async (pid: number) =>
+				(await sql<{ blocked: boolean }[]>`
+					SELECT EXISTS (
+						SELECT 1 FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid))
+					) AS blocked
+				`)[0]!.blocked;
 
 			let resting = storage.sessions.rest(first, work, earlier, NOW);
-			await until(() => waiting(ours));
+			let paused: number | undefined;
+			await until(async () => (paused = await held()) !== undefined);
 			let restingLater = storage.sessions.rest(second, work, later, NOW);
-			// The later write either finishes, or waits for the earlier one to commit.
+			// The later write either finishes, or waits for the held one to commit.
 			let done = false;
 			void restingLater.then(() => (done = true), () => (done = true));
-			await until(async () => done || await waiting(`NOT (${ours})`));
+			await until(async () => done || await blockedBy(paused!));
 			await control`SELECT pg_advisory_unlock(${key[0]}, ${key[1]})`;
 
 			await Promise.all([resting, restingLater]);
