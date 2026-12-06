@@ -91,7 +91,7 @@ export class ActiveOwnerBindings {
 		if (
 			!current
 			|| current.access.revision !== credentialRevision
-			|| !this.#auth.sessions.token(ownerSessionId, credentialRevision)
+			|| !this.#auth.sessions.token(ownerSessionId, credentialRevision, channelId)
 			|| latest?.agent?.ownerSessionId !== ownerSessionId
 			|| latest.agent.generation !== ownerGeneration
 			|| latest.channel.repositoryId !== repository.id
@@ -179,7 +179,11 @@ export class ActiveOwnerBindings {
 
 	#currentToken(state: State): string | undefined {
 		if (!this.#locallyActive(state)) return undefined;
-		return this.#auth.sessions.token(state.ownerSessionId, state.credentialRevision);
+		return this.#auth.sessions.token(
+			state.ownerSessionId,
+			state.credentialRevision,
+			state.channelId,
+		);
 	}
 
 	async #revalidate(state: State): Promise<boolean> {

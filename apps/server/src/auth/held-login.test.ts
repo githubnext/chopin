@@ -3,6 +3,8 @@ import { describe, expect, it } from "bun:test";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { payerWork, plannerWork, REST_QUIET_MS, Sessions } from "./session";
 
+import { GitHubError } from "../github/client";
+
 import type { GitHubTokenGrant } from "../github/client";
 import type { SessionEnd } from "./session";
 
@@ -312,6 +314,27 @@ describe("what a held login serves", () => {
 		expect(await sessions.forWork("U_test", document)).toBeUndefined();
 	});
 
+	it("no GitHub call for the work it was handed to once that turn stops running, though its rest stays", async () => {
+		let { storage, issued, request, clock, options } = await fixture();
+		let running = true;
+		let sessions = new Sessions(storage, true, clock, options({ workRunning: () => running }));
+		expect(await sessions.restoreSealed()).toBe(1);
+		await sessions.rest(issued.id, planning, turn);
+		await sessions.revoke(request);
+		let served = await sessions.forWork("U_test", { ...document, session: "S_planner" });
+		let sent: string[] = [];
+		let call = async (token: string) => {
+			sent.push(token);
+			return token;
+		};
+		expect((await sessions.use(served!, call)).value).toBe(grant.accessToken);
+		// Its turn ends; its rest stays in storage until the quiet time has passed.
+		running = false;
+		await expect(sessions.use(served!, call)).rejects.toMatchObject({ status: 401 });
+		expect(await sessions.forWork("U_test", { ...document, session: "S_planner" })).toBeUndefined();
+		expect(sent).toEqual([grant.accessToken]);
+	});
+
 	it("nothing, once its turn ends or lets go of it while the held login is resolved", async () => {
 		for (let how of ["ends", "moves"] as const) {
 			let { storage, issued, request, clock, options } = await fixture();
@@ -403,6 +426,41 @@ describe("what a held login serves", () => {
 		gate.resolve();
 		expect(await browsing).toBeUndefined();
 		expect(await starting).toBeUndefined();
+	});
+});
+
+describe("a GitHub call GitHub refuses", () => {
+	it("renews the revision it sent, and never sends that refused token again", async () => {
+		let { storage, issued, clock, options } = await fixture();
+		let renewed = { ...grant, accessToken: "ghu_renewed", refreshToken: "ghr_renewed" };
+		let renewals = 0;
+		let refresh = async () => {
+			renewals++;
+			return renewed;
+		};
+		let writer = new Sessions(storage, true, clock, options({ refresh }));
+		let other = new Sessions(storage, true, clock, options({ refresh, writer: () => false }));
+		expect(await writer.restoreSealed()).toBe(1);
+		expect(await other.restoreSealed()).toBe(1);
+		// The other process is handed the login at its first revision.
+		let first = await other.resolve(issued.id);
+		expect(first?.access.revision).toBe(1);
+		// The writer renews it meanwhile.
+		let refused = async (token: string) => {
+			if (token === grant.accessToken) throw new GitHubError("Bad credentials", 401);
+			return token;
+		};
+		expect((await writer.use((await writer.resolve(issued.id))!, refused)).value).toBe(
+			"ghu_renewed",
+		);
+		// The other process takes the renewed login as it hands it over; GitHub refuses that too.
+		let sent: string[] = [];
+		await expect(other.use(first!, async token => {
+			sent.push(token);
+			throw new GitHubError("Bad credentials", 401);
+		})).rejects.toMatchObject({ status: 401 });
+		// Only the writer renews it.
+		expect([sent, renewals]).toEqual([["ghu_renewed"], 1]);
 	});
 });
 
@@ -555,6 +613,47 @@ describe("signing out everywhere", () => {
 		expect(await sessions.signOutEverywhere("U_away")).toBe(0);
 		expect(everywhere).toEqual(["U_test", "U_away"]);
 		expect(await storage.sessions.signedOutEverywhereAt("U_away")).toEqual(clock());
+	});
+
+	it("isn't undone by a restore of their logins that was under way", async () => {
+		let { storage, issued, clock, options } = await fixture();
+		let sessions = new Sessions(storage, true, clock, options());
+		let entered = Promise.withResolvers<void>();
+		let gate = Promise.withResolvers<void>();
+		let among = storage.githubRefusals.lastRefusedAmong.bind(storage.githubRefusals);
+		storage.githubRefusals.lastRefusedAmong = async people => {
+			entered.resolve();
+			await gate.promise;
+			return among(people);
+		};
+		let restoring = sessions.restoreSealed();
+		await entered.promise;
+		expect(await sessions.signOutEverywhere("U_test")).toBe(1);
+		gate.resolve();
+		expect(await restoring).toBe(0);
+		expect(await sessions.forUser("U_test")).toBeUndefined();
+		expect(await sessions.resolve(issued.id)).toBeUndefined();
+		expect(sessions.isLive(issued.id)).toBe(false);
+	});
+
+	it("isn't undone by a browser's restore of its login that was under way", async () => {
+		let { storage, issued, request, clock, options } = await fixture();
+		let sessions = new Sessions(storage, true, clock, options());
+		let entered = Promise.withResolvers<void>();
+		let gate = Promise.withResolvers<void>();
+		let last = storage.githubRefusals.lastRefusedAt.bind(storage.githubRefusals);
+		storage.githubRefusals.lastRefusedAt = async userId => {
+			entered.resolve();
+			await gate.promise;
+			return last(userId);
+		};
+		let browsing = sessions.authenticate(request);
+		await entered.promise;
+		expect(await sessions.signOutEverywhere("U_test")).toBe(1);
+		gate.resolve();
+		expect(await browsing).toBeUndefined();
+		expect(await sessions.resolve(issued.id)).toBeUndefined();
+		expect(sessions.isLive(issued.id)).toBe(false);
 	});
 
 	it("is refused as unavailable past the writer lease, ending nothing", async () => {
