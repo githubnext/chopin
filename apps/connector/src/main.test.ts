@@ -588,7 +588,36 @@ test("saved settings that can't run say where they are and what saves them again
 	expect(service.stderr).toBe(
 		`The agent command saved in ${
 			join(directory, "config.json")
-		} can't run: it has no words, or an empty one. Run ${SELF} connect --install-service again, which saves it.\n`,
+		} can't run: it has no words, or an empty one. Run ${SELF} connect again with the agent and options this machine runs and --install-service, as ${SELF} connect --agent atomic --capability size:8 --install-service, which saves it.\n`,
+	);
+	// The service on an image runs the image's settings, so its boot command saves them again.
+	let imaged = await mkdtemp(join(scratch, "state-"));
+	await writeFile(
+		join(imaged, "config.json"),
+		JSON.stringify({
+			connect: {
+				server: "https://x.example",
+				command: ["agent"],
+				planners: [],
+				plannerCommand: [],
+				pool: true,
+				prepared: { version: VERSION, mxc: { version: "1.1.0", sha256: "" }, tools: [] },
+			},
+			service: {
+				executable: "/opt/chopin",
+				directory: imaged,
+				version: VERSION,
+				installedAt: 1,
+				settings: { server: "https://x.example", command: [""], plannerCommand: [], pool: true },
+			},
+		}),
+	);
+	let imagedService = await connect("pairing", ["--service"], imaged);
+	expect(imagedService.code).toBe(1);
+	expect(imagedService.stderr).toBe(
+		`The agent command saved in ${
+			join(imaged, "config.json")
+		} can't run: it has no words, or an empty one. Run ${SELF} connect --capability size:CORES --install-service again with this machine's size, as its boot did, which saves it from the image's settings.\n`,
 	);
 	// A prepared image's, with a Planner command of one empty word.
 	let image = await mkdtemp(join(scratch, "state-"));

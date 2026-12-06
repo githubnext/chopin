@@ -597,9 +597,12 @@ export async function connect(
 	let unusable = (what: string) =>
 		new Error(
 			`The ${what} saved in ${configFile(directory)} can't run: it has no words, or an empty one. ${
-				service
-					? `Run ${SELF} connect --install-service again, which saves it.`
-					: `Make the image again with ${SELF} init, which saves it.`
+				!service
+					? `Make the image again with ${SELF} init, which saves it.`
+					// A service on an image runs the image's settings: its boot command saves them again.
+					: config.connect?.prepared
+					? `Run ${SELF} connect --capability size:CORES --install-service again with this machine's size, as its boot did, which saves it from the image's settings.`
+					: `Run ${SELF} connect again with the agent and options this machine runs and --install-service, as ${SELF} connect --agent atomic --capability size:8 --install-service, which saves it.`
 			}`,
 		);
 	if (
