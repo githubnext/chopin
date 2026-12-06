@@ -2280,6 +2280,38 @@ test("a protocol 2 to 5 connector's unhinted calls resolve the build's document,
 	}
 });
 
+test("a build in the line says when it waits for its document's Planner to give it room", async () => {
+	let context = await setup({ github: { commits: new Set() } });
+	let connection = await paired(context);
+	let investigation = await (await context.call(`/api/documents/${context.plan.id}/experiments`, {
+		id: crypto.randomUUID(),
+		brief: "Inspect a fixture",
+	})).json();
+	await context.call(`/api/documents/${context.plan.id}/experiments/${investigation.id}/run`, {});
+	await tool(context, connection.token, "wait_for_work");
+	await tool(context, connection.token, "claim_experiment", { id: investigation.id });
+	let build = await (await context.call(context.path, {
+		planRevision: 0,
+		graphVersion: 1,
+		graphRevision: 1,
+	})).json();
+	expect(build).toMatchObject({ state: "queued", connectionId: POOL_CHOICE });
+	expect(await (await context.call(context.path)).json()).not.toHaveProperty("waitingForPlanner");
+	// The pool says only its document's Planner, keeping files it hasn't saved, holds its room.
+	let planner = spyOn(context.experiments.pool, "waitingForPlanner").mockImplementation(id =>
+		id === build.id ? { unsaved: true } : undefined
+	);
+	try {
+		expect(await (await context.call(context.path)).json()).toMatchObject({
+			build: { id: build.id },
+			waitingForDocument: { ahead: 0 },
+			waitingForPlanner: { unsaved: true },
+		});
+	} finally {
+		planner.mockRestore();
+	}
+});
+
 test("Build waits in the line while its only machine runs an investigation, and starts once it finishes", async () => {
 	let context = await setup({ github: { commits: new Set() } });
 	let connection = await paired(context);

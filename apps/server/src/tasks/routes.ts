@@ -93,6 +93,7 @@ type Options = {
 		endCopy(build: BuildRequest, documentId: string): Promise<boolean>;
 		requeue(buildId: string): void;
 		position(id: string): number | undefined;
+		waitingForPlanner?(id: string): { unsaved?: true } | undefined;
 	};
 };
 let planStateSchema = z.object({
@@ -265,6 +266,9 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			let pooled = queued?.state === "queued" && queued.connectionId === POOL_CHOICE
 				? options.pool?.position(queued.id)
 				: undefined;
+			let planner = pooled !== undefined
+				? options.pool?.waitingForPlanner?.(queued!.id)
+				: undefined;
 			let place = pooled !== undefined
 				? { held: false, ahead: pooled - 1, holding: [] as string[] }
 				: queued?.state === "queued"
@@ -309,6 +313,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 								},
 							}
 							: {}),
+						...(planner ? { waitingForPlanner: planner } : {}),
 						...(plan.buildRequested ? { buildRequested: { ...plan.buildRequested } } : {}),
 						...(held ? { buildHeld: held } : {}),
 						...(planState ? { planState } : {}),
@@ -570,5 +575,5 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			});
 		}),
 	);
-	return { ...connector, startPlanBuild: starter.startPlanBuild };
+	return { ...connector, startPlanBuild: starter.startPlanBuild, waiting: starter.waiting };
 }

@@ -168,7 +168,7 @@ Refusal codes: `idempotency-conflict`, `unknown-decision`, `implementation-activ
 - `draftIfNeeded` (default `true`): drafts tasks with the Planner if missing or stale, then queues the build automatically (returns `graph-required` / `graph-stale` if called mid-Planner-turn or when `false`).
 - `retry` / `rebuild` (default `false`): retry a stopped/failed build at the same revision, or queue a rebuild of newer edits onto a delivered build.
 
-Success statuses: `started`, `queued` (with `position` and `machine: "Chopin pool"`), `already-building`, `drafting`, `rebuilding`, or `held`. Plans marked draft return `not-ready` with `blockers`; missing pushed plan commits return `plan-source-unavailable`.
+Success statuses: `started`, `queued` (with `position` and `machine: "Chopin pool"`), `already-building`, `drafting`, `rebuilding`, or `held`. A build that waits only for the room its document's Planner holds on the runner also carries `waitingForPlanner`, with `unsaved: true` while that Planner keeps files it hasn't saved (see [Running builds on the pool](implementation-lifecycle.md#running-builds-on-the-pool)). `read_implementation` returns the same `position`, `machine`, and `waitingForPlanner` as `waiting` while the document's latest build waits in the pool's line. Plans marked draft return `not-ready` with `blockers`; missing pushed plan commits return `plan-source-unavailable`.
 
 When the document's Planner isn't running, `build_plan` doesn't fail: Chopin asks for a runner and keeps the request, as it keeps a **Build plan** click (see [Build plan while the session sleeps](implementation-lifecycle.md#build-plan-while-the-session-sleeps)). The answer is `held`:
 

@@ -3292,9 +3292,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * Stop one Planner the pool placed on this machine that has been idle `POOL_PLANNER_YIELD_MS`,
 	 * when its room is what the item admission would take next here needs (`PoolQueue.yieldFor`):
-	 * without it, idle Planners would fill the pool and work waiting behind them never run. Its
-	 * placement goes, so it no longer counts against its person's cap; it is placed again, on any
-	 * pool machine with room, when it is next used, and resumes from its session store.
+	 * without it, idle Planners would fill the pool and work waiting behind them never run. One
+	 * whose last turn is saved gives its room at once to a build or investigation of its own
+	 * document, which only it keeps out. Its placement goes, so it no longer counts against its
+	 * person's cap; it is placed again, on any pool machine with room, when it is next used, and
+	 * resumes from its session store.
 	 */
 	async function yieldIdlePlanner(connection: Connection) {
 		let machineId = connection.machineId;
@@ -3311,9 +3313,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let idleFor = (item: PoolItem) => now - (poolIdle.get(item.id) ?? now);
 		// One whose client said its last turn is saved where another machine resumes it
 		// (`portable-idle`). Only for what admission would take next here: never for someone their
-		// cap holds back.
+		// cap holds back. A build or investigation of its own document has it at once: nothing else
+		// could use that room here.
+		let next = poolQueue.nextFor(machineId);
 		let idle = planners.filter(item =>
-			idleFor(item) >= POOL_PLANNER_YIELD_MS && !!attachments?.portable(item.documentId)
+			!!attachments?.portable(item.documentId)
+			&& (idleFor(item) >= POOL_PLANNER_YIELD_MS
+				|| next?.kind === "run" && next.documentId === item.documentId)
 		);
 		let yielded = idle.length ? poolQueue.yieldFor(machineId, idle) : undefined;
 		let dropped = false;
@@ -3337,11 +3343,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Its link closes first, then its copy ends, which a later poll tries again should storage fail.
 		yielding.set(yielded.id, { machineId, dropped });
 		let leaving = yielded.documentId;
+		let work = next?.kind !== "run" || next.documentId !== leaving
+			? undefined
+			: next.alone
+			? "investigation"
+			: "build";
 		await stopPlanners(
 			machineId,
 			label =>
-				`Nobody used this document's Planner for a while, so ${label} let someone else's work `
-				+ "run in its place. It starts again on the pool the next time it's used.",
+				!work
+					? `Nobody used this document's Planner for a while, so ${label} let someone else's `
+						+ "work run in its place. It starts again on the pool the next time it's used."
+					: dropped
+					? `Nobody used this document's Planner for 4 hours, so ${label} runs this document's `
+						+ `${work} in its room. It starts again the next time it's used.`
+					: `${label} runs this document's ${work} in the room its Planner had, so the Planner `
+						+ "stopped once it had saved its work. It starts again the next time it's used.",
 			documentId => documentId !== leaving,
 			leaving,
 		);
@@ -7890,6 +7907,32 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		);
 	}
 	/**
+	 * Whether a build or investigation waiting in the pool's line waits only for the room its own
+	 * document's Planner holds on the document's runner, which would take it were the Planner not
+	 * there: that Planner gives its room at once when it is idle with its last turn saved
+	 * (`yieldIdlePlanner`). `unsaved` while the Planner, between turns, keeps files its last turn
+	 * didn't save on that machine: it keeps its room until it saves them. None for one the runner
+	 * could take now, or that something else keeps out, or before storage's runners are read.
+	 */
+	function waitingForPlanner(id: string): { unsaved?: true } | undefined {
+		let item = poolQueue.waiting().find(value => value.id === id);
+		if (item?.kind !== "run" || !runnerStates) return undefined;
+		let machineId = [...runners()].find(([, state]) => runnerDocument(state) === item.documentId)
+			?.[0];
+		if (machineId === undefined || !poolQueue.considers(machineId, item)) return undefined;
+		let here = poolQueue.admittedTo(machineId);
+		let planner = here.find(value =>
+			value.kind === "planner" && value.documentId === item.documentId
+		);
+		if (
+			!planner || poolRoom(machineId, item, here)
+			|| !poolRoom(machineId, item, here.filter(value => value !== planner))
+		) return undefined;
+		let attachments = options.attachments?.();
+		let between = !attachments?.busy(item.documentId) && !attachments?.waiting(item.documentId);
+		return between && attachments?.unsaved(item.documentId) ? { unsaved: true } : {};
+	}
+	/**
 	 * Where this server runs a pool (it has operators), a document's runner as its people see it: the
 	 * OS it runs (Windows when the document's needs ask for it, else the pool's default), whether that
 	 * OS is fixed (`fixed`: its Planner has started, or an agent made it), and how far
@@ -9685,6 +9728,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			admitNow,
 			/** Where a waiting pool launch stands in the pool's line, from 1. */
 			position: (id: string) => poolQueue.position(id),
+			waitingForPlanner,
 		},
 	};
 }

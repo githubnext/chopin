@@ -174,6 +174,14 @@ export class PoolQueue {
 		return this.#eligible([item], value => this.machines.takes(machineId, value)).length > 0;
 	}
 
+	/** What admission would take next on `machineId` were there room: as `admit` chooses, room aside. */
+	nextFor(machineId: string): PoolItem | undefined {
+		return this.#next(
+			kind => this.#eligible(this.#order(kind), item => this.machines.takes(machineId, item)),
+			item => !this.#elsewhere(item, machineId),
+		);
+	}
+
 	/**
 	 * Of `idle`, items admitted to `machineId` that may give their room, the one whose leaving lets
 	 * what admission would take next there fit: the oldest of each person's oldest items, in turn,
@@ -187,11 +195,7 @@ export class PoolQueue {
 		elsewhere: readonly string[] = [],
 	): PoolItem | undefined {
 		let here = this.admittedTo(machineId);
-		// What admission would take here next, were there room: as `admit` chooses, room aside.
-		let next = this.#next(
-			kind => this.#eligible(this.#order(kind), item => this.machines.takes(machineId, item)),
-			item => !this.#elsewhere(item, machineId),
-		);
+		let next = this.nextFor(machineId);
 		if (!next || this.machines.room(machineId, next, here)) return undefined;
 		let taken = elsewhere.some(other =>
 			other !== machineId && this.machines.live(other) && this.machines.takes(other, next)

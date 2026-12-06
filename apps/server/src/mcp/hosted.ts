@@ -67,7 +67,7 @@ import type {
 } from "./decisions";
 import type { DecisionFilter, ReadDecisionsResult } from "../questions/read-decisions";
 import type { settleIntent } from "../conversation-plan/prose-job";
-import type { StartPlanBuildInput, StartPlanBuildResult } from "../tasks/start-build";
+import type { BuildWaiting, StartPlanBuildInput, StartPlanBuildResult } from "../tasks/start-build";
 import type {
 	DocumentSummary,
 	Implementation,
@@ -188,6 +188,8 @@ export type HostedCallbacks = {
 	startBuild?: (input: StartPlanBuildInput) => Promise<StartPlanBuildResult>;
 	/** A build request kept for a document until its session runs, as `read_implementation` shows it. */
 	heldBuild?: (channelId: string) => Promise<HeldBuild | undefined>;
+	/** Where a document's latest build stands in the pool's line, for `read_implementation`. */
+	buildWaiting?: (channelId: string) => Promise<BuildWaiting | undefined>;
 	/** Reports the live Planner state of a document for `orchestrate list` / `instruct`. */
 	plannerState?: (channelId: string) => PlannerState;
 	/** Inherits a source document's Planner model choice when `orchestrate open` creates documents. */
@@ -1796,6 +1798,9 @@ export function hosted(
 						if (!located) return undefined;
 						let { channel } = located;
 						let implementation = await readExposed(channel, auth.storage, auth.clock());
+						// A build waiting in the pool's line says where it stands, and for what.
+						let waiting = implementation && await callbacks.buildWaiting?.(channel.id);
+						if (implementation && waiting) implementation = { ...implementation, waiting };
 						let buildHeld = await callbacks.heldBuild?.(channel.id);
 						if (!buildHeld) return implementation;
 						return implementation

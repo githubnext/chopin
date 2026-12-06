@@ -1,0 +1,221 @@
+import { describe, expect, it } from "bun:test";
+import { AGENT_FEATURES } from "@chopin/agent-link";
+import { POOL_CHOICE } from "@chopin/protocol/connector";
+import { poolServer } from "../testing/pool-runners";
+import { NONPORTABLE_YIELD_MS } from "./routes";
+
+import type { ResourcesReport } from "@chopin/protocol/connector";
+
+/**
+ * An 8-core runner as the pool makes it: a 28 GiB memory limit, and a Planner and a build of
+ * 16 GiB each, so a build of its document never fits beside its Planner.
+ */
+const ONE_AT_A_TIME: ResourcesReport = {
+	host: { processors: 8, memoryMib: 32_086, multiVcpu: true },
+	applied: {
+		cpus: 8,
+		memoryMib: 28_672,
+		capped: true,
+		agentProcessors: 8,
+		agentMemoryMib: 16_384,
+		sizes: {
+			planner: { processors: 8, memoryMib: 16_384 },
+			build: { processors: 8, memoryMib: 16_384 },
+		},
+		builds: 1,
+	},
+};
+
+type Env = Awaited<ReturnType<typeof poolServer>>;
+
+/**
+ * The document's runner, its Planner attached there and its one turn ended, saved or not
+ * (`flushed`). Without `portable`, its client can't say whether a turn is saved.
+ */
+async function plannerAfterTurn(env: Env, flushed: boolean, portable = true) {
+	let doc = env.channel.id;
+	let vm = await env.connectPool("pool-1", "os:linux,arch:x64,size:8", ONE_AT_A_TIME);
+	await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+	expect((await vm.poll([])).planners).toHaveLength(1);
+	let link = await vm.backend(portable ? AGENT_FEATURES.portableIdle : undefined);
+	await link.next("attached");
+	await vm.poll([doc]);
+	let started = link.next("start").then(start =>
+		link.send({ type: "started", session: start.session })
+	);
+	let session = await env.server.links.at(-1)!.startSession("s1", {
+		channelId: doc,
+		isolated: false,
+	});
+	await started;
+	let turn = session.doPromptTurn({ prompt: "edit", skills: [], tools: [], emit: () => {} });
+	let { turn: id } = await link.next("turn");
+	link.send({ type: "turn-end", session: "s1", turn: id, status: "finished" });
+	await turn;
+	if (portable) {
+		link.send({
+			type: "flushed",
+			session: "s1",
+			turn: id,
+			flushed,
+			snapshot: null,
+			omitted: flushed ? [] : [{ reason: "changed", path: "notes.md" }],
+		});
+	}
+	await Bun.sleep(20);
+	return vm;
+}
+
+/** A build of the document, asked for on the pool. */
+async function askBuild(env: Env) {
+	env.builds.set("b1", { state: "queued", connectionId: POOL_CHOICE });
+	await env.runtime.pool.asked({
+		id: "b1",
+		user: "U_member",
+		repositoryId: env.channel.repositoryId,
+		createdAt: new Date(env.now()).toISOString(),
+	} as never, env.channel.id);
+}
+
+/** Why the runner's connector is told the document's Planner stopped there. */
+async function stopped(env: Env, vm: Awaited<ReturnType<Env["connectPool"]>>) {
+	return (await vm.poll([env.channel.id])).stopped?.[env.channel.id];
+}
+
+describe("a build of a document whose runner has room for its Planner or the build, not both", () => {
+	it("starts at once in the room of a Planner that saved its last turn and is idle", async () => {
+		let env = await poolServer();
+		try {
+			let vm = await plannerAfterTurn(env, true);
+			await askBuild(env);
+			await vm.pollWork();
+			expect(env.builds.get("b1")).toMatchObject({ state: "queued", machineId: vm.id });
+			expect(env.runtime.runnerState(vm.id)).toMatchObject({ vm: "open", planner: "none" });
+			expect(await stopped(env, vm)).toBe(
+				"pool-1 runs this document's build in the room its Planner had, so the Planner stopped "
+					+ "once it had saved its work. It starts again the next time it's used.",
+			);
+			expect(env.notices).toEqual([]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("waits while its Planner keeps files it hadn't saved, which are never dropped for it", async () => {
+		let env = await poolServer();
+		try {
+			let vm = await plannerAfterTurn(env, false);
+			await askBuild(env);
+			await vm.pollWork();
+			env.advance(60 * 60_000);
+			await vm.pollWork();
+			expect(env.builds.get("b1")).toEqual({ state: "queued", connectionId: POOL_CHOICE });
+			expect(env.runtime.pool.waitingForPlanner("b1")).toEqual({ unsaved: true });
+			expect(env.runtime.runnerState(vm.id)).toMatchObject({ vm: "open", planner: "idle" });
+			expect(env.notices).toEqual([]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("starts at once in the room of a Planner that saved its last turn when it is an investigation", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let vm = await plannerAfterTurn(env, true);
+			let id = crypto.randomUUID();
+			let path = `/api/documents/${doc}/experiments`;
+			let created = await env.req("POST", path, {
+				login: "member",
+				body: { id, brief: "Measure startup" },
+			});
+			expect(created.status).toBe(200);
+			expect((await env.req("POST", `${path}/${id}/run`, { login: "member", body: {} })).status)
+				.toBe(200);
+			await vm.pollWork();
+			expect((await env.runtime.service.store.get(id))?.connectionId).not.toBe(POOL_CHOICE);
+			expect(await stopped(env, vm)).toBe(
+				"pool-1 runs this document's investigation in the room its Planner had, so the Planner "
+					+ "stopped once it had saved its work. It starts again the next time it's used.",
+			);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("takes the room of a Planner whose client can't say what it saved after 4 hours idle, naming the build", async () => {
+		let env = await poolServer();
+		try {
+			let vm = await plannerAfterTurn(env, false, false);
+			await askBuild(env);
+			await vm.pollWork();
+			env.advance(NONPORTABLE_YIELD_MS - 60_000);
+			await vm.pollWork();
+			expect(env.builds.get("b1")).toEqual({ state: "queued", connectionId: POOL_CHOICE });
+			env.advance(2 * 60_000);
+			await vm.pollWork();
+			expect(env.builds.get("b1")).toMatchObject({ state: "queued", machineId: vm.id });
+			expect(await stopped(env, vm)).toBe(
+				"Nobody used this document's Planner for 4 hours, so pool-1 runs this document's build "
+					+ "in its room. It starts again the next time it's used.",
+			);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("waits for a Planner whose turn runs, saying so, and starts once that turn ends saved", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let vm = await env.connectPool("pool-1", "os:linux,arch:x64,size:8", ONE_AT_A_TIME);
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+			await vm.poll([]);
+			let link = await vm.backend(AGENT_FEATURES.portableIdle);
+			await link.next("attached");
+			await vm.poll([doc]);
+			let started = link.next("start").then(start =>
+				link.send({ type: "started", session: start.session })
+			);
+			let session = await env.server.links.at(-1)!.startSession("s1", {
+				channelId: doc,
+				isolated: false,
+			});
+			await started;
+			let turn = session.doPromptTurn({ prompt: "edit", skills: [], tools: [], emit: () => {} });
+			let { turn: id } = await link.next("turn");
+			await askBuild(env);
+			await vm.pollWork();
+			expect(env.builds.get("b1")).toEqual({ state: "queued", connectionId: POOL_CHOICE });
+			expect(env.runtime.pool.waitingForPlanner("b1")).toEqual({});
+			link.send({ type: "turn-end", session: "s1", turn: id, status: "finished" });
+			await turn;
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn: id,
+				flushed: true,
+				snapshot: null,
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			await vm.pollWork();
+			expect(env.builds.get("b1")).toMatchObject({ state: "queued", machineId: vm.id });
+			expect(env.runtime.pool.waitingForPlanner("b1")).toBeUndefined();
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("says nothing of a Planner while the document has no runner yet", async () => {
+		let env = await poolServer();
+		try {
+			await askBuild(env);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.builds.get("b1")).toEqual({ state: "queued", connectionId: POOL_CHOICE });
+			expect(env.runtime.pool.waitingForPlanner("b1")).toBeUndefined();
+		} finally {
+			await env.cleanup();
+		}
+	});
+});

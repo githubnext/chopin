@@ -8,6 +8,7 @@ import {
 	CONNECTOR_PROTOCOL_HEADER,
 	CONNECTOR_VERSION_HEADER,
 	POOL_CHOICE,
+	resourcesHeaders,
 } from "@chopin/protocol/connector";
 import { LINK_PERSISTENCE, linkAuth, linkServer, rawLink } from "./agent-link";
 import { Router } from "../http/router";
@@ -22,6 +23,7 @@ import type { GitHubApp } from "../github/app";
 import type { GitHubTokenGrant } from "../github/client";
 import type { PlannerTurnId, TurnStart } from "../harness/remote/link";
 import type { UnsavedThing } from "@chopin/protocol/reasons";
+import type { ResourcesReport } from "@chopin/protocol/connector";
 
 function fakeApp(): GitHubApp {
 	let n = 0;
@@ -280,8 +282,15 @@ export async function poolServer(opts: {
 		))!;
 	};
 
-	/** A pool VM paired (its machine and token made) and not yet connected: `connect` opens its connection. */
-	let pairPool = async (label: string, caps = "os:linux,arch:x64,size:8") => {
+	/**
+	 * A pool VM paired (its machine and token made) and not yet connected: `connect` opens its
+	 * connection. With `resources`, its connector reports them on every request, as one does.
+	 */
+	let pairPool = async (
+		label: string,
+		caps = "os:linux,arch:x64,size:8",
+		resources?: ResourcesReport,
+	) => {
 		let { machine, token } = await machines.pairPool(label);
 		let draining = false;
 		// As the pairing routes do: the capabilities it was made with are known from its pairing.
@@ -290,6 +299,7 @@ export async function poolServer(opts: {
 			[CONNECTOR_GUESTS_HEADER]: "1",
 			[CONNECTOR_PLANNER_COMMAND_HEADER]: "1",
 			[CONNECTOR_CAPABILITIES_HEADER]: caps,
+			...resources ? resourcesHeaders(resources) : {},
 		};
 		// Its connector says it drains (an update, a reimage) on every request while `draining`.
 		let headersNow = () => draining ? { ...base, [CONNECTOR_DRAINING_HEADER]: "1" } : base;
@@ -407,8 +417,12 @@ export async function poolServer(opts: {
 		};
 	};
 
-	let connectPool = async (label: string, caps = "os:linux,arch:x64,size:8") => {
-		let vm = await pairPool(label, caps);
+	let connectPool = async (
+		label: string,
+		caps = "os:linux,arch:x64,size:8",
+		resources?: ResourcesReport,
+	) => {
+		let vm = await pairPool(label, caps, resources);
 		await vm.connect();
 		return vm;
 	};
