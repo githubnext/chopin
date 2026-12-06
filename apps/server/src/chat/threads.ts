@@ -1,7 +1,7 @@
 import { summarizeThread } from "@chopin/protocol/threads";
 
 import { broadcast, fail, PASSING, reply, tell } from "../wire";
-import { appendEntries, snapshotSeq, takeOut } from "./chronology";
+import { appendEntries, restamp, snapshotSeq, takeOut } from "./chronology";
 import * as Chat from "./service";
 import { NOTE_SENT, threadNote, threadNotesContext } from "./thread-notes";
 
@@ -154,10 +154,9 @@ function buildManagedThread(
 		let request = entry.turnFailure?.request;
 		if (request === undefined || !copied.has(request)) continue;
 		if (record.entries.some(value => value.id === entry.id)) continue;
-		// Past both transcripts: whoever was shown Chat's history, which can be ahead of the thread's,
-		// reads it as newer than what they hold.
-		entry.seq = Math.max(snapshotSeq(topChat), snapshotSeq(threadChat), entry.seq ?? 0) + 1;
-		threadChat.lastSeq = entry.seq;
+		// Past both transcripts, in time and sequence: whoever was shown Chat's history, which can be
+		// ahead of the thread's, reads it as newer than what they hold, and as the latest.
+		restamp(entry, topChat, threadChat);
 		entry.fromThread = record.rootId;
 		copied.add(entry.id);
 		appendEntries(topChat, entry);
