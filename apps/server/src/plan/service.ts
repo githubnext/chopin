@@ -257,9 +257,12 @@ type Persistence = Backend & {
 	committedSource: string;
 	/**
 	 * The document as committed: its last Yjs state written out whole, what each commit since changed
-	 * in it, and the state vector of the last, which the next change is taken from.
+	 * in it, and the state vector of the last commit's document, which a staged copy's change is taken
+	 * from (`changedSince`).
 	 */
 	committed: { base: Uint8Array; since: Uint8Array[]; vector: Uint8Array };
+	/** What the live document changed since its last commit (`follow`). */
+	changes?: Changes;
 	committedSidecar: JsonValue;
 	/** The revision and sequence this process last wrote a checkpoint for. */
 	checkpointed?: { revision: number; sequence: number };
@@ -290,11 +293,14 @@ type Captured = {
 	sourceHash: string;
 	/**
 	 * The document's Yjs state: whole where the caller stores it whole (`capture`'s `whole`), and
-	 * otherwise what changed in it since the last commit (`changed`), with its state vector now.
+	 * otherwise what changed in it since the last commit (`changed`, none when nothing did), with its
+	 * state vector now.
 	 */
 	document?: Uint8Array;
 	changed?: Uint8Array;
 	vector: Uint8Array;
+	/** For the live document: its changes this takes, up to `through` (`Changes.from`). */
+	taken?: { changes: Changes; through: number };
 	sidecar: JsonValue;
 	/** `sidecarKey` of `sidecar`. */
 	sidecarText: string;
@@ -561,6 +567,60 @@ function jsonState(
 	return { value, text: sidecarKey(core, part), chat: part };
 }
 
+/**
+ * The live document's changes since its last commit, one Yjs update per transaction, as Yjs reports
+ * them: each holds what its transaction added and deleted, and nothing the document held before.
+ * `from` counts the changes already taken by commits and let go.
+ */
+type Changes = { doc: Y.Doc; from: number; updates: Uint8Array[]; stop(): void };
+
+/**
+ * Keeps the live document's changes from now on (`Changes`), for its commits to take: the document's
+ * state as last committed is what it held when this started.
+ */
+function follow(plan: Plan): void {
+	plan.persistence.changes?.stop();
+	let doc = plan.document.doc;
+	let take = (update: Uint8Array) => changes.updates.push(update);
+	let changes: Changes = { doc, from: 0, updates: [], stop: () => doc.off("update", take) };
+	doc.on("update", take);
+	plan.persistence.changes = changes;
+}
+
+/** Lets go of the live document's changes a successful commit took. */
+function dropTaken(durable: Persistence, taken: Captured["taken"]): void {
+	let changes = durable.changes;
+	if (!taken || taken.changes !== changes) return;
+	let count = taken.through - changes.from;
+	if (count <= 0) return;
+	changes.updates.splice(0, count);
+	changes.from = taken.through;
+}
+
+/**
+ * What a document changed since its last commit. The live document's changes are kept as they are
+ * made (`follow`); a staged copy of it, which nothing follows, is compared with the committed state
+ * vector, which also writes out every deletion it holds: a staged change is an agent's, and rare.
+ */
+function changedSince(plan: Plan): Pick<Captured, "changed" | "taken"> {
+	let { changes, committed } = plan.persistence;
+	if (changes?.doc !== plan.document.doc) {
+		return { changed: Y.encodeStateAsUpdate(plan.document.doc, committed.vector) };
+	}
+	let { updates } = changes;
+	return {
+		...(updates.length > 0
+			? { changed: updates.length === 1 ? updates[0]! : Y.mergeUpdates(updates) }
+			: {}),
+		taken: taking(changes),
+	};
+}
+
+/** Every change the live document has made so far, for a commit to take. */
+function taking(changes: Changes): NonNullable<Captured["taken"]> {
+	return { changes, through: changes.from + changes.updates.length };
+}
+
 /** `projected`, when given, is the canonical MDX of the document as it is now. */
 /**
  * What a plan would store now. `opening` is what an opening takes as stored: it is checked as an
@@ -595,11 +655,16 @@ function capture(
 		source,
 		sourceHash: sourceHash(source),
 		// Written out whole only where a caller stores it whole, or the document is not the one last
-		// committed. A commit keeps what changed since the last one, everything the live document holds
-		// that it didn't: never the whole history again.
+		// committed. A commit keeps what changed since the last one: never the whole history again.
 		...(whole || plan.persistence?.committedEpoch !== plan.document.epoch
-			? { document: Y.encodeStateAsUpdate(plan.document.doc) }
-			: { changed: Y.encodeStateAsUpdate(plan.document.doc, plan.persistence.committed.vector) }),
+				|| !plan.persistence.changes
+			? {
+				document: Y.encodeStateAsUpdate(plan.document.doc),
+				...(plan.persistence?.changes?.doc === plan.document.doc
+					? { taken: taking(plan.persistence.changes) }
+					: {}),
+			}
+			: changedSince(plan)),
 		vector: Y.encodeStateVector(plan.document.doc),
 		sidecar: sidecar.value,
 		sidecarText: sidecar.text,
@@ -1314,11 +1379,13 @@ async function commitHosted(
 		durable.storedChat = captured.chat;
 		durable.committedEpoch = captured.epoch;
 		durable.committedSource = captured.source;
-		if (captured.changed) durable.committed.since.push(captured.changed);
-		else if (captured.document) {
+		if (captured.document) {
 			durable.committed = { base: captured.document, since: [], vector: captured.vector };
+		} else {
+			if (captured.changed) durable.committed.since.push(captured.changed);
+			durable.committed.vector = captured.vector;
 		}
-		durable.committed.vector = captured.vector;
+		dropTaken(durable, captured.taken);
 		durable.committedSidecar = captured.sidecar;
 		if (result.channel && result.channel.title !== durable.committedTitle) {
 			durable.committedTitle = result.channel.title;
@@ -1614,6 +1681,7 @@ async function replaceHosted(plan: Plan, operationId: string, captured: Captured
 		durable.committedEpoch = captured.epoch;
 		durable.committedSource = captured.source;
 		durable.committed = { base: document, since: [], vector: captured.vector };
+		dropTaken(durable, captured.taken);
 		durable.committedSidecar = captured.sidecar;
 		if (result.channel && result.channel.title !== durable.committedTitle) {
 			durable.committedTitle = result.channel.title;
@@ -2152,6 +2220,7 @@ export async function open(
 			committed: { base: committed.document!, since: [], vector: committed.vector },
 			committedSidecar: committed.sidecar,
 		};
+		follow(plan);
 		if (interruptedJobs) {
 			plan.persistence.lastSidecar = keyOf(persistedSidecar);
 			plan.persistence.committedSidecar = persistedSidecar;
@@ -2206,7 +2275,7 @@ export async function open(
 				lastSidecar: "",
 				committedEpoch: document.epoch,
 				committedSource: source,
-				committed: { base: new Uint8Array(), since: [], vector: new Uint8Array() },
+				committed: { base: new Uint8Array(), since: [], vector: Y.encodeStateVector(new Y.Doc()) },
 				committedSidecar: null,
 			};
 			ready(plan);
@@ -2353,6 +2422,7 @@ async function rejectBatch(plan: Plan, batch: Queued[], issues: string[]): Promi
 	}
 	let rebuilt = await room.rebuild(plan.document);
 	plan.document = rebuilt;
+	follow(plan);
 	// Cursors describe positions in a history that no longer exists. The
 	// agent's is in there too, and the interval repeating it would outlive
 	// the presence it repeats.

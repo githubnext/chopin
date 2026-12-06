@@ -13,7 +13,7 @@ import * as Service from "./service";
 import { REGISTRY } from "../testing/peer";
 import { openPlan } from "../testing/plan";
 
-import type { ElementNode } from "lexical";
+import type { ElementNode, TextNode } from "lexical";
 import type { Socket } from "../wire";
 
 /** Lexical's link node, as the dialect registers it. */
@@ -87,54 +87,44 @@ describe("the committed state of a document", () => {
 		}
 	}, 20_000);
 
-	it("writes out no more for an edit late in a document's history than for one early", async () => {
-		let { plan, type } = await typing();
-		/** Bytes of the document's Yjs state written out while a batch typing `text` is committed. */
-		let written = async (text: string) => {
-			let encodes = spyOn(Y, "encodeStateAsUpdate");
-			try {
+	it(
+		"keeps no more for an edit after a long history of scattered deletions than for one early",
+		async () => {
+			let { plan, type, send } = await typing();
+			/** Bytes of what the commit of a batch typing `text` keeps of the document. */
+			let kept = async (text: string) => {
 				await type(text);
-				return encodes.mock.calls.reduce(
-					(sum, call, index) =>
-						call[0] === plan.document.doc
-							? sum + (encodes.mock.results[index]!.value as Uint8Array).byteLength
-							: sum,
-					0,
-				);
+				return plan.persistence.committed.since.at(-1)?.byteLength ?? 0;
+			};
+			try {
+				await type("first");
+				let early = await kept("early");
+				await type("abcdefghij".repeat(40));
+				// Every fifth letter deleted, one batch each: 79 separate deleted ranges.
+				for (let index = 79; index > 0; index--) {
+					await send(() => {
+						let text = $getRoot().getLastChild<ElementNode>()!.getFirstChild<TextNode>()!;
+						text.spliceText(index * 5, 1, "");
+					});
+				}
+				expect(Service.source(plan)).toContain("\n\nabcdeghijbcdeghijbcde");
+				let late = await kept("later");
+				expect(early).toBeGreaterThan(0);
+				expect(late).toBeGreaterThan(0);
+				// A few bytes more for the larger clock numbers an item refers to, never the deletions before
+				// it: one typed paragraph is about 300 bytes.
+				expect(late).toBeLessThan(early * 1.5);
 			} finally {
-				encodes.mockRestore();
+				await Service.close(plan);
 			}
-		};
-		try {
-			await type("first");
-			let early = await written("early");
-			for (let index = 0; index < 40; index++) await type(`paragraph ${index}`);
-			let late = await written("later");
-			expect(early).toBeGreaterThan(0);
-			// A few bytes more for the larger clock numbers an item refers to, never the 40 paragraphs
-			// before it: one paragraph is about 300 bytes.
-			expect(late).toBeLessThan(early * 1.5);
-		} finally {
-			await Service.close(plan);
-		}
-	}, 20_000);
+		},
+		30_000,
+	);
 
-	it("checkpoints exactly what was committed: edits, a server change and Chat saves", async () => {
-		let { plan, server, storage, channel, now, type, catchUp } = await typing();
-		try {
-			await type("one");
-			await type("two");
-			await Service.persist(plan);
-			plan.document.editor.update(() => {
-				$getRoot().append($createParagraphNode().append($createTextNode("From the server.")));
-			}, { discrete: true });
-			await Room.settle();
-			await Service.publish(plan, server, plan.id, {
-				update: Y.encodeStateAsUpdate(plan.document.doc),
-				source: Room.project(plan.document),
-			});
-			await catchUp();
-			await type("three");
+	it("checkpoints exactly what was committed, whatever committed it", async () => {
+		let { plan, server, storage, channel, now, type, send, catchUp } = await typing();
+		/** The document the checkpoint written now holds, as source. */
+		let checkpointed = async () => {
 			await Service.settle(plan);
 			let stored = (await storage.collaboration.load(channel.id, now))!;
 			expect(stored.updates).toEqual([]);
@@ -145,13 +135,48 @@ describe("the committed state of a document", () => {
 				[],
 			);
 			try {
-				expect(Room.project(restored)).toBe(Service.source(plan));
-				expect(Service.source(plan)).toBe(
-					"# Release\n\nFirst paragraph.\n\none\n\ntwo\n\nFrom the server.\n\nthree\n",
-				);
+				return Room.project(restored);
 			} finally {
 				restored.doc.destroy();
 			}
+		};
+		try {
+			// Edits, and a deletion.
+			await type("one");
+			await type("two");
+			await send(() => {
+				$getRoot().getChildren().find(node => node.getTextContent() === "one")!.remove();
+			});
+			// A Chat save.
+			await Service.persist(plan);
+			// A server change.
+			plan.document.editor.update(() => {
+				$getRoot().append($createParagraphNode().append($createTextNode("From the server.")));
+			}, { discrete: true });
+			await Room.settle();
+			await Service.publish(plan, server, plan.id, {
+				update: Y.encodeStateAsUpdate(plan.document.doc),
+				source: Room.project(plan.document),
+			});
+			// An agent's rewrite, committed from a staged copy of the document.
+			let rewritten = await Service.rewrite(
+				plan,
+				Service.source(plan).replace("From the server.", "From the agent."),
+				undefined,
+				null,
+			);
+			expect(rewritten.ok).toBe(true);
+			expect(await checkpointed()).toBe(
+				"# Release\n\nFirst paragraph.\n\ntwo\n\nFrom the agent.\n",
+			);
+			await catchUp();
+			await type("three");
+			expect(await checkpointed()).toBe(
+				"# Release\n\nFirst paragraph.\n\ntwo\n\nFrom the agent.\n\nthree\n",
+			);
+			expect(Service.source(plan)).toBe(
+				"# Release\n\nFirst paragraph.\n\ntwo\n\nFrom the agent.\n\nthree\n",
+			);
 		} finally {
 			await Service.close(plan);
 		}
