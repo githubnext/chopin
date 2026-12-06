@@ -216,28 +216,41 @@ export const PREPARE = [
  * moves to the branch's head, fetched from the host's git directory, only while it has no changes of
  * its own and the head follows from it. Anything else leaves it as it is; the agent starts either way.
  *
+ * The move never happens in place. The script copies the repository beside it, its files as hard
+ * links (`cp -a -l`, which only reads the repository), moves the copy to the head, and checks that
+ * the copy's branch, index and files all name the head. Only then does the copy take the
+ * repository's place, in one step: `renameat2` with `RENAME_EXCHANGE` (through `perl`) swaps the
+ * two folders, so the repository's path always holds one whole repository, whenever the script
+ * stops. The swapped-out repository, or a copy that failed a step, is then removed, and the agent
+ * starts in the repository's path. Git replaces a file by removing its name and writing a new one,
+ * the branch file is replaced by renaming, and the fetch keeps what it gets as a new pack, asking
+ * only for what the restored commit lacks, so no file the repository shares with the copy is ever
+ * written, nor its time changed.
+ *
+ * Whether the repository has changes of its own is judged by content, never by the times and sizes
+ * its index records: its index must match its commit, with no entry hiding changes
+ * (assume-unchanged or skip-worktree), and its files must match a new index of that commit, read
+ * whole. It moves only when every file the head adds is absent beforehand along a path with no
+ * links, and no entry changes type, so no file of the person's, ignored or not, is replaced.
+ *
  * The restored repository is untrusted, and Git never reads its settings, hooks or info: every Git
  * command runs on a git directory this script makes, holding only the settings it writes, with the
- * restored objects, index and work tree named by `GIT_OBJECT_DIRECTORY`, `GIT_INDEX_FILE` and
+ * copy's objects, index and work tree named by `GIT_OBJECT_DIRECTORY`, `GIT_INDEX_FILE` and
  * `GIT_WORK_TREE`, none of the launch's variables (so none of its credentials), no system or user
  * settings, no hooks or file monitor, and only local fetches. The restored HEAD and branch are read
- * and written as files, never through Git, and only where no part of their path is a link; the
- * branch moves by renaming a file made beside it. It moves only when every file the head adds is
- * absent beforehand along a path with no links, and no entry changes type. If the files or the
- * branch can't move, the files it added are removed and the restored ones written back; if that
- * fails, the agent doesn't start. A restored
- * repository whose objects borrow from elsewhere, or whose index or objects are links, stays as it is.
+ * as files, never through Git, and only where no part of their path is a link. A restored
+ * repository whose objects borrow from elsewhere, or whose index or objects are links, stays as it
+ * is.
  */
 export const FAST_FORWARD = [
 	'H="$CHOPIN_GUEST_HEAD"; S="$CHOPIN_GUEST_SOURCE"; unset CHOPIN_GUEST_HEAD CHOPIN_GUEST_SOURCE',
 	'W=$(pwd -P); D="$W/.git"; T=$(mktemp -d 2>/dev/null) || exec "$@"',
-	'g() { env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_DIR="$T" GIT_WORK_TREE="$W" GIT_OBJECT_DIRECTORY="$D/objects" GIT_INDEX_FILE="$D/index" git -c safe.directory=\'*\' -c core.bare=false -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.allow=never -c protocol.file.allow=always "$@"; }',
+	'g() { env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_DIR="$T" GIT_WORK_TREE="$N" GIT_OBJECT_DIRECTORY="$N/.git/objects" GIT_INDEX_FILE="$N/.git/index" git -c safe.directory=\'*\' -c core.bare=false -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false -c fetch.unpackLimit=1 -c submodule.recurse=false -c protocol.allow=never -c protocol.file.allow=always "$@"; }',
 	'plain() { p="$1"; set -f; IFS=/; for part in $2; do p="$p/$part"; if [ -L "$p" ]; then unset IFS; set +f; return 1; fi; done; unset IFS; set +f; }',
-	'fresh() { while IFS= read -r a; do plain "$W" "$a" && [ ! -e "$W/$a" ] || return 1; done < "$T/added"; }',
-	'back() { while IFS= read -r a; do plain "$W" "$a" && rm -f -- "$W/$a" || return 1; done < "$T/added" \\',
-	' && g read-tree --reset "$c" >/dev/null 2>&1 && g checkout-index -a -f >/dev/null 2>&1 \\',
-	' && changes=$(g status --porcelain 2>/dev/null) && [ -z "$changes" ]; }',
-	"c=; ref=HEAD; n=; stuck=",
+	'clean() { changes=$(g status --porcelain 2>/dev/null) && [ -z "$changes" ]; }',
+	'fresh() { while IFS= read -r a; do plain "$N" "$a" && [ ! -e "$N/$a" ] || return 1; done < "$T/added"; }',
+	'rn() { perl -e \'require "syscall.ph"; syscall(&SYS_renameat2, -100, $ARGV[0], -100, $ARGV[1], 0 + $ARGV[2]) == 0 or exit 1\' -- "$1" "$2" "$3"; }',
+	"c=; ref=HEAD; X=; N=",
 	'if [ -d "$D" ] && [ ! -L "$D" ] && [ -d "$D/objects" ] && [ ! -L "$D/objects" ] && [ ! -e "$D/objects/info/alternates" ] \\',
 	' && [ ! -e "$D/objects/info/http-alternates" ] && [ ! -e "$D/commondir" ] && [ ! -e "$D/reftable" ] \\',
 	' && [ -f "$D/index" ] && [ ! -L "$D/index" ] && [ -f "$D/HEAD" ] && [ ! -L "$D/HEAD" ] \\',
@@ -251,28 +264,31 @@ export const FAST_FORWARD = [
 	"  *) c=$head;;",
 	" esac",
 	"fi",
-	`if expr "$c" : '[0-9a-f]\\{40\\}$' >/dev/null && [ "\${#c}" -eq 40 ] && mkdir "$T/refs" "$T/objects" \\`,
+	`if expr "$c" : '[0-9a-f]\\{40\\}$' >/dev/null && [ "\${#c}" -eq 40 ] && [ "$c" != "$H" ] \\`,
+	' && X=$(mktemp -d "$(dirname "$W")/.chopin-fast-forward.XXXXXX" 2>/dev/null) && N="$X/new" \\',
+	' && cp -a -l "$W" "$N" 2>/dev/null && mkdir -p "$T/refs/heads" "$T/objects" \\',
 	' && printf \'[core]\\n\\trepositoryformatversion = 0\\n\' > "$T/config" && printf \'%s\\n\' "$c" > "$T/HEAD" \\',
-	' && mkdir -p "$(dirname "$D/$ref")" && plain "$D" "$ref" && { [ ! -e "$D/$ref" ] || [ -f "$D/$ref" ]; } \\',
-	' && n=$(mktemp "$(dirname "$D/$ref")/.chopin-head.XXXXXX") \\',
-	' && changes=$(g status --porcelain 2>/dev/null) && [ -z "$changes" ] \\',
+	' && printf \'%s\\n\' "$c" > "$T/refs/heads/base" \\',
+	" && flags=$(g ls-files -v 2>/dev/null) && [ -z \"$(printf '%s' \"$flags\" | grep -v '^H ')\" ] \\",
+	' && g diff-index --cached --quiet "$c" -- 2>/dev/null && g read-tree "$c" 2>/dev/null && clean \\',
 	' && g fetch -q --no-tags --no-recurse-submodules "$S" "$H" >/dev/null 2>&1 \\',
 	' && g merge-base --is-ancestor "$c" "$H" 2>/dev/null \\',
 	' && g diff-tree -r --name-only --no-commit-id --diff-filter=A "$c" "$H" > "$T/added" 2>/dev/null \\',
 	' && ! grep -q \'^"\' "$T/added" && [ -z "$(g diff-tree -r --name-only --no-commit-id --diff-filter=T "$c" "$H")" ] \\',
-	' && fresh && printf \'%s\\n\' "$H" > "$n"',
+	' && fresh && g read-tree -u -m "$c" "$H" >/dev/null 2>&1 \\',
+	' && plain "$N/.git" "$ref" && mkdir -p "$(dirname "$N/.git/$ref")" && { [ ! -e "$N/.git/$ref" ] || [ -f "$N/.git/$ref" ]; } \\',
+	' && n=$(mktemp "$(dirname "$N/.git/$ref")/.chopin-head.XXXXXX") && printf \'%s\\n\' "$H" > "$n" && rn "$n" "$N/.git/$ref" 0 \\',
+	' && [ -f "$N/.git/$ref" ] && [ ! -L "$N/.git/$ref" ] && [ "$(cat "$N/.git/$ref")" = "$H" ] \\',
+	' && printf \'%s\\n\' "$H" > "$T/HEAD" && clean',
 	"then",
-	' if g read-tree -u -m "$c" "$H" >/dev/null 2>&1; then',
-	'  { plain "$D" "$ref" && [ ! -d "$D/$ref" ] && mv -f "$n" "$D/$ref" 2>/dev/null && [ -f "$D/$ref" ] && [ ! -e "$n" ]; } || back || stuck=1',
-	" else back || stuck=1; fi",
+	' rn "$N" "$W" 2',
 	"fi",
-	'[ -z "$n" ] || rm -f "$n"',
 	'rm -rf "$T"',
-	'if [ -n "$stuck" ]; then',
-	" echo \"chopin: the Planner's restored files couldn't be moved to the branch's head or put back as they were\" >&2",
-	" exit 125",
+	'if [ -n "$X" ] && [ -d "$N" ] && [ ! -L "$N" ]; then',
+	' find "$N" -type d ! -perm -u=rwx -exec chmod u+rwx {} \\; 2>/dev/null; rm -rf "$N"',
 	"fi",
-	'exec "$@"',
+	'[ -z "$X" ] || rmdir "$X" 2>/dev/null',
+	'cd "$W" && exec "$@"',
 ].join("\n");
 
 /** A launch its sandbox can't be given as asked; nothing starts. */

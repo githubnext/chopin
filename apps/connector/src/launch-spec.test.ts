@@ -1,18 +1,23 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	readlinkSync,
 	realpathSync,
 	rmSync,
+	statSync,
 	symlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { managedEnvironment, privateAgentState } from "./ai-agent";
 import { githubPaths } from "./github-token";
 import {
@@ -615,6 +620,8 @@ describe.skipIf(process.platform === "win32")("a restored repository's branch he
 		let done = start(work, host, head);
 		expect({ status: done.status, stdout: done.stdout }).toEqual({ status: 0, stdout: "ran\n" });
 		expect(git(work, "rev-parse", "HEAD")).toBe(head);
+		// Nothing of the move is left beside it.
+		expect(readdirSync(join(work, "..")).sort()).toEqual(["host", "work"]);
 	});
 
 	test("leaves a restored repository with changes, or one that went its own way, as it is", () => {
@@ -903,6 +910,29 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 		}
 	});
 
+	/** Every entry under `root` as `lstat` sees it, never following a link: type, mode, time, content. */
+	let tree = (root: string) => {
+		let entries: string[] = [];
+		let walk = (folder: string) => {
+			for (let name of readdirSync(folder).sort()) {
+				let path = join(folder, name);
+				let info = lstatSync(path);
+				let at = `${relative(root, path)} ${(info.mode & 0o7777).toString(8)} ${info.mtimeMs}`;
+				if (info.isSymbolicLink()) entries.push(`${at} link ${readlinkSync(path)}`);
+				else if (info.isDirectory()) {
+					entries.push(`${at} folder`);
+					walk(path);
+				} else if (info.isFile()) {
+					entries.push(
+						`${at} file ${createHash("sha256").update(readFileSync(path)).digest("hex")}`,
+					);
+				} else entries.push(`${at} other`);
+			}
+		};
+		walk(root);
+		return entries;
+	};
+
 	/** A restored repository at `files`, behind a host head at `next`: path → content, or `{ link }`. */
 	let shaped = (
 		files: Record<string, string | { link: string }>,
@@ -950,7 +980,9 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 		});
 		mkdirSync(join(repo.work, "build"));
 		writeFileSync(join(repo.work, "build", "out.txt"), "mine\n");
+		let before = tree(repo.work);
 		expect(run(repo).status).toBe(0);
+		expect(tree(repo.work)).toEqual(before);
 		expect(readFileSync(join(repo.work, "build", "out.txt"), "utf8")).toBe("mine\n");
 		expect(git(repo.work, "rev-parse", "HEAD")).toBe(repo.base);
 	});
@@ -964,7 +996,9 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 			"lib": null,
 			"lib/x.txt": "head\n",
 		});
+		let before = tree(linked.work);
 		expect(run(linked).status).toBe(0);
+		expect(tree(linked.work)).toEqual(before);
 		expect(readdirSync(outside)).toEqual(["keep.txt"]);
 		expect(git(linked.work, "rev-parse", "HEAD")).toBe(linked.base);
 		// A file the head turns into a link.
@@ -972,6 +1006,183 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 		expect(run(typed).status).toBe(0);
 		expect(readFileSync(join(typed.work, "file.txt"), "utf8")).toBe("base\n");
 		expect(git(typed.work, "rev-parse", "HEAD")).toBe(typed.base);
+	});
+
+	test("whose index hides changes to a file is left as it is, the change kept", () => {
+		for (let flag of ["--assume-unchanged", "--skip-worktree"]) {
+			let repo = restored();
+			writeFileSync(join(repo.work, "file.txt"), "saved edit\n");
+			git(repo.work, "update-index", flag, "file.txt");
+			expect(run(repo).status, flag).toBe(0);
+			expect(readFileSync(join(repo.work, "file.txt"), "utf8"), flag).toBe("saved edit\n");
+			expect(git(repo.work, "rev-parse", "HEAD"), flag).toBe(repo.base);
+		}
+	});
+
+	test(
+		"starts the agent only on the repository as it was or wholly at the head, whatever step fails or stops",
+		() => {
+			let outside = join(scratch, `outside-${++count}`);
+			mkdirSync(outside);
+			writeFileSync(join(outside, "keep.txt"), "keep\n");
+			let template = shaped({
+				".gitignore": "build/\n",
+				"file.txt": "base\n",
+				"gone.txt": "gone\n",
+				"lib": { link: outside },
+			}, { "file.txt": "head\n", "gone.txt": null, "new/n.txt": "new\n" });
+			mkdirSync(join(template.work, "build"));
+			writeFileSync(join(template.work, "build", "out.txt"), "mine\n");
+			let programs = [
+				"git",
+				"cp",
+				"mkdir",
+				"mktemp",
+				"perl",
+				"find",
+				"chmod",
+				"rm",
+				"rmdir",
+				"cat",
+			];
+			let real = Object.fromEntries(
+				programs.map(program => [
+					program,
+					spawnSync("sh", ["-c", `command -v ${program}`], { encoding: "utf8" }).stdout.trim(),
+				]),
+			);
+			type How = "before" | "after" | "nothing" | "killed";
+			/**
+			 * Runs the fast-forward on a copy of the template, the agent recording where it started, with
+			 * programs that fail at the given call: before doing anything, after doing all of it, answering
+			 * success having done nothing, or killing the script once done (the guest stopped there).
+			 */
+			let attempt = (folder: string, call?: number, how: How = "before") => {
+				let work = join(folder, "work");
+				let bin = join(folder, `bin-${++count}`);
+				mkdirSync(bin);
+				let ran = join(folder, "agent-ran");
+				rmSync(ran, { force: true });
+				let effect = {
+					before: "exit 1",
+					after: `"$real" "$@" >/dev/null 2>&1; exit 1`,
+					nothing: "exit 0",
+					killed: `"$real" "$@" >/dev/null 2>&1; kill -9 $(${real.cat} "$d/script"); exit 1`,
+				}[how];
+				for (let program of programs) {
+					writeFileSync(
+						join(bin, program),
+						[
+							"#!/bin/sh",
+							`d=${bin}; real=${real[program]}`,
+							`n=$(($(${real.cat} "$d/count" 2>/dev/null || echo 0) + 1)); echo $n > "$d/count"`,
+							`echo "$n ${program} $*" >> "$d/log"`,
+							`if [ "$n" = "${call ?? 0}" ]; then ${effect}; fi`,
+							`exec "$real" "$@"`,
+						].join("\n"),
+						{ mode: 0o755 },
+					);
+				}
+				let done = spawnSync(
+					"/bin/sh",
+					[
+						"-c",
+						`echo $$ > ${bin}/script; exec /bin/sh -c "$0" chopin-launch sh -c 'pwd -P > ${ran}'`,
+						FAST_FORWARD,
+					],
+					{
+						cwd: work,
+						env: {
+							...env,
+							PATH: `${bin}:${process.env.PATH}`,
+							CHOPIN_GUEST_SOURCE: join(template.host, ".git"),
+							CHOPIN_GUEST_HEAD: template.head,
+						},
+						encoding: "utf8",
+					},
+				);
+				return {
+					done,
+					ran: existsSync(ran) ? readFileSync(ran, "utf8").trim() : undefined,
+					log: readFileSync(join(bin, "log"), "utf8").trim().split("\n"),
+				};
+			};
+			let copy = () => {
+				let folder = join(scratch, String(++count));
+				spawnSync("cp", ["-a", template.folder, folder]);
+				return { folder, work: join(folder, "work"), before: tree(join(folder, "work")) };
+			};
+			/** Whether `work` is wholly at the head: branch, index and files, the ignored file kept. */
+			let atHead = (work: string) =>
+				git(work, "rev-parse", "HEAD") === template.head
+				&& git(work, "status", "--porcelain") === ""
+				&& readFileSync(join(work, "file.txt"), "utf8") === "head\n"
+				&& !existsSync(join(work, "gone.txt"))
+				&& readFileSync(join(work, "new", "n.txt"), "utf8") === "new\n"
+				&& readFileSync(join(work, "build", "out.txt"), "utf8") === "mine\n";
+			let first = copy();
+			let whole = attempt(first.folder);
+			expect(whole.ran).toBe(realpathSync(first.work));
+			expect(atHead(first.work)).toBe(true);
+			for (let call = 1; call <= whole.log.length; call++) {
+				let step = whole.log[call - 1]!;
+				let hows: How[] = ["before", "after", "killed"];
+				if (/^\d+ (git|perl) /.test(step)) hows.push("nothing");
+				for (let how of hows) {
+					let what = JSON.stringify({ how, step });
+					let { folder, work, before } = copy();
+					let { ran } = attempt(folder, call, how);
+					// Its path always holds one whole repository: as it was, or wholly at the head.
+					let as = Bun.deepEquals(tree(work), before) || atHead(work);
+					expect(as, what).toBe(true);
+					expect(readdirSync(outside), what).toEqual(["keep.txt"]);
+					if (how !== "killed") {
+						// No failing step keeps the agent from starting, in the repository's path.
+						expect(ran, what).toBe(realpathSync(work));
+						continue;
+					}
+					// The next launch moves it to the head and starts its agent.
+					expect(ran, what).toBeUndefined();
+					expect(attempt(folder).ran, what).toBe(realpathSync(work));
+					expect(atHead(work), what).toBe(true);
+				}
+			}
+		},
+		300_000,
+	);
+
+	test("whose files changed without changing size or time is left as it is", () => {
+		let repo = restored();
+		let file = join(repo.work, "file.txt");
+		// Its index records the file's size and time, well before the index was written.
+		utimesSync(file, new Date("2020-01-01T00:00:00Z"), new Date("2020-01-01T00:00:00Z"));
+		git(repo.work, "update-index", "--refresh");
+		let { atime, mtime } = statSync(file);
+		writeFileSync(file, "bass\n");
+		utimesSync(file, atime, mtime);
+		let before = tree(repo.work);
+		expect(start(repo).status).toBe(0);
+		expect(tree(repo.work)).toEqual(before);
+		expect(readFileSync(file, "utf8")).toBe("bass\n");
+		expect(git(repo.work, "rev-parse", "HEAD")).toBe(repo.base);
+		// Nor one whose index has a change its files don't, or a file it no longer tracks.
+		for (
+			let staged of [["rm", "-q", "--cached", "file.txt"], [
+				"update-index",
+				"--add",
+				"--cacheinfo",
+				"100644",
+				repo.head,
+				"file.txt",
+			]]
+		) {
+			let other = restored();
+			git(other.work, ...staged);
+			let index = tree(other.work);
+			expect(start(other).status, staged.join(" ")).toBe(0);
+			expect(tree(other.work), staged.join(" ")).toEqual(index);
+			expect(git(other.work, "rev-parse", "HEAD"), staged.join(" ")).toBe(other.base);
+		}
 	});
 
 	test("with a hook in its own folder moves, and the hook doesn't run", () => {
