@@ -387,15 +387,20 @@ export async function launchGitHubToken(
 			refuseUnadmitted(await deps.admitted(starter), login, `a token for ${repository}`);
 		}
 		// Nor does one for a person GitHub refused since their admission was checked, wherever Chopin
-		// heard it, though they signed in again since.
-		if (deps.refusedSince && await deps.refusedSince(starterId, vouchedAt)) {
-			refuseUnadmitted("refused", login, `a token for ${repository}`);
-		}
+		// heard it, though they signed in again since: asked on both sides of the last read of the
+		// machine's token, so a refusal stored while that read runs is seen too.
+		let refusedSince = async () => {
+			if (deps.refusedSince && await deps.refusedSince(starterId, vouchedAt)) {
+				refuseUnadmitted("refused", login, `a token for ${repository}`);
+			}
+		};
+		await refusedSince();
 		await tokenHeld();
+		await refusedSince();
 		// Last, with nothing awaited from here until the token goes out: an end this process heard
-		// meanwhile, of the run, of the Planner on this machine, of the machine or of its person, took
-		// the token from those kept or marked the run ended, and the token goes out to no one, however
-		// long GitHub takes to revoke it.
+		// meanwhile, of the run, of the Planner on this machine, of the machine or its token, or of its
+		// person, took the token from those kept or marked the run ended, and the token goes out to no
+		// one, however long GitHub takes to revoke it.
 		if (vouched !== undefined && deps.people!.endedSince(starterId, vouched)) {
 			fail(
 				"starter-cannot-push",
