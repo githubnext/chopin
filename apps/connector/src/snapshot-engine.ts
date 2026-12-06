@@ -202,6 +202,41 @@ async function engineEvents(
 	return undefined;
 }
 
+/** What each engine said of key files, by its path: asked once. */
+const keyFileEngines = new Map<string, Promise<boolean>>();
+
+/**
+ * Whether the snapshot engine at `engine` reads a snapshot key from a file of its own
+ * (`--encryption-key-file`), as its own help for `host save` lists it: asked once per engine, with
+ * no store, no key and nothing of this machine's in its environment.
+ */
+export function engineReadsKeyFiles(engine: string): Promise<boolean> {
+	let known = keyFileEngines.get(engine);
+	if (known) return known;
+	let asking = (async () => {
+		if (!isAbsolute(engine)) return false;
+		let child = Bun.spawn([engine, "snapshots", "host", "save", "--help"], {
+			env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "ignore",
+		});
+		let timer = later(
+			"stop a snapshot engine's help that didn't end",
+			EXIT_GRACE_MS,
+			() => child.kill("SIGKILL"),
+		);
+		try {
+			let help = await new Response(child.stdout).text();
+			return (await child.exited) === 0 && /(?<![\w-])--encryption-key-file(?![\w-])/.test(help);
+		} finally {
+			clearTimeout(timer);
+		}
+	})().catch(() => false);
+	keyFileEngines.set(engine, asking);
+	return asking;
+}
+
 export async function runHostSnapshots(options: {
 	engine: string;
 	cwd: string;

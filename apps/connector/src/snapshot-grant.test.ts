@@ -120,6 +120,12 @@ test("each answer Chopin gives a grant request means one thing to the connector"
 				reason: "store-unavailable",
 				retryAfterMs: 0,
 			}],
+			// Chopin couldn't open the document's key now: it asks again after the wait, never starts fresh.
+			[503, { error: "snapshot-keys-unavailable" }, { "Retry-After": "30" }, {
+				kind: "pending",
+				reason: "keys-unavailable",
+				retryAfterMs: 30_000,
+			}],
 			// A wait it can't read is no wait at all: it asks again on its own schedule.
 			[503, { error: "snapshot-store-unavailable" }, { "Retry-After": "soon" }, {
 				kind: "pending",
@@ -211,6 +217,39 @@ test("a grant restores a saved point only after a newer head it names, and an od
 				? "invalid"
 				: answer.grant.rollback;
 			expect([rollback, outcome]).toEqual([rollback, read]);
+		} finally {
+			await server.stop(true);
+		}
+	}
+});
+
+test("a grant carries the document's key only as 32 bytes with a version, and a key it can't read is no grant", async () => {
+	let key = Buffer.alloc(32, 7).toString("base64url");
+	for (
+		let [encryption, read] of [
+			[undefined, undefined],
+			[{ disk: { version: 1, key } }, { disk: { version: 1, key: new Uint8Array(32).fill(7) } }],
+			// The base key, which this connector doesn't stage yet, is left alone.
+			[{ disk: { version: 2, key }, base: { version: 1, key } }, {
+				disk: { version: 2, key: new Uint8Array(32).fill(7) },
+			}],
+			[{ disk: { version: 1, key: Buffer.alloc(31, 7).toString("base64url") } }, "invalid"],
+			[{ disk: { version: 0, key } }, "invalid"],
+			[{ disk: { version: 1, key, extra: true } }, "invalid"],
+			[{ disk: { version: 1, key: `${key}=` } }, "invalid"],
+			[{}, "invalid"],
+			["key", "invalid"],
+		] as const
+	) {
+		let server = origin(() =>
+			Response.json({ ...grant(), ...(encryption === undefined ? {} : { encryption }) })
+		);
+		try {
+			let answer = await ask(server.url).catch(() => "invalid" as const);
+			let outcome = answer === "invalid" || answer.kind !== "image"
+				? "invalid"
+				: answer.grant.encryption;
+			expect([encryption, outcome]).toEqual([encryption, read]);
 		} finally {
 			await server.stop(true);
 		}

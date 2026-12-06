@@ -861,6 +861,8 @@ export async function requestSnapshotGrant(
 			? "base-unavailable" as const
 			: code === "snapshot-store-unavailable"
 			? "store-unavailable" as const
+			: code === "snapshot-keys-unavailable"
+			? "keys-unavailable" as const
 			: undefined;
 		if (reason) {
 			let retryAfter = response.headers.get("retry-after");
