@@ -989,6 +989,10 @@ export class Sessions {
 				this.#migrated = true;
 				console.info("[sessions] moved a browser session's stored credentials to APP_ORIGIN");
 			}
+			// The move waited on storage: GitHub's last refusal is read again, the last wait before the
+			// login is held, so one recorded meanwhile, even one a newer sign-in lifted since, keeps it out.
+			let since = await this.#storage.githubRefusals.lastRefusedAt(session.userId);
+			if (since && since >= current.authorizedAt) return undefined;
 			if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) return undefined;
 			current = next;
 		}
