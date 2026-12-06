@@ -436,22 +436,23 @@ function ended(serving: Promise<void>) {
 }
 
 /**
- * The listeners `connect` adds on `SIGINT` while it serves (`added`), and once it ended, how many
- * it added after those, which this takes away: once a stop began, a second Ctrl-C that ends chopin
- * at once, which stays until its process ends. Its own are gone by then.
+ * The listeners `connect` adds on `SIGINT` while it serves (`serving`), and once it ended, those of
+ * them still there and how many it added after them: once a stop began, a second Ctrl-C that ends
+ * chopin at once, which stays until its process ends. Its own are gone by then.
  */
 function onSigint(before: ReturnType<typeof listening>) {
 	let serving = process.listeners("SIGINT").filter(listener => !before.SIGINT.includes(listener));
 	return {
 		serving,
-		/** What a stop added since it served, taken away, once its own are checked gone. */
+		/** Its own still there and what a stop added since it served, both then taken away. */
 		after() {
 			let now = process.listeners("SIGINT");
 			let left = serving.filter(listener => now.includes(listener));
 			let added = now.filter(listener =>
 				!before.SIGINT.includes(listener) && !serving.includes(listener)
 			);
-			for (let listener of added) process.removeListener("SIGINT", listener);
+			// Both go, so a listener left behind fails this test alone, never ends the next one's run.
+			for (let listener of [...left, ...added]) process.removeListener("SIGINT", listener);
 			return { left, added: added.length };
 		},
 	};
