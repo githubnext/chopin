@@ -960,14 +960,24 @@ describe("a pool machine's Planner whose link dropped with its work kept", () =>
 				serveExchange: () => {},
 			},
 		});
+		// The attach's own end, whatever it decides, is what the checks below wait for.
+		let attachments = p.server.attachments;
+		let attach = attachments.attach.bind(attachments);
+		let decided = Promise.withResolvers<void>();
+		attachments.attach = (request, link) => {
+			let outcome = attach(request, link);
+			void outcome.then(() => decided.resolve(), () => decided.resolve());
+			return outcome;
+		};
 		let app = await rawLink(p.server.url, "chopin_at_app", "resumable-sessions");
 		app.send({ type: "attach", version: AGENT_VERSION, document: p.channel.id });
 		await until(() => reads >= 5);
 		app.socket.close();
 		await app.closed;
-		await Bun.sleep(50);
+		// The server has heard the app's connection close before its grant read answers.
+		await until(() => p.server.sockets.length === 0);
 		held.resolve();
-		await Bun.sleep(100);
+		await decided.promise;
 		expect(p.server.attachments.status(p.channel.id)).toEqual({
 			state: "disconnected",
 			login: "member",
