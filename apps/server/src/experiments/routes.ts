@@ -2607,6 +2607,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 	}
 
+	const FORK_IMAGES_OFF =
+		"This document starts from another document's saved point, which needs snapshot images, and they are off on this server. Its Planner starts once they are back on; to start it from the repository's base instead, reset the Planner.";
 	const SNAPSHOT_WAIT_MESSAGE =
 		"This Planner is waiting for a pool machine that can restore its saved files. It starts when one is ready.";
 
@@ -2652,6 +2654,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 								alias: !!state.alias,
 								image: mode === "image",
 								saved: !!state.head,
+								fork: !state.head && !!state.fork,
 							},
 						};
 					}
@@ -2663,6 +2666,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			);
 		let startup = await preflight();
 		if (!startup) return undefined;
+		// A fork starts only from the saved point it was made from: with images off, it waits, and says so.
+		if (!enabled && startup.fork) {
+			snapshotStartWaiters.add(machineId);
+			await options.snapshotNotice?.(documentId, {
+				id: `snapshot-disabled-fork:${documentId}:${startup.chain}`,
+				text: FORK_IMAGES_OFF,
+			});
+			return FORK_IMAGES_OFF;
+		}
 		if (!enabled) {
 			let posted = await options.snapshotNotice?.(documentId, {
 				id: `snapshot-disabled:${documentId}:${startup.chain}`,
@@ -8605,10 +8617,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				`That document's Planner has no saved point ${generation}. List them with GET /api/channels/${document}/agent/saved-points.`,
 		}, 404);
 	}
-	/** Whether an unrevoked pool machine says its snapshot engine forks. */
+	/**
+	 * Whether a pool machine that can still take work, unrevoked and unspent, says its snapshot engine
+	 * forks.
+	 */
 	async function forkCapable() {
 		return (await auth.storage.machines.pool()).some(machine =>
-			machine.capabilities?.includes(SNAPSHOT_FORK_CAPABILITY)
+			!machine.spentAt && machine.capabilities?.includes(SNAPSHOT_FORK_CAPABILITY)
 		);
 	}
 	/** Why a fork of another document's saved point can't start on this deployment, or none. */
