@@ -465,6 +465,16 @@ function connectArguments(args: string[], mode: "connect" | "init") {
 				`${SELF} init takes no --capability size:CORES, as one image serves every size: give it to ${SELF} connect at boot.`,
 			);
 		}
+		// What init stages comes only from its own words, never from settings saved before.
+		if (!parsed.options.has("agent") && !parsed.rest?.length) {
+			throw new UsageError(`${SELF} init needs an agent. ${NAME_AN_AGENT}`);
+		}
+		if (
+			parsed.options.has("install-from") && !parsed.lists.has("install")
+			&& !parsed.lists.has("planner-install")
+		) {
+			throw new UsageError(INSTALL_FROM_ALONE);
+		}
 	}
 	let agent = parsed.options.get("agent");
 	if (agent !== undefined) builtInAgent(agent);
@@ -575,10 +585,7 @@ export async function connect(
 	let staged = (saved ?? prepared)?.prepared;
 	if (staged) await checkPrepared(staged, installFrom);
 	if (installFrom !== undefined && !agentInstall?.length && !plannerInstall?.length) {
-		throw new UsageError(
-			"--install-from names a folder for the commands of --install and --planner-install to read, "
-				+ "and this connect has neither.",
-		);
+		throw new UsageError(INSTALL_FROM_ALONE);
 	}
 	// What each agent's sandboxes run from, refused here, before anything is paired, when chopin
 	// can't make tools of it.
@@ -1137,6 +1144,11 @@ async function installCommand(options: {
 		...installed.notes.map(note => output.style.dim(`  ${note}`)),
 	);
 }
+
+/** `--install-from` given with no command to read it. */
+const INSTALL_FROM_ALONE =
+	"--install-from names a folder for the commands of --install and --planner-install to read, "
+	+ "and neither is given.";
 
 /** What a usage error ends with: where every command and option is described. */
 const HELP_HINT = `Run \`${SELF} help\` for every command and option.`;
