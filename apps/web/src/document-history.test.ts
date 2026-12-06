@@ -7,6 +7,8 @@ import {
 	historyEntries,
 	historyExact,
 	historyGap,
+	versionAuthors,
+	whoAll,
 } from "./document-history";
 
 let originalFetch = globalThis.fetch;
@@ -78,6 +80,10 @@ describe("document history", () => {
 							startedAt: at(14, 8),
 							updatedAt: at(14, 9),
 							author: { login: "history_hubot", avatarUrl: "https://avatars.test/u/22" },
+							authors: [
+								{ login: "history_hubot", avatarUrl: "https://avatars.test/u/22" },
+								{ login: "history_lin", avatarUrl: "https://avatars.test/u/23" },
+							],
 						},
 						{
 							id: "a",
@@ -95,6 +101,26 @@ describe("document history", () => {
 
 		expect(avatarOf("history_mona")).toBe("https://avatars.test/u/21");
 		expect(avatarOf("history_hubot")).toBe("https://avatars.test/u/22");
+		expect(avatarOf("history_lin")).toBe("https://avatars.test/u/23");
 		expect(avatarOf("history_unpictured")).toBeUndefined();
+	});
+
+	test("a session names everyone who edited in it, first editor first", () => {
+		let session = { id: "a", revision: 1, startedAt: at(14, 8), updatedAt: at(14, 9) };
+		let mona = { login: "mona" };
+		let lin = { login: "lin" };
+		let hubot = { login: "hubot" };
+		expect(versionAuthors(session)).toEqual([]);
+		// A server from before sessions listed everyone names only the first.
+		expect(versionAuthors({ ...session, author: mona })).toEqual([mona]);
+		expect(versionAuthors({ ...session, author: mona, authors: [mona, lin] })).toEqual([mona, lin]);
+
+		expect(whoAll([mona], "octocat")).toBe("mona");
+		expect(whoAll([{ login: "octocat" }, mona], "octocat")).toBe("You and mona");
+		expect(whoAll([mona, { login: "octocat" }], "octocat")).toBe("mona and you");
+		expect(whoAll([mona, lin, hubot], "octocat")).toBe("mona, lin and 1 other");
+		expect(whoAll([mona, lin, hubot, { login: "octocat" }], "octocat")).toBe(
+			"mona, lin and 2 others",
+		);
 	});
 });

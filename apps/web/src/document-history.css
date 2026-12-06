@@ -273,3 +273,13 @@
 	text-overflow: ellipsis;
 	white-space: nowrap;
 }
+
+/* A session two or more people edited shows the first two faces, overlapping. */
+.history-entry-faces {
+	display: inline-flex;
+	flex: none;
+}
+
+.history-entry-faces > * + * {
+	margin-inline-start: calc(var(--spacing) * -1.5);
+}

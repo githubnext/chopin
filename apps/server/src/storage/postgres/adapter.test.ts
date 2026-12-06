@@ -194,6 +194,42 @@ if (url) {
 			await storage.close();
 		}
 	});
+	it("reads a version an earlier release wrote as its one author's, and adds whoever extends it", async () => {
+		let storage = new PostgresStorage(url);
+		await storage.migrate();
+		let sql = new SQL(url);
+		try {
+			let { userId, channelId } = await userAndChannel(storage);
+			let other = `U_${crypto.randomUUID()}`;
+			let at = new Date("2026-01-02T03:04:05.000Z");
+			await storage.users.put({ id: other, login: "hubot", avatarUrl: "", now: at });
+			// As a release before author_ids wrote it.
+			await sql`
+				INSERT INTO document_versions (
+					id, channel_id, author_id, revision, source, source_hash, started_at, updated_at
+				) VALUES (
+					${"earlier-session"}, ${channelId}, ${userId}, 1, '# Plan\n', 'hash-1', ${at}, ${at}
+				)
+			`;
+			let [listed] = await storage.versions.list(channelId, 10);
+			expect(listed?.authors.map(author => author.login)).toEqual(["octocat"]);
+			let extended = await storage.versions.record({
+				channelId,
+				authorIds: [other, userId],
+				revision: 2,
+				source: "# Plan 2\n",
+				sourceHash: "hash-2",
+				now: new Date(at.getTime() + 60_000),
+				idleMs: 600_000,
+			});
+			expect(extended?.id).toBe("earlier-session");
+			expect(extended?.authors.map(author => author.login)).toEqual(["octocat", "hubot"]);
+			expect(extended).toMatchObject({ authorId: userId, authorLogin: "octocat" });
+		} finally {
+			await sql.close();
+			await storage.close();
+		}
+	});
 	it("counts a refusal recorded before GitHub's last refusal was kept, also once a sign-in lifts it", async () => {
 		let storage = new PostgresStorage(url);
 		await storage.migrate();
@@ -2426,6 +2462,7 @@ if (url) {
 				"094_snapshot_base_asks",
 				"095_build_holds",
 				"096_build_hold_options",
+				"103_document_version_authors",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

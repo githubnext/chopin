@@ -719,7 +719,11 @@ export interface DecisionInboxStore {
 
 /** A document's editing sessions, newest first. History is derived; nothing replays it. */
 export interface DocumentVersionStore {
-	/** Extend the latest session when it is the same author's and recent, otherwise start one. */
+	/**
+	 * Extend the latest session when it is recent and of the same kind (people's or Chopin's),
+	 * otherwise start one. Records nothing for the latest session's source, or for a revision older
+	 * than the latest session's.
+	 */
 	record(input: RecordDocumentVersion): Promise<DocumentVersion | undefined>;
 	list(channelId: string, limit: number): Promise<DocumentVersion[]>;
 	get(channelId: string, id: string): Promise<StoredDocumentVersion | undefined>;

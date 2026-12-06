@@ -1,5 +1,4 @@
 import { AgentFace, Face } from "@chopin/editor/face";
-import { personName, PLANNER_NAME } from "@chopin/editor/people";
 import { StaticPlanEditor } from "@chopin/editor/static";
 import { ArrowLeftIcon, CloseIcon } from "@chopin/icons";
 import { AI_ACCOUNTS_PATH } from "@chopin/protocol/ai-credentials";
@@ -17,6 +16,9 @@ import {
 	requestHistorySummaries,
 	restoreDocumentVersion,
 	SUMMARIZED_SESSIONS,
+	versionAuthors,
+	who,
+	whoAll,
 } from "./document-history";
 import { IconButton } from "./icon-button";
 import { navigateTo } from "./chat/navigate";
@@ -41,15 +43,29 @@ const DETAIL_DELAY_MS = 900;
 const SUMMARY_POLL_MS = 2_000;
 const SUMMARY_WAIT_MS = 30_000;
 
-function who(author: VersionAuthor | undefined, self: string): string {
-	if (!author) return PLANNER_NAME;
-	return author.login === self ? "You" : personName(author.login);
-}
-
 function Mark({ author }: { author?: VersionAuthor }) {
 	return author
 		? <Face decorative handle={author.login} size={18} textSize="2xs" />
 		: <AgentFace size={18} />;
+}
+
+/** The faces of a session's first two people, or Chopin's. */
+function Marks({ authors }: { authors: VersionAuthor[] }) {
+	if (authors.length < 2) return <Mark {...(authors[0] ? { author: authors[0] } : {})} />;
+	return (
+		<span className="history-entry-faces">
+			{authors.slice(0, 2).map(author => (
+				<Face
+					decorative
+					handle={author.login}
+					key={author.login}
+					ring="page"
+					size={18}
+					textSize="2xs"
+				/>
+			))}
+		</span>
+	);
 }
 
 type Detail = { label: string; at: string; top: number; left: number };
@@ -247,7 +263,7 @@ export function DocumentHistoryPanel(
 								</li>
 							);
 						}
-						let name = who(entry.version.author, self);
+						let name = whoAll(versionAuthors(entry.version), self);
 						let current = entry.current ? !selected : selected === entry.version.id;
 						let what = entry.version.summary ?? "made edits";
 						let pending = !entry.version.summary && summarising && index < SUMMARIZED_SESSIONS;
@@ -261,7 +277,7 @@ export function DocumentHistoryPanel(
 									onMouseLeave={hideDetail}
 									type="button"
 								>
-									<Mark {...(entry.version.author ? { author: entry.version.author } : {})} />
+									<Marks authors={versionAuthors(entry.version)} />
 									<span className="history-entry-who">{name}</span>
 									{pending
 										? <span aria-label="Summarising" className="history-entry-skeleton" />
@@ -318,7 +334,12 @@ export function DocumentVersionBar(
 			mounted.current = false;
 		};
 	}, []);
-	let name = version.author?.login === self ? "Your edits" : `${who(version.author, self)}’s edits`;
+	let authors = versionAuthors(version);
+	let name = authors.length > 1
+		? `Edits by ${whoAll(authors, self).replace(/^You\b/, "you")}`
+		: version.author?.login === self
+		? "Your edits"
+		: `${who(version.author, self)}’s edits`;
 	return (
 		<div className="history-version-bar">
 			<button className="btn btn-sm btn-ghost shrink-0" onClick={onBack} type="button">
