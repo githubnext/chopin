@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import { constants, generateKeyPairSync, privateDecrypt, publicEncrypt } from "node:crypto";
+import {
+	constants,
+	generateKeyPairSync,
+	hkdfSync,
+	privateDecrypt,
+	publicEncrypt,
+} from "node:crypto";
 
 import { KeyVaultKey, keyVaultKeyId } from "../azure/key-vault";
 import { StorageError } from "../storage/errors";
@@ -9,6 +15,7 @@ import {
 	decrypted,
 	encrypted,
 	imported,
+	UNWRAPPED_FOR_MS,
 } from "./sealing";
 
 import type { CredentialVault } from "./sealing";
@@ -26,7 +33,7 @@ function vault() {
 	let versions = new Map(
 		[V1, V2].map(version => [version, generateKeyPairSync("rsa", { modulusLength: 2048 })]),
 	);
-	let state = { current: V1, up: true, calls: [] as string[] };
+	let state = { current: V1, up: true, short: false, calls: [] as string[] };
 	let fetch = async (input: string | URL | Request, init?: RequestInit) => {
 		let url = new URL(String(input));
 		let body = JSON.parse(String(init!.body)) as { alg: string; value: string };
@@ -40,6 +47,7 @@ function vault() {
 		let answer = (operation ?? version) === "wrapkey"
 			? publicEncrypt({ key: pair.publicKey, ...padding }, value)
 			: privateDecrypt({ key: pair.privateKey, ...padding }, value);
+		if (state.short && operation === "unwrapkey") answer = answer.subarray(0, 3);
 		return Response.json({
 			kid: `${KEY.replace("/credentials", `/${name}`)}/${used}`,
 			value: answer.toString("base64url"),
@@ -59,11 +67,25 @@ function vault() {
 			},
 			wrapped,
 		);
-	return { key, state, unwrapped };
+	/** What anyone can do with the key's public half: wrap a data key of their choosing. */
+	let wrappedByAnyone = (dataKey: Uint8Array) =>
+		new Uint8Array(publicEncrypt(
+			{
+				key: versions.get(V1)!.publicKey,
+				padding: constants.RSA_PKCS1_OAEP_PADDING,
+				oaepHash: "sha256",
+			},
+			dataKey,
+		));
+	return { key, state, unwrapped, wrappedByAnyone };
 }
 
+/** The deployment's SESSION_ENCRYPTION_KEY. */
+const SECRET = new Uint8Array(32).fill(7);
+
+/** Today's key for this kind of credential, derived from SECRET as the stores always have. */
 function local() {
-	return imported(new Uint8Array(32).fill(7));
+	return imported(new Uint8Array(hkdfSync("sha256", SECRET, "", CONTEXT, 32)));
 }
 
 /** A version-2 envelope's key ID, wrapped data key and nonce, read as the format says. */
@@ -100,8 +122,8 @@ describe("stored credentials sealed without Key Vault", () => {
 		let { key, state } = vault();
 		for (
 			let sealer of [
-				new CredentialSealer(local(), CONTEXT),
-				new CredentialSealer(local(), CONTEXT, { key, seal: "local" }),
+				new CredentialSealer(SECRET, CONTEXT),
+				new CredentialSealer(SECRET, CONTEXT, { key, seal: "local" }),
 			]
 		) {
 			let sealed = await sealer.seal("row-1", { secret: "s3cret" });
@@ -117,7 +139,7 @@ describe("stored credentials sealed without Key Vault", () => {
 describe("stored credentials sealed under Key Vault", () => {
 	it("give each credential a data key and a nonce of its own, wrapped by Key Vault, and open it", async () => {
 		let { key, state, unwrapped } = vault();
-		let sealer = new CredentialSealer(local(), CONTEXT, { key, seal: "key-vault" });
+		let sealer = new CredentialSealer(SECRET, CONTEXT, { key, seal: "key-vault" });
 		let envelopes = [];
 		for (let index = 0; index < 40; index++) {
 			envelopes.push(await sealer.seal(`row-${index}`, { secret: `s3cret-${index}` }));
@@ -140,65 +162,145 @@ describe("stored credentials sealed under Key Vault", () => {
 	it("open a credential only as the kind and the record it was sealed for", async () => {
 		let { key } = vault();
 		let vaulted: CredentialVault = { key, seal: "key-vault" };
-		let sealer = new CredentialSealer(local(), CONTEXT, vaulted);
+		let sealer = new CredentialSealer(SECRET, CONTEXT, vaulted);
 		let first = await sealer.seal("row-1", { secret: "one" });
-		let second = await sealer.seal("row-2", { secret: "two" });
-		let refusals = [
-			failure(sealer.open("row-2", first)),
-			failure(
-				new CredentialSealer(local(), "chopin:another-kind:v1", vaulted).open("row-1", first),
+		// Another record of the same kind: its own record data no longer matches.
+		let elsewhere = await failure(sealer.open("row-2", first));
+		expect(elsewhere).toBeInstanceOf(Error);
+		expect(elsewhere).not.toBeInstanceOf(StorageError);
+		// Another kind of credential: refused as one this deployment didn't seal there.
+		let otherKind = await failure(
+			new CredentialSealer(SECRET, "chopin:another-kind:v1", vaulted).open("row-1", first),
+		);
+		expect((otherKind as StorageError).failure).toBe("corrupt");
+	});
+
+	it("refuse, before asking Key Vault anything, a credential written by anyone without the deployment's secret", async () => {
+		let { key, state, wrappedByAnyone } = vault();
+		let sealer = new CredentialSealer(SECRET, CONTEXT, { key, seal: "key-vault" });
+		let genuine = await sealer.seal("row-1", { secret: "one" });
+		// Made with only Key Vault's public key and the row's data: a chosen data key, wrapped.
+		let dataKey = crypto.getRandomValues(new Uint8Array(32));
+		let chosen = await imported(dataKey);
+		let inner = await encrypted(
+			await imported(crypto.getRandomValues(new Uint8Array(32))),
+			"row-1",
+			{ secret: "mine" },
+		);
+		let nonce = crypto.getRandomValues(new Uint8Array(12));
+		let sealedByAnyone = new Uint8Array(
+			await crypto.subtle.encrypt(
+				{
+					name: "AES-GCM",
+					iv: nonce,
+					additionalData: new TextEncoder().encode(
+						JSON.stringify(["chopin:credential-envelope:v2", CONTEXT]),
+					),
+				},
+				chosen,
+				inner.slice().buffer as ArrayBuffer,
 			),
-		];
-		// The first row's payload under the second row's data key.
-		let swapped = new Uint8Array(first);
-		let a = parts(first);
-		let b = parts(second);
-		swapped.set(b.wrapped, first.indexOf(a.wrapped[0]!, 5 + a.keyId.length));
-		refusals.push(failure(sealer.open("row-1", swapped)));
-		for (let refused of await Promise.all(refusals)) {
-			expect(refused).toBeInstanceOf(Error);
-			expect(refused).not.toBeInstanceOf(CredentialKeyUnavailable);
+		);
+		let keyId = new TextEncoder().encode(`${KEY}/${V1}`);
+		let wrapped = wrappedByAnyone(dataKey);
+		let forged = new Uint8Array(
+			1 + 2 + keyId.length + 2 + wrapped.length + 12 + sealedByAnyone.length + 32,
+		);
+		let view = new DataView(forged.buffer);
+		forged[0] = 2;
+		view.setUint16(1, keyId.length);
+		forged.set(keyId, 3);
+		view.setUint16(3 + keyId.length, wrapped.length);
+		forged.set(wrapped, 5 + keyId.length);
+		forged.set(nonce, 5 + keyId.length + wrapped.length);
+		forged.set(sealedByAnyone, 17 + keyId.length + wrapped.length);
+		forged.set(crypto.getRandomValues(new Uint8Array(32)), forged.length - 32);
+		// A genuine credential with its nonce, its ciphertext or its key ID changed.
+		let tampered = [10, 5 + keyId.length + 256 + 3, genuine.length - 40].map(at => {
+			let copy = new Uint8Array(genuine);
+			copy[at]! ^= 1;
+			return copy;
+		});
+		let calls = state.calls.length;
+		for (let envelope of [forged, ...tampered]) {
+			let refused = await failure(sealer.open("row-1", envelope));
+			expect(refused).toBeInstanceOf(StorageError);
+			expect((refused as StorageError).failure).toBe("corrupt");
 		}
+		expect(state.calls.slice(calls)).toEqual([]);
 	});
 
 	it("open credentials sealed under an older key version, and those sealed before Key Vault, whatever new ones are sealed with", async () => {
 		let { key, state } = vault();
 		let older = await encrypted(await local(), "row-0", { secret: "before" });
-		let sealer = new CredentialSealer(local(), CONTEXT, { key, seal: "key-vault" });
+		let sealer = new CredentialSealer(SECRET, CONTEXT, { key, seal: "key-vault" });
 		let first = await sealer.seal("row-1", { secret: "one" });
 		state.current = V2;
 		let second = await sealer.seal("row-2", { secret: "two" });
 		expect([parts(first).keyId, parts(second).keyId]).toEqual([`${KEY}/${V1}`, `${KEY}/${V2}`]);
 		for (let seal of ["key-vault", "local"] as const) {
-			let opener = new CredentialSealer(local(), CONTEXT, { key, seal });
+			let opener = new CredentialSealer(SECRET, CONTEXT, { key, seal });
 			expect(await opener.open("row-0", older)).toEqual({ secret: "before" });
 			expect(await opener.open("row-1", first)).toEqual({ secret: "one" });
 			expect(await opener.open("row-2", second)).toEqual({ secret: "two" });
 		}
 	});
 
-	it("unwrap a credential's data key once while this process keeps it", async () => {
+	it("unwrap a credential's data key once while this process keeps it, and again once it expires", async () => {
 		let { key, state } = vault();
-		let sealer = new CredentialSealer(local(), CONTEXT, { key, seal: "key-vault" });
-		let sealed = await sealer.seal("row-1", { secret: "one" });
-		let opener = new CredentialSealer(local(), CONTEXT, { key, seal: "key-vault" });
+		let sealed = await new CredentialSealer(SECRET, CONTEXT, { key, seal: "key-vault" }).seal(
+			"row-1",
+			{ secret: "one" },
+		);
+		let now = 1_000_000;
+		let opener = new CredentialSealer(SECRET, CONTEXT, { key, seal: "key-vault" }, () => now);
+		let unwraps = () => state.calls.filter(call => call.includes("unwrapkey")).length;
 		await opener.open("row-1", sealed);
 		await failure(opener.open("another-origin", sealed));
+		now += UNWRAPPED_FOR_MS - 1;
 		await opener.open("row-1", sealed);
-		expect(state.calls.filter(call => call.includes("unwrapkey"))).toHaveLength(1);
+		expect(unwraps()).toBe(1);
+		now += 1;
+		await opener.open("row-1", sealed);
+		expect(unwraps()).toBe(2);
+		// A version disabled since: a credential no longer opens once its key has expired here.
+		now += UNWRAPPED_FOR_MS;
+		state.up = false;
+		expect(await failure(opener.open("row-1", sealed))).toBeInstanceOf(CredentialKeyUnavailable);
 	});
 
-	it("fail closed when Key Vault refuses or the key isn't set: nothing is sealed locally instead, and nothing reads as missing", async () => {
+	it("make the Key Vault call before sealing, so a prepared seal finishes with Key Vault down", async () => {
 		let { key, state } = vault();
-		let sealer = new CredentialSealer(local(), CONTEXT, { key, seal: "key-vault" });
-		let sealed = await sealer.seal("row-1", { secret: "one" });
+		let sealer = new CredentialSealer(SECRET, CONTEXT, { key, seal: "key-vault" });
+		let prepared = await sealer.prepare();
 		state.up = false;
+		let sealed = await prepared.seal("row-1", { secret: "one" });
+		expect(await failure(prepared.seal("row-2", { secret: "two" }))).toBeInstanceOf(Error);
+		state.up = true;
+		expect(await sealer.open("row-1", sealed)).toEqual({ secret: "one" });
+		state.up = false;
+		expect(await failure(sealer.prepare())).toBeInstanceOf(CredentialKeyUnavailable);
+	});
+
+	it("fail closed when Key Vault refuses, answers a wrong key, or the key isn't set: nothing is sealed locally instead, and nothing reads as missing", async () => {
+		let { key, state } = vault();
+		let sealer = new CredentialSealer(SECRET, CONTEXT, { key, seal: "key-vault" });
+		let sealed = await sealer.seal("row-1", { secret: "one" });
+		state.short = true;
+		let short = await failure(
+			new CredentialSealer(SECRET, CONTEXT, { key, seal: "key-vault" }).open("row-1", sealed),
+		);
+		expect(short).toBeInstanceOf(CredentialKeyUnavailable);
+		expect((short as Error).message).toContain("an unwrapped key of 3 bytes");
+		state.short = false;
+		state.up = false;
+		errors.mockClear();
 		let refused = [
 			await failure(sealer.seal("row-2", { secret: "two" })),
 			await failure(
-				new CredentialSealer(local(), CONTEXT, { key, seal: "key-vault" }).open("row-1", sealed),
+				new CredentialSealer(SECRET, CONTEXT, { key, seal: "key-vault" }).open("row-1", sealed),
 			),
-			await failure(new CredentialSealer(local(), CONTEXT).open("row-1", sealed)),
+			await failure(new CredentialSealer(SECRET, CONTEXT).open("row-1", sealed)),
 		];
 		for (let err of refused) {
 			expect(err).toBeInstanceOf(CredentialKeyUnavailable);
@@ -218,22 +320,5 @@ describe("stored credentials sealed under Key Vault", () => {
 		]);
 		await failure(sealer.seal("row-3", { secret: "three" }));
 		expect(errors.mock.calls).toHaveLength(3);
-	});
-
-	it("never asks a vault or key other than its own to unwrap a stored key", async () => {
-		let { key, state } = vault();
-		let sealer = new CredentialSealer(local(), CONTEXT, { key, seal: "key-vault" });
-		let sealed = await sealer.seal("row-1", { secret: "one" });
-		let elsewhere = `https://elsewhere.vault.azure.net/keys/credentials/${V1}`;
-		let id = new TextEncoder().encode(elsewhere);
-		let { keyId } = parts(sealed);
-		let moved = new Uint8Array(sealed.length - keyId.length + id.length);
-		moved[0] = 2;
-		new DataView(moved.buffer).setUint16(1, id.length);
-		moved.set(id, 3);
-		moved.set(sealed.subarray(3 + keyId.length), 3 + id.length);
-		let calls = state.calls.length;
-		expect(await failure(sealer.open("row-1", moved))).toBeInstanceOf(CredentialKeyUnavailable);
-		expect(state.calls.slice(calls)).toEqual([]);
 	});
 });

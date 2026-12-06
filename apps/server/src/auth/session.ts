@@ -14,7 +14,7 @@ import { REVOCATION_LOGINS } from "../storage/port";
 
 import type { GitHubTokenGrant } from "../github/client";
 import type { StorageAdapter } from "../storage/port";
-import type { CredentialVault } from "./sealing";
+import type { CredentialVault, PreparedSeal } from "./sealing";
 import type {
 	Lease,
 	LoginRest,
@@ -183,6 +183,8 @@ const ATTEMPT_TTL_MS = 10 * 60 * 1_000;
 const REFRESH_EARLY_MS = 5 * 60 * 1_000;
 const SECRET_BYTES = 32;
 const SESSION_CONTEXT = "chopin:hosted-session:v1";
+/** How often `forUser` tries again a person's stored login Key Vault couldn't open, at most. */
+const REOPEN_EVERY_MS = 30_000;
 
 export { decrypted, encrypted, imported } from "./sealing";
 
@@ -448,6 +450,13 @@ export class Sessions {
 	readonly #key: Promise<CryptoKey> | undefined;
 	/** What seals and opens stored logins' GitHub tokens. */
 	readonly #sealer: CredentialSealer | undefined;
+	/**
+	 * Stored logins `restoreSealed` couldn't open because Key Vault couldn't open them, by person:
+	 * `forUser` tries them again, at most every `REOPEN_EVERY_MS`, rather than saying there is none.
+	 */
+	readonly #unopenedByUser = new Map<string, Set<string>>();
+	readonly #reopenedAt = new Map<string, number>();
+	readonly #reopening = new Map<string, Promise<number>>();
 	readonly #sessions = new Map<string, MemorySession>();
 	readonly #restores = new Map<string, Promise<MemorySession | undefined>>();
 	readonly #refreshes = new Map<string, Promise<MemorySession | undefined>>();
@@ -521,8 +530,13 @@ export class Sessions {
 				new Uint8Array(hkdfSync("sha256", options.persistence.key, "", SESSION_CONTEXT, 32)),
 			)
 			: undefined;
-		this.#sealer = this.#key
-			&& new CredentialSealer(this.#key, SESSION_CONTEXT, options.persistence?.vault);
+		this.#sealer = options.persistence
+			&& new CredentialSealer(
+				options.persistence.key,
+				SESSION_CONTEXT,
+				options.persistence.vault,
+				() => clock().getTime(),
+			);
 		this.cookieName = `${secure ? "__Host-chopin_session" : "chopin_session"}${
 			options.cookieSuffix ?? ""
 		}`;
@@ -798,11 +812,12 @@ export class Sessions {
 		]);
 	}
 
-	async #encrypt(current: MemorySession): Promise<SessionCredentials> {
+	/** `current`'s credentials sealed, with `sealing` where it was made ready beforehand. */
+	async #encrypt(current: MemorySession, sealing?: PreparedSeal): Promise<SessionCredentials> {
 		return {
 			secretHash: current.secretHash,
 			revision: current.revision,
-			ciphertext: await this.#sealer!.seal(
+			ciphertext: await (sealing ?? this.#sealer!).seal(
 				this.#aad(current.session, current.secretHash, current.revision),
 				{
 					accessToken: current.accessToken,
@@ -848,11 +863,19 @@ export class Sessions {
 	 * in the server's log. A browser request still needs its cookie's secret (`authenticate`).
 	 * Returns how many it restored.
 	 */
-	async restoreSealed(): Promise<number> {
+	async restoreSealed(only?: ReadonlySet<string>): Promise<number> {
 		if (!this.#key) return 0;
 		// Oldest first, so `forUser` finds each person's newest login first, as a browser's would be.
 		let sealed = (await this.#storage.sessions.sealed(this.#clock())).toReversed()
-			.filter(stored => stored.credentials && !this.#sessions.has(stored.id));
+			.filter(stored =>
+				stored.credentials && !this.#sessions.has(stored.id) && (!only || only.has(stored.id))
+			);
+		// Those asked for that are gone from storage are no longer waiting.
+		let present = new Set(sealed.map(stored => stored.id));
+		for (let [userId, ids] of this.#unopenedByUser) {
+			for (let id of ids) if (only?.has(id) && !present.has(id)) this.#unopened(userId, id, false);
+		}
+		let unavailable = new Set<string>();
 		// Each person is read once, and at most `RESTORE_AT_ONCE` logins are opened at a time.
 		let users = new Map<string, Promise<UserRecord | undefined>>();
 		let user = (id: string) => {
@@ -882,12 +905,22 @@ export class Sessions {
 					{ last: await lastRefused(stored.userId) },
 				);
 			} catch (error) {
+				// Key Vault couldn't open it now: kept to try again, for `forUser`, and told once a
+				// minute by the sealer rather than once for each login.
+				if (error instanceof CredentialKeyUnavailable) {
+					unavailable.add(stored.id);
+					this.#unopened(stored.userId, stored.id, true);
+					return;
+				}
 				console.warn(
 					`[sessions] could not restore sign-in ${stored.id.slice(0, 8)}… from storage -`,
 					error instanceof Error ? error.message : String(error),
 				);
 			}
 		});
+		for (let stored of sealed) {
+			if (!unavailable.has(stored.id)) this.#unopened(stored.userId, stored.id, false);
+		}
 		// When GitHub last refused each person whose logins were opened, read again in one read after
 		// every open, right before any is held: a refusal recorded meanwhile, even one a newer sign-in
 		// has lifted since, keeps out the logins it covers. Where it can't be read, none is held.
@@ -993,8 +1026,9 @@ export class Sessions {
 					credentials.ciphertext,
 				);
 			} catch (err) {
-				// Sealed under Key Vault, which can't open it now: the login may still be good.
-				if (err instanceof CredentialKeyUnavailable) throw err;
+				// Sealed under Key Vault, which can't open it now, or not by this deployment: the login
+				// may still be good, so it isn't read as gone.
+				if (err instanceof StorageError) throw err;
 				continue;
 			}
 			let value = payload as Record<string, unknown> | null;
@@ -1035,8 +1069,9 @@ export class Sessions {
 				moved = origin !== scope.origin;
 				break;
 			} catch (err) {
-				// Sealed under Key Vault, which can't open it now: the login may still be good.
-				if (err instanceof CredentialKeyUnavailable) throw err;
+				// Sealed under Key Vault, which can't open it now, or not by this deployment: the login
+				// may still be good, so it isn't read as gone.
+				if (err instanceof StorageError) throw err;
 				// Stored under another origin, or not at all.
 			}
 		}
@@ -1107,8 +1142,37 @@ export class Sessions {
 			: undefined;
 	}
 
-	/** An MCP handoff may borrow an existing login to claim ownership, never the caller's bearer. */
+	/**
+	 * An MCP handoff may borrow an existing login to claim ownership, never the caller's bearer.
+	 * Throws `CredentialKeyUnavailable` while a login of theirs that Key Vault couldn't open is
+	 * still unopened (`restoreSealed`): they may well have one, so none is never said.
+	 */
 	async forUser(userId: string): Promise<AuthenticatedSession | undefined> {
+		let found = await this.#liveFor(userId);
+		if (found) return found;
+		let waiting = this.#unopenedByUser.get(userId);
+		if (!waiting?.size) return undefined;
+		let now = this.#clock().getTime();
+		let reopening = this.#reopening.get(userId);
+		if (!reopening && now - (this.#reopenedAt.get(userId) ?? -Infinity) >= REOPEN_EVERY_MS) {
+			this.#reopenedAt.set(userId, now);
+			reopening = this.restoreSealed(new Set(waiting)).finally(() =>
+				this.#reopening.delete(userId)
+			);
+			this.#reopening.set(userId, reopening);
+		}
+		if (reopening) {
+			await reopening;
+			found = await this.#liveFor(userId);
+			if (found) return found;
+		}
+		if (!this.#unopenedByUser.get(userId)?.size) return undefined;
+		throw new CredentialKeyUnavailable(
+			"A sign-in of this person is sealed under Key Vault, which couldn't open it yet; it is tried again.",
+		);
+	}
+
+	async #liveFor(userId: string): Promise<AuthenticatedSession | undefined> {
 		for (let current of [...this.#sessions.values()].toReversed()) {
 			if (
 				current.session.userId !== userId || current.source || !this.#browsed(current.session.id)
@@ -1118,6 +1182,15 @@ export class Sessions {
 			if (resolved && this.#browsed(resolved.session.id)) return resolved;
 		}
 		return undefined;
+	}
+
+	/** Records whether stored login `id` of `userId` is one Key Vault couldn't open yet. */
+	#unopened(userId: string, id: string, unopened: boolean) {
+		let ids = this.#unopenedByUser.get(userId);
+		if (unopened) {
+			if (!ids) this.#unopenedByUser.set(userId, ids = new Set());
+			ids.add(id);
+		} else if (ids?.delete(id) && !ids.size) this.#unopenedByUser.delete(userId);
 	}
 
 	/**
@@ -1543,6 +1616,10 @@ export class Sessions {
 			if (this.#agingOut.has(current.session.userId)) {
 				throw new GitHubTokenError("GitHub's answer about this person is being recorded", 503);
 			}
+			// Ready to seal before GitHub is asked: once GitHub has rotated the refresh token, only
+			// local work is left, so no Key Vault outage can lose the new one. Where Key Vault fails
+			// here, GitHub was asked nothing, and the login stays as it is.
+			let sealing = this.#key ? await this.#sealer!.prepare() : undefined;
 			// What GitHub answers is evidence from when it was asked, however late the answer arrives.
 			let askedAt = this.#clock();
 			let grant = await refresh(current.refreshToken);
@@ -1566,7 +1643,7 @@ export class Sessions {
 					let saved = await this.#storage.sessions.rotate(
 						id,
 						current.revision,
-						await this.#encrypt(replacement),
+						await this.#encrypt(replacement, sealing),
 					);
 					if (!saved) {
 						if (this.#sessions.get(id) === current) this.#sessions.delete(id);

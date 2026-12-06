@@ -2331,13 +2331,16 @@ describe("encrypted hosted sessions", () => {
 
 /** A Key Vault key that wraps a data key by keeping it, answering only while `up`. */
 function heldKeys() {
-	let state = { up: true, kept: new Map<string, Uint8Array>() };
+	let state = { up: true, wraps: true, kept: new Map<string, Uint8Array>() };
 	let key = {
 		wrap: async (_algorithm: "RSA-OAEP-256", dataKey: Uint8Array) => {
-			if (!state.up) throw new Error("Key Vault refused");
+			if (!state.up || !state.wraps) throw new Error("Key Vault refused");
 			let handle = crypto.getRandomValues(new Uint8Array(16));
 			state.kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());
-			return { keyId: "https://chopin.vault.azure.net/keys/credentials/v1", value: handle };
+			return {
+				keyId: "https://chopin.vault.azure.net/keys/credentials/0123456789abcdef0123456789abcdef",
+				value: handle,
+			};
 		},
 		unwrap: async (_algorithm: "RSA-OAEP-256", wrapped: Uint8Array, keyId: string) => {
 			if (!state.up) throw new Error("Key Vault refused");
@@ -2380,5 +2383,71 @@ describe("a login sealed under Key Vault", () => {
 		expect((await process({ key, seal: "key-vault" }).authenticate(request))?.user.id).toBe(
 			"U_test",
 		);
+	});
+
+	it("keeps the token GitHub rotated when Key Vault fails around the refresh, and ends nothing", async () => {
+		let { key, state } = heldKeys();
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let downWhileAsked = false;
+		let refresh = async (refreshToken: string) => {
+			if (downWhileAsked) state.up = false;
+			return github.refresh(refreshToken);
+		};
+		let process = () =>
+			new Sessions(storage, true, clock, {
+				persistence: { ...persistence, vault: { key, seal: "key-vault" } },
+				refresh,
+			});
+		let sessions = process();
+		let issued = await sessions.issue("U_test", github.grant("phone"));
+		now = new Date(now.getTime() + 8 * 60 * 60_000 - 4 * 60_000);
+		let row = await storage.sessions.get(issued.id, now);
+
+		// Key Vault can't wrap: GitHub is asked nothing, and the login goes on with its token.
+		state.wraps = false;
+		expect((await sessions.resolve(issued.id))?.access.token).toBe("ghu_phone");
+		expect(await storage.sessions.get(issued.id, now)).toEqual(row);
+		expect(await github.checkToken("ghu_phone")).toBe(true);
+
+		// Key Vault fails while GitHub rotates: the new token is sealed and stored anyway.
+		state.wraps = true;
+		downWhileAsked = true;
+		expect((await sessions.resolve(issued.id))?.access.token).toBe("ghu_rotated_1");
+		let rotated = await storage.sessions.get(issued.id, now);
+		expect(rotated?.credentials?.revision).toBe(row!.credentials!.revision + 1);
+		state.up = true;
+		downWhileAsked = false;
+		let restarted = process();
+		expect(await restarted.restoreSealed()).toBe(1);
+		expect((await restarted.resolve(issued.id))?.access.token).toBe("ghu_rotated_1");
+	});
+
+	it("tries again a login Key Vault couldn't open when the process started, and never says there is none meanwhile", async () => {
+		let { key, state } = heldKeys();
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let vault: CredentialVault = { key, seal: "key-vault" };
+		let process = () =>
+			new Sessions(storage, true, clock, { persistence: { ...persistence, vault } });
+		await process().issue("U_test", grant);
+		state.up = false;
+		let restarted = process();
+		expect(await restarted.restoreSealed()).toBe(0);
+		expect(await restarted.forUser("U_test").catch(err => err)).toBeInstanceOf(
+			CredentialKeyUnavailable,
+		);
+		state.up = true;
+		// Tried again at most every half minute.
+		expect(await restarted.forUser("U_test").catch(err => err)).toBeInstanceOf(
+			CredentialKeyUnavailable,
+		);
+		now = new Date(now.getTime() + 30_000);
+		expect((await restarted.forUser("U_test"))?.user.id).toBe("U_test");
 	});
 });

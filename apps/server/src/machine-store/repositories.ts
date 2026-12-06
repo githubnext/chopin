@@ -1,7 +1,5 @@
-import { hkdfSync } from "node:crypto";
-
-import { imported } from "../auth/session";
-import { CredentialKeyUnavailable, CredentialSealer } from "../auth/sealing";
+import { CredentialSealer } from "../auth/sealing";
+import { StorageError } from "../storage/errors";
 import { newStorePassword, repositoryLoginName, repositoryStoreName } from "./names";
 import { MachineStoreRefusal } from "./server";
 
@@ -105,9 +103,10 @@ export class RepositoryStores {
 		this.#machineMay = options.machineMay;
 		this.#started = options.clock().getTime();
 		this.#sealer = new CredentialSealer(
-			imported(new Uint8Array(hkdfSync("sha256", options.key, "", CONTEXT, 32))),
+			options.key,
 			CONTEXT,
 			options.vault,
+			() => options.clock().getTime(),
 		);
 	}
 
@@ -284,8 +283,9 @@ export class RepositoryStores {
 		try {
 			value = await this.#sealer.open(this.#aad(record.role), record.ciphertext);
 		} catch (err) {
-			// Sealed under Key Vault, which can't open it now: the login may still be good.
-			if (err instanceof CredentialKeyUnavailable) throw err;
+			// Sealed under Key Vault, which can't open it now, or not by this deployment: the login
+			// may still be good, so it isn't refused for good.
+			if (err instanceof StorageError) throw err;
 			value = undefined;
 		}
 		let password = (value as { password?: unknown } | undefined)?.password;
@@ -344,6 +344,9 @@ export class RepositoryStores {
 				throw new MachineStoreRefusal("this launch's database login is another repository's");
 			}
 			await this.#returning(record, launch);
+			// Its password opens before its row is renewed or revived: where Key Vault can't open it
+			// now, the stored login stays exactly as it was.
+			await this.#password(record);
 			let renewed = await this.#renewed(record, launch.slot, key);
 			if (!renewed) continue;
 			let login = await this.#login(renewed);
