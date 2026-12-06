@@ -916,7 +916,10 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		};
 		if pool.shared {
 			let member = joining.map(|(job, _)| Member { kind: job.kind, used: 0, ended: false });
-			let ended = self.end_for_memory_locked(cap, &mut members, &used, member, heard);
+			// Builds are ended only from what Windows said each commits, never from what one it wouldn't
+			// say for may: that fences rises and a joining Planner, below, but ends nothing.
+			let measured = read.iter().all(Option::is_some);
+			let ended = self.end_for_memory_locked(cap, &mut members, &used, member, heard, measured);
 			// A Planner joining is never made with less than its floor while builds ended for memory, in
 			// this pass or before, still hold what it needs.
 			let planner = joining.is_some_and(|(job, _)| job.kind == Some(Kind::Planner));
@@ -1025,8 +1028,9 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	/// a Planner, nor a launch the connector didn't say was a build. A launch `joining` counts as one of
 	/// the pool's, so a Planner that joins a pool whose builds hold its floor has them ended first. Each
 	/// is marked ended for memory, in its record, before its job is ended, so its end always says why;
-	/// one whose mark can't be written isn't ended here, and the next pass tries again. Answers which
-	/// of `members` it ended. Caller must hold `self.lock`.
+	/// one whose mark can't be written isn't ended here, and the next pass tries again. Unless the
+	/// reading was `measured` whole, only a build whose limit stopped an allocation is ended. Answers
+	/// which of `members` it ended. Caller must hold `self.lock`.
 	fn end_for_memory_locked(
 		&self,
 		cap: u64,
@@ -1034,6 +1038,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		used: &[u64],
 		joining: Option<Member>,
 		heard: Option<(&str, MemoryEvent)>,
+		measured: bool,
 	) -> Vec<usize> {
 		let build = |r: &Record| r.ended.is_none() && r.job.as_ref().is_some_and(|j| j.kind == Some(Kind::Build));
 		let reading = |members: &[Record]| -> Vec<Member> {
@@ -1049,7 +1054,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			if let Some(i) = members.iter().position(|r| r.job.as_ref().is_some_and(|j| j.name == name)) {
 				let full = match event {
 					MemoryEvent::Limit => true,
-					MemoryEvent::Notice => shared_limits(cap, &reading(members))[i].0 < used[i] + AT_LIMIT,
+					MemoryEvent::Notice => measured && shared_limits(cap, &reading(members))[i].0 < used[i] + AT_LIMIT,
 				};
 				if build(&members[i]) && full {
 					ending.push(i);
@@ -1061,7 +1066,9 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			left[i].ended = true;
 		}
 		// The one joining isn't made yet: it uses nothing, so it is never needed to go.
-		ending.extend(victims(cap, &left).into_iter().filter(|&i| i < members.len()));
+		if measured {
+			ending.extend(victims(cap, &left).into_iter().filter(|&i| i < members.len()));
+		}
 		let mut ended = Vec::new();
 		for i in ending {
 			let mut record = members[i].clone();
@@ -3176,6 +3183,29 @@ mod tests {
 			fake.lock().calls,
 			["hold job1 to 4096 MiB weight 9 notice 3840", "hold job2 to 24576 MiB weight 5 notice 24575"]
 		);
+	}
+
+	#[test]
+	fn a_build_that_fits_is_never_ended_because_windows_wouldnt_say_what_its_planner_commits() {
+		let fake = fake();
+		another(&fake);
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, shared_pool());
+		helper.handle(OWNER, shared_launch("E3-M6", Some(Kind::Planner)));
+		helper.handle(OWNER, shared_launch("K7-A8", Some(Kind::Build)));
+		// A Planner of 1 GiB, its limit 4, and a build of 23.75 GiB, inside the 24 it may have.
+		fake.lock().job_memory.insert("job1".into(), 1024 * MIB);
+		fake.lock().job_memory.insert("job2".into(), 24_320 * MIB);
+		helper.pool_tick();
+		// Windows won't say what the Planner commits: taken at its 4 GiB limit, the build would be over
+		// the room it leaves, but that is no measure, so nothing is ended, and no limit rises.
+		fake.lock().unread = Some("job1".into());
+		fake.lock().calls.clear();
+		helper.pool_tick();
+		helper.memory_event("job2", MemoryEvent::Notice);
+		assert!(ended_calls(&fake).is_empty());
+		assert!((&memory).records().iter().all(|r| r.ended.is_none()));
 	}
 
 	#[test]
