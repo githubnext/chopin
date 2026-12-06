@@ -31,5 +31,16 @@ export default defineConfig<DesignOptions>({
 			? [["json", { outputFile: "../.scratch/ci-reports/design.json" }]] as const
 			: []),
 	],
-	use: { ...visual.use, visualReview: false },
+	use: {
+		...visual.use,
+		visualReview: false,
+		/*
+		 * On GitHub's 4-vCPU runners Chromium's headless shell sometimes stopped drawing a page for
+		 * good while the Diagram kinds plate drew, and the page stopped answering: its renderer's
+		 * main thread waited, with its raster workers idle. That fits crbug.com/590693531, where a
+		 * best-effort raster job is suspected of missing a wakeup, and this is its workaround: the
+		 * contrast tests stalled 3 times in 3,136 runs without it and not once in 4,000 with it.
+		 */
+		launchOptions: { args: ["--disable-best-effort-tasks"] },
+	},
 });
