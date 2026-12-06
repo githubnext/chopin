@@ -17,6 +17,17 @@ export type AgentLinkRestart = { restart(reconnectWithinMs: number): void };
  */
 export class OpenSockets {
 	readonly #open = new Set<ServerWebSocket<unknown>>();
+	readonly #reconnectSpreadMs: number | undefined;
+
+	/**
+	 * `reconnectSpreadMs` is how long a browser spreads its first attempt to come back after a
+	 * restart, said with the restart: 0 behind a proxy that holds that attempt until the next process
+	 * is ready, as waiting there only delays it. Unset, the restart says nothing and each browser
+	 * spreads its return over its own interval.
+	 */
+	constructor(options: { reconnectSpreadMs?: number } = {}) {
+		this.#reconnectSpreadMs = options.reconnectSpreadMs;
+	}
 
 	opened(ws: ServerWebSocket<unknown>): void {
 		this.#open.add(ws);
@@ -41,7 +52,16 @@ export class OpenSockets {
 		for (let ws of this.#open) {
 			let link = agentLink(ws);
 			if (link) link.restart(reconnectWithinMs);
-			else tell(ws, { kind: "session:restarting", ts: 0, reconnectWithinMs });
+			else {
+				tell(ws, {
+					kind: "session:restarting",
+					ts: 0,
+					reconnectWithinMs,
+					...(this.#reconnectSpreadMs === undefined
+						? {}
+						: { reconnectSpreadMs: this.#reconnectSpreadMs }),
+				});
+			}
 		}
 	}
 

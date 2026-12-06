@@ -26,7 +26,7 @@ Sending `SIGTERM` to the active slot drains it in four phases:
    5. Waits until every GitHub token refresh already under way has saved GitHub's answer, then releases `chopin:writer`. The wait ends at most 20 seconds after phase 1 stopped refreshing; past that, the log warns and the lease is released anyway. A refresh token GitHub has used is spent, so a new process that loaded the old one would find its sign-in refused (see [When GitHub refuses a token refresh](authentication.md#when-github-refuses-a-token-refresh)).
    6. Sends restart notices, closes WebSockets with code `1012`, and exits `0`.
 
-The new slot claims the lease within about 100 ms, returns `200` from `/api/health/ready`, and serves held requests within a 750 ms worst-case budget. Browsers stay silent for 5 seconds after an announced restart, unacknowledged editor updates replay cleanly, and Chat messages sent during the cut resend with the same request ID.
+The new slot claims the lease within about 100 ms, returns `200` from `/api/health/ready`, and serves held requests within a 750 ms worst-case budget. Browsers stay silent for 5 seconds after an announced restart, unacknowledged editor updates replay cleanly, and Chat messages sent during the cut resend with the same request ID. With `HANDOVER=wait`, the restart notice tells each browser to reconnect at once, because the proxy holds that attempt until the new slot is ready. A server without `HANDOVER=wait` doesn't say this, so each browser waits a random moment of up to 1 second first, and open tabs don't all return in the same instant.
 
 ## Reverse proxy requirements
 

@@ -71,6 +71,16 @@ async function stand() {
 			at.holding = false;
 			for (let { ws, id } of held.splice(0)) ws.send(JSON.stringify({ kind: "plan:ack", id }));
 		},
+		/** Says to every connection that the server is restarting, as the server's cut does. */
+		announce: (reconnectSpreadMs: number) => {
+			let frame = {
+				kind: "session:restarting",
+				ts: 0,
+				reconnectWithinMs: 10_000,
+				reconnectSpreadMs,
+			};
+			for (let ws of sockets) ws.send(JSON.stringify(frame));
+		},
 		/** Drops every connection, as a restart does. */
 		drop: () => {
 			for (let ws of sockets) ws.close(1012, "restarting");
@@ -113,6 +123,33 @@ describe("the load run's editor", () => {
 		},
 		30_000,
 	);
+
+	it("comes back at once after a restart whose notice says not to spread it, as a tab does", async () => {
+		let server = await stand();
+		// Without `jitterMs`, it spreads its return as a tab does.
+		let client = new EditorClient({
+			origin: server.origin,
+			cookie: "",
+			document: "doc",
+			marker: "ed1",
+			typeMs: 1,
+		});
+		clients.push(client);
+		await client.start();
+		let random = Math.random;
+		// The widest spread a tab draws, which the notice takes away.
+		Math.random = () => 0.999;
+		try {
+			server.announce(0);
+			server.drop();
+			while (client.losses.at(-1)?.socketOpenedAt === undefined) await Bun.sleep(5);
+		} finally {
+			Math.random = random;
+		}
+		let loss = client.losses.at(-1)!;
+		expect(loss.announced).toBe(true);
+		expect(loss.socketOpenedAt! - loss.lostAt).toBeLessThan(500);
+	});
 
 	it(
 		"sends a large backlog again a window at a time after a reconnect, as a tab does",

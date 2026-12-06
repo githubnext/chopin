@@ -76,7 +76,7 @@ function restartable(): {
 	deny: () => void;
 	drop: () => void;
 	restart: () => void;
-	announce: (reconnectWithinMs: number) => void;
+	announce: (reconnectWithinMs: number, reconnectSpreadMs?: number) => void;
 	probes: () => number;
 	urls: () => string[];
 } {
@@ -115,8 +115,13 @@ function restartable(): {
 		restart: () => {
 			for (let socket of sockets) socket.close(1012, "server restarting");
 		},
-		announce: reconnectWithinMs => {
-			let frame = JSON.stringify({ kind: "session:restarting", ts: 1, reconnectWithinMs });
+		announce: (reconnectWithinMs, reconnectSpreadMs) => {
+			let frame = JSON.stringify({
+				kind: "session:restarting",
+				ts: 1,
+				reconnectWithinMs,
+				...(reconnectSpreadMs === undefined ? {} : { reconnectSpreadMs }),
+			});
 			for (let socket of sockets) socket.send(frame);
 		},
 		probes: () => probes,
@@ -313,6 +318,33 @@ describe("status", () => {
 				let lost = Date.now();
 				service.restart();
 				await until(() => seen.filter(status => status === "connected").length === 2, "back");
+				expect(Date.now() - lost).toBeGreaterThanOrEqual(950);
+			} finally {
+				Math.random = random;
+			}
+		});
+
+		it("comes back at once when the restart's notice says not to spread it, and only for that restart", async () => {
+			let service = restartable();
+			let seen: Status[] = [];
+			let wire = connect(service.port, seen);
+			await until(() => wire.status === "connected", "connected");
+
+			let random = Math.random;
+			Math.random = () => 0.999;
+			try {
+				// A server behind a proxy that holds the attempt until the next process is ready says 0.
+				service.announce(10_000, 0);
+				let lost = Date.now();
+				service.restart();
+				await until(() => seen.filter(status => status === "connected").length === 2, "back");
+				expect(Date.now() - lost).toBeLessThan(500);
+
+				// The notice belongs to the socket that heard it: a restart the next one was not told of
+				// is spread as ever.
+				lost = Date.now();
+				service.restart();
+				await until(() => seen.filter(status => status === "connected").length === 3, "back again");
 				expect(Date.now() - lost).toBeGreaterThanOrEqual(950);
 			} finally {
 				Math.random = random;

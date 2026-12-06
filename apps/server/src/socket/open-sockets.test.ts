@@ -93,6 +93,26 @@ test("a restart is announced to every open socket, with when to come back, befor
 	}
 });
 
+test("a process whose proxy holds a reconnect until the next process is ready tells its tabs to come back at once", async () => {
+	let held = new OpenSockets({ reconnectSpreadMs: 0 });
+	let server = serve(held);
+	let socket = await connect(server);
+	held.announceRestart(10_000);
+	await held.stopForRestart(server);
+	await socket.closed;
+	expect(socket.frames).toMatchObject([{ kind: "session:restarting", reconnectSpreadMs: 0 }]);
+
+	// Without one, the frame says nothing of it, and each tab spreads its return as it always did.
+	let plain = new OpenSockets();
+	let other = serve(plain);
+	let tab = await connect(other);
+	plain.announceRestart(10_000);
+	await plain.stopForRestart(other);
+	await tab.closed;
+	expect(tab.frames).toHaveLength(1);
+	expect(tab.frames[0]).not.toHaveProperty("reconnectSpreadMs");
+});
+
 test("an agent link is told through its own protocol, and is sent no browser frame", async () => {
 	let sockets = new OpenSockets();
 	let restarts: number[] = [];
