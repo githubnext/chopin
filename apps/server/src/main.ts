@@ -4035,6 +4035,8 @@ function createdDocuments(): OrchestrateDeps {
 			}
 			return implementations.startPlanBuild(input);
 		},
+		// A build's start, read before its caller's login is (`authorizeWrite`).
+		now: async () => storage.now ? await storage.now() : hostedAuth.clock(),
 	};
 }
 
@@ -5210,7 +5212,7 @@ buildHoldService = plannerAttachments && config.agent
 		now: () => hostedAuth.clock(),
 		storedNow: async () =>
 			hostedAuth.storage.now ? await hostedAuth.storage.now() : hostedAuth.clock(),
-		signedOutEverywhere: userId => signedOutSince(storage, userId, undefined),
+		signedOutEverywhere: (userId, asked) => signedOutSince(storage, userId, asked),
 		signOutGeneration: userId => signOutGeneration(storage, userId),
 		attached: plannerReady,
 		// Asked again only for a press kept through a restart: the press's own cause.

@@ -114,6 +114,7 @@ async function keptPresses(context: Awaited<ReturnType<typeof setup>>, ahead: nu
 	let adapter: StorageAdapter = context.storage;
 	adapter.now = async () => new Date(database += 1_000);
 	let attached = false;
+	let notices: string[] = [];
 	let holds = buildHolds({
 		store: context.storage.buildHolds,
 		lease: () => context.lease,
@@ -123,13 +124,15 @@ async function keptPresses(context: Awaited<ReturnType<typeof setup>>, ahead: nu
 		ask: async () => {},
 		writes: async () => true,
 		sessionLive: async sessionId => context.auth.sessions.isLive(sessionId),
+		// As the server asks it.
+		signedOutEverywhere: (userId, asked) => signedOutSince(context.storage, userId, asked),
 		channel: id => context.storage.channels.get(id),
 		start: input => context.implementations.startPlanBuild(input),
 		built: async () => false,
 		forget: async () => "forgotten",
 		busy: () => undefined,
 		withdraw: async () => {},
-		notice: async () => {},
+		notice: async (_channelId, text) => void notices.push(text),
 		changed: () => {},
 	});
 	let channelId = context.plan.id;
@@ -165,27 +168,53 @@ async function keptPresses(context: Awaited<ReturnType<typeof setup>>, ahead: nu
 			await holds.run(channelId);
 			return context.plan.builds.at(-1)!;
 		},
+		notices,
 	};
 }
 
-test("a Build plan press kept while the Planner slept, whose presser was then signed out everywhere, builds nothing more once its Planner drafts", async () => {
+test("a Build plan press kept while the Planner slept, whose presser was then signed out everywhere, starts no build once its Planner attaches, and Chat says why", async () => {
 	let context = await setup();
 	try {
-		let connection = await paired(context);
+		await paired(context);
 		// This process's clock runs ten minutes ahead of the database's.
 		let kept = await keptPresses(context, -10 * 60_000);
 		expect(await kept.press()).toMatchObject({ kind: "held" });
 		await context.auth.sessions.signOutEverywhere("U_test");
+		expect(await kept.attach()).toBeUndefined();
+		expect(context.plan.builds).toEqual([]);
+		expect(kept.notices).toEqual([
+			"This build didn't start because you signed out everywhere after pressing Build. "
+			+ "Press Build again to start it.",
+		]);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a Build plan press kept while the Planner slept still builds after its presser signs out of one browser", async () => {
+	let context = await setup();
+	try {
+		let connection = await paired(context);
+		let kept = await keptPresses(context, 0);
+		expect(await kept.press()).toMatchObject({ kind: "held" });
+		// Signed out of the browser that pressed, as its Sign out does: the person keeps their access.
+		expect(
+			await context.auth.sessions.revoke(
+				new Request(`${context.auth.config.origin}/auth/logout`, {
+					headers: { cookie: context.cookie.split(";")[0]! },
+				}),
+			),
+		).toBeDefined();
 		let built = await kept.attach();
-		expect(await signedOutSince(context.storage, "U_test", Date.parse(built.createdAt))).toBe(true);
-		// Its machine can't claim it, so no run of it gets a run token, or a token minted with one.
-		let claim = await tool(context, connection.token, "claim_implementation_build", {
+		expect(built).toBeDefined();
+		expect(kept.notices).toEqual([]);
+		await tool(context, connection.token, "claim_implementation_build", { id: built.id });
+		let running = await tool(context, connection.token, "report_implementation_build", {
 			id: built.id,
+			state: "running",
+			session: "acp-session",
 		});
-		expect(claim.isError).toBe(true);
-		expect(claim.content[0].text).toStartWith(
-			"invalid-state: @test was signed out of Chopin everywhere, so this run goes no further.",
-		);
+		expect(running.isError).toBeUndefined();
 	} finally {
 		await Plan.close(context.plan);
 	}

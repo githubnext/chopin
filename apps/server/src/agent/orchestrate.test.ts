@@ -323,6 +323,32 @@ describe("orchestrate", () => {
 		expect(built).toEqual(["U_mona"]);
 	});
 
+	test("the builds it starts count from before its caller's sign-in was read, on the database's clock", async () => {
+		let context = await fixture();
+		let [login] = await context.open(piece("login-page", "Login", "Plan the login page."));
+		let database = new Date("2026-01-02T03:00:00.000Z");
+		let read: string[] = [];
+		context.deps.now = async () => {
+			read.push("time");
+			return database;
+		};
+		let signedIn = context.deps.login;
+		context.deps.login = async (...args) => {
+			read.push("sign-in");
+			// Its clock moves on while the sign-in is read.
+			database = new Date(database.getTime() + 60_000);
+			return signedIn(...args);
+		};
+		let asked: Array<Date | undefined> = [];
+		context.deps.startBuild = async input => {
+			asked.push(input.asked);
+			return { status: "drafting", planRevision: 0 };
+		};
+		await context.call({ operation: "build", targets: [login!.id] });
+		expect(read).toEqual(["time", "sign-in"]);
+		expect(asked).toEqual([new Date("2026-01-02T03:00:00.000Z")]);
+	});
+
 	test("open creates each document linked to this one, and a retry makes none twice", async () => {
 		let context = await fixture();
 		let opened = await context.open(

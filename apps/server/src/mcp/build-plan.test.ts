@@ -1,9 +1,9 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { chopinWords } from "@chopin/protocol/agent-failure";
 
 import { Admission } from "../auth/admission";
 import { Machines } from "../auth/machines";
-import { Sessions } from "../auth/session";
+import { Sessions, signedOutSince } from "../auth/session";
 import { Connections, POOL_OWNER } from "../experiments/connections";
 import { Experiments } from "../experiments/service";
 import { GitHubError } from "../github/client";
@@ -29,6 +29,8 @@ import { hosted } from "./hosted";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
 
 import type { HostedAuth } from "../auth/routes";
+import type { OAuthServer } from "../oauth/server";
+import { SCOPES } from "../oauth/scopes";
 import type { Connection } from "../experiments/connections";
 import type {
 	GitHub,
@@ -142,6 +144,8 @@ async function setupBuildFixture(options: {
 	 * says whether the document's Planner is attached.
 	 */
 	sleeping?: { attached: () => boolean };
+	/** Chopin's OAuth server, for a caller with a Chopin token. */
+	oauth?: OAuthServer;
 } = {}) {
 	/** What Chat was told: a refused one-click Build, and members' plan marks. */
 	let notices: string[] = [];
@@ -178,6 +182,7 @@ async function setupBuildFixture(options: {
 		machines: new Machines(storage, clock, {}),
 		admission: new Admission(config, github, () => clock().getTime()),
 		clock,
+		...(options.oauth ? { oauth: options.oauth } : {}),
 	};
 
 	let connections = new Connections();
@@ -413,7 +418,65 @@ async function setupBuildFixture(options: {
 	};
 }
 
+/**
+ * Chopin's OAuth server as `/mcp` reads it, holding one grant of alice's for `chopin_at_alice`,
+ * with every scope, until `end` ends it.
+ */
+function aliceGrant(user: { id: string; login: string; avatarUrl: string }) {
+	let live = true;
+	let person = {
+		grantId: "G_alice",
+		sessionId: "login-alice",
+		user,
+		githubToken: "alice",
+		scopes: [...SCOPES],
+	};
+	let oauth = {
+		resource: "https://chopin.test/mcp",
+		accept: async (token: string) => token === "chopin_at_alice" && live ? person : undefined,
+		current: async (grantId: string) => grantId === person.grantId && live ? person : undefined,
+	} as unknown as OAuthServer;
+	return {
+		oauth,
+		end: () => {
+			live = false;
+		},
+	};
+}
+
 describe("MCP build_plan and shared build starter", () => {
+	it("starts no build for a caller whose grant ends, as signing them out everywhere ends it, while the call reads its document", async () => {
+		let alice = await new FakeGitHub().user("alice");
+		let grant = aliceGrant(alice);
+		let ctx = await setupBuildFixture({ oauth: grant.oauth });
+		await ctx.draftGraph();
+		// Signed out everywhere, her grant ending with it, after the call was let in.
+		spyOn(ctx.sessions, "forUser").mockImplementationOnce(async () => {
+			await ctx.sessions.signOutEverywhere(alice.id);
+			grant.end();
+			return undefined;
+		});
+		let refused = await ctx.call({ id: ctx.channel.id }, "chopin_at_alice");
+		expect(refused.result?.isError).toBe(true);
+		expect(refused.result?.structuredContent).toMatchObject({ code: "sign-in-required" });
+		expect(ctx.opened.plan.builds).toEqual([]);
+	});
+
+	it("counts a build_plan call's build from before its caller's sign-in was read: signing them out everywhere then refuses it", async () => {
+		let ctx = await setupBuildFixture();
+		await ctx.draftGraph();
+		let alice = await ctx.github.user("alice");
+		spyOn(ctx.sessions, "forUser").mockImplementationOnce(async () => {
+			await ctx.sessions.signOutEverywhere(alice.id);
+			return undefined;
+		});
+		let started = await ctx.call({ id: ctx.channel.id });
+		expect(started.result?.isError).toBeUndefined();
+		let build = ctx.opened.plan.builds.at(-1)!;
+		// Its machine can't claim it, so no run of it gets a run token.
+		expect(await signedOutSince(ctx.storage, alice.id, Date.parse(build.createdAt))).toBe(true);
+	});
+
 	it("refuses a draft plan with its reason, and records members' and agents' marks over set_plan_state", async () => {
 		let ctx = await setupBuildFixture();
 		await ctx.draftGraph();
