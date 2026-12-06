@@ -507,7 +507,7 @@ describe("what Chopin logs of its snapshot store", () => {
 				if (line) lines.push(line);
 			});
 		};
-		lines.push((await store.check()).line);
+		lines.push((await store.check()).line!);
 		await sweep();
 		await sweep();
 		expect(lines).toEqual([
@@ -525,6 +525,25 @@ describe("what Chopin logs of its snapshot store", () => {
 		);
 	});
 
+	test("logs a misconfiguration once when the first sweep meets it before the startup check finishes", async () => {
+		let fetch = async (url: string, init?: RequestInit) =>
+			url.startsWith("http://169.254.169.254/")
+				? new Response("no identity", { status: 400 })
+				: azure().fetch(url, init);
+		let store = new SnapshotStore(config, { fetch });
+		let lines: string[] = [];
+		await store.sweep(everythingGone).catch(error => {
+			let line = store.sweepFailed(error);
+			if (line) lines.push(line);
+		});
+		let { ready, line } = await store.check();
+		if (line) lines.push(line);
+		expect(ready).toBe(false);
+		expect(lines).toEqual([
+			"chopin: could not sweep the snapshot store: This VM's managed identity gave no token for Azure Storage (400). Attach a managed identity to this VM. If it has more than one, set SNAPSHOT_STORE_CLIENT_ID to the client ID of the one to use.",
+		]);
+	});
+
 	test("logs each of two misconfigurations the check and a sweep meet", async () => {
 		// Chopin's identity has neither the role that asks for a delegation key nor the one that reads
 		// the container.
@@ -535,7 +554,7 @@ describe("what Chopin logs of its snapshot store", () => {
 				})
 				: azure().fetch(url, init);
 		let store = new SnapshotStore(config, { fetch });
-		let lines = [(await store.check()).line];
+		let lines = [(await store.check()).line!];
 		await store.sweep(everythingGone).catch(error => {
 			let line = store.sweepFailed(error);
 			if (line) lines.push(line);

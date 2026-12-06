@@ -313,9 +313,9 @@ export class SnapshotStore {
 	/**
 	 * Checks once that Chopin can hand out credentials, as a probe does, in its own folder
 	 * `_probe/_chopin/`. Resolves with whether it can and the one line to log: ready, or why not and
-	 * what to change.
+	 * what to change, unless a sweep that finished first already logged the same misconfiguration.
 	 */
-	async check(): Promise<{ ready: boolean; line: string }> {
+	async check(): Promise<{ ready: boolean; line?: string }> {
 		try {
 			await this.probe(SERVER_PROBE);
 			this.#logged = undefined;
@@ -325,12 +325,16 @@ export class SnapshotStore {
 					`chopin: snapshot store ready: Chopin signed a credential for ${this.config.url} and wrote and read a blob with it`,
 			};
 		} catch (error) {
-			this.#logged = troubleOf(error);
+			let trouble = troubleOf(error);
+			let logged = trouble === this.#logged;
+			this.#logged = trouble;
 			return {
 				ready: false,
-				line: `chopin: snapshot store can't hand out credentials: ${
-					error instanceof Error ? error.message : String(error)
-				}`,
+				...logged ? {} : {
+					line: `chopin: snapshot store can't hand out credentials: ${
+						error instanceof Error ? error.message : String(error)
+					}`,
+				},
 			};
 		}
 	}
