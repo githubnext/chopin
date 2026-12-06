@@ -245,6 +245,25 @@ export function githubRefusalContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("says when GitHub last refused each of some people, in one read, a sign-in since or not", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let [refused, lifted, never] = [1, 2, 3].map(() => `U_${crypto.randomUUID()}`);
+				for (let id of [refused, lifted, never]) {
+					await storage.users.put({ id: id!, login: id!, avatarUrl: "", now: SIGNED_IN });
+				}
+				expect(await storage.githubRefusals.refuse(refused!, AT, AT)).toBe(true);
+				expect(await storage.githubRefusals.refuse(lifted!, LATER, LATER)).toBe(true);
+				await storage.githubRefusals.signedIn(lifted!, new Date(LATER.getTime() + 1));
+				expect(await storage.githubRefusals.lastRefusedAmong([refused!, lifted!, never!])).toEqual(
+					new Map([[refused!, AT], [lifted!, LATER]]),
+				);
+				expect(await storage.githubRefusals.lastRefusedAmong([])).toEqual(new Map());
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("creates a login only where no refusal came at or after its authorization", async () => {
 			let storage = await openedStorage(factory);
 			try {

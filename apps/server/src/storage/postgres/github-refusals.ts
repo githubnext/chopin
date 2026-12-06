@@ -159,6 +159,18 @@ export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 			};
 		});
 	}
+	lastRefusedAmong(userIds: readonly string[]) {
+		return this.run("read when GitHub last refused authorizations", async () => {
+			if (userIds.length === 0) return new Map<string, Date>();
+			// A row refused before last_refused_at existed keeps that time in refused_at alone.
+			let rows = await this.sql<{ userId: string; at: Date | string }[]>`
+				SELECT user_id AS "userId", COALESCE(last_refused_at, refused_at) AS at
+				FROM github_refusals
+				WHERE COALESCE(last_refused_at, refused_at) IS NOT NULL AND user_id = ANY(${[...userIds]})
+			`;
+			return new Map(rows.map(row => [row.userId, new Date(row.at)]));
+		});
+	}
 	refusedAmong(userIds: readonly string[]) {
 		return this.run("read whether GitHub refused authorizations", async () => {
 			if (userIds.length === 0) return new Map<string, Date>();
