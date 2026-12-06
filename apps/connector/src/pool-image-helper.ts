@@ -1,9 +1,17 @@
+import { execFile } from "node:child_process";
 import { createConnection, type Socket } from "node:net";
 import { ConnectorError } from "./mcp";
 
 const MAX_REQUEST_BYTES = 4 * 1024;
 const MAX_REPLY_BYTES = 64 * 1024;
-const HELPER_TIMEOUT_MS = 65_000;
+/**
+ * How long the connector waits for the helper's answer: longer than a helper request takes by the
+ * helper's own budget, and under the minute its service gets before systemd ends it, so the
+ * connector, not that ending, says what happened.
+ */
+export const HELPER_TIMEOUT_MS = 57_000;
+/** How long finding the helper's socket unit, for the log the connector names, may take. */
+const LIST_SOCKETS_MS = 2_000;
 
 export class PoolImageReplacement extends ConnectorError {
 	constructor(reason: "paired" | "pairing-conflict" | "key") {
@@ -112,8 +120,13 @@ export async function askImageHelper(
 	let chunks: Buffer[] = [];
 	let size = 0;
 	let complete = false;
+	/** Whether the helper took the connection, so its ending is its own, not an unreachable socket. */
+	let connected = false;
 	try {
 		socket = createConnection({ path, signal: AbortSignal.any([signal, deadline]) });
+		socket.once("connect", () => {
+			connected = true;
+		});
 		socket.write(line);
 		for await (let chunk of socket as AsyncIterable<Buffer>) {
 			size += chunk.length;
@@ -127,20 +140,24 @@ export async function askImageHelper(
 		signal.throwIfAborted();
 		if (error instanceof ConnectorError) throw error;
 		if (deadline.aborted) {
-			throw helperError("The pool image helper didn't answer in time. Check its service logs.");
+			throw helperError(
+				`The pool image helper didn't answer within ${
+					Math.max(1, Math.round(time / 1000))
+				} s. ${await helperLog(path)}`,
+			);
 		}
-		throw helperError(
-			"Can't reach the pool image helper. Start its service and check --image-helper or CHOPIN_IMAGE_HELPER.",
-		);
+		if (!connected) {
+			throw helperError(
+				"Can't reach the pool image helper. Start its service and check --image-helper or CHOPIN_IMAGE_HELPER.",
+			);
+		}
 	} finally {
 		socket?.destroy();
 	}
-	// The helper ended the connection without a word, as when its service was stopped or ended
-	// before it answered: that says nothing about its reply.
+	// The helper ended the connection with no reply, by closing or resetting it, as its service does
+	// when systemd stops or ends it before it answers.
 	if (!size) {
-		throw helperError(
-			"The pool image helper closed the connection without answering. Check its service logs.",
-		);
+		throw helperError(`The pool image helper ended without answering. ${await helperLog(path)}`);
 	}
 	if (!complete) throw malformed();
 	let reply;
@@ -169,4 +186,43 @@ export async function askImageHelper(
 	}
 	if (reply?.ok !== true || reply.op !== request.op) throw malformed();
 	return reply;
+}
+
+/** `value` as one word for a POSIX shell, quoted only when it needs to be. */
+function shellWord(value: string) {
+	return /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * Where to read the helper's log, from `systemctl list-sockets` (`listing`): the socket unit that
+ * listens on `path`, and the services it starts, one per connection (`NAME@….service`, which the
+ * listing names only while they run) or one for all; else how to find that unit.
+ */
+export function helperLogHint(path: string, listing: string | undefined) {
+	for (let line of listing?.split("\n") ?? []) {
+		let [listen, unit, activates] = line.trim().split(/\s+/);
+		if (listen !== path || !unit?.endsWith(".socket")) continue;
+		let service = activates && activates !== "-"
+			? activates
+			: `${unit.slice(0, -".socket".length)}@`;
+		let at = service.indexOf("@");
+		if (at !== -1) service = `${service.slice(0, at)}@*.service`;
+		return `See its log: journalctl -u ${shellWord(unit)} -u ${shellWord(service)}`;
+	}
+	return `Find the unit that serves it: systemctl list-sockets --all --full | grep -F -- ${
+		shellWord(path)
+	}`;
+}
+
+/** `helperLogHint` for this machine, asking systemd which socket unit listens on `path`. */
+async function helperLog(path: string) {
+	let listing = await new Promise<string | undefined>(resolve =>
+		execFile(
+			"systemctl",
+			["list-sockets", "--all", "--full", "--no-legend"],
+			{ timeout: LIST_SOCKETS_MS },
+			(error, stdout) => resolve(error ? undefined : stdout),
+		)
+	);
+	return helperLogHint(path, listing);
 }

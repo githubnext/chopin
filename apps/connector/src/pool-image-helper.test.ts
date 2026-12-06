@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { askImageHelper } from "./pool-image-helper";
+import { askImageHelper, helperLogHint } from "./pool-image-helper";
 
 /** A helper that refuses every request with `code`. */
 async function refusingHelper(code: unknown) {
@@ -57,3 +57,46 @@ test.skipIf(process.platform === "win32")(
 		}
 	},
 );
+
+const PATH = "/run/pool-images/helper.sock";
+
+test("the helper's log is named from the socket unit that listens on its path", () => {
+	// A socket that starts one service per connection names none it activates while none runs.
+	let perConnection = [
+		"0.0.0.0:22                     ssh.socket          ssh.service",
+		`${PATH}   images.socket   -`,
+	].join("\n");
+	expect(helperLogHint(PATH, perConnection)).toBe(
+		"See its log: journalctl -u images.socket -u 'images@*.service'",
+	);
+	// While connections are served, it names their running services, one line each; the log covers
+	// them all, not just the first.
+	let serving = [
+		`${PATH}   images.socket   images@1-26-3861965_70965298-0.service`,
+		"                               images@0-25-3861965_70965298-0.service",
+	].join("\n");
+	expect(helperLogHint(PATH, serving)).toBe(
+		"See its log: journalctl -u images.socket -u 'images@*.service'",
+	);
+	// A socket that starts one service for every connection names it.
+	expect(helperLogHint(PATH, `${PATH} images.socket images.service`)).toBe(
+		"See its log: journalctl -u images.socket -u images.service",
+	);
+	// A unit name with systemd's escapes in it stays one shell word.
+	expect(helperLogHint(PATH, `${PATH} pool\\x2dimages.socket pool\\x2dimages.service`)).toBe(
+		"See its log: journalctl -u 'pool\\x2dimages.socket' -u 'pool\\x2dimages.service'",
+	);
+});
+
+test("without a socket unit listening on the helper's path, the hint says how to find the one that serves it", () => {
+	let find =
+		`Find the unit that serves it: systemctl list-sockets --all --full | grep -F -- ${PATH}`;
+	expect(helperLogHint(PATH, "0.0.0.0:22 ssh.socket ssh.service")).toBe(find);
+	expect(helperLogHint(PATH, undefined)).toBe(find);
+	// Only the path itself matches, never one it is part of.
+	expect(helperLogHint(PATH, `${PATH}.old images.socket -`)).toBe(find);
+	// A path with a quote in it stays one shell word.
+	expect(helperLogHint("/run/it's.sock", undefined)).toBe(
+		"Find the unit that serves it: systemctl list-sockets --all --full | grep -F -- '/run/it'\\''s.sock'",
+	);
+});
