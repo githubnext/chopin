@@ -276,7 +276,7 @@ test("a database Chopin can't name is said plainly, and the machine still pairs 
 	expect(await connected.exited, await connected.output).toBe(0);
 	expect(await connected.output).toContain(
 		"Chopin couldn't set up the database for agent sessions here: a machine could still "
-			+ "connect to the database template1. Pairing still worked.",
+			+ "connect to the database template1. Pairing still worked, but launches here don't start",
 	);
 	let registered = chopin.calls.find(call => call.path === "/api/connector/connections");
 	expect(registered?.about?.["chopin-connector-store-problem"]).toBe(

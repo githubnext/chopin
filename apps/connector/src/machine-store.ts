@@ -689,15 +689,15 @@ export function machineStores(
 				&& now() - asked >= (options.retryMs ?? STORE_SETUP_RETRY_MS)
 			) {
 				asked = now();
-				asking = ask().then(
-					outcome => {
-						latest = outcome;
-						if (outcome.state === "ready") options.ready?.(outcome.store);
-					},
-					() => {},
-				).finally(() => {
-					asking = undefined;
+				let again = ask().then(outcome => {
+					latest = outcome;
+					if (outcome.state === "ready") options.ready?.(outcome.store);
 				});
+				background("ask Chopin again for this machine's database for agent sessions", again);
+				let done = () => {
+					asking = undefined;
+				};
+				asking = again.then(done, done);
 			}
 			return latest;
 		},
