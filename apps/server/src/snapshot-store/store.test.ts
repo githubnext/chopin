@@ -1028,6 +1028,32 @@ describe("the snapshot store's sweep", () => {
 		);
 	});
 
+	test("keeps a memory image's object that a kept generation's manifest names, though no wake can resume the image", async () => {
+		let named = `memory/${memoryId(2)}/chunks/000000`;
+		let kept = manifest("snap-1", [named]);
+		let azure = container({
+			"repo/doc/manifests/snap-1.json": { at: now, body: kept.body },
+			...memoryImage(2),
+		});
+		let storage = collections({
+			documents: {
+				"repo/doc": {
+					chain: "planner-5",
+					generations: [{
+						chain: "planner-5",
+						generation: 1,
+						snapshotId: "snap-1",
+						manifestSha256: kept.sha256,
+					}],
+				},
+			},
+			memory: { doc: [issued(2, { erased: true })] },
+		});
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+		expect(await store.sweep(...storage.args)).toBe(1);
+		expect(azure.deleted).toEqual([`repo/doc/memory/${memoryId(2)}/manifest.json`]);
+	});
+
 	for (
 		let [why, head] of [
 			["a wake consumed it", issued(4, { consumed: true })],

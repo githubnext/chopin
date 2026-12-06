@@ -554,10 +554,13 @@ export class SnapshotStore {
 			let gone = begun.chain === undefined;
 			let doomed: Listed["blobs"] = files.filter(blob => {
 				let name = blob.name.slice(prefix.length);
-				if (gone) return !keep.has(name);
+				// What a kept manifest names stays, whatever its name: nothing keeps an image's names and
+				// a manifest's apart.
+				if (keep.has(name)) return false;
+				if (gone) return true;
 				let image = MEMORY_NAME.exec(name)?.[1];
 				if (image !== undefined) return unresumable.has(image);
-				return ENGINE_NAME.test(name) && !keep.has(name);
+				return ENGINE_NAME.test(name);
 			});
 			let deleted = 0;
 			doomed = doomed.slice(0, COLLECTION_PLAN_CAP);
