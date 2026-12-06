@@ -2092,7 +2092,8 @@ test("a build whose machine comes back without it after a restart ends as stoppe
  */
 function clocksFor(context: Awaited<ReturnType<typeof setup>>) {
 	let wall = clockFor(context);
-	let base = performance.now();
+	// Whole milliseconds, so an age read off it is exactly what the test moved it by.
+	let base = Math.floor(performance.now());
 	let elapsed = 0;
 	let spy = spyOn(performance, "now").mockImplementation(() => base + elapsed);
 	return {
