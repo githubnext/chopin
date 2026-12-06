@@ -6,6 +6,7 @@ import {
 	BUILD_HOLD_MS,
 	buildHolds,
 	builtAfter,
+	DRAFT_STOPPED,
 	HOLD_TIMED_OUT,
 	KEPT_OTHERWISE,
 } from "./build-holds";
@@ -58,6 +59,8 @@ async function world() {
 	/** Runner requests given up, by document. */
 	let withdrawn: string[] = [];
 	let notices: string[] = [];
+	/** Draft turns stopped, with why. */
+	let stopped: string[] = [];
 	let deps: BuildHoldDeps = {
 		store: storage.buildHolds,
 		lease: () => lease,
@@ -89,6 +92,7 @@ async function world() {
 		withdraw: async id => {
 			withdrawn.push(id);
 		},
+		stopDraft: (_id, cause) => void stopped.push(cause),
 		notice: async (_id, text) => {
 			notices.push(text);
 		},
@@ -151,6 +155,7 @@ async function world() {
 		starts,
 		asks,
 		withdrawn,
+		stopped,
 		deps,
 		notices,
 		press,
@@ -847,7 +852,7 @@ describe("an agent's build request while the Planner sleeps", () => {
 describe("a kept request's draft that stops answering", () => {
 	let silent =
 		"Build didn’t start: Chopin stopped answering while drafting tasks; nothing was built. "
-		+ "Select Build to try again.";
+		+ "Select Build plan to try again.";
 
 	test("goes on while its turn says anything, however slowly", async () => {
 		let w = await world();
@@ -861,6 +866,7 @@ describe("a kept request's draft that stops answering", () => {
 		// 15 minutes in, 6 since it last said something: still drafting.
 		expect((await w.holds.view(w.channelId))?.state).toBe("drafting");
 		expect(w.notices).toEqual([]);
+		expect(w.stopped).toEqual([]);
 	});
 
 	test("ends after 10 minutes without output, saying so, and its turn ending later builds nothing", async () => {
@@ -873,6 +879,8 @@ describe("a kept request's draft that stops answering", () => {
 		await w.pass(1);
 		expect(await w.holds.view(w.channelId)).toMatchObject({ state: "ended", ended: silent });
 		expect(w.notices).toEqual([silent]);
+		// Its silent turn is stopped too, saying why.
+		expect(w.stopped).toEqual([DRAFT_STOPPED]);
 		await w.draftEnds({ kind: "queued", build: {} as never });
 		expect(w.state.builds).toEqual([]);
 	});

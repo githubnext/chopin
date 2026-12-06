@@ -980,6 +980,42 @@ describe("MCP build_plan and shared build starter", () => {
 		expect(ctx.opened.plan.builds).toHaveLength(0);
 	});
 
+	it("reads a strict decisions gate again inside the plan's lock, as the build is recorded", async () => {
+		let lookup = Promise.withResolvers<void>();
+		let ctx = await setupBuildFixture({ lookup: lookup.promise });
+		await ctx.draftGraph(ctx.opened.plan.revision);
+		let revision = ctx.opened.plan.revision;
+		let started = ctx.starter.startPlanBuild({
+			channel: ctx.channel,
+			repository: {
+				id: ctx.channel.repositoryId,
+				owner: ctx.channel.repositoryOwner,
+				name: ctx.channel.repositoryName,
+				defaultBranch: "main",
+			},
+			user: { id: "U_alice", login: "alice" },
+			requireSettledDecisions: true,
+		});
+		await Bun.sleep(5);
+		// A decision opens while the checkout is looked up, the document's revision unmoved, as a
+		// stand-in for any way one can open after the first look.
+		ctx.opened.plan.records.set("late-decision", {
+			id: "late-decision",
+			status: "open",
+			definition: {
+				questions: [{
+					id: "q",
+					question: "Use a feature flag?",
+					options: [{ id: "a", label: "Yes" }],
+				}],
+			},
+		} as never);
+		expect(ctx.opened.plan.revision).toBe(revision);
+		lookup.resolve();
+		expect(await started).toMatchObject({ status: "refused", code: "open-decisions" });
+		expect(ctx.opened.plan.builds).toHaveLength(0);
+	});
+
 	it("reads a caller's mayQueue inside the plan's lock, so access lost while the record waits is seen", async () => {
 		let lookup = Promise.withResolvers<void>();
 		let ctx = await setupBuildFixture({ lookup: lookup.promise });
