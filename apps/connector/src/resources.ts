@@ -486,7 +486,7 @@ export function sharesWords(
 	}
 	let floor = Math.min(PLANNER_FLOOR_BYTES / MIB, Math.floor(limitMib / 4));
 	if (platform === "win32") {
-		return ` Each launch has its own share of it: a Planner keeps at least ${
+		return ` Each launch has its own share of it: builds leave room for a Planner's floor of ${
 			gib(floor)
 		}, and a build is stopped first if memory runs out.`;
 	}

@@ -255,7 +255,7 @@ test("status says how many builds the running connector runs at once, and whethe
 		"              Each launch has its own share of the machine's memory: a Planner's is reclaimed last, and a build is stopped first if it runs out, unless the build lowers its own out-of-memory score",
 	);
 	expect(formatStatus(shared, Date.now(), "win32")).toContain(
-		"              Each launch has its own share of the machine's memory: a Planner keeps a floor, and a build is stopped first if it runs out",
+		"              Each launch has its own share of the machine's memory: builds leave room for a Planner's floor, and a build is stopped first if it runs out",
 	);
 	await writeFile(
 		join(directory, `${lock}.builds.json`),

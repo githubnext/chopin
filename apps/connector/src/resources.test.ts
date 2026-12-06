@@ -969,7 +969,7 @@ describe("each launch's own share of the pool, on Linux", () => {
 		);
 		// On Windows the session helper's job limits keep the floor, which no launch can change.
 		expect(sharesWords({ own: true }, 28_672, "win32")).toBe(
-			" Each launch has its own share of it: a Planner keeps at least 4 GiB, and a build is stopped first if memory runs out.",
+			" Each launch has its own share of it: builds leave room for a Planner's floor of 4 GiB, and a build is stopped first if memory runs out.",
 		);
 	});
 
