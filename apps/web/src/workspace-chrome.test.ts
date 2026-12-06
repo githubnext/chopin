@@ -92,6 +92,8 @@ test("the paused notice says why editing stopped, to keep the tab open, that it 
 test("the paste refusal says why and what to do", () => {
 	let markup = renderToStaticMarkup(createElement(PasteTooLargeNotice));
 	expect(markup).toContain("Can&#x27;t paste");
-	expect(PASTE_TOO_LARGE).toBe("That's more than one edit can save. Paste it in smaller parts.");
+	expect(PASTE_TOO_LARGE).toBe(
+		"That's too large to add at once (over 512 KiB). Add it in smaller parts.",
+	);
 	expect(markup).toContain(PASTE_TOO_LARGE.replace("'", "&#x27;"));
 });
