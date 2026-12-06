@@ -208,6 +208,17 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
+	"connect --install-service keeps the pool image's helper for its service, which pins each build there too",
+	async () => {
+		await using machine = await setup(systemd);
+		await machine.run("--image-helper", "/run/pool/images.sock");
+		let config = await readConfig(machine.directory);
+		expect(config.service?.settings?.imageHelper).toBe("/run/pool/images.sock");
+	},
+	20_000,
+);
+
+test.skipIf(process.platform === "win32")(
 	"connect --install-service ends with install's refusals, and keeps what connect saved",
 	async () => {
 		await using machine = await setup(line =>

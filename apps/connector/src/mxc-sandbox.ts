@@ -502,7 +502,8 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 					throw error;
 				}
 				child = started;
-				started.once("spawn", () => {
+				// A pinned build's shell starts its workload only once the helper pinned it (`pinned`).
+				started.once(share?.pin ? "pinned" : "spawn", () => {
 					admission.booted();
 					started.emit("workload");
 				});
@@ -589,9 +590,9 @@ export function startLxcExec(
  * out-of-memory score (`LaunchShare.pin`). Its shell runs with no_new_privs and no capabilities, as
  * the helper requires, joins its share, says so on its fourth file descriptor, and waits there. The
  * shell's start time is read while the shell waits, so its pid can't have been reused, and the
- * helper pins it: then the shell goes on, its score 1000 for good. A pin refused, or a shell that
- * ended meanwhile, closes that descriptor, so the shell starts nothing (exit 125), and the launch
- * hears why as an `error`.
+ * helper pins it: then the shell goes on, its score 1000 for good, and the child emits `pinned`. A
+ * pin refused, or a shell that ended meanwhile, closes that descriptor, so the shell starts nothing
+ * (exit 125), and the launch hears why as an `error`.
  */
 function startPinned(
 	program: string,
@@ -632,6 +633,7 @@ function startPinned(
 			pin(pid, startTime).then(
 				() => {
 					gate.end("go\n");
+					child.emit("pinned");
 				},
 				error => {
 					gate.destroy();

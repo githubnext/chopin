@@ -668,6 +668,12 @@ export async function connect(
 			? await savedCommand(plannerCommand, process.cwd())
 			: plannerCommand,
 	};
+	/**
+	 * The pool image's helper, where the image has one: `--image-helper`, or CHOPIN_IMAGE_HELPER; the
+	 * service's, what its install saved, or else CHOPIN_IMAGE_HELPER.
+	 */
+	let helperPath = (service ? saved?.imageHelper : parsed.options.get("image-helper"))
+		?? process.env.CHOPIN_IMAGE_HELPER;
 	/** What `init` staged, kept with the settings it was staged for. */
 	let preparedRecord = staged;
 	let save = () =>
@@ -685,6 +691,7 @@ export async function connect(
 				pool: true as const,
 				...(capabilities.length ? { capabilities } : {}),
 				...(attest === undefined ? {} : { attest }),
+				...(helperPath === undefined ? {} : { imageHelper: helperPath }),
 				...(preparedRecord ? { prepared: preparedRecord } : {}),
 			};
 		});
@@ -706,8 +713,6 @@ export async function connect(
 	 * refused is said once.
 	 */
 	let told = new Set<string>();
-	/** The pool image's helper, where the image has one: `--image-helper`, or CHOPIN_IMAGE_HELPER. */
-	let helperPath = parsed.options.get("image-helper") ?? process.env.CHOPIN_IMAGE_HELPER;
 	let sandbox: Sandbox;
 	let pool: ResourcePool;
 	/** What more there is to say of why nothing holds the machine's agents together, if anything. */
