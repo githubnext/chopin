@@ -68,6 +68,21 @@ describe("Planner attachment status", () => {
 		expect(server.attachments.status(channel.id)).toEqual({ state: "none" });
 	});
 
+	it("says a Planner takes a turn only while its link is attached and confirmed, nothing holds its turns, and the same link is still attached once that is answered", async () => {
+		let { server, channel } = await observed();
+		expect(await server.attachments.turnReady(channel.id, async () => false)).toBe("unattached");
+		let client = await attach(server.url, channel.id, scriptedPlanner().handlers);
+		expect(await server.attachments.turnReady(channel.id, async () => false)).toBe("ready");
+		expect(await server.attachments.turnReady(channel.id, async () => true)).toBe("held");
+		// Its link closes while whatever might hold its turns is asked, which then says nothing does.
+		let ready = await server.attachments.turnReady(channel.id, async () => {
+			await client.detach();
+			await until(() => !server.attachments.attached(channel.id));
+			return false;
+		});
+		expect(ready).toBe("unattached");
+	});
+
 	it("reports a reattach within the grace period as attached again", async () => {
 		let { server, channel, changes } = await observed();
 		let first = await attach(server.url, channel.id, scriptedPlanner().handlers);

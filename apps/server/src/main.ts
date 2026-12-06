@@ -1053,14 +1053,15 @@ function conversation(
 		turnOutput: () => buildHoldService?.heard(room.id),
 		plannerNotAttached: plannerAttachments
 			? async () => {
-				if (await plannerAttachments!.confirmed(room.id)) {
-					// On a runner that closes (its life is up, or its OS changed), it takes no new turn: the
-					// next starts on a fresh pool machine.
-					let askedBy = cause !== undefined && mayLease(cause) ? person?.userId : undefined;
-					return await experiments?.runnerTurnHeld(room.id, askedBy)
-						? refusal("runner-moving")
-						: undefined;
-				}
+				// On a runner that closes (its life is up, or its OS changed), it takes no new turn: the
+				// next starts on a fresh pool machine.
+				let askedBy = cause !== undefined && mayLease(cause) ? person?.userId : undefined;
+				let ready = await plannerAttachments!.turnReady(
+					room.id,
+					async () => !!await experiments?.runnerTurnHeld(room.id, askedBy),
+				);
+				if (ready === "ready") return undefined;
+				if (ready === "held") return refusal("runner-moving");
 				let channel = await storage.channels.get(room.id);
 				let path = channel
 					? await documentUrl(channel, storage.channels)
@@ -1754,8 +1755,10 @@ async function plannerNotAttached(
 }
 
 async function plannerReady(channelId: string): Promise<boolean> {
-	return !!await plannerAttachments?.confirmed(channelId)
-		&& !await experiments?.runnerTurnHeld(channelId);
+	return await plannerAttachments?.turnReady(
+		channelId,
+		async () => !!await experiments?.runnerTurnHeld(channelId),
+	) === "ready";
 }
 
 type RequestStarted = (channelId: string, at: Date) => void;
