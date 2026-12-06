@@ -13,7 +13,7 @@ Four roles participate in a build lifecycle:
 
 ## Drafting tasks and starting a build
 
-Clicking **Build plan** in a top-level document's header drafts tasks whenever no tasks exist for the active revision (or the last build returned for changes), then queues the build automatically. If the Planner is asleep, clicking **Build plan** requests a runner. Chopin drafts the tasks if the Planner attaches within 30 seconds of a machine starting it. Otherwise, including while the request waits in line for a machine, nothing is drafted: **Build plan** reads **Build stopped**, says where the session stands, and offers **Retry** for once the session runs. Opening the **Build** tab alone never requests a runner, drafts tasks, or starts a build. Child documents don't support builds.
+Clicking **Build plan** in a top-level document's header drafts tasks whenever no tasks exist for the active revision (or the last build returned for changes), then queues the build automatically. If the Planner is asleep, clicking **Build plan** requests a runner. While a runner is on its way, Chopin waits up to 30 seconds for the Planner to attach and drafts the tasks if it does. If it doesn't attach in that time, or no runner is on its way, nothing is drafted: **Build plan** reads **Build stopped**, says where the session stands, and offers **Retry** for once the session runs. Opening the **Build** tab alone never requests a runner, drafts tasks, or starts a build. Child documents don't support builds.
 
 Task drafting and build queueing behave as follows:
 
