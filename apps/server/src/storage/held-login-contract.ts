@@ -105,7 +105,8 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 			let storage = await openedStorage(factory);
 			try {
 				let lease = await testLease(storage);
-				let sessionId = await login(storage, await person(storage));
+				let userId = await person(storage);
+				let sessionId = await login(storage, userId);
 				let work = id("planner");
 				// With the AI launch its session held as it started.
 				let turn = { ...turnOf(), launch: id("launch") };
@@ -128,6 +129,9 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 				});
 				expect((await storage.sessions.sealed(LATER)).find(value => value.id === sessionId))
 					.toMatchObject({ signedOutAt: LATER, rests });
+				// Among the person's logins whose tokens GitHub may be asked about, too.
+				expect((await storage.sessions.sealedOf(userId, LATER, 3)).map(value => value.id))
+					.toEqual([sessionId]);
 				// Held: no new turn rests on it, not even the same session's next one.
 				expect(
 					await storage.sessions.rest(sessionId, id("planner"), turnOf(), LATER, lease),
