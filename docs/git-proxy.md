@@ -13,7 +13,7 @@ For each request, the proxy does the following:
 1. Matches the request exactly: `GET …/info/refs?service=git-upload-pack`, or `POST …/git-upload-pack` with the content type `application/x-git-upload-pack-request`. The repository path may end with nothing, `.git`, or `/`. Any other path is an unknown repository path.
 2. Reads the launch's git token from the `Authorization` header, as a bearer token or as the password of Basic credentials, and verifies its signature with the git audience's public keys.
 3. Asks Chopin's server whether the token's launch is still live: its Planner or run, its machine and the machine's token, its document, the person it acts for, and that person's push access to the repository. The server answers from its own records on every request, and names the launch's repository by its GitHub node ID.
-4. Gets a read-only installation token for that repository, minted for the repository's GitHub ID and kept for that person until 5 minutes before it expires. Once GitHub mints a token, Chopin's server reads the launch's records again. It revokes the token and refuses the request if they show that the launch, its machine, or its person ended, or if the same server process ended one of them after it first checked the launch.
+4. Gets a read-only installation token for that repository from Chopin's signer, the one part of Chopin that mints installation tokens for launches. The signer mints it for the repository's GitHub ID, and refuses a token whose answer from GitHub isn't exactly the one asked for. The proxy keeps it for that person until 5 minutes before it expires. Once GitHub mints a token, Chopin's server reads the launch's records again. It revokes the token, has the signer forget it, and refuses the request if they show that the launch, its machine, or its person ended, or if the same server process ended one of them after it first checked the launch.
 5. Asks Chopin's server the same question again, right before it asks GitHub, so neither a kept token nor a slow request body stands in for the answer.
 6. Fetches from GitHub at the name GitHub gives that node ID now. The request carries only `Git-Protocol`, `User-Agent`, `Accept`, and the body's content type. It never carries the client's `Authorization` header, and the proxy never follows a redirect.
 7. Streams GitHub's answer to the client. It holds only a few chunks at a time, and reads from GitHub only as fast as the client reads from it.
@@ -28,7 +28,7 @@ The proxy holds the git audience's public keys and the installation tokens it fe
 
 ## Before you begin
 
-- Chopin's server runs with the GitHub App's private key (`GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY_FILE` or `GITHUB_APP_PRIVATE_KEY`), which mints the proxy's installation tokens.
+- Chopin's server runs with the GitHub App's key (`GITHUB_APP_ID` and one of `GITHUB_APP_KEY_VAULT_KEY`, `GITHUB_APP_PRIVATE_KEY_FILE` or `GITHUB_APP_PRIVATE_KEY`), with which its signer mints the proxy's installation tokens.
 - Your reverse proxy can send `/git/` paths to a different upstream from the rest of `APP_ORIGIN`.
 - `openssl` is installed, or you have another way to generate 32 random bytes.
 

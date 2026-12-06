@@ -9,7 +9,9 @@ import { MachineError, sameToken } from "../auth/machines";
 import type { McpTokens } from "./mcp-token";
 import type { Machines } from "../auth/machines";
 import type { AccessContext, AccessDecision, AccessRefusal } from "../git-proxy/access";
+import { SignerRefusal } from "../github/app-signer";
 import type { AppPermissions, GitHubApp } from "../github/app";
+import type { AppSigner } from "../github/app-signer";
 import type {
 	InstallationPermissions,
 	InstallationToken,
@@ -203,27 +205,27 @@ export type AppInstallationTokenDeps = {
 	access(gitToken: string): Promise<AccessDecision>;
 	/** The one gate every credential a machine is handed, and every use of a live one, passes. */
 	machineMay: MachineMay;
-	/** The App acting as itself; without it no installation token can be minted. */
+	/** The App acting as itself: its installation, and giving back a token handed to no one. */
 	app?: GitHubApp;
+	/** What mints every installation token that a launch is handed or used for: the signer alone. */
+	signer?: Pick<AppSigner, "mint" | "forget">;
 	/**
 	 * The ends of launches, machines and people this process hears, watched while a token is minted
 	 * (`IssuedTokens.watch`).
 	 */
 	ends?: Pick<IssuedTokens, "watch">;
-	/** Runs one read of `owner/name` with the server's own read-only token for it. */
-	read<T>(owner: string, name: string, operation: (token: string) => Promise<T>): Promise<
-		T | undefined
-	>;
 	log?: (line: string) => void;
 	now(): number;
 };
 
 /**
- * Installation tokens minted with this server's App key for exactly the repository of a live git
- * token's launch: `gitAccess` decides the launch and the person's push access first, and GitHub
- * mints for the repository's numeric ID, found from its stored node ID, never for a name. A token
- * GitHub minted for anything more, or one whose launch ended while it was minted, is revoked at once:
- * an end stored before the last check, or one this process heard at any point after the first.
+ * Installation tokens for exactly the repository of a live git token's launch, minted by the signer
+ * as a `git` launch's: `gitAccess` decides the launch and the person's push access first, and the
+ * signer mints for the repository's numeric ID, found from its stored node ID, never for a name,
+ * within the `git` ceiling, and gives back any token whose answer isn't exactly the one asked for. A
+ * token whose launch ended while it was minted is revoked at once, and the signer forgets it so no
+ * other launch is handed it: an end stored before the last check, or one this process heard at any
+ * point after the first.
  */
 export class AppInstallationTokens implements InstallationTokens {
 	#deps: AppInstallationTokenDeps;
@@ -273,7 +275,8 @@ export class AppInstallationTokens implements InstallationTokens {
 			);
 		}
 		let app = this.#deps.app;
-		if (!app?.repositoryByNodeId || !app.tokenForRepositoryId) {
+		let signer = this.#deps.signer;
+		if (!app || !signer) {
 			throw new MintRefusal(
 				403,
 				"no-grant",
@@ -295,14 +298,6 @@ export class AppInstallationTokens implements InstallationTokens {
 				`Chopin's GitHub App lacks what this needs on ${repository}.`,
 			);
 		}
-		let found = await this.#deps.read(owner, name, token => app.repositoryByNodeId!(token, id));
-		if (!found) {
-			throw new MintRefusal(
-				403,
-				"repository-forbidden",
-				`GitHub no longer shows ${repository} to Chopin's GitHub App.`,
-			);
-		}
 		// Asked again right before GitHub mints, as every launch's token is.
 		if (
 			!await this.#deps.machineMay(
@@ -318,11 +313,19 @@ export class AppInstallationTokens implements InstallationTokens {
 				"Chopin no longer runs the launch this git token is for.",
 			);
 		}
-		let minted = await app.tokenForRepositoryId(
-			installation.id,
-			found.databaseId,
+		let minted = await signer.mint(
+			{ kind: "git", repository: { id, owner, name } },
 			request.permissions as AppPermissions,
-		);
+		).catch((error: unknown) => {
+			if (!(error instanceof SignerRefusal)) throw error;
+			throw error.reason === "repository-not-found"
+				? new MintRefusal(
+					403,
+					"repository-forbidden",
+					`GitHub no longer shows ${repository} to Chopin's GitHub App.`,
+				)
+				: new MintRefusal(403, "app-cannot-push", error.message);
+		});
 		// The launch, its machine, its person and their push access, asked again now GitHub has
 		// minted: one that ended meanwhile gets nothing, and the token is revoked at once. These checks
 		// read storage; an end this process heard during them, or at any point since the first, is
@@ -336,6 +339,8 @@ export class AppInstallationTokens implements InstallationTokens {
 				context.userId,
 			).catch(() => false);
 		if (!stillMay || watch?.ended()) {
+			// The signer shares a `git` token between launches: forgotten first, so none is handed it.
+			signer.forget(id);
 			await app.revoke(minted.token).catch(() => {});
 			let refusal = after && !after.ok ? after.refusal : undefined;
 			throw new MintRefusal(
@@ -348,7 +353,7 @@ export class AppInstallationTokens implements InstallationTokens {
 		let launch = context.launch.kind === "run" ? `run ${context.launch.runId}` : "planner";
 		(this.#deps.log ?? console.info)(
 			`chopin: GitHub App token (git ${level}) for ${launch} on machine ${context.machineId} in `
-				+ `${found.fullName} (repository ${id}), document ${context.documentId}, for user `
+				+ `${repository} (repository ${id}), document ${context.documentId}, for user `
 				+ `${context.userId}, expires in `
 				+ `${Math.round((minted.expiresAt - this.#deps.now()) / 60_000)} min`,
 		);
