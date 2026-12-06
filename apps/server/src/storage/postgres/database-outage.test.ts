@@ -201,6 +201,16 @@ if (database) {
 					let failure = await storage.health().then(() => undefined, (err: unknown) => err);
 					expect(failure).toBeInstanceOf(StorageUnreachable);
 					expect(performance.now() - started).toBeLessThan(12_000);
+
+					// The start asks again: neither try leaves a session waiting on the database behind it.
+					let again = await storage.health().then(() => undefined, (err: unknown) => err);
+					expect(again).toBeInstanceOf(StorageUnreachable);
+					await Bun.sleep(2_500);
+					let [waiting] = await sql<{ count: number }[]>`
+						SELECT count(*)::int AS count FROM pg_stat_activity
+						WHERE datname = current_database() AND wait_event_type = 'Lock'
+					`;
+					expect(waiting!.count).toBe(0);
 				} finally {
 					release.resolve();
 					await held.catch(() => {});
@@ -208,7 +218,7 @@ if (database) {
 					await storage.close().catch(() => {});
 				}
 			},
-			20_000,
+			40_000,
 		);
 
 		it(

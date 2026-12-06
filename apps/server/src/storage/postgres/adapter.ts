@@ -1535,16 +1535,20 @@ export class PostgresStorage implements StorageAdapter {
 					clearTimeout(timer);
 				}
 			};
-			// First on a connection of its own that gives up after 3 s to connect, not the pool's 10 s: a
-			// start that waits for the database asks again sooner.
+			// On a connection of its own, not the pool's, that gives up after 3 s to connect rather than 10 s:
+			// a start that waits for the database asks again sooner, and a check given up on leaves nothing
+			// behind on the pool. The database ends each of its statements after a little longer, so one that
+			// waits on a lock doesn't outlive the check either; the client's limit comes first, so the start
+			// always hears that it can't reach the database.
 			let probe = new SQL(this.#url, { connectionTimeout: 3, idleTimeout: 1, max: 1 });
 			try {
-				await answered(probe`SELECT 1`);
+				await answered(
+					probe`SELECT set_config('statement_timeout', ${String(HEALTH_ANSWER_MS + 1_000)}, false)`,
+				);
+				await answered(verifyMigrations(probe));
 			} finally {
 				await probe.close(FORCE_CLOSE).catch(() => {});
 			}
-			await answered(this.#sql`SELECT 1`);
-			await answered(verifyMigrations(this.#sql));
 		});
 	}
 
