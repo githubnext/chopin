@@ -6,11 +6,17 @@
 # the grant away is checked: a rule, address or forwarding setting that can't be shown gone counts as still there.
 # The fence goes only once the device is shown gone and no grant is left.
 #
+# The VMMs, which run as an unprivileged user, own the device, so they open it with no capability; and that user's own
+# sockets reach no network, in IPv4 or IPv6, from before the first VMM starts until no process of the user is left (the
+# owner fence). The guest's traffic isn't theirs: it arrives on the device and is forwarded, as the fence and the grant
+# say, so the owner fence leaves the activation alone.
+#
 # The caller sets, before calling: tap (the device's name), egress (the interface toward Azure's KMS), host_ip and guest_ip (the
-# activation's /30 between this machine and the guest), kms_addresses, and ipv6 (1 when this machine has IPv6).
+# activation's /30 between this machine and the guest), kms_addresses, ipv6 (1 when this machine has IPv6), and vmm_uid
+# (the VMMs' user).
 # Each function prints what went wrong on stderr and returns non-zero; the caller decides whether that fails the run.
 
-fenced="" granted="" forwarding=""
+fenced="" granted="" forwarding="" owner_fenced=""
 
 fence_deny_rules() { printf '%s\n' "INPUT -i $tap -j DROP" "FORWARD -i $tap -j DROP"; }
 fence_grant_rules() {
@@ -18,10 +24,11 @@ fence_grant_rules() {
     "FORWARD -i $tap -o $egress -s $guest_ip -d $(IFS=,; echo "${kms_addresses[*]}") -p tcp --dport 1688 -j ACCEPT"
 }
 fence_grant_nat() { echo "POSTROUTING -o $egress -s $guest_ip -p tcp --dport 1688 -j MASQUERADE"; }
+owner_fence_rule() { echo "OUTPUT -m owner --uid-owner $vmm_uid -j DROP"; }
 
 # Makes the device, turns IPv6 off on it, puts its deny rules in, and only then brings it up.
 fence_up() {
-  ip tuntap add "$tap" mode tap || return 1
+  ip tuntap add "$tap" mode tap user "$vmm_uid" || return 1
   fenced=1
   if [[ -n "$ipv6" ]]; then sysctl -qw "net.ipv6.conf.$tap.disable_ipv6=1" || return 1; fi
   local rule
@@ -118,4 +125,34 @@ fence_down() {
     if [[ -n "$ipv6" ]]; then while ip6tables -w -D "${rule[@]}" 2>/dev/null; do :; done; fi
   done < <(fence_deny_rules)
   fenced=""
+}
+
+# Drops every packet a process of the VMMs' user sends, in IPv4 and IPv6, and checks the rules are in place.
+owner_fence_up() {
+  local rule
+  read -ra rule < <(owner_fence_rule)
+  owner_fenced=1
+  iptables -w -I "${rule[@]}" && iptables -w -C "${rule[@]}" || return 1
+  if [[ -n "$ipv6" ]]; then ip6tables -w -I "${rule[@]}" && ip6tables -w -C "${rule[@]}" || return 1; fi
+}
+
+# Removes the owner fence, only once a listing of this machine's processes that worked shows none of the VMMs' user,
+# and checks it is gone from rule listings that worked and were read; otherwise it stays, and the message says why.
+owner_fence_down() {
+  [[ -n "$owner_fenced" ]] || return 0
+  local rule listing found family running=0
+  pgrep -u "$vmm_uid" >/dev/null || running=$?
+  if (( running != 1 )); then
+    echo "convert-guest: processes of user $vmm_uid may still be running, so the rule that keeps them off the network stays: $(owner_fence_rule)." >&2
+    return 1
+  fi
+  read -ra rule < <(owner_fence_rule)
+  for family in iptables ${ipv6:+ip6tables}; do
+    while "$family" -w -D "${rule[@]}" 2>/dev/null; do :; done
+    listing="$("$family" -w -S OUTPUT)" || { echo "convert-guest: couldn't list $family's OUTPUT rules to check the VMMs' user's rule is gone." >&2; return 1; }
+    found=0
+    grep -qxF -- "-A $(owner_fence_rule)" <<<"$listing" || found=$?
+    (( found == 1 )) || { echo "convert-guest: $family's rule that keeps user $vmm_uid off the network couldn't be shown removed: $(owner_fence_rule)." >&2; return 1; }
+  done
+  owner_fenced=""
 }
