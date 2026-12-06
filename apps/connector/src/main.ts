@@ -83,6 +83,7 @@ import {
 	sandboxLabel,
 } from "@chopin/protocol/connector";
 import {
+	capRefusal,
 	hostSize,
 	keepLimits,
 	machineCap,
@@ -745,6 +746,14 @@ export async function connect(
 			},
 			failed: capFailed,
 		});
+		// As a pool machine's service, it holds every agent to the machine's limits, or takes no work.
+		let refused = capRefusal({
+			platform: process.platform,
+			service,
+			uncapped: pool.applied().uncapped,
+			detail: uncapped,
+		});
+		if (refused) throw new MachineUnsupported(refused);
 		sandbox = await (injected.openSandbox ?? openMachineSandbox)({
 			directory,
 			server: url,
