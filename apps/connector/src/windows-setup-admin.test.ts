@@ -62,12 +62,17 @@ const hns = run
 const installed = run
 	&& powershell("[bool](Get-Service -Name ChopinSessionHelper -ErrorAction SilentlyContinue)")
 		=== "True";
-if (run && !hns) {
+/**
+ * On CI nothing is skipped: a runner without the service, or with a helper already, fails these
+ * tests, so a change of runner image can't quietly drop them.
+ */
+const ci = !!process.env.GITHUB_ACTIONS;
+if (run && !hns && !ci) {
 	console.warn(
 		"Skipped: setup stopping where the network check fails. This Windows has no Host Networking Service yet: run these tests (or `chopin windows setup`) once, restart Windows, and run them again.",
 	);
 }
-if (run && installed) {
+if (run && installed && !ci) {
 	console.warn(
 		"Skipped: setup installing the session helper. It is installed here already, from an earlier run: run these tests on a Windows without it.",
 	);
@@ -247,7 +252,7 @@ ConvertTo-Json -Compress -Depth 5 -InputObject @{ scripts = @($found); aliases =
 	120_000,
 );
 
-test.skipIf(!run || installed)(
+test.skipIf(!run || (installed && !ci))(
 	"setup installs the helper from bytes it checked in Program Files, and it serves its owner",
 	async () => {
 		let { code, result, said } = elevated({
@@ -762,7 +767,7 @@ test.skipIf(!run)(
 	600_000,
 );
 
-test.skipIf(!run || !hns)(
+test.skipIf(!run || (!hns && !ci))(
 	"a machine where Windows makes a launch no network of its own stops setup there, in Windows' words",
 	() => {
 		// A helper whose probe fails as one does where the Host Networking Service can't make a namespace.
