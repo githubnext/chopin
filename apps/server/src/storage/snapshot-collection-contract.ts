@@ -530,6 +530,11 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 					}));
 				expect((await stateOf(late))?.head).toBeUndefined();
 				expect((await storage.machines.get(three))?.spentAt).toBeInstanceOf(Date);
+				// A machine that held a runner lease is never a copier, though it is unspent; one that
+				// held none is.
+				let ran = await leasedRunner(storage, lease, userId, channelId);
+				expect(await copy(late, ran.machine.id)).toBe("busy");
+				expect(await copy(late, await copier())).toBe("leased");
 				// The saved point's signer revoked: a copy leased before records nothing, and no copier
 				// takes the fork again.
 				let revoked = await document();

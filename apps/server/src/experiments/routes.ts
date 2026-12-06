@@ -111,7 +111,7 @@ import {
 	allowedPoolVm,
 	AttestationRefused,
 	attestedMachine,
-	inScaleSet,
+	scaleSetId,
 	tenantKeys as remoteTenantKeys,
 	virtualMachine,
 	windowsPoolVm,
@@ -5118,6 +5118,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			createdAt: z.iso.datetime({ offset: true }).refine(value =>
 				value.endsWith("Z") || value.endsWith("+00:00")
 			).optional(),
+			// The Flexible scale set Azure Resource Manager says the VM belongs to
+			// (`virtualMachineScaleSet.id`), which makes it a fork's copier where it is the copier set.
+			scaleSet: z.string().max(1024).refine(value => !!scaleSetId(value), {
+				params: {
+					needs:
+						"needs a scale set's resource ID: /subscriptions/SUBSCRIPTION/resourceGroups/GROUP/providers/Microsoft.Compute/virtualMachineScaleSets/NAME",
+				},
+			}).optional(),
 		});
 		for (let method of ["PUT", "DELETE"] as const) {
 			route(method, "/api/pool/attestations/mappings", async request => {
@@ -5167,8 +5175,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				}
 				// The token is checked again in the write itself, so a revocation that lands meanwhile
 				// leaves no mapping or fence behind.
+				let scaleSet = "scaleSet" in input.data && typeof input.data.scaleSet === "string"
+					? scaleSetId(input.data.scaleSet)
+					: undefined;
 				let changed = method === "PUT"
-					? await store.registerPoolVm(scaler, vm.resourceId, vmId, createdAt)
+					? await store.registerPoolVm(scaler, vm.resourceId, vmId, createdAt, scaleSet)
 					: await store.removePoolVm(scaler, vm.resourceId, vmId);
 				if (changed === "unauthorized") fail("authentication-required");
 				if (!changed) fail("attestation-in-use");
@@ -5484,6 +5495,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (machine.owner.kind === "pool") {
 			poolLabelsSaid(about.capabilities);
 			saysImage(machine, about.capabilities);
+			// A copier, by its VM's scale set as the scaler said it, takes no other work, whatever its
+			// labels say.
+			if (await isCopier(machine)) about = { ...about, copier: true };
 		}
 		// Work goes only to a connector that runs each agent in a sandbox of its own. An older one is
 		// told what its image needs, whatever it says of its agents, and one that says it can't is
@@ -8467,7 +8481,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		compatible(request, auth.config.origin, recommended);
 		let machine = await machineOf(request);
 		// A copier by the VM it paired as, never by a label it reports, at every claim and report.
-		if (machine.owner.kind !== "pool" || !machine.helperPublicKey || !isCopier(machine)) {
+		if (machine.owner.kind !== "pool" || !machine.helperPublicKey || !(await isCopier(machine))) {
 			fail("copier-required", "Only a pool machine of the copier set copies a fork's saved point.");
 		}
 		if (machine.spentAt) fail("run-unknown", "This copier has copied once already.");
@@ -10315,19 +10329,23 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/** Whether an unrevoked, unspent pool machine of the copier set says its engine forks. */
 	async function copierReady() {
-		return (await auth.storage.machines.pool()).some(machine =>
-			!machine.spentAt && isCopier(machine)
-			&& !!machine.capabilities?.includes(SNAPSHOT_FORK_CAPABILITY)
-		);
+		for (let machine of await auth.storage.machines.pool()) {
+			if (
+				!machine.spentAt && machine.capabilities?.includes(SNAPSHOT_FORK_CAPABILITY)
+				&& await isCopier(machine)
+			) return true;
+		}
+		return false;
 	}
 	/**
-	 * Whether `machine` is of the copier set (POOL_COPIER_SCALE_SET): the VM it paired as, by its VM's
-	 * attestation, is an instance of that scale set. Never by the `role:copier` label its connector
-	 * reports, which only keeps it from other work. None where no copier set is configured.
+	 * Whether `machine` is of the copier set (POOL_COPIER_SCALE_SET): the scale set the pool scaler
+	 * said, from Azure Resource Manager, the VM it paired as belongs to (`poolVmScaleSet`). Never by a
+	 * VM's name or the `role:copier` label its connector reports. None where no copier set is
+	 * configured.
 	 */
-	function isCopier(machine: Pick<StoredMachine, "resourceId">) {
+	async function isCopier(machine: Pick<StoredMachine, "id">) {
 		let set = auth.config.poolAttestation?.copierSet;
-		return !!set && inScaleSet(set, machine.resourceId);
+		return !!set && (await auth.storage.machines.poolVmScaleSet(machine.id)) === set;
 	}
 	/**
 	 * Whether a pool machine that can still take work, unrevoked and unspent, says its snapshot engine

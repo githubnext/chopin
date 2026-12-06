@@ -401,7 +401,12 @@ async function dispatchServer(
 		);
 		return response!;
 	}
-	async function pairedSnapshotMachine(label: string, publicKey: string, resourceId?: string) {
+	async function pairedSnapshotMachine(
+		label: string,
+		publicKey: string,
+		resourceId?: string,
+		scaleSet?: string,
+	) {
 		let vmId = crypto.randomUUID();
 		let resource = resourceId ?? `/test/machines/${vmId}`;
 		let now = new Date();
@@ -417,7 +422,7 @@ async function dispatchServer(
 			createdBy: channel.createdBy,
 			createdAt: now,
 		});
-		expect(await storage.machines.registerPoolVm(scaler, resource, vmId, now)).toBe(true);
+		expect(await storage.machines.registerPoolVm(scaler, resource, vmId, now, scaleSet)).toBe(true);
 		let paired = await machines.pairPool(label, resource, {
 			vmId,
 			challenge: {
@@ -497,13 +502,20 @@ async function dispatchServer(
 			headers?: Record<string, string>;
 			/** The VM it paired as, by its VM's attestation, where not a test name of its own. */
 			resourceId?: string;
+			/** The scale set the pool's scaler said that VM belongs to as it mapped it. */
+			scaleSet?: string;
 		} = {},
 	) {
 		let helper = snapshotImages && snapshotHelper && !connector.noSnapshotHelper
 			? snapshotTestKey()
 			: undefined;
 		let identity = helper
-			? await pairedSnapshotMachine(label, helper.publicKey, connector.resourceId)
+			? await pairedSnapshotMachine(
+				label,
+				helper.publicKey,
+				connector.resourceId,
+				connector.scaleSet,
+			)
 			: await machines.pairPool(label);
 		let { machine, token } = identity;
 		/** What Chopin answered the connection made last. */
@@ -4014,16 +4026,21 @@ describe("the pool", () => {
 				},
 			});
 		/**
-		 * A pool machine of the copier set: the VM it paired as, `resourceId`, an instance of it unless
-		 * said otherwise; and the labels its connector reports.
+		 * A pool machine the pool's scaler mapped as a VM of `scaleSet`, the copier set unless said
+		 * otherwise, named as a member of it is, and labelled a copier unless `labelled` is false.
 		 */
-		let copier = (label: string, resourceId = copierVm()) =>
+		let copier = (
+			label: string,
+			{ scaleSet = COPIER_SET as string | null, labelled = true } = {},
+		) =>
 			world.machine(label, {
 				headers: {
-					[CONNECTOR_CAPABILITIES_HEADER]:
-						`os:linux,arch:x64,size:8,image:test-image,${COPIER_ROLE},${SNAPSHOT_FORK_CAPABILITY}`,
+					[CONNECTOR_CAPABILITIES_HEADER]: `os:linux,arch:x64,size:8,image:test-image,${
+						labelled ? `${COPIER_ROLE},` : ""
+					}${SNAPSHOT_FORK_CAPABILITY}`,
 				},
-				resourceId,
+				resourceId: copierVm(),
+				...scaleSet ? { scaleSet } : {},
 			});
 		return { ...world, ...saved, signing, store, fork, forker, copier };
 	}
@@ -4082,27 +4099,42 @@ describe("the pool", () => {
 	/** The saved point a copier saves a fork's generation 1 as. */
 	const COPIED_SNAPSHOT = `snap-${"c".repeat(32)}`;
 
-	it("takes a copier only by the VM it paired as, in the copier set, never by the label it reports", async () => {
+	it("takes a copier only by its VM's scale set as the scaler said it, never by its name or label", async () => {
 		let world = await forkable({ snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(6)) });
 		let { runtime, channel, fork, send } = world;
 		let claim = (copier: { token: string }) =>
 			send("/api/connector/fork-copy", { bearer: copier.token, headers: CONNECTOR, body: {} });
-		// Labelled a copier, but not a VM of the set, or one of a set whose name merely begins with it.
-		let outside = await world.copier("outside", `/test/machines/${crypto.randomUUID()}`);
-		let nearMiss = await world.copier("near-miss", copierVm("copiers_x_ab12cd34"));
+		// Named as a copier set's member and labelled a copier, but a standalone VM, or one of another set.
+		let standalone = await world.copier("standalone", { scaleSet: null });
+		let otherSet = await world.copier("other-set", { scaleSet: `${COPIER_SET}-other` });
 		// Neither counts as the pool's copier, so a fork of sealed files isn't taken.
 		let refused = await runtime.forkRefusal(channel.id, 1, channel.repositoryId);
 		expect([refused?.status, (await refused?.json())?.error]).toEqual([409, "fork-unavailable"]);
-		let inside = await world.copier("inside");
+		let member = await world.copier("member");
 		expect(await runtime.forkRefusal(channel.id, 1, channel.repositoryId)).toBeUndefined();
 		expect(await runtime.startFork(fork, channel.id, 1, "U_member")).toBeUndefined();
-		for (let machine of [outside, nearMiss]) {
+		for (let machine of [standalone, otherSet]) {
 			let answer = await claim(machine);
 			expect([answer.status, (await answer.json()).error]).toEqual([409, "copier-required"]);
 		}
 		expect(await world.storage.machines.forkCopies(fork)).toEqual([]);
-		let taken = await claim(inside);
+		let taken = await claim(member);
 		expect([taken.status, typeof (await taken.json()).source.key.key]).toEqual([200, "string"]);
+	});
+
+	it("gives a copier no Planner, whatever its labels say", async () => {
+		let world = await forkable({ snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(6)) });
+		let { visit, fork, runtime, channel } = world;
+		// A member of the copier set that doesn't say it is a copier, and an ordinary machine.
+		let unlabelled = await world.copier("unlabelled", { labelled: false });
+		expect(await runtime.startFork(fork, channel.id, 1, "U_member")).toBeUndefined();
+		await visit(fork);
+		expect((await unlabelled.poll([])).planners ?? []).toEqual([]);
+		// The work it passed over goes to an ordinary machine.
+		let ordinary = await world.machine("ordinary", {
+			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8,image:test-image" },
+		});
+		expect((await ordinary.poll([])).planners?.length).toBeGreaterThan(0);
 	});
 
 	it("takes no fork of sealed files where no copier set is configured, and says so", async () => {

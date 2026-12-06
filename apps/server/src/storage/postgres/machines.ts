@@ -598,7 +598,13 @@ export class PostgresMachineStore implements MachineStore {
 		`;
 		return rows.length > 0;
 	}
-	registerPoolVm(scaler: Uint8Array, resourceId: string, vmId: string, createdAt?: Date) {
+	registerPoolVm(
+		scaler: Uint8Array,
+		resourceId: string,
+		vmId: string,
+		createdAt?: Date,
+		scaleSet?: string,
+	) {
 		return this.run("register an Azure VM for pairing", () =>
 			this.sql.begin(async transaction => {
 				if (!await this.#scalerLive(transaction, scaler)) return "unauthorized" as const;
@@ -616,9 +622,17 @@ export class PostgresMachineStore implements MachineStore {
 				`;
 				if (prohibited.length) return false;
 				await transaction`
-					INSERT INTO pool_vm_mappings (resource_id, vm_id) VALUES (${resourceId}, ${vmId}::uuid)
+					INSERT INTO pool_vm_mappings (resource_id, vm_id, scale_set)
+					VALUES (${resourceId}, ${vmId}::uuid, ${scaleSet ?? null})
 					ON CONFLICT DO NOTHING
 				`;
+				// Said again before it paired: the scale set as said now.
+				if (scaleSet !== undefined) {
+					await transaction`
+						UPDATE pool_vm_mappings SET scale_set = ${scaleSet}
+						WHERE resource_id = ${resourceId} AND vm_id = ${vmId}::uuid AND NOT consumed
+					`;
+				}
 				let ready = await transaction`
 					SELECT resource_id FROM pool_vm_mappings
 					WHERE resource_id = ${resourceId} AND vm_id = ${vmId}::uuid AND NOT consumed
@@ -632,6 +646,17 @@ export class PostgresMachineStore implements MachineStore {
 				`;
 				return true;
 			}));
+	}
+	poolVmScaleSet(machineId: string) {
+		return this.run("read a pool machine's scale set", async () => {
+			let [row] = await this.sql<{ scaleSet: string | null }[]>`
+				SELECT mapping.scale_set AS "scaleSet" FROM machines
+				JOIN pool_vm_mappings AS mapping
+					ON mapping.resource_id = machines.resource_id AND mapping.vm_id = machines.vm_id::uuid
+				WHERE machines.id = ${machineId} AND mapping.consumed
+			`;
+			return row?.scaleSet ?? undefined;
+		});
 	}
 	removePoolVm(scaler: Uint8Array, resourceId: string, vmId: string) {
 		return this.run("remove an Azure VM from pairing", () =>
@@ -2377,9 +2402,12 @@ export class PostgresMachineStore implements MachineStore {
 					if (!state?.fork || state.head || !state.sealed || state.chain !== found!.current) {
 						return "busy";
 					}
+					// Never leased as a runner or a builder: a copier runs nothing else, before or after.
 					let [machine] = await transaction<{ id: string }[]>`
 					SELECT id FROM machines WHERE id = ${copy.machineId} AND kind = 'pool'
 						AND revoked_at IS NULL AND spent_at IS NULL
+						AND leased_at IS NULL AND runner_key IS NULL
+						AND NOT EXISTS (SELECT 1 FROM builder_leases WHERE machine_id = machines.id)
 					FOR UPDATE
 				`;
 					if (!machine) return "busy";
