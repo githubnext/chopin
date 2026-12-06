@@ -17,6 +17,9 @@ export function leasePeekContract(name: string, factory: StorageFactory) {
 				let held = (await storage.leases.acquire(lease, "first", 60_000))!;
 				let peeked = (await storage.leases.peek(lease))!;
 				expect(peeked.free).toBe(false);
+				// What it has left is read on storage's clock, whatever the reader's says.
+				expect(peeked.leftMs).toBeGreaterThan(50_000);
+				expect(peeked.leftMs).toBeLessThanOrEqual(60_000);
 				expect(peeked.lease).toMatchObject({ name: lease, owner: "first", fencing: held.fencing });
 				expect(peeked.lease.expiresAt.getTime()).toBe(held.expiresAt.getTime());
 				// It neither renewed the lease nor made it available to anyone else.
@@ -37,6 +40,7 @@ export function leasePeekContract(name: string, factory: StorageFactory) {
 				expect(await storage.leases.release(first)).toBe(true);
 				let peeked = (await storage.leases.peek(released))!;
 				expect(peeked.free).toBe(true);
+				expect(peeked.leftMs).toBe(0);
 				expect(peeked.lease).toMatchObject({ owner: "first", fencing: first.fencing });
 				let second = (await storage.leases.acquire(released, "second", 60_000))!;
 				expect(second.fencing).toBe(first.fencing + 1);

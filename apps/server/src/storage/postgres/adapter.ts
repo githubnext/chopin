@@ -2776,14 +2776,16 @@ export class PostgresStorage implements StorageAdapter {
 
 	#peek(name: string): Promise<LeasePeek | undefined> {
 		return this.#run("read storage lease", async () => {
-			let [found] = await this.#sql<Array<LeaseRow & { free: boolean }>>`
-				SELECT ${this.#sql.unsafe(LEASE_COLUMNS)}, expires_at <= clock_timestamp() AS free
+			let [found] = await this.#sql<Array<LeaseRow & { free: boolean; leftMs: string }>>`
+				SELECT ${this.#sql.unsafe(LEASE_COLUMNS)}, expires_at <= clock_timestamp() AS free,
+					GREATEST(0, CEIL(EXTRACT(EPOCH FROM expires_at - clock_timestamp()) * 1000))::bigint
+						AS "leftMs"
 				FROM storage_leases
 				WHERE name = ${name}
 			`;
 			if (!found) return undefined;
-			let { free, ...row } = found;
-			return { lease: lease(row), free };
+			let { free, leftMs, ...row } = found;
+			return { lease: lease(row), free, leftMs: free ? 0 : Number(leftMs) };
 		});
 	}
 

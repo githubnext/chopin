@@ -134,7 +134,12 @@ import { GitHubReferences } from "./github/references";
 import { builders, named, pictures, present } from "./people";
 import { registerConnectorScript } from "./http/connector-script";
 import { cut } from "./handover/cut";
-import { acquireWhenFree } from "./handover/lease-wait";
+import {
+	acquireWhenFree,
+	leaseReadFailure,
+	outlastStoppedHolder,
+	writerRefusal,
+} from "./handover/lease-wait";
 import { abandonable, Requests } from "./handover/requests";
 import { finishTurns } from "./handover/turns";
 import { handedTurn, handedTurnChannels } from "./harness/remote/handed-turns";
@@ -330,6 +335,8 @@ const LEASE_SAFETY_MS = 5_000;
 const LEASE_RETRY_MS = 1_000;
 /** How often a process waiting for the writer lease reads it. */
 const LEASE_POLL_MS = 100;
+/** How long past a stopped server's lease's end a server started after it still waits for it. */
+const LEASE_GRACE_MS = 5_000;
 const SESSION_CLEANUP_MS = 5 * 60_000;
 /**
  * How often a process reads again which people it holds logins of GitHub refused, as another
@@ -5510,7 +5517,10 @@ try {
 				console.log(
 					`chopin: the writer lease is held until ${holder.expiresAt.toISOString()}; waiting for its release`,
 				),
-			failed: err => console.warn("chopin: could not read the writer lease; trying again -", err),
+			failed: err =>
+				console.warn(
+					`chopin: could not read the writer lease; trying again - ${leaseReadFailure(err)}`,
+				),
 		});
 		if (!acquired && draining) {
 			// A stop arrived in standby: its drain ends the process, with nothing here to undo.
@@ -5518,10 +5528,37 @@ try {
 			await new Promise<never>(() => {});
 		}
 	} else {
-		acquired = await storage.leases.acquire("chopin:writer", owner, LEASE_TTL_MS);
+		// A server that stopped without warning keeps the lease until it expires, as nothing renews
+		// it: one started by hand right after waits that out, and only a running writer refuses it.
+		acquired = await outlastStoppedHolder(storage.leases, {
+			name: "chopin:writer",
+			owner,
+			ttlMs: LEASE_TTL_MS,
+			pollMs: LEASE_POLL_MS,
+			graceMs: LEASE_GRACE_MS,
+			waiting: (left, holder) =>
+				console.log(
+					`chopin: waiting up to ${
+						Math.ceil(left / 1000)
+					}s for the previous server's writer lease to expire (held until ${holder.expiresAt.toISOString()}); `
+						+ `if a running server still renews it, this one exits ${
+							LEASE_GRACE_MS / 1000
+						} seconds after that`,
+				),
+			failed: err =>
+				console.warn(
+					`chopin: could not read the writer lease; trying again - ${leaseReadFailure(err)}`,
+				),
+		}).catch(err => {
+			console.warn(`chopin: could not read the writer lease - ${leaseReadFailure(err)}`);
+			return undefined;
+		});
 	}
 	if (warming) clearTimeout(warming);
-	if (!acquired) throw new Error("another Chopin instance owns the database");
+	if (!acquired) {
+		let found = await storage.leases.peek("chopin:writer").catch(() => undefined);
+		throw new Error(writerRefusal(found, LEASE_TTL_MS));
+	}
 	acquiredAt = performance.now();
 	readiness.acquired();
 	writerLease.hold(acquired);

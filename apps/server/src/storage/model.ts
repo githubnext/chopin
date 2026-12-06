@@ -1516,9 +1516,10 @@ export type Lease = {
 
 /**
  * A lease as a plain read finds it, without taking it or queueing behind its holder. `free` is
- * judged on the storage's own clock: the lease was released or its time ran out.
+ * judged on the storage's own clock: the lease was released or its time ran out. `leftMs` is how
+ * long it has left on that clock, 0 once free, whatever the reader's clock says.
  */
-export type LeasePeek = { lease: Lease; free: boolean };
+export type LeasePeek = { lease: Lease; free: boolean; leftMs: number };
 
 /**
  * A question a remote Planner's client still waits on, as a restart keeps it: the kind of request

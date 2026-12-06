@@ -367,13 +367,24 @@ if (database) {
 			);
 		}, 40_000);
 
-		it("without HANDOVER=wait a second process still exits 1 while the lease is held", async () => {
-			await migrate();
-			spawn(9170);
-			await until("the holder to be ready", async () => (await health(9170, "ready"))?.[0] === 200);
-			let second = spawn(9171);
-			expect(await second.child.exited).toBe(1);
-			expect(second.output()).toContain("another Chopin instance owns the database");
-		}, 40_000);
+		it(
+			"without HANDOVER=wait a second process still exits 1 while a running holder keeps the lease",
+			async () => {
+				await migrate();
+				spawn(9170);
+				await until(
+					"the holder to be ready",
+					async () => (await health(9170, "ready"))?.[0] === 200,
+				);
+				// It waits out the time the lease had left, as for a holder that stopped, and finds it renewed.
+				let second = spawn(9171);
+				expect(await second.child.exited).toBe(1);
+				expect(second.output()).toContain("for the previous server's writer lease to expire");
+				expect(second.output()).toContain(
+					"another Chopin instance is running and still renews the database's writer lease",
+				);
+			},
+			60_000,
+		);
 	});
 }
