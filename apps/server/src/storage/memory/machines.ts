@@ -558,7 +558,9 @@ export class MemoryMachineStore implements MachineStore {
 			signerRevoked,
 			// This storage's clock is its one process's, as `credentialLive` reads it.
 			...(access?.credential
-				? { credentialLeftMs: access.credential.expiresAt.getTime() - Date.now() }
+				? {
+					credentialEnds: performance.now() + access.credential.expiresAt.getTime() - Date.now(),
+				}
 				: {}),
 		});
 		if (next.state) this.#snapshotState.set(document, structuredClone(next.state));

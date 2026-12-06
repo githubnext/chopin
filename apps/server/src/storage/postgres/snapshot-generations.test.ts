@@ -129,7 +129,8 @@ test.skipIf(!url)(
 				),
 			).toBe(false);
 			expect((await two.machines.get(runner.id))?.plannerUnsaved).toEqual(aFile);
-			// Asked with its Planner's credential, a change reads the time it has left on storage's clock.
+			// Asked with its Planner's credential, a change reads when it ends: the time storage's clock
+			// gives it left, counted on this process's monotonic clock from before storage was asked.
 			let digest = crypto.getRandomValues(new Uint8Array(32));
 			let credential = {
 				digest,
@@ -139,15 +140,16 @@ test.skipIf(!url)(
 				machineTokenHash: runner.tokenHash,
 			};
 			expect(await one.plannerCredentials.put(credential)).toBe(true);
-			let left = await one.machines.editSnapshots(
+			let before = performance.now();
+			let ends = await one.machines.editSnapshots(
 				lease,
 				channelId,
 				runner.id,
-				view => ({ result: view.credentialLeftMs }),
+				view => ({ result: view.credentialEnds }),
 				{ credential },
 			);
-			expect(left).toBeGreaterThan(9 * 60_000);
-			expect(left).toBeLessThanOrEqual(10 * 60_000);
+			expect(ends! - before).toBeGreaterThan(9 * 60_000);
+			expect(ends! - before).toBeLessThanOrEqual(10 * 60_000);
 			let [first, second] = await Promise.all([
 				save(one, 1, "1".repeat(64), "turn-1"),
 				save(two, 1, "2".repeat(64), "turn-1"),
