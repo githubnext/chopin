@@ -1058,6 +1058,25 @@ export function machineContract(name: string, factory: StorageFactory) {
 					),
 				).toBe(false);
 				expect((await storage.machines.get(hollow.machineId))?.builder).toBeUndefined();
+				// A record whose times are already past leases its machine all the same: its own times
+				// never decide the lease, which runs from storage's clock for the length it asks.
+				let late = builderOf((await helped()).id);
+				let past = new Date(at.getTime() - 3 * 60 * 60_000);
+				expect(
+					await storage.machines.leaseBuilder(
+						lease,
+						{ ...late, leasedAt: past, expiresAt: new Date(past.getTime() + 60 * 60_000) },
+						at,
+						tokens.get(late.machineId)!,
+					),
+				).toBe(true);
+				let lateWritten = (await storage.machines.builderLease(late.id))!;
+				expect(lateWritten.expiresAt.getTime() - lateWritten.leasedAt.getTime()).toBe(60 * 60_000);
+				expect(Math.abs(lateWritten.leasedAt.getTime() - Date.now())).toBeLessThan(60_000);
+				expect((await storage.machines.get(late.machineId))?.builder).toEqual({
+					id: late.id,
+					at: lateWritten.leasedAt,
+				});
 				expect(Math.abs(written.leasedAt.getTime() - Date.now())).toBeLessThan(60_000);
 				expect((await storage.machines.get(first.id))?.builder).toEqual({
 					id: built.id,
