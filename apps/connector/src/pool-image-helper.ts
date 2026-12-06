@@ -104,6 +104,43 @@ export async function askImageHelper(
 	signal: AbortSignal,
 	expiresAt = Infinity,
 ) {
+	let reply = await imageHelperReply(path, request, signal, expiresAt);
+	if (reply?.ok === false) {
+		if (request.op === "detach" && reply.code === "not-attached") {
+			throw helperError("The pool image is already detached.", "pool-image-not-attached");
+		}
+		if (reply.code === "paired") throw new PoolImageReplacement("paired");
+		if (reply.code === "imds-unavailable") {
+			throw helperError(
+				"The pool image helper couldn't reach Azure metadata. Check the VM's managed identity and the helper's service logs.",
+			);
+		}
+		if (reply.code === "caller-refused") {
+			throw helperError(
+				"The pool image helper refused this connector. Run the connector in the boot unit or service allowed by the helper.",
+			);
+		}
+		throw helperError(
+			`The pool image helper refused ${plainCode(request.op)} (${
+				plainCode(reply.code)
+			}). Check the helper's service logs.`,
+		);
+	}
+	if (reply?.ok !== true || reply.op !== request.op) throw malformed();
+	return reply;
+}
+
+/**
+ * Sends the helper one request and answers its one-line reply as it gave it, a refusal (`ok: false`
+ * with its `code`) included; only a helper that can't be reached, doesn't answer in time or answers
+ * something that isn't one line of JSON throws.
+ */
+export async function imageHelperReply(
+	path: string,
+	request: { op: string } & Record<string, unknown>,
+	signal: AbortSignal,
+	expiresAt = Infinity,
+) {
 	let line = Buffer.from(`${JSON.stringify(request)}\n`);
 	if (line.length > MAX_REQUEST_BYTES) {
 		throw helperError(
@@ -165,28 +202,7 @@ export async function askImageHelper(
 	} catch {
 		throw malformed();
 	}
-	if (reply?.ok === false) {
-		if (request.op === "detach" && reply.code === "not-attached") {
-			throw helperError("The pool image is already detached.", "pool-image-not-attached");
-		}
-		if (reply.code === "paired") throw new PoolImageReplacement("paired");
-		if (reply.code === "imds-unavailable") {
-			throw helperError(
-				"The pool image helper couldn't reach Azure metadata. Check the VM's managed identity and the helper's service logs.",
-			);
-		}
-		if (reply.code === "caller-refused") {
-			throw helperError(
-				"The pool image helper refused this connector. Run the connector in the boot unit or service allowed by the helper.",
-			);
-		}
-		throw helperError(
-			`The pool image helper refused ${plainCode(request.op)} (${
-				plainCode(reply.code)
-			}). Check the helper's service logs.`,
-		);
-	}
-	if (reply?.ok !== true || reply.op !== request.op) throw malformed();
+	if (!reply) throw malformed();
 	return reply;
 }
 

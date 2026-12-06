@@ -16,7 +16,7 @@ import {
 import { revokeGitHubToken } from "./github-token";
 import { GUEST_NO_PROXY } from "./launch-spec";
 import { redirectedRevocation, withGitHubApi } from "./testing/github-api";
-import type { GuestLaunches, GuestOutput, VmSession } from "./vm-session";
+import { type GuestLaunches, type GuestOutput, VmRefused, type VmSession } from "./vm-session";
 
 const LEASE = "11111111-2222-4333-8444-555555555555";
 const BASE = "66666666-7777-4888-8999-aaaaaaaaaaaa";
@@ -65,15 +65,21 @@ function launcher(log: string[], steps: Record<string, Step> = {}) {
 	return { fake, started, put };
 }
 
-function session(log: string[], launches: GuestLaunches): VmSession {
+/** A running guest machine; its first `stopFailures` stops aren't confirmed. */
+function session(log: string[], launches: GuestLaunches, stopFailures = 0): VmSession {
+	let stops = 0;
 	return {
 		slot: 0,
 		proxy: "http://172.29.0.1:3128",
 		launcher: launches,
 		credentialFile: (launch, name) => `/run/chopin/launches/${launch}/${name}`,
+		async connectLauncher() {
+			throw new Error("A base build uses the session's own launcher.");
+		},
 		tools: { node: "/opt/chopin/node/bin/node", atomic: "/opt/chopin/atomic/index.js" },
 		async stop() {
 			log.push("stop");
+			if (++stops <= stopFailures) throw new VmRefused("busy", "The helper is busy.");
 		},
 	};
 }
@@ -84,7 +90,9 @@ function steps(
 	options: {
 		launches?: GuestLaunches;
 		disk?: string;
-		startVm?: "refused";
+		startVm?: "refused" | "unconfirmed";
+		cleanupFailures?: number;
+		stopFailures?: number;
 		cloneLeft?: number;
 		revoke?: "refused" | "github";
 	} = {},
@@ -107,7 +115,21 @@ function steps(
 			async startVm(helper, request) {
 				log.push(`startVm ${helper} ${JSON.stringify(request)}`);
 				if (options.startVm === "refused") throw new Error("The helper refused start-vm.");
-				return session(log, launches);
+				if (options.startVm === "unconfirmed") {
+					let tries = 0;
+					throw new VmRefused(
+						"cleanup-unconfirmed",
+						"The machine the start may have started isn't confirmed down.",
+						async () => {
+							log.push("cleanup");
+							// The first tries still can't confirm it.
+							if (++tries <= (options.cleanupFailures ?? 1)) {
+								throw new VmRefused("busy", "The helper is busy.");
+							}
+						},
+					);
+				}
+				return session(log, launches, options.stopFailures);
 			},
 		},
 		helper: "/run/pool/helper.sock",
@@ -146,6 +168,9 @@ function steps(
 		},
 		async report(report) {
 			log.push(`report ${JSON.stringify(report)}`);
+		},
+		kept() {
+			log.push("kept");
 		},
 	};
 	return { built, secrets };
@@ -342,6 +367,59 @@ test("a disk the helper names otherwise, or a machine that won't start, still ha
 	await build(built);
 	expect(log.some(entry => entry.startsWith("startVm"))).toBe(false);
 });
+
+test(
+	"a start that couldn't confirm its machine down is cleaned up at the build's end before the disk is let go, or the disk is kept",
+	async () => {
+		for (let [failures, released] of [[2, true], [9, false]] as const) {
+			let log: string[] = [];
+			let { built } = steps(log, { startVm: "unconfirmed", cleanupFailures: failures });
+			expect(await build(built), String(failures)).toBe("failed");
+			let tried = log.filter(entry => entry === "cleanup").length;
+			if (released) {
+				// Tried again within the build's one teardown, until confirmed, then the disk goes.
+				expect(tried).toBe(3);
+				expect(log.indexOf("helper detach")).toBeGreaterThan(log.lastIndexOf("cleanup"));
+				expect(log).not.toContain("kept");
+			} else {
+				// Never confirmed: a bounded number of tries, and the disk is kept, as the helper would refuse,
+				// which the connector says in its own words.
+				expect(tried).toBe(4);
+				expect(log).not.toContain("helper detach");
+				expect(log).toContain("kept");
+			}
+		}
+	},
+	60_000,
+);
+
+test(
+	"a machine whose stop isn't confirmed is stopped again at the build's end before the disk is let go, or the disk is kept",
+	async () => {
+		for (let [failures, released] of [[2, true], [9, false]] as const) {
+			let log: string[] = [];
+			let { built } = steps(log, {
+				launches: launcher(log, { clone: { code: 128 } }).fake,
+				stopFailures: failures,
+			});
+			expect(await build(built), String(failures)).toBe("failed");
+			let tried = log.filter(entry => entry === "stop").length;
+			if (released) {
+				expect(tried).toBe(3);
+				expect(log.indexOf("helper detach")).toBeGreaterThan(log.lastIndexOf("stop"));
+				expect(log).not.toContain("kept");
+			} else {
+				// Never confirmed: the build's one teardown tries a bounded number of times, keeps the
+				// disk, and says so in the connector's own words.
+				expect(tried).toBe(4);
+				expect(log).not.toContain("helper detach");
+				expect(log).toContain("kept");
+			}
+			expect(log.at(-1)).toBe(`report ${JSON.stringify({ lease: LEASE, failed: true })}`);
+		}
+	},
+	60_000,
+);
 
 test("a checkout credential that has run out puts nothing in the guest", async () => {
 	let log: string[] = [];

@@ -19,9 +19,19 @@ import { BUILDER_SETUP, setupOutcome } from "./builder-blueprint";
 import { errorCode } from "./machine";
 import { gitCredentials, revokeGitHubToken } from "./github-token";
 import { delay } from "./reconnect";
+
+/** How often a failed start's cleanup is tried at the build's end, and how far apart, growing. */
+const CLEANUP_TRIES = 4;
+const CLEANUP_WAIT_MS = 2_000;
 import { GUEST_NO_PROXY, guestRepositoryPath } from "./launch-spec";
 import { askImageHelper } from "./pool-image-helper";
-import type { GuestEnded, GuestLaunches, GuestMachines, VmSession } from "./vm-session";
+import {
+	type GuestEnded,
+	type GuestLaunches,
+	type GuestMachines,
+	VmRefused,
+	type VmSession,
+} from "./vm-session";
 
 /** The search path of every step the builder runs in a guest machine. */
 export const GUEST_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -144,6 +154,8 @@ export type GuestBaseSteps = {
 	checkpoint(signal: AbortSignal, secrets: readonly string[]): Promise<BaseCheckpoint>;
 	/** Makes the build's private folder on the host, and removes it. */
 	scratch: { make(): Promise<void>; remove(): Promise<void> };
+	/** Says, in the connector's own words, that the guest machine wasn't confirmed down and its disk is kept. */
+	kept?(): void;
 	report: BaseBuildRuntime["report"];
 };
 
@@ -162,6 +174,8 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 	let launch = (step: string) => `base-${job.leaseId}-${step}`;
 	let created = false;
 	let session: VmSession | undefined;
+	/** A start that failed and couldn't confirm its machine down: run before the disk is let go. */
+	let cleanup: ((signal: AbortSignal) => Promise<void>) | undefined;
 	let running = () => {
 		if (!session) throw new Error("The base build's guest machine isn't running.");
 		return session;
@@ -172,13 +186,18 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 			created = true;
 			let disk = await askHelper({ op: "create-disk", lease: job.lease }, signal);
 			if (disk.imageId !== slot) throw new Error("The image helper returned the wrong base disk.");
-			session = await guests.startVm(steps.helper, {
-				imageId: slot,
-				cpus: guests.cpus,
-				memoryMiB: guests.memoryMiB,
-				tap: true,
-				launchId: launch("vm"),
-			}, signal);
+			try {
+				session = await guests.startVm(steps.helper, {
+					imageId: slot,
+					cpus: guests.cpus,
+					memoryMiB: guests.memoryMiB,
+					tap: true,
+					launchId: launch("vm"),
+				}, signal);
+			} catch (error) {
+				if (error instanceof VmRefused) cleanup = error.cleanup;
+				throw error;
+			}
 		},
 		async clone(signal) {
 			let vm = running();
@@ -251,7 +270,28 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 		},
 		async detach() {
 			try {
-				await session?.stop(AbortSignal.timeout(CLEANUP_MS));
+				// The helper lets no disk go while its machine may still run: the machine is stopped first,
+				// or a start that couldn't confirm its machine down is cleaned up, a few times, as this
+				// teardown is the build's only one.
+				let vm = session;
+				let down = vm ? (stopSignal: AbortSignal) => vm.stop(stopSignal) : cleanup;
+				for (let attempt = 1; down; attempt++) {
+					try {
+						await down(AbortSignal.timeout(CLEANUP_MS));
+						down = cleanup = undefined;
+					} catch (error) {
+						if (attempt >= CLEANUP_TRIES) {
+							steps.kept?.();
+							throw new VmRefused(
+								"cleanup-unconfirmed",
+								"The base build's guest machine isn't confirmed down, so its disk is kept.",
+								undefined,
+								{ cause: error },
+							);
+						}
+						await delay(CLEANUP_WAIT_MS * attempt, AbortSignal.timeout(CLEANUP_MS));
+					}
+				}
 				if (created) {
 					await askHelper({ op: "detach", imageId: slot }, AbortSignal.timeout(CLEANUP_MS));
 				}
@@ -322,6 +362,10 @@ export async function runGuestBase(
 			},
 		},
 		report: (result, signal) => reportBase(url, machine, job.baseId, result, signal),
+		kept: () =>
+			output.error(
+				"This machine's guest machine for a repository base wasn't confirmed stopped, so its disk is kept. Check the pool image helper's service logs.",
+			),
 	});
 	let outcome = await runBaseBuild({
 		leaseId: job.leaseId,

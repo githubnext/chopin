@@ -1,8 +1,17 @@
+import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { createConnection, type Socket } from "node:net";
+import { join } from "node:path";
+import { writeOwn } from "./ai-agent";
+import { GuestAgent, GuestChannelError, GuestLauncher } from "./guest-channel";
+import { credentialFolder, GUEST_AGENT_PORT, LAUNCHER_PORT } from "./guest-protocol";
+import { later } from "./background";
+import { imageHelperReply } from "./pool-image-helper";
+
 /**
  * A guest virtual machine the connector runs on a pool machine, as the base builder sees it: started
  * through the pool image helper on a disk the helper verified, reached through the guest's launcher,
- * and stopped in order. The `vm` sandbox engine provides `startVm`; a pool image without it has no
- * guest machines, and its connector builds bases on the host as before.
+ * and stopped in order. The `vm` sandbox engine opens them with `openGuestMachines`; a pool image
+ * without it has no guest machines, and its connector builds bases on the host as before.
  */
 
 /** One of a launch's two output streams. */
@@ -44,11 +53,21 @@ export type GuestLaunches = {
 export type VmSession = {
 	/** The pool machine's guest slot the machine runs in. */
 	slot: number;
+	/** Whether the helper restored a checkpoint of its memory rather than booting its disk. */
+	restored?: boolean;
+	/** The guest's agent, for what only it does: its file systems' freeze, its clock, its shutdown. */
+	agent?: GuestAgent;
 	/** The only address the guest reaches the network through: `http://HOST:PORT`. */
 	proxy: string;
 	launcher: GuestLaunches;
 	/** Where, in the guest, the launcher keeps credential file `name` of `launch`. */
 	credentialFile(launch: string, name: string): string;
+	/**
+	 * A connection of its own to the guest's launcher, through the helper, once the launcher answers:
+	 * for one launch to attach to again when its connection breaks, without touching another's. Its
+	 * caller closes it.
+	 */
+	connectLauncher(signal: AbortSignal): Promise<GuestLauncher>;
 	/** Paths, in the guest, on the read-only tools disk the machine runs with. */
 	tools: {
 		/** Node.js. */
@@ -73,6 +92,10 @@ export type StartVmRequest = {
 	tap: boolean;
 	/** The host's name for this run of the machine, in its logs. */
 	launchId: string;
+	/** Starts with its network card closed to everything, the proxy included, until `open-egress`. */
+	fenced?: boolean;
+	/** `false` boots the verified disk even where the helper verified a memory image to restore. */
+	memory?: false;
 };
 
 /**
@@ -91,7 +114,602 @@ export type GuestMachines = { startVm: StartVm; cpus: number; memoryMiB: number 
 /** Why the helper didn't start a guest machine: its own code, and what it said. */
 export class VmRefused extends Error {
 	override name = "VmRefused";
-	constructor(readonly code: string, message: string) {
-		super(message);
+	constructor(
+		readonly code: string,
+		message: string,
+		/**
+		 * Where a start failed and the machine it may have started couldn't be confirmed down: takes it
+		 * down, for the caller to try again before it gives the machine's disk back.
+		 */
+		readonly cleanup?: (signal: AbortSignal) => Promise<void>,
+		options?: ErrorOptions,
+	) {
+		super(message, options);
 	}
+}
+
+/** Where the read-only tools disk is in a guest, and what the connector runs from it. */
+export const GUEST_TOOLS = {
+	node: "/opt/chopin/node/bin/node",
+	atomic: "/opt/chopin/atomic/index.js",
+};
+
+/** How long a guest's own shutdown may take before the helper takes its machine down. */
+const SHUTDOWN_MS = 20_000;
+/** How often a failed start's cleanup is tried before it goes to the caller, and how far apart. */
+const CLEANUP_ATTEMPTS = 3;
+const CLEANUP_WAIT_MS = 1_000;
+/** The longest first line the helper answers a stream request with. */
+const MAX_STREAM_ANSWER = 4 * 1024;
+/** How long the helper has to answer a stream request's first line. */
+const STREAM_ANSWER_MS = 10_000;
+
+/**
+ * A stream into the guest machine `imageId` through the pool image helper: its vsock `port` (the
+ * guest agent's or the launcher's) or, read-only, its serial console from its first byte. The helper
+ * answers one line, `{"ok":true,"op":…}`, and then carries the stream on the same connection until
+ * the machine stops; nothing is sent before that line. The connector never reaches the machine's
+ * monitor or its sockets itself.
+ */
+export function helperStream(
+	helper: string,
+	request: { op: "vsock"; imageId: string; port: number } | { op: "console"; imageId: string },
+	signal: AbortSignal,
+	answerMs = STREAM_ANSWER_MS,
+): Promise<Socket> {
+	return new Promise((resolve, reject) => {
+		signal.throwIfAborted();
+		let socket = createConnection({ path: helper });
+		let answer = Buffer.alloc(0);
+		let done = false;
+		// Only the helper's first line has a deadline; the stream it then carries has none.
+		let late = later(
+			"end a stream request the pool image helper didn't answer",
+			answerMs,
+			() =>
+				fail(new VmRefused("timeout", "The pool image helper didn't answer the stream request.")),
+		);
+		let fail = (error: Error) => {
+			if (done) return;
+			done = true;
+			clearTimeout(late);
+			signal.removeEventListener("abort", stop);
+			socket.destroy();
+			reject(error);
+		};
+		let stop = () => fail(signal.reason instanceof Error ? signal.reason : new Error("Stopped."));
+		signal.addEventListener("abort", stop, { once: true });
+		socket.once(
+			"error",
+			error =>
+				fail(
+					new VmRefused(
+						"helper-unreachable",
+						`Can't reach the pool image helper: ${error.message}`,
+					),
+				),
+		);
+		socket.once(
+			"close",
+			() =>
+				fail(new VmRefused("closed", "The pool image helper closed the stream before answering.")),
+		);
+		socket.once("connect", () => socket.write(`${JSON.stringify(request)}\n`));
+		let reading = (chunk: Buffer) => {
+			answer = Buffer.concat([answer, chunk]);
+			let newline = answer.indexOf(0x0a);
+			if ((newline === -1 ? answer.length : newline) > MAX_STREAM_ANSWER) {
+				return fail(new VmRefused("malformed", "The pool image helper's answer is too long."));
+			}
+			if (newline === -1) return;
+			let reply: Record<string, unknown> | undefined;
+			try {
+				reply = JSON.parse(answer.subarray(0, newline).toString("utf8"));
+			} catch {
+				reply = undefined;
+			}
+			if (reply?.ok !== true || reply.op !== request.op) {
+				let code = typeof reply?.code === "string" ? reply.code : "malformed";
+				return fail(new VmRefused(code, `The pool image helper refused ${request.op} (${code}).`));
+			}
+			done = true;
+			clearTimeout(late);
+			signal.removeEventListener("abort", stop);
+			socket.off("data", reading);
+			socket.removeAllListeners("error");
+			socket.removeAllListeners("close");
+			socket.pause();
+			let rest = answer.subarray(newline + 1);
+			if (rest.length) socket.unshift(rest);
+			resolve(socket);
+		};
+		socket.on("data", reading);
+	});
+}
+
+/**
+ * Which guest machines this connector may have running, kept on disk in its own `folder`: by image,
+ * the launch it started there and how far it got. A start is written down before the helper is
+ * asked (`starting`), so a connector that stops anywhere after still knows it; it is `running` once
+ * its session answers and `stopping` once its stop begins, and is forgotten only once the helper
+ * confirms the machine down, or refuses the start in a way that leaves nothing behind. Each change
+ * names the launch it is about and is made only where that launch is still the one written down, so
+ * a late cleanup of an earlier launch never touches a later one's. A `running` launch whose session
+ * this connector holds (`hold`, from its start's answer until its stop begins) is its engine's: no
+ * other machine starts on that image's disk meanwhile, and `settle` leaves it be. Every other launch
+ * owes a cleanup, one `running` that no session holds included: its connector stopped, or its stop
+ * began and didn't see it down. A later start of the same image runs that cleanup first, and `settle`
+ * runs every one owed, as at the connector's start, when this connector holds no session yet. What
+ * is there but can't be read as a launch is never replaced: no machine starts on that image's disk
+ * until someone looks.
+ */
+export function vmCleanups(folder: string) {
+	let path = (imageId: string) => {
+		if (!LAUNCH_ID.test(imageId)) throw new VmRefused("malformed", "That isn't an image id.");
+		return join(folder, `${imageId}.launch`);
+	};
+	let unreadable = () =>
+		new VmRefused(
+			"launch-unreadable",
+			"What the connector wrote down of this disk's guest machine can't be read, so none starts on it.",
+		);
+	/** The launch written down for `imageId` and how far it got; nothing where none is written. */
+	let find = (imageId: string): { launchId: string; state: LaunchState } | undefined => {
+		let file = path(imageId);
+		let stat;
+		try {
+			stat = lstatSync(file, { throwIfNoEntry: false });
+		} catch (error) {
+			// A folder on the way that is a file holds no launch.
+			if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return undefined;
+			throw unreadable();
+		}
+		if (!stat) return undefined;
+		let record: unknown;
+		try {
+			record = stat.isFile() ? JSON.parse(readFileSync(file, "utf8")) : undefined;
+		} catch {}
+		let { launchId, state } = (record ?? {}) as { launchId?: unknown; state?: unknown };
+		if (
+			typeof launchId === "string" && LAUNCH_ID.test(launchId)
+			&& (state === "starting" || state === "running" || state === "stopping")
+		) {
+			return { launchId, state };
+		}
+		throw unreadable();
+	};
+	let write = (imageId: string, launchId: string, state: LaunchState) => {
+		if (!LAUNCH_ID.test(launchId)) throw new VmRefused("malformed", "That isn't a launch id.");
+		let file = path(imageId);
+		mkdirSync(folder, { recursive: true, mode: 0o700 });
+		writeOwn(file, JSON.stringify({ launchId, state }));
+	};
+	let unrecorded = () =>
+		new VmRefused("launch-unrecorded", "That launch isn't the one written down for this disk.");
+	/** The launch whose session this connector holds, by image. */
+	let held = new Map<string, string>();
+	/** Whether `imageId`'s launch is `running` with its session held here, so its own engine's. */
+	let holds = (imageId: string) => {
+		let record = find(imageId);
+		return record?.state === "running" && held.get(imageId) === record.launchId;
+	};
+	/** The launch of `imageId` that may still run and owes its cleanup. */
+	let owed = (imageId: string) => (holds(imageId) ? undefined : find(imageId)?.launchId);
+	let clear = (imageId: string, launchId: string) => {
+		if (find(imageId)?.launchId === launchId) rmSync(path(imageId), { force: true });
+	};
+	let turns = new Map<string, Promise<void>>();
+	/** Runs `work` once every earlier one for `imageId` is over: one at a time per image. */
+	let serial = async <T>(imageId: string, work: () => Promise<T>): Promise<T> => {
+		let before = turns.get(imageId);
+		let done!: () => void;
+		let mine = new Promise<void>(resolve => {
+			done = resolve;
+		});
+		turns.set(imageId, mine);
+		try {
+			await before;
+			return await work();
+		} finally {
+			done();
+			if (turns.get(imageId) === mine) turns.delete(imageId);
+		}
+	};
+	return {
+		find,
+		owed,
+		holds,
+		serial,
+		/** This connector holds `launchId`'s session, from its start's answer until its stop begins. */
+		hold(imageId: string, launchId: string) {
+			held.set(imageId, launchId);
+		},
+		/** Its stop began: until it is confirmed down, the launch owes its cleanup. */
+		release(imageId: string, launchId: string) {
+			if (held.get(imageId) === launchId) held.delete(imageId);
+		},
+		/** Writes `launchId` down for `imageId` as `starting`, only where nothing is written. */
+		begin(imageId: string, launchId: string) {
+			if (find(imageId)) throw unrecorded();
+			write(imageId, launchId, "starting");
+		},
+		/** Moves `launchId` of `imageId` on to `state`, only where it is the launch written down. */
+		move(imageId: string, launchId: string, state: "running" | "stopping") {
+			if (find(imageId)?.launchId !== launchId) throw unrecorded();
+			write(imageId, launchId, state);
+		},
+		/** Forgets `launchId` of `imageId`, only where it is the launch written down. */
+		clear,
+		/** Runs every cleanup owed through `helper`; a confirmed one is forgotten, the rest kept. */
+		async settle(helper: string) {
+			let entries = (() => {
+				try {
+					return readdirSync(folder, { withFileTypes: true });
+				} catch {
+					return [];
+				}
+			})();
+			let images = entries.filter(entry => entry.name.endsWith(".launch")).map(
+				entry => entry.name.slice(0, -".launch".length),
+			).filter(id => LAUNCH_ID.test(id));
+			for (let imageId of images) {
+				await serial(imageId, async () => {
+					let launch: string | undefined;
+					try {
+						launch = owed(imageId);
+					} catch {
+						// Can't be read: left as it is, for someone to look at.
+						return;
+					}
+					if (!launch) return;
+					await stopMachine(helper, imageId, launch).then(() => clear(imageId, launch), () => {});
+				});
+			}
+		},
+	};
+}
+
+/** How far a launch written down in `vmCleanups` got. */
+type LaunchState = "starting" | "running" | "stopping";
+
+/** A launch id or image id as the helper takes it. */
+const LAUNCH_ID = /^[A-Za-z0-9._-]{1,64}$/;
+
+/** The guest machines this connector may have running, as `vmCleanups` keeps them. */
+type VmLaunches = ReturnType<typeof vmCleanups>;
+
+/**
+ * The `vm` engine's guest machines, each start written down in the connector's own `folder`: what
+ * the connector opens them with, once, before it takes any work. Every cleanup still owed there, a
+ * machine a connector before this one handed off and left running included, is run through
+ * `helper` first; a machine still owed after that keeps its disk from any other start. They start
+ * only through that same helper, which alone knows the machines this record names: a start that
+ * names another is refused (`helper-mismatch`), asking nothing.
+ */
+export async function openGuestMachines(options: {
+	folder: string;
+	helper: string;
+	cpus: number;
+	memoryMiB: number;
+}): Promise<GuestMachines> {
+	// The one helper, as given: what the caller's options say later changes nothing.
+	let { folder, helper: opened, cpus, memoryMiB } = options;
+	let launches = vmCleanups(folder);
+	await launches.settle(opened);
+	let start = createStartVm(launches);
+	return {
+		startVm: async (helper, request, signal) => {
+			if (helper !== opened) {
+				throw new VmRefused(
+					"helper-mismatch",
+					"A guest machine starts only through the pool image helper its connector opened them with.",
+				);
+			}
+			return await start(helper, request, signal);
+		},
+		cpus,
+		memoryMiB,
+	};
+}
+
+/**
+ * Starts a guest machine through the helper at `helper`, answering once its launcher answers, its
+ * launch written down in `launches` throughout. A refusal throws `VmRefused` with the helper's code;
+ * a boot that timed out is tried once more. Starts of one image take turns.
+ */
+export function createStartVm(launches: VmLaunches): StartVm {
+	return (helper, request, signal) =>
+		launches.serial(request.imageId, () => startMachine(helper, request, signal, launches));
+}
+
+async function startMachine(
+	helper: string,
+	request: StartVmRequest,
+	signal: AbortSignal,
+	cleanups: VmLaunches,
+): Promise<VmSession> {
+	let { imageId, launchId } = request;
+	if (!LAUNCH_ID.test(imageId) || !LAUNCH_ID.test(launchId)) {
+		throw new VmRefused("malformed", "A guest machine needs a plain image id and launch id.");
+	}
+	let unrecorded = (cause?: unknown) =>
+		new VmRefused(
+			"launch-unrecorded",
+			"The connector couldn't write down its guest machine, so none runs.",
+			undefined,
+			{ cause },
+		);
+	/**
+	 * Forgets `launch` once the helper confirmed it down, or that its start left nothing: only where it
+	 * is still the launch written down, and a record that won't go only costs one more stop.
+	 */
+	let forgetting = (launch: string) => () => {
+		try {
+			cleanups.clear(imageId, launch);
+		} catch {}
+	};
+	let forget = forgetting(launchId);
+	let earlier: ReturnType<VmLaunches["find"]>;
+	try {
+		earlier = cleanups.find(imageId);
+	} catch (error) {
+		throw error instanceof VmRefused ? error : unrecorded(error);
+	}
+	if (earlier && cleanups.holds(imageId)) {
+		throw new VmRefused(
+			"vm-running",
+			"A guest machine this connector started still runs on this disk, so no other starts.",
+		);
+	}
+	// A machine an earlier start or stop of this image, or a connector before this one, may have left
+	// running goes first, or nothing starts.
+	if (earlier) {
+		let launch = earlier.launchId;
+		let owed = (cleanupSignal: AbortSignal) =>
+			stopMachine(helper, imageId, launch, cleanupSignal).then(forgetting(launch));
+		try {
+			await owed(AbortSignal.timeout(SHUTDOWN_MS + 30_000));
+		} catch {
+			throw new VmRefused(
+				"cleanup-pending",
+				"A guest machine an earlier start left may still run on this disk, so none starts.",
+				owed,
+			);
+		}
+	}
+	// Written down before the helper is asked, so a connector that stops anywhere after still knows it.
+	try {
+		cleanups.begin(imageId, launchId);
+	} catch (error) {
+		throw unrecorded(error);
+	}
+	let ask = () =>
+		imageHelperReply(helper, {
+			op: "start-vm",
+			imageId,
+			cpus: request.cpus,
+			memoryMiB: request.memoryMiB,
+			tap: request.tap,
+			os: "linux",
+			launchId,
+			fenced: request.fenced === true,
+			...request.memory === false ? { memory: false } : {},
+		}, signal);
+	/**
+	 * Takes down the machine this start may have started, and only it (by its launch id), whatever the
+	 * caller's signal; a few times, then, unconfirmed, it hands the caller the cleanup with `error`.
+	 */
+	let undo = async (error: Error) => {
+		// Confirmed down, the launch is forgotten; until then it stays written down as `starting`.
+		let cleanup = (cleanupSignal: AbortSignal) =>
+			stopMachine(helper, imageId, launchId, cleanupSignal).then(forget);
+		for (let attempt = 0; attempt < CLEANUP_ATTEMPTS; attempt++) {
+			try {
+				await cleanup(AbortSignal.timeout(SHUTDOWN_MS + 30_000));
+				return error;
+			} catch {
+				await new Promise<void>(resolve =>
+					later("try a guest machine's cleanup again", CLEANUP_WAIT_MS, () => resolve())
+				);
+			}
+		}
+		// Still written down as `starting`, so a caller that gives up never loses it (see `vmCleanups`).
+		return new VmRefused(
+			"cleanup-unconfirmed",
+			`${error.message} The machine it may have started isn't confirmed down.`,
+			cleanup,
+		);
+	};
+	let reply: Record<string, unknown>;
+	try {
+		reply = await ask();
+		if (reply.ok === false && reply.op === "start-vm" && reply.code === "boot-timeout") {
+			reply = await ask();
+		}
+	} catch (error) {
+		// No answer, or one cut short: the helper may have started the machine all the same.
+		throw await undo(error instanceof Error ? error : new Error(String(error)));
+	}
+	if (reply.ok === false && reply.op === "start-vm") {
+		let code = typeof reply.code === "string" ? reply.code : "malformed";
+		let refused = new VmRefused(
+			code,
+			`The pool image helper didn't start the guest machine (${code}).`,
+		);
+		// The helper takes down all a refused start set up before it answers; only one it couldn't
+		// (`start-unclean`), or a refusal without its code, may have left the machine running.
+		if (code === "start-unclean" || typeof reply.code !== "string") throw await undo(refused);
+		forget();
+		throw refused;
+	}
+	let { slot, proxy } = reply;
+	// Any other answer may have started a machine this connector can't use: it is taken down.
+	if (
+		reply.ok !== true || reply.op !== "start-vm" || typeof slot !== "number"
+		|| !Number.isSafeInteger(slot) || slot < 0 || typeof proxy !== "string" || !proxyAddress(proxy)
+	) {
+		throw await undo(
+			new VmRefused("malformed", "The pool image helper's answer to start-vm can't be used."),
+		);
+	}
+	let launcher: GuestLauncher | undefined;
+	let agent: GuestAgent | undefined;
+	let boot: string | undefined;
+	try {
+		launcher = new GuestLauncher(
+			await helperStream(helper, { op: "vsock", imageId, port: LAUNCHER_PORT }, signal),
+		);
+		// Which boot of the guest answered: any later connection must reach this one.
+		({ boot } = await launcher.hello());
+		agent = await GuestAgent.open(
+			await helperStream(helper, { op: "vsock", imageId, port: GUEST_AGENT_PORT }, signal),
+		);
+	} catch (error) {
+		launcher?.close();
+		agent?.close();
+		throw await undo(
+			error instanceof VmRefused || error instanceof GuestChannelError
+				? error
+				: new VmRefused("guest-unreachable", "The guest machine's launcher didn't answer."),
+		);
+	}
+	// Its session answers: it is its engine's now, once that is written down; a machine that can't
+	// be is taken down rather than left looking like an unfinished start.
+	try {
+		cleanups.move(imageId, launchId, "running");
+	} catch (error) {
+		launcher.close();
+		agent.close();
+		throw await undo(unrecorded(error));
+	}
+	cleanups.hold(imageId, launchId);
+	let stopping: Promise<void> | undefined;
+	let stopped = false;
+	/** Its stop began: from then on, nothing new reaches the machine. */
+	let ended = false;
+	return {
+		slot,
+		proxy,
+		restored: reply.restored === true,
+		launcher,
+		agent,
+		credentialFile: (launch, name) => `${credentialFolder(launch)}/${name}`,
+		// Only while this session lasts, and only to this boot of its guest: the helper finds a guest
+		// by its image, which a later launch on the same disk shares.
+		connectLauncher: async connectSignal => {
+			let gone = () =>
+				new VmRefused(
+					"vm-stopped",
+					"This guest machine's session has ended, so nothing reaches it.",
+				);
+			// Still this session's machine: its stop hasn't begun, and its launch is the one written down
+			// as running on the disk (a machine restored from a checkpoint keeps its boot id).
+			let current = () => {
+				let record: ReturnType<VmLaunches["find"]>;
+				try {
+					record = cleanups.find(imageId);
+				} catch {
+					record = undefined;
+				}
+				if (ended || record?.launchId !== launchId || record.state !== "running") throw gone();
+			};
+			current();
+			let another = new GuestLauncher(
+				await helperStream(helper, { op: "vsock", imageId, port: LAUNCHER_PORT }, connectSignal),
+			);
+			// A caller that gives up before the launcher answers gets no connection.
+			let abandon = () => another.close();
+			connectSignal.addEventListener("abort", abandon, { once: true });
+			try {
+				connectSignal.throwIfAborted();
+				let answered = await another.hello();
+				connectSignal.throwIfAborted();
+				current();
+				if (answered.boot !== boot) {
+					throw new VmRefused(
+						"other-boot",
+						"The guest launcher that answered isn't this machine's, so it isn't used.",
+					);
+				}
+				return another;
+			} catch (error) {
+				another.close();
+				throw connectSignal.aborted ? connectSignal.reason : error;
+			} finally {
+				connectSignal.removeEventListener("abort", abandon);
+			}
+		},
+		tools: GUEST_TOOLS,
+		// One stop at a time; once it confirmed the machine down, stopping again does nothing, and a
+		// stop that failed may be tried again.
+		stop: stopSignal => {
+			ended = true;
+			if (stopped) return Promise.resolve();
+			return stopping ??= (async () => {
+				try {
+					// From here the machine owes its cleanup, should this stop not see it through: no session
+					// holds it, whether or not `stopping` could be written down, so a later start of its
+					// image or `settle` takes it down.
+					cleanups.release(imageId, launchId);
+					try {
+						cleanups.move(imageId, launchId, "stopping");
+					} catch {}
+					// The guest's own shutdown, unless the caller can't wait for it.
+					if (!stopSignal.aborted) {
+						await Promise.race([
+							agent!.execute("guest-shutdown", undefined, { timeoutMs: SHUTDOWN_MS }),
+							new Promise((_, reject) =>
+								stopSignal.addEventListener("abort", () => reject(stopSignal.reason), {
+									once: true,
+								})
+							),
+						]).catch(() => {});
+					}
+					launcher!.close();
+					agent!.close();
+					await stopMachine(helper, imageId, launchId);
+					stopped = true;
+					forget();
+				} finally {
+					stopping = undefined;
+				}
+			})();
+		},
+	};
+}
+
+/** `http://A.B.C.D:PORT`, an IPv4 address and a port the guest can reach, or nothing else. */
+function proxyAddress(proxy: string) {
+	let match = /^http:\/\/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{1,5})$/.exec(proxy);
+	if (!match) return false;
+	let [, ...parts] = match;
+	let port = Number(parts.pop());
+	return parts.every(part => Number(part) <= 255 && String(Number(part)) === part) && port >= 1
+		&& port <= 65_535;
+}
+
+/**
+ * Has the helper take machine `imageId` down, only where it runs as `launchId`: a stop answered for
+ * it, or its own refusal that no such machine runs (`not-running`), confirms it down. Anything else,
+ * a stop for another launch included (`other-launch`), throws: the machine may still write its disk.
+ */
+async function stopMachine(
+	helper: string,
+	imageId: string,
+	launchId: string,
+	signal = AbortSignal.timeout(SHUTDOWN_MS + 30_000),
+) {
+	let reply = await imageHelperReply(helper, { op: "stop-vm", imageId, launchId }, signal).catch(
+		() => undefined,
+	);
+	if (
+		reply?.op === "stop-vm"
+		&& (reply.ok === true || reply.ok === false && reply.code === "not-running")
+	) {
+		return;
+	}
+	throw new VmRefused(
+		reply?.op === "stop-vm" && typeof reply.code === "string" ? reply.code : "helper-unreachable",
+		"The pool image helper didn't take the guest machine down.",
+	);
 }
