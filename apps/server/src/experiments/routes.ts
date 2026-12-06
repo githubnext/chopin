@@ -1098,6 +1098,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let unread = new Map<string, { ended: boolean; reading: boolean }>();
 	/**
+	 * How many times each pool machine's runner has changed here, or its machine was lost or revoked:
+	 * a read back taken before such a change is never adopted over it (`readBack`).
+	 */
+	let runnerChanges = new Map<string, number>();
+	function runnerChanged(machineId: string) {
+		runnerChanges.set(machineId, (runnerChanges.get(machineId) ?? 0) + 1);
+	}
+	/**
+	 * Revoke a pool machine in storage. Its runner counts as changed before the revocation is
+	 * written, so no read back begun before it is adopted over it (`readBack`).
+	 */
+	function revokePoolMachine(id: string, token?: string) {
+		runnerChanged(id);
+		return auth.machines.revokePool(id, token);
+	}
+	/**
 	 * Whether a pool machine may take work now: true unless it waits to be read back (`unread`). Once
 	 * its write has ended, its read back starts, apart from the line's lock, and this never waits for
 	 * it. Under the line's lock.
@@ -1112,16 +1128,25 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * Read a machine's row back, apart from the line's lock, so a slow database holds no other
 	 * machine's admission. Then, under the lock, and only while the machine still waits for this read
 	 * back, its runner, where it has no lease here, becomes what storage holds; its next poll takes
-	 * work again. A read that fails leaves it waiting: the next poll reads again.
+	 * work again. A runner that changed here since the read began, or whose machine was lost or
+	 * revoked, keeps what it is now, and the machine waits for a read back begun after that. A read
+	 * that fails leaves it waiting: the next poll reads again.
 	 */
 	async function readBack(machineId: string, waiting: { ended: boolean; reading: boolean }) {
 		waiting.reading = true;
 		try {
+			let before = runnerChanges.get(machineId) ?? 0;
 			let machine = await auth.storage.machines.get(machineId);
 			let live = machine && !machine.revokedAt ? machine : undefined;
 			await connections.locked("pool", async () => {
 				if (unread.get(machineId) !== waiting) return;
-				if (live && !runnerOf(machineId).lease) runners().set(machineId, storedRunner(live));
+				if ((runnerChanges.get(machineId) ?? 0) !== before) return;
+				// Never over a runner holding a lease, or owing anything, here.
+				let now = runnerOf(machineId);
+				if (live && !now.lease && now.pending.length === 0) {
+					runners().set(machineId, storedRunner(live));
+					runnerChanged(machineId);
+				}
 				unread.delete(machineId);
 			});
 			connections.wakeMachine(machineId);
@@ -1330,6 +1355,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 		}
 		runners().set(machineId, state);
+		runnerChanged(machineId);
 		for (let effect of effects) {
 			if (effect.type === "released" || effect.type === "planner-started" && admits(state)) {
 				if (effect.document) plannerRequests.delete(effect.document);
@@ -3739,6 +3765,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function poolMachineLost(machineId: string, why: "lost" | "revoked" = "lost") {
 		await connections.locked("pool", async () => {
 			await readPoolRunners();
+			runnerChanged(machineId);
 			let state = runnerOf(machineId);
 			if (runnerDocument(state) !== undefined || builderOf(state) !== undefined) {
 				// A runner gone, once it has observed what of its document is there: what ran there goes
@@ -4293,7 +4320,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		async function refuseLeasedRegistration(request: Request, machine: StoredMachine | undefined) {
 			if (!machine?.lease) return;
 			await readPoolRunners();
-			let revoked = await auth.machines.revokePool(machine.id, bearer(request)).catch(
+			let revoked = await revokePoolMachine(machine.id, bearer(request)).catch(
 				(error: unknown) => {
 					if (error instanceof MachineCutoffError) return error;
 					throw error;
@@ -4462,7 +4489,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!keyId) fail("pool-key-invalid");
 		for (let older of await auth.storage.machines.pool()) {
 			if (older.label !== label || older.revokedAt) continue;
-			let revoked = await auth.machines.revokePool(older.id).catch((error: unknown) => {
+			let revoked = await revokePoolMachine(older.id).catch((error: unknown) => {
 				if (error instanceof MachineCutoffError) return error;
 				throw error;
 			});
@@ -5781,7 +5808,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// it was read here revokes nothing, and disconnects nothing.
 		let owner = machineUser(machine);
 		let revoked = owner === undefined
-			? await auth.machines.revokePool(machine.id, token).catch((error: unknown) => {
+			? await revokePoolMachine(machine.id, token).catch((error: unknown) => {
 				if (error instanceof MachineCutoffError) return error;
 				throw error;
 			})
@@ -7205,7 +7232,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (auth.config.snapshotImages) {
 			await auth.storage.machines.revokeSnapshotSigner(options.lease(), machine.id, auth.clock());
 		}
-		let revoked = await auth.machines.revokePool(machine.id).catch((error: unknown) => {
+		let revoked = await revokePoolMachine(machine.id).catch((error: unknown) => {
 			if (error instanceof MachineCutoffError) return error;
 			throw error;
 		});
@@ -7508,7 +7535,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		};
 		if (machine.revokedAt) {
 			// Retired already: its cutoff runs again, so a scaler asking again learns when it's done.
-			let again = await auth.machines.revokePool(machine.id).catch(cutoff);
+			let again = await revokePoolMachine(machine.id).catch(cutoff);
 			return again instanceof MachineCutoffError
 				? cutoffIncomplete(again, "retire it again")
 				: new Response(null, { status: 204 });
@@ -7530,7 +7557,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				if (answer?.status !== 204 || running.planners || running.runs) {
 					return { draining, running };
 				}
-				let revoked = await auth.machines.revokePool(params.id).catch(cutoff);
+				let revoked = await revokePoolMachine(params.id).catch(cutoff);
 				return revoked instanceof MachineCutoffError ? revoked : revoked ? undefined : {
 					draining,
 					running,
