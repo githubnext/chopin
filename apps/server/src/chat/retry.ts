@@ -10,11 +10,11 @@ export type RetryTarget = {
 };
 
 /**
- * The failed turn of `message` that `handle` may run again, or why not. It is the latest Planner
- * turn's failure: no agent entry, Planner message or other failure comes after its notice, so the
- * attempt is the one Chat ends with. Only a turn a person began with a message to the Planner, a
- * failure that asking again can help (once the wait its model's provider asked for has ended), and
- * the message's own sender qualify. A turn its machine's dropped connection cut off is one: it runs
+ * The failed turn of `message` that may run again, or why not. It is the latest Planner turn's
+ * failure: no agent entry, Planner message or other failure comes after its notice, so the attempt
+ * is the one Chat ends with. Only a turn a person began with a message to the Planner, and a
+ * failure that asking again can help (once the wait its model's provider asked for has ended),
+ * qualify. Who may run it again is its sender's account, which the Chat keeps (`processRetry`). A turn its machine's dropped connection cut off is one: it runs
  * again once the machine is back, which `processRetry` checks first. Everything the agent wrote
  * between the message and the notice is the attempt's own: one turn runs at a time, and what
  * members said meanwhile, and system notices such as an opened decision, stay.
@@ -22,16 +22,12 @@ export type RetryTarget = {
 export function retryTarget(
 	entries: readonly Wire.Entry[],
 	message: string,
-	handle: string,
 	now = Date.now(),
 ): RetryTarget | { refusal: string } {
 	let at = entries.findIndex(entry => entry.id === message);
 	let request = entries[at];
 	if (!request || request.author.kind !== "member" || request.to !== "planner") {
 		return { refusal: "that message has no reply to retry" };
-	}
-	if (request.author.handle.toLowerCase() !== handle.toLowerCase()) {
-		return { refusal: "only the person who sent the message can retry its reply" };
 	}
 	let notice = entries.findLastIndex(entry => !!entry.turnFailure);
 	let failure = entries[notice]?.turnFailure;

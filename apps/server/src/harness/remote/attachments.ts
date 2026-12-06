@@ -465,8 +465,9 @@ export class PlannerAttachments {
 		channelId: string,
 		held: () => Promise<boolean>,
 	): Promise<"ready" | "held" | "unattached"> {
+		// Confirmed as every Planner request is (`confirmed`), its link read first, as it asks.
 		let link = this.#holds.get(channelId)?.link;
-		if (link === undefined || !await this.verify(channelId, link)) return "unattached";
+		if (link === undefined || !await this.confirmed(channelId)) return "unattached";
 		if (await held()) return "held";
 		return this.#holds.get(channelId)?.link === link ? "ready" : "unattached";
 	}
