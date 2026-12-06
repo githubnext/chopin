@@ -117,6 +117,32 @@ describe("their pictures", () => {
 		]);
 	});
 
+	it("are read for every user ID at once, not one after another", async () => {
+		let asked: string[] = [];
+		let waiting: Array<() => void> = [];
+		let users = {
+			byLogins: async () => [],
+			get: (id: string) => {
+				asked.push(id);
+				return new Promise<{ login: string; avatarUrl: string }>(resolve => {
+					waiting.push(() =>
+						resolve({ login: id.toLowerCase(), avatarUrl: `https://a.test/${id}` })
+					);
+				});
+			},
+		};
+		let reading = pictures(users as never, { logins: [], ids: ["U_a", "U_b", "U_c"] });
+		await Bun.sleep(0);
+		// All three are asked before any answers.
+		expect(asked).toEqual(["U_a", "U_b", "U_c"]);
+		for (let answer of waiting) answer();
+		expect(await reading).toEqual([
+			{ login: "u_a", avatarUrl: "https://a.test/U_a" },
+			{ login: "u_b", avatarUrl: "https://a.test/U_b" },
+			{ login: "u_c", avatarUrl: "https://a.test/U_c" },
+		]);
+	});
+
 	it("reach the whole room when someone it has not met is named, and only with a picture", () => {
 		let sent: Array<{ topic: string; frame: Record<string, unknown> }> = [];
 		let server = {

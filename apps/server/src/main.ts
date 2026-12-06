@@ -137,6 +137,7 @@ import { GitHubClient, GitHubError } from "./github/client";
 import { plannerWorkspace } from "./harness/atomic/workspace";
 import { GitHubReferences } from "./github/references";
 import { builders, named, pictures, present } from "./people";
+import { sharedRead } from "./shared-read";
 import { registerConnectorScript } from "./http/connector-script";
 import { cut } from "./handover/cut";
 import {
@@ -2379,19 +2380,25 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 					});
 				});
 				await answered;
-				let currentChannel = await storage.channels.get(room.id);
+				// Read together, and shared with the sockets greeted at the same time: after a restart,
+				// every socket of a document asks for these at once.
+				let who = { logins: named(opened), ids: builders(opened) };
+				let [currentChannel, people] = await Promise.all([
+					sharedRead(greetingChannels, room.id, () => storage.channels.get(room.id)),
+					sharedRead(
+						greetingPictures,
+						`${room.id}\u0000${JSON.stringify(who)}`,
+						() => pictures(storage.users, who),
+					).catch(err => {
+						console.error("chopin: could not read the pictures of a document's people -", err);
+						return [];
+					}),
+				]);
 				if (currentChannel) applyChannelAccess(ws, currentChannel, ws.data.canManage);
 				announceAlone(room);
 				implementations?.track(room.id);
 				let parent = room.parentChannelId;
 				// Who the document names but the room does not hold, ahead of the frames that name them.
-				let people = await pictures(storage.users, {
-					logins: named(opened),
-					ids: builders(opened),
-				}).catch(err => {
-					console.error("chopin: could not read the pictures of a document's people -", err);
-					return [];
-				});
 				if (!ws.data.closed && room.members.get(ws.data.client) === ws) present(ws, people);
 				let greeted = await greetJoinedPlan(
 					opened,
@@ -3313,6 +3320,10 @@ function openRoomSocket(ws: Socket): void {
 		ws.close(1011, "cannot open document");
 	});
 }
+
+/** A document's channel and its people's pictures, each read once for the sockets greeted together. */
+const greetingChannels = new Map<string, Promise<ChannelRecord | undefined>>();
+const greetingPictures = new Map<string, ReturnType<typeof pictures>>();
 
 function closeRoomSocket(ws: Socket): void {
 	ws.data.closed = true;
