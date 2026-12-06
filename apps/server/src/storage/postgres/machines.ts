@@ -727,12 +727,47 @@ export class PostgresMachineStore implements MachineStore {
 			return row && builderLease(row);
 		});
 	}
+	builderHolds(id: string, tokenHash: Uint8Array, now: Date) {
+		return this.run("read whether a builder lease is open", async () => {
+			let [row] = await this.sql<{ id: string }[]>`
+				SELECT b.id FROM builder_leases b JOIN machines m ON m.id = b.machine_id
+				WHERE b.id = ${id} AND b.expires_at > greatest(${now}::timestamptz, clock_timestamp())
+					AND m.runner_key = ${BUILDER_KEY} || b.id::text AND m.spent_at IS NULL
+					AND m.revoked_at IS NULL AND m.token_hash = ${tokenHash}
+					AND NOT EXISTS (SELECT 1 FROM snapshot_bases s WHERE s.builder_lease_id = b.id)
+			`;
+			return row !== undefined;
+		});
+	}
+	endBuilder(lease: Lease, id: string, now: Date, tokenHash: Uint8Array) {
+		return this.run("end a builder lease", () =>
+			this.sql.begin(async transaction => {
+				await this.fence(transaction, lease);
+				// The machine's row is held to the end, so a token replaced at the same time waits.
+				let [held] = await transaction<{ id: string }[]>`
+					SELECT m.id FROM machines m JOIN builder_leases b ON m.id = b.machine_id
+					WHERE b.id = ${id} AND b.expires_at > greatest(${now}::timestamptz, clock_timestamp())
+						AND m.runner_key = ${BUILDER_KEY} || b.id::text AND m.spent_at IS NULL
+						AND m.revoked_at IS NULL AND m.token_hash = ${tokenHash}
+						AND NOT EXISTS (SELECT 1 FROM snapshot_bases s WHERE s.builder_lease_id = b.id)
+					FOR UPDATE OF m
+				`;
+				if (!held) return false;
+				await transaction`UPDATE machines SET spent_at = ${now} WHERE id = ${held.id}`;
+				return true;
+			}));
+	}
 	recordBase(lease: Lease, recorded: SnapshotBase, now: Date, tokenHash: Uint8Array) {
 		return this.run(
 			"record a repository's base",
 			() =>
 				this.sql.begin(async (transaction): Promise<BaseRecorded> => {
 					await this.fence(transaction, lease);
+					// The machine's row is held to the end, so a token replaced at the same time waits, and
+					// the insert below reads the token as it then stands.
+					await transaction`
+						SELECT id FROM machines WHERE id = ${recorded.machineId} FOR SHARE
+					`;
 					// One base per builder lease, written only while its lease holds: unexpired by the
 					// caller's clock and storage's own as it writes, and its machine still its live
 					// builder, with the token that asked.

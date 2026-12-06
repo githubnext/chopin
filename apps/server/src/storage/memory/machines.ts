@@ -379,6 +379,27 @@ export class MemoryMachineStore implements MachineStore {
 		let found = this.#builderLeases.get(id);
 		return found && structuredClone(found);
 	}
+	async builderHolds(id: string, tokenHash: Uint8Array, now: Date) {
+		return this.#builderOpen(id, tokenHash, now) !== undefined;
+	}
+	async endBuilder(lease: Lease, id: string, now: Date, tokenHash: Uint8Array) {
+		this.assertLease(lease);
+		let machine = this.#builderOpen(id, tokenHash, now);
+		if (!machine) return false;
+		machine.spentAt = new Date(now);
+		return true;
+	}
+	/** The machine of builder lease `id`, where that lease is open as `builderHolds` says. */
+	#builderOpen(id: string, tokenHash: Uint8Array, now: Date) {
+		let builder = this.#builderLeases.get(id);
+		let machine = builder && this.#machines.get(builder.machineId);
+		if (
+			!builder || !machine || machine.builder?.id !== id || machine.spentAt || machine.revokedAt
+			|| hex(machine.tokenHash) !== hex(tokenHash) || builder.expiresAt <= now
+			|| [...this.#bases.values()].some(value => value.builderLease === id)
+		) return undefined;
+		return machine;
+	}
 	async recordBase(
 		lease: Lease,
 		base: SnapshotBase,

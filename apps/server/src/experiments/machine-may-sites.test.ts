@@ -16,7 +16,7 @@ const ROOT = join(import.meta.dir, "..");
 const CREDENTIAL_CALLS: Record<CredentialPurpose, readonly string[]> = {
 	"planner-credential": ["plannerCredentials.put", "plannerCredentials.find"],
 	"planner-link": ["planners.redeem", "planners.current"],
-	"github-token": ["app.token"],
+	"github-token": ["app.token", "signer.mint"],
 	"mcp-token": ["tokens.mint", "tokens.read"],
 	"ai-launch": [
 		"aiPlaceholders.put",
@@ -32,8 +32,8 @@ const CREDENTIAL_CALLS: Record<CredentialPurpose, readonly string[]> = {
 /** Where a read or a call needn't pass `machineMay`, each with why. */
 const EXCUSED = new Map([
 	[
-		"experiments/routes.ts, cloneToken(): app.token",
-		"a builder's clone token, for one repository and no document: its live builder lease is its gate (`holdsBuilder`), as `machineMay` says yes only for a document's launch",
+		"experiments/routes.ts, cloneToken(): signer.mint",
+		"a builder's clone token, for one repository and no document: its live builder lease is its gate (`builderHandoff`), as `machineMay` says yes only for a document's launch",
 	],
 	[
 		"ai/credentials.ts, AiCredentials.endHeld(): this.#storage.aiPlaceholders.findLaunch",

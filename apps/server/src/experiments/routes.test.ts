@@ -2389,10 +2389,11 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 type KeyGate = { asked?: () => void; gate?: Promise<void> };
 
 /**
- * A snapshot store on a fake Azure that holds files under `written`'s prefixes alone: a managed
- * identity's token, a user delegation key (answered as `keys` says), and listings.
+ * A snapshot store on a fake Azure that holds `written`'s blobs alone, by their names in the
+ * container: a managed identity's token, a user delegation key (answered as `keys` says), and reads.
  */
-function baseStore(written: Set<string>, keys: KeyGate = {}) {
+function baseStore(written: Map<string, string>, keys: KeyGate = {}) {
+	let container = "https://chopinsnap.blob.core.windows.net/snapshots/";
 	return new SnapshotStore({
 		url: "https://chopinsnap.blob.core.windows.net/snapshots",
 		account: "chopinsnap",
@@ -2402,17 +2403,17 @@ function baseStore(written: Set<string>, keys: KeyGate = {}) {
 			if (url.startsWith("http://169.254.169.254/")) {
 				return Response.json({ access_token: "token" });
 			}
-			let prefix = new URL(url).searchParams.get("prefix");
-			if (prefix !== null) {
-				let blobs = [...written].filter(value => `${value}/`.startsWith(prefix)).map(value =>
-					`<Blob><Name>${value}/base.img</Name><Properties><Last-Modified>${
-						new Date().toUTCString()
-					}</Last-Modified><Etag>"0x1"</Etag></Properties></Blob>`
-				);
-				return new Response(
-					`<?xml version="1.0"?><EnumerationResults><Blobs>${blobs.join("")}</Blobs><NextMarker/>`
-						+ `</EnumerationResults>`,
-				);
+			if (url.startsWith(container)) {
+				let body = written.get(url.slice(container.length));
+				if (body === undefined) {
+					return new Response(null, {
+						status: 404,
+						headers: { "x-ms-error-code": "BlobNotFound" },
+					});
+				}
+				return init?.method === "HEAD"
+					? new Response(null, { headers: { "content-length": String(Buffer.byteLength(body)) } })
+					: new Response(body);
 			}
 			let expiry = /<Expiry>([^<]*)</.exec(String(init?.body))![1];
 			keys.asked?.();
@@ -2427,11 +2428,57 @@ function baseStore(written: Set<string>, keys: KeyGate = {}) {
 	});
 }
 
+/**
+ * A base as the snapshot engine published one: the id it derives from the image's format and raw
+ * SHA-256, and its two files' SHA-256 (from an engine's own manifest).
+ */
+const PUBLISHED = {
+	contentId: "base-9bb93a49babf93ddfcdbbac4c393927d",
+	rawSha256: "e4caa87b0a7fcd5258724bf5faef1d7615b7bd8e183af58eacf280c2afc39401",
+	compactSha256: "134b8eae3827dad6b4389e1b1022dc8c2929bab264730bb2ebd8a3e2e73968a1",
+};
+
+/**
+ * Write the files the snapshot engine publishes for `PUBLISHED` under `job`'s base prefix in
+ * `written`, built by a builder of org/repo (or `repository`) at `job.commit` on Linux: its
+ * descriptor, with `changes`, and its compact image, of the 64 bytes the descriptor says.
+ */
+function publish(
+	written: Map<string, string>,
+	job: { baseId: string; commit: string },
+	changes: Record<string, unknown> = {},
+	repository = "repo",
+) {
+	let prefix = `${repository}/_bases/${job.baseId}`;
+	let descriptor = {
+		version: 1,
+		baseId: PUBLISHED.contentId,
+		os: "linux",
+		arch: "x64",
+		imageFormat: "xfs-raw",
+		imageBytes: 16777216,
+		rawSha256: PUBLISHED.rawSha256,
+		compactKey: `data/sha256/13/${PUBLISHED.compactSha256}`,
+		compactSha256: PUBLISHED.compactSha256,
+		compactBytes: 64,
+		compactEncoding: "bdiff+zstd",
+		compactRawSha256: "a0c1e0840678780252029ffa945c4ec72a2287a783e8ea86b54c26303841fc7d",
+		compactRawBytes: 12288,
+		envHash: "sha256:fb9f4105536c56929933e2140ecb6ccd9f364ff2d1d5b50f95ebc704f847b219",
+		repoUrl: `https://github.com/org/${repository}.git`,
+		head: job.commit,
+		createdAt: "2026-12-05T20:50:16.414Z",
+		...changes,
+	};
+	written.set(`${prefix}/bases/${PUBLISHED.contentId}.json`, JSON.stringify(descriptor));
+	written.set(`${prefix}/data/sha256/13/${PUBLISHED.compactSha256}`, "z".repeat(64));
+}
+
 /** The pool image the builder tests' machines report. */
 const IMAGE = "2026.1205.1345";
 
 /**
- * A pool of snapshot images, with a store holding `written`'s prefixes: an attested machine named
+ * A pool of snapshot images, with a store holding `written`'s blobs: an attested machine named
  * `name`, its helper key registered, connected from pool image `IMAGE` (or `image`).
  */
 async function builderPool(
@@ -2442,7 +2489,7 @@ async function builderPool(
 		keys?: KeyGate;
 	} = {},
 ) {
-	let written = new Set<string>();
+	let written = new Map<string, string>();
 	let keys = await snapshotPairing(fixture);
 	let github = fakeApp();
 	let context = await setup(options.shared, {
@@ -2511,11 +2558,6 @@ function attestation(
 		...overrides,
 	});
 }
-
-/** The id the snapshot engine gives a base from its content. */
-const CONTENT = `base-${"e".repeat(32)}`;
-/** What the engine says of a published base: its id and its two files' SHA-256. */
-const PUBLISHED = { contentId: CONTENT, rawSha256: "1".repeat(64), compactSha256: "2".repeat(64) };
 
 test("a pool machine with a helper key is leased as a builder for a waiting base build, and handed its signed lease and its base's prefix alone", () =>
 	withImds(async fixture => {
@@ -2635,7 +2677,7 @@ test("a builder's base is recorded once, as its own helper key signed it for wha
 		// Not before its files are in the store.
 		let signed = attestation(helper, job);
 		expect((await report({ lease: job.leaseId, attestation: signed, ...ok })).status).toBe(409);
-		written.add(`repo/_bases/${job.baseId}`);
+		publish(written, job);
 		let recorded = await report({ lease: job.leaseId, attestation: signed, ...ok });
 		expect(recorded.status).toBe(200);
 		expect(await recorded.json()).toEqual({
@@ -2680,6 +2722,154 @@ test("a builder's base is recorded once, as its own helper key signed it for wha
 		});
 	}));
 
+test("a base is recorded only as the snapshot engine's descriptor in its prefix says: the reported id, from its image, the reported files, and what its lease builds", () =>
+	withImds(async fixture => {
+		let { context, written, builder } = await builderPool(fixture);
+		let { machine, helper, ask } = await builder("vm-builder", crypto.randomUUID());
+		await context.runtime.requestBase(machine.id, context.documentId);
+		let job = await (await ask("/api/connector/base-build")).json();
+		let body = {
+			lease: job.leaseId,
+			attestation: attestation(helper, job),
+			setup: { ok: true },
+			...PUBLISHED,
+		};
+		let report = (changes: Record<string, string> = {}) =>
+			ask("/api/connector/base-build/result", { ...body, ...changes });
+		let descriptor = `repo/_bases/${job.baseId}/bases/${PUBLISHED.contentId}.json`;
+		for (
+			let changes of [
+				// Another image's raw SHA-256, of which the reported id isn't the engine's.
+				{ rawSha256: "f".repeat(64) },
+				{ imageFormat: "vhdx-ntfs" },
+				{ baseId: `base-${"0".repeat(32)}` },
+				{ compactSha256: "f".repeat(64) },
+				{ compactKey: `data/sha256/14/${PUBLISHED.compactSha256}` },
+				// Its compact image isn't the size it says.
+				{ compactBytes: 65 },
+				{ os: "win32" },
+				{ repoUrl: "https://github.com/org/repo-2.git" },
+				{ head: "d".repeat(40) },
+				{ version: 2 },
+			]
+		) {
+			written.clear();
+			publish(written, job, changes);
+			expect((await report()).status, JSON.stringify(changes)).toBe(403);
+		}
+		written.set(descriptor, "not the engine's");
+		expect((await report()).status).toBe(403);
+		// A report that isn't what was published.
+		written.clear();
+		publish(written, job);
+		expect((await report({ rawSha256: "f".repeat(64) })).status).toBe(403);
+		expect((await report({ compactSha256: "f".repeat(64) })).status).toBe(403);
+		// Its compact image isn't there yet.
+		written.delete(`repo/_bases/${job.baseId}/data/sha256/13/${PUBLISHED.compactSha256}`);
+		expect((await report()).status).toBe(409);
+		expect(await context.storage.machines.base(job.baseId)).toBeUndefined();
+		expect(context.runtime.runnerState(machine.id)).toMatchObject({ vm: "open" });
+		publish(written, job);
+		expect((await report()).status).toBe(200);
+		expect(await context.storage.machines.base(job.baseId)).toMatchObject({
+			digest: "0f".repeat(32),
+			...PUBLISHED,
+		});
+	}));
+
+test("a builder's clone token is minted for the repository its lease recorded, by GitHub's number for it, and none once its name belongs to another repository", () =>
+	withImds(async fixture => {
+		let { context, builder, github } = await builderPool(fixture);
+		let writes: unknown[] = [];
+		let write = github.app.writeToken;
+		github.app.writeToken = async (installation, repository, permissions) => {
+			writes.push({ installation, repository, permissions });
+			return await write(installation, repository, permissions);
+		};
+		let numbered: string[] = [];
+		github.app.repositoryNumber = async (_installation, owner, name, nodeId) => {
+			numbered.push(`${owner}/${name} ${nodeId}`);
+			return 4321;
+		};
+		let { machine, ask } = await builder("vm-builder", crypto.randomUUID());
+		await context.runtime.requestBase(machine.id, context.documentId);
+		let job = await (await ask("/api/connector/base-build")).json();
+		expect(numbered).toEqual(["org/repo repo"]);
+		expect(writes).toEqual([{
+			installation: "7",
+			repository: 4321,
+			permissions: { contents: "read", metadata: "read" },
+		}]);
+		expect(job.github.token).toBe(`ghs_${github.minted.length}`);
+
+		// Another pool, whose GitHub now gives org/repo's name to another repository.
+		let other = await builderPool(fixture);
+		let minted: unknown[] = [];
+		other.github.app.writeToken = async (...args) => {
+			minted.push(args);
+			throw new Error("not minted");
+		};
+		other.github.app.repositoryNumber = async () => undefined;
+		let moved = await other.builder("vm-builder-2", crypto.randomUUID());
+		await other.context.runtime.requestBase(moved.machine.id, other.context.documentId);
+		let refused = await moved.ask("/api/connector/base-build");
+		expect((await refused.json()).error).toBe("repository-forbidden");
+		expect(minted).toEqual([]);
+	}));
+
+test("a builder's failure report ends nothing once its machine's token is replaced as Chopin accepts it", () =>
+	withImds(async fixture => {
+		let { context, builder } = await builderPool(fixture);
+		let { machine, ask } = await builder("vm-builder", crypto.randomUUID());
+		await context.runtime.requestBase(machine.id, context.documentId);
+		let job = await (await ask("/api/connector/base-build")).json();
+		let end = context.storage.machines.endBuilder.bind(context.storage.machines);
+		context.storage.machines.endBuilder = async (...args) => {
+			// Another process replaces the machine's token just as the report is accepted.
+			let replacement = new Uint8Array(32).fill(9);
+			await context.storage.machines.issueToken(machine.id, { tokenHash: machine.tokenHash }, {
+				hash: replacement,
+				issuedAt: new Date(),
+			});
+			expect(
+				await context.storage.machines.replaceToken(machine.id, {
+					tokenHash: machine.tokenHash,
+					pendingHash: replacement,
+					issuedAfter: new Date(0),
+				}),
+			).toBe(true);
+			return await end(...args);
+		};
+		let answer = await ask("/api/connector/base-build/result", {
+			lease: job.leaseId,
+			failed: true,
+		});
+		expect(answer.status).not.toBe(204);
+		expect(context.runtime.runnerState(machine.id)).toMatchObject({ vm: "open" });
+		expect((await context.storage.machines.get(machine.id))?.spentAt).toBeUndefined();
+	}));
+
+test("a builder's job isn't handed out if its lease ends as Chopin reads it a last time", () =>
+	withImds(async fixture => {
+		let { context, builder, github } = await builderPool(fixture);
+		let { machine, ask } = await builder("vm-builder", crypto.randomUUID());
+		await context.runtime.requestBase(machine.id, context.documentId);
+		let holds = context.storage.machines.builderHolds.bind(context.storage.machines);
+		context.storage.machines.builderHolds = async (id, tokenHash, now) => {
+			let open = await holds(id, tokenHash, now);
+			// Its lease's end comes as storage answers.
+			let lease = (await context.storage.machines.builderLease(id))!;
+			context.clock.offset = lease.expiresAt.getTime() - Date.now() + 1;
+			return open;
+		};
+		let answer = await ask("/api/connector/base-build");
+		expect(answer.status).toBe(409);
+		expect(await answer.json()).not.toHaveProperty("store");
+		// The clone token it was minted is given back.
+		await Bun.sleep(10);
+		expect(github.revoked).toContain(`ghs_${github.minted.length}`);
+	}));
+
 test("a base built without its setup is a plain clone, and each document that waited is told once", () =>
 	withImds(async fixture => {
 		let notices: Array<[string, string]> = [];
@@ -2689,7 +2879,7 @@ test("a base built without its setup is a plain clone, and each document that wa
 		await context.runtime.requestBase(machine.id, context.documentId);
 		await context.runtime.requestBase(machine.id, second);
 		let job = await (await ask("/api/connector/base-build")).json();
-		written.add(`repo/_bases/${job.baseId}`);
+		publish(written, job);
 		let failedSetup = { ok: false, step: 2, exitCode: 1 };
 		let clean = attestation(helper, job, { position: 1 });
 		// A step is a number: never words from the machine, which would reach people's Chat.
@@ -2725,7 +2915,7 @@ test("a setup that doesn't finish in time leaves a plain clone, and its document
 		let { machine, helper, ask } = await builder("vm-builder", crypto.randomUUID());
 		await context.runtime.requestBase(machine.id, context.documentId);
 		let job = await (await ask("/api/connector/base-build")).json();
-		written.add(`repo/_bases/${job.baseId}`);
+		publish(written, job);
 		let answer = await ask("/api/connector/base-build/result", {
 			lease: job.leaseId,
 			attestation: attestation(helper, job, { position: 1 }),
@@ -2758,7 +2948,7 @@ test("a builder whose lease ends before it reports is let go, its build left no 
 		let { machine, helper, ask } = await builder("vm-builder", crypto.randomUUID());
 		await context.runtime.requestBase(machine.id, context.documentId);
 		let job = await (await ask("/api/connector/base-build")).json();
-		written.add(`repo/_bases/${job.baseId}`);
+		publish(written, job);
 		let report = {
 			lease: job.leaseId,
 			attestation: attestation(helper, job),
@@ -2797,7 +2987,7 @@ test("a builder's first credential isn't handed out if its base was recorded whi
 		await asked.promise;
 		let leased = (await context.storage.machines.get(machine.id))!.builder!;
 		let lease = (await context.storage.machines.builderLease(leased.id))!;
-		written.add(`repo/_bases/${lease.baseId}`);
+		publish(written, lease);
 		let job = {
 			baseId: lease.baseId,
 			repository: { id: lease.repositoryId },
@@ -2828,7 +3018,7 @@ test("a builder's credential isn't handed out again once another server recorded
 		// Another server reads the builder back before the base is recorded.
 		let b = await builderPool(fixture, { shared: { storage, lease } });
 		await b.context.runtime.runnersRead();
-		a.written.add(`repo/_bases/${job.baseId}`);
+		publish(a.written, job);
 		expect(
 			(await ask("/api/connector/base-build/result", {
 				lease: job.leaseId,
@@ -2947,7 +3137,7 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 					let b = await builderPool(fixture, { shared: { storage: bStorage, lease } });
 					pools.push(b);
 					await b.context.runtime.runnersRead();
-					for (let pool of [a, b]) pool.written.add(`${repository}/_bases/${job.baseId}`);
+					for (let pool of [a, b]) publish(pool.written, job, {}, repository);
 					let body = {
 						lease: job.leaseId,
 						attestation: attestation(helper, job),

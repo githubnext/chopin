@@ -416,9 +416,22 @@ export interface MachineStore {
 	/** The builder lease `id`, if one was written. */
 	builderLease(id: string): Promise<BuilderLeaseRecord | undefined>;
 	/**
+	 * Whether builder lease `id` is open, in one read: unexpired at `now` and as storage's own clock
+	 * reads it, its machine still its builder, unspent and unrevoked, with `tokenHash` still its token,
+	 * and no base recorded for it.
+	 */
+	builderHolds(id: string, tokenHash: Uint8Array, now: Date): Promise<boolean>;
+	/**
+	 * Spend the builder of builder lease `id` at `now`, written under `lease`, only while that lease is
+	 * open as `builderHolds` says, with its machine's row held so that a token replaced at the same time
+	 * is replaced before or after, never during: true only for the call that spent it.
+	 */
+	endBuilder(lease: Lease, id: string, now: Date, tokenHash: Uint8Array): Promise<boolean>;
+	/**
 	 * Record `base` for its builder lease, written under `lease`, only while that builder lease is
 	 * unexpired at `now` and as storage's own clock reads it as it writes, its machine is still its
-	 * builder, unspent and unrevoked, with `tokenHash` still its token, and `base` names the lease's
+	 * builder, unspent and unrevoked, with `tokenHash` still its token (its row held, as `endBuilder`
+	 * holds it, against a token replaced meanwhile), and `base` names the lease's
 	 * repository, OS, image, machine and key: `recorded` for the one call that wrote it, `already`
 	 * once its lease has a base, `refused` otherwise. One base per builder lease, ever.
 	 */

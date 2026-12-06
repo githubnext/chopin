@@ -659,19 +659,53 @@ function unreadable(xml: string): string[] {
 }
 
 describe("what the snapshot store holds", () => {
-	test("says whether anything is written under a prefix, as Chopin's identity lists it", async () => {
+	test("reads a blob under a prefix, and its size, as Chopin's own identity, telling a missing blob from a missing container", async () => {
+		let asked: Array<{ method: string; url: string; authorization: string | null }> = [];
+		let answers: Record<string, () => Response> = {
+			"repo/_bases/b1/bases/base-1.json": () => new Response('{"version":1}'),
+			"repo/_bases/b1/data/sha256/13/c": () =>
+				new Response(null, { headers: { "content-length": "64" } }),
+			"repo/_bases/b1/big.json": () => new Response("x".repeat(65)),
+			"repo/_bases/b2/bases/base-1.json": () =>
+				new Response("<Error><Code>ContainerNotFound</Code></Error>", { status: 404 }),
+		};
 		let store = new SnapshotStore(config, {
-			fetch: container({ "repo/_bases/b1/base.img": 0, "repo/_bases/b10/base.img": 0 }).fetch,
+			fetch: async (url: string, init?: RequestInit) => {
+				if (url.startsWith("http://169.254.169.254/")) {
+					return Response.json({ access_token: "token" });
+				}
+				asked.push({
+					method: init?.method ?? "GET",
+					url,
+					authorization: new Headers(init?.headers).get("authorization"),
+				});
+				let name = url.slice(`${config.url}/`.length);
+				return answers[name]?.()
+					?? new Response(null, { status: 404, headers: { "x-ms-error-code": "BlobNotFound" } });
+			},
 		});
-		expect(await store.written(["repo", "_bases", "b1"])).toBe(true);
-		expect(await store.written(["repo", "_bases", "b2"])).toBe(false);
-		// A listing it can't fully read says nothing is there.
-		let unsound = new SnapshotStore(config, {
-			fetch: container({ "repo/_bases/b3/base.img": 0 }, { badListing: "repo/_bases/b3/base.img" })
-				.fetch,
+		expect(await store.read(["repo", "_bases", "b1"], "bases/base-1.json", 64)).toBe(
+			'{"version":1}',
+		);
+		expect(asked.at(-1)).toEqual({
+			method: "GET",
+			url: `${config.url}/repo/_bases/b1/bases/base-1.json`,
+			authorization: "Bearer token",
 		});
-		expect(await unsound.written(["repo", "_bases", "b3"])).toBe(false);
-		await expect(store.written(["repo", ".."])).rejects.toThrow("plain ids");
+		expect(await store.size(["repo", "_bases", "b1"], "data/sha256/13/c")).toBe(64);
+		expect(asked.at(-1)?.method).toBe("HEAD");
+		// Missing, or longer than asked: nothing.
+		expect(await store.read(["repo", "_bases", "b1"], "bases/base-2.json", 64)).toBeUndefined();
+		expect(await store.size(["repo", "_bases", "b1"], "data/sha256/13/d")).toBeUndefined();
+		expect(await store.read(["repo", "_bases", "b1"], "big.json", 64)).toBeUndefined();
+		// A container that isn't there is the store's fault, not a missing blob.
+		await expect(store.read(["repo", "_bases", "b2"], "bases/base-1.json", 64)).rejects.toThrow(
+			"ContainerNotFound",
+		);
+		// Plain ids only, never a way out of its prefix.
+		await expect(store.read(["repo", ".."], "x.json", 64)).rejects.toThrow("plain ids");
+		await expect(store.read(["repo"], "../other/x.json", 64)).rejects.toThrow("plain ids");
+		await expect(store.size(["repo"], "a//b")).rejects.toThrow("plain ids");
 	});
 });
 

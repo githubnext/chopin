@@ -57,18 +57,18 @@ A builder's connector keeps its connection to Chopin open while it builds, as ev
 
 The `200` answer to step 1 holds these fields:
 
-| Field        | Value                                                                                                                                                                                                                                         |
-| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `lease`      | The builder lease, a [pool signed object](pool-signed-objects.md) that Chopin signs for the purpose `builder-lease`. Pass it to the helper unchanged.                                                                                         |
-| `leaseId`    | The builder lease's ID, a universally unique identifier (UUID). Report the build under it.                                                                                                                                                    |
-| `baseId`     | The base's ID, a UUID, new for each lease.                                                                                                                                                                                                    |
-| `repository` | `{ "id", "owner", "name" }`: the repository's GitHub node ID, and its owner and name as Chopin last knew them.                                                                                                                                |
-| `commit`     | The commit to build: the head of the repository's default branch as Chopin read it when it leased the builder. It's the same on every answer for the lease.                                                                                   |
-| `github`     | `{ "token", "expiresAt" }`: a GitHub App token that reads this repository's contents alone, to clone it. Keep it on the host: never write it into the image, the guest, or the base. Chopin revokes it when the builder is spent.             |
-| `os`         | `linux` or `windows`.                                                                                                                                                                                                                         |
-| `image`      | The pool image the base is for, as the machine's `image:` label names it.                                                                                                                                                                     |
-| `expiresAt`  | When the builder lease ends, in ISO 8601 UTC.                                                                                                                                                                                                 |
-| `store`      | `{ "url", "host", "credential" }`: the base's prefix in the store, `REPOSITORY_ID/_bases/BASE_ID/`, where `REPOSITORY_ID` is the repository's node ID and `BASE_ID` the base's, and a credential that reads, creates, and writes there alone. |
+| Field        | Value                                                                                                                                                                                                                                                                                                                                           |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lease`      | The builder lease, a [pool signed object](pool-signed-objects.md) that Chopin signs for the purpose `builder-lease`. Pass it to the helper unchanged.                                                                                                                                                                                           |
+| `leaseId`    | The builder lease's ID, a universally unique identifier (UUID). Report the build under it.                                                                                                                                                                                                                                                      |
+| `baseId`     | The base's ID, a UUID, new for each lease.                                                                                                                                                                                                                                                                                                      |
+| `repository` | `{ "id", "owner", "name" }`: the repository's GitHub node ID, and its owner and name as Chopin last knew them.                                                                                                                                                                                                                                  |
+| `commit`     | The commit to build: the head of the repository's default branch as Chopin read it when it leased the builder. It's the same on every answer for the lease.                                                                                                                                                                                     |
+| `github`     | `{ "token", "expiresAt" }`: a GitHub App token that reads this repository's contents alone, to clone it. Chopin mints it for GitHub's number of the repository whose node ID the lease names, never by its name alone. Keep it on the host: never write it into the image, the guest, or the base. Chopin revokes it when the builder is spent. |
+| `os`         | `linux` or `windows`.                                                                                                                                                                                                                                                                                                                           |
+| `image`      | The pool image the base is for, as the machine's `image:` label names it.                                                                                                                                                                                                                                                                       |
+| `expiresAt`  | When the builder lease ends, in ISO 8601 UTC.                                                                                                                                                                                                                                                                                                   |
+| `store`      | `{ "url", "host", "credential" }`: the base's prefix in the store, `REPOSITORY_ID/_bases/BASE_ID/`, where `REPOSITORY_ID` is the repository's node ID and `BASE_ID` the base's, and a credential that reads, creates, and writes there alone.                                                                                                   |
 
 The signed `builder-lease` holds these fields, besides `purpose` and `expiresAt`:
 
@@ -107,7 +107,16 @@ Chopin records a base only when all of these hold:
 - The report comes with the machine's current token.
 - The attestation verifies with that machine's own registered helper key, and names exactly what the lease builds.
 - The report's `setup` agrees with the attestation's `position`.
-- The store holds files under the base's prefix, as Chopin's own identity lists it. Chopin checks only that files are there. A machine that uses the base checks its digest against Chopin's record before it trusts the bytes.
+- The snapshot engine's descriptor of the base, `bases/CONTENT_ID.json` under the base's prefix, where `CONTENT_ID` is the report's `contentId`, says what the report says. Chopin reads it with its own identity and checks all of these:
+  - `baseId` is `contentId`, which the engine derives from `imageFormat` and `rawSha256`.
+  - `rawSha256` and `compactSha256` are the report's.
+  - `compactKey` is the compact image's content address, `data/sha256/` and the first two characters of `compactSha256`, then all of it.
+  - `os`, `repoUrl`, and `head` name the lease's OS, repository, and commit.
+  - The compact image is in the store at `compactKey`, with exactly `compactBytes` bytes.
+
+  When the descriptor or the compact image isn't there yet, Chopin answers `409 base-missing`. When either disagrees with the report or the lease, Chopin answers `403 attestation-invalid` and records nothing.
+
+Chopin can't compute the helper's `digest` itself: the helper computes it from the image's blocks, and Chopin never holds the image. A machine that uses the base gets a record that Chopin signs from the attested `digest` alone. Its helper checks the downloaded image against that record before it makes any image from it. So an image published in place of the attested one is never used.
 
 Chopin records one base per builder lease, even when two server slots receive the same report. A base is never changed or deleted after Chopin records it. After Chopin records the base, or the connector reports a failed build, the builder is spent.
 
