@@ -4,7 +4,7 @@ import { connect, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serveLauncher } from "./guest-launcher";
-import { helperStream, startVm, VmRefused } from "./vm-session";
+import { createStartVm, helperStream, startVm, vmCleanups, VmRefused } from "./vm-session";
 
 const TMPFS_MAGIC = 0x01021994;
 const linux = process.platform === "linux" && existsSync("/dev/shm")
@@ -177,6 +177,65 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 		},
 		15_000,
 	);
+
+	test(
+		"a cleanup no one confirmed is kept on disk, and the next start of the image runs it first",
+		async () => {
+			let folder = mkdtempSync(join(tmpdir(), "chopin-vm-cleanups-"));
+			cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
+			let owed = vmCleanups(folder);
+			let busy = { ok: false, op: "stop-vm", code: "busy" };
+			// A lost start whose stops all fail: the caller gives up, but the disk remembers.
+			let first = helper(["lost"], [busy, busy, busy]);
+			let error = await createStartVm(owed)(first.path, request, new AbortController().signal)
+				.catch(e => e);
+			expect((error as VmRefused).code).toBe("cleanup-unconfirmed");
+			expect(owed.owed("planner-1")).toBe("launch-1");
+			// The next start of that image, under a new launch, can't take the owed machine down yet:
+			// nothing starts.
+			let still = helper([started], [busy]);
+			let pending = await createStartVm(owed)(
+				still.path,
+				{ ...request, launchId: "launch-2" },
+				new AbortController().signal,
+			)
+				.catch(e => e);
+			expect((pending as VmRefused).code).toBe("cleanup-pending");
+			expect(still.asked.map(item => item.op)).toEqual(["stop-vm"]);
+			expect(still.asked[0]).toEqual({ op: "stop-vm", imageId: "planner-1", launchId: "launch-1" });
+			// Once the helper confirms it, the record goes and the start goes on.
+			let next = helper([started]);
+			let session = await createStartVm(owed)(
+				next.path,
+				{ ...request, launchId: "launch-2" },
+				new AbortController().signal,
+			);
+			expect(next.asked.map(item => item.op).slice(0, 2)).toEqual(["stop-vm", "start-vm"]);
+			expect(owed.owed("planner-1")).toBeUndefined();
+			await session.stop(new AbortController().signal);
+		},
+		20_000,
+	);
+
+	test("the connector's start settles every cleanup still owed, and forgets only the confirmed", async () => {
+		let folder = mkdtempSync(join(tmpdir(), "chopin-vm-cleanups-"));
+		cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
+		let owed = vmCleanups(folder);
+		owed.record("planner-1", "launch-1");
+		owed.record("builder-2", "launch-9");
+		let { path, asked } = helper([], [{ ok: true, op: "stop-vm" }, {
+			ok: false,
+			op: "stop-vm",
+			code: "busy",
+		}]);
+		await owed.settle(path);
+		expect(asked.map(item => `${item.imageId} ${item.launchId}`).sort()).toEqual([
+			"builder-2 launch-9",
+			"planner-1 launch-1",
+		]);
+		// One confirmed, one still owed (which one depends on the folder's order).
+		expect([owed.owed("planner-1"), owed.owed("builder-2")].filter(Boolean)).toHaveLength(1);
+	});
 
 	test("a start whose answer was lost takes down the machine it may have started, and only it", async () => {
 		let { path, asked } = helper(["lost"]);

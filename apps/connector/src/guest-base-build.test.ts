@@ -175,6 +175,9 @@ function steps(
 		async report(report) {
 			log.push(`report ${JSON.stringify(report)}`);
 		},
+		kept() {
+			log.push("kept");
+		},
 	};
 	return { built, secrets };
 }
@@ -383,10 +386,13 @@ test(
 				// Tried again within the build's one teardown, until confirmed, then the disk goes.
 				expect(tried).toBe(3);
 				expect(log.indexOf("helper detach")).toBeGreaterThan(log.lastIndexOf("cleanup"));
+				expect(log).not.toContain("kept");
 			} else {
-				// Never confirmed: a bounded number of tries, and the disk is kept, as the helper would refuse.
+				// Never confirmed: a bounded number of tries, and the disk is kept, as the helper would refuse,
+				// which the connector says in its own words.
 				expect(tried).toBe(4);
 				expect(log).not.toContain("helper detach");
+				expect(log).toContain("kept");
 			}
 		}
 	},

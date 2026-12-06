@@ -1,4 +1,7 @@
+import { mkdirSync, readdirSync, rmSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
+import { join } from "node:path";
+import { readOwn, writeOwn } from "./ai-agent";
 import { GuestAgent, GuestChannelError, GuestLauncher } from "./guest-channel";
 import { CREDENTIALS_ROOT, GUEST_AGENT_PORT, LAUNCHER_PORT } from "./guest-protocol";
 import { later } from "./background";
@@ -219,11 +222,82 @@ export function helperStream(
 }
 
 /**
+ * The cleanups of starts that failed with their machine not confirmed down, kept on disk in the
+ * connector's own `folder` until one is: by image, the launch it named. A later start of the same
+ * image runs its owed cleanup first, and `settle` runs every one owed, as at the connector's start;
+ * so no machine a failed start may have left running is forgotten when its caller gives up.
+ */
+export function vmCleanups(folder: string) {
+	let path = (imageId: string) => join(folder, `${imageId}.cleanup`);
+	let owed = (imageId: string) => {
+		let launch = readOwn(path(imageId))?.trim();
+		return launch && LAUNCH_ID.test(launch) ? launch : undefined;
+	};
+	let clear = (imageId: string) => rmSync(path(imageId), { force: true });
+	return {
+		owed,
+		clear,
+		record(imageId: string, launchId: string) {
+			mkdirSync(folder, { recursive: true, mode: 0o700 });
+			writeOwn(path(imageId), launchId);
+		},
+		/** Runs every cleanup owed through `helper`; a confirmed one is forgotten, the rest kept. */
+		async settle(helper: string) {
+			let entries = (() => {
+				try {
+					return readdirSync(folder, { withFileTypes: true });
+				} catch {
+					return [];
+				}
+			})();
+			let images = entries.filter(entry => entry.isFile() && entry.name.endsWith(".cleanup")).map(
+				entry => entry.name.slice(0, -".cleanup".length),
+			).filter(id => LAUNCH_ID.test(id));
+			for (let imageId of images) {
+				let launch = owed(imageId);
+				if (!launch) continue;
+				await stopMachine(helper, imageId, launch).then(() => clear(imageId), () => {});
+			}
+		},
+	};
+}
+
+/** A launch id or image id as the helper takes it. */
+const LAUNCH_ID = /^[A-Za-z0-9._-]{1,64}$/;
+
+/** Starts guest machines as `startVm` does, keeping what a failed start owes in `cleanups`. */
+export function createStartVm(cleanups?: ReturnType<typeof vmCleanups>): StartVm {
+	return (helper, request, signal) => startMachine(helper, request, signal, cleanups);
+}
+
+/**
  * Starts a guest machine through the helper at `helper`, answering once its launcher answers.
  * A refusal throws `VmRefused` with the helper's code; a boot that timed out is tried once more.
  */
-export const startVm: StartVm = async (helper, request, signal) => {
+export const startVm: StartVm = createStartVm();
+
+async function startMachine(
+	helper: string,
+	request: StartVmRequest,
+	signal: AbortSignal,
+	cleanups?: ReturnType<typeof vmCleanups>,
+): Promise<VmSession> {
 	let { imageId, launchId } = request;
+	// A machine an earlier start of this image may have left running goes first, or nothing starts.
+	let earlier = cleanups?.owed(imageId);
+	if (earlier) {
+		let owed = (cleanupSignal: AbortSignal) =>
+			stopMachine(helper, imageId, earlier, cleanupSignal).then(() => cleanups!.clear(imageId));
+		try {
+			await owed(AbortSignal.timeout(SHUTDOWN_MS + 30_000));
+		} catch {
+			throw new VmRefused(
+				"cleanup-pending",
+				"A guest machine an earlier start left may still run on this disk, so none starts.",
+				owed,
+			);
+		}
+	}
 	let ask = () =>
 		imageHelperReply(helper, {
 			op: "start-vm",
@@ -253,10 +327,12 @@ export const startVm: StartVm = async (helper, request, signal) => {
 				);
 			}
 		}
+		// Kept on disk too, so a caller that gives up never loses it (see `vmCleanups`).
+		cleanups?.record(imageId, launchId);
 		return new VmRefused(
 			"cleanup-unconfirmed",
 			`${error.message} The machine it may have started isn't confirmed down.`,
-			cleanup,
+			(cleanupSignal: AbortSignal) => cleanup(cleanupSignal).then(() => cleanups?.clear(imageId)),
 		);
 	};
 	let reply: Record<string, unknown>;
@@ -339,7 +415,7 @@ export const startVm: StartVm = async (helper, request, signal) => {
 			})();
 		},
 	};
-};
+}
 
 /** `http://A.B.C.D:PORT`, an IPv4 address and a port the guest can reach, or nothing else. */
 function proxyAddress(proxy: string) {
