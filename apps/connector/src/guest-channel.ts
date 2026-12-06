@@ -1,4 +1,5 @@
 import { connect, type Socket } from "node:net";
+import { later } from "./background";
 import {
 	encode,
 	type Ended,
@@ -75,7 +76,9 @@ export function openVsock(
 			reject(error);
 		};
 		let aborted = () => fail(abortError(options.signal!));
-		let timer = setTimeout(
+		let timer = later(
+			"give up on a guest's vsock port",
+			timeoutMs,
 			() =>
 				fail(
 					new GuestChannelError(
@@ -83,7 +86,6 @@ export function openVsock(
 						`The guest didn't answer on vsock port ${port} within ${timeoutMs} ms.`,
 					),
 				),
-			timeoutMs,
 		);
 		if (options.signal?.aborted) return aborted();
 		options.signal?.addEventListener("abort", aborted, { once: true });
@@ -270,7 +272,7 @@ export class GuestLauncher {
 		if (this.#failure) throw this.#failure;
 		let id = this.#nextId++;
 		let reply = await new Promise<Reply>((resolve, reject) => {
-			let timer = setTimeout(() => {
+			let timer = later("give up on a guest launcher request", timeoutMs, () => {
 				this.#pending.delete(id);
 				let error = new GuestChannelError(
 					"timeout",
@@ -278,7 +280,7 @@ export class GuestLauncher {
 				);
 				reject(error);
 				this.#close(error);
-			}, timeoutMs);
+			});
 			this.#pending.set(id, { resolve, reject, timer });
 			this.#socket.write(encode({ id, ...request } as Request));
 		});
@@ -514,13 +516,13 @@ export class GuestAgent {
 	#more(deadline: number) {
 		if (this.#failure) return Promise.reject(this.#failure);
 		return new Promise<void>((resolve, reject) => {
-			let timer = setTimeout(() => {
+			let timer = later("give up on the guest agent", Math.max(0, deadline - Date.now()), () => {
 				this.#waiting = undefined;
 				let error = new GuestChannelError("timeout", "The guest agent didn't answer in time.");
 				this.#failure ??= error;
 				this.#socket.destroy();
 				reject(error);
-			}, Math.max(0, deadline - Date.now()));
+			});
 			this.#waiting = () => {
 				clearTimeout(timer);
 				this.#waiting = undefined;
