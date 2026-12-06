@@ -1025,21 +1025,15 @@ export class PostgresStorage implements StorageAdapter {
 					return rotate(transaction);
 				});
 			}),
-		present: (id, revision, presented, lease) =>
-			this.#run("record a renewal's refresh token", async () => {
+		present: (id, revision, claim, lease) =>
+			this.#run("claim a renewal's refresh token", async () => {
 				let present = async (sql: SQL) => {
-					let updated = presented
-						? await sql<{ id: string }[]>`
-							UPDATE web_sessions SET presented = ${presented}
-							WHERE id = ${id} AND COALESCE(credential_revision, held_revision) = ${revision}
-								AND presented IS NULL
-							RETURNING id
-						`
-						: await sql<{ id: string }[]>`
-							UPDATE web_sessions SET presented = NULL
-							WHERE id = ${id} AND COALESCE(credential_revision, held_revision) = ${revision}
-							RETURNING id
-						`;
+					let updated = await sql<{ id: string }[]>`
+						UPDATE web_sessions SET presented = ${claim}
+						WHERE id = ${id} AND COALESCE(credential_revision, held_revision) = ${revision}
+							AND presented IS NULL
+						RETURNING id
+					`;
 					return updated.length > 0;
 				};
 				if (!lease) return present(this.#sql);
@@ -1049,6 +1043,11 @@ export class PostgresStorage implements StorageAdapter {
 					});
 					return present(transaction);
 				});
+			}),
+		unpresent: (id, claim) =>
+			this.#run("clear a renewal's claim", async () => {
+				await this
+					.#sql`UPDATE web_sessions SET presented = NULL WHERE id = ${id} AND presented = ${claim}`;
 			}),
 		delete: (id, lease, now) =>
 			this.#run("delete login session", () =>
@@ -1354,24 +1353,37 @@ export class PostgresStorage implements StorageAdapter {
 				`;
 				return rows.map(owed);
 			}),
-		present: (sessionId, presented, lease) =>
-			this.#run("record a revocation's refresh token", () =>
+		present: (sessionId, claim, lease) =>
+			this.#run("claim a revocation's refresh token", () =>
 				this.#sql.begin(async transaction => {
 					await this.#assertLease(transaction, lease);
 					let updated = await transaction<{ sessionId: string }[]>`
-						UPDATE revocations_owed SET presented = ${presented}
+						UPDATE revocations_owed SET presented = ${claim}
 						WHERE session_id = ${sessionId} AND presented IS NULL
 						RETURNING session_id AS "sessionId"
 					`;
 					return updated.length > 0;
 				})),
-		unpresent: (sessionId, presented) =>
-			this.#run("clear an owed revocation's refresh token", async () => {
+		unpresent: (sessionId, claim) =>
+			this.#run("clear an owed revocation's claim", async () => {
 				await this.#sql`
 					UPDATE revocations_owed SET presented = NULL
-					WHERE session_id = ${sessionId} AND presented = ${presented}
+					WHERE session_id = ${sessionId} AND presented = ${claim}
 				`;
 			}),
+		restage: (sessionId, claim, credentials, lease) =>
+			this.#run("keep a grant to revoke", () =>
+				this.#sql.begin(async transaction => {
+					await this.#assertLease(transaction, lease);
+					let updated = await transaction<{ sessionId: string }[]>`
+						UPDATE revocations_owed
+						SET secret_hash = ${credentials.secretHash}, ciphertext = ${credentials.ciphertext},
+							revision = ${credentials.revision}, presented = NULL
+						WHERE session_id = ${sessionId} AND presented = ${claim}
+						RETURNING session_id AS "sessionId"
+					`;
+					return updated.length > 0;
+				})),
 		failed: (sessionId, nextAt, lease) =>
 			this.#run("put off an owed revocation", () =>
 				this.#sql.begin(async transaction => {

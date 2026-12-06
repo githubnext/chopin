@@ -596,7 +596,7 @@ export class MemoryStorage implements StorageAdapter {
 			);
 			return true;
 		},
-		present: async (id, revision, presented, lease) => {
+		present: async (id, revision, claim, lease) => {
 			if (lease) {
 				try {
 					this.#assertLease(lease);
@@ -605,11 +605,15 @@ export class MemoryStorage implements StorageAdapter {
 				}
 			}
 			let current = this.#sessions.get(id);
-			if (current?.credentials?.revision !== revision) return false;
-			if (presented && current.presented) return false;
-			let { presented: _, ...rest } = current;
-			this.#sessions.set(id, session(presented ? { ...rest, presented } : rest));
+			if (current?.credentials?.revision !== revision || current.presented) return false;
+			this.#sessions.set(id, session({ ...current, presented: claim }));
 			return true;
+		},
+		unpresent: async (id, claim) => {
+			let current = this.#sessions.get(id);
+			if (!current?.presented || !Buffer.from(current.presented).equals(claim)) return;
+			let { presented: _, ...rest } = current;
+			this.#sessions.set(id, session(rest));
 		},
 		delete: async (id, lease, now) => {
 			this.#signOutLease(lease);
@@ -787,16 +791,28 @@ export class MemoryStorage implements StorageAdapter {
 					},
 					...(owed.presented ? { presented: bytes(owed.presented) } : {}),
 				})),
-		present: async (sessionId, presented, lease) => {
+		present: async (sessionId, claim, lease) => {
 			this.#assertLease(lease);
 			let owed = this.#owed.get(sessionId);
 			if (!owed || owed.presented) return false;
-			owed.presented = bytes(presented);
+			owed.presented = bytes(claim);
 			return true;
 		},
-		unpresent: async (sessionId, presented) => {
+		unpresent: async (sessionId, claim) => {
 			let owed = this.#owed.get(sessionId);
-			if (owed?.presented && Buffer.from(owed.presented).equals(presented)) delete owed.presented;
+			if (owed?.presented && Buffer.from(owed.presented).equals(claim)) delete owed.presented;
+		},
+		restage: async (sessionId, claim, credentials, lease) => {
+			this.#assertLease(lease);
+			let owed = this.#owed.get(sessionId);
+			if (!owed?.presented || !Buffer.from(owed.presented).equals(claim)) return false;
+			delete owed.presented;
+			owed.credentials = {
+				...credentials,
+				secretHash: bytes(credentials.secretHash),
+				ciphertext: bytes(credentials.ciphertext),
+			};
+			return true;
 		},
 		failed: async (sessionId, nextAt, lease) => {
 			this.#assertLease(lease);
