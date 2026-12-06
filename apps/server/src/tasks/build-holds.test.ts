@@ -25,10 +25,13 @@ async function world() {
 	await storage.migrate();
 	let { channelId, lease } = await userAndChannel(storage);
 	let clock = { now: new Date("2026-03-01T10:00:00.000Z") };
+	/** The monotonic clock a draft's silence is timed on, apart from the wall clock. */
+	let mono = { now: 0 };
 	let timers: Array<{ at: number; action: () => void; stopped: boolean }> = [];
 	let state = {
 		attached: false,
 		writes: true as boolean | undefined,
+		signedIn: true,
 		archived: false,
 		/** The document's build history, by id, in the order builds were asked for. */
 		builds: [] as string[],
@@ -57,6 +60,7 @@ async function world() {
 			asks.push({ channelId: id, userId });
 		},
 		writes: async () => state.writes,
+		signedIn: async () => state.signedIn,
 		channel: async id =>
 			({
 				id,
@@ -82,6 +86,7 @@ async function world() {
 			notices.push(text);
 		},
 		changed: () => {},
+		monotonic: () => mono.now,
 		after: (ms, action) => {
 			let timer = { at: clock.now.getTime() + ms, action, stopped: false };
 			timers.push(timer);
@@ -91,9 +96,10 @@ async function world() {
 		},
 	};
 	let holds = buildHolds(deps);
-	/** Moves the clock on by `ms`, firing the timers due by then. */
-	let pass = async (ms: number) => {
-		clock.now = new Date(clock.now.getTime() + ms);
+	/** Moves both clocks on by `ms` (the wall clock alone by `wall`), firing the timers due by then. */
+	let pass = async (ms: number, wall = ms) => {
+		clock.now = new Date(clock.now.getTime() + wall);
+		mono.now += ms;
 		for (let timer of timers.splice(0)) {
 			if (timer.stopped) continue;
 			if (timer.at <= clock.now.getTime()) timer.action();
@@ -614,10 +620,67 @@ describe("an agent's build request while the Planner sleeps", () => {
 		let w = await world();
 		w.state.answer = notAttached;
 		let first = await w.holds.startOrKeep(request(w, "key-1"), around(() => 4));
-		expect(first).toMatchObject({ status: "held", held: { id: "key-1", state: "waiting" } });
+		expect(first).toMatchObject({ status: "held", held: { state: "waiting" } });
+		let id = first.status === "held" ? first.held.id : "";
+		// Its id is the server's own, never a caller's key, which another caller could send too.
+		expect(id).not.toBe("key-1");
 		let again = await w.holds.startOrKeep(request(w, "key-2"), around(() => 4));
-		expect(again).toMatchObject({ status: "held", held: { id: "key-1" } });
+		expect(again).toMatchObject({ status: "held", held: { id } });
 		expect(w.starts).toHaveLength(1);
+	});
+
+	test("runs with what its request asked for, a strict decisions gate and its key included", async () => {
+		let w = await world();
+		w.state.answer = notAttached;
+		await w.holds.startOrKeep(
+			{ ...request(w, "key-1"), requireSettledDecisions: true },
+			around(() => 4),
+		);
+		w.state.answer = () => ({ status: "refused", code: "open-decisions" });
+		w.state.attached = true;
+		await w.holds.run(w.channelId);
+		expect(w.starts[1]).toMatchObject({
+			requireSettledDecisions: true,
+			idempotencyKey: "key-1",
+			retry: false,
+			planRevision: 4,
+		});
+		// A decision opened while it waited: it ends, saying why, and builds nothing.
+		expect((await w.holds.view(w.channelId))?.state).toBe("ended");
+		expect(w.notices).toHaveLength(1);
+	});
+
+	test("isn't kept for a caller with no Chopin sign-in, and starts nothing once its caller signs out", async () => {
+		let w = await world();
+		w.state.answer = notAttached;
+		w.state.signedIn = false;
+		expect(await w.holds.startOrKeep(request(w), around(() => 4))).toEqual(notAttached());
+		expect(await w.holds.view(w.channelId)).toBeUndefined();
+		w.state.signedIn = true;
+		await w.holds.startOrKeep(request(w), around(() => 4));
+		await settled();
+		w.state.signedIn = false;
+		w.state.attached = true;
+		await w.holds.run(w.channelId);
+		expect(w.starts).toHaveLength(2);
+		expect(w.notices).toEqual([
+			"Build didn’t start: @ana signed out of Chopin, so nothing new starts for them. "
+			+ "They can sign in again and ask again.",
+		]);
+	});
+
+	test("answers a request for a newer revision by starting it, not with the kept older one", async () => {
+		let w = await world();
+		w.state.answer = notAttached;
+		await w.holds.startOrKeep(request(w), around(() => 4));
+		w.state.answer = () => ({ status: "refused", code: "planner-not-attached", planRevision: 5 });
+		let newer = await w.holds.startOrKeep({ ...request(w), planRevision: 5 }, around(() => 5));
+		expect(w.starts).toHaveLength(2);
+		expect(newer).toMatchObject({ status: "held" });
+		expect(w.notices).toEqual([
+			"Build didn’t start: the document changed after it was pressed. "
+			+ "@ana pressed Build plan again for it as it is now.",
+		]);
 	});
 
 	test("passes anything else on, and refuses one nothing would start with its own words", async () => {
@@ -642,6 +705,66 @@ describe("an agent's build request while the Planner sleeps", () => {
 			revision: 5,
 		});
 		expect(await w.holds.view(w.channelId)).toBeUndefined();
+	});
+});
+
+describe("a kept request's draft that stops answering", () => {
+	let silent = "Build didn’t start: Chopin stopped answering while drafting tasks; nothing was built. "
+		+ "Select Build to try again.";
+
+	test("goes on while its turn says anything, however slowly", async () => {
+		let w = await world();
+		w.state.attached = true;
+		await w.press("press-1");
+		await settled();
+		expect((await w.holds.view(w.channelId))?.state).toBe("drafting");
+		await w.pass(9 * 60_000);
+		w.holds.heard(w.channelId);
+		await w.pass(6 * 60_000);
+		// 15 minutes in, 6 since it last said something: still drafting.
+		expect((await w.holds.view(w.channelId))?.state).toBe("drafting");
+		expect(w.notices).toEqual([]);
+	});
+
+	test("ends after 10 minutes without output, saying so, and its turn ending later builds nothing", async () => {
+		let w = await world();
+		w.state.attached = true;
+		await w.press("press-1");
+		await settled();
+		await w.pass(10 * 60_000 - 1);
+		expect((await w.holds.view(w.channelId))?.state).toBe("drafting");
+		await w.pass(1);
+		expect(await w.holds.view(w.channelId)).toMatchObject({ state: "ended", ended: silent });
+		expect(w.notices).toEqual([silent]);
+		await w.draftEnds({ kind: "queued", build: {} as never });
+		expect(w.state.builds).toEqual([]);
+	});
+
+	test("times silence on the monotonic clock: the wall clock jumping ahead cuts nothing", async () => {
+		let w = await world();
+		w.state.attached = true;
+		await w.press("press-1");
+		await settled();
+		await w.pass(60_000, 3 * 60 * 60_000);
+		expect((await w.holds.view(w.channelId))?.state).toBe("drafting");
+	});
+
+	test("is timed again after a restart from the hold's record, while its Planner's turn goes on", async () => {
+		let w = await world();
+		w.state.attached = true;
+		await w.press("press-1");
+		await settled();
+		expect((await w.storage.buildHolds.get(w.channelId))?.draftedAt).toBeDefined();
+		// After a restart the draft turn the earlier process started keeps its Planner busy.
+		let turn = Promise.withResolvers<void>();
+		w.state.busy = turn.promise;
+		w.state.answer = () => ({ status: "refused", code: "graph-required" });
+		let holds = w.restart();
+		await holds.resume();
+		await settled();
+		await w.pass(10 * 60_000);
+		expect(await holds.view(w.channelId)).toMatchObject({ state: "ended", ended: silent });
+		turn.resolve();
 	});
 });
 

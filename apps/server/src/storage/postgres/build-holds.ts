@@ -13,6 +13,8 @@ type Row = {
 	afterBuild: string | null;
 	createdAt: Date | string;
 	expiresAt: Date | string;
+	options: JsonValue | null;
+	draftedAt: Date | string | null;
 	endedAt: Date | string | null;
 	ended: string | null;
 };
@@ -21,7 +23,8 @@ type Row = {
 const COLUMNS =
 	`h.channel_id AS "channelId", h.id, h.seq, h.user_id AS "userId", h.handle, h.repository,
 	h.plan_revision AS "planRevision", h.after_build AS "afterBuild", h.created_at AS "createdAt",
-	h.expires_at AS "expiresAt", h.ended_at AS "endedAt", h.ended`;
+	h.expires_at AS "expiresAt", h.options, h.drafted_at AS "draftedAt", h.ended_at AS "endedAt",
+	h.ended`;
 
 function hold(value: Row): BuildHold {
 	return {
@@ -37,6 +40,14 @@ function hold(value: Row): BuildHold {
 		...(value.afterBuild !== null ? { afterBuild: value.afterBuild } : {}),
 		createdAt: new Date(value.createdAt),
 		expiresAt: new Date(value.expiresAt),
+		...(value.options !== null
+			? {
+				options: (typeof value.options === "string"
+					? JSON.parse(value.options)
+					: value.options) as BuildHold["options"],
+			}
+			: {}),
+		...(value.draftedAt !== null ? { draftedAt: new Date(value.draftedAt) } : {}),
 		...(value.endedAt !== null ? { endedAt: new Date(value.endedAt) } : {}),
 		...(value.ended !== null ? { ended: value.ended } : {}),
 	};
@@ -56,16 +67,17 @@ export class PostgresBuildHoldStore implements BuildHoldStore {
 				await sql`
 					INSERT INTO build_holds
 						(channel_id, id, user_id, handle, repository, plan_revision, after_build, created_at,
-							expires_at)
+							expires_at, options)
 					VALUES (
 						${input.channelId}, ${input.id}, ${input.userId}, ${input.handle},
 						${JSON.stringify(input.repository)}::jsonb, ${input.planRevision},
-						${input.afterBuild ?? null}, ${input.createdAt}, ${input.expiresAt}
+						${input.afterBuild ?? null}, ${input.createdAt}, ${input.expiresAt},
+						${input.options ? JSON.stringify(input.options) : null}::jsonb
 					)
 					ON CONFLICT (channel_id) DO UPDATE SET
 						id = excluded.id, seq = build_holds.seq + 1, user_id = excluded.user_id, handle = excluded.handle,
 						repository = excluded.repository, plan_revision = excluded.plan_revision,
-						after_build = excluded.after_build,
+						after_build = excluded.after_build, options = excluded.options, drafted_at = NULL,
 						created_at = excluded.created_at, expires_at = excluded.expires_at,
 						ended_at = NULL, ended = NULL
 					WHERE build_holds.ended_at IS NOT NULL
@@ -84,6 +96,19 @@ export class PostgresBuildHoldStore implements BuildHoldStore {
 			`;
 			return rows[0] ? hold(rows[0]) : undefined;
 		});
+	}
+
+	drafting(lease: Lease, channelId: string, id: string, at: Date) {
+		return this.run("record that a held Build press's draft started", () =>
+			this.sql.begin(async sql => {
+				await this.fence(sql, lease);
+				let rows = await sql`
+					UPDATE build_holds SET drafted_at = ${at}
+					WHERE channel_id = ${channelId} AND id = ${id} AND ended_at IS NULL
+					RETURNING channel_id
+				`;
+				return rows.length > 0;
+			}));
 	}
 
 	end(lease: Lease, channelId: string, id: string, at: Date, ended?: string) {

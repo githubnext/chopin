@@ -309,6 +309,9 @@ const MIGRATIONS = [{
 }, {
 	id: "095_build_holds",
 	path: join(import.meta.dir, "migrations/095_build_holds.sql"),
+}, {
+	id: "096_build_hold_options",
+	path: join(import.meta.dir, "migrations/096_build_hold_options.sql"),
 }] satisfies Migration[];
 
 /** Navigation shipped as 002 before document slugs claimed that number on main. */

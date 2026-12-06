@@ -1038,6 +1038,8 @@ function conversation(
 				&& Rooms.get(room.id) === room && room.plan === opened && !room.closing
 				&& !archivingChannels.has(room.id) && !deletingChannels.has(room.id);
 		},
+		// A Build kept for a sleeping Planner hears its draft turn's output, which keeps it waiting for it.
+		turnOutput: () => buildHoldService?.heard(room.id),
 		plannerNotAttached: plannerAttachments
 			? async () => {
 				if (await plannerAttachments!.confirmed(room.id)) {
@@ -4985,6 +4987,7 @@ buildHoldService = plannerAttachments && config.agent
 		ask: (channelId, userId) =>
 			experiments?.plannerAsked(channelId, "build", userId) ?? Promise.resolve(),
 		writes: hold => memberWrites(hold.repository, hold.userId, undefined, hold.handle),
+		signedIn: async userId => !!await hostedAuth.sessions.forUser(userId),
 		channel: channelId => storage.channels.get(channelId),
 		start: input => implementations!.startPlanBuild(input),
 		built: hold =>

@@ -39,7 +39,13 @@ export function buildHoldContract(name: string, factory: StorageFactory) {
 			try {
 				let { channelId, lease } = await userAndChannel(storage);
 				expect(await storage.buildHolds.get(channelId)).toBeUndefined();
-				let first = { ...press(channelId, "first", { afterBuild: "build-1" }), seq: 1 };
+				let first = {
+					...press(channelId, "first", {
+						afterBuild: "build-1",
+						options: { requireSettledDecisions: true, operationKey: "key-1", retry: false },
+					}),
+					seq: 1,
+				};
 				expect(await storage.buildHolds.hold(lease, first)).toEqual(first);
 				// Another press while it waits gets the one already kept, unchanged.
 				let second = press(channelId, "second", { userId: "U_lee", handle: "lee" });
@@ -55,6 +61,9 @@ export function buildHoldContract(name: string, factory: StorageFactory) {
 			try {
 				let { channelId, lease } = await userAndChannel(storage);
 				await storage.buildHolds.hold(lease, press(channelId, "first"));
+				let drafted = new Date("2026-01-02T03:10:00.000Z");
+				expect(await storage.buildHolds.drafting(lease, channelId, "other", drafted)).toBe(false);
+				expect(await storage.buildHolds.drafting(lease, channelId, "first", drafted)).toBe(true);
 				let ended = new Date("2026-01-02T03:20:00.000Z");
 				expect(await storage.buildHolds.end(lease, channelId, "other", ended, "Cancelled")).toBe(
 					false,
@@ -63,9 +72,10 @@ export function buildHoldContract(name: string, factory: StorageFactory) {
 					true,
 				);
 				expect(await storage.buildHolds.get(channelId)).toEqual({
-					...press(channelId, "first", { endedAt: ended, ended: "Cancelled" }),
+					...press(channelId, "first", { draftedAt: drafted, endedAt: ended, ended: "Cancelled" }),
 					seq: 1,
 				});
+				expect(await storage.buildHolds.drafting(lease, channelId, "first", drafted)).toBe(false);
 				// An ended press ends once.
 				expect(await storage.buildHolds.end(lease, channelId, "first", ended)).toBe(false);
 				// The next press replaces it, whole, one later.

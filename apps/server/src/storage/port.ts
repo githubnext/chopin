@@ -841,6 +841,8 @@ export interface BuildHoldStore {
 	 */
 	hold(lease: Lease, hold: Omit<BuildHold, "seq">): Promise<BuildHold>;
 	get(channelId: string): Promise<BuildHold | undefined>;
+	/** Records that the live hold `id`'s draft started at `at`; false when it isn't live. */
+	drafting(lease: Lease, channelId: string, id: string, at: Date): Promise<boolean>;
 	/**
 	 * Ends the live hold `id`: built once its build is queued (no `ended`), else with why. False when
 	 * the document's live hold isn't `id`.

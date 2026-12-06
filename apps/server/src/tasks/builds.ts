@@ -7,7 +7,7 @@ import { BUILD_REASONS } from "./build-reasons";
 import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { changedBlocks } from "./changes";
 import { approveGraph, validate } from "./graphs";
-import { unapprovedContext } from "./open-decisions";
+import { unapprovedContext, unapprovedDecisions } from "./open-decisions";
 import { planningReadiness } from "./plan-graphs";
 import {
 	claimEligibility,
@@ -268,10 +268,19 @@ type BuildInput = {
 	 * Only a build kept for a sleeping Planner passes it, as it holds the lock while it reads.
 	 */
 	mayCommit?: () => Promise<boolean | undefined>;
+	/** Refuses `open-decisions` while any decision is open, read inside the lock with the record. */
+	requireSettledDecisions?: boolean;
 };
 
 export async function queueBuild(plan: Plan, input: BuildInput): Promise<BuildRequest> {
-	let { approvedBy, operationKey, requireBuildRequestedBy, mayCommit, ...buildFields } = input;
+	let {
+		approvedBy,
+		operationKey,
+		requireBuildRequestedBy,
+		mayCommit,
+		requireSettledDecisions,
+		...buildFields
+	} = input;
 	let claiming = plan.claiming;
 	plan.claiming = true;
 	try {
@@ -349,6 +358,9 @@ export async function queueBuild(plan: Plan, input: BuildInput): Promise<BuildRe
 				state: "queued",
 			});
 			if (plan.builds.length >= 100) throw new Error("build history is full");
+			if (requireSettledDecisions && unapprovedDecisions(plan.records.values()).length > 0) {
+				throw new Error("open-decisions");
+			}
 			// The last read before the record: nothing else of this plan commits while it waits.
 			if (mayCommit) {
 				let allowed = await mayCommit();

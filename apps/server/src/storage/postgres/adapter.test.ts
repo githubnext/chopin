@@ -2182,6 +2182,7 @@ if (url) {
 				"092_planner_unsaved",
 				"093_planner_system_instruction_tries",
 				"095_build_holds",
+				"096_build_hold_options",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

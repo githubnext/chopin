@@ -243,6 +243,7 @@ async function setupBuildFixture(options: {
 			attached: async () => sleeping.attached(),
 			ask: async () => {},
 			writes: async () => true,
+			signedIn: async () => true,
 			channel: id => storage.channels.get(id),
 			start: input => starter.startPlanBuild(input),
 			built: async hold => builtAfter(opened.plan.builds, hold.afterBuild),
@@ -1035,18 +1036,19 @@ describe("MCP build_plan and shared build starter", () => {
 		expect(held.result?.isError).toBeFalsy();
 		expect(held.result?.structuredContent).toMatchObject({
 			status: "held",
-			held: { id: "release-build-1", state: "waiting" },
+			held: { state: "waiting" },
 		});
+		let id = (held.result!.structuredContent as { held: { id: string } }).held.id;
 		// Asked again, the kept request answers without starting anything.
 		expect(
 			(await ctx.call({ id: ctx.channel.id, idempotencyKey: "release-build-1" })).result
 				?.structuredContent,
-		).toMatchObject({ status: "held", held: { id: "release-build-1" } });
+		).toMatchObject({ status: "held", held: { id } });
 		let read = await ctx.tool("read_implementation", { id: ctx.channel.id });
 		expect(read.result?.isError).toBe(true);
 		expect(read.result?.structuredContent).toMatchObject({
 			code: "implementation-unavailable",
-			buildHeld: { id: "release-build-1", state: "waiting" },
+			buildHeld: { id, state: "waiting" },
 		});
 
 		// The session runs: the kept request drafts, and its draft turn fails for its payer.
