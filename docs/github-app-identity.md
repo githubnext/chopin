@@ -211,6 +211,8 @@ In these templates:
 
 ## Pull request tools
 
+This section is for operators who let launches open and edit pull requests. It covers what each tool does, how to turn the tools on, which branches they act on, and what each refusal means. An agent reads each tool's arguments in the tool's own description on `/mcp`.
+
 With `GITHUB_TOOLS=on`, Chopin's `/mcp` endpoint offers launches on pool machines four tools that act as the App, in the launch's own repository:
 
 | Tool                  | What it does                                                                                                            |
@@ -224,9 +226,23 @@ The tools take the same argument names as GitHub's own MCP server. `owner` and `
 
 ### Before you begin
 
-- Set `GITHUB_APP_ID` and the App's private key ([Set it up](#set-it-up)). Chopin refuses to start with `GITHUB_TOOLS=on` without them.
+- Set `GITHUB_APP_ID` and the App's key: in Key Vault (`GITHUB_APP_KEY_VAULT_KEY`), as a private key file (`GITHUB_APP_PRIVATE_KEY_FILE`), or inline (`GITHUB_APP_PRIVATE_KEY`) ([Set it up](#set-it-up)). Chopin refuses to start with `GITHUB_TOOLS=on` without them.
 - Grant the App **Pull requests: Read and write** and **Contents: Read** on the repository. The tools' tokens are minted by Chopin's one signer, for the repository the document was made for, by GitHub's number for it, and stay on Chopin's server. For `read_pull_request` to report checks, also grant **Checks**, **Commit statuses**, and **Actions** read access; without one, the tool reports that part as unavailable and names the permission.
 - Run Chopin's git proxy. A branch counts as a document's only after the proxy records the document's push to it, so without the proxy `open_pull_request` refuses every branch.
+
+### Turn on the pull request tools
+
+1. Add the following line to Chopin's environment file:
+
+   ```bash
+   GITHUB_TOOLS=on
+   ```
+
+2. Restart Chopin.
+
+Confirm that Chopin started. A value other than `on` or `off`, or `on` without the App's key, stops Chopin at startup with an error that names the setting. Then confirm that a launch's agent lists `open_pull_request` among the tools on `/mcp`.
+
+To turn the tools off, set `GITHUB_TOOLS=off`, or remove the line, and restart Chopin. The tools are then not listed, and nothing else changes.
 
 ### Which branches and pull requests are the document's
 
@@ -251,21 +267,24 @@ In this line, `RUN_ID`, `MACHINE_ID`, and `DOCUMENT_ID` are the IDs of the run, 
 
 Each refusal returns a `code` and a `message` that says what to do.
 
-| Code                                     | Cause                                                                                                                                               | Fix                                                                                     |
-| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `branch-not-owned`                       | The document never pushed the branch through Chopin, or another document created it since.                                                          | Push the work to a new branch and open the pull request from it.                        |
-| `branch-moved`                           | The branch has commits the document didn't push through Chopin, or it was deleted and created again.                                                | Push the work to a new branch and open the pull request from it.                        |
-| `not-this-documents` / `branch-changed`  | The pull request isn't the document's, or its branch changed outside Chopin.                                                                        | Open a new pull request from a branch the document pushes.                              |
-| `branch-busy`                            | A push or another pull request write to that branch is under way.                                                                                   | Try again in a moment.                                                                  |
-| `hold-lapsed`                            | The tool's hold on the branch lapsed, or the launch ended, before it wrote to GitHub, or GitHub answered after the hold ended. Nothing is recorded. | Try again. If the answer says Chopin couldn't close a pull request, close it on GitHub. |
-| `repository-moved`                       | The repository's name now leads to another repository on GitHub: it was renamed, moved, or replaced.                                                | Chopin acts only in the repository the document was made for.                           |
-| `turn-required`                          | A Planner called a write tool outside a turn, so Chopin can't credit anyone.                                                                        | Make the call from within a turn.                                                       |
-| `read-only-run`                          | A prototype run tried to write.                                                                                                                     | Prototype runs only read.                                                               |
-| `person-cannot-push`                     | The requester lacks write access, or their GitHub login now belongs to someone else.                                                                | Grant the requester write access, or have them sign in to Chopin again.                 |
-| `app-not-installed` / `app-cannot-write` | The App isn't installed on the repository, is suspended, or lacks a permission the message names.                                                   | Install or resume the App, or grant the named permission.                               |
-| `repository-mismatch`                    | `owner` and `repo` name another repository.                                                                                                         | Leave them out, or name the launch's repository.                                        |
-| `launch-required`                        | A person's own token called a tool.                                                                                                                 | Use GitHub's own tools with your own account.                                           |
-| `github-refused` / `github-unavailable`  | GitHub refused the request (its explanation follows) or didn't answer.                                                                              | Fix what GitHub's explanation names, or try again in a minute.                          |
+| Code                                     | Cause                                                                                                                                               | Fix                                                                                                      |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `branch-not-owned`                       | The document never pushed the branch through Chopin, or another document created it since.                                                          | Push the work to a new branch and open the pull request from it.                                         |
+| `branch-moved`                           | The branch has commits the document didn't push through Chopin, or it was deleted and created again.                                                | Push the work to a new branch and open the pull request from it.                                         |
+| `not-this-documents` / `branch-changed`  | The pull request isn't the document's, or its branch changed outside Chopin.                                                                        | Open a new pull request from a branch the document pushes.                                               |
+| `branch-busy`                            | A push or another pull request write to that branch is under way.                                                                                   | Try again in a moment.                                                                                   |
+| `hold-lapsed`                            | The tool's hold on the branch lapsed, or the launch ended, before it wrote to GitHub, or GitHub answered after the hold ended. Nothing is recorded. | Try again. If the answer says Chopin couldn't close a pull request, close it on GitHub.                  |
+| `repository-moved`                       | The repository's name now leads to another repository on GitHub: it was renamed, moved, or replaced.                                                | Start a document in the repository you mean. Chopin acts only in the repository a document was made for. |
+| `turn-required`                          | A Planner called a write tool outside a turn, so Chopin can't credit anyone.                                                                        | Make the call from within a turn.                                                                        |
+| `read-only-run`                          | A prototype run tried to write.                                                                                                                     | Open the pull request from a build or an investigation; a prototype run only reads.                      |
+| `person-cannot-push`                     | The requester lacks write access, or their GitHub login now belongs to someone else.                                                                | Grant the requester write access, or have them sign in to Chopin again.                                  |
+| `app-not-installed` / `app-cannot-write` | The App isn't installed on the repository, is suspended, or lacks a permission the message names.                                                   | Install or resume the App, or grant the named permission.                                                |
+| `repository-mismatch`                    | `owner` and `repo` name another repository.                                                                                                         | Leave them out, or name the launch's repository.                                                         |
+| `invalid-branch` / `same-branch`         | `head` or `base` isn't one branch name as git names it (for example, it has an `owner:` or `refs/heads/` prefix), or both name the same branch.     | Name each branch as git does, such as `chopin/my-change`, and use two different branches.                |
+| `pull-request-not-found`                 | The repository has no pull request with that number.                                                                                                | Check the number, then try again.                                                                        |
+| `tools-unavailable`                      | The launch has no pull request tools on this server.                                                                                                | Use `gh` with the launch's GitHub token, as the message says.                                            |
+| `launch-required`                        | A person's own token called a tool.                                                                                                                 | Use GitHub's own tools with your own account.                                                            |
+| `github-refused` / `github-unavailable`  | GitHub refused the request (its explanation follows) or didn't answer.                                                                              | Fix what GitHub's explanation names, or try again in a minute.                                           |
 
 ## What's next
 

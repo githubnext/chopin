@@ -324,8 +324,9 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 	}
 	if (githubTools === "on" && !app) {
 		throw new Error(
-			"GITHUB_TOOLS=on needs GITHUB_APP_ID and the App's private key: the pull request tools act "
-				+ "as the App",
+			"GITHUB_TOOLS=on needs GITHUB_APP_ID and the App's key (GITHUB_APP_KEY_VAULT_KEY, "
+				+ "GITHUB_APP_PRIVATE_KEY_FILE or GITHUB_APP_PRIVATE_KEY): the pull request tools act as the "
+				+ "App. Set them, or set GITHUB_TOOLS=off",
 		);
 	}
 	let allowedTeams = teams(process.env.GITHUB_ALLOWED_TEAMS);
