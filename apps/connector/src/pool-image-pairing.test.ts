@@ -403,9 +403,11 @@ test.skipIf(process.platform !== "linux")(
 		let refusals = [
 			{ status: 503, error: "attestation-not-registered" },
 			{ status: 429, error: "attestation-busy" },
+			{ status: 503, error: "attestation-busy" },
 		];
 		let helperCallsAtIssuance: number[] = [];
 		let image = await poolImage({
+			connectTimeoutMs: 12_000,
 			challenge: () => {
 				helperCallsAtIssuance.push(image.helperRequests.length);
 				let refusal = refusals.shift();
@@ -419,14 +421,15 @@ test.skipIf(process.platform !== "linux")(
 		});
 		let result = await image.connect();
 		expect(result.code, result.stderr).toBe(0);
-		expect(helperCallsAtIssuance).toEqual([0, 0, 0]);
+		expect(helperCallsAtIssuance).toEqual([0, 0, 0, 0]);
 		let issues = image.calls.filter(call => call.path === CHALLENGE_PATH);
-		expect(issues).toHaveLength(3);
+		expect(issues).toHaveLength(4);
 		for (let issue of issues) expect(JSON.parse(issue.body)).toEqual({ resourceId: RESOURCE_ID });
 		expect(issues[1]!.at - issues[0]!.at).toBeGreaterThanOrEqual(990);
 		expect(issues[2]!.at - issues[1]!.at).toBeGreaterThanOrEqual(990);
+		expect(issues[3]!.at - issues[2]!.at).toBeGreaterThanOrEqual(990);
 	},
-	10_000,
+	15_000,
 );
 
 test.skipIf(process.platform !== "linux")(

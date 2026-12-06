@@ -791,7 +791,8 @@ function retryImageReply(endpoint: ImageRetryEndpoint, status: number, error: un
 		return status === 429 || status === 502 || status === 503 || status === 504;
 	}
 	if (endpoint === "pair-challenges") {
-		return status === 429 || status === 503 && error === "attestation-not-registered";
+		return status === 429
+			|| status === 503 && (error === "attestation-not-registered" || error === "attestation-busy");
 	}
 	return status === 503 && (error === "attestation-clock" || error === "attestation-busy");
 }
