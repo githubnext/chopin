@@ -2703,7 +2703,7 @@ test("a person's own machine, revoked as every one is now, is refused when it co
 		.toBe(true);
 	let before = await context.storage.machines.get(laptop.machine);
 	let answer = await context.openPool(laptop.machineToken, {
-		[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8,tool:verus",
+		[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8,tool:cuda",
 	});
 	expect(answer.status).toBe(401);
 	expect(await answer.json()).toEqual({ error: "machine-revoked" });
@@ -2784,10 +2784,10 @@ test("the composer's OS menu sets only a document's OS, keeping its other needs,
 	let set = async (body: unknown) =>
 		(await send(context, "PUT", path, { body, cookie: context.alice.cookie })).json();
 	expect(await context.runtime.runnerStatus(context.documentId)).toEqual({ os: "linux" });
-	expect(await set({ needs: ["tool:verus"] })).toEqual({ needs: ["tool:verus"] });
-	expect(await set({ os: "windows" })).toEqual({ needs: ["tool:verus", "os:windows"] });
+	expect(await set({ needs: ["tool:cuda"] })).toEqual({ needs: ["tool:cuda"] });
+	expect(await set({ os: "windows" })).toEqual({ needs: ["tool:cuda", "os:windows"] });
 	expect(await context.runtime.runnerStatus(context.documentId)).toEqual({ os: "windows" });
-	expect(await set({ os: "linux" })).toEqual({ needs: ["tool:verus", "os:linux"] });
+	expect(await set({ os: "linux" })).toEqual({ needs: ["tool:cuda", "os:linux"] });
 	expect(await context.runtime.runnerStatus(context.documentId)).toEqual({ os: "linux" });
 	expect(told).toEqual(Array(3).fill(context.documentId));
 	// Unchanged, nothing is said.
@@ -2831,8 +2831,8 @@ test("a document's OS is fixed once its Planner starts: another is refused with 
 	}
 	expect((await context.storage.channels.get(id))?.needs).toEqual(["os:linux"]);
 	// Other needs change; a list naming no OS keeps it, and naming its own changes nothing.
-	expect(await (await put({ needs: ["tool:verus"] })).json()).toEqual({
-		needs: ["tool:verus", "os:linux"],
+	expect(await (await put({ needs: ["tool:cuda"] })).json()).toEqual({
+		needs: ["tool:cuda", "os:linux"],
 	});
 	expect(await (await put({ needs: [] })).json()).toEqual({ needs: ["os:linux"] });
 	expect(await (await put({ os: "linux" })).json()).toEqual({ needs: ["os:linux"] });

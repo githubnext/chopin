@@ -1595,11 +1595,11 @@ test("the Planner says what a machine must have to run its document's work for s
 				{ context: { room }, toolCallId: "needs", messages: [] } as never,
 			) as string,
 		);
-	expect(await call(["os:windows", "tool:verus"])).toEqual({
+	expect(await call(["os:windows", "tool:cuda"])).toEqual({
 		ok: true,
-		needs: ["os:windows", "tool:verus"],
+		needs: ["os:windows", "tool:cuda"],
 	});
-	expect(saved).toEqual([["os:windows", "tool:verus"]]);
+	expect(saved).toEqual([["os:windows", "tool:cuda"]]);
 	// Its OS is fixed once its Planner has started: another is refused, saying where to go instead.
 	expect(await call(["os:linux"])).toEqual({
 		ok: false,

@@ -183,7 +183,7 @@ test("connect --pool pairs with the pool pairing key from its environment, never
 	let key = `chopin_pk_${"K".repeat(43)}`;
 	let started = await connect(
 		"nothing",
-		["--pool", "--capability", "tool:verus", "--capability", "size:8", "--", "agent"],
+		["--pool", "--capability", "tool:cuda", "--capability", "size:8", "--", "agent"],
 		undefined,
 		{ CHOPIN_POOL_KEY: key },
 	);
@@ -200,12 +200,12 @@ test("connect --pool pairs with the pool pairing key from its environment, never
 		[CONNECTOR_GUESTS_HEADER]: "1",
 		[CONNECTOR_CAPABILITIES_HEADER]: `os:${
 			process.platform === "win32" ? "windows" : "linux"
-		},arch:${process.arch},tool:verus,size:8`,
+		},arch:${process.arch},tool:cuda,size:8`,
 	});
 	let config = await readFile(join(started.directory, "config.json"), "utf8");
 	expect(JSON.parse(config).connect).toMatchObject({
 		pool: true,
-		capabilities: ["tool:verus", "size:8"],
+		capabilities: ["tool:cuda", "size:8"],
 	});
 	expect(config).not.toContain(key);
 });
@@ -319,7 +319,7 @@ test("connect --pool --prepare stages a pool machine's image with the settings g
 		"--pool",
 		"--prepare",
 		"--capability",
-		"tool:verus",
+		"tool:cuda",
 		"--env",
 		"TOOL_IMAGE=1",
 		"--",
@@ -332,7 +332,7 @@ test("connect --pool --prepare stages a pool machine's image with the settings g
 	expect(saved).toMatchObject({
 		server: prepared.url,
 		pool: true,
-		capabilities: ["tool:verus"],
+		capabilities: ["tool:cuda"],
 		env: { TOOL_IMAGE: "1" },
 		prepared: { version: VERSION, tools: [] },
 	});
@@ -344,7 +344,7 @@ test("connect --pool --prepare stages a pool machine's image with the settings g
 			"--pool",
 			"--prepare",
 			"--capability",
-			"tool:verus",
+			"tool:cuda",
 			"--env",
 			"TOOL_IMAGE=1",
 			"--",
@@ -388,7 +388,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 						planners: [],
 						plannerCommand: [],
 						pool: true,
-						capabilities: ["tool:verus"],
+						capabilities: ["tool:cuda"],
 						env: { TOOL_IMAGE: "1" },
 						...installFrom ? { installFrom } : {},
 						prepared: {
@@ -424,12 +424,12 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 	expect(booted.about[0]?.[CONNECTOR_CAPABILITIES_HEADER]).toBe(
 		`os:${
 			process.platform === "win32" ? "windows" : "linux"
-		},arch:${process.arch},tool:verus,size:8`,
+		},arch:${process.arch},tool:cuda,size:8`,
 	);
 	let saved = JSON.parse(await readFile(join(booted.directory, "config.json"), "utf8")).connect;
 	expect(saved).toMatchObject({
 		env: { TOOL_IMAGE: "1" },
-		capabilities: ["tool:verus", "size:8"],
+		capabilities: ["tool:cuda", "size:8"],
 		prepared: { version: VERSION },
 	});
 	// Settings of its own are refused: the image is where they come from.
@@ -1392,7 +1392,7 @@ test(
 						// A pool image's Planner command, whose poll a serving connector asks beside the work's.
 						plannerCommand: [process.execPath, "--version"],
 						pool: true,
-						capabilities: ["tool:verus"],
+						capabilities: ["tool:cuda"],
 						prepared: { version, mxc: { version: "1.1.0", sha256: "" }, tools: [] },
 					},
 				}),

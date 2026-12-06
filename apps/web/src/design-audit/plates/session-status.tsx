@@ -23,7 +23,7 @@ const STATES: Array<{ label: string; state: SessionState }> = [
 	{ label: "Couldn't start", state: { kind: "failed-after-retries" } },
 	{ label: "New starts paused", state: { kind: "breaker-open" } },
 	{ label: "Reconnecting", state: { kind: "reconnecting" } },
-	{ label: "No machine can run it", state: { kind: "no-capable", missing: "Verus" } },
+	{ label: "No machine can run it", state: { kind: "no-capable", missing: "CUDA" } },
 ];
 
 const QUEUED: BuildRun = {

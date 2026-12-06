@@ -235,7 +235,7 @@ describe("PoolRunner traces through the real server (integration, with faults)",
 			// Back on Linux, needing a tool no Linux spare has: the spare connected would refuse it.
 			await env.req("PUT", `/api/documents/${doc}/needs`, {
 				login: "member",
-				body: { needs: ["tool:verus"] },
+				body: { needs: ["tool:cuda"] },
 			});
 			expect(await env.runtime.runnerStatus(doc)).toEqual({
 				os: "linux",
@@ -647,7 +647,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 	/**
 	 * A runner whose attached Planner ran one turn and said `flushed` of it (or nothing, as a crash
 	 * right after it ended leaves), then a crash, the document coming to need what its machine lacks
-	 * (`tool:verus`), and the Planner attached again on a fresh link.
+	 * (`tool:cuda`), and the Planner attached again on a fresh link.
 	 */
 	async function crashAfterTurn(env: Awaited<ReturnType<typeof poolServer>>, flushed?: boolean) {
 		let { m1, link, session } = await unsavedTurn(env);
@@ -667,7 +667,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 		await env.restart("crash");
 		await env.req("PUT", `/api/documents/${env.channel.id}/needs`, {
 			login: "member",
-			body: { needs: ["tool:verus"] },
+			body: { needs: ["tool:cuda"] },
 		});
 		await m1.reconnect();
 		await m1.poll([env.channel.id]);
@@ -773,7 +773,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 			await env.restart("crash");
 			await env.req("PUT", `/api/documents/${env.channel.id}/needs`, {
 				login: "member",
-				body: { needs: ["tool:verus"] },
+				body: { needs: ["tool:cuda"] },
 			});
 			await m1.reconnect();
 			await m1.poll([env.channel.id]);
@@ -1287,7 +1287,7 @@ describe("a background job's files on a runner", () => {
 		let close = async () => {
 			await env.req("PUT", `/api/documents/${env.channel.id}/needs`, {
 				login: "member",
-				body: { needs: ["tool:verus"] },
+				body: { needs: ["tool:cuda"] },
 			});
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 		};
@@ -1459,7 +1459,7 @@ describe("a background job's files on a runner", () => {
 			// while the job's files aren't known saved.
 			await env.req("PUT", `/api/documents/${env.channel.id}/needs`, {
 				login: "member",
-				body: { needs: ["tool:verus"] },
+				body: { needs: ["tool:cuda"] },
 			});
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({

@@ -191,24 +191,24 @@ describe("PoolQueue", () => {
 	});
 
 	test("an older item of a person's that only another machine can take holds no place on this one", () => {
-		// p1 is plain; p2 has tool:verus, which runs one at a time.
+		// p1 is plain; p2 has tool:cuda, which runs one at a time.
 		let { queue } = pool({
 			p1: { runs: 1, planners: 0 },
-			p2: { runs: 1, planners: 0, has: ["os:linux", "tool:verus"] },
+			p2: { runs: 1, planners: 0, has: ["os:linux", "tool:cuda"] },
 		});
-		let verus = ["os:linux", "tool:verus"];
-		queue.enqueue(run("cat", 1, "cat-verus-1", verus));
-		expect(queue.admit("p2")?.id).toBe("cat-verus-1");
-		queue.enqueue(run("bob", 2, "bob-verus", verus));
+		let cuda = ["os:linux", "tool:cuda"];
+		queue.enqueue(run("cat", 1, "cat-cuda-1", cuda));
+		expect(queue.admit("p2")?.id).toBe("cat-cuda-1");
+		queue.enqueue(run("bob", 2, "bob-cuda", cuda));
 		queue.enqueue(run("bob", 3, "bob-plain"));
-		queue.enqueue(run("cat", 4, "cat-verus-2", verus));
-		// p1 can never take bob's Verus build, so it holds no place there: bob's plain build runs now.
+		queue.enqueue(run("cat", 4, "cat-cuda-2", cuda));
+		// p1 can never take bob's CUDA build, so it holds no place there: bob's plain build runs now.
 		expect(queue.admit("p1")?.id).toBe("bob-plain");
 		// On p2, people still take turns: cat was served longer ago than bob, just served on p1.
-		queue.release("cat-verus-1");
-		expect(queue.admit("p2")?.id).toBe("cat-verus-2");
-		queue.release("cat-verus-2");
-		expect(queue.admit("p2")?.id).toBe("bob-verus");
+		queue.release("cat-cuda-1");
+		expect(queue.admit("p2")?.id).toBe("cat-cuda-2");
+		queue.release("cat-cuda-2");
+		expect(queue.admit("p2")?.id).toBe("bob-cuda");
 	});
 
 	test("an item a machine had no room for after all goes back at its place, with its turn", () => {
@@ -314,7 +314,7 @@ describe("fair share over time", () => {
 });
 
 /**
- * Pool machines of which only one has tool:verus, and people asking for plain and Verus builds at
+ * Pool machines of which only one has tool:cuda, and people asking for plain and CUDA builds at
  * random: each person's builds start oldest first (a newer one never overtakes an older one some
  * machine can serve), nobody runs more than their cap, and once people stop asking, everything
  * that waited runs.
@@ -334,12 +334,12 @@ describe("fair share with capabilities", () => {
 			let people = ["ann", "bob", "cat", "dan"];
 			let { queue } = pool({
 				plain: { runs: 2, planners: 0 },
-				verus: { runs: 1, planners: 0, has: ["os:linux", "tool:verus"] },
+				cuda: { runs: 1, planners: 0, has: ["os:linux", "tool:cuda"] },
 			}, CAPPED);
 			let started = new Map<string, number[]>();
 			let step = 0;
 			let admitAll = () => {
-				for (let machineId of next() < 0.5 ? ["plain", "verus"] : ["verus", "plain"]) {
+				for (let machineId of next() < 0.5 ? ["plain", "cuda"] : ["cuda", "plain"]) {
 					for (let item = queue.admit(machineId); item; item = queue.admit(machineId)) {
 						// What competes for the same machines: a person's items that need the same.
 						let key = `${item.userId}\n${item.needs.join()}`;
@@ -349,7 +349,7 @@ describe("fair share with capabilities", () => {
 				}
 			};
 			let finishSome = () => {
-				for (let machineId of ["plain", "verus"]) {
+				for (let machineId of ["plain", "cuda"]) {
 					let running = queue.admittedTo(machineId);
 					if (running.length && next() < 0.5) {
 						queue.release(running[Math.floor(next() * running.length)]!.id);
@@ -358,7 +358,7 @@ describe("fair share with capabilities", () => {
 			};
 			for (; step < 600; step++) {
 				let asker = people[Math.floor(next() * people.length)]!;
-				let needs = next() < 0.3 ? ["os:linux", "tool:verus"] : ["os:linux"];
+				let needs = next() < 0.3 ? ["os:linux", "tool:cuda"] : ["os:linux"];
 				queue.enqueue(run(asker, step, `${asker}-${step}`, needs));
 				finishSome();
 				admitAll();

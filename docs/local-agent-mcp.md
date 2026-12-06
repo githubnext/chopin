@@ -308,14 +308,14 @@ Refusal codes: `conflict`, `member-draft` (a human's draft hold cannot be lifted
 
 ### `set_document_needs`
 
-Sets up to 16 capability labels a pool runner must provide (such as `tool:verus`), replacing previous needs (`[]` clears them). Pool launches add the server's default OS label unless `needs` names one.
+Sets up to 16 capability labels a pool runner must provide (such as `tool:cuda`), replacing previous needs (`[]` clears them). Pool launches add the server's default OS label unless `needs` names one.
 
 A document's OS is fixed when its Planner starts (its first message or turn) or, for a document an agent creates, from creation. After that, a list with no `os:` label keeps the document's OS, a list naming the same OS changes nothing of it, and a list naming another OS returns `os-fixed` with a message such as `This Planner runs on Linux. To use Windows, start a new Planner.`
 
-For example, to require `tool:verus` and keep the document's OS, send:
+For example, to require `tool:cuda` and keep the document's OS, send:
 
 ```json
-{ "id": "/documents/octo-org/score/release-readiness", "needs": ["tool:verus"] }
+{ "id": "/documents/octo-org/score/release-readiness", "needs": ["tool:cuda"] }
 ```
 
 Refusal codes: `invalid-needs`, `os-fixed`, `document-archived`, `repository-forbidden`, `document-unavailable`.

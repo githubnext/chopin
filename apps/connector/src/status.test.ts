@@ -171,7 +171,7 @@ test("status says a pool machine's connector runs, and the capabilities it repor
 				planners: [],
 				plannerCommand: [],
 				pool: true,
-				capabilities: ["tool:verus"],
+				capabilities: ["tool:cuda"],
 			},
 		}),
 	);
@@ -180,7 +180,7 @@ test("status says a pool machine's connector runs, and the capabilities it repor
 	expect(report.capabilities).toEqual([
 		`os:${process.platform === "win32" ? "windows" : "linux"}`,
 		`arch:${process.arch}`,
-		"tool:verus",
+		"tool:cuda",
 	]);
 	expect(report.connectors[0]).toMatchObject({ pool: true });
 	expect(report.connectors[0]).not.toHaveProperty("draining");

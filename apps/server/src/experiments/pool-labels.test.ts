@@ -10,7 +10,7 @@ describe("what a pool machine is, by its labels", () => {
 			ok: true,
 			labels: { os: "linux", cores: 2 },
 		});
-		expect(poolLabels(["size:32", "os:windows", "tool:verus"])).toEqual({
+		expect(poolLabels(["size:32", "os:windows", "tool:cuda"])).toEqual({
 			ok: true,
 			labels: { os: "windows", cores: 32 },
 		});

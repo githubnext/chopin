@@ -34,7 +34,7 @@ const EVERY: { [K in SessionState["kind"]]: Extract<SessionState, { kind: K }> }
 	"failed-after-retries": { kind: "failed-after-retries" },
 	"breaker-open": { kind: "breaker-open" },
 	reconnecting: { kind: "reconnecting" },
-	"no-capable": { kind: "no-capable", missing: "Verus" },
+	"no-capable": { kind: "no-capable", missing: "CUDA" },
 	unplaced: { kind: "unplaced" },
 };
 

@@ -1133,7 +1133,7 @@ export const TOOLS: Tool[] = [
 	{
 		name: "set_document_needs",
 		description: "Say what a machine must have to run a document's work: capability labels "
-			+ `such as tool:verus, at most ${DOCUMENT_NEEDS_MAX}. The list replaces what it needed; an `
+			+ `such as tool:cuda, at most ${DOCUMENT_NEEDS_MAX}. The list replaces what it needed; an `
 			+ `empty one needs nothing. ${OS_PER_PLANNER} Once its Planner has started, a list naming `
 			+ "no os: label keeps its OS, and naming another OS is refused (`os-fixed`).",
 		inputSchema: {

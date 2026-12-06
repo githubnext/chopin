@@ -3889,14 +3889,14 @@ test("a pool build its machine can no longer take goes back in the pool's line, 
 		let plain = await poolMachine(context, "pool-1");
 		let built = await (await context.call(context.path, review)).json();
 		expect((await tool(context, plain.token, "wait_for_work")).id).toBe(built.id);
-		// Its document now needs tool:verus, which only a machine away has: back in line, not withdrawn.
-		let { machine: verus } = await context.auth.machines.pairPool("pool-verus");
-		await context.storage.machines.reportCapabilities(verus.id, ["os:linux", "tool:verus"]);
+		// Its document now needs tool:cuda, which only a machine away has: back in line, not withdrawn.
+		let { machine: cuda } = await context.auth.machines.pairPool("pool-cuda");
+		await context.storage.machines.reportCapabilities(cuda.id, ["os:linux", "tool:cuda"]);
 		let needs = await context.router.handle(
 			new Request(`https://chopin.test/api/documents/${context.plan.id}/needs`, {
 				method: "PUT",
 				headers: { cookie: context.cookie.split(";")[0]!, origin: "https://chopin.test" },
-				body: JSON.stringify({ needs: ["tool:verus"] }),
+				body: JSON.stringify({ needs: ["tool:cuda"] }),
 			}),
 		);
 		expect(needs!.status).toBe(200);
@@ -3910,16 +3910,16 @@ test("a pool build its machine can no longer take goes back in the pool's line, 
 		// nothing of the document running there, is spent.
 		let demand = await (await context.call("/api/pool/demand")).json();
 		expect(demand.unplaceable).toEqual([expect.objectContaining({
-			needs: ["os:linux", "size:8", "tool:verus"],
+			needs: ["os:linux", "size:8", "tool:cuda"],
 			count: 1,
 		})]);
 		expect(demand.machines.find((value: { id: string }) => value.id === plain.id))
 			.toMatchObject({ leased: true, spent: true });
 		// Given to the machine that has it, whose document then needs what no pool machine has: it ends
 		// saying so.
-		let capable = await poolMachine(context, "pool-verus-2", "tool:verus");
+		let capable = await poolMachine(context, "pool-cuda-2", "tool:cuda");
 		expect((await tool(context, capable.token, "wait_for_work")).id).toBe(built.id);
-		await context.storage.channels.setNeeds({ id: context.plan.id, needs: ["tool:lean"] });
+		await context.storage.channels.setNeeds({ id: context.plan.id, needs: ["tool:docker"] });
 		await context.implementations.sweep();
 		expect(context.plan.builds.at(-1)).toMatchObject({
 			id: built.id,
@@ -4070,20 +4070,20 @@ test("a build waiting in the pool's line needs what its document needs now", asy
 		});
 		// Paired, but away: the build waits for it.
 		let { machine } = await context.auth.machines.pairPool("pool-1");
-		await context.storage.machines.reportCapabilities(machine.id, ["os:linux", "tool:verus"]);
+		await context.storage.machines.reportCapabilities(machine.id, ["os:linux", "tool:cuda"]);
 		expect((await (await context.call(context.path, review)).json()).state).toBe("queued");
 		let needs = await context.router.handle(
 			new Request(`https://chopin.test/api/documents/${context.plan.id}/needs`, {
 				method: "PUT",
 				headers: { cookie: context.cookie.split(";")[0]!, origin: "https://chopin.test" },
-				body: JSON.stringify({ needs: ["tool:verus"] }),
+				body: JSON.stringify({ needs: ["tool:cuda"] }),
 			}),
 		);
 		expect(needs!.status).toBe(200);
 		let demand = await (await context.call("/api/pool/demand")).json();
 		// What a spare must have to take it: what the document needs, its OS and the pool's size.
 		expect(demand.unplaceable).toEqual([expect.objectContaining({
-			needs: ["os:linux", "size:8", "tool:verus"],
+			needs: ["os:linux", "size:8", "tool:cuda"],
 			count: 1,
 		})]);
 	} finally {
@@ -4506,17 +4506,17 @@ test("a build no pool machine could take is refused up front, naming what none h
 	let context = await setup({ github: { commits: new Set() }, app: readerApp });
 	try {
 		await poolMachine(context, "pool-1");
-		await context.storage.channels.setNeeds({ id: context.plan.id, needs: ["tool:verus"] });
+		await context.storage.channels.setNeeds({ id: context.plan.id, needs: ["tool:cuda"] });
 		let refused = await context.call(context.path, review);
 		expect(refused.status).toBe(409);
 		expect(await refused.json()).toEqual({
 			error: "no-capable-machine",
-			message: noCapableMessage(["tool:verus", "os:linux"], ["tool:verus"]),
+			message: noCapableMessage(["tool:cuda", "os:linux"], ["tool:cuda"]),
 		});
 		// A machine that has it, even while it is away, lets the build wait for it; the scaler's
 		// demand says what it waits for, and why.
-		let { machine } = await context.auth.machines.pairPool("pool-verus");
-		await context.storage.machines.reportCapabilities(machine.id, ["os:linux", "tool:verus"]);
+		let { machine } = await context.auth.machines.pairPool("pool-cuda");
+		await context.storage.machines.reportCapabilities(machine.id, ["os:linux", "tool:cuda"]);
 		expect((await (await context.call(context.path, review)).json()).state).toBe("queued");
 		await context.storage.users.put({
 			id: "U_test",
@@ -4529,7 +4529,7 @@ test("a build no pool machine could take is refused up front, naming what none h
 			queued: 1,
 			// Documents that need a runner, whatever of theirs waits.
 			unplaceable: [{
-				needs: ["os:linux", "size:8", "tool:verus"],
+				needs: ["os:linux", "size:8", "tool:cuda"],
 				count: 1,
 				reason: "no-capable-connected",
 			}],
