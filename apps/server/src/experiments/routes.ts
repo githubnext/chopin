@@ -4225,21 +4225,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return { minted: { token, expiresAt }, userId: held.userId };
 	}
 	/**
-	 * The last checks before what was minted on `userId`'s word for the machine `request` came from
-	 * goes out: the machine's token, then their refusal (`vouchedByGitHub`), read last, and nothing
-	 * awaited after. A token replaced, or the machine's launches ended, while the refusal was read
-	 * moved this process's cutoffs (`AiPlaceholderStore.cutoffs`), so both are read again: what goes
-	 * out rests on both as of one moment. `route` reads nothing more after this.
+	 * The last check before what was minted on `userId`'s word for the machine `request` came from
+	 * goes out: the machine and GitHub's refusal of `userId` in one read
+	 * (`Machines.currentWithRefusal`), as both were at one moment, and nothing awaited after. The
+	 * request's token must still be the machine's, and the person neither refused nor pending.
+	 * `route` reads nothing more after this.
 	 */
 	async function handedOut(request: Request, userId: string, what: string) {
-		for (let attempt = 0;; attempt++) {
-			let cutoffs = auth.storage.aiPlaceholders.cutoffs();
-			await stillAsked(request);
-			await vouchedByGitHub(userId, what);
-			if (auth.storage.aiPlaceholders.cutoffs() === cutoffs) break;
-			if (attempt >= 2) {
-				fail("unavailable", `This machine's launches kept changing as ${what} was made.`);
-			}
+		let asked = askedAs.get(request);
+		if (!asked) fail("machine-revoked");
+		let now = await machineRefusal(() => auth.machines.currentWithRefusal(asked.id, userId));
+		if (!sameToken(now.machine, asked.tokenHash)) fail("machine-revoked");
+		if (now.refusedAt || now.pending) {
+			await refusedFor(userId, now.refusedAt ? "refused" : "pending", what);
 		}
 		askedAs.delete(request);
 	}
@@ -4250,12 +4248,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function vouchedByGitHub(userId: string, what: string) {
 		let refusal = await auth.storage.githubRefusals.status(userId);
 		if (!refusal.refusedAt && !refusal.pending) return;
+		await refusedFor(userId, refusal.refusedAt ? "refused" : "pending", what);
+	}
+	/** Refuses `what` for `userId`, whose GitHub refusal is recorded or pending, naming them. */
+	async function refusedFor(userId: string, admitted: "refused" | "pending", what: string) {
 		let person = await auth.storage.users.get(userId);
-		refuseUnadmitted(
-			refusal.refusedAt ? "refused" : "pending",
-			person?.login ?? "this launch's person",
-			what,
-		);
+		refuseUnadmitted(admitted, person?.login ?? "this launch's person", what);
 	}
 	/**
 	 * Token exchange at `/oauth/token` (RFC 8693): a launch's token for one resource, for the
