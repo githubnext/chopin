@@ -114,7 +114,7 @@ A number passed to `gh stack merge` resolves as a stack number first. Only if th
 exist does it resolve as a pull request number. Check which number you have before using `--yes`:
 
 ```bash
-gh stack merge 7 --yes           # every unmerged PR in stack #7 (check the number first)
+gh stack merge 7 --yes           # every unmerged PR in stack #7
 gh stack merge 42 --yes          # through PR #42, if no stack is numbered 42
 gh stack merge 42 --yes --squash # same scope; ask to squash-merge
 ```
