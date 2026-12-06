@@ -1,0 +1,286 @@
+import { snapshotId, type StoreCheckpointHead } from "../snapshot-store/checkpoint-head";
+import type {
+	PlannerRecord,
+	SnapshotBase,
+	SnapshotChange,
+	SnapshotGeneration,
+	SnapshotState,
+	SnapshotView,
+} from "../storage/model";
+import { machineMayOf } from "./machine-may";
+import { trustedKeys } from "./pool-signed";
+import { type Checkpoint, verifyCheckpoint } from "./snapshot-checkpoint";
+
+export type CheckpointReport = {
+	generation?: number;
+	attestation?: unknown;
+	snapshot?: string | null;
+	/** The SHA-256 of the reported generation's manifest, as Chopin read it from the store. */
+	manifestSha256?: string;
+};
+
+function record(
+	checkpoint: Checkpoint,
+	machineId: string,
+	now: number,
+	snapshot: string,
+	manifestSha256: string,
+): SnapshotGeneration {
+	let { document: _, chain: _chain, ...fields } = checkpoint;
+	return {
+		...fields,
+		signerMachineId: machineId,
+		recordedAt: now,
+		snapshotId: snapshot,
+		manifestSha256,
+	};
+}
+
+export function acknowledgeSnapshot(
+	{ chain, state, machine }: SnapshotView,
+	document: string,
+	report: CheckpointReport & { turn: string; session?: string; flushed?: boolean; late?: true },
+	now: number,
+): SnapshotChange<boolean> {
+	let { generation, turn, session, flushed = true } = report;
+	if (
+		!machine || !machineMayOf(machine, document) || machine.plannerTurn === undefined
+		|| machine.snapshotMode?.chain !== chain
+	) return { result: false };
+	let jobs = machine.plannerJobs ?? {};
+	let latest = !report.late
+		&& turn === (session === undefined ? machine.plannerTurnId : jobs[session]);
+	let image = machine.snapshotMode.kind === "image";
+	if (!latest && (!image || !flushed)) return { result: false };
+	let planner: PlannerRecord = {
+		plannerTurn: machine.plannerTurn,
+		...(machine.plannerTurnId === undefined ? {} : { plannerTurnId: machine.plannerTurnId }),
+		...(machine.plannerSaved === undefined ? {} : { plannerSaved: machine.plannerSaved }),
+		plannerJobs: { ...jobs },
+	};
+	let unsaved = (): SnapshotChange<boolean> =>
+		latest && session === undefined
+			? { result: false, planner: { ...planner, plannerSaved: false } }
+			: { result: false };
+	if (!flushed) return unsaved();
+	if (!image) {
+		if (session === undefined) planner.plannerSaved = true;
+		else delete planner.plannerJobs?.[session];
+		return { result: true, planner };
+	}
+	if (
+		!machine.helperPublicKey || machine.snapshotSignerRevokedAt || state?.machineId !== machine.id
+		|| state.chain !== chain || state.loss || state.alias || state.aliasBlocked
+	) return { result: false };
+	if (generation === undefined) return unsaved();
+	let head = state.head;
+	let issued = state.issuedTurns ?? [];
+	let index = issued.findIndex(entry =>
+		entry.turn === turn
+		&& (report.late && entry.session === undefined || entry.session === session)
+	);
+	let next = generation === (head?.generation ?? 0) + 1;
+	if (!latest && (!next || index === -1 || turn === head?.turn)) return { result: false };
+	// A new head needs a turn Chopin gave this lease, and the manifest Chopin read for it.
+	let locator = snapshotId.safeParse(report.snapshot);
+	if (next && (index === -1 || !locator.success || !report.manifestSha256)) return unsaved();
+	if (
+		!next
+		&& (head?.generation !== generation || head.signerMachineId !== machine.id
+			|| head.turn !== turn)
+	) {
+		return unsaved();
+	}
+	let checkpoint = verifyCheckpoint(report.attestation, machine.helperPublicKey, {
+		document,
+		chain,
+		generation,
+		baseId: state.baseId,
+		turn,
+	}, now);
+	if (!checkpoint || (!next && head?.digest !== checkpoint.digest)) return unsaved();
+	if (session === undefined) planner.plannerSaved = true;
+	else delete planner.plannerJobs?.[session];
+	return {
+		result: true,
+		...(latest ? { planner } : {}),
+		...(next
+			? {
+				state: {
+					...state,
+					head: record(checkpoint, machine.id, now, locator.data!, report.manifestSha256!),
+					issuedTurns: index === -1 ? [] : issued.slice(index + 1),
+				},
+			}
+			: {}),
+	};
+}
+
+export function storeIssuedSnapshotTurn(
+	view: SnapshotView,
+	document: string,
+	issued: { turn: string; session?: string },
+): SnapshotChange<undefined> {
+	let { state, chain, machine } = view;
+	if (
+		!machine || !machineMayOf(machine, document) || machine.snapshotMode?.kind !== "image"
+		|| machine.snapshotMode.chain !== chain || state?.machineId !== machine.id
+		|| state.chain !== chain
+		|| state.loss || state.alias || state.aliasBlocked
+	) return { result: undefined };
+	return {
+		result: undefined,
+		state: { ...state, issuedTurns: [...state.issuedTurns ?? [], issued].slice(-64) },
+	};
+}
+
+export type SnapshotWakeBase = Pick<
+	SnapshotBase,
+	"id" | "repositoryId" | "digest" | "machineId" | "contentId" | "rawSha256" | "compactSha256"
+>;
+
+type Wake =
+	| {
+		kind: "ready";
+		chain: string;
+		generation: number;
+		digest: string;
+		helperKeyId: string;
+		turn?: string;
+	}
+	| { kind: "pending" | "revoked" | "changed" | "legacy" | "reset" };
+
+export function prepareSnapshotWake(
+	{ chain, state, machine, priorLeaseActive, signerRevoked }: SnapshotView,
+	document: string,
+	base: SnapshotWakeBase,
+): SnapshotChange<Wake> {
+	if (signerRevoked || machine?.snapshotSignerRevokedAt) return { result: { kind: "revoked" } };
+	if (
+		!machine?.helperPublicKey || !machineMayOf(machine, document) || priorLeaseActive
+	) return { result: { kind: "changed" } };
+	if (machine.snapshotMode?.chain === chain && machine.snapshotMode.kind === "legacy") {
+		return { result: { kind: "legacy" } };
+	}
+	let notices = state?.notices;
+	if (state?.chain !== chain) state = undefined;
+	if (state?.machineId === machine.id && state.loss) return { result: { kind: "changed" } };
+	if (state?.loss && !state.loss.settled) return { result: { kind: "pending" } };
+	if (state && state.baseId !== base.id) return { result: { kind: "changed" } };
+	let [helperKeyId] = trustedKeys([machine.helperPublicKey]).keys();
+	return {
+		result: {
+			kind: "ready",
+			chain,
+			generation: state?.head?.generation ?? 0,
+			digest: state?.head?.digest ?? base.digest,
+			...(state?.head ? { turn: state.head.turn } : {}),
+			helperKeyId: helperKeyId!,
+		},
+		...(machine.snapshotMode?.chain === chain ? {} : { mode: "image" }),
+		...(state?.machineId === machine.id ? {} : {
+			state: {
+				chain,
+				machineId: machine.id,
+				baseId: base.id,
+				baseContent: {
+					id: base.contentId,
+					rawSha256: base.rawSha256,
+					compactSha256: base.compactSha256,
+				},
+				...(notices?.length ? { notices } : {}),
+				...(state?.head ? { head: state.head } : {}),
+			},
+		}),
+	};
+}
+
+export function markSnapshotLoss(
+	{ chain, state, machine }: SnapshotView,
+	now: number,
+): SnapshotChange<boolean> {
+	if (
+		!machine || machine.snapshotMode?.kind !== "image" || machine.snapshotMode.chain !== chain
+		|| state?.machineId !== machine.id || state.chain !== chain
+	) {
+		return { result: false };
+	}
+	if (state.loss) return { result: true };
+	let jobs = Object.values(machine.plannerJobs ?? {});
+	let turn = machine.plannerTurnId;
+	return {
+		result: true,
+		state: {
+			...state,
+			loss: {
+				at: now,
+				...(turn === undefined || machine.plannerSaved ? {} : { turn }),
+				...(jobs.length ? { jobs } : {}),
+				...(machine.plannerSaved && !jobs.length ? { settled: true } : {}),
+			},
+		},
+	};
+}
+
+export function resolveSnapshotLoss(
+	{ chain, state, machine }: SnapshotView,
+	document: string,
+	expected: SnapshotState,
+	read: StoreCheckpointHead,
+	now: number,
+): SnapshotChange<"adopted" | "skipped" | "pending" | "changed"> {
+	let lost = state?.loss;
+	if (
+		!state || !lost || lost.settled || state.chain !== chain || chain !== expected.chain
+		|| state.machineId !== expected.machineId || lost.at !== expected.loss?.at
+		|| state.head?.generation !== expected.head?.generation
+	) return { result: "changed" };
+	if (read.kind === "unreachable" && !machine?.snapshotSignerRevokedAt) {
+		return { result: "pending" };
+	}
+	let head = state.head;
+	let signed =
+		read.kind === "candidate" && machine?.id === state.machineId && machine.helperPublicKey
+			&& !machine.snapshotSignerRevokedAt
+			? verifyCheckpoint(read.attestation, machine.helperPublicKey, {
+				document,
+				chain,
+				generation: (head?.generation ?? 0) + 1,
+				baseId: state.baseId,
+			}, now)
+			: undefined;
+	// Only a turn Chopin gave this lease is adopted, as only one is acknowledged while it lives.
+	let checkpoint = signed && state.issuedTurns?.some(issued => issued.turn === signed.turn)
+		? signed
+		: undefined;
+	let unfinished = [lost.turn, ...lost.jobs ?? []].filter(turn => turn !== undefined);
+	let missingWork = !checkpoint || !unfinished.length
+		|| unfinished.some(turn => turn !== checkpoint.turn);
+	let nextHead = checkpoint && read.kind === "candidate"
+		? record(checkpoint, state.machineId, now, read.snapshotId, read.manifestSha256)
+		: head;
+	let when = nextHead && new Date(nextHead.recordedAt).toISOString().slice(0, 16).replace("T", " ");
+	let notice = missingWork
+		? `This Planner's latest file changes couldn't be recovered. ${
+			when
+				? `It continues from the saved point at ${when} UTC.`
+				: "It has no saved point to restore."
+		}`
+		: undefined;
+	return {
+		result: checkpoint ? "adopted" : "skipped",
+		state: {
+			...state,
+			...(nextHead ? { head: nextHead } : {}),
+			...(notice
+				? {
+					notices: [...state.notices ?? [], {
+						id: `snapshot-loss:${state.machineId}`,
+						text: notice,
+					}],
+				}
+				: {}),
+			loss: { ...lost, settled: true },
+		},
+	};
+}

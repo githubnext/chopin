@@ -47,14 +47,14 @@ An envelope is at most 16 KiB (16,384 bytes) of JSON, counted in UTF-8.
 
 Each operation accepts exactly one purpose and refuses an object signed for any other:
 
-| Purpose         | Signed by | For                                                              |
-| --------------- | --------- | ---------------------------------------------------------------- |
-| `pair`          | Chopin    | The challenge a pool machine answers when it pairs.              |
-| `register-key`  | Chopin    | The challenge that binds a machine's helper key to that machine. |
-| `record`        | Chopin    | What a machine wakes: the expected digest of a saved generation. |
-| `builder-lease` | Chopin    | A machine's lease to build one repository's base.                |
-| `checkpoint`    | A helper  | The digest of a saved generation.                                |
-| `base`          | A helper  | The digest of a repository's base.                               |
+| Purpose         | Signed by | For                                                                 |
+| --------------- | --------- | ------------------------------------------------------------------- |
+| `pair`          | Chopin    | The challenge a pool machine answers when it pairs.                 |
+| `register-key`  | Chopin    | The challenge that binds a machine's helper key to that machine.    |
+| `record`        | Chopin    | The expected digest of a saved generation or a prepared base image. |
+| `builder-lease` | Chopin    | A machine's lease to build one repository's base.                   |
+| `checkpoint`    | A helper  | The digest of a saved generation.                                   |
+| `base`          | A helper  | The digest of a repository's base.                                  |
 
 For the fields of `builder-lease` and `base`, see [Build repository bases on pool builders](pool-image-bases.md).
 
@@ -116,6 +116,19 @@ also refuses to trust a key that no key pair can have: a public key whose encodi
 y coordinate is at least the field prime, 2^255 − 19) or whose point has small order. A signature check with such a
 key can accept a signature made without a private key. A helper key is trusted only after its machine signs a
 challenge with it, and the whole key is kept, not only its ID.
+
+## Records a helper uses to restore files
+
+Chopin issues a `record` for one receiving helper key. It expires within five minutes. Each operation reads a different, exact set of fields:
+
+| Operation             | Fields in addition to `purpose` and `expiresAt`   |
+| --------------------- | ------------------------------------------------- |
+| Attach a saved image  | `document`, `generation`, `digest`, `helperKeyId` |
+| Adopt a prepared base | `baseId`, `digest`, `helperKeyId`                 |
+
+`generation` is a nonnegative integer. Zero names the initial image before the first save. `digest` contains 64 lowercase hexadecimal characters, and `helperKeyId` names the receiving helper's registered key.
+
+A `checkpoint` names the `document`, `chain`, positive `generation`, `baseId`, `digest`, and `turn`. The helper signs it. The `chain` field names the save history assigned by Chopin. Resetting the Planner gives it a different chain, so a checkpoint from before the reset can't save to the new history. The helper signs a checkpoint to expire 400 days after it signs. When accepting a save or recovering an unrecorded generation, Chopin compares `expiresAt` with its own clock: it accepts an `expiresAt` no more than 400 days and 5 minutes ahead, which allows for a helper clock that runs up to 5 minutes fast. It refuses an expired checkpoint; the allowance adds no time after the stated expiry. A recorded generation stays available unless Chopin revokes its signer. Chopin records a new generation only for a turn it gave that machine's lease. Before it records one, Chopin reads the generation's manifest from the snapshot store by its snapshot ID, with a read-only credential, and keeps the SHA-256 of those exact bytes. A later read of that manifest, such as for a restore alias, must match the kept hash. A checkpoint attests a save; it isn't permission to mount an image.
 
 ## Helper key proof
 

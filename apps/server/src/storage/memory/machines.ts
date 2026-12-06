@@ -21,7 +21,11 @@ import type {
 	PoolImageReservation,
 	PoolKeyChallenge,
 	PoolOs,
+	SnapshotAccess,
 	SnapshotBase,
+	SnapshotChange,
+	SnapshotState,
+	SnapshotView,
 	StoredMachine,
 } from "../model";
 import type { MachineStore, MachineWithRefusal } from "../port";
@@ -63,6 +67,7 @@ export class MemoryMachineStore implements MachineStore {
 	#usedPairNonces = new Map<string, Date>();
 	#poolVmMappings = new Map<string, { vmId: string; consumed: boolean }>();
 	#poolVmTombstones = new Set<string>();
+	#snapshotState = new Map<string, SnapshotState>();
 	#builderLeases = new Map<string, BuilderLeaseRecord>();
 	/** Each base recorded, by id, in the order recorded. */
 	#bases = new Map<string, SnapshotBase>();
@@ -72,10 +77,17 @@ export class MemoryMachineStore implements MachineStore {
 		private assertLease: (lease: Lease) => void,
 		/** Told once a machine is revoked, before its caller hears so. */
 		private revoked: () => void,
+		private snapshotChain: (document: string) => string | undefined,
 		/** Whether the pool scaler token with this digest is live now. */
 		private scalerLive: (digest: Uint8Array) => boolean = () => false,
 		/** GitHub's refusal of a person, as `GitHubRefusalStore.refusal` reads it, read at once. */
 		private refusal: (userId: string) => Omit<MachineWithRefusal, "machine"> = () => ({}),
+		/** Whether a Planner credential is still live for this machine (as stored now) and document. */
+		private credentialLive: (
+			credential: NonNullable<SnapshotAccess["credential"]>,
+			machine: StoredMachine,
+			document: string,
+		) => boolean = () => false,
 	) {}
 	async create(
 		input: CreateMachine,
@@ -506,6 +518,81 @@ export class MemoryMachineStore implements MachineStore {
 				: {},
 		);
 		return true;
+	}
+	async editSnapshots<T>(
+		lease: Lease,
+		document: string,
+		machineId: string | undefined,
+		change: (view: SnapshotView) => SnapshotChange<T>,
+		access?: SnapshotAccess,
+	): Promise<T | undefined> {
+		this.assertLease(lease);
+		let chain = this.snapshotChain(document);
+		if (!chain) return undefined;
+		let state = this.#snapshotState.get(document);
+		let id = machineId ?? state?.machineId;
+		let current = id === undefined ? undefined : this.#machines.get(id);
+		if (current?.owner.kind !== "pool" || current.lease?.document !== document) current = undefined;
+		if (
+			access?.credential && (!current || !this.credentialLive(access.credential, current, document))
+		) {
+			return undefined;
+		}
+		let prior = state && state.machineId !== id && !state.loss
+			? this.#machines.get(state.machineId)
+			: undefined;
+		let signerRevoked = [
+			access?.baseSignerId,
+			state?.chain === chain ? state.head?.signerMachineId : undefined,
+		]
+			.some(originId => {
+				if (!originId) return false;
+				let origin = this.#machines.get(originId);
+				return !origin || !!origin.snapshotSignerRevokedAt;
+			});
+		let next = change({
+			chain,
+			state: structuredClone(state),
+			machine: current && copy(current),
+			priorLeaseActive: !!prior && !prior.spentAt && !prior.revokedAt,
+			signerRevoked,
+		});
+		if (next.state) this.#snapshotState.set(document, structuredClone(next.state));
+		if (current && next.mode && current.snapshotMode?.chain !== chain) {
+			current.snapshotMode = { chain, kind: next.mode };
+		}
+		if (current && next.planner) {
+			await this.plannerRecord(lease, current.id, next.planner, current.plannerTurn);
+		}
+		return next.result;
+	}
+	async revokeSnapshotSigner(lease: Lease, id: string, now: Date) {
+		this.assertLease(lease);
+		let found = this.#machines.get(id);
+		if (found?.owner.kind === "pool") found.snapshotSignerRevokedAt ??= new Date(now);
+	}
+	async snapshotPlacement() {
+		let helpers = [...this.#machines.values()].filter(machine =>
+			machine.owner.kind === "pool"
+			&& machine.helperPublicKey && !machine.revokedAt && !machine.snapshotSignerRevokedAt
+			&& !machine.spentAt
+		).map(machine => machine.id);
+		let documents = [...this.#snapshotState].flatMap(([document, state]) =>
+			this.snapshotChain(document) === state.chain
+				&& (state.head || state.loss && !state.loss.settled)
+				? [{ document, chain: state.chain }]
+				: []
+		);
+		return { helpers, documents };
+	}
+	async snapshotNoticeDocuments() {
+		return [...this.#snapshotState].filter(([document, state]) =>
+			state.notices?.length && this.snapshotChain(document)
+		)
+			.map(([document]) => document);
+	}
+	forgetSnapshotState(document: string) {
+		this.#snapshotState.delete(document);
 	}
 	async reportCapabilities(id: string, capabilities?: string[], tokenHash?: Uint8Array) {
 		let found = this.#machines.get(id);

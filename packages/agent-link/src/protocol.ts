@@ -710,6 +710,8 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
 		session: id,
 		turn: id,
 		flushed: z.boolean(),
+		generation: z.number().int().positive().optional(),
+		attestation: z.unknown().optional(),
 		snapshot: z.string().min(1).max(256).nullable().optional(),
 		omitted: z.array(z.strictObject({
 			reason: z.string().min(1).max(64),

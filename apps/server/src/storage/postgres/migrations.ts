@@ -268,6 +268,9 @@ const MIGRATIONS = [{
 	id: "080_snapshot_pairing",
 	path: join(import.meta.dir, "migrations/080_snapshot_pairing.sql"),
 }, {
+	id: "081_snapshot_generations",
+	path: join(import.meta.dir, "migrations/081_snapshot_generations.sql"),
+}, {
 	id: "082_github_revocations",
 	path: join(import.meta.dir, "migrations/082_github_revocations.sql"),
 }, {

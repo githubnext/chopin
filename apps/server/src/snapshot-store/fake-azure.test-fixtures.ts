@@ -38,13 +38,30 @@ export function fakeAzure() {
 	return { asked, blobs, fetch };
 }
 
-/** A snapshot store on a fake Azure, for routes that hand its credentials out. */
+/**
+ * A snapshot store on a fake Azure, for routes that hand its credentials out. A read of a key in
+ * `objects`, by the last two parts of its path (`manifests/ID.json`, `heads/CHAIN.json`), finds that
+ * object, once its promise in `waits` settles; any other request goes to `fetch`.
+ */
 export function fakeSnapshotStore(
 	fetch: (url: string, init?: RequestInit) => Promise<Response> = fakeAzure().fetch,
-): SnapshotStore {
-	return new SnapshotStore({
+): SnapshotStore & { objects: Map<string, string>; waits: Map<string, Promise<unknown>> } {
+	let objects = new Map<string, string>();
+	let waits = new Map<string, Promise<unknown>>();
+	let store = new SnapshotStore({
 		url: "https://chopinsnap.blob.core.windows.net/snapshots",
 		account: "chopinsnap",
 		container: "snapshots",
-	}, { fetch });
+	}, {
+		fetch: async (url, init) => {
+			let key = new URL(url).pathname.split("/").slice(-2).join("/");
+			if ((init?.method ?? "GET") === "GET" && (objects.has(key) || waits.has(key))) {
+				await waits.get(key);
+				let value = objects.get(key);
+				return new Response(value, { status: value === undefined ? 404 : 200 });
+			}
+			return fetch(url, init);
+		},
+	});
+	return Object.assign(store, { objects, waits });
 }

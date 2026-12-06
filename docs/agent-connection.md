@@ -102,7 +102,7 @@ The client sends the following JSON frames:
 { "type": "ai-catalog" }
 { "type": "resume", "sessions": [{ "session": "", "requests": [""] }], "turns?": [{ "session": "", "turn": "" }] }
 { "type": "detach" }
-{ "type": "flushed", "session": "", "turn": "", "flushed": true, "snapshot?": "" | null }
+{ "type": "flushed", "session": "", "turn": "", "flushed": true, "snapshot?": "" | null, "generation?": 1, "attestation?": {} }
 { "type": "flushed", "session": "", "turn": "", "flushed": false, "omitted?": [{ "reason": "", "path?": "", "bytes?": 0, "commits?": 0 }] }
 ```
 
@@ -119,7 +119,7 @@ Each frame group enforces these timing and protocol constraints:
 
 With `portable-idle`, the client sends `flushed` after each turn's `turn-end`, including `isolated` background job turns (a later `flushed` for the same turn replaces an earlier one):
 
-- **`flushed: true`:** The worktree snapshot (`snapshot`, or `null` before any) is committed to the repository session store and the Atomic session is closed.
+- **`flushed: true`:** The client has saved the turn's files and closed the session. For a launch with an image grant, `snapshot` names the committed manifest, `generation` is its number, and `attestation` carries the helper's signed `checkpoint`. Chopin checks the helper key, document, chain, generation, base, and turn, and records a new generation only for a turn it gave this lease. It reads the manifest that `snapshot` names from the snapshot store and keeps the SHA-256 of its bytes. A missing or invalid attestation, or a manifest Chopin can't read or match, leaves the files unsaved. A late valid checkpoint advances the record but doesn't mark a later turn saved. A launch without an image grant reports saves without an attestation.
 - **`flushed: false`:** The latest capture omitted items (`omitted`, up to 32 entries with a short reason, relative `path`, `bytes`, or `commits`).
 
 Chopin keeps the `omitted` of the Planner's own latest `flushed: false` with its runner, in storage, until a later `flushed` replaces it or a new turn begins. If the runner closes or lets the Planner go before it saved, the Chat notice names what was dropped and why:
@@ -220,7 +220,7 @@ The backend connects to `/api/v1/agent` (advertising `ai-credentials` and `turn-
 
 ### When a Planner moves to another machine
 
-When an idle Planner yields (see [Moving an idle Planner](#moving-an-idle-planner)), Chopin closes its link (`access-revoked`), gives the backend up to 30 seconds to close sessions, removes its workspace, tokens, and state (marking `leaving` until gone), and starts the next turn on another pool VM from its Atomic sessions and [worktree snapshots](https://docs.bastani.ai/worktree-snapshots) in the repository database.
+When an idle Planner yields (see [Moving an idle Planner](#moving-an-idle-planner)), Chopin closes its link (`access-revoked`) and gives the backend up to 30 seconds to close sessions. The connector removes that workspace, its tokens, and its local state. On the next pool VM, the backend reopens its session. With [snapshot images](self-hosting.md#planner-snapshot-store-snapshot_store_url), the connector restores the saved files from the snapshot store using the generation in Chopin's signed record.
 
 A move doesn't carry the following local state:
 

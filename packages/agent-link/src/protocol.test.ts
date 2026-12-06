@@ -93,6 +93,14 @@ describe("Agent connection messages", () => {
 				type: "flushed",
 				session: "s",
 				turn: "t",
+				flushed: true,
+				generation: 7,
+				attestation: { v: 1, keyId: "holder", payload: "signed", signature: "proof" },
+			},
+			{
+				type: "flushed",
+				session: "s",
+				turn: "t",
 				flushed: false,
 				omitted: [
 					{ reason: "over-file-cap", path: "assets/video.mp4", bytes: 9_000_000 },
