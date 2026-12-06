@@ -88,7 +88,7 @@ Replace `RESOURCE_GROUP` and `VM_NAME` with the virtual machine's resource group
   - Under QEMU, from its NVMe disk with a virtio disk and a virtio network adapter attached, so Windows binds viostor and NetKVM. A task the preparation left makes viostor a boot driver, clears the serial ports Windows has seen, removes the cloud's VM agent and the files the cloud left from provisioning, replaces the administrator's password, and shuts Windows down. If any of these steps fails, the conversion stops at the next boot and names the step, and no image is made.
   - Under Cloud Hypervisor, so Windows installs Cloud Hypervisor's devices once, here, and not at every Planner's first boot. Through the guest agent, the script checks that a VSS freeze and thaw cover the same volumes, that TRIM runs, that the agent refuses commands outside its list, and each setting in [What the image holds](#what-the-image-holds). Then Windows activates: for that step only, the guest gets an address on the conversion's network device and can reach Azure's KMS on TCP port 1688, and nothing else. The script checks that Windows is activated, with its KMS host `20.118.99.224:1688`, and that its network adapter takes DHCP again. It removes the SSH host keys this boot made, and Windows shuts down.
 
-  Then it writes the image again in order, with a hole for each aligned MiB of zeros, so the image has few extents and reflink copies of it take milliseconds. On a `Standard_D8ads_v6`, the conversion of a 127 GiB disk takes about 7 minutes, and the image holds 17 to 20 GB. To size both boots, add `convert-guest.sh --cpus N --memory SIZE` (defaults 4 and `8G`). If OVMF's files aren't in `/usr/share/OVMF`, name them with `convert-guest.sh --ovmf-code FILE --ovmf-vars FILE`.
+  Then it writes the image again in order, with a hole for each aligned MiB of zeros, so the image has few extents and reflink copies of it take milliseconds. Last, it boots a new copy of the image as a Planner's VM boots it, with no network, and checks that Windows is activated. On a `Standard_D8ads_v6`, the conversion of a 127 GiB disk takes about 7 minutes, and the image holds 17 to 20 GB. To size both boots, add `convert-guest.sh --cpus N --memory SIZE` (defaults 4 and `8G`). If OVMF's files aren't in `/usr/share/OVMF`, name them with `convert-guest.sh --ovmf-code FILE --ovmf-vars FILE`.
 
 ## Confirm that the image is ready
 
@@ -111,7 +111,7 @@ Boot a copy of the image, never the image itself: the image is read-only, and ea
 ```bash
 cp --reflink=always windows-guest.img planner.img
 sudo mkdir -p /run/planner
-sudo cloud-hypervisor --firmware CLOUDHV.fd --disk path=planner.img,image_type=raw,direct=off,pci_device_id=1 \
+sudo cloud-hypervisor --firmware CLOUDHV.fd --disk path=planner.img,image_type=raw,direct=off,pci_device_id=1,serial=chopin-system \
   --cpus boot=8,kvm_hyperv=on --memory size=16G --net tap=TAP_NAME,pci_device_id=2 --rng src=/dev/urandom,pci_device_id=3 \
   --serial socket=/run/planner/agent.sock --console off
 ```
@@ -120,6 +120,7 @@ Replace `TAP_NAME` with the tap device of the guest's network; Cloud Hypervisor 
 
 - `kvm_hyperv=on`: Windows needs Cloud Hypervisor's Hyper-V enlightenments. Without them, it doesn't finish booting.
 - `pci_device_id`: the disk, the network adapter, and the random number generator (`cloud-hypervisor --rng`) in PCI slots 1, 2, and 3, where the conversion put them. Windows identifies a device by its slot, so an adapter in another slot is a new adapter to Windows, which installs it again. Give any further device, such as a read-only tools disk, slot 4 or later.
+- `serial=chopin-system` on the disk: Windows ties its activation to the hardware, the system disk's serial among it. Without `serial`, Cloud Hypervisor makes the serial from the image file, which differs for every copy, and Windows then boots unactivated until it can reach Azure's KMS.
 - `direct=off`: on XFS, a file that shares blocks with a reflink copy takes direct I/O only in 4 KiB units. With `direct=on`, Cloud Hypervisor then gives the guest 4 KiB sectors, and the firmware can't read the disk's partition table, which uses 512-byte sectors.
 - `cloud-hypervisor --serial socket=PATH`: the guest agent answers there.
 
