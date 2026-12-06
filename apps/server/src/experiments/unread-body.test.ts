@@ -440,6 +440,30 @@ describe("a field the route doesn't take", () => {
 			refused("`patch` has a field it doesn't take (it takes only `a`, `b`, and `c`)"),
 		);
 	});
+	test("three fields deep names that field and what it takes; deeper, neither, as the route's own wouldn't be", () => {
+		let deep = z.object({
+			a: z.object({
+				b: z.object({
+					c: z.object({ x: z.string(), d: z.object({ y: z.string() }).strict() }).strict(),
+				}),
+			}),
+		});
+		expect(told(deep, { a: { b: { c: { x: "", d: { y: "" }, extra: 1 } } } })).toBe(
+			refused("`a.b.c` has a field it doesn't take (it takes only `x` and `d`)"),
+		);
+		expect(told(deep, { a: { b: { c: { x: "", d: { y: "", extra: 1 } } } } })).toBe(
+			refused("it has a field this route doesn't take"),
+		);
+	});
+	test("lists the fields a route takes in up to 200 characters, and not in 201", () => {
+		// "only `NAME`" is 7 characters around the name.
+		let taking = (length: number) =>
+			z.object({ ["k".repeat(length)]: z.string().optional() }).strict();
+		expect(told(taking(193), { other: 1 })).toBe(
+			refused(`it has a field this route doesn't take (it takes only \`${"k".repeat(193)}\`)`),
+		);
+		expect(told(taking(194), { other: 1 })).toBe(refused("it has a field this route doesn't take"));
+	});
 	test("under a key the request chose names neither, and with too many fields to say, lists none", () => {
 		expect(
 			told(z.record(z.string(), z.object({ a: z.string() }).strict()), { mine: { a: "", b: "" } }),
