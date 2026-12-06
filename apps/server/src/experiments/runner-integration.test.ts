@@ -731,6 +731,52 @@ describe("a runner decides on what is so now, and every request of it is its own
 		}
 	});
 
+	it("M8d. a read back begun before its machine was revoked isn't adopted: the revoked machine stays without a lease here", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await env.connectPool("pool-1");
+			let leaseIn = env.storage.machines.lease.bind(env.storage.machines);
+			env.storage.machines.lease = async (lease, id, runner, now, within) => {
+				// It commits, and the connection closes before its answer arrives.
+				expect(await leaseIn(lease, id, runner, now, within)).toBe(true);
+				throw unavailable("cannot lease pool machine: the connection closed");
+			};
+			let getIn = env.storage.machines.get.bind(env.storage.machines);
+			let open!: () => void;
+			let gate = new Promise<void>(resolve => open = resolve);
+			let reading!: () => void;
+			let read = new Promise<void>(resolve => reading = resolve);
+			env.storage.machines.get = async (id: string) => {
+				if (id === m1.id && new Error().stack?.includes("readBack")) {
+					// Read before the revocation, as a database row is; answered after it.
+					let row = structuredClone(await getIn(id));
+					reading();
+					await gate;
+					return row;
+				}
+				return getIn(id);
+			};
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			expect(await m1.poll([])).toEqual({ waiting: true });
+			await read;
+			let revoked = await env.req("POST", `/api/pool/machines/${m1.id}/revoke`, {
+				login: "member",
+				body: {},
+			});
+			expect(revoked.status).toBeLessThan(300);
+			// Everything the revocation does here is done before the read back is answered.
+			await Bun.sleep(50);
+			await env.runtime.connections.locked("pool", async () => {});
+			open();
+			// The read back is answered, then takes the line's lock to adopt what it read, or not.
+			await Bun.sleep(50);
+			await env.runtime.connections.locked("pool", async () => {});
+			expect(env.runtime.runnerState(m1.id).lease).toBeUndefined();
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it(
 		"M7. the pool's demand answers within its wait while a settle is held up, and readers queue one settle between them",
 		async () => {
