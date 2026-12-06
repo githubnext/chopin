@@ -277,6 +277,7 @@ import { ARCHIVED, implementationSchemas } from "../tasks/connector";
 import type { ImplementationConnector } from "../tasks/connector";
 import { connectorSchemas } from "./mcp-schema";
 import type { Lease } from "../storage/model";
+import type { PoolWork } from "../storage/pool-work";
 import { createHash, randomBytes } from "node:crypto";
 import { GitHubError, GitHubTokenError } from "../github/client";
 import { githubAsApp, storedPullRequestRefs } from "../github/as-app";
@@ -1190,10 +1191,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * before or during the revocation is adopted over it (`readBack`).
 	 */
 	async function revokePoolMachine(id: string, token?: string) {
+		return await whileRevoking(id, () => auth.machines.revokePool(id, token));
+	}
+	/**
+	 * `revokePoolMachine`, only while the work storage records on the machine hashes to `expect`; with
+	 * `signer`, its snapshot signer goes in the same write.
+	 */
+	async function revokePoolMachineIfWork(id: string, expect: string, signer: boolean) {
+		return await whileRevoking(id, () => auth.machines.revokePoolIfWork(id, expect, signer));
+	}
+	/** Runs `revoke` with pool machine `id` counted as being revoked, as `revokePoolMachine` says. */
+	async function whileRevoking<T>(id: string, revoke: () => Promise<T>): Promise<T> {
 		revoking.set(id, (revoking.get(id) ?? 0) + 1);
 		runnerChanged(id);
 		try {
-			return await auth.machines.revokePool(id, token);
+			return await revoke();
 		} finally {
 			runnerChanged(id);
 			let left = (revoking.get(id) ?? 1) - 1;
@@ -2223,11 +2235,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			throw error;
 		});
 	}
-	function cutoffIncomplete(error: MachineCutoffError, again: string) {
+	function cutoffIncomplete(error: MachineCutoffError, again: string, listed: object = {}) {
 		return json({
 			error: "machine-store-unavailable",
 			message: "The machine is disconnected, but Chopin couldn't turn off its database login yet ("
 				+ `${error.reason}). Chopin keeps trying; ${again} to check now.`,
+			...listed,
 		}, 503);
 	}
 	let changed = (id: string) => {
@@ -7839,26 +7852,65 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			})),
 		);
 	});
+	/**
+	 * The work storage records on a live pool machine, as an operator's inventory names it
+	 * (`PoolWork`): what a conditional revoke checks, by `workHash`, and ends.
+	 */
+	route("GET", "/api/pool/machines/:id/work", async (request, params) => {
+		await operator(request);
+		let work = await auth.storage.machines.poolWork(params.id);
+		if (!work) fail("not-found");
+		return json({ work: work.work, workHash: work.workHash });
+	});
 	/** An operator revokes a pool machine: its connection ends and its token is refused from then on. */
 	route("POST", "/api/pool/machines/:id/revoke", async (request, params) => {
 		await operator(request);
-		fit(z.object({}).strict(), await body(request));
+		let { expectWorkHash } = fit(
+			z.object({ expectWorkHash: z.string().regex(/^[0-9a-f]{64}$/).optional() }).strict(),
+			await body(request),
+		);
 		let machine = await auth.storage.machines.get(params.id);
 		if (!machine || machine.owner.kind !== "pool") fail("not-found");
-		if (auth.config.snapshotImages) {
+		// With the work the operator saw (`GET …/work`): revoked only while it is still that, read in
+		// the transaction that revokes it, which also answers what the revoke ended (`ended`). One
+		// already revoked is answered as a revoke without it is: this one ended nothing.
+		let checked: PoolWork & { cutoff?: MachineCutoffError } | undefined;
+		if (expectWorkHash !== undefined) {
+			let answer = await revokePoolMachineIfWork(
+				machine.id,
+				expectWorkHash,
+				!!auth.config.snapshotImages,
+			);
+			if (answer.revoked) checked = answer;
+			else if (answer.reason === "work-changed") {
+				return json({
+					error: "work-changed",
+					message:
+						"This pool machine's work isn't what you checked, so nothing was revoked. Read its work again (GET /api/pool/machines/:id/work), check it, and revoke it with the new workHash.",
+					work: answer.work,
+					workHash: answer.workHash,
+				}, 409);
+			}
+		}
+		if (!checked && auth.config.snapshotImages) {
 			await auth.storage.machines.revokeSnapshotSigner(options.lease(), machine.id, auth.clock());
 		}
-		let revoked = await revokePoolMachine(machine.id).catch((error: unknown) => {
-			if (error instanceof MachineCutoffError) return error;
-			throw error;
-		});
+		let revoked = checked
+			? checked.cutoff ?? true
+			: await revokePoolMachine(machine.id).catch((error: unknown) => {
+				if (error instanceof MachineCutoffError) return error;
+				throw error;
+			});
 		if (!revoked) fail("not-found");
 		await disconnectMachine(machine.id);
 		// Its runner, if it is one, is gone: spent once what ran there is ended, and its document leases
 		// nothing else meanwhile.
 		await poolMachineLost(machine.id, "revoked");
-		if (revoked instanceof MachineCutoffError) return cutoffIncomplete(revoked, "revoke it again");
-		return json({ revoked: true });
+		let listed = checked ? { work: checked.work, ended: checked.ended } : {};
+		if (revoked instanceof MachineCutoffError) {
+			return cutoffIncomplete(revoked, "revoke it again", listed);
+		}
+		return json({ revoked: true, ...listed });
 	});
 	/**
 	 * What a pool machine holds now: the launches the pool admitted to it, the builds holding or

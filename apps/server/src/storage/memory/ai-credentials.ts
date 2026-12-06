@@ -114,6 +114,10 @@ function sameBytes(left: Uint8Array | undefined, right: Uint8Array | undefined):
 
 export class MemoryAiPlaceholderStore implements AiPlaceholderStore {
 	#placeholders = new Map<string, AiPlaceholder>();
+	/** The placeholders of AI launches on `machineId`, as their rows stand. */
+	onMachine(machineId: string): AiPlaceholder[] {
+		return [...this.#placeholders.values()].filter(value => value.machineId === machineId);
+	}
 	constructor(
 		private deps: {
 			userExists: (id: string) => boolean;

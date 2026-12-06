@@ -4813,14 +4813,14 @@ test("an operator's notice is posted once in each listed document that is still 
 test("an operator revokes a pool machine and sets a person's caps; its token is refused after", async () => {
 	let context = await setup(undefined, { operators: ["alice"] });
 	let { machine, token } = await context.auth.machines.pairPool("pool-linux-1");
-	// It takes no fields: one sent is refused, and the machine stays.
+	// It takes no field but the work it expects: another sent is refused, and the machine stays.
 	let fielded = await send(context, "POST", `/api/pool/machines/${machine.id}/revoke`, {
 		body: { reason: "old image" },
 		cookie: context.alice.cookie,
 	});
 	expect([fielded.status, (await fielded.json()).message]).toEqual([
 		400,
-		"The request doesn't fit this route: it has a field this route doesn't take (it takes no fields).",
+		"The request doesn't fit this route: it has a field this route doesn't take (it takes only `expectWorkHash`).",
 	]);
 	expect(await context.storage.machines.pool()).toHaveLength(1);
 	let revoked = await send(context, "POST", `/api/pool/machines/${machine.id}/revoke`, {
@@ -4844,6 +4844,67 @@ test("an operator revokes a pool machine and sets a person's caps; its token is 
 	});
 	expect(caps.status).toBe(200);
 	expect(await context.storage.pool.caps()).toEqual([{ userId: "bob", planners: 2, runs: 3 }]);
+});
+
+test("an operator revokes a pool machine only while its work is what they read, and hears what that ended", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let { machine, token } = await context.auth.machines.pairPool("pool-linux-1");
+	let read = () =>
+		send(context, "GET", `/api/pool/machines/${machine.id}/work`, { cookie: context.alice.cookie });
+	let revoke = (body: unknown) =>
+		send(context, "POST", `/api/pool/machines/${machine.id}/revoke`, {
+			body,
+			cookie: context.alice.cookie,
+		});
+	// Only an operator reads it.
+	expect(
+		(await send(context, "GET", `/api/pool/machines/${machine.id}/work`, {
+			cookie: context.bob.cookie,
+		})).status,
+	).toBe(403);
+	let seen = await (await read()).json();
+	expect(seen).toEqual({
+		work: [],
+		workHash: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+	});
+	// A Planner credential lands on it after the operator read its work: the revoke they checked is
+	// refused, and the machine stays, its token too.
+	let digest = crypto.getRandomValues(new Uint8Array(32));
+	await context.storage.plannerCredentials.put({
+		digest,
+		machineId: machine.id,
+		channelId: context.documentId,
+		expiresAt: new Date(Date.now() + 900_000),
+	});
+	let landed = `credential:${context.documentId}:${
+		createHash("sha256").update(digest).digest("hex").slice(0, 16)
+	}`;
+	let refused = await revoke({ expectWorkHash: seen.workHash });
+	expect(refused.status).toBe(409);
+	expect(await refused.json()).toEqual({
+		error: "work-changed",
+		message:
+			"This pool machine's work isn't what you checked, so nothing was revoked. Read its work again (GET /api/pool/machines/:id/work), check it, and revoke it with the new workHash.",
+		work: [landed],
+		workHash: createHash("sha256").update(JSON.stringify([landed])).digest("hex"),
+	});
+	expect(await context.storage.machines.pool()).toHaveLength(1);
+	expect((await context.auth.machines.authenticate(token)).id).toBe(machine.id);
+	// Read again and revoked with that: what the revoke ended is answered.
+	let again = await (await read()).json();
+	expect(again.work).toEqual([landed]);
+	let revoked = await revoke({ expectWorkHash: again.workHash });
+	expect(revoked.status).toBe(200);
+	expect(await revoked.json()).toEqual({ revoked: true, work: [landed], ended: [landed] });
+	expect(await context.storage.machines.pool()).toEqual([]);
+	await expect(context.auth.machines.authenticate(token)).rejects.toThrow("machine-revoked");
+	// A revoked machine has no work to read; revoked again, as one is without a hash, it ended nothing.
+	expect((await read()).status).toBe(404);
+	let repeated = await revoke({ expectWorkHash: again.workHash });
+	expect(repeated.status).toBe(200);
+	expect(await repeated.json()).toEqual({ revoked: true });
+	// A hash that isn't one is refused before anything is read.
+	expect((await revoke({ expectWorkHash: "not-a-hash" })).status).toBe(400);
 });
 
 test("a person's own machine, revoked as every one is now, is refused when it connects, and nothing it says is written", async () => {

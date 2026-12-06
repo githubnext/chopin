@@ -1,3 +1,4 @@
+import { digestPrefix, inventoryTime, type PoolWorkRow } from "../pool-work";
 import { finalizeTitleReceipt } from "../title";
 import { conflict, missing, unavailable, WriterLeaseLost } from "../errors";
 import { documentSlug, documentSlugCandidate } from "../../channels/slug";
@@ -360,8 +361,52 @@ export class MemoryStorage implements StorageAdapter {
 				machine.tokenHash,
 				!!machine.tokenIssuedAt,
 			),
+		machineId => this.#poolWorkOn(machineId),
 	);
 	readonly machines: MachineStore = this.#machines;
+	/**
+	 * The work the other stores record on a machine, as an operator's inventory names it
+	 * (`PoolWorkRow`): its Planner credentials, AI launches, claimed investigations, link holds and the
+	 * builds documents placed there, in any state.
+	 */
+	#poolWorkOn(machineId: string): PoolWorkRow[] {
+		let rows: PoolWorkRow[] = [];
+		for (let credential of this.#plannerCredentials.onMachine(machineId)) {
+			rows.push({
+				id: `credential:${credential.channelId}:${digestPrefix(credential.digest)}`,
+				active: true,
+			});
+		}
+		for (let placeholder of this.#aiPlaceholders.onMachine(machineId)) {
+			rows.push({
+				id: `launch:${placeholder.launchId}:${placeholder.provider}:${
+					digestPrefix(placeholder.digest)
+				}`,
+				active: true,
+			});
+		}
+		for (let item of this.experiments.claimedOn(machineId)) {
+			rows.push({
+				id: `investigation:${item.id}@${inventoryTime(item.attemptAt)}`,
+				active: ["queued", "running", "publishing"].includes(item.state),
+			});
+		}
+		for (let hold of this.#plannerHolds.onMachine(machineId)) {
+			rows.push({ id: `hold:${hold.channelId}:${hold.generation}:${hold.fencing}`, active: true });
+		}
+		for (let [channelId, sidecar] of this.#sidecars) {
+			let builds = (sidecar as { builds?: unknown } | null)?.builds;
+			if (!Array.isArray(builds)) continue;
+			for (let build of builds as Array<{ id?: unknown; state?: unknown; machineId?: unknown }>) {
+				if (build?.machineId !== machineId) continue;
+				rows.push({
+					id: `build:${channelId}:${String(build.id)}`,
+					active: ["queued", "starting", "running"].includes(build.state as string),
+				});
+			}
+		}
+		return rows;
+	}
 	readonly #pool = new MemoryPoolStore(
 		id => this.#users.has(id),
 		id => this.#machines.has(id),

@@ -1,0 +1,231 @@
+import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+
+import { Experiments } from "../experiments/service";
+import { runnerKey } from "../experiments/runner-key";
+import { contractId as id, openedStorage, testLease, userAndChannel } from "./contract-support";
+import { machine, owner } from "./machine-contract";
+
+import type { StorageFactory } from "./contract-support";
+import type { StorageAdapter } from "./port";
+
+const AT = new Date("2026-01-04T05:06:07.891Z");
+
+function bytes(): Uint8Array {
+	return crypto.getRandomValues(new Uint8Array(32));
+}
+
+/** How an operator's inventory names a digest: the first 16 hex digits of its bytes' SHA-256. */
+function prefix(digest: Uint8Array) {
+	return createHash("sha256").update(digest).digest("hex").slice(0, 16);
+}
+
+/** A pool machine leased to a document's runner, with one instance of each kind of work on it. */
+async function busy(storage: StorageAdapter) {
+	let { channelId, userId, lease } = await userAndChannel(storage);
+	let machineId = crypto.randomUUID();
+	let tokenHash = bytes();
+	await storage.machines.create({
+		id: machineId,
+		owner: { kind: "pool" },
+		label: "pool-linux-1",
+		repositories: [],
+		autoRun: false,
+		tokenHash,
+		createdAt: AT,
+		lastSeenAt: AT,
+	});
+	expect(
+		await storage.machines.lease(
+			lease,
+			machineId,
+			{ key: runnerKey(channelId, userId), document: channelId, userId },
+			AT,
+		),
+	).toBe(true);
+	let credential = bytes();
+	await storage.plannerCredentials.put({
+		digest: credential,
+		machineId,
+		channelId,
+		expiresAt: new Date("2026-01-04T06:06:07.891Z"),
+	});
+	let launch = id("launch");
+	let placeholder = bytes();
+	await storage.aiPlaceholders.put([{
+		digest: placeholder,
+		launchId: launch,
+		launchDigest: bytes(),
+		userId,
+		provider: "openai",
+		machineId,
+		channelId,
+		generation: 0,
+		expiresAt: new Date("2026-01-04T06:06:07.891Z"),
+	}]);
+	await storage.plannerHolds.put(lease, {
+		channelId,
+		userId,
+		login: "octocat",
+		generation: 4,
+		sessions: [],
+		suspendedAt: AT,
+		machineId,
+		machine: "pool-linux-1",
+	});
+	// An investigation asked for at AT, queued and claimed by the machine.
+	let experiments = new Experiments(storage.experiments, () => lease, () => {}, () => AT.getTime());
+	let draft = await experiments.create(channelId, userId, "Measure startup");
+	expect(
+		await storage.experiments.save(
+			{ ...draft, state: "queued", connectionId: "initial", revision: 1 },
+			draft.revision,
+			lease,
+		),
+	).toBe(true);
+	await experiments.claim(draft.id, "initial", {
+		machineId,
+		tokenHash: Buffer.from(tokenHash).toString("hex"),
+	});
+	// A build still running there, one that ended there, and one running elsewhere.
+	await storage.collaboration.commit({
+		channelId,
+		lease,
+		expectedRevision: 0,
+		operationId: id("builds"),
+		epoch: "epoch-builds",
+		sidecar: {
+			builds: [
+				{ id: "build-ended", state: "stopped", machineId },
+				{ id: "build-elsewhere", state: "running", machineId: crypto.randomUUID() },
+				{ id: "build-running", state: "running", machineId },
+			],
+		},
+		events: [],
+		now: AT,
+	});
+	let active = [
+		`credential:${channelId}:${prefix(credential)}`,
+		`launch:${launch}:openai:${prefix(placeholder)}`,
+		`investigation:${draft.id}@2026-01-04T05:06:07.891000`,
+		`hold:${channelId}:4:${lease.fencing}`,
+		`build:${channelId}:build-running`,
+		`lease:${channelId}@2026-01-04T05:06:07.891000`,
+	].sort();
+	let work = [...active, `build:${channelId}:build-ended`].sort();
+	return {
+		machineId,
+		channelId,
+		lease,
+		work,
+		active,
+		workHash: createHash("sha256").update(JSON.stringify(work)).digest("hex"),
+	};
+}
+
+export function poolWorkContract(name: string, factory: StorageFactory) {
+	describe(`${name} pool machine work`, () => {
+		test("lists the work recorded on a pool machine as an operator's inventory names it", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { machineId, work, active, workHash } = await busy(storage);
+				expect(await storage.machines.poolWork(machineId)).toEqual({
+					work,
+					ended: active,
+					workHash,
+				});
+				// A person's machine, or none, has no pool work to list.
+				let theirs = machine(await owner(storage));
+				await storage.machines.create(theirs);
+				expect(await storage.machines.poolWork(theirs.id)).toBeUndefined();
+				expect(await storage.machines.poolWork(crypto.randomUUID())).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("revokes a pool machine only while its work is what the operator saw, and answers what it ended", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { machineId, work, active, workHash } = await busy(storage);
+				let now = new Date("2026-01-04T05:07:00.000Z");
+				// Work that isn't what was seen: nothing is revoked, and the work as it is now is answered.
+				let stale = createHash("sha256").update(JSON.stringify(work.slice(1))).digest("hex");
+				expect(
+					await storage.machines.revokePoolIfWork(
+						await testLease(storage),
+						machineId,
+						now,
+						stale,
+						true,
+					),
+				).toEqual({ revoked: false, reason: "work-changed", work, ended: active, workHash });
+				let kept = await storage.machines.get(machineId);
+				expect(kept?.revokedAt).toBeUndefined();
+				expect(kept?.snapshotSignerRevokedAt).toBeUndefined();
+				// As seen: revoked, its snapshot signer with it, and what that ended answered.
+				expect(
+					await storage.machines.revokePoolIfWork(
+						await testLease(storage),
+						machineId,
+						now,
+						workHash,
+						true,
+					),
+				).toEqual({ revoked: true, work, ended: active, workHash });
+				let revoked = await storage.machines.get(machineId);
+				expect(revoked?.revokedAt).toEqual(now);
+				expect(revoked?.snapshotSignerRevokedAt).toEqual(now);
+				expect(await storage.machines.poolWork(machineId)).toBeUndefined();
+				// Once revoked, there is nothing live to revoke.
+				expect(
+					await storage.machines.revokePoolIfWork(
+						await testLease(storage),
+						machineId,
+						now,
+						workHash,
+						true,
+					),
+				).toEqual({ revoked: false, reason: "not-found" });
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("leaves the snapshot signer alone where it isn't asked to revoke it, and a person's machine unrevoked", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { machineId, workHash } = await busy(storage);
+				let now = new Date("2026-01-04T05:07:00.000Z");
+				expect(
+					(await storage.machines.revokePoolIfWork(
+						await testLease(storage),
+						machineId,
+						now,
+						workHash,
+						false,
+					))
+						.revoked,
+				).toBe(true);
+				let revoked = await storage.machines.get(machineId);
+				expect(revoked?.revokedAt).toEqual(now);
+				expect(revoked?.snapshotSignerRevokedAt).toBeUndefined();
+				let theirs = machine(await owner(storage));
+				await storage.machines.create(theirs);
+				let empty = createHash("sha256").update("[]").digest("hex");
+				expect(
+					await storage.machines.revokePoolIfWork(
+						await testLease(storage),
+						theirs.id,
+						now,
+						empty,
+						false,
+					),
+				).toEqual({ revoked: false, reason: "not-found" });
+				expect((await storage.machines.get(theirs.id))?.revokedAt).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+	});
+}

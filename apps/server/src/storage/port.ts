@@ -153,6 +153,7 @@ import type {
 	WantedBase,
 	WebSession,
 } from "./model";
+import type { PoolWork, PoolWorkRevoke } from "./pool-work";
 import type { ExperimentStore } from "./experiments";
 import type { ResourcesReport } from "@chopin/protocol/connector";
 
@@ -478,6 +479,24 @@ export interface MachineStore {
 		now: Date,
 		token?: { hash: Uint8Array; pendingAfter: Date },
 	): Promise<boolean>;
+	/**
+	 * Every instance of work whose row names live pool machine `id` (`PoolWork`), as an operator's
+	 * inventory names it; none for a machine that isn't one.
+	 */
+	poolWork(id: string): Promise<PoolWork | undefined>;
+	/**
+	 * Revoke live pool machine `id`, as `revokePool` does with no token, only while its work, read in
+	 * the same transaction with the machine's row held, hashes to `expectWorkHash`; else revoke
+	 * nothing and answer the work as it is. With `signer`, its snapshot signer is revoked in that
+	 * transaction too, as `revokeSnapshotSigner` does.
+	 */
+	revokePoolIfWork(
+		lease: Lease,
+		id: string,
+		now: Date,
+		expectWorkHash: string,
+		signer: boolean,
+	): Promise<PoolWorkRevoke>;
 	/**
 	 * Record why a live machine can't run agents in microVMs, or with none clear it. A revoked
 	 * machine keeps what it had.

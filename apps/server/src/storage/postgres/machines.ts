@@ -33,6 +33,7 @@ import type {
 	StoredMachine,
 } from "../model";
 import type { MachineStore } from "../port";
+import { poolWorkOf, type PoolWorkRevoke, type PoolWorkRow } from "../pool-work";
 
 type MachineRow = {
 	id: string;
@@ -1377,6 +1378,79 @@ export class PostgresMachineStore implements MachineStore {
 		token?: { hash: Uint8Array; pendingAfter: Date },
 	) {
 		return this.#revoke(lease, id, now, null, token);
+	}
+	poolWork(id: string) {
+		return this.run("read a pool machine's work", async () => {
+			let [machine] = await this.sql<{ id: string }[]>`
+				SELECT id FROM machines WHERE id = ${id} AND kind = 'pool' AND revoked_at IS NULL
+			`;
+			return machine ? poolWorkOf(await this.#poolWorkRows(this.sql, id)) : undefined;
+		});
+	}
+	revokePoolIfWork(lease: Lease, id: string, now: Date, expectWorkHash: string, signer: boolean) {
+		return this.run(
+			"revoke a pool machine whose work is as expected",
+			() =>
+				this.sql.begin(async (transaction): Promise<PoolWorkRevoke> => {
+					await this.fence(transaction, lease);
+					// The machine's row held: what writes work on it with a reference to it waits for this.
+					let [machine] = await transaction<{ id: string }[]>`
+					SELECT id FROM machines WHERE id = ${id} AND kind = 'pool' AND revoked_at IS NULL
+					FOR UPDATE
+				`;
+					if (!machine) return { revoked: false, reason: "not-found" };
+					let work = poolWorkOf(await this.#poolWorkRows(transaction, id));
+					if (work.workHash !== expectWorkHash) {
+						return { revoked: false, reason: "work-changed", ...work };
+					}
+					await transaction`
+					UPDATE machines
+					SET credential_ciphertext = NULL, credential_revision = NULL, revoked_at = ${now},
+						snapshot_signer_revoked_at = CASE WHEN ${signer} THEN COALESCE(snapshot_signer_revoked_at, ${now})
+							ELSE snapshot_signer_revoked_at END
+					WHERE id = ${id}
+				`;
+					return { revoked: true, ...work };
+				}),
+		).finally(() => this.revoked());
+	}
+	/**
+	 * Every instance of work whose row names machine `id`, as an operator's inventory names it
+	 * (`PoolWorkRow`), its ids and times written here, in SQL, so they match the inventory's to the
+	 * microsecond. A claim and a sidecar are JSON text kept in jsonb, read as either form.
+	 */
+	async #poolWorkRows(sql: SQL | TransactionSQL, id: string): Promise<PoolWorkRow[]> {
+		return await sql<PoolWorkRow[]>`
+			SELECT 'credential:' || pc.channel_id || ':' || substr(encode(sha256(pc.digest), 'hex'), 1, 16) AS id,
+				true AS active
+				FROM planner_credentials pc WHERE pc.machine_id = ${id}
+			UNION ALL SELECT 'launch:' || ap.launch_id || ':' || ap.provider || ':'
+				|| substr(encode(sha256(ap.digest), 'hex'), 1, 16), true
+				FROM ai_placeholders ap WHERE ap.machine_id = ${id}
+			UNION ALL SELECT 'investigation:' || x.id || '@'
+				|| COALESCE(to_char(x.attempt_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US'), '-'),
+				x.state IN ('queued', 'running', 'publishing')
+				FROM experiments x
+				WHERE (CASE WHEN jsonb_typeof(x.claim) = 'string' THEN (x.claim #>> '{}')::jsonb ELSE x.claim END)
+					->> 'machineId' = ${id}
+			UNION ALL SELECT 'hold:' || h.channel_id || ':' || h.generation || ':' || h.fencing, true
+				FROM planner_link_holds h WHERE h.machine_id = ${id}
+			UNION ALL SELECT 'build:' || c.id || ':' || (b.build ->> 'id'),
+				b.build ->> 'state' IN ('queued', 'starting', 'running')
+				FROM channels c
+				JOIN channel_state cs ON cs.channel_id = c.id
+				CROSS JOIN LATERAL (SELECT cs.sidecar #>> '{}' AS text OFFSET 0) AS raw
+				CROSS JOIN LATERAL (
+					SELECT CASE WHEN raw.text LIKE '%"builds"%' THEN raw.text::jsonb -> 'builds' END AS builds OFFSET 0
+				) AS parsed
+				CROSS JOIN LATERAL jsonb_array_elements(
+					CASE WHEN jsonb_typeof(parsed.builds) = 'array' THEN parsed.builds ELSE '[]'::jsonb END
+				) AS b(build)
+				WHERE b.build ->> 'machineId' = ${id}
+			UNION ALL SELECT 'lease:' || COALESCE(m.leased_document, '-') || '@'
+				|| COALESCE(to_char(m.leased_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US'), '-'), true
+				FROM machines m WHERE m.id = ${id} AND m.leased_to IS NOT NULL
+		`;
 	}
 	/**
 	 * Revoke a live machine of `userId`'s, or a pool machine for null, under `lease`; with `token`,

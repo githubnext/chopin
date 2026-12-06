@@ -89,6 +89,19 @@ export class MemoryExperimentStore implements ExperimentStore {
 		}
 		return true;
 	}
+	/** The investigations whose claim names `machineId`, in any state, with when each was last asked for. */
+	claimedOn(machineId: string): Array<{ id: string; state: string; attemptAt?: Date }> {
+		return [...this.#records.values()].filter(value => value.claim?.machineId === machineId).map(
+			value => {
+				let at = this.#attempts.get(value.id);
+				return {
+					id: value.id,
+					state: value.state,
+					...(at === undefined ? {} : { attemptAt: new Date(at) }),
+				};
+			},
+		);
+	}
 	async attemptAt(id: string) {
 		let at = this.#attempts.get(id);
 		return at === undefined ? undefined : new Date(at);
