@@ -681,7 +681,7 @@ jobs:
       # chopin's exit code reaches its caller whole, as Windows' conventions need: 3010, "succeeded,
       # restart required", which `chopin windows setup` ends with, arrives as 3010, not as its low
       # byte (apps/connector/src/exit.ts). A program compiled as chopin is sets each code as chopin's
-      # commands do and ends as chopin does; the built chopin.exe ends an unknown command with 1.
+      # commands do and ends as chopin does; the built chopin.exe ends an unknown command with 2, a usage error.
       - name: Exit codes reach the caller whole
         shell: pwsh
         run: |
@@ -694,7 +694,7 @@ jobs:
             if ($LASTEXITCODE -ne $code) { throw "exit-probe.exe $code ended with $LASTEXITCODE" }
           }
           & .\dist\chopin-windows-x64.exe not-a-command *> $null
-          if ($LASTEXITCODE -ne 1) { throw "chopin-windows-x64.exe not-a-command ended with $LASTEXITCODE, not 1" }
+          if ($LASTEXITCODE -ne 2) { throw "chopin-windows-x64.exe not-a-command ended with $LASTEXITCODE, not 2" }
           exit 0
 
       - name: install.ps1 against a fake release
