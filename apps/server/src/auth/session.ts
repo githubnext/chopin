@@ -493,7 +493,12 @@ export class Sessions {
 	/** Revocations at GitHub of ended logins' tokens under way (`revocations`). */
 	readonly #revoking = new Set<Promise<void>>();
 	readonly #revocations = new Map<string, Promise<boolean>>();
-	readonly #pendingDeletes = new Set<string>();
+	/**
+	 * Logins ended here whose storage delete is still to be made, each with when it was decided to
+	 * end: what the delete is made as, so one decided before its expiry ends the apps it approved
+	 * however late the delete comes (`SessionStore.delete`).
+	 */
+	readonly #pendingDeletes = new Map<string, Date>();
 	/** Each person's decision under way on whether GitHub refused them, one at a time (`#endRefused`). */
 	readonly #deciding = new Map<string, Promise<void>>();
 	/**
@@ -2163,6 +2168,8 @@ export class Sessions {
 		because?: SessionEnd["because"],
 		stored = false,
 	): Promise<Rejection> {
+		// When it was decided to end it, which its delete is made as, however long what follows takes.
+		let decided = this.#clock();
 		let id = current.session.id;
 		let active = this.#sessions.get(id);
 		if (active !== current) return active ? "changed" : "missing";
@@ -2190,7 +2197,12 @@ export class Sessions {
 				.refuse(userId, this.#clock(), current.validAt, this.#fence());
 			if (!refused) because = undefined;
 		}
-		await this.#deleteRegistry(id, { userId, ...(because ? { because } : {}) }, stored);
+		await this.#deleteRegistry(
+			id,
+			{ userId, ...(because ? { because } : {}) },
+			stored,
+			decided,
+		);
 		// Their other sign-ins here hold the same authorization GitHub refused: they end too.
 		if (because === "refused") {
 			// A copy: a sign-in made meanwhile is a new authorization, and isn't ended.
@@ -2350,11 +2362,20 @@ export class Sessions {
 		while (this.#revoking.size) await Promise.all(this.#revoking);
 	}
 
-	/** Tells what rests on a login that it ended, and deletes it from storage unless `stored` did. */
-	#deleteRegistry(id: string, ended?: SessionEnd, stored = false): Promise<boolean> {
+	/**
+	 * Tells what rests on a login that it ended, and deletes it from storage unless `stored` did, as
+	 * ended at `at`, when it was decided to end it.
+	 */
+	#deleteRegistry(
+		id: string,
+		ended?: SessionEnd,
+		stored = false,
+		at = this.#clock(),
+	): Promise<boolean> {
 		let existing = this.#revocations.get(id);
 		if (existing) return existing;
-		this.#pendingDeletes.add(id);
+		let decided = this.#pendingDeletes.get(id) ?? at;
+		this.#pendingDeletes.set(id, decided);
 		let operation = (async () => {
 			let callbackError: unknown;
 			try {
@@ -2364,10 +2385,10 @@ export class Sessions {
 			}
 			let deleted: boolean;
 			try {
-				deleted = stored || await this.#storage.sessions.delete(id, this.#fence(), this.#clock());
+				deleted = stored || await this.#storage.sessions.delete(id, this.#fence(), decided);
 				this.#pendingDeletes.delete(id);
 			} catch (err) {
-				this.#pendingDeletes.add(id);
+				this.#pendingDeletes.set(id, decided);
 				throw err;
 			}
 			if (callbackError) throw callbackError;
@@ -2404,7 +2425,7 @@ export class Sessions {
 				// where this process can't open it: either way it is deleted, from the top.
 				if (this.#pendingDeletes.has(parsed.id) || this.#sessions.has(parsed.id)) continue;
 				if (!await this.#kept(parsed)) return undefined;
-				if (!this.#sessions.has(parsed.id)) this.#pendingDeletes.add(parsed.id);
+				if (!this.#sessions.has(parsed.id)) this.#pendingDeletes.set(parsed.id, this.#clock());
 				continue;
 			}
 			if (!equal(hash(parsed.secret), current.secretHash)) return undefined;
@@ -2486,8 +2507,8 @@ export class Sessions {
 				}
 				await this.#signOutExact(current);
 			}
-			for (let id of this.#pendingDeletes) {
-				await this.#storage.sessions.delete(id, this.#fence(), now);
+			for (let [id, at] of this.#pendingDeletes) {
+				await this.#storage.sessions.delete(id, this.#fence(), at);
 				this.#pendingDeletes.delete(id);
 			}
 			for (let current of this.#sessions.values()) {

@@ -524,9 +524,7 @@ export class MemoryStorage implements StorageAdapter {
 			this.#signOutLease(lease);
 			// The apps it approved end with it, in the same step, unless it ended by its expiry.
 			let login = this.#sessions.get(id);
-			if (login && (!now || login.expiresAt > now)) {
-				await this.#oauth.signOut(id, now ?? new Date());
-			}
+			if (login && (!now || login.expiresAt > now)) this.#oauth.signedOut(id, now ?? new Date());
 			return this.#deleteSessions([id]).length > 0;
 		},
 		deleteRefusedOf: async (userId, held, { lease, notAfter } = {}) => {
@@ -589,7 +587,7 @@ export class MemoryStorage implements StorageAdapter {
 			let login = this.#sessions.get(id);
 			if (!login) return { outcome: "missing" };
 			// The apps it approved are disconnected in the same write, whichever way it goes.
-			await this.#oauth.signOut(id, now);
+			this.#oauth.signedOut(id, now);
 			let rests = this.#restsOf(id);
 			if (rests.length === 0) {
 				this.#deleteSessions([id], now);
