@@ -338,5 +338,85 @@ export function versionContract(name: string, factory: StorageFactory) {
 				await storage.close();
 			}
 		});
+
+		test("extends Chopin's session with Chopin's next edit, and any session only until edits pause", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, userId } = await userAndChannel(storage);
+				let record = (revision: number, minutes: number, authorId?: string) =>
+					storage.versions.record({
+						channelId,
+						...(authorId ? { authorId } : {}),
+						revision,
+						source: `# Plan ${revision}\n`,
+						sourceHash: `hash-${revision}`,
+						now: new Date(Date.UTC(2026, 0, 2, 3, minutes)),
+						idleMs: 10 * MINUTE,
+					});
+				let chopin = await record(1, 0);
+				expect((await record(2, 5))?.id).toBe(chopin!.id);
+				let person = await record(3, 6, userId);
+				// Eleven minutes on, the same person's edit starts a session of its own.
+				let later = await record(4, 17, userId);
+				expect(later?.id).not.toBe(person!.id);
+				expect((await storage.versions.list(channelId, 10)).map(version => version.revision))
+					.toEqual([4, 3, 2]);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("keeps every person who joins a session that already has two", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, userId } = await userAndChannel(storage);
+				let hubot = id("user");
+				let lin = id("user");
+				await storage.users.put({ id: hubot, login: "hubot", avatarUrl: "", now: new Date(0) });
+				await storage.users.put({ id: lin, login: "lin", avatarUrl: "", now: new Date(0) });
+				let record = (revision: number, minutes: number, authorIds: string[]) =>
+					storage.versions.record({
+						channelId,
+						authorIds,
+						revision,
+						source: `# Plan ${revision}\n`,
+						sourceHash: `hash-${revision}`,
+						now: new Date(Date.UTC(2026, 0, 2, 3, minutes)),
+						idleMs: 10 * MINUTE,
+					});
+				await record(1, 0, [userId, hubot]);
+				let joined = await record(2, 1, [lin]);
+				expect(joined?.authors.map(author => author.login)).toEqual(["octocat", "hubot", "lin"]);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("lists sessions of one revision by time, then by id, newest first", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, userId } = await userAndChannel(storage);
+				let at = (minutes: number) => new Date(Date.UTC(2026, 0, 2, 3, minutes));
+				// Restores at one revision, each a session of its own.
+				let record = (index: number, minutes: number) =>
+					storage.versions.record({
+						channelId,
+						authorId: userId,
+						revision: 3,
+						source: `# Turn ${index}\n`,
+						sourceHash: `hash-turn-${index}`,
+						now: at(minutes),
+						idleMs: 10 * MINUTE,
+						newSession: true,
+					});
+				let sameTime: string[] = [];
+				for (let index = 0; index < 6; index++) sameTime.push((await record(index, 0))!.id);
+				let later = (await record(6, 1))!.id;
+				let listed = (await storage.versions.list(channelId, 10)).map(version => version.id);
+				expect(listed).toEqual([later, ...sameTime.toSorted().toReversed()]);
+			} finally {
+				await storage.close();
+			}
+		});
 	});
 }
