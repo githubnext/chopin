@@ -282,8 +282,10 @@ jobs:
       # read every one, and on a busy runner once ran past its 120 seconds.
       - name: Key the client by its sources
         id: client-sources
+        shell: bash
         run: |
-          echo "hash=$(git ls-files -s -- apps/web apps/connector packages package.json bun.lock tsconfig.json patches | git hash-object --stdin)" >> "$GITHUB_OUTPUT"
+          hash="$(git ls-files -s -- apps/web apps/connector packages package.json bun.lock tsconfig.json patches | git hash-object --stdin)"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
 
       - name: Restore a client built from these sources
         id: client
@@ -403,12 +405,14 @@ jobs:
 
       # The design audit's build is a function of these sources, the lockfile and Bun, so one
       # built from the same ones is reused. Keyed by git's content hashes of the tracked files, as
-      # the client is above.
+      # the client is above. Keyed in every job, whichever suites restore it, so no restore has a
+      # key without its sources.
       - name: Key the design audit client by its sources
         id: audit-sources
-        if: ${{ matrix.suite == 'design' }}
+        shell: bash
         run: |
-          echo "hash=$(git ls-files -s -- apps/web packages package.json bun.lock tsconfig.json patches | git hash-object --stdin)" >> "$GITHUB_OUTPUT"
+          hash="$(git ls-files -s -- apps/web packages package.json bun.lock tsconfig.json patches | git hash-object --stdin)"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
 
       - name: Restore a design audit client built from these sources
         id: audit-client
