@@ -93,7 +93,7 @@ test("the paste refusal says why and what to do", () => {
 	let markup = renderToStaticMarkup(createElement(PasteTooLargeNotice));
 	expect(markup).toContain("Can&#x27;t paste");
 	expect(PASTE_TOO_LARGE).toBe(
-		"That's too large to add at once. Add it in smaller parts.",
+		"That's too much to add at once. Add it in smaller parts.",
 	);
 	expect(markup).toContain(PASTE_TOO_LARGE.replace("'", "&#x27;"));
 });
