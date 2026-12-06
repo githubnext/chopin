@@ -119,7 +119,7 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 					documentFound: boolean;
 					archivedAt: Date | string | null;
 					plannerResetAt: Date | string | null;
-					signersStand: boolean;
+					revokedSigners: string[];
 				})[]
 			>`
 				SELECT pc.*,
@@ -127,12 +127,15 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 						SELECT 1 FROM machines m
 						WHERE m.id = pc."machineId" AND m.token_hash = ${tokenHash} AND m.revoked_at IS NULL
 					) AS "machineHolds",
-					NOT EXISTS (
-						SELECT 1 FROM unnest(${[...signers ?? []]}::text[]) AS asked(id)
+					ARRAY(
+						SELECT asked.id FROM unnest(${[
+				...signers ?? [],
+			]}::text[]) WITH ORDINALITY AS asked(id, at)
 						WHERE NOT EXISTS (
 							SELECT 1 FROM machines s WHERE s.id = asked.id AND s.snapshot_signer_revoked_at IS NULL
 						)
-					) AS "signersStand",
+						ORDER BY asked.at
+					) AS "revokedSigners",
 					c.id IS NOT NULL AS "documentFound",
 					c.archived_at AS "archivedAt",
 					c.planner_reset_at AS "plannerResetAt"
@@ -146,7 +149,7 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 			let standing: PlannerCredentialStanding = {
 				credential: credential(row),
 				machineHolds: row.machineHolds,
-				...(signers === undefined ? {} : { signersStand: row.signersStand }),
+				...(signers === undefined ? {} : { revokedSigners: row.revokedSigners }),
 			};
 			if (row.documentFound) {
 				standing.document = {

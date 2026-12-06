@@ -153,6 +153,27 @@ test("reset starts a new chain on the same machine without accepting a turn from
 	).toBe("skipped");
 });
 
+test("a wake refuses files a revoked machine signed, and tells a runner whose own signature is revoked apart", () => {
+	let base = {
+		id: "base",
+		repositoryId: "repo",
+		digest: "3".repeat(64),
+		machineId: "builder",
+		contentId: "base-" + "a".repeat(32),
+		rawSha256: "1".repeat(64),
+		compactSha256: "2".repeat(64),
+	};
+	let runnerRevoked = { ...view, machine: { ...vm, snapshotSignerRevokedAt: new Date(now) } };
+	expect(prepareSnapshotWake(runnerRevoked, "doc", base).result).toEqual({
+		kind: "runner-revoked",
+	});
+	// The files' signer revoked as well: the files aren't restored, whoever wakes.
+	expect(prepareSnapshotWake({ ...runnerRevoked, signerRevoked: true }, "doc", base).result)
+		.toEqual({
+			kind: "revoked",
+		});
+});
+
 test("a wake names every machine whose signature what it restores rests on, to be read again before it answers", () => {
 	let base = {
 		id: "base",
@@ -172,11 +193,10 @@ test("a wake names every machine whose signature what it restores rests on, to b
 	}, now).state!;
 	let wake = (at: SnapshotState | undefined) =>
 		prepareSnapshotWake({ ...view, state: at }, "doc", base).result;
-	// From the base alone, from a head another machine signed, and restoring an earlier saved point: with the
-	// waking runner's own, which signs what it saves.
-	expect(wake(undefined)).toMatchObject({ kind: "ready", signers: ["builder", "current"] });
+	// From the base alone, from a head another machine signed, and restoring an earlier saved point.
+	expect(wake(undefined)).toMatchObject({ kind: "ready", signers: ["builder"] });
 	let other = { ...saved, head: { ...saved.head!, signerMachineId: "other" } };
-	expect(wake(other)).toMatchObject({ kind: "ready", signers: ["builder", "other", "current"] });
+	expect(wake(other)).toMatchObject({ kind: "ready", signers: ["builder", "other"] });
 	expect(
 		wake({
 			...other,
@@ -185,7 +205,7 @@ test("a wake names every machine whose signature what it restores rests on, to b
 	).toMatchObject({
 		kind: "ready",
 		rollback: { head: 1 },
-		signers: ["builder", "other", "earlier", "current"],
+		signers: ["builder", "other", "earlier"],
 	});
 });
 

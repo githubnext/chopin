@@ -104,7 +104,7 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 			}
 		});
 
-		test("reads whether signers' signatures still stand with the credential, only when asked", async () => {
+		test("reads which signers' signatures no longer stand with the credential, only when asked", async () => {
 			let storage = await openedStorage(factory);
 			try {
 				let { credential, tokenHash } = await paired(storage);
@@ -119,13 +119,17 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 				await storage.machines.create(signer);
 				let standing = (asked?: readonly string[]) =>
 					storage.plannerCredentials.standing(stored.digest, tokenHash, AT, asked);
-				expect(await standing()).not.toHaveProperty("signersStand");
-				expect((await standing([]))?.signersStand).toBe(true);
-				expect((await standing([signer.id]))?.signersStand).toBe(true);
-				// Every one must stand: an unknown machine among them is no signer.
-				expect((await standing([signer.id, id("machine")]))?.signersStand).toBe(false);
+				expect(await standing()).not.toHaveProperty("revokedSigners");
+				expect((await standing([]))?.revokedSigners).toEqual([]);
+				expect((await standing([signer.id]))?.revokedSigners).toEqual([]);
+				// An unknown machine is no signer.
+				let unknown = id("machine");
+				expect((await standing([signer.id, unknown]))?.revokedSigners).toEqual([unknown]);
 				await storage.machines.revokeSnapshotSigner(await testLease(storage), signer.id, AT);
-				expect((await standing([signer.id]))?.signersStand).toBe(false);
+				expect((await standing([unknown, signer.id]))?.revokedSigners).toEqual([
+					unknown,
+					signer.id,
+				]);
 			} finally {
 				await storage.close();
 			}

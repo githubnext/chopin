@@ -3582,7 +3582,27 @@ describe("the pool", () => {
 		expect((await refused.json()).error).toBe("snapshot-signer-revoked");
 	});
 
-	it("hands out nothing to a runner whose own signature is revoked while its wake's key is opened, before its token is", async () => {
+	it("refuses a runner whose own signature was revoked before its wake as that machine's, and says nothing of its good files", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+		});
+		let { second, storage, channel } = world;
+		let { grant } = await savePoolImage(world, store.objects);
+		await second.poll([]);
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		await storage.machines.revokeSnapshotSigner(lease, second.id, new Date());
+		let refused = await grant(second);
+		expect(refused.status).not.toBe(200);
+		expect((await refused.json()).error).toBe("machine-revoked");
+		let notices = await storage.machines.editSnapshots(lease, channel.id, undefined, view => ({
+			result: view.state?.notices ?? [],
+		}));
+		expect(notices).toEqual([]);
+	});
+
+	it("hands out nothing to a runner whose own signature is revoked while its wake's key is opened, before its token is, and says nothing of its good files", async () => {
 		let store = fakeSnapshotStore();
 		let local = localWrapper(new Uint8Array(32).fill(7));
 		let opening: (() => Promise<unknown>) | undefined;
@@ -3597,7 +3617,7 @@ describe("the pool", () => {
 				},
 			},
 		});
-		let { second, storage } = world;
+		let { second, storage, channel } = world;
 		let { grant } = await savePoolImage(world, store.objects);
 		await second.poll([]);
 		opening = async () => {
@@ -3608,8 +3628,14 @@ describe("the pool", () => {
 		};
 		let refused = await grant(second);
 		expect(opening).toBeUndefined();
-		expect(refused.status).toBe(409);
-		expect((await refused.json()).error).toBe("snapshot-signer-revoked");
+		expect(refused.status).not.toBe(200);
+		expect((await refused.json()).error).toBe("machine-revoked");
+		// The saved files are good: no notice tells the document to reset.
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		let notices = await storage.machines.editSnapshots(lease, channel.id, undefined, view => ({
+			result: view.state?.notices ?? [],
+		}));
+		expect(notices).toEqual([]);
 	});
 
 	it("hands out nothing whose signing machine was revoked as the recipient's standing was read the last time", async () => {

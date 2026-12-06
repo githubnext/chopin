@@ -109,7 +109,7 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 			...(document ? { document } : {}),
 			...(signers === undefined
 				? {}
-				: { signersStand: signers.every(id => this.deps.signerStands(id)) }),
+				: { revokedSigners: signers.filter(id => !this.deps.signerStands(id)) }),
 		};
 	}
 	async forDocument(machineId: string, channelId: string, now: Date) {

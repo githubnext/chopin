@@ -6279,8 +6279,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
 		}
 		// In one read: the machine's token, the Planner's credential, and its document's archive and reset, with
-		// whether the signatures of `signers` still stand. Read before the wake's write, and again after its last key
-		// operation.
+		// which of `signers` no longer stand. Read before the wake's write, and again after its last key operation.
 		let standingHolds = async (signers?: readonly string[]) => {
 			let standing = await auth.storage.plannerCredentials.standing(
 				credentialDigest(planner),
@@ -6303,7 +6302,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (`planner-${standing.document.plannerResetAt?.getTime() ?? 0}` !== selected.chain) {
 				fail("credential-invalid", "This document's Planner was reset; ask again.");
 			}
-			return standing.signersStand;
+			return standing.revokedSigners ?? [];
 		};
 		await standingHolds();
 		// When the Planner's credential ends, as storage's clock read it with the wake's locks held, on
@@ -6361,6 +6360,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			);
 		};
 		if (wake?.kind === "revoked") return signerRevoked();
+		// The waking runner's own signature, revoked as its machine is: its files are good, so nothing is said of them.
+		if (wake?.kind === "runner-revoked") fail("machine-revoked");
 		if (wake?.kind !== "ready") {
 			fail("run-unknown", "The files or machine changed while Chopin prepared the wake.");
 		}
@@ -6402,10 +6403,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// image consumed whose key can't be handed out, or that a later check refuses, stays consumed: the next wake
 		// boots the disk, never the image again.
 		let memory = await memoryKey(channel.id, wake.memory);
-		// After the last key operation, the recipient's standing and the signers of what the wake restores, read
-		// again in one step: nothing is awaited between it and the answer. A signer an operator revoked since the
-		// wake's write refuses the whole wake, as one revoked before it does; an image it consumed stays consumed.
-		if (!await standingHolds(wake.signers)) return signerRevoked();
+		// After the last key operation, the recipient's standing, the signers of what the wake restores and its own,
+		// read again in one step: nothing is awaited between it and the answer. A signer of the files an operator
+		// revoked since the wake's write refuses the whole wake, as one revoked before it does; the runner's own
+		// signature, revoked as its machine is, refuses it as that machine's. An image it consumed stays consumed.
+		let revoked = await standingHolds([...wake.signers, machine.id]);
+		if (revoked.some(signer => wake.signers.includes(signer))) return signerRevoked();
+		if (revoked.includes(machine.id)) fail("machine-revoked");
 		// A runner this server found gone or let go of meanwhile gives nothing more: its state here is
 		// read again, with no wait, as `machineMay` reads it.
 		if (

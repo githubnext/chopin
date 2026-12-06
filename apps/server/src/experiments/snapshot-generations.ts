@@ -233,9 +233,8 @@ type Wake =
 		 */
 		rollback?: { head: number };
 		/**
-		 * The machines whose signatures the wake rests on (its base's, its head's, a restored saved point's,
-		 * and its own runner's, which signs what it saves), as the write found them unrevoked: read again
-		 * before anything goes out.
+		 * The machines whose signatures the files it restores rest on (its base's, its head's, and a
+		 * restored saved point's), as the write found them unrevoked: read again before anything goes out.
 		 */
 		signers: string[];
 		/**
@@ -246,7 +245,11 @@ type Wake =
 			| { resume: "memory"; image: SnapshotMemory; key: StoredSnapshotKey }
 			| { resume: "disk"; reason: DiskBootReason };
 	}
-	| { kind: "pending" | "revoked" | "changed" | "legacy" | "reset" };
+	/**
+	 * `revoked`: a machine that signed the files it would restore was revoked, so they aren't restored.
+	 * `runner-revoked`: the waking runner's own signature was, though the files are good.
+	 */
+	| { kind: "pending" | "revoked" | "runner-revoked" | "changed" | "legacy" | "reset" };
 
 /**
  * What a waking runner restores. `memory`, from a runner that can resume memory: how its virtual
@@ -261,7 +264,8 @@ export function prepareSnapshotWake(
 	base: SnapshotWakeBase,
 	memory?: { runner: RestoreCompatibility; authority: PlannerAuthority | undefined },
 ): SnapshotChange<Wake> {
-	if (signerRevoked || machine?.snapshotSignerRevokedAt) return { result: { kind: "revoked" } };
+	if (signerRevoked) return { result: { kind: "revoked" } };
+	if (machine?.snapshotSignerRevokedAt) return { result: { kind: "runner-revoked" } };
 	if (
 		!machine?.helperPublicKey || !machineMayOf(machine, document) || priorLeaseActive
 	) return { result: { kind: "changed" } };
@@ -305,7 +309,6 @@ export function prepareSnapshotWake(
 				base.machineId,
 				state?.head?.signerMachineId,
 				state?.rollback?.record.signerMachineId,
-				machine.id,
 			]),
 		].filter(signer => signer !== undefined),
 		...(restore ? { rollback: { head: state!.head!.generation } } : {}),
