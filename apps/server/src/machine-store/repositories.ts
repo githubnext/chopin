@@ -1,9 +1,11 @@
 import { hkdfSync } from "node:crypto";
 
-import { decrypted, encrypted, imported } from "../auth/session";
+import { imported } from "../auth/session";
+import { CredentialKeyUnavailable, CredentialSealer } from "../auth/sealing";
 import { newStorePassword, repositoryLoginName, repositoryStoreName } from "./names";
 import { MachineStoreRefusal } from "./server";
 
+import type { CredentialVault } from "../auth/sealing";
 import type { RepositoryStoreLogin } from "@chopin/protocol/machine-store";
 import type { MachineMay } from "../experiments/machine-may";
 import type { Lease, RepositoryLoginSlot, StoredRepositoryLogin } from "../storage/model";
@@ -54,6 +56,8 @@ type Options = {
 	lease: () => Lease;
 	server: MachineStoreServer;
 	key: Uint8Array;
+	/** The Key Vault key launches' database passwords are sealed under (CREDENTIAL_KEY_VAULT_KEY). */
+	vault?: CredentialVault;
 	clock: () => Date;
 	/**
 	 * Whether the launch a login is for still is: false ends it, and undefined, which a server that
@@ -89,7 +93,8 @@ export function slotKey(machineId: string, slot: RepositoryLoginSlot): string {
  */
 export class RepositoryStores {
 	readonly #options: Options;
-	readonly #key: Promise<CryptoKey>;
+	/** What seals and opens launches' database passwords. */
+	readonly #sealer: CredentialSealer;
 	readonly #queues = new Map<string, Promise<unknown>>();
 	readonly #provisioned = new Set<string>();
 	readonly #started: number;
@@ -99,7 +104,11 @@ export class RepositoryStores {
 		this.#options = options;
 		this.#machineMay = options.machineMay;
 		this.#started = options.clock().getTime();
-		this.#key = imported(new Uint8Array(hkdfSync("sha256", options.key, "", CONTEXT, 32)));
+		this.#sealer = new CredentialSealer(
+			imported(new Uint8Array(hkdfSync("sha256", options.key, "", CONTEXT, 32))),
+			CONTEXT,
+			options.vault,
+		);
 	}
 
 	/** The launch's login, made when its slot has none, valid for another while. */
@@ -273,8 +282,10 @@ export class RepositoryStores {
 	async #password(record: StoredRepositoryLogin): Promise<string> {
 		let value: unknown;
 		try {
-			value = await decrypted(await this.#key, this.#aad(record.role), record.ciphertext);
-		} catch {
+			value = await this.#sealer.open(this.#aad(record.role), record.ciphertext);
+		} catch (err) {
+			// Sealed under Key Vault, which can't open it now: the login may still be good.
+			if (err instanceof CredentialKeyUnavailable) throw err;
 			value = undefined;
 		}
 		let password = (value as { password?: unknown } | undefined)?.password;
@@ -299,7 +310,7 @@ export class RepositoryStores {
 			machineId: launch.machineId,
 			slot: launch.slot,
 			key,
-			ciphertext: await encrypted(await this.#key, this.#aad(role), { password }),
+			ciphertext: await this.#sealer.seal(this.#aad(role), { password }),
 			revision: 1,
 			state: "live",
 			expiresAt: new Date(now.getTime() + REPOSITORY_LOGIN_MS[launch.slot.kind]),

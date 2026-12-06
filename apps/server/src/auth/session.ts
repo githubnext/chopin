@@ -3,10 +3,18 @@ import { createHash, hkdfSync, timingSafeEqual } from "node:crypto";
 import { GitHubError, GitHubTokenError } from "../github/client";
 
 import { StorageError } from "../storage/errors";
+import {
+	CredentialKeyUnavailable,
+	CredentialSealer,
+	decrypted,
+	encrypted,
+	imported,
+} from "./sealing";
 import { REVOCATION_LOGINS } from "../storage/port";
 
 import type { GitHubTokenGrant } from "../github/client";
 import type { StorageAdapter } from "../storage/port";
+import type { CredentialVault } from "./sealing";
 import type {
 	Lease,
 	LoginRest,
@@ -173,13 +181,12 @@ async function atMost<T>(
 }
 const ATTEMPT_TTL_MS = 10 * 60 * 1_000;
 const REFRESH_EARLY_MS = 5 * 60 * 1_000;
-const CIPHER_VERSION = 1;
-const NONCE_BYTES = 12;
 const SECRET_BYTES = 32;
 const SESSION_CONTEXT = "chopin:hosted-session:v1";
 
+export { decrypted, encrypted, imported } from "./sealing";
+
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 
 type Clock = () => Date;
 
@@ -269,6 +276,8 @@ type SessionOptions = {
 		/** Origins the deployment moved from; a session stored under one is moved to `origin`. */
 		previousOrigins?: readonly string[];
 		clientId: string;
+		/** The Key Vault key logins' GitHub tokens are sealed under (CREDENTIAL_KEY_VAULT_KEY). */
+		vault?: CredentialVault;
 	};
 	refresh?: (refreshToken: string) => Promise<GitHubTokenGrant>;
 	authorize?: (user: UserRecord, accessToken: string) => Promise<boolean>;
@@ -357,10 +366,6 @@ function hash(value: Uint8Array): Uint8Array {
 	return new Uint8Array(createHash("sha256").update(value).digest());
 }
 
-function buffer(value: Uint8Array): ArrayBuffer {
-	return value.slice().buffer as ArrayBuffer;
-}
-
 function equal(left: Uint8Array, right: Uint8Array): boolean {
 	return left.length === right.length && timingSafeEqual(left, right);
 }
@@ -399,47 +404,6 @@ function serialized(
 
 function cleared(name: string, secure: boolean, path = "/"): string {
 	return serialized(name, "", new Date(0), secure, path, 0);
-}
-
-export async function imported(value: Uint8Array): Promise<CryptoKey> {
-	return crypto.subtle.importKey("raw", buffer(value), "AES-GCM", false, ["encrypt", "decrypt"]);
-}
-
-export async function encrypted(
-	key: CryptoKey,
-	aad: string,
-	plaintext: unknown,
-): Promise<Uint8Array> {
-	let nonce = random(NONCE_BYTES);
-	let content = encoder.encode(JSON.stringify(plaintext));
-	let ciphertext = await crypto.subtle.encrypt(
-		{ name: "AES-GCM", iv: buffer(nonce), additionalData: buffer(encoder.encode(aad)) },
-		key,
-		buffer(content),
-	);
-	let envelope = new Uint8Array(1 + NONCE_BYTES + ciphertext.byteLength);
-	envelope[0] = CIPHER_VERSION;
-	envelope.set(nonce, 1);
-	envelope.set(new Uint8Array(ciphertext), 1 + NONCE_BYTES);
-	return envelope;
-}
-
-export async function decrypted(
-	key: CryptoKey,
-	aad: string,
-	envelope: Uint8Array,
-): Promise<unknown> {
-	if (envelope.length <= 1 + NONCE_BYTES || envelope[0] !== CIPHER_VERSION) {
-		throw new Error("bad envelope");
-	}
-	let nonce = envelope.slice(1, 1 + NONCE_BYTES);
-	let ciphertext = envelope.slice(1 + NONCE_BYTES);
-	let plaintext = await crypto.subtle.decrypt(
-		{ name: "AES-GCM", iv: buffer(nonce), additionalData: buffer(encoder.encode(aad)) },
-		key,
-		buffer(ciphertext),
-	);
-	return JSON.parse(decoder.decode(plaintext));
 }
 
 function attempt(value: unknown): StoredAttempt | undefined {
@@ -482,6 +446,8 @@ export class Sessions {
 	readonly #clock: Clock;
 	readonly #options: SessionOptions;
 	readonly #key: Promise<CryptoKey> | undefined;
+	/** What seals and opens stored logins' GitHub tokens. */
+	readonly #sealer: CredentialSealer | undefined;
 	readonly #sessions = new Map<string, MemorySession>();
 	readonly #restores = new Map<string, Promise<MemorySession | undefined>>();
 	readonly #refreshes = new Map<string, Promise<MemorySession | undefined>>();
@@ -555,6 +521,8 @@ export class Sessions {
 				new Uint8Array(hkdfSync("sha256", options.persistence.key, "", SESSION_CONTEXT, 32)),
 			)
 			: undefined;
+		this.#sealer = this.#key
+			&& new CredentialSealer(this.#key, SESSION_CONTEXT, options.persistence?.vault);
 		this.cookieName = `${secure ? "__Host-chopin_session" : "chopin_session"}${
 			options.cookieSuffix ?? ""
 		}`;
@@ -834,8 +802,7 @@ export class Sessions {
 		return {
 			secretHash: current.secretHash,
 			revision: current.revision,
-			ciphertext: await encrypted(
-				await this.#key!,
+			ciphertext: await this.#sealer!.seal(
 				this.#aad(current.session, current.secretHash, current.revision),
 				{
 					accessToken: current.accessToken,
@@ -1021,12 +988,13 @@ export class Sessions {
 		for (let origin of [scope.origin, ...scope.previousOrigins ?? []]) {
 			let payload: unknown;
 			try {
-				payload = await decrypted(
-					await this.#key!,
+				payload = await this.#sealer!.open(
 					this.#aad(session, credentials.secretHash, credentials.revision, origin),
 					credentials.ciphertext,
 				);
-			} catch {
+			} catch (err) {
+				// Sealed under Key Vault, which can't open it now: the login may still be good.
+				if (err instanceof CredentialKeyUnavailable) throw err;
 				continue;
 			}
 			let value = payload as Record<string, unknown> | null;
@@ -1060,14 +1028,15 @@ export class Sessions {
 		let moved = false;
 		for (let origin of [scope.origin, ...scope.previousOrigins ?? []]) {
 			try {
-				payload = await decrypted(
-					await this.#key!,
+				payload = await this.#sealer!.open(
 					this.#aad(session, proof, credentials.revision, origin),
 					credentials.ciphertext,
 				);
 				moved = origin !== scope.origin;
 				break;
-			} catch {
+			} catch (err) {
+				// Sealed under Key Vault, which can't open it now: the login may still be good.
+				if (err instanceof CredentialKeyUnavailable) throw err;
 				// Stored under another origin, or not at all.
 			}
 		}

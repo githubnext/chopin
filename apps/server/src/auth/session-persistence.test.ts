@@ -3,10 +3,12 @@ import { describe, expect, it } from "bun:test";
 import { GitHubError, GitHubTokenError } from "../github/client";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { StorageError } from "../storage/errors";
+import { CredentialKeyUnavailable } from "./sealing";
 import { AuthorizationEnded, Sessions } from "./session";
 
 import type { GitHubTokenGrant } from "../github/client";
 import type { StoredWebSession } from "../storage/model";
+import type { CredentialVault } from "./sealing";
 
 let persistence = {
 	key: new Uint8Array(32).fill(7),
@@ -2324,5 +2326,59 @@ describe("encrypted hosted sessions", () => {
 			expect(await restarted.authenticate(request)).toBeUndefined();
 			expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
 		}
+	});
+});
+
+/** A Key Vault key that wraps a data key by keeping it, answering only while `up`. */
+function heldKeys() {
+	let state = { up: true, kept: new Map<string, Uint8Array>() };
+	let key = {
+		wrap: async (_algorithm: "RSA-OAEP-256", dataKey: Uint8Array) => {
+			if (!state.up) throw new Error("Key Vault refused");
+			let handle = crypto.getRandomValues(new Uint8Array(16));
+			state.kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());
+			return { keyId: "https://chopin.vault.azure.net/keys/credentials/v1", value: handle };
+		},
+		unwrap: async (_algorithm: "RSA-OAEP-256", wrapped: Uint8Array, keyId: string) => {
+			if (!state.up) throw new Error("Key Vault refused");
+			return { keyId, value: state.kept.get(Buffer.from(wrapped).toString("hex"))!.slice() };
+		},
+	};
+	return { key, state };
+}
+
+describe("a login sealed under Key Vault", () => {
+	it("opens in any process while Key Vault answers, and is neither signed out nor forgotten while it doesn't", async () => {
+		let { key, state } = heldKeys();
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let process = (vault?: CredentialVault) =>
+			new Sessions(storage, true, clock, {
+				persistence: { ...persistence, ...(vault ? { vault } : {}) },
+			});
+		let issued = await process({ key, seal: "key-vault" }).issue("U_test", grant);
+		let cookie = issued.cookie.split(";", 1)[0]!;
+		let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+		let row = await storage.sessions.get(issued.id, now);
+		expect(row?.credentials?.ciphertext[0]).toBe(2);
+		expect(Buffer.from(row!.credentials!.ciphertext).includes("ghu_persisted_secret")).toBe(false);
+
+		expect((await process({ key, seal: "local" }).authenticate(request))?.user.id).toBe("U_test");
+
+		state.up = false;
+		let down = await process({ key, seal: "key-vault" }).authenticate(request).catch(err => err);
+		expect(down).toBeInstanceOf(StorageError);
+		expect((down as StorageError).failure).toBe("unavailable");
+		let unset = await process().authenticate(request).catch(err => err);
+		expect(unset).toBeInstanceOf(CredentialKeyUnavailable);
+		expect((unset as Error).message).toContain("CREDENTIAL_KEY_VAULT_KEY isn't set");
+		expect(await storage.sessions.get(issued.id, now)).toEqual(row);
+
+		state.up = true;
+		expect((await process({ key, seal: "key-vault" }).authenticate(request))?.user.id).toBe(
+			"U_test",
+		);
 	});
 });

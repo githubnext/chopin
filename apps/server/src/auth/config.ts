@@ -8,6 +8,7 @@ import { fileAppKey, keyVaultAppKey } from "../github/app-key";
 import { type Signer, signer } from "../experiments/pool-signed";
 import { userHome } from "../home";
 
+import type { CredentialVault } from "./sealing";
 import type { KeyObject } from "node:crypto";
 import type { PoolAttestationConfig } from "../experiments/pool-attestation";
 import type { AppKey } from "../github/app-key";
@@ -47,6 +48,11 @@ export type AuthConfig = {
 	demoPersonas?: true;
 	/** GITHUB_APP_ID and its private key; without them no installation token is minted. */
 	app?: AppCredentials;
+	/**
+	 * CREDENTIAL_KEY_VAULT_KEY and CREDENTIAL_SEAL: the Key Vault key stored credentials are, or may
+	 * be, sealed under. None: they are sealed with SESSION_ENCRYPTION_KEY alone.
+	 */
+	credentialVault?: CredentialVault;
 	/**
 	 * GITHUB_APP_WORKFLOW_REPOSITORIES: the repositories, as lowercase `owner/name`, whose launches'
 	 * installation tokens may change `.github/workflows`. None: no launch's token can.
@@ -208,6 +214,45 @@ export function appCredentials(
 }
 
 /**
+ * The Key Vault key stored credentials are sealed under, from CREDENTIAL_KEY_VAULT_KEY, and whether
+ * new ones are, from CREDENTIAL_SEAL: `local` (the default) still opens credentials sealed under the
+ * key and seals new ones with SESSION_ENCRYPTION_KEY, and `key-vault` seals new ones under the key.
+ * Without the key, Key Vault is never asked anything.
+ */
+export function credentialVault(
+	env: Record<string, string | undefined>,
+	options: { fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response> } =
+		{},
+): CredentialVault | undefined {
+	let vault = env.CREDENTIAL_KEY_VAULT_KEY?.trim();
+	let seal = env.CREDENTIAL_SEAL?.trim() || "local";
+	if (seal !== "local" && seal !== "key-vault") {
+		throw new Error("CREDENTIAL_SEAL must be local or key-vault");
+	}
+	if (!vault) {
+		if (seal === "key-vault") {
+			throw new Error(
+				"CREDENTIAL_SEAL=key-vault needs CREDENTIAL_KEY_VAULT_KEY, the Key Vault key to seal stored "
+					+ "credentials under. Set it, or set CREDENTIAL_SEAL=local",
+			);
+		}
+		return undefined;
+	}
+	let clientId = env.AZURE_CLIENT_ID?.trim();
+	let token = managedIdentityToken({
+		...(clientId ? { clientId } : {}),
+		env,
+		...(options.fetch ? { fetch: options.fetch } : {}),
+	});
+	let key = new KeyVaultKey(
+		keyVaultKeyId(vault, "CREDENTIAL_KEY_VAULT_KEY"),
+		token,
+		options.fetch ? { fetch: options.fetch } : {},
+	);
+	return { key, seal };
+}
+
+/**
  * The comma-separated values of a list setting, without the spaces and tabs around them. Only ASCII
  * is trimmed, and each value is checked before it is lowercased, so no other character passes for
  * an ASCII one (`toLowerCase` folds the Kelvin sign into `k`).
@@ -318,6 +363,7 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 	}
 	let previousOrigins = previous(process.env.PREVIOUS_ORIGINS, appOrigin);
 	let app = appCredentials(process.env);
+	let vault = credentialVault(process.env);
 	let githubTools = process.env.GITHUB_TOOLS || "off";
 	if (githubTools !== "on" && githubTools !== "off") {
 		throw new Error("GITHUB_TOOLS must be on or off");
@@ -340,6 +386,7 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 	let operators = allowed("CHOPIN_OPERATORS", process.env.CHOPIN_OPERATORS, GITHUB_USER_LOGIN);
 	return {
 		...(app ? { app } : {}),
+		...(vault ? { credentialVault: vault } : {}),
 		origin: appOrigin,
 		...(previousOrigins ? { previousOrigins } : {}),
 		appSlug,
