@@ -8,8 +8,7 @@ export const LOST_EDITS =
 export const SAVING_PAUSED =
 	"Your changes can't be saved right now. Keep this tab open: editing resumes on its own once your earlier changes are saved, and nothing you typed is lost.";
 
-export const PASTE_TOO_LARGE =
-	"That's too large to add at once (over 512 KiB). Add it in smaller parts.";
+export const PASTE_TOO_LARGE = "That's too large to add at once. Add it in smaller parts.";
 
 export const UNDO_REFUSALS: Record<Refusal, string> = {
 	others: "Others have edited this since.",
