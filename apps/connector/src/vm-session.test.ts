@@ -713,10 +713,12 @@ describe.skipIf(process.platform === "win32")("a stream through the helper", () 
 
 /**
  * A helper that runs one launch of image `one-image` at a time, as the real one does, and finds its
- * guest by the image alone: its launcher answers hello with the launch it runs as its boot. `route`
- * swaps the guest behind the image, and `holdHello` keeps the next hello's answer until released.
+ * guest by the image alone: its launcher answers hello with the launch it runs as its boot, or with
+ * `sameBoot` for every launch, as guests restored from one checkpoint do. `route` swaps the guest
+ * behind the image, `reopen` opens the record again as the next connector would, and `holdHello`
+ * keeps the next hello's answer until released.
  */
-async function routedHelper() {
+async function routedHelper(sameBoot?: string) {
 	let root = mkdtempSync(join(tmpdir(), "chopin-vm-routed-"));
 	let path = join(root, "helper.sock");
 	let sockets = new Set<Socket>();
@@ -755,7 +757,7 @@ async function routedHelper() {
 				} else if (request.op !== "vsock" || !running) {
 					send({ ok: false, op: request.op, code: "not-running" }, true);
 				} else {
-					let boot = running;
+					let boot = sameBoot ?? running;
 					send({ ok: true, op: "vsock" });
 					if (request.port === 1002) {
 						launcherDials++;
@@ -788,19 +790,20 @@ async function routedHelper() {
 		},
 		() => rmSync(root, { recursive: true, force: true }),
 	);
-	let machines = await openGuestMachines({
-		folder: join(root, "launches"),
-		helper: path,
-		cpus: 2,
-		memoryMiB: 2048,
-	});
+	let open = () =>
+		openGuestMachines({ folder: join(root, "launches"), helper: path, cpus: 2, memoryMiB: 2048 });
+	let machines = await open();
+	let startOn = (on: typeof machines, launchId: string) =>
+		on.startVm(
+			path,
+			{ imageId: "one-image", cpus: 2, memoryMiB: 2048, tap: true, launchId },
+			new AbortController().signal,
+		);
 	return {
-		start: (launchId: string) =>
-			machines.startVm(
-				path,
-				{ imageId: "one-image", cpus: 2, memoryMiB: 2048, tap: true, launchId },
-				new AbortController().signal,
-			),
+		start: (launchId: string) => startOn(machines, launchId),
+		async reopen(launchId: string) {
+			return startOn(await open(), launchId);
+		},
 		dials: () => launcherDials,
 		route(launchId: string) {
 			running = launchId;
@@ -824,6 +827,19 @@ describe.skipIf(!linux)("a launch's own connection to its guest's launcher", () 
 		expect((error as VmRefused).code).toBe("vm-stopped");
 		expect(routed.dials()).toBe(dials);
 		await replacement.stop(AbortSignal.abort());
+	});
+
+	test("a session whose launch is no longer the disk's reaches nothing, though its guest's boot id is the same", async () => {
+		let routed = await routedHelper("restored-boot");
+		let old = await routed.start("old");
+		// The next connector settles the old launch and starts its own from the same checkpoint.
+		let replacement = await routed.reopen("replacement");
+		let dials = routed.dials();
+		let error = await old.connectLauncher(new AbortController().signal).catch(e => e);
+		expect((error as VmRefused).code).toBe("vm-stopped");
+		expect(routed.dials()).toBe(dials);
+		await replacement.stop(AbortSignal.abort());
+		await old.stop(AbortSignal.abort()).catch(() => {});
 	});
 
 	test("a launcher that answers for another boot of the disk is closed, never handed out", async () => {
