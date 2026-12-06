@@ -94,6 +94,15 @@ function problem(value: unknown) {
 /** The shortest value the host engine scans for: it refuses a save asked to scan a shorter one. */
 const SCANNED_BYTES = 8;
 
+/**
+ * The file at `path` as itself, not by its name: its device, inode and the time its inode last
+ * changed, which a file put there later doesn't share. None when nothing plain is there.
+ */
+function fileIdentity(path: string) {
+	let found = lstatSync(path, { throwIfNoEntry: false, bigint: true });
+	return found?.isFile() ? `${found.dev}:${found.ino}:${found.ctimeNs}` : undefined;
+}
+
 export class PlannerImage {
 	readonly cwd: string;
 	readonly slot: string;
@@ -190,20 +199,25 @@ export class PlannerImage {
 	}
 
 	/**
-	 * Whether this slot holds nothing a set-up could lose: this connector detached its image and
-	 * removed it for this document, and no image is there now. The host CLI refuses to set up a slot
-	 * it set up before unless told to (`--force`), as it can't know whether its files were saved.
+	 * Whether this slot holds nothing a set-up could lose: this connector detached its image for this
+	 * document, giving up what it held, and no image is there now. An image a detach stopped part way
+	 * left, after its note, is the one it gave up only if it is that very file (`fileIdentity`), and
+	 * then goes first; any other is kept, and the slot isn't forced. The host CLI refuses to set up a
+	 * slot it set up before unless told to (`--force`), as it can't know whether its files were saved.
 	 */
 	#detachedHere() {
 		let note = readOwn(this.#detachedPath);
-		let detached: unknown;
+		let detached: Record<string, unknown> | undefined;
 		try {
-			detached = note === undefined ? undefined : JSON.parse(note);
+			detached = note === undefined ? undefined : snapshotObject(JSON.parse(note));
 		} catch {
 			return false;
 		}
-		return snapshotObject(detached)?.document === this.document
-			&& !lstatSync(this.image, { throwIfNoEntry: false });
+		if (detached?.document !== this.document) return false;
+		if (!lstatSync(this.image, { throwIfNoEntry: false })) return true;
+		if (fileIdentity(this.image) !== detached.image) return false;
+		rmSync(this.image, { force: true });
+		return !lstatSync(this.image, { throwIfNoEntry: false });
 	}
 
 	async #status(signal: AbortSignal) {
@@ -492,10 +506,16 @@ export class PlannerImage {
 		if (state.attached) {
 			await askImageHelper(this.paths.helper, { op: "detach", imageId: this.slot }, signal);
 		}
+		// Noted once the helper let the image go and before anything is removed, with the very file
+		// given up, so a detach stopped part way still lets the next set-up of the slot finish it, and
+		// only it (`#detachedHere`).
+		writeOwn(
+			this.#detachedPath,
+			JSON.stringify({ document: this.document, image: fileIdentity(this.image) ?? null }),
+		);
 		rmSync(this.image, { force: true });
 		rmSync(this.cwd, { recursive: true, force: true });
 		this.#ledger = undefined;
 		this.#wake = undefined;
-		writeOwn(this.#detachedPath, JSON.stringify({ document: this.document }));
 	}
 }

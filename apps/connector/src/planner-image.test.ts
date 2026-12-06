@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { existsSync } from "node:fs";
@@ -358,7 +358,7 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
-	"sets a slot up again over what it set up before only after detaching and removing that image itself",
+	"sets a slot up again over what it set up before only after detaching it itself, finishing a detach stopped part way",
 	async () => {
 		let f = await fixture();
 		try {
@@ -378,22 +378,56 @@ test.skipIf(process.platform !== "linux")(
 			await again.wake(grant, signal, alias);
 			expect((await setUp(again))[0]).toContain("--force");
 			expect(existsSync(join(f.paths.staging, `${again.slot}.detached`))).toBe(false);
-			// An image left in the slot that this connector didn't remove: no force, whatever it noted.
-			await again.detach();
-			await writeFile(again.image, "");
-			let left = new PlannerImage(f.paths, DOCUMENT);
-			await left.wake(grant, signal, alias);
-			expect((await setUp(left))[0]).not.toContain("--force");
-			// Another document's note never stands for this one's.
-			await rm(left.image, { force: true });
-			await left.detach();
+			// A detach stopped after its note, its image still there: the next set-up removes that very
+			// image and sets the slot up with force.
+			await writeFile(again.image, "given up");
+			await chmod(f.paths.images, 0o500);
+			try {
+				await expect(again.detach()).rejects.toThrow();
+			} finally {
+				await chmod(f.paths.images, 0o700);
+			}
+			expect(await readFile(again.image, "utf8")).toBe("given up");
+			let cut = new PlannerImage(f.paths, DOCUMENT);
+			await cut.wake(grant, signal, alias);
+			expect((await setUp(cut)).at(-1)).toContain("--force");
+			expect(existsSync(cut.image)).toBe(false);
+			// Another image put at its path after the detach is kept, and the slot isn't forced.
+			await cut.detach();
+			await writeFile(cut.image, "put there later");
+			let later = new PlannerImage(f.paths, DOCUMENT);
+			await later.wake(grant, signal, alias);
+			expect((await setUp(later)).at(-1)).not.toContain("--force");
+			expect(await readFile(later.image, "utf8")).toBe("put there later");
+			// A detach that couldn't note what it gave up removes nothing, and no set-up forces.
+			await rm(later.image);
+			await later.detach();
+			let unnoted = new PlannerImage(f.paths, DOCUMENT);
+			await unnoted.wake(grant, signal, alias);
+			await writeFile(unnoted.image, "kept");
+			await chmod(f.paths.staging, 0o500);
+			try {
+				await expect(unnoted.detach()).rejects.toThrow();
+			} finally {
+				await chmod(f.paths.staging, 0o700);
+			}
+			expect(await readFile(unnoted.image, "utf8")).toBe("kept");
+			let next = new PlannerImage(f.paths, DOCUMENT);
+			await next.wake(grant, signal, alias);
+			expect((await setUp(next)).at(-1)).not.toContain("--force");
+			expect(await readFile(next.image, "utf8")).toBe("kept");
+			// Another document's note never stands for this one's, nor removes its image.
+			await rm(next.image);
+			await next.detach();
 			await writeFile(
-				join(f.paths.staging, `${left.slot}.detached`),
-				JSON.stringify({ document: "other" }),
+				join(f.paths.staging, `${next.slot}.detached`),
+				JSON.stringify({ document: "other", image: null }),
 			);
+			await writeFile(next.image, "its own");
 			let other = new PlannerImage(f.paths, DOCUMENT);
 			await other.wake(grant, signal, alias);
-			expect((await setUp(other))[0]).not.toContain("--force");
+			expect((await setUp(other)).at(-1)).not.toContain("--force");
+			expect(await readFile(other.image, "utf8")).toBe("its own");
 		} finally {
 			await f.close();
 		}
