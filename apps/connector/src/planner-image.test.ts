@@ -520,10 +520,13 @@ for (let unacknowledged of [false, true]) {
 					await image.wake(
 						{ ...grant, generation: 1, turn: "turn-1", rollback: { head: 3 } },
 						signal,
-						{ ...alias, restored: async generation => void told.push(generation) },
+						{
+							...alias,
+							restored: async (generation, from) => void told.push(generation, from),
+						},
 					),
 				).toEqual({ restored: "generation", generation: published, turn: "turn-1" });
-				expect(told).toEqual([published]);
+				expect(told).toEqual([published, 1]);
 				let slot = "planner-e1fa26257c8853cda735ab942ab46ad0be00c4aa786d4524";
 				let { images, slotsDirectory, staging } = f.paths;
 				let base = ["--expect-raw-sha256", DIGEST, "--expect-compact-sha256", DIGEST];
@@ -565,24 +568,38 @@ for (let unacknowledged of [false, true]) {
 }
 
 test.skipIf(process.platform !== "linux")(
-	"a restore Chopin doesn't confirm leaves the Planner unstarted",
+	"a restore Chopin didn't confirm leaves the Planner unstarted, and the next wake tells Chopin again from the held image",
 	async () => {
 		let f = await fixture();
 		try {
+			let signal = new AbortController().signal;
+			let restoring = { ...grant, generation: 1, turn: "turn-1", rollback: { head: 3 } };
 			let image = new PlannerImage(f.paths, DOCUMENT);
 			await expect(
-				image.wake(
-					{ ...grant, generation: 1, rollback: { head: 3 } },
-					new AbortController().signal,
-					{
-						...alias,
-						restored: async () => {
-							throw new Error("Chopin didn't confirm the restored saved point.");
-						},
+				image.wake(restoring, signal, {
+					...alias,
+					restored: async () => {
+						throw new Error("Chopin didn't confirm the restored saved point.");
 					},
-				),
+				}),
 			).rejects.toThrow("didn't confirm the restored saved point");
-			expect(existsSync(join(image.cwd, "mounted.json"))).toBe(false);
+			// The image holds what it published, so a stop at that point loses nothing.
+			expect(JSON.parse(await readFile(join(image.cwd, "mounted.json"), "utf8"))).toMatchObject({
+				attached: 1,
+				generation: 4,
+			});
+			let told: number[] = [];
+			let again = new PlannerImage(f.paths, DOCUMENT);
+			expect(
+				await again.wake(restoring, signal, {
+					...alias,
+					restored: async (generation, from) => void told.push(generation, from),
+				}),
+			).toEqual({ restored: "generation", generation: 4, turn: "turn-1" });
+			expect(told).toEqual([4, 1]);
+			// The engine ran once: the second wake found the image it published.
+			let lines = (await readFile(join(again.cwd, "arguments"), "utf8")).trim().split("\n");
+			expect(lines.filter(line => line.startsWith("snapshots host rollback"))).toHaveLength(1);
 		} finally {
 			await f.close();
 		}
