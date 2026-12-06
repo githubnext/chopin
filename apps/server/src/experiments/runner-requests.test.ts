@@ -348,6 +348,29 @@ test("Build leases only one runner", async () => {
 	}
 });
 
+test("a Chat send and a Build for one document in the same moment lease one runner and start one Planner", async () => {
+	let env = await poolServer();
+	try {
+		let spares = [await env.connectPool("pool-1", LINUX), await env.connectPool("pool-2", LINUX)];
+		env.builds.set("build", { state: "queued", connectionId: POOL_CHOICE });
+		await Promise.all([
+			env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member"),
+			env.runtime.pool.asked({
+				id: "build",
+				user: "U_member",
+				repositoryId: env.channel.repositoryId,
+				createdAt: new Date(env.now()).toISOString(),
+			} as never, env.channel.id),
+		]);
+		let polled = await Promise.all(spares.map(spare => spare.poll([]).catch(() => undefined)));
+		for (let spare of spares) await spare.pollWork().catch(() => {});
+		expect(spares.filter(spare => env.runtime.runnerState(spare.id).lease)).toHaveLength(1);
+		expect(polled.flatMap(answer => answer?.planners ?? [])).toHaveLength(1);
+	} finally {
+		await env.cleanup();
+	}
+});
+
 test("a waiting message still gets a runner after the document has been idle", async () => {
 	let env = await poolServer();
 	try {
