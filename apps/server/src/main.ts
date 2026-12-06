@@ -1720,29 +1720,9 @@ async function plannerReady(channelId: string): Promise<boolean> {
 
 type RequestStarted = (channelId: string, at: Date) => void;
 
-/**
- * Runs a person's action that may ask for the document's Planner. Such a request lets the
- * automatic instructions waiting before it through at once, in storage, so a writer that takes
- * over meanwhile has them; they are handed over only once the action is done, behind its own turn.
- */
-async function afterPlannerRequest<T>(run: (started: RequestStarted) => Promise<T>): Promise<T> {
-	let allowed: Array<{ channelId: string; saved: Promise<boolean> }> = [];
-	try {
-		return await run((channelId, at) => {
-			let saved = pendingSystemInstructions.allow(channelId, at).then(() => true, err => {
-				console.error("chopin: could not let automatic instructions reach the Planner -", err);
-				return false;
-			});
-			allowed.push({ channelId, saved });
-		});
-	} finally {
-		for (let { channelId, saved } of allowed) {
-			void saved.then(ok => ok ? pendingSystemInstructions.resume(channelId) : undefined).catch(
-				err =>
-					console.error("chopin: could not hand an automatic instruction to the Planner -", err),
-			);
-		}
-	}
+/** Runs a person's action that may ask for the document's Planner: see `during`. */
+function afterPlannerRequest<T>(run: (started: RequestStarted) => Promise<T>): Promise<T> {
+	return pendingSystemInstructions.during(run);
 }
 
 async function plannerStarting(

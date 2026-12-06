@@ -139,7 +139,7 @@ export async function invokeRouted(
 				release();
 				return undefined;
 			}
-			// The same unkeyed instruction waiting for the Planner is this one: it runs once, then.
+			// The same instruction kept without a key, still waiting for the Planner, is this one.
 			if (
 				!code && input.system && !input.keyed
 				&& await route.systemInstructions?.waiting(rootId, instruction)

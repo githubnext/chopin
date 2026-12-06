@@ -18,6 +18,8 @@ export type SystemDelivery = "done" | "later" | "unsent";
 export class PendingSystemInstructions {
 	#working = new Map<string, Promise<void>>();
 	#again = new Set<string>();
+	/** Each document's people's actions under way that asked for its Planner (`during`). */
+	#acting = new Map<string, number>();
 	/** Each instruction's turns that ended before its prompt went out, until it expires. */
 	#unsent = new Map<string, { tries: number; expiresAt: Date }>();
 
@@ -42,7 +44,7 @@ export class PendingSystemInstructions {
 		return this.deps.store.seen(channelId, entryId, this.deps.now());
 	}
 
-	/** Whether the same unkeyed instruction already waits for the document's Planner. */
+	/** Whether the same instruction, kept without a key, already waits for the document's Planner. */
 	waiting(channelId: string, instruction: PendingSystemInstruction["instruction"]) {
 		return this.deps.store.waiting(channelId, contentKey(instruction), this.deps.now());
 	}
@@ -75,6 +77,36 @@ export class PendingSystemInstructions {
 		return this.resume(channelId);
 	}
 
+	/**
+	 * Runs a person's action that may ask for a document's Planner (`requested`). The request lets
+	 * the instructions waiting before it through at once, in storage, so a process that takes over
+	 * meanwhile has them. Nothing of that document's is delivered until the action is done, so the
+	 * Planner it brings takes the action's own work first.
+	 */
+	async during<T>(
+		run: (requested: (channelId: string, at: Date) => void) => Promise<T>,
+	): Promise<T> {
+		let asked: Array<{ channelId: string; saved: Promise<void> }> = [];
+		try {
+			return await run((channelId, at) => {
+				this.#acting.set(channelId, (this.#acting.get(channelId) ?? 0) + 1);
+				let saved = this.allow(channelId, at).catch(err =>
+					console.error("chopin: could not let automatic instructions reach the Planner -", err)
+				);
+				asked.push({ channelId, saved });
+			});
+		} finally {
+			for (let { channelId, saved } of asked) {
+				let left = this.#acting.get(channelId)! - 1;
+				if (left) this.#acting.set(channelId, left);
+				else this.#acting.delete(channelId);
+				void saved.then(() => this.resume(channelId)).catch(err =>
+					console.error("chopin: could not hand an automatic instruction to the Planner -", err)
+				);
+			}
+		}
+	}
+
 	resume(channelId: string): Promise<void> {
 		let previous = this.#working.get(channelId);
 		if (previous) {
@@ -98,6 +130,7 @@ export class PendingSystemInstructions {
 
 	async #deliver(channelId: string) {
 		while (await this.deps.available(channelId)) {
+			if (this.#acting.has(channelId)) return;
 			let now = this.deps.now();
 			let token = randomUUID();
 			let lease = this.deps.lease();
