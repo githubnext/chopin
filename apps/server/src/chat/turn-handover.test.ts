@@ -65,6 +65,8 @@ async function startProcess(
 		holdWrite?: (hold: PlannerLinkHold) => Promise<void> | undefined;
 		/** Waits before Chat's transcript is saved, as a slow database does. */
 		saving?: () => Promise<void> | undefined;
+		/** Runs once Chat's transcript is saved, before what follows the save. */
+		saved?: () => Promise<void> | undefined;
 	} = {},
 ) {
 	let { storage, channel, logins } = linked;
@@ -126,6 +128,7 @@ async function startProcess(
 		persist: async () => {
 			await options.saving?.();
 			await Plan.persist(plan);
+			await options.saved?.();
 		},
 		openPlannerSession: (binding, opening) =>
 			openPlannerSession(binding, opening, {
@@ -1293,6 +1296,47 @@ describe("a remote turn armed as it started, whose process is killed", () => {
 		expect(said(next.context).filter(text => text.includes("Writing"))).toEqual(["Writing done."]);
 		expect(await raw.next("turn-applied")).toMatchObject({ turn: a.turn, after: client.seq });
 		expect(await a.linked.storage.plannerHolds.get(a.linked.channel.id)).toBeUndefined();
+	});
+
+	it("is not taken back once Chat saved its end, though its process was killed before the row let it go: the reply stays whole", async () => {
+		let a: Armed | undefined;
+		let killed = Promise.withResolvers<void>();
+		a = await armed({
+			// Killed just after the save that holds the turn's end, before the row lets the turn go.
+			saved: async () => {
+				let ended = a?.first.context.chat.entries.some(entry =>
+					(entry as { endedTurn?: string }).endedTurn === a!.turn
+				);
+				if (!a || !ended) return;
+				await a.first.kill();
+				killed.resolve();
+			},
+		});
+		let before = a.first.plan.revision;
+		await write(a.raw, a.client, before);
+		let applied = a.first.plan.revision;
+		a.client.text("t1", " done.");
+		a.client.finish();
+		a.client.end();
+		await killed.promise;
+		a.raw.socket.close();
+		await until(() => !a!.first.context.chat.busy);
+		expect(a.raw.messages.some(message => message.type === "turn-applied")).toBe(false);
+		let row = await a.linked.storage.plannerHolds.get(a.linked.channel.id);
+		expect(row?.sessions.find(session => session.id === a!.session)?.turn).toMatchObject({
+			id: a.turn,
+			armed: true,
+		});
+
+		let next = await takeOver(a);
+		expect(handedTurn(a.linked.channel.id)).toBeUndefined();
+		await next.browserReturns();
+		let back = await resume(a, next);
+		expect(await back.next("resumed")).toMatchObject({ turns: [] });
+		expect(said(next.context).filter(text => text.includes("Writing"))).toEqual(["Writing done."]);
+		expect(said(next.context).some(text => /restart|stopped/i.test(text))).toBe(false);
+		expect(next.plan.revision).toBe(applied);
+		expect(next.context.chat.busy).toBe(false);
 	});
 
 	it("fails as before when its link drops while its process runs on, kept for no client", async () => {

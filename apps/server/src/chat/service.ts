@@ -180,6 +180,12 @@ type MemberEntry = Wire.Entry & {
 	viaReaction?: true;
 	answeredIntents?: string[];
 	recovery?: Recovery;
+	/**
+	 * The remote turn armed as it ran (`turn-reattach`) whose end was saved with this entry: the
+	 * message it answered, or else its last entry. A process that takes over finds the reply whole
+	 * and does not take the turn back.
+	 */
+	endedTurn?: string;
 };
 
 /**
@@ -1288,6 +1294,22 @@ function leftMidway(entries: readonly Wire.Entry[], afterSeq: number): boolean {
 	);
 }
 
+/**
+ * Marks the end of the armed turn `armed` as saved with the reply: on the message it answered, or
+ * else on its last entry. Written by the save that keeps the reply whole, so a process that takes
+ * over after that save finds the turn ended and does not take it back.
+ */
+function markEnded(chat: Chat, armed: { turn: string; afterSeq: number }, request?: string): void {
+	let entries = chat.entries;
+	let at = request !== undefined
+		? entries.findIndex(entry => entry.id === request)
+		: entries.findLastIndex(entry =>
+			entry.author.kind === "agent" && entry.seq !== undefined && entry.seq > armed.afterSeq
+		);
+	if (at < 0) return;
+	entries[at] = { ...entries[at]!, endedTurn: armed.turn } as MemberEntry;
+}
+
 export type RestoreOptions = {
 	/** The last sequence the transcript gave out, so what restoring adds comes after it. */
 	lastSeq?: number;
@@ -1318,7 +1340,8 @@ export function restore(
 	// must still be there; a turn handed over goes on in the very entries the guard says it left.
 	let adopting = handed?.state === "waiting" && half !== undefined
 		&& (rebuild
-			? !half.request || entries.some(entry => entry.id === half.request!.entryId)
+			? (!half.request || entries.some(entry => entry.id === half.request!.entryId))
+				&& !entries.some(entry => (entry as MemberEntry).endedTurn === handed.held.id)
 			: guard(entries, half.entries) === half.guard);
 	if (handed && !adopting) handed.refuse();
 	let kept = new Set(
@@ -1543,6 +1566,7 @@ export function publicEntry(value: Wire.Entry): Wire.Entry {
 		viaReaction: _via,
 		answeredIntents: _answered,
 		recovery: _recovery,
+		endedTurn: _ended,
 		...entry
 	} = value as MemberEntry;
 	return delivery?.destination === "planner" ? { ...entry, to: "planner" } : entry;
@@ -5401,6 +5425,7 @@ async function run(
 		chat.toolFinished = undefined;
 		chat.toolProgress = undefined;
 		chat.handable = undefined;
+		let armed = chat.armed;
 		chat.armed = undefined;
 		opened?.session.arming?.(undefined);
 		// Handed to the next process: the turn goes on there, so its session is neither kept nor
@@ -5500,6 +5525,8 @@ async function run(
 		}
 		try {
 			if (!chat.closed) {
+				// Saved with the reply, so a process that takes over after this save leaves the turn ended.
+				if (armed && !handedOver) markEnded(chat, armed, began.request);
 				await context.persist();
 				// Its end saved, a remote turn armed as it ran is kept for the next process no more.
 				opened?.session.endSaved?.();
