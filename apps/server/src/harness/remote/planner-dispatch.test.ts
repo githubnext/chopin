@@ -4042,6 +4042,58 @@ describe("the pool", () => {
 		expect(JSON.stringify(woken)).not.toMatch(/memory/i);
 	});
 
+	it("takes no fork while the only pool machine that can fork is spent", async () => {
+		let world = await forkable();
+		let { runtime, channel, storage } = world;
+		let forker = await world.forker("forker");
+		expect(await runtime.forkRefusal(channel.id, 1, channel.repositoryId)).toBeUndefined();
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		expect(await storage.machines.spend(lease, forker.id, new Date())).toBe(true);
+		let refused = await runtime.forkRefusal(channel.id, 1, channel.repositoryId);
+		expect([refused?.status, (await refused?.json())?.error]).toEqual([409, "fork-unavailable"]);
+	});
+
+	it("keeps a fork's Planner waiting, and says why, while snapshot images are off", async () => {
+		let { runtime, storage, channel, first, notices } = await pooled();
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		// The source saved point 1 while images were on.
+		await storage.machines.editSnapshots(lease, channel.id, undefined, () => ({
+			result: undefined,
+			state: {
+				chain: "planner-0",
+				machineId: first.id,
+				baseId: crypto.randomUUID(),
+				head: {
+					generation: 1,
+					baseId: crypto.randomUUID(),
+					digest: "d".repeat(64),
+					turn: "turn-1",
+					signerKeyId: "key",
+					signerMachineId: first.id,
+					recordedAt: Date.now(),
+					attestationFingerprint: "f".repeat(64),
+					snapshotId: `snap-${"1".repeat(32)}`,
+					manifestSha256: "1".repeat(64),
+				},
+			},
+		}));
+		let fork = crypto.randomUUID();
+		await storage.channels.create({
+			id: fork,
+			repositoryId: channel.repositoryId,
+			repositoryOwner: channel.repositoryOwner,
+			repositoryName: channel.repositoryName,
+			title: "Started from a saved point",
+			createdBy: channel.createdBy,
+			now: new Date(),
+		});
+		expect(await storage.machines.startFork(lease, fork, channel.id, 1)).toBe("forked");
+		let said =
+			"This document starts from another document's saved point, which needs snapshot images, and they are off on this server. Its Planner starts once they are back on; to start it from the repository's base instead, reset the Planner.";
+		expect(await runtime.runnerSnapshotStart(fork, first.id)).toBe(said);
+		expect(notices).toContainEqual([fork, said]);
+	});
+
 	it("refuses a fork's first wake once an operator revokes the machine that signed the saved point it starts from", async () => {
 		let world = await forkable();
 		let { runtime, channel, fork, grant, visit, second, send, first } = world;
