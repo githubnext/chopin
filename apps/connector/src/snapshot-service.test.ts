@@ -126,3 +126,23 @@ test("closing the service cancels a save and waits until its checkpoint is relea
 		await service.close();
 	}
 });
+
+test("a save is told the service's own key, which a guest holds, so the saved files can't carry it", async () => {
+	let told: string[][] = [];
+	let service = startSnapshotService({
+		wake: { restored: "base" },
+		async save(_request, captured, _signal, secrets) {
+			told.push([...secrets]);
+			captured();
+			return saved;
+		},
+	});
+	try {
+		await result(service.url, await ticket(save(service.url)));
+		let key = new URL(service.url).pathname.split("/")[1]!;
+		expect(key.length).toBeGreaterThanOrEqual(32);
+		expect(told).toEqual([[key]]);
+	} finally {
+		await service.close();
+	}
+});

@@ -77,13 +77,19 @@ async function poll(result: Promise<SnapshotServiceResult>, signal: AbortSignal)
 
 export function startSnapshotService(options: {
 	wake: SnapshotWakeReport;
+	/**
+	 * Saves the launch's files. `secrets` is what the saved files must not hold: this service's key,
+	 * which the launch's guest holds as part of its address.
+	 */
 	save(
 		request: SnapshotSaveRequest,
 		captured: () => void,
 		signal: AbortSignal,
+		secrets: readonly string[],
 	): Promise<SnapshotServiceResult>;
 }) {
-	let key = `/${randomBytes(32).toString("base64url")}/`;
+	let secret = randomBytes(32).toString("base64url");
+	let key = `/${secret}/`;
 	let end = new AbortController();
 	let running: Promise<void> | undefined;
 	let waiting: SaveEntry | undefined;
@@ -127,12 +133,17 @@ export function startSnapshotService(options: {
 				if (finished) return;
 				try {
 					signal.throwIfAborted();
-					let saved = await options.save(input, () => {
-						if (signal.aborted || recording) return;
-						recording = true;
-						clearTimeout(captureDeadline);
-						captured.resolve({ ticket });
-					}, signal);
+					let saved = await options.save(
+						input,
+						() => {
+							if (signal.aborted || recording) return;
+							recording = true;
+							clearTimeout(captureDeadline);
+							captured.resolve({ ticket });
+						},
+						signal,
+						[secret],
+					);
 					signal.throwIfAborted();
 					complete(
 						saved.saved && !recording
