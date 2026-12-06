@@ -13,7 +13,11 @@ function quiet() {
 }
 
 function dropped(): StorageUnreachable {
-	return new StorageUnreachable("cannot check storage", new Error("Failed to connect"));
+	return new StorageUnreachable(
+		"cannot check storage",
+		"failed to connect",
+		new Error("Failed to connect"),
+	);
 }
 
 describe("waiting for the database", () => {
@@ -28,7 +32,7 @@ describe("waiting for the database", () => {
 		expect(answered).toBe("ready");
 		expect(tries).toBe(4);
 		expect(lines).toEqual([
-			"chopin: can't reach the database at db:5432 (Failed to connect); trying again until it answers",
+			"chopin: can't reach the database at db:5432 (failed to connect); trying again until it answers",
 			"chopin: the database at db:5432 answered after 0 s (4 tries)",
 		]);
 	});
@@ -41,7 +45,7 @@ describe("waiting for the database", () => {
 		}, { where: "db:5432", firstMs: 20, reminderMs: 10, log });
 
 		expect(lines[1]).toStartWith(
-			"chopin: still waiting for the database at db:5432 after 0 s (2 tries; Failed to connect)",
+			"chopin: still waiting for the database at db:5432 after 0 s (2 tries; failed to connect)",
 		);
 		expect(lines).toHaveLength(3);
 	});
@@ -77,6 +81,7 @@ describe("waiting for the database", () => {
 		try {
 			let failure = await storage.health().then(() => undefined, (err: unknown) => err);
 			expect(failure).toBeInstanceOf(StorageUnreachable);
+			expect((failure as StorageUnreachable).reason).toBe("failed to connect");
 		} finally {
 			await storage.close().catch(() => {});
 		}

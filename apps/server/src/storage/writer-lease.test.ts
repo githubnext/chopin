@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 
 import { WriterLease } from "./writer-lease";
 
@@ -47,6 +47,23 @@ describe("WriterLease", () => {
 		await writer.stop();
 		expect(writer.held).toBeDefined();
 		expect(writer.holds()).toBe(false);
+	});
+
+	it("ends its hold at the deadline even when the wall clock steps back meanwhile", async () => {
+		let writer = new WriterLease(
+			leases(async () => undefined),
+			{ ttlMs: 80, renewMs: 1_000, safetyMs: 20, retryMs: 1_000 },
+			() => {},
+		);
+		writer.hold(lease());
+		// The machine's clock is set back an hour, as a time sync can.
+		setSystemTime(new Date(Date.now() - 3_600_000));
+		try {
+			await Bun.sleep(70);
+			expect(writer.holds()).toBe(false);
+		} finally {
+			setSystemTime();
+		}
 	});
 
 	it("does not arm a new safety deadline when a renewal succeeds after stopping", async () => {

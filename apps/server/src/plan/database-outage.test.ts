@@ -27,11 +27,12 @@ async function later(): Promise<void> {
 function dropped(): StorageUnreachable {
 	return new StorageUnreachable(
 		"cannot commit channel",
+		"failed to connect",
 		Object.assign(new Error("Failed to connect"), { code: "ERR_POSTGRES_CONNECTION_REFUSED" }),
 	);
 }
 
-async function opened(writer: () => boolean = () => true) {
+async function opened(writer: () => boolean = () => true, titles = false) {
 	let now = new Date("2026-12-06T09:26:54.000Z");
 	let storage = new MemoryStorage();
 	await storage.users.put({ id: "U_octocat", login: "octocat", avatarUrl: "", now });
@@ -53,6 +54,7 @@ async function opened(writer: () => boolean = () => true) {
 		lease: () => lease,
 		writer,
 		fatal: err => fatal.push(err),
+		...(titles ? { documentTitles: true } : {}),
 	};
 	let plan = await Service.open(channel.id, backend, server);
 	let original = storage.collaboration.commit;
@@ -154,6 +156,47 @@ describe("a save while the database can't be reached", () => {
 		expect(stored.updates).toHaveLength(2);
 		expect(stored.channel.revision).toBe(2);
 		expect(context.plan.persistence.revision).toBe(2);
+		await Service.close(context.plan);
+	});
+
+	it("finalizes an MCP rewrite's title receipt when its first commit landed but the answer was lost", async () => {
+		let context = await opened(() => true, true);
+		context.answer(async (input, commit, call) => {
+			if (call === 1) {
+				await commit(input);
+				throw dropped();
+			}
+			let answered = await commit(input);
+			if (!answered.repeated) return answered;
+			// As PostgreSQL answers a repeat: its revision and sequence, and the title, but no sidecar.
+			let { sidecar: _, ...repeat } = answered;
+			return repeat;
+		});
+
+		let outcome = await Service.exclusive(
+			context.plan,
+			() =>
+				Service.rewrite(context.plan, "# Renamed\n\nNew body.\n", (source, revision) => ({
+					idempotencyKey: "rename",
+					fingerprint: "rename",
+					fromRevision: context.plan.revision,
+					client: { name: "test", version: "1" },
+					document: {
+						source,
+						revision,
+						title: "Renamed",
+						url: "/documents/octo-org/score/release",
+					},
+				})),
+		);
+
+		expect(outcome.ok).toBe(true);
+		expect(context.fatal).toEqual([]);
+		expect(context.commits()).toBe(2);
+		expect(context.plan.mcpUpdates.at(-1)!.document).toMatchObject({
+			title: "Renamed",
+			url: "/documents/octo-org/score/renamed",
+		});
 		await Service.close(context.plan);
 	});
 

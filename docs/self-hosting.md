@@ -569,19 +569,19 @@ A managed PostgreSQL's failover or maintenance restart refuses connections for s
 
 - **Up to 15 s:** The server keeps serving. A save the database drops waits and runs again, for as long as the server holds the writer lease. An editor's change is acknowledged only after it's committed, and until then the browser keeps it and sends it again after a reconnect.
 - **Longer than 25 s:** The server can no longer renew the writer lease, so it stops. Between 15 s and 25 s, whether it stops depends on when it last renewed the lease.
-- **After the server stops:** The process that starts next, or a slot waiting with `HANDOVER=wait`, waits for the database instead of exiting, so a restart policy's backoff doesn't add to the outage. It takes the writer lease within about 5 s of the database answering again, then starts as usual.
+- **After the server stops:** The process that starts next, or a slot waiting with `HANDOVER=wait`, waits for the database instead of exiting, so a restart policy's backoff doesn't add to the outage. It usually takes the writer lease within about 5 s of the database answering again, then starts as usual. When connection attempts to the database hang instead of failing, allow up to about 15 s, since each attempt waits up to 10 s to connect.
 
 While a process waits, the server log says where it's trying to reach and why it can't, then how long the wait took:
 
 ```text
-chopin: can't reach the database at pg.internal:5432 (Failed to connect); trying again until it answers
+chopin: can't reach the database at pg.internal:5432 (failed to connect); trying again until it answers
 chopin: the database at pg.internal:5432 answered after 142 s (37 tries)
 ```
 
 The process keeps logging that it's waiting every 30 s. A wrong host in `DATABASE_URL` looks the same as a database that's down, so check the host the log names. A wrong password or database name stops the process at once, and the log says which:
 
 ```text
-chopin: storage could not start - cannot check storage (password authentication failed for user "chopin")
+chopin: storage could not start - cannot check storage: the database refused the password (28P01)
 ```
 
 If your PostgreSQL keeps a standby in another availability zone, a failover leaves the primary in the standby's zone. Every commit then crosses zones and takes about 2.5 times as long, which lowers how many edits a second the server can save. After a failover, fail the primary back to the server's zone at a quiet time. For example, with Azure Database for PostgreSQL flexible server:

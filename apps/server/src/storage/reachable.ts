@@ -45,16 +45,14 @@ export async function untilReachable<T>(
 			let now = Date.now();
 			if (tries === 1) {
 				log.warn(
-					`chopin: can't reach the database at ${where} (${
-						reason(err)
-					}); trying again until it answers`,
+					`chopin: can't reach the database at ${where} (${err.reason}); trying again until it answers`,
 				);
 			} else if (now - reminded >= reminder) {
 				reminded = now;
 				log.warn(
 					`chopin: still waiting for the database at ${where} after ${
 						seconds(now - started)
-					} (${tries} tries; ${reason(err)})`,
+					} (${tries} tries; ${err.reason})`,
 				);
 			}
 			await new Promise(resolve => setTimeout(resolve, pause));
@@ -71,10 +69,6 @@ export function databaseHost(url: string): string {
 	} catch {
 		return "the configured URL";
 	}
-}
-
-function reason(err: StorageUnreachable): string {
-	return err.cause instanceof Error ? err.cause.message : err.message;
 }
 
 function seconds(ms: number): string {

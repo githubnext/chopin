@@ -76,6 +76,7 @@ import type { Block } from "./edit";
 import type { Brief, CreationOrigin } from "../mcp";
 import { researchProjectionAllowed, ResearchProjectionConflict } from "../storage/model";
 import { StorageUnreachable } from "../storage/errors";
+import { finalizeTitleReceipt } from "../storage/title";
 import type {
 	ChannelRecord,
 	InitialChannel,
@@ -1079,8 +1080,7 @@ async function saving<T>(
 			if (!(err instanceof StorageUnreachable) || !durable.writer?.()) throw err;
 			if (attempt === 1) {
 				console.warn(
-					`[plan] the database dropped a save of ${durable.channelId}; trying again while this process is the writer -`,
-					err,
+					`[plan] the database dropped a save of ${durable.channelId} (${err.reason}); trying again while this process is the writer`,
 				);
 			}
 			await new Promise(resolve => setTimeout(resolve, pause));
@@ -1159,6 +1159,8 @@ async function commitHosted(
 		let wasInSync = durable.committedSource === plan.live?.baseSource;
 		let openCards = sidecarOpenCards(captured.sidecar);
 		let retried = false;
+		// Each attempt sends the same save: the same operation, at the same time.
+		let now = new Date();
 		let result = await saving(durable, attempt => {
 			retried = attempt > 1;
 			return durable.storage.collaboration.commit({
@@ -1173,23 +1175,25 @@ async function commitHosted(
 				openCards,
 				...(captured.finalizeTitleReceipt ? { finalizeTitleReceipt: true } : {}),
 				events: [],
-				now: new Date(),
+				now,
 				...(researchProjections.length > 0 ? { researchProjections } : {}),
 				...(allowArchived ? { allowArchived: true } : {}),
 			});
 		});
 		let landed = landedEarlier(durable, result, retried);
-		if (landed && captured.finalizeTitleReceipt) {
-			throw new Error(
-				`a save of ${durable.channelId} committed while its answer was lost, so its title receipt is unknown`,
-			);
-		}
+		// A save that landed with its answer lost finalized its receipt with the title it committed, which
+		// storage names again; a repeat answers no sidecar, so the receipt is finalized here the same way.
+		let sidecar =
+			landed && captured.finalizeTitleReceipt && result.sidecar === undefined && result.channel
+				? finalizeTitleReceipt(captured.sidecar, result.channel)
+				: result.sidecar;
 		if (!result.repeated || landed) {
 			durable.revision = result.revision;
 			durable.sequence = result.sequence;
 		}
 		if (result.repeated && !landed && captured.sidecarText !== durable.lastSidecar) {
 			let stateOperation = `state:${crypto.randomUUID()}`;
+			let stateNow = new Date();
 			let stateResult = await saving(durable, () =>
 				durable.storage.collaboration.commit({
 					channelId: durable.channelId,
@@ -1201,15 +1205,15 @@ async function commitHosted(
 					sidecar: captured.sidecar,
 					openCards,
 					events: [],
-					now: new Date(),
+					now: stateNow,
 					...(allowArchived ? { allowArchived: true } : {}),
 				}));
 			durable.revision = stateResult.revision;
 			durable.sequence = stateResult.sequence;
 		}
-		if (result.sidecar !== undefined) {
-			captured.sidecar = result.sidecar;
-			captured.sidecarText = JSON.stringify(result.sidecar);
+		if (sidecar !== undefined) {
+			captured.sidecar = sidecar;
+			captured.sidecarText = JSON.stringify(sidecar);
 		}
 		durable.lastSidecar = captured.sidecarText;
 		durable.committedEpoch = captured.epoch;
@@ -1420,13 +1424,16 @@ async function checkpointIfStale(plan: Plan): Promise<void> {
 async function checkpointHosted(plan: Plan): Promise<void> {
 	let durable = plan.persistence;
 	let written = { revision: durable.revision, sequence: durable.sequence };
+	// Each attempt writes the same checkpoint.
+	let generation = crypto.randomUUID();
+	let createdAt = new Date();
 	try {
 		await saving(durable, () =>
 			durable.storage.collaboration.checkpoint({
 				channelId: durable.channelId,
 				lease: durable.lease(),
 				expectedRevision: durable.revision,
-				generation: crypto.randomUUID(),
+				generation,
 				revision: durable.revision,
 				throughSequence: durable.sequence,
 				epoch: durable.committedEpoch,
@@ -1434,7 +1441,7 @@ async function checkpointHosted(plan: Plan): Promise<void> {
 				sourceHash: sourceHash(durable.committedSource),
 				document: durable.committedDocument,
 				sidecar: durable.committedSidecar,
-				createdAt: new Date(),
+				createdAt,
 			}));
 		durable.checkpointed = written;
 		durable.journalFrom = written.sequence;
@@ -1451,6 +1458,9 @@ async function replaceHosted(plan: Plan, operationId: string, captured: Captured
 	try {
 		let openCards = sidecarOpenCards(captured.sidecar);
 		let retried = false;
+		// Each attempt sends the same replacement.
+		let generation = crypto.randomUUID();
+		let now = new Date();
 		let result = await saving(durable, attempt => {
 			retried = attempt > 1;
 			return durable.storage.collaboration.replace({
@@ -1458,7 +1468,7 @@ async function replaceHosted(plan: Plan, operationId: string, captured: Captured
 				lease: durable.lease(),
 				expectedRevision: durable.revision,
 				operationId,
-				generation: crypto.randomUUID(),
+				generation,
 				epoch: captured.epoch,
 				...(captured.title !== undefined ? { title: captured.title } : {}),
 				source: captured.source,
@@ -1466,7 +1476,7 @@ async function replaceHosted(plan: Plan, operationId: string, captured: Captured
 				document: captured.document,
 				sidecar: captured.sidecar,
 				openCards,
-				now: new Date(),
+				now,
 			});
 		});
 		if (!result.repeated || landedEarlier(durable, result, retried)) {
