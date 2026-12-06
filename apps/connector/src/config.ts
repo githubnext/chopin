@@ -1,5 +1,5 @@
 import { mkdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { SandboxSettings } from "./sandbox-policy";
 import type { ServiceProgram } from "./service";
 import { writeWholeLater } from "./whole-file";
@@ -94,10 +94,30 @@ export async function readConfig(directory: string): Promise<Config> {
 	}
 }
 
-/** Read, change and write config.json whole (`writeWhole`). */
+/**
+ * The change to each config.json this process is making, by its full path: the next one waits for it.
+ */
+let changing = new Map<string, Promise<void>>();
+
+/**
+ * Read, change and write config.json whole (`writeWhole`). The changes this process makes to one
+ * file go one at a time, in the order asked, each to what the one before it wrote: a connect's
+ * settings and the agent its probe heard are saved at the same moment, and two changes that read
+ * the file together would each write it without the other's. One that fails stops none after it.
+ */
 export async function updateConfig(directory: string, change: (value: Config) => void) {
-	await mkdir(directory, { recursive: true, mode: 0o700 });
-	let value = await readConfig(directory);
-	change(value);
-	await writeWholeLater(configFile(directory), JSON.stringify(value, null, "\t") + "\n");
+	let file = resolve(configFile(directory));
+	let before = changing.get(file);
+	let done = Promise.withResolvers<void>();
+	changing.set(file, done.promise);
+	try {
+		await before;
+		await mkdir(directory, { recursive: true, mode: 0o700 });
+		let value = await readConfig(directory);
+		change(value);
+		await writeWholeLater(file, JSON.stringify(value, null, "\t") + "\n");
+	} finally {
+		if (changing.get(file) === done.promise) changing.delete(file);
+		done.resolve();
+	}
 }
