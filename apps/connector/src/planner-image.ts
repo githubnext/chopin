@@ -86,6 +86,21 @@ function problem(value: unknown) {
 	return new PlannerSnapshotBlocked("snapshot-refused", REFUSAL);
 }
 
+/** The shortest `--env` value a save scans its image for: shorter ones are settings, not credentials. */
+const SCANNED_ENV_BYTES = 16;
+
+/**
+ * What a save scans the Planner's image for before it uploads it: every credential the connector
+ * holds for the launch, and each `--env` value at least 16 bytes long. A short value such as `1`
+ * would match nearly any changed file.
+ */
+export function scannedSecrets(credentials: readonly string[], env: Record<string, string>) {
+	return [
+		...credentials,
+		...Object.values(env).filter(value => Buffer.byteLength(value) >= SCANNED_ENV_BYTES),
+	];
+}
+
 export class PlannerImage {
 	readonly cwd: string;
 	readonly slot: string;
