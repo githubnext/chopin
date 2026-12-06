@@ -1,10 +1,12 @@
 # Hosted endpoints only: pool machines reach GitHub and Chopin only through Chopin
 
-> **Status:** Design proposal. It contains no code. Each phase below lands as its own small pull request with the tests listed in its [test plan](#test-plan). Phase 1 ([A launch outlives a browser sign-out](#a-launch-outlives-a-browser-sign-out)) is built for Planners on machines; its **Today** paragraphs describe the server before it.
+This page is for Chopin's maintainers and reviewers. It says what each hosted-endpoints phase changes, why, and how its pull request is tested. For how Chopin signs people in and authorizes apps as built, see [Authentication and authorization](authentication.md).
+
+> **Status:** Design proposal. It contains no code. Each phase below lands as its own small pull request with the tests listed in its [test plan](#test-plan). Phase 1 ([A launch outlives a browser sign-out](#a-launch-outlives-a-browser-sign-out)) is built for Planners on machines. Wherever this page says **Today**, it means the server before the phase it describes.
 >
-> **How choices were made:** each one follows [Devin](https://docs.devin.ai)'s documented behaviour for its cloud machines first. Codex Cloud, GitHub Codespaces, the GitHub Copilot cloud agent, GitHub Actions, OAuth 2.1 and the MCP specification are used where Devin documents nothing, or where Devin's choice would defeat a guarantee here. Each choice is cited at its [decision](#decisions).
+> **How choices were made:** each one follows [Devin](https://docs.devin.ai)'s documented behavior for its cloud machines first. Codex Cloud, GitHub Codespaces, the GitHub Copilot cloud agent, GitHub Actions, OAuth 2.1 and the MCP specification are used where Devin documents nothing, or where Devin's choice would defeat a guarantee here. Each choice is cited at its [decision](#decisions).
 >
-> **Revised** after an independent design review. The sign-out, refresh-token and ref-policy rules are stated in [Rules](#rules) below.
+> **Design review:** an independent review shaped the sign-out, refresh-token and ref-policy rules. See [Rules](#rules).
 
 ## Summary
 
