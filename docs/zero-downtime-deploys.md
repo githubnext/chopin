@@ -30,7 +30,7 @@ The new slot claims the lease within about 100 ms, returns `200` from `/api/heal
 
 ## Reverse proxy requirements
 
-Your reverse proxy must actively poll `/api/health/ready` at an interval shorter than `HANDOVER_UNREADY_MS` (about 250 ms), queue and retry all HTTP methods while no slot is ready, leave open WebSockets alone, and never synthesize `4xx` errors during failover. When no slot is ready within the time it holds a request, it answers `503` with `Retry-After`. On `/oauth/token` and `/oauth/revoke`, it answers the JSON error `temporarily_unavailable`, as Chopin's own `503` does. It answers this way only when it sent the request to no slot. A `502` or `504` from the proxy can come after a slot read the request, so it isn't answered as one to send again. Any status Chopin itself sends passes through unchanged.
+Your reverse proxy must actively poll `/api/health/ready` at an interval shorter than `HANDOVER_UNREADY_MS` (about 250 ms), queue and retry all HTTP methods while no slot is ready, leave open WebSockets alone, and never synthesize `4xx` errors during failover. When no slot is ready within the time it holds a request, it answers `503` with `Retry-After`. On `/oauth/token` and `/oauth/revoke`, it answers the JSON error `temporarily_unavailable`, as Chopin's own `503` does. On `/mcp`, it answers a JSON-RPC error saying that nothing in the request ran and when to send it again, as Chopin's standby does, so an MCP client can show the reason. It answers this way only when it sent the request to no slot. A `502` or `504` from the proxy can come after a slot read the request, so it isn't answered as one to send again. Any status Chopin itself sends passes through unchanged.
 
 The following snippet from [`deploy/overlap/Caddyfile`](../deploy/overlap/Caddyfile) shows a verified Caddy 2.11 configuration:
 
@@ -51,6 +51,12 @@ handle_errors 503 {
 		header Content-Type application/json
 		header Cache-Control no-store
 		respond `{"error":"temporarily_unavailable","error_description":"Chopin is restarting"}` 503
+	}
+	@mcp path /mcp
+	handle @mcp {
+		header Content-Type application/json
+		header Cache-Control no-store
+		respond `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Chopin is restarting, and no server is serving yet. Nothing in this request was run. Send it again in a few seconds.","data":{"retryAfterSeconds":5}}}` 503
 	}
 	handle {
 		respond "Chopin is restarting. Try again in a few seconds." 503
