@@ -603,6 +603,23 @@ describe("a resumable link that drops", () => {
 		expect(await h.server.attachments.confirmed(h.channel.id)).toBe(true);
 	});
 
+	it("says a returning client attached once its first message is no resume, which takes nothing back", async () => {
+		let h = await held();
+		let changes: string[] = [];
+		cleanups.push(h.server.attachments.onChange((_, planner) => changes.push(planner.state)));
+		await h.drop();
+		let next = await h.reattach();
+		await next.next("attached");
+		expect(changes).toEqual(["disconnected"]);
+		expect(await h.server.attachments.confirmed(h.channel.id)).toBe(false);
+		next.send({ type: "control-result", request: "unknown", ok: true });
+		await until(() => changes.length === 2);
+		expect(changes).toEqual(["disconnected", "attached"]);
+		expect(h.server.attachments.unavailable(h.channel.id)).toBeUndefined();
+		expect(await h.server.attachments.confirmed(h.channel.id)).toBe(true);
+		expect(h.server.links.at(-1)!.settling).toBe(false);
+	});
+
 	it("is still resumable long after the account's grace period would have ended", async () => {
 		let h = await held({ graceMs: 150 });
 		await h.drop();
