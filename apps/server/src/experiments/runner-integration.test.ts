@@ -2814,6 +2814,30 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 		}
 	});
 
+	it("a goodbye counts only for the connection it ended: after the VM is back, a silent end loses it at once", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let { m1, link } = await idleUnsaved(env);
+			await connectorStops(m1, link);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", connected: false });
+			env.advance(5_000);
+			await m1.reconnect();
+			await m1.poll([]);
+			let again = await m1.backend(AGENT_FEATURES.portableIdle);
+			await again.next("attached");
+			await m1.poll([doc]);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", connected: true });
+			// This time its connection goes silent, its connector saying nothing.
+			await m1.lose();
+			await Bun.sleep(30);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ closeWhy: "gone", gone: "lost" });
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	/** A build of the runner's document admitted there and running. */
 	async function buildRunning(
 		env: Awaited<ReturnType<typeof poolServer>>,
