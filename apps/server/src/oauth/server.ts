@@ -2022,8 +2022,8 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 		// nor the database's running ahead forgets a code or a DPoP proof early.
 		async sweep() {
 			let now = clock();
-			let stored = await storedNow();
 			// A clean-up, not a request: it may take as long as it takes.
+			let stored = dependencies.storage.now ? await dependencies.storage.now() : now;
 			return dependencies.storage.oauth.sweep(stored < now ? stored : now);
 		},
 		serveExchange(mint, audiences) {
