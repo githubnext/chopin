@@ -9845,6 +9845,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				`That document's Planner has no saved point ${generation}. List them with GET /api/channels/${document}/agent/saved-points.`,
 		}, 404);
 	}
+	/** Whether an unrevoked pool machine says its snapshot engine forks. */
+	async function forkCapable() {
+		return (await auth.storage.machines.pool()).some(machine =>
+			machine.capabilities?.includes(SNAPSHOT_FORK_CAPABILITY)
+		);
+	}
 	/** Why a fork of another document's saved point can't start on this deployment, or none. */
 	async function forkBlocked(source: ChannelRecord): Promise<string | undefined> {
 		// No key of a document is ever opened for another: its saved files can't be read for a fork.
@@ -9881,11 +9887,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		let blocked = await forkBlocked(from);
 		if (blocked) return forkUnavailable(blocked);
-		if (
-			!(await auth.storage.machines.pool()).some(machine =>
-				machine.capabilities?.includes(SNAPSHOT_FORK_CAPABILITY)
-			)
-		) {
+		if (!(await forkCapable())) {
 			return forkUnavailable(
 				"This deployment's snapshot engine can't start a document from a saved point yet: no pool machine says it can. Its operator updates the pool machines' image.",
 			);
@@ -9939,8 +9941,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		let blocked = await forkBlocked(from);
 		if (blocked) return `${blocked} Reset the Planner to start again from the repository's base.`;
-		if (!machine.capabilities?.includes(SNAPSHOT_FORK_CAPABILITY)) return "unsupported";
-		return undefined;
+		if (machine.capabilities?.includes(SNAPSHOT_FORK_CAPABILITY)) return undefined;
+		// None can now, as after the pool went back to an older image: said, never waited on in silence.
+		if (!(await forkCapable())) {
+			return "No pool machine can start this Planner from the saved point it was made from now. Ask your Chopin operator to update the pool machines' image, or reset the Planner to start again from the repository's base.";
+		}
+		return "unsupported";
 	}
 	/**
 	 * A writer sets the capability labels a document needs of a machine that takes a teammate's or
