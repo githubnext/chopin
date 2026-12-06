@@ -787,6 +787,7 @@ test("a message sent while nothing ran, where nothing keeps rows, runs, but isn'
 	await Chat.send(h.context, socket(), member("@chopin write the plan"));
 	await until(() => h.prompts.length === 1);
 	expect(h.saved().some(entry => "turnRunning" in entry)).toBe(false);
+});
 
 /** An owner binding as the harness's, whose recheck says `valid`. */
 function ownerBinding(h: Recorded, valid: () => boolean) {
@@ -873,4 +874,26 @@ test("a thread's reply copied into Chat with a call still running is the thread'
 		},
 	] as Wire.Entry[]);
 	expect(chat.entries.some(entry => entry.text === Chat.RESTART_INTERRUPTED)).toBe(false);
+});
+
+test("a message to a machine's Planner whose turn finds no owner because its process began stopping as the turn opened waits in line again: the machine was sent nothing", async () => {
+	let h = recorded();
+	h.context.config.harness = "remote";
+	h.context.activeOwner = async () => {
+		Chat.holdStarts();
+		return undefined;
+	};
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => !h.chat.busy);
+	expect(h.prompts).toEqual([]);
+	expect(h.chat.entries.at(-1)?.turnFailure?.request).toBeUndefined();
+	expect(h.chat.queue.map(item => item.text)).toEqual(["write the plan"]);
+	Chat.holdStarts(false);
+
+	let next = await killed(h);
+	next.context.config.harness = "remote";
+	expect(next.chat.queue.map(item => item.text)).toEqual(["write the plan"]);
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	expect(next.prompts[0]).toContain("write the plan");
 });
