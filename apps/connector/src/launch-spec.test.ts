@@ -33,6 +33,9 @@ import {
 } from "./launch-spec";
 import { WINDOWS_PREPARE } from "./windows-prepare";
 
+/** The folder beside a restored repository its fast-forward may make, as its image names it. */
+const STAGING = ".chopin-fast-forward.0123456789abcdef";
+
 const BASE = "/home/mona/.local/state/chopin/connector";
 const IMAGE: AgentImage = {
 	path: [`${BASE}/mxc/tools/k1/bin`],
@@ -611,7 +614,12 @@ describe.skipIf(process.platform === "win32")("a restored repository's branch he
 			"echo ran $CHOPIN_GUEST_HEAD",
 		], {
 			cwd: work,
-			env: { ...env, CHOPIN_GUEST_SOURCE: join(source, ".git"), CHOPIN_GUEST_HEAD: head },
+			env: {
+				...env,
+				CHOPIN_GUEST_SOURCE: join(source, ".git"),
+				CHOPIN_GUEST_HEAD: head,
+				CHOPIN_GUEST_STAGING: STAGING,
+			},
 			encoding: "utf8",
 		});
 
@@ -694,6 +702,7 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 				...extra,
 				CHOPIN_GUEST_SOURCE: join(repo.host, ".git"),
 				CHOPIN_GUEST_HEAD: repo.head,
+				CHOPIN_GUEST_STAGING: STAGING,
 				CHOPIN_PLANNER_TOKEN: "planner-credential",
 				CHOPIN_GITHUB_TOKEN: "ghs_credential",
 			},
@@ -862,7 +871,12 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 		spawnSync("mkfifo", [join(piped.work, ".git", "packed-refs")]);
 		let done = spawnSync("/bin/sh", ["-c", FAST_FORWARD, "chopin-launch", "true"], {
 			cwd: piped.work,
-			env: { ...env, CHOPIN_GUEST_SOURCE: join(piped.host, ".git"), CHOPIN_GUEST_HEAD: piped.head },
+			env: {
+				...env,
+				CHOPIN_GUEST_SOURCE: join(piped.host, ".git"),
+				CHOPIN_GUEST_HEAD: piped.head,
+				CHOPIN_GUEST_STAGING: STAGING,
+			},
 			timeout: 10_000,
 		});
 		expect(done.status).toBe(0);
@@ -896,7 +910,12 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 				["-c", FAST_FORWARD, "chopin-launch", "sh", "-c", "echo ran"],
 				{
 					cwd: work,
-					env: { ...env, CHOPIN_GUEST_SOURCE: join(host, ".git"), CHOPIN_GUEST_HEAD: head },
+					env: {
+						...env,
+						CHOPIN_GUEST_SOURCE: join(host, ".git"),
+						CHOPIN_GUEST_HEAD: head,
+						CHOPIN_GUEST_STAGING: STAGING,
+					},
 					encoding: "utf8",
 				},
 			);
@@ -970,7 +989,12 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 	let run = (repo: { host: string; work: string; head: string }) =>
 		spawnSync("/bin/sh", ["-c", FAST_FORWARD, "chopin-launch", "true"], {
 			cwd: repo.work,
-			env: { ...env, CHOPIN_GUEST_SOURCE: join(repo.host, ".git"), CHOPIN_GUEST_HEAD: repo.head },
+			env: {
+				...env,
+				CHOPIN_GUEST_SOURCE: join(repo.host, ".git"),
+				CHOPIN_GUEST_HEAD: repo.head,
+				CHOPIN_GUEST_STAGING: STAGING,
+			},
 		});
 
 	test("whose ignored files are where the head adds files is left as it is, its files untouched", () => {
@@ -1097,6 +1121,7 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 							PATH: `${bin}:${process.env.PATH}`,
 							CHOPIN_GUEST_SOURCE: join(template.host, ".git"),
 							CHOPIN_GUEST_HEAD: template.head,
+							CHOPIN_GUEST_STAGING: STAGING,
 						},
 						encoding: "utf8",
 					},
@@ -1139,17 +1164,80 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 					if (how !== "killed") {
 						// No failing step keeps the agent from starting, in the repository's path.
 						expect(ran, what).toBe(realpathSync(work));
-						continue;
-					}
-					// The next launch moves it to the head and starts its agent.
-					expect(ran, what).toBeUndefined();
+					} else expect(ran, what).toBeUndefined();
+					// The next launch moves it to the head, leaves nothing beside it, and starts its agent.
 					expect(attempt(folder).ran, what).toBe(realpathSync(work));
 					expect(atHead(work), what).toBe(true);
+					expect(readdirSync(folder).filter(name => name.startsWith(".chopin")), what).toEqual([]);
 				}
 			}
 		},
 		300_000,
 	);
+
+	test("removes only the folder its image named that a stopped move left, never another or the repository", () => {
+		let repo = restored();
+		let beside = join(repo.work, "..");
+		// What a stopped move left in its folder, with a folder it may not write.
+		let left = join(beside, STAGING);
+		mkdirSync(join(left, "new", "locked"), { recursive: true });
+		writeFileSync(join(left, "new", "locked", "file.txt"), "left\n");
+		spawnSync("chmod", ["0555", join(left, "new", "locked")]);
+		// A folder of the person's with a name like it.
+		let mine = join(beside, ".chopin-fast-forward.mine");
+		mkdirSync(mine);
+		writeFileSync(join(mine, "notes.txt"), "mine\n");
+		expect(start(repo).status).toBe(0);
+		expect(git(repo.work, "rev-parse", "HEAD")).toBe(repo.head);
+		expect(existsSync(left)).toBe(false);
+		expect(readFileSync(join(mine, "notes.txt"), "utf8")).toBe("mine\n");
+
+		// A link where its folder would be is never followed, and nothing moves.
+		let linked = restored();
+		let outside = join(linked.work, "..", "outside");
+		mkdirSync(outside);
+		writeFileSync(join(outside, "keep.txt"), "keep\n");
+		symlinkSync(outside, join(linked.work, "..", STAGING));
+		let before = tree(linked.work);
+		expect(start(linked).status).toBe(0);
+		expect(tree(linked.work)).toEqual(before);
+		expect(readlinkSync(join(linked.work, "..", STAGING))).toBe(outside);
+		expect(readdirSync(outside)).toEqual(["keep.txt"]);
+
+		// A repository whose own name is its folder's is left as it is.
+		let named = restored();
+		let work = join(named.work, "..", STAGING);
+		spawnSync("mv", [named.work, work]);
+		let kept = tree(work);
+		let done = spawnSync("/bin/sh", ["-c", FAST_FORWARD, "chopin-launch", "true"], {
+			cwd: work,
+			env: {
+				...env,
+				CHOPIN_GUEST_SOURCE: join(named.host, ".git"),
+				CHOPIN_GUEST_HEAD: named.head,
+				CHOPIN_GUEST_STAGING: STAGING,
+			},
+		});
+		expect(done.status).toBe(0);
+		expect(tree(work)).toEqual(kept);
+
+		// Without a folder name it may use, nothing moves.
+		for (let staging of ["", "../" + STAGING, "elsewhere", ".chopin-fast-forward."]) {
+			let unnamed = restored();
+			let unchanged = tree(unnamed.work);
+			let ran = spawnSync("/bin/sh", ["-c", FAST_FORWARD, "chopin-launch", "true"], {
+				cwd: unnamed.work,
+				env: {
+					...env,
+					CHOPIN_GUEST_SOURCE: join(unnamed.host, ".git"),
+					CHOPIN_GUEST_HEAD: unnamed.head,
+					CHOPIN_GUEST_STAGING: staging,
+				},
+			});
+			expect(ran.status, staging).toBe(0);
+			expect(tree(unnamed.work), staging).toEqual(unchanged);
+		}
+	});
 
 	test("whose files changed without changing size or time is left as it is", () => {
 		let repo = restored();
@@ -1230,6 +1318,7 @@ describe("a restored Planner whose branch moved on", () => {
 	let snapshot = { work: "/srv/pool/exports/planner.work", home: "/srv/pool/exports/planner.home" };
 	let cwd = `${snapshot.work}/app`;
 	let head = "c".repeat(40);
+	let folder = ".chopin-fast-forward.0123456789abcdef";
 
 	test("reads the host's git directory and moves to its head before the agent starts", () => {
 		let spec = vmSpec(
@@ -1237,7 +1326,7 @@ describe("a restored Planner whose branch moved on", () => {
 				...launch,
 				repository: undefined,
 				cwd,
-				fastForward: { source: "/home/mona/src/app/.git", head },
+				fastForward: { source: "/home/mona/src/app/.git", head, folder },
 			},
 			{ ...CONTEXT, snapshot },
 		);
@@ -1245,6 +1334,7 @@ describe("a restored Planner whose branch moved on", () => {
 		expect(spec.environment).toMatchObject({
 			CHOPIN_GUEST_SOURCE: "/home/mona/src/app/.git",
 			CHOPIN_GUEST_HEAD: head,
+			CHOPIN_GUEST_STAGING: folder,
 		});
 		expect(spec.shares).toContainEqual({
 			host: "/home/mona/src/app/.git",
@@ -1253,20 +1343,34 @@ describe("a restored Planner whose branch moved on", () => {
 		});
 	});
 
-	test("is refused a head that isn't a commit hash, or a fast-forward outside a restored launch", () => {
+	test("is refused a head that isn't a commit hash, a folder its image didn't name, or a fast-forward outside a restored launch", () => {
+		for (
+			let [what, given] of [
+				["a head that isn't a hash", { head: "main; rm", folder }],
+				["a folder in another folder", {
+					head,
+					folder: "../.chopin-fast-forward.0123456789abcdef",
+				}],
+				["a folder of another name", { head, folder: "app" }],
+				["a short folder name", { head, folder: ".chopin-fast-forward." }],
+			] as const
+		) {
+			expect(() =>
+				vmSpec(
+					{
+						...launch,
+						repository: undefined,
+						cwd,
+						fastForward: { source: "/home/mona/src/app/.git", ...given },
+					},
+					{ ...CONTEXT, snapshot },
+				), what).toThrow(SandboxRefused);
+		}
 		expect(() =>
 			vmSpec(
-				{
-					...launch,
-					repository: undefined,
-					cwd,
-					fastForward: { source: "/home/mona/src/app/.git", head: "main; rm" },
-				},
-				{ ...CONTEXT, snapshot },
+				{ ...launch, fastForward: { source: "/home/mona/src/app/.git", head, folder } },
+				CONTEXT,
 			)
-		).toThrow(SandboxRefused);
-		expect(() =>
-			vmSpec({ ...launch, fastForward: { source: "/home/mona/src/app/.git", head } }, CONTEXT)
 		).toThrow(SandboxRefused);
 	});
 });

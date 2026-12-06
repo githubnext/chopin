@@ -1,7 +1,8 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { readOwn, writeOwn } from "./ai-agent";
+import { FAST_FORWARD_FOLDER } from "./launch-spec";
 import { askImageHelper, plainCode } from "./pool-image-helper";
 import { type HostSnapshotPaths, runHostSnapshots } from "./snapshot-engine";
 import type { SnapshotGrant } from "./snapshot-grant";
@@ -152,6 +153,20 @@ export class PlannerImage {
 		writeOwn(env.credentialFile, JSON.stringify(grant.credential));
 		writeOwn(env.baseCredentialFile, JSON.stringify(grant.base.credential));
 		return env;
+	}
+
+	/**
+	 * The folder beside the restored repository its fast-forward makes and removes (`FAST_FORWARD`):
+	 * a random name, kept in this image's private folder while the image is held, so no folder the
+	 * person or the guest made has it and a guest stopped part way leaves only that one behind.
+	 */
+	fastForwardFolder() {
+		let path = join(this.cwd, "fast-forward");
+		let kept = readOwn(path);
+		if (kept && FAST_FORWARD_FOLDER.test(kept)) return kept;
+		let folder = `.chopin-fast-forward.${randomBytes(12).toString("base64url")}`;
+		writeOwn(path, folder);
+		return folder;
 	}
 
 	#kept(ledger: Ledger) {
