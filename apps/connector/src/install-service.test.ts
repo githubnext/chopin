@@ -436,14 +436,17 @@ function ended(serving: Promise<void>) {
 }
 
 /**
- * Takes away what a stop leaves on `SIGINT` since `before`: a second Ctrl-C ending chopin at once,
- * which stays until its process ends.
+ * What `connect` added on `SIGINT` since `before`, which this takes away: once a stop began, only
+ * the second Ctrl-C that ends chopin at once, which stays until its process ends; else nothing.
  */
-function forgetSecondCtrlC(before: ReturnType<typeof listening>) {
-	for (let left of process.listeners("SIGINT")) {
-		if (!before.SIGINT.includes(left)) process.removeListener("SIGINT", left);
-	}
+function addedOnSigint(before: ReturnType<typeof listening>) {
+	let added = process.listeners("SIGINT").filter(listener => !before.SIGINT.includes(listener));
+	for (let listener of added) process.removeListener("SIGINT", listener);
+	return added.map(String);
 }
+
+/** The listener a stop adds for a second Ctrl-C, as its source reads. */
+const SECOND_CTRL_C = "() => process.exit(130)";
 
 for (
 	let [signal, as] of [["SIGTERM", "its service stopping or restarting"], [
@@ -460,9 +463,11 @@ for (
 			await machine.waiting();
 			process.emit(signal);
 			let end = await ended(serving);
-			forgetSecondCtrlC(before);
+			let added = addedOnSigint(before);
 			expect(end).toBe("returned");
 			expect(machine.tools.at(-1)).toBe("disconnect_workspace");
+			// Its own Ctrl-C listener is gone: what stays is the second Ctrl-C's alone.
+			expect(added).toEqual([SECOND_CTRL_C]);
 			expect(listening()).toEqual(before);
 		},
 		20_000,
@@ -479,9 +484,10 @@ test.skipIf(process.platform === "win32")(
 		let failure = new Error("a timer's callback failed");
 		process.emit("unhandledRejection", failure, Promise.resolve());
 		let end = await ended(serving);
-		forgetSecondCtrlC(before);
+		let added = addedOnSigint(before);
 		expect(end).toBe(failure);
 		expect(machine.tools.at(-1)).toBe("disconnect_workspace");
+		expect(added).toEqual([]);
 		expect(listening()).toEqual(before);
 	},
 	20_000,
@@ -491,6 +497,7 @@ test.skipIf(process.platform === "win32")(
 	"connect stops serving once another account could change its state folder, telling Chopin, and says why",
 	async () => {
 		await using machine = await setup(systemd);
+		let before = listening();
 		let opened = false;
 		let serving = machine.serve({ state: trusting(() => opened ? "write" : "none") });
 		await machine.waiting();
@@ -505,6 +512,8 @@ test.skipIf(process.platform === "win32")(
 			`Other Windows accounts could change ${machine.directory}`,
 		);
 		expect(machine.tools.at(-1)).toBe("disconnect_workspace");
+		expect(addedOnSigint(before)).toEqual([]);
+		expect(listening()).toEqual(before);
 	},
 	30_000,
 );
