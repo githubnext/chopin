@@ -1,5 +1,6 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 
+import { CredentialSealer } from "./sealing";
 import type { CredentialVault } from "./sealing";
 import { keyVaultKeyId } from "../azure/key-vault";
 import { Router } from "../http/router";
@@ -460,6 +461,52 @@ describe("hosted authentication routes", () => {
 			since: new Date("2026-09-01T09:00:20.000Z"),
 			cause: "github-unanswered",
 		});
+	});
+
+	it("asks a browser to sign in again whose sign-in was kept from before refusals were ordered on one clock, and GitHub refused its person since", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-09-01T09:00:00.000Z");
+		// An earlier release signs octocat in, keeping their sign-in without saying which clock its
+		// times are on.
+		let seal = CredentialSealer.prototype.seal;
+		let sealing = spyOn(CredentialSealer.prototype, "seal").mockImplementation(
+			function(this: CredentialSealer, aad, value) {
+				let { clock: _clock, ...earlier } = value as Record<string, unknown>;
+				return seal.call(this, aad, earlier);
+			},
+		);
+		let cookie: string;
+		try {
+			let router = new Router();
+			registerAuthRoutes(router, {
+				config: CONFIG,
+				storage,
+				github: new FakeGitHub(),
+				clock: () => now,
+			});
+			let signedIn = await callback(router);
+			expect(signedIn.status).toBe(303);
+			cookie = pair(cookies(signedIn).find(value => value.startsWith("__Host-chopin_session="))!);
+		} finally {
+			sealing.mockRestore();
+		}
+		// GitHub refuses them, and they sign in again in another browser.
+		now = new Date(now.getTime() + 60_000);
+		expect(await storage.githubRefusals.refuse("U_octocat", now, now)).toBe(true);
+		now = new Date(now.getTime() + 60_000);
+		await storage.githubRefusals.signedIn("U_octocat", now);
+		// The next process doesn't take the earlier sign-in back, and says why.
+		let next = new Router();
+		registerAuthRoutes(next, {
+			config: CONFIG,
+			storage,
+			github: new FakeGitHub(),
+			clock: () => now,
+		});
+		let session = await next.handle(
+			new Request("https://chopin.test/api/session", { headers: { cookie } }),
+		);
+		expect(await session!.json()).toMatchObject({ user: null, signInAgain: "refused-since" });
 	});
 
 	it("rechecks identity and current admission when restoring a persisted login", async () => {
