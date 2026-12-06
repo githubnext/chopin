@@ -379,8 +379,24 @@ test("the recorded head reported again is saved only as it was: same generation,
 	};
 	expect(acknowledgeSnapshot(otherTurn, "doc", report, now))
 		.toMatchObject({ result: false, planner: { plannerSaved: false } });
-	// Neither an older generation nor one past the next is taken.
-	expect(acknowledgeSnapshot(recorded, "doc", { ...report, generation: 3 }, now))
+	// Neither a generation past the next, nor an older one, is taken, though each is signed as it says.
+	let third = helper.sign("checkpoint", now + 60_000, {
+		document: "doc",
+		chain: "planner-0",
+		baseId: "base",
+		generation: 3,
+		digest: "d".repeat(64),
+		turn: "first-turn",
+	});
+	expect(
+		acknowledgeSnapshot(recorded, "doc", { ...report, generation: 3, attestation: third }, now),
+	)
+		.toMatchObject({ result: false, planner: { plannerSaved: false } });
+	let second = {
+		...recorded,
+		state: { ...recorded.state!, head: { ...recorded.state!.head!, generation: 2 } },
+	};
+	expect(acknowledgeSnapshot(second, "doc", report, now))
 		.toMatchObject({ result: false, planner: { plannerSaved: false } });
 });
 

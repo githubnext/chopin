@@ -189,3 +189,53 @@ test("an accepted manifest replaced under the same attestation is never read as 
 	// A record that pinned no manifest is never aliased.
 	expect(await prepare(manifest)).toEqual({ kind: "skipped" });
 });
+
+test("an object the store says is gone is skipped, but any other missing answer defers the decision", async () => {
+	let read = (response: Response) => readCheckpointHead(chain, expected, async () => response);
+	let missing = (code?: string) =>
+		new Response(null, { status: 404, headers: code ? { "x-ms-error-code": code } : {} });
+	expect(await read(missing())).toEqual({ kind: "skipped" });
+	expect(await read(missing("BlobNotFound"))).toEqual({ kind: "skipped" });
+	// The container or the account gone, or a 404 that isn't the blob's: not proof the files are.
+	expect(await read(missing("ContainerNotFound"))).toEqual({ kind: "unreachable" });
+	expect(await read(missing("ResourceNotFound"))).toEqual({ kind: "unreachable" });
+	expect(await read(new Response(null, { status: 403 }))).toEqual({ kind: "unreachable" });
+});
+
+test("a ranged answer is read only where it is the whole object, within its cap", async () => {
+	let headBytes = JSON.stringify(head);
+	let ranged = (body: string, range: string | null) =>
+		new Response(body, { status: 206, headers: range === null ? {} : { "content-range": range } });
+	let read = (headAnswer: () => Response) =>
+		readCheckpointHead(
+			chain,
+			expected,
+			async key => key.startsWith("heads/") ? headAnswer() : new Response(manifest),
+		);
+	let candidate = {
+		kind: "candidate",
+		attestation,
+		snapshotId,
+		manifestSha256: head.manifestSha256,
+	};
+	let whole = `bytes 0-${headBytes.length - 1}/${headBytes.length}`;
+	expect(await read(() => ranged(headBytes, whole))).toEqual(candidate);
+	for (
+		let range of [
+			null,
+			"",
+			// Only part of the object.
+			`bytes 0-${headBytes.length - 2}/${headBytes.length}`,
+			// Not from its start.
+			`bytes 1-${headBytes.length - 1}/${headBytes.length}`,
+			// More text around a whole range.
+			`${whole}0`,
+			`${whole}/x`,
+			`x${whole}`,
+			// Its length past the head's cap, though the range says it is whole.
+			"bytes 0-99999/100000",
+		]
+	) {
+		expect(await read(() => ranged(headBytes, range)), String(range)).toEqual({ kind: "skipped" });
+	}
+});
