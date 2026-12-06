@@ -111,6 +111,10 @@ done
 case "$2" in
 base) printf '{"base":{}}\n' ;;
 init)
+  if [ -e ../refuse-init ]; then
+    printf '{"saved":false,"error":{"code":"not-mounted","message":"/srv/private/path"}}\n'
+    exit 1
+  fi
   s=$(basename "$PWD")
   printf '{"attached":true,"document":"${DOCUMENT}","slot":"%s","generation":0,"chain":"planner-0","root":true,"work":true,"home":true}' "$s" > fake-attached
   printf '{"chain":"planner-0"}\n' ;;
@@ -292,6 +296,24 @@ test.skipIf(process.platform !== "linux")(
 			expect(await image.save(grant, input, () => {}, ["1234567", "launch-token-1"], signal))
 				.toEqual({ saved: false, reason: "save-failed" });
 			expect(await readFile(join(image.cwd, "commands"), "utf8")).toBe("base\ninit\n");
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a refused wake names the engine's code, never its words",
+	async () => {
+		let f = await fixture();
+		try {
+			await writeFile(join(f.paths.staging, "refuse-init"), "");
+			let image = new PlannerImage(f.paths, DOCUMENT);
+			let refused = await image.wake(grant, new AbortController().signal, alias).catch((
+				error: Error,
+			) => error.message);
+			expect(refused).toContain("(not-mounted)");
+			expect(refused).not.toContain("/srv/private");
 		} finally {
 			await f.close();
 		}
