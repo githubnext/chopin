@@ -2650,7 +2650,7 @@ test("a pool machine with a helper key is leased as a builder for a waiting base
 	}));
 
 /** A push to a repository's default branch, by the commits it moved the branch from and to. */
-const PUSH = `${"a".repeat(40)}..${"b".repeat(40)}`;
+const PUSH = `${"a".repeat(40)}..${"b".repeat(40)}@1765000000`;
 
 test("the same push delivered to two processes builds one base", () =>
 	withImds(async fixture => {
@@ -2689,6 +2689,7 @@ test("the same push delivered to two processes builds one base", () =>
 				name: "repo",
 				owner: { login: "org" },
 				default_branch: "main",
+				pushed_at: 1_765_000_000,
 			},
 		});
 		let deliver = async (router: Router) =>
@@ -2715,6 +2716,38 @@ test("the same push delivered to two processes builds one base", () =>
 		let statuses = [];
 		for (let { ask } of builders) statuses.push((await ask("/api/connector/base-build")).status);
 		expect(statuses.toSorted()).toEqual([200, 204]);
+	}));
+
+test("a push a writer took is built by the next writer when the first stops before a builder takes it", () =>
+	withImds(async fixture => {
+		let first = await builderPool(fixture);
+		await first.context.storage.machines.baseAsked(first.context.lease, {
+			repositoryId: "repo",
+			os: "linux",
+			image: IMAGE,
+			repositoryOwner: "org",
+			repositoryName: "repo",
+			askedAt: new Date(),
+		});
+		expect(
+			await first.context.runtime.recordBasePush({ id: "repo", owner: "org", name: "repo" }, PUSH),
+		).toBe(1);
+		// The first writer stops: what it held in memory is gone. The next one takes over.
+		let next = await builderPool(fixture, {
+			shared: { storage: first.context.storage, lease: first.context.lease },
+		});
+		await next.context.runtime.sweep();
+		let { ask } = await next.builder("vm-builder", crypto.randomUUID());
+		let job = await ask("/api/connector/base-build");
+		expect(job.status).toBe(200);
+		expect((await job.json()).repository).toMatchObject({ id: "repo" });
+		// Taken after the push, the base is no longer wanted: a later writer builds nothing more.
+		let later = await builderPool(fixture, {
+			shared: { storage: first.context.storage, lease: first.context.lease },
+		});
+		await later.context.runtime.sweep();
+		let idle = await later.builder("vm-builder-2", crypto.randomUUID());
+		expect((await idle.ask("/api/connector/base-build")).status).toBe(204);
 	}));
 
 test("a push builds again the bases a repository's Planners asked for this week, one build at a time, and none of another repository", () =>

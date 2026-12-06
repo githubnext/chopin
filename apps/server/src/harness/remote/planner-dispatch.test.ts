@@ -2367,7 +2367,7 @@ describe("the pool", () => {
 		expect(
 			await world.runtime!.recordBasePush(
 				{ id: channel.repositoryId, owner: "octo-org", name: "score" },
-				`${"a".repeat(40)}..${"b".repeat(40)}`,
+				`${"a".repeat(40)}..${"b".repeat(40)}@1765000000`,
 			),
 		).toBe(1);
 	});

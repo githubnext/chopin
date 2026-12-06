@@ -328,9 +328,10 @@ describe("the base builds Chopin wants", () => {
 		clock.now += 1;
 		expect(wanted.waiting()).toHaveLength(1);
 
-		// Another process started this key's last build 5 minutes ago.
+		// Another process started this key's last build 5 minutes ago, by storage's clock, whatever
+		// this process's clock says.
 		let other = builds();
-		other.wanted.rebuild(KEY, REPOSITORY, new Date(other.clock.now - 5 * 60_000));
+		other.wanted.rebuild(KEY, REPOSITORY, 5 * 60_000);
 		expect(other.wanted.waiting()).toEqual([]);
 		other.clock.now += 10 * 60_000;
 		expect(other.wanted.waiting()).toHaveLength(1);

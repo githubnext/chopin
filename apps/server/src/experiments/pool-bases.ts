@@ -126,6 +126,11 @@ export type BaseWait = {
 	notBefore?: number;
 	/** Counts the pushes that asked for it, so one during a builder's read of the head is seen. */
 	pushes?: number;
+	/**
+	 * The latest push it builds, as storage wants the base (`MachineStore.wantedBases`): the builder
+	 * that takes it tells storage the base is no longer wanted for it (`fulfilBase`).
+	 */
+	wanted?: Date;
 };
 
 function keyText(key: BaseKey) {
@@ -229,6 +234,8 @@ export class BaseBuilds {
 	#again = new Set<string>();
 	/** When a builder last took a build, by key: a build a push asks for starts 15 minutes after. */
 	#started = new Map<string, number>();
+	/** The latest push storage wants each key built for (`rebuild`), for the build that follows one. */
+	#wanted = new Map<string, Date>();
 
 	constructor(
 		/**
@@ -290,19 +297,22 @@ export class BaseBuilds {
 	 * that left no base is tried again at once. One waiting already builds the latest commit, as its
 	 * builder reads the default branch's head as it takes it; a build running now is followed by one
 	 * more. A new build starts no sooner than `BASE_PUSH_EVERY_MS` after the last build of `key`
-	 * started, here or, as storage says (`lastStart`), on another process. The current base serves
-	 * meanwhile. Each push reaches this once (`MachineStore.takeBasePushes`).
+	 * started, here or, `sinceStartMs` ago by storage's clock, on any process. The current base serves
+	 * meanwhile. `wanted` is the push as storage wants the base for it (`MachineStore.wantedBases`).
 	 */
-	rebuild(key: BaseKey, repository: RepositoryName, lastStart?: Date) {
+	rebuild(key: BaseKey, repository: RepositoryName, sinceStartMs?: number, wanted?: Date) {
 		let text = keyText(key);
-		if (lastStart && lastStart.getTime() > (this.#started.get(text) ?? -Infinity)) {
-			this.#started.set(text, lastStart.getTime());
+		if (sinceStartMs !== undefined) {
+			let started = this.now() - sinceStartMs;
+			if (started > (this.#started.get(text) ?? -Infinity)) this.#started.set(text, started);
 		}
 		this.#failed.delete(text);
+		if (wanted) this.#wanted.set(text, wanted);
 		let waiting = this.#waits.get(text);
 		if (waiting) {
 			waiting.repository = { ...repository };
 			waiting.pushes = (waiting.pushes ?? 0) + 1;
+			if (wanted) waiting.wanted = wanted;
 			return;
 		}
 		let held = [...this.#building.values()].find(value => keyText(value.key) === text);
@@ -318,6 +328,7 @@ export class BaseBuilds {
 			documents: new Set(),
 			notBefore: this.#nextPush(text),
 			pushes: 1,
+			...wanted ? { wanted } : {},
 		});
 	}
 
@@ -404,6 +415,7 @@ export class BaseBuilds {
 		// It began before a change it couldn't have built: one more build follows, with no document
 		// waiting on it, as the base it recorded, if any, serves meanwhile.
 		if (again && !this.#waits.has(text)) {
+			let wanted = this.#wanted.get(text);
 			this.#waits.set(text, {
 				key: held.key,
 				repository: held.repository,
@@ -411,6 +423,7 @@ export class BaseBuilds {
 				documents: new Set(),
 				notBefore: this.#nextPush(text),
 				pushes: 1,
+				...wanted ? { wanted } : {},
 			});
 		}
 		return [...held.documents];

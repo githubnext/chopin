@@ -828,6 +828,7 @@ function push(
 			full_name: "octo-org/score",
 			owner: { login: "octo-org", id: 1 },
 			default_branch: "main",
+			pushed_at: 1_765_000_000,
 		},
 		...overrides,
 	};
@@ -917,7 +918,7 @@ describe("a push to the GitHub App's webhook", () => {
 		expect(asked).toEqual([SCORE]);
 	});
 
-	it("passes the push on by the commits before and after it, and ignores a delivery without them", async () => {
+	it("passes the push on by the commits before and after it and GitHub's time of it, and ignores a delivery without them", async () => {
 		let heads: string[] = [];
 		let storage = new MemoryStorage();
 		let router = new Router();
@@ -948,7 +949,7 @@ describe("a push to the GitHub App's webhook", () => {
 		expect(await deliver(push())).toBe(202);
 		expect(await deliver(push({ after: "not-a-commit" }))).toBe(202);
 		expect(await deliver(push({ before: undefined }))).toBe(202);
-		expect(heads).toEqual([`${"a".repeat(40)}..${"b".repeat(40)}`]);
+		expect(heads).toEqual([`${"a".repeat(40)}..${"b".repeat(40)}@1765000000`]);
 	});
 
 	it("answers within GitHub's wait, asking again to come back, when storage is slow or unavailable", async () => {

@@ -29,6 +29,7 @@ import type {
 	SnapshotState,
 	SnapshotView,
 	StoredMachine,
+	WantedBase,
 } from "../model";
 import type { MachineStore, MachineWithRefusal } from "../port";
 
@@ -75,6 +76,7 @@ export class MemoryMachineStore implements MachineStore {
 	#bases = new Map<string, SnapshotBase>();
 	#asks = new Map<string, BaseAsk>();
 	#pushes = new Map<string, BasePush & { takenAt?: Date }>();
+	#wanted = new Map<string, Omit<WantedBase, "sinceStartMs">>();
 	constructor(
 		private userExists: (id: string) => boolean,
 		/** Throws unless `lease` is held now, as a revocation must be written under it. */
@@ -507,28 +509,51 @@ export class MemoryMachineStore implements MachineStore {
 		this.#pushes.set(key, structuredClone(push));
 		return "recorded" as const;
 	}
-	async takeBasePushes(lease: Lease, now: Date, forgetBefore: Date) {
+	async takeBasePushes(lease: Lease, now: Date, since: Date, forgetBefore: Date) {
 		this.assertLease(lease);
 		for (let [key, push] of this.#pushes) {
 			if (push.takenAt && push.receivedAt < forgetBefore) this.#pushes.delete(key);
 		}
-		let taken = [...this.#pushes.values()]
-			.filter(push => !push.takenAt)
-			.toSorted((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime());
-		for (let push of taken) push.takenAt = new Date(now);
-		return taken.map(({ takenAt: _taken, ...push }) => structuredClone(push));
-	}
-	async baseStarts(repositoryId: string) {
-		let starts = new Map<string, { os: PoolOs; image: string; startedAt: Date }>();
-		for (let lease of this.#builderLeases.values()) {
-			if (lease.repositoryId !== repositoryId) continue;
-			let key = `${lease.os}\n${lease.image}`;
-			let found = starts.get(key);
-			if (!found || found.startedAt < lease.leasedAt) {
-				starts.set(key, { os: lease.os, image: lease.image, startedAt: new Date(lease.leasedAt) });
+		let taken = [...this.#pushes.values()].filter(push => !push.takenAt);
+		for (let push of taken) {
+			push.takenAt = new Date(now);
+			for (let ask of this.#asks.values()) {
+				if (ask.repositoryId !== push.repositoryId || ask.askedAt < since) continue;
+				this.#wanted.set(`${ask.repositoryId}\n${ask.os}\n${ask.image}`, {
+					repositoryId: ask.repositoryId,
+					os: ask.os,
+					image: ask.image,
+					repositoryOwner: push.repositoryOwner,
+					repositoryName: push.repositoryName,
+					wantedAt: new Date(now),
+				});
 			}
 		}
-		return [...starts.values()];
+		return taken.length;
+	}
+	async wantedBases(now: Date) {
+		return [...this.#wanted.values()].map(wanted => {
+			let started = [...this.#builderLeases.values()]
+				.filter(lease =>
+					lease.repositoryId === wanted.repositoryId && lease.os === wanted.os
+					&& lease.image === wanted.image
+				)
+				.map(lease => lease.leasedAt.getTime());
+			return {
+				...structuredClone(wanted),
+				...started.length ? { sinceStartMs: now.getTime() - Math.max(...started) } : {},
+			};
+		});
+	}
+	async fulfilBase(
+		lease: Lease,
+		key: { repositoryId: string; os: PoolOs; image: string },
+		wantedAt: Date,
+	) {
+		this.assertLease(lease);
+		let text = `${key.repositoryId}\n${key.os}\n${key.image}`;
+		let found = this.#wanted.get(text);
+		if (found && found.wantedAt <= wantedAt) this.#wanted.delete(text);
 	}
 	async baseBuilds(now: Date) {
 		let bases = [...this.#bases.values()];
