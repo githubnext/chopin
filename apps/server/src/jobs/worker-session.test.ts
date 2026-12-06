@@ -48,11 +48,17 @@ describe("openWorkerSession", () => {
 			maxAiCredits: 4,
 			aborted: never(),
 			openSandbox: async () => sandbox,
+			job: "document-summary",
 		});
 
 		expect(worker.session).toBe(session);
 		expect(released(sessionIds[0]!)).toBe(false);
-		expect(remotePlanner(sessionIds[0]!)).toEqual({ channelId: "channel", isolated: true });
+		// The session says in the log it is this worker's.
+		expect(remotePlanner(sessionIds[0]!)).toEqual({
+			channelId: "channel",
+			isolated: true,
+			kind: "worker:document-summary",
+		});
 		await worker.close();
 		expect(events).toEqual(["session destroyed", "sandbox destroyed"]);
 		expect(released(sessionIds[0]!)).toBe(true);

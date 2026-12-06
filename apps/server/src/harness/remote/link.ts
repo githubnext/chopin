@@ -1335,8 +1335,9 @@ class RemoteSession {
 	 * another person's, ended at once rather than after a renewal's grace. A turn nobody caused runs no
 	 * model (`NoPayerError`); a payer with no AI account Chopin can use is refused in their name
 	 * (`NoAiAccountError`), and the session then holds no launch. It runs in line with renewals.
+	 * `turn` is the turn's id, named in the log.
 	 */
-	async #payFor(payer: Payer | undefined): Promise<void> {
+	async #payFor(payer: Payer | undefined, turn: string): Promise<void> {
 		let ai = this.#port.ai;
 		if (!ai) {
 			this.#ownSetup(payer);
@@ -1379,7 +1380,7 @@ class RemoteSession {
 			}
 			this.#person = person.userId;
 			this.#adopt(ai, launched, step.end);
-			this.#told(person);
+			this.#told(person, turn);
 		});
 		this.#renewing = work.catch(() => {});
 		await work;
@@ -1422,11 +1423,15 @@ class RemoteSession {
 		this.#adopt(ai, { grants: { providers: [], withheld } }, end);
 	}
 
-	/** Says in the log whose AI accounts the session's models run on now; never a credential. */
-	#told(payer: Payer): void {
+	/**
+	 * Says in the log whose AI accounts the session's models run on now, what the session is, and the
+	 * turn about to run on them (none as the session starts); never a credential or what it says.
+	 */
+	#told(payer: Payer, turn?: string): void {
 		console.info(
 			`[agent] Planner session ${this.id} of document ${this.planner.channelId} runs its models `
-				+ `on the AI accounts of @${payer.handle} (${payer.userId}), launch ${this.#launchId}`,
+				+ `on the AI accounts of @${payer.handle} (${payer.userId}), launch ${this.#launchId} `
+				+ `kind=${this.planner.kind ?? "unknown"} turn=${turn ?? "none"}`,
 		);
 	}
 
@@ -2096,7 +2101,7 @@ class RemoteSession {
 		let adopted = this.#current;
 		if (adopted?.waiting && !adopted.ended) {
 			// It goes on, from here, on the launch of the person who caused it.
-			await this.#payFor(this.planner.payer?.());
+			await this.#payFor(this.planner.payer?.(), adopted.id);
 			return this.#take(adopted, options);
 		}
 		this.#ready();
@@ -2117,7 +2122,7 @@ class RemoteSession {
 		let arming: Turn | undefined;
 		try {
 			let payer = this.planner.payer?.();
-			await this.#payFor(payer);
+			await this.#payFor(payer, id);
 			this.#ready();
 			let causedBy = {
 				...(payer === undefined ? {} : { payer: payer.userId }),
@@ -2567,7 +2572,12 @@ export class AgentLink {
 			// No turn of this process opens the session, so it reaches its document through the room's
 			// host: what its client asks after the restart is asked as before.
 			let document: RebuiltDocument = hooks.open ? { open: hooks.open } : {};
-			let planner: RemotePlanner = { channelId, isolated: false, rebuilt: document };
+			let planner: RemotePlanner = {
+				channelId,
+				isolated: false,
+				kind: "rebuilt",
+				rebuilt: document,
+			};
 			planner.humanInput = report => rebuiltInput(document, report);
 			planner.unsentDecisions = decisions => document.host?.unsent(decisions);
 			let session = new RemoteSession(item.id, planner, link.#port);

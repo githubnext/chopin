@@ -77,7 +77,7 @@ import type { AgentClient, AgentHandlers, TurnContext } from "@chopin/agent-link
 import type { ActiveOwnerBinding } from "../../agent/active-owner";
 import type { PlannerChoice } from "../session";
 import type { PlannerTurn } from "../turn-level";
-import type { RemotePlanner } from "./registry";
+import type { RemotePlanner, RemoteSessionKind } from "./registry";
 
 let cleanups: Array<() => unknown> = [];
 afterEach(async () => {
@@ -2989,6 +2989,7 @@ describe("Agent connection AI launches", () => {
 		caused: { by: Payer | undefined } = { by: MEMBER },
 		features = "ai-credentials, turn-launches",
 		turnHeld?: AgentHooks["turnHeld"],
+		kind?: RemoteSessionKind,
 	) {
 		let { auth, channel } = await linkAuth();
 		let server = linkServer(auth, 2_000, undefined, 2_000, undefined, undefined, {
@@ -3002,6 +3003,7 @@ describe("Agent connection AI launches", () => {
 		let opening = adapterFor(server, {
 			channelId: channel.id,
 			isolated: false,
+			...(kind ? { kind } : {}),
 			payer: () => caused.by,
 		}).doStart({ sessionId: crypto.randomUUID(), sandboxSession, sessionWorkDir: "/tmp" });
 		let start = await raw.next("start");
@@ -3035,6 +3037,40 @@ describe("Agent connection AI launches", () => {
 		};
 		return { ...made, raw, start, session, turn, channel, attached };
 	}
+
+	it("says in the log what the session is and which turn each launch is for, and no credential", async () => {
+		let said = spyOn(console, "info").mockImplementation(() => {});
+		try {
+			let caused: { by: Payer | undefined } = { by: MEMBER };
+			let { start, turn, session, raw, channel } = await paying(
+				launches(),
+				caused,
+				undefined,
+				undefined,
+				"thread",
+			);
+			caused.by = RIVAL;
+			let second = await turn();
+			let lines = said.mock.calls.map(args => args.join(" ")).filter(line =>
+				line.startsWith("[agent] Planner session ")
+			);
+			let of =
+				`[agent] Planner session ${start.session} of document ${channel.id} runs its models on`;
+			expect(lines).toEqual([
+				`${of} the AI accounts of @member (U_member), launch launch-1 kind=thread turn=none`,
+				`${of} the AI accounts of @rival (U_rival), launch launch-2 kind=thread turn=${
+					second.sent!.turn
+				}`,
+			]);
+			expect(lines.join("\n")).not.toMatch(/chopin_launch_|chopin_ai_/);
+			await session.doDestroy();
+			await raw.next("destroy");
+			raw.send({ type: "detach" });
+			await raw.closed;
+		} finally {
+			said.mockRestore();
+		}
+	});
 
 	it("runs each turn on the launch of the member who caused it, alternating in one session, never on the one before", async () => {
 		let caused: { by: Payer | undefined } = { by: MEMBER };

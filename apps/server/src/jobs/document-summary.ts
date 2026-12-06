@@ -244,6 +244,7 @@ class HarnessSummaryEngine {
 			token: () => credential.token,
 			maxAiCredits: MAX_AI_CREDITS,
 			aborted,
+			job: "document-summary",
 			...(credential.payer ? { payer: credential.payer } : {}),
 		});
 		try {

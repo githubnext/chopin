@@ -986,6 +986,7 @@ async function stage(
 			token: () => credential.token,
 			maxAiCredits: STAGE_AI_CREDITS,
 			aborted,
+			job: "research-workspace",
 			...(credential.payer ? { payer: credential.payer } : {}),
 		});
 		if (publicWeb) await execution.progress("worker-session", "completed");

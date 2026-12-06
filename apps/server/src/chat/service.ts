@@ -5094,6 +5094,7 @@ async function repositorySession(
 			...(choice?.model || choice?.thinkingLevel ? { choice } : {}),
 			harness: context.config.harness,
 			...(reader ? { reader: true as const } : {}),
+			...(context.threadRoot !== undefined ? { thread: true as const } : {}),
 			...(adopt ? { adopt: { sessionId: adopt } } : {}),
 			// Read as each turn of the session starts: the session serves turns of several people.
 			payer: () => chat.payer,

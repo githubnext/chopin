@@ -220,6 +220,7 @@ class HarnessVersionSummaryEngine {
 			token: () => credential.token,
 			maxAiCredits: MAX_AI_CREDITS,
 			aborted,
+			job: "version-summary",
 			...(credential.payer ? { payer: credential.payer } : {}),
 		});
 		try {

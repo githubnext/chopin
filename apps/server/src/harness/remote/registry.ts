@@ -3,6 +3,28 @@ import type { HumanInput, HumanInputStatus } from "../atomic/human-input";
 import type { JsonValue, PlannerHeldTurn } from "../../storage/model";
 import type { AgentLink, RebuiltDocument } from "./link";
 import type { Payer } from "../../ai/payer";
+import type { ConversationPlan } from "@chopin/protocol";
+
+/** A worker session's job (`openWorkerSession`). */
+export type WorkerKind =
+	| "document-summary"
+	| "research-brief"
+	| "research-workspace"
+	| "version-summary";
+
+/**
+ * What a remote Planner session is, for the log: the document's Chat, a thread of it, an answer to a
+ * reader's reaction, a background job of Chat (`job:` its kind), a worker (`worker:` its job), or a
+ * session a restart rebuilt, which no turn of this process opened.
+ */
+export type RemoteSessionKind =
+	| "chat"
+	| "thread"
+	| "reaction"
+	| "rebuilt"
+	| `job:${ConversationPlan.JobKind}`
+	| "worker"
+	| `worker:${WorkerKind}`;
 
 /** What Chopin keeps for one Planner session whose model runs in an attached client. */
 export type RemotePlanner =
@@ -11,6 +33,8 @@ export type RemotePlanner =
 		channelId: string;
 		/** A background job's session: the client may offer only Chopin's tools and ask nothing. */
 		isolated: boolean;
+		/** What the session is, for the log (`RemoteSessionKind`). */
+		kind?: RemoteSessionKind;
 		/** Decisions for one client input request; absent for an isolated session. */
 		humanInput?: (report: (status: HumanInputStatus) => void) => HumanInput;
 		/**
