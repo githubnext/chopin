@@ -215,7 +215,8 @@ export class PlannerImage {
 		}
 		if (detached?.document !== this.document) return false;
 		if (!lstatSync(this.image, { throwIfNoEntry: false })) return true;
-		if (fileIdentity(this.image) !== detached.image) return false;
+		let given = detached.image;
+		if (typeof given !== "string" || !given || fileIdentity(this.image) !== given) return false;
 		rmSync(this.image, { force: true });
 		return !lstatSync(this.image, { throwIfNoEntry: false });
 	}
