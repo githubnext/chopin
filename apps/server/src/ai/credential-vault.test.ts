@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import { keyVaultKeyId } from "../azure/key-vault";
 import { testLease } from "../storage/contract-support";
@@ -7,6 +7,8 @@ import { MemoryStorage } from "../storage/memory/adapter";
 import { AiCredentials } from "./credentials";
 import { Sessions } from "../auth/session";
 import { storedMachineMay } from "../testing/machine-may";
+
+import { UNWRAPPED_KEPT } from "../auth/sealing";
 
 import type { CredentialVault } from "../auth/sealing";
 
@@ -176,4 +178,46 @@ test("a process waiting to take over asks Key Vault nothing for credentials seal
 	expect(await sessions.warm()).toEqual(["U_ana"]);
 	await ai.warm(["U_ana"]);
 	expect(asked).toBe(0);
+});
+
+test("a process taking over opens the sign-ins it warmed before others, so unwrapping those pushes none of them out", async () => {
+	let now = new Date("2026-11-19T12:00:00.000Z");
+	let storage = new MemoryStorage();
+	let { key } = heldKeys();
+	let unwraps = 0;
+	let unwrap = key.unwrap;
+	key.unwrap = async (algorithm, wrapped, keyId) => {
+		unwraps++;
+		return unwrap(algorithm, wrapped, keyId);
+	};
+	let persistence = {
+		key: new Uint8Array(32).fill(5),
+		origin: "https://chopin.test",
+		clientId: "app",
+		vault: { key, seal: "key-vault" as const },
+	};
+	let process = () => new Sessions(storage, true, () => now, { persistence });
+	await storage.users.put({ id: "U_ana", login: "ana", avatarUrl: "avatar", now });
+	// More sign-ins than a process keeps the keys of.
+	let writer = process();
+	for (let index = 0; index < UNWRAPPED_KEPT + 40; index++) {
+		now = new Date(now.getTime() + 1_000);
+		await writer.issue("U_ana", {
+			accessToken: `ghu_${index}`,
+			accessExpiresIn: 28_800,
+			refreshToken: `ghr_${index}`,
+			refreshExpiresIn: 15_897_600,
+		});
+	}
+	let next = process();
+	unwraps = 0;
+	// The warm-up's pauses between Key Vault calls are skipped here.
+	let paused = spyOn(Bun, "sleep").mockImplementation(async () => {});
+	await next.warm();
+	paused.mockRestore();
+	expect(unwraps).toBe(UNWRAPPED_KEPT);
+	// Taking over: only the 40 it couldn't keep are unwrapped.
+	unwraps = 0;
+	expect(await next.restoreSealed()).toBe(UNWRAPPED_KEPT + 40);
+	expect(unwraps).toBe(40);
 });

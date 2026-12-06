@@ -9,7 +9,7 @@ import {
 import { sameToken } from "../auth/machines";
 import { McpTokens } from "../experiments/mcp-token";
 import { signedOutSince } from "../auth/session";
-import { CredentialSealer } from "../auth/sealing";
+import { CredentialSealer, UNWRAPPED_KEPT, warmAll } from "../auth/sealing";
 import { SUPERSEDED, whileStill } from "../external-calls";
 import { StorageError } from "../storage/errors";
 import { WriterLeaseLost } from "../storage/errors";
@@ -592,9 +592,6 @@ type UnsavedTokens = { tokens: SubscriptionTokens; sealed: Uint8Array };
  * Copilot refuses a request sent with it, never asked before each launch; the token never leaves
  * the server.
  */
-/** How many people's AI credentials `warm` reads at a time. */
-const WARM_AT_ONCE = 8;
-
 export class AiCredentials {
 	readonly #storage: StorageAdapter;
 	/** What seals and opens AI accounts' keys and tokens. */
@@ -1582,28 +1579,20 @@ export class AiCredentials {
 	}
 
 	/**
-	 * Has Key Vault unwrap the data keys of `people`'s stored AI keys and sign-ins, a few at a time,
-	 * without opening any, as `Sessions.warm` does for their logins: a process about to take over
-	 * then opens them without waiting on Key Vault. Asks Key Vault nothing for one sealed with
-	 * SESSION_ENCRYPTION_KEY; one it can't unwrap now is opened, or refused, when it is used.
+	 * Has Key Vault unwrap the data keys of `people`'s stored AI keys and sign-ins, without opening
+	 * any (`warmAll`), as `Sessions.warm` does for their logins: a process about to take over then
+	 * asks Key Vault less. Reads people only until it has as many as are kept, and starts nothing
+	 * more once `stop` says so.
 	 */
-	async warm(people: Iterable<string>): Promise<void> {
-		let queue = [...people];
-		let next = async (): Promise<void> => {
-			let userId = queue.shift();
-			if (userId === undefined) return;
-			try {
-				for (let record of await this.#storage.aiCredentials.list(userId)) {
-					for (let sealed of [record.ciphertext, record.tokens]) {
-						if (sealed) await this.#sealer.warm(sealed);
-					}
-				}
-			} catch {
-				// Opened, or refused, when it is used.
+	async warm(people: Iterable<string>, stop?: () => boolean): Promise<void> {
+		let sealed: Uint8Array[] = [];
+		for (let userId of people) {
+			if (sealed.length >= UNWRAPPED_KEPT || stop?.()) break;
+			for (let record of await this.#storage.aiCredentials.list(userId).catch(() => [])) {
+				for (let value of [record.ciphertext, record.tokens]) if (value) sealed.push(value);
 			}
-			return next();
-		};
-		await Promise.all(Array.from({ length: Math.min(WARM_AT_ONCE, queue.length) }, next));
+		}
+		await warmAll(this.#sealer, sealed, stop);
 	}
 
 	/**

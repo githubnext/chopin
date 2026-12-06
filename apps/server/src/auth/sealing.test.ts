@@ -289,6 +289,34 @@ describe("stored credentials sealed under Key Vault", () => {
 		expect(await failure(opener.open("row-1", sealed))).toBeInstanceOf(CredentialKeyUnavailable);
 	});
 
+	it("unwrap a key again as a repeated warm-up finds it past half its time, and never a forged one", async () => {
+		let { key, state } = vault();
+		let sealed = await new CredentialSealer(SECRET, CONTEXT, { key, seal: "key-vault" }).seal(
+			"row-1",
+			{ secret: "one" },
+		);
+		let now = 1_000_000;
+		let standby = new CredentialSealer(SECRET, CONTEXT, { key, seal: "key-vault" }, () => now);
+		let unwraps = () => state.calls.filter(call => call.includes("unwrapkey")).length;
+		expect(await standby.warm(sealed)).toBe(true);
+		expect(await standby.warm(sealed)).toBe(false);
+		expect([unwraps(), standby.kept(sealed)]).toEqual([1, true]);
+		// The warm-up repeated half the key's time later unwraps it again, so it lasts past the first.
+		now += UNWRAPPED_FOR_MS / 2;
+		expect(await standby.warm(sealed)).toBe(true);
+		now += UNWRAPPED_FOR_MS / 2 + 1;
+		state.up = false;
+		expect(await standby.open("row-1", sealed)).toEqual({ secret: "one" });
+		expect(unwraps()).toBe(2);
+		// A credential sealed with SESSION_ENCRYPTION_KEY asks nothing; a forged one is refused first.
+		let local = await new CredentialSealer(SECRET, CONTEXT).seal("row-2", { secret: "two" });
+		expect(await standby.warm(local)).toBe(false);
+		let forged = new Uint8Array(sealed);
+		forged[forged.length - 1]! ^= 1;
+		expect(await failure(standby.warm(forged))).toBeInstanceOf(StorageError);
+		expect(unwraps()).toBe(2);
+	});
+
 	it("wipe each raw data key from memory once Key Vault has wrapped or unwrapped it", async () => {
 		let { key } = vault();
 		let raw: Uint8Array[] = [];
