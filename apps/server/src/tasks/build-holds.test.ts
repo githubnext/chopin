@@ -924,6 +924,23 @@ describe("an agent's build request that drafts at once", () => {
 		expect(w.notices).toEqual(["Build didn’t start: resolve accepted comments first."]);
 	});
 
+	test("isn't followed when its caller signs out while it starts, and how its build ended is still said", async () => {
+		let w = await world();
+		w.state.attached = true;
+		let start = w.deps.start;
+		w.deps.start = async input => {
+			w.state.logins.delete("login-1");
+			return start(input);
+		};
+		expect(await w.holds.startOrKeep(request(w), around(() => 4))).toEqual({
+			status: "drafting",
+			planRevision: 4,
+		});
+		expect(await w.holds.view(w.channelId)).toBeUndefined();
+		await w.draftEnds({ kind: "ended", reason: "resolve accepted comments first" });
+		expect(w.notices).toEqual(["Build didn’t start: resolve accepted comments first."]);
+	});
+
 	test("isn't followed for a caller signed out of Chopin, whose start goes on as it did", async () => {
 		let w = await world();
 		w.state.attached = true;

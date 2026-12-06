@@ -4966,7 +4966,16 @@ async function repositorySession(
 	bootstrapInPrompt = false,
 	/** The session of a turn the process before handed over, which this one takes back. */
 	adopt?: string,
+	/**
+	 * The stop of the turn opening it: a session that opens once its turn has stopped serves no one,
+	 * so it takes no one's payer and is ended instead of becoming the Planner's session.
+	 */
+	stop?: AbortSignal,
 ): Promise<{ session: PlannerSession; binding: ActiveOwnerBinding; bootstrap?: string }> {
+	/** Once its turn has stopped, an opening changes nothing of Chat's: the next turn's may be under way. */
+	let fence = () => {
+		if (stop?.aborted) throw new TurnStoppedWhileOpening();
+	};
 	let retained = context.chat.retained;
 	let reader = !!context.chat.reader;
 	let isolated = reader || !!context.chat.job;
@@ -4982,6 +4991,7 @@ async function repositorySession(
 			&& await initial.revalidate()
 			&& context.chat.retained === retained
 		) {
+			fence();
 			context.chat.agent = retained.session;
 			context.chat.owner = {
 				sessionId: retained.binding.ownerSessionId,
@@ -4999,6 +5009,7 @@ async function repositorySession(
 			&& await retained.binding.revalidate()
 			&& context.chat.retained === retained
 		) {
+			fence();
 			context.chat.agent = retained.session;
 			context.chat.owner = {
 				sessionId: retained.binding.ownerSessionId,
@@ -5007,14 +5018,17 @@ async function repositorySession(
 			};
 			return { session: retained.session, binding: retained.binding };
 		}
+		fence();
 		await retained.release();
 	}
+	fence();
 	let { ownership, owner, repository } = await resolveOwner(
 		context.auth,
 		context.repository,
 		context.room,
 		context.plannerNotAttached ? undefined : claimantSessionId,
 	);
+	fence();
 	if (context.ownerAvailable && context.chat.job?.kind !== "decision-followup") {
 		void context.ownerAvailable().catch(() => {});
 	}
@@ -5029,8 +5043,12 @@ async function repositorySession(
 	chat.openingOwner = openingOwner;
 	let binding: ActiveOwnerBinding | undefined;
 	let opened: PlannerSession | undefined;
+	/** Whether the session became the Planner's; until then it serves only a turn not stopped. */
+	let published = false;
+	let serving = () => published || !stop?.aborted;
 	try {
 		binding = await context.activeOwner?.();
+		fence();
 		if (
 			!binding || binding.ownerSessionId !== ownerSessionId
 			|| binding.ownerGeneration !== ownership.generation
@@ -5042,6 +5060,7 @@ async function repositorySession(
 				`${PLANNER_NAME}'s owner changed while opening. Try again.`,
 			);
 		}
+		fence();
 		await auth.storage.channels.updateAgentContext({
 			channelId: context.room,
 			ownerSessionId,
@@ -5051,6 +5070,7 @@ async function repositorySession(
 			status: "ready",
 			now: new Date(),
 		});
+		fence();
 		chat.referenceCache.clear();
 		// A reader's session has no tools and no history of its own, so it neither forks nor moves the
 		// Planner's session tree: its reply stays untracked, for the next Planner turn to be told.
@@ -5111,11 +5131,14 @@ async function repositorySession(
 			...(context.threadRoot !== undefined ? { thread: true as const } : {}),
 			...(adopt ? { adopt: { sessionId: adopt } } : {}),
 			// Read as each turn of the session starts: the session serves turns of several people.
-			payer: () => chat.payer,
+			payer: () => serving() ? chat.payer : undefined,
 			sent: () => chat.sent?.(),
-			...(context.config.harness === "copilot-sdk" ? { payerToken: () => chat.payerToken } : {}),
+			...(context.config.harness === "copilot-sdk"
+				? { payerToken: () => serving() ? chat.payerToken : undefined }
+				: {}),
 		});
 		if (!result.ok) {
+			fence();
 			if (binding.signal.aborted) {
 				throw new PlannerOwnerUnavailableError("Chopin's owner is unavailable");
 			}
@@ -5138,14 +5161,19 @@ async function repositorySession(
 				`${PLANNER_NAME}'s session changed while opening. Try again.`,
 			);
 		}
+		// Its turn stopped while it opened: nothing has changed for the document, so its context
+		// stays as it was, and the session ends below without ever being the Planner's.
+		fence();
 		chat.agent = opened;
 		chat.owner = openingOwner;
+		published = true;
 		if (!isolated) consumeBootstrapBackscroll(chat);
 		else chat.bootstrapEntries = undefined;
 		return { session: opened, binding, ...(bootstrap ? { bootstrap } : {}) };
 	} catch (err) {
 		await opened?.destroy();
 		binding?.release();
+		if (err instanceof TurnStoppedWhileOpening) throw err;
 		chat.bootstrapEntries = undefined;
 		await auth.storage.channels.updateAgentContext({
 			channelId: context.room,
@@ -5584,6 +5612,7 @@ async function run(
 			!!member?.retry,
 			!jobTurn && command === undefined,
 			adopted?.handed.sessionId,
+			turnController.signal,
 		);
 		// A session that opens only after the turn gave up on it is nobody's: it is ended, never left
 		// open beside the next turn's.
@@ -5934,14 +5963,14 @@ async function run(
 					: opened?.session.destroy();
 				// A session the turn gave up on may not answer its end either: it is ended without waiting,
 				// and said in the log once its end has waited `END_WARN_MS`, so none runs on unseen.
-				if (giveUp.done) {
+				if (giveUp.done && ending) {
 					let unended = setTimeout(() =>
 						console.warn(
 							`[chat] a session of document ${room} that stopped answering hasn't ended after `
 								+ `${END_WARN_MS / 1000} s`,
 						), END_WARN_MS);
 					unended.unref?.();
-					void ending?.catch(err =>
+					void ending.catch(err =>
 						console.error("[chat] could not end a session that stopped answering:", err)
 					).finally(() => clearTimeout(unended));
 				} else await ending;
@@ -6497,6 +6526,13 @@ async function startNext(
 	// A pre-start availability deferral must wait for a real owner or queue change.
 	if (context.ownerAvailable && !chat.closed && ended.outcome?.status !== "deferred") {
 		void context.ownerAvailable().catch(() => {});
+	}
+}
+
+/** A turn stopped while its session opened: the session was ended, never the Planner's. */
+class TurnStoppedWhileOpening extends Error {
+	constructor() {
+		super("The turn was stopped while its session opened.");
 	}
 }
 
