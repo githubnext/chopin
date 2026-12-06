@@ -3145,7 +3145,9 @@ export type Placed =
  * instruction, one that interrupts too, waits in line there, saved, for the next process to start,
  * since an MCP caller doesn't ask again. An automatic follow-up, which needs a turn now, is answered
  * `planner-restarting` instead when any other process would start it now, for its route to keep for
- * the next process; otherwise it is refused as it would be anywhere.
+ * the next process; otherwise it is refused as it would be anywhere. A turn reserved before the
+ * process began stopping still starts once its entry is saved: the Chat is busy from the
+ * reservation, and the stopping process waits for it as for any turn running.
  */
 export async function invoke(
 	context: Room,
