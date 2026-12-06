@@ -230,7 +230,7 @@ Follow [Run locally](#run-locally) to install prerequisites, configure `.env`, a
 
 ```bash
 bun test                 # unit and in-memory adapter tests
-bun run test:postgres    # PostgreSQL storage contract and lifecycle tests
+bun run test:postgres    # PostgreSQL storage contract, lifecycle and OAuth server tests
 bun run e2e              # browser and system integration suite
 bun run design:behavior  # Playwright design behavior and contrast suite
 bun run types            # TypeScript checks across the workspace
