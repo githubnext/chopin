@@ -663,6 +663,25 @@ describe("a remote turn whose hold cannot be written", () => {
 });
 
 describe("a remote turn taken back", () => {
+	it("leaves no run in flight once it ends, as any turn does", async () => {
+		let d = await deploy();
+		await cut(d);
+		let next = await takeOver(d);
+		await next.browserReturns();
+		let back = await resume(d, next);
+		await back.next("resumed");
+		await result(back, "call-edit");
+		await result(back, "call-read");
+		let client = frames(back, d.session, d.turn, 5);
+		client.text("t1", " more.");
+		client.finish();
+		client.end();
+		await next.adopted;
+		await until(() => !next.context.chat.busy);
+		// What waits for the Planner to go quiet, as a Decision's answer does, waits on no run that ended.
+		await until(() => next.context.chat.running === undefined);
+	});
+
 	it("fails rather than run a host call again when a frame names one the turn already made", async () => {
 		let d = await deploy();
 		await cut(d);
