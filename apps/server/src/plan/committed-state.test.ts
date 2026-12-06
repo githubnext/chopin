@@ -51,19 +51,20 @@ async function typing() {
 		}
 		return Y.mergeUpdates(updates);
 	};
-	let send = async (change: () => void) => {
-		let update = await edit(change);
+	/** Sends `update` to `target` as a batch from the browser and waits until it is committed or refused. */
+	let deliver = async (target: Service.Plan, update: Uint8Array) => {
 		count++;
-		Service.submit(plan, ws, {
+		Service.submit(target, ws, {
 			kind: "plan:update",
 			ts: 0,
 			rid: `request-${count}`,
 			id: `update-${count}`,
-			epoch: plan.document.epoch,
+			epoch: target.document.epoch,
 			update: Buffer.from(update).toString("base64"),
 		});
-		await Service.drain(plan);
+		await Service.drain(target);
 	};
+	let send = async (change: () => void) => deliver(plan, await edit(change));
 	let type = (text: string) =>
 		send(() => {
 			$getRoot().append($createParagraphNode().append($createTextNode(text)));
@@ -77,7 +78,7 @@ async function typing() {
 		);
 		await Room.settle();
 	};
-	return { ...context, peer, ws, edit, send, type, catchUp };
+	return { ...context, peer, edit, deliver, send, type, catchUp };
 }
 
 describe("the committed state of a document", () => {
@@ -204,19 +205,8 @@ describe("the committed state of a document", () => {
 	}, 20_000);
 
 	it("checkpoints an edit still waiting for an earlier one it builds on", async () => {
-		let { plan, ws, edit, backend, server, channel } = await typing();
+		let { plan, edit, deliver, backend, server, channel } = await typing();
 		let reopened: Service.Plan | undefined;
-		let deliver = async (target: Service.Plan, update: Uint8Array, id: string) => {
-			Service.submit(target, ws, {
-				kind: "plan:update",
-				ts: 0,
-				rid: `request-${id}`,
-				id,
-				epoch: target.document.epoch,
-				update: Buffer.from(update).toString("base64"),
-			});
-			await Service.drain(target);
-		};
 		try {
 			let first = await edit(() => {
 				$getRoot().append($createParagraphNode().append($createTextNode("one")));
@@ -225,14 +215,67 @@ describe("the committed state of a document", () => {
 				$getRoot().append($createParagraphNode().append($createTextNode("two")));
 			});
 			// The second arrives first: it waits in the document for the first, which it builds on.
-			await deliver(plan, second, "second");
+			await deliver(plan, second);
 			await Service.settle(plan);
 			await Service.close(plan);
 			reopened = await Service.open(channel.id, backend, server);
-			await deliver(reopened, first, "first");
+			await deliver(reopened, first);
 			expect(Service.source(reopened)).toBe("# Release\n\nFirst paragraph.\n\none\n\ntwo\n");
 		} finally {
 			await Service.close(reopened ?? plan);
+		}
+	}, 20_000);
+
+	it("opens every acknowledged edit after a crash between checkpoints", async () => {
+		let { plan, type, send, edit, deliver, storage, channel, now, backend, server } =
+			await typing();
+		let next: Service.Plan | undefined;
+		let append = (text: string) => () => {
+			$getRoot().append($createParagraphNode().append($createTextNode(text)));
+		};
+		try {
+			await type("one");
+			await type("two");
+			await Service.settle(plan);
+			// After a checkpoint: edits, a deletion, and an edit that waits for an earlier one it builds
+			// on, all folded into the next checkpoint.
+			await type("three");
+			await send(() => {
+				$getRoot().getChildren().find(node => node.getTextContent() === "one")!.remove();
+			});
+			let five = await edit(append("five"));
+			let six = await edit(append("six"));
+			await deliver(plan, six);
+			await Service.settle(plan);
+			// After that one, journaled only: another browser's edit. This browser's later edits wait
+			// for "five" too, as Yjs takes each browser's changes in the order it made them.
+			let other = await Room.restore(
+				plan.document.epoch,
+				Y.encodeStateAsUpdate(plan.document.doc),
+				Service.source(plan),
+				[],
+			);
+			let updates: Uint8Array[] = [];
+			other.doc.on("update", (update: Uint8Array) => updates.push(update));
+			other.editor.update(() => {
+				let two = $getRoot().getChildren().find(node => node.getTextContent() === "two")!;
+				(two as ElementNode).getFirstChild<TextNode>()!.setTextContent("two, edited");
+			}, { discrete: true });
+			await Room.settle();
+			other.doc.destroy();
+			await deliver(plan, Y.mergeUpdates(updates));
+			let acknowledged = Service.source(plan);
+			expect(acknowledged).toBe("# Release\n\nFirst paragraph.\n\ntwo, edited\n\nthree\n");
+			expect((await storage.collaboration.load(channel.id, now))!.updates).toHaveLength(1);
+			// Killed: nothing of its shutdown runs, and the next process opens what storage holds.
+			next = await Service.open(channel.id, backend, server);
+			expect(Service.source(next)).toBe(acknowledged);
+			await deliver(next, five);
+			expect(Service.source(next)).toBe(
+				"# Release\n\nFirst paragraph.\n\ntwo, edited\n\nthree\n\nfive\n\nsix\n",
+			);
+		} finally {
+			if (next) await Service.close(next);
 		}
 	}, 20_000);
 
