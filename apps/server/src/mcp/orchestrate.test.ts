@@ -228,21 +228,37 @@ describe("MCP orchestrate tool end-to-end", () => {
 
 		let invocations: PlannerInvocation[] = [];
 		let plannerAnswers: Array<{ channelId: string; id: string; generation: number }> = [];
-		let mcp = handler(
-			hosted(auth, { lease: () => opened.lease }, {
-				invokePlanner: async input => {
-					invocations.push(input);
-					return undefined;
-				},
-				onPlannerAnswer: (channelId, id, generation) => {
-					plannerAnswers.push({ channelId, id, generation });
-				},
-				startBuild: input => starter.startPlanBuild(input),
-			}),
-		);
+		let adapter = hosted(auth, { lease: () => opened.lease }, {
+			invokePlanner: async input => {
+				invocations.push(input);
+				return undefined;
+			},
+			onPlannerAnswer: (channelId, id, generation) => {
+				plannerAnswers.push({ channelId, id, generation });
+			},
+			startBuild: input => starter.startPlanBuild(input),
+		});
+		let mcp = handler(adapter);
+		// A Planner's call made in no live turn of its session: made as nobody, with its launch's reach.
+		let nobody = handler({
+			...adapter,
+			caller: async request => {
+				let caller = await adapter.caller(request);
+				return caller && {
+					...caller,
+					launch: {
+						unpaid: true,
+						repository: (owner: string, name: string) =>
+							github.repository(caller.oauthToken, owner, name),
+						allows: () => true,
+						hasCommit: async () => false,
+					} as never,
+				};
+			},
+		});
 
-		let call = async (args: Record<string, unknown>, token = "alice") => {
-			let res = await mcp(
+		let call = async (args: Record<string, unknown>, token = "alice", through = mcp) => {
+			let res = await through(
 				new Request("https://chopin.test/mcp", {
 					method: "POST",
 					headers: {
@@ -375,6 +391,25 @@ describe("MCP orchestrate tool end-to-end", () => {
 		expect(edit.source(opened.plan)).toContain("Billing");
 		expect(edit.source(opened.plan)).not.toContain("Unrelated");
 		expect(edit.source(opened.plan)).not.toContain("Grandchild");
+
+		// A document created from it since leaves the table behind. Listing as nobody leaves the table as
+		// it was; listing as a person refreshes it.
+		await storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: source.repositoryId,
+			repositoryOwner: source.repositoryOwner,
+			repositoryName: source.repositoryName,
+			title: "Payments",
+			createdBy: "U_alice",
+			createdFrom: source.id,
+			now: NOW,
+		});
+		let tabled = edit.source(opened.plan);
+		let quietly = await call({ id: source.id, operation: "list" }, "alice", nobody);
+		expect(quietly.result?.isError).toBeUndefined();
+		expect(edit.source(opened.plan)).toBe(tabled);
+		expect((await call({ id: source.id, operation: "list" })).result?.isError).toBeUndefined();
+		expect(edit.source(opened.plan)).toContain("Payments");
 
 		// 3. decisions across created documents (read-only allowed even for pull-only caller!)
 		github.push = false;

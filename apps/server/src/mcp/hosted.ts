@@ -1443,7 +1443,9 @@ export function hosted(
 							};
 						}
 						let writeMcpIndex: IndexWriter = async (documents, create) => {
-							if (!canWrite) return { state: "absent" };
+							// Refreshing the source's index table edits it: a call made as nobody (a
+							// Planner's in no live turn) only reads, so `list` leaves the table as it is.
+							if (!canWrite || caller.launch?.unpaid) return { state: "absent" };
 							return serializeDocument(source.id, () =>
 								withOpenedPlan(source.id, async plan => {
 									let room: DocumentRoom = {
