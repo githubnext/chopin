@@ -3547,6 +3547,39 @@ describe("the pool", () => {
 		});
 	}
 
+	it("resumes nothing whose signing machine was revoked as the recipient's standing was read the last time", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(7)),
+		});
+		let { first, second, send, storage } = world;
+		await savePoolImage(world, store.objects);
+		await second.poll([]);
+		await withMemory(world);
+		let standing = storage.plannerCredentials.standing.bind(storage.plannerCredentials);
+		let reads = 0;
+		storage.plannerCredentials.standing = async (...args) => {
+			// The last read, after every key operation: the signer is revoked as it starts. The signer's standing is
+			// read with the recipient's, so the revocation counts.
+			if (++reads === 2) {
+				expect(
+					(await send(`/api/pool/machines/${first.id}/revoke`, { login: "member", body: {} }))
+						.status,
+				).toBe(200);
+			}
+			return standing(...args);
+		};
+		let answer = await (await send("/api/connector/snapshot-store", {
+			bearer: second.token,
+			headers: CONNECTOR,
+			body: { planner: await second.credential(), runner: MEMORY_RUNNER },
+		})).json();
+		expect(reads).toBe(2);
+		expect(answer.memory).toMatchObject({ resume: "disk", reason: { code: "quarantined" } });
+	});
+
 	it("resumes nothing whose signing machine was revoked while the waking runner's write key was issued", async () => {
 		let store = fakeSnapshotStore();
 		let local = localWrapper(new Uint8Array(32).fill(7));

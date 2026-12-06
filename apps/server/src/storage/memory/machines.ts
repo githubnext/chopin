@@ -345,6 +345,11 @@ export class MemoryMachineStore implements MachineStore {
 		let found = this.#machines.get(id);
 		return !!found && !found.revokedAt && (!tokenHash || hex(found.tokenHash) === hex(tokenHash));
 	}
+	/** Whether machine `id` is there and the saved files it signed are still trusted. */
+	signerStands(id: string) {
+		let found = this.#machines.get(id);
+		return !!found && !found.snapshotSignerRevokedAt;
+	}
 	runnerHolds(machineId: string, documentId: string, tokenHash: string) {
 		let machine = this.#machines.get(machineId);
 		return machine?.owner.kind === "pool" && machine.lease?.document === documentId
@@ -954,13 +959,16 @@ export class MemoryMachineStore implements MachineStore {
 		this.assertLease(lease);
 		let erased = 0;
 		for (let [document, kept] of this.#keys) {
-			// Only the current chain's head, while its image can resume: a reset leaves the old chain's image for no
-			// wake, and an image that doesn't reseed or whose signer was revoked never resumes.
+			// Only the current chain's head, while some runner could resume its image (as `memoryResume` decides):
+			// a reset leaves the old chain's image for no wake, and one that doesn't reseed, was saved without a
+			// known CPU, or whose signer was revoked never resumes.
 			let state = this.#snapshotState.get(document);
 			let current = state?.chain === this.documentOf(document)?.chain ? state?.head : undefined;
-			let signer = current && this.#machines.get(current.signerMachineId);
-			let head = current?.memory?.reseeds && signer && !signer.snapshotSignerRevokedAt
-				? current.memory.keyVersion
+			let memory = current?.memory;
+			let head = memory?.reseeds && memory.compatibility.cpuModel !== null
+					&& memory.compatibility.cpuFeatures !== null
+					&& this.signerStands(current!.signerMachineId)
+				? memory.keyVersion
 				: undefined;
 			let keep = kept.filter(key => {
 				if (key.purpose !== "memory" || key.version === head) return true;

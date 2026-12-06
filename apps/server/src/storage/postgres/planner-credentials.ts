@@ -109,9 +109,9 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 			return row && credential(row);
 		});
 	}
-	standing(digest: Uint8Array, tokenHash: Uint8Array, now: Date) {
+	standing(digest: Uint8Array, tokenHash: Uint8Array, now: Date, signer?: string) {
 		return this.run("read a Planner credential and what it rests on", async () => {
-			// One statement, so the credential, its machine's token and its document are read at one
+			// One statement, so the credential, its machine's token, its document and the signer are read at one
 			// moment.
 			let [row] = await this.sql<
 				(CredentialRow & {
@@ -119,6 +119,7 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 					documentFound: boolean;
 					archivedAt: Date | string | null;
 					plannerResetAt: Date | string | null;
+					signerStands: boolean;
 				})[]
 			>`
 				SELECT pc.*,
@@ -126,6 +127,10 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 						SELECT 1 FROM machines m
 						WHERE m.id = pc."machineId" AND m.token_hash = ${tokenHash} AND m.revoked_at IS NULL
 					) AS "machineHolds",
+					EXISTS (
+						SELECT 1 FROM machines s
+						WHERE s.id = ${signer ?? null}::text AND s.snapshot_signer_revoked_at IS NULL
+					) AS "signerStands",
 					c.id IS NOT NULL AS "documentFound",
 					c.archived_at AS "archivedAt",
 					c.planner_reset_at AS "plannerResetAt"
@@ -139,6 +144,7 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 			let standing: PlannerCredentialStanding = {
 				credential: credential(row),
 				machineHolds: row.machineHolds,
+				...(signer === undefined ? {} : { signerStands: row.signerStands }),
 			};
 			if (row.documentFound) {
 				standing.document = {

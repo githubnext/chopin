@@ -767,6 +767,71 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 			}
 		});
 
+		it("keeps no key of a head's image saved without a known CPU, which no runner matches", async () => {
+			for (let unknown of [{ cpuModel: null }, { cpuFeatures: null }]) {
+				let storage = await openedStorage(factory);
+				try {
+					let { channelId, lease, base, runner } = await wokenDocument(storage);
+					expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+					expect(
+						await storage.machines.issueMemoryWriteKey(lease, {
+							document: channelId,
+							purpose: "memory",
+							version: 1,
+							wrapperId: "local:test",
+							wrapped: new Uint8Array(48).fill(1),
+						}, runner.machine.id),
+					).toBe("issued");
+					let image = (
+						compatibility: Partial<SnapshotMemory["compatibility"]>,
+					): SnapshotMemory => ({
+						memory: { digest: "6".repeat(64), bytes: 1 << 30 },
+						state: { digest: "7".repeat(64), bytes: 1 << 20 },
+						config: { digest: "8".repeat(64) },
+						document: channelId,
+						terminal: true,
+						compatibility: {
+							cpuModel: "genoa-turin-1",
+							cpuFeatures: "a".repeat(64),
+							vmm: "b".repeat(64),
+							snapshotFormat: 1,
+							firmware: "c".repeat(64),
+							toolsDisk: null,
+							devices: "f".repeat(64),
+							memoryBytes: 1 << 30,
+							...compatibility,
+						},
+						reseeds: true,
+						authority: { requester: "U_1", repositoryId: "R_1", credentialSet: "planner-v1" },
+						keyVersion: 1,
+					});
+					expect(
+						await storage.machines.editSnapshots(
+							lease,
+							channelId,
+							runner.machine.id,
+							({ state }) => ({
+								result: true,
+								state: {
+									...state!,
+									head: { ...state!.head!, generation: 2, memory: image(unknown) },
+								},
+							}),
+						),
+					).toBe(true);
+					expect(await storage.machines.spend(lease, runner.machine.id, new Date())).toBe(true);
+					await storage.machines.eraseUnresumableMemoryKeys(lease);
+					expect(
+						(await storage.machines.snapshotKeysToRewrap("none", 1_000))
+							.filter(found => found.document === channelId && found.purpose === "memory"),
+						JSON.stringify(unknown),
+					).toEqual([]);
+				} finally {
+					await storage.close();
+				}
+			}
+		});
+
 		it("keeps no key of a head's image whose signer was revoked", async () => {
 			let storage = await openedStorage(factory);
 			try {

@@ -1821,11 +1821,14 @@ export class PostgresMachineStore implements MachineStore {
 							JOIN channels c ON c.id = s.document
 							WHERE s.document = k.document
 								AND (s.state -> 'head' -> 'memory' ->> 'keyVersion')::int = k.version
-								-- Only the current chain's head, while its image can resume: a reset leaves the old chain's
-								-- image for no wake, and an image that doesn't reseed or whose signer was revoked never resumes.
+								-- Only the current chain's head, while some runner could resume its image (as memoryResume
+								-- decides): a reset leaves the old chain's image for no wake, and one that doesn't reseed, was
+								-- saved without a known CPU, or whose signer was revoked never resumes.
 								AND s.state ->> 'chain' = 'planner-'
 									|| COALESCE(floor(extract(epoch FROM c.planner_reset_at) * 1000)::bigint, 0)
 								AND (s.state -> 'head' -> 'memory' ->> 'reseeds')::boolean
+								AND s.state -> 'head' -> 'memory' -> 'compatibility' ->> 'cpuModel' IS NOT NULL
+								AND s.state -> 'head' -> 'memory' -> 'compatibility' ->> 'cpuFeatures' IS NOT NULL
 								AND EXISTS (
 									SELECT 1 FROM machines signer
 									WHERE signer.id = s.state -> 'head' ->> 'signerMachineId'

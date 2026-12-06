@@ -6278,13 +6278,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (now.channel.id !== channel.id) {
 			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
 		}
-		// In one read: the machine's token, the Planner's credential, and its document's archive and reset. Read
-		// before the wake's write, and again after its last key operation.
-		let standingHolds = async () => {
+		// In one read: the machine's token, the Planner's credential, and its document's archive and reset, with
+		// whether `signer`'s signature still stands. Read before the wake's write, and again after its last key
+		// operation.
+		let standingHolds = async (signer?: string) => {
 			let standing = await auth.storage.plannerCredentials.standing(
 				credentialDigest(planner),
 				machine.tokenHash,
 				new Date(),
+				signer,
 			);
 			if (standing && !standing.machineHolds) fail("machine-revoked");
 			if (
@@ -6301,6 +6303,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (`planner-${standing.document.plannerResetAt?.getTime() ?? 0}` !== selected.chain) {
 				fail("credential-invalid", "This document's Planner was reset; ask again.");
 			}
+			return standing.signerStands;
 		};
 		await standingHolds();
 		// When the Planner's credential ends, as storage's clock read it with the wake's locks held, on
@@ -6398,16 +6401,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// image consumed whose key can't be handed out, or that a later check refuses, stays consumed: the next wake
 		// boots the disk, never the image again.
 		let memory = await memoryKey(channel.id, wake.memory);
-		// After the last key operation, in one wait, the recipient's standing and the image's signer, read again:
-		// nothing is awaited between them and the answer. An operator who revoked the signer since the wake's write
+		// After the last key operation, the recipient's standing and the image's signer, read again in one step:
+		// nothing is awaited between it and the answer. An operator who revoked the signer since the wake's write
 		// keeps its image from being resumed.
-		let [, signer] = await Promise.all([
-			standingHolds(),
-			wake.memory?.resume === "memory"
-				? auth.storage.machines.get(wake.memory.signer).catch(() => undefined)
-				: undefined,
-		]);
-		if (memory?.resume === "memory" && (!signer || signer.snapshotSignerRevokedAt)) {
+		let signerStands = await standingHolds(
+			wake.memory?.resume === "memory" ? wake.memory.signer : undefined,
+		);
+		if (memory?.resume === "memory" && !signerStands) {
 			memory = { resume: "disk", reason: { code: "quarantined" } };
 		}
 		// A runner this server found gone or let go of meanwhile gives nothing more: its state here is

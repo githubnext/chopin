@@ -649,9 +649,9 @@ export interface MachineStore {
 	): Promise<{ version: number; key?: StoredSnapshotKey } | undefined>;
 	/**
 	 * Delete, under `lease`, every memory key version no wake could still use: one that is neither the key of the
-	 * memory image its document's current chain's head was saved with, while that image can still resume (it
-	 * reseeds, and its signer isn't revoked), nor issued to a runner still leased (unspent, unrevoked), which may
-	 * yet save its image under it. Resolves with how many were deleted. Their images can't be read again.
+	 * memory image its document's current chain's head was saved with, while some runner could still resume that
+	 * image (it reseeds, it was saved with a known CPU model and features, and its signer isn't revoked), nor
+	 * issued to a runner still leased (unspent, unrevoked), which may yet save its image under it. Resolves with how many were deleted. Their images can't be read again.
 	 */
 	eraseUnresumableMemoryKeys(lease: Lease): Promise<number>;
 	/** Up to `limit` data keys wrapped under any wrapping key but `wrapperId`. */
@@ -1175,6 +1175,8 @@ export type PlannerCredentialStanding = {
 	/** Its machine is live and its token is the one asked about. */
 	machineHolds: boolean;
 	document?: { archivedAt?: Date; plannerResetAt?: Date };
+	/** With a `signer` asked about: that machine is there, and the saved files it signed are still trusted. */
+	signerStands?: boolean;
 };
 
 /**
@@ -1201,9 +1203,10 @@ export interface PlannerCredentialStore {
 	 * it rests on: whether its machine is live with the token `tokenHash`, and its document's archive
 	 * time and last Planner reset (`document` undefined once the document is gone). For handing out
 	 * something that can't be taken back on facts read together. It leaves out a credential as `find`
-	 * does once its requester was signed out everywhere since it was handed out.
+	 * does once its requester was signed out everywhere since it was handed out. With `signer`, whether that
+	 * machine's signature on saved files still stands is read in the same step.
 	 */
-	standing(digest: Uint8Array, tokenHash: Uint8Array, now: Date): Promise<
+	standing(digest: Uint8Array, tokenHash: Uint8Array, now: Date, signer?: string): Promise<
 		PlannerCredentialStanding | undefined
 	>;
 	/** One machine's credentials for one document that have not expired at `now`. */
