@@ -526,3 +526,30 @@ test("actions that end while the write they asked in is held hand their instruct
 		await Service.close(room.plan);
 	}
 });
+
+test("an action that ends after the write it asked in has finished hands its instructions on at once", async () => {
+	let room = await openPlan("# Notes\n");
+	try {
+		let looked = 0;
+		let queue = new PendingSystemInstructions({
+			store: room.storage.systemInstructions,
+			lease: () => room.lease,
+			now: () => new Date(10_000),
+			available: async () => {
+				looked++;
+				return false;
+			},
+			deliver: async () => "done",
+		});
+		let id = room.channel.id;
+		await queue.during(async requested => {
+			requested(id, new Date(10_001));
+			// The action goes on well after its write is done.
+			await Bun.sleep(50);
+		});
+		await Bun.sleep(20);
+		expect(looked).toBe(1);
+	} finally {
+		await Service.close(room.plan);
+	}
+});
