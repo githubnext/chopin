@@ -1359,9 +1359,24 @@ describe("a restored Planner whose branch moved on", () => {
 
 	test("with no head to move to, still clears its folder, and reads no git directory", () => {
 		let spec = vmSpec(
-			{ ...launch, repository: undefined, cwd, fastForward: { folder } },
+			{
+				...launch,
+				// A launch's own variables never say what the guest does first.
+				env: {
+					CHOPIN_GUEST_HEAD: head,
+					CHOPIN_GUEST_SOURCE: "/home/mona/src/app/.git",
+					chopin_guest_staging: "elsewhere",
+					CHOPIN_GUEST_REPOSITORY: "/work/app",
+				},
+				repository: undefined,
+				cwd,
+				fastForward: { folder },
+			},
 			{ ...CONTEXT, snapshot },
 		);
+		expect(Object.keys(spec.environment).filter(name => /^chopin_guest_/i.test(name))).toEqual([
+			"CHOPIN_GUEST_STAGING",
+		]);
 		expect(spec.command.slice(0, 4)).toEqual(["/bin/sh", "-c", FAST_FORWARD, "chopin-launch"]);
 		expect(spec.environment.CHOPIN_GUEST_STAGING).toBe(folder);
 		expect(spec.environment.CHOPIN_GUEST_HEAD).toBeUndefined();
