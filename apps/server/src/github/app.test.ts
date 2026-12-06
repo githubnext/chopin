@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { generateKeyPairSync, verify } from "node:crypto";
 
 import { GitHubAppClient } from "./app";
@@ -559,4 +559,75 @@ describe("the GitHub App acting as itself", () => {
 });
 
 describe("the GitHub App minting by repository ID", () => {
+});
+
+describe("the GitHub App asking which App it is", () => {
+	/** A client whose `GET /app` GitHub answers with `response`. */
+	let asking = (response: () => Response) =>
+		new GitHubAppClient(
+			{ id: "4242", key: fileAppKey(privateKey) },
+			{ fetch: async () => response(), api: "https://api.github.test", clock: () => NOW },
+		);
+
+	it("refuses an answer that names no App by a numeric ID", async () => {
+		for (
+			let answer of [
+				() => Response.json({ slug: "chopin" }),
+				() => Response.json({ id: "chopin" }),
+				() => Response.json(null),
+				() => new Response("not json"),
+			]
+		) {
+			let error = await asking(answer).app().then(() => undefined, (caught: unknown) => caught);
+			expect(error).toBeInstanceOf(GitHubError);
+			expect((error as GitHubError).message).toBe("GitHub returned an invalid App");
+		}
+		expect(await asking(() => Response.json({ id: 4242 })).app()).toEqual({ id: "4242" });
+	});
+
+	it("takes a 403 or a 429 that says to wait for GitHub's rate limit, and no other status", async () => {
+		let rateLimited = async (status: number, headers: Record<string, string>) => {
+			let error = await asking(() => new Response(null, { status, headers })).app().then(
+				() => undefined,
+				(caught: unknown) => caught as GitHubError,
+			);
+			return error?.rateLimited;
+		};
+		expect(await rateLimited(429, { "retry-after": "30" })).toBe(true);
+		expect(await rateLimited(403, { "x-ratelimit-remaining": "0" })).toBe(true);
+		expect(await rateLimited(500, { "retry-after": "30" })).toBe(false);
+		expect(await rateLimited(403, {})).toBe(false);
+	});
+});
+
+describe("the GitHub App whose key can't sign", () => {
+	it("says why in the server's log, where it is given no log of its own", async () => {
+		let logged = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			let client = new GitHubAppClient({
+				id: "4242",
+				key: {
+					where: "key-vault",
+					signRs256: async () => {
+						throw new Error("Key Vault went away");
+					},
+				},
+			}, { clock: () => NOW });
+			await client.jwt().catch(() => {});
+			expect(logged.mock.calls).toEqual([
+				["chopin: could not sign the GitHub App's token - Key Vault went away"],
+			]);
+		} finally {
+			logged.mockRestore();
+		}
+	});
+});
+
+describe("a GitHub API error", () => {
+	it("is no rate limit, and has no cause, unless it is told so", () => {
+		let plain = new GitHubError("GitHub API rejected the request");
+		expect([plain.status, plain.rateLimited, "cause" in plain]).toEqual([502, false, false]);
+		let caused = new GitHubError("x", 403, { rateLimited: true, cause: "why" });
+		expect([caused.status, caused.rateLimited, caused.cause]).toEqual([403, true, "why"]);
+	});
 });

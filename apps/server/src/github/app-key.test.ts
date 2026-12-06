@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import {
 	constants,
 	createHash,
@@ -33,12 +33,17 @@ const SHA256_DIGEST_INFO = Buffer.from("3031300d060960864801650304020105000420",
 function vault() {
 	let { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 	let digests: Buffer[] = [];
+	let algorithms: string[] = [];
+	let identities: URL[] = [];
 	let fetch = async (input: string | URL | Request, init?: RequestInit) => {
 		let url = new URL(String(input));
 		if (url.hostname === "169.254.169.254") {
+			identities.push(url);
 			return Response.json({ access_token: "t", expires_on: "4102444800" });
 		}
-		let digest = Buffer.from(String(JSON.parse(String(init!.body)).value), "base64url");
+		let body = JSON.parse(String(init!.body));
+		algorithms.push(body.alg);
+		let digest = Buffer.from(String(body.value), "base64url");
 		digests.push(digest);
 		let signature = privateEncrypt(
 			{ key: privateKey, padding: constants.RSA_PKCS1_PADDING },
@@ -46,7 +51,7 @@ function vault() {
 		);
 		return Response.json({ kid: KEY, value: signature.toString("base64url") });
 	};
-	return { fetch, digests, publicKey };
+	return { fetch, digests, algorithms, identities, publicKey };
 }
 
 /** Every value reachable from `root`, objects and closures' bound values aside. */
@@ -60,7 +65,7 @@ function reachable(root: unknown, seen = new Set<unknown>()): unknown[] {
 
 describe("the GitHub App's key in Azure Key Vault", () => {
 	it("leaves no private key in the server: Key Vault signs only the digest of each JWT", async () => {
-		let { fetch, digests, publicKey } = vault();
+		let { fetch, digests, algorithms, publicKey } = vault();
 		let credentials = appCredentials({ GITHUB_APP_ID: "4242", GITHUB_APP_KEY_VAULT_KEY: KEY }, {
 			fetch,
 		})!;
@@ -75,7 +80,59 @@ describe("the GitHub App's key in Azure Key Vault", () => {
 		let input = Buffer.from(`${header}.${payload}`);
 		expect(verify("RSA-SHA256", input, publicKey, Buffer.from(signature!, "base64url"))).toBe(true);
 		expect(digests).toEqual([createHash("sha256").update(input).digest()]);
+		expect(algorithms).toEqual(["RS256"]);
 		expect(JSON.parse(Buffer.from(payload!, "base64url").toString()).iss).toBe("4242");
+	});
+
+	it("takes its settings with spaces around them, a blank one as unset, and its identity as AZURE_CLIENT_ID names it", async () => {
+		let { fetch, identities } = vault();
+		let credentials = appCredentials({
+			GITHUB_APP_ID: "4242",
+			GITHUB_APP_KEY_VAULT_KEY: `  ${KEY}  `,
+			AZURE_CLIENT_ID: "  client-1  ",
+		}, { fetch })!;
+		await credentials.key.signRs256(new Uint8Array([1]));
+		expect(identities.map(url => url.searchParams.get("client_id"))).toEqual(["client-1"]);
+		// A blank Key Vault setting is no setting: the key file is the only one set.
+		let { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+		let pem = privateKey.export({ type: "pkcs8", format: "pem" }) as string;
+		let file = appCredentials({
+			GITHUB_APP_ID: "4242",
+			GITHUB_APP_KEY_VAULT_KEY: "   ",
+			GITHUB_APP_PRIVATE_KEY: pem,
+		})!;
+		expect(file.key.where).toBe("file");
+		expect(() =>
+			appCredentials({ GITHUB_APP_ID: "1", GITHUB_APP_KEY_VAULT_KEY: "https://example.com/keys/k" })
+		)
+			.toThrow(
+				"GITHUB_APP_KEY_VAULT_KEY must be a Key Vault key identifier, such as https://<vault>.vault.azure.net/keys/<name>/<version>",
+			);
+	});
+
+	it("signs again after a failed signature that a newer one already took the place of, and not otherwise", async () => {
+		let signs: Array<PromiseWithResolvers<Uint8Array>> = [];
+		let key: AppKey = {
+			where: "key-vault",
+			signRs256: () => {
+				let signed = Promise.withResolvers<Uint8Array>();
+				signs.push(signed);
+				return signed.promise;
+			},
+		};
+		let now = Date.parse("2026-12-05T12:00:00Z");
+		let client = new GitHubAppClient({ id: "1", key }, { clock: () => now, log: () => {} });
+		let first = client.jwt();
+		// The first signature takes so long that the JWT it is for is due again: a second is asked for.
+		now += 9 * 60_000;
+		let second = client.jwt();
+		expect(signs).toHaveLength(2);
+		signs[0]!.reject(new Error("Key Vault went away"));
+		await first.catch(() => {});
+		signs[1]!.resolve(new Uint8Array(256));
+		let jwt = await second;
+		expect(await client.jwt()).toBe(jwt);
+		expect(signs).toHaveLength(2);
 	});
 
 	it("signs one JWT however many ask at once, and reuses it for minutes", async () => {
@@ -158,11 +215,35 @@ describe("the key check as the server starts", () => {
 	let github =
 		(status: number, id = 4242, headers: Record<string, string> = {}) =>
 		async (input: string | URL | Request) => {
+			expect(new URL(String(input)).origin).toBe("https://api.github.test");
 			expect(new URL(String(input)).pathname).toBe("/app");
 			return status === 200
 				? Response.json({ id, slug: "chopin" })
 				: new Response(null, { status, headers });
 		};
+
+	it("checks nothing when there is no App, or its key is a file", async () => {
+		await checkAppKey(undefined);
+		await checkAppKey({
+			id: "4242",
+			key: { where: "file", signRs256: async () => new Uint8Array() },
+		});
+	});
+
+	it("says in the server's log, where it is given none of its own, why the key can't be checked now", async () => {
+		let logged = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			await checkAppKey({
+				id: "4242",
+				key: keyFailing(new KeyVaultError("Azure Key Vault v is busy.", 503, true)),
+			});
+			expect(logged.mock.calls).toEqual([
+				["chopin: the GitHub App's key can't be checked now - Azure Key Vault v is busy."],
+			]);
+		} finally {
+			logged.mockRestore();
+		}
+	});
 
 	it("stops the start with the fix when Key Vault refuses the key or doesn't have it", async () => {
 		let refused = keyFailing(
@@ -172,21 +253,27 @@ describe("the key check as the server starts", () => {
 				false,
 			),
 		);
-		await expect(checkAppKey({ id: "4242", key: refused })).rejects.toThrow(
+		let stopped = await failure<Error>(checkAppKey({ id: "4242", key: refused }));
+		expect(stopped.message).toBe(
 			"GITHUB_APP_KEY_VAULT_KEY can't sign: Azure Key Vault v refused to sign with key k (HTTP 403). Give it sign.",
 		);
+		// What GitHub's client said is kept, with Key Vault's refusal under it.
+		expect(stopped.cause).toBeInstanceOf(GitHubError);
+		expect((stopped.cause as Error).cause).toBeInstanceOf(KeyVaultError);
 	});
 
 	it("stops the start when GitHub doesn't take the vault's key as this App's", async () => {
-		await expect(
+		let stopped = await failure<Error>(
 			checkAppKey({ id: "4242", key: signing }, {
 				fetch: github(401),
 				api: "https://api.github.test",
 			}),
-		).rejects.toThrow(
+		);
+		expect(stopped.message).toBe(
 			"GitHub doesn't take the key GITHUB_APP_KEY_VAULT_KEY names as GitHub App 4242's (HTTP 401). "
 				+ "Import one of that App's private keys into the vault, or check GITHUB_APP_ID.",
 		);
+		expect(stopped.cause).toBeInstanceOf(GitHubError);
 		await expect(
 			checkAppKey({ id: "4242", key: signing }, {
 				fetch: github(200, 77),
