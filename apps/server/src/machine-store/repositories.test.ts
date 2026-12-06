@@ -168,9 +168,9 @@ describe("repository database logins", () => {
 		let desktop = await paired("doc-1");
 		let moved = await stores.open(launch(desktop.id, "repo-a", slot));
 		// The laptop's ask was let in while the run was still there, and is served only now.
-		let late = stores.open({ ...stale, current: async () => false });
-		expect(late).rejects.toThrow("Chopin no longer runs this launch on this machine");
-		await late.catch(() => {});
+		await expect(stores.open({ ...stale, current: async () => false })).rejects.toThrow(
+			"Chopin no longer runs this launch on this machine",
+		);
 		expect(server.admits(moved.login, moved.password, repositoryStoreName("repo-a"), now())).toBe(
 			true,
 		);
@@ -189,8 +189,10 @@ describe("repository database logins", () => {
 		// desktop's login.
 		let checks = 0;
 		let late = { ...launch(laptop.id, "repo-a", slot), current: async () => checks++ === 0 };
-		expect(stores.open(late)).rejects.toThrow("Chopin no longer runs this launch on this machine");
-		await stores.open(late).catch(() => {});
+		await expect(stores.open(late)).rejects.toThrow(
+			"Chopin no longer runs this launch on this machine",
+		);
+		expect(checks).toBe(2);
 		expect(server.admits(moved.login, moved.password, repositoryStoreName("repo-a"), now())).toBe(
 			true,
 		);
@@ -205,13 +207,15 @@ describe("repository database logins", () => {
 		advance(10 * MINUTE);
 		// The run went to another machine, which hasn't asked yet; the laptop's ask comes late.
 		let stale = { ...launch(laptop.id, "repo-a", slot), current: async () => false };
-		expect(stores.open(stale)).rejects.toThrow("Chopin no longer runs this launch on this machine");
-		await stores.open(stale).catch(() => {});
+		await expect(stores.open(stale)).rejects.toThrow(
+			"Chopin no longer runs this launch on this machine",
+		);
 		expect((await storage.repositoryLogins.get(first.login))?.expiresAt).toEqual(before);
 		// Nor does one make a login where the slot has none.
 		let other = { kind: "run" as const, documentId: "doc-1", runId: "run-2" };
-		await stores.open({ ...launch(laptop.id, "repo-a", other), current: async () => false })
-			.catch(() => {});
+		await expect(
+			stores.open({ ...launch(laptop.id, "repo-a", other), current: async () => false }),
+		).rejects.toThrow("Chopin no longer runs this launch on this machine");
 		expect(await storage.repositoryLogins.bySlot(`run:run-2`)).toBeUndefined();
 		expect(server.admits(first.login, first.password, repositoryStoreName("repo-a"), now()))
 			.toBe(true);
@@ -225,13 +229,47 @@ describe("repository database logins", () => {
 		// The run is there as the ask starts, and gone by the time its login is made.
 		let checks = 0;
 		let moving = { ...launch(laptop.id, "repo-a", slot), current: async () => checks++ === 0 };
-		expect(stores.open(moving)).rejects.toThrow(
+		await expect(stores.open(moving)).rejects.toThrow(
 			"Chopin no longer runs this launch on this machine",
 		);
-		await stores.open(moving).catch(() => {});
+		expect(checks).toBe(2);
 		expect(await storage.repositoryLogins.bySlot(`run:run-1`)).toBeUndefined();
 		expect(server.admits(other.login, other.password, repositoryStoreName("repo-a"), now()))
 			.toBe(true);
+	});
+
+	test("leave a run's login alone when a refused ask finds it renewed after its own renewal", async () => {
+		let { storage, server, stores, paired, launch, now, lease } = await setup();
+		let laptop = await paired("doc-1");
+		let slot = { kind: "run" as const, documentId: "doc-1", runId: "run-1" };
+		let first = await stores.open(launch(laptop.id, "repo-a", slot));
+		// The run is there as the ask starts; by its last check another Chopin process has renewed
+		// the login after this ask did, and the run has left.
+		let checks = 0;
+		let moving = {
+			...launch(laptop.id, "repo-a", slot),
+			current: async () => {
+				if (checks++ === 0) return true;
+				let kept = (await storage.repositoryLogins.get(first.login))!;
+				expect(
+					await storage.repositoryLogins.put(
+						lease,
+						{ ...kept, revision: kept.revision + 1 },
+						kept.revision,
+					),
+				).toBe(true);
+				return false;
+			},
+		};
+		await expect(stores.open(moving)).rejects.toThrow(
+			"Chopin no longer runs this launch on this machine",
+		);
+		expect(checks).toBe(2);
+		expect(server.admits(first.login, first.password, repositoryStoreName("repo-a"), now()))
+			.toBe(true);
+		let again = await stores.open(launch(laptop.id, "repo-a", slot));
+		expect(again.login).toBe(first.login);
+		expect(again.password).toBe(first.password);
 	});
 
 	test("drop a login's role once its deadline passed, and give it back unchanged to its launch asking again", async () => {

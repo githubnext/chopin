@@ -831,11 +831,12 @@ if (!database) {
 				documents.set(input.id, document);
 				return input.id;
 			};
-			/** A run of a machine's document. */
+			/** A run of a machine's document, on that machine now, as the route checks. */
 			let run = (machineId: string, repositoryId: string, runId = crypto.randomUUID()) => ({
 				machineId,
 				repositoryId,
 				slot: { kind: "run" as const, documentId: documents.get(machineId)!, runId },
+				current: async () => true,
 			});
 			let repository = () => {
 				let id = crypto.randomUUID();
