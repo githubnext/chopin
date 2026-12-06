@@ -265,11 +265,11 @@ const MIGRATIONS = [{
 	id: "080_snapshot_pairing",
 	path: join(import.meta.dir, "migrations/080_snapshot_pairing.sql"),
 }, {
-	id: "087_document_refs",
-	path: join(import.meta.dir, "migrations/087_document_refs.sql"),
-}, {
 	id: "085_github_refusal_pending",
 	path: join(import.meta.dir, "migrations/085_github_refusal_pending.sql"),
+}, {
+	id: "087_document_refs",
+	path: join(import.meta.dir, "migrations/087_document_refs.sql"),
 }, {
 	id: "089_github_refusals_last",
 	path: join(import.meta.dir, "migrations/089_github_refusals_last.sql"),
