@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { documentSlug } from "../../channels/slug";
 import { storageContract } from "../contract";
-import { ResearchProjectionConflict } from "../model";
+import { ResearchProjectionConflict, StandingEnded } from "../model";
 import type { AiPlaceholder, JsonValue } from "../model";
 import { contractId, testLease, userAndChannel } from "../contract-support";
 import { signedOutSince } from "../../auth/session";
@@ -1667,6 +1667,60 @@ if (url) {
 			expect(read.at).toBeInstanceOf(Date);
 			expect(read.run).toBe(1);
 		} finally {
+			await storage.close();
+			await sql.close();
+		}
+	});
+
+	it("refuses a commit resting on a person's standing that waits on a sign-out everywhere of theirs being written, once that write commits", async () => {
+		let storage = new PostgresStorage(url);
+		let sql = new SQL(url);
+		let release = Promise.withResolvers<void>();
+		let locked = Promise.withResolvers<void>();
+		try {
+			await storage.migrate();
+			let { userId, channelId, lease } = await userAndChannel(storage);
+			// Signed out everywhere an hour ago, and finished.
+			let now = new Date();
+			let earlier = new Date(now.getTime() - 60 * 60_000);
+			let first = crypto.randomUUID();
+			await storage.sessions.deleteForUser(userId, earlier, lease, first);
+			expect(await storage.sessions.finishSignOutEverywhere(userId, first, earlier, lease)).toBe(
+				true,
+			);
+			// Another sign-out everywhere is being written, its transaction still open.
+			let writing = sql.begin(async transaction => {
+				await transaction`
+					UPDATE signed_out_everywhere
+					SET signed_out_at = '9999-12-31T00:00:00Z', pending_id = ${crypto.randomUUID()}::uuid
+					WHERE user_id = ${userId}
+				`;
+				locked.resolve();
+				await release.promise;
+			});
+			await locked.promise;
+			// A build asked for now, after the first sign-out: its commit waits for that write.
+			let committing = storage.collaboration.commit({
+				channelId,
+				lease,
+				expectedRevision: 0,
+				operationId: contractId("operation"),
+				epoch: "epoch-1",
+				sidecar: { builds: [{ id: contractId("build") }] },
+				events: [],
+				now,
+				standing: { userId, since: now },
+			});
+			let settled = false;
+			void committing.then(() => settled = true, () => settled = true);
+			await Bun.sleep(100);
+			expect(settled).toBe(false);
+			release.resolve();
+			await writing;
+			await expect(committing).rejects.toBeInstanceOf(StandingEnded);
+			expect((await storage.channels.get(channelId))?.revision).toBe(0);
+		} finally {
+			release.resolve();
 			await storage.close();
 			await sql.close();
 		}

@@ -20,6 +20,7 @@ import { announceImplementation } from "./notifications";
 import { planSourceFor, planSourceSchema } from "./plan-source";
 import { endedReason } from "./build-ending";
 import { drain, exclusive, persistExclusive, source } from "../plan/service";
+import { StandingEnded } from "../storage/model";
 import { broadcast } from "../wire";
 import type { Plan } from "../plan/service";
 import type { Lifecycle, LifecycleState, ProgressEvent } from "./lifecycle";
@@ -285,10 +286,11 @@ type BuildInput = {
 	requireBuildRequestedBy?: string;
 	/**
 	 * Whether the person it is for may still start it, asked inside the plan's lock just before
-	 * the build is recorded: false refuses `build-not-allowed`, unread `build-access-unchecked`. It is
-	 * asked again once the build is stored, still in the lock: false then takes the build back and
-	 * refuses it the same way, so a sign-out written between the read and the record is never missed.
-	 * Only a build kept for a sleeping Planner passes it, as it holds the lock while it reads.
+	 * the build is recorded: false refuses `build-not-allowed`, unread `build-access-unchecked`. With
+	 * it and a time it was asked for, the record's own commit also refuses it, storing nothing, once
+	 * its person was signed out everywhere since then (`CommitChannel.standing`), so a sign-out written
+	 * after the read is never missed. Only a build kept for its person passes it, as it holds the lock
+	 * while it reads.
 	 */
 	mayCommit?: () => Promise<boolean | undefined>;
 	/** Refuses `open-decisions` while any decision is open, read inside the lock with the record. */
@@ -399,19 +401,17 @@ export async function queueBuild(
 			plan.graph = result.value;
 			plan.builds = [...plan.builds, build];
 			try {
-				await persistExclusive(plan, true);
+				// A build kept for its person is recorded only in a commit that reads their sign-out
+				// everywhere itself: one written since they asked refuses it, and nothing is stored.
+				await persistExclusive(
+					plan,
+					true,
+					mayCommit && asked ? { userId: buildFields.user, since: asked } : undefined,
+				);
 			} catch (error) {
 				Object.assign(plan, previous);
+				if (error instanceof StandingEnded) throw new Error("build-not-allowed");
 				throw error;
-			}
-			// Read again once it is stored, before anything here or any machine sees it: a person who
-			// may no longer start it, as one signed out everywhere while it was written, takes it back.
-			if (mayCommit && await mayCommit() === false) {
-				Object.assign(plan, previous);
-				await persistExclusive(plan, true).catch(err =>
-					console.error("chopin: could not take back a build its person may no longer start -", err)
-				);
-				throw new Error("build-not-allowed");
 			}
 			plan.buildRequested = undefined;
 			announceImplementation(plan);

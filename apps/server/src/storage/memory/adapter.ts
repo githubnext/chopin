@@ -39,6 +39,7 @@ import {
 	fixedOsNeeds,
 	researchProjectionAllowed,
 	ResearchProjectionConflict,
+	StandingEnded,
 } from "../model";
 
 import { SIGN_OUT_PENDING } from "../sign-out-pending";
@@ -1774,6 +1775,15 @@ export class MemoryStorage implements StorageAdapter {
 			if (!researchProjectionAllowed(input.channelId, change, detail?.workspace, initial, job)) {
 				throw new ResearchProjectionConflict(change.id);
 			}
+		}
+		if (input.standing) {
+			// In the same synchronous turn as the commit, as PostgreSQL reads it in its transaction.
+			let { userId, since } = input.standing;
+			let at = this.#everywhere.get(userId);
+			if (
+				this.#everywherePending.has(userId)
+				|| at !== undefined && since.getTime() <= at.getTime()
+			) throw new StandingEnded(userId);
 		}
 		this.#assertLease(input.lease);
 		let found = this.#channels.get(input.channelId);

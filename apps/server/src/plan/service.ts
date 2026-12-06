@@ -73,7 +73,12 @@ import type { Titling } from "../channels/document-title";
 import type { Document } from "./room";
 import type { Block } from "./edit";
 import type { Brief, CreationOrigin } from "../mcp";
-import { researchProjectionAllowed, ResearchProjectionConflict } from "../storage/model";
+import {
+	type CommitStanding,
+	researchProjectionAllowed,
+	ResearchProjectionConflict,
+	StandingEnded,
+} from "../storage/model";
 import { StorageUnreachable } from "../storage/errors";
 import { finalizeTitleReceipt } from "../storage/title";
 import type {
@@ -1301,6 +1306,8 @@ async function commitHosted(
 	allowArchived = false,
 	researchProjections: ResearchProjectionChange[] = [],
 	notifyDocumentPersisted = true,
+	/** Whose standing the commit rests on (`CommitChannel.standing`). */
+	standing?: CommitStanding,
 ): Promise<void> {
 	let durable = plan.persistence;
 	if (
@@ -1336,6 +1343,7 @@ async function commitHosted(
 				now,
 				...(researchProjections.length > 0 ? { researchProjections } : {}),
 				...(allowArchived ? { allowArchived: true } : {}),
+				...(standing ? { standing } : {}),
 			});
 		});
 		let landed = landedEarlier(durable, result, retried);
@@ -1366,6 +1374,7 @@ async function commitHosted(
 					events: [],
 					now: stateNow,
 					...(allowArchived ? { allowArchived: true } : {}),
+					...(standing ? { standing } : {}),
 				}));
 			durable.revision = stateResult.revision;
 			durable.sequence = stateResult.sequence;
@@ -1421,7 +1430,10 @@ async function commitHosted(
 		}
 		scheduleCheckpoint(plan);
 	} catch (err) {
-		if (!(err instanceof ResearchProjectionConflict)) durable.fatal(err);
+		// Refused as asked, nothing written: the plan carries on.
+		if (!(err instanceof ResearchProjectionConflict) && !(err instanceof StandingEnded)) {
+			durable.fatal(err);
+		}
 		throw err;
 	}
 }
@@ -1764,13 +1776,24 @@ export function implementationActive(plan: Plan): boolean {
 }
 
 /** Sidecar-only commit for a caller already holding `exclusive`. */
-export function persistExclusive(plan: Plan, allowArchived = false): Promise<void> {
+/**
+ * Saves the plan's state. With `standing`, only while that person may still have asked for what it
+ * records: refused with `StandingEnded`, writing nothing, once they were signed out everywhere since.
+ */
+export function persistExclusive(
+	plan: Plan,
+	allowArchived = false,
+	standing?: CommitStanding,
+): Promise<void> {
 	return commitHosted(
 		plan,
 		undefined,
 		`state:${crypto.randomUUID()}`,
 		capture(plan),
 		allowArchived,
+		[],
+		true,
+		standing,
 	).then(() => {});
 }
 

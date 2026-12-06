@@ -60,6 +60,7 @@ import {
 	fixedOsNeeds,
 	researchProjectionAllowed,
 	ResearchProjectionConflict,
+	StandingEnded,
 } from "../model";
 
 import { SIGN_OUT_PENDING } from "../sign-out-pending";
@@ -2805,6 +2806,18 @@ export class PostgresStorage implements StorageAdapter {
 						job,
 					)
 				) throw new ResearchProjectionConflict(change.id);
+			}
+			if (input.standing) {
+				// Shared with any commit of the same person's, exclusive of a sign-out everywhere's write.
+				let [row] = await transaction<{ at: Timestamp; pending: boolean }[]>`
+					SELECT signed_out_at AS at, pending_id IS NOT NULL AS pending
+					FROM signed_out_everywhere WHERE user_id = ${input.standing.userId}
+					FOR SHARE
+				`;
+				if (
+					row && (row.pending
+						|| input.standing.since.getTime() <= new Date(row.at).getTime())
+				) throw new StandingEnded(input.standing.userId);
 			}
 			let sequence = integer(locked.nextSequence, "channel sequence");
 			let revision = current + 1;
