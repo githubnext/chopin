@@ -503,6 +503,32 @@ test("an operator signs a person out everywhere, ending every sign-in of theirs;
 	expect(unknown.status).toBe(404);
 });
 
+test("an operator endpoint that can't answer now, as while the database is away, says when to ask again", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let away = spyOn(context.storage.pool, "createScalerToken").mockImplementation(async () => {
+		throw new Error("connect ECONNREFUSED 127.0.0.1:5432");
+	});
+	try {
+		let answer = await send(context, "POST", "/api/pool/scaler-tokens", {
+			body: { name: "scaler-1" },
+			cookie: context.alice.cookie,
+		});
+		expect(answer.status).toBe(503);
+		expect(answer.headers.get("retry-after")).toBe("5");
+		// Nothing of why reaches the caller: the database's own words stay in the server's log.
+		expect(await answer.json()).toEqual({ error: "unavailable" });
+	} finally {
+		away.mockRestore();
+	}
+	// A refusal that isn't about now, such as a body that doesn't fit, names no wait.
+	let unfit = await send(context, "POST", "/api/pool/scaler-tokens", {
+		body: { label: "scaler-1" },
+		cookie: context.alice.cookie,
+	});
+	expect(unfit.status).toBe(400);
+	expect(unfit.headers.get("retry-after")).toBeNull();
+});
+
 test("only an operator mints a pool pairing key, signed in or with their own GitHub token", async () => {
 	let context = await setup(undefined, { operators: ["alice"] });
 	let minted = await send(context, "POST", "/api/pool/pairing-keys", {

@@ -3598,7 +3598,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				let message = error instanceof ExperimentError && error.message !== code
 					? error.message
 					: unreadBody(error);
-				return json(
+				let refusal = json(
 					{
 						error: code,
 						...(message ? { message } : {}),
@@ -3622,6 +3622,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						? 503
 						: 409,
 				);
+				// What couldn't be answered now, as while the database is away, says when to ask again.
+				if (refusal.status === 503) refusal.headers.set("retry-after", "5");
+				return refusal;
 			}
 		});
 	}
