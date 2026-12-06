@@ -1,6 +1,6 @@
 # Chopin MCP tool reference
 
-This reference is for developers and coding agents that call Chopin's MCP server (`/mcp`): what each tool takes, what it returns, and how it refuses. To connect a client first, see [Connect a coding agent over MCP](local-agent-mcp.md).
+This reference is for developers and coding agents that call Chopin's MCP server (`/mcp`). Every tool's full input and output schema comes with the server's `tools/list` answer, which your client reads; this page explains the arguments, answers, and refusals that need more than a schema. To connect a client first, see [Connect a coding agent over MCP](local-agent-mcp.md).
 
 ## Tools at a glance
 
