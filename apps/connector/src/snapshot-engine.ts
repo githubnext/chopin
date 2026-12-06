@@ -74,17 +74,29 @@ function posixFilesystem(path: string, facts: PathFacts) {
 const MEMORY_FILESYSTEMS = new Set([0x01021994, 0x858458f6]);
 
 /**
- * Whether `folder` is a private folder in memory: a real folder, not a link, that only the
- * connector's own user may enter (its own, 0700), on tmpfs or ramfs, so a key written there never
- * reaches a disk.
+ * Whether `folder` is a private folder in memory: a real folder, not reached through a link, that only
+ * the connector's own user may enter (its own, 0700), on tmpfs or ramfs, so a key written there never
+ * reaches a disk; and every folder above it is root's or the connector's own, writable by no one else
+ * unless sticky, so nobody else can put another folder in its place between the check and a key's
+ * use.
  */
 export function privateMemoryFolder(folder: string | undefined, facts = HOST_FACTS) {
 	if (!folder || !isAbsolute(folder)) return false;
 	try {
 		let entry = facts.lstat(folder);
-		return entry.isDirectory() && facts.realpath(folder) === resolve(folder)
-			&& entry.uid === facts.uid && (entry.mode & 0o777) === 0o700
-			&& MEMORY_FILESYSTEMS.has(facts.statfs(folder).type >>> 0);
+		if (
+			!entry.isDirectory() || facts.realpath(folder) !== resolve(folder)
+			|| entry.uid !== facts.uid || (entry.mode & 0o777) !== 0o700
+			|| !MEMORY_FILESYSTEMS.has(facts.statfs(folder).type >>> 0)
+		) return false;
+		for (let above = dirname(resolve(folder));; above = dirname(above)) {
+			let parent = facts.lstat(above);
+			if (
+				!parent.isDirectory() || (parent.uid !== 0 && parent.uid !== facts.uid)
+				|| ((parent.mode & 0o022) !== 0 && (parent.mode & 0o1000) === 0)
+			) return false;
+			if (dirname(above) === above) return true;
+		}
 	} catch {
 		return false;
 	}
@@ -104,10 +116,11 @@ export function swapOff(facts = HOST_FACTS) {
 }
 
 /**
- * Whether this machine keeps Chopin's keys in memory alone now, as each request says it
+ * Whether this machine passes the preflight for Chopin's keys now, as each request says it
  * (`CONNECTOR_SNAPSHOT_KEYS_HEADER`): read anew each time from swap and the key folder, and from the
  * engine's own help, once that ran to its end (`engineReadsKeyFiles`, asked in the background where
- * it wasn't yet).
+ * it wasn't yet). A preflight at that moment, not a promise for later: the pool image keeps swap off
+ * and core dumps off for the connector's service (`LimitCORE=0`), and each command checks again.
  */
 export function keysInMemory(paths: HostSnapshotPaths | undefined, facts = HOST_FACTS) {
 	if (!paths?.keys) return false;
