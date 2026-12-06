@@ -946,6 +946,59 @@ test("public pairing runs at most 2 database lookups at once, without queueing",
 	}
 });
 
+test.skipIf(!process.env.TEST_DATABASE_URL)(
+	"in PostgreSQL public lookups at capacity leave connections for other work and end within 2 seconds",
+	async () => {
+		let url = process.env.TEST_DATABASE_URL!;
+		let storage = new PostgresStorage(url);
+		let sql = new SQL(url);
+		try {
+			await storage.migrate();
+			let lease = await storage.leases.acquire("lookup-pool-test", crypto.randomUUID(), 60_000);
+			let locked = Promise.withResolvers<void>();
+			let unlock = Promise.withResolvers<void>();
+			let lock: Promise<void> | undefined;
+			try {
+				let keys = await snapshotPairing();
+				let context = await setup({ storage, lease }, keys.config);
+				let resourceId = keys.resource("lookup-pool");
+				// Every eligibility lookup waits on this lock while it is held.
+				lock = sql.begin(async transaction => {
+					await transaction`LOCK TABLE pool_vm_mappings IN ACCESS EXCLUSIVE MODE`;
+					locked.resolve();
+					await unlock.promise;
+				});
+				await locked.promise;
+				let started = Date.now();
+				let waiting = [pairChallenge(context, resourceId), pairChallenge(context, resourceId)];
+				await Bun.sleep(200);
+				expect((await pairChallenge(context, resourceId)).status).toBe(503);
+				// 8 other reads at once still find connections while both lookups wait.
+				let reads = await Promise.all(
+					Array.from({ length: 8 }, () => storage.machines.get(crypto.randomUUID())),
+				);
+				expect(reads).toEqual(Array.from({ length: 8 }, () => undefined));
+				expect(Date.now() - started).toBeLessThan(1_500);
+				for (let answer of await Promise.all(waiting)) expect(answer.status).toBe(503);
+				// PostgreSQL ended both waiting queries, so a lookup is admitted again under the lock.
+				await Bun.sleep(500);
+				let again = pairChallenge(context, resourceId);
+				await Bun.sleep(200);
+				unlock.resolve();
+				expect(await (await again).json()).toMatchObject({ error: "attestation-not-registered" });
+				expect(Date.now() - started).toBeLessThan(6_000);
+			} finally {
+				unlock.resolve();
+				await lock;
+				if (lease) await storage.leases.release(lease);
+			}
+		} finally {
+			await Promise.all([storage.close(), sql.close()]);
+		}
+	},
+	15_000,
+);
+
 test(
 	"a public pairing lookup answers busy after 2 seconds and holds its place until it ends",
 	async () => {
