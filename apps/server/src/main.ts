@@ -2380,25 +2380,25 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 					});
 				});
 				await answered;
-				// Read together, and shared with the sockets greeted at the same time: after a restart,
-				// every socket of a document asks for these at once.
+				// The pictures are read beside the channel, and shared with the sockets of this document
+				// greeted at the same time: after a restart, every socket of a document asks at once. The
+				// channel is this socket's own read, its access applied as soon as it comes.
 				let who = { logins: named(opened), ids: builders(opened) };
-				let [currentChannel, people] = await Promise.all([
-					sharedRead(greetingChannels, room.id, () => storage.channels.get(room.id)),
-					sharedRead(
-						greetingPictures,
-						`${room.id}\u0000${JSON.stringify(who)}`,
-						() => pictures(storage.users, who),
-					).catch(err => {
-						console.error("chopin: could not read the pictures of a document's people -", err);
-						return [];
-					}),
-				]);
+				let reading = sharedRead(
+					greetingPictures,
+					`${room.id}\u0000${JSON.stringify(who)}`,
+					() => pictures(storage.users, who),
+				).catch(err => {
+					console.error("chopin: could not read the pictures of a document's people -", err);
+					return [];
+				});
+				let currentChannel = await storage.channels.get(room.id);
 				if (currentChannel) applyChannelAccess(ws, currentChannel, ws.data.canManage);
 				announceAlone(room);
 				implementations?.track(room.id);
 				let parent = room.parentChannelId;
 				// Who the document names but the room does not hold, ahead of the frames that name them.
+				let people = await reading;
 				if (!ws.data.closed && room.members.get(ws.data.client) === ws) present(ws, people);
 				let greeted = await greetJoinedPlan(
 					opened,
@@ -3321,8 +3321,7 @@ function openRoomSocket(ws: Socket): void {
 	});
 }
 
-/** A document's channel and its people's pictures, each read once for the sockets greeted together. */
-const greetingChannels = new Map<string, Promise<ChannelRecord | undefined>>();
+/** A document's people's pictures, read once for the sockets greeted together. */
 const greetingPictures = new Map<string, ReturnType<typeof pictures>>();
 
 function closeRoomSocket(ws: Socket): void {
