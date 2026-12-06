@@ -64,9 +64,11 @@ done
 [[ -n "$source" && -n "$output" && -n "$firmware" ]] || usage
 (( EUID == 0 )) || refuse "run it as root (sudo $0 ...): it creates a network device and gives QEMU and Cloud Hypervisor /dev/kvm."
 [[ -c /dev/kvm ]] || refuse "/dev/kvm is missing. Run it on a machine with hardware virtualization (on Azure, a size that offers nested virtualization)."
-for tool in qemu-system-x86_64 cloud-hypervisor python3 cmp sha256sum ip iconv iptables sysctl; do
+for tool in qemu-system-x86_64 cloud-hypervisor python3 cmp sha256sum ip iconv iptables sysctl timeout; do
   command -v "$tool" >/dev/null || refuse "$tool isn't installed."
 done
+# With IPv6 on, the guest's network device is fenced for it too.
+[[ ! -d /proc/sys/net/ipv6 ]] || command -v ip6tables >/dev/null || refuse "ip6tables isn't installed (this machine has IPv6)."
 for file in "$source" "$firmware" "$ovmf_code" "$ovmf_vars"; do
   [[ -f "$file" ]] || refuse "$file doesn't exist."
 done
@@ -90,31 +92,94 @@ egress="$(ip -o route get "${kms_addresses[0]}" | sed -n 's/.* dev \([^ ]*\).*/\
 partial="$output.partial"
 work="$(mktemp -d)"
 tap="cg$$"
-vmm=""
 copy=""
-forwarding=""
-# What the guest may reach through its network device: Azure's KMS on TCP 1688, once the activation turns forwarding on,
-# and nothing else, not this machine's own services nor Azure's instance metadata service, which hands out its tokens.
-kms_rules=(
-  "INPUT -i $tap -j DROP"
-  "FORWARD -i $tap -j DROP"
+# The VMs the script runs, each under timeout, which owns it and stops it at its time limit: the script never signals
+# a VMM by its PID, which another process may hold once the VMM has ended. It asks a VMM to stop through its control
+# socket (QEMU's QMP, Cloud Hypervisor's API) and waits for it.
+qemu_job="" ch_job="" ch_api=""
+# The guest's network device is fenced from its creation until it is gone: nothing from it reaches this machine or goes
+# on, in IPv4 or IPv6 (deny_rules). Only for the activation does the guest also get TCP 1688 to Azure's KMS
+# (grant_rules, grant_nat), with forwarding on; then that goes again, and forwarding is as it was (forwarding).
+fenced="" granted="" forwarding=""
+deny_rules=("INPUT -i $tap -j DROP" "FORWARD -i $tap -j DROP")
+grant_rules=(
   "FORWARD -i $egress -o $tap -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
   "FORWARD -i $tap -o $egress -s $guest_ip -d $(IFS=,; echo "${kms_addresses[*]}") -p tcp --dport 1688 -j ACCEPT"
 )
-kms_nat="POSTROUTING -o $egress -s $guest_ip -p tcp --dport 1688 -j MASQUERADE"
-cleanup() {
-  [[ -z "$vmm" ]] || kill "$vmm" 2>/dev/null || true
-  if [[ -n "$forwarding" ]]; then
-    local rule
-    for rule in "${kms_rules[@]}"; do
-      # shellcheck disable=SC2086
-      while iptables -w -D $rule 2>/dev/null; do :; done
-    done
-    # shellcheck disable=SC2086
-    while iptables -w -t nat -D $kms_nat 2>/dev/null; do :; done
-    sysctl -qw net.ipv4.ip_forward="$forwarding" || true
+grant_nat="POSTROUTING -o $egress -s $guest_ip -p tcp --dport 1688 -j MASQUERADE"
+ipv6=""
+[[ ! -d /proc/sys/net/ipv6 ]] || ipv6=1
+
+# Asks the VMM ($1: qemu or ch) behind control socket $2 to stop, or with $3 = ping, whether one answers there.
+vmm_control() {
+  python3 - "$1" "$2" "${3:-quit}" <<'PY'
+import json, socket, sys
+kind, path, action = sys.argv[1:4]
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(10)
+try:
+    s.connect(path)
+    if action == "ping":
+        sys.exit(0)
+    if kind == "ch":
+        s.sendall(b"PUT /api/v1/vmm.shutdown HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+        s.recv(1024)
+    else:
+        f = s.makefile("rwb")
+        f.readline()
+        for command in ("qmp_capabilities", "quit"):
+            f.write(json.dumps({"execute": command}).encode() + b"\n")
+            f.flush()
+            f.readline()
+except OSError:
+    sys.exit(1)
+PY
+}
+# Stops whichever VMM runs, through its control socket, and waits until it has ended (its timeout bounds the wait).
+vmm_stop() {
+  if [[ -n "$qemu_job" ]]; then
+    vmm_control qemu "$work/qmp.sock" || true
+    wait "$qemu_job" 2>/dev/null || true
+    qemu_job=""
   fi
-  ip link delete "$tap" 2>/dev/null || true
+  if [[ -n "$ch_job" ]]; then
+    vmm_control ch "$ch_api" || true
+    wait "$ch_job" 2>/dev/null || true
+    ch_job=""
+  fi
+}
+# Takes the activation's grant away: TCP 1688 to Azure's KMS, the address on the device, and forwarding.
+withdraw_grant() {
+  [[ -n "$granted" ]] || return 0
+  local rule
+  for rule in "${grant_rules[@]}"; do
+    # shellcheck disable=SC2086
+    while iptables -w -D $rule 2>/dev/null; do :; done
+  done
+  # shellcheck disable=SC2086
+  while iptables -w -t nat -D $grant_nat 2>/dev/null; do :; done
+  ip addr flush dev "$tap" 2>/dev/null || true
+  sysctl -qw net.ipv4.ip_forward="$forwarding" || true
+  granted=""
+}
+cleanup() {
+  vmm_stop
+  withdraw_grant
+  if [[ -n "$fenced" ]]; then
+    # The device goes before its fence does; while it can't be shown gone, the fence stays.
+    ip link delete "$tap" 2>/dev/null || true
+    if ip link show "$tap" >/dev/null 2>&1; then
+      echo "convert-guest: network device $tap is still there, so its firewall rules stay: delete it (ip link delete $tap), then the rules that name it." >&2
+    else
+      local rule
+      for rule in "${deny_rules[@]}"; do
+        # shellcheck disable=SC2086
+        while iptables -w -D $rule 2>/dev/null; do :; done
+        # shellcheck disable=SC2086
+        [[ -z "$ipv6" ]] || while ip6tables -w -D $rule 2>/dev/null; do :; done
+      done
+    fi
+  fi
   [[ -z "$copy" ]] || rm -f "$copy"
   rm -rf "$work"
 }
@@ -134,18 +199,25 @@ rm -f "$partial"
 cp --reflink=auto --sparse=always "$source" "$partial"
 truncate -s "$size" "$partial"
 
-# Waits for QEMU or Cloud Hypervisor ($1, its PID) to exit after Windows shuts down, at most $2 seconds.
-# On a timeout it stops the VM and fails with $3, or with a plain message.
-wait_exit() {
-  local deadline=$(( SECONDS + $2 )) message="Windows didn't shut down"
-  [[ -z "${3:-}" ]] || message="$3"
-  while kill -0 "$1" 2>/dev/null; do
-    if (( SECONDS >= deadline )); then
-      kill "$1" 2>/dev/null || true
-      fail "$message within $2 s. $partial is left for you to look at."
-    fi
+# Waits, at most $1 seconds, for Cloud Hypervisor to end once Windows has shut down; cleanup stops it if it doesn't.
+ch_wait_exit() {
+  local deadline=$(( SECONDS + $1 ))
+  while vmm_control ch "$ch_api" ping 2>/dev/null; do
+    (( SECONDS < deadline )) || fail "Windows didn't shut down within $1 s. $partial is left for you to look at."
     sleep 2
   done
+  wait "$ch_job" 2>/dev/null || true
+  ch_job=""
+}
+# Starts Cloud Hypervisor on disk $1 with the devices a Planner's VM has, its agent socket $2, for at most $3 seconds.
+ch_start() {
+  rm -f "$2" "$work/api.sock"
+  ch_api="$work/api.sock"
+  timeout -k 10 "$3" cloud-hypervisor --api-socket path="$ch_api" --firmware "$firmware" \
+    --disk path="$1",image_type=raw,direct=off,pci_device_id=1,serial="$disk_serial" \
+    --cpus boot="$cpus",kvm_hyperv=on --memory size="$memory" --net tap="$tap",pci_device_id=2 --rng src=/dev/urandom,pci_device_id=3 \
+    --serial socket="$2" --console off > "$work/ch.log" 2>&1 &
+  ch_job=$!
 }
 # Runs PowerShell commands ($2) in the guest through the agent on socket $1, and prints their output.
 guest_ps() {
@@ -158,16 +230,21 @@ guest_ps() {
 say "booting under QEMU to bind the virtio drivers"
 cp "$ovmf_vars" "$work/vars.fd"
 truncate -s 1M "$work/bind.img"
-qemu-system-x86_64 -nodefaults -no-user-config -display none -machine q35,accel=kvm \
+timeout -k 10 1200 qemu-system-x86_64 -nodefaults -no-user-config -display none -machine q35,accel=kvm \
   -cpu host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time -smp "$cpus" -m "$memory" \
   -drive if=pflash,format=raw,readonly=on,file="$ovmf_code" -drive if=pflash,format=raw,file="$work/vars.fd" \
   -drive file="$partial",format=raw,if=none,id=boot,cache=none,aio=native,discard=unmap -device nvme,drive=boot,serial=boot \
   -drive file="$work/bind.img",format=raw,if=none,id=bind -device virtio-blk-pci,drive=bind,disable-legacy=on \
   -netdev user,id=net,restrict=on -device virtio-net-pci,netdev=net,disable-legacy=on \
-  -pidfile "$work/qemu.pid" -daemonize > "$work/qemu.log" 2>&1 || { cat "$work/qemu.log" >&2; fail "QEMU didn't start."; }
-vmm="$(cat "$work/qemu.pid")"
-wait_exit "$vmm" 1200 "the first-boot task didn't shut Windows down (did prepare-guest.ps1 finish, and did Windows shut down cleanly before the disk was taken? The task's log is C:\\ProgramData\\chopin-guest\\first-boot.log in the image)"
-vmm=""
+  -qmp unix:"$work/qmp.sock",server=on,wait=off > "$work/qemu.log" 2>&1 &
+qemu_job=$!
+qemu_status=0
+wait "$qemu_job" || qemu_status=$?
+qemu_job=""
+if (( qemu_status == 124 || qemu_status == 137 )); then
+  fail "the first-boot task didn't shut Windows down within 1200 s (did prepare-guest.ps1 finish, and did Windows shut down cleanly before the disk was taken? The task's log is C:\\ProgramData\\chopin-guest\\first-boot.log in the image). $partial is left for you to look at."
+fi
+(( qemu_status == 0 )) || { cat "$work/qemu.log" >&2; fail "QEMU exited $qemu_status."; }
 
 # 3. The Cloud Hypervisor boot that installs the guest's devices once, and the checks. Each device has the PCI slot a
 # Planner's VM gives it (disk 1, network adapter 2, random number generator 3), so Windows keeps the adapters it installs
@@ -176,18 +253,16 @@ vmm=""
 # the image file, which differs for every copy.
 say "booting under Cloud Hypervisor"
 ip tuntap add "$tap" mode tap
-forwarding="$(sysctl -n net.ipv4.ip_forward)"
-for rule in "${kms_rules[@]}"; do
+fenced=1
+[[ -z "$ipv6" ]] || sysctl -qw "net.ipv6.conf.$tap.disable_ipv6=1"
+for rule in "${deny_rules[@]}"; do
   # shellcheck disable=SC2086
   iptables -w -I $rule
+  # shellcheck disable=SC2086
+  [[ -z "$ipv6" ]] || ip6tables -w -I $rule
 done
-# shellcheck disable=SC2086
-iptables -w -t nat -I $kms_nat
 ip link set "$tap" up
-cloud-hypervisor --firmware "$firmware" --disk path="$partial",image_type=raw,direct=off,pci_device_id=1,serial="$disk_serial" \
-  --cpus boot="$cpus",kvm_hyperv=on --memory size="$memory" --net tap="$tap",pci_device_id=2 --rng src=/dev/urandom,pci_device_id=3 \
-  --serial socket="$work/agent.sock" --console off > "$work/ch.log" 2>&1 &
-vmm=$!
+ch_start "$partial" "$work/agent.sock" 2400
 python3 "$qga" "$work/agent.sock" wait 900 || { cat "$work/ch.log" >&2; fail "the guest agent didn't answer on COM1 within 900 s under Cloud Hypervisor."; }
 os="$(python3 "$qga" "$work/agent.sock" call guest-get-osinfo)"
 say "running: $os"
@@ -233,6 +308,14 @@ say "checks passed: agent allow list, TRIM, no cloud agent or provisioning files
 # The activation. For this step only, the guest gets a fixed address on the tap and a way out to Azure's KMS on TCP 1688,
 # which it asks by address; then its KMS host is set to Azure KMS's first address, the guest's address goes, and its
 # network adapter takes DHCP again, as it did before.
+forwarding="$(sysctl -n net.ipv4.ip_forward)"
+granted=1
+for rule in "${grant_rules[@]}"; do
+  # shellcheck disable=SC2086
+  iptables -w -I $rule
+done
+# shellcheck disable=SC2086
+iptables -w -t nat -I $grant_nat
 ip addr add "$host_ip/30" dev "$tap"
 sysctl -qw net.ipv4.ip_forward=1
 # Windows' own license (its application ID), activated (LicenseStatus 1); and the guest's one network adapter.
@@ -256,14 +339,12 @@ for check in "${activation[@]}"; do
   guest_ps "$work/agent.sock" "if (${check%% ~~ *}) { exit 0 } else { exit 1 }" > /dev/null || bad+=("${check#* ~~ }")
 done
 (( ${#bad[@]} == 0 )) || fail "$(IFS=';'; echo "${bad[*]}")."
-ip addr flush dev "$tap"
-sysctl -qw net.ipv4.ip_forward="$forwarding"
+withdraw_grant
 say "Windows activated against Azure's KMS, which it renews against at ${kms_addresses[0]}:1688"
 guest_ps "$work/agent.sock" 'Stop-Service sshd; Get-ChildItem C:\ProgramData\ssh -Filter "ssh_host_*" | Remove-Item -Force' ||
   fail "couldn't remove the SSH host keys sshd made at this boot."
 python3 "$qga" "$work/agent.sock" shutdown
-wait_exit "$vmm" 300
-vmm=""
+ch_wait_exit 300
 
 # 4. The image is written again, in order, with a hole for each aligned 1 MiB of zeros. The guest's boots wrote the
 # copy in small pieces, and freeing every zero block of it leaves thousands of extents, which every reflink copy of the
@@ -299,8 +380,9 @@ PY
 cmp -s "$partial" "$partial.compact" || fail "the image written in order doesn't read the same as $partial."
 mv "$partial.compact" "$partial"
 
-# 5. A copy of the image that no boot has seen, booted as a Planner's VM boots it but with no way out, must come up
-# activated: so every Planner's guest starts activated, whatever file its copy is.
+# 5. A copy of the image that no boot has seen, booted as a Planner's VM boots it but with no way out (the activation's
+# grant is gone, and the device's fence stays), must come up activated: so every Planner's guest starts activated,
+# whatever file its copy is.
 say "checking that a new copy of the image boots activated with no network"
 # The copy goes beside the image, where a reflink copy takes no time or room. Now and then a boot under Cloud Hypervisor
 # spins without reaching the agent, so a copy whose agent doesn't answer in 300 s is booted once more, as Planners' VMs are.
@@ -308,22 +390,16 @@ copy="$partial.copy"
 for attempt in 1 2; do
   rm -f "$copy" "$work/copy.sock"
   cp --reflink=auto --sparse=always "$partial" "$copy"
-  cloud-hypervisor --firmware "$firmware" --disk path="$copy",image_type=raw,direct=off,pci_device_id=1,serial="$disk_serial" \
-    --cpus boot="$cpus",kvm_hyperv=on --memory size="$memory" --net tap="$tap",pci_device_id=2 --rng src=/dev/urandom,pci_device_id=3 \
-    --serial socket="$work/copy.sock" --console off > "$work/copy.log" 2>&1 &
-  vmm=$!
+  ch_start "$copy" "$work/copy.sock" 900
   python3 "$qga" "$work/copy.sock" wait 300 && break
-  kill "$vmm" 2>/dev/null || true
-  wait "$vmm" 2>/dev/null || true
-  vmm=""
-  (( attempt < 2 )) || { cat "$work/copy.log" >&2; fail "the guest agent of a new copy of the image didn't answer on COM1 within 300 s, twice."; }
+  vmm_stop
+  (( attempt < 2 )) || { cat "$work/ch.log" >&2; fail "the guest agent of a new copy of the image didn't answer on COM1 within 300 s, twice."; }
   say "a new copy's agent didn't answer within 300 s; booting it again"
 done
 guest_ps "$work/copy.sock" "if ($licensed) { exit 0 } else { exit 1 }" > /dev/null ||
   fail "a new copy of the image boots unactivated: Windows doesn't keep its activation on a Planner's hardware."
 python3 "$qga" "$work/copy.sock" shutdown
-wait_exit "$vmm" 300
-vmm=""
+ch_wait_exit 300
 rm -f "$copy"
 copy=""
 
