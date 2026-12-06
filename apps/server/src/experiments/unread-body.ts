@@ -49,6 +49,9 @@ function fieldNeeds(issue: z.core.$ZodIssue): string {
 			return `needs a multiple of ${Number(issue.divisor)}`;
 		case "invalid_union":
 			return "doesn't fit any form it takes";
+		case "custom":
+			// A check of the schema's own says what it needs in fixed words of the schema's (`params.needs`).
+			return typeof issue.params?.needs === "string" ? issue.params.needs : "isn't accepted";
 		default:
 			return "isn't accepted";
 	}

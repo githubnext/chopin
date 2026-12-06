@@ -141,25 +141,41 @@ function archived(url: URL): boolean | undefined {
 	return true;
 }
 
-async function requestedBody(request: Request): Promise<Record<string, unknown> | undefined> {
+/** The most a document route reads of a request's body. */
+const MAX_BODY_BYTES = 4_096;
+
+/** A request's JSON body, or why it can't be read: there is none, it's too large, or it isn't JSON. */
+async function bodyOf(request: Request): Promise<{ value: unknown } | { refused: string }> {
+	let tooLarge = { refused: `The request body is larger than ${MAX_BODY_BYTES} bytes.` };
 	let length = Number(request.headers.get("content-length") || "0");
-	if (Number.isFinite(length) && length > 4_096) return undefined;
+	if (Number.isFinite(length) && length > MAX_BODY_BYTES) return tooLarge;
 	let source = await request.text();
-	if (new TextEncoder().encode(source).length > 4_096) return undefined;
+	if (new TextEncoder().encode(source).length > MAX_BODY_BYTES) return tooLarge;
+	if (!source.trim()) return { refused: "The request has no body: send its fields as JSON." };
 	try {
-		let value = JSON.parse(source) as unknown;
-		if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-		return value as Record<string, unknown>;
-	} catch {
-		return undefined;
+		return { value: JSON.parse(source) as unknown };
+	} catch (error) {
+		return { refused: unreadBody(error)! };
 	}
+}
+
+async function requestedBody(request: Request): Promise<Record<string, unknown> | undefined> {
+	let read = await bodyOf(request);
+	if (!("value" in read)) return undefined;
+	let { value } = read;
+	return value && typeof value === "object" && !Array.isArray(value)
+		? value as Record<string, unknown>
+		: undefined;
 }
 
 /** What a request to make a document may say: its title, and the OS its Planner runs on. */
 const createdDocument = z.object({
-	title: z.string().refine(validDocumentTitleText).optional(),
+	title: z.string().refine(validDocumentTitleText, {
+		params: { needs: "can't hold control characters" },
+	})
+		.optional(),
 	os: z.enum(["linux", "windows"]).optional(),
-});
+}).strict();
 
 function titleOf(
 	body: Record<string, unknown> | undefined,
@@ -382,7 +398,11 @@ export function registerChannelRoutes(
 				if (!repo.permissions.push && !repo.permissions.admin) {
 					return json({ error: "repository write access is required" }, 403);
 				}
-				let asked = createdDocument.safeParse(await requestedBody(request));
+				let read = await bodyOf(request);
+				if ("refused" in read) {
+					return json({ error: "invalid-request", message: read.refused }, 400);
+				}
+				let asked = createdDocument.safeParse(read.value);
 				if (!asked.success) {
 					return json(
 						{ error: "invalid-request", message: unreadBody(asked.error, createdDocument) },

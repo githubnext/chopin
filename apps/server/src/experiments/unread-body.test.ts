@@ -89,6 +89,14 @@ describe("what a field that doesn't fit needs", () => {
 			"`at` isn't accepted",
 		],
 		[
+			"a check of its own that says what it needs",
+			z.object({
+				at: z.string().refine(() => false, { params: { needs: "can't be in the past" } }),
+			}),
+			{ at: "then" },
+			"`at` can't be in the past",
+		],
+		[
 			"a field the route doesn't take",
 			name,
 			{ name: "a", extra: 1 },
