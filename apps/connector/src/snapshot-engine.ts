@@ -3,6 +3,7 @@ import {
 	lstatSync,
 	mkdirSync,
 	readdirSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
 	statfsSync,
@@ -42,14 +43,17 @@ export type PathFacts = {
 	realpath(path: string): string;
 	/** The type of the filesystem `path` is on (`statfs`'s magic number). */
 	statfs(path: string): { type: number };
+	/** The machine's swap areas, as `/proc/swaps` lists them under its heading. */
+	swaps(): string;
 	/** The connector's own user. */
 	uid: number;
 };
 
-const HOST_FACTS: PathFacts = {
+export const HOST_FACTS: PathFacts = {
 	lstat: path => lstatSync(path),
 	realpath: path => realpathSync(path),
 	statfs: path => statfsSync(path),
+	swaps: () => readFileSync("/proc/swaps", "utf8"),
 	get uid() {
 		return process.getuid!();
 	},
@@ -81,6 +85,19 @@ export function privateMemoryFolder(folder: string | undefined, facts = HOST_FAC
 		return entry.isDirectory() && facts.realpath(folder) === resolve(folder)
 			&& entry.uid === facts.uid && (entry.mode & 0o777) === 0o700
 			&& MEMORY_FILESYSTEMS.has(facts.statfs(folder).type >>> 0);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Whether this machine has no swap on, as `/proc/swaps` lists none under its heading: then nothing in
+ * memory, a key file on tmpfs or a key in a process, is ever written to a disk. Not where it can't
+ * be read.
+ */
+export function swapOff(facts = HOST_FACTS) {
+	try {
+		return facts.swaps().split("\n").slice(1).every(line => !line.trim());
 	} catch {
 		return false;
 	}
@@ -275,7 +292,7 @@ function lists(help: string, flag: string) {
 export function engineReadsKeyFiles(engine: string): Promise<boolean> {
 	let known = keyFileEngines.get(engine);
 	if (known) return known;
-	let asking = (async () => {
+	let asking: Promise<boolean> = (async () => {
 		if (!isAbsolute(engine)) return false;
 		let child = Bun.spawn([engine, "snapshots", "host", "save", "--help"], {
 			env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
@@ -297,12 +314,13 @@ export function engineReadsKeyFiles(engine: string): Promise<boolean> {
 		} finally {
 			clearTimeout(timer);
 		}
-	})();
-	keyFileEngines.set(engine, asking);
-	return asking.catch(() => {
+	})().catch(() => {
+		// Every caller asking meanwhile is told no alike, and the next is asked again.
 		if (keyFileEngines.get(engine) === asking) keyFileEngines.delete(engine);
 		return false;
 	});
+	keyFileEngines.set(engine, asking);
+	return asking;
 }
 
 export async function runHostSnapshots(options: {
