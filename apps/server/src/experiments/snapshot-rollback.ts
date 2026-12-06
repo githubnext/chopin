@@ -93,12 +93,15 @@ export function finishRollback(
 			},
 		};
 	}
+	// The restored saved point starts from its files: its memory image, if any, never comes with it, so no later
+	// wake resumes processes from before the restore.
+	let { memory: _memory, ...restored } = intent.record;
 	return {
 		result: "recorded",
 		state: {
 			...rest,
 			head: {
-				...intent.record,
+				...restored,
 				generation: read.generation,
 				aliasedFrom: intent.record.generation,
 				snapshotId: read.snapshotId,

@@ -208,6 +208,45 @@ describe("a restore alias", () => {
 			.toBe("recorded");
 	});
 
+	test("records the head's files again without its memory image, which stays with the generation it was saved with", () => {
+		let withMemory: SnapshotState = {
+			...begun,
+			head: {
+				...head,
+				memory: {
+					memory: { digest: "6".repeat(64), bytes: 1 << 30 },
+					state: { digest: "7".repeat(64), bytes: 1 << 20 },
+					config: { digest: "8".repeat(64) },
+					document: "doc",
+					terminal: true,
+					compatibility: {
+						cpuModel: "genoa-turin-1",
+						cpuFeatures: "a".repeat(64),
+						vmm: "b".repeat(64),
+						snapshotFormat: 1,
+						firmware: "c".repeat(64),
+						toolsDisk: null,
+						devices: "f".repeat(64),
+						memoryBytes: 1 << 30,
+					},
+					reseeds: true,
+					authority: { requester: "alice", repositoryId: "repo", credentialSet: "planner-v1" },
+					keyVersion: 1,
+				},
+			},
+		};
+		let finished = finishSnapshotAlias(
+			view({ state: withMemory }),
+			"doc",
+			withMemory,
+			candidate,
+			NOW + 1,
+		);
+		expect(finished.result).toBe("recorded");
+		expect(finished.state?.head?.aliasedFrom).toBe(1);
+		expect(finished.state?.head).not.toHaveProperty("memory");
+	});
+
 	test("waits on a read that found the prior files or couldn't reach the store, and blocks one it couldn't verify", () => {
 		for (let kind of ["prior", "unreachable"] as const) {
 			let waited = finishSnapshotAlias(
