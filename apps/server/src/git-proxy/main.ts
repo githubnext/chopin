@@ -47,7 +47,7 @@ export function proxySettings(env: Record<string, string | undefined>): ProxySet
 	if (given.length) {
 		throw new Error(
 			`The git proxy must not be given ${given.join(", ")}: it holds no key that signs and opens `
-				+ "no session store. Remove them from its environment.",
+				+ `no session store. Remove ${given.length === 1 ? "it" : "them"} from its environment.`,
 		);
 	}
 	let origin = env.APP_ORIGIN;
@@ -104,6 +104,42 @@ export function publicKeysOf(body: unknown): Map<string, KeyObject> {
 	return keys;
 }
 
+/**
+ * The git audience's public keys, read from Chopin's server at `base` (`GIT_PROXY_SERVER`). A
+ * refusal or an address it can't reach is said with what to change.
+ */
+export async function readGitKeys(
+	server: InternalClient,
+	base: string,
+): Promise<Map<string, KeyObject>> {
+	let answer;
+	try {
+		answer = await server.get("/api/internal/git/keys");
+	} catch (error) {
+		throw new Error(
+			`can't reach Chopin's server at ${base} (GIT_PROXY_SERVER): ${
+				error instanceof Error ? error.message : String(error)
+			}`,
+		);
+	}
+	if (answer.status === 404) {
+		throw new Error(
+			`Chopin's server at ${base} (GIT_PROXY_SERVER) doesn't serve the git proxy's routes. Set `
+				+ "GIT_PROXY=on and GIT_PROXY_SECRET on the server, and restart it.",
+		);
+	}
+	if (answer.status === 403) {
+		throw new Error(
+			`Chopin's server at ${base} refused the git proxy: GIT_PROXY_SECRET doesn't match the `
+				+ "server's.",
+		);
+	}
+	if (answer.status !== 200) {
+		throw new Error(`Chopin's server at ${base} answered ${answer.status} for the git keys`);
+	}
+	return publicKeysOf(answer.body);
+}
+
 async function main() {
 	let settings = proxySettings(process.env);
 	let server = new InternalClient({ base: settings.server, secret: settings.secret });
@@ -112,9 +148,7 @@ async function main() {
 		: new InternalClient({ base: settings.signer, secret: settings.secret });
 	let keys = new Map<string, KeyObject>();
 	async function readKeys() {
-		let { status, body } = await server.get("/api/internal/git/keys");
-		if (status !== 200) throw new Error(`Chopin's server answered ${status} for the git keys`);
-		keys = publicKeysOf(body);
+		keys = await readGitKeys(server, settings.server);
 	}
 	await readKeys();
 	setInterval(() => {

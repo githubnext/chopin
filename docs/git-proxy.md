@@ -2,7 +2,7 @@
 
 This page is for people who run a Chopin deployment. It explains what Chopin's git proxy does, how to run it beside the server, and what a git client sees when the proxy refuses a request. It doesn't cover the launch relay on pool machines, which sends a launch's git to the proxy.
 
-The proxy serves fetches only. It refuses pushes and Git LFS with `403`. Starting it changes nothing for launches that already run: a launch's git reaches the proxy only when its relay sends it there, and until then it reaches GitHub as before.
+The proxy serves fetches only. A launch's push or Git LFS request gets `403`. Starting it changes nothing for launches that already run: a launch's git reaches the proxy only when its relay sends it there, and until then it reaches GitHub as before.
 
 ## How the proxy works
 
@@ -47,7 +47,7 @@ The proxy holds the git audience's public keys and the installation tokens it fe
    GIT_PROXY_SECRET=SHARED_SECRET
    ```
 
-   Replace `SHARED_SECRET` with the value from step 1. It must be at least 32 characters and must not equal `SESSION_ENCRYPTION_KEY`.
+   Replace `SHARED_SECRET` with the value from step 1. It must be at least 32 characters and must not equal `SESSION_ENCRYPTION_KEY`. If Chopin runs in Docker, remove its container and run it again with the new settings: `docker restart` keeps the environment the container started with. The server's startup log says `git proxy: on`.
 
 3. Start the proxy from the same image, with only its own settings:
 
@@ -62,6 +62,24 @@ The proxy holds the git audience's public keys and the installation tokens it fe
 
    Replace `CHOPIN_SERVER` with the address the proxy reaches Chopin's server at. Under a zero-downtime deploy, use the reverse proxy's internal address, so the proxy always reaches the slot that holds the writer lease.
 
+   To run the proxy in Docker from the server's image, run this command:
+
+   ```sh
+   docker run --detach --name chopin-git-proxy --restart unless-stopped \
+     --no-healthcheck --stop-timeout 300 \
+     -e GIT_PROXY=on \
+     -e APP_ORIGIN=https://chopin.example.com \
+     -e GIT_PROXY_SERVER=http://CHOPIN_SERVER:8787 \
+     -e GIT_PROXY_SECRET=SHARED_SECRET \
+     -e GIT_PROXY_HOST=0.0.0.0 \
+     --publish 127.0.0.1:8788:8788 \
+     IMAGE bun apps/server/src/git-proxy/main.ts
+   ```
+
+   Replace `IMAGE` with the server's image. `--no-healthcheck` turns off the image's health check, which asks the server's port, not the proxy's. `--stop-timeout 300` gives the proxy the 5 minutes it takes to finish the requests it accepted when it stops; Docker's default is 10 seconds.
+
+   If the proxy can't start, its log says what to change: a server that doesn't serve the proxy's routes needs `GIT_PROXY=on` and `GIT_PROXY_SECRET`, a refusal means the two `GIT_PROXY_SECRET` values differ, and an address it can't reach names `GIT_PROXY_SERVER`.
+
 4. Route `/git/` to the proxy in your reverse proxy. In Caddy, add this before the server's `reverse_proxy` block:
 
    ```caddyfile
@@ -75,10 +93,10 @@ The proxy holds the git audience's public keys and the installation tokens it fe
 5. Confirm that the proxy answers. Request a repository's refs without a token:
 
    ```sh
-   curl -i https://chopin.example.com/git/OWNER/REPO/info/refs?service=git-upload-pack
+   curl -i 'https://chopin.example.com/git/OWNER/REPO/info/refs?service=git-upload-pack'
    ```
 
-   The answer is `401` with the text `Chopin's git proxy needs this launch's git token.`
+   Any `OWNER/REPO` works, because the proxy asks for the token before it reads the path's repository. The answer is `401` with the text `Chopin's git proxy needs this launch's git token.`
 
 ## Settings
 
@@ -99,20 +117,22 @@ The proxy reads the public keys from Chopin's server when it starts and every 5 
 
 ## What a git client sees
 
-When the proxy refuses a request, it answers with plain text that git shows its user. The following table lists the answers:
+When the proxy refuses a request, it answers with plain text. git shows that text to its user when it sent credentials, as a launch's relay sends the git token as the password; with none, git asks for a user name instead. The following table lists the answers:
 
-| Status | Text starts with                                           | What to do                                                       |
-| ------ | ---------------------------------------------------------- | ---------------------------------------------------------------- |
-| `401`  | `Chopin's git proxy needs this launch's git token.`        | Send the launch's git token.                                     |
-| `401`  | `This git token isn't one Chopin gave, or it has expired.` | Renew the token and try again.                                   |
-| `403`  | `Chopin no longer runs the launch this git token is for.`  | Nothing: the launch ended.                                       |
-| `403`  | `This launch's machine is no longer Chopin's.`             | Nothing: the machine was revoked, spent, or paired again.        |
-| `403`  | `This launch's document is archived`                       | Restore the document to start its work again.                    |
-| `403`  | The person's login, then why they aren't admitted          | The person signs in to Chopin again, or an operator admits them. |
-| `404`  | `unknown repository path`                                  | Fetch the launch's own repository, which the text names.         |
-| `429`  | `This launch already has its most git requests in flight.` | Wait for one of the launch's 4 requests to end.                  |
-| `503`  | `GitHub is limiting or not answering requests`             | Wait the seconds that `Retry-After` gives, then try again.       |
-| `503`  | `Chopin's git proxy is restarting.`                        | Try again after a second.                                        |
+| Status | Text starts with                                            | What to do                                                       |
+| ------ | ----------------------------------------------------------- | ---------------------------------------------------------------- |
+| `401`  | `Chopin's git proxy needs this launch's git token.`         | Send the launch's git token.                                     |
+| `401`  | `This git token isn't one Chopin gave, or it has expired.`  | Renew the token and try again.                                   |
+| `403`  | `Chopin no longer runs the launch this git token is for.`   | Nothing: the launch ended.                                       |
+| `403`  | `This launch's machine is no longer Chopin's.`              | Nothing: the machine was revoked, spent, or paired again.        |
+| `403`  | `This launch's document is archived`                        | Restore the document to start its work again.                    |
+| `403`  | The person's login, then why they aren't admitted           | The person signs in to Chopin again, or an operator admits them. |
+| `404`  | `unknown repository path`                                   | Fetch the launch's own repository, which the text names.         |
+| `405`  | `Only GET reads info/refs.`, or `Only POST reaches`         | Use the method git uses for that path.                           |
+| `415`  | `A fetch is sent as application/x-git-upload-pack-request.` | Send a fetch with that content type, as git does.                |
+| `429`  | `This launch already has its most git requests in flight.`  | Wait for one of the launch's 4 requests to end.                  |
+| `503`  | `GitHub is limiting or not answering requests`              | Wait the seconds that `Retry-After` gives, then try again.       |
+| `503`  | `Chopin's git proxy is restarting.`                         | Try again after a second.                                        |
 
 ## Limits
 
