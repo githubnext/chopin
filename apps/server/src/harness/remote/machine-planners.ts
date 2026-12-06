@@ -108,6 +108,16 @@ export class MachinePlanners {
 	}
 
 	/**
+	 * The time a Planner credential is stamped and judged by: the database's clock, which every
+	 * process sharing storage reads alike, or this process's when storage is kept in it. A process
+	 * whose own clock is behind or stepped back then never takes a credential past its expiry.
+	 */
+	async #storedNow(): Promise<number> {
+		let { storage } = this.#auth;
+		return storage.now ? (await storage.now()).getTime() : this.#now();
+	}
+
+	/**
 	 * A credential for `machine` to attach as `channelId`'s Planner, while the machine may hold it
 	 * (`machineMay`). Only its digest is kept, in storage and written before the credential is handed
 	 * out, so a process that starts after a restart accepts it while it lasts, and only while the
@@ -126,9 +136,10 @@ export class MachinePlanners {
 		if (!await this.#machineMay(machine, "planner-credential", channelId, requester)) {
 			throw new MachineError("machine-revoked");
 		}
-		let now = this.#now();
+		let now = await this.#storedNow();
+		// Forgotten as of the earlier clock, so neither one running ahead forgets a credential early.
 		await this.#auth.storage.plannerCredentials.deleteExpired(
-			new Date(now - PLANNER_CREDENTIAL_KEPT_MS),
+			new Date(Math.min(now, this.#now()) - PLANNER_CREDENTIAL_KEPT_MS),
 		);
 		let token = PREFIX + randomBytes(32).toString("base64url");
 		let expiresAt = now + PLANNER_CREDENTIAL_MS;
@@ -182,7 +193,10 @@ export class MachinePlanners {
 	 */
 	async redeem(token: string): Promise<MachineGrant | undefined> {
 		let issued = TOKEN.test(token)
-			? await this.#auth.storage.plannerCredentials.find(digest(token), new Date(this.#now()))
+			? await this.#auth.storage.plannerCredentials.find(
+				digest(token),
+				new Date(await this.#storedNow()),
+			)
 			: undefined;
 		if (!issued?.requester) return undefined;
 		let { requester } = issued;

@@ -422,6 +422,24 @@ describe("a pool machine's Planner", () => {
 		expect(await planners.redeem(body.token)).toBeUndefined();
 	});
 
+	it("judges a credential's expiry on storage's clock, so a process whose clock runs behind still refuses an expired one", async () => {
+		let { pair, credential, channel, server, time, planners, storage } = await machineServer();
+		// Storage's own clock, the database's that every process shares: the credential is stamped by it.
+		let database = { offsetMs: 0 };
+		(storage as { now?: () => Promise<Date> }).now = async () =>
+			new Date(Date.now() + database.offsetMs);
+		let member = await pair("member", "U_member");
+		let { body } = await credential(member.token, channel.id);
+		let upgrade = (token: string) =>
+			upgradeRequest(server.url, { authorization: `Bearer ${token}` });
+		expect(await planners.redeem(body.token)).toMatchObject({ channelId: channel.id });
+		// The database's clock is past the credential's 15 minutes; this process's runs two hours behind.
+		database.offsetMs = 15 * 60_000 + 1;
+		time.offsetMs = -2 * 60 * 60_000;
+		expect(await planners.redeem(body.token)).toBeUndefined();
+		expect((await upgrade(body.token)).status).toBe(401);
+	});
+
 	it("accepts a credential in a process that starts after it was issued, with no wait for a renewal", async () => {
 		let { pair, credential, channel, machines, sessions, storage, auth, lease } =
 			await machineServer();
