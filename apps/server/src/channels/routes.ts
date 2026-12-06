@@ -149,8 +149,15 @@ async function bodyOf(request: Request): Promise<{ value: unknown } | { refused:
 	let tooLarge = { refused: `The request body is larger than ${MAX_BODY_BYTES} bytes.` };
 	let length = Number(request.headers.get("content-length") || "0");
 	if (Number.isFinite(length) && length > MAX_BODY_BYTES) return tooLarge;
-	let source = await request.text();
-	if (new TextEncoder().encode(source).length > MAX_BODY_BYTES) return tooLarge;
+	// Its bytes as sent are counted, a byte order mark too, and no more are read than the limit.
+	let chunks: Uint8Array[] = [];
+	let size = 0;
+	for await (let chunk of request.body ?? []) {
+		size += chunk.length;
+		if (size > MAX_BODY_BYTES) return tooLarge;
+		chunks.push(chunk);
+	}
+	let source = new TextDecoder().decode(Buffer.concat(chunks));
 	if (!source.trim()) return { refused: "The request has no body: send its fields as JSON." };
 	try {
 		return { value: JSON.parse(source) as unknown };
@@ -171,7 +178,10 @@ async function requestedBody(request: Request): Promise<Record<string, unknown> 
 /** What a request to make a document may say: its title, and the OS its Planner runs on. */
 const createdDocument = z.object({
 	title: z.string().refine(validDocumentTitleText, {
-		params: { needs: "can't hold control characters" },
+		params: {
+			needs:
+				"can't hold control characters other than tabs and line breaks, or text that isn't valid Unicode",
+		},
 	})
 		.optional(),
 	os: z.enum(["linux", "windows"]).optional(),
