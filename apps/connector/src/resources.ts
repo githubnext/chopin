@@ -746,14 +746,19 @@ export function cgroupCap(
 	let planners = new Set<string>();
 	/** How many launches this chopin started run without a share of their own now. */
 	let unshared = 0;
-	/** Why the first of them had none, while any runs. */
+	/**
+	 * Whether one of them ended leaving a process it started in that one: until a read finds it
+	 * empty, not every launch has its own share.
+	 */
+	let lingering = false;
+	/** Why the first of them had none, while any runs or lingers. */
 	let failedWhy: string | undefined;
-	let shared = () => shares && unshared === 0 && !inherited;
+	let shared = () => shares && unshared === 0 && !inherited && !lingering;
 	let why = () =>
 		busy
 			?? (inherited
 				? "a launch an earlier chopin started still runs without a share of its own"
-				: unshared
+				: unshared || lingering
 				? failedWhy
 				: undefined);
 	/** Whether every launch has its own share, and why not, as Chopin last heard it. */
@@ -764,18 +769,26 @@ export function cgroupCap(
 		heard = now;
 		options.sharesChanged?.();
 	};
-	// The launches an earlier chopin left are looked for until a read finds none: what they started
-	// stays in their cgroup after them, and a read that fails says nothing.
-	let looking = inherited
-		? every("look whether the launches an earlier chopin left have ended", ADMIT_POLL_MS, () => {
-			if (!empty()) return;
-			inherited = false;
-			clearInterval(looking);
-			looking = undefined;
-			changed();
-		})
-		: undefined;
-	looking?.unref?.();
+	// The launches with no share of their own, an earlier chopin's or this one's that ended, are
+	// looked for until a read finds none: what they started stays in their cgroup after them, and a
+	// read that fails says nothing.
+	let looking: ReturnType<typeof every> | undefined;
+	let look = () => {
+		looking ??= every(
+			"look whether the launches with no share of their own have ended",
+			ADMIT_POLL_MS,
+			() => {
+				if (!empty()) return;
+				inherited = false;
+				lingering = false;
+				clearInterval(looking);
+				looking = undefined;
+				changed();
+			},
+		);
+		looking.unref?.();
+	};
+	if (inherited) look();
 	/** Shares whose launch ended while a process of it was still going, removed once none is. */
 	let leftover = new Set<string>();
 	let remove = (dir: string) => {
@@ -810,6 +823,11 @@ export function cgroupCap(
 							procs: posix.join(plain, "cgroup.procs"),
 							ended() {
 								unshared--;
+								// What it started may still run there after it.
+								if (!empty()) {
+									lingering = true;
+									look();
+								}
 								changed();
 								return { outOfMemory: false };
 							},

@@ -853,6 +853,43 @@ describe("each launch's own share of the pool, on Linux", () => {
 		expect(cap.shared!()).toBe(true);
 	});
 
+	test("a launch with no share of its own that ends leaving a process behind keeps the pool from saying each has its own until a read finds that cgroup empty, and Chopin hears it then", () => {
+		jest.useFakeTimers();
+		let { fs, files } = cgroupTree(tree, [], new Set(["memory.oom.group"]));
+		let changes = 0;
+		let cap = cgroupCap({
+			service: true,
+			files: fs,
+			root: ROOT,
+			delegated: () => true,
+			sharesChanged: () => changes++,
+		});
+		try {
+			if ("reason" in cap) throw new Error(cap.reason);
+			let build = cap.share!("build")!;
+			expect(changes).toBe(1);
+			// Its launcher exits, leaving a process it started in the cgroup with no share of its own.
+			files.set(`${DIR}/agents/launches/cgroup.procs`, "5150\n");
+			expect(build.ended()).toEqual({ outOfMemory: false });
+			expect(cap.shared!()).toBe(false);
+			expect(cap.unshared!()).toStartWith("a launch's own share couldn't be set up (EACCES: ");
+			// Then the cgroup can't be read: that says nothing.
+			files.delete(`${DIR}/agents/launches/cgroup.procs`);
+			jest.advanceTimersByTime(ADMIT_POLL_MS);
+			expect(cap.shared!()).toBe(false);
+			expect(changes).toBe(1);
+			// A read finds it empty.
+			files.set(`${DIR}/agents/launches/cgroup.procs`, "");
+			jest.advanceTimersByTime(ADMIT_POLL_MS);
+			expect(cap.shared!()).toBe(true);
+			expect(cap.unshared!()).toBeUndefined();
+			expect(changes).toBe(2);
+		} finally {
+			if (!("reason" in cap)) cap.close?.();
+			jest.useRealTimers();
+		}
+	});
+
 	test("chopin says each launch has its own share, with the Planner's floor, or why one hasn't", () => {
 		let { fs } = cgroupTree(tree, [], new Set(["memory.oom.group"]));
 		let cap = capOf(fs);
