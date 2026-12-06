@@ -302,6 +302,19 @@ export function vmCleanups(folder: string) {
 	let clear = (imageId: string, launchId: string) => {
 		if (find(imageId)?.launchId === launchId) rmSync(path(imageId), { force: true });
 	};
+	/** The images the record folder names a launch for; none where it isn't there yet. */
+	let images = () => {
+		let entries;
+		try {
+			entries = readdirSync(folder, { withFileTypes: true });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+			throw error;
+		}
+		return entries.filter(entry => entry.name.endsWith(".launch")).map(
+			entry => entry.name.slice(0, -".launch".length),
+		).filter(id => LAUNCH_ID.test(id));
+	};
 	let turns = new Map<string, Promise<void>>();
 	/** Runs `work` once every earlier one for `imageId` is over: one at a time per image. */
 	let serial = async <T>(imageId: string, work: () => Promise<T>): Promise<T> => {
@@ -344,19 +357,50 @@ export function vmCleanups(folder: string) {
 		},
 		/** Forgets `launchId` of `imageId`, only where it is the launch written down. */
 		clear,
-		/** Runs every cleanup owed through `helper`; a confirmed one is forgotten, the rest kept. */
-		async settle(helper: string) {
-			let entries = (() => {
+		/**
+		 * Makes the record's folder where there is none (0700), and throws where what is there isn't a
+		 * folder of the connector's own it can read and write: a start could write nothing there.
+		 */
+		prepare() {
+			mkdirSync(folder, { recursive: true, mode: 0o700 });
+			let entry = lstatSync(folder);
+			if (
+				!entry.isDirectory() || (process.getuid && entry.uid !== process.getuid())
+				|| (entry.mode & 0o022) !== 0
+			) {
+				throw new VmRefused(
+					"launch-unrecorded",
+					"The connector's guest machine record isn't a private folder of its own.",
+				);
+			}
+			readdirSync(folder);
+		},
+		/**
+		 * Every image whose record still owes a cleanup, or can't be read as a launch: what a guest
+		 * machine may still be running for. An image a start or settle of this connector is working on
+		 * right now isn't counted: that work ends it either way. None where the record folder isn't there
+		 * yet; it throws where the folder can't be read.
+		 */
+		outstanding() {
+			let left: Array<{ imageId: string; unreadable: boolean }> = [];
+			for (let imageId of images()) {
+				if (turns.has(imageId)) continue;
 				try {
-					return readdirSync(folder, { withFileTypes: true });
+					if (owed(imageId)) left.push({ imageId, unreadable: false });
 				} catch {
-					return [];
+					left.push({ imageId, unreadable: true });
 				}
-			})();
-			let images = entries.filter(entry => entry.name.endsWith(".launch")).map(
-				entry => entry.name.slice(0, -".launch".length),
-			).filter(id => LAUNCH_ID.test(id));
-			for (let imageId of images) {
+			}
+			return left;
+		},
+		/**
+		 * Runs every cleanup owed through `helper`; a confirmed one is forgotten, the rest kept. A record
+		 * folder that isn't there yet owes none; one that can't be read throws.
+		 */
+		async settle(helper: string) {
+			for (let imageId of images()) {
+				// One this connector is starting or settling right now is left to that work.
+				if (turns.has(imageId)) continue;
 				await serial(imageId, async () => {
 					let launch: string | undefined;
 					try {
@@ -380,7 +424,7 @@ type LaunchState = "starting" | "running" | "stopping";
 const LAUNCH_ID = /^[A-Za-z0-9._-]{1,64}$/;
 
 /** The guest machines this connector may have running, as `vmCleanups` keeps them. */
-type VmLaunches = ReturnType<typeof vmCleanups>;
+export type VmLaunches = ReturnType<typeof vmCleanups>;
 
 /**
  * The `vm` engine's guest machines, each start written down in the connector's own `folder`: what
@@ -395,10 +439,14 @@ export async function openGuestMachines(options: {
 	helper: string;
 	cpus: number;
 	memoryMiB: number;
+	/** The record of `folder` this connector already keeps, so one record knows every session it holds. */
+	launches?: VmLaunches;
 }): Promise<GuestMachines> {
 	// The one helper, as given: what the caller's options say later changes nothing.
 	let { folder, helper: opened, cpus, memoryMiB } = options;
-	let launches = vmCleanups(folder);
+	let launches = options.launches ?? vmCleanups(folder);
+	// A record no start could write fails here, before any work is taken, not at the first start.
+	launches.prepare();
 	await launches.settle(opened);
 	let start = createStartVm(launches);
 	return {

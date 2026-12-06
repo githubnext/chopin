@@ -1060,7 +1060,7 @@ export async function connect(
 			},
 		);
 		// A Linux pool machine whose image sets guest machines opens them before it takes any work.
-		let { guests, buildsOnHost } = !installing && process.platform === "linux"
+		let { guests, buildsOnHost, ready: guestsSettled } = !installing && process.platform === "linux"
 				&& capabilities.some(label => label.startsWith("image:"))
 			? await poolGuests({
 				env: process.env,
@@ -1071,9 +1071,9 @@ export async function connect(
 				log: { say: line => output.say(line), error: line => output.error(line) },
 				signal: abort.signal,
 			})
-			: { buildsOnHost: true };
+			: { buildsOnHost: true, ready: () => Promise.resolve(true) };
 		// An image that meant its bases to be built in guest machines builds none on the host instead.
-		let claimBuilder = !installing && (guests || buildsOnHost)
+		let baseBuilder = !installing && (guests || buildsOnHost)
 			? poolBaseBuilder({
 				url,
 				machine,
@@ -1085,6 +1085,9 @@ export async function connect(
 				...guests ? { guests } : {},
 			})
 			: undefined;
+		// No base is built while a guest machine an earlier start left may still run.
+		let claimBuilder = baseBuilder
+			&& (async (signal: AbortSignal) => (await guestsSettled()) ? baseBuilder(signal) : undefined);
 		let announced = false;
 		/** Chopin refused the machine token: what its launches left goes once they stopped. */
 		let revoked = false;
