@@ -7369,6 +7369,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					// Checked again just before it answers, and before anything is taken as told: a token
 					// replaced meanwhile gets no answer, and what it would have been told waits for the next.
 					({ machine } = await connector(token));
+					// Nor one whose idle stop began while this answer was read: nothing is awaited from here
+					// to the answer, so none is offered while its old copy is withdrawn.
+					planners = planners.filter(value => !idleStopping.has(value.id));
 					let told = toldUrls.get(connection.id) ?? new Map<string, string>();
 					toldUrls.set(connection.id, told);
 					// A document renamed since this connection was told about it is a change too.
