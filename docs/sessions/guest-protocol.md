@@ -4,14 +4,16 @@ This page is for contributors who work on the connector's side of a Planner's vi
 
 ## How the host reaches a guest
 
-Each guest has one virtio-vsock device with the guest address (CID) `3`. The host reaches a guest port through the unix socket that Cloud Hypervisor creates for `cloud-hypervisor --vsock cid=3,socket=PATH`, where `PATH` is the socket's path: the host connects to that socket, writes a line such as `CONNECT 1002`, and reads a line that starts with `OK` before the stream to that guest port starts. `openVsock` in `apps/connector/src/guest-channel.ts` does this.
+Each guest has one virtio-vsock device, and its vsock address, its context identifier (CID), is `3`. The host reaches a guest port through the unix socket that Cloud Hypervisor creates for `cloud-hypervisor --vsock cid=3,socket=PATH`, where `PATH` is the socket's path: the host connects to that socket, writes a line such as `CONNECT 1002`, and reads a line that starts with `OK` before the stream to that guest port starts. `openVsock` in `apps/connector/src/guest-channel.ts` does this.
 
-The guest listens on the following ports, bound to its own address `3`. The guest image keeps the vsock loopback transport (`vsock_loopback`) from loading, so a process inside the guest that isn't root can't connect to them. Root in the guest could load the transport and connect, which gives it nothing it doesn't have already: launches run as root. Both ports are below 1024, so only root in the guest can listen on them:
+The guest listens on the following ports, bound to its own address `3`:
 
 | Port   | Service                            | What the host uses it for                                                                           |
 | ------ | ---------------------------------- | --------------------------------------------------------------------------------------------------- |
 | `1001` | Stock QEMU guest agent (`qemu-ga`) | Trimming, freezing, and thawing the guest's file systems around a save, and shutting the guest down |
 | `1002` | Chopin launcher                    | Starting processes, reading their output, and writing their credentials                             |
+
+Both ports are below 1024, so only root in the guest can listen on them. The guest image keeps the vsock loopback transport (`vsock_loopback`) from loading, so a process inside the guest that isn't root can't connect to them. Root in the guest could load the transport and connect, which gives it nothing it doesn't have already: launches run as root.
 
 ## What the guest image sets up
 
@@ -20,7 +22,7 @@ Run `apps/connector/guest/linux/prepare-guest.sh` once, as root, inside an Ubunt
 - Keeps the `vsock_loopback` kernel module from loading (`/etc/modprobe.d/chopin-vsock.conf`), so processes in the guest that aren't root can't connect to the guest agent or the launcher. If the module is already loaded and can't be removed, the script stops.
 - Installs `qemu-guest-agent` and runs it on vsock port `1001` with only the commands in [Guest agent commands](#guest-agent-commands) allowed.
 - Installs `linux-modules-extra` for the running kernel and loads `vmgenid`, the driver that reseeds the kernel's random number generator each time a memory checkpoint of the guest is restored.
-- Mounts the read-only tools disk the host attaches with serial `chopin-tools` at `/opt/chopin`, and runs the launcher from it: `/opt/chopin/node/bin/node /opt/chopin/guest/launcher.mjs`.
+- Mounts the read-only tools disk the host attaches with serial `chopin-tools` at `/opt/chopin`, and runs the launcher from it: `/opt/chopin/node/bin/node /opt/chopin/guest/launcher.mjs`. The mount isn't part of the boot's file systems, so a guest booted without the tools disk still boots and runs the guest agent; only the launcher waits for the disk.
 - Passes each connection on vsock port `1002` to the launcher's unix socket `/run/chopin/launcher.sock` through `systemd-socket-proxyd`.
 - Gives each of the pool VM's two guest slots a fixed address, chosen by the network card's MAC address, with no gateway and no DNS server, so the guest reaches only the host's proxy:
 
@@ -35,6 +37,14 @@ Run `apps/connector/guest/linux/prepare-guest.sh` once, as root, inside an Ubunt
 - Turns cloud-init off from the next boot on.
 
 Running the script again changes nothing more.
+
+To confirm that the script worked, run the following command inside the guest after its next boot with the tools disk attached:
+
+```sh
+systemctl is-active chopin-guest-agent.service chopin-launcher.service chopin-launcher-vsock.socket
+```
+
+The command prints `active` three times.
 
 ## Guest agent commands
 
@@ -121,7 +131,7 @@ Every document's guest boots from a shared base disk, and a fork starts from ano
 The guest compares `chain` with the chain its disk records in `/var/lib/chopin/chain`:
 
 - **The same chain** changes nothing and answers `changed: false`, so a guest keeps its identity from one wake to the next.
-- **Another chain, or none** gets a new random `/etc/machine-id` (and `/var/lib/dbus/machine-id` when it's a file of its own) with `systemd-journald` restarted, new SSH host keys from `ssh-keygen -A` with a running `ssh.service` restarted, and the new hostname in the kernel, `/etc/hostname`, and the `127.0.1.1` line of `/etc/hosts`. Every file is flushed to the disk before the guest records the chain, and the chain is flushed before the answer, so a guest stopped at any point, even by losing power, either does every step again on the next `identity` or keeps the identity it answered with. If a running `ssh.service` can't restart, the request fails with `failed` and records nothing.
+- **Another chain, or none** gets a new random `/etc/machine-id` (and `/var/lib/dbus/machine-id` when it's a file of its own) with `systemd-journald` restarted, new SSH host keys from `ssh-keygen -A` with a running `ssh.service` restarted, and the new hostname in the kernel, `/etc/hostname`, and the `127.0.1.1` line of `/etc/hosts`. The guest removes the old chain's record before it changes anything, flushes every file to the disk before it records the new chain, and flushes the chain before the answer. A guest stopped at any point, even by losing power, either records no chain and does every step again on the next `identity`, or keeps the identity it answered with. If a running `ssh.service` can't restart, the request fails with `failed` and records nothing.
 
 Processes that already ran in a restored guest keep the old values they read before.
 
@@ -160,9 +170,10 @@ The host's calls reject with a `GuestChannelError` whose `code` is one of the fo
 
 The protocol lives in the following files:
 
-| File                                          | Responsibility                                                  |
-| --------------------------------------------- | --------------------------------------------------------------- |
-| `apps/connector/src/guest-protocol.ts`        | Messages, limits, and the checks both sides run on every line   |
-| `apps/connector/src/guest-launcher.ts`        | The launcher that runs inside the guest                         |
-| `apps/connector/src/guest-channel.ts`         | The host's side: `openVsock`, `GuestLauncher`, and `GuestAgent` |
-| `apps/connector/guest/linux/prepare-guest.sh` | The guest image setup                                           |
+| File                                          | Responsibility                                                                          |
+| --------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `apps/connector/src/guest-protocol.ts`        | Messages, limits, and the checks both sides run on every line                           |
+| `apps/connector/src/guest-launcher.ts`        | The launcher that runs inside the guest                                                 |
+| `apps/connector/src/guest-channel.ts`         | The host's side: `openVsock`, `GuestLauncher`, and `GuestAgent`                         |
+| `apps/connector/guest/linux/prepare-guest.sh` | The guest image setup                                                                   |
+| `apps/connector/src/guest-launcher.test.ts`   | Tests of both sides; run them with `bun test apps/connector/src/guest-launcher.test.ts` |
