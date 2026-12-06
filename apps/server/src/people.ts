@@ -99,8 +99,13 @@ export async function pictures(
 			found.set(user.login.toLowerCase(), { login: user.login, avatarUrl: user.avatarUrl });
 		}
 	};
-	if (who.logins.length) { for (let user of await users.byLogins(who.logins)) keep(user); }
-	for (let id of who.ids ?? []) keep(await users.get(id));
+	// Asked at once, and kept in the order asked: by login first, then by user ID.
+	let [byLogin, byId] = await Promise.all([
+		who.logins.length ? users.byLogins(who.logins) : [],
+		Promise.all((who.ids ?? []).map(id => users.get(id))),
+	]);
+	for (let user of byLogin) keep(user);
+	for (let user of byId) keep(user);
 	return [...found.values()];
 }
 
