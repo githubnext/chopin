@@ -6,7 +6,7 @@ import { MemoryStorage } from "../storage/memory/adapter";
 import { StorageError } from "../storage/errors";
 import { CredentialKeyUnavailable } from "./sealing";
 import { WriterLease } from "../storage/writer-lease";
-import { AuthorizationEnded, Sessions } from "./session";
+import { AuthorizationEnded, plannerWork, REST_QUIET_MS, Sessions } from "./session";
 
 import type { GitHubTokenGrant } from "../github/client";
 import type { StoredWebSession } from "../storage/model";
@@ -2407,6 +2407,45 @@ describe("a login sealed under Key Vault", () => {
 		expect((await process({ key, seal: "key-vault" }).authenticate(request))?.user.id).toBe(
 			"U_test",
 		);
+	});
+
+	it("ends a signed-out login kept for a turn, once its turn is over, though Key Vault was down when this writer started", async () => {
+		let { key, state } = heldKeys();
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let revoked: string[] = [];
+		let running = true;
+		let process = () =>
+			new Sessions(storage, true, clock, {
+				persistence: { ...persistence, vault: { key, seal: "key-vault" } },
+				revokeToken: async token => {
+					revoked.push(token);
+				},
+				workRunning: () => running,
+			});
+		let first = process();
+		let issued = await first.issue("U_test", grant);
+		let cookie = issued.cookie.split(";", 1)[0]!;
+		let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+		let turn = { session: "S_planner", turn: "T_1" };
+		expect(await first.rest(issued.id, plannerWork("D_planning"), turn)).toBe(true);
+		expect(await first.revoke(request)).toBe(issued.id);
+		// The next writer starts while Key Vault is down, so it can't open the login kept for the turn.
+		state.up = false;
+		let next = process();
+		expect(await next.restoreSealed()).toBe(0);
+		state.up = true;
+		// The turn ends; the writer sweeps as it does every few seconds.
+		running = false;
+		for (let step = 0; step < 6; step++) {
+			await next.sweep();
+			now = new Date(now.getTime() + REST_QUIET_MS / 2);
+		}
+		await next.revocations();
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+		expect(revoked).toEqual([grant.accessToken]);
 	});
 
 	it("keeps the token GitHub rotated when Key Vault fails around the refresh, and ends nothing", async () => {
