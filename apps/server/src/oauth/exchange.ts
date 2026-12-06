@@ -4,13 +4,22 @@
  * machine's own token, and the answer is an access token for the one resource asked for.
  */
 
-export const TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange";
-/** The only kind of token an exchange issues. */
-export const ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
-export const PLANNER_CREDENTIAL_TYPE = "urn:chopin:params:oauth:token-type:planner-credential";
-export const RUN_CREDENTIAL_TYPE = "urn:chopin:params:oauth:token-type:run-credential";
-export const AI_LAUNCH_CREDENTIAL_TYPE = "urn:chopin:params:oauth:token-type:ai-launch-credential";
-export const MACHINE_TOKEN_TYPE = "urn:chopin:params:oauth:token-type:machine-token";
+import {
+	ACCESS_TOKEN_TYPE,
+	AI_LAUNCH_CREDENTIAL_TYPE,
+	MACHINE_TOKEN_TYPE,
+	PLANNER_CREDENTIAL_TYPE,
+	RUN_CREDENTIAL_TYPE,
+} from "@chopin/protocol/token-exchange";
+
+export {
+	ACCESS_TOKEN_TYPE,
+	AI_LAUNCH_CREDENTIAL_TYPE,
+	MACHINE_TOKEN_TYPE,
+	PLANNER_CREDENTIAL_TYPE,
+	RUN_CREDENTIAL_TYPE,
+	TOKEN_EXCHANGE,
+} from "@chopin/protocol/token-exchange";
 
 /** The longest subject or actor token read, as `/api/connector/mcp-token` reads a credential. */
 const MAX_TOKEN_LENGTH = 1_024;

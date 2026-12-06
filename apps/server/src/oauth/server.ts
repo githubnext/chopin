@@ -981,11 +981,19 @@ ${
 		let answer = await exchange.mint(asked);
 		if ("refused" in answer) return exchangeRefused(answer.refused);
 		let left = Math.floor((answer.expiresAt - clock().getTime()) / 1_000);
+		// Its credential ran out while the token was made: a token no use could take is no answer.
+		if (left <= 0) {
+			return exchangeRefused({
+				error: "invalid_grant",
+				description: "The credential expired while its token was made; ask with a renewed one",
+				reason: "credential-invalid",
+			});
+		}
 		return json({
 			access_token: answer.token,
 			issued_token_type: ACCESS_TOKEN_TYPE,
 			token_type: "Bearer",
-			expires_in: Math.max(left, 0),
+			expires_in: left,
 		});
 	}
 

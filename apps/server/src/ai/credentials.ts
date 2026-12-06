@@ -148,6 +148,11 @@ export type AiAuthorized = {
 	secret: string;
 	origin?: string;
 	expiresAt?: number;
+	/**
+	 * When the model relay token the request authenticated its launch with expires, where it carried one
+	 * rather than the launch's own credential: the request is sent no later, whatever the launch's.
+	 */
+	proofExpiresAt?: number;
 	/** Headers the provider is sent with `secret`, replacing any the agent sent by those names. */
 	headers?: Record<string, string>;
 };
@@ -1589,11 +1594,12 @@ export class AiCredentials {
 			let cutoffs = this.#storage.aiPlaceholders.cutoffs();
 			let found = await this.#storage.aiPlaceholders.find(digest(placeholder), this.#clock());
 			if (!found) return { refused: "unknown-placeholder" };
-			if (!this.#proves(launchToken, found)) return { refused: "other-launch" };
+			let proof = this.#proof(launchToken, found);
+			if (!proof) return { refused: "other-launch" };
 			if (!await this.#launchLive(found)) return { refused: "launch-ended" };
 			if (this.#storage.aiPlaceholders.cutoffs() !== cutoffs) continue;
 			if (!this.#writer()) return { refused: "restarting" };
-			if (this.#ending.has(found.launchId) || this.#clock() >= found.expiresAt) {
+			if (this.#ending.has(found.launchId) || this.#clock().getTime() >= proof.until) {
 				return { refused: "launch-ended" };
 			}
 			return serve();
@@ -1625,12 +1631,15 @@ export class AiCredentials {
 		let found = await this.#storage.aiPlaceholders.find(digest(placeholder), this.#clock());
 		if (!found) return { refused: "unknown-placeholder" };
 		if (found.provider !== provider) return { refused: "other-provider" };
-		if (!this.#proves(launchToken, found)) return { refused: "other-launch" };
+		let proof = this.#proof(launchToken, found);
+		if (!proof) return { refused: "other-launch" };
 		if (this.#ending.has(found.launchId) || !await this.#launchLive(found)) {
 			return { refused: "launch-ended" };
 		}
 		if (catalogOnly(found.owner) && !listing) return { refused: "catalog-only" };
-		return this.#credential(found);
+		let authorized = await this.#credential(found);
+		if ("refused" in authorized || proof.until === found.expiresAt.getTime()) return authorized;
+		return { ...authorized, proofExpiresAt: proof.until };
 	}
 
 	/**
@@ -1718,15 +1727,20 @@ export class AiCredentials {
 			if (signal?.aborted) return { refused: "cancelled" };
 			if (!this.#writer()) return { refused: "restarting" };
 			let now = this.#clock();
+			// The launch's deadline, or that of the model relay token that authenticated it, if that is earlier.
+			let deadline = Math.min(
+				found.expiresAt.getTime(),
+				authorized.proofExpiresAt ?? found.expiresAt.getTime(),
+			);
 			// A launch whose end was asked meanwhile, its run's or session's or its replacement's, is
 			// over from that moment, before storage has the end.
-			if (this.#ending.has(found.launchId) || now >= found.expiresAt) {
+			if (this.#ending.has(found.launchId) || now.getTime() >= deadline) {
 				return { refused: "launch-ended" };
 			}
 			// A sign-in's pair is the one just read, so this is its expiry on the launch's clock reading.
 			if (expired(current, now)) continue;
 			let admitted = enter({
-				launch: found.expiresAt.getTime(),
+				launch: deadline,
 				...(current.expiresAt === undefined ? {} : { token: current.expiresAt }),
 			});
 			if ("late" in admitted) {
@@ -1858,12 +1872,20 @@ export class AiCredentials {
 		return claims && { digest: new Uint8Array(Buffer.from(claims.launch, "base64url")), claims };
 	}
 
-	/** Whether `launchToken` proves the launch `placeholder` was handed to (`#launchNamed`). */
-	#proves(launchToken: string, placeholder: AiPlaceholder): boolean {
+	/**
+	 * Whether `launchToken` proves the launch `placeholder` was handed to (`#launchNamed`), and until
+	 * when: the launch's own deadline, or the earlier one of the model relay token it carries.
+	 * Undefined when it proves nothing.
+	 */
+	#proof(launchToken: string, placeholder: AiPlaceholder): { until: number } | undefined {
 		let named = this.#launchNamed(launchToken);
-		return !!named && named.digest.length === placeholder.launchDigest.length
-			&& timingSafeEqual(placeholder.launchDigest, named.digest)
-			&& bound(placeholder, named.claims);
+		if (
+			!named || named.digest.length !== placeholder.launchDigest.length
+			|| !timingSafeEqual(placeholder.launchDigest, named.digest)
+			|| !bound(placeholder, named.claims)
+		) return undefined;
+		let launch = placeholder.expiresAt.getTime();
+		return { until: Math.min(launch, named.claims?.expiresAt ?? launch) };
 	}
 
 	async #launchLive(placeholder: AiPlaceholder): Promise<boolean> {
