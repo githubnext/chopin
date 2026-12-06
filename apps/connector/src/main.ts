@@ -102,7 +102,7 @@ import {
 } from "./workspace";
 import { background } from "./background";
 import { errorLine, redacted, shownText } from "./terminal-text";
-import { askImageHelper, PoolImageReplacement } from "./pool-image-helper";
+import { pinOom, PoolImageReplacement } from "./pool-image-helper";
 
 const DEFAULT_URL = "https://chopin.githubnext.com";
 
@@ -743,15 +743,7 @@ export async function connect(
 			// Where the pool image's helper runs, it pins each build's out-of-memory score, so nothing in
 			// its sandbox can lower it.
 			...helperPath
-				? {
-					pin: async (pid: number, startTime: string) => {
-						await askImageHelper(
-							helperPath,
-							{ op: "pin-oom", pid, startTime },
-							new AbortController().signal,
-						);
-					},
-				}
+				? { pin: (pid: number, startTime: number) => pinOom(helperPath, pid, startTime) }
 				: {},
 		});
 		if ("reason" in cap) uncapped = cap.detail;

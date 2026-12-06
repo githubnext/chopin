@@ -65,6 +65,22 @@ function rootsOnly(path: string, facts: PathFacts) {
 }
 
 /**
+ * Whether the pool image's helper's socket at `helper` is one nobody but root could have placed:
+ * at its real path, in folders only root can change on POSIX filesystems, owned by root and closed
+ * to other users. Nothing else then can answer for the helper.
+ */
+export function privilegedSocket(helper: string, facts = HOST_FACTS) {
+	try {
+		let socket = facts.lstat(helper);
+		return isAbsolute(helper) && facts.realpath(helper) === resolve(helper) && socket.isSocket()
+			&& socket.uid === 0 && (socket.mode & 0o007) === 0 && rootsOnly(dirname(helper), facts)
+			&& posixFilesystem(helper, facts);
+	} catch {
+		return false;
+	}
+}
+
+/**
  * The pool image's snapshot tools, used only where nobody but root could have placed them: the
  * engine, the snapshot disk and the helper's socket, each at its real path in folders only root can
  * change, and the socket closed to other users. The connector keeps its credential files in the
@@ -85,17 +101,15 @@ export function hostSnapshotPaths(
 	let staging = join(root, "staging");
 	try {
 		let binary = facts.lstat(engine);
-		let socket = facts.lstat(helper);
 		let scratch = facts.lstat(staging);
 		if (
-			![engine, root, helper, staging].every(path => facts.realpath(path) === resolve(path))
+			![engine, root, staging].every(path => facts.realpath(path) === resolve(path))
 			|| !binary.isFile() || binary.uid !== 0 || (binary.mode & 0o022) !== 0
 			|| (binary.mode & constants.S_IXUSR) === 0 || !rootsOnly(dirname(engine), facts)
 			|| !rootsOnly(root, facts)
-			|| !socket.isSocket() || socket.uid !== 0 || (socket.mode & 0o007) !== 0
-			|| !rootsOnly(dirname(helper), facts)
+			|| !privilegedSocket(helper, facts)
 			|| !scratch.isDirectory() || scratch.uid !== facts.uid || (scratch.mode & 0o777) !== 0o700
-			|| ![engine, helper, staging].every(path => posixFilesystem(path, facts))
+			|| ![engine, staging].every(path => posixFilesystem(path, facts))
 		) throw new Error(message);
 	} catch {
 		throw new Error(message);

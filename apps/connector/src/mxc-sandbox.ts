@@ -330,7 +330,7 @@ export type MxcSandboxOptions = {
 		stdin: "pipe" | "ignore",
 		procs?: string,
 		oomScoreAdj?: number,
-		pin?: (pid: number, startTime: string) => Promise<void>,
+		pin?: (pid: number, startTime: number) => Promise<void>,
 	) => ChildProcess;
 	/**
 	 * False for the check `--install-service` makes once its connector stopped, whose launches' folders
@@ -474,6 +474,18 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 					}
 				};
 				let child: ChildProcess | undefined;
+				// Where the pool image's helper pins each build, it pins only one in a share of its own:
+				// a build without one starts nothing, rather than run with a score it could lower.
+				let shares = pool.shares?.();
+				if (kind !== "planner" && !share?.pin && shares?.pinned) {
+					endShare();
+					finish();
+					throw new SandboxRefused(
+						`Not run: ${
+							shares.why ?? "this build has no share of its own of the machine's memory"
+						}, so its out-of-memory score can't be pinned.`,
+					);
+				}
 				let started: ChildProcess;
 				try {
 					started = start(
@@ -553,7 +565,7 @@ export function startLxcExec(
 	stdin: "pipe" | "ignore",
 	procs?: string,
 	oomScoreAdj?: number,
-	pin?: (pid: number, startTime: string) => Promise<void>,
+	pin?: (pid: number, startTime: number) => Promise<void>,
 ) {
 	if (pin && procs) return startPinned(program, args, stdin, procs, pin);
 	let launcher = `${procs ? JOIN_POOL : ""}${oomScoreAdj === undefined ? "" : ENDED_FIRST}`
@@ -586,7 +598,7 @@ function startPinned(
 	args: string[],
 	stdin: "pipe" | "ignore",
 	procs: string,
-	pin: (pid: number, startTime: string) => Promise<void>,
+	pin: (pid: number, startTime: number) => Promise<void>,
 ) {
 	let launcher = `${JOIN_POOL}printf r >&3 || exit 125; read -r _ <&3 || exit 125; `
 		+ 'exec 3<&- setpriv --pdeathsig KILL -- "$0" "$@"';
@@ -602,14 +614,16 @@ function startPinned(
 		if (asked) return;
 		asked = true;
 		let pid = child.pid;
-		let startTime: string | undefined;
+		let startTime: number | undefined;
 		try {
 			if (pid !== undefined && child.exitCode === null && child.signalCode === null) {
 				let stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-				startTime = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+				let field = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? "";
+				// A whole number, as the helper reads it.
+				if (/^\d{1,15}$/.test(field)) startTime = Number(field);
 			}
 		} catch { /* It ended. */ }
-		if (pid === undefined || !startTime) {
+		if (pid === undefined || startTime === undefined) {
 			gate.destroy();
 			return;
 		}

@@ -816,7 +816,7 @@ describe("each launch's own share of the pool, on Linux", () => {
 
 	test("where the pool image's helper pins a build's score, a build's share asks it, and a Planner's never does", async () => {
 		let { fs } = cgroupTree(tree);
-		let pinned: Array<[number, string]> = [];
+		let pinned: Array<[number, number]> = [];
 		let cap = cgroupCap({
 			service: true,
 			files: fs,
@@ -826,8 +826,8 @@ describe("each launch's own share of the pool, on Linux", () => {
 		});
 		if ("reason" in cap) throw new Error(cap.reason);
 		expect(cap.share!("planner")!.pin).toBeUndefined();
-		await cap.share!("build")!.pin!(5150, "123456");
-		expect(pinned).toEqual([[5150, "123456"]]);
+		await cap.share!("build")!.pin!(5150, 123456);
+		expect(pinned).toEqual([[5150, 123456]]);
 	});
 
 	test("a build the kernel ended for memory says so once its processes are gone, and its cgroup goes", () => {

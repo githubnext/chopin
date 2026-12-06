@@ -79,12 +79,12 @@ export type LaunchShare = PoolJoin & {
 	oomScoreAdj?: number;
 	/**
 	 * Where the pool image's helper pins it (`pin-oom`): asks it to, for its shell (`pid`, which
-	 * started at `startTime`, field 22 of `/proc/PID/stat`), once the shell joined this share and
+	 * started at `startTime`, field 22 of `/proc/PID/stat`, in clock ticks since boot), once the shell joined this share and
 	 * before it starts anything. The helper sets the shell's `oom_score_adj` to 1000 as root, which
 	 * also sets `oom_score_adj_min` to 1000, so nothing the shell starts can lower it. Rejects where
 	 * it couldn't; then the launch starts nothing.
 	 */
-	pin?(pid: number, startTime: string): Promise<void>;
+	pin?(pid: number, startTime: number): Promise<void>;
 	/**
 	 * Once its processes are gone: whether the kernel ended any of them for memory. Its cgroup goes
 	 * then, or as soon as its last process has.
@@ -680,7 +680,7 @@ export function cgroupCap(
 		/** Hears whether every launch has its own share of the pool change (`PoolCap.shared`). */
 		sharesChanged?: () => void;
 		/** Pins a build's shell where the pool image's helper does (`LaunchShare.pin`). */
-		pin?: (pid: number, startTime: string) => Promise<void>;
+		pin?: (pid: number, startTime: number) => Promise<void>;
 	} = {},
 ): PoolCap | NoCap {
 	let files = options.files ?? SYSTEM_FILES;
@@ -998,7 +998,7 @@ export function machineCap(
 		failed?: (error: unknown) => void;
 		sharesChanged?: () => void;
 		/** Pins a build's shell, on Linux where the pool image's helper does (`LaunchShare.pin`). */
-		pin?: (pid: number, startTime: string) => Promise<void>;
+		pin?: (pid: number, startTime: number) => Promise<void>;
 	} = {},
 ): PoolCap | NoCap {
 	let platform = options.platform ?? process.platform;
