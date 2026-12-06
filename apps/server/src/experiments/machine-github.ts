@@ -199,9 +199,10 @@ function bot(app: GitHubApp, token: string, slug: string) {
  *
  * Each token is kept in `issued` the moment GitHub mints it, so its run's end, or its machine's,
  * revokes it; a run that ended or moved, a Planner withdrawn or placed for another, or a machine
- * disconnected from Chopin, while it was minted gets none, and the token is revoked at once. The
- * run's or Planner's placement is the last thing checked, after the machine's token: nothing is
- * awaited after it before the token goes out, so its caller reads nothing more either.
+ * disconnected from Chopin or given another token, while it was minted gets none, and the token is
+ * revoked at once. The run's or Planner's placement is read between two reads of the machine's
+ * token, the last thing checked: nothing is awaited after them before the token goes out, so its
+ * caller reads nothing more either.
  */
 export async function launchGitHubToken(
 	deps: LaunchGitHub,
@@ -340,10 +341,14 @@ export async function launchGitHubToken(
 			fail("app-cannot-push", `Chopin can't find its GitHub App's bot for ${repository}.`);
 		}
 		// A machine whose token was replaced while its token was minted gets none: the token it asked
-		// with is gone.
-		if (!sameToken(await deps.machines.current(machine.id), machine.tokenHash)) {
-			throw new MachineError("machine-revoked");
-		}
+		// with is gone. It is read before and after the run's or Planner's placement, and must be the
+		// one asked with both times, so it was all through that read: a replaced token never comes back.
+		let tokenHeld = async () => {
+			if (!sameToken(await deps.machines.current(machine.id), machine.tokenHash)) {
+				throw new MachineError("machine-revoked");
+			}
+		};
+		await tokenHeld();
 		// A run that ended, or was taken back from this machine, while its token was minted gets none;
 		// nor does a Planner Chopin withdrew from the machine meanwhile, or placed there for another.
 		if (run && (await deps.run(request.run!, request.document))?.machineId !== machine.id) {
@@ -358,6 +363,8 @@ export async function launchGitHubToken(
 		if (deps.admitted) {
 			refuseUnadmitted(await deps.admitted(starter), login, `a token for ${repository}`);
 		}
+		// Last, with nothing awaited after it before the token goes out.
+		await tokenHeld();
 		(deps.log ?? console.info)(
 			`chopin: GitHub App token (${request.purpose}${run ? ` ${run.kind}` : ""}) for machine `
 				+ `${machine.id} in ${repository}`

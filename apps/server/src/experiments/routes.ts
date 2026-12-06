@@ -4600,9 +4600,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				},
 			)
 		);
-		// A token goes out on the run's or Planner's placement, checked last, after this machine's
-		// token was read again (`launchGitHubToken`), which revokes the token on either refusal: `route`
-		// reads nothing more before it goes out.
+		// A token goes out on the run's or Planner's placement, read between two reads of this
+		// machine's token (`launchGitHubToken`), which revokes the token on any refusal: `route` reads
+		// nothing more before it goes out.
 		if ("token" in issued) askedAs.delete(request);
 		return json(issued);
 	});

@@ -746,6 +746,52 @@ describe("an App installation token for a launch on a machine", () => {
 		}
 	});
 
+	it("goes to no one, and is revoked at once, when the machine's token is replaced while its run's or Planner's placement is read", async () => {
+		for (let purpose of ["run", "planner"] as const) {
+			let github = app();
+			let { value } = deps(github, { run: { kind: "build", starter: "alice" } });
+			let revoked: string[] = [];
+			let replaced = false;
+			let minted = false;
+			// The machine's token is replaced while Chopin reads where the run or Planner is, after the
+			// token was minted: the asking token was the machine's before that read, not after it.
+			let placement = () => {
+				if (minted) replaced = true;
+			};
+			let error = await launchGitHubToken(
+				{
+					...value,
+					signer: { mint: (...args) => value.signer!.mint(...args).finally(() => minted = true) },
+					run: async id => {
+						placement();
+						return await value.run(id);
+					},
+					planner: async (): Promise<PlannerHolder> => {
+						placement();
+						return { kind: "guest", requester: "alice" };
+					},
+					machines: {
+						current: async () =>
+							replaced
+								? { ...MACHINE, tokenIssuedAt: NOW, tokenHash: new Uint8Array(32) }
+								: MACHINE,
+					},
+					issued: { add: () => {}, revoke: token => void revoked.push(token) },
+				},
+				MACHINE,
+				{
+					repository: "octo-org/score",
+					purpose,
+					...(purpose === "run" ? { run: "run-1" } : {}),
+					document: "D_1",
+				},
+			).then(() => undefined, (caught: unknown) => caught);
+			expect(error, purpose).toBeInstanceOf(MachineError);
+			expect((error as MachineError).code, purpose).toBe("machine-revoked");
+			expect(revoked, purpose).toEqual(["ghs_1"]);
+		}
+	});
+
 	it("only says whether it would go out when asked to check, and never to a person's own machine", async () => {
 		let github = app();
 		expect(
