@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentKind } from "@chopin/protocol/connector";
@@ -33,13 +33,12 @@ let cap: PoolCap;
 const POOL_MIB = 8192;
 
 /**
- * Run with `node -e` in each launch: holds `START` MiB, then, once `GO` names a file that is there
- * (or at once), grows to `END` MiB, 64 MiB every `STEP_MS`, and holds that for `HOLD_MS`. Says what
- * it held and reached; one refused an allocation says so and holds what it has for a minute, as a
- * program that lives on after a failed allocation does, then exits 3.
+ * Run with `node -e` in each launch: holds `START` MiB, then grows to `END` MiB, 64 MiB every
+ * `STEP_MS`, and holds that for `HOLD_MS`. Says what it held and reached; one refused an allocation
+ * says so and holds what it has for a minute, as a program that lives on after a failed allocation
+ * does, then exits 3.
  */
 const HOG = String.raw`
-const fs = require('fs');
 const held = [];
 let mib = 0;
 const take = () => { const chunk = Buffer.alloc(64 * 1024 * 1024, 1); held.push(chunk); mib += 64; };
@@ -49,7 +48,6 @@ const sleep = ms => new Promise(done => setTimeout(done, ms));
 	try {
 		while (mib < start) take();
 		console.log('held ' + mib);
-		if (process.env.GO) while (!fs.existsSync(process.env.GO)) await sleep(50);
 		while (mib < end) { take(); await sleep(step); }
 		console.log('reached ' + mib);
 	} catch (e) {
@@ -165,13 +163,16 @@ describe.skipIf(!required)(
 		test(
 			"a Planner that grows into what its build holds has the build ended, and none of its own allocations refused",
 			async () => {
-				let go = join(scratch, "go");
+				// The Planner starts once the build holds its 4.5 GiB, which it would hold for 5 minutes.
+				let holding!: () => void;
+				let held = new Promise<void>(resolve => holding = resolve);
 				let building = run(
 					"build",
-					{ START: "4608", END: "4608", HOLD_MS: "120000" },
-					() => writeFileSync(go, ""),
+					{ START: "4608", END: "4608", HOLD_MS: "300000" },
+					() => holding(),
 				);
-				let planner = await run("planner", { START: "1024", END: "3584", GO: go, HOLD_MS: "2000" });
+				await held;
+				let planner = await run("planner", { START: "1024", END: "3584", HOLD_MS: "2000" });
 				let build = await building;
 				expect(planner).toEqual({
 					code: 0,
