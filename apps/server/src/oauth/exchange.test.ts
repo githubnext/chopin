@@ -112,6 +112,92 @@ describe("a token exchange's form", () => {
 		}
 	});
 
+	it("says why it refuses in words that name the fix", () => {
+		let said = (changes: Record<string, string | string[] | undefined>) => {
+			let asked = exchangeAsked(form(changes), RESOURCES, REQUEST);
+			return "refused" in asked ? [asked.refused.error, asked.refused.description] : "asked";
+		};
+		let served = "https://chopin.test/mcp or https://chopin.test/api/v1/ai";
+		expect(said({ resource: ["https://chopin.test/mcp", "https://chopin.test/api/v1/ai"] }))
+			.toEqual(["invalid_target", `Ask for one resource at a time: ${served}`]);
+		for (
+			let name of [
+				"audience",
+				"subject_token",
+				"subject_token_type",
+				"actor_token",
+				"actor_token_type",
+				"requested_token_type",
+				"scope",
+			]
+		) {
+			expect(said({ [name]: ["a", "b"] })).toEqual(["invalid_request", `${name} is repeated`]);
+		}
+		let cases: Array<[Record<string, string | undefined>, string, string]> = [
+			[
+				{ scope: "documents:read" },
+				"invalid_scope",
+				"A launch's token carries its launch's own access; ask without scope",
+			],
+			[
+				{ requested_token_type: "urn:ietf:params:oauth:token-type:jwt" },
+				"invalid_request",
+				"requested_token_type must be urn:ietf:params:oauth:token-type:access_token",
+			],
+			[{ resource: undefined }, "invalid_request", `resource is required: ${served}`],
+			[
+				{ resource: "https://chopin.test/git" },
+				"invalid_target",
+				`This Chopin issues tokens for ${served}`,
+			],
+			[
+				{ audience: "https://chopin.test/api/v1/ai" },
+				"invalid_target",
+				"audience, when sent, must be the resource itself",
+			],
+			[
+				{ subject_token: undefined },
+				"invalid_request",
+				"subject_token and subject_token_type are required",
+			],
+			[
+				{ subject_token_type: "urn:ietf:params:oauth:token-type:access_token" },
+				"invalid_request",
+				`subject_token_type must be one of ${PLANNER_CREDENTIAL_TYPE}, ${RUN_CREDENTIAL_TYPE}, ${AI_LAUNCH_CREDENTIAL_TYPE}`,
+			],
+			[
+				{ subject_token_type: AI_LAUNCH_CREDENTIAL_TYPE },
+				"invalid_target",
+				`A ${AI_LAUNCH_CREDENTIAL_TYPE} is exchanged only for the resource at /api/v1/ai`,
+			],
+			[
+				{ actor_token: undefined },
+				"invalid_request",
+				"actor_token is required: the machine's own token",
+			],
+			[
+				{ actor_token_type: "urn:ietf:params:oauth:token-type:access_token" },
+				"invalid_request",
+				`actor_token_type must be ${MACHINE_TOKEN_TYPE}`,
+			],
+			[
+				{ subject_token: "x".repeat(1_025) },
+				"invalid_request",
+				"subject_token or actor_token is too long",
+			],
+		];
+		for (let [changes, error, description] of cases) {
+			expect(said(changes), JSON.stringify(changes)).toEqual([error, description]);
+		}
+	});
+
+	it("takes a token of up to 1,024 characters, as its actor or its subject", () => {
+		expect(refusal({ actor_token: "x".repeat(1_024), subject_token: "y".repeat(1_024) }))
+			.toBe("asked");
+		expect(refusal({ actor_token: "x".repeat(1_025) })).toBe("invalid_request");
+		expect(refusal({ subject_token: "y".repeat(1_025) })).toBe("invalid_request");
+	});
+
 	it("issues the launch's own access only: no scope, and only an access token", () => {
 		expect(refusal({ scope: "documents:read" })).toBe("invalid_scope");
 		expect(refusal({ requested_token_type: "urn:ietf:params:oauth:token-type:jwt" }))

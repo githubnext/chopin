@@ -1,5 +1,5 @@
 import { SQL } from "bun";
-import { expect, spyOn, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { MICROVMS, WINDOWS_SESSIONS } from "../testing/microvms";
 import { machineStoreAnswer, repositoryStoreAnswer } from "@chopin/protocol/machine-store";
 import {
@@ -49,7 +49,7 @@ import { azureSubscription, azureVm, imdsFixture } from "./pool-imds.test-fixtur
 import { createLocalJWKSet, SignJWT } from "jose";
 import type { JWTVerifyGetKey } from "jose";
 import { hosted, locateDocument } from "../mcp/hosted";
-import { credentialDigest, McpTokens } from "./mcp-token";
+import { credentialDigest, McpTokens, RUN_MCP_TOKEN_MS } from "./mcp-token";
 import { registerOAuthRoutes } from "../oauth/server";
 import type { OAuthServer } from "../oauth/server";
 import {
@@ -8582,6 +8582,24 @@ test("a token exchange needs the machine's own live token, a credential given to
 		error: "unauthorized_client",
 		chopin_error: "connector-update-required",
 	});
+	// A connector that runs its agents apart but speaks a protocol this Chopin doesn't, and one that
+	// speaks it but doesn't say it runs its agents apart: each is refused for that alone.
+	expect(
+		await refused(asked, {
+			...CURRENT,
+			[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOLS.max + 1),
+		}),
+	).toMatchObject({
+		status: 400,
+		error: "unauthorized_client",
+		chopin_error: "connector-update-required",
+	});
+	let { [CONNECTOR_SANDBOX_HEADER]: _sandbox, ...unsandboxed } = CURRENT;
+	expect(await refused(asked, unsandboxed)).toMatchObject({
+		status: 400,
+		error: "unauthorized_client",
+		chopin_error: "microvm-required",
+	});
 	// The machine's token replaced: the old one exchanges nothing more.
 	clock.offset = 30_000;
 	let { token } = await (await request(
@@ -8594,10 +8612,67 @@ test("a token exchange needs the machine's own live token, a credential given to
 	expect(await refused(asked)).toMatchObject({ status: 401, error: "invalid_client" });
 });
 
+test("a Chopin that hands machines nothing for their launches exchanges no launch token", async () => {
+	let world = await setup(undefined, { durable: false, oauth: true });
+	let answer = await exchanging(world.router)({
+		resource: "https://chopin.test/mcp",
+		subject_token: "chopin_r_credential",
+		subject_token_type: RUN_CREDENTIAL_TYPE,
+		actor_token: "chopin_m_" + "x".repeat(43),
+		actor_token_type: MACHINE_TOKEN_TYPE,
+	});
+	expect([answer.status, await answer.json()]).toEqual([400, {
+		error: "unsupported_grant_type",
+		error_description: "This Chopin doesn't exchange launch tokens",
+	}]);
+});
+
+test("a token exchanged at the very moment it would expire is refused, not handed out spent", async () => {
+	// The clock stands still, so the moment the token is checked is exactly its deadline.
+	setSystemTime(new Date(Math.floor(Date.now() / 1_000) * 1_000));
+	try {
+		let { exchange, connection, runToken, auth, clock } = await buildOnRunner();
+		let seen = auth.machines.seen.bind(auth.machines);
+		auth.machines.seen = async machine => {
+			clock.offset = RUN_MCP_TOKEN_MS;
+			return seen(machine);
+		};
+		let answer = await exchange({
+			resource: "https://chopin.test/mcp",
+			subject_token: runToken,
+			subject_token_type: RUN_CREDENTIAL_TYPE,
+			actor_token: connection.machineToken,
+			actor_token_type: MACHINE_TOKEN_TYPE,
+		});
+		expect([answer.status, await answer.json()]).toEqual([400, {
+			error: "invalid_grant",
+			error_description: "The credential expired while its token was made; ask with a renewed one.",
+			chopin_error: "credential-invalid",
+		}]);
+	} finally {
+		setSystemTime();
+	}
+});
+
+test("an AI launch's credential gets no model relay token from a Chopin whose AI launches aren't set up", async () => {
+	let { exchange, connection } = await buildOnRunner({ ai: () => undefined });
+	let answer = await exchange({
+		resource: "https://chopin.test/api/v1/ai",
+		subject_token: "chopin_launch_1",
+		subject_token_type: AI_LAUNCH_CREDENTIAL_TYPE,
+		actor_token: connection.machineToken,
+		actor_token_type: MACHINE_TOKEN_TYPE,
+	});
+	expect([answer.status, await answer.json()]).toEqual([
+		400,
+		expect.objectContaining({ error: "invalid_target", chopin_error: "not-found" }),
+	]);
+});
+
 test("an AI launch's credential is exchanged for a model relay token on the machine it was handed to", async () => {
 	let launchExpiry = Date.now() + 10 * 60_000;
 	let held = { machine: "", documentId: "" };
-	let { exchange, connection, auth, documentId } = await buildOnRunner({
+	let { exchange, connection, auth, documentId, runToken } = await buildOnRunner({
 		ai: () =>
 			({
 				heldLaunch: async (credential: string, machine: { id: string }) =>
@@ -8636,9 +8711,22 @@ test("an AI launch's credential is exchanged for a model relay token on the mach
 	// It reaches the model relay alone.
 	expect(tokens.read(body.access_token, Date.now(), "mcp")).toBeUndefined();
 	let refused = await (await exchange({ ...asked, subject_token: "chopin_launch_2" })).json();
-	expect(refused).toMatchObject({ error: "invalid_grant", chopin_error: "credential-invalid" });
+	expect(refused).toEqual({
+		error: "invalid_grant",
+		error_description:
+			"That AI launch credential isn't one Chopin gave this machine, or its launch ended.",
+		chopin_error: "credential-invalid",
+	});
 	let mcp = await (await exchange({ ...asked, resource: "https://chopin.test/mcp" })).json();
 	expect(mcp).toMatchObject({ error: "invalid_target" });
+	// Serving the model relay's tokens, it serves /mcp's as before.
+	let run = await (await exchange({
+		...asked,
+		resource: "https://chopin.test/mcp",
+		subject_token: runToken,
+		subject_token_type: RUN_CREDENTIAL_TYPE,
+	})).json();
+	expect(run.access_token).toStartWith("chopin_mcp2_");
 
 	// While GitHub's refusal of the launch's person is pending, no new relay token; the one handed
 	// out before is still read as it was.

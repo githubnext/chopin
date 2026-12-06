@@ -1839,6 +1839,7 @@ describe("the edges of Chopin's OAuth endpoints", () => {
 		expect(answer.status).toBe(400);
 		expect(await answer.json()).toMatchObject({
 			error: "invalid_grant",
+			error_description: "The credential expired while its token was made; ask with a renewed one",
 			chopin_error: "credential-invalid",
 		});
 	});
@@ -1860,7 +1861,10 @@ describe("the edges of Chopin's OAuth endpoints", () => {
 			);
 		let unserved = await exchange();
 		expect(unserved.status).toBe(400);
-		expect(await unserved.json()).toMatchObject({ error: "unsupported_grant_type" });
+		expect(await unserved.json()).toMatchObject({
+			error: "unsupported_grant_type",
+			error_description: "This Chopin doesn't exchange launch tokens",
+		});
 		let asked: ExchangeAsked[] = [];
 		let answers: ExchangeAnswer[] = [
 			{ token: "chopin_mcp2_token", expiresAt: clock.now.getTime() + 3_600_000 },
@@ -1919,6 +1923,8 @@ describe("the edges of Chopin's OAuth endpoints", () => {
 		});
 		let revoked = await exchange();
 		expect(revoked.status).toBe(401);
+		// Only an exchange Chopin couldn't answer says when to ask again.
+		expect(revoked.headers.get("retry-after")).toBeNull();
 		expect(await revoked.json()).toMatchObject({
 			error: "invalid_client",
 			chopin_error: "machine-revoked",
@@ -2105,11 +2111,27 @@ describe("the edges of Chopin's OAuth endpoints", () => {
 	});
 
 	it("answers a token request without its code or verifier, of another grant type, or while storage fails, as OAuth says", async () => {
-		let { register, connect, handle, storage, refresh } = setup();
+		let { register, connect, handle, storage, refresh, auth } = setup();
 		let clientId = await register();
 		let tokens = await connect(clientId);
 		let token = (values: Record<string, string>) =>
 			handle("/oauth/token", form({ client_id: clientId, ...values }));
+		// A grant it doesn't take names the ones it does, token exchange among them once it is served.
+		let device = "urn:ietf:params:oauth:grant-type:device_code";
+		expect(await (await token({ grant_type: "password" })).json()).toEqual({
+			error: "unsupported_grant_type",
+			error_description: `Only authorization_code, refresh_token and ${device}`,
+		});
+		auth.oauth!.serveExchange(
+			async () => ({ refused: { error: "invalid_grant", description: "No" } }),
+			[
+				"mcp",
+			],
+		);
+		expect(await (await token({ grant_type: "password" })).json()).toEqual({
+			error: "unsupported_grant_type",
+			error_description: `Only authorization_code, refresh_token, ${device} and token exchange`,
+		});
 		for (
 			let [values, error] of [
 				[{ grant_type: "authorization_code", code: tokens.code }, "invalid_request"],

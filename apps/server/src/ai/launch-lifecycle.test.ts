@@ -604,13 +604,17 @@ test("a model relay token minted for a launch stands in for its credential on it
 	expect(await credentials.authorize(placeholder, "openai", token)).not.toHaveProperty("refused");
 	// It reaches the model relay alone: a Planner's /mcp calls take only the credential itself.
 	expect(await credentials.sessionLaunch(token)).toBeUndefined();
-	// One naming another machine token, document or person, or another launch, proves nothing.
+	// One naming another machine, machine token, document or person, or another launch, proves
+	// nothing, though everything else it names is the launch's.
 	for (
 		let other of [
+			{ ...held, machineId: "another-machine" },
 			{ ...held, machineToken: Buffer.alloc(32, 9).toString("base64url") },
 			{ ...held, documentId: "another-document" },
 			{ ...held, userId: "U_other" },
 			{ ...held, launch: Buffer.alloc(32, 1).toString("base64url") },
+			// A launch digest of another length, which no comparison of the two may meet.
+			{ ...held, launch: Buffer.alloc(16, 1).toString("base64url") },
 		]
 	) {
 		let forged = tokens.mintAiLaunch({ machineToken: bound, ...other });
@@ -620,6 +624,8 @@ test("a model relay token minted for a launch stands in for its credential on it
 		expect(await credentials.authorize(placeholder, "openai", forged))
 			.toEqual({ refused: "other-launch" });
 	}
+	// What is neither a launch's credential nor a relay token names no launch.
+	expect(await credentials.launchStatus("not-a-launch-token")).toBe("ended");
 	// Another deployment's, or another origin's, is no token at all.
 	let elsewhere = new McpTokens(new Uint8Array(32).fill(8), ORIGIN)
 		.mintAiLaunch({ ...held, machineToken: bound });
@@ -643,6 +649,67 @@ test("a model relay token minted for a launch stands in for its credential on it
 	expect(await credentials.heldLaunch(launched.launchToken, replaced)).toBeUndefined();
 	// And what it was handed stops with the launch's credential.
 	expect(await credentials.launchStatus(token)).toBe("ended");
+});
+
+test("a launch is held for its machine on no process without the writer lease, and not once its end starts while it is read", async () => {
+	let writing = true;
+	let during: (() => void) | undefined;
+	let { credentials, launch, machine: paired, storage } = await world({
+		writer: () => writing,
+		ownerLive: () => {
+			during?.();
+			return true;
+		},
+	});
+	await credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+	let launched = await launch({ machineTokenHash: paired.tokenHash, owner: "run:run-1" });
+	expect(await credentials.heldLaunch(launched.launchToken, paired)).toMatchObject({
+		machineId: paired.id,
+	});
+	// A process whose writer lease went can't tell whether the launch ended, so it holds nothing.
+	writing = false;
+	expect(await credentials.heldLaunch(launched.launchToken, paired)).toBeUndefined();
+	writing = true;
+	// The launch's end is asked while its run is read, and storage hasn't the end yet.
+	let stored = Promise.withResolvers<void>();
+	let deleteLaunch = storage.aiPlaceholders.deleteLaunch.bind(storage.aiPlaceholders);
+	storage.aiPlaceholders.deleteLaunch = async (lease, launchId) => {
+		await stored.promise;
+		return deleteLaunch(lease, launchId);
+	};
+	let ending: Promise<void> | undefined;
+	during = () => {
+		during = undefined;
+		ending = credentials.end(launched.launchId);
+	};
+	expect(await credentials.heldLaunch(launched.launchToken, paired)).toBeUndefined();
+	stored.resolve();
+	await ending;
+});
+
+test("a model relay token proves nothing for a launch kept without the machine token it was asked with, however well its claims match", async () => {
+	let { credentials, launch, machine: paired, channel } = await world();
+	await credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+	// A launch kept from before launches recorded the machine token they were asked with.
+	let launched = await launch();
+	let placeholder = launched.grants[0]!.placeholder;
+	expect(await credentials.heldLaunch(launched.launchToken, paired)).toBeUndefined();
+	let token = new McpTokens(new Uint8Array(32).fill(7), ORIGIN).mintAiLaunch({
+		machineId: paired.id,
+		documentId: channel.id,
+		launch: Buffer.from(digest(launched.launchToken)).toString("base64url"),
+		userId: "U_mona",
+		expiresAt: Date.now() + 60_000,
+		machineToken: Buffer.from(paired.tokenHash).toString("base64url"),
+	});
+	expect(await credentials.launchStatus(token)).toBe("ended");
+	expect(await credentials.forLaunch(placeholder, token, () => "served"))
+		.toEqual({ refused: "other-launch" });
+	expect(await credentials.authorize(placeholder, "openai", token))
+		.toEqual({ refused: "other-launch" });
+	// Its own credential still serves it.
+	expect(await credentials.forLaunch(placeholder, launched.launchToken, () => "served"))
+		.toBe("served");
 });
 
 test("a model relay token of a launch handed out before its person was signed out everywhere is refused, and none is handed out for it again", async () => {
@@ -693,6 +760,51 @@ test("a request authenticated with a model relay token is sent no later than tha
 	let own = await credentials.authorize(placeholder, "openai", launched.launchToken);
 	if ("refused" in own) throw new Error(own.refused);
 	expect(await credentials.handoff(own, () => () => ({ sent: "sent", at: now }))).toBe("sent");
+});
+
+test("a model relay token serves until the millisecond before its deadline, and an authorization says that deadline only when it comes before the launch's own", async () => {
+	let now = Date.now();
+	let during: (() => void) | undefined;
+	let { credentials, launch, machine: paired } = await world({
+		clock: () => new Date(now),
+		ownerLive: () => {
+			during?.();
+			return true;
+		},
+	});
+	await credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+	let launched = await launch({ machineTokenHash: paired.tokenHash, owner: "run:run-1" });
+	let placeholder = launched.grants[0]!.placeholder;
+	let held = (await credentials.heldLaunch(launched.launchToken, paired))!;
+	let token = new McpTokens(new Uint8Array(32).fill(7), ORIGIN).mintAiLaunch({
+		...held,
+		expiresAt: now + 1_000,
+		machineToken: Buffer.from(paired.tokenHash).toString("base64url"),
+	});
+	// Authorized by the relay token, the request carries the token's deadline; by the launch's own
+	// credential, none beside the launch's.
+	expect(await credentials.authorize(placeholder, "openai", token)).toMatchObject({
+		proofExpiresAt: now + 1_000,
+	});
+	expect(await credentials.authorize(placeholder, "openai", launched.launchToken)).not
+		.toHaveProperty("proofExpiresAt");
+	now += 999;
+	expect(await credentials.forLaunch(placeholder, token, () => "served")).toBe("served");
+	// The token is read a millisecond before its deadline, and the deadline comes as the launch's
+	// run is read: nothing is served.
+	during = () => {
+		during = undefined;
+		now += 1;
+	};
+	expect(await credentials.forLaunch(placeholder, token, () => "served"))
+		.toEqual({ refused: "launch-ended" });
+	expect(await credentials.forLaunch(placeholder, launched.launchToken, () => "served"))
+		.toBe("served");
+	// A refusal is the refusal alone, whatever the proof's deadline.
+	now -= 500;
+	expect(await credentials.disconnect("U_mona", "openai")).toBe(true);
+	expect(await credentials.authorize(placeholder, "openai", token))
+		.toEqual({ refused: "not-connected" });
 });
 
 test("a catalog read authenticated with a model relay token is served only while that token lasts", async () => {

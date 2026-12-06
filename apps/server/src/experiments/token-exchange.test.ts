@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { ExperimentError } from "@chopin/experiment";
 
 import { StorageError } from "../storage/errors";
@@ -27,6 +27,34 @@ describe("a token exchange's refusal", () => {
 				reason: code,
 				...(status ? { status } : {}),
 			});
+		}
+	});
+
+	it("says the default words for its kind when the refusal has none of its own", () => {
+		let cases: Array<[string, string]> = [
+			["unavailable", "Chopin couldn't answer just now; ask again"],
+			["machine-revoked", "The actor token isn't a live machine's token"],
+			["connector-update-required", "This machine's connector can't be given launch tokens"],
+			["not-found", "This Chopin doesn't issue tokens for that resource"],
+			["credential-invalid", "That credential gets no token here"],
+		];
+		for (let [code, description] of cases) {
+			expect(exchangeRefusal(new ExperimentError(code, code)).description, code).toBe(description);
+		}
+	});
+
+	it("logs a failure that isn't storage's by its kind alone, never its words, and a storage failure not at all", () => {
+		let logged = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			exchangeRefusal(new TypeError("token chopin_p_secret was not a string"));
+			exchangeRefusal("a thrown string");
+			exchangeRefusal(new StorageError("conflict", "lost the lease"));
+			expect(logged.mock.calls).toEqual([
+				["chopin: a token exchange failed - TypeError"],
+				["chopin: a token exchange failed - string"],
+			]);
+		} finally {
+			logged.mockRestore();
 		}
 	});
 

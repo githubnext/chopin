@@ -519,6 +519,28 @@ describe("an AI launch's model relay token", () => {
 		let { machineToken: _, ...unbound } = LAUNCH;
 		expect(tokens.readAiLaunch(tokens.mintAiLaunch(unbound as never), NOW)).toBeUndefined();
 	});
+
+	it("is read only as an AI launch's, signed as one, with every claim an AI launch's token carries", () => {
+		/** `claims` signed for the model relay with this deployment's key, as `mintAiLaunch` signs. */
+		let signedForRelay = (claims: Record<string, unknown>) => {
+			let key = derivedSigningKey(KEY, "chopin:launch-token:v2:ai:key-1");
+			let payload = Buffer.from(JSON.stringify(claims));
+			let tagged = Buffer.concat([Buffer.from("chopin-launch-token/v2/ai\n"), payload]);
+			let signature = sign(null, tagged, key.privateKey).toString("base64url");
+			return `chopin_ai2_${key.keyId}${signature}${payload.toString("base64url")}`;
+		};
+		let claims = { aud: "https://chopin.test/api/v1/ai", kind: "ai-launch", ...LAUNCH };
+		expect(tokens.readAiLaunch(signedForRelay(claims), NOW)).toEqual(LAUNCH);
+		for (
+			let changed of [{ kind: "run" }, { kind: undefined }, { expiresAt: String(NOW + 60_000) }]
+		) {
+			expect(
+				tokens.readAiLaunch(signedForRelay({ ...claims, ...changed }), NOW),
+				JSON.stringify(changed),
+			)
+				.toBeUndefined();
+		}
+	});
 });
 
 describe("a launch's token, whatever it is minted from", () => {
