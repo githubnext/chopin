@@ -66,16 +66,32 @@ export type Request =
 		argv: string[];
 		env: Record<string, string>;
 		cwd: string;
+		/** Whether the process gets a stdin the host writes with `input`; without it, none. */
+		stdin: "pipe" | "ignore";
 	}
 	| { id: number; op: "attach"; launch: string; from: Offsets }
+	| { id: number; op: "input"; launch: string; offset: number; data: string }
+	| { id: number; op: "close-input"; launch: string; at: number }
 	| { id: number; op: "signal"; launch: string; signal: Signal }
 	| { id: number; op: "put"; launch: string; name: string; data: string }
 	| { id: number; op: "forget"; launch: string }
 	| { id: number; op: "list" }
 	| { id: number; op: "identity"; chain: string; hostname: string };
 
-/** One launch as `list` and `start` describe it. */
-export type LaunchState = { launch: string; pid: number; ended: Ended | null; written: Offsets };
+/**
+ * A launch's stdin as the launcher holds it: how many bytes it has written to the process, and
+ * whether it closed the stdin after them.
+ */
+export type InputState = { written: number; closed: boolean };
+
+/** One launch as `list`, `start` and `attach` describe it; `input` is null without a stdin. */
+export type LaunchState = {
+	launch: string;
+	pid: number;
+	ended: Ended | null;
+	written: Offsets;
+	input: InputState | null;
+};
 
 /** Why the launcher refused a request. */
 export type RefusalCode =
@@ -86,6 +102,7 @@ export type RefusalCode =
 	| "running"
 	| "ended"
 	| "not-tmpfs"
+	| "no-input"
 	| "failed";
 
 export type Reply =
@@ -93,6 +110,7 @@ export type Reply =
 	| { id: number; ok: true; launch: LaunchState }
 	| { id: number; ok: true; launches: LaunchState[] }
 	| { id: number; ok: true; changed: boolean }
+	| { id: number; ok: true; input: InputState }
 	| { id: number; ok: true }
 	| { id: number; ok: false; code: RefusalCode; message: string };
 
@@ -234,6 +252,9 @@ export function parseRequest(line: Buffer): Request {
 			if (typeof message.cwd !== "string" || !message.cwd.startsWith("/")) {
 				refuse("Its cwd isn't an absolute path.");
 			}
+			if (message.stdin !== undefined && message.stdin !== "pipe" && message.stdin !== "ignore") {
+				refuse("Its stdin is neither pipe nor ignore.");
+			}
 			return {
 				id: id as number,
 				op: "start",
@@ -241,7 +262,27 @@ export function parseRequest(line: Buffer): Request {
 				argv: message.argv as string[],
 				env: message.env as Record<string, string>,
 				cwd: message.cwd as string,
+				stdin: message.stdin === "pipe" ? "pipe" : "ignore",
 			};
+		}
+		case "input": {
+			let name = launch();
+			if (!offset(message.offset)) refuse("Its offset isn't a whole number.");
+			if (!base64(message.data, MAX_CHUNK)) {
+				refuse(`Its data isn't base64 of at most ${MAX_CHUNK} bytes.`);
+			}
+			return {
+				id: id as number,
+				op: "input",
+				launch: name,
+				offset: message.offset as number,
+				data: message.data as string,
+			};
+		}
+		case "close-input": {
+			let name = launch();
+			if (!offset(message.at)) refuse("Its offset isn't a whole number.");
+			return { id: id as number, op: "close-input", launch: name, at: message.at as number };
 		}
 		case "attach": {
 			let name = launch();
@@ -325,7 +366,16 @@ function launchState(value: unknown): LaunchState {
 			? null
 			: ended((given.ended ?? bad("A launch says nothing of its end.")) as Record<string, unknown>),
 		written: { stdout: written.stdout, stderr: written.stderr },
+		input: given.input === null || given.input === undefined ? null : inputState(given.input),
 	};
+}
+
+function inputState(value: unknown): InputState {
+	if (!value || typeof value !== "object") bad("A launch's input isn't an object.");
+	let given = value as Record<string, unknown>;
+	if (!offset(given.written)) bad("A launch's input offset isn't a whole number.");
+	if (typeof given.closed !== "boolean") bad("A launch's input doesn't say whether it closed.");
+	return { written: given.written as number, closed: given.closed };
 }
 
 const REFUSALS: ReadonlySet<unknown> = new Set<RefusalCode>([
@@ -336,6 +386,7 @@ const REFUSALS: ReadonlySet<unknown> = new Set<RefusalCode>([
 	"running",
 	"ended",
 	"not-tmpfs",
+	"no-input",
 	"failed",
 ]);
 
@@ -407,6 +458,9 @@ export function parseFromGuest(line: Buffer): Reply | GuestEvent {
 			bad("An identity reply doesn't say whether it changed.");
 		}
 		return { id: id as number, ok: true, changed: message.changed };
+	}
+	if ("input" in message) {
+		return { id: id as number, ok: true, input: inputState(message.input) };
 	}
 	if ("launches" in message) {
 		if (!Array.isArray(message.launches) || message.launches.length > 1000) {

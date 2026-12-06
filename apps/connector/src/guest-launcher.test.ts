@@ -125,6 +125,40 @@ describe.skipIf(!linux)("the guest launcher", () => {
 		expect(heard.bytes("stdout").length).toBe(TAIL_BYTES);
 	});
 
+	test("a launch's stdin gets every byte once and in order, whatever the host sends again", async () => {
+		let { socket } = launcher();
+		let client = await channel(socket);
+		let started = await client.start("cat", { ...sh("cat"), stdin: "pipe" });
+		expect(started.input).toEqual({ written: 0, closed: false });
+		let heard = hear(client, "cat");
+		let bytes = (text: string) => new TextEncoder().encode(text);
+		expect(await client.input("cat", 0, bytes("hello "))).toEqual({ written: 6, closed: false });
+		// Sent again from an earlier offset: only what is new is written.
+		expect(await client.input("cat", 3, bytes("lo wor"))).toEqual({ written: 9, closed: false });
+		// Past what was written: nothing is written, and the answer says where to go on from.
+		expect(await client.input("cat", 12, bytes("!"))).toEqual({ written: 9, closed: false });
+		expect(await client.closeInput("cat", 12)).toEqual({ written: 9, closed: false });
+		expect(await client.input("cat", 9, bytes("ld"))).toEqual({ written: 11, closed: false });
+		expect(await client.closeInput("cat", 11)).toEqual({ written: 11, closed: true });
+		expect(await client.closeInput("cat", 11)).toEqual({ written: 11, closed: true });
+		expect(await heard.ended).toEqual({ code: 0, signal: null });
+		expect(heard.text("stdout")).toBe("hello world");
+		let late = await client.input("cat", 11, bytes("x")).catch(error => error);
+		expect(late.refusal).toBe("no-input");
+	});
+
+	test("a launch started without stdin refuses input", async () => {
+		let { socket } = launcher();
+		let client = await channel(socket);
+		let started = await client.start("quiet", sh("sleep 0.2"));
+		expect(started.input).toBeNull();
+		let refused = await client.input("quiet", 0, new TextEncoder().encode("x")).catch(error =>
+			error
+		);
+		expect(refused.refusal).toBe("no-input");
+		await hear(client, "quiet").ended;
+	});
+
 	test("a signal reaches the launch's process group, and its end names the signal", async () => {
 		let { socket } = launcher();
 		let client = await channel(socket);
