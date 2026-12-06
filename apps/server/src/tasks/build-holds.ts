@@ -204,8 +204,9 @@ export function buildHolds(deps: BuildHoldDeps) {
 	}
 
 	/**
-	 * Whether the hold's person may still start its work: write access to the document, and, for an
-	 * agent's request, a live Chopin sign-in, without which nothing new starts for them.
+	 * Whether the hold's person may still start its work: write access to the document, and their
+	 * standing as `stillSignedIn` reads it. Asked before a draft starts and again as its build is
+	 * queued (`mayQueue`).
 	 */
 	async function mayStart(hold: BuildHold): Promise<boolean | undefined> {
 		if (!await stillSignedIn(hold)) return false;
@@ -217,10 +218,16 @@ export function buildHolds(deps: BuildHoldDeps) {
 
 	/**
 	 * For an agent's request: whether the very login its caller asked under is still signed in, so a
-	 * sign-out since, even one followed by a new sign-in, refuses it.
+	 * sign-out since, even one followed by a new sign-in, refuses it. For a Build plan press kept
+	 * with no time of its own, as an earlier release kept one: whether its presser was never signed
+	 * out everywhere, as it counts as made before any such sign-out, and its build is never given a
+	 * time after one. A press with its time counts from it (`asked`).
 	 */
 	async function stillSignedIn(hold: BuildHold): Promise<boolean> {
-		if (!hold.options?.signIn) return true;
+		if (!hold.options?.signIn) {
+			if (hold.options?.asked !== undefined || !deps.signedOutEverywhere) return true;
+			return !await deps.signedOutEverywhere(hold.userId);
+		}
 		let sessionId = hold.options.sessionId;
 		return sessionId !== undefined && await deps.sessionLive(sessionId);
 	}
@@ -349,13 +356,6 @@ export function buildHolds(deps: BuildHoldDeps) {
 			await deps.ask(channelId, hold.userId);
 			return;
 		}
-		// A Build plan press kept with no time of its own counts as made before any sign-out
-		// everywhere of its presser: its build is never given a time after one. An agent's request is
-		// held to the very login it was asked under instead (`stillSignedIn`).
-		if (
-			hold.options?.asked === undefined && !hold.options?.signIn
-			&& await deps.signedOutEverywhere?.(hold.userId)
-		) return void await end(hold, signedOut(hold));
 		if (left() <= 0) return void await end(hold, HOLD_TIMED_OUT);
 		drafting.set(channelId, hold.id);
 		deps.changed(channelId);
