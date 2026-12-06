@@ -176,12 +176,22 @@ To start it, replacing the running `chopin` container on an upgrade, run:
 ```bash
 if docker container inspect chopin >/dev/null 2>&1; then
   docker stop --timeout 60 chopin && docker rm chopin
-fi
-docker run --detach --name chopin --restart unless-stopped \
+fi && docker run --detach --name chopin --restart unless-stopped \
   --env-file /etc/chopin/chopin.env --publish 127.0.0.1:8787:8787 chopin:next
 ```
 
-Once the new container has started, confirm that `curl -fsS http://127.0.0.1:8787/api/health/ready` prints `ready`. The stop gives the old container up to 60 seconds to finish its work. For an upgrade with no gap between the two, see [Zero-downtime deploys](zero-downtime-deploys.md).
+The stop gives the old container up to 60 seconds to finish its work. If stopping or removing it fails, the new container doesn't start: fix what the error says, then run the commands again. For an upgrade with no gap between the two containers, see [Zero-downtime deploys](zero-downtime-deploys.md).
+
+To confirm that the new container serves, run this, which waits up to a minute for it to start:
+
+```bash
+for attempt in $(seq 30); do
+  curl -fsS http://127.0.0.1:8787/api/health/ready && break
+  sleep 2
+done
+```
+
+It prints `ready` once Chopin takes requests.
 
 Configure your reverse proxy (Caddy/Nginx) to terminate TLS at `APP_ORIGIN` (root `/`), forward `Host`, `Origin`, `Authorization`, `Sec-WebSocket-Protocol`, and `Sec-WebSocket-Extensions`, proxy WebSockets on `/ws`, `/ws/sidebar`, and `/api/v1/agent`, and preserve Chopin's `x-chopin-refusal: 1` header.
 
