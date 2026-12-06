@@ -719,6 +719,34 @@ describe("delivering local edits", () => {
 		expect(room.received).toHaveLength(1);
 	});
 
+	it("doesn't try again after a refusal for good, even when a build refuses another edit after it", async () => {
+		jest.useFakeTimers();
+		let room = server(() => true);
+		let doc = new Y.Doc();
+		let provider = new PlanProvider({ wire: room.transport, doc });
+		await provider.connect();
+		typing(doc, 1);
+		jest.advanceTimersByTime(20);
+		typing(doc, 1);
+		jest.advanceTimersByTime(20);
+		expect(room.received).toHaveLength(2);
+
+		// Too large, in the real server: refused without rotating the epoch. Then a build starts.
+		room.transport.emit("plan:reset", {
+			kind: "plan:reset",
+			epoch: "01K0N4TR8K7JGM4R1J7PW4R8YJ",
+			reason: "rebuilt",
+		});
+		room.transport.emit("session:error", {
+			kind: "session:error",
+			message: "implementation is active",
+			rid: room.received[1]!.rid,
+		});
+		jest.advanceTimersByTime(10 * 60_000);
+
+		expect(room.received).toHaveLength(2);
+	});
+
 	it("goes on sending when another request is refused because a build runs", async () => {
 		jest.useFakeTimers();
 		let room = server(() => true);
