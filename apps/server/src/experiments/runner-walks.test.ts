@@ -538,7 +538,7 @@ describe("PoolRunner walks through the real server", () => {
 								break;
 							case "End":
 								env.builds.get(buildId())!.state = "done";
-								await env.runtime.buildEnded?.(doc);
+								await env.runtime.buildEnded?.(doc, buildId());
 								await settle();
 								break;
 							case "ReportLost":

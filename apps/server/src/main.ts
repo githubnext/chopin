@@ -574,8 +574,8 @@ function documentBackend(): Service.Backend {
 			summaryCoordinator?.schedule(target);
 			planStateWake?.schedule(target);
 		},
-		onBuildStopped: id => {
-			experiments?.buildEnded(id);
+		onBuildStopped: (id, buildId) => {
+			experiments?.buildEnded(id, buildId);
 		},
 		onBuildNotice: (id, notice) => {
 			announceBuildNotice(id, notice)

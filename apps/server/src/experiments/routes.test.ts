@@ -3847,11 +3847,11 @@ test("a build's GitHub tokens are revoked at GitHub once it ends, and kept while
 		connection.machineToken,
 	);
 	let token = (await issued.json()).token as string;
-	runtime.buildEnded("D");
+	runtime.buildEnded("D", "build-0");
 	await Bun.sleep(20);
 	expect(revoked).toEqual([]);
 	builds.delete("D build-1");
-	runtime.buildEnded("D");
+	runtime.buildEnded("D", "build-1");
 	expect(await revokedSoon(revoked, [token])).toEqual([token]);
 });
 
@@ -4907,6 +4907,11 @@ async function runLoginAsk(
 	return {
 		/** The run goes to another machine. */
 		move: () => builds.set(`${documentId} ${id}`, { ...build, machineId: crypto.randomUUID() }),
+		/** The build stops, as its machine reports it done, and its stop is written. */
+		stop: () => {
+			builds.delete(`${documentId} ${id}`);
+			runtime.buildEnded(documentId, id);
+		},
 		/** Another process replaces the asking machine's token. */
 		replace: async () => {
 			let machine = (await read(laptop.machine))!;
@@ -4949,6 +4954,17 @@ test("a run that moves while Chopin reads its machine before reading the run get
 			role: "retired",
 		});
 	}
+});
+
+test("a run that stops while Chopin reads its machine's token after reading the run gets no login, and the login made for it ends", async () => {
+	// The machine's token, the machine's own gate, the run, then the machine's token again.
+	let asking = await runLoginAsk({ machineRead: at => void (at === 3 && asking.stop()) });
+	expect(await asking.ask()).toEqual({
+		status: 503,
+		error: "machine-store-unavailable",
+		kept: undefined,
+		role: "retired",
+	});
 });
 
 test("a run whose machine's token is replaced while Chopin reads the run gets no login, and the login made for it ends", async () => {

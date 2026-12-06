@@ -204,3 +204,52 @@ test("retry returns settled work to its card under the same identity and fences 
 	await service.authorize(draft.id, "connection", input);
 	expect((await service.claim(draft.id, "connection")).generation).toBe(claimed.generation + 1);
 });
+
+test("an investigation's run is heard ending once, as it leaves queued, running or publishing, and not before", async () => {
+	let storage = new MemoryStorage();
+	let { userId, lease } = await userAndChannel(storage);
+	let documentId = crypto.randomUUID();
+	await storage.channels.create({
+		id: documentId,
+		repositoryId: "repo",
+		repositoryOwner: "org",
+		repositoryName: "repo",
+		title: "Investigation",
+		createdBy: userId,
+		now: new Date(),
+	});
+	let ended: string[] = [];
+	let service = new Experiments(
+		storage.experiments,
+		() => lease,
+		undefined,
+		undefined,
+		id => ended.push(id),
+	);
+	let start = async () => {
+		let draft = await service.create(documentId, userId, "Measure startup");
+		await service.authorize(draft.id, "connection", {
+			id: draft.id,
+			documentId,
+			requester: userId,
+			authorizer: userId,
+			brief: draft.brief,
+			context: "",
+			source: { repositoryId: "repo", repository: "org/repo", commit: "a".repeat(40) },
+		});
+		return { id: draft.id, claimed: await service.claim(draft.id, "connection") };
+	};
+	// A proposal withdrawn before it ran never ran.
+	let proposal = await service.create(documentId, userId, "Not run");
+	await service.stop(proposal.id, "cancelled");
+	let stopped = await start();
+	await service.renew(stopped.id, "connection", stopped.claimed.generation, "Halfway");
+	expect(ended).toEqual([]);
+	await service.stop(stopped.id, "cancelled", "Cancelled by owner.");
+	await service.stop(stopped.id, "cancelled", "Cancelled by owner.");
+	expect(ended).toEqual([stopped.id]);
+	let completed = await start();
+	await service.candidate(completed.id, "connection", completed.claimed.generation, performance);
+	await service.complete(completed.id, "connection", completed.claimed.generation);
+	expect(ended).toEqual([stopped.id, completed.id]);
+});

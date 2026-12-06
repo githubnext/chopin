@@ -760,7 +760,7 @@ export function reportBuild(
 			|| current.activity?.text !== next.activity?.text
 		) announceImplementation(plan);
 		if (current.state !== next.state && (next.state === "stopped" || next.state === "failed")) {
-			plan.persistence.onBuildStopped?.(plan.id);
+			plan.persistence.onBuildStopped?.(plan.id, next.id);
 		}
 	});
 }
@@ -1171,7 +1171,7 @@ export function reportRebuild(
 				...implementationLifecycle({ graph, execution: plan.execution, lifecycle }),
 			});
 		}
-		plan.persistence.onBuildStopped?.(plan.id);
+		plan.persistence.onBuildStopped?.(plan.id, build.id);
 		return { kind: "accepted" };
 	});
 }

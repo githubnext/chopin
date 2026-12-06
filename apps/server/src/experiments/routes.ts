@@ -152,6 +152,7 @@ import type { PoolItem } from "./pool-queue";
 import { launchGitHubToken, refuseUnadmitted } from "./machine-github";
 import type { Admitted, GitHubIdentity, LaunchRun, PlannerHolder } from "./machine-github";
 import { issuedTokens } from "./issued-tokens";
+import { EndedRuns } from "./ended-runs";
 import {
 	credentialDigest,
 	LAUNCH_TOKEN_MS,
@@ -1594,7 +1595,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		);
 		options.changed(id);
 	};
-	let service = new Experiments(auth.storage.experiments, options.lease, changed);
+	/** The runs this process saw end, so a credential checked as one ended isn't handed out. */
+	let endedRuns = new EndedRuns();
+	let service = new Experiments(
+		auth.storage.experiments,
+		options.lease,
+		changed,
+		undefined,
+		id => endedRuns.ended(id),
+	);
 	/** Image hashes each spike run uploaded; a run may only cite its own screenshots. */
 	let uploads = new Map<string, Set<string>>();
 	function browser(session: AuthenticatedSession): Caller {
@@ -4303,8 +4312,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// The same check again, as the login of another machine would end and as this one's is handed
 			// out: the run may have moved since this ask was let in. The request's token must be the
 			// machine's both before and after the run is read, so it was all through that read, where the
-			// run is found on the machine; a token, once replaced, never comes back.
+			// run is found on the machine; a token, once replaced, never comes back. A run that ended here
+			// meanwhile, as the last token read was under way, is refused too, nothing awaited after.
 			current: async () => {
+				let mark = endedRuns.mark();
 				let tokenHeld = async () => {
 					if (
 						!sameToken(
@@ -4323,7 +4334,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					throw error;
 				}
 				if (here) await tokenHeld();
-				return here;
+				return here && !endedRuns.endedSince(live.runId, mark);
 			},
 		};
 	}
@@ -6740,7 +6751,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		runnersRead: () => readPoolRunners(),
 		machineMay,
 		/** A build of a document ended: the GitHub tokens of each of its runs that is over are revoked. */
-		buildEnded: (documentId: string) => void appTokens?.check(documentId),
+		buildEnded: (documentId: string, buildId: string) => {
+			endedRuns.ended(buildId);
+			void appTokens?.check(documentId);
+		},
 		route,
 		body,
 		json,
