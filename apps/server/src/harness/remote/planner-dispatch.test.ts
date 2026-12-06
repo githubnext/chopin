@@ -1832,6 +1832,41 @@ describe("a document's Planner, placed by the line", () => {
 		await reconnecting;
 	});
 
+	it("after a restart, counts no connection that failed after its token check as the machine's return, and ends the copy once its time is up", async () => {
+		let dispatch = await dispatchServer();
+		let { machine, visit, channel, url, restart, skew, storage } = dispatch;
+		let laptop = await machine("laptop");
+		let desk = await machine("desk");
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		await laptop.credential();
+		// Only the Planner's link says where it ran: storage keeps no runner lease for it.
+		let pool = storage.machines.pool.bind(storage.machines);
+		spyOn(storage.machines, "pool").mockImplementation(async () =>
+			(await pool()).map(({ lease: _lease, ...machine }) => machine)
+		);
+		await restart();
+		await desk.reconnect();
+		await visit();
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		// Within its time, the laptop's connection passes its token check and then fails, the
+		// machine's last-seen time not written: the connector gets no token, so it isn't back.
+		skew.ms += POOL_RECOVERY_MS - 10_000;
+		spyOn(dispatch.machines, "seen").mockImplementationOnce(async () => {
+			throw new Error("storage didn't answer");
+		});
+		await expect(laptop.reconnect()).rejects.toThrow();
+		expect(await storage.plannerCredentials.forDocument(laptop.id, channel.id, new Date()))
+			.toHaveLength(1);
+		skew.ms += 20_000;
+		await desk.poll([], 300);
+		expect(await storage.plannerCredentials.forDocument(laptop.id, channel.id, new Date()))
+			.toEqual([]);
+	});
+
 	it("runs nowhere while no machine can run Planners", async () => {
 		let { machine, visit, choice, channel, runtime } = await dispatchServer();
 		let plain = await machine("plain", { plannerCommand: false });

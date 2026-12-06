@@ -5112,14 +5112,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			connections.revoke(connection.id);
 			fail("machine-revoked");
 		}
-		// Back since now, for a Planner it held before this process started (`claimPool`), unless
-		// another of its accepted connections was open all along. Only an accepted connection counts.
-		if (!poolClaimed) {
-			if (!acceptedOn(machine.id, connection.id) || !poolReturned.has(machine.id)) {
-				poolReturned.set(machine.id, auth.clock().getTime());
-			}
-			poolAccepted.add(connection.id);
-		}
 		await auth.machines.seen(machine);
 		// Builds waiting on its machine's earlier connections wait on this one now; the connection
 		// opens whatever happens to them, and the sweep tries again.
@@ -5127,6 +5119,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			await implementation?.connected(going);
 		} catch (error) {
 			console.error(`chopin: could not move the queued builds of machine ${machine.id} -`, error);
+		}
+		// Back since now, for a Planner it held before this process started (`claimPool`), unless
+		// another of its accepted connections was open all along. Only a connection accepted is: past
+		// its token check and every step that can still fail it, so one refused or failed counts for
+		// nothing.
+		if (!poolClaimed) {
+			if (!acceptedOn(machine.id, connection.id) || !poolReturned.has(machine.id)) {
+				poolReturned.set(machine.id, auth.clock().getTime());
+			}
+			poolAccepted.add(connection.id);
 		}
 		connections.wakeConnection(connection);
 		// What waits in the line may go to it now.
