@@ -1144,6 +1144,46 @@ export function machineContract(name: string, factory: StorageFactory) {
 					)
 						.toBe("refused");
 				}
+				// A builder lease is open while its machine builds it with the token it has now, unspent,
+				// unrevoked, unexpired, and no base is recorded for it.
+				let failing = builderOf((await helped()).id);
+				let failingToken = tokens.get(failing.machineId)!;
+				expect(await storage.machines.leaseBuilder(lease, failing, at, failingToken)).toBe(true);
+				expect(await storage.machines.builderHolds(failing.id, failingToken, later)).toBe(true);
+				expect(await storage.machines.builderHolds(failing.id, tokens.get(runner.id)!, later))
+					.toBe(false);
+				expect(await storage.machines.builderHolds(failing.id, failingToken, failing.expiresAt))
+					.toBe(false);
+				expect(await storage.machines.builderHolds(built.id, tokens.get(first.id)!, later)).toBe(
+					false,
+				);
+				for (let value of [spentBuilder, revokedBuilder]) {
+					expect(
+						await storage.machines.builderHolds(value.id, tokens.get(value.machineId)!, later),
+					).toBe(false);
+				}
+				expect(await storage.machines.builderHolds(crypto.randomUUID(), failingToken, later)).toBe(
+					false,
+				);
+				// It ends, spending its machine, only while open as that says, and once.
+				expect(
+					await storage.machines.endBuilder(lease, failing.id, later, tokens.get(runner.id)!),
+				).toBe(false);
+				expect(
+					await storage.machines.endBuilder(lease, failing.id, failing.expiresAt, failingToken),
+				).toBe(false);
+				expect(await storage.machines.endBuilder(lease, built.id, later, tokens.get(first.id)!))
+					.toBe(false);
+				expect((await storage.machines.get(first.id))?.spentAt).toBeUndefined();
+				expect(await storage.machines.endBuilder(lease, failing.id, later, failingToken)).toBe(
+					true,
+				);
+				expect((await storage.machines.get(failing.machineId))?.spentAt).toEqual(later);
+				expect(await storage.machines.endBuilder(lease, failing.id, later, failingToken)).toBe(
+					false,
+				);
+				expect(await storage.machines.builderHolds(failing.id, failingToken, later)).toBe(false);
+
 				// Every builder lease, with how its build came out.
 				let builds = await storage.machines.baseBuilds(later);
 				let of = (id: string) => builds.find(value => value.lease.id === id);

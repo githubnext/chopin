@@ -415,17 +415,43 @@ export class SnapshotStore {
 		}`;
 	}
 
-	/** Whether anything is written under `segments`, as Chopin's own identity lists it. */
-	async written(segments: string[]): Promise<boolean> {
-		if (!segments.length || !segments.every(segment => SEGMENT.test(segment))) {
-			throw new SnapshotStoreError("A snapshot prefix is made of plain ids only.");
+	/**
+	 * The blob `key` under `segments`, as Chopin's own identity reads it: its text, or undefined where
+	 * there's no such blob or it is longer than `cap` bytes. Rejects with a `SnapshotStoreError` where
+	 * the store can't be read.
+	 */
+	async read(segments: string[], key: string, cap: number): Promise<string | undefined> {
+		let answer = await this.#blob("GET", segments, key);
+		if (blobMissing(answer)) return undefined;
+		if (answer.status !== 200) throw this.#refused(`to read ${key}`, answer, DATA);
+		return Buffer.byteLength(answer.text) > cap ? undefined : answer.text;
+	}
+
+	/**
+	 * The size in bytes of the blob `key` under `segments`, as Chopin's own identity reads it, or
+	 * undefined where there's no such blob. Rejects with a `SnapshotStoreError` where the store can't be
+	 * read.
+	 */
+	async size(segments: string[], key: string): Promise<number | undefined> {
+		let answer = await this.#blob("HEAD", segments, key);
+		if (blobMissing(answer)) return undefined;
+		if (answer.status !== 200) throw this.#refused(`to read ${key}`, answer, DATA);
+		let size = Number(answer.headers.get("content-length"));
+		return Number.isSafeInteger(size) && size >= 0 ? size : undefined;
+	}
+
+	async #blob(method: "GET" | "HEAD", segments: string[], key: string): Promise<Answer> {
+		if (
+			!segments.length || !segments.every(segment => SEGMENT.test(segment))
+			|| !key.split("/").every(part => /^[A-Za-z0-9._-]{1,128}$/.test(part) && !/^\.+$/.test(part))
+		) {
+			throw new SnapshotStoreError("A snapshot blob is named by plain ids only.");
 		}
-		let token = await managedIdentityToken(
-			this.options.fetch ?? globalThis.fetch,
-			this.config.clientId,
-		);
-		let { blobs, sound } = await this.#list(token, `${segments.join("/")}/`);
-		return sound && blobs.length > 0;
+		let token = await managedIdentityToken(this.#fetch(), this.config.clientId);
+		return await this.#ask(`${this.config.url}/${segments.join("/")}/${key}`, {
+			method,
+			headers: { authorization: `Bearer ${token}`, "x-ms-version": SAS_VERSION },
+		});
 	}
 
 	/** Every blob under `prefix`, or with `delimiter` the next level's prefixes, page by page. */
@@ -661,6 +687,12 @@ async function ask(
 		);
 	}
 	return answer;
+}
+
+/** Whether Azure says the blob asked for isn't there, as against its container. */
+function blobMissing(answer: Answer): boolean {
+	let code = answer.headers.get("x-ms-error-code") ?? errorCode(answer.text);
+	return answer.status === 404 && (code === undefined || code === "BlobNotFound");
 }
 
 /** Why a request got no answer, from its error's code or name alone. */

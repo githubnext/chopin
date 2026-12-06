@@ -121,10 +121,12 @@ import { type ImdsVerifier, verifyImdsDocument } from "./pool-imds";
 import { publicKeyFromRaw, SignedObjectRefused, verifyPoolKeyProof } from "./pool-signed";
 import {
 	attestedBase,
+	BASE_DESCRIPTOR_BYTES,
 	BaseBuilds,
 	BaseRefused,
 	builderLeaseFor,
 	CONTENT_ID,
+	publishedBase,
 	SHA256,
 	signBuilderLease,
 } from "./pool-bases";
@@ -199,7 +201,7 @@ import type { PoolItem } from "./pool-queue";
 import { AppInstallationTokens, gitAccess, type GitAccessSources, ROLE_MS } from "./git-access";
 import { registerGitProxyRoutes } from "./git-routes";
 import { launchGitHubToken, refuseUnadmitted } from "./machine-github";
-import { AppSigner } from "../github/app-signer";
+import { AppSigner, SignerRefusal } from "../github/app-signer";
 import type { Admitted, GitHubIdentity, LaunchRun, PlannerHolder } from "./machine-github";
 import { issuedTokens } from "./issued-tokens";
 import { EndedRuns } from "./ended-runs";
@@ -5695,10 +5697,29 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			&& !await auth.storage.machines.base(lease.baseId);
 	}
 	/**
+	 * Whether a builder's job, minted for `lease`, may be handed to `machine` now: storage says, in one
+	 * read, that the machine's token is still the one that asked, the lease is open and no base is
+	 * recorded for it; then, with nothing awaited from there to the answer, this server's runner still
+	 * builds that lease, and its end hasn't come. The machine's token was read with the lease, so the
+	 * route's own check of it after the answer has nothing more to ask.
+	 */
+	async function builderHandoff(
+		request: Request,
+		machine: StoredMachine,
+		lease: BuilderLeaseRecord,
+	) {
+		if (!await auth.storage.machines.builderHolds(lease.id, machine.tokenHash, auth.clock())) {
+			return false;
+		}
+		if (!builds(runnerOf(machine.id), lease.id) || lease.expiresAt <= auth.clock()) return false;
+		askedAs.delete(request);
+		return true;
+	}
+	/**
 	 * A builder's job as its connector is handed it, with a fresh credential to its base's prefix:
 	 * checked again once the credential is minted, so none goes out for a lease that ended meanwhile.
 	 */
-	async function builderJob(machine: StoredMachine, lease: BuilderLeaseRecord) {
+	async function builderJob(request: Request, machine: StoredMachine, lease: BuilderLeaseRecord) {
 		let machineId = machine.id;
 		let signing = auth.config.snapshotImages!.signing;
 		let grant = await options.snapshotStore!.grant(
@@ -5718,7 +5739,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		let github = await cloneToken(machine, lease);
 		if (!github) fail("repository-forbidden", "Chopin can't read this repository with its App.");
-		if (!await connections.locked("pool", () => holdsBuilder(machineId, lease))) {
+		if (!await builderHandoff(request, machine, lease)) {
 			appTokens?.revoke(github.token);
 			fail("run-unknown", "This machine holds no such builder lease now.");
 		}
@@ -5762,26 +5783,28 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 	}
 	/**
-	 * A builder's credential to clone its one repository: a token of the App for that repository
-	 * alone, to read its contents, handed while it holds its lease, never past its lease's end as
-	 * Chopin tells it, and revoked as its machine is spent or its token replaced. A builder holds no
-	 * document, so `machineMay` never says yes for it: its lease is its gate (`holdsBuilder`). None
-	 * where the App can't read the repository, or it is no longer the one the lease names.
+	 * A builder's credential to clone its one repository: a token of the App that reads its contents,
+	 * minted by the signer for the repository GitHub numbers as the node ID its lease recorded, never by
+	 * its name alone, handed while it holds its lease, never past its lease's end as Chopin tells it,
+	 * and revoked as its machine is spent or its token replaced. A builder holds no document, so
+	 * `machineMay` never says yes for it: its lease is its gate (`builderHandoff`). None where the App
+	 * isn't installed there, or its name now belongs to another repository.
 	 */
 	async function cloneToken(machine: StoredMachine, lease: BuilderLeaseRecord) {
-		let app = options.app;
-		if (!app) return undefined;
-		let owner = lease.repositoryOwner;
-		let name = lease.repositoryName;
-		let same = await withRepositoryReader(
-			app,
-			owner,
-			name,
-			async token => (await auth.github.repository(token, owner, name)).id === lease.repositoryId,
-		).catch(() => false);
-		let installation = same ? await app.installation(owner, name) : undefined;
-		if (!installation || installation.suspended) return undefined;
-		let minted = await app.token(installation.id, name, { contents: "read", metadata: "read" });
+		if (!signer) return undefined;
+		let repository = {
+			id: lease.repositoryId,
+			owner: lease.repositoryOwner,
+			name: lease.repositoryName,
+		};
+		let minted = await signer.mint({ kind: "machine", repository }, {
+			contents: "read",
+			metadata: "read",
+		}).catch((error: unknown) => {
+			if (error instanceof SignerRefusal) return undefined;
+			throw error;
+		});
+		if (!minted) return undefined;
 		appTokens?.add({
 			token: minted.token,
 			expiresAt: minted.expiresAt,
@@ -5858,7 +5881,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		});
 		if (!lease) return new Response(null, { status: 204 });
 		await auth.machines.seen(machine);
-		return await builderJob(machine, lease);
+		return await builderJob(request, machine, lease);
 	});
 	/** A builder's report, as `/api/connector/base-build/result` takes it. */
 	const builderReport = z.union([
@@ -5948,29 +5971,53 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!await holdsBuilder(machine.id, lease)) return ended();
 		await auth.machines.seen(machine);
 		if ("failed" in report) {
-			await connections.locked("pool", async () => {
-				// Only as the machine's own token now says: one replaced meanwhile ends nothing.
-				let current = await machineRefusal(() => auth.machines.current(machine.id));
-				if (sameToken(current, machine.tokenHash) && await holdsBuilder(machine.id, lease)) {
-					await runnerEvent(machine.id, { type: "build-failed" });
-				}
+			let failed = await connections.locked("pool", async () => {
+				// Accepted in storage first, and only under the token that asked and a lease still open,
+				// which spends the builder there: a token replaced meanwhile ends nothing, and once
+				// spent, a replacement can't bring it back.
+				if (
+					!await auth.storage.machines.endBuilder(
+						options.lease(),
+						lease.id,
+						auth.clock(),
+						machine.tokenHash,
+					)
+				) return false;
+				await runnerEvent(machine.id, { type: "build-failed" });
+				return true;
 			});
+			if (!failed) return ended();
 			return new Response(null, { status: 204 });
 		}
 		let { digest, kind } = attested(report.attestation, report.setup);
-		let written = await options.snapshotStore!.written([lease.repositoryId, "_bases", lease.baseId])
-			.catch((error: unknown) => {
-				if (!(error instanceof SnapshotStoreError)) throw error;
-				console.error("chopin: could not read a base's files -", error.message);
-				return undefined;
-			});
-		if (written === undefined) {
+		let prefix = [lease.repositoryId, "_bases", lease.baseId];
+		let store = options.snapshotStore!;
+		/** Why the store doesn't hold what was reported, if it doesn't; `missing` where nothing is there. */
+		let problem = await (async () => {
+			let text = await store.read(prefix, `bases/${report.contentId}.json`, BASE_DESCRIPTOR_BYTES);
+			if (text === undefined) return "missing";
+			let compact = publishedBase(text, report, lease);
+			if (typeof compact === "string") return compact;
+			let size = await store.size(prefix, compact.key);
+			if (size === undefined) return "missing";
+			return size === compact.bytes
+				? undefined
+				: "its compact image isn't the size its descriptor says";
+		})().catch((error: unknown) => {
+			if (!(error instanceof SnapshotStoreError)) throw error;
+			console.error("chopin: could not read a base's files -", error.message);
+			return "unreachable" as const;
+		});
+		if (problem === "unreachable") {
 			return json({
 				error: "snapshot-store-unavailable",
 				message: "Chopin can't reach its snapshot store just now",
 			}, 503);
 		}
-		if (!written) fail("base-missing", "This base's files aren't in the snapshot store.");
+		if (problem === "missing") {
+			fail("base-missing", "This base's files aren't in the snapshot store.");
+		}
+		if (problem) return refused(problem);
 		let { recorded, documents } = await connections.locked("pool", async () => {
 			if (!await holdsBuilder(machine.id, lease)) return ended();
 			let now = auth.clock();

@@ -1,4 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+
+import { z } from "zod";
 
 import { signingKeyId } from "../auth/signing-keys";
 import { publicKeyFromRaw, trustedKeys, verifySigned } from "./pool-signed";
@@ -35,6 +37,65 @@ const KINDS = { 1: "clone-only", 2: "blueprint" } as const;
 export const CONTENT_ID = /^base-[0-9a-f]{32}$/;
 /** A SHA-256 in lowercase hex. */
 export const SHA256 = DIGEST;
+
+/** What a builder's connector says it published: the engine's id of the base and its files' SHA-256. */
+export type PublishedBase = { contentId: string; rawSha256: string; compactSha256: string };
+
+/** The most of a published base's descriptor Chopin reads. */
+export const BASE_DESCRIPTOR_BYTES = 64 * 1024;
+
+/** The snapshot engine's name of each pool OS, as a base's descriptor names it. */
+const PLATFORMS: Record<RunnerOs, string> = { linux: "linux", windows: "win32" };
+
+/** The snapshot engine's descriptor of a published base, `bases/<contentId>.json`: what Chopin checks. */
+const baseDescriptor = z.object({
+	version: z.literal(1),
+	baseId: z.string(),
+	os: z.string(),
+	imageFormat: z.string(),
+	rawSha256: z.string(),
+	compactKey: z.string(),
+	compactSha256: z.string(),
+	compactBytes: z.number().int().nonnegative(),
+	repoUrl: z.string(),
+	head: z.string(),
+});
+
+/**
+ * The compact image a published base's descriptor (`text`) names, by its key and size, where the
+ * descriptor is the snapshot engine's for exactly what the builder reported and its lease built: the
+ * reported id, which the engine derives from the image's format and raw SHA-256; the reported raw and
+ * compact SHA-256; the compact image at its content address; and the lease's OS, repository and
+ * commit. Else why not.
+ */
+export function publishedBase(
+	text: string,
+	published: PublishedBase,
+	lease: BuilderLeaseRecord,
+): { key: string; bytes: number } | string {
+	let parsed;
+	try {
+		parsed = baseDescriptor.safeParse(JSON.parse(text));
+	} catch {
+		return "its descriptor isn't JSON";
+	}
+	if (!parsed.success) return "its descriptor isn't the snapshot engine's";
+	let found = parsed.data;
+	let id = createHash("sha256").update(`${found.imageFormat}\0${found.rawSha256}`).digest("hex");
+	if (found.baseId !== published.contentId || `base-${id.slice(0, 32)}` !== published.contentId) {
+		return "its descriptor's id isn't the one reported, from its image";
+	}
+	if (
+		found.rawSha256 !== published.rawSha256 || found.compactSha256 !== published.compactSha256
+		|| found.compactKey !== `data/sha256/${found.compactSha256.slice(0, 2)}/${found.compactSha256}`
+	) return "its descriptor's files aren't the ones reported";
+	if (
+		found.os !== PLATFORMS[lease.os]
+		|| found.repoUrl !== `https://github.com/${lease.repositoryOwner}/${lease.repositoryName}.git`
+		|| found.head !== lease.commit
+	) return "its descriptor isn't of what its builder lease builds";
+	return { key: found.compactKey, bytes: found.compactBytes };
+}
 
 /** What a base is built and used for: a repository, on one OS, from one pool image. */
 export type BaseKey = { repositoryId: string; os: RunnerOs; image: string };

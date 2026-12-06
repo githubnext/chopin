@@ -8,6 +8,7 @@ import { storageContract } from "../contract";
 import { ResearchProjectionConflict } from "../model";
 import type { JsonValue } from "../model";
 import { contractId, testLease, userAndChannel } from "../contract-support";
+import { machine } from "../machine-contract";
 import { PostgresStorage } from "./adapter";
 import { PostgresPlannerModelChoiceStore } from "./planner-model-choices";
 import { turnModel } from "../../chat/model-choice";
@@ -1081,6 +1082,114 @@ if (url) {
 			expect((await storage.jobs.list(channelId, 10))!.jobs).toEqual([]);
 		} finally {
 			release.resolve();
+			await storage.close();
+			await sql.close();
+		}
+	});
+
+	it("ends a builder lease, or records its base, only after a token being replaced at once is in place, and then refuses the token it replaced", async () => {
+		let storage = new PostgresStorage(url);
+		let sql = new SQL(url);
+		let release = Promise.withResolvers<void>();
+		let blockers: Promise<void>[] = [];
+		try {
+			await storage.migrate();
+			let suffix = crypto.randomUUID();
+			let userId = `builder-user-${suffix}`;
+			await storage.users.put({ id: userId, login: "builder", avatarUrl: "", now: new Date() });
+			let lease = await testLease(storage);
+			let at = new Date();
+			/** A pool machine with a helper key, leased as a builder, and its lease. */
+			let builder = async () => {
+				let input = machine(userId, {
+					owner: { kind: "pool" },
+					repositories: [],
+					autoRun: false,
+					vmId: crypto.randomUUID(),
+				});
+				delete input.credentials;
+				await storage.machines.create(input);
+				await sql`UPDATE machines SET helper_public_key = ${"k".repeat(43)} WHERE id = ${input.id}`;
+				let built = {
+					id: crypto.randomUUID(),
+					machineId: input.id,
+					baseId: crypto.randomUUID(),
+					repositoryId: `builder-repository-${suffix}`,
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					commit: "a".repeat(40),
+					os: "linux" as const,
+					image: "2026.1205.1345",
+					keyId: "0123456789abcdef",
+					leasedAt: at,
+					expiresAt: new Date(at.getTime() + 60 * 60_000),
+				};
+				expect(await storage.machines.leaseBuilder(lease, built, at, input.tokenHash)).toBe(true);
+				return { input, built };
+			};
+			/** Another process replaces `id`'s token, holding its row until `release`. */
+			let replacing = async (id: string) => {
+				let locked = Promise.withResolvers<void>();
+				blockers.push(sql.begin(async transaction => {
+					await transaction`
+						UPDATE machines SET token_hash = ${crypto.getRandomValues(new Uint8Array(32))}
+						WHERE id = ${id}
+					`;
+					locked.resolve();
+					await release.promise;
+				}));
+				await locked.promise;
+			};
+			let failed = await builder();
+			let reported = await builder();
+			await replacing(failed.input.id);
+			await replacing(reported.input.id);
+			let later = new Date(at.getTime() + 60_000);
+			let ended = storage.machines.endBuilder(
+				lease,
+				failed.built.id,
+				later,
+				failed.input.tokenHash,
+			);
+			let recorded = storage.machines.recordBase(
+				lease,
+				{
+					id: reported.built.baseId,
+					builderLease: reported.built.id,
+					repositoryId: reported.built.repositoryId,
+					os: "linux",
+					image: reported.built.image,
+					kind: "blueprint",
+					digest: "d".repeat(64),
+					contentId: `base-${"c".repeat(32)}`,
+					rawSha256: "1".repeat(64),
+					compactSha256: "2".repeat(64),
+					machineId: reported.input.id,
+					keyId: reported.built.keyId,
+					recordedAt: later,
+				},
+				later,
+				reported.input.tokenHash,
+			);
+			let settled = 0;
+			for (let pending of [ended, recorded]) {
+				void pending.then(
+					() => settled++,
+					() => settled++,
+				);
+			}
+			await Bun.sleep(50);
+			// Both wait for the replacement, rather than reading the token it is replacing.
+			expect(settled).toBe(0);
+			release.resolve();
+			await Promise.all(blockers);
+			expect(await ended).toBe(false);
+			expect(await recorded).toBe("refused");
+			expect((await storage.machines.get(failed.input.id))?.spentAt).toBeUndefined();
+			expect(await storage.machines.base(reported.built.baseId)).toBeUndefined();
+		} finally {
+			release.resolve();
+			await Promise.allSettled(blockers);
 			await storage.close();
 			await sql.close();
 		}
