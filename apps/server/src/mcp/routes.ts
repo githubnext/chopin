@@ -11,11 +11,29 @@ import {
 } from "../oauth/server";
 import { claimsAccessToken } from "../oauth/tokens";
 import { GitHubError } from "../github/client";
+import { StorageError } from "../storage/errors";
 import { BEARER, hosted } from "./hosted";
 
 import type { HostedAuth } from "../auth/routes";
 import type { Router } from "../http/router";
 import type { HostedCallbacks, ImplementationPersistence } from "./hosted";
+
+/**
+ * What an MCP call is answered when Chopin couldn't reach its database for it, as while PostgreSQL
+ * fails over and refuses or resets connections: a JSON-RPC error a client shows as it is, beside the
+ * HTTP 503 and Retry-After. Its request's id isn't read here, so the error names none.
+ */
+const STORAGE_UNREACHABLE = JSON.stringify({
+	jsonrpc: "2.0",
+	id: null,
+	error: {
+		code: -32000,
+		message: "Chopin couldn't reach its database for this request. Send it again in a few seconds. "
+			+ "A call that changes something may have done part of that before it failed, so read what "
+			+ "it changes before you send it again.",
+		data: { retryAfterSeconds: STORAGE_RETRY_S },
+	},
+});
 
 function failure(err: unknown): Response {
 	if (err instanceof AdmissionDenied) return new Response("forbidden", { status: 403 });
@@ -31,6 +49,12 @@ function failure(err: unknown): Response {
 		return new Response(err.message, {
 			status: 503,
 			headers: { "retry-after": String(STORAGE_RETRY_S) },
+		});
+	}
+	if (err instanceof StorageError && err.failure === "unavailable") {
+		return new Response(STORAGE_UNREACHABLE, {
+			status: 503,
+			headers: { "content-type": "application/json", "retry-after": String(STORAGE_RETRY_S) },
 		});
 	}
 	if (err instanceof GitHubError) {
