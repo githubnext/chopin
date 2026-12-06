@@ -9418,33 +9418,41 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function limitsOf(connection: Connection, machine: StoredMachine): ResourceLimits {
 		return poolLimits(connection.about?.capabilities ?? machine.capabilities) ?? {};
 	}
+	/** Connections whose last resources report storage couldn't keep: it is tried again. */
+	let resourcesUnsaved = new WeakSet<Connection>();
 	/**
-	 * What a connector reports of its machine's resources on a request of its connection, stored when
-	 * it changed, so the pool's list reports the limits it applies now. A request that reports none
-	 * changes nothing, and one storage can't keep is logged and tried again on the next request:
-	 * the report never fails the connector's call.
+	 * What a connector reports of its machine's resources on a request of its connection, applied
+	 * when it changed and stored, so the pool's list reports the limits it applies. A request that
+	 * reports none changes nothing. One storage can't keep is still applied, as it is the connector's
+	 * word of what it holds (a withdrawn shared budget included), and is logged and stored on the next
+	 * request: the report never fails the connector's call.
 	 */
 	async function reportedResources(connection: Connection, request: Request) {
 		let report = parseResourcesReport(name => request.headers.get(name) ?? undefined);
-		if (!report || sameResources(report, connection.about?.resources)) return;
+		if (!report) return;
+		let changed = !sameResources(report, connection.about?.resources);
+		if (!changed && !resourcesUnsaved.has(connection)) return;
+		// Applied between claims, never during one: it may run more builds at once now, or fewer.
+		if (changed) {
+			await connections.admitting(connection.machineId, async () => {
+				connection.about = { ...connection.about, resources: report };
+				connections.resized(connection.id);
+			});
+		}
 		try {
 			await auth.storage.machines.reportResources(
 				connection.machineId,
 				report,
 				connection.tokenHash,
 			);
+			resourcesUnsaved.delete(connection);
 		} catch (error) {
+			resourcesUnsaved.add(connection);
 			console.error(
 				`chopin: could not record the resources of machine ${connection.machineId} -`,
 				error instanceof Error ? error.message : "unknown error",
 			);
-			return;
 		}
-		// Applied between claims, never during one: it may run more builds at once now, or fewer.
-		await connections.admitting(connection.machineId, async () => {
-			connection.about = { ...connection.about, resources: report };
-			connections.resized(connection.id);
-		});
 	}
 	/**
 	 * Its connector started draining, which it says on every request until it restarts: from then on
