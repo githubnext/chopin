@@ -13,7 +13,9 @@ import {
 	guestEnv,
 	runInGuest,
 } from "./guest-base-build";
+import { revokeGitHubToken } from "./github-token";
 import { GUEST_NO_PROXY } from "./launch-spec";
+import { redirectedRevocation, withGitHubApi } from "./testing/github-api";
 import type { GuestLaunches, GuestOutput, VmSession } from "./vm-session";
 
 const LEASE = "11111111-2222-4333-8444-555555555555";
@@ -84,7 +86,7 @@ function steps(
 		disk?: string;
 		startVm?: "refused";
 		cloneLeft?: number;
-		revoke?: "refused";
+		revoke?: "refused" | "github";
 	} = {},
 ) {
 	let launches = options.launches ?? launcher(log).fake;
@@ -109,9 +111,10 @@ function steps(
 			},
 		},
 		helper: "/run/pool/helper.sock",
-		async revokeToken(token) {
+		async revokeToken(token, signal) {
 			log.push(`revoke ${token === TOKEN ? "clone token" : "another token"}`);
 			if (options.revoke === "refused") throw new Error("GitHub answered 503 to revoking a token.");
+			if (options.revoke === "github") await revokeGitHubToken(token, signal);
 		},
 		async askHelper(request) {
 			log.push(`helper ${request.op}`);
@@ -210,6 +213,24 @@ test("a token GitHub doesn't confirm ended fails the build before the repository
 	expect(log.some(entry => entry.startsWith(`start ${id("setup")}`))).toBe(false);
 	expect(log).toContain("stop");
 	expect(log.at(-1)).toBe(`report ${JSON.stringify({ lease: LEASE, failed: true })}`);
+});
+
+test("a revocation GitHub answers through a redirect fails the build before the repository's code runs", async () => {
+	let log: string[] = [];
+	let asked: string[] = [];
+	let { built } = steps(log, {
+		launches: launcher(log, { setup: SETUP_OK }).fake,
+		revoke: "github",
+	});
+
+	await withGitHubApi(redirectedRevocation(asked), async () => {
+		expect(await build(built)).toBe("failed");
+	});
+
+	expect(asked).toEqual(["DELETE /installation/token"]);
+	expect(log.some(entry => entry.startsWith(`start ${id("checkout")}`))).toBe(false);
+	expect(log.some(entry => entry.startsWith(`start ${id("setup")}`))).toBe(false);
+	expect(log).toContain("stop");
 });
 
 test("a setup that prints more than its result where the result goes fails the build", async () => {

@@ -9,12 +9,14 @@ import {
 	GitHubRefused,
 	githubToken,
 	inheritsGitHub,
+	revokeGitHubToken,
 	withoutGitHub,
 } from "./github-token";
 import { githubExpired, githubRefusal, githubWithdrawn } from "./told-chopin";
 import { BOT, STARTER } from "./testing/github-grant";
 import { ended } from "./testing/ended";
 import { busyRemoving } from "./testing/busy-files";
+import { redirectedRevocation, withGitHubApi } from "./testing/github-api";
 import { removals } from "./testing/removals";
 
 const MACHINE = `chopin_m_${"M".repeat(43)}`;
@@ -787,4 +789,16 @@ test("a renewed token that arrives already expired, as when clocks disagree, is 
 		server.stop();
 		await rm(folder, { recursive: true, force: true });
 	}
+});
+
+test("a revocation GitHub answers through a redirect is never taken as ended", async () => {
+	let asked: string[] = [];
+	await withGitHubApi(redirectedRevocation(asked), async () => {
+		await expect(revokeGitHubToken("ghs_redirected")).rejects.toThrow();
+	});
+	expect(asked).toEqual(["DELETE /installation/token"]);
+
+	await withGitHubApi(() => new Response(null, { status: 401 }), async () => {
+		await revokeGitHubToken("ghs_unknown");
+	});
 });
