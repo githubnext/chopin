@@ -265,6 +265,8 @@ export class SnapshotStore {
 	#unreadable: UnreadableDocuments = { keyUnavailable: [], unopened: [] };
 	/** What the last sweep that read documents' manifests couldn't read, and when it ended. */
 	#lastUnreadable: (UnreadableDocuments & { measuredAt: number }) | undefined;
+	/** The documents this sweep kept whole because their kept saves name data the store doesn't hold. */
+	#unmatched: string[] = [];
 	/** When each name was last probed, for `SNAPSHOT_PROBE_EVERY_MS`, and the names being probed. */
 	#probed = new Map<string, number>();
 	#probing = new Set<string>();
@@ -511,6 +513,7 @@ export class SnapshotStore {
 		}
 		let failed: unknown;
 		this.#unreadable = { keyUnavailable: [], unopened: [] };
+		this.#unmatched = [];
 		for (let top of (await this.#list(token, "", "/")).prefixes) {
 			if (top === `${PROBE}/`) {
 				let { blobs, sound } = await this.#list(token, top);
@@ -555,6 +558,7 @@ export class SnapshotStore {
 			}
 		}
 		this.#tellUnreadable(now);
+		this.#tellUnmatched();
 		if (failed !== undefined) {
 			// A collection left unfinished is finished a minute later; a refusal waits for the next hour.
 			if (!(failed instanceof SnapshotDeleteRefused)) this.#nextSweep = now + UNFINISHED_RETRY_MS;
@@ -592,6 +596,17 @@ export class SnapshotStore {
 		);
 	}
 
+	/** Says in one line of the server's log which documents this sweep kept whole for data it lacks. */
+	#tellUnmatched() {
+		if (!this.#unmatched.length) return;
+		let count = this.#unmatched.length;
+		console.warn(
+			`chopin: the snapshot store's cleanup kept every saved file of ${count} document${
+				count === 1 ? "" : "s"
+			} whose kept saves name files the store doesn't hold (${this.#unmatched.join(", ")})`,
+		);
+	}
+
 	/**
 	 * Collects a document's prefix: deletes what the engine wrote there that its current chain's
 	 * recorded generations, and the head file that chain names, don't need. A collection it couldn't
@@ -620,6 +635,16 @@ export class SnapshotStore {
 			// A live document keeps what it holds that the engine doesn't write, and every memory image it
 			// can still resume or that Chopin never issued; a deleted one keeps nothing no fork waits on.
 			let gone = begun.chain === undefined;
+			// Every data object a kept save names must be listed under the name it is kept by. One that
+			// isn't means those names and the store's came apart, or a kept save is already broken: then
+			// nothing here can be told unneeded, and everything is kept.
+			if (!gone) {
+				let held = new Set(files.map(blob => blob.name.slice(prefix.length)));
+				if ([...keep].some(name => name.startsWith("data/") && !held.has(name))) {
+					this.#unmatched.push(document);
+					return 0;
+				}
+			}
 			let doomed: Listed["blobs"] = files.filter(blob => {
 				let name = blob.name.slice(prefix.length);
 				// What a kept manifest names stays, whatever its name: nothing keeps an image's names and
