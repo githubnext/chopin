@@ -344,6 +344,17 @@ describe("unions the schema reads", () => {
 		expect(told(kinds, { kind: "c" })).toBe(refused('`kind` takes one of "a", "b"'));
 		expect(told(kinds, { kind: "a" })).toBe(refused("`x` needs a string"));
 	});
+	test("a discriminator under a key the request chose says its values, never the key", () => {
+		let kinds = z.discriminatedUnion("kind", [
+			z.object({ kind: z.literal("a") }).strict(),
+			z.object({ kind: z.literal("b") }).strict(),
+		]);
+		let said = told(z.object({ m: z.record(z.string(), kinds) }), {
+			m: { privateLabel: { kind: "c" } },
+		});
+		expect(said).toBe(refused('a field takes one of "a", "b"'));
+		expect(said).not.toContain("privateLabel");
+	});
 	test("forms said in up to 200 characters, and not in 201", () => {
 		// Two forms, each one field: "`{ NAME }` or `{ b }`" is 17 characters around NAME.
 		let named = (length: number) =>

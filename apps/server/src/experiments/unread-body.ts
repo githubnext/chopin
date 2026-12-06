@@ -102,7 +102,7 @@ function found(
 	if (issue.code === "invalid_union") {
 		let forms = unwrapped(at)?._zod.def;
 		let options = forms?.type === "union" ? (forms as z.core.$ZodUnionDef).options : [];
-		if (options.length === issue.errors.length && options.every(strictObject)) {
+		if (options.length && options.length === issue.errors.length && options.every(strictObject)) {
 			let named = issue.errors.flatMap((form, index) =>
 				form.some(inner => inner.code === "unrecognized_keys" && !inner.path.length) ? [] : [index]
 			);
@@ -114,7 +114,7 @@ function found(
 						issue: { ...said.issue, path: [...issue.path, ...said.issue.path] },
 					}));
 			}
-			return [{ issue, named: true, forms: formsOf(options) }];
+			return [{ issue, named: at !== undefined, forms: formsOf(options) }];
 		}
 	}
 	return [{ issue, named: at !== undefined }];
