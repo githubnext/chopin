@@ -138,6 +138,8 @@ test("each answer Chopin gives a grant request means one thing to the connector"
 			// Anything else is a refusal, never a fresh start.
 			[404, { error: "run-unknown" }, {}, refused(404)],
 			[409, { error: "snapshot-alias-unavailable" }, {}, refused(409)],
+			// This machine said it can't keep keys in memory alone now: refused, saying so.
+			[409, { error: "snapshot-keys-unfit" }, {}, { refused: "snapshot-keys-unfit", status: 409 }],
 			[409, { error: "not-found" }, {}, refused(409)],
 			[503, { error: "snapshot-launch-legacy" }, {}, refused(503)],
 			[503, {}, {}, refused(503)],

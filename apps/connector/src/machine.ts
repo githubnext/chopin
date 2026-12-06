@@ -854,6 +854,13 @@ export async function requestSnapshotGrant(
 			return { kind: "pending", reason, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
 		}
 	}
+	if (response.status === 409 && code === "snapshot-keys-unfit") {
+		throw new ConnectorError(
+			"snapshot-keys-unfit",
+			"Chopin hands this machine no encryption key: it keeps keys in memory alone only with swap off, its private key folder in memory, and a snapshot engine that reads key files.",
+			response.status,
+		);
+	}
 	throw new ConnectorError(
 		"snapshot-grant-refused",
 		"Chopin refused access to this Planner's saved files. Check its machine and lease.",

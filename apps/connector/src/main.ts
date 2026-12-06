@@ -34,7 +34,12 @@ import {
 } from "./machine";
 import { createOutput } from "./output";
 import { commandWords, dispatchedPlanners } from "./planner";
-import { hostSnapshotPaths, snapshotKeyFolder } from "./snapshot-engine";
+import {
+	type HostSnapshotPaths,
+	hostSnapshotPaths,
+	keysInMemory,
+	snapshotKeyFolder,
+} from "./snapshot-engine";
 import { launchGate } from "./launch-gate";
 import { runWork } from "./run";
 import {
@@ -78,6 +83,7 @@ import {
 	CONNECTOR_CAPABILITIES_HEADER,
 	CONNECTOR_GUESTS_HEADER,
 	CONNECTOR_POOL_HEADER,
+	CONNECTOR_SNAPSHOT_KEYS_HEADER,
 	runsAgentsApart,
 	sandboxLabel,
 } from "@chopin/protocol/connector";
@@ -906,11 +912,15 @@ export async function connect(
 		// Every request says this connector runs guest launches apart (see `guests.ts`) where its
 		// sandbox does, what the machine has that a launch may need, and that it is a pool machine.
 		let reported = machineCapabilities(capabilities).join(",");
+		// The snapshot tools, once found below: each request also says whether this machine keeps
+		// Chopin's keys in memory alone right then, so Chopin hands none where it doesn't.
+		let snapshotPaths: HostSnapshotPaths | undefined;
 		reportOnRequests(() => ({
 			...pool.headers(),
 			...runsGuestLaunches(report) ? { [CONNECTOR_GUESTS_HEADER]: "1" } : {},
 			[CONNECTOR_CAPABILITIES_HEADER]: reported,
 			[CONNECTOR_POOL_HEADER]: "1",
+			...keysInMemory(snapshotPaths) ? { [CONNECTOR_SNAPSHOT_KEYS_HEADER]: "memory" } : {},
 		}));
 		// A machine paired once reconnects with its stored token; an unpaired one pairs first.
 		let stored = await machineTokenToUse(url, directory, output, abort.signal);
@@ -931,6 +941,7 @@ export async function connect(
 		// connector stopped part way left there.
 		let keys = snapshotTools && snapshotKeyFolder(process.env);
 		let snapshot = snapshotTools && { ...snapshotTools, ...keys ? { keys } : {} };
+		snapshotPaths = snapshot || undefined;
 		let machine = stored
 			?? await pair({
 				url,

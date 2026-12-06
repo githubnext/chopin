@@ -103,6 +103,24 @@ export function swapOff(facts = HOST_FACTS) {
 }
 
 /**
+ * Whether this machine keeps Chopin's keys in memory alone now, as each request says it
+ * (`CONNECTOR_SNAPSHOT_KEYS_HEADER`): read anew each time from swap and the key folder, and from the
+ * engine's own help, once that ran to its end (`engineReadsKeyFiles`, asked in the background where
+ * it wasn't yet).
+ */
+export function keysInMemory(paths: HostSnapshotPaths | undefined, facts = HOST_FACTS) {
+	if (!paths?.keys) return false;
+	if (!keyFileAnswers.has(paths.engine)) {
+		background(
+			"ask the snapshot engine whether it reads key files",
+			engineReadsKeyFiles(paths.engine),
+		);
+	}
+	return keyFileAnswers.get(paths.engine) === true && swapOff(facts)
+		&& privateMemoryFolder(paths.keys, facts);
+}
+
+/**
  * The folder the connector hands the snapshot engine Chopin's keys in: `chopin-snapshot-keys` in its
  * user's runtime folder (`XDG_RUNTIME_DIR`, in memory for a user's systemd service), made 0700 where
  * it isn't there, and emptied of the key folders a connector stopped part way left behind. None where
@@ -253,6 +271,8 @@ async function engineEvents(
 
 /** What each engine said of key files, by its path: kept once its help ran to its end. */
 const keyFileEngines = new Map<string, Promise<boolean>>();
+/** The answer each engine's help gave, by its path, once it ran to its end. */
+const keyFileAnswers = new Map<string, boolean>();
 
 /** Whether `help` lists `flag` as a flag of its own. */
 function lists(help: string, flag: string) {
@@ -286,8 +306,10 @@ export function engineReadsKeyFiles(engine: string): Promise<boolean> {
 			let help = await new Response(child.stdout).text();
 			let code = await child.exited;
 			if (stopped) throw new Error("The snapshot engine's help didn't end in time.");
-			return code === 0 && lists(help, "--encryption-key-file")
+			let reads = code === 0 && lists(help, "--encryption-key-file")
 				&& lists(help, "--base-encryption-key-file");
+			keyFileAnswers.set(engine, reads);
+			return reads;
 		} finally {
 			clearTimeout(timer);
 		}
