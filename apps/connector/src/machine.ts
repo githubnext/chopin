@@ -567,6 +567,12 @@ export async function machineLabel(directory: string, origin: string) {
 	return entry?.token ? entry.label : undefined;
 }
 
+/** Each Chopin server this machine holds a token of, by its origin. */
+export async function pairedServers(directory: string) {
+	let { servers } = await stored(directory);
+	return Object.keys(servers).filter(origin => servers[origin]?.token);
+}
+
 /** The machine token stored for one Chopin server. */
 export async function machineToken(directory: string, origin: string) {
 	return (await stored(directory)).servers[origin]?.token;

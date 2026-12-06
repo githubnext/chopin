@@ -909,10 +909,13 @@ test("a pool machine Chopin revoked stops and stays stopped, its service never p
 	expect(await revoked.exited).toBe(1);
 	expect(await revoked.output).toContain("Chopin no longer accepts this machine");
 	// Started again by the service manager: it asks nothing of the VM's identity and pairs nothing.
+	// Its token for this Chopin is gone, and it holds one for another, which it stays with.
 	let again = cli(["connect", "--service"], home, chopin.url, { CHOPIN_POOL_KEY: "" });
 	expect(await Promise.race([again.exited, Bun.sleep(5000).then(() => "still running")]))
 		.toBe(1);
-	expect(await again.output).toContain("CHOPIN_POOL_KEY, which isn't set");
+	expect(await again.output).toContain(
+		`This machine is paired with ${ELSEWHERE}, and this connect would connect it to ${chopin.url}. A pool machine stays with the Chopin it paired with: pair a new machine with ${chopin.url}.`,
+	);
 	expect(chopin.calls.map(call => call.path)).toEqual(["/api/connector/connections"]);
 });
 test("connector errors are classified so a reconnect loop stops on revocation", () => {

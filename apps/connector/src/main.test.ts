@@ -657,6 +657,76 @@ test("saved settings that can't run say where they are and what saves them again
 	expect(boot.requests).toEqual([]);
 });
 
+test("a prepared image's machine connects to CHOPIN_URL given at boot, else the server it was prepared for, and stays with the one it paired with", async () => {
+	let key = `chopin_pk_${"K".repeat(43)}`;
+	let prepared = (server: (url: string) => string) => async (directory: string, url: string) => {
+		await writeFile(
+			join(directory, "config.json"),
+			JSON.stringify({
+				connect: {
+					server: server(url),
+					command: ["agent"],
+					planners: [],
+					plannerCommand: [],
+					pool: true,
+					prepared: { version: VERSION, mxc: { version: "1.1.0", sha256: "" }, tools: [] },
+				},
+			}),
+		);
+	};
+	// An image prepared for production, booted with a test server's CHOPIN_URL: the test server, saying so.
+	let elsewhere = await connect(
+		"nothing",
+		["--capability", "size:8"],
+		undefined,
+		{ CHOPIN_POOL_KEY: key },
+		prepared(() => "https://production.example"),
+	);
+	expect(elsewhere.code, elsewhere.stderr).toBe(0);
+	expect(elsewhere.requests.map(([path]) => path)).toContain("/api/connector/pairings");
+	let url =
+		JSON.parse(await readFile(join(elsewhere.directory, "config.json"), "utf8")).connect.server;
+	expect(url).not.toBe("https://production.example");
+	expect(elsewhere.stdout).toContain(
+		`This image was prepared for https://production.example, and CHOPIN_URL names ${url}: it connects to ${url}.`,
+	);
+	// With no CHOPIN_URL at boot, the server it was prepared for, saying nothing of it.
+	let own = await connect(
+		"nothing",
+		["--capability", "size:8"],
+		undefined,
+		{ CHOPIN_POOL_KEY: key, CHOPIN_URL: "" },
+		prepared(url => url),
+	);
+	expect(own.code, own.stderr).toBe(0);
+	expect(own.requests.map(([path]) => path)).toContain("/api/connector/pairings");
+	expect(own.stdout).not.toContain("This image was prepared for");
+	// A machine paired with production isn't paired a second time with another: it says so and stops.
+	let paired = await connect(
+		"nothing",
+		["--capability", "size:8"],
+		undefined,
+		{ CHOPIN_POOL_KEY: key },
+		async (directory, url) => {
+			await prepared(url => url)(directory, url);
+			await writeFile(
+				join(directory, "machine.json"),
+				JSON.stringify({
+					servers: { "https://production.example": { token: "chopin_m_old", label: "pool-1" } },
+				}),
+			);
+		},
+	);
+	expect(paired.code).toBe(1);
+	expect(paired.stderr).toContain(
+		"This machine is paired with https://production.example, and this connect would connect it to http://127.0.0.1:",
+	);
+	expect(paired.stderr).toContain(
+		"(CHOPIN_URL). A pool machine stays with the Chopin it paired with: connect it to https://production.example without CHOPIN_URL, or pair a new machine with http://127.0.0.1:",
+	);
+	expect(paired.requests).toEqual([]);
+});
+
 test("a prepared image's machine boots on the settings saved, takes none of its own, and starts nothing when another chopin or install folder is there", async () => {
 	let key = `chopin_pk_${"K".repeat(43)}`;
 	let prepare =
