@@ -23,15 +23,16 @@ export const OUTSTANDING_CALLS = 64;
  * begins as a call passes its deadline and ends only as one answers in time; its first late call is
  * logged once, with `what` named. During a hang only one call at a time is made, to learn whether
  * PostgreSQL answers again, until it answers or its deadline passes; any other fails as unavailable
- * at once, without being made. At most `outstanding` calls are under way at once, late ones
- * included. So few calls wait behind a hang, to land once PostgreSQL answers: during it, one more
- * for each deadline that passes.
+ * at once, without being made. At most `outstanding` calls are under way at once, each until it
+ * answers or its deadline passes. So few calls wait behind a hang, to land once PostgreSQL answers:
+ * those under way as it began, and one more for each deadline that passes. Calls stuck since don't
+ * keep a hang from ending, nor hold back the calls after it.
  */
 export function answeringWithin(
 	ms: number,
 	what: string,
 	outstanding = OUTSTANDING_CALLS,
-): <T extends object>(store: T) => T {
+): <T extends object>(store: T) => Answering<T> {
 	let hanging = false;
 	let probing = false;
 	let underWay = 0;
@@ -42,14 +43,21 @@ export function answeringWithin(
 		if (probe) probing = true;
 		underWay++;
 		let answer = Promise.resolve().then(call) as Promise<V>;
-		// A call that answers after its deadline is dropped, its failure too; it is under way until then.
-		let settled = () => underWay--;
-		answer.then(settled, settled);
+		// A call that answers after its deadline is dropped, its failure too. It counts as under way
+		// until it answers or its deadline passes: a hang admits no more past that, and once one
+		// answers in time, calls stuck since don't hold others back.
+		let counted = true;
+		let uncount = () => {
+			if (counted) underWay--;
+			counted = false;
+		};
+		answer.then(uncount, uncount);
 		let timedOut = false;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let deadline = new Promise<never>((_, reject) => {
 			timer = setTimeout(() => {
 				timedOut = true;
+				uncount();
 				if (!hanging) {
 					hanging = true;
 					console.error(
@@ -72,9 +80,9 @@ export function answeringWithin(
 		});
 	};
 	let wrapped = new WeakMap<object, object>();
-	let wrap = <V extends object>(target: V): V => {
+	let wrap = <V extends object>(target: V): Answering<V> => {
 		let known = wrapped.get(target);
-		if (known) return known as V;
+		if (known) return known as Answering<V>;
 		let proxy = new Proxy(target, {
 			get(object, key) {
 				let value = Reflect.get(object, key, object) as unknown;
@@ -86,7 +94,15 @@ export function answeringWithin(
 			},
 		});
 		wrapped.set(target, proxy);
-		return proxy;
+		return proxy as unknown as Answering<V>;
 	};
 	return wrap;
 }
+
+/** A store `answeringWithin` made: each of its methods answers a promise, its sub-stores' too. */
+export type Answering<T> = {
+	[K in keyof T]: T[K] extends (...args: never[]) => PromiseLike<unknown> ? T[K]
+		: T[K] extends (...args: infer A) => infer R ? (...args: A) => Promise<R>
+		: T[K] extends object ? Answering<T[K]>
+		: T[K];
+};
