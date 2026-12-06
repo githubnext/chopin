@@ -5,12 +5,14 @@
 #
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Chopin Guest\identity.ps1" -Chain CHAIN -Hostname NAME [-ColdBoot]
 #
-# A guest woken for the same chain keeps everything. A guest woken for another chain (the first wake of a chain from
-# the shared image, or a fork into a new document) gets a new identity: new SSH host keys, a new MachineGuid, a new
-# Windows Update client ID, the DNS host name NAME at once, and the computer name NAME from its next boot. With
-# -ColdBoot, which the host passes when Windows just booted and runs nothing of the session yet, Windows restarts once
-# so the computer name applies before any network. A fork restored from memory keeps its running programs, so it keeps
-# its old computer name (its NetBIOS name) until it next boots. The machine SID never changes: Windows outside a domain
+# A guest woken for the same chain keeps everything. A guest woken for another chain gets a new identity: new SSH host
+# keys, a new MachineGuid, a new Windows Update client ID, the DNS host name NAME at once, and the computer name NAME
+# from its next boot. With -ColdBoot, which the host passes when Windows just booted and runs nothing of the session
+# yet, Windows restarts once so the computer name applies before any network. The host passes it for the first wake of
+# a chain from the shared image, and for a fork into another document, which always starts from its copied disk and
+# carries no running programs. Without -ColdBoot, another chain means a document started a new chain from its own memory
+# checkpoint, which the host does only from a sleep checkpoint never restored before: its running programs keep going,
+# and it keeps its old computer name (its NetBIOS name) until it next boots. The machine SID never changes: Windows outside a domain
 # doesn't use it to tell machines apart, so don't join a Planner's guest to a domain.
 #
 # The chain is recorded last, so a guest stopped halfway does it all again at its next wake.
