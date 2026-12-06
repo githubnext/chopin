@@ -168,8 +168,14 @@ describe.skipIf(process.platform === "win32" || !python)("qga.py", () => {
 		let fake = agent({
 			answer: (request) => {
 				if (request.execute === "guest-sync-delimited") return synced(request);
-				if (request.execute === "guest-exec") return `${JSON.stringify({ return: { pid: 42 }, id: request.id })}\n`;
-				let status = { exited: true, exitcode: 2, "out-data": Buffer.from("refused\n").toString("base64") };
+				if (request.execute === "guest-exec") {
+					return `${JSON.stringify({ return: { pid: 42 }, id: request.id })}\n`;
+				}
+				let status = {
+					exited: true,
+					exitcode: 2,
+					"out-data": Buffer.from("refused\n").toString("base64"),
+				};
 				return `${JSON.stringify({ return: status, id: request.id })}\n`;
 			},
 		});
