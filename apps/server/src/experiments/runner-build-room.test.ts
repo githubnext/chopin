@@ -264,6 +264,21 @@ describe("a document's Planner and its builds share its pool runner", () => {
 		}
 	});
 
+	it("a connection Chopin refuses to open keeps nothing of what it said its machine holds", async () => {
+		let env = await poolServer();
+		try {
+			let { vm } = await plannerAfterTurn(env, false, true, ONE_AT_A_TIME);
+			// Its machine has as many live connections as a pool machine may.
+			for (let opened = 1; opened < 4; opened++) await vm.reconnect();
+			vm.setResources(SHARED);
+			expect((await vm.opening()).status).not.toBe(200);
+			expect((await env.storage.machines.get(vm.id))?.resourceReport).toEqual(ONE_AT_A_TIME);
+			expect(env.runtime.connections.newest(vm.id)?.about?.resources).toEqual(ONE_AT_A_TIME);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("build slots still bound runs on a pool runner", async () => {
 		let env = await poolServer();
 		try {
