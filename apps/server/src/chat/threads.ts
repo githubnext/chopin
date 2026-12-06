@@ -119,6 +119,11 @@ function buildManagedThread(
 	reconciled: Reconciled = { removed: [], added: [] },
 ): ManagedThread {
 	let threadChat = Chat.restore(record.entries, false, rows, record.rootId);
+	// Its senders are its document's, kept with them (`sendersOf`).
+	if (topChat.senders) {
+		for (let [entry, principal] of threadChat.senders ?? []) topChat.senders.set(entry, principal);
+		threadChat.senders = topChat.senders;
+	}
 	if (record.lastSeq !== undefined) {
 		threadChat.lastSeq = record.lastSeq;
 		// Chat holds copies of the thread's entries, stamped past both transcripts' last sequence.

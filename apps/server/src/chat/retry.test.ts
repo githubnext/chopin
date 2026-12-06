@@ -6,6 +6,8 @@
 import { expect, spyOn, test } from "bun:test";
 
 import * as Chat from "./service";
+import * as PlanService from "../plan/service";
+import { openPlan } from "../testing/plan";
 import { retryTarget } from "./retry";
 import { harness, installJobCleanup, member, reopened, until } from "./job.test-fixtures";
 import { PlannerDisconnectedError, PlannerLinkClosedError } from "../harness/remote/link";
@@ -572,6 +574,110 @@ test("a failed reply is told to be its sender's to retry on that account's own b
 	// Another account, under the same login, is told none, and no browser is told an account.
 	expect(arrived("U_someone_else")).toMatchObject({ yours: [] });
 	expect(JSON.stringify(arrived("U_someone_else"))).not.toContain("U_ana");
+});
+
+test("a Retry whose running row can't be saved takes nothing out and starts nothing, so a process that stops leaves the failed reply to retry", async () => {
+	let h = recording();
+	let ask = await failedTurn(h, "draft it", "503");
+	let before = h.chat.entries.map(entry => entry.id);
+	h.line.put = async () => {
+		throw new Error("the line can't be written");
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		let frames: Frame[] = [];
+		await Chat.retry(h.context, speaking("ana", frames), retrying(ask.requestId));
+		expect(frames).toEqual([
+			expect.objectContaining({ kind: "session:error", message: "could not retry the reply" }),
+		]);
+		expect(h.chat.entries.map(entry => entry.id)).toEqual(before);
+		expect(h.chat.busy).toBe(false);
+		expect(h.given).toHaveLength(1);
+	} finally {
+		logged.mockRestore();
+	}
+});
+
+test("who sent a failed reply's message is kept as this process closes its document's room and opens it again, as an idle one is", async () => {
+	let { plan, backend, server, channel } = await openPlan();
+	let ask: Wire.Entry = {
+		id: crypto.randomUUID(),
+		author: { kind: "member", handle: "ana" },
+		text: "draft it",
+		ts: 1,
+		to: "planner",
+	};
+	plan.chat.entries = [
+		ask,
+		{
+			id: crypto.randomUUID(),
+			author: { kind: "system" },
+			text: "503",
+			ts: 2,
+			turnFailure: { kind: "error", request: ask.id },
+		},
+	];
+	// Its turn started in this process, so it knows who sent it.
+	plan.chat.senders!.set(ask.id, "U_ana");
+	await PlanService.persist(plan);
+	await PlanService.close(plan);
+	let opened = await PlanService.open(channel.id, backend, server);
+	try {
+		let ana = { data: { handle: "ana", principalId: "U_ana" } } as unknown as Socket;
+		let other = { data: { handle: "ana", principalId: "U_someone_else" } } as unknown as Socket;
+		expect(Chat.yoursOf(opened.chat, ana)).toEqual([ask.id]);
+		expect(Chat.yoursOf(opened.chat, other)).toEqual([]);
+	} finally {
+		await PlanService.close(opened);
+	}
+});
+
+test("a sender already watching a turn the process before handed over is told it is theirs to retry when it ends here", async () => {
+	let h = harness();
+	let entry: Wire.Entry = {
+		id: "message",
+		text: "@chopin draft it",
+		ts: 0,
+		author: { kind: "member", handle: "ana" },
+		to: "planner",
+	};
+	let handed = new HandedTurn({
+		channelId: "room",
+		sessionId: "s",
+		userId: "U_ana",
+		login: "ana",
+		adoptable: true,
+		until: new Date(Date.now() + 60_000),
+		held: {
+			id: "turn",
+			after: 0,
+			withinMs: 10_000,
+			decided: [],
+			rerun: [],
+			hostIds: [],
+			own: [],
+			ownCalls: [],
+			chat: {
+				turn: { id: "turn", handle: "ana", started: 0, entryOffset: 1, responded: false },
+				messageIds: [],
+				toolEntries: [],
+				captured: [],
+				entries: [],
+				guard: guard([entry], []),
+				request: { entryId: entry.id, userId: "U_ana" },
+			},
+		},
+	});
+	Object.assign(h.chat, Chat.restore([entry], false, [], "", { handed }));
+	let told: Array<[string, Wire.Yours]> = [];
+	h.context.tellAccount = (principalId, frame) => told.push([principalId, frame]);
+	let done = Chat.adopt(h.context);
+	handed.end("unnamed");
+	await done;
+	expect(told).toEqual([[
+		"U_ana",
+		expect.objectContaining({ kind: "chat:yours", requests: [entry.id] }),
+	]]);
 });
 
 test("the failed attempt is what the agent wrote between the message and its failure; what members said stays", () => {

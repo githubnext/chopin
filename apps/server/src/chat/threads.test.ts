@@ -810,6 +810,66 @@ describe("Chat threads server", () => {
 		}
 	});
 
+	test("who sent a thread message whose reply failed is kept as this process opens its document again, as after an idle room closed", async () => {
+		let w = await buildWorld();
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		w.setEmitExtra(() => {
+			throw new Error("503 Service Unavailable");
+		});
+		let failing = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: failing,
+			to: "planner",
+			thread: rootId,
+			text: "@chopin which one is faster?",
+			ts: 0,
+		});
+		await w.plan.chat.childChats!.get(rootId)!.running;
+		expect(w.plan.chat.childChats!.get(rootId)!.entries.at(-1)?.turnFailure?.request).toBe(failing);
+
+		// The room closes, as an idle one does, and this process opens the document again.
+		cleanups.pop();
+		w.owners.revokeAll();
+		await Plan.close(w.plan);
+		let opened = await Plan.open(
+			w.channel.id,
+			{
+				storage: w.storage,
+				lease: () => w.lease,
+				fatal: error => {
+					throw error;
+				},
+			},
+			{ publish() {} } as unknown as Server<SocketData>,
+		);
+		cleanups.push(() => Plan.close(opened));
+		let room = Threads.bindTopLevel({ ...w.context, chat: opened.chat, plan: opened });
+		let asked = async (ws: Socket) => {
+			let frames: Array<Record<string, unknown>> = [];
+			let socket = { ...ws, send: (raw: string) => frames.push(JSON.parse(raw)) } as Socket;
+			await Threads.openThread(
+				room,
+				socket,
+				{ kind: "chat:thread", rid: "t", rootId, ts: 0 },
+				false,
+			);
+			return frames.at(-1);
+		};
+		expect(await asked(alice.ws)).toMatchObject({ yours: [failing] });
+		expect(await asked(w.makeSocket("alice", "U_someone_else").ws)).toMatchObject({ yours: [] });
+	});
+
 	test("a Retry branches the Atomic session back to before the failed attempt, and gives it no word of the attempt", async () => {
 		let w = await buildWorld();
 		let alice = w.makeSocket("alice", "U_alice");
