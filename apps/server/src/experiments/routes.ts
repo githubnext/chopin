@@ -380,6 +380,12 @@ type Options = {
  */
 type MachineWork = { kind: "build" | "investigation" | "planner"; waiting?: number };
 
+/** What one settle of the pool reads, each once (`settleReads`). */
+type SettleReads = {
+	channel(documentId: string): Promise<ChannelRecord | undefined>;
+	active(): Promise<StoredInvestigation[]>;
+};
+
 /**
  * What a connector holds of its own pool that Chopin didn't place there (a session it couldn't end,
  * a copy being stopped), which leaves that much less room.
@@ -1259,9 +1265,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function runnerEvent(
 		machineId: string,
 		event: RunnerEvent,
+		reads?: SettleReads,
 	): Promise<RunnerEffect[] | false> {
 		if (OBSERVING.has(event.type)) {
-			await applyRunner(machineId, { type: "observed", facts: await runnerFacts(machineId) });
+			await applyRunner(machineId, {
+				type: "observed",
+				facts: await runnerFacts(machineId, reads),
+			});
 		}
 		let effects = await applyRunner(machineId, event);
 		if (!effects) return false;
@@ -1284,7 +1294,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * What is so now of a pool machine and its document's work, as the line, its link, its connection
 	 * and storage say: what its runner is told before it decides (`observed`).
 	 */
-	async function runnerFacts(machineId: string): Promise<RunnerFacts> {
+	async function runnerFacts(machineId: string, reads?: SettleReads): Promise<RunnerFacts> {
 		let documentId = runnerDocument(runnerOf(machineId));
 		let connected = connections.machine(machineId).length > 0;
 		let drained = connections.drained(machineId)
@@ -1317,7 +1327,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let holder = attachments?.holding(documentId);
 		let here = holder?.machineId === machineId;
 		let person = plannerPerson(machineId, documentId);
-		let held = await poolHeld(machineId);
+		let held = await poolHeld(machineId, await reads?.active());
 		let left = copiesLeftOn(machineId).filter(item => item.kind === "run").length;
 		return {
 			connected,
@@ -1337,7 +1347,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			queued: poolQueue.waiting().some(item => item.documentId === documentId),
 			revoked,
 			drained,
-			covered: await runnerCovers(machineId, documentId),
+			covered: await runnerCovers(machineId, documentId, reads),
 			signedIn: person === undefined || auth.sessions.signedIn(person),
 		};
 	}
@@ -3740,6 +3750,26 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return !!await options.implementations?.()?.placePool(item.documentId, item.id, connection);
 	}
 	/**
+	 * What one settle reads in several places, read once for that settle: a document's channel (its
+	 * line's Planners, then each runner's facts) and the active investigations (each runner's room).
+	 * Nothing outlives the settle, so what it decides on is as fresh as the settle itself.
+	 */
+	function settleReads(): SettleReads {
+		let channels = new Map<string, Promise<ChannelRecord | undefined>>();
+		let active: Promise<StoredInvestigation[]> | undefined;
+		return {
+			channel(documentId) {
+				let read = channels.get(documentId);
+				if (!read) {
+					read = auth.storage.channels.get(documentId);
+					channels.set(documentId, read);
+				}
+				return read;
+			},
+			active: () => active ??= service.store.active(),
+		};
+	}
+	/**
 	 * Let go of what the pool counts but no longer runs or waits: a build or investigation that
 	 * ended, or was stopped while it waited. Every way a launch ends passes here, so none keeps its
 	 * person's cap or its machine's room.
@@ -3748,6 +3778,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Storage's runners first, so what a machine ran before this process started is kept or
 		// ended knowing which documents have one.
 		await readPoolRunners();
+		let reads = settleReads();
 		// The start breaker hears the time: once its wait is up, one Planner may try a runner.
 		breakerStep({ type: "probe-due" });
 		await claimPool();
@@ -3767,7 +3798,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		for (let item of [...poolQueue.admitted(), ...poolQueue.waiting()]) {
 			if (item.kind === "planner") {
-				let channel = await auth.storage.channels.get(item.documentId);
+				let channel = await reads.channel(item.documentId);
 				let machineId = poolQueue.machineOf(item.id);
 				if ((!channel || !wantsPoolPlanner(channel)) && machineId !== undefined) {
 					// Its copy where it was admitted ends before it may be admitted anywhere again, as
@@ -3807,7 +3838,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				);
 			if (!live) release(item);
 		}
-		await settleRunners();
+		await settleRunners(reads);
 		if (auth.config.snapshotImages) {
 			let { helpers, documents } = await auth.storage.machines.snapshotPlacement();
 			snapshotHelpers = new Set(helpers);
@@ -3834,7 +3865,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * or is spent, and in what order; what it owes is carried out again. A spare that went owes its
 	 * spend.
 	 */
-	async function settleRunners() {
+	async function settleRunners(reads: SettleReads) {
 		for (let [machineId, state] of Array.from(runners())) {
 			let building = builderOf(state);
 			// A builder spent, gone or never leased has no lease left to read.
@@ -3848,7 +3879,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				await builderLeaseNow(machineId, building);
 			}
 			if (runnerDocument(state) !== undefined || building !== undefined) {
-				await runnerEvent(machineId, { type: "tick" });
+				await runnerEvent(machineId, { type: "tick" }, reads);
 			} else await carryOut(machineId);
 		}
 	}
@@ -9087,8 +9118,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * Whether a runner still has what its document needs of a pool machine, as its connector last
 	 * said (or storage, while it is away); not for a document gone.
 	 */
-	async function runnerCovers(machineId: string, documentId: string) {
-		let channel = await auth.storage.channels.get(documentId);
+	async function runnerCovers(machineId: string, documentId: string, reads?: SettleReads) {
+		let channel = await (reads ? reads.channel(documentId) : auth.storage.channels.get(documentId));
 		let capabilities = connections.newest(machineId)?.about?.capabilities
 			?? (await auth.storage.machines.get(machineId))?.capabilities;
 		return !!channel && !(capabilities && lacking(capabilities, needsOnPool(channel.needs)).length);
