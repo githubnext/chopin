@@ -4,7 +4,7 @@
 #
 #   sudo ./convert-guest.sh --source windows.vhd --output windows-guest.img --firmware CLOUDHV.fd
 #
-# Run it as root on a Linux machine with KVM (/dev/kvm), QEMU with OVMF, Cloud Hypervisor, Python 3 and util-linux.
+# Run it as root on a Linux machine with KVM (/dev/kvm), QEMU with OVMF, Cloud Hypervisor, Python 3 and diffutils.
 # Put the output on XFS with reflink=1 or on btrfs, so the copies it makes take no time or room.
 #
 # The source is the prepared machine's whole disk, taken after Windows shut down cleanly: a raw disk, or a fixed VHD
@@ -23,7 +23,8 @@
 #      log), automatic updates are off, Windows
 #      has a time zone, and the cloud's VM agent is gone. It removes the SSH host keys sshd made at this boot. Windows
 #      shuts down;
-#   4. frees the blocks that hold only zeros, and writes OUTPUT (read-only), OUTPUT.sha256 and OUTPUT.json.
+#   4. writes the image again in order, with a hole for each aligned 1 MiB of zeros, so it has few extents and reflink
+#      copies of it are fast, and writes OUTPUT (read-only), OUTPUT.sha256 and OUTPUT.json.
 # Each boot gets no network: the adapters are there for Windows to bind its drivers, and nothing answers on them.
 #
 # Exit codes: 0 converted; 1 refused (a wrong argument or a missing tool: the message names the fix); 2 a boot or a
@@ -57,7 +58,7 @@ done
 [[ -n "$source" && -n "$output" && -n "$firmware" ]] || usage
 (( EUID == 0 )) || refuse "run it as root (sudo $0 ...): it creates a network device and gives QEMU and Cloud Hypervisor /dev/kvm."
 [[ -c /dev/kvm ]] || refuse "/dev/kvm is missing. Run it on a machine with hardware virtualization (on Azure, a size that offers nested virtualization)."
-for tool in qemu-system-x86_64 cloud-hypervisor python3 fallocate sha256sum ip iconv; do
+for tool in qemu-system-x86_64 cloud-hypervisor python3 cmp sha256sum ip iconv; do
   command -v "$tool" >/dev/null || refuse "$tool isn't installed."
 done
 for file in "$source" "$firmware" "$ovmf_code" "$ovmf_vars"; do
@@ -182,9 +183,39 @@ python3 "$qga" "$work/agent.sock" shutdown
 wait_exit "$vmm" 300
 vmm=""
 
-# 4. Zero blocks freed, then the image is fixed and named by its SHA-256.
-say "freeing zero blocks"
-fallocate --dig-holes "$partial"
+# 4. The image is written again, in order, with a hole for each aligned 1 MiB of zeros. The guest's boots wrote the
+# copy in small pieces, and freeing every zero block of it leaves thousands of extents, which every reflink copy of the
+# image pays for (each FICLONE walks them). Written in order, the same bytes take tens to hundreds of extents for 1-3 %
+# more room. Then the image is fixed and named by its SHA-256.
+say "writing the image in order"
+python3 - "$partial" "$partial.compact" <<'PY'
+import os, sys
+source, target = sys.argv[1], sys.argv[2]
+MIB = 1 << 20
+zeros = bytes(MIB)
+src = os.open(source, os.O_RDONLY)
+dst = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+size = os.fstat(src).st_size
+# The file has its full size before any write, so no write extends it and XFS reserves no room past its end.
+os.ftruncate(dst, size)
+offset = 0
+while offset < size:
+    try:
+        data = os.lseek(src, offset, os.SEEK_DATA)
+    except OSError:
+        break
+    hole = os.lseek(src, data, os.SEEK_HOLE)
+    block = data - data % MIB
+    while block < hole:
+        chunk = os.pread(src, min(MIB, size - block), block)
+        if chunk != zeros[: len(chunk)]:
+            os.pwrite(dst, chunk, block)
+        block += MIB
+    offset = max(block, offset)
+os.fsync(dst)
+PY
+cmp -s "$partial" "$partial.compact" || fail "the image written in order doesn't read the same as $partial."
+mv "$partial.compact" "$partial"
 chmod 0444 "$partial"
 digest="$(sha256sum "$partial" | cut -d' ' -f1)"
 mv "$partial" "$output"
