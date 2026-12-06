@@ -17,6 +17,14 @@ type Row =
 		summary?: { text: string; sourceHash: string };
 	};
 
+/** Sessions by the document's revision, newest first, as PostgreSQL orders them. */
+function newestFirst(rows: Row[]): Row[] {
+	return rows.toSorted((a, b) =>
+		b.revision - a.revision || b.updatedAt.getTime() - a.updatedAt.getTime()
+		|| (a.id < b.id ? 1 : a.id > b.id ? -1 : 0)
+	);
+}
+
 export class MemoryDocumentVersionStore implements DocumentVersionStore {
 	#versions = new Map<string, Row[]>();
 	constructor(
@@ -52,11 +60,7 @@ export class MemoryDocumentVersionStore implements DocumentVersionStore {
 			if (!this.options.user(id)) throw missing(`user ${id} does not exist`);
 		}
 		let rows = this.#versions.get(input.channelId) ?? [];
-		let latest = rows.reduce<Row | undefined>(
-			(found, row) => !found || row.revision >= found.revision ? row : found,
-			undefined,
-		);
-		if (latest?.sourceHash === input.sourceHash) return undefined;
+		let latest = newestFirst(rows)[0];
 		if (latest && latest.revision > input.revision) return undefined;
 		let now = input.now.getTime();
 		let continued = latest
@@ -66,6 +70,20 @@ export class MemoryDocumentVersionStore implements DocumentVersionStore {
 				&& (input.spanMs === undefined || now - latest.startedAt.getTime() < input.spanMs)
 			? latest
 			: undefined;
+		if (latest?.sourceHash === input.sourceHash) {
+			let moved: Row = {
+				...latest,
+				revision: Math.max(latest.revision, input.revision),
+				...(continued
+					? {
+						authorIds: [...new Set([...latest.authorIds, ...authors])],
+						updatedAt: new Date(Math.max(latest.updatedAt.getTime(), now)),
+					}
+					: {}),
+			};
+			this.#versions.set(input.channelId, rows.map(item => item === latest ? moved : item));
+			return undefined;
+		}
 		let startedAt = input.startedAt && input.startedAt < input.now ? input.startedAt : input.now;
 		let row: Row = continued
 			? {
@@ -94,7 +112,7 @@ export class MemoryDocumentVersionStore implements DocumentVersionStore {
 		return this.#public(row);
 	}
 	async list(channelId: string, limit: number) {
-		return (this.#versions.get(channelId) ?? []).slice(-limit).toReversed().map(row =>
+		return newestFirst(this.#versions.get(channelId) ?? []).slice(0, limit).map(row =>
 			this.#public(row)
 		);
 	}
@@ -103,9 +121,9 @@ export class MemoryDocumentVersionStore implements DocumentVersionStore {
 		return row && { ...this.#public(row), source: row.source };
 	}
 	async previous(channelId: string, id: string) {
-		let rows = this.#versions.get(channelId) ?? [];
+		let rows = newestFirst(this.#versions.get(channelId) ?? []);
 		let index = rows.findIndex(item => item.id === id);
-		let row = index > 0 ? rows[index - 1] : undefined;
+		let row = index >= 0 ? rows[index + 1] : undefined;
 		return row && { ...this.#public(row), source: row.source };
 	}
 	async summarize(input: SummarizeDocumentVersion) {
