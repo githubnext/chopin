@@ -29,7 +29,6 @@ export type Connection = {
 	checkouts: Source[];
 	/** Whether it takes work in any repository, cloning one it has no checkout of. */
 	anyRepository: boolean;
-	expiresAt: number;
 	/**
 	 * The owner let Chopin start work on this laptop by itself (rebuilds and prototypes), when
 	 * pairing it. Without it only work a person presses Build or Run for reaches the connection.
@@ -412,7 +411,6 @@ export class Connections {
 			label,
 			checkouts,
 			anyRepository,
-			expiresAt: this.now() + CONNECTION_MS,
 			autoRun: machine.autoRun,
 			...(machine.version ? { version: machine.version } : {}),
 			...(machine.protocol !== undefined ? { protocol: machine.protocol } : {}),
@@ -550,7 +548,6 @@ export class Connections {
 		if (this.#connections.get(connection.id) !== connection || !this.#live(connection)) {
 			return false;
 		}
-		connection.expiresAt = this.now() + CONNECTION_MS;
 		this.#heard.set(connection.id, this.elapsed());
 		return true;
 	}

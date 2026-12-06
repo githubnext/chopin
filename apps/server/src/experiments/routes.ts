@@ -1025,7 +1025,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		label: POOL_LOGIN,
 		checkouts: [],
 		anyRepository: true,
-		expiresAt: Number.MAX_SAFE_INTEGER,
 		about: { guests: true },
 	};
 	/**

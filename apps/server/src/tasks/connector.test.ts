@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Connections } from "../experiments/connections";
 import { implementationConnector } from "./connector";
 import type { BuildRequest } from "@chopin/protocol/implementation";
@@ -104,6 +104,47 @@ test("a queued build of a connection an earlier process held waits out the windo
 		await connector.sweep();
 		expect(plan.builds.at(-1)?.state).toBe("queued");
 	} finally {
+		await close(plan);
+	}
+});
+
+test("a queued build of a connection an earlier process held is kept until this process has run for its window, and ended at it", async () => {
+	// This process started days into the clock that only moves forward.
+	let elapsed = 10 * 24 * 60 * 60_000;
+	let clock = spyOn(performance, "now").mockImplementation(() => elapsed);
+	let { plan } = await openPlan("# Plan\n");
+	try {
+		plan.builds = [{
+			id: crypto.randomUUID(),
+			user: "U_test",
+			connectionId: crypto.randomUUID(),
+			machineId: "machine",
+			repositoryId: "R_test",
+			checkout: { repository: "owner/repository", commit: "a".repeat(40) },
+			planRevision: 0,
+			graphVersion: 1,
+			graphRevision: 1,
+			createdAt: new Date().toISOString(),
+			expiresAt: Date.now() + 60_000,
+			state: "queued",
+		}] as BuildRequest[];
+		let connector = implementationConnector(
+			async (_id, action) => await action(plan),
+			new Connections(),
+			async () => "https://chopin.test/doc",
+			async () => true,
+			undefined,
+			{ resumeMs: 60_000 },
+		);
+		connector.track(plan.id);
+		elapsed += 60_000 - 1;
+		await connector.sweep();
+		expect(plan.builds.at(-1)?.state).toBe("queued");
+		elapsed += 1;
+		await connector.sweep();
+		expect(plan.builds.at(-1)?.state).toBe("failed");
+	} finally {
+		clock.mockRestore();
 		await close(plan);
 	}
 });
