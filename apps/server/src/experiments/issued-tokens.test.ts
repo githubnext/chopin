@@ -243,6 +243,10 @@ test("a watch notes an end that would revoke a token for what it watches, revoke
 	expect([run.ended(), other.ended()]).toEqual([false, false]);
 	tokens.endedOn("A", "M_1");
 	expect([run.ended(), other.ended()]).toEqual([true, false]);
+	// A run's end marks its watch though no token was kept for it yet.
+	let build = tokens.watch({ machineId: "M_1", run: "build-1", user: "bob" });
+	tokens.ended("build-1");
+	expect(build.ended()).toBe(true);
 	other.stop();
 	tokens.userEnded("alice");
 	expect(other.ended()).toBe(false);
