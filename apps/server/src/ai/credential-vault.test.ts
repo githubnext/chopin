@@ -221,3 +221,61 @@ test("a process taking over opens the sign-ins it warmed before others, so unwra
 	expect(await next.restoreSealed()).toBe(UNWRAPPED_KEPT + 40);
 	expect(unwraps).toBe(40);
 });
+
+test("a warm-up asks Key Vault a few at a time, pausing after each, and asks nothing more once the process takes over", async () => {
+	let now = new Date("2026-11-19T12:00:00.000Z");
+	let storage = new MemoryStorage();
+	let { key } = heldKeys();
+	let persistence = {
+		key: new Uint8Array(32).fill(5),
+		origin: "https://chopin.test",
+		clientId: "app",
+		vault: { key, seal: "key-vault" as const },
+	};
+	let process = () => new Sessions(storage, true, () => now, { persistence });
+	await storage.users.put({ id: "U_ana", login: "ana", avatarUrl: "avatar", now });
+	let writer = process();
+	for (let index = 0; index < 30; index++) {
+		now = new Date(now.getTime() + 1_000);
+		await writer.issue("U_ana", {
+			accessToken: `ghu_${index}`,
+			accessExpiresIn: 28_800,
+			refreshToken: `ghr_${index}`,
+			refreshExpiresIn: 15_897_600,
+		});
+	}
+	let next = process();
+	let over = false;
+	let unwraps = 0;
+	let under = 0;
+	let most = 0;
+	let unwrap = key.unwrap;
+	key.unwrap = async (algorithm, wrapped, keyId) => {
+		unwraps++;
+		most = Math.max(most, ++under);
+		// The process takes the writer lease as Key Vault answers the sixth.
+		if (unwraps === 6) over = true;
+		try {
+			await new Promise(resolve => setTimeout(resolve, 1));
+			return await unwrap(algorithm, wrapped, keyId);
+		} finally {
+			under--;
+		}
+	};
+	let paused: number[] = [];
+	let pausing = spyOn(Bun, "sleep").mockImplementation(async ms => {
+		paused.push(Number(ms));
+	});
+	try {
+		await next.warm(() => over);
+	} finally {
+		pausing.mockRestore();
+	}
+	// Four at a time: those under way as it took over finish, and none starts after.
+	expect(most).toBe(4);
+	expect(unwraps).toBeGreaterThanOrEqual(6);
+	expect(unwraps).toBeLessThanOrEqual(9);
+	// Each pausing after it asked.
+	expect(paused).toHaveLength(unwraps);
+	expect(new Set(paused)).toEqual(new Set([50]));
+});
