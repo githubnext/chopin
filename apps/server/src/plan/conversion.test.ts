@@ -410,37 +410,44 @@ describe("converting a document after an edit", () => {
 		}
 	}, 20_000);
 
-	it("writes and parses nothing for a word typed into a paragraph of plain words", async () => {
-		let { document, client, edit } = await editing("# Title\n\ned0 w1x w2x\n\ned1 w3x\n");
-		try {
-			let type = (word: string) =>
-				edit(() => {
-					let text = $getRoot().getChildren().find($isParagraphNode)!.getFirstChild();
-					if (!$isTextNode(text)) throw new Error("expected text");
-					text.setTextContent(`${text.getTextContent()} ${word}`);
-				});
-			await type("w4x");
-			room.digests(document);
-			let parsedBy = spyOn(dialect, "parse");
-			let writtenBy = spyOn(dialect, "serialize");
-			try {
-				expect((await type("w5x")).ok).toBe(true);
-				room.digests(document);
-				expect(parsedBy).not.toHaveBeenCalled();
-				expect(writtenBy).not.toHaveBeenCalled();
-			} finally {
-				parsedBy.mockRestore();
-				writtenBy.mockRestore();
+	it(
+		"writes and parses nothing for a word typed into a paragraph of plain words, the last one too",
+		async () => {
+			for (let last of [false, true]) {
+				let { document, client, edit } = await editing("# Title\n\ned0 w1x w2x\n\ned1 w3x\n");
+				try {
+					let type = (word: string) =>
+						edit(() => {
+							let paragraphs = $getRoot().getChildren().filter($isParagraphNode);
+							let text = paragraphs.at(last ? -1 : 0)!.getFirstChild();
+							if (!$isTextNode(text)) throw new Error("expected text");
+							text.setTextContent(`${text.getTextContent()} ${word}`);
+						});
+					await type("w4x");
+					room.digests(document);
+					let parsedBy = spyOn(dialect, "parse");
+					let writtenBy = spyOn(dialect, "serialize");
+					try {
+						expect((await type("w5x")).ok).toBe(true);
+						room.digests(document);
+						expect({ last, parsed: parsedBy.mock.calls.length }).toEqual({ last, parsed: 0 });
+						expect({ last, written: writtenBy.mock.calls.length }).toEqual({ last, written: 0 });
+					} finally {
+						parsedBy.mockRestore();
+						writtenBy.mockRestore();
+					}
+					let expected = await fresh(document);
+					expect(room.project(document)).toBe(expected.source);
+					expect(room.parsed(document)).toEqual(expected.tree);
+					expect(room.digests(document)).toEqual(expected.digests);
+				} finally {
+					client.doc.destroy();
+					document.doc.destroy();
+				}
 			}
-			let expected = await fresh(document);
-			expect(room.project(document)).toBe(expected.source);
-			expect(room.parsed(document)).toEqual(expected.tree);
-			expect(room.digests(document)).toEqual(expected.digests);
-		} finally {
-			client.doc.destroy();
-			document.doc.destroy();
-		}
-	}, 20_000);
+		},
+		20_000,
+	);
 
 	it(
 		"converts typing in paragraphs of words exactly as converting the whole document does",
