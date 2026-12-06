@@ -2116,6 +2116,13 @@ describe("a thread's messages waiting in line", () => {
 					.map(entry => entry.id),
 			).toEqual(answer);
 			expect(fresh.entries.some(entry => entry.text === Chat.RESTART_INTERRUPTED)).toBe(false);
+			// Chat holds the root, the message sent to it from the thread, and the new answer: the cut
+			// copy went, and nothing took its place.
+			expect(fresh.entries.map(entry => entry.id)).toEqual([
+				rootId,
+				...thread.entries.filter(entry => entry.author.kind === "member").map(entry => entry.id),
+				...answer,
+			]);
 			await Chat.close(fresh);
 		} finally {
 			release();
