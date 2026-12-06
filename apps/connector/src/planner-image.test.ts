@@ -103,6 +103,11 @@ async function fixture() {
 set -eu
 printf '%s\n' "$2" >> commands
 printf '%s\n' "$*" >> arguments
+prev=
+for arg; do
+  if [ "$prev" = "--scan-secrets-file" ]; then cp "$arg" scanned.json; fi
+  prev=$arg
+done
 case "$2" in
 base) printf '{"base":{}}\n' ;;
 init)
@@ -261,6 +266,30 @@ test("a save scans for the launch's credentials and for --env values long enough
 		SHORT_SECRET: "fifteen-byte-pw",
 	});
 	expect(scanned).toEqual(["planner-credential", "ghs_launchtoken", "sixteen-byte-pw!"]);
+	// The engine scans nothing shorter than 8 bytes: an empty or short credential isn't passed on.
+	expect(scannedSecrets(["", "1234567", "12345678"], {})).toEqual(["12345678"]);
 	// Bytes, not characters: four four-byte characters are 16 bytes.
 	expect(scannedSecrets([], { EMOJI: "\u{1F511}".repeat(4) })).toEqual(["\u{1F511}".repeat(4)]);
 });
+
+test.skipIf(process.platform !== "linux")(
+	"a save never asks the engine to scan for a value shorter than 8 bytes",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			let image = new PlannerImage(f.paths, DOCUMENT);
+			await image.wake(grant, signal, alias);
+			let input = { session: "session", turn: "first-turn", kind: "turn" } as const;
+			await image.save(grant, input, () => {}, ["", "1234567", "launch-token-1"], signal);
+			let { values } = JSON.parse(await readFile(join(image.cwd, "scanned.json"), "utf8")) as {
+				values: string[];
+			};
+			expect(values.toSorted()).toEqual(
+				["base-storage-secret", "document-storage-secret", "launch-token-1"].toSorted(),
+			);
+		} finally {
+			await f.close();
+		}
+	},
+);

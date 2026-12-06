@@ -86,18 +86,24 @@ function problem(value: unknown) {
 	return new PlannerSnapshotBlocked("snapshot-refused", REFUSAL);
 }
 
+/** The shortest value the host engine scans for: it refuses a save asked to scan a shorter one. */
+const SCANNED_BYTES = 8;
 /** The shortest `--env` value a save scans its image for: shorter ones are settings, not credentials. */
 const SCANNED_ENV_BYTES = 16;
+
+function longEnough(bytes: number) {
+	return (value: string) => Buffer.byteLength(value) >= bytes;
+}
 
 /**
  * What a save scans the Planner's image for before it uploads it: every credential the connector
  * holds for the launch, and each `--env` value at least 16 bytes long. A short value such as `1`
- * would match nearly any changed file.
+ * would match nearly any changed file. None is shorter than 8 bytes, the engine's least.
  */
 export function scannedSecrets(credentials: readonly string[], env: Record<string, string>) {
 	return [
-		...credentials,
-		...Object.values(env).filter(value => Buffer.byteLength(value) >= SCANNED_ENV_BYTES),
+		...credentials.filter(longEnough(SCANNED_BYTES)),
+		...Object.values(env).filter(longEnough(SCANNED_ENV_BYTES)),
 	];
 }
 
@@ -370,7 +376,9 @@ export class PlannerImage {
 				JSON.stringify({
 					values: [
 						...new Set(
-							[...values, grant.credential.sas, grant.base.credential.sas].filter(Boolean),
+							[...values, grant.credential.sas, grant.base.credential.sas].filter(
+								longEnough(SCANNED_BYTES),
+							),
 						),
 					],
 				}),
