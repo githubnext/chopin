@@ -7,7 +7,7 @@ To connect a remote Planner backend, implement these four lifecycle stages:
 1. **Connect and complete the handshake:** Open a WebSocket to `/api/v1/agent` with `Sec-WebSocket-Protocol: chopin.agent.v1`, `Authorization: Bearer TOKEN`, and optional `Chopin-Agent-Features`. Send `attach` and wait for `attached`.
 2. **Advertise capabilities:** Send `capabilities` (optionally after `ai-catalog` when using Chopin AI accounts).
 3. **Run sessions and turns:** Handle `start` and `fork`, `turn`, `steer`, `abort`, streaming `part` frames, `host-tool-call`, `input-request`, and `turn-end`.
-4. **Survive drops and deploys:** Use `resumable-sessions`, `restart-notice`, and `turn-handover` with `resume`.
+4. **Survive drops, deploys, and crashes:** Use `resumable-sessions`, `restart-notice`, `turn-handover`, and `turn-reattach` with `resume`.
 
 ## Endpoint, auth, features, and pings
 
@@ -27,24 +27,25 @@ Every connection follows these transport rules:
 
 The server ignores unknown feature names and lists negotiated features in `attached.features` (omitted if the header isn't sent). The following table lists every supported feature name:
 
-| Feature                    | Enables                                                                                                 |
-| -------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `decision-option-previews` | Option `preview` Markdown and the `upload_plan_image` host tool.                                        |
-| `resumable-sessions`       | [Resuming](#resuming-after-a-dropped-link) sessions and open Decisions after unexpected drops.          |
-| `restart-notice`           | [`restarting`](#when-the-server-is-restarting) frame before `1012` restart close.                       |
-| `capability-catalog`       | [`capabilities`](#capability-catalog) report (models, levels, commands) and per-turn choices.           |
-| `attachments`              | Structured [`attachments`](#images-and-files-in-a-turn) on `turn`.                                      |
-| `session-forks`            | `fork` frame branching Chat threads from an existing session or turn.                                   |
-| `steer-turn`               | `steer` frame for mid-turn messages from the turn's payer.                                              |
-| `retry-turn`               | `message` and `retry: true` on `turn` for clean retries.                                                |
-| `session-choice`           | With `capability-catalog`: `model` and `thinkingLevel` on `start` and `fork`.                           |
-| `ai-credentials`           | Per-session [AI launches](#models-through-chopin) on `start`, `fork`, and `ai`.                         |
-| `ai-catalog`               | With `ai-credentials`: read-only `ai-catalog` launch on attach.                                         |
-| `catalog-launches`         | With `ai-catalog`: `catalogLaunch` IDs correlating catalog grants and `capabilities`.                   |
-| `account-ids`              | With `ai-credentials`: opaque per-connection `account` IDs on grants.                                   |
-| `turn-handover`            | With `resumable-sessions`: `seq`-numbered frames and [live turn handover](#a-turn-across-a-restart).    |
-| `turn-launches`            | With `ai-credentials`: per-turn `payer` launches for each turn's own person (required on pool runners). |
-| `portable-idle`            | [`flushed`](#moving-an-idle-planner) after each turn so saved idle Planners can move between pool VMs.  |
+| Feature                    | Enables                                                                                                                              |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `decision-option-previews` | Option `preview` Markdown and the `upload_plan_image` host tool.                                                                     |
+| `resumable-sessions`       | [Resuming](#resuming-after-a-dropped-link) sessions and open Decisions after unexpected drops.                                       |
+| `restart-notice`           | [`restarting`](#when-the-server-is-restarting) frame before `1012` restart close.                                                    |
+| `capability-catalog`       | [`capabilities`](#capability-catalog) report (models, levels, commands) and per-turn choices.                                        |
+| `attachments`              | Structured [`attachments`](#images-and-files-in-a-turn) on `turn`.                                                                   |
+| `session-forks`            | `fork` frame branching Chat threads from an existing session or turn.                                                                |
+| `steer-turn`               | `steer` frame for mid-turn messages from the turn's payer.                                                                           |
+| `retry-turn`               | `message` and `retry: true` on `turn` for clean retries.                                                                             |
+| `session-choice`           | With `capability-catalog`: `model` and `thinkingLevel` on `start` and `fork`.                                                        |
+| `ai-credentials`           | Per-session [AI launches](#models-through-chopin) on `start`, `fork`, and `ai`.                                                      |
+| `ai-catalog`               | With `ai-credentials`: read-only `ai-catalog` launch on attach.                                                                      |
+| `catalog-launches`         | With `ai-catalog`: `catalogLaunch` IDs correlating catalog grants and `capabilities`.                                                |
+| `account-ids`              | With `ai-credentials`: opaque per-connection `account` IDs on grants.                                                                |
+| `turn-handover`            | With `resumable-sessions`: `seq`-numbered frames and [live turn handover](#a-turn-across-a-restart).                                 |
+| `turn-reattach`            | With `turn-handover`: [armed turns](#a-turn-when-the-server-stops-without-warning) that outlive a server that stops without warning. |
+| `turn-launches`            | With `ai-credentials`: per-turn `payer` launches for each turn's own person (required on pool runners).                              |
+| `portable-idle`            | [`flushed`](#moving-an-idle-planner) after each turn so saved idle Planners can move between pool VMs.                               |
 
 ## Frames and handshake
 
@@ -74,9 +75,10 @@ The server sends the following JSON frames (`?` denotes an optional field):
 { "type": "fork", "session": "", "mode": "planner", "from": { "session": "", "turn?": "" }, "model?": "", "thinkingLevel?": "", "ai?": {} }
 { "type": "ai", "session": "", "ai": { "launch?": "", "expiresAt?": 0, "payer?": "", "providers": [], "withheld": [] } }
 { "type": "ai-catalog", "ai": { "launch?": "", "expiresAt?": 0, "providers": [], "withheld": [] }, "catalogLaunch?": "" }
-{ "type": "turn", "session": "", "turn": "", "prompt": "", "instructions?": "", "model?": "", "thinkingLevel?": "", "attachments?": [], "message?": "", "retry?": true, "tools": [], "responseFormat?": {} }
+{ "type": "turn", "session": "", "turn": "", "prompt": "", "instructions?": "", "model?": "", "thinkingLevel?": "", "attachments?": [], "message?": "", "retry?": true, "reattachWithinMs?": 0, "tools": [], "responseFormat?": {} }
 { "type": "abort", "session": "", "turn": "" }
 { "type": "turn-handover", "session": "", "turn": "", "after": 0, "withinMs": 0 }
+{ "type": "turn-applied", "session": "", "turn": "", "after": 1 }
 { "type": "steer", "request": "", "session": "", "turn": "", "prompt": "" }
 { "type": "host-tool-result", "session": "", "turn": "", "toolCallId": "", "output": json, "isError?": true }
 { "type": "input-result", "request": "", "status": "answered" | "cancelled" | "expired" | "failed", "value?": json, "message?": "" }
@@ -199,6 +201,20 @@ With `restart-notice`, the server sends `restarting` (`reconnectWithinMs`) befor
 ### A turn across a restart
 
 With `turn-handover` and `resumable-sessions`, the outgoing server finishes in-flight write tools, sends `turn-handover` (`after` and `withinMs`), and saves state. The client keeps the turn running across `1012`, queues frames with `seq > after`, and lists the turn in `resume.turns`. The new server replies `resumed` with `{ session, turn, after }`, replays write results, and resumes streaming.
+
+### A turn when the server stops without warning
+
+A server that is killed sends no `turn-handover`, so without `turn-reattach` its running turn ends with the link. With `turn-reattach`, Chopin arms each Planner turn it can take back: the `turn` frame carries `reattachWithinMs` (120000, which is 2 minutes). Before Chopin sends an armed turn, it saves what the next server process needs to take the turn back.
+
+To keep an armed turn alive across a server that stops without warning, follow these rules:
+
+- **Keep its frames:** Keep every numbered frame of the armed turn, and still send each one as it comes. A `turn-applied` frame says the server saved the turn through frame `after`, so you can drop the frames up to it. Chopin takes an armed turn back from its first frame and sends no `turn-applied`, so keep every frame.
+- **Keep it running:** When the link closes with no `turn-handover`, keep the turn running, keep its host calls open, and hold back the frames it makes after the close.
+- **Resume it:** Reconnect, and list the turn in `resume.turns`. Retry `resume` every 250 ms until `reattachWithinMs` passes. The server replies `resumed` with `{ session, turn, after }`. Send every kept frame after `after` again, in order, then go on sending live frames.
+- **End it:** Abort the turn when no `resumed` lists it within `reattachWithinMs`.
+- **Cap it:** Stop keeping frames when they pass your memory limit (32 MiB in the reference client). The turn is then no longer armed, and it ends with its link as it would without the feature.
+
+The next server process writes the reply again from the frames you send. It answers each write host call the turn made before as that call came out, and never runs it again. If the old process was killed before it saved how a write came out, the call's result is an error that says it isn't known whether the write applied. Read host calls run again. If no client takes the turn back in time and the reply was left mid-way, Chopin ends it in Chat and says why it stopped.
 
 ## Planner backend commands
 

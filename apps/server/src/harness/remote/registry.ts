@@ -75,6 +75,13 @@ export type RemotePlanner =
 		/** Set by the session: what Chat needs to go on with the turn it handed over. */
 		handedChat?: (chat: JsonValue) => void;
 		/**
+		 * Set by Chat for the turn it runs: what it needs to take the remote turn `turn` back from its
+		 * first frame after this process is killed, read as the turn starts and as what it keeps
+		 * changes. Undefined where the turn may not be handed on, which is then not armed
+		 * (`turn-reattach`).
+		 */
+		armedChat?: (turn: string) => JsonValue | undefined;
+		/**
 		 * Set by the session: the turn it handed over cannot be kept for the next process, so its
 		 * client is told to abort it.
 		 */

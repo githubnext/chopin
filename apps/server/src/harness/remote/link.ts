@@ -69,6 +69,16 @@ const AI_RETRY_MS = 60_000;
  */
 export const REPLACED_LAUNCH_GRACE_MS = 2 * 60_000;
 const REVALIDATE_EVERY_MS = 5 * 60_000;
+/**
+ * How long a client keeps a turn armed as it started (`turn-reattach`) running after its link closes
+ * with no hand-over, for the next process to take back: a process that is killed is replaced, and
+ * the client reconnects to it, well inside this.
+ */
+export const TURN_REATTACH_MS = 120_000;
+/** What a write a process that was killed began, and never recorded the end of, is answered as. */
+const WRITE_UNKNOWN =
+	"Chopin stopped while this call ran, so whether it applied isn't known, and it was not run again. "
+	+ "Check before you make the change again.";
 /** The frames that act for the caller, which a `gate` checks before they take effect. */
 const GATED = new Set<ClientMessage["type"]>(["host-tool-call", "input-request", "ai-catalog"]);
 /** The most frames, and bytes of them, that wait behind one such check before the link ends. */
@@ -152,6 +162,12 @@ export type AttachOutcome =
 		claim?: () => AgentLink | undefined;
 		/** A suspended link has nothing left to keep: its ownership runs the ordinary grace period. */
 		lapse?: () => void;
+		/**
+		 * Writes the document's hold row from what the link keeps now (its armed turns included), or
+		 * removes the row when it keeps nothing: what a process that takes over after this one is
+		 * killed rebuilds. Says whether the row is as the link keeps it now.
+		 */
+		keep?: () => Promise<boolean>;
 		/**
 		 * Present when an earlier link of the same account still counts as attached: this link is
 		 * attached only once its first message, a `resume` naming a session that earlier link
@@ -405,6 +421,17 @@ function within<T>(operation: Promise<T>, ms: number, message: string): Promise<
 	]).finally(() => clearTimeout(timer));
 }
 
+/** What `written` settles to, or false where it fails or takes longer than `ms`. */
+function bounded(written: Promise<boolean>, ms: number): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	return Promise.race([
+		written.catch(() => false),
+		new Promise<boolean>(resolve => {
+			timer = setTimeout(() => resolve(false), ms);
+		}),
+	]).finally(() => clearTimeout(timer));
+}
+
 /**
  * What a turn's prompt comes to for an attached client. With `attachments` its images and text
  * files go in the turn's own field, as bytes; without it a client is sent what it has always been
@@ -452,6 +479,18 @@ export function promptParts(
 
 function hostError(message: string): { error: string } {
 	return { error: message };
+}
+
+/**
+ * The writes a turn began whose outcome isn't known, for the process it goes to next: those it was
+ * given as such and has not been asked again, and those it began itself whose end isn't recorded.
+ */
+function unknownWrites(turn: Turn): { pending?: string[] } {
+	let pending = new Set(turn.replay?.pending);
+	if (turn.journal && !turn.journal.dropped) {
+		for (let id of turn.journal.pending) pending.add(id);
+	}
+	return pending.size ? { pending: [...pending] } : {};
 }
 
 type LinkPart = ClientMessageOf<"part">["part"];
@@ -516,6 +555,12 @@ type Port = {
 	account?: string;
 	/** See `LinkOptions.sharedSetup`. */
 	sharedSetup?: true;
+	/**
+	 * Writes the document's hold row from what the link keeps now, its armed turns included, or
+	 * removes it when nothing is kept, while this process holds the writer lease. Says whether the
+	 * row is as the link keeps it now. Absent where nothing is kept for the next process.
+	 */
+	keep?: () => Promise<boolean>;
 };
 
 type Turn = {
@@ -559,6 +604,44 @@ type Turn = {
 	waiting?: TurnMessage[];
 	/** Taken back from the process before: the reads to run again once the harness takes it. */
 	rerun?: PlannerOwedRead[];
+	/**
+	 * Armed as it started (`turn-reattach`): kept in the link's hold row while it runs, so a process
+	 * that takes over after this one is killed can take it back.
+	 */
+	journal?: Journal;
+	/**
+	 * Taken back from a process before: how a write call it made is answered when it comes again,
+	 * never by running it again.
+	 */
+	replay?: Replay;
+	/**
+	 * Frames that arrived while a write's start was being kept, applied in order once it is: the write
+	 * runs only once the row says it began.
+	 */
+	holding?: TurnMessage[];
+};
+
+/** What is kept of an armed turn while it runs, beside the writes it made (`Turn.decided`). */
+type Journal = {
+	/** Chat's part of the turn as it started (`chat/handover.ts`), which marks it for a rebuild. */
+	chat: JsonValue;
+	/** Writes begun whose outcome is not kept yet, by the client's id. */
+	pending: Set<string>;
+	/** Its row could not be written: it is no longer kept, and not taken back after a crash. */
+	dropped?: true;
+};
+
+type Replay = {
+	/**
+	 * Taken back from a row kept as it ran (`PlannerHeldTurn.armed`): its client sends every frame
+	 * again, and each write call it made comes again, answered from `decided`.
+	 */
+	rebuild: boolean;
+	decided: Map<string, PlannerDecidedCall>;
+	/** Writes begun whose outcome was not kept: each is answered as not known, never run again. */
+	pending: Set<string>;
+	/** Chat's part of a turn run again from its first frame, which keeps it again (`#rearm`). */
+	chat?: JsonValue;
 };
 
 type TurnMessage = ClientMessageOf<"tools" | "part" | "host-tool-call" | "turn-end">;
@@ -708,6 +791,8 @@ class RemoteSession {
 	#handedOver: { turn: Turn; held: PlannerHeldTurn } | undefined;
 	/** A turn the process before handed over, rebuilt with the session, until it is taken back or ends. */
 	#pending: HandedTurn | undefined;
+	/** The armed turn kept in the link's hold row now: from just before it is sent until it ends. */
+	#armed: Turn | undefined;
 
 	constructor(id: string, planner: RemotePlanner, port: Port) {
 		this.id = id;
@@ -829,7 +914,101 @@ class RemoteSession {
 	 */
 	get heldTurn(): PlannerHeldTurn | undefined {
 		if (this.#handedOver) return this.#handedOver.held;
-		return this.#pending?.state === "waiting" ? this.#pending.held : undefined;
+		if (this.#pending?.state === "waiting") return this.#pending.held;
+		let armed = this.#armed;
+		return armed ? this.#record(armed) : undefined;
+	}
+
+	/**
+	 * What the hold row keeps of an armed turn while it runs: everything the process that takes over
+	 * after a crash needs to take it back from its first frame. None once it is no longer kept.
+	 */
+	#record(turn: Turn): PlannerHeldTurn | undefined {
+		let journal = turn.journal;
+		if (!journal || journal.dropped || turn.ended) return undefined;
+		return {
+			id: turn.id,
+			after: 0,
+			withinMs: TURN_REATTACH_MS,
+			decided: [...turn.decided],
+			rerun: [],
+			hostIds: [],
+			own: [],
+			ownCalls: [],
+			chat: this.planner.armedChat?.(turn.id) ?? journal.chat,
+			armed: true,
+			...(journal.pending.size ? { pending: [...journal.pending] } : {}),
+		};
+	}
+
+	/** The armed turn's journal while it is kept, so what it writes is kept first. */
+	#journal(turn: Turn): Journal | undefined {
+		let journal = turn.journal;
+		return journal && !journal.dropped && this.#armed === turn && !turn.suspended
+			? journal
+			: undefined;
+	}
+
+	/**
+	 * Writes the hold row as the armed turn stands now. Says whether it was: one that could not be
+	 * written is kept no more, and its row is rewritten without it where it still can be, so a
+	 * process that takes over after a crash does not take it back from what it no longer says.
+	 */
+	async #keep(turn: Turn): Promise<boolean> {
+		let keep = this.#port.keep;
+		if (keep && await bounded(keep(), this.#port.timeoutMs)) return true;
+		if (turn.journal) turn.journal.dropped = true;
+		if (keep) void keep().catch(() => false);
+		return false;
+	}
+
+	/**
+	 * The turn is armed (`turn-reattach`) where its client offered the feature, its session is no
+	 * background job's, Chat may hand it on (`armedChat`), and the link's hold row holds it before
+	 * it is sent: the client keeps an armed turn only for a process that can take it back.
+	 */
+	async #arm(turn: Turn): Promise<boolean> {
+		let features = this.#port.features;
+		if (
+			this.planner.isolated || !this.#port.keep
+			|| !features?.includes(AGENT_FEATURES.turnHandover)
+			|| !features.includes(AGENT_FEATURES.turnReattach)
+		) return false;
+		let chat = this.planner.armedChat?.(turn.id);
+		if (chat === undefined) return false;
+		turn.journal = { chat, pending: new Set() };
+		this.#armed = turn;
+		if (this.#port.kept(this.id) && await this.#keep(turn)) return true;
+		this.#disarm(turn);
+		return false;
+	}
+
+	/** The turn is kept no more: its row is rewritten without it. */
+	#disarm(turn: Turn): void {
+		if (this.#armed !== turn) return;
+		this.#armed = undefined;
+		if (turn.journal && !turn.journal.dropped) {
+			turn.journal.dropped = true;
+			void this.#port.keep?.().catch(() => false);
+		}
+	}
+
+	/**
+	 * A turn taken back from a row kept as it ran is kept again as it goes on here, on a link whose
+	 * client still keeps it armed, so a process that takes over after this one is killed can take it
+	 * back too. Its writes run only once the row holds them, as they do on any armed turn.
+	 */
+	#rearm(turn: Turn): void {
+		let replay = turn.replay;
+		let features = this.#port.features;
+		if (
+			!replay?.rebuild || replay.chat === undefined || this.planner.isolated || !this.#port.keep
+			|| !features?.includes(AGENT_FEATURES.turnHandover)
+			|| !features.includes(AGENT_FEATURES.turnReattach)
+		) return;
+		turn.journal = { chat: replay.chat, pending: new Set(replay.pending) };
+		this.#armed = turn;
+		void this.#keep(turn);
 	}
 
 	/** The turn the process before handed over with the session, while it waits to be taken back. */
@@ -893,6 +1072,7 @@ class RemoteSession {
 			own: [...turn.own],
 			ownCalls: [...turn.ownCalls],
 			...(turn.inputs.size ? { inputs: [...turn.inputs] } : {}),
+			...unknownWrites(turn),
 		};
 		this.#handedOver = { turn, held };
 		before();
@@ -943,6 +1123,9 @@ class RemoteSession {
 			ownCalls: [...turn.ownCalls],
 			...(turn.inputs.size ? { inputs: [...turn.inputs] } : {}),
 			chat,
+			// Taken back to be run again from its first frame, it goes on so.
+			...(turn.replay?.rebuild ? { armed: true as const } : {}),
+			...unknownWrites(turn),
 		};
 		this.#handedOver = { turn, held };
 		this.#finish(turn);
@@ -977,6 +1160,16 @@ class RemoteSession {
 			reads: new Map(),
 			waiting: [],
 			rerun: [...held.rerun],
+			...(held.armed || held.pending?.length
+				? {
+					replay: {
+						rebuild: held.armed === true,
+						decided: new Map(held.decided.map(call => [call.toolCallId, call])),
+						pending: new Set(held.pending),
+						...(held.armed && held.chat !== undefined ? { chat: held.chat } : {}),
+					},
+				}
+				: {}),
 		};
 		void turn.settle.promise.catch(() => {});
 		this.#current = turn;
@@ -997,7 +1190,8 @@ class RemoteSession {
 	/** What the writes of the turn it took back came to, sent again after `resumed`. */
 	resendDecided(): void {
 		let turn = this.#current;
-		if (!turn) return;
+		// One run again from its first frame is answered each write as its call comes again.
+		if (!turn || turn.replay?.rebuild) return;
 		for (let call of turn.decided) {
 			this.#port.send({
 				type: "host-tool-result",
@@ -1423,6 +1617,10 @@ class RemoteSession {
 			turn.waiting.push(message);
 			return;
 		}
+		if (turn.holding) {
+			turn.holding.push(message);
+			return;
+		}
 		// Its first frame says the client has the turn, and so its prompt (`PlannerChannel.sent`): a
 		// `turn` the socket took can still be lost with the link.
 		if (!turn.acknowledged) {
@@ -1498,12 +1696,102 @@ class RemoteSession {
 				toolName: message.toolName,
 				input: message.input,
 			});
+		} else {
+			// A write the turn made before it was taken back is answered as it came to, never run again.
+			let replay = turn.replay;
+			let done = replay?.rebuild ? replay.decided.get(message.toolCallId) : undefined;
+			if (done) return this.#answerKept(turn, id, message, done.output, done.isError === true);
+			if (replay?.pending.has(message.toolCallId)) {
+				replay.pending.delete(message.toolCallId);
+				let output = hostError(WRITE_UNKNOWN);
+				turn.decided.push({
+					toolCallId: message.toolCallId,
+					call: id,
+					toolName: message.toolName,
+					output,
+					isError: true,
+				});
+				let journal = this.#journal(turn);
+				if (!journal) return this.#answerKept(turn, id, message, output, true);
+				journal.pending.delete(message.toolCallId);
+				return this.#hold(
+					turn,
+					() => this.#keep(turn),
+					() => this.#answerKept(turn, id, message, output, true),
+				);
+			}
+			// An armed turn's write runs only once its row says it began, so a process that takes the
+			// turn back after this one is killed never runs it a second time.
+			let journal = this.#journal(turn);
+			if (journal) {
+				journal.pending.add(message.toolCallId);
+				return this.#hold(turn, () => this.#keep(turn), () => this.#callHost(turn, id, message));
+			}
 		}
+		this.#callHost(turn, id, message);
+	}
+
+	#callHost(turn: Turn, id: string, message: ClientMessageOf<"host-tool-call">): void {
+		if (turn.ended) return;
 		turn.emit({
 			type: "tool-call",
 			toolCallId: id,
 			toolName: message.toolName,
 			input: message.input,
+		});
+	}
+
+	/**
+	 * Holds the turn's later frames while `keep` writes what the next step needs kept, then takes
+	 * the step and applies what arrived meanwhile, in order.
+	 */
+	#hold(turn: Turn, keep: () => Promise<boolean>, then: () => void): void {
+		turn.holding = [];
+		void keep().then(() => {
+			let held = turn.holding ?? [];
+			turn.holding = undefined;
+			then();
+			for (let later of held) this.receive(later);
+		});
+	}
+
+	/**
+	 * Answers a write call from what it came to before, without running it: Chat shows it as done
+	 * by its client, and its client is told again.
+	 */
+	#answerKept(
+		turn: Turn,
+		id: string,
+		message: ClientMessageOf<"host-tool-call">,
+		output: JsonValue,
+		isError: boolean,
+	): void {
+		if (turn.ended) return;
+		turn.hostCalls.delete(id);
+		turn.emit({
+			type: "tool-call",
+			toolCallId: id,
+			toolName: message.toolName,
+			input: message.input,
+			providerExecuted: true,
+			dynamic: true,
+		});
+		turn.emit({
+			type: "tool-result",
+			toolCallId: id,
+			toolName: message.toolName,
+			result: (output ?? null) as NonNullable<unknown>,
+			isError,
+			dynamic: true,
+		});
+		if (turn.stopped || turn.suspended) return;
+		this.#port.send({
+			type: "host-tool-result",
+			session: this.id,
+			turn: turn.id,
+			toolCallId: message.toolCallId,
+			output: output as never,
+			...(isError ? { isError: true } : {}),
 		});
 	}
 
@@ -1641,6 +1929,12 @@ class RemoteSession {
 		clearTimeout(turn.grace);
 		for (let release of turn.listeners.splice(0)) release();
 		if (this.#current === turn) this.#current = undefined;
+		if (this.#armed === turn) {
+			this.#armed = undefined;
+			// Its row no longer holds it, unless it went to the next process by hand-over, whose row it
+			// is, or the server is going down, whose cut writes the row.
+			if (!this.#handedOver && !this.planner.stopping) void this.#port.keep?.().catch(() => false);
+		}
 		turn.hostTools?.abort(error ?? new Error("The turn has ended."));
 		if (error) turn.settle.reject(error);
 		else turn.settle.resolve();
@@ -1697,6 +1991,7 @@ class RemoteSession {
 				// A read a hand-over cut short is neither shown nor sent: the process that takes the turn
 				// back runs it again.
 				if (read && turn.suspended) return;
+				let journal = read ? undefined : this.#journal(turn);
 				if (read) read.answered = turn.applied;
 				else {
 					turn.decided.push({
@@ -1706,6 +2001,7 @@ class RemoteSession {
 						output: carried.output,
 						...(carried.isError ? { isError: true } : {}),
 					});
+					journal?.pending.delete(call.id);
 				}
 				turn.emit({
 					type: "tool-result",
@@ -1714,6 +2010,9 @@ class RemoteSession {
 					result,
 					isError: carried.isError ?? isError,
 				});
+				// An armed turn's write is told to its client only once its row says what it came to: a
+				// process that takes the turn back then answers its call the same way.
+				if (journal) await this.#keep(turn);
 				// What a write came to while its turn is handed over goes with the turn, and reaches the
 				// client from the process that takes it back.
 				if (!turn.stopped && !turn.suspended) this.#port.send(carried);
@@ -1760,6 +2059,7 @@ class RemoteSession {
 		this.#starting = true;
 		this.#startingTurn = id;
 		let unsent: (() => Promise<void>) | undefined;
+		let arming: Turn | undefined;
 		try {
 			let payer = this.planner.payer?.();
 			await this.#payFor(payer);
@@ -1833,6 +2133,10 @@ class RemoteSession {
 					? { responseFormat: options.responseFormat as ServerMessageOf<"turn">["responseFormat"] }
 					: {}),
 			};
+			// Kept in the hold row before it is sent, so the client keeps it only for a process that can
+			// take it back.
+			arming = turn;
+			if (await this.#arm(turn)) message = { ...message, reattachWithinMs: TURN_REATTACH_MS };
 			let transmit = (committed: () => void) => {
 				this.#ready();
 				let sent: boolean;
@@ -1856,6 +2160,7 @@ class RemoteSession {
 			if (!sent) throw new Error("The agent connection could not carry this turn.");
 			return this.#control(turn);
 		} catch (error) {
+			if (arming && this.#current !== arming) this.#disarm(arming);
 			await unsent?.().catch(err =>
 				console.error("chopin: could not cancel an unsent turn -", err)
 			);
@@ -1893,6 +2198,7 @@ class RemoteSession {
 		this.#listen(turn, options.abortSignal);
 		let waiting = turn.waiting ?? [];
 		turn.waiting = undefined;
+		this.#rearm(turn);
 		for (let read of turn.rerun ?? []) {
 			turn.hostCalls.set(read.call, { name: read.toolName, id: read.toolCallId });
 			turn.reads.set(read.call, { ...read });
@@ -2007,6 +2313,8 @@ export class AgentLink {
 	#channelId: string | undefined;
 	#forget: ((suspended?: boolean) => void) | undefined;
 	#lapse: (() => void) | undefined;
+	/** Writes the document's hold row from what this link keeps now (`AttachOutcome.keep`). */
+	#keepRow: (() => Promise<boolean>) | undefined;
 	#sessions = new Map<string, RemoteSession>();
 	#inputs = new Map<string, OpenInput>();
 	/** Recent `input-request` ids, oldest first, so a settled one cannot be reused. */
@@ -2159,6 +2467,7 @@ export class AgentLink {
 			defaultModel: () => this.#catalog?.models?.default?.id,
 			...(options.identity ? { account: options.identity.userId } : {}),
 			...(options.sharedSetup ? { sharedSetup: true as const } : {}),
+			keep: () => this.#keepRow?.() ?? Promise.resolve(false),
 		};
 	}
 
@@ -3533,6 +3842,7 @@ export class AgentLink {
 		let unregister = this.#options.register?.(outcome.document.id, this);
 		let detach = outcome.detach;
 		this.#lapse = outcome.lapse;
+		this.#keepRow = outcome.keep;
 		this.#forget = suspended => {
 			unregister?.();
 			detach?.(suspended);

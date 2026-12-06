@@ -185,6 +185,11 @@ export type PlannerSession = {
 	handOver?: (withinMs: number, before: () => void) => Promise<PlannerHeldTurn | undefined>;
 	/** Records what Chat needs to go on with the turn handed over, for the next process. */
 	handedChat?: (chat: JsonValue) => void;
+	/**
+	 * Gives a remote client's link what Chat needs to take the turn it runs now back from its first
+	 * frame after this process is killed (`RemotePlanner.armedChat`); undefined stops giving it.
+	 */
+	arming?: (chat: ((turn: string) => JsonValue | undefined) | undefined) => void;
 	/** The turn handed over cannot be kept for the next process: its client is told to abort it. */
 	abandonHandOver?: () => void;
 };
@@ -512,6 +517,9 @@ export async function openPlannerSession(
 							return held;
 						},
 						handedChat: (chat: JsonValue) => remote.handedChat?.(chat),
+						arming: (chat: ((turn: string) => JsonValue | undefined) | undefined) => {
+							remote.armedChat = chat;
+						},
 						abandonHandOver: () => remote.abandonHandOver?.(),
 					}
 					: {}),
