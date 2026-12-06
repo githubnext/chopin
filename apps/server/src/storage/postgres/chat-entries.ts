@@ -5,7 +5,9 @@
  *
  * Every write of a sidecar here writes them, in its transaction, and the sidecar itself without its
  * transcript, and sets `channel_state.transcript_revision` to the revision they are true at; a commit
- * that leaves the sidecar as it was keeps them and moves that revision with the document's. A
+ * that leaves the sidecar as it was keeps them and moves that revision with the document's, and so
+ * does one that keeps the Chat storage holds (`CommitChannel.transcriptKept`, a document edit's),
+ * writing the sidecar less its transcript alone. A
  * document no release since 062 has written keeps its transcript in its sidecar, and its rows are
  * behind its revision: it is read from its sidecar until its next write here. A sidecar whose
  * transcript the rows can't hold keeps it itself, with no core and no revision, so it is read whole.
