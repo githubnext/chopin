@@ -3954,6 +3954,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	let poolRecovery: Promise<void> | undefined;
 	/** When this process started: what an earlier one left is what was issued before it. */
 	let started = auth.clock().getTime();
+	/**
+	 * The same moment on storage's clock, which Planner credentials are stamped by, so one an earlier
+	 * process just handed out is never taken for this one's when the two clocks differ.
+	 */
+	let startedStored: Promise<number> = auth.storage.now
+		? auth.storage.now().then(at => at.getTime(), () => started)
+		: Promise.resolve(started);
 	function resumingInvestigation(value: StoredInvestigation) {
 		return !!value.claim && !!value.connectionId && !connections.known(value.connectionId)
 			&& (value.state === "running" || value.state === "publishing")
@@ -4063,6 +4070,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function recoverPool() {
 		poolRecovery ??= (async () => {
 			let now = await storedNow();
+			let startedAt = await startedStored;
 			// Expired ones too, while what their launch was given may still last.
 			let credentials = await auth.storage.plannerCredentials.live(
 				new Date(now.getTime() - PLANNER_CREDENTIAL_KEPT_MS),
@@ -4083,7 +4091,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			for (let value of credentials) {
 				// Only one an earlier process issued: what this one gave out it knows the place of. One
 				// issued in the very millisecond this one started counts as the earlier's: it may be.
-				if (value.expiresAt.getTime() - PLANNER_CREDENTIAL_MS > started) continue;
+				if (value.expiresAt.getTime() - PLANNER_CREDENTIAL_MS > startedAt) continue;
 				let requester = value.requester;
 				if (requester === undefined || !await pairedMachine(value.machineId)) continue;
 				found.push({ machineId: value.machineId, documentId: value.channelId, requester });
@@ -5215,8 +5223,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		now: () => auth.clock().getTime(),
 		// Judged on the database's clock, as it was stamped: a process whose clock is behind takes no
 		// credential past its expiry.
-		plannerCredential: async (digest: Uint8Array) =>
-			auth.storage.plannerCredentials.find(digest, await storedNow()),
+		plannerCredential: async (digest: Uint8Array) => {
+			let at = await storedNow();
+			let found = await auth.storage.plannerCredentials.find(digest, at);
+			return found && { ...found, at: at.getTime() };
+		},
 		runCredential(token: string): ReturnType<McpTokenSources["runCredential"]> {
 			try {
 				let { grant, connection } = connections.lookup(token);
@@ -6325,7 +6336,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let standing = await auth.storage.plannerCredentials.standing(
 			credentialDigest(planner),
 			machine.tokenHash,
-			new Date(),
+			await storedNow(),
 		);
 		if (standing && !standing.machineHolds) fail("machine-revoked");
 		if (
@@ -6537,7 +6548,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function snapshotPlanner(machine: StoredMachine, planner: string) {
 		let issued = await mcpSources.plannerCredential(credentialDigest(planner));
 		if (
-			!issued || issued.machineId !== machine.id || issued.expiresAt.getTime() <= Date.now()
+			!issued || issued.machineId !== machine.id
+			|| issued.expiresAt.getTime() <= (issued.at ?? Date.now())
 			|| !sameToken(machine, issued.machineTokenHash)
 		) {
 			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
