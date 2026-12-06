@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
+import { RELOAD_REQUIRED } from "@chopin/protocol/restart";
+
 import { announcement, describeStatus } from "./status";
 
 describe("describeStatus", () => {
@@ -15,6 +17,24 @@ describe("describeStatus", () => {
 		expect(describeStatus({ connection: "connected", synced: true, busy: true }).level).toBe(
 			"quiet",
 		);
+	});
+
+	test('a connection refused because the page is out of date says so, and offers a reload, not "No access"', () => {
+		expect(describeStatus({ connection: "denied", refusal: RELOAD_REQUIRED, synced: true }))
+			.toEqual({
+				level: "alert",
+				label: "Out of date",
+				detail: "This page is out of date. Reload it to keep editing.",
+				reload: true,
+			});
+		// Any other refusal is still about access.
+		expect(
+			describeStatus({ connection: "denied", refusal: "authorization expired", synced: true })
+				.label,
+		).toBe(
+			"No access",
+		);
+		expect(describeStatus({ connection: "denied", synced: true }).label).toBe("No access");
 	});
 
 	test("a first connection is loading, not a loss", () => {
