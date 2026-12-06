@@ -5,6 +5,7 @@ import { DecisionViewControl } from "../../decision-view-control";
 import { DocumentTitleBar } from "../../document-title-bar";
 import {
 	LostEditsNotice,
+	PasteTooLargeNotice,
 	SavingPausedNotice,
 	UndoRefusedNotice,
 } from "../../document-status-notices";
@@ -35,6 +36,11 @@ let STATUS_SPECIMENS: { label: string; notice?: ReactNode; status: PlanStatusPro
 	{
 		label: "Editing paused",
 		notice: <SavingPausedNotice />,
+		status: { connection: "connected", synced: true },
+	},
+	{
+		label: "Can't paste",
+		notice: <PasteTooLargeNotice />,
 		status: { connection: "connected", synced: true },
 	},
 ];

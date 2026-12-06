@@ -6,7 +6,9 @@ export const LOST_EDITS =
 	"Your last edits couldn't be saved because the document changed while you were offline.";
 
 export const SAVING_PAUSED =
-	"Chopin can't save your changes right now. Editing resumes on its own once your earlier changes are saved; nothing you typed is lost.";
+	"Your changes can't be saved right now. Keep this tab open: editing resumes on its own once your earlier changes are saved, and nothing you typed is lost.";
+
+export const PASTE_TOO_LARGE = "That's more than one edit can save. Paste it in smaller parts.";
 
 export const UNDO_REFUSALS: Record<Refusal, string> = {
 	others: "Others have edited this since.",
@@ -54,6 +56,21 @@ export function SavingPausedNotice() {
 				</span>
 				<span aria-hidden="true" className="plan-status-detail">{SAVING_PAUSED}</span>
 				<span className="sr-only">{SAVING_PAUSED}</span>
+			</span>
+		</div>
+	);
+}
+
+/** Announced separately, by a live region that stays mounted. */
+export function PasteTooLargeNotice() {
+	return (
+		<div className="plan-status" data-level="notice">
+			<span aria-hidden="true" className="plan-status-dot" />
+			<span aria-hidden="true" className="plan-status-text">
+				<span className="plan-status-label" data-tooltip={PASTE_TOO_LARGE} data-tooltip-verbatim="">
+					Can't paste
+				</span>
+				<span className="plan-status-detail">{PASTE_TOO_LARGE}</span>
 			</span>
 		</div>
 	);

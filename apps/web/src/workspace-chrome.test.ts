@@ -3,7 +3,13 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { DocumentTitleBar } from "./document-title-bar";
-import { SAVING_PAUSED, SavingPausedNotice, UndoRefusedNotice } from "./document-status-notices";
+import {
+	PASTE_TOO_LARGE,
+	PasteTooLargeNotice,
+	SAVING_PAUSED,
+	SavingPausedNotice,
+	UndoRefusedNotice,
+} from "./document-status-notices";
 import { workspaceDestinations } from "./workspace-model";
 import { destinationLabel, WorkspaceViewNavigation } from "./workspace-navigation";
 
@@ -73,12 +79,19 @@ test("the undo refusal names its reason", () => {
 		.toContain("Others have edited this since.");
 });
 
-test("the paused notice says why editing stopped, that it resumes, and that nothing is lost", () => {
+test("the paused notice says why editing stopped, to keep the tab open, that it resumes, and that nothing is lost", () => {
 	let markup = renderToStaticMarkup(createElement(SavingPausedNotice));
 	expect(markup).toContain('role="alert"');
 	expect(markup).toContain("Editing paused");
 	expect(SAVING_PAUSED).toBe(
-		"Chopin can't save your changes right now. Editing resumes on its own once your earlier changes are saved; nothing you typed is lost.",
+		"Your changes can't be saved right now. Keep this tab open: editing resumes on its own once your earlier changes are saved, and nothing you typed is lost.",
 	);
 	expect(markup).toContain(SAVING_PAUSED.replace("'", "&#x27;"));
+});
+
+test("the paste refusal says why and what to do", () => {
+	let markup = renderToStaticMarkup(createElement(PasteTooLargeNotice));
+	expect(markup).toContain("Can&#x27;t paste");
+	expect(PASTE_TOO_LARGE).toBe("That's more than one edit can save. Paste it in smaller parts.");
+	expect(markup).toContain(PASTE_TOO_LARGE.replace("'", "&#x27;"));
 });

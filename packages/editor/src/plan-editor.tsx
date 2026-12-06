@@ -32,6 +32,7 @@ import { useConnectionNotice } from "./connection-notice";
 import { $isDocumentTitle } from "./document-title";
 import { PLAN_LEXICAL_THEME } from "./plan-theme";
 import { ResearchDraftStore } from "./research-draft";
+import { registerSaveLimits } from "./save-limits";
 import { register } from "./widgets";
 import { widgetsPlugin } from "./widgets-plugin";
 import { PLANNER_NAME } from "./people";
@@ -179,9 +180,14 @@ export type PlanState = {
 	 * safely, for the host to mention briefly. A new object for each refusal.
 	 */
 	refused?: { reason: Refusal };
+	/**
+	 * A paste or drop this person just made that was too large to be saved, refused before it reached
+	 * the document, for the host to mention briefly. A new object for each refusal.
+	 */
+	tooLarge?: object;
 };
 
-/** How long a refused undo stays in the state, long enough to read and no longer. */
+/** How long a refused undo or paste stays in the state, long enough to read and no longer. */
 const UNDO_NOTICE = 3000;
 
 export function PlanEditor(
@@ -293,6 +299,25 @@ export function PlanEditor(
 		}, UNDO_NOTICE);
 		return () => clearTimeout(timer);
 	}, [state.refused]);
+
+	// Locks the document the moment saving pauses, and refuses a paste too large to be saved.
+	useEffect(() => {
+		let editor = binding?.editor;
+		if (!editor || !presence) return;
+		return registerSaveLimits(
+			editor,
+			presence,
+			() => setState(prev => ({ ...prev, tooLarge: {} })),
+		);
+	}, [binding, presence]);
+	useEffect(() => {
+		let tooLarge = state.tooLarge;
+		if (!tooLarge) return;
+		let timer = setTimeout(() => {
+			setState(prev => prev.tooLarge === tooLarge ? { ...prev, tooLarge: undefined } : prev);
+		}, UNDO_NOTICE);
+		return () => clearTimeout(timer);
+	}, [state.tooLarge]);
 
 	let onChanges = useCallback((found: Plan.Change[]) => {
 		changes.mark(found);
