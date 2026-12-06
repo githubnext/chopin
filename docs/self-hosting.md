@@ -29,9 +29,9 @@ Admission does not grant repository access: browser users still need the App ins
 
 | `HARNESS`     | Where the Planner runs                                                 | Trust boundary                                                                                                  |
 | ------------- | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `copilot-sdk` | Inside the Chopin server via `@github/copilot-sdk` (default)           | Isolated: read-only GitHub/repo tools and doc edits; no shell or host files                                     |
+| `copilot-sdk` | Inside the Chopin server through `@github/copilot-sdk` (default)       | Isolated: read-only GitHub/repo tools and doc edits; no shell or host files                                     |
 | `remote`      | On the hosted runner pool (or an external client over `/api/v1/agent`) | Runs in isolated pool VMs; Chopin keeps docs, Decisions, and AI proxy keys                                      |
-| `atomic`      | Inside the Chopin server via Atomic `0.10.31` headless SDK             | **No OS sandbox:** reads host files and loads extensions/MCP as the server user (`bash`/`edit`/`write` blocked) |
+| `atomic`      | Inside the Chopin server through Atomic `0.10.31` headless SDK         | **No OS sandbox:** reads host files and loads extensions/MCP as the server user (`bash`/`edit`/`write` blocked) |
 
 ### `copilot-sdk` (default)
 
@@ -196,7 +196,7 @@ done
 [ -n "$ready" ] || { echo "Chopin isn't ready: read docker logs chopin" >&2; false; }
 ```
 
-It prints `ready` once Chopin takes requests. If Chopin doesn't start in time, it says so and fails; read the container's log with `docker logs chopin`.
+It prints `ready` when Chopin takes requests. If Chopin doesn't start in time, it says so and fails; read the container's log with `docker logs chopin`.
 
 Configure your reverse proxy (Caddy/Nginx) to terminate TLS at `APP_ORIGIN` (root `/`), forward `Host`, `Origin`, `Authorization`, `Sec-WebSocket-Protocol`, and `Sec-WebSocket-Extensions`, proxy WebSockets on `/ws`, `/ws/sidebar`, and `/api/v1/agent`, and preserve Chopin's `x-chopin-refusal: 1` header.
 
@@ -218,7 +218,7 @@ BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=5 exec bun apps/server/src/main.ts
 ### Health endpoints and smoke test
 
 - `GET /api/health/live`: `200 live` (or `200 standby` with `HANDOVER=wait`). In-memory only.
-- `GET /api/health/ready`: `200 ready` once holding the writer lease with startup complete and built UI present; else `503`. Route traffic only to ready slots.
+- `GET /api/health/ready`: `200 ready` when it holds the writer lease with startup complete and built UI present; else `503`. Route traffic only to ready slots.
 
 After deploy: check startup admission logs, sign in, install the App on a test repo, test two-tab live editing, send `@chopin`, run `/research`, and optionally test `list_documents` over `/mcp`.
 
@@ -258,7 +258,7 @@ Setting `MACHINE_STORE_URL` (passwordless `postgresql://` admin URL on PostgreSQ
 
 #### Downgrade with an independent repository database
 
-Older Chopin builds look for a `chopin:repository-login` comment on live roles. These builds refuse to renew roles with a revision suffix, such as `chopin:repository-login:live:12`. The launch can't open new connections once its login deadline passes.
+Older Chopin builds look for a `chopin:repository-login` comment on live roles. These builds refuse to renew roles with a revision suffix, such as `chopin:repository-login:live:12`. The launch can't open new connections after its login deadline passes.
 
 1. Stop every newer Chopin server that uses the repository database.
 2. Connect to the repository PostgreSQL server as its administrator, not to Chopin's primary database.
@@ -662,7 +662,7 @@ To stop sealing new credentials under the key, set `CREDENTIAL_SEAL=local` and d
 
 A process reuses the key of each credential it opened or sealed for up to 10 minutes, and drops expired keys the next time it asks Key Vault for one. A process waiting to take over (`HANDOVER=wait`) has Key Vault unwrap the keys of the stored sign-ins and of their people's AI credentials while it waits, a few at a time, and unwraps them again every 5 minutes. This is best effort. A key Key Vault couldn't unwrap in time, or one beyond the 512 of each kind a process keeps, is unwrapped as the process takes over. The waiting process opens no credential before it takes over, and asks Key Vault nothing for credentials sealed with `SESSION_ENCRYPTION_KEY`. Disabling a key version stops new unwraps at once. A process that already holds a key under that version, a waiting one included, can still open credentials with it for up to 10 minutes. To cut them off sooner, restart all of Chopin's processes, including any waiting to take over.
 
-When Key Vault doesn't answer, refuses, or `CREDENTIAL_KEY_VAULT_KEY` isn't set for a credential sealed under the key, Chopin doesn't treat the credential as missing. It deletes nothing, and the same sign-in works again once Key Vault answers. Until then, a request that needs that credential, or that would store a new one, fails: sign-in and AI account requests answer `503` ("Chopin can't open stored sign-ins now"), and so does a launch's model request (`credential-unavailable`). A person whose sign-in can't be opened can see Chopin as signed out in the browser, and signing in again fails the same way, so ask them to wait rather than sign in again. Chopin asks Key Vault before it asks GitHub or an AI provider to renew a token, so a sign-in due for renewal keeps its current token until Key Vault answers, and a renewed token is never lost. The server logs what Key Vault answered, including its own cause (such as `ForbiddenByFirewall` or a disabled key version), and the change that fixes it, at most once a minute for each kind of credential. A credential the same process already opened keeps working meanwhile, for up to 10 minutes. The writer keeps trying to open the sign-ins it couldn't open when it started, one try at a time and no more often than every 30 seconds, while it goes on ending the sign-ins it holds. Once one opens, a sign-in kept after its person signed out, for a Planner turn that has ended since, is deleted and revoked at GitHub after the same quiet time as any other.
+When Key Vault doesn't answer, refuses, or `CREDENTIAL_KEY_VAULT_KEY` isn't set for a credential sealed under the key, Chopin doesn't treat the credential as missing. It deletes nothing, and the same sign-in works again after Key Vault answers. Until then, a request that needs that credential, or that would store a new one, fails: sign-in and AI account requests answer `503` ("Chopin can't open stored sign-ins now"), and so does a launch's model request (`credential-unavailable`). A person whose sign-in can't be opened can see Chopin as signed out in the browser, and signing in again fails the same way, so ask them to wait rather than sign in again. Chopin asks Key Vault before it asks GitHub or an AI provider to renew a token, so a sign-in due for renewal keeps its current token until Key Vault answers, and a renewed token is never lost. The server logs what Key Vault answered, including its own cause (such as `ForbiddenByFirewall` or a disabled key version), and the change that fixes it, at most once a minute for each kind of credential. A credential the same process already opened keeps working meanwhile, for up to 10 minutes. The writer keeps trying to open the sign-ins it couldn't open when it started, one try at a time and no more often than every 30 seconds, while it goes on ending the sign-ins it holds. After one opens, a sign-in kept after its person signed out, for a Planner turn that has ended since, is deleted and revoked at GitHub after the same quiet time as any other.
 
 ### Backups and upgrades
 
@@ -670,7 +670,7 @@ Back up PostgreSQL consistently before upgrading, then use stop-then-start or ze
 
 ### Moving to a new origin
 
-Add the new callback URL to your GitHub App beside the old one, keep the old domain proxying `/mcp`, `/api`, `/connector*`, and `/auth/github/*` (redirecting browser routes), and start Chopin with `APP_ORIGIN=https://new.example` and `PREVIOUS_ORIGINS=https://old.example`. Credentials re-encrypt on first use; remove `PREVIOUS_ORIGINS` once the old domain retires. Apps connected to `/mcp` with OAuth were approved for the old address, so each is asked to connect again at the new one.
+Add the new callback URL to your GitHub App beside the old one, keep the old domain proxying `/mcp`, `/api`, `/connector*`, and `/auth/github/*` (redirecting browser routes), and start Chopin with `APP_ORIGIN=https://new.example` and `PREVIOUS_ORIGINS=https://old.example`. Credentials re-encrypt on first use; remove `PREVIOUS_ORIGINS` after the old domain retires. Apps connected to `/mcp` with OAuth were approved for the old address, so each is asked to connect again at the new one.
 
 ## Troubleshooting
 
@@ -682,7 +682,7 @@ Add the new callback URL to your GitHub App beside the old one, keep the old dom
 - **Server logs `can't reach the database at HOST:PORT` and doesn't become ready:** It's waiting for PostgreSQL. Confirm that the database is up and that `HOST:PORT` is the host in `DATABASE_URL`. See [When the database is unavailable](#when-the-database-is-unavailable).
 - **UI returns 404 while API works:** Run `bun run build` or fix `CLIENT_DIR`.
 - **A Planner, build, or investigation fails to start on a pool machine:** Chat shows only the classified failure kind (and exit status for a Planner). When the connector reports recent `stderr` lines (up to 5 lines of 300 characters each, sandbox launcher lines like `bwrap:` / `lxc-exec` first, scrubbed of secrets and terminal controls), Chopin scrubs them again and writes them only to the server log (`chopin: <launch ids> failed to start; what it last printed:`), never to the document, Chat, or status.
-- **Pool launches wait while VMs are free:** If the server logs `chopin: pool machine <id> wasn't leased now; its launch keeps its place in line, and no runner is leased for 2000 ms`, the database didn't record a VM's lease within 2 seconds. The launch is placed once the database records leases in time again. Check the database's CPU, commit latency, and connection count. See [Hosted runner pool](chopin-cli.md#the-pool).
+- **Pool launches wait while VMs are free:** If the server logs `chopin: pool machine <id> wasn't leased now; its launch keeps its place in line, and no runner is leased for 2000 ms`, the database didn't record a VM's lease within 2 seconds. The launch is placed when the database records leases in time again. Check the database's CPU, commit latency, and connection count. See [Hosted runner pool](chopin-cli.md#the-pool).
 - **A pool VM's lease is refused:** If the server logs `chopin: storage refused to lease pool machine <id>, which the server took for a spare; …`, the database held that VM, or the document's runner, in a state the server hadn't read, such as a lease the database recorded after the server stopped waiting for it. The launch keeps its place in line, and the server reads the VM's record again before the VM takes any work, so no action is needed.
 - **Why a pool runner closed:** The server logs one line per runner close, `chopin: pool runner closed machine=<id> document=<id> reason=<idle|max-life|needs-change|drain|gone|start-deadline> leased=<n>s attached=<n>s|never`, and one per notice its document's people were told, `chopin: pool runner notice machine=<id> document=<id> notice=<start-deadline|start-failed|unsaved-dropped|unconfirmed-dropped|signed-out>`. An idle release reads `reason=idle`, and a Planner that never attached reads `reason=start-deadline attached=never`. A Planner runs on its person's sign-in, which a new server process restores from storage as it takes the writer lease, whether or not their browser is open, until they sign out of it, it expires, or GitHub refuses it: one whose person isn't signed in takes no runner, and one already on a runner waits there as an idle one does, never missing its start for that, until they are back or its release time is up, which reads `reason=idle` and `notice=signed-out`.
 - **Public `/research` fails before searching:** Check server logs for `web-search-credential-rejected` (401/403), `web-search-not-offered`, or `web-search-unavailable` (logs print token prefix `ghu_`/`gho_` and sanitized error). Verify Copilot plan and org MCP policies, or set `WEB_RESEARCH=off`.
