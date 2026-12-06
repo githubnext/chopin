@@ -7263,7 +7263,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 		}
 		let operators = await auth.storage.users.byLogins([...logins]);
-		if (!operators.some(user => user.id === who.id)) fail("operator-required");
+		if (!operators.some(user => user.id === who.id)) {
+			fail(
+				"operator-required",
+				"Only the pool's operators can do this: the people CHOPIN_OPERATORS names.",
+			);
+		}
 		return { id: who.id, login: who.login };
 	}
 	/**
@@ -7286,6 +7291,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** A pool status token's or an operator's request: either may read the pool's status. */
 	async function poolReader(request: Request) {
 		let token = bearer(request);
+		if (token.startsWith(POOL_SCALER_PREFIX)) {
+			fail(
+				"operator-required",
+				"A pool scaler token can't read this: use a pool status token, or an operator's GitHub token or sign-in.",
+			);
+		}
 		if (token.startsWith(POOL_STATUS_PREFIX)) {
 			if (!auth.config.operators?.size) fail("pool-disabled");
 			if (!await auth.storage.pool.statusToken(sha256(token))) fail("authentication-required");
@@ -7466,12 +7477,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await poolReader(request);
 		let documents = await auth.storage.machines.snapshotUsage();
 		return json({
+			store: options.snapshotStore ? "on" : "off",
 			bytes: documents.reduce((sum, usage) => sum + usage.bytes, 0),
-			documents: documents.map(({ document, repositoryId, bytes, objects }) => ({
+			documents: documents.map(({ document, repositoryId, bytes, objects, measuredAt }) => ({
 				document,
 				repository: repositoryId,
 				bytes,
 				objects,
+				...(measuredAt ? { measuredAt: measuredAt.toISOString() } : {}),
 			})),
 		});
 	});

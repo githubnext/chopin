@@ -15,12 +15,13 @@ CREATE TABLE snapshot_collections (
 );
 
 -- What a document's prefix in the snapshot store held when its last collection listed it, after
--- that collection's deletes, and the epoch of that collection: for operators to see what Planners'
--- saved files cost.
+-- that collection's deletes, the epoch of that collection, and when the database's clock says it was
+-- measured: for operators to see what Planners' saved files cost. The time is shown, never judged.
 CREATE TABLE snapshot_storage (
 	document text PRIMARY KEY,
 	repository_id text NOT NULL,
 	bytes bigint NOT NULL CHECK (bytes >= 0),
 	objects integer NOT NULL CHECK (objects >= 0),
-	epoch bigint NOT NULL
+	epoch bigint NOT NULL,
+	measured_at timestamptz NOT NULL
 );
