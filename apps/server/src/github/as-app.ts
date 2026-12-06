@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 
 import { requestedByNote, withNote } from "./attribution";
 import { GitHubError } from "./client";
-import { GitHubRefusal } from "./pull-requests";
+import { GitHubRefusal, REQUEST_TIMEOUT_MS } from "./pull-requests";
 
 import type { AppPermissions, GitHubApp, InstallationToken } from "./app";
 import type { Lease } from "../storage/model";
@@ -233,6 +233,11 @@ export const REVIEWERS_LIMIT = 15;
  * keeps the branch from other writes until GitHub has surely acted.
  */
 export const BRANCH_HOLD_MS = 60_000;
+/**
+ * The least of a hold a GitHub write may start with: GitHub's request timeout and 10 seconds for
+ * clocks that disagree a little, so the write ends, answered or abandoned, while the hold lasts.
+ */
+export const DISPATCH_MARGIN_MS = REQUEST_TIMEOUT_MS + 10_000;
 /** A token is used until this long before it expires, then a fresh one is minted. */
 const TOKEN_MARGIN_MS = 5 * 60_000;
 
@@ -493,7 +498,12 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 		&& pull.base.repositoryId === actor.repository.id;
 
 	type Send = <R>(call: () => Promise<R>) => Promise<R>;
-	type Hold = { send: Send; record(pullRequest: number): Promise<boolean> };
+	type Hold = {
+		send: Send;
+		record(pullRequest: number): Promise<boolean>;
+		/** Whether the hold has lasted, unbroken, until now. */
+		intact(): boolean;
+	};
 
 	async function open(
 		input: OpenPullRequestInput,
@@ -554,6 +564,34 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 					+ "request from that branch.",
 			);
 		}
+		// The call may have outlived its hold, or another write may have moved the branch's record:
+		// then the pull request isn't the document's work, and it is closed and not recorded.
+		let still = hold.intact()
+			? await deps.refs.owner({
+				repositoryId: actor.repository.id,
+				ref: `refs/heads/${input.head}`,
+			})
+			: undefined;
+		if (
+			still?.documentId !== actor.documentId || still.epoch !== owner.epoch
+			|| still.sha !== owner.sha
+		) {
+			let closed = await deps.api.close(write.token, repository, pull.number)
+				.then(() => true, () => false);
+			audit(
+				"open_pull_request",
+				`#${pull.number} opened after its hold ended, ${closed ? "closed" : "not closed"}`,
+			);
+			return refused(
+				"hold-lapsed",
+				`Chopin's hold on ${input.head} ended while GitHub opened pull request #${pull.number}, so `
+					+ `it isn't recorded as this document's. ${
+						closed
+							? `Chopin closed pull request #${pull.number}.`
+							: `Chopin couldn't close pull request #${pull.number}; close it on GitHub.`
+					} Try again.`,
+			);
+		}
 		audit("open_pull_request", `#${pull.number} opened`);
 		let wanted = [...new Set([...(input.reviewers ?? []), write.person.login])]
 			.filter(login => login.toLowerCase() !== deps.bot.toLowerCase());
@@ -577,7 +615,25 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 			}
 		}
 		let recorded = await hold.record(pull.number);
-		if (!recorded) audit("open_pull_request", `#${pull.number} not recorded`);
+		if (!recorded) {
+			// The record is the last check, in one step with the hold and the branch's epoch: a pull
+			// request it refuses isn't the document's, and is closed.
+			let closed = await deps.api.close(write.token, repository, pull.number)
+				.then(() => true, () => false);
+			audit(
+				"open_pull_request",
+				`#${pull.number} not recorded, ${closed ? "closed" : "not closed"}`,
+			);
+			return refused(
+				"hold-lapsed",
+				`This document's record of ${input.head} changed while pull request #${pull.number} `
+					+ `was opened, so it isn't recorded as the document's. ${
+						closed
+							? `Chopin closed pull request #${pull.number}.`
+							: `Chopin couldn't close pull request #${pull.number}; close it on GitHub.`
+					} Try again.`,
+			);
+		}
 		return {
 			kind: "done",
 			value: {
@@ -588,12 +644,6 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 				base: input.base,
 				recorded,
 				reviewers,
-				...(recorded
-					? {}
-					: {
-						note: `Pull request #${pull.number} is open, but this document's record of `
-							+ `${input.head} changed meanwhile, so it can't edit this pull request.`,
-					}),
 			},
 		};
 	}
@@ -652,7 +702,10 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 				...(body === undefined ? {} : { body }),
 			})
 		);
-		audit("update_pull_request", `#${pull.number} updated`);
+		audit(
+			"update_pull_request",
+			`#${pull.number} updated${hold.intact() ? "" : ", answered after its hold ended"}`,
+		);
 		return { kind: "done", value: summary(updated) };
 	}
 
@@ -699,9 +752,11 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 		let settled = false;
 		let send = async <R>(call: () => Promise<R>): Promise<R> => {
 			// A hold that lapsed even for a moment may have let another write through: nothing is sent.
-			if (clock() >= heldUntil || !await take() || (deps.live && !await deps.live())) {
-				throw new HoldLapsed();
-			}
+			// Nor is it sent with less of the hold left than the write can take.
+			if (
+				clock() >= heldUntil || !await take() || (deps.live && !await deps.live())
+				|| clock() + DISPATCH_MARGIN_MS > heldUntil
+			) throw new HoldLapsed();
 			lost = true;
 			try {
 				let result = await call();
@@ -716,8 +771,9 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 			settled = true;
 			return deps.refs.addPullRequestBranch({ ...key, holder, pullRequest });
 		};
+		let intact = () => clock() < heldUntil;
 		try {
-			return await write({ send, record });
+			return await write({ send, record, intact });
 		} catch (error) {
 			if (!(error instanceof HoldLapsed)) throw error;
 			return refused(

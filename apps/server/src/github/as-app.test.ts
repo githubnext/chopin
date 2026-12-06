@@ -382,19 +382,72 @@ describe("the branch's lock fences open_pull_request against pushes through Chop
 		expect(github.locks.size).toBe(0);
 	});
 
-	test("a record the storage refuses leaves the draft open but not the document's, and says so", async () => {
+	test("a pull request the record refuses is closed, not left open as nobody's", async () => {
 		let github = world();
 		github.push(DOCUMENT, "chopin/fix", "c1");
 		github.hooks.add = () => false;
-		let opened = done(
-			await github.tools().openPullRequest({ head: "chopin/fix", base: "main", title: "Fix" }),
-		);
-		expect(opened.recorded).toBe(false);
-		expect(opened.note).toContain("can't edit this pull request");
+		let outcome = await github.tools().openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+		});
+		expect(outcome).toMatchObject({ code: "hold-lapsed" });
+		expect(github.pulls.get(1)!.state).toBe("closed");
 		expect(github.logs).toEqual([
 			expect.stringMatching(/: #1 opened$/),
-			expect.stringMatching(/: #1 not recorded$/),
+			expect.stringMatching(/: #1 not recorded, closed$/),
 		]);
+	});
+
+	test("a call that outlives its hold records nothing and closes what GitHub opened", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		github.hooks.open = async () => {
+			github.clock.now += 61_000;
+		};
+		let outcome = await github.tools().openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+		});
+		expect(outcome).toMatchObject({ code: "hold-lapsed" });
+		expect(github.pulls.get(1)!.state).toBe("closed");
+		expect(github.rows.size).toBe(0);
+	});
+
+	test("a pull request that landed after another document took the branch over is closed and not recorded", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		github.hooks.open = async () => {
+			github.clock.now += 61_000;
+			github.outside.delete("chopin/fix");
+			expect(github.push(OTHER, "chopin/fix", "c9")).toBe(true);
+		};
+		github.hooks.openedAt = "c1";
+		let outcome = await github.tools().openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+		});
+		expect(outcome).toMatchObject({ code: "hold-lapsed" });
+		expect(github.pulls.get(1)!.state).toBe("closed");
+		expect(github.rows.size).toBe(0);
+	});
+
+	test("no GitHub write starts with less of the hold left than the write can take", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		let takes = 0;
+		github.hooks.afterTake = () => {
+			if (++takes === 2) github.clock.now += 40_000;
+		};
+		let outcome = await github.tools().openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+		});
+		expect(outcome).toMatchObject({ code: "hold-lapsed" });
+		expect(github.writes).toEqual([]);
 	});
 });
 
