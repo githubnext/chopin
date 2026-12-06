@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 
 import { $createParagraphNode, $createTextNode, $getRoot } from "lexical";
 import * as Y from "yjs";
@@ -70,7 +70,14 @@ async function typed() {
 		await Service.drain(plan);
 	};
 	let stored = async () => (await storage.collaboration.load(channel.id, now))!;
-	return { plan, peer, type, stored, reopen: () => Service.open(channel.id, backend, server) };
+	return {
+		plan,
+		peer,
+		type,
+		stored,
+		storage,
+		reopen: () => Service.open(channel.id, backend, server),
+	};
 }
 
 async function until(done: () => Promise<boolean>, ms = 10_000): Promise<void> {
@@ -88,33 +95,37 @@ describe("checkpoints of a document being edited", () => {
 		expect(Service.checkpointDelay(100, 0)).toBe(0);
 		expect(Service.checkpointDelay(5, 29_000)).toBe(1_000);
 		expect(Service.checkpointDelay(5, 31_000)).toBe(0);
-	});
+	}, 20_000);
 
-	it("writes no checkpoint while someone types, and one of the last edit once they pause", async () => {
-		let { plan, peer, type, stored } = await typed();
-		try {
-			let opened = (await stored()).snapshot!.throughSequence;
-			// Two words a second for a second and a half: the old timer checkpointed every 500 ms.
-			for (let word of ["one", "two", "three", "four"]) {
-				await type(word);
-				await Bun.sleep(400);
+	it(
+		"writes no checkpoint while someone types, and one of the last edit once they pause",
+		async () => {
+			let { plan, peer, type, stored } = await typed();
+			try {
+				let opened = (await stored()).snapshot!.throughSequence;
+				// Two words a second for a second and a half: the old timer checkpointed every 500 ms.
+				for (let word of ["one", "two", "three", "four"]) {
+					await type(word);
+					await Bun.sleep(400);
+				}
+				let typing = await stored();
+				expect(typing.snapshot!.throughSequence).toBe(opened);
+				expect(typing.updates).toHaveLength(4);
+
+				await until(async () =>
+					(await stored()).snapshot!.throughSequence === plan.persistence.sequence
+				);
+				let paused = await stored();
+				expect(paused.updates).toEqual([]);
+				expect(paused.snapshot!.source).toBe(Service.source(plan));
+				expect(paused.snapshot!.source).toContain("four");
+			} finally {
+				peer.doc.destroy();
+				await Service.close(plan);
 			}
-			let typing = await stored();
-			expect(typing.snapshot!.throughSequence).toBe(opened);
-			expect(typing.updates).toHaveLength(4);
-
-			await until(async () =>
-				(await stored()).snapshot!.throughSequence === plan.persistence.sequence
-			);
-			let paused = await stored();
-			expect(paused.updates).toEqual([]);
-			expect(paused.snapshot!.source).toBe(Service.source(plan));
-			expect(paused.snapshot!.source).toContain("four");
-		} finally {
-			peer.doc.destroy();
-			await Service.close(plan);
-		}
-	});
+		},
+		20_000,
+	);
 
 	it("checkpoints a journal of a hundred updates without waiting for a pause", async () => {
 		let { plan, peer, type, stored } = await typed();
@@ -128,7 +139,7 @@ describe("checkpoints of a document being edited", () => {
 			peer.doc.destroy();
 			await Service.close(plan);
 		}
-	});
+	}, 20_000);
 
 	it("doesn't put a checkpoint off for commits that change nothing", async () => {
 		let { plan, peer, type, stored } = await typed();
@@ -144,7 +155,7 @@ describe("checkpoints of a document being edited", () => {
 			peer.doc.destroy();
 			await Service.close(plan);
 		}
-	});
+	}, 20_000);
 
 	it("checkpoints a journal that a process left behind once the document opens again", async () => {
 		let { plan, peer, type, stored, reopen } = await typed();
@@ -164,5 +175,37 @@ describe("checkpoints of a document being edited", () => {
 		} finally {
 			await Service.close(reopened);
 		}
-	});
+	}, 20_000);
+
+	it("writes a checkpoint once when asked twice with nothing new", async () => {
+		let { plan, peer, type, storage } = await typed();
+		let checkpoints = spyOn(storage.collaboration, "checkpoint");
+		try {
+			await type("one");
+			await Service.settle(plan);
+			await Service.settle(plan);
+			expect(checkpoints).toHaveBeenCalledTimes(1);
+		} finally {
+			checkpoints.mockRestore();
+			peer.doc.destroy();
+			await Service.close(plan);
+		}
+	}, 20_000);
+
+	it("writes no checkpoint for opening a document its checkpoint already covers", async () => {
+		let { plan, peer, type, stored, storage, reopen } = await typed();
+		await type("one");
+		peer.doc.destroy();
+		await Service.close(plan);
+		expect((await stored()).updates).toEqual([]);
+		let checkpoints = spyOn(storage.collaboration, "checkpoint");
+		let reopened = await reopen();
+		try {
+			await Bun.sleep(Service.CHECKPOINT_IDLE_MS + 500);
+			expect(checkpoints).not.toHaveBeenCalled();
+		} finally {
+			checkpoints.mockRestore();
+			await Service.close(reopened);
+		}
+	}, 20_000);
 });
