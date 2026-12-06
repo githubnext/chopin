@@ -429,3 +429,32 @@ test("a connection lives as long as it is heard from on the clock that only move
 	expect(connections.newest("machine")?.id).toBe(newer.id);
 	expect(connections.fresh(newer)).toBe(true);
 });
+
+test("a machine is back after a connection only on a live one it opened later, the newest of them, and not on one it never knew or one forgotten", () => {
+	let now = 10_000_000;
+	let elapsed = 0;
+	let connections = new Connections(() => now, undefined, undefined, () => elapsed);
+	let build = shared(connections, 1);
+	// Its own connection, live, isn't one opened after it; one this process never knew has no after.
+	expect(connections.backFor("machine", build.id)).toBeUndefined();
+	elapsed += 10_000;
+	let later = shared(connections, 1);
+	elapsed += 20_000;
+	let newest = shared(connections, 1);
+	elapsed += 5_000;
+	expect(connections.backFor("machine", "never-known")).toBeUndefined();
+	// The newest of those opened after it: 5 seconds, not the 25 of the one before.
+	expect(connections.backFor("machine", build.id)).toBe(5_000);
+	expect(connections.backFor("machine", later.id)).toBe(5_000);
+	expect(connections.backFor("machine", newest.id)).toBeUndefined();
+	// An ended connection is known for an hour after it ended, then forgotten, its order with it.
+	void connections.revoke(build.id);
+	now += 60 * 60_000 - 1;
+	connections.sweep();
+	expect(connections.known(build.id)).toBe(true);
+	expect(connections.backFor("machine", build.id)).toBe(5_000);
+	now += 1;
+	connections.sweep();
+	expect(connections.known(build.id)).toBe(false);
+	expect(connections.backFor("machine", build.id)).toBeUndefined();
+});
