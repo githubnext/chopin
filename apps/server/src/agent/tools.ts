@@ -240,6 +240,11 @@ export type DocumentRoom = {
 	 * something: a call that may runs only after it (`Chat.beforeWrite`).
 	 */
 	beforeWrite?: () => Promise<void>;
+	/**
+	 * Tells the Chat or thread whose turn runs here that a call's own execution ended, before the
+	 * model's step takes its result (`Chat.toolFinished`).
+	 */
+	toolFinished?: (id: string, output: unknown, success: boolean) => void;
 	/** Hears the ids of the Decision cards this room's Planner creates; set in a Chat thread. */
 	decisionsAsked?: (ids: string[]) => void;
 	/**

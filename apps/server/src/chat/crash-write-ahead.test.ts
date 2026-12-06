@@ -10,6 +10,7 @@ import * as Threads from "./threads";
 import * as Plan from "../plan/service";
 import { openPlan } from "../testing/plan";
 import { authenticatedMemory } from "./job-authenticated-memory.test-fixtures";
+import { until } from "./job.test-fixtures";
 import { createPlannerAgent } from "../harness/agents";
 import { openPlannerSession } from "../harness/session";
 
@@ -26,8 +27,15 @@ const FINISH = {
 	},
 } as const;
 
-/** A Planner whose turn calls `toolName` once and ends when the call reports. */
-function calling(toolName: string, input: () => Record<string, unknown>): HarnessV1 {
+/**
+ * A Planner whose turn calls `toolName` once and ends when the call reports, once `reported`
+ * resolves: until then the model's step hasn't taken the call's result.
+ */
+function calling(
+	toolName: string,
+	input: () => Record<string, unknown>,
+	reported: Promise<void> = Promise.resolve(),
+): HarnessV1 {
 	return {
 		specificationVersion: "harness-v1",
 		harnessId: "write-ahead",
@@ -50,6 +58,7 @@ function calling(toolName: string, input: () => Record<string, unknown>): Harnes
 					return {
 						done: done.promise,
 						async submitToolResult(value) {
+							await reported;
 							options.emit({
 								type: "tool-result",
 								toolCallId: value.toolCallId,
@@ -257,6 +266,26 @@ test("in a thread, a document edit runs only after the thread saved that its tur
 		expect(aheadSaved).toBe(true);
 		expect(ranWhileHeld).toBe(false);
 	} finally {
+		identity.revokeAll();
+		await Plan.close(opened.plan);
+	}
+});
+
+test("in a thread, a call's line shows it done as the call itself ends, before the model's step takes its result", async () => {
+	let opened = await openPlan("# Plan\n\nBefore.\n");
+	let identity = await authenticatedMemory(opened);
+	let reported = Promise.withResolvers<void>();
+	plannerOf(identity, calling("edit_plan", rewrite(opened), reported.promise));
+	try {
+		let thread = await askInThread(opened, identity);
+		let line = () =>
+			thread.entries.flatMap(entry => entry.tools ?? []).find(call => call.name === "edit_plan");
+		await until(() => Plan.source(opened.plan).includes("After."));
+		await until(() => line()?.status === "done");
+		reported.resolve();
+		await thread.running;
+	} finally {
+		reported.resolve();
 		identity.revokeAll();
 		await Plan.close(opened.plan);
 	}
