@@ -1067,11 +1067,11 @@ export async function connect(
 				directory,
 				helper: helperPath,
 				size: poolSize(capabilities) ?? pool.host.processors,
-				limits: pool.limits(),
+				limits: () => pool.limits(),
 				log: { say: line => output.say(line), error: line => output.error(line) },
 				signal: abort.signal,
 			})
-			: { buildsOnHost: true, ready: () => Promise.resolve(true) };
+			: { buildsOnHost: true, ready: () => true };
 		// An image that meant its bases to be built in guest machines builds none on the host instead.
 		let baseBuilder = !installing && (guests || buildsOnHost)
 			? poolBaseBuilder({
@@ -1087,7 +1087,7 @@ export async function connect(
 			: undefined;
 		// No base is built while a guest machine an earlier start left may still run.
 		let claimBuilder = baseBuilder
-			&& (async (signal: AbortSignal) => (await guestsSettled()) ? baseBuilder(signal) : undefined);
+			&& (async (signal: AbortSignal) => guestsSettled() ? baseBuilder(signal) : undefined);
 		let announced = false;
 		/** Chopin refused the machine token: what its launches left goes once they stopped. */
 		let revoked = false;

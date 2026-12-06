@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { background, every, later } from "./background";
 import { errorCode } from "./machine";
 import { imageHelperReply } from "./pool-image-helper";
 import { type GuestMachines, openGuestMachines, vmCleanups, type VmLaunches } from "./vm-session";
@@ -78,23 +79,43 @@ export async function vmCheck(helper: string, signal: AbortSignal): Promise<VmCh
 	return { ok: false, code: "malformed" };
 }
 
-/** How often what an earlier connector left owed is settled again while it is. */
+/** How often what an earlier start left owed is settled again while it is. */
 const RECOVERY_RETRY_MS = 60_000;
+/** How long the connector's start waits for that before it goes on, its base builds held. */
+const RECOVERY_START_MS = 60_000;
+
+/** Words a pool machine's guest machines are logged with. */
+type GuestLog = { say(line: string): void; error(line: string): void };
 
 /**
- * Settles the guest machines `launches` says an earlier connector, or this one, may have left running,
- * through `helper`, and says whether any still is: a record that still owes its machine's stop, or that
- * can't be read. It says so when that first happens, and when it is over.
+ * Runs `run` every `ms` until the returned function stops it; for tests, a clock that only moves
+ * when told.
  */
-function guestRecovery(
-	launches: VmLaunches,
-	helper: string | undefined,
-	log: { say(line: string): void; error(line: string): void },
-	now = () => performance.now(),
-) {
-	let settled = -Infinity;
+export type Every = (what: string, ms: number, run: () => void) => () => void;
+
+const systemEvery: Every = (what, ms, run) => {
+	let timer = every(what, ms, run);
+	timer.unref?.();
+	return () => clearInterval(timer);
+};
+
+/**
+ * The recovery of the guest machines `launches` says an earlier start, of this connector or one
+ * before it, may have left running: settled through `helper` at the connector's start and again every
+ * minute while anything is still owed, for as long as the connector runs, whether or not it builds
+ * bases. It says so when something is first owed, and when that is over.
+ */
+function guestRecovery(options: {
+	launches: VmLaunches;
+	helper: string | undefined;
+	log: GuestLog;
+	signal: AbortSignal;
+	every: Every;
+	later: (what: string, ms: number, run: () => void) => () => void;
+}) {
+	let { launches, helper, log, signal } = options;
 	let told = "";
-	/** What may still run, in words; empty where nothing does. */
+	/** What may still run, in words; empty where nothing does, "record" where the record can't be trusted. */
 	let left = () => {
 		try {
 			let outstanding = launches.outstanding();
@@ -119,33 +140,63 @@ function guestRecovery(
 			log.error(
 				`Guest VMs: ${words}, so this machine builds no repository bases until ${
 					helper
-						? "the image helper confirms them down"
+						? "the image helper confirms them down. It tries again every minute"
 						: "an image helper (CHOPIN_IMAGE_HELPER) can stop them"
 				}.`,
 			);
 		} else log.say("Guest VMs: every guest machine an earlier start left is confirmed down.");
 		told = words;
 	};
-	let settle = async () => {
-		settled = now();
-		if (helper) await launches.settle(helper).catch(() => {});
-	};
-	return {
-		/** Settles what is owed now, at the connector's start. */
-		async start() {
-			await settle();
-			tell(left());
-		},
-		/**
-		 * Whether base builds may run now: nothing is still owed. While something is, it is settled again
-		 * at most once a minute.
-		 */
-		async ready() {
-			let words = left();
-			if (words && now() - settled >= RECOVERY_RETRY_MS) {
-				await settle();
-				words = left();
+	/** The settle under way: while it is, nothing counts as settled. */
+	let settling: Promise<void> | undefined;
+	let settle = () =>
+		settling ??= (async () => {
+			try {
+				if (helper) await launches.settle(helper, signal);
+			} catch {
+				// What it couldn't settle stays outstanding, for the next try.
+			} finally {
+				settling = undefined;
+				if (!signal.aborted) tell(left());
 			}
+		})();
+	return {
+		/**
+		 * Settles what is owed at the connector's start, waiting at most a minute, or until the connector
+		 * stops, before it goes on; then tries again every minute while anything is still owed.
+		 */
+		async start() {
+			let first = settle();
+			let stopWaiting: (() => void) | undefined;
+			await Promise.race([
+				first,
+				new Promise<void>(resolve => {
+					let stop = options.later(
+						"go on while the guest machines settle",
+						RECOVERY_START_MS,
+						resolve,
+					);
+					stopWaiting = stop;
+					signal.addEventListener("abort", () => resolve(), { once: true });
+				}),
+			]);
+			stopWaiting?.();
+			// A connector that is stopping tries nothing more; its next start does.
+			if (signal.aborted) return;
+			let stop = options.every(
+				"settle the guest machines an earlier start left",
+				RECOVERY_RETRY_MS,
+				() => {
+					if (signal.aborted || settling || !left()) return;
+					background("settle the guest machines an earlier start left", settle());
+				},
+			);
+			signal.addEventListener("abort", stop, { once: true });
+		},
+		/** Whether nothing an earlier start left is still owed, or being settled. */
+		settled() {
+			if (settling) return false;
+			let words = left();
 			tell(words);
 			return !words;
 		},
@@ -162,20 +213,22 @@ export type PoolGuests = {
 	 */
 	buildsOnHost: boolean;
 	/**
-	 * Whether a base build may start now: no guest machine an earlier start left still owes its stop.
-	 * Until each is confirmed down, the machine builds no bases, in guests or on the host.
+	 * Whether a base build may start now: no guest machine an earlier start left still owes its stop
+	 * or is being stopped, and a guest's size still fits the runners' budget as it is now. Until then,
+	 * the machine builds no bases, in guests or on the host.
 	 */
-	ready(): Promise<boolean>;
+	ready(): boolean;
 };
 
 /**
  * A pool machine's guest machines, at its start and before it takes any work. First, whatever its
- * image says now, every guest machine its record (`<directory>/vm-launches`) says an earlier start
- * left running is stopped through the helper (see `openGuestMachines`). Then it opens guest machines
- * only where the image sets `CHOPIN_GUEST_VMS` and this machine can give it: a guest larger than the
- * machine's size (`size`) or its runners' budget (`limits`), or than the helper starts, is refused,
- * never made smaller. It says one line of whether guest machines are on, and why not, and an error
- * for a setting it can't use.
+ * image says, every guest machine its record (`<directory>/vm-launches`) says an earlier start left
+ * running is stopped through the helper, and again every minute while one still owes its stop, for as
+ * long as the connector runs (`signal`). Then it opens guest machines only where the image sets
+ * `CHOPIN_GUEST_VMS` and this machine can give it: a guest larger than the machine's size (`size`) or
+ * its runners' budget (`limits`, as it is at the start and before each build), or than the helper
+ * starts, is refused, never made smaller. It says one line of whether guest machines are on, and why
+ * not, and an error for a setting it can't use.
  */
 export async function poolGuests(options: {
 	env: Record<string, string | undefined>;
@@ -183,25 +236,35 @@ export async function poolGuests(options: {
 	helper: string | undefined;
 	/** The machine's size in cores, from its `size:<cores>` label. */
 	size: number;
-	/** What the machine's runners are held to together. */
-	limits: { cpus: number; memoryMib: number };
-	log: { say(line: string): void; error(line: string): void };
+	/** What the machine's runners are held to together, now. */
+	limits: () => { cpus: number; memoryMib: number };
+	log: GuestLog;
+	/** The connector's lifetime: recovery stops trying when it ends. */
+	signal: AbortSignal;
 	check?: typeof vmCheck;
 	open?: typeof openGuestMachines;
-	signal?: AbortSignal;
-	/** The connector's clock, in ms; for tests. */
-	now?: () => number;
+	every?: Every;
+	later?: (what: string, ms: number, run: () => void) => () => void;
 }): Promise<PoolGuests> {
-	let { log, helper } = options;
+	let { log, helper, signal } = options;
 	let folder = join(options.directory, "vm-launches");
 	let launches = vmCleanups(folder);
-	let recovery = guestRecovery(launches, helper, log, options.now);
+	let recovery = guestRecovery({
+		launches,
+		helper,
+		log,
+		signal,
+		every: options.every ?? systemEvery,
+		later: options.later ?? ((what, ms, run) => {
+			let timer = later(what, ms, run);
+			return () => clearTimeout(timer);
+		}),
+	});
 	await recovery.start();
 	let buildsOnHost = options.env[GUEST_VMS] === undefined;
-	let ready = () => recovery.ready();
 	let off = (why: string) => {
 		log.say(`Guest VMs: off (${why}).`);
-		return { buildsOnHost, ready };
+		return { buildsOnHost, ready: () => recovery.settled() };
 	};
 	let refused = (error: string) => {
 		log.error(error);
@@ -220,19 +283,17 @@ export async function poolGuests(options: {
 			`${GUEST_VMS} asks for ${size.cpus} CPUs, more than this machine's ${options.size} (size:${options.size}).`,
 		);
 	}
-	if (size.cpus > options.limits.cpus) {
-		return refused(
-			`${GUEST_VMS} asks for ${size.cpus} CPUs, more than this machine's runner budget of ${options.limits.cpus} CPUs.`,
-		);
-	}
-	if (size.memoryMiB > options.limits.memoryMib) {
-		return refused(
-			`${GUEST_VMS} asks for ${size.memoryMiB} MiB, more than this machine's runner budget of ${options.limits.memoryMib} MiB.`,
-		);
-	}
+	let overBudget = (budget: { cpus: number; memoryMib: number }) =>
+		size.cpus > budget.cpus
+			? `${GUEST_VMS} asks for ${size.cpus} CPUs, more than this machine's runner budget of ${budget.cpus} CPUs`
+			: size.memoryMiB > budget.memoryMib
+			? `${GUEST_VMS} asks for ${size.memoryMiB} MiB, more than this machine's runner budget of ${budget.memoryMib} MiB`
+			: undefined;
+	let over = overBudget(options.limits());
+	if (over) return refused(`${over}.`);
 	let checked = await (options.check ?? vmCheck)(
 		helper,
-		options.signal ?? AbortSignal.timeout(30_000),
+		AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
 	);
 	if (!checked.ok) return off(`the image helper's VM check answered ${checked.code}`);
 	if (size.cpus > checked.cpus) {
@@ -260,5 +321,17 @@ export async function poolGuests(options: {
 	log.say(
 		`Guest VMs: on, ${size.cpus} CPUs and ${size.memoryMiB} MiB each, for repository base builds. Agents keep their sandbox until VM admission.`,
 	);
-	return { guests: machines, buildsOnHost: false, ready };
+	// The budget can change while the connector runs: each build checks it as it is then.
+	let toldOver: string | undefined;
+	let fits = () => {
+		let now = overBudget(options.limits());
+		if (now && now !== toldOver) {
+			log.error(`Guest VMs: ${now} now, so no base build starts until it fits.`);
+		} else if (!now && toldOver) {
+			log.say("Guest VMs: the runner budget fits a guest machine again.");
+		}
+		toldOver = now;
+		return !now;
+	};
+	return { guests: machines, buildsOnHost: false, ready: () => recovery.settled() && fits() };
 }

@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { guestVmsSetting, poolGuests, type VmCheck, vmCheck } from "./guest-vms";
+import { type Every, guestVmsSetting, poolGuests, type VmCheck, vmCheck } from "./guest-vms";
 import { type GuestMachines, vmCleanups } from "./vm-session";
 
 test("a guest VM setting is <cpus>:<memoryMiB> in whole numbers; anything else names the variable and its form", () => {
@@ -33,6 +33,43 @@ test("a guest VM setting is <cpus>:<memoryMiB> in whole numbers; anything else n
 	}
 });
 
+/** The connector's timers, run only when a test says: its repeats with `tick`, its waits with `ring`. */
+function timers() {
+	let repeats = new Map<string, () => void>();
+	let waits: Array<{ run: () => void; cleared: boolean }> = [];
+	let every: Every = (what, _ms, run) => {
+		repeats.set(what, run);
+		return () => repeats.delete(what);
+	};
+	return {
+		every,
+		later(_what: string, _ms: number, run: () => void) {
+			let wait = { run, cleared: false };
+			waits.push(wait);
+			return () => {
+				wait.cleared = true;
+			};
+		},
+		tick() {
+			for (let run of repeats.values()) run();
+		},
+		ring() {
+			for (let wait of waits) if (!wait.cleared) wait.run();
+		},
+		repeating: () => repeats.size,
+	};
+}
+
+/** Waits until `done` holds, a few seconds at most. */
+async function until(done: () => boolean) {
+	for (let tries = 0; !done(); tries++) {
+		if (tries > 2000) throw new Error("It didn't happen.");
+		await Bun.sleep(2);
+	}
+}
+
+const ready = { ok: true as const, slots: 2, cpus: 8, memoryMiB: 16_384, os: ["linux"] };
+
 /** What one decision at the connector's start said and did. */
 function decide(
 	given: {
@@ -54,16 +91,19 @@ function decide(
 		cpus: 4,
 		memoryMiB: 8192,
 	};
+	let budget = { cpus: given.cpus ?? 8, memoryMib: given.memoryMib ?? 32_768 };
 	let deciding = poolGuests({
 		env: given.value === undefined ? {} : { CHOPIN_GUEST_VMS: given.value },
 		directory: "/state",
 		helper: "helper" in given ? given.helper : "/run/helper.sock",
 		size: given.size ?? 8,
-		limits: { cpus: given.cpus ?? 8, memoryMib: given.memoryMib ?? 32_768 },
+		limits: () => budget,
 		log: { say: line => said.push(line), error: line => errors.push(line) },
+		signal: new AbortController().signal,
+		...timers(),
 		check: async () => {
 			checked++;
-			return given.check ?? { ok: true, slots: 2, cpus: 8, memoryMiB: 16_384, os: ["linux"] };
+			return given.check ?? ready;
 		},
 		open: async ({ launches: _record, ...options }) => {
 			opened.push(options);
@@ -71,7 +111,7 @@ function decide(
 			return machines;
 		},
 	});
-	return { deciding, said, errors, opened, checked: () => checked, machines };
+	return { deciding, said, errors, opened, checked: () => checked, machines, budget };
 }
 
 test("guest VMs are on only when the image sets them, within the machine's budget and the helper's bounds, and the helper's check passes", async () => {
@@ -81,7 +121,7 @@ test("guest VMs are on only when the image sets them, within the machine's budge
 		guests: on.machines,
 		buildsOnHost: false,
 	});
-	expect(await decided.ready()).toBe(true);
+	expect(decided.ready()).toBe(true);
 	expect(on.opened).toEqual([{
 		folder: join("/state", "vm-launches"),
 		helper: "/run/helper.sock",
@@ -132,13 +172,13 @@ test("guest VMs are on only when the image sets them, within the machine's budge
 		],
 		[
 			"more CPUs than the helper starts",
-			{ value: "4:8192", check: { ok: true, slots: 2, cpus: 2, memoryMiB: 16_384, os: ["linux"] } },
+			{ value: "4:8192", check: { ...ready, cpus: 2 } },
 			"Guest VMs: off (CHOPIN_GUEST_VMS can't be used).",
 			"CHOPIN_GUEST_VMS asks for 4 CPUs, more than the image helper starts a guest with (2).",
 		],
 		[
 			"more memory than the helper starts",
-			{ value: "4:8192", check: { ok: true, slots: 2, cpus: 8, memoryMiB: 4096, os: ["linux"] } },
+			{ value: "4:8192", check: { ...ready, memoryMiB: 4096 } },
 			"Guest VMs: off (CHOPIN_GUEST_VMS can't be used).",
 			"CHOPIN_GUEST_VMS asks for 8192 MiB, more than the image helper starts a guest with (4096 MiB).",
 		],
@@ -164,16 +204,43 @@ test("guest VMs are on only when the image sets them, within the machine's budge
 	expect(decide({ value: "9:8192" }).checked()).toBe(0);
 });
 
-/** A helper on a unix socket that answers each request with `answer`. */
-function helperAnswering(answer: (request: Record<string, unknown>) => string) {
+test("a runner budget that drops below a guest's size while the connector runs holds base builds until it fits again", async () => {
+	let on = decide({ value: "4:8192" });
+	let decided = await on.deciding;
+	expect(decided.ready()).toBe(true);
+	on.budget.cpus = 2;
+	expect(decided.ready()).toBe(false);
+	expect(on.errors).toEqual([
+		"Guest VMs: CHOPIN_GUEST_VMS asks for 4 CPUs, more than this machine's runner budget of 2 CPUs now, so no base build starts until it fits.",
+	]);
+	on.budget.cpus = 8;
+	on.budget.memoryMib = 4096;
+	expect(decided.ready()).toBe(false);
+	expect(on.errors.at(-1)).toBe(
+		"Guest VMs: CHOPIN_GUEST_VMS asks for 8192 MiB, more than this machine's runner budget of 4096 MiB now, so no base build starts until it fits.",
+	);
+	on.budget.memoryMib = 32_768;
+	expect(decided.ready()).toBe(true);
+	expect(on.said.at(-1)).toBe("Guest VMs: the runner budget fits a guest machine again.");
+});
+
+/**
+ * A helper on a unix socket that answers each request with what `answer` gives, or holds it when it
+ * gives nothing.
+ */
+function helperAnswering(answer: (request: Record<string, unknown>) => string | undefined) {
 	let folder = mkdtempSync(join(tmpdir(), "chopin-vm-check-"));
 	let path = join(folder, "helper.sock");
 	let asked: Array<Record<string, unknown>> = [];
+	let sockets = new Set<Socket>();
 	let server = createServer(socket => {
+		sockets.add(socket);
+		socket.on("error", () => {});
 		socket.once("data", chunk => {
 			let request = JSON.parse(chunk.toString().split("\n")[0]!);
 			asked.push(request);
-			socket.end(answer(request));
+			let reply = answer(request);
+			if (reply !== undefined) socket.end(reply);
 		});
 	});
 	server.listen(path);
@@ -182,6 +249,7 @@ function helperAnswering(answer: (request: Record<string, unknown>) => string) {
 		asked,
 		close: () =>
 			new Promise<void>(resolve => {
+				for (let socket of sockets) socket.destroy();
 				server.close(() => resolve());
 				rmSync(folder, { recursive: true, force: true });
 			}),
@@ -249,54 +317,75 @@ function leftRunning(launches: Record<string, string>) {
 	return directory;
 }
 
+/** A pool machine's start on `directory`, through `helper`, with its timers run by hand. */
+function starting(
+	directory: string,
+	helper: string | undefined,
+	given: { setting?: string; check?: VmCheck; signal?: AbortSignal } = {},
+) {
+	let said: string[] = [];
+	let errors: string[] = [];
+	let clock = timers();
+	let deciding = poolGuests({
+		env: given.setting === undefined ? {} : { CHOPIN_GUEST_VMS: given.setting },
+		directory,
+		helper,
+		size: 8,
+		limits: () => ({ cpus: 8, memoryMib: 32_768 }),
+		log: { say: line => said.push(line), error: line => errors.push(line) },
+		signal: given.signal ?? new AbortController().signal,
+		every: clock.every,
+		later: clock.later,
+		...given.check ? { check: async () => given.check! } : {},
+	});
+	return { deciding, said, errors, clock };
+}
+
 test.skipIf(process.platform === "win32")(
-	"whatever the image's setting says, a guest machine an earlier start left is stopped at start, and no base is built until it is down",
+	"whatever the image's setting says, a guest machine an earlier start left is stopped at start and again every minute, and no base is built until it is down",
 	async () => {
-		for (let setting of [undefined, "4:8192"]) {
+		for (
+			let [what, given] of [
+				["unset", {}],
+				["refused by the helper's check", {
+					setting: "4:8192",
+					check: { ok: false, code: "kvm-unavailable" },
+				}],
+			] as const
+		) {
 			let directory = leftRunning({ "base-1": "launch-1" });
 			// The helper can't confirm it down at first, then does.
 			let confirms = false;
-			let helper = helperAnswering(request =>
-				request.op === "stop-vm"
-					? `${
-						JSON.stringify(
-							confirms ? { ok: true, op: "stop-vm" } : { ok: false, op: "stop-vm", code: "busy" },
-						)
-					}\n`
-					: `{"ok":false,"op":"vm-check","code":"kvm-unavailable"}\n`
+			let helper = helperAnswering(() =>
+				`${
+					JSON.stringify(
+						confirms ? { ok: true, op: "stop-vm" } : { ok: false, op: "stop-vm", code: "busy" },
+					)
+				}\n`
 			);
-			let said: string[] = [];
-			let errors: string[] = [];
-			let clock = 0;
-			let what = String(setting);
 			try {
-				let decided = await poolGuests({
-					env: setting === undefined ? {} : { CHOPIN_GUEST_VMS: setting },
-					directory,
-					helper: helper.path,
-					size: 8,
-					limits: { cpus: 8, memoryMib: 32_768 },
-					log: { say: line => said.push(line), error: line => errors.push(line) },
-					now: () => clock,
-				});
-				expect(helper.asked[0], what).toEqual({
+				let started = starting(directory, helper.path, given);
+				let decided = await started.deciding;
+				expect(helper.asked, what).toEqual([{
 					op: "stop-vm",
 					imageId: "base-1",
 					launchId: "launch-1",
-				});
-				expect(errors, what).toEqual([
-					"Guest VMs: 1 guest machine an earlier start left isn't confirmed down, so this machine builds no repository bases until the image helper confirms them down.",
+				}]);
+				expect(started.errors, what).toEqual([
+					"Guest VMs: 1 guest machine an earlier start left isn't confirmed down, so this machine builds no repository bases until the image helper confirms them down. It tries again every minute.",
 				]);
-				expect(await decided.ready(), what).toBe(false);
-				// Tried again only after a minute; once it is confirmed down, bases are built again.
+				expect(decided.ready(), what).toBe(false);
+				// The connector's minute comes, whether or not anything builds bases, and this time it is down.
 				confirms = true;
-				expect(await decided.ready(), what).toBe(false);
-				clock = 60_000;
-				expect(await decided.ready(), what).toBe(true);
-				expect(said.at(-1), what).toBe(
+				started.clock.tick();
+				await until(() => decided.ready());
+				expect(helper.asked, what).toHaveLength(2);
+				expect(started.said.at(-1), what).toBe(
 					"Guest VMs: every guest machine an earlier start left is confirmed down.",
 				);
-				expect(helper.asked.filter(request => request.op === "stop-vm"), what).toHaveLength(2);
+				// Nothing is left, so the next minute asks nothing.
+				started.clock.tick();
+				expect(helper.asked, what).toHaveLength(2);
 			} finally {
 				await helper.close();
 				rmSync(directory, { recursive: true, force: true });
@@ -305,22 +394,73 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
+test.skipIf(process.platform === "win32")(
+	"a stop still under way counts as owed, and opening guest machines doesn't stop what the start already tried",
+	async () => {
+		let directory = leftRunning({ "base-1": "launch-1" });
+		let held: Array<() => void> = [];
+		let stops = 0;
+		let helper = helperAnswering(request => {
+			let busy = `${JSON.stringify({ ok: false, op: request.op, code: "busy" })}\n`;
+			// The start's own stop is answered at once; the next one waits.
+			if (++stops === 1) return busy;
+			held.push(() => {});
+			return undefined;
+		});
+		try {
+			let started = starting(directory, helper.path, { setting: "4:8192", check: ready });
+			let decided = await started.deciding;
+			// Guest machines opened on the same record, with one stop asked, not two.
+			expect(decided.guests).toBeDefined();
+			expect(helper.asked).toHaveLength(1);
+			expect(decided.ready()).toBe(false);
+			started.clock.tick();
+			await until(() => held.length === 1);
+			// The second stop hasn't answered: the machine still counts as owed.
+			expect(decided.ready()).toBe(false);
+		} finally {
+			await helper.close();
+			rmSync(directory, { recursive: true, force: true });
+		}
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"the connector's start waits a bounded time for what an earlier start left, and a connector that stops stops trying",
+	async () => {
+		let directory = leftRunning({ "base-1": "launch-1" });
+		// A helper that never answers a stop.
+		let helper = helperAnswering(() => undefined);
+		try {
+			// Its start goes on after its wait, with base builds held.
+			let bounded = starting(directory, helper.path);
+			await until(() => helper.asked.length === 1);
+			bounded.clock.ring();
+			let decided = await bounded.deciding;
+			expect(decided.ready()).toBe(false);
+			// A connector that stops while it waits goes on at once, and tries nothing more.
+			let stopping = new AbortController();
+			let stopped = starting(directory, helper.path, { signal: stopping.signal });
+			await until(() => helper.asked.length === 2);
+			stopping.abort();
+			await stopped.deciding;
+			expect(stopped.clock.repeating()).toBe(0);
+		} finally {
+			await helper.close();
+			rmSync(directory, { recursive: true, force: true });
+		}
+	},
+);
+
 test("a record that can't be read, or no helper to stop what it names, keeps base builds off", async () => {
 	let directory = leftRunning({});
 	writeFileSync(join(directory, "vm-launches", "base-2.launch"), "{");
-	let errors: string[] = [];
 	try {
-		let decided = await poolGuests({
-			env: {},
-			directory,
-			helper: undefined,
-			size: 8,
-			limits: { cpus: 8, memoryMib: 32_768 },
-			log: { say: () => {}, error: line => errors.push(line) },
-		});
+		let started = starting(directory, undefined);
+		let decided = await started.deciding;
 		expect(decided.buildsOnHost).toBe(true);
-		expect(await decided.ready()).toBe(false);
-		expect(errors).toEqual([
+		expect(decided.ready()).toBe(false);
+		expect(started.errors).toEqual([
 			"Guest VMs: 1 guest machine an earlier start left isn't confirmed down (1 with a record that can't be read), so this machine builds no repository bases until an image helper (CHOPIN_IMAGE_HELPER) can stop them.",
 		]);
 	} finally {
@@ -331,27 +471,38 @@ test("a record that can't be read, or no helper to stop what it names, keeps bas
 test("a record folder no start could write turns guest machines off at start, never on", async () => {
 	let directory = mkdtempSync(join(tmpdir(), "chopin-guest-record-"));
 	writeFileSync(join(directory, "vm-launches"), "");
-	let said: string[] = [];
 	try {
-		let decided = await poolGuests({
-			env: { CHOPIN_GUEST_VMS: "4:8192" },
-			directory,
-			helper: "/run/helper.sock",
-			size: 8,
-			limits: { cpus: 8, memoryMib: 32_768 },
-			log: { say: line => said.push(line), error: () => {} },
-			check: async () => ({ ok: true, slots: 2, cpus: 8, memoryMiB: 16_384, os: ["linux"] }),
-		});
+		let started = starting(directory, "/run/helper.sock", { setting: "4:8192", check: ready });
+		let decided = await started.deciding;
 		expect(decided.guests).toBeUndefined();
 		expect(decided.buildsOnHost).toBe(false);
-		expect(said.at(-1)).toStartWith(
+		expect(started.said.at(-1)).toStartWith(
 			"Guest VMs: off (the guest machine record couldn't be opened: ",
 		);
-		expect(await decided.ready()).toBe(false);
+		expect(decided.ready()).toBe(false);
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}
 });
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"a record folder the connector can read but not write turns guest machines off at start",
+	async () => {
+		let directory = leftRunning({});
+		chmodSync(join(directory, "vm-launches"), 0o500);
+		try {
+			let started = starting(directory, "/run/helper.sock", { setting: "4:8192", check: ready });
+			let decided = await started.deciding;
+			expect(decided.guests).toBeUndefined();
+			expect(started.said.at(-1)).toBe(
+				"Guest VMs: off (the guest machine record couldn't be opened: The connector can't write its guest machine record, so no guest machine starts.).",
+			);
+		} finally {
+			chmodSync(join(directory, "vm-launches"), 0o700);
+			rmSync(directory, { recursive: true, force: true });
+		}
+	},
+);
 
 test.skipIf(process.platform === "win32")(
 	"a record folder that isn't the connector's own is never read or acted on, and keeps base builds off",
@@ -366,20 +517,13 @@ test.skipIf(process.platform === "win32")(
 				chmodSync(join(directory, "vm-launches"), 0o777);
 			}
 			let helper = helperAnswering(request => `${JSON.stringify({ ok: true, op: request.op })}\n`);
-			let errors: string[] = [];
 			try {
-				let decided = await poolGuests({
-					env: {},
-					directory,
-					helper: helper.path,
-					size: 8,
-					limits: { cpus: 8, memoryMib: 32_768 },
-					log: { say: () => {}, error: line => errors.push(line) },
-				});
+				let started = starting(directory, helper.path);
+				let decided = await started.deciding;
 				// Nothing it names is stopped, and no base is built, on the host or in a guest.
 				expect(helper.asked, made).toEqual([]);
-				expect(await decided.ready(), made).toBe(false);
-				expect(errors, made).toEqual([
+				expect(decided.ready(), made).toBe(false);
+				expect(started.errors, made).toEqual([
 					"Guest VMs: the guest machine record (vm-launches in the connector's folder) isn't a private folder of its own it can read, so this machine builds no repository bases until it is.",
 				]);
 			} finally {
