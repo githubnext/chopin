@@ -75,6 +75,11 @@ const GATED_MAX_FRAMES = 256;
 const GATED_MAX_BYTES = 8 * 1024 * 1024;
 /** How long one such check may take before the link ends as unavailable. */
 const GATE_TIMEOUT_MS = 10_000;
+/**
+ * How long frames may wait behind a takeover being decided, or a `resume` waiting on Chat, before
+ * the link ends as unavailable; the client connects again.
+ */
+const PENDING_TIMEOUT_MS = 30_000;
 const MAX_OPEN_INPUTS = 16;
 /** How many settled `input-request` ids a link remembers to refuse their reuse. */
 const REMEMBERED_INPUTS = 1_024;
@@ -259,6 +264,8 @@ export type LinkOptions = {
 	gate?(): Promise<boolean>;
 	/** How long one `gate` check may take before the link ends as unavailable (`GATE_TIMEOUT_MS`). */
 	gateTimeoutMs?: number;
+	/** How long a takeover or a resume may keep frames waiting (`PENDING_TIMEOUT_MS`). */
+	pendingTimeoutMs?: number;
 	/**
 	 * Why the document's Planner takes no new turn on this link now, though it stays attached (its
 	 * pool runner closes); nothing when it may. Asked before every turn starts, with what it is: one of
@@ -2029,6 +2036,8 @@ export class AgentLink {
 	#gated: ClientMessage[] | undefined;
 	/** The size of the frames waiting behind the check, as JSON. */
 	#gatedBytes = 0;
+	/** The size of the frames waiting behind a takeover or a resume, as JSON. */
+	#heldBytes = 0;
 	/** The link that took this suspended link's sessions; what is still sent here goes there. */
 	#successor: AgentLink | undefined;
 	/** Takes the sessions an earlier link kept; present until the client's first message. */
@@ -2651,11 +2660,72 @@ export class AgentLink {
 			return this.#violate("protocol", "Send attach first, and nothing else until it is answered.");
 		}
 		if (this.#takeover) return this.#confirm(message);
-		if (this.#resuming) {
-			this.#resuming.push(message);
+		if (this.#resuming) return this.#hold(this.#resuming, message);
+		this.#admit(message);
+	}
+
+	/**
+	 * Keeps `message` in `waiting` until what it waits on is decided, within the bounds a `gate` check's
+	 * frames keep: past them, the link ends and lets none of them through.
+	 */
+	#hold(waiting: ClientMessage[], message: ClientMessage): void {
+		let bytes = JSON.stringify(message).length;
+		if (waiting.length >= GATED_MAX_FRAMES || this.#heldBytes + bytes > GATED_MAX_BYTES) {
+			this.#refuse("unavailable", "Too many frames waited while this connection was resumed.");
 			return;
 		}
-		this.#admit(message);
+		this.#heldBytes += bytes;
+		waiting.push(message);
+	}
+
+	/**
+	 * Whether `gate` lets the caller act now: `"unchecked"` when it couldn't say in time. A link with no
+	 * `gate` always may.
+	 */
+	async #gateAnswer(): Promise<boolean | "unchecked"> {
+		if (!this.#options.gate) return true;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			// A check storage doesn't answer in time lets nothing through either.
+			let late = new Promise<"unchecked">(resolve => {
+				timer = setTimeout(
+					() => resolve("unchecked"),
+					this.#options.gateTimeoutMs ?? GATE_TIMEOUT_MS,
+				);
+			});
+			return await Promise.race([this.#options.gate(), late]);
+		} catch (error) {
+			console.error("[agent] checking a caller's grant failed:", error);
+			return "unchecked";
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	/** Ends the link for what `#gateAnswer` said other than yes. */
+	#refuseUngated(allowed: false | "unchecked"): void {
+		// Nothing acts for a caller whose grant can't be read now: the client connects again.
+		if (allowed === "unchecked") {
+			this.#refuse("unavailable", "Chopin couldn't check this connection's sign-in.");
+		} else {
+			this.#refuse("access-revoked", "The connected account can no longer act for this document.");
+		}
+	}
+
+	/** `work`, or `"late"` once a takeover or resume has kept frames waiting as long as it may. */
+	async #within<T>(work: Promise<T>): Promise<T | "late"> {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let late = new Promise<"late">(resolve => {
+			timer = setTimeout(
+				() => resolve("late"),
+				this.#options.pendingTimeoutMs ?? PENDING_TIMEOUT_MS,
+			);
+		});
+		try {
+			return await Promise.race([work, late]);
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	/** Dispatches `message`, after a `gate` check when it acts for the caller, and in the order received. */
@@ -2689,38 +2759,14 @@ export class AgentLink {
 			}
 			let next = this.#gated[0]!;
 			if (GATED.has(next.type)) {
-				let allowed: boolean | "unchecked";
-				let timer: ReturnType<typeof setTimeout> | undefined;
-				try {
-					// A check storage doesn't answer in time lets nothing through either.
-					let late = new Promise<"unchecked">(resolve => {
-						timer = setTimeout(
-							() => resolve("unchecked"),
-							this.#options.gateTimeoutMs ?? GATE_TIMEOUT_MS,
-						);
-					});
-					allowed = await Promise.race([this.#options.gate!(), late]);
-				} catch (error) {
-					console.error("[agent] checking a caller's grant failed:", error);
-					allowed = "unchecked";
-				} finally {
-					clearTimeout(timer);
-				}
+				let allowed = await this.#gateAnswer();
 				if (this.#state !== "attached") {
 					this.#gated = undefined;
 					return;
 				}
 				if (allowed !== true) {
 					this.#gated = undefined;
-					// Nothing acts for a caller whose grant can't be read now: the client connects again.
-					if (allowed === "unchecked") {
-						this.#refuse("unavailable", "Chopin couldn't check this connection's sign-in.");
-					} else {
-						this.#refuse(
-							"access-revoked",
-							"The connected account can no longer act for this document.",
-						);
-					}
+					this.#refuseUngated(allowed);
 					return;
 				}
 			}
@@ -2737,22 +2783,26 @@ export class AgentLink {
 	 * client, refused as such.
 	 */
 	#confirm(message: ClientMessage): void {
-		if (this.#queued.length > 0 || this.#confirming) {
-			this.#queued.push(message);
-			return;
-		}
+		if (this.#queued.length > 0 || this.#confirming) return this.#hold(this.#queued, message);
 		this.#confirming = true;
 		let takeover = this.#takeover!;
 		let names = message.type === "resume" ? message.sessions : undefined;
-		void takeover(names).then(outcome => {
+		let deciding = takeover(names);
+		// A takeover decided after the link ended, or after its deadline, takes nothing: what it
+		// attached lets go at once.
+		void deciding.then(outcome => {
+			if (this.#state !== "attached" && outcome.ok) outcome.detach?.();
+		}, () => {});
+		void this.#within(deciding).then(outcome => {
 			this.#confirming = false;
 			this.#takeover = undefined;
-			if (this.#state !== "attached") {
-				if (outcome.ok) outcome.detach?.();
-				return;
+			if (this.#state !== "attached") return;
+			if (outcome === "late") {
+				return this.#refuse("unavailable", "Taking back the earlier connection took too long.");
 			}
 			if (!outcome.ok) return this.#refuse(outcome.code, outcome.message);
 			this.#bind(outcome);
+			this.#heldBytes = 0;
 			this.#admit(message);
 			for (let later of this.#queued.splice(0)) this.#admit(later);
 		}, error => {
@@ -2905,6 +2955,10 @@ export class AgentLink {
 	} = {}): void {
 		this.#offered.resolve();
 		this.#gated = undefined;
+		// Nothing waiting behind a takeover or a resume is let through once the link ends.
+		this.#queued = [];
+		this.#resuming = undefined;
+		this.#heldBytes = 0;
 		for (let session of this.#sessions.values()) session.linkClosed();
 		this.#sessions.clear();
 		if (!this.#stopping) {
@@ -2951,6 +3005,16 @@ export class AgentLink {
 	 * never answered as not taken back by a process that could not have taken it.
 	 */
 	async #resume(message: ClientMessageOf<"resume">): Promise<void> {
+		// Nothing is taken back for a caller who may no longer act: what the earlier link kept, and
+		// the launches its sessions renew, are the caller's to take only while its grant stands.
+		if (this.#options.gate) {
+			let allowed = await this.#gateAnswer();
+			if (this.#stopping || this.#state !== "attached") {
+				this.#resuming = undefined;
+				return;
+			}
+			if (allowed !== true) return this.#refuseUngated(allowed);
+		}
 		let earlier = this.#claim?.();
 		this.#claim = undefined;
 		let held = new Map(message.sessions.map(item => [item.session, new Set(item.requests)]));
@@ -2969,13 +3033,27 @@ export class AgentLink {
 		}
 		let turns: NonNullable<ServerMessageOf<"resumed">["turns"]> = [];
 		if (handed.length > 0) {
-			this.#resuming = [];
 			// Chat holds the turn open before it is taken back, so nothing that waits in its line starts
 			// beside it; a turn Chat ended, or that ended meanwhile, is not taken back.
-			let opened = await Promise.all(handed.map(({ turn }) => turn.opened.promise));
+			let opened = await this.#within(Promise.all(handed.map(({ turn }) => turn.opened.promise)));
 			if (this.#stopping || this.#state !== "attached") {
 				this.#resuming = undefined;
 				return;
+			}
+			if (opened === "late") {
+				return this.#refuse(
+					"unavailable",
+					"The connection's turns weren't ready to take back in time.",
+				);
+			}
+			// The grant again, after that wait: the last check before anything is taken back.
+			if (this.#options.gate) {
+				let still = await this.#gateAnswer();
+				if (this.#stopping || this.#state !== "attached") {
+					this.#resuming = undefined;
+					return;
+				}
+				if (still !== true) return this.#refuseUngated(still);
 			}
 			handed.forEach(({ session, turn }, at) => {
 				if (!opened[at] || !this.#sessions.has(session.id) || turn.state !== "waiting") return;
@@ -3008,6 +3086,7 @@ export class AgentLink {
 		}
 		let waiting = this.#resuming;
 		this.#resuming = undefined;
+		this.#heldBytes = 0;
 		for (let later of waiting ?? []) this.#admit(later);
 	}
 
@@ -3414,6 +3493,8 @@ export class AgentLink {
 					);
 				}
 				this.#resumed = true;
+				// What the client sends next waits until the resume is answered.
+				this.#resuming ??= [];
 				return void this.#resume(message).catch(error => {
 					console.error("[agent] resuming a link failed:", error);
 					this.#resuming = undefined;

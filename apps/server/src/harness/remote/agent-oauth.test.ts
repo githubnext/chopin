@@ -80,6 +80,7 @@ async function setup(
 		checkMs?: number;
 		catalogChanged?: () => void;
 		gateTimeoutMs?: number;
+		pendingTimeoutMs?: number;
 	} = {},
 ) {
 	let base = await linkAuth();
@@ -93,6 +94,9 @@ async function setup(
 		granted,
 		...(options.catalogChanged ? { catalogChanged: options.catalogChanged } : {}),
 		...(options.gateTimeoutMs === undefined ? {} : { gateTimeoutMs: options.gateTimeoutMs }),
+		...(options.pendingTimeoutMs === undefined
+			? {}
+			: { pendingTimeoutMs: options.pendingTimeoutMs }),
 	});
 	stops.push(() => server.stop());
 	return { ...base, ...issued, server, granted };
@@ -104,6 +108,21 @@ async function attached(url: string, token: string, document: string, features?:
 	await raw.next("attached");
 	return raw;
 }
+
+/** Starts a Planner session on the server's newest link, as its client `raw`, which says it started. */
+async function holding(
+	server: Awaited<ReturnType<typeof setup>>["server"],
+	raw: Awaited<ReturnType<typeof rawLink>>,
+	channelId: string,
+) {
+	let started = raw.next("start").then(start => {
+		raw.send({ type: "started", session: start.session });
+	});
+	await server.links.at(-1)!.startSession("planner-session", { channelId, isolated: false });
+	await started;
+}
+
+const RESUME = { type: "resume", sessions: [{ session: "planner-session", requests: [] }] };
 
 describe("the agent link as a protected resource", () => {
 	it("challenges a request with no token with its own resource metadata and scope", async () => {
@@ -208,6 +227,100 @@ describe("the agent link as a protected resource", () => {
 		// The earlier link was not displaced by a takeover nobody may make.
 		expect(server.links).toHaveLength(1);
 		expect(first.socket.readyState).toBe(WebSocket.OPEN);
+		first.socket.close();
+	});
+
+	it("attaches nothing when the grant ends while the attach waits for the document", async () => {
+		let { server, channel, ended, oauth } = await setup({ revalidateEveryMs: 60 * 60_000 });
+		// An attach reads the grant before its lookups, after them, and in the document's queue last
+		// before it takes the Planner: the grant ends at that last read.
+		let current = oauth.current.bind(oauth);
+		let reads = 0;
+		oauth.current = async (grantId, resource) => {
+			if (++reads === 3) ended.add("G_agent");
+			return await current(grantId, resource);
+		};
+		let raw = await rawLink(server.url, AGENT_TOKEN);
+		raw.send({ type: "attach", version: AGENT_VERSION, document: channel.id });
+		expect(await raw.next("refused")).toMatchObject({ code: "access-revoked" });
+		await raw.closed;
+		expect(reads).toBe(3);
+		expect(server.links).toEqual([]);
+		expect(server.attachments.attached(channel.id)).toBe(false);
+	});
+
+	it("lets no takeover displace the earlier link when the grant ends while the takeover waits for the document", async () => {
+		let { server, channel, ended, oauth } = await setup({ revalidateEveryMs: 60 * 60_000 });
+		let first = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		await holding(server, first, channel.id);
+		let second = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		// A takeover reads the grant as it starts, and again in the document's queue, last before it
+		// closes the earlier link: the grant ends between the two.
+		let current = oauth.current.bind(oauth);
+		let reads = 0;
+		oauth.current = async (grantId, resource) => {
+			if (++reads === 2) ended.add("G_agent");
+			return await current(grantId, resource);
+		};
+		second.send(RESUME);
+		expect(await second.next("refused")).toMatchObject({ code: "access-revoked" });
+		await second.closed;
+		expect(reads).toBe(2);
+		expect(server.links).toHaveLength(1);
+		expect(first.socket.readyState).toBe(WebSocket.OPEN);
+		first.socket.close();
+	});
+
+	it("takes nothing back on a resume whose grant can't be read in time", async () => {
+		let { server, channel } = await setup({
+			revalidateEveryMs: 60 * 60_000,
+			checkMs: 150,
+			gateTimeoutMs: 50,
+		});
+		let first = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		await holding(server, first, channel.id);
+		let second = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		second.send(RESUME);
+		// The takeover's own reads take their time; the resume's check of the grant may not.
+		expect(await second.next("refused")).toMatchObject({ code: "unavailable" });
+		await second.closed;
+		expect(second.messages.filter(message => message.type === "resumed")).toEqual([]);
+		first.socket.close();
+	});
+
+	it("ends a link whose frames pile up behind its takeover, taking none of them and displacing nothing", async () => {
+		let { server, channel } = await setup({ revalidateEveryMs: 60 * 60_000, checkMs: 400 });
+		let first = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		await holding(server, first, channel.id);
+		let second = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		second.send(RESUME);
+		for (let frame = 0; frame < 300; frame++) {
+			second.send({ type: "input-cancel", request: `cancel-${frame}` });
+		}
+		expect(await second.next("refused")).toMatchObject({ code: "unavailable" });
+		await second.closed;
+		// The takeover, decided after the link ended, closes nothing.
+		await Bun.sleep(2_000);
+		expect(first.socket.readyState).toBe(WebSocket.OPEN);
+		expect(server.links).toHaveLength(1);
+		first.socket.close();
+	});
+
+	it("ends a link whose takeover takes too long, and the takeover, decided later, displaces nothing", async () => {
+		let { server, channel } = await setup({
+			revalidateEveryMs: 60 * 60_000,
+			checkMs: 200,
+			pendingTimeoutMs: 50,
+		});
+		let first = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		await holding(server, first, channel.id);
+		let second = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		second.send(RESUME);
+		expect(await second.next("refused")).toMatchObject({ code: "unavailable" });
+		await second.closed;
+		await Bun.sleep(800);
+		expect(first.socket.readyState).toBe(WebSocket.OPEN);
+		expect(server.links).toHaveLength(1);
 		first.socket.close();
 	});
 

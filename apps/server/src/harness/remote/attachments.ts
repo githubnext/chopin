@@ -58,6 +58,13 @@ export type AttachRequest = {
 	machine?: string;
 	/** That machine's id, so choosing another machine for the document can stop its Planner. */
 	machineId?: string;
+	/**
+	 * The caller's own authority beyond its sign-in, such as the OAuth grant a Chopin-issued token
+	 * rests on: asked inside the document's queue as the last wait before this request displaces
+	 * another link or becomes the Planner, and its refusal given instead. Only a caller that owns
+	 * through a browser sign-in has one; a machine owns through its own login.
+	 */
+	authority?: () => Promise<AttachRefusal | undefined>;
 };
 
 export type AttachRefusal = {
@@ -1004,6 +1011,16 @@ export class PlannerAttachments {
 		ending: number,
 	): Promise<AttachGrant | AttachRefusal> {
 		return this.#serialized(request.channelId, async () => {
+			let refused = await request.authority?.();
+			if (refused) return refused;
+			// A link that ended while its takeover waited, as at its deadline, displaces nothing.
+			if (!link.attached) {
+				return {
+					ok: false,
+					code: "unavailable",
+					message: "The connection ended before it took the document back.",
+				};
+			}
 			// The document archived, or was deleted, while this link waited for its first message.
 			if ((this.#endings.get(request.channelId) ?? 0) !== ending) return documentEndedRefusal();
 			let current = this.#holds.get(request.channelId);
@@ -1072,7 +1089,9 @@ export class PlannerAttachments {
 		if (held && this.#holds.get(channelId) === held) {
 			let stored = await this.#auth.storage.channels.readAgent(channelId, now);
 			let live = await this.#auth.sessions.resolve(held.ownerSessionId);
+			let refused = live ? await request.authority?.() : undefined;
 			if (pending.invalidated) return pending.invalidated;
+			if (refused) return refused;
 			if (
 				live && this.#holds.get(channelId) === held
 				&& stored?.agent?.ownerSessionId === held.ownerSessionId
@@ -1108,6 +1127,15 @@ export class PlannerAttachments {
 		let live = await this.#auth.sessions.resolve(hold.ownerSessionId);
 		let refusal = pending.invalidated
 			?? (live ? undefined : endedRefusal(this.#auth.config.origin, hold, false));
+		if (!refusal) {
+			try {
+				refusal = await request.authority?.();
+			} catch (error) {
+				await this.#release(hold);
+				throw error;
+			}
+			refusal ??= pending.invalidated;
+		}
 		if (refusal) {
 			await this.#release(hold);
 			return refusal;

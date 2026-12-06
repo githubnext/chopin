@@ -350,9 +350,11 @@ export class PostgresOAuthStore implements OAuthStore {
 				// Device sign-ins start one at a time across every process on this database, so `limit`
 				// holds exactly: the count and the insert see the same rows.
 				await sql`SELECT pg_advisory_xact_lock(${DEVICE_START_LOCK})`;
+				// Every request not expired when this one began counts, whenever it began: requests can
+				// reach this lock in another order than they began.
 				let [waiting] = await sql<{ count: number }[]>`
 					SELECT count(*)::int AS count FROM oauth_device_requests
-					WHERE created_at <= ${request.createdAt} AND expires_at > ${request.createdAt}
+					WHERE expires_at > ${request.createdAt}
 				`;
 				if (waiting!.count >= limit) return false;
 				await sql`
