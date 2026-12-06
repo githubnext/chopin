@@ -436,17 +436,26 @@ function ended(serving: Promise<void>) {
 }
 
 /**
- * What `connect` added on `SIGINT` since `before`, which this takes away: once a stop began, only
- * the second Ctrl-C that ends chopin at once, which stays until its process ends; else nothing.
+ * The listeners `connect` adds on `SIGINT` while it serves (`added`), and once it ended, how many
+ * it added after those, which this takes away: once a stop began, a second Ctrl-C that ends chopin
+ * at once, which stays until its process ends. Its own are gone by then.
  */
-function addedOnSigint(before: ReturnType<typeof listening>) {
-	let added = process.listeners("SIGINT").filter(listener => !before.SIGINT.includes(listener));
-	for (let listener of added) process.removeListener("SIGINT", listener);
-	return added.map(String);
+function onSigint(before: ReturnType<typeof listening>) {
+	let serving = process.listeners("SIGINT").filter(listener => !before.SIGINT.includes(listener));
+	return {
+		serving,
+		/** What a stop added since it served, taken away, once its own are checked gone. */
+		after() {
+			let now = process.listeners("SIGINT");
+			let left = serving.filter(listener => now.includes(listener));
+			let added = now.filter(listener =>
+				!before.SIGINT.includes(listener) && !serving.includes(listener)
+			);
+			for (let listener of added) process.removeListener("SIGINT", listener);
+			return { left, added: added.length };
+		},
+	};
 }
-
-/** The listener a stop adds for a second Ctrl-C, as its source reads. */
-const SECOND_CTRL_C = "() => process.exit(130)";
 
 for (
 	let [signal, as] of [["SIGTERM", "its service stopping or restarting"], [
@@ -461,13 +470,14 @@ for (
 			let before = listening();
 			let serving = machine.serve();
 			await machine.waiting();
+			let sigint = onSigint(before);
+			expect(sigint.serving).toHaveLength(1);
 			process.emit(signal);
 			let end = await ended(serving);
-			let added = addedOnSigint(before);
+			// Its own Ctrl-C listener is gone: what stays is the second Ctrl-C's alone.
+			expect(sigint.after()).toEqual({ left: [], added: 1 });
 			expect(end).toBe("returned");
 			expect(machine.tools.at(-1)).toBe("disconnect_workspace");
-			// Its own Ctrl-C listener is gone: what stays is the second Ctrl-C's alone.
-			expect(added).toEqual([SECOND_CTRL_C]);
 			expect(listening()).toEqual(before);
 		},
 		20_000,
@@ -481,13 +491,13 @@ test.skipIf(process.platform === "win32")(
 		let before = listening();
 		let serving = machine.serve();
 		await machine.waiting();
+		let sigint = onSigint(before);
 		let failure = new Error("a timer's callback failed");
 		process.emit("unhandledRejection", failure, Promise.resolve());
 		let end = await ended(serving);
-		let added = addedOnSigint(before);
+		expect(sigint.after()).toEqual({ left: [], added: 0 });
 		expect(end).toBe(failure);
 		expect(machine.tools.at(-1)).toBe("disconnect_workspace");
-		expect(added).toEqual([]);
 		expect(listening()).toEqual(before);
 	},
 	20_000,
@@ -501,6 +511,7 @@ test.skipIf(process.platform === "win32")(
 		let opened = false;
 		let serving = machine.serve({ state: trusting(() => opened ? "write" : "none") });
 		await machine.waiting();
+		let sigint = onSigint(before);
 		// Others are let in once it serves; its next check of the folder, within 5 s, finds it.
 		opened = true;
 		let end = await Promise.race([
@@ -511,8 +522,8 @@ test.skipIf(process.platform === "win32")(
 		expect((end as Error).message).toStartWith(
 			`Other Windows accounts could change ${machine.directory}`,
 		);
+		expect(sigint.after()).toEqual({ left: [], added: 0 });
 		expect(machine.tools.at(-1)).toBe("disconnect_workspace");
-		expect(addedOnSigint(before)).toEqual([]);
 		expect(listening()).toEqual(before);
 	},
 	30_000,
