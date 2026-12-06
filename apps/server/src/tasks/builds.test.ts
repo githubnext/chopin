@@ -9,7 +9,7 @@ let task = {
 	id: "first",
 	title: "First task",
 	context: "Launcher tracer",
-	goal: "Prove the handoff",
+	goal: "Check the handoff",
 	acceptance: ["Starts locally", "Reports to Chopin"],
 	dependsOn: [],
 };

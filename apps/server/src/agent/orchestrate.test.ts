@@ -1060,7 +1060,7 @@ describe("indexBody", () => {
 				...unmarked[0]!,
 				id: "D2",
 				title: "Checkout",
-				planState: { state: "draft", reason: "Writing | the formal files", revision: 4 },
+				planState: { state: "draft", reason: "Writing | the plan files", revision: 4 },
 			},
 			{
 				...unmarked[0]!,
@@ -1077,7 +1077,7 @@ describe("indexBody", () => {
 		let lines = indexBody(marked).split("\n");
 		expect(lines[0]).toBe("| Document | Planner | Open decisions | Build | Plan |");
 		expect(lines[2]!.endsWith("| not built | - |")).toBe(true);
-		expect(lines[3]!.endsWith("| draft: Writing \\| the formal files |")).toBe(true);
+		expect(lines[3]!.endsWith("| draft: Writing \\| the plan files |")).toBe(true);
 		expect(lines[4]!.endsWith("| draft: changed since ready at revision 2 |")).toBe(true);
 	});
 });

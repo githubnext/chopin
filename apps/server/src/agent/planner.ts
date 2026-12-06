@@ -369,7 +369,7 @@ test under the rule it checks. The summary is plain text on one line. A
 
 A Callout's \`fold\` is how many of its leading blocks stay in view while it is
 closed, the rest a click away for each reader: \`fold="0"\` shows only its
-title, such as an invariant stated in the title over the specification and model
+title, such as a rule stated in the title over the scenarios and tests
 that check it. Without \`fold\` a Callout never folds. Keep an existing
 Callout's \`fold\` when you edit it.
 

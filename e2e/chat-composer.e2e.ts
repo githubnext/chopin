@@ -262,7 +262,7 @@ test(
 		let input = chatInput(chat);
 		await fillChat(
 			input,
-			"Start now:\n1. `prove-core`: prove it.\n2. `add-tests`: add tests.\n\nNeeds task 1 first:\n3. `rewire`: rewire the handler.\n\nNeed task 3 first:\n4. `table-tests`: check tables.\n5. `secret-test`: check the secret.",
+			"Start now:\n1. `build-core`: build it.\n2. `add-tests`: add tests.\n\nNeeds task 1 first:\n3. `rewire`: rewire the handler.\n\nNeed task 3 first:\n4. `table-tests`: check tables.\n5. `secret-test`: check the secret.",
 		);
 		await input.press("Enter");
 

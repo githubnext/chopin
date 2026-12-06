@@ -188,7 +188,7 @@ export const SET_PLAN_STATE_DESCRIPTION = "Mark this document's plan Draft or Re
 	+ "draft once the build ends. "
 	+ "Give each call a new `idempotencyKey`; reuse a key "
 	+ "only to retry that call. `reason` is one plain sentence people see beside the state, such "
-	+ 'as "Writing the formal files" or "Spec and tests are in and published". Mark it ready '
+	+ 'as "Writing the plan files" or "Spec and tests are in and published". Mark it ready '
 	+ "on a member's behalf only when a member asked in this turn, and say so in the reason. A "
 	+ "plan that was never marked builds as before.";
 

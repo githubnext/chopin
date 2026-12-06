@@ -115,25 +115,25 @@ test("a member marks the plan a draft or ready, and Build waits while it is a dr
 		expect(before.planState).toBeUndefined();
 		expect(before.buildReady).toBe(true);
 
-		let draft = await mark({ state: "draft", revision: 0, reason: "Writing the formal files" });
+		let draft = await mark({ state: "draft", revision: 0, reason: "Writing the plan files" });
 		expect(draft.status).toBe(200);
 		expect((await draft.json()).planState).toMatchObject({
 			state: "draft",
-			reason: "Writing the formal files",
+			reason: "Writing the plan files",
 			revision: 0,
 			by: { kind: "member", login: "test" },
 			seq: 1,
 		});
 		let snapshot = await (await context.call(context.path)).json();
 		expect(snapshot.buildReady).toBe(false);
-		expect(snapshot.blockers).toEqual(["The plan is a draft: Writing the formal files"]);
+		expect(snapshot.blockers).toEqual(["The plan is a draft: Writing the plan files"]);
 		let build = await context.call(context.path, {
 			planRevision: 0,
 			graphVersion: 1,
 			graphRevision: 1,
 		});
 		expect(build.status).toBe(409);
-		expect((await build.json()).error).toBe("The plan is a draft: Writing the formal files");
+		expect((await build.json()).error).toBe("The plan is a draft: Writing the plan files");
 		expect(context.plan.builds).toHaveLength(0);
 
 		let ahead = await mark({ state: "ready", revision: 1 });
@@ -791,7 +791,7 @@ test("a build whose agent blocked a task ends blocked, with its reason, wherever
 		await tool(context, claim.runToken, "block_task", {
 			taskId: "first",
 			idempotencyKey: "block",
-			reason: "Missing source: the formal files are not in the repository",
+			reason: "Missing source: the plan source files are not in the repository",
 		});
 		let ended = await tool(context, connection.token, "report_implementation_build", {
 			id: built.id,
@@ -802,16 +802,16 @@ test("a build whose agent blocked a task ends blocked, with its reason, wherever
 			ending: {
 				kind: "blocked",
 				task: "First",
-				reason: "Missing source: the formal files are not in the repository",
+				reason: "Missing source: the plan source files are not in the repository",
 			},
 		});
 		let snapshot = await (await context.call(context.path)).json();
 		expect(snapshot.lifecycle.history.at(-1).outcome).toEqual({
 			kind: "revision_requested",
-			reason: "“First” is blocked: Missing source: the formal files are not in the repository",
+			reason: "“First” is blocked: Missing source: the plan source files are not in the repository",
 		});
 		expect(buildNotices(context.plan).at(-1)?.text).toBe(
-			"Build blocked on “First”: Missing source: the formal files are not in the repository.",
+			"Build blocked on “First”: Missing source: the plan source files are not in the repository.",
 		);
 	} finally {
 		await Plan.close(context.plan);
@@ -828,10 +828,10 @@ test("a build whose agent blocked a task is handed to the Planner once, with its
 		};
 		let { connection, built, claim } = await running(context);
 		await tool(context, claim.runToken, "start_task", { taskId: "first", idempotencyKey: "start" });
-		let reason = "Proof run 7 ended blocked after both reviews: the return-value contract verified "
-			+ "(2 verified, 0 errors), but a panic before the return is not ruled out, so the banner "
+		let reason = "Check run 7 ended blocked after both reviews: the return-value contract passed "
+			+ "(2 passed, 0 failed), but a panic before the return is not ruled out, so the banner "
 			+ "can still crash the page when the clock is unreadable; the contract has to say what "
-			+ "happens then before the proof can close";
+			+ "happens then before the checks can close";
 		await tool(context, claim.runToken, "block_task", {
 			taskId: "first",
 			idempotencyKey: "block",
@@ -843,7 +843,7 @@ test("a build whose agent blocked a task is handed to the Planner once, with its
 		});
 		expect(handed).toEqual([{
 			id: `build-end:${built.id}`,
-			text: expect.stringMatching(/^Build blocked on “First”: Proof run 7 .*…\.$/),
+			text: expect.stringMatching(/^Build blocked on “First”: Check run 7 .*…\.$/),
 			handoff: { buildId: built.id, kind: "blocked", task: "First", reason, pullRequests: [] },
 		}]);
 		// Announcing the same state again, or reopening the document as a restart does, hands over

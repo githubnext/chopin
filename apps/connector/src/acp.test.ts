@@ -399,7 +399,7 @@ async function heldFiveHours(limitMs?: number) {
 			"--hold",
 		],
 		cwd: process.cwd(),
-		prompt: "Prove it",
+		prompt: "Build it",
 		mcpServers: [],
 		signal: abort.signal,
 		onUpdate: () => {},

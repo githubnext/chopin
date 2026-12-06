@@ -3253,7 +3253,7 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 			});
 			await started;
 			let turn = session.doPromptTurn({
-				prompt: "prove it",
+				prompt: "build it",
 				skills: [],
 				tools: [],
 				emit: () => {},
@@ -3261,7 +3261,7 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 			let { turn: id } = await link.next("turn");
 			await tick(env);
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", planner: "running-turn" });
-			// rival signs out, and the turn, a long proof, runs on for 2 hours.
+			// rival signs out, and the turn, a long build, runs on for 2 hours.
 			await env.signOut("rival");
 			for (let waited = 0; waited < 2 * 60 * 60_000; waited += 5 * 60_000) {
 				env.advance(5 * 60_000);

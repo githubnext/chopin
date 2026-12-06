@@ -16,7 +16,7 @@ test("a shell command reads as running a command, not as the command", () => {
 test("an agent's own description of its step is kept", () => {
 	expect(activityText("Running server tests", "execute")).toBe("Running server tests");
 	expect(activityText("Opening the pull request")).toBe("Opening the pull request");
-	expect(activityText("workflow: run prove", "other")).toBe("workflow: run prove");
+	expect(activityText("workflow: run checks", "other")).toBe("workflow: run checks");
 	expect(activityText("  Checking   test\nresults ")).toBe("Checking test results");
 });
 

@@ -9,7 +9,7 @@ import type { PlanStateView } from "@chopin/protocol/implementation";
 
 let ready: PlanStateView = {
 	state: "ready",
-	reason: "Spec and SPOTs are in and published",
+	reason: "Spec and tests are in and published",
 	revision: 14,
 	by: { kind: "planner" },
 	at: "2026-12-01T10:04:00.000Z",

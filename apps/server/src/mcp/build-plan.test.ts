@@ -324,7 +324,7 @@ describe("MCP build_plan and shared build starter", () => {
 		let draft = await ctx.tool("set_plan_state", {
 			id,
 			state: "draft",
-			reason: "Writing the formal files",
+			reason: "Writing the plan files",
 		});
 		expect(draft.result?.isError).toBeUndefined();
 		expect(draft.result?.structuredContent).toMatchObject({
@@ -337,7 +337,7 @@ describe("MCP build_plan and shared build starter", () => {
 		expect(refused.result?.isError).toBe(true);
 		expect(refused.result?.structuredContent).toMatchObject({
 			code: "not-ready",
-			blockers: ["The plan is a draft: Writing the formal files"],
+			blockers: ["The plan is a draft: Writing the plan files"],
 		});
 
 		// The Planner's agent names its call and the mark it read.
@@ -409,7 +409,7 @@ describe("MCP build_plan and shared build starter", () => {
 		await ctx.draftGraph();
 		let id = ctx.channel.id;
 		expect((await ctx.call({ id })).result?.structuredContent).toMatchObject({ status: "started" });
-		let draft = { id, state: "draft", reason: "Writing the formal files" };
+		let draft = { id, state: "draft", reason: "Writing the plan files" };
 		let building = {
 			isError: true,
 			structuredContent: {

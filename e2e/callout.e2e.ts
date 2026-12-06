@@ -300,7 +300,7 @@ test("a callout title renamed by someone else while one was offline shows their 
 	await expect(peer).toHaveText("Renamed while away too");
 });
 
-/** One sentence, as a plan titles the folded card that proves an invariant. */
+/** One sentence, as a plan titles the folded card that states a rule. */
 const SENTENCE = "Deleting removes only the named page with 204, or returns 404 and changes "
 	+ "nothing when it is absent, whatever the caller's role, and leaves every other row as it was";
 

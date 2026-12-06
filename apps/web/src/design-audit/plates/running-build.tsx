@@ -12,7 +12,7 @@ const BUILDING: BuildRun = {
 	state: "building",
 	done: 1,
 	total: 3,
-	task: "Prove the contract",
+	task: "Check the contract",
 	activity: "Running the verifier",
 	started: STARTED,
 	pullRequests: ["https://github.com/octo-org/score/pull/12"],

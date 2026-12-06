@@ -1336,26 +1336,26 @@ describe("the plan's draft or ready state", () => {
 		buildLook(value, { ...context, ...change });
 	let draft: PlanStateView = {
 		state: "draft",
-		reason: "Planning is writing the formal files",
+		reason: "Planning is writing the plan files",
 		revision: 4,
 		by: { kind: "planner" },
 		at: "2026-12-01T10:00:00.000Z",
 		seq: 1,
 	};
-	let ready: PlanStateView = { ...draft, state: "ready", reason: "Spec and SPOTs are in" };
+	let ready: PlanStateView = { ...draft, state: "ready", reason: "Spec and tests are in" };
 
 	it("holds Build plan while the plan is a draft, with its reason", () => {
 		expect(look(snapshot({ planState: draft }))).toEqual({
 			kind: "plan",
-			blocked: "The plan is a draft: Planning is writing the formal files",
+			blocked: "The plan is a draft: Planning is writing the plan files",
 		});
 		// The server's blocker in the snapshot reads the same.
 		expect(look(snapshot({
 			planState: draft,
-			blockers: ["The plan is a draft: Planning is writing the formal files"],
+			blockers: ["The plan is a draft: Planning is writing the plan files"],
 		}))).toEqual({
 			kind: "plan",
-			blocked: "The plan is a draft: Planning is writing the formal files",
+			blocked: "The plan is a draft: Planning is writing the plan files",
 		});
 	});
 
@@ -1382,7 +1382,7 @@ describe("the plan's draft or ready state", () => {
 		expect(look(held)).toMatchObject({ blocked: "Waiting on 1 investigation" });
 		held.buildInvestigations = [];
 		expect(look(held)).toMatchObject({
-			blocked: "The plan is a draft: Planning is writing the formal files",
+			blocked: "The plan is a draft: Planning is writing the plan files",
 		});
 	});
 
@@ -1395,7 +1395,7 @@ describe("the plan's draft or ready state", () => {
 		stale.planState = draft;
 		expect(look(stale)).toMatchObject({
 			kind: "stale",
-			blocked: "The plan is a draft: Planning is writing the formal files",
+			blocked: "The plan is a draft: Planning is writing the plan files",
 		});
 	});
 
@@ -1419,13 +1419,13 @@ describe("the plan's draft or ready state", () => {
 	it("waits for the plan to be marked ready instead of spinning on a one-click Build", () => {
 		let held = snapshot({
 			planState: draft,
-			blockers: ["The plan is a draft: Planning is writing the formal files"],
+			blockers: ["The plan is a draft: Planning is writing the plan files"],
 			buildRequested: { by: "u", revision: 4 },
 		});
 		expect(firstBuildStep(held, { stage: "waiting" }, "u")).toEqual({ view: "waiting" });
 		expect(look(held, { state: { stage: "waiting" } })).toEqual({
 			kind: "plan",
-			blocked: "The plan is a draft: Planning is writing the formal files",
+			blocked: "The plan is a draft: Planning is writing the plan files",
 		});
 		// Marked ready: the waiting press starts the build.
 		expect(
