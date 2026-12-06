@@ -1956,7 +1956,7 @@ export class PostgresMachineStore implements MachineStore {
 				}),
 		);
 	}
-	openCopy(machineId: string) {
+	openCopy(machineId: string, tokenHash?: Uint8Array) {
 		return this.run("read a machine's open fork copy", async () => {
 			let [row] = await this.sql<
 				Array<
@@ -1975,6 +1975,15 @@ export class PostgresMachineStore implements MachineStore {
 				LEFT JOIN machines AS signer
 					ON signer.id = snapshot_state.state->'fork'->'record'->>'signerMachineId'
 				WHERE fork_copies.machine_id = ${machineId} AND fork_copies.outcome IS NULL
+				${
+				tokenHash
+					? this.sql`AND EXISTS (
+						SELECT 1 FROM machines AS copier WHERE copier.id = fork_copies.machine_id
+							AND copier.token_hash = ${tokenHash} AND copier.revoked_at IS NULL
+							AND copier.spent_at IS NULL
+					)`
+					: this.sql``
+			}
 			`;
 			let fork = row && parsed(row.state)?.fork;
 			return row && fork
@@ -2033,8 +2042,8 @@ export class PostgresMachineStore implements MachineStore {
 			() =>
 				this.sql.begin(async (transaction): Promise<ForkCopy["outcome"]> => {
 					await this.fence(transaction, lease);
-					let [copy] = await transaction<{ destination: string; live: boolean }[]>`
-					SELECT destination, expires_at > statement_timestamp() AS live FROM fork_copies
+					let [copy] = await transaction<{ destination: string }[]>`
+					SELECT destination FROM fork_copies
 					WHERE id = ${id} AND machine_id = ${machineId} AND outcome IS NULL
 					FOR UPDATE
 				`;
@@ -2048,11 +2057,16 @@ export class PostgresMachineStore implements MachineStore {
 					`;
 						state = found && parsed(found.state);
 						if (!state?.fork || state.head || !head || head.generation !== 1) return undefined;
-						// Past its time by the database's clock, or its saved point's signer revoked meanwhile:
-						// no copy is recorded.
-						if (!copy.live) outcome = "expired";
-						else if (await signerRevoked(transaction, state.fork.record.signerMachineId)) {
+						// Its saved point's signer revoked meanwhile, or past its time by the database's clock
+						// as read now, with the copy's, the fork's and the signer's rows all held: no copy is
+						// recorded.
+						if (await signerRevoked(transaction, state.fork.record.signerMachineId)) {
 							outcome = "failed";
+						} else {
+							let [time] = await transaction<{ live: boolean }[]>`
+							SELECT expires_at > clock_timestamp() AS live FROM fork_copies WHERE id = ${id}
+						`;
+							if (!time?.live) outcome = "expired";
 						}
 					}
 					if (outcome === "recorded" && state?.fork && head) {

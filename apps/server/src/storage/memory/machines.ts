@@ -814,7 +814,9 @@ export class MemoryMachineStore implements MachineStore {
 		});
 		return "leased";
 	}
-	async openCopy(machineId: string) {
+	async openCopy(machineId: string, tokenHash?: Uint8Array) {
+		let machine = this.#machines.get(machineId);
+		if (tokenHash && (!this.holds(machineId, tokenHash) || machine?.spentAt)) return undefined;
 		let found = [...this.#copies.values()].find(copy =>
 			copy.machineId === machineId && !copy.outcome
 		);

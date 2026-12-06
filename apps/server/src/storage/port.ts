@@ -705,9 +705,11 @@ export interface MachineStore {
 	): Promise<"leased" | "busy">;
 	/**
 	 * The copy machine `machineId` holds open, the fork it copies for, the milliseconds it has left by
-	 * storage's clock (none past its time), and whether the saved point's signer is gone or revoked.
+	 * storage's clock (none past its time), and whether the saved point's signer is gone or revoked:
+	 * with `tokenHash`, only while that is still the machine's token and it is unrevoked and unspent,
+	 * all in one read.
 	 */
-	openCopy(machineId: string): Promise<
+	openCopy(machineId: string, tokenHash?: Uint8Array): Promise<
 		| (ForkCopy & {
 			fork: NonNullable<SnapshotState["fork"]>;
 			leftMs: number;

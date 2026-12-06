@@ -7452,14 +7452,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			unavailable.headers.set("retry-after", "30");
 			return unavailable;
 		}
-		// Ended, past its time or its saved point's signer revoked while Azure and Key Vault answered:
-		// nothing is handed out. Storage's time left is counted on this process's monotonic clock from
-		// before it was asked, and nothing is awaited from here to the answer.
+		// The last check, in one read: the copier's token still the one that asked, the copy still open,
+		// its saved point's signer standing, and its time left by storage's clock, counted on this
+		// process's monotonic clock from before it was asked. Nothing is awaited from here to the answer,
+		// so `route` reads nothing more after it either.
 		let asked = performance.now();
-		let still = await auth.storage.machines.openCopy(machine.id);
-		if (still?.id !== open.id) fail("run-unknown", "This copier holds no such copy now.");
-		if (!(still.leftMs > 0)) return await copyEnded(still, "expired");
+		let still = await auth.storage.machines.openCopy(machine.id, machine.tokenHash);
+		if (!still) {
+			await stillAsked(request);
+			fail("run-unknown", "This copier holds no such copy now.");
+		}
+		if (still.id !== open.id) fail("run-unknown", "This copier holds no such copy now.");
 		if (still.signerRevoked) return await copyEnded(still, "failed");
+		let left = still.leftMs - (performance.now() - asked);
+		if (!(left > 0)) return await copyEnded(still, "expired");
+		askedAs.delete(request);
 		let [source, own, baseKey] = opened;
 		let [sourceGrant, storeGrant, baseGrant] = grants;
 		let key = (opened: { version: number; key: Uint8Array }) => ({
@@ -7480,7 +7487,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			expiresAt: open.expiresAt.toISOString(),
 			// What the copy has left by storage's clock, which the copier times its work from: never its
 			// own clock against `expiresAt`.
-			expiresInMs: Math.floor(still.leftMs - (performance.now() - asked)),
+			expiresInMs: Math.floor(left),
 			source: {
 				...sourceGrant,
 				chain: open.fork.chain,
