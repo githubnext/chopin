@@ -1808,9 +1808,11 @@ export interface StorageAdapter {
 	health(): Promise<void>;
 	close(): Promise<void>;
 	/**
-	 * Closes at once the connections calls are made on, failing what is under way on them, and
-	 * makes later calls on new ones, as for connections that stay stuck while the database answers
-	 * others. The writer lease's own connection is kept. Storage kept in one process has none.
+	 * The same storage, its calls made on a small pool of connections of their own, with what
+	 * reopens them (`recycle`): it closes them at once, failing what is under way on them, and makes
+	 * later calls on new ones, as for connections that stay stuck while the database answers others.
+	 * No other caller's connections, the writer lease's included, are touched. Storage kept in one
+	 * process has none.
 	 */
-	recycle?(): Promise<void>;
+	detached?(): { storage: StorageAdapter; recycle(): Promise<void> };
 }

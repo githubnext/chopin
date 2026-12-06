@@ -630,6 +630,9 @@ const FORCE_CLOSE = { timeout: 0.001 };
 
 type LeaseConnection = { sql: SQL; name: string };
 
+/** How many connections a storage of its own (`detached`) opens at most. */
+const DETACHED_CONNECTIONS = 4;
+
 /**
  * A pool whose connections can be replaced while what holds it keeps the same `sql`: each call goes
  * to the pool open as it is made. `recycle` opens a new pool for calls made from then on, and
@@ -681,9 +684,10 @@ export class PostgresStorage implements StorageAdapter {
 	// Renewal has its own connection so a busy pool cannot delay it past the lease.
 	#renewal: LeaseConnection;
 
-	constructor(url: string) {
+	constructor(url: string, options: { connections?: number } = {}) {
 		this.#url = url;
-		let pool = recyclable(() => new SQL(url, { connectionTimeout: 10, idleTimeout: 30, max: 10 }));
+		let max = options.connections ?? 10;
+		let pool = recyclable(() => new SQL(url, { connectionTimeout: 10, idleTimeout: 30, max }));
 		this.#sql = pool.sql;
 		this.#pool = pool;
 		this.#renewal = leaseConnection(url);
@@ -1466,8 +1470,9 @@ export class PostgresStorage implements StorageAdapter {
 		await Promise.all([this.#sql.close({ timeout: 5 }), this.#renewal.sql.close({ timeout: 5 })]);
 	}
 
-	recycle(): Promise<void> {
-		return this.#pool.recycle();
+	detached(): { storage: PostgresStorage; recycle(): Promise<void> } {
+		let storage = new PostgresStorage(this.#url, { connections: DETACHED_CONNECTIONS });
+		return { storage, recycle: () => storage.#pool.recycle() };
 	}
 
 	async #run<T>(action: string, execute: () => Promise<T>): Promise<T> {
