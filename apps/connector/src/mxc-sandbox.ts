@@ -488,6 +488,15 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 			let allowed = allowedEntry(entry);
 			if (allowed && !hosts.includes(allowed)) hosts.push(allowed);
 		},
+		allowLaunchPort(port) {
+			let entry = allowedEntry(`127.0.0.1:${port}`);
+			if (!entry || hosts.includes(entry)) return () => {};
+			hosts.push(entry);
+			return () => {
+				let at = hosts.indexOf(entry);
+				if (at !== -1) hosts.splice(at, 1);
+			};
+		},
 		close: async () => {
 			await proxy.close();
 			await aiRelay.close();
