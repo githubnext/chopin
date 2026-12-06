@@ -1,5 +1,13 @@
 import type { Investigation } from "@chopin/experiment/records";
 import type { InitialChannel, Lease } from "./model";
+import { z } from "zod";
+
+export const investigationClaimSchema = z.object({
+	machineId: z.string().uuid(),
+	tokenHash: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict();
+export type InvestigationClaim = z.infer<typeof investigationClaimSchema>;
+export type StoredInvestigation = Investigation & { claim?: InvestigationClaim };
 
 /** The child document a completed investigation is published as. */
 export type InvestigationChildInput = {
@@ -9,13 +17,18 @@ export type InvestigationChildInput = {
 };
 
 export interface ExperimentStore {
-	get(id: string): Promise<Investigation | undefined>;
-	list(documentId: string): Promise<Investigation[]>;
-	active(): Promise<Investigation[]>;
+	get(id: string): Promise<StoredInvestigation | undefined>;
+	list(documentId: string): Promise<StoredInvestigation[]>;
+	active(): Promise<StoredInvestigation[]>;
 	/** The investigation a child document was published from. */
-	published(childId: string): Promise<Investigation | undefined>;
-	/** Revision-checked, writer-fenced replacement. False means the revision changed. */
-	save(value: Investigation, expected: number | undefined, lease: Lease): Promise<boolean>;
+	published(childId: string): Promise<StoredInvestigation | undefined>;
+	/** Revision-checked, writer-fenced replacement. An assigned machine must still hold its runner. */
+	save(
+		value: StoredInvestigation,
+		expected: number | undefined,
+		lease: Lease,
+		assigned?: InvestigationClaim,
+	): Promise<boolean>;
 	/**
 	 * Save a completed investigation and create its child document in one fenced commit. A record
 	 * that already links a child is returned unchanged; false means the revision changed. A spike

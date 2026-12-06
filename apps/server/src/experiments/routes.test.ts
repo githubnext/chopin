@@ -2755,6 +2755,88 @@ test("a pool machine runs work in any repository the App is installed on, from i
 	});
 });
 
+async function startedInvestigation() {
+	let app = fakeApp(new Set(["alice", "bob"])).app;
+	let original = await setup(undefined, { app });
+	let machine = await original.pairPool();
+	let id = crypto.randomUUID();
+	let path = `/api/documents/${original.documentId}/experiments`;
+	await original.request(path, { id, brief: "Measure" }, original.alice.cookie);
+	await original.request(`${path}/${id}/run`, {}, original.alice.cookie);
+	expect(text(await original.tool(machine.token, "wait_for_experiment", {}))).toEqual({ id });
+	let claim = text(await original.tool(machine.token, "claim_experiment", { id }));
+	expect(claim.generation).toBe(1);
+	return { app, original, machine, id, path, claim };
+}
+
+test("the current pool machine's report resumes that investigation after a server restart", async () => {
+	let { app, original, machine, id, path, claim } = await startedInvestigation();
+	expect(await original.storage.leases.release(original.lease)).toBe(true);
+	let next = await setup({ storage: original.storage, lease: undefined }, { app });
+	await next.runtime.restoreInvestigations();
+	let { token, connection } = await (await next.openPool(machine.machineToken)).json();
+	let active = await next.storage.experiments.get(id);
+	expect(active).toMatchObject({
+		state: "running",
+		connectionId: machine.connection.id,
+		generation: 1,
+	});
+	let publicRow = await (await next.request(`${path}/${id}`, undefined, next.alice.cookie)).json();
+	expect(publicRow.claim).toBeUndefined();
+	let another = await next.pairPool("another-pool-machine");
+	let report = { id, generation: 1 };
+	expect(error(await next.tool(another.token, "renew_experiment", report))).toStartWith(
+		"connection-forbidden",
+	);
+	expect(error(await next.tool(token, "renew_experiment", { id, generation: 2 }))).toStartWith(
+		"connection-forbidden",
+	);
+	expect(await next.storage.experiments.get(id)).toEqual(active);
+	expect(text(await next.tool(token, "renew_experiment", report))).toMatchObject({
+		accepted: true,
+		state: "running",
+	});
+	expect(await next.storage.experiments.get(id)).toMatchObject({
+		connectionId: connection.id,
+		generation: 1,
+	});
+	expect(
+		error(await next.tool(claim.runToken, "submit_investigation_result", { result: performance })),
+	).toBe("");
+	expect(text(await next.tool(token, "complete_experiment", report))).toMatchObject({
+		accepted: true,
+		state: "completed",
+	});
+});
+
+test("a departing server cannot move an investigation after another writer takes the lease", async () => {
+	let { original, machine, id } = await startedInvestigation();
+	let { token } = await (await original.openPool(machine.machineToken)).json();
+	let before = await original.storage.experiments.get(id);
+	expect(await original.storage.leases.release(original.lease)).toBe(true);
+	expect(await original.storage.leases.acquire("writer", "next", 60_000)).toBeDefined();
+	expect(error(await original.tool(token, "renew_experiment", { id, generation: 1 }))).not.toBe("");
+	expect(await original.storage.experiments.get(id)).toEqual(before);
+});
+
+test("a pool investigation that doesn't report within the recovery window is interrupted, not reassigned", async () => {
+	let { app, original, machine, id } = await startedInvestigation();
+	expect(await original.storage.leases.release(original.lease)).toBe(true);
+	let next = await setup({ storage: original.storage, lease: undefined }, { app });
+	await next.runtime.restoreInvestigations();
+	let { token } = await (await next.openPool(machine.machineToken)).json();
+	next.clock.offset += 2 * 60_000;
+	await next.runtime.sweep();
+	expect(error(await next.tool(token, "renew_experiment", { id, generation: 1 }))).toStartWith(
+		"connection-forbidden",
+	);
+	expect(await next.storage.experiments.get(id)).toMatchObject({
+		state: "interrupted",
+		connectionId: machine.connection.id,
+		generation: 1,
+	});
+});
+
 test("a failure report retried after its answer was lost lands once, and another is still refused", async () => {
 	let { alice, documentId, request, tool, pairPool } = await setup(undefined, {
 		app: fakeApp(new Set(["alice", "bob"])).app,

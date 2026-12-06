@@ -1,23 +1,31 @@
 import { investigationSchema } from "@chopin/experiment/records";
 import type { Investigation } from "@chopin/experiment/records";
 import { deterministicChannelId } from "../../channels/id";
-import type { ExperimentStore, InvestigationChildInput } from "../experiments";
+import {
+	type ExperimentStore,
+	type InvestigationChildInput,
+	type InvestigationClaim,
+	investigationClaimSchema,
+	type StoredInvestigation,
+} from "../experiments";
 import type { ChannelRecord, CreateChannel, Lease } from "../model";
 import { conflict, missing } from "../errors";
 import { restoredInvestigation } from "../../experiments/reasons";
 
 /** A saved record as the store reads it back, as Postgres's does (`restoredInvestigation`). */
-function restored(value: Investigation): Investigation {
-	return restoredInvestigation(structuredClone(value));
+function restored(value: StoredInvestigation): StoredInvestigation {
+	let { claim, ...record } = structuredClone(value);
+	return { ...restoredInvestigation(record), ...(claim ? { claim } : {}) };
 }
 
 export class MemoryExperimentStore implements ExperimentStore {
-	#records = new Map<string, Investigation>();
+	#records = new Map<string, StoredInvestigation>();
 	constructor(
 		private options: {
 			exists: (id: string) => boolean;
 			active: (id: string) => boolean;
 			fence: (lease: Lease) => void;
+			runnerHolds: (documentId: string, claim: InvestigationClaim) => boolean;
 			channel: (id: string) => ChannelRecord | undefined;
 			createChannel: (input: CreateChannel) => ChannelRecord;
 		},
@@ -50,8 +58,14 @@ export class MemoryExperimentStore implements ExperimentStore {
 		)
 			.map(restored);
 	}
-	async save(value: Investigation, expected: number | undefined, lease: Lease) {
+	async save(
+		value: StoredInvestigation,
+		expected: number | undefined,
+		lease: Lease,
+		assigned?: InvestigationClaim,
+	) {
 		this.options.fence(lease);
+		if (assigned && !this.options.runnerHolds(value.documentId, assigned)) return false;
 		if (!this.options.exists(value.documentId)) throw missing("experiment document not found");
 		if (
 			!this.options.active(value.documentId)
@@ -63,7 +77,11 @@ export class MemoryExperimentStore implements ExperimentStore {
 			value.revision !== (expected === undefined ? 0 : expected + 1)
 			|| previous && previous.documentId !== value.documentId
 		) throw conflict("invalid experiment revision");
-		this.#records.set(value.id, structuredClone(investigationSchema.parse(value)));
+		let { claim, ...record } = value;
+		this.#records.set(value.id, {
+			...structuredClone(investigationSchema.parse(record)),
+			...(claim ? { claim: investigationClaimSchema.parse(claim) } : {}),
+		});
 		return true;
 	}
 	async publish(

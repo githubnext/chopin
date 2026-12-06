@@ -201,6 +201,8 @@ export class MemoryStorage implements StorageAdapter {
 		exists: id => this.#channels.has(id),
 		active: id => !this.#channels.get(id)?.archivedAt,
 		fence: lease => this.#assertLease(lease),
+		runnerHolds: (documentId, claim) =>
+			this.#machines.runnerHolds(claim.machineId, documentId, claim.tokenHash),
 		channel: id => this.#channels.get(id),
 		createChannel: input =>
 			this.#createChannel({

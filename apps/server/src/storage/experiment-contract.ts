@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { performance } from "@chopin/experiment/fixtures";
 import { Experiments } from "../experiments/service";
+import { runnerKey } from "../experiments/runner-key";
 import { contractId, openedStorage, testLease, userAndChannel } from "./contract-support";
 import type { StorageFactory } from "./contract-support";
 
@@ -24,6 +25,74 @@ export function experimentContract(name: string, factory: StorageFactory) {
 				await expect(
 					storage.experiments.save({ ...next, revision: 2 }, 1, { ...lease, owner: "wrong" }),
 				).rejects.toThrow();
+			} finally {
+				await storage.close();
+			}
+		});
+		test("moving an investigation requires the current token of its document's pool runner", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, userId, lease } = await userAndChannel(storage);
+				let now = new Date();
+				let id = crypto.randomUUID();
+				let tokenHash = new Uint8Array(32).fill(1);
+				let pendingHash = new Uint8Array(32).fill(2);
+				await storage.machines.create({
+					id,
+					owner: { kind: "pool" },
+					label: "Pool",
+					repositories: [],
+					autoRun: false,
+					tokenHash,
+					createdAt: now,
+					lastSeenAt: now,
+				});
+				await storage.machines.lease(lease, id, {
+					key: runnerKey(channelId, userId),
+					document: channelId,
+					userId,
+				}, now);
+				let claimed = { machineId: id, tokenHash: Buffer.from(tokenHash).toString("hex") };
+				let service = new Experiments(storage.experiments, () => lease);
+				let draft = await service.create(channelId, userId, "Measure startup");
+				expect(
+					await storage.experiments.save(
+						{
+							...draft,
+							state: "queued",
+							connectionId: "initial",
+							revision: 1,
+						},
+						draft.revision,
+						lease,
+					),
+				).toBe(true);
+				let running = await service.claim(draft.id, "initial", claimed);
+				expect(running.claim).toEqual(claimed);
+				let moved = await service.reconnect(
+					draft.id,
+					"replacement",
+					running.generation,
+					claimed,
+					() => true,
+				);
+				expect(moved.connectionId).toBe("replacement");
+				expect(
+					await storage.machines.issueToken(id, { tokenHash }, {
+						hash: pendingHash,
+						issuedAt: now,
+					}),
+				).toBe(true);
+				expect(
+					await storage.machines.replaceToken(id, {
+						tokenHash,
+						pendingHash,
+						issuedAfter: new Date(now.getTime() - 1),
+					}),
+				).toBe(true);
+				await expect(service.reconnect(draft.id, "late", running.generation, claimed, () => true))
+					.rejects.toThrow("revision-conflict");
+				expect(await storage.experiments.get(draft.id)).toEqual(moved);
 			} finally {
 				await storage.close();
 			}

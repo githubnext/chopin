@@ -681,10 +681,13 @@ export class Connections {
 		let key = `${connectionId}:${id}:${generation}:${kind ?? "experiment"}`;
 		let existing = this.#runTokens.get(key);
 		if (existing) return existing;
-		// A build's credential can be checked again after a restart; an investigation's cannot.
-		let token = kind && this.#runKey
+		let token = !this.#runKey
+			? randomBytes(32).toString("base64url")
+			: kind
 			? this.#durableToken({ id, documentId, kind })
-			: randomBytes(32).toString("base64url");
+			: this.#sign(JSON.stringify(["investigation", documentId, id, generation])).toString(
+				"base64url",
+			);
 		this.#runTokens.set(key, token);
 		this.#tokens.set(fingerprint(token), {
 			connectionId,

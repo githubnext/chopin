@@ -1,5 +1,5 @@
 import { AgentApp, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
-import { writeFile } from "node:fs/promises";
+import { access, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -175,7 +175,18 @@ let app = new AgentApp()
 			let bridge = new Client({ name: "fake-investigator", version: "1" });
 			await connectBridge(bridge);
 			try {
-				await bridge.callTool({ name: "read_investigation", arguments: {} });
+				let request = await bridge.callTool({ name: "read_investigation", arguments: {} });
+				if (request.isError) throw new Error("Could not read investigation");
+				if (process.env.CHOPIN_TEST_PAUSED && process.env.CHOPIN_TEST_RESUME) {
+					await writeFile(process.env.CHOPIN_TEST_PAUSED, "");
+					while (
+						!cancelled && !await access(process.env.CHOPIN_TEST_RESUME).then(
+							() => true,
+							() => false,
+						)
+					) await new Promise(resolve => setTimeout(resolve, 50));
+					if (cancelled) return { stopReason: "cancelled" as const };
+				}
 				if (process.argv.includes("--stdio-images")) {
 					await writeFile(join(cwd, "shot.png"), Buffer.from("89504e470d0a1a0a", "hex"));
 					let uploaded = await bridge.callTool({

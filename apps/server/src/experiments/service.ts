@@ -10,7 +10,11 @@ import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import type { Investigation, InvestigationState, Spike } from "@chopin/experiment/records";
 import type { RunInput } from "@chopin/experiment";
 import { applySelection, selectionPatchSchema } from "@chopin/experiment/selection";
-import type { ExperimentStore } from "../storage/experiments";
+import type {
+	ExperimentStore,
+	InvestigationClaim,
+	StoredInvestigation,
+} from "../storage/experiments";
 import type { Lease } from "../storage/model";
 import { z } from "zod";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
@@ -97,7 +101,11 @@ export class Experiments {
 			else value.buildBlocker = reason;
 		});
 	}
-	async mutate(id: string, action: (value: Investigation) => void) {
+	async mutate(
+		id: string,
+		action: (value: StoredInvestigation) => void,
+		assigned?: InvestigationClaim,
+	) {
 		for (let attempt = 0; attempt < 5; attempt++) {
 			let current = await this.store.get(id);
 			if (!current) fail("not-found");
@@ -106,7 +114,7 @@ export class Experiments {
 			if (canonical(value) === canonical(current)) return current;
 			value.revision++;
 			value.updatedAt = this.now();
-			if (await this.store.save(value, current.revision, this.lease())) {
+			if (await this.store.save(value, current.revision, this.lease(), assigned)) {
 				this.#saved(current, value);
 				return value;
 			}
@@ -130,7 +138,7 @@ export class Experiments {
 			value.state = "queued";
 		});
 	}
-	claim(id: string, connectionId: string) {
+	claim(id: string, connectionId: string, assigned?: InvestigationClaim) {
 		return this.mutate(id, value => {
 			if (value.connectionId !== connectionId) fail("connection-forbidden");
 			if (value.state === "running" && value.expiresAt > this.now()) return;
@@ -138,8 +146,26 @@ export class Experiments {
 			value.generation++;
 			value.expiresAt = this.now() + CLAIM_MS;
 			value.state = "running";
+			if (assigned) value.claim = assigned;
 			if (value.spike) value.spike.startedAt = this.now();
-		});
+		}, assigned);
+	}
+	reconnect(
+		id: string,
+		connectionId: string,
+		generation: number,
+		assigned: InvestigationClaim,
+		mayReconnect: (value: StoredInvestigation) => boolean,
+	) {
+		return this.mutate(id, value => {
+			if (
+				value.generation !== generation || value.claim?.machineId !== assigned.machineId
+				|| value.claim.tokenHash !== assigned.tokenHash || !mayReconnect(value)
+			) fail("connection-forbidden");
+			if (value.connectionId === connectionId) return;
+			value.connectionId = connectionId;
+			value.expiresAt = this.now() + CLAIM_MS;
+		}, assigned);
 	}
 	assertClaim(value: Investigation, connectionId: string, generation: number) {
 		if (
@@ -186,6 +212,7 @@ export class Experiments {
 			value.views = Object.fromEntries(result.views.map(view => [view.key, initialState(view)]));
 			value.state = "completed";
 			value.expiresAt = 0;
+			delete value.claim;
 			value.revision++;
 			value.updatedAt = this.now();
 			// A spike lands only as its inline callout; it never becomes a child document.
@@ -222,6 +249,7 @@ export class Experiments {
 			value.state = state;
 			value.progress = progress.slice(0, 2000);
 			value.expiresAt = 0;
+			delete value.claim;
 			delete value.candidate;
 		});
 	}
@@ -243,6 +271,7 @@ export class Experiments {
 			value.state = "failed";
 			value.progress = progress;
 			value.expiresAt = 0;
+			delete value.claim;
 			delete value.candidate;
 			failed = true;
 		});
@@ -260,17 +289,21 @@ export class Experiments {
 			delete value.candidate;
 		});
 	}
-	async recover(all = false) {
+	async recover(all = false, keeps: (value: StoredInvestigation) => boolean = () => false) {
+		let interrupted = (value: StoredInvestigation) =>
+			(value.state === "queued" && value.connectionId !== POOL_CHOICE && all
+				|| ["running", "publishing"].includes(value.state)
+					&& (all || value.expiresAt <= this.now())) && !keeps(value);
 		for (let value of await this.store.active()) {
-			// One waiting in the pool's line waits on: the sweep puts it back in the line it kept.
-			if (value.state === "queued" && value.connectionId === POOL_CHOICE) continue;
-			if (all || value.state !== "queued" && value.expiresAt <= this.now()) {
-				await this.stop(
-					value.id,
-					"interrupted",
-					"Connection interrupted. Authorize a new attempt to retry.",
-				);
-			}
+			if (!interrupted(value)) continue;
+			await this.mutate(value.id, current => {
+				if (!interrupted(current)) return;
+				current.state = "interrupted";
+				current.progress = "Connection interrupted. Authorize a new attempt to retry.";
+				current.expiresAt = 0;
+				delete current.claim;
+				delete current.candidate;
+			});
 		}
 	}
 	select(id: string, actor: string, viewKey: string, raw: unknown) {

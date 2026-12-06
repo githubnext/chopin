@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { capabilities, ExperimentError, limits, sourceSchema } from "@chopin/experiment";
-import { publicInvestigation } from "@chopin/experiment/records";
+import { publicInvestigation as publicRecord } from "@chopin/experiment/records";
 import type { Investigation, InvestigationProvenance } from "@chopin/experiment/records";
 import type { HostedAuth } from "../auth/routes";
 import { AdmissionDenied } from "../auth/admission";
@@ -141,6 +141,7 @@ import {
 	owed,
 	owes,
 	plannerUnsaved,
+	POOL_RUNNER_RECOVERY_MS,
 	POOL_RUNNER_RELEASE_MS,
 	restore,
 	runnerCloseWhy,
@@ -194,6 +195,7 @@ import { PoolImageProofRequired, PoolVmMappingMissing, StorageError } from "../s
 import type { MachineStores } from "../machine-store/service";
 import type { RepositoryLaunch, RepositoryStores } from "../machine-store/repositories";
 import { Experiments, fail } from "./service";
+import type { StoredInvestigation } from "../storage/experiments";
 import { datasetCsv } from "./export";
 import { investigationSummary } from "./document";
 import { ARCHIVED, implementationSchemas } from "../tasks/connector";
@@ -286,6 +288,10 @@ export const POOL_SCALER_PREFIX = "chopin_sc_";
 
 function sha256(value: string): Uint8Array {
 	return new Uint8Array(createHash("sha256").update(value).digest());
+}
+
+function publicInvestigation({ claim: _claim, ...value }: StoredInvestigation) {
+	return publicRecord(value);
 }
 
 /** Whom an investigation runs for: whoever pressed Run, else whoever asked for it. */
@@ -1618,7 +1624,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		auth.storage.experiments,
 		options.lease,
 		changed,
-		undefined,
+		() => auth.clock().getTime(),
 		id => endedRuns.ended(id),
 	);
 	/** Image hashes each spike run uploaded; a run may only cite its own screenshots. */
@@ -2954,6 +2960,43 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	let poolRecovery: Promise<void> | undefined;
 	/** When this process started: what an earlier one left is what was issued before it. */
 	let started = auth.clock().getTime();
+	function resumingInvestigation(value: StoredInvestigation) {
+		return !!value.claim && !!value.connectionId && !connections.known(value.connectionId)
+			&& (value.state === "running" || value.state === "publishing")
+			&& auth.clock().getTime() < Math.min(value.expiresAt, started) + POOL_RUNNER_RECOVERY_MS;
+	}
+	function mayReconnectInvestigation(value: StoredInvestigation) {
+		return resumingInvestigation(value) || !!value.connectionId
+				&& connections.known(value.connectionId)
+				&& (value.state === "running" || value.state === "publishing")
+				&& value.expiresAt > auth.clock().getTime();
+	}
+	async function restoreInvestigations() {
+		await readPoolRunners();
+		let held = new Set<string>();
+		for (let value of await service.store.active()) {
+			if (!resumingInvestigation(value) || !value.claim) continue;
+			let machine = await auth.storage.machines.get(value.claim.machineId);
+			if (
+				!machine || !sameToken(machine, Buffer.from(value.claim.tokenHash, "hex"))
+				|| !await machineMay(machine, "mcp-token", value.documentId, requesterOf(value))
+			) continue;
+			let channel = await auth.storage.channels.get(value.documentId);
+			if (!channel || channel.archivedAt) continue;
+			poolQueue.adopt({
+				id: value.id,
+				kind: "run",
+				alone: true,
+				documentId: value.documentId,
+				userId: requesterOf(value),
+				repositoryId: channel.repositoryId,
+				at: value.createdAt,
+				needs: channel.needs ?? [],
+			}, machine.id);
+			held.add(value.id);
+		}
+		await service.recover(true, value => held.has(value.id) && resumingInvestigation(value));
+	}
 	function recoverPool() {
 		poolRecovery ??= (async () => {
 			let now = auth.clock();
@@ -4004,7 +4047,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				kind: investigation.spike ? "spike" : "investigation",
 				repository,
 				starter: investigation.input?.authorizer ?? investigation.requester,
-				...(held ? { machineId: held.machineId } : {}),
+				...(investigation.claim
+					? { machineId: investigation.claim.machineId }
+					: held
+					? { machineId: held.machineId }
+					: {}),
 				documentId: investigation.documentId,
 			};
 		}
@@ -6431,13 +6478,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		).sort((a, b) => a.createdAt - b.createdAt);
 	}
 	/**
-	 * The experiments in `states` on any live connection of a connection's machine: one still bound
-	 * to the connection its connector registered before runs on the same machine.
+	 * The work in `states` on this machine, including a running investigation whose connector is
+	 * still taking its claim back after a restart.
 	 */
 	async function machineWork(connection: Connection, states: string[]) {
 		let live = new Set(connections.machine(connection.machineId).map(value => value.id));
 		return (await service.store.active()).filter(item =>
-			item.connectionId !== undefined && live.has(item.connectionId) && states.includes(item.state)
+			states.includes(item.state) && (item.claim
+				? item.claim.machineId === connection.machineId
+				: item.connectionId !== undefined && live.has(item.connectionId))
 		);
 	}
 	route(
@@ -6783,7 +6832,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						);
 						fail("invalid-state");
 					}
-					let claimed = await service.claim(id, connection.id);
+					let assigned = connection.tokenHash && poolQueue.machineOf(id) === connection.machineId
+						? {
+							machineId: connection.machineId,
+							tokenHash: Buffer.from(connection.tokenHash).toString("hex"),
+						}
+						: undefined;
+					let claimed = await service.claim(id, connection.id, assigned);
 					return {
 						input: claimed.input,
 						generation: claimed.generation,
@@ -6807,6 +6862,31 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				let generation = grant.run?.generation
 					?? z.number().int().positive().parse(args.generation);
 				let current = await service.store.get(id);
+				if (
+					current?.claim && current.connectionId !== connection.id && !grant.run
+					&& ["renew_experiment", "complete_experiment", "fail_experiment"].includes(name)
+				) {
+					current = await connections.admitting(connection.machineId, async () => {
+						let value = await service.store.get(id);
+						if (value?.connectionId === connection.id) return value;
+						if (
+							value?.claim?.machineId !== connection.machineId || !connection.tokenHash
+							|| connections.newest(connection.machineId)?.id !== connection.id
+							|| !await machineMay(
+								connection.machineId,
+								"mcp-token",
+								value.documentId,
+								requesterOf(value),
+							)
+						) fail("connection-forbidden");
+						let resumed = await service.reconnect(id, connection.id, generation, {
+							machineId: connection.machineId,
+							tokenHash: Buffer.from(connection.tokenHash).toString("hex"),
+						}, mayReconnectInvestigation);
+						connections.runToken(connection.id, resumed.documentId, id, generation);
+						return resumed;
+					});
+				}
 				if (
 					!current || current.connectionId !== connection.id
 					|| grant.run && current.documentId !== grant.run.documentId
@@ -6985,7 +7065,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			console.error("chopin: could not stop an unused document's Planner -", error)
 		);
 		// Automatic work (rebuilds, prototypes) resumes once the stored choices can be read.
-		await service.recover();
+		await service.recover(false, resumingInvestigation);
 		await readPoolPaired();
 		await readPoolRunners();
 		logUnplaceable();
@@ -7031,13 +7111,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (value.state === "queued" && given !== undefined && mayWait(given)) continue;
 			if (
 				value.connectionId && value.connectionId !== POOL_CHOICE
-				&& !connections.get(value.connectionId)
+				&& !connections.get(value.connectionId) && !resumingInvestigation(value)
 			) {
 				await service.stop(
 					value.id,
 					"interrupted",
 					"Workspace connection expired. Propose a new attempt to retry.",
-				);
+					item => {
+						if (item.connectionId !== value.connectionId) fail("stale-claim");
+					},
+				).catch(error => {
+					if (!(error instanceof ExperimentError) || error.code !== "stale-claim") throw error;
+				});
 			}
 		}
 	}
@@ -7109,6 +7194,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		body,
 		json,
 		sweep,
+		restoreInvestigations,
 		takers,
 		mayTake,
 		plannerChanged,
