@@ -18,7 +18,6 @@ import {
 	CONNECTOR_VERSION_HEADER,
 } from "../../packages/protocol/connector";
 import { CONNECTOR_PROTOCOL } from "../../apps/connector/src/version";
-import { PLANNER_CREDENTIAL_MS } from "../../apps/server/src/harness/remote/machine-planners";
 import { finishTurn, resumeAfterRestart } from "../../apps/server/src/testing/agent-link";
 import { RELEASE } from "../../e2e/release";
 import { Calls } from "./session";
@@ -39,11 +38,13 @@ const POOL_MACHINE = {
 
 export type Machine = {
 	credential(document: string): Promise<string | undefined>;
+	/** A credential for `document` with when it ends, asked as `credential` is. */
+	issueCredential(document: string): Promise<IssuedCredential | undefined>;
 	/**
-	 * A credential renewed for a backend that runs: asked as `credential` is, but tallied in
+	 * A credential renewed for a backend that runs: asked as `issueCredential` is, but tallied in
 	 * `renewals` instead of the run's calls, as one not answered during a hand-over is asked again.
 	 */
-	renewCredential(document: string): Promise<string | undefined>;
+	renewCredential(document: string): Promise<IssuedCredential | undefined>;
 	reconnect(): Promise<void>;
 	poll(planners: string[]): Promise<{ kind?: string; planners?: Array<{ id: string }> }>;
 	disconnect(): Promise<unknown>;
@@ -52,51 +53,63 @@ export type Machine = {
 /** How a backend's Planner credential was kept: renewals answered, asked again, and run out first. */
 export type CredentialReport = { renewed: number; retried: number; lapses: number };
 
+/** A Planner credential as Chopin issues it: the token, and when it stops opening links (epoch ms). */
+export type IssuedCredential = { token: string; expiresAt: number };
+
 /**
- * A backend's Planner credential, renewed (`issue`) 5 minutes before each would end, as the
- * connector renews the one it writes for a Planner (`CHOPIN_PLANNER_TOKEN_FILE`): a credential
- * opens links for `PLANNER_CREDENTIAL_MS` only, and a backend resumes after a restart however long
- * it has run. A renewal that isn't answered, as one asked during a hand-over, keeps the one it has
- * and is asked again soon; it counts as `retried`, and only a credential that runs out before a
- * renewal is answered counts as a lapse.
+ * A backend's Planner credential, renewed (`issue`) 5 minutes before the one it holds ends, by the
+ * `expiresAt` Chopin issued it with, as the connector renews the one it writes for a Planner
+ * (`CHOPIN_PLANNER_TOKEN_FILE`): a credential opens links for 15 minutes only, and a backend
+ * resumes after a restart however long it has run. A renewal that isn't answered, as one asked
+ * during a hand-over, keeps the one it has and is asked again soon; it counts as `retried`. A
+ * credential still in use once it has ended counts as a lapse, once, whether that is seen when it
+ * is read, when its report is, or when a renewal answered late replaces it.
  */
 export function renewedCredential(
-	issue: () => Promise<string | undefined>,
-	first: string,
-	options: { everyMs?: number; retryMs?: number; lifeMs?: number } = {},
+	issue: () => Promise<IssuedCredential | undefined>,
+	first: IssuedCredential,
+	options: { renewBeforeMs?: number; retryMs?: number; floorMs?: number; now?: () => number } = {},
 ): { current(): string; report(): CredentialReport; stop(): void } {
-	let {
-		lifeMs = PLANNER_CREDENTIAL_MS,
-		everyMs = lifeMs - 5 * 60_000,
-		retryMs = 30_000,
-	} = options;
-	let current = first;
-	let issuedAt = performance.now();
+	let { renewBeforeMs = 5 * 60_000, retryMs = 30_000, floorMs = 60_000, now = Date.now } = options;
+	let held = first;
 	let lapsed = false;
 	let report: CredentialReport = { renewed: 0, retried: 0, lapses: 0 };
+	let check = () => {
+		if (!lapsed && now() >= held.expiresAt) {
+			lapsed = true;
+			report.lapses++;
+		}
+	};
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let stopped = false;
+	// Never sooner than `floorMs`, so a clock far ahead of Chopin's doesn't ask again and again.
+	let schedule = (ms: number) => {
+		timer = setTimeout(renew, Math.max(floorMs, ms));
+	};
 	let renew = async () => {
 		let renewed = await issue().catch(() => undefined);
 		if (stopped) return;
+		check();
 		if (renewed) {
-			current = renewed;
-			issuedAt = performance.now();
+			held = renewed;
 			lapsed = false;
 			report.renewed++;
+			schedule(held.expiresAt - renewBeforeMs - now());
 		} else {
 			report.retried++;
-			if (!lapsed && performance.now() - issuedAt >= lifeMs) {
-				lapsed = true;
-				report.lapses++;
-			}
+			schedule(retryMs);
 		}
-		timer = setTimeout(renew, renewed ? everyMs : retryMs);
 	};
-	timer = setTimeout(renew, everyMs);
+	schedule(held.expiresAt - renewBeforeMs - now());
 	return {
-		current: () => current,
-		report: () => ({ ...report }),
+		current() {
+			check();
+			return held.token;
+		},
+		report() {
+			check();
+			return { ...report };
+		},
 		stop() {
 			stopped = true;
 			clearTimeout(timer);
@@ -160,27 +173,24 @@ export async function pairMachine(
 		token = ((await opened.json()) as { token: string }).token;
 	};
 	await open();
+	let issueCredential = async (document: string, tally: Calls = calls) => {
+		let issued = await post(
+			tally === calls ? "planner credential" : "planner credential renewal",
+			"/api/connector/planner",
+			{ document },
+			{ authorization: `Bearer ${paired.token}` },
+			[],
+			tally,
+		);
+		if (!issued?.ok) return undefined;
+		let { token, expiresAt } = (await issued.json()) as { token: string; expiresAt: number };
+		return { token, expiresAt };
+	};
 	return {
 		reconnect: open,
-		credential: async document => {
-			let issued = await post("planner credential", "/api/connector/planner", { document }, {
-				authorization: `Bearer ${paired.token}`,
-			});
-			if (!issued?.ok) return undefined;
-			return ((await issued.json()) as { token: string }).token;
-		},
-		renewCredential: async document => {
-			let issued = await post(
-				"planner credential renewal",
-				"/api/connector/planner",
-				{ document },
-				{ authorization: `Bearer ${paired.token}` },
-				[],
-				renewals,
-			);
-			if (!issued?.ok) return undefined;
-			return ((await issued.json()) as { token: string }).token;
-		},
+		credential: async document => (await issueCredential(document))?.token,
+		issueCredential,
+		renewCredential: document => issueCredential(document, renewals),
 		// A new process does not know the connection, and says so with a 409 the connector opens it again for.
 		poll: async planners => {
 			let response = await post(

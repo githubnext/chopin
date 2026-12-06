@@ -128,10 +128,10 @@ export async function startPlanners(
 	let connectors: Array<ReturnType<typeof pollPlanners>> = [];
 	for (let [machine, ids] of placed) {
 		for (let id of ids) {
-			let token = await machine.credential(id);
-			if (!token) throw new Error(`no credential for ${id}`);
+			let issued = await machine.issueCredential(id);
+			if (!issued) throw new Error(`no credential for ${id}`);
 			// Renewed while the run lasts, so a hand-over long after the start still finds it current.
-			let credential = renewedCredential(() => machine.renewCredential(id), token);
+			let credential = renewedCredential(() => machine.renewCredential(id), issued);
 			credentials.push(credential);
 			backends.push(await startBackend(env.origin, credential.current, id, { turnMs }));
 		}
