@@ -3213,6 +3213,53 @@ describe("refresh tokens bound to a client's key with DPoP", () => {
 		}
 	});
 
+	it("binds a grant redeemed by a device code to the key its proof came with", async () => {
+		let harness = setup();
+		let device = deviceFlow(harness);
+		let clientId = await device.registerDevice();
+		let started = await device.start(clientId);
+		let { cookie } = await device.signInAt(started.verification_uri_complete);
+		expect(
+			(await device.decide(cookie, await device.lookUp(cookie, started.user_code), "approve"))
+				.status,
+		).toBe(200);
+		let key = await proofKey();
+		let redeemed = await harness.handle(
+			"/oauth/token",
+			form({ grant_type: DEVICE, client_id: clientId, device_code: started.device_code }, {
+				dpop: await proof(key, harness.clock.now),
+			}),
+		);
+		expect(redeemed.status).toBe(200);
+		let tokens = (await redeemed.json()) as { refresh_token: string; token_type: string };
+		expect(tokens.token_type).toBe("Bearer");
+		// The device code's key, not the token alone, refreshes it, and a refusal changes nothing.
+		let bare = await harness.refresh(clientId, tokens.refresh_token);
+		expect(await bare.json()).toMatchObject({ error: "invalid_grant" });
+		let other = await harness.handle(
+			"/oauth/token",
+			form({
+				grant_type: "refresh_token",
+				client_id: clientId,
+				refresh_token: tokens.refresh_token,
+			}, {
+				dpop: await proof(await proofKey(), harness.clock.now),
+			}),
+		);
+		expect(await other.json()).toMatchObject({ error: "invalid_grant" });
+		let bound = await harness.handle(
+			"/oauth/token",
+			form({
+				grant_type: "refresh_token",
+				client_id: clientId,
+				refresh_token: tokens.refresh_token,
+			}, {
+				dpop: await proof(key, harness.clock.now),
+			}),
+		);
+		expect(bound.status).toBe(200);
+	});
+
 	it("binds Ed25519 keys under either algorithm name", async () => {
 		for (let alg of ["Ed25519", "EdDSA"] as const) {
 			let { register, connect, refresh, clock } = setup();
