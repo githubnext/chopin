@@ -224,10 +224,11 @@ const UNSAVED_WORK = new Set(["changed", "untracked", "unpushed", "stash"]);
 /**
  * Whether `path` is shown as a dropped file: a repository-relative path, with no control or format
  * character and no line or paragraph separator (which could make it read as another name), no
- * backtick (which would end its code span), no leading `/`, drive or `..` segment.
+ * backtick (which would end its code span), no leading `/` or `\` (a root, or on Windows a network
+ * share), drive or `..` segment.
  */
 function showablePath(path: string): boolean {
-	return path.length > 0 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}`]/u.test(path) && !path.startsWith("/")
+	return path.length > 0 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}`]/u.test(path) && !/^[\\/]/.test(path)
 		&& !/^[A-Za-z]:/.test(path) && !path.split(/[\\/]/).includes("..");
 }
 
@@ -269,7 +270,9 @@ export function droppedFiles(unsaved: readonly UnsavedThing[] | undefined): stri
 	let why = things.find(thing => thing.path === undefined && !UNSAVED_WORK.has(thing.reason))
 		?.reason;
 	if (!named && why === undefined) return "Files it hadn't saved there were dropped.";
-	let reason = why === undefined ? "" : ` ${UNSAVED_WHY[why] ?? UNSAVED_WHY_GENERIC}`;
+	let reason = why === undefined
+		? ""
+		: ` ${Object.hasOwn(UNSAVED_WHY, why) ? UNSAVED_WHY[why] : UNSAVED_WHY_GENERIC}`;
 	return `Files it hadn't saved there were dropped${named ? `: ${named}` : ""}.${reason}`;
 }
 
