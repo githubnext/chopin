@@ -676,7 +676,13 @@ To rotate the wrapping key:
    - **A Key Vault key:** create a new version of it. Keep the older versions enabled.
    - **A local secret:** set `SNAPSHOT_PREVIOUS_KEY_FILE` to the current secret's file, put a new secret in the file `SNAPSHOT_KEY_FILE` names, and deploy.
 2. Wait for the hourly cleanups to rewrap every key under the new one: each cleanup rewraps up to 500 keys. No data key changes, so no saved file is lost.
-3. Confirm that no key is left under the old one: the query above shows only the new `wrapper_id`, the newest Key Vault key version or the new secret's `local:` ID.
+3. Confirm that no key is left under the old one. Run this query against Chopin's database:
+
+   ```sql
+   SELECT wrapper_id, count(*) FROM snapshot_keys GROUP BY wrapper_id;
+   ```
+
+   It shows exactly one row, carrying the new `wrapper_id`: the newest Key Vault key version, or the new secret's `local:` ID.
 4. Retire the old key:
    - **A Key Vault key:** disable its older versions.
    - **A local secret:** unset `SNAPSHOT_PREVIOUS_KEY_FILE`, deploy, and destroy the old secret.
