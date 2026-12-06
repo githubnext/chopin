@@ -286,6 +286,47 @@ try {
 		New-ItemProperty -LiteralPath $Policy -Name CacheIsPowerProtected -PropertyType DWord -Value 1 -Force | Out-Null
 		"Write cache of $($Disk.InstanceId): on, power-protected"
 	}
+	# A launch account, a member of BUILTIN\Agent Users as the account of each isolation session is, may create nothing
+	# directly in C:\ProgramData, where it could leave something for another launch. A throwaway account in that group
+	# alone signs in and tries to create a folder and a file there; it is deleted however that ends, and a probe that
+	# can't run fails the boot.
+	Add-Type -TypeDefinition @"
+using System; using System.Collections.Generic; using System.ComponentModel; using System.IO; using System.Runtime.InteropServices;
+using System.Security.Principal; using Microsoft.Win32.SafeHandles;
+public static class ChopinLaunchProbe {
+	[DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool LogonUser(string user, string domain, string password, int type, int provider, out IntPtr token);
+	public static string Created(string user, string password, string path) {
+		IntPtr token;
+		if (!LogonUser(user, ".", password, 2, 0, out token)) throw new Win32Exception(Marshal.GetLastWin32Error());
+		using (var handle = new SafeAccessTokenHandle(token)) {
+			return WindowsIdentity.RunImpersonated(handle, () => {
+				var made = new List<string>();
+				try { Directory.CreateDirectory(path); made.Add("a folder"); } catch (UnauthorizedAccessException) { }
+				try { File.Create(path + ".txt").Dispose(); made.Add("a file"); } catch (UnauthorizedAccessException) { }
+				return string.Join(" and ", made);
+			});
+		}
+	}
+}
+"@
+	$Probe = 'chopin-probe-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
+	$Bytes = New-Object byte[] 30
+	[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($Bytes)
+	$Password = [Convert]::ToBase64String($Bytes) + 'Aa1!'
+	$Path = Join-Path $env:ProgramData $Probe
+	try {
+		New-LocalUser -Name $Probe -Password (ConvertTo-SecureString $Password -AsPlainText -Force) -AccountNeverExpires -Description 'Chopin guest image: a check of launch accounts' | Out-Null
+		Add-LocalGroupMember -SID 'S-1-5-32-586' -Member $Probe
+		$Created = [ChopinLaunchProbe]::Created($Probe, $Password, $Path)
+	} finally {
+		$Password = $null
+		Remove-LocalUser -Name $Probe -ErrorAction SilentlyContinue
+		Remove-Item -LiteralPath $Path, "$Path.txt", "C:\Users\$Probe" -Recurse -Force -ErrorAction SilentlyContinue
+	}
+	if (Get-LocalUser -Name $Probe -ErrorAction SilentlyContinue) { throw "The account $Probe, made for the check of C:\ProgramData, couldn't be deleted." }
+	if ($Created) { throw "A launch account (BUILTIN\Agent Users) could create $Created directly in C:\ProgramData: deny that group writing or creating anywhere it could leave something for another launch, before the disk is taken." }
+	Set-Content -LiteralPath (Join-Path $State 'launch-account-probe') -Value 'refused'
+	'A launch account can create nothing directly in C:\ProgramData'
 	& schtasks.exe /Delete /TN 'chopin-guest-first-boot' /F | Out-Null
 	Remove-Item -LiteralPath $Stage1 -Force
 	Set-Content -LiteralPath (Join-Path $State 'finished') -Value (Get-Date -Format o)
