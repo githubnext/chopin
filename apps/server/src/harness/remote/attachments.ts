@@ -243,53 +243,77 @@ export function answerBy(since: number, ms = PLANNER_ANSWER_MS): () => number {
 }
 
 /**
- * Waits for the document's Planner as a Planner request does, never past what `left` allows: `ask`
- * asks for it and says whether a machine is starting it, handed `left` for any wait of its own;
- * then, if one is, waits in what is left for it to attach. Asking reads and writes storage, which
- * may be slow: when what is left runs out first, the request goes on without it (`false`), and the
- * asking finishes on its own (`PlannerAsks` keeps it to one per document meanwhile).
+ * Waits for the document's Planner as a Planner request does, never past what `left` allows, and
+ * says whether it finished within it (`false`: it ran out). `ask` asks for the Planner and says
+ * whether a machine is starting it; it is handed `left` for any wait of its own, and a signal that
+ * aborts at the bound, on which it stops waiting (`undefined`). If a machine is starting it, this
+ * waits in what is left for it to attach. A request whose bound is already spent still asks, and
+ * waits for none of it.
  */
 export async function untilAnswer(
 	attachments: Pick<PlannerAttachments, "attachedWithin">,
 	channelId: string,
-	ask: (left: () => number) => Promise<boolean>,
+	ask: (left: () => number, signal: AbortSignal) => Promise<boolean | undefined>,
 	left: () => number,
 ): Promise<boolean> {
-	let waiting = (async () => {
-		if (!await ask(left)) return true;
-		let ms = left();
-		if (ms > 0) await attachments.attachedWithin(channelId, ms);
-		return true;
-	})();
-	// Its failure is the caller's while it waits, and nobody's once the bound let it go.
-	waiting.catch(() => {});
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	let bound = new Promise<false>(resolve =>
-		timer = setTimeout(() => resolve(false), Math.max(0, left()))
+	let bound = new AbortController();
+	let timer = setTimeout(() => bound.abort(), Math.max(0, left()));
+	let ranOut = new Promise<undefined>(resolve =>
+		bound.signal.addEventListener("abort", () => resolve(undefined), { once: true })
 	);
 	try {
-		return await Promise.race([waiting, bound]);
+		// An ask that stops on the signal settles at the bound itself; one that doesn't is not waited.
+		let starting = await Promise.race([ask(left, bound.signal), ranOut]);
+		if (starting === undefined || left() <= 0) return false;
+		if (!starting) return true;
+		// Not attached by the end of the wait, which is what was left: the request ran out.
+		return await attachments.attachedWithin(channelId, left());
 	} finally {
 		clearTimeout(timer);
 	}
 }
 
 /**
- * One ask of each document's Planner at a time. Asking writes the document's OS and may request a
- * runner, under the pool's locks; one a request was let go of at its bound still runs, and the next
- * request for the document joins it instead of starting another beside it.
+ * Asks of documents' Planners under way, one for each `key` at a time. Asking writes the document's
+ * OS and may request a runner, under the pool's locks; a request that comes while the same ask runs
+ * joins it rather than start another beside it. The key names everything that makes an ask its
+ * own, such as who asked and why (an explicit Retry is not an ordinary send), so joining never drops
+ * one. A request that stops waiting (`signal`) is let go of at once, and holds nothing of the ask.
  */
 export class PlannerAsks {
-	#asking = new Map<string, Promise<boolean>>();
+	#asking = new Map<string, Set<(starting: boolean) => void>>();
 
-	ask(channelId: string, start: () => Promise<boolean>): Promise<boolean> {
-		let current = this.#asking.get(channelId);
-		if (current) return current;
-		let asking = start().finally(() => {
-			if (this.#asking.get(channelId) === asking) this.#asking.delete(channelId);
+	ask(
+		key: string,
+		start: () => Promise<boolean>,
+		signal?: AbortSignal,
+	): Promise<boolean | undefined> {
+		let waiters = this.#asking.get(key);
+		if (!waiters) {
+			let started = new Set<(starting: boolean) => void>();
+			this.#asking.set(key, started);
+			waiters = started;
+			// A failed ask starts nothing: the request is refused as if no machine were starting it.
+			void start().catch(() => false).then(starting => {
+				if (this.#asking.get(key) === started) this.#asking.delete(key);
+				for (let wake of started) wake(starting);
+				started.clear();
+			});
+		}
+		let joined = waiters;
+		return new Promise(resolve => {
+			if (signal?.aborted) return resolve(undefined);
+			let wake = (starting: boolean) => {
+				signal?.removeEventListener("abort", leave);
+				resolve(starting);
+			};
+			let leave = () => {
+				joined.delete(wake);
+				resolve(undefined);
+			};
+			joined.add(wake);
+			signal?.addEventListener("abort", leave, { once: true });
 		});
-		this.#asking.set(channelId, asking);
-		return asking;
 	}
 }
 

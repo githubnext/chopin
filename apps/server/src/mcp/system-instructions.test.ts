@@ -416,3 +416,35 @@ test("archiving a child drops the instructions about it, so restoring it brings 
 		await Service.close(room.plan);
 	}
 });
+
+test("asks that come while one is being written take one write, at the latest time asked, and never stack", async () => {
+	let room = await openPlan("# Notes\n");
+	try {
+		let writes: number[] = [];
+		let held = Promise.withResolvers<void>();
+		let store = room.storage.systemInstructions;
+		let allow = store.allow.bind(store);
+		store.allow = async (lease, channelId, at) => {
+			writes.push(at.getTime());
+			if (writes.length === 1) await held.promise;
+			return await allow(lease, channelId, at);
+		};
+		let queue = new PendingSystemInstructions({
+			store,
+			lease: () => room.lease,
+			now: () => new Date(10_000),
+			available: async () => false,
+			deliver: async () => "done",
+		});
+		let id = room.channel.id;
+		let asked = [10_001, 10_005, 10_003, 10_009].map(time => queue.allow(id, new Date(time)));
+		await Bun.sleep(10);
+		// One write is under way; the three that came meanwhile wait for one more.
+		expect(writes).toEqual([10_001]);
+		held.resolve();
+		await Promise.all(asked);
+		expect(writes).toEqual([10_001, 10_009]);
+	} finally {
+		await Service.close(room.plan);
+	}
+});

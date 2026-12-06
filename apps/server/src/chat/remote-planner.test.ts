@@ -549,7 +549,7 @@ test("one ask of a document's Planner runs at a time: requests that time out whi
 		untilAnswer(
 			room.server.attachments,
 			room.channel.id,
-			() => asks.ask(room.channel.id, ask),
+			(_left, signal) => asks.ask(room.channel.id, ask, signal),
 			answerBy(performance.now(), 50),
 		);
 	// Three requests, each let go at its bound while the first ask is still held.
@@ -562,6 +562,77 @@ test("one ask of a document's Planner runs at a time: requests that time out whi
 	await Bun.sleep(0);
 	expect(await request()).toBe(true);
 	expect(started).toBe(2);
+});
+
+test("a request whose starting Planner never attaches within its bound ran out, and is refused at once through Chat", async () => {
+	let room = await remoteRoom();
+	let { context } = room;
+	let bound = 150;
+	let wait = new RequestWait();
+	// A machine is starting it, as asking says at once, and it never attaches; the lookups that would
+	// word the refusal hang.
+	context.plannerStarting = () =>
+		wait.starting(() =>
+			untilAnswer(
+				room.server.attachments,
+				room.channel.id,
+				async () => true,
+				answerBy(performance.now(), bound),
+			)
+		);
+	context.plannerNotAttached = () =>
+		wait.refusal(room.server.attachments, room.channel.id, () => new Promise<never>(() => {}));
+	let start = performance.now();
+	expect(await room.send("@chopin draft the plan")).toMatchObject({
+		code: "planner-not-attached",
+		reason: "still-starting",
+	});
+	expect(performance.now() - start).toBeLessThan(bound + 800);
+});
+
+test("a request whose bound is already spent still asks for its Planner, and waits for none of it", async () => {
+	let room = await remoteRoom();
+	let asks = new PlannerAsks();
+	let started = 0;
+	let start = performance.now();
+	expect(
+		await untilAnswer(
+			room.server.attachments,
+			room.channel.id,
+			(_left, signal) =>
+				asks.ask("doc", async () => {
+					started++;
+					return true;
+				}, signal),
+			answerBy(performance.now() - 500, 200),
+		),
+	).toBe(false);
+	expect(performance.now() - start).toBeLessThan(50);
+	expect(started).toBe(1);
+});
+
+test("an explicit Retry, or another person's request, is asked on its own instead of joining another's", async () => {
+	let asks = new PlannerAsks();
+	let started: string[] = [];
+	let held = Promise.withResolvers<boolean>();
+	let ask = (key: string) =>
+		asks.ask(key, () => {
+			started.push(key);
+			return held.promise;
+		});
+	let pending = [
+		ask("doc\nchat-send\nU_ana"),
+		ask("doc\nchat-send\nU_ana"),
+		ask("doc\nchat-retry\nU_ana"),
+		ask("doc\nchat-send\nU_bo"),
+	];
+	expect(started).toEqual([
+		"doc\nchat-send\nU_ana",
+		"doc\nchat-retry\nU_ana",
+		"doc\nchat-send\nU_bo",
+	]);
+	held.resolve(true);
+	expect(await Promise.all(pending)).toEqual([true, true, true, true]);
 });
 
 test("a Planner request waits for a Planner coming back in its hand-over window no longer than its bound", async () => {

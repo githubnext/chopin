@@ -1931,7 +1931,7 @@ async function plannerStarting(
 	return await untilAnswer(
 		plannerAttachments,
 		channelId,
-		left => askPlanner(channelId, cause, by, requested, left),
+		(left, signal) => askPlanner(channelId, cause, by, requested, left, signal),
 		answerBy(requested?.since ?? performance.now()),
 	);
 }
@@ -1946,12 +1946,18 @@ async function askPlanner(
 	by?: string,
 	requested?: RequestStarted,
 	left: () => number = answerBy(requested?.since ?? performance.now()),
-): Promise<boolean> {
+	signal?: AbortSignal,
+): Promise<boolean | undefined> {
 	if (!plannerAttachments || !mayLease(cause)) return false;
 	requested?.(channelId, hostedAuth.clock());
-	// One ask of a document's Planner at a time: one a request was let go of at its bound still runs,
-	// and the next joins it rather than start another under the pool's locks (`PlannerAsks`).
-	return await plannerAsks.ask(channelId, () => askOnce(channelId, cause, by, left));
+	// One ask at a time for the same document, cause and person: one a request was let go of at its
+	// bound still runs, and the next joins it rather than start another under the pool's locks. A
+	// different cause or person, such as an explicit Retry, asks on its own (`PlannerAsks`).
+	return await plannerAsks.ask(
+		`${channelId}\n${cause}\n${by ?? ""}`,
+		() => askOnce(channelId, cause, by, left),
+		signal,
+	);
 }
 
 /** `askPlanner`'s asking itself, once at a time per document. */
