@@ -257,7 +257,25 @@ test("a stalled start or paused starts outrank where placement stands", () => {
 			runner: { os: "linux", phase: "waiting", reason: "pool-start-paused" },
 		}),
 	)
-		.toEqual({ kind: "breaker-open" });
+		.toEqual({ kind: "breaker-open", os: "linux" });
+});
+
+test("a session its OS's start breaker holds back says that OS's sessions are unavailable for now", () => {
+	let held = (os: "linux" | "windows") =>
+		sessionStatus(plannerSessionState({
+			planner: POOL,
+			runner: { os, phase: "waiting", reason: "pool-start-paused" },
+		}));
+	expect(held("windows")).toMatchObject({
+		tone: "warning",
+		text: "Windows sessions are temporarily unavailable",
+		next:
+			"Several Windows sessions in a row failed to start, so Chopin paused new ones. It tries again by itself.",
+	});
+	expect(held("linux")?.text).toBe("Linux sessions are temporarily unavailable");
+	// A build's or investigation's runner says the same.
+	expect(placementState({ os: "windows", phase: "waiting", reason: "pool-start-paused" }))
+		.toEqual({ kind: "breaker-open", os: "windows" });
 });
 
 test("a start that stopped but goes on says why, as the machine reported it", () => {

@@ -3721,9 +3721,61 @@ describe("the pool's start breaker", () => {
 				pool: true,
 				failure: {
 					reason:
-						"Several sessions in a row failed to start, so Chopin paused new starts and tries again by itself in a few minutes",
+						"Linux sessions are temporarily unavailable: several in a row failed to start, so Chopin paused new Linux sessions and tries again by itself in a few minutes",
 					code: "pool-start-paused",
 				},
+			});
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("Windows Planners failing to start pause only Windows starts: a Linux Planner still takes a runner", async () => {
+		let env = await poolServer();
+		try {
+			let windows = [await document(env, "Win one"), await document(env, "Win two")];
+			for (let doc of windows) {
+				await env.storage.channels.setNeeds({ id: doc, needs: ["os:windows"] });
+				await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+			}
+			// Three Windows runners in a row, for both Windows documents, and none attaches.
+			let failed = 0;
+			for (let index = 1; failed < 3; index++) {
+				let machine = await env.connectPool(`pool-win-${index}`, "os:windows,arch:x64,size:8");
+				let [doc] = (await machine.poll([])).planners!.map((planner: { id: string }) => planner.id);
+				await startFailed(env, machine, doc!);
+				failed++;
+			}
+			let demand = async () =>
+				(await env.req("GET", "/api/pool/demand", { login: "member" })).json();
+			expect((await demand()).startBreakers).toMatchObject({
+				windows: { state: "open" },
+				linux: { state: "closed" },
+			});
+			// A Windows Planner held back says plainly that Windows sessions are paused, not Linux ones.
+			let held = await document(env, "Win three");
+			await env.storage.channels.setNeeds({ id: held, needs: ["os:windows"] });
+			await env.runtime.plannerAsked(held, "chat-send", "U_member");
+			expect(await env.runtime.plannerStarting(held)).toMatchObject({
+				failure: {
+					code: "pool-start-paused",
+					reason: expect.stringMatching(/^Windows sessions are temporarily unavailable/),
+				},
+			});
+			// A Linux document's Planner still takes a Linux runner.
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			let linux = await env.connectPool("pool-linux-1");
+			expect((await linux.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([env.channel.id]);
+			// An operator's reset closes both.
+			expect(
+				(await env.req("POST", "/api/pool/start-breaker/reset", { login: "member", body: {} }))
+					.status,
+			)
+				.toBe(200);
+			expect((await demand()).startBreakers).toEqual({
+				linux: { state: "closed" },
+				windows: { state: "closed" },
 			});
 		} finally {
 			await env.cleanup();
@@ -4062,7 +4114,10 @@ describe("the pool's start breaker", () => {
 			expect(Date.parse(state.retryAt) - env.now()).toBe(2 * POOL_START_BREAKER_BACKOFF_MS);
 			let reset = await env.req("POST", "/api/pool/start-breaker/reset", { login: "member" });
 			expect(reset.status).toBe(200);
-			expect(await reset.json()).toEqual({ startBreaker: { state: "closed" } });
+			expect(await reset.json()).toEqual({
+				startBreaker: { state: "closed" },
+				startBreakers: { linux: { state: "closed" }, windows: { state: "closed" } },
+			});
 			let second = await env.connectPool("pool-5");
 			expect((await second.poll([])).planners).toHaveLength(1);
 		} finally {

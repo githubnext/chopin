@@ -151,10 +151,16 @@ export const START_REASONS = {
 	/** It didn't start on 2 pool machines in a row, and why it last didn't, where its machine said. */
 	"start-stalled": (why?: string) =>
 		`It didn't start on 2 machines in a row${why ? `: ${lowered(why)}` : ""}`,
-	/** The pool's start breaker holds every Planner back. */
-	"pool-start-paused": () =>
-		"Several sessions in a row failed to start, so Chopin paused new starts and tries again by "
-		+ "itself in a few minutes",
+	/** The start breaker of its OS's pool holds every Planner of that OS back. */
+	"pool-start-paused": (os?: "linux" | "windows") => {
+		if (!os) {
+			return "Several sessions in a row failed to start, so Chopin paused new starts and tries again by "
+				+ "itself in a few minutes";
+		}
+		let name = os === "windows" ? "Windows" : "Linux";
+		return `${name} sessions are temporarily unavailable: several in a row failed to start, so Chopin `
+			+ `paused new ${name} sessions and tries again by itself in a few minutes`;
+	},
 } satisfies Record<string, (...values: never[]) => string>;
 
 export type StartCode = keyof typeof START_REASONS;
