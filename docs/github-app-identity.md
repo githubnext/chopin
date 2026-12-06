@@ -49,7 +49,7 @@ You need the following:
 ### Configure the App ID and private key
 
 1. Open your GitHub App settings at `https://github.com/settings/apps/APP_SLUG` (or `https://github.com/organizations/ORG/settings/apps/APP_SLUG` for an organization App).
-2. Under **Permissions & events**, confirm **Contents** and **Pull requests** are set to **Read and write**, and **Actions**, **Checks**, and **Commit statuses** are set to **Read-only**. Save your changes and accept updated permissions on installed accounts.
+2. Under **Permissions & events**, confirm that **Contents** and **Pull requests** are set to **Read and write**, and **Actions**, **Checks**, and **Commit statuses** are set to **Read-only**. If you changed any of them, save your changes, then accept the updated permissions on each account where the App is installed.
 3. Under **General > About**, copy the numeric **App ID** (not the OAuth Client ID).
 4. Under **Credentials > Key pairs**, click **Generate a private key** to download `APP_SLUG.DATE.private-key.pem` (where `APP_SLUG` is your App URL slug and `DATE` is the generation date), then verify its fingerprint:
 
@@ -180,7 +180,7 @@ Under `AUTH_MODE=local`, Chopin never mints machine GitHub tokens.
 
 A GitHub App holds up to 25 private keys at once. Always install the replacement key before deleting the old key:
 
-1. Generate and install the replacement `.pem` file (steps 4 and 5 of [Set it up](#set-it-up)), replacing `/etc/chopin/github-app.pem`.
+1. Generate and install the replacement `.pem` file (steps 4 and 5 of [Configure the App ID and private key](#configure-the-app-id-and-private-key)), replacing `/etc/chopin/github-app.pem`.
 2. Restart Chopin (recreate the Docker container to pick up the updated bind mount).
 3. Start a pool launch and confirm the token mint log line succeeds.
 4. Delete the old key under **Credentials > Key pairs** on GitHub.
@@ -234,7 +234,7 @@ The tools take the same argument names as GitHub's own MCP server. `owner` and `
 
 1. Add the following line to Chopin's environment file:
 
-   ```bash
+   ```dotenv
    GITHUB_TOOLS=on
    ```
 
