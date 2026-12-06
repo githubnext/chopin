@@ -558,11 +558,19 @@ export function RoomWorkspace(
 ) {
 	let [wire, setWire] = useState<Wire>();
 	// While this document is in view with focus, its runner stays awake; a hidden tab keeps nothing.
+	// Each greeting from the room, a reconnect's included, reports at once.
 	useEffect(() => {
 		if (!wire) return;
-		return keepFocusAlive(() => {
-			if (wire.connected) wire.send("session:focus");
+		let keeper = keepFocusAlive(() => {
+			if (!wire.connected) return false;
+			wire.send("session:focus");
+			return true;
 		});
+		let off = wire.on("session:hello", () => keeper.connected());
+		return () => {
+			off();
+			keeper.stop();
+		};
 	}, [wire]);
 	let [sourceDestination, setSourceDestination] = useState<ChatDestination | undefined>(undefined);
 	let sourceToken = useRef(0);

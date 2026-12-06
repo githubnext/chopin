@@ -271,7 +271,7 @@ import type { DocumentSummaryInput } from "./jobs/document-summary";
 import type { JobDefinition } from "./jobs/registry";
 import type { InvestigationPlacement } from "./plan/room";
 import { type LeaseCause, mayLease } from "./experiments/lease-cause";
-import { focusTaken, inView, TypingWakes, typingWakes } from "./experiments/view-activity";
+import { focusReport, inView, TypingWakes, typingWakes } from "./experiments/view-activity";
 import type {
 	ChannelRecord,
 	JsonValue,
@@ -2086,10 +2086,7 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 
 		case "session:focus": {
 			// In view with focus: a runner the document has stays awake. Taken once a while per socket.
-			let now = Date.now();
-			let taken = focusTaken(ws.data.focusedAt, now);
-			ws.data.focusedAt = now;
-			if (taken) await experiments?.plannerFocused(room.id);
+			if (focusReport(ws.data, Date.now())) await experiments?.plannerFocused(room.id);
 			return;
 		}
 
@@ -2206,13 +2203,14 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 		case "chat:typing": {
 			if (!room.plan || room.plan.parentChannelId || typeof frame.active !== "boolean") return;
 			if (archivingChannels.has(room.id) || room.closing || ws.data.closed) return;
-			Typing.typed(chat(room, ws), ws, {
+			let current = Typing.typed(chat(room, ws), ws, {
 				active: frame.active,
 				thread: frame.thread,
 				seq: frame.seq,
 				at: frame.at,
 			});
-			if (frame.active) await typingWake(room, ws);
+			// Only a report taken as current wakes anything: not a late, stale or malformed one.
+			if (current) await typingWake(room, ws);
 			return;
 		}
 

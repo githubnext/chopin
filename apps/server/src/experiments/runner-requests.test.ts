@@ -4,6 +4,8 @@ import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { poolServer } from "../testing/pool-runners";
 import { type LeaseCause, mayLease } from "./lease-cause";
 import { PLANNER_IDLE_MS } from "./routes";
+import { POOL_RUNNER_START_DEADLINE_MS } from "./runner-machine";
+import { FOCUS_KEEPALIVE_MS, TYPING_WAKE_EXPIRY_MS } from "./view-activity";
 
 const LINUX = "os:linux,arch:x64,size:8";
 const RELEASE_MS = 5 * 60_000;
@@ -116,6 +118,113 @@ test("typing in a sleeping document's composer starts its Planner's wake", async
 		await env.cleanup();
 	}
 });
+
+test("typing never retries a Planner's failed start; a message does", async () => {
+	let env = await poolServer();
+	try {
+		let doc = env.channel.id;
+		for (let label of ["pool-1", "pool-2"]) {
+			let machine = await env.connectPool(label, LINUX);
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+			expect((await machine.poll([])).planners).toHaveLength(1);
+			// Its backend never attaches.
+			env.advance(POOL_RUNNER_START_DEADLINE_MS);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+		}
+		expect((await env.runtime.plannerStarting(doc))?.failure?.code).toBe("start-stalled");
+		// Its request is let go, as once the document sits unused; then someone types.
+		env.runtime.forgetPlannerRequest(doc);
+		let spare = await env.connectPool("pool-3", LINUX);
+		await env.runtime.plannerAsked(doc, "composer-typing", "U_member");
+		expect(await spare.poll([])).toEqual({ waiting: true });
+		expect((await env.runtime.plannerStarting(doc))?.failure?.code).toBe("start-stalled");
+		await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+		expect((await spare.poll([])).planners).toHaveLength(1);
+	} finally {
+		await env.cleanup();
+	}
+});
+
+test("a wake typing started lets go five minutes later if no message follows, and a message keeps it", async () => {
+	expect(TYPING_WAKE_EXPIRY_MS).toBe(5 * 60_000);
+	let env = await poolServer();
+	try {
+		let doc = env.channel.id;
+		// Only a machine of another OS is connected, so the Planner waits in the line.
+		await env.connectPool("pool-windows", "os:windows,arch:x64,size:8");
+		await env.runtime.plannerAsked(doc, "composer-typing", "U_member");
+		expect(await env.runtime.plannerStarting(doc)).toMatchObject({ waiting: expect.any(Number) });
+		env.advance(TYPING_WAKE_EXPIRY_MS - 1_000);
+		await env.runtime.sweep();
+		expect(await env.runtime.plannerStarting(doc)).toMatchObject({ waiting: expect.any(Number) });
+		env.advance(1_000);
+		await env.runtime.sweep();
+		expect(await env.runtime.plannerStarting(doc)).toBeUndefined();
+		let spare = await env.connectPool("pool-1", LINUX);
+		expect(await spare.poll([])).toEqual({ waiting: true });
+
+		// Typed, then sent: the message keeps the request past five minutes.
+		await env.runtime.plannerAsked(doc, "composer-typing", "U_member");
+		await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+		env.advance(TYPING_WAKE_EXPIRY_MS + 1_000);
+		await env.runtime.sweep();
+		expect((await spare.poll([])).planners).toHaveLength(1);
+	} finally {
+		await env.cleanup();
+	}
+});
+
+test("focus keeps no request waiting for a machine alive", async () => {
+	let env = await poolServer();
+	try {
+		let doc = env.channel.id;
+		await env.connectPool("pool-windows", "os:windows,arch:x64,size:8");
+		await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+		expect(await env.runtime.plannerStarting(doc)).toMatchObject({ waiting: expect.any(Number) });
+		for (let at = 0; at <= PLANNER_IDLE_MS; at += 60_000) {
+			env.advance(60_000);
+			await env.runtime.plannerFocused(doc);
+			await env.runtime.sweep();
+		}
+		// Nobody used it but by looking at it: the request is let go as for any unused document.
+		expect(await env.runtime.plannerStarting(doc)).toBeUndefined();
+	} finally {
+		await env.cleanup();
+	}
+});
+
+test(
+	"focus keeps an awake runner from sleeping for at most half an hour after the document's last real work",
+	async () => {
+		expect(FOCUS_KEEPALIVE_MS).toBe(30 * 60_000);
+		let env = await poolServer({ poolRunnerReleaseMs: RELEASE_MS });
+		try {
+			let doc = env.channel.id;
+			let active = await env.connectPool("pool-1", LINUX);
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+			expect((await active.poll([])).planners).toHaveLength(1);
+			let link = await active.backend(AGENT_FEATURES.portableIdle);
+			await link.next("attached");
+			await active.poll([doc]);
+			let closedAt: number | undefined;
+			for (let at = 60_000; at <= 60 * 60_000 && closedAt === undefined; at += 60_000) {
+				env.advance(60_000);
+				await env.runtime.plannerFocused(doc);
+				await env.runtime.sweep();
+				await env.req("GET", "/api/pool/demand", { login: "member" });
+				await active.poll([doc]).catch(() => {});
+				if (env.runtime.runnerState(active.id).vm !== "open") closedAt = at;
+			}
+			// Kept past its five minutes while focused, and let go one release time after the cap.
+			expect(closedAt).toBeGreaterThan(FOCUS_KEEPALIVE_MS);
+			expect(closedAt).toBeLessThanOrEqual(FOCUS_KEEPALIVE_MS + RELEASE_MS + 60_000);
+			expect(env.runtime.runnerState(active.id).closeWhy).toBe("idle");
+		} finally {
+			await env.cleanup();
+		}
+	},
+	60_000,
+);
 
 test("Build leases only one runner", async () => {
 	let env = await poolServer();

@@ -10,10 +10,35 @@ export const FOCUS_TAKEN_MS = 20_000;
 export const FOCUS_FRESH_MS = 150_000;
 /** A document's Planner is asked to wake for someone typing at most this often. */
 export const TYPING_WAKE_MS = 15_000;
+/**
+ * A wake that typing started and no message followed lets go after this long: a request still
+ * waiting for a machine is withdrawn, and a runner it already took sleeps on its usual idle time.
+ */
+export const TYPING_WAKE_EXPIRY_MS = 5 * 60_000;
+/**
+ * The longest a document in view with focus keeps its awake runner from sleeping, counted from its
+ * last real work: a message, a Build or another request, or a turn running.
+ */
+export const FOCUS_KEEPALIVE_MS = 30 * 60_000;
 
 /** Whether a focus report at `now`, from a socket that last reported one at `last`, is taken. */
 export function focusTaken(last: number | undefined, now: number): boolean {
 	return last === undefined || now - last >= FOCUS_TAKEN_MS || now < last;
+}
+
+/**
+ * A focus report at `now` on a socket: it counts for the document's view (`focusedAt`), and keeps the
+ * runner awake only where `focusTaken` says, paced from the last report taken (`focusTakenAt`), not
+ * the last received, so reports every few seconds still keep it awake.
+ */
+export function focusReport(
+	socket: { focusedAt?: number; focusTakenAt?: number },
+	now: number,
+): boolean {
+	socket.focusedAt = now;
+	if (!focusTaken(socket.focusTakenAt, now)) return false;
+	socket.focusTakenAt = now;
+	return true;
 }
 
 /** Whether a socket whose page last reported focus at `at` has its document in view at `now`. */
