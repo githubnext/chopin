@@ -5141,6 +5141,48 @@ test("a machine whose token is replaced while its build's placement is read gets
 	expect(revoked).toEqual([`ghs_${minted.length}`]);
 });
 
+test("a build whose starter GitHub refuses while its token is minted gets no token, and the one minted is revoked", async () => {
+	let { app, minted, revoked } = fakeApp(new Set(["bob"]));
+	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let { storage, request, pairRunner } = await setup(undefined, {
+		app,
+		implementations: () =>
+			({
+				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: async () => {},
+				connected: async () => {},
+			}) as unknown as ImplementationConnector,
+	});
+	await storage.channels.create({
+		id: "D",
+		repositoryId: "repo",
+		repositoryOwner: "org",
+		repositoryName: "repo",
+		title: "D",
+		createdBy: "bob",
+		now: new Date(),
+	});
+	let connection = await pairRunner("D", "bob");
+	builds.set("D build", { repository: "org/repo", starter: "bob", machineId: connection.machine });
+	// Another server stores GitHub's refusal of bob while this one mints the build's token.
+	let writeToken = app.writeToken.bind(app);
+	app.writeToken = async (...args) => {
+		let token = await writeToken(...args);
+		expect(await storage.githubRefusals.refuse("bob", new Date(), new Date())).toBe(true);
+		return token;
+	};
+	let issued = await request(
+		"/api/connector/github-token",
+		{ repository: "org/repo", purpose: "run", run: "build", document: "D" },
+		undefined,
+		connection.machineToken,
+	);
+	expect(await issued.json()).toMatchObject({ error: "starter-cannot-push" });
+	for (let tries = 0; !revoked.length && tries < 100; tries++) await Bun.sleep(5);
+	expect(revoked).toEqual([`ghs_${minted.length}`]);
+});
+
 test("a run gets no token once Chopin can't vouch for its starter, signed out", async () => {
 	let members = new Map<string, boolean>();
 	let { app } = fakeApp(new Set(["bob"]));
