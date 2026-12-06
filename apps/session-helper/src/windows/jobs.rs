@@ -320,15 +320,18 @@ impl Jobs {
 		self.port.is_some()
 	}
 
-	/// Has Windows tell the helper of the memory of `job`, named `name`, on its completion port, under
-	/// a key of its own: in place of a port it told before, a helper's that has ended. Where Windows
-	/// won't, the helper's pass a second apart holds the job alone.
+	/// Has Windows tell the helper of the memory of `job`, named `name` and held already, on its
+	/// completion port, under a key of its own: in place of a port it told before, a helper's that has
+	/// ended. Its key is known before Windows can post under it, so no message of it is passed over.
+	/// Where Windows won't, the helper's pass a second apart holds the job alone.
 	fn hear(&self, job: HANDLE, name: &str) {
 		let Some(port) = &self.port else { return };
 		let key = {
 			let mut keys = self.keys();
 			keys.0 += 1;
-			keys.0
+			let key = keys.0;
+			keys.1.insert(key, name.to_string());
+			key
 		};
 		let associate = |port: HANDLE| {
 			let to = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
@@ -345,14 +348,9 @@ impl Jobs {
 			}
 		};
 		let told = associate(port.0).or_else(|_| associate(HANDLE::default()).and_then(|()| associate(port.0)));
-		match told {
-			Ok(()) => {
-				self.keys().1.insert(key, name.to_string());
-			}
-			Err(e) => eprintln!(
-				"{}: it is held a second apart only.",
-				error(&format!("tell the helper of {name}'s memory"), e)
-			),
+		if let Err(e) = told {
+			self.keys().1.remove(&key);
+			eprintln!("{}: it is held a second apart only.", error(&format!("tell the helper of {name}'s memory"), e));
 		}
 	}
 
@@ -462,8 +460,9 @@ impl Jobs {
 			}
 			return Err(err);
 		}
-		self.hear(handle.0, &job.name);
+		let raw = handle.0;
 		self.held().insert(job.name.clone(), Arc::new(handle));
+		self.hear(raw, &job.name);
 		Ok(())
 	}
 
@@ -483,8 +482,9 @@ impl Jobs {
 					return Err(format!("The job named {} isn't the helper's.", job.name));
 				}
 				let now = limits_of(handle.0)?;
-				self.hear(handle.0, &job.name);
+				let raw = handle.0;
 				self.held().insert(job.name.clone(), Arc::new(handle));
+				self.hear(raw, &job.name);
 				Ok(now)
 			}
 			Err(_) => self.create(job, sid, limits).map(|()| limits),

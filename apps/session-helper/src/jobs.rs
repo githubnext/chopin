@@ -242,20 +242,27 @@ pub fn shared_limits(cap: u64, members: &[Member]) -> Vec<(u64, Option<u64>)> {
 		.collect()
 }
 
-/// The builds a shared pool's helper ends, by index, largest first, so its Planners and the builds
-/// left use no more than `cap` less the Planners' margin: none while they fit. Never a Planner, nor a
-/// launch of no kind (it may be the Planner); an ended build isn't counted, as it is going.
+/// The builds a shared pool's helper ends, by index, largest first, so the builds left hold no more
+/// than the room its Planners leave them (what `shared_limits` gives builds: the pool less the
+/// Planners' use and margin, or less their floor): none while they fit, as builds held to their limits
+/// do, and none without a Planner. They don't fit once a Planner grows into its margin, or a smaller
+/// pool leaves builds holding its floor. Never a Planner, nor a launch of no kind (it may be the
+/// Planner); an ended build isn't counted, as it is going.
 pub fn victims(cap: u64, members: &[Member]) -> Vec<usize> {
-	let live = |m: &Member| !m.ended && m.kind != Some(Kind::Planner);
-	let planners: u64 = members.iter().filter(|m| m.kind == Some(Kind::Planner)).map(|m| m.used).sum();
-	let mut used = planners + members.iter().filter(|m| live(m)).map(|m| m.used).sum::<u64>();
-	let within = cap.saturating_sub(planner_margin(cap));
+	let planner = |m: &Member| m.kind == Some(Kind::Planner);
+	if !members.iter().any(planner) {
+		return Vec::new();
+	}
+	let live = |m: &Member| !m.ended && !planner(m);
+	let planners: u64 = members.iter().filter(|m| planner(m)).map(|m| m.used).sum();
+	let room = cap.saturating_sub((planners + planner_margin(cap)).max(planner_floor(cap)));
+	let mut used: u64 = members.iter().filter(|m| live(m)).map(|m| m.used).sum();
 	let mut builds: Vec<usize> =
 		(0..members.len()).filter(|&i| live(&members[i]) && members[i].kind == Some(Kind::Build)).collect();
 	builds.sort_by(|&a, &b| members[b].used.cmp(&members[a].used).then(a.cmp(&b)));
 	let mut ended = Vec::new();
 	for i in builds {
-		if used <= within {
+		if used <= room {
 			break;
 		}
 		used -= members[i].used;
@@ -518,6 +525,11 @@ mod tests {
 		assert_eq!(victims(cap, &[build(3 * GIB), planner(25 * GIB), build(3 * GIB)]), [0, 2]);
 		// A Planner alone at the cap: nothing to end.
 		assert_eq!(victims(cap, &[planner(cap)]), Vec::<usize>::new());
+		// A pool made smaller under a build leaves it holding the Planner's floor: it goes, though
+		// together they're inside the pool less the margin. Without a Planner, nothing goes.
+		assert_eq!(victims(cap, &[planner(GIB), build(26 * GIB)]), [1]);
+		assert_eq!(shared_limits(cap, &[planner(GIB), build(0)])[0].0, cap);
+		assert_eq!(victims(cap, &[build(27 * GIB)]), Vec::<usize>::new());
 		// An ended build isn't counted, and a launch of no kind is never ended.
 		let ended = Member { kind: Some(Kind::Build), used: 20 * GIB, ended: true };
 		assert_eq!(victims(cap, &[planner(10 * GIB), ended]), Vec::<usize>::new());
@@ -526,7 +538,7 @@ mod tests {
 	}
 
 	#[test]
-	fn the_builds_left_and_their_planner_fit_the_pool_less_its_margin_after_any_pass() {
+	fn the_builds_left_fit_the_room_their_planner_leaves_after_any_pass() {
 		let values = [0u64, 1, 2, 4, 7, 12, 20, 30];
 		for cap in [8u64, 28] {
 			let cap = cap * GIB;
@@ -536,7 +548,9 @@ mod tests {
 						let members = [planner(p * GIB), build(a * GIB), build(b * GIB)];
 						let ended = victims(cap, &members);
 						let left: u64 = (1..3).filter(|i| !ended.contains(i)).map(|i| members[i].used).sum();
-						let fits = |builds: u64| p * GIB + builds <= cap - planner_margin(cap);
+						let fits = |builds: u64| {
+							builds <= cap.saturating_sub((p * GIB + planner_margin(cap)).max(planner_floor(cap)))
+						};
 						assert!(fits(left) || left == 0, "{members:?} {ended:?}");
 						assert!(!ended.contains(&0), "never the Planner");
 						// Each one ended had to go: without the last, it wouldn't fit.
