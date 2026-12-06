@@ -245,28 +245,75 @@ export function answerBy(since: number, ms = PLANNER_ANSWER_MS): () => number {
 /**
  * Waits for the document's Planner as a Planner request does, never past what `left` allows: `ask`
  * asks for it and says whether a machine is starting it, handed `left` for any wait of its own;
- * then, if one is, waits in what is left for it to attach. Asking reads storage, which may be slow:
- * when what is left runs out first, the request goes on without it, and the asking finishes on its own.
+ * then, if one is, waits in what is left for it to attach. Asking reads and writes storage, which
+ * may be slow: when what is left runs out first, the request goes on without it (`false`), and the
+ * asking finishes on its own (`PlannerAsks` keeps it to one per document meanwhile).
  */
 export async function untilAnswer(
 	attachments: Pick<PlannerAttachments, "attachedWithin">,
 	channelId: string,
 	ask: (left: () => number) => Promise<boolean>,
 	left: () => number,
-): Promise<void> {
+): Promise<boolean> {
 	let waiting = (async () => {
-		if (!await ask(left)) return;
+		if (!await ask(left)) return true;
 		let ms = left();
 		if (ms > 0) await attachments.attachedWithin(channelId, ms);
+		return true;
 	})();
 	// Its failure is the caller's while it waits, and nobody's once the bound let it go.
 	waiting.catch(() => {});
 	let timer: ReturnType<typeof setTimeout> | undefined;
-	let bound = new Promise<void>(resolve => timer = setTimeout(resolve, Math.max(0, left())));
+	let bound = new Promise<false>(resolve =>
+		timer = setTimeout(() => resolve(false), Math.max(0, left()))
+	);
 	try {
-		await Promise.race([waiting, bound]);
+		return await Promise.race([waiting, bound]);
 	} finally {
 		clearTimeout(timer);
+	}
+}
+
+/**
+ * One ask of each document's Planner at a time. Asking writes the document's OS and may request a
+ * runner, under the pool's locks; one a request was let go of at its bound still runs, and the next
+ * request for the document joins it instead of starting another beside it.
+ */
+export class PlannerAsks {
+	#asking = new Map<string, Promise<boolean>>();
+
+	ask(channelId: string, start: () => Promise<boolean>): Promise<boolean> {
+		let current = this.#asking.get(channelId);
+		if (current) return current;
+		let asking = start().finally(() => {
+			if (this.#asking.get(channelId) === asking) this.#asking.delete(channelId);
+		});
+		this.#asking.set(channelId, asking);
+		return asking;
+	}
+}
+
+/**
+ * Whether one Planner request's wait for the Planner ran out (`starting`), so its refusal is worded
+ * at once from what this process holds, still starting or reconnecting, instead of waiting again on
+ * the lookups that would word it (`diagnose`) and that may be what ran it out.
+ */
+export class RequestWait {
+	#ranOut = false;
+
+	async starting(wait: () => Promise<boolean | void>): Promise<void> {
+		this.#ranOut = await wait() === false;
+	}
+
+	refusal(
+		attachments: Pick<PlannerAttachments, "attached" | "unavailable">,
+		channelId: string,
+		diagnose: () => Promise<Refusal | undefined>,
+	): Promise<Refusal | undefined> {
+		if (this.#ranOut && !attachments.attached(channelId)) {
+			return Promise.resolve(attachments.unavailable(channelId) ?? startingRefusal());
+		}
+		return diagnose();
 	}
 }
 
