@@ -153,6 +153,7 @@ import {
 	readRollbackCandidate,
 } from "../snapshot-store/checkpoint-head";
 import { finishRollback, requestRollback } from "./snapshot-rollback";
+import type { SnapshotDataKey, SnapshotKeys } from "../snapshot-store/data-keys";
 import {
 	acknowledgeSnapshot,
 	markSnapshotLoss,
@@ -330,6 +331,11 @@ type Options = {
 	repositoryStores?: RepositoryStores;
 	/** Where pool Planners keep their saved files (`SNAPSHOT_STORE_URL`). */
 	snapshotStore?: SnapshotStore;
+	/**
+	 * Documents' snapshot data keys, with SNAPSHOT_ENCRYPTION=on: a wake hands its document's disk key
+	 * to the machine that runs its Planner, which its snapshot engine encrypts the saved files under.
+	 */
+	snapshotKeys?: SnapshotKeys;
 	implementations?: () => ImplementationConnector | undefined;
 	lease: () => Lease;
 	context: (id: string) => Promise<{ source: string; revision: number } | undefined>;
@@ -7100,6 +7106,27 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (wake?.kind !== "ready") {
 			fail("run-unknown", "The files or machine changed while Chopin prepared the wake.");
 		}
+		// The document's disk key opens here, for this wake's answer alone: only once every check of the
+		// machine, its lease and its Planner's credential passed, and never kept.
+		let disk: SnapshotDataKey | undefined;
+		if (options.snapshotKeys) {
+			try {
+				disk = await options.snapshotKeys.key(options.lease(), channel.id, "disk");
+			} catch (error) {
+				console.error(
+					`chopin: could not open the snapshot key of document ${channel.id}: ${
+						error instanceof Error ? error.message : String(error)
+					}`,
+				);
+				let unavailable = json({
+					error: "snapshot-keys-unavailable",
+					message:
+						"Chopin can't open this document's snapshot key just now. Its server's log says why.",
+				}, 503);
+				unavailable.headers.set("retry-after", "30");
+				return unavailable;
+			}
+		}
 		// A runner this server found gone or let go of meanwhile gives nothing more: its state here is
 		// read again, with no wait, as `machineMay` reads it.
 		if (
@@ -7132,6 +7159,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			...(wake.turn === undefined ? {} : { turn: wake.turn }),
 			// The saved point the record names is restored and published as the generation after `head`.
 			...(wake.rollback ? { rollback: wake.rollback } : {}),
+			// The key the engine encrypts the document's saved files under, and its version.
+			...(disk
+				? {
+					encryption: {
+						disk: { version: disk.version, key: Buffer.from(disk.key).toString("base64url") },
+					},
+				}
+				: {}),
 			record: signWakeRecord(
 				images.signing,
 				{ document: channel.id, ...wake },

@@ -12,6 +12,7 @@ import { delimiter, join } from "node:path";
 import { loadAuth } from "./auth/config";
 import { machineStoreConfig } from "./machine-store/config";
 import { snapshotStoreConfig } from "./snapshot-store/store";
+import { type SnapshotKeyWrapper, snapshotKeyWrapper } from "./snapshot-store/data-keys";
 import type { SnapshotStoreConfig } from "./snapshot-store/store";
 import { CAPABILITY_LABEL } from "@chopin/protocol/connector";
 import { POOL_DEFAULT_NEEDS } from "./experiments/needs";
@@ -151,6 +152,11 @@ export type Config = {
 	machineStore?: MachineStoreConfig;
 	/** Where pool Planners keep their saved files (`SNAPSHOT_STORE_URL`). */
 	snapshotStore?: SnapshotStoreConfig;
+	/**
+	 * What wraps documents' snapshot data keys, with SNAPSHOT_ENCRYPTION=on: SNAPSHOT_KEY_VAULT_KEY's
+	 * Key Vault key, or SNAPSHOT_KEY_FILE's secret.
+	 */
+	snapshotKeys?: SnapshotKeyWrapper;
 	/** GitHub identity and short-lived OAuth attempt encryption. */
 	auth: AuthConfig;
 };
@@ -437,6 +443,22 @@ function snapshotStore(): { snapshotStore?: SnapshotStoreConfig } {
 	}
 }
 
+/**
+ * What wraps documents' snapshot data keys (`snapshotKeyWrapper`), with SNAPSHOT_ENCRYPTION=on: a
+ * setting Chopin can't use stops it starting, as Planners' saved files would otherwise be kept
+ * without the encryption it was asked for.
+ */
+function snapshotKeys(): { snapshotKeys?: SnapshotKeyWrapper } {
+	let wrapper = snapshotKeyWrapper(process.env);
+	if (!wrapper) return {};
+	if (process.env.SNAPSHOT_IMAGES !== "on") {
+		throw new Error(
+			"SNAPSHOT_ENCRYPTION=on encrypts snapshot images: it needs SNAPSHOT_IMAGES=on and SNAPSHOT_STORE_URL",
+		);
+	}
+	return { snapshotKeys: wrapper };
+}
+
 export function load(): Config {
 	let agent = process.env.AGENT !== "off";
 	let backgroundJobs = process.env.BACKGROUND_JOBS !== "off";
@@ -548,6 +570,7 @@ export function load(): Config {
 		storage: storageConfig(),
 		machineStore: machineStoreConfig(process.env),
 		...snapshotStore(),
+		...snapshotKeys(),
 		auth: loadAuth(serverPort, selection.host),
 	};
 }

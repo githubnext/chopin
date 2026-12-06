@@ -135,6 +135,7 @@ import type {
 	SnapshotBase,
 	SnapshotChange,
 	SnapshotGeneration,
+	SnapshotKeyPurpose,
 	SnapshotUsage,
 	SnapshotView,
 	StagedChatAttachments,
@@ -148,6 +149,7 @@ import type {
 	StoredMachineDatabase,
 	StoredPlannerLinkHold,
 	StoredRepositoryLogin,
+	StoredSnapshotKey,
 	StoredWebSession,
 	SummarizeDocumentVersion,
 	SupersedeBackgroundJob,
@@ -1016,6 +1018,28 @@ export interface MachineStore {
 	snapshotGenerations(
 		document: string,
 	): Promise<{ chain: string; generations: SnapshotGeneration[] } | undefined>;
+	/** `document`'s current snapshot data key for `purpose`, wrapped: its newest version. */
+	snapshotKey(
+		document: string,
+		purpose: SnapshotKeyPurpose,
+	): Promise<StoredSnapshotKey | undefined>;
+	/**
+	 * Keep `key`, written under `lease`, unless that version of the document's key for that purpose is
+	 * kept already: resolves with the one kept, whichever was written first, or none for a document
+	 * that doesn't exist.
+	 */
+	addSnapshotKey(lease: Lease, key: StoredSnapshotKey): Promise<StoredSnapshotKey | undefined>;
+	/** Up to `limit` data keys wrapped under any wrapping key but `wrapperId`. */
+	snapshotKeysToRewrap(wrapperId: string, limit: number): Promise<StoredSnapshotKey[]>;
+	/**
+	 * Replace `key`'s wrapping with `next`, under `lease`, only while it is still wrapped as `key`
+	 * says: true only where it was replaced.
+	 */
+	rewrapSnapshotKey(
+		lease: Lease,
+		key: StoredSnapshotKey,
+		next: { wrapperId: string; wrapped: Uint8Array },
+	): Promise<boolean>;
 }
 
 /** What operators keep for the pool: pairing keys, status tokens and per-person caps. */
