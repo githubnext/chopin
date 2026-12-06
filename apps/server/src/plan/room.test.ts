@@ -516,6 +516,11 @@ describe("round trip proof", () => {
 });
 
 describe("conversion", () => {
+	/** A tree as `parsed` gives it: without source positions. */
+	function unplaced<T>(value: T): T {
+		return JSON.parse(JSON.stringify(value, (key, item) => key === "position" ? undefined : item));
+	}
+
 	/** The source and tree a document converts to, worked out by a document that never converted it. */
 	async function fresh(document: room.Document) {
 		let copy = await room.restore(
@@ -526,7 +531,7 @@ describe("conversion", () => {
 		);
 		try {
 			let source = room.project(copy);
-			return { source, tree: dialect.parse(source) };
+			return { source, tree: unplaced(dialect.parse(source)) };
 		} finally {
 			copy.doc.destroy();
 		}

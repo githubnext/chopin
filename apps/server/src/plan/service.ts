@@ -494,8 +494,9 @@ function capture(plan: Plan, chat?: ChatView, projected?: string, opening = fals
 		...(plan.document.titleKey !== undefined && !opening
 			? {
 				title: displayTitle(
-					documentTitleText(projected === undefined ? room.parsed(plan.document) : parse(source))
-						?? "",
+					(projected === undefined
+						? room.titleText(plan.document)
+						: documentTitleText(parse(source))) ?? "",
 				),
 			}
 			: {}),
@@ -2358,13 +2359,13 @@ export async function publishStaged(
 	) {
 		if (
 			plan.document.titleKey !== undefined
-			&& documentTitleText(room.parsed(candidate.document)) !== undefined
+			&& room.titleText(candidate.document) !== undefined
 		) {
 			room.trackTitle(candidate.document);
 		}
 		let normalized = room.enableTitle(
 			candidate.document,
-			documentTitleText(room.parsed(plan.document)) ?? plan.persistence.committedTitle,
+			room.titleText(plan.document) ?? plan.persistence.committedTitle,
 		);
 		if (normalized) {
 			mutation = {
