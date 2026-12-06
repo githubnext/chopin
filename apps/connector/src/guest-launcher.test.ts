@@ -1,5 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statfsSync, statSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statfsSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { open } from "node:fs/promises";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
@@ -230,6 +239,34 @@ describe.skipIf(!linux)("the guest launcher", () => {
 		expect((await client.list()).map(launch => launch.pid)).toEqual([started.pid]);
 		await client.signal("raced", "SIGKILL");
 		await hear(client, "raced").ended;
+	});
+
+	test("a forget refuses a start retried after a start that failed, so it never leaves a process behind", async () => {
+		let { socket } = launcher();
+		let client = await channel(socket);
+		let failing = client.start("retried", { ...sh(""), argv: ["/no/such/program"] }).catch(error =>
+			error
+		);
+		let retried = client.start("retried", sh("exec sleep 30")).catch(error => error);
+		let forgot = await client.forget("retried").catch(error => error);
+		let second = await retried;
+		if (second.pid) process.kill(second.pid, "SIGKILL");
+		expect(forgot).toBeUndefined();
+		expect(second.refusal).toBe("ended");
+		expect((await failing).refusal).toBe("spawn-failed");
+		expect(await client.list()).toEqual([]);
+	});
+
+	test("a forget whose credential folder can't be read is refused, and goes through once it can", async () => {
+		let { root, socket } = launcher();
+		let client = await channel(socket);
+		mkdirSync(join(root, "launches"), { mode: 0o700 });
+		writeFileSync(join(root, "launches", "odd"), "not a folder");
+		let refused = await client.forget("odd").catch(error => error);
+		expect(refused.refusal).toBe("failed");
+		expect(refused.message).toContain("Couldn't remove launch odd's credential folder: ENOTDIR");
+		rmSync(join(root, "launches", "odd"));
+		await client.forget("odd");
 	});
 
 	test("a running launch is not forgotten; an ended one is, with its output, and its id never starts or gets credentials again", async () => {
