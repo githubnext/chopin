@@ -682,13 +682,16 @@ SELECT purpose, version, wrapper_id FROM snapshot_keys ORDER BY document LIMIT 5
 
 Each row names a key's purpose (`disk`), its version, and the wrapping key it is wrapped under: a Key Vault key version, or `local:` and the secret's ID.
 
-To rotate a local secret:
+To rotate the wrapping key:
 
-1. Move the current secret's file to `SNAPSHOT_PREVIOUS_KEY_FILE`, put a new secret in `SNAPSHOT_KEY_FILE`, and deploy.
-2. Wait for the hourly cleanups to rewrap every key: each one rewraps up to 500 keys under the new secret. No data key changes, so no saved file is lost.
-3. When the query above shows no `wrapper_id` other than the new secret's, unset `SNAPSHOT_PREVIOUS_KEY_FILE`, deploy, and destroy the old secret.
-
-To rotate a Key Vault key, create a new version of it. Each hourly cleanup rewraps up to 500 keys under the newest version. Keep the older versions enabled until no key is wrapped under them.
+1. Give Chopin the new key:
+   - **A Key Vault key:** create a new version of it. Keep the older versions enabled.
+   - **A local secret:** set `SNAPSHOT_PREVIOUS_KEY_FILE` to the current secret's file, put a new secret in the file `SNAPSHOT_KEY_FILE` names, and deploy.
+2. Wait for the hourly cleanups to rewrap every key under the new one: each cleanup rewraps up to 500 keys. No data key changes, so no saved file is lost.
+3. Confirm that no key is left under the old one: the query above shows only the new `wrapper_id`, the newest Key Vault key version or the new secret's `local:` ID.
+4. Retire the old key:
+   - **A Key Vault key:** disable its older versions.
+   - **A local secret:** unset `SNAPSHOT_PREVIOUS_KEY_FILE`, deploy, and destroy the old secret.
 
 When Key Vault doesn't answer or refuses, a wake answers `503 snapshot-keys-unavailable` with `Retry-After: 30`, and the server logs why.
 
