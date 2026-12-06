@@ -3199,9 +3199,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					connections.machine(machineId).length
 				}`,
 		);
+		// Whether a pool machine with no connection left is waited for is decided first, however its
+		// connection ended, before anything of it stops or moves (`waitedFor`, `mayWait`), however
+		// long the line keeps it waiting.
+		if (last && pooled) deciding.add(machineId);
 		let ended = (async () => {
-			// Whether a pool machine with no connection left is waited for is decided first, however
-			// its connection ended, before anything of it stops (`waitedFor`).
 			// One that can't be told now is lost, as before any of this.
 			let waited = last && pooled && await waitedFor(machineId, farewell).catch(error => {
 				console.error(
@@ -3209,7 +3211,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					error,
 				);
 				return false;
-			});
+			}).finally(() => deciding.delete(machineId));
 			await stopPlanners(
 				machineId,
 				label =>
@@ -3245,6 +3247,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * stops, a restart included (`awaitsConnection`): not one whose connection went silent.
 	 */
 	let saidGoodbye = new Set<string>();
+	/**
+	 * Pool machines whose last connection ended, until it is decided whether they are waited for
+	 * (`waitedFor`): meanwhile, as the line may be busy, nothing of them moves (`mayWait`).
+	 */
+	let deciding = new Set<string>();
 	/**
 	 * Admit to a machine what it can take now from the line, one item at a time under the line's
 	 * lock, each bound to it in storage before the next is admitted: a build or an investigation
@@ -3663,6 +3670,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (farewell && runnerDocument(runner) !== undefined && !nothingStarted(runner)) {
 				await runnerEvent(machineId, { type: "runs-lost" });
 			}
+			// Decided now: from here on, its runner says.
+			deciding.delete(machineId);
 			let waits = mayWait(machineId);
 			console.info(
 				`chopin-debug: waitedFor ${machineId} farewell=${farewell} waits=${waits} `
@@ -3671,8 +3680,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return waits;
 		});
 	}
-	/** Whether a pool machine is waited for now, as its runner last heard (`waitedFor`). */
+	/**
+	 * Whether a pool machine is waited for now, as its runner last heard (`waitedFor`), or still may
+	 * be, its last connection having ended before that was decided (`deciding`).
+	 */
 	function mayWait(machineId: string) {
+		if (deciding.has(machineId)) return true;
 		if (!runnerStates) return false;
 		let runner = runnerOf(machineId);
 		if (!live(runner)) saidGoodbye.delete(machineId);

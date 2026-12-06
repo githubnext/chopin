@@ -2747,6 +2747,42 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 		}
 	});
 
+	it("a Planner whose link drops just as its connector says goodbye stays for its VM, though the line is busy as the goodbye comes", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let { m1, link } = await idleUnsaved(env);
+			let other = await env.connectPool("pool-other");
+			// Another machine's admission holds the line as the connector stops.
+			let release!: () => void;
+			let busy = env.runtime.connections.locked(
+				"pool",
+				() => new Promise<void>(resolve => release = resolve),
+			);
+			// The other machine's poll waits its turn in the line, before the goodbye's.
+			let polled = other.pollWork(1000);
+			await Bun.sleep(30);
+			let bye = m1.disconnect();
+			await Bun.sleep(30);
+			// Its Planner's process ends with the connector's: its link drops meanwhile.
+			link.socket.close();
+			await Bun.sleep(30);
+			release();
+			await busy;
+			await polled.catch(() => {});
+			await bye;
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", connected: false });
+			expect(env.notices.map(([, text]) => text)).not.toContain(DROPPED);
+			// Its service is back, and is told to start the Planner again there.
+			env.advance(5_000);
+			await m1.reconnect();
+			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("a VM that doesn't connect again within the recovery time is lost: what its Planner hadn't saved is dropped, saying so, and the Planner goes to another VM", async () => {
 		let env = await poolServer();
 		try {
