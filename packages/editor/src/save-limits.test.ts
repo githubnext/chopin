@@ -259,6 +259,86 @@ it("undoes an edit too large to share whichever way it is made, and shares typin
 	expect(updates[1]).toBeLessThan(100);
 });
 
+it("undoes a same-size rewrite of a long paragraph, which inserts all of it again", async () => {
+	for (let checked of [false, true]) {
+		let { editor, updates, refused } = room(checked);
+		// A paragraph longer than one update takes, built from two pastes that each fit.
+		paste(editor, { "text/plain": "y".repeat(300 * 1024) });
+		paste(editor, { "text/plain": "y".repeat(300 * 1024) });
+		expect(updates).toHaveLength(2);
+		editor.update(() => {
+			let text = lexical.$getRoot().getFirstChild<import("lexical").ElementNode>()!
+				.getFirstChild()!;
+			(text as import("lexical").TextNode).setTextContent("z".repeat(text.getTextContentSize()));
+		}, { discrete: true });
+		await Promise.resolve();
+		if (checked) {
+			expect(refused.count).toBe(1);
+			expect(updates).toHaveLength(2);
+		} else {
+			expect(Math.max(...updates.slice(2))).toBeGreaterThan(limits.MAX_UPDATE_BYTES);
+		}
+	}
+});
+
+it("leaves the shared document as it was when it undoes an edit that replaced some of its text, and shares what follows", async () => {
+	let { editor, doc, updates, refused } = room();
+	// "kept" and a bold "next" beside it, shared.
+	editor.update(() => {
+		let bold = lexical.$createTextNode("next");
+		bold.toggleFormat("bold");
+		lexical.$getRoot().getFirstChild<import("lexical").ElementNode>()!.append(bold);
+	}, { discrete: true });
+	let shared = Y.encodeStateAsUpdate(doc);
+	let sent = updates.length;
+
+	// "kept" selected, and too much pasted over it.
+	editor.update(() => {
+		let kept = lexical.$getRoot().getFirstChild<import("lexical").ElementNode>()!.getFirstChild<
+			import("lexical").TextNode
+		>()!;
+		kept.select(0, 4);
+	}, { discrete: true });
+	paste(editor, { "text/plain": "x".repeat(600 * 1024) });
+	await Promise.resolve();
+	expect(refused.count).toBe(1);
+	expect(updates).toHaveLength(sent);
+	expect(Y.encodeStateAsUpdate(doc)).toEqual(shared);
+	expect(text(editor)).toBe("keptnext");
+
+	// Typed straight after, in the same update as the undo or the next: shared from what the document has.
+	editor.update(() => {
+		lexical.$getRoot().selectEnd();
+		lexical.$getSelection()!.insertText("!");
+	}, { discrete: true });
+	await Promise.resolve();
+	expect(updates.length).toBeGreaterThan(sent);
+	let other = new Y.Doc();
+	Y.applyUpdate(other, Y.encodeStateAsUpdate(doc));
+	let content = other.get("root", Y.XmlText).toString();
+	expect(content).toContain("kept");
+	expect(content).toContain("next");
+	expect(content).toContain("!");
+});
+
+it("undoes a change of a node's properties too large to share", async () => {
+	for (let checked of [false, true]) {
+		let { editor, updates, refused } = room(checked);
+		editor.update(() => {
+			let kept = lexical.$getRoot().getFirstChild<import("lexical").ElementNode>()!
+				.getFirstChild()!;
+			(kept as import("lexical").TextNode).setStyle(`--note: "${"x".repeat(600 * 1024)}"`);
+		}, { discrete: true });
+		await Promise.resolve();
+		if (checked) {
+			expect(refused.count).toBe(1);
+			expect(updates).toEqual([]);
+		} else {
+			expect(Math.max(...updates)).toBeGreaterThan(limits.MAX_UPDATE_BYTES);
+		}
+	}
+});
+
 it("applies what comes from the shared document, however large", async () => {
 	let { editor, refused } = room();
 	editor.update(() => {

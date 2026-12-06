@@ -16,6 +16,7 @@
 import { syncLexicalUpdateToYjs } from "@lexical/yjs";
 import {
 	$getNodeByKey,
+	$isTextNode,
 	COLLABORATION_TAG,
 	COMMAND_PRIORITY_CRITICAL,
 	DROP_COMMAND,
@@ -28,35 +29,74 @@ import type { Binding, Provider } from "@lexical/yjs";
 import type { EditorState, LexicalEditor, NodeKey } from "lexical";
 import type { PlanProvider } from "./provider";
 
-/** The update that undoes an edit too large to share, which is not itself measured. */
+/** The update that undoes an edit too large to share, which the shared document never had. */
 const UNDONE_TAG = "plan-too-large";
 
 /**
  * What a node adds to an update beyond what it says of itself (`exportJSON`): Lexical's binding
  * keeps its type and each property as attributes. Measured through the real binding, an empty
- * paragraph costs 55 bytes more than its JSON and a line of one letter 40 more, so each new node
- * is taken at more than either.
+ * paragraph costs 55 bytes more than its JSON and a line of one letter 40 more, so each new or
+ * changed node is taken at more than either.
  */
 const NODE_BYTES = 100;
 
 const encoder = new TextEncoder();
 
-/** The size of each of `keys` in `state`, as its JSON in UTF-8, or nothing for a node it lacks. */
-function sizes(state: EditorState, keys: NodeKey[]): Map<NodeKey, number> {
-	let found = new Map<NodeKey, number>();
+function bytes(text: string): number {
+	return encoder.encode(text).byteLength;
+}
+
+/** A node as the binding writes it: the text of a text node, and everything else it says of itself. */
+type Written = { text: string; rest: string };
+
+/** Each of `keys` in `state` as the binding writes it, or nothing for a node it lacks. */
+function written(state: EditorState, keys: NodeKey[]): Map<NodeKey, Written> {
+	let found = new Map<NodeKey, Written>();
 	state.read(() => {
 		for (let key of keys) {
 			let node = $getNodeByKey(key);
-			if (node) found.set(key, encoder.encode(JSON.stringify(node.exportJSON())).byteLength);
+			if (!node) continue;
+			let json = node.exportJSON();
+			let text = $isTextNode(node) ? node.getTextContent() : "";
+			found.set(key, { text, rest: JSON.stringify(text ? { ...json, text: "" } : json) });
 		}
 	});
 	return found;
 }
 
 /**
+ * The text the binding inserts when a text node goes from `before` to `after`: what lies between
+ * the parts they share at the start and at the end (`simpleDiffWithCursor` in `@lexical/yjs`), as
+ * split with the caret at either end, whichever inserts more.
+ */
+function inserted(before: string, after: string): string {
+	let most = "";
+	for (let cursor of [0, Infinity]) {
+		let left = 0;
+		let right = 0;
+		while (
+			left < before.length && left < after.length && before[left] === after[left] && left < cursor
+		) left++;
+		while (
+			right + left < before.length && right + left < after.length
+			&& before[before.length - right - 1] === after[after.length - right - 1]
+		) {
+			right++;
+		}
+		while (
+			right + left < before.length && right + left < after.length && before[left] === after[left]
+		) left++;
+		let insert = after.slice(left, after.length - right);
+		if (insert.length > most.length) most = insert;
+	}
+	return most;
+}
+
+/**
  * How much an update from `before` to `after` adds to the shared document, at most: each node it
- * made, in full, and what each node it changed grew by, each with what the binding keeps beside it.
- * Removing adds next to nothing.
+ * made, in full; for each text node it changed, the text the binding inserts; and for each node
+ * whose properties changed, all of them; each with what the binding keeps beside it. Removing adds
+ * next to nothing.
  */
 function addedBytes(
 	before: EditorState,
@@ -65,12 +105,16 @@ function addedBytes(
 	dirtyElements: Map<NodeKey, boolean>,
 ): number {
 	let keys = [...dirtyLeaves, ...dirtyElements.keys()];
-	let was = sizes(before, keys);
+	let was = written(before, keys);
 	let added = 0;
-	for (let [key, size] of sizes(after, keys)) {
-		let previous = was.get(key);
-		if (previous === undefined) added += size + NODE_BYTES;
-		else if (size > previous) added += size - previous + NODE_BYTES;
+	for (let [key, now] of written(after, keys)) {
+		let then = was.get(key);
+		if (!then) {
+			added += bytes(now.text) + bytes(now.rest) + NODE_BYTES;
+			continue;
+		}
+		if (now.text !== then.text) added += bytes(inserted(then.text, now.text)) + NODE_BYTES;
+		if (now.rest !== then.rest) added += bytes(now.rest) + NODE_BYTES;
 	}
 	return added;
 }
@@ -78,7 +122,7 @@ function addedBytes(
 /**
  * Hand each of this editor's own updates to the shared document (`syncLexicalUpdateToYjs`), unless
  * it would add more than the server takes in one update: then the editor goes back to where it was,
- * and `tooLarge` is told. Returns what stops it.
+ * which the shared document never had otherwise, and `tooLarge` is told. Returns what stops it.
  */
 export function registerSync(
 	editor: LexicalEditor,
@@ -86,24 +130,29 @@ export function registerSync(
 	provider: Provider,
 	tooLarge: () => void,
 ): () => void {
+	// While an edit is being undone, the state the shared document has.
+	let shared: EditorState | undefined;
 	return editor.registerUpdateListener(
 		({ dirtyElements, dirtyLeaves, editorState, normalizedNodes, prevEditorState, tags }) => {
 			if (tags.has("skip-collab")) return;
-			// What came from the shared document is in it already, and what undoes an edit adds nothing.
-			let local = !tags.has(COLLABORATION_TAG) && !tags.has(UNDONE_TAG);
+			// Going back from an edit undone: the shared document has what the editor went back to, never
+			// the edit, so anything made since (Lexical may fold it into the same update) goes on from there.
+			let from = tags.has(UNDONE_TAG) && shared ? shared : prevEditorState;
+			if (tags.has(UNDONE_TAG)) shared = undefined;
+			// What came from the shared document is in it already.
 			if (
-				local
-				&& addedBytes(prevEditorState, editorState, dirtyLeaves, dirtyElements)
-					> limits.MAX_UPDATE_BYTES
+				!tags.has(COLLABORATION_TAG)
+				&& addedBytes(from, editorState, dirtyLeaves, dirtyElements) > limits.MAX_UPDATE_BYTES
 			) {
-				editor.setEditorState(prevEditorState, { tag: UNDONE_TAG });
+				shared = from;
+				editor.setEditorState(from, { tag: UNDONE_TAG });
 				tooLarge();
 				return;
 			}
 			syncLexicalUpdateToYjs(
 				binding,
 				provider,
-				prevEditorState,
+				from,
 				editorState,
 				dirtyElements,
 				dirtyLeaves,
