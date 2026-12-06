@@ -88,7 +88,10 @@ export class EditorClient {
 	/** What the server said about the document being replaced under this client, and when. */
 	readonly resets: Array<{ at: number; reason: string }> = [];
 	acknowledged = 0;
-	/** How long each update took from first being sent to being acknowledged. */
+	/**
+	 * How long each update took from being made to being acknowledged, as the person typing waits:
+	 * the time it waited for room in the window counts.
+	 */
 	readonly ackMs: number[] = [];
 	/** The same, with when each was acknowledged. */
 	readonly acks: Array<{ at: number; ms: number }> = [];
@@ -107,7 +110,7 @@ export class EditorClient {
 	/** The words each merged outbox entry carries, by its id: an entry not here carries one. */
 	readonly #carries = new Map<string, string[]>();
 	readonly #sentAt = new Map<string, number>();
-	readonly #firstSentAt = new Map<string, number>();
+	readonly #madeAt = new Map<string, number>();
 	/**
 	 * Outbox entries not sent since the last open, in the order they were made, waiting for room in
 	 * the window: the backlog the open queued, and what was typed behind it.
@@ -133,6 +136,7 @@ export class EditorClient {
 		this.marker = options.marker;
 		this.#peer.onLocal(update => {
 			let id = `${this.marker}-${this.#counter++}`;
+			this.#madeAt.set(id, performance.now());
 			this.#outbox.set(id, update);
 			this.maxOutbox = Math.max(this.maxOutbox, this.#outbox.size);
 			this.#release(id);
@@ -454,9 +458,6 @@ export class EditorClient {
 			update: encode(update),
 		}));
 		this.#sentAt.set(id, performance.now());
-		for (let word of this.#carries.get(id) ?? [id]) {
-			if (!this.#firstSentAt.has(word)) this.#firstSentAt.set(word, performance.now());
-		}
 	}
 
 	/**
@@ -467,7 +468,7 @@ export class EditorClient {
 	 */
 	#release(id: string): void {
 		let bytes = this.#outbox.get(id)!.byteLength;
-		if (this.#synced && this.#queue.length === 0 && this.#fits(bytes, id)) return this.#send(id);
+		if (this.#synced && this.#queue.length === 0 && this.#room(bytes)) return this.#send(id);
 		let last = this.#queue.at(-1);
 		if (last !== undefined && this.#outbox.get(last)!.byteLength + bytes <= MERGE_BYTES) {
 			this.#queue[this.#queue.length - 1] = this.#combine([last, id]);
@@ -500,29 +501,16 @@ export class EditorClient {
 		this.#pumping = undefined;
 		let next = this.#queue[0];
 		if (next === undefined || !this.#synced) return;
-		if (!this.#fits(this.#outbox.get(next)!.byteLength)) return;
+		if (!this.#room(this.#outbox.get(next)!.byteLength)) return;
 		this.#queue.shift();
 		if (this.#queue.length > 0) this.#pumping = setTimeout(() => this.#pump(), REPLAY_MS);
 		this.#send(next);
 	}
 
 	/**
-	 * Whether what is sent and not yet acknowledged stays within the window with `bytes` more; `added`
-	 * is the entry asking, not sent yet.
+	 * Whether an update, sent for the first time or again, stays within the window with what may
+	 * still wait in the intake, every copy counted, as the provider's `#room` does.
 	 */
-	#fits(bytes: number, added?: string): boolean {
-		let queued = new Set(this.#queue);
-		let frames = 0;
-		let held = 0;
-		for (let [id, update] of this.#outbox) {
-			if (queued.has(id) || id === added) continue;
-			frames++;
-			held += update.byteLength;
-		}
-		return frames === 0 || (frames < WINDOW_FRAMES && held + bytes <= WINDOW_BYTES);
-	}
-
-	/** Whether an update sent again stays within the window with what may still wait in the intake. */
 	#room(bytes: number): boolean {
 		let held = 0;
 		for (let sent of this.#intake) held += sent.bytes;
@@ -609,16 +597,16 @@ export class EditorClient {
 					let words = this.#carries.get(id) ?? [id];
 					this.#carries.delete(id);
 					this.#sentAt.delete(id);
-					// Each word's own wait, from when it was first sent.
+					// Each word's own wait, from when it was made.
 					for (let word of words) {
 						this.acknowledged++;
-						let first = this.#firstSentAt.get(word);
-						if (first !== undefined) {
-							let ms = performance.now() - first;
+						let made = this.#madeAt.get(word);
+						if (made !== undefined) {
+							let ms = performance.now() - made;
 							this.ackMs.push(ms);
 							this.acks.push({ at: performance.now(), ms });
 						}
-						this.#firstSentAt.delete(word);
+						this.#madeAt.delete(word);
 					}
 				}
 				// The window has room for more of the backlog.

@@ -35,7 +35,7 @@ function server() {
 	/** While set, an open is answered only once it resolves. */
 	let answering: PromiseWithResolvers<void> | undefined;
 	let applied = new Map<string, number>();
-	let sent: Array<{ id: string; bytes: number; connection: number }> = [];
+	let sent: Array<{ id: string; bytes: number; connection: number; in?: boolean }> = [];
 	let closed: number[] = [];
 	/** Updates the server's copy couldn't integrate when they came, for want of one they build on. */
 	let early = 0;
@@ -66,11 +66,13 @@ function server() {
 			let update = Buffer.from(payload.update as string, "base64");
 			let on = connection;
 			let intake = socket;
-			sent.push({ id, bytes: update.byteLength, connection: on });
+			let frame: (typeof sent)[number] = { id, bytes: update.byteLength, connection: on };
+			sent.push(frame);
 			let admitted = inTurn(intake, raw.length, async () => {
 				await opened.promise;
 				return on === connection && up ? true : undefined;
 			}, async () => {
+				frame.in = true;
 				Y.applyUpdate(doc, update);
 				if (doc.store.pendingStructs || doc.store.pendingDs) early++;
 				applied.set(id, (applied.get(id) ?? 0) + 1);
@@ -145,6 +147,14 @@ function server() {
 			return early;
 		},
 		/** Bytes of updates sent on this connection and not yet applied, each update counted once. */
+		/** Bytes of updates waiting in this connection's intake, every copy counted. */
+		intake() {
+			let bytes = 0;
+			for (let frame of sent) {
+				if (frame.connection === connection && !frame.in) bytes += frame.bytes;
+			}
+			return bytes;
+		},
 		unacknowledged() {
 			let waiting = new Map<string, number>();
 			for (let frame of sent) {
@@ -624,6 +634,46 @@ describe("sending a large backlog again after an outage", () => {
 			expect(room.early).toBe(0);
 			expect(provider.unsaved).toBe(false);
 			expect(room.doc.getText("typed").toString()).toBe(words);
+		},
+		60_000,
+	);
+
+	it(
+		"keeps what waits in the intake, every copy counted, within 4 MiB when edits come after resends",
+		async () => {
+			jest.useFakeTimers();
+			let room = server();
+			room.open();
+			let doc = new Y.Doc();
+			let provider = new PlanProvider({ wire: room.transport, doc });
+			await provider.connect();
+			let text = doc.getText("typed");
+			let most = 0;
+			let type = async (count: number) => {
+				for (let i = 0; i < count; i++) {
+					text.insert(text.length, String.fromCharCode(97 + (i % 26)).repeat(100 * 1024));
+					for (let tick = 0; tick < 10; tick++) {
+						await run(10);
+						most = Math.max(most, room.intake());
+					}
+				}
+			};
+
+			// Edits the server doesn't let in, sent again once they are overdue, and more edits after them.
+			room.stall();
+			await type(10);
+			for (let tick = 0; tick < 500; tick++) {
+				await run(10);
+				most = Math.max(most, room.intake());
+			}
+			await type(40);
+			room.open();
+			await run(120_000);
+
+			expect(room.closed).toEqual([]);
+			expect(most).toBeLessThanOrEqual(4 * 1024 * 1024);
+			expect(provider.unsaved).toBe(false);
+			expect(room.doc.getText("typed").toString()).toBe(text.toString());
 		},
 		60_000,
 	);

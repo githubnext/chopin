@@ -770,10 +770,11 @@ describe("delivering local edits", () => {
 			let before = room.received.length;
 			text.insert(text.length, "x");
 			let waited = 0;
-			while (room.received.length === before) {
+			while (room.received.length === before && waited < 50) {
 				jest.advanceTimersByTime(1);
 				waited++;
 			}
+			expect(room.received.length).toBe(before + 1);
 			waits.push(waited);
 			jest.advanceTimersByTime(23 + (i % 37));
 		}

@@ -142,10 +142,10 @@ const MERGE_BYTES = 64 * 1024;
  * socket with more than 256 frames or 16 MiB of them waiting (4429, frames too fast). A backlog
  * from a long outage can be larger than that, and sent all at once it was refused, sent again on
  * the next connection and refused again. What is typed counts too: a person pasting while the
- * document is slow to save, on a connection that stays up, filled the intake the same way. A
- * quarter of the server's limit, as a frame is a third larger than its update, leaves room for the
- * copies `#resend` may add, which stay within the same again (`#room`); the rest goes out as
- * acknowledgements come back.
+ * document is slow to save, on a connection that stays up, filled the intake the same way. So does
+ * every copy `#resend` sends: what may still wait in the intake, sent first or again, stays within
+ * one window (`#room`). A quarter of the server's limit, as a frame is a third larger than its
+ * update; the rest goes out as acknowledgements come back.
  */
 const WINDOW_FRAMES = 64;
 const WINDOW_BYTES = 4 * 1024 * 1024;
@@ -690,7 +690,7 @@ export class PlanProvider implements Provider {
 		this.#pumping = undefined;
 		let next = this.#queue[0];
 		if (next === undefined || !this.#epoch || this.#behind()) return;
-		if (!this.#fits(this.#outbox.get(next)!.byteLength)) return;
+		if (!this.#room(this.#outbox.get(next)!.byteLength)) return;
 		this.#queue.shift();
 		this.#overdue.delete(next);
 		// Set before sending, so an acknowledgement that comes back at once doesn't send the next one.
@@ -704,26 +704,10 @@ export class PlanProvider implements Provider {
 	}
 
 	/**
-	 * Whether an entry of `bytes` may be sent now: what has been sent since the open and is not yet
-	 * acknowledged stays within `WINDOW_FRAMES` and `WINDOW_BYTES`. One entry larger than the window
-	 * goes on its own.
-	 */
-	#fits(bytes: number): boolean {
-		let queued = new Set(this.#queue);
-		let frames = 0;
-		let held = 0;
-		for (let [id, update] of this.#outbox) {
-			if (queued.has(id) || this.#unsent.has(id)) continue;
-			frames++;
-			held += update.byteLength;
-		}
-		return frames === 0 || (frames < WINDOW_FRAMES && held + bytes <= WINDOW_BYTES);
-	}
-
-	/**
-	 * Whether an update of `bytes` sent again may join what may still wait in the server's intake
-	 * (`#waiting`) within `WINDOW_FRAMES` and `WINDOW_BYTES`. The intake counts every copy, and while
-	 * the document is still opening nothing leaves it, so a resend then only adds to it.
+	 * Whether an update of `bytes` may be sent, for the first time or again: what may still wait in
+	 * the server's intake (`#waiting`) stays within `WINDOW_FRAMES` and `WINDOW_BYTES` with it. The
+	 * intake counts every copy, and while the document is slow to save nothing leaves it. One update
+	 * larger than the window goes on its own.
 	 */
 	#room(bytes: number): boolean {
 		let held = 0;
@@ -772,8 +756,8 @@ export class PlanProvider implements Provider {
 	/**
 	 * Send what this interval produced, or hold it in the queue behind what waits there.
 	 *
-	 * The window holds every update, typed or sent again after an open: what has been sent and is
-	 * not acknowledged stays within `WINDOW_FRAMES` and `WINDOW_BYTES`, so a person pasting through
+	 * The window holds every update, typed or sent again: what may still wait in the server's intake
+	 * stays within `WINDOW_FRAMES` and `WINDOW_BYTES` (`#room`), so a person pasting through
 	 * an outage, which the connection outlives, fills the server's intake no more than a backlog
 	 * does. While acknowledgements come back the window has room and the update goes at once, as it
 	 * always has. A held one waits behind what is queued already, in the order it was made, and goes
@@ -783,8 +767,7 @@ export class PlanProvider implements Provider {
 	 */
 	#release(id: string): void {
 		let bytes = this.#outbox.get(id)!.byteLength;
-		// Asked while it is still unsent, so it isn't counted as one of the window's.
-		let room = !this.#behind() && this.#queue.length === 0 && this.#fits(bytes);
+		let room = !this.#behind() && this.#queue.length === 0 && this.#room(bytes);
 		this.#unsent.delete(id);
 		if (room) return this.#send(id);
 		let last = this.#queue.at(-1);
