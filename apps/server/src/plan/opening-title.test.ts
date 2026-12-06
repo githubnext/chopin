@@ -263,7 +263,7 @@ describe("opening a stored document", () => {
 		}
 	});
 
-	it("converts the document to MDX once per open, plus once to check its checkpoint, and parses it once", async () => {
+	it("converts the document to MDX once per open, plus once to check its checkpoint, and parses none of it", async () => {
 		let { storage, channel, backend, server } = await hosted("# Release\n\nBody.\n", "Release");
 		let plan = await Service.open(channel.id, backend, server);
 		let expected = await stopAfter(plan, server, ["One.", "Two.", "Three."]);
@@ -275,7 +275,8 @@ describe("opening a stored document", () => {
 			let reopened = await Service.open(channel.id, backend, server);
 			try {
 				expect(projections).toHaveBeenCalledTimes(2);
-				expect(parses).toHaveBeenCalledTimes(1);
+				// Its title is read from the editor: what the first edit parses, it parses once.
+				expect(parses).not.toHaveBeenCalled();
 				expect(Service.source(reopened)).toBe(expected);
 			} finally {
 				await Service.close(reopened);
@@ -285,6 +286,50 @@ describe("opening a stored document", () => {
 			parses.mockRestore();
 		}
 	});
+
+	it("reads a title from the editor exactly as parsing the document reads it", async () => {
+		// Words, and what Markdown or MDX would read as something else in a heading's text.
+		const PIECES = [
+			"Release",
+			"notes",
+			" ",
+			"  ",
+			"*",
+			"_",
+			"`",
+			"#",
+			"\\",
+			"&",
+			"&amp;",
+			"<b>",
+			"[x]",
+			"!",
+			"é",
+			"😀",
+			"{x}",
+			"1.",
+			"-",
+			"~",
+			"|",
+		];
+		let state = 7;
+		let next = () => (state = (state * 1_103_515_245 + 12_345) >>> 0) / 2 ** 32;
+		let document = await room.create("# Release\n\nBody.\n");
+		try {
+			for (let attempt = 0; attempt < 200; attempt++) {
+				let text = Array.from(
+					{ length: 1 + Math.floor(next() * 6) },
+					() => PIECES[Math.floor(next() * PIECES.length)]!,
+				).join("");
+				retitle(text)(document);
+				await room.settle();
+				let parsed = documentTitleText(parse(room.project(document)));
+				expect({ text, title: room.titleText(document) }).toEqual({ text, title: parsed });
+			}
+		} finally {
+			document.doc.destroy();
+		}
+	}, 30_000);
 
 	it(
 		"stores what it opens, so the document opens again the same after a rename and unsaved updates",

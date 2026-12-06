@@ -66,7 +66,6 @@ import { documentUrl } from "../channels/document-url";
 import { documentPath } from "@chopin/protocol/document-url";
 
 import type { Server } from "bun";
-import type { Root } from "mdast";
 import type { ConversationPlan, Plan as Wire, Request, Sidebar } from "@chopin/protocol";
 import type { Socket, SocketData } from "../wire";
 import type { Presence } from "./presence";
@@ -1930,12 +1929,12 @@ export function openingTitle(
 	source: string,
 	channel: { titles: boolean; title: string; active: boolean },
 ): OpeningTitle {
-	let tree: Root | undefined;
-	let title = () => displayTitle(documentTitleText(tree ??= parse(source)) ?? "");
+	// `source` is the document's projection: its title is read from the editor, without parsing it.
+	let title = () => displayTitle(room.titleText(document) ?? "");
 	let titled = channel.titles
 		&& (channel.active
 			|| title() === channel.title
-				&& serialize(normalizeDocumentTitleTree(tree!, channel.title)) === source);
+				&& serialize(normalizeDocumentTitleTree(parse(source), channel.title)) === source);
 	let normalized = titled ? room.enableTitle(document, channel.title) : undefined;
 	// Nothing changed when title mode found nothing to normalize, so `source` is still the document.
 	let rewrite = titled && channel.active && (!!normalized || title() !== channel.title);

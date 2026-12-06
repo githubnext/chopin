@@ -562,8 +562,22 @@ export function parsed(target: Document): Root {
 	return structuredClone(tree(target));
 }
 
-/** The document's title, read from its first block as `documentTitleText` reads it. */
+/**
+ * The document's title, read from its first block as `documentTitleText` reads it: from the editor
+ * where that block is a level-one heading of unformatted text alone, whose text is the title's, and
+ * from the parsed document otherwise.
+ */
 export function titleText(target: Document): string | undefined {
+	let plain = target.editor.getEditorState().read(() => {
+		let first = $getRoot().getFirstChild();
+		if (!$isHeadingNode(first) || first.getTag() !== "h1") return undefined;
+		let unformatted = first.getChildren().every(child =>
+			$isTextNode(child) && child.getType() === "text" && child.getFormat() === 0
+			&& child.getStyle() === ""
+		);
+		return unformatted ? first.getTextContent() : undefined;
+	});
+	if (plain !== undefined) return normalizeDocumentTitle(plain);
 	let first = tree(target).children[0];
 	return documentTitleText({ type: "root", children: first ? [first] : [] });
 }
