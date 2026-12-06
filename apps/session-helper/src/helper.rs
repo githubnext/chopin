@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::endpoints::Agent;
 use crate::jobs::{
-	cpu_rates, lowered, memory_limits, shared_cpus, shared_limits, victims, Cpu, Job, Kind, Limits, Member,
-	MemoryEvent, Pool, Share, AT_LIMIT, MIB,
+	cpu_rates, lowered, memory_limits, planner_floor, shared_cpus, shared_limits, victims, Cpu, Job, Kind, Limits,
+	Member, MemoryEvent, Pool, Share, AT_LIMIT, MIB,
 };
 use crate::request::{chopin_app_id, planner_group, Ended, Leaving, Request, Response};
 
@@ -893,40 +893,51 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		};
 		let mut used = read(&members);
 		let cap = u64::from(pool.memory_mib) * MIB;
+		// The pool's launches as the shared budget sees them, at one reading, the one joining last.
+		let shared_members = |members: &[Record], used: &[u64]| -> Vec<Member> {
+			members
+				.iter()
+				.zip(used)
+				.map(|(r, &used)| Member { kind: r.job.as_ref().and_then(|j| j.kind), used, ended: r.ended.is_some() })
+				.chain(joining.map(|(job, _)| Member { kind: job.kind, used: 0, ended: false }))
+				.collect()
+		};
 		if pool.shared {
 			let member = joining.map(|(job, _)| Member { kind: job.kind, used: 0, ended: false });
 			let ended = self.end_for_memory_locked(cap, &mut members, &used, member, heard);
-			if !ended.is_empty() {
+			// A Planner joining is never made with less than its floor while builds ended for memory, in
+			// this pass or before, still hold what it needs.
+			let planner = joining.is_some_and(|(job, _)| job.kind == Some(Kind::Planner));
+			let short = |members: &[Record], used: &[u64]| {
+				let given = shared_limits(cap, &shared_members(members, used)).last().map_or(0, |limit| limit.0);
+				let dying = members.iter().zip(used).any(|(r, &used)| r.ended.is_some() && used > 0);
+				planner && dying && given < planner_floor(cap)
+			};
+			if !ended.is_empty() || short(&members, &used) {
 				// Their memory goes as Windows ends their processes: read again once it has, so this pass
 				// gives it to the Planner, not the next. Every limit still comes from one reading.
 				let wait = if joining.is_some() { JOINING_WAIT } else { ENDED_WAIT };
 				let started = Instant::now();
 				loop {
 					used = read(&members);
-					if ended.iter().all(|&i| used[i] == 0) || started.elapsed() >= wait {
+					let gone = ended.iter().all(|&i| used[i] == 0);
+					if (gone && !short(&members, &used)) || started.elapsed() >= wait {
 						break;
 					}
 					std::thread::sleep(Duration::from_millis(20));
 				}
-				if joining.is_some_and(|(job, _)| job.kind == Some(Kind::Planner)) && ended.iter().any(|&i| used[i] > 0)
-				{
+				if short(&members, &used) {
 					return Err("Builds were ended to make room for this Planner, and Windows hasn't taken their memory back yet; try again in a moment.".into());
 				}
 			}
 		}
 		let jobs: Vec<&Job> = members.iter().filter_map(|r| r.job.as_ref()).collect();
 		let new: Vec<Limits> = if pool.shared {
-			let mut shared: Vec<Member> = members
-				.iter()
-				.zip(&used)
-				.map(|(r, &used)| Member { kind: r.job.as_ref().and_then(|j| j.kind), used, ended: r.ended.is_some() })
-				.collect();
 			let mut cpus: Vec<(Option<Kind>, u32)> = jobs.iter().map(|job| (job.kind, job.share.cpus)).collect();
 			if let Some((job, _)) = joining {
-				shared.push(Member { kind: job.kind, used: 0, ended: false });
 				cpus.push((job.kind, job.share.cpus));
 			}
-			shared_limits(cap, &shared)
+			shared_limits(cap, &shared_members(&members, &used))
 				.into_iter()
 				.zip(shared_cpus(host, pool.cpus, &cpus))
 				.map(|((memory, notice), cpu)| Limits { memory, cpu, notice })
@@ -3048,6 +3059,22 @@ mod tests {
 			"{refused:?}"
 		);
 		assert!(!fake.lock().calls.iter().any(|c| c.starts_with("make job2")));
+		// Asked again while the build, ended already, still holds its memory: refused again, never made
+		// with the 2 GiB the build leaves.
+		third(&fake);
+		let again = helper.handle(OWNER, shared_launch("M2-N4", Some(Kind::Planner)));
+		assert!(matches!(&again, Response::Refused { code: "job-failed", .. }), "{again:?}");
+		assert!(!fake.lock().calls.iter().any(|c| c.starts_with("make job3")));
+		// Once Windows has taken it back, the Planner is made with the pool.
+		fake.lock().job_memory.insert("job1".into(), 0);
+		fake.lock().sessions.insert("M2-N4".into(), vec![8]);
+		fake.lock()
+			.markers
+			.insert("P5-Q6".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1009".into()) });
+		fake.lock().sessions.insert("P5-Q6".into(), vec![9]);
+		helper.handle(OWNER, shared_launch("P5-Q6", Some(Kind::Planner)));
+		let made = fake.lock().calls.iter().find(|c| c.starts_with("make job4")).cloned();
+		assert_eq!(made.as_deref(), Some("make job4 for S-1-5-21-1-2-3-1009 at 28671 MiB weight 9"));
 	}
 
 	#[test]
