@@ -768,6 +768,10 @@ test("a prepared image's machine connects to CHOPIN_URL given at boot, else the 
 
 test("a prepared image's machine boots on the settings saved, takes none of its own, and starts nothing when another chopin or install folder is there", async () => {
 	let key = `chopin_pk_${"K".repeat(43)}`;
+	// The image helper's socket, which this test's own user listens on (see `trustHelper`).
+	let socket = join(await mkdtemp(join(scratch, "helper-")), "images.sock");
+	let listener = Bun.listen({ unix: socket, socket: { data() {} } });
+	let helper = socket;
 	let prepare =
 		(version: string, installFrom?: string) => async (directory: string, url: string) => {
 			await writeFile(
@@ -782,7 +786,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 						capabilities: ["tool:cuda"],
 						env: { TOOL_IMAGE: "1" },
 						...installFrom ? { installFrom } : {},
-						image: { imageHelper: "/run/pool/images.sock" },
+						image: { imageHelper: helper },
 						prepared: {
 							version,
 							mxc: { version: "1.1.0", sha256: "" },
@@ -823,7 +827,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 		env: { TOOL_IMAGE: "1" },
 		capabilities: ["tool:cuda", "size:8"],
 		prepared: { version: VERSION },
-		image: { imageHelper: "/run/pool/images.sock" },
+		image: { imageHelper: socket },
 	});
 	// Settings of its own are refused: the image is where they come from.
 	let given = await connect(
@@ -838,7 +842,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 		"This pool machine was prepared for its image and runs on the settings saved then, so it takes no --env or an agent command.",
 	);
 	// Its snapshot tools and image helper too: the image says where they are.
-	let helper = await connect(
+	given = await connect(
 		"nothing",
 		[
 			"--capability",
@@ -852,11 +856,30 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 		{ CHOPIN_POOL_KEY: key },
 		prepare(VERSION),
 	);
-	expect(helper.code).toBe(2);
-	expect(helper.stderr).toContain(
+	expect(given.code).toBe(2);
+	expect(given.stderr).toContain(
 		"This pool machine was prepared for its image and runs on the settings saved then, so it takes no --snapshot-root or --image-helper.",
 	);
-	expect(helper.requests).toEqual([]);
+	expect(given.requests).toEqual([]);
+	// A helper socket saved in config.json, which the pool user can change, that isn't one root could
+	// have placed, or isn't there: nothing is asked of Chopin or of what answers there.
+	for (let untrusted of [join(scratch, "not-a-socket"), `${socket}.gone`]) {
+		await writeFile(join(scratch, "not-a-socket"), "");
+		helper = untrusted;
+		let refused = await connect(
+			"nothing",
+			["--capability", "size:8"],
+			undefined,
+			{ CHOPIN_POOL_KEY: key },
+			prepare(VERSION),
+		);
+		expect(refused.code, untrusted).toBe(1);
+		expect(refused.stderr, untrusted).toContain(
+			`The image helper's socket ${untrusted} isn't there, or isn't one only root could have placed, so nothing was paired or started.`,
+		);
+		expect(refused.requests, untrusted).toEqual([]);
+	}
+	helper = socket;
 	// Another chopin, or a folder its tools were built from that changed since: nothing starts.
 	let older = await connect(
 		"nothing",
@@ -882,6 +905,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 		`${folder} isn't what it was when this pool machine's image was prepared`,
 	);
 	for (let refused of [unsized, given, older, changed]) expect(refused.requests).toEqual([]);
+	listener.stop(true);
 });
 
 test("a refused host is told with how to allow it, the host's loopback as its port there, and a sandbox's own loopback with where it is reached instead", () => {

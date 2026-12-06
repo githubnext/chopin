@@ -35,7 +35,7 @@ import {
 } from "./machine";
 import { createOutput } from "./output";
 import { commandWords, dispatchedPlanners } from "./planner";
-import { hostSnapshotPaths } from "./snapshot-engine";
+import { hostSnapshotPaths, trustedHelper } from "./snapshot-engine";
 import { launchGate } from "./launch-gate";
 import { CONNECTOR_STOPPING, runWork } from "./run";
 import {
@@ -161,6 +161,11 @@ export type Injected = {
 	checkouts?: typeof machineCheckouts;
 	/** What holds its agents to the machine's limits together, which a stand-in reads from no cgroup. */
 	cap?: typeof machineCap;
+	/**
+	 * Whether the image helper's socket is one only root could have placed (`trustedHelper`), which a
+	 * stand-in answers for a socket a test made as the test's own user.
+	 */
+	trustHelper?: (socket: string) => boolean;
 };
 
 /**
@@ -701,6 +706,16 @@ export async function connect(
 	let installFrom = given ? given.installFrom : installFolder(parsed.options.get("install-from"));
 	/** Where a Linux pool image keeps its snapshot tools and its image helper (`--snapshot-root` …). */
 	let image = given ? given.image : poolImageArguments(parsed);
+	// Pairing, the helper key's registration and guest machines' stops trust what answers at the
+	// helper's socket, saved in config.json, which the pool user can change: only a socket root could
+	// have placed is asked, and none is otherwise. init stages an image whose socket may come only at
+	// its boot.
+	let helper = image?.imageHelper;
+	if (!preparing && helper !== undefined && !(injected.trustHelper ?? trustedHelper)(helper)) {
+		throw new Error(
+			`The image helper's socket ${helper} isn't there, or isn't one only root could have placed, so nothing was paired or started. It must be a socket root owns that other users can't open, at its real path, in folders only root can change. Start the helper, or make the image again with ${SELF} init --image-helper SOCKET.`,
+		);
+	}
 	// What a prepared image staged is what this chopin finds, or nothing is paired.
 	/**
 	 * What `init` staged for the settings this runs on: a prepared image's boot, or the service it

@@ -65,6 +65,23 @@ function rootsOnly(path: string, facts: PathFacts) {
 	}
 }
 
+/**
+ * Whether `helper`, the image helper's socket `chopin init` was given, is one only root could have
+ * placed: a socket root owns that other users can't open, at its real path, in folders only root can
+ * change, on a POSIX filesystem. Pairing, the helper key's registration and guest machines' stops
+ * all trust what answers there, and config.json, where the path is saved, is the pool user's.
+ */
+export function trustedHelper(helper: string, facts = HOST_FACTS) {
+	try {
+		let socket = facts.lstat(helper);
+		return isAbsolute(helper) && facts.realpath(helper) === resolve(helper) && socket.isSocket()
+			&& socket.uid === 0 && (socket.mode & 0o007) === 0 && rootsOnly(dirname(helper), facts)
+			&& posixFilesystem(helper, facts);
+	} catch {
+		return false;
+	}
+}
+
 /** Where a pool image's snapshot engine is under its snapshot root (`chopin init --snapshot-root`). */
 export function snapshotEngine(root: string) {
 	return join(root, "engine", "bin", "atomic");
@@ -94,17 +111,14 @@ export function hostSnapshotPaths(
 		`The pool snapshot tools aren't usable: ${engine}, ${root} and the image helper's socket ${helper} must be root's, in folders only root can change, on ext4, XFS, Btrfs or tmpfs, and ${staging} must be this user's own folder with mode 0700.`;
 	try {
 		let binary = facts.lstat(engine);
-		let socket = facts.lstat(helper);
 		let scratch = facts.lstat(staging);
 		if (
-			![engine, root, helper, staging].every(path => facts.realpath(path) === resolve(path))
+			![engine, root, staging].every(path => facts.realpath(path) === resolve(path))
 			|| !binary.isFile() || binary.uid !== 0 || (binary.mode & 0o022) !== 0
 			|| (binary.mode & constants.S_IXUSR) === 0 || !rootsOnly(dirname(engine), facts)
-			|| !rootsOnly(root, facts)
-			|| !socket.isSocket() || socket.uid !== 0 || (socket.mode & 0o007) !== 0
-			|| !rootsOnly(dirname(helper), facts)
+			|| !rootsOnly(root, facts) || !trustedHelper(helper, facts)
 			|| !scratch.isDirectory() || scratch.uid !== facts.uid || (scratch.mode & 0o777) !== 0o700
-			|| ![engine, helper, staging].every(path => posixFilesystem(path, facts))
+			|| ![engine, staging].every(path => posixFilesystem(path, facts))
 		) throw new Error(message);
 	} catch {
 		throw new Error(message);
