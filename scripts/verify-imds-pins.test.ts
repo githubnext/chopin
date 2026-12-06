@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { imdsIssuers, imdsRoots, pinChanges } from "./verify-imds-pins";
+import { imdsIssuers, imdsRoots, pinChanges, pinCheckReport, PinDrift } from "./verify-imds-pins";
 
 const rsa = "Microsoft TLS G2 RSA CA OCSP 02";
 const ecc = "Microsoft TLS G2 ECC CA OCSP 02";
@@ -53,4 +53,29 @@ test("an unreadable Azure list and a missing root row fail closed", () => {
 		"Azure Certificate Authority details",
 	);
 	expect(() => imdsRoots("<html>no certificate table</html>")).toThrow("Microsoft PKI repository");
+});
+
+test("a failed check says in public only drift in names and fingerprints, or that it couldn't read", () => {
+	let drift = pinCheckReport(
+		new PinDrift([
+			`${rsa}: published SHA-256 changed (pinned old; Microsoft new)`,
+			"Microsoft TLS G2 ECC CA OCSP 04<script>: newly published (SHA-256 ab)\nsecond line",
+		]),
+	);
+	expect(drift).toEqual({
+		kind: "drift",
+		summary: `${rsa}: published SHA-256 changed (pinned old; Microsoft new); `
+			+ "Microsoft TLS G2 ECC CA OCSP 04script: newly published (SHA-256 ab)second line",
+	});
+	let many = pinCheckReport(
+		new PinDrift(Array.from({ length: 12 }, (_, n) => `cert ${n}: ${"a".repeat(400)}`)),
+	);
+	expect(many.summary.split("; ")).toHaveLength(11);
+	expect(many.summary.endsWith("; and 2 more")).toBe(true);
+	expect(many.summary.split("; ")[0]).toHaveLength(300);
+	// A read or parse failure proves no pin wrong, and its own words aren't published.
+	expect(pinCheckReport(new Error("fetch failed: token=secret"))).toEqual({
+		kind: "unreadable",
+		summary: "Microsoft's published certificate inventory couldn't be read or parsed.",
+	});
 });

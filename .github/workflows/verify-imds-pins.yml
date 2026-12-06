@@ -5,9 +5,12 @@ on:
     - cron: "31 6 * * 1"
   workflow_dispatch:
 
-permissions:
-  contents: read
-  issues: write
+permissions: {}
+
+# One run at a time, so two failing runs can't each open an issue.
+concurrency:
+  group: verify-imds-pins
+  cancel-in-progress: false
 
 env:
   BUN_VERSION: 1.4.5
@@ -16,34 +19,55 @@ jobs:
   imds-pins:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      kind: ${{ steps.verify.outputs.kind }}
+      summary: ${{ steps.verify.outputs.summary }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
       - run: bun install --frozen-lockfile
       - id: verify
-        shell: bash
+        run: bun run verify:imds-pins
+
+  # The only job that may write issues. It runs no repository code and publishes only what the check
+  # says in public: drift in certificate names and fingerprints, or that it couldn't read.
+  report:
+    needs: imds-pins
+    if: ${{ always() && needs.imds-pins.result == 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TITLE: Weekly Azure IMDS certificate pin check failed
+      KIND: ${{ needs.imds-pins.outputs.kind }}
+      SUMMARY: ${{ needs.imds-pins.outputs.summary }}
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - shell: bash
         run: |
-          set -o pipefail
-          bun run verify:imds-pins 2>&1 | tee "$RUNNER_TEMP/imds-pins.txt"
-      # One open issue tracks the change: opened on the first failure, commented on by later ones.
-      - if: failure() && steps.verify.outcome == 'failure'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TITLE: Azure IMDS certificate pins differ from Microsoft's inventory
-        run: |
-          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-          {
-            printf 'The weekly IMDS pin check found certificates that differ from the pins in `apps/server/src/experiments/pool-imds.ts`. Update the pins as [self-hosting](%s/blob/main/docs/self-hosting.md) describes.\n\nRun: %s\n\n```text\n' "$repo" "$repo/actions/runs/$GITHUB_RUN_ID"
-            tail -c 50000 "$RUNNER_TEMP/imds-pins.txt"
-            printf '\n```\n'
-          } > "$RUNNER_TEMP/issue.md"
-          number="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" \
-            --json number,title --jq "map(select(.title == env.TITLE)) | first | .number // empty")"
+          case "$KIND" in
+            drift)
+              what="Microsoft's published inventory differs from the pinned certificates: $SUMMARY. Check the run and confirm the difference, then update the pins as docs/self-hosting.md describes." ;;
+            unreadable)
+              what="The check couldn't read Microsoft's published inventory, so nothing is known to differ. Check the run before changing any pin." ;;
+            *)
+              what="The check failed before it compared anything, so nothing is known to differ. Check the run before changing any pin." ;;
+          esac
+          body="$(printf '%s\n\nRun: %s\n' "$what" "$RUN")"
+          # The exact title among every open issue, page by page, not the search index.
+          number="$(gh api --paginate "repos/$GH_REPO/issues?state=open&per_page=100" \
+            --jq '.[] | select(.pull_request == null and .title == env.TITLE) | .number' | head -n 1)"
           if [ -n "$number" ]; then
-            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/issue.md"
+            gh issue comment "$number" --body "$body"
           else
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body-file "$RUNNER_TEMP/issue.md"
+            gh issue create --title "$TITLE" --body "$body"
           fi
