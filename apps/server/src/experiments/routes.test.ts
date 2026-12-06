@@ -7280,6 +7280,41 @@ test("a run whose machine's token is replaced while Chopin reads the run gets no
 	});
 });
 
+test("a retried investigation gets a new login to its repository's database, and its earlier attempt's stops working", async () => {
+	let { alice, documentId, request, tool, pairPool, ask, server, repositoryStores } =
+		await repositoryStoreSetup();
+	let connection = await pairPool();
+	let id = crypto.randomUUID();
+	let base = `/api/documents/${documentId}/experiments`;
+	let started = async () => {
+		await request(`${base}/${id}/run`, {}, alice.cookie);
+		expect(text(await tool(connection.token, "wait_for_experiment", {}))).toEqual({ id });
+		return text(await tool(connection.token, "claim_experiment", { id }));
+	};
+	let login = async (runToken: string) =>
+		await (await ask(connection.machineToken, { run: runToken })).json();
+	let database = repositoryStoreName("repo");
+	await request(base, { id, brief: "Measure" }, alice.cookie);
+	let first = await started();
+	let before = await login(first.runToken);
+	expect(server.admits(before.login, before.password, database, new Date())).toBe(true);
+	await tool(connection.token, "fail_experiment", {
+		id,
+		generation: first.generation,
+		error: "Stopped before finishing.",
+	});
+	await request(`${base}/${id}/retry`, {}, alice.cookie);
+	let second = await started();
+	let after = await login(second.runToken);
+	await repositoryStores.close();
+	expect(after.login).not.toBe(before.login);
+	expect(server.admits(before.login, before.password, database, new Date())).toBe(false);
+	expect(server.admits(after.login, after.password, database, new Date())).toBe(true);
+	// The earlier attempt's run credential, still held on the machine, gets nothing of the next one's.
+	expect((await login(first.runToken)).error).toBe("run-unknown");
+	expect(server.admits(after.login, after.password, database, new Date())).toBe(true);
+});
+
 test("a launch gets a login of its own to its repository's database, shown its own credential", async () => {
 	let { documentId, document, pairRunner, planner, ask, end, server } =
 		await repositoryStoreSetup();

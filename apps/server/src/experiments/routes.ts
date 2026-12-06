@@ -181,6 +181,7 @@ import {
 	McpTokens,
 	mintMcpToken,
 } from "./mcp-token";
+import type { McpTokenSources } from "./mcp-token";
 import { exchangeRefusal } from "./token-exchange";
 import type { ExchangeAnswer, ExchangeAsked } from "../oauth/exchange";
 import type { AccessDecision } from "../git-proxy/access";
@@ -1678,12 +1679,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** The runs this process saw end, so a credential checked as one ended isn't handed out. */
 	let endedRuns = new EndedRuns();
 	/**
-	 * A run, a build or an investigation, ended here: nothing more is handed out for it, and its
-	 * login to its repository's database ends, whichever machine holds it.
+	 * A run, a build or an investigation, ended here at its attempt `attempt` (an investigation's):
+	 * nothing more is handed out for it, and its login to its repository's database ends, whichever
+	 * machine holds it, unless a later attempt of the run, retried since, asked for it.
 	 */
-	function runEnded(runId: string) {
+	function runEnded(runId: string, attempt?: number) {
 		endedRuns.ended(runId);
-		void options.repositoryStores?.runEnded(runId).catch(error => {
+		void options.repositoryStores?.runEnded(runId, attempt).catch(error => {
 			console.error(
 				"chopin: could not end an ended run's database login; the sweep ends it -",
 				error instanceof MachineStoreRefusal
@@ -4194,6 +4196,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					? { machineId: held.machineId }
 					: {}),
 				documentId: investigation.documentId,
+				attempt: investigation.generation,
 			};
 		}
 		if (!document) return undefined;
@@ -4214,7 +4217,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		now: () => auth.clock().getTime(),
 		plannerCredential: (digest: Uint8Array) =>
 			auth.storage.plannerCredentials.find(digest, auth.clock()),
-		runCredential(token: string) {
+		runCredential(token: string): ReturnType<McpTokenSources["runCredential"]> {
 			try {
 				let { grant, connection } = connections.lookup(token);
 				return grant.run
@@ -4222,6 +4225,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						runId: grant.run.id,
 						documentId: grant.run.documentId,
 						machineId: connection.machineId,
+						// A build never starts again under its ID; an investigation's claim counts its attempts.
+						...(grant.run.kind ? {} : { attempt: grant.run.generation }),
 					}
 					: undefined;
 			} catch {
@@ -4980,17 +4985,27 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			};
 		}
 		let live = await liveRun(mcpSources, machine, asked.run, "repository-login");
+		// A credential of an earlier attempt of a run that started again gets nothing of the next one's.
+		if (mcpSources.runCredential(asked.run)?.attempt !== live.attempt) {
+			fail("run-unknown", "Chopin has no such run on this machine now.");
+		}
 		let channel = await auth.storage.channels.get(live.documentId);
 		if (!channel) fail("run-unknown", "Chopin has no such run on this machine now.");
 		return {
 			machineId: machine.id,
 			repositoryId: channel.repositoryId,
-			slot: { kind: "run", documentId: live.documentId, runId: live.runId },
+			slot: {
+				kind: "run",
+				documentId: live.documentId,
+				runId: live.runId,
+				...(live.attempt === undefined ? {} : { attempt: live.attempt }),
+			},
 			// The same check again, as the login of another machine would end and as this one's is handed
-			// out: the run may have moved since this ask was let in. The request's token must be the
-			// machine's both before and after the run is read, so it was all through that read, where the
-			// run is found on the machine; a token, once replaced, never comes back. A run that ended here
-			// meanwhile, as the last token read was under way, is refused too, nothing awaited after.
+			// out: the run may have moved, or started again, since this ask was let in. The request's token
+			// must be the machine's both before and after the run is read, so it was all through that read,
+			// where the run is found on the machine; a token, once replaced, never comes back. A run that
+			// ended here meanwhile, as the last token read was under way, is refused too, nothing awaited
+			// after.
 			current: async () => {
 				let mark = endedRuns.mark();
 				let tokenHeld = async () => {
@@ -5005,7 +5020,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				let here: boolean;
 				try {
 					let now = await liveRun(mcpSources, machine, asked.run, "repository-login", live.userId);
-					here = now.runId === live.runId && now.documentId === live.documentId;
+					here = now.runId === live.runId && now.documentId === live.documentId
+						&& now.attempt === live.attempt;
 				} catch (error) {
 					if (error instanceof ExperimentError) return false;
 					throw error;

@@ -101,10 +101,11 @@ export function repositoryLoginContract(name: string, factory: StorageFactory) {
 					false,
 				);
 				let runId = crypto.randomUUID();
+				// A run's slot keeps the attempt of the run it was asked for in.
 				let bound = {
 					...renewed,
 					revision: 3,
-					slot: { kind: "run" as const, documentId: "document-1", runId },
+					slot: { kind: "run" as const, documentId: "document-1", runId, attempt: 2 },
 					key: `run:${runId}`,
 				};
 				expect(await storage.repositoryLogins.put(lease, bound, 2)).toBe(true);
