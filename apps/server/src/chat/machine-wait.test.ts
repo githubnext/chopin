@@ -281,6 +281,55 @@ test("the line ends what waits for its machine only as the start stands when it 
 	});
 });
 
+for (
+	let [cause, refused, said] of [
+		[
+			"its start failed",
+			refusal("cant-start", "Its machine's sandbox couldn't start it"),
+			"This session can't start: its machine's sandbox couldn't start it, so @ana's message wasn't answered.",
+		],
+		[
+			"it didn't start on two machines in a row",
+			refusal("start-stalled"),
+			"This session didn't start on 2 machines in a row, so @ana's message wasn't answered.",
+		],
+		[
+			"the pool's start breaker is open",
+			refusal("pool-start-paused"),
+			"Chopin paused new sessions after several in a row failed to start, so @ana's message wasn't answered.",
+		],
+		[
+			"no machine will take its lease",
+			refusal("no-machine"),
+			"No machine for this session yet, so @ana's message wasn't answered.",
+		],
+	] as const
+) {
+	test(`a message waiting for its machine ends failed, with Retry for its sender, once ${cause}`, async () => {
+		let h = harness();
+		starting(h);
+		let ask = member("@chopin draft it");
+		await Chat.send(h.context, speaking("ana"), ask);
+		h.context.plannerNotAttached = async () => refused;
+		Chat.resume(h.context);
+		await until(() => h.chat.queue.length === 0);
+		expect(h.chat.entries.at(-1)).toMatchObject({
+			text: said,
+			turnFailure: { kind: "error", code: "machine-didnt-start", request: ask.requestId },
+		});
+		expect([...h.line.rows.values()]).toEqual([]);
+		expect(Chat.yoursOf(h.chat, speaking("ana"))).toEqual([ask.requestId]);
+		// Its sender's Retry runs it once its Planner is there.
+		h.context.plannerNotAttached = undefined;
+		let frames: Frame[] = [];
+		await Chat.retry(h.context, speaking("ana", frames), retrying(ask.requestId));
+		await until(() => h.prompts.length === 1);
+		expect(frames).toEqual([
+			expect.objectContaining({ kind: "chat:retry", message: ask.requestId }),
+		]);
+	});
+}
+
 test("a start that fails while the message is still being kept ends it once it is in line, not later", async () => {
 	let h = harness();
 	starting(h);
