@@ -1013,6 +1013,46 @@ describe("a note to Chopin that a writer's stop kept from its turn", () => {
 		expect(stored).not.toHaveProperty("resend");
 	});
 
+	it("does not start, and fails with Retry, when the process begins stopping as it is handed the Chat", async () => {
+		let before = await cutOff();
+		let next = await nextWriter(before);
+		let waits = () => next.plan.chat.waiting.some(item => item.thread === before.id);
+		// The stop begins during the save that hands the Chat to the kept note, once it has left the
+		// line of waiting turns.
+		let persist = next.context.persist;
+		let stopping = false;
+		next.context.persist = async (...args: Parameters<typeof persist>) => {
+			if (taken && !waits() && !stopping) {
+				stopping = true;
+				Chat.holdStarts();
+			}
+			return await persist(...args);
+		};
+		let taken = false;
+		void Chat.instruct(next.context, "chopin", "Tidy the plan.", "", {});
+		await next.started();
+		await Comments.resume(next.plan, next.open);
+		expect(waits()).toBe(true);
+		taken = true;
+
+		next.turns[0]!.finish();
+		for (
+			let deadline = Date.now() + 2_000;
+			(!stopping || next.plan.chat.busy) && next.turns.length < 2;
+			await Bun.sleep(2)
+		) {
+			if (Date.now() > deadline) throw new Error("the Chat did not settle");
+		}
+		await Bun.sleep(20);
+		expect(next.turns).toHaveLength(1);
+
+		await Chat.close(next.plan.chat);
+		await Bun.sleep(20);
+		let stored = await storedThread(next.storage, next.plan, before.id);
+		expect(stored).toMatchObject({ failed: true });
+		expect(stored).not.toHaveProperty("resend");
+	});
+
 	it("fails, with Retry, when the writer that took it stops before its turn could start", async () => {
 		let before = await cutOff();
 		let next = await nextWriter(before);

@@ -6634,6 +6634,12 @@ async function startNext(
 			chat.waiting.unshift(next);
 			return startNext(context, ended);
 		}
+		if (startsHeld) {
+			// The process began stopping while it was handed the Chat: it starts nothing, as if that had
+			// begun first, and the turn waits for the Chat's close to say it did not run.
+			chat.waiting.unshift(next);
+			return startNext(context, ended);
+		}
 		let turn = [
 			context,
 			next.handle,
