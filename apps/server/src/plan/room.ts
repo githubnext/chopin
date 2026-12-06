@@ -24,11 +24,14 @@ import {
 	$createInvestigationNode,
 	$createPlanNodes,
 	$createResearchNode,
+	$exportPlanBlock,
 	$exportPlanTree,
 	$importPlan,
 	assert,
 	assertIntroducedUrls,
+	assertUrlsKnownOrSafe,
 	boundDocumentTitle,
+	documentTitleText,
 	ExperimentNode,
 	exportPlan,
 	InvestigationNode,
@@ -44,6 +47,7 @@ import {
 	ResearchNode,
 	serialize,
 	ulid,
+	urlCounts,
 	validDocumentTitleChange,
 	validDocumentTitleText,
 } from "@chopin/dialect";
@@ -64,6 +68,7 @@ import {
 	$getRoot,
 	$isElementNode,
 	$isParagraphNode,
+	$isRootNode,
 	$isTextNode,
 	$nodesOfType,
 } from "lexical";
@@ -71,8 +76,8 @@ import {
 import type { Reference } from "./projections";
 import type { ResearchProjectionChange } from "../storage/model";
 import type { Binding, Provider } from "@lexical/yjs";
-import type { LexicalEditor, LexicalNode } from "lexical";
-import type { Root, RootContent } from "mdast";
+import type { EditorState, LexicalEditor, LexicalNode, NodeKey } from "lexical";
+import type { Nodes, Root, RootContent } from "mdast";
 import type { Decision, Questionnaire, Registry } from "@chopin/dialect";
 import type { Plan } from "@chopin/protocol";
 
@@ -161,6 +166,7 @@ function build(epoch: string): Document {
 	let binding = createYjsBinding({ editor, id: DOC, doc, docMap: new Map([[DOC, doc]]) });
 	// The room moves blocks browsers sent it, as it places questionnaires.
 	registerStateReading(editor);
+	track(editor);
 
 	editor.registerUpdateListener(
 		({ dirtyElements, dirtyLeaves, editorState, normalizedNodes, prevEditorState, tags }) => {
@@ -219,57 +225,317 @@ function seed(target: Document, source: string, validated = false): void {
 	if (failure) throw failure;
 }
 
+/** A top-level block of a converted state: where the source holds it, and what it is. */
+type Block = {
+	start: number;
+	end: number;
+	/** A paragraph of plain prose, which a change converts on its own (`blockwise`). */
+	plain: boolean;
+};
+
 /**
- * What converting an editor's current state found, which no longer changes once committed. One
- * batch reads its document several times (validation before and after, block digests, the revision
- * check, what is saved and its title), and converting the whole document is most of what a batch
- * costs, so each state is converted and parsed once. Only the latest state of each editor is kept:
- * a state something else holds on to never keeps its document's conversion alive.
+ * What converting one committed state of an editor found, which no longer changes once committed.
+ * One batch reads its document several times (validation before and after, block digests, the
+ * revision check, what is saved and its title); each state is converted once.
  */
-type Found = { state: object; source?: string; tree?: Root; digests?: string[] };
+type Converted = {
+	state: EditorState;
+	source: string;
+	/** The Lexical keys of the blocks the source holds, in order. */
+	keys: NodeKey[];
+	/** Each block's export written on its own, where the export is a plain paragraph. */
+	plainExports: Array<string | undefined>;
+	parsed?: {
+		/** `parse(source)` without source positions. Shared: read it, never change it. */
+		tree: Root;
+		/** Where each block is, when a change to plain paragraphs can be converted block by block. */
+		blocks?: Block[];
+		/** Every link and image URL, as often as each appears, with `blocks`. */
+		urls?: Map<string, number>;
+	};
+	digests?: string[];
+	/** Set when this state was converted from `from`'s, changing only the blocks at `indices`. */
+	changed?: { from: Converted; indices: number[] };
+};
 
-const found = new WeakMap<LexicalEditor, Found>();
+const conversions = new WeakMap<object, Converted>();
 
-/** What has been found for the editor's current state, empty when it is not converted yet. */
-function current(target: Document): Found {
-	let state = target.editor.getEditorState();
-	let known = found.get(target.editor);
-	if (known?.state === state) return known;
-	let fresh: Found = { state };
-	found.set(target.editor, fresh);
-	return fresh;
+/**
+ * What changed in an editor since its last conversion: the top-level blocks, or anything at all.
+ * Every update reports what it changed (`dirtyElements`, `dirtyLeaves`); one this misses, or one
+ * that reports nothing for a whole new state, makes the next conversion convert everything.
+ */
+type Changes = {
+	last?: Converted;
+	latest: EditorState;
+	blocks: Set<NodeKey>;
+	whole: boolean;
+};
+
+const changes = new WeakMap<LexicalEditor, Changes>();
+
+function track(editor: LexicalEditor): void {
+	let tracked: Changes = { latest: editor.getEditorState(), blocks: new Set(), whole: true };
+	changes.set(editor, tracked);
+	editor.registerUpdateListener(({ dirtyElements, dirtyLeaves, editorState, prevEditorState }) => {
+		if (prevEditorState !== tracked.latest) tracked.whole = true;
+		tracked.latest = editorState;
+		if (tracked.whole) return;
+		for (let key of [...dirtyLeaves, ...dirtyElements.keys()]) {
+			if (key === "root") continue;
+			let block = topLevel(editorState, key) ?? topLevel(prevEditorState, key);
+			if (block === undefined) {
+				tracked.whole = true;
+				return;
+			}
+			tracked.blocks.add(block);
+		}
+	});
 }
 
-/** Canonical MDX for the current shared state. Throws if it is not valid. */
-export function project(target: Document): string {
-	let known = current(target);
-	if (known.source !== undefined) return known.source;
+/** The key of the top-level block that holds `key` in `state`. */
+function topLevel(state: EditorState, key: NodeKey): NodeKey | undefined {
+	return state.read(() => {
+		let node = $getNodeByKey(key);
+		while (node) {
+			let parent: LexicalNode | null = node.getParent();
+			if (!parent) return undefined;
+			if ($isRootNode(parent)) return node.getKey();
+			node = parent;
+		}
+		return undefined;
+	});
+}
+
+/** Empty root paragraphs hold a shared caret but are not addressable MDX blocks. */
+function addressed(): LexicalNode[] {
+	return $getRoot().getChildren().filter(node =>
+		!($isParagraphNode(node) && node.getChildrenSize() === 0)
+	);
+}
+
+/** Inline content a paragraph converted on its own may hold: no images, components or references. */
+const PLAIN = new Set(["text", "emphasis", "strong", "delete", "inlineCode", "link", "break"]);
+
+function plainInside(node: Nodes): boolean {
+	return PLAIN.has(node.type)
+		&& ((node as { children?: Nodes[] }).children ?? []).every(plainInside);
+}
+
+function plainParagraph(node: Nodes | undefined): boolean {
+	return node?.type === "paragraph" && node.children.length > 0 && node.children.every(plainInside);
+}
+
+/** Takes out every source position, a node's and its attributes', which a spliced tree can't keep. */
+function withoutPositions<T>(value: T): T {
+	if (Array.isArray(value)) {
+		for (let item of value) withoutPositions(item);
+	} else if (value && typeof value === "object") {
+		delete (value as { position?: unknown }).position;
+		for (let item of Object.values(value)) withoutPositions(item);
+	}
+	return value;
+}
+
+/** A block written as a document of its own, less its last line ending; undefined if not one block. */
+function written(node: RootContent): string | undefined {
+	let value = serialize({ type: "root", children: [node] });
+	if (!value.endsWith("\n") || value.slice(0, -1).includes("\n\n")) return undefined;
+	return value.slice(0, -1);
+}
+
+function holdsDefinitions(node: Nodes): boolean {
+	return node.type === "definition" || node.type === "footnoteDefinition"
+		|| ((node as { children?: Nodes[] }).children ?? []).some(holdsDefinitions);
+}
+
+/** The current state's conversion, from the last one's when only plain paragraphs changed. */
+function conversion(target: Document): Converted {
 	let state = target.editor.getEditorState();
+	let known = conversions.get(state);
+	if (known) return known;
+	let tracked = changes.get(target.editor);
+	let result = (tracked && blockwise(state, tracked)) ?? convertWhole(state);
+	conversions.set(state, result);
+	if (tracked) {
+		tracked.last = result;
+		tracked.blocks = new Set();
+		tracked.whole = tracked.latest !== state;
+	}
+	return result;
+}
+
+function convertWhole(state: EditorState): Converted {
 	let source = "";
+	let keys: NodeKey[] = [];
+	let plainExports: Array<string | undefined> = [];
 	let failure: unknown;
 	state.read(() => {
 		try {
 			let tree = $exportPlanTree({ registry: schema() });
-			// Empty root paragraphs hold a shared caret but are not addressable MDX blocks.
 			tree.children = tree.children.filter(node =>
 				node.type !== "paragraph" || node.children.length > 0
 			);
 			assert(tree);
 			source = serialize(tree);
+			keys = addressed().map(node => node.getKey());
+			plainExports = keys.length === tree.children.length
+				? tree.children.map(node => plainParagraph(node) ? written(node) : undefined)
+				: [];
 		} catch (err) {
 			failure = err;
 		}
 	});
 	if (failure) throw failure;
-	known.source = source;
-	return source;
+	return { state, source, keys, plainExports };
 }
 
-/** `parse(project(target))`: a copy of its own for each caller, which it may change. */
+/** Parse a conversion's source once, and find where its blocks are while positions are known. */
+function parsedOf(converted: Converted): NonNullable<Converted["parsed"]> {
+	if (converted.parsed) return converted.parsed;
+	let tree = parse(converted.source);
+	let { source, keys, plainExports } = converted;
+	let children = tree.children;
+	let separated = (from: number, to: number) => source.slice(from, to) === "\n\n";
+	let blockwise = keys.length === children.length && plainExports.length === children.length
+		&& !children.some(holdsDefinitions)
+		&& protectProjections(children, children) === undefined
+		&& children.every(child => child.position?.start.offset !== undefined);
+	let blocks = blockwise
+		? children.map((child): Block => ({
+			start: child.position!.start.offset!,
+			end: child.position!.end.offset!,
+			plain: false,
+		}))
+		: undefined;
+	if (blocks) {
+		for (let [index, block] of blocks.entries()) {
+			let next = blocks[index + 1];
+			// What the block exports, written on its own, is what the source holds there.
+			block.plain = plainExports[index] === source.slice(block.start, block.end)
+				&& plainParagraph(children[index])
+				&& (index === 0 ? block.start === 0 : separated(blocks[index - 1]!.end, block.start))
+				&& (next ? separated(block.end, next.start) : source.slice(block.end) === "\n");
+		}
+	}
+	converted.parsed = {
+		tree: withoutPositions(tree),
+		...(blocks ? { blocks, urls: urlCounts(children) } : {}),
+	};
+	return converted.parsed;
+}
+
+/**
+ * Convert `state` from the last conversion when only plain paragraphs changed, converting and
+ * parsing only them: a paragraph converts the same on its own as within the document (it is
+ * written between blank lines whatever its neighbours are), and with no definitions in the
+ * document nothing else in it changes how one parses. Undefined when that can't be shown, so the
+ * whole document is converted.
+ */
+function blockwise(state: EditorState, tracked: Changes): Converted | undefined {
+	let last = tracked.last;
+	let previous = last?.parsed;
+	if (!last || !previous?.blocks || !previous.urls || tracked.whole || tracked.latest !== state) {
+		return undefined;
+	}
+	let blocks = previous.blocks;
+	let keys = state.read(() => addressed().map(node => node.getKey()));
+	if (keys.length !== last.keys.length || keys.some((key, index) => key !== last.keys[index])) {
+		return undefined;
+	}
+	// A block no update named is the same node as before, or something changed unreported.
+	for (let key of keys) {
+		if (!tracked.blocks.has(key) && state._nodeMap.get(key) !== last.state._nodeMap.get(key)) {
+			return undefined;
+		}
+	}
+	let indices = keys.flatMap((key, index) => tracked.blocks.has(key) ? [index] : []);
+	let replaced: Array<{ index: number; text: string; node: RootContent }> = [];
+	for (let index of indices) {
+		if (!blocks[index]!.plain) return undefined;
+		let exported: Root | undefined;
+		let failure: unknown;
+		state.read(() => {
+			try {
+				exported = $exportPlanBlock($getNodeByKey(keys[index]!)!, { registry: schema() });
+			} catch (err) {
+				failure = err;
+			}
+		});
+		if (failure || !exported || exported.children.length !== 1) return undefined;
+		if (!plainParagraph(exported.children[0])) return undefined;
+		assert(exported);
+		let text = written(exported.children[0]!);
+		if (text === undefined) return undefined;
+		let own = parse(`${text}\n`).children;
+		if (own.length !== 1 || !plainParagraph(own[0])) return undefined;
+		replaced.push({ index, text, node: withoutPositions(own[0]!) });
+	}
+	let urls = new Map(previous.urls);
+	let count = (nodes: readonly Nodes[], by: number) => {
+		for (let [url, times] of urlCounts(nodes)) {
+			let left = (urls.get(url) ?? 0) + by * times;
+			if (left > 0) urls.set(url, left);
+			else urls.delete(url);
+		}
+	};
+	let children = [...previous.tree.children];
+	let byIndex = new Map(replaced.map(item => [item.index, item]));
+	// Only the step from the last conversion is kept, so earlier states can be collected.
+	last.changed = undefined;
+	let source = "";
+	let at = 0;
+	let delta = 0;
+	let moved = blocks.map((block, index): Block => {
+		let start = block.start + delta;
+		let item = byIndex.get(index);
+		if (item) {
+			source += last.source.slice(at, block.start) + item.text;
+			at = block.end;
+			delta += item.text.length - (block.end - block.start);
+			count([children[index]!], -1);
+			count([item.node], 1);
+			children[index] = item.node;
+		}
+		return { start, end: block.end + delta, plain: block.plain };
+	});
+	source += last.source.slice(at);
+	let digests = last.digests && [...last.digests];
+	if (digests) {
+		for (let item of replaced) {
+			digests[item.index] = digest(serialize({ type: "root", children: [item.node] }));
+		}
+	}
+	return {
+		state,
+		source,
+		keys,
+		plainExports: last.plainExports,
+		parsed: { tree: { ...previous.tree, children }, blocks: moved, urls },
+		...(digests ? { digests } : {}),
+		changed: { from: last, indices },
+	};
+}
+
+/** Canonical MDX for the current shared state. Throws if it is not valid. */
+export function project(target: Document): string {
+	return conversion(target).source;
+}
+
+/** The current state's tree, shared with every reader: read it, never change it. */
+function tree(target: Document): Root {
+	return parsedOf(conversion(target)).tree;
+}
+
+/** `parse(project(target))` without source positions: a copy of its own, which it may change. */
 export function parsed(target: Document): Root {
-	let known = current(target);
-	known.tree ??= parse(project(target));
-	return structuredClone(known.tree);
+	return structuredClone(tree(target));
+}
+
+/** The document's title, read from its first block as `documentTitleText` reads it. */
+export function titleText(target: Document): string | undefined {
+	let first = tree(target).children[0];
+	return documentTitleText({ type: "root", children: first ? [first] : [] });
 }
 
 /**
@@ -433,14 +699,15 @@ export async function apply(
 	open = 0,
 ): Promise<Applied> {
 	if (updates.length === 0) return { ok: true, seq: target.seq, researchProjections: [] };
-	let before = parsed(target).children;
+	let converted = conversion(target);
+	let before = parsedOf(converted).tree.children;
 	let beforeState = target.editor.getEditorState();
 	let beforeTitle = target.titleKey === undefined ? undefined : beforeState.read(
 		() => $getNodeByKey(target.titleKey!)?.getTextContent(),
 	);
 	let researchProjections: ResearchProjectionChange[] = [];
 	let retitled = false;
-	let held = open > 0 ? Buffer.byteLength(project(target)) : 0;
+	let held = open > 0 ? Buffer.byteLength(converted.source) : 0;
 	try {
 		for (let update of updates) Y.applyUpdate(target.doc, update, REMOTE);
 	} catch {
@@ -450,7 +717,11 @@ export async function apply(
 	await settle();
 
 	try {
-		let after = parsed(target).children;
+		let next = conversion(target);
+		let after = parsedOf(next).tree.children;
+		// Only plain paragraphs changed: what they hold is all that can bring in a link or a
+		// component, and the title reads only the first block.
+		let changed = next.changed?.from === converted ? next.changed.indices : undefined;
 		// Title normalization restores this node's position and H1 tag after validation.
 		let afterTitle = target.titleKey === undefined
 			? undefined
@@ -478,17 +749,20 @@ export async function apply(
 					&& node.getTextContent() === first.text;
 			});
 		if (
-			!preservedBodyHeading && !validDocumentTitleChange({ type: "root", children: before }, {
-				type: "root",
-				children: after,
-			})
+			!preservedBodyHeading && !validDocumentTitleChange(
+				{ type: "root", children: changed ? before.slice(0, 1) : before },
+				{ type: "root", children: changed ? after.slice(0, 1) : after },
+			)
 		) {
 			return { ok: false, issues: ["invalid-title-text"] };
 		}
-		assertIntroducedUrls(before, after);
+		if (changed) {
+			let known = converted.parsed!.urls!;
+			assertUrlsKnownOrSafe(known, changed.map(index => after[index]!));
+		} else assertIntroducedUrls(before, after);
 		let added = new Set<string>();
 		let removed = new Set<string>();
-		for (let type of ["Research", "Investigation"] as const) {
+		for (let type of changed ? [] : ["Research", "Investigation"] as const) {
 			for (
 				let [action, ids, allowed] of [
 					["add", newResearchProjections(before, after, type), added],
@@ -508,10 +782,10 @@ export async function apply(
 				}
 			}
 		}
-		if (protectProjections(before, after, added, removed)) {
+		if (!changed && protectProjections(before, after, added, removed)) {
 			return { ok: false, issues: ["protected-projection"] };
 		}
-		let source = project(target);
+		let source = next.source;
 		// With questions open, a person may not take the document past its limit, which would
 		// leave the Planner unable to edit it around them.
 		if (open > 0 && Buffer.byteLength(source) > held && !fits(source)) {
@@ -986,14 +1260,15 @@ export function digest(source: string): string {
  *
  * Every thread's passage and every decision's anchors are brought forward by hashing the whole
  * document, and a commit does that for each of them, so the cost of a commit grew with the number
- * of open threads. What was found for the current state is kept with its conversion.
+ * of open threads. What a state's conversion found is kept with it, and a change to a few
+ * paragraphs hashes only them.
  */
 export function digests(target: Document): string[] {
-	let known = current(target);
-	known.digests ??= parsed(target).children.map(node =>
+	let converted = conversion(target);
+	converted.digests ??= parsedOf(converted).tree.children.map(node =>
 		digest(serialize({ type: "root", children: [node] }))
 	);
-	return [...known.digests];
+	return [...converted.digests];
 }
 
 function bodyBlocks(target: Document) {
@@ -1001,7 +1276,7 @@ function bodyBlocks(target: Document) {
 		let first = $getRoot().getFirstChild();
 		return $isHeadingNode(first) && first.getTag() === "h1" && first.getKey() === target.titleKey;
 	});
-	return parsed(target).children.slice(protectedTitle ? 1 : 0);
+	return tree(target).children.slice(protectedTitle ? 1 : 0);
 }
 
 /** Whether the authored body contains prose rather than only decision widgets. */
@@ -1018,7 +1293,7 @@ export function hasProse(target: Document): boolean {
  * no section, and such a card stays where it was put.
  */
 export function firstSection(target: Document): { index: number; digest: string } | undefined {
-	let blocks = parsed(target).children;
+	let blocks = tree(target).children;
 	let body = blocks[0]?.type === "heading" && blocks[0].depth === 1 ? 1 : 0;
 	let index = blocks.findIndex((node, at) => at >= body && node.type === "heading");
 	if (index < 0) {
