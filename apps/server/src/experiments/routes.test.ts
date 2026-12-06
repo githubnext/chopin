@@ -9487,7 +9487,7 @@ test("a Planner's MCP call made as nobody is logged once answered: its tool and 
 		connection.machineToken,
 	)).json();
 	let mcp = handler(hosted(auth as never, undefined, { launchCaller: runtime.mcpCaller }));
-	let call = (method: string, params: Record<string, unknown> = {}) =>
+	let post = (body: string) =>
 		mcp(
 			new Request("https://chopin.test/mcp", {
 				method: "POST",
@@ -9496,9 +9496,11 @@ test("a Planner's MCP call made as nobody is logged once answered: its tool and 
 					"content-type": "application/json",
 					accept: "application/json, text/event-stream",
 				},
-				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+				body,
 			}),
 		);
+	let call = (method: string, params: Record<string, unknown> = {}) =>
+		post(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }));
 	let said = spyOn(console, "info").mockImplementation(() => {});
 	try {
 		let refused = await (await call("tools/call", {
@@ -9507,6 +9509,7 @@ test("a Planner's MCP call made as nobody is logged once answered: its tool and 
 		})).json();
 		expect(refused.result.structuredContent.code).toBe("turn-required");
 		expect((await (await call("tools/list")).json()).result.tools.length).toBeGreaterThan(0);
+		expect((await (await post("{ not json, private launch")).json()).error.code).toBe(-32700);
 		let lines = said.mock.calls.map(args => args.join(" ")).filter(line =>
 			line.startsWith("chopin: Planner MCP call")
 		);
@@ -9515,6 +9518,7 @@ test("a Planner's MCP call made as nobody is logged once answered: its tool and 
 		expect(lines).toEqual([
 			`${made} method=tools/call tool=invoke_planner outcome=refused code=turn-required`,
 			`${made} method=tools/list outcome=done`,
+			`${made} method=other outcome=error code=-32700`,
 		]);
 		for (let line of said.mock.calls.map(args => args.join(" "))) {
 			expect(line).not.toContain(minted.token);

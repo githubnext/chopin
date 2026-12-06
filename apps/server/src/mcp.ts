@@ -347,9 +347,13 @@ export type McpSessions<Caller> = {
 };
 
 /**
- * How the server answered one request, for a host's log: the request's method (one of MCP's, or
- * `other`), the tool a `tools/call` named when it is one of this server's (else `other`), and how it
- * ended, with the refusal's code or the JSON-RPC error's. Never the call's arguments or result.
+ * What one request of a resolved caller came to, for a host's log: its method (one of MCP's,
+ * `events` for opening the event stream, or `other`), the tool a `tools/call` named when it is one
+ * of this server's (else `other`), and how it ended: done, refused (by the call's own refusal code,
+ * or before dispatch: `not-acceptable`, `method-not-allowed`, `too-large`, `insufficient-scope`), or
+ * an error (its JSON-RPC code, or `thrown`). A notification is told what it came to though it gets
+ * no reply. Never the call's arguments or result. Told once the request ends: one still running,
+ * or cut off by the process ending, hasn't been told.
  */
 export type AnsweredCall = {
 	method: string;
@@ -371,7 +375,7 @@ export type McpOptions<Caller> = {
 	 * turn): it may read and edit, and is refused every tool that starts a model or a build.
 	 */
 	unpaid?: (caller: Caller) => boolean;
-	/** Told once each request a caller made has been answered, or has failed (`AnsweredCall`). */
+	/** Told once what each request of a resolved caller came to (`AnsweredCall`). */
 	answered?: (caller: Caller, call: AnsweredCall) => void;
 	/**
 	 * The scopes the caller's token holds, when it holds any: a tool call it doesn't cover is
@@ -1406,7 +1410,7 @@ const METHODS = new Set(["initialize", "notifications/initialized", "tools/list"
 const CODE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 /** A request's method and, for a `tools/call`, its tool: only names this server has. */
-function asked(body: unknown): Pick<AnsweredCall, "method" | "tool"> {
+function askedOf(body: unknown): Pick<AnsweredCall, "method" | "tool"> {
 	let method = record(body)?.method;
 	if (typeof method !== "string" || !METHODS.has(method)) return { method: "other" };
 	if (method !== "tools/call") return { method };
@@ -1807,6 +1811,7 @@ export function handler<Caller>(
 		client: { name: string; version: string; session: string },
 		created: { session?: string },
 		registered: boolean,
+		came: { reply?: Reply },
 	): Promise<Reply | undefined> {
 		let call = record(value) as Call | undefined;
 		if (!call || call.jsonrpc !== "2.0" || typeof call.method !== "string") {
@@ -1817,7 +1822,16 @@ export function handler<Caller>(
 		}
 		if (!hasObjectParams(call)) return error(call.id, -32600, "invalid request");
 		let notification = !Object.hasOwn(call, "id");
-		let respond = (result: unknown) => notification ? undefined : reply(call.id, result);
+		// What the call came to is kept in `came`, answered or not: a notification gets no reply, but
+		// how it ended is still told (`AnsweredCall`).
+		let respond = (result: unknown) => {
+			came.reply = reply(call.id, result);
+			return notification ? undefined : came.reply;
+		};
+		let fail = (code: number, message: string) => {
+			came.reply = error(call.id, code, message);
+			return notification ? undefined : came.reply;
+		};
 
 		switch (call.method) {
 			case "initialize": {
@@ -1843,9 +1857,7 @@ export function handler<Caller>(
 			case "tools/call": {
 				let tool = toolCall(call.params);
 				if (!tool) {
-					return notification
-						? undefined
-						: error(call.id, -32602, "invalid tool arguments");
+					return fail(-32602, "invalid tool arguments");
 				}
 				// A Planner's call made in no live turn is made as nobody: whose account would pay?
 				if (options.unpaid?.(caller) && startsWork(tool)) {
@@ -1854,9 +1866,7 @@ export function handler<Caller>(
 				if (tool.name === "list_documents") {
 					let input = listArguments(tool.arguments);
 					if (!input) {
-						return notification
-							? undefined
-							: error(call.id, -32602, "list_documents requires a repository");
+						return fail(-32602, "list_documents requires a repository");
 					}
 					let documents = await options.documents.list(
 						caller,
@@ -1879,33 +1889,24 @@ export function handler<Caller>(
 						...extra
 					} = tool.arguments;
 					if (Object.keys(extra).length || !isLocator(id)) {
-						return notification
-							? undefined
-							: error(call.id, -32602, "read_document requires an id or URL");
+						return fail(-32602, "read_document requires an id or URL");
 					}
 					for (let value of [offset, limit, column]) {
 						if (value !== undefined && (!Number.isSafeInteger(value) || (value as number) < 1)) {
-							return notification
-								? undefined
-								: error(call.id, -32602, "offset, limit and column must be integers of at least 1");
+							return fail(-32602, "offset, limit and column must be integers of at least 1");
 						}
 					}
 					if (includeDecisions !== undefined && typeof includeDecisions !== "boolean") {
-						return notification
-							? undefined
-							: error(call.id, -32602, "includeDecisions must be a boolean");
+						return fail(-32602, "includeDecisions must be a boolean");
 					}
 					let parsedStatus: DecisionReadRequest["decisionStatus"];
 					if (decisionStatus !== undefined) {
 						let checked = parseDecisionStatusFilter(decisionStatus);
 						if (!checked) {
-							return notification
-								? undefined
-								: error(
-									call.id,
-									-32602,
-									"decisionStatus must be `all`, a decision status, or a non-empty list of statuses",
-								);
+							return fail(
+								-32602,
+								"decisionStatus must be `all`, a decision status, or a non-empty list of statuses",
+							);
 						}
 						parsedStatus = typeof checked === "string" ? checked : [...checked];
 					}
@@ -1913,13 +1914,7 @@ export function handler<Caller>(
 					if (decisionOrigin !== undefined) {
 						let checked = parseDecisionOrigin(decisionOrigin);
 						if (!checked) {
-							return notification
-								? undefined
-								: error(
-									call.id,
-									-32602,
-									"decisionOrigin must be `planner`, `conversation`, or `human`",
-								);
+							return fail(-32602, "decisionOrigin must be `planner`, `conversation`, or `human`");
 						}
 						parsedOrigin = checked;
 					}
@@ -1927,13 +1922,10 @@ export function handler<Caller>(
 						includeDecisions === false
 						&& (parsedStatus !== undefined || parsedOrigin !== undefined)
 					) {
-						return notification
-							? undefined
-							: error(
-								call.id,
-								-32602,
-								"decisionStatus and decisionOrigin cannot be used with includeDecisions: false",
-							);
+						return fail(
+							-32602,
+							"decisionStatus and decisionOrigin cannot be used with includeDecisions: false",
+						);
 					}
 					let wantsDecisions = includeDecisions === true
 						|| parsedStatus !== undefined
@@ -1956,7 +1948,7 @@ export function handler<Caller>(
 						);
 					} catch (err) {
 						if (!(err instanceof ReadRangeError)) throw err;
-						return notification ? undefined : error(call.id, -32602, err.message);
+						return fail(-32602, err.message);
 					}
 				}
 				if (tool.name === "answer_decision" && options.answerDecision) {
@@ -1971,17 +1963,14 @@ export function handler<Caller>(
 						"answers",
 					]);
 					if (Object.keys(args).some(key => !allowed.has(key)) || !isLocator(args.id)) {
-						return notification
-							? undefined
-							: error(
-								call.id,
-								-32602,
-								"answer_decision requires an id or URL, decisionId, revision, idempotencyKey, and an answer",
-							);
+						return fail(
+							-32602,
+							"answer_decision requires an id or URL, decisionId, revision, idempotencyKey, and an answer",
+						);
 					}
 					let parsed = parseDecisionAnswerPayload(args);
 					if (!parsed.ok) {
-						return notification ? undefined : error(call.id, -32602, parsed.message);
+						return fail(-32602, parsed.message);
 					}
 					let outcome = await options.answerDecision.answer(caller, {
 						id: args.id,
@@ -2014,13 +2003,7 @@ export function handler<Caller>(
 						|| (Object.hasOwn(args, "retry") && typeof args.retry !== "boolean")
 						|| (Object.hasOwn(args, "rebuild") && typeof args.rebuild !== "boolean")
 					) {
-						return notification
-							? undefined
-							: error(
-								call.id,
-								-32602,
-								"build_plan requires an id or URL and valid optional build flags",
-							);
+						return fail(-32602, "build_plan requires an id or URL and valid optional build flags");
 					}
 					let outcome = await options.buildPlan.build(caller, args as BuildPlanInput);
 					if (outcome.status === "refused") {
@@ -2032,17 +2015,13 @@ export function handler<Caller>(
 				if (tool.name === "orchestrate" && options.orchestrate) {
 					let { id, ...rest } = tool.arguments;
 					if (!isLocator(id)) {
-						return notification
-							? undefined
-							: error(call.id, -32602, "orchestrate requires a source document id or URL");
+						return fail(-32602, "orchestrate requires a source document id or URL");
 					}
 					let parsed: OrchestrateArguments;
 					try {
 						parsed = orchestrateArguments(rest);
 					} catch (err) {
-						return notification
-							? undefined
-							: error(call.id, -32602, err instanceof Error ? err.message : "invalid arguments");
+						return fail(-32602, err instanceof Error ? err.message : "invalid arguments");
 					}
 					let outcome = await options.orchestrate.orchestrate(caller, { id, arguments: parsed });
 					if (outcome.ok && outcome.operation === "read" && parsed.operation === "read") {
@@ -2072,15 +2051,11 @@ export function handler<Caller>(
 				if (tool.name === "create_document" && creation) {
 					let { os, ...draft } = tool.arguments;
 					if (os !== undefined && os !== "linux" && os !== "windows") {
-						return notification
-							? undefined
-							: error(call.id, -32602, "create_document's os must be linux or windows");
+						return fail(-32602, "create_document's os must be linux or windows");
 					}
 					let prepared = prepare(draft);
 					if (!prepared) {
-						return notification
-							? undefined
-							: error(call.id, -32602, "create_document requires a valid draft");
+						return fail(-32602, "create_document requires a valid draft");
 					}
 					if ("issues" in prepared) return respond(text({ issues: prepared.issues }, true));
 					let outcome = await creation.create(caller, prepared.input, os ?? "linux");
@@ -2101,9 +2076,7 @@ export function handler<Caller>(
 				if (tool.name === "update_document" && updating) {
 					let prepared = prepareUpdate(tool.arguments);
 					if (!prepared) {
-						return notification
-							? undefined
-							: error(call.id, -32602, "update_document requires a valid revision and plan");
+						return fail(-32602, "update_document requires a valid revision and plan");
 					}
 					if ("issues" in prepared) return respond(text({ issues: prepared.issues }, true));
 					let outcome = await updating.update(caller, prepared.input, {
@@ -2142,9 +2115,7 @@ export function handler<Caller>(
 				if (tool.name === "rename_document" && renaming) {
 					let input = renameArguments(tool.arguments);
 					if (!input) {
-						return notification
-							? undefined
-							: error(call.id, -32602, "rename_document requires an id and valid title");
+						return fail(-32602, "rename_document requires an id and valid title");
 					}
 					let outcome = await renaming.rename(caller, input);
 					if (outcome.kind === "renamed" || outcome.kind === "unchanged") {
@@ -2163,9 +2134,7 @@ export function handler<Caller>(
 				}
 				if (tool.name === "archive_document" && archiving) {
 					if (Object.keys(tool.arguments).length !== 1 || !isLocator(tool.arguments.id)) {
-						return notification
-							? undefined
-							: error(call.id, -32602, "archive_document requires an id or URL");
+						return fail(-32602, "archive_document requires an id or URL");
 					}
 					let outcome = await archiving.archive(caller, tool.arguments.id);
 					if (outcome.kind === "archived" || outcome.kind === "unchanged") {
@@ -2179,9 +2148,7 @@ export function handler<Caller>(
 				}
 				if (tool.name === "restore_document" && restoring) {
 					if (Object.keys(tool.arguments).length !== 1 || !isLocator(tool.arguments.id)) {
-						return notification
-							? undefined
-							: error(call.id, -32602, "restore_document requires an id or URL");
+						return fail(-32602, "restore_document requires an id or URL");
 					}
 					let outcome = await restoring.restore(caller, tool.arguments.id);
 					if (outcome.kind === "restored" || outcome.kind === "unchanged") {
@@ -2207,13 +2174,10 @@ export function handler<Caller>(
 						|| (Object.hasOwn(args, "as") && args.as !== "system")
 						|| (Object.hasOwn(args, "idempotencyKey") && !isIdempotencyKey(args.idempotencyKey))
 					) {
-						return notification
-							? undefined
-							: error(
-								call.id,
-								-32602,
-								"invoke_planner requires an id or URL, instruction, optional absolute checkout, optional as: system, and optional idempotencyKey",
-							);
+						return fail(
+							-32602,
+							"invoke_planner requires an id or URL, instruction, optional absolute checkout, optional as: system, and optional idempotencyKey",
+						);
 					}
 					let result = await options.invoke.invoke(caller, args as InvokePlannerInput);
 					return result.kind === "invoked"
@@ -2226,13 +2190,10 @@ export function handler<Caller>(
 				if (tool.name === "upload_image" && options.upload) {
 					let prepared = await prepareImage(tool.arguments);
 					if (!prepared) {
-						return notification
-							? undefined
-							: error(
-								call.id,
-								-32602,
-								"upload_image requires an id or URL, base64 data, and an image mimeType",
-							);
+						return fail(
+							-32602,
+							"upload_image requires an id or URL, base64 data, and an image mimeType",
+						);
 					}
 					if ("refusal" in prepared) return respond(text({ code: prepared.refusal }, true));
 					let outcome = await options.upload.upload(caller, prepared.input);
@@ -2253,9 +2214,7 @@ export function handler<Caller>(
 						Object.keys(extra).length || !isLocator(id) || !Array.isArray(needs)
 						|| needs.some(value => typeof value !== "string")
 					) {
-						return notification
-							? undefined
-							: error(call.id, -32602, "set_document_needs requires an id and a list of needs");
+						return fail(-32602, "set_document_needs requires an id and a list of needs");
 					}
 					let outcome = await options.documentNeeds.set(caller, { id, needs: needs as string[] });
 					if (outcome.kind === "set") return respond(text({ needs: outcome.needs }));
@@ -2285,13 +2244,10 @@ export function handler<Caller>(
 							&& (typeof idempotencyKey !== "string" || !idempotencyKey
 								|| idempotencyKey.length > 128)
 					) {
-						return notification
-							? undefined
-							: error(
-								call.id,
-								-32602,
-								"set_plan_state requires an id, a state of draft or ready and a reason",
-							);
+						return fail(
+							-32602,
+							"set_plan_state requires an id, a state of draft or ready and a reason",
+						);
 					}
 					if (state === "ready" && revision === undefined) {
 						return respond(text({ code: "revision-required" }, true));
@@ -2343,13 +2299,7 @@ export function handler<Caller>(
 						|| (revision as number) < 0 || typeof branch !== "string"
 						|| typeof commit !== "string"
 					) {
-						return notification
-							? undefined
-							: error(
-								call.id,
-								-32602,
-								"record_plan_source requires an id, revision, branch and commit",
-							);
+						return fail(-32602, "record_plan_source requires an id, revision, branch and commit");
 					}
 					let source = planSourceSchema.safeParse({ revision, branch, commit });
 					if (!source.success) return respond(text({ code: "invalid-plan-source" }, true));
@@ -2372,9 +2322,7 @@ export function handler<Caller>(
 				}
 				if (tool.name === "read_implementation") {
 					if (Object.keys(tool.arguments).length !== 1 || !isLocator(tool.arguments.id)) {
-						return notification
-							? undefined
-							: error(call.id, -32602, "read_implementation requires an id or URL");
+						return fail(-32602, "read_implementation requires an id or URL");
 					}
 					if (!options.implementations) {
 						return respond(text({ code: "implementation-unavailable" }, true));
@@ -2402,9 +2350,7 @@ export function handler<Caller>(
 				if (tool.name === "start_implementation") {
 					let input = startArguments(tool.arguments);
 					if (!input) {
-						return notification
-							? undefined
-							: error(call.id, -32602, "start_implementation requires current revisions");
+						return fail(-32602, "start_implementation requires current revisions");
 					}
 					if (!registered) {
 						return respond(text({ code: "session-required" }, true));
@@ -2430,7 +2376,7 @@ export function handler<Caller>(
 				let pullRequest = options.pullRequests && pullRequestCall(tool.name, tool.arguments);
 				if (pullRequest?.known) {
 					if ("error" in pullRequest) {
-						return notification ? undefined : error(call.id, -32602, pullRequest.error);
+						return fail(-32602, pullRequest.error);
 					}
 					let outcome = await options.pullRequests!.call(caller, pullRequest.call);
 					return outcome.kind === "done"
@@ -2440,9 +2386,7 @@ export function handler<Caller>(
 				let lifecycle = lifecycleCall(tool.name, tool.arguments);
 				if (lifecycle.known) {
 					if (!lifecycle.input) {
-						return notification
-							? undefined
-							: error(call.id, -32602, `${tool.name} requires its documented arguments`);
+						return fail(-32602, `${tool.name} requires its documented arguments`);
 					}
 					if (!registered) {
 						return respond(text({ code: "session-required" }, true));
@@ -2463,27 +2407,33 @@ export function handler<Caller>(
 						? respond(text({ code: outcome.reason }, true))
 						: respond(text({ code: "implementation-unavailable" }, true));
 				}
-				return notification ? undefined : error(call.id, -32601, "tool not found");
+				return fail(-32601, "tool not found");
 			}
 
 			default:
-				return notification ? undefined : error(call.id, -32601, "method not found");
+				return fail(-32601, "method not found");
 		}
 	}
 
-	return async request => {
-		let caller = await options.caller(request);
-		if (caller === undefined) {
-			return options.refuse?.(request) ?? new Response("unauthorized", { status: 401 });
-		}
-
+	async function answering(
+		request: Request,
+		caller: Caller,
+		ask: (call: Pick<AnsweredCall, "method" | "tool">) => void,
+		tell: (call: Pick<AnsweredCall, "outcome" | "code">) => void,
+	): Promise<Response> {
 		if (request.method === "GET") {
-			if (!acceptsEvents(request)) return new Response("not acceptable", { status: 406 });
+			ask({ method: "events" });
+			if (!acceptsEvents(request)) {
+				tell({ outcome: "refused", code: "not-acceptable" });
+				return new Response("not acceptable", { status: 406 });
+			}
+			tell({ outcome: "done" });
 			return new Response(null, {
 				headers: { "cache-control": "no-cache", "content-type": "text/event-stream" },
 			});
 		}
 		if (request.method !== "POST") {
+			tell({ outcome: "refused", code: "method-not-allowed" });
 			return new Response("method not allowed", { status: 405, headers: { allow: "GET, POST" } });
 		}
 
@@ -2496,27 +2446,50 @@ export function handler<Caller>(
 		let body: unknown;
 		try {
 			let read = await requestBody(request);
-			if (read.tooLarge) return new Response("request too large", { status: 413 });
+			if (read.tooLarge) {
+				tell({ outcome: "refused", code: "too-large" });
+				return new Response("request too large", { status: 413 });
+			}
 			body = read.body;
 		} catch {
+			tell({ outcome: "error", code: "-32700" });
 			return Response.json(error(null, -32700, "parse error"));
 		}
+		ask(askedOf(body));
 		let lacking = missingScope(options, caller, body);
 		if (lacking) {
+			tell({ outcome: "refused", code: "insufficient-scope" });
 			return options.insufficient?.(request, lacking) ?? new Response("forbidden", { status: 403 });
 		}
-		let result: Reply | undefined;
-		try {
-			result = await dispatch(body, caller, client, created, known !== undefined);
-		} catch (err) {
-			options.answered?.(caller, { ...asked(body), outcome: "error", code: "thrown" });
-			throw err;
-		}
-		options.answered?.(caller, { ...asked(body), ...answer(result) });
+		let came: { reply?: Reply } = {};
+		let result = await dispatch(body, caller, client, created, known !== undefined, came);
+		tell(answer(came.reply ?? result));
 		return result
 			? Response.json(result, {
 				headers: created.session ? { "mcp-session-id": created.session } : undefined,
 			})
 			: new Response(null, { status: 202 });
+	}
+
+	return async request => {
+		let caller = await options.caller(request);
+		if (caller === undefined) {
+			return options.refuse?.(request) ?? new Response("unauthorized", { status: 401 });
+		}
+		// Every request of a resolved caller is told once, whatever it came to: answered, refused
+		// before it was dispatched, or failed with a throw.
+		let asked: Pick<AnsweredCall, "method" | "tool"> = { method: "other" };
+		let told: AnsweredCall | undefined;
+		let tell = (call: Pick<AnsweredCall, "outcome" | "code">) => {
+			told = { ...asked, ...call };
+		};
+		try {
+			return await answering(request, caller, call => (asked = call), tell);
+		} catch (err) {
+			tell({ outcome: "error", code: "thrown" });
+			throw err;
+		} finally {
+			if (told) options.answered?.(caller, told);
+		}
 	};
 }
