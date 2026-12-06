@@ -745,7 +745,30 @@ function urls(nodes: readonly Nodes[], found = new Set<string>()): Set<string> {
  * @throws {PlanValidationError}
  */
 export function assertIntroducedUrls(before: readonly Nodes[], after: readonly Nodes[]): void {
-	let known = urls(before);
+	assertUrlsKnownOrSafe(urls(before), after);
+}
+
+/** Every link and image URL under these nodes, as often as each appears. */
+export function urlCounts(
+	nodes: readonly Nodes[],
+	found = new Map<string, number>(),
+): Map<string, number> {
+	for (let node of nodes) {
+		let target = destination(node);
+		if (target) found.set(target.url, (found.get(target.url) ?? 0) + 1);
+		urlCounts(children(node), found);
+	}
+	return found;
+}
+
+/**
+ * `assertIntroducedUrls` for a document already known by its URLs: refuse an unsafe URL in
+ * `after` that `known` doesn't have.
+ */
+export function assertUrlsKnownOrSafe(
+	known: { has(url: string): boolean },
+	after: readonly Nodes[],
+): void {
 	let issues: Issue[] = [];
 	let visit = (nodes: readonly Nodes[], path: string) => {
 		let counts = new Map<string, number>();
