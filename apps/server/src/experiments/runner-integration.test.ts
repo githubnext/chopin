@@ -3003,6 +3003,51 @@ describe("the pool's start breaker", () => {
 		);
 	}
 
+	it("a reset that couldn't ask again for a stalled document, as while the database is away, asks for it when sent again", async () => {
+		let env = await poolServer();
+		let said = spyOn(console, "info").mockImplementation(() => {});
+		try {
+			let waiting = env.channel.id;
+			await stalled(env, waiting, 1);
+			// Nobody has it open since, so nothing but the reset asks for its Planner.
+			env.advance(PLANNER_IDLE_MS);
+			await env.runtime.sweep();
+			await env.storage.chatQueue.put(env.lease as never, {
+				channelId: waiting,
+				thread: "",
+				entryId: "e1",
+				userId: "U_member",
+				handle: "member",
+				createdAt: new Date(env.now()),
+			});
+			let spare = await env.connectPool("pool-6");
+			expect(await spare.poll([])).toEqual({ waiting: true });
+			// The stall is cleared, then the database doesn't answer what waits in its line.
+			let away = spyOn(env.storage.chatQueue, "list").mockImplementationOnce(async () => {
+				throw new Error("connect ECONNREFUSED 127.0.0.1:5432");
+			});
+			try {
+				expect((await env.req("POST", "/api/pool/start-breaker/reset", { login: "member" })).status)
+					.toBe(503);
+			} finally {
+				away.mockRestore();
+			}
+			expect(await spare.poll([])).toEqual({ waiting: true });
+			// Sent again, the reset asks for it, though it is no longer stalled.
+			expect((await env.req("POST", "/api/pool/start-breaker/reset", { login: "member" })).status)
+				.toBe(200);
+			expect((await spare.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([waiting]);
+			expect(said.mock.calls.map(call => call.join(" "))).toContain(
+				"chopin: member reset the pool's start breaker, clearing 0 documents' start stalls "
+					+ "and asking again for the 1 with messages waiting",
+			);
+		} finally {
+			said.mockRestore();
+			await env.cleanup();
+		}
+	});
+
 	it("an operator's reset clears every document's start stall, unused for a while or not, and asks again at once for one whose message waits for its Planner", async () => {
 		let env = await poolServer();
 		let said = spyOn(console, "info").mockImplementation(() => {});

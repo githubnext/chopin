@@ -1380,6 +1380,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let starts = new Map<string, DocumentStart>();
 	/**
+	 * The documents an operator's reset of the start breaker let start again but hasn't asked for yet:
+	 * a reset that couldn't, as while the database is away, asks for them when sent again.
+	 */
+	let resetAsks = new Set<string>();
+	/**
 	 * A document's Planner's start ends: it attached, nobody has used its document for a while (unless
 	 * it stalled), its document was deleted, an operator reset the pool's start breaker, or someone
 	 * asked for a stalled one again. Every record of it goes:
@@ -6320,6 +6325,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			breakerStep({ type: "reset" });
 			let stalled = [...starts].filter(([, start]) => start.stalledAt !== undefined)
 				.map(([documentId]) => documentId);
+			for (let documentId of stalled) resetAsks.add(documentId);
 			// Every document's start starts over, not only the stalled ones': the fault is fixed.
 			for (
 				let documentId of new Set([
@@ -6331,11 +6337,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return stalled;
 		});
 		let asked = 0;
-		for (let documentId of stalled) {
-			let [waiting] = await auth.storage.chatQueue.list(documentId);
-			if (waiting) {
-				await plannerAsked(documentId, "chat-retry", waiting.userId);
-				asked++;
+		for (let documentId of [...resetAsks]) {
+			// Taken first, so a reset sent again meanwhile doesn't ask for it twice.
+			if (!resetAsks.delete(documentId)) continue;
+			try {
+				let [waiting] = await auth.storage.chatQueue.list(documentId);
+				if (waiting) {
+					await plannerAsked(documentId, "chat-retry", waiting.userId);
+					asked++;
+				}
+			} catch (error) {
+				resetAsks.add(documentId);
+				throw error;
 			}
 			options.plannerStatus?.(documentId);
 			options.runnerChanged?.(documentId);
