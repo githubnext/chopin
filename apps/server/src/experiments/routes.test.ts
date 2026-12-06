@@ -19,6 +19,7 @@ import {
 	CONNECTOR_SANDBOX_FIX_HEADER,
 	CONNECTOR_SANDBOX_HEADER,
 	CONNECTOR_SANDBOX_REASON_HEADER,
+	CONNECTOR_SNAPSHOT_KEYS_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
 	CONNECTOR_VERSION_HEADER,
 	resourcesHeaders,
@@ -98,6 +99,8 @@ function error(value: { result: { isError?: boolean; content: Array<{ text: stri
 const CURRENT = {
 	[CONNECTOR_VERSION_HEADER]: "dev",
 	[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOLS.max),
+	// It keeps Chopin's snapshot keys in memory alone, as a pool machine with no swap on says.
+	[CONNECTOR_SNAPSHOT_KEYS_HEADER]: "memory",
 	...MICROVMS,
 };
 
@@ -2708,10 +2711,26 @@ function attestation(
 test("a builder is handed its repository's snapshot base key with SNAPSHOT_ENCRYPTION=on, and no other repository's", () =>
 	withImds(async fixture => {
 		let wrapper = localWrapper(new Uint8Array(32).fill(4));
-		let { context, builder, close } = await builderPool(fixture, { snapshotKeyWrapper: wrapper });
+		let unwrapped = 0;
+		let { context, builder, close } = await builderPool(fixture, {
+			snapshotKeyWrapper: {
+				...wrapper,
+				unwrap: async (wrapped, wrapperId, keyContext) => {
+					unwrapped++;
+					return await wrapper.unwrap(wrapped, wrapperId, keyContext);
+				},
+			},
+		});
 		try {
-			let { machine, ask } = await builder("vm-builder", crypto.randomUUID());
+			let { machine, ask, token } = await builder("vm-builder", crypto.randomUUID());
 			await context.runtime.requestBase(machine.id, context.documentId);
+			// A builder that doesn't say it keeps keys in memory alone is leased nothing.
+			let unfit = await context.request("/api/connector/base-build", {}, undefined, token, {
+				...CURRENT,
+				[CONNECTOR_SNAPSHOT_KEYS_HEADER]: "",
+			});
+			expect([unfit.status, (await unfit.json()).error]).toEqual([409, "snapshot-keys-unfit"]);
+			expect(unwrapped).toBe(0);
 			let job = await (await ask("/api/connector/base-build")).json();
 			expect(job.repository.id).toBe("repo");
 			expect(job.encryption).toEqual({ base: { version: 1, key: expect.any(String) } });
