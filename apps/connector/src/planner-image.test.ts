@@ -137,12 +137,30 @@ init)
   printf '{"chain":"planner-0"}\n' ;;
 restore)
   g=$(printf '%s\n' "$@" | sed -n '/^--generation$/{n;p;}')
+  h=$(printf '%s\n' "$@" | sed -n '/^--head-must-be$/{n;p;}')
+  # A save Chopin never acknowledged moved the head one past the generation granted.
+  if [ -e ../advanced ]; then
+    case " $* " in
+    *" --skip-unacknowledged "*) ;;
+    *)
+      printf '{"type":"result","error":{"code":"chain-conflict","conflict":"head-advanced","headGeneration":%s}}\n' $((h + 1))
+      exit 1 ;;
+    esac
+  fi
   s=$(basename "$PWD")
   printf '{"attached":true,"document":"${DOCUMENT}","slot":"%s","generation":%s,"chain":"planner-0","root":true,"work":true,"home":true}' "$s" "$g" > fake-attached
-  printf '{"chain":"planner-0","generation":%s}\n' "$g" ;;
+  if [ -e ../advanced ]; then
+    printf '{"chain":"planner-0","generation":%s,"skippedUnacknowledged":%s}\n' $((h + 1)) "$h"
+  else
+    printf '{"chain":"planner-0","generation":%s}\n' "$g"
+  fi ;;
 save)
   if [ -e refuse ]; then
     printf '{"type":"result","saved":false,"error":{"code":"unreachable"}}\n'
+    exit 1
+  fi
+  if [ -e too-large ]; then
+    printf '{"type":"result","saved":false,"error":{"code":"image-too-large"}}\n'
     exit 1
   fi
   if [ -e unchanged ]; then
@@ -459,6 +477,91 @@ test.skipIf(process.platform !== "linux")(
 			await other.wake(grant, signal, alias);
 			expect((await setUp(other)).at(-1)).not.toContain("--force");
 			expect(await readFile(other.image, "utf8")).toBe("its own");
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a save its image is too large for says so, and records no new generation",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			let image = new PlannerImage(f.paths, DOCUMENT);
+			await image.wake(grant, signal, alias);
+			await writeFile(join(image.cwd, "too-large"), "");
+			let input = { session: "session", turn: "first-turn", kind: "turn" } as const;
+			expect(await image.save(grant, input, () => {}, [], signal)).toEqual({
+				saved: false,
+				reason: "image-too-large",
+			});
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a restore over a save Chopin never acknowledged publishes past it only once Chopin agrees, and saves after that",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			// The store's head is one past the generation Chopin granted.
+			await writeFile(join(f.paths.staging, "advanced"), "");
+			let asked: string[] = [];
+			let agreeing = {
+				begin: async () => {
+					asked.push("begin");
+					return { fromGeneration: 2, generation: 4 };
+				},
+				finish: async (generation: number) => {
+					asked.push(`finish ${generation}`);
+				},
+			};
+			let image = new PlannerImage(f.paths, DOCUMENT);
+			expect(await image.wake({ ...grant, generation: 2, turn: "turn-2" }, signal, agreeing))
+				.toEqual({
+					restored: "generation",
+					generation: 4,
+					turn: "turn-2",
+					skippedUnacknowledged: { generation: 3 },
+				});
+			expect(asked).toEqual(["begin", "finish 4"]);
+			let restores = (await readFile(join(image.cwd, "arguments"), "utf8")).trim().split("\n")
+				.filter(line => / host restore /.test(line));
+			expect(
+				restores.map(
+					line => [
+						after(line.split(" "), "--head-must-be"),
+						line.endsWith(" --skip-unacknowledged --json"),
+					],
+				),
+			)
+				.toEqual([["2", false], ["3", true]]);
+			// Its next save expects the head Chopin agreed to.
+			let input = { session: "session", turn: "turn-3", kind: "turn" } as const;
+			await image.save({ ...grant, generation: 4 }, input, () => {}, [], signal);
+			let save = (await readFile(join(image.cwd, "arguments"), "utf8")).trim().split("\n")
+				.find(line => / host save /.test(line))!;
+			expect(after(save.split(" "), "--head-must-be")).toBe("4");
+
+			// Without Chopin's agreement the wake fails, and no save runs over the image.
+			await image.detach();
+			let refusing = {
+				begin: agreeing.begin,
+				finish: async () => {
+					throw new Error("Chopin didn't confirm the restored generation.");
+				},
+			};
+			let refused = new PlannerImage(f.paths, DOCUMENT);
+			await expect(refused.wake({ ...grant, generation: 2 }, signal, refusing)).rejects.toThrow();
+			expect(await refused.save({ ...grant, generation: 4 }, input, () => {}, [], signal)).toEqual({
+				saved: false,
+				reason: "snapshot-conflict",
+			});
 		} finally {
 			await f.close();
 		}

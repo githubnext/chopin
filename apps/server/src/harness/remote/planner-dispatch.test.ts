@@ -166,6 +166,7 @@ async function dispatchServer(
 	let announced: string[] = [];
 	/** What was said in documents' Chats about their Planners, by document. */
 	let notices: Array<[string, string]> = [];
+	/** The ids of what was said in documents' Chats, which the server says each once. */
 	let noticeIds = new Set<string>();
 	/** Automatic instructions queued for a document's Planner, once per id, as the server keeps them. */
 	let instructions: Array<[string, string]> = [];
@@ -593,6 +594,7 @@ async function dispatchServer(
 		open,
 		announced,
 		notices,
+		noticeIds,
 		instructions,
 		builds,
 		skew,
@@ -2287,6 +2289,38 @@ describe("the pool", () => {
 			expect(await runtime.plannerStarting(notes.id)).toMatchObject({ waiting: 2 });
 		});
 	}
+
+	it("says once a day in a document that Chopin can't reach its saved files, however often its machine reports it", async () => {
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: fakeSnapshotStore(),
+		});
+		let { first, channel, visit, send, notices, noticeIds, skew } = world;
+		await visit();
+		await first.poll([]);
+		let planner = await first.credential();
+		let unreachable = async () => {
+			let reported = await send("/api/connector/snapshot-store/status", {
+				bearer: first.token,
+				headers: CONNECTOR,
+				body: { planner, state: "store-unavailable" },
+			});
+			expect(reported.status, await reported.text()).toBe(204);
+			await Bun.sleep(20);
+		};
+		await unreachable();
+		await unreachable();
+		await unreachable();
+		expect(notices).toEqual([[
+			channel.id,
+			"Chopin can't reach this session's saved files right now. It keeps unsaved files on the current machine while it retries.",
+		]]);
+		// Said once per document and day, by the server's clock: the next day's is another line.
+		let day = new Date(Date.now() + skew.ms).toISOString().slice(0, 10);
+		expect([...noticeIds].filter(id => id.startsWith("snapshot-store-unavailable:"))).toEqual([
+			`snapshot-store-unavailable:${channel.id}:${day}`,
+		]);
+	});
 
 	it("tells a Planner woken from its repository's base, once per wake, that setup didn't run for newer commits", async () => {
 		let world = await pooled(undefined, {
