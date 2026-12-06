@@ -34,10 +34,12 @@ import type {
 	SnapshotBase,
 	SnapshotChange,
 	SnapshotGeneration,
+	SnapshotKeyPurpose,
 	SnapshotState,
 	SnapshotUsage,
 	SnapshotView,
 	StoredMachine,
+	StoredSnapshotKey,
 	UnfinishedCollection,
 } from "../model";
 import type { MachineStore } from "../port";
@@ -178,6 +180,11 @@ function machine(row: MachineRow): StoredMachine {
 
 /** What a builder's `runner_key` starts with, before its builder lease's id. */
 const BUILDER_KEY = "builder:";
+type KeyRow = Omit<StoredSnapshotKey, "wrapped"> & { wrapped: Uint8Array | Buffer };
+const KEY_COLUMNS = `document, purpose, version, wrapper_id AS "wrapperId", wrapped`;
+function snapshotKey(row: KeyRow): StoredSnapshotKey {
+	return { ...row, wrapped: new Uint8Array(row.wrapped) };
+}
 /** What a bases collection of a repository takes alone, and a base pin or a builder shares. */
 const BASES_LOCK = "chopin:snapshot-bases:";
 /** The scope of a collection of a repository's bases in `snapshot_collections`. */
@@ -1682,6 +1689,64 @@ export class PostgresMachineStore implements MachineStore {
 				})),
 			};
 		});
+	}
+	snapshotKey(document: string, purpose: SnapshotKeyPurpose) {
+		return this.run("read a document's snapshot key", async () => {
+			let [row] = await this.sql<KeyRow[]>`
+				SELECT ${this.sql.unsafe(KEY_COLUMNS)} FROM snapshot_keys
+				WHERE document = ${document} AND purpose = ${purpose}
+				ORDER BY version DESC LIMIT 1
+			`;
+			return row && snapshotKey(row);
+		});
+	}
+	addSnapshotKey(lease: Lease, key: StoredSnapshotKey) {
+		return this.run("keep a document's snapshot key", () =>
+			this.sql.begin(async transaction => {
+				await this.fence(transaction, lease);
+				let [channel] = await transaction<{ id: string }[]>`
+					SELECT id FROM channels WHERE id = ${key.document} FOR SHARE
+				`;
+				if (!channel) return undefined;
+				await transaction`
+					INSERT INTO snapshot_keys (document, purpose, version, wrapper_id, wrapped)
+					VALUES (${key.document}, ${key.purpose}, ${key.version}, ${key.wrapperId}, ${key.wrapped})
+					ON CONFLICT (document, purpose, version) DO NOTHING
+				`;
+				let [row] = await transaction<KeyRow[]>`
+					SELECT ${transaction.unsafe(KEY_COLUMNS)} FROM snapshot_keys
+					WHERE document = ${key.document} AND purpose = ${key.purpose}
+					ORDER BY version DESC LIMIT 1
+				`;
+				return row && snapshotKey(row);
+			}));
+	}
+	snapshotKeysToRewrap(wrapperId: string, limit: number) {
+		return this.run("read snapshot keys to rewrap", async () => {
+			let rows = await this.sql<KeyRow[]>`
+				SELECT ${this.sql.unsafe(KEY_COLUMNS)} FROM snapshot_keys
+				WHERE wrapper_id <> ${wrapperId}
+				ORDER BY document, purpose, version LIMIT ${limit}
+			`;
+			return rows.map(snapshotKey);
+		});
+	}
+	rewrapSnapshotKey(
+		lease: Lease,
+		key: StoredSnapshotKey,
+		next: { wrapperId: string; wrapped: Uint8Array },
+	) {
+		return this.run("rewrap a snapshot key", () =>
+			this.sql.begin(async transaction => {
+				await this.fence(transaction, lease);
+				let updated = await transaction<{ version: number }[]>`
+					UPDATE snapshot_keys SET wrapper_id = ${next.wrapperId}, wrapped = ${next.wrapped}
+					WHERE document = ${key.document} AND purpose = ${key.purpose} AND version = ${key.version}
+						AND wrapper_id = ${key.wrapperId} AND wrapped = ${key.wrapped}
+					RETURNING version
+				`;
+				return updated.length > 0;
+			}));
 	}
 	revokeSnapshotSigner(lease: Lease, id: string, now: Date) {
 		return this.run("revoke snapshot signer", () =>

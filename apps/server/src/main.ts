@@ -78,6 +78,7 @@ import { startExperimentSweeps } from "./experiments/sweep";
 import { PostgresMachineStoreServer } from "./machine-store/server";
 import { RepositoryStores } from "./machine-store/repositories";
 import { SnapshotStore } from "./snapshot-store/store";
+import { SnapshotKeys } from "./snapshot-store/data-keys";
 import { MachineStores } from "./machine-store/service";
 import { attachmentLimits } from "./attachments/limits";
 import { registerAttachmentRoutes } from "./attachments/routes";
@@ -460,6 +461,10 @@ let machineStores = config.machineStore && machineStoreServer
 	: undefined;
 /** Where pool Planners save their files (`SNAPSHOT_STORE_URL`). */
 let snapshotStore = config.snapshotStore ? new SnapshotStore(config.snapshotStore) : undefined;
+/** Documents' snapshot data keys, wrapped in storage (SNAPSHOT_ENCRYPTION=on). */
+let snapshotKeys = config.snapshotKeys
+	? new SnapshotKeys(config.snapshotKeys, storage.machines)
+	: undefined;
 /**
  * Launches' logins to their repositories' databases on the machine store's server. A run's ends
  * with the run; a Planner's with its document, its machine's revocation, or a week unrenewed.
@@ -3928,6 +3933,14 @@ function cleanSessions(): void {
 		// needs. An archived document keeps its chain. A misconfiguration the startup check, or the last
 		// sweep, logged isn't logged again.
 		if (writerLease.held) {
+			// Data keys a rotated wrapping key wrapped move under today's, a batch each sweep.
+			await snapshotKeys?.rewrap(heldLease()).catch(err => {
+				console.error(
+					`chopin: could not rewrap snapshot keys: ${
+						err instanceof Error ? err.message : String(err)
+					}`,
+				);
+			});
 			await snapshotStore?.sweep(storage.machines, heldLease)
 				.catch(err => {
 					let line = snapshotStore!.sweepFailed(err);
@@ -4978,6 +4991,7 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 	...(machineStores ? { machineStores } : {}),
 	...(repositoryStores ? { repositoryStores } : {}),
 	...(snapshotStore ? { snapshotStore } : {}),
+	...(snapshotKeys ? { snapshotKeys } : {}),
 	...(config.auth.app ? { app: new GitHubAppClient(config.auth.app) } : {}),
 	planners: machinePlanners,
 	attachments: () => plannerAttachments,
