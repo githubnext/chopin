@@ -2023,7 +2023,8 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 		async sweep() {
 			let now = clock();
 			let stored = await storedNow();
-			return storage.oauth.sweep(stored < now ? stored : now);
+			// A clean-up, not a request: it may take as long as it takes.
+			return dependencies.storage.oauth.sweep(stored < now ? stored : now);
 		},
 		serveExchange(mint, audiences) {
 			exchange = {
