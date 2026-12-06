@@ -59,8 +59,9 @@ export function spawnInGuest(
 	signal?: AbortSignal,
 ): Spawned {
 	let done = new AbortController();
-	let connection: GuestLauncher | undefined;
 	let started = false;
+	/** Whether a credential file may be in the guest, which forgetting the launch removes. */
+	let put = false;
 	let ended = false;
 	let pendingSignal: "SIGTERM" | "SIGKILL" | undefined;
 	let next: Offsets = { stdout: 0, stderr: 0 };
@@ -89,49 +90,84 @@ export function spawnInGuest(
 	});
 
 	/**
-	 * Runs `step` on a connection to the launcher, opening one again each time one breaks, until
-	 * `RECONNECT_MS` passed since the step last made progress (`step` calls `progressed`).
+	 * A connection to the launcher for one kind of work, opened when a step needs one and opened again
+	 * once it broke. Steps that run at once share one opening; a step that fails closes only the
+	 * connection it ran on. The stdin has a lane of its own, so a process that leaves its stdin unread
+	 * long enough for a write to time out breaks only that lane, never the output's.
 	 */
-	async function withLauncher<T>(
-		step: (guest: GuestLauncher, progressed: () => void) => Promise<T>,
-	): Promise<T> {
-		let since = Date.now();
-		let progressed = () => {
-			since = Date.now();
-		};
-		for (;;) {
-			try {
-				connection ??= await session.connectLauncher(done.signal);
-				return await step(connection, progressed);
-			} catch (error) {
-				if (!broken(error) || Date.now() - since >= RECONNECT_MS || done.signal.aborted) {
-					throw error;
+	let lane = () => {
+		let open: GuestLauncher | undefined;
+		let opening: Promise<GuestLauncher> | undefined;
+		let connect = () => {
+			if (open) return Promise.resolve(open);
+			return opening ??= (async () => {
+				try {
+					return open = await session.connectLauncher(done.signal);
+				} finally {
+					opening = undefined;
 				}
-				connection?.close();
-				connection = undefined;
-				await new Promise<void>(resolve =>
-					later("reach a guest's launcher again", RETRY_MS, () => resolve())
-				);
-			}
-		}
-	}
+			})();
+		};
+		return {
+			/**
+			 * Runs `step` on this lane's connection, opening it again each time it breaks, until
+			 * `RECONNECT_MS` passed since the first failure after the last progress (`step` calls
+			 * `progressed`, and a step that returns made progress).
+			 */
+			async run<T>(step: (guest: GuestLauncher, progressed: () => void) => Promise<T>): Promise<T> {
+				let failingSince: number | undefined;
+				let progressed = () => {
+					failingSince = undefined;
+				};
+				for (;;) {
+					let guest: GuestLauncher | undefined;
+					try {
+						guest = await connect();
+						return await step(guest, progressed);
+					} catch (error) {
+						failingSince ??= performance.now();
+						if (
+							!broken(error) || performance.now() - failingSince >= RECONNECT_MS
+							|| done.signal.aborted
+						) {
+							throw error;
+						}
+						if (guest && open === guest) open = undefined;
+						guest?.close();
+						await new Promise<void>(resolve =>
+							later("reach a guest's launcher again", RETRY_MS, () => resolve())
+						);
+					}
+				}
+			},
+			close() {
+				open?.close();
+				open = undefined;
+			},
+		};
+	};
+	let main = lane();
+	let stdin = lane();
+	let withLauncher = main.run;
 
 	/** Lets the launcher drop the ended launch, then lets go of the connection. */
 	let forget = async () => {
 		try {
-			if (started) await withLauncher(guest => guest.forget(launchId));
+			if (started || put) await withLauncher(guest => guest.forget(launchId));
 		} catch {
 			// The launcher forgets it when it restarts, and the guest's memory goes when its machine stops.
 		} finally {
 			done.abort();
-			connection?.close();
+			main.close();
+			stdin.close();
 		}
 	};
 
 	let end = (how: Ended, error?: unknown) => {
 		if (ended) return;
 		ended = true;
-		if (error !== undefined) child.emit("error", error);
+		// An 'error' nobody listens for would throw here, and the launch must still end.
+		if (error !== undefined && child.listenerCount("error") > 0) child.emit("error", error);
 		child.exitCode = how.code;
 		child.signalCode = how.signal as NodeJS.Signals | null;
 		child.stdin?.destroy();
@@ -158,7 +194,7 @@ export function spawnInGuest(
 				accepted += chunk.length;
 				background(
 					"write to a launch's stdin in a guest",
-					withLauncher(async guest => {
+					stdin.run(async guest => {
 						// Sent again after a broken connection, bytes the launcher wrote already are skipped.
 						while (written < from + chunk.length) {
 							let at = Math.max(written, from);
@@ -171,7 +207,7 @@ export function spawnInGuest(
 			final(callback) {
 				background(
 					"close a launch's stdin in a guest",
-					withLauncher(async guest => {
+					stdin.run(async guest => {
 						let input = await guest.closeInput(launchId, accepted);
 						if (!input.closed) {
 							throw new GuestChannelError(
@@ -220,6 +256,7 @@ export function spawnInGuest(
 		try {
 			await withLauncher(async guest => {
 				for (let [name, data] of Object.entries(launch.files ?? {})) {
+					put = true;
 					await guest.put(launchId, name, data);
 				}
 				await guest.start(launchId, {

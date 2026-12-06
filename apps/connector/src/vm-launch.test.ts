@@ -177,6 +177,46 @@ describe.skipIf(!linux)("a launch in a guest", () => {
 		expect(seen.stdout().equals(sent)).toBe(true);
 	});
 
+	test("steps that reconnect at once share one new connection, and a launch's ends close it", async () => {
+		let { session, sockets } = guest();
+		let child = spawnInGuest(session, "shared", sh("sleep 30 & wait"));
+		let seen = watch(child);
+		await new Promise(resolve => child.once("workload", resolve));
+		// The attach and the kill both find the connection broken and open the next one together.
+		sockets[0]!.destroy();
+		child.kill();
+		expect(await seen.closed).toEqual({ code: null, signal: "SIGTERM" });
+		expect(sockets.length).toBe(2);
+		await new Promise(resolve => setTimeout(resolve, 50));
+		expect(sockets.every(socket => socket.destroyed)).toBe(true);
+	});
+
+	test("a launch whose files were put but that couldn't start is forgotten, its files with it", async () => {
+		let { session, root } = guest();
+		let child = spawnInGuest(session, "unstarted", {
+			...sh(""),
+			argv: ["/no/such/program"],
+			files: { token: new TextEncoder().encode("never-used") },
+		});
+		let seen = watch(child);
+		expect(await seen.closed).toEqual({ code: 125, signal: null });
+		for (let i = 0; i < 50 && existsSync(join(root, "launches", "unstarted")); i++) {
+			await new Promise(resolve => setTimeout(resolve, 20));
+		}
+		expect(existsSync(join(root, "launches", "unstarted"))).toBe(false);
+	});
+
+	test("a launch ends even when nobody listens for its error", async () => {
+		let launcherGuest = guest();
+		let child = spawnInGuest(launcherGuest.session, "unheard", sh("sleep 30"));
+		await new Promise(resolve => child.once("workload", resolve));
+		let exited = new Promise(resolve =>
+			child.once("exit", (code, signal) => resolve([code, signal]))
+		);
+		await launcherGuest.restart();
+		expect(await exited).toEqual([null, null]);
+	});
+
 	test("a launch whose launcher forgot it ends with one error, then exit and close with no code", async () => {
 		let launcherGuest = guest();
 		let child = spawnInGuest(launcherGuest.session, "lost", sh("sleep 30"));
