@@ -386,12 +386,14 @@ export async function openGuestMachines(options: {
 	cpus: number;
 	memoryMiB: number;
 }): Promise<GuestMachines> {
-	let launches = vmCleanups(options.folder);
-	await launches.settle(options.helper);
+	// The one helper, as given: what the caller's options say later changes nothing.
+	let { folder, helper: opened, cpus, memoryMiB } = options;
+	let launches = vmCleanups(folder);
+	await launches.settle(opened);
 	let start = createStartVm(launches);
 	return {
 		startVm: async (helper, request, signal) => {
-			if (helper !== options.helper) {
+			if (helper !== opened) {
 				throw new VmRefused(
 					"helper-mismatch",
 					"A guest machine starts only through the pool image helper its connector opened them with.",
@@ -399,8 +401,8 @@ export async function openGuestMachines(options: {
 			}
 			return await start(helper, request, signal);
 		},
-		cpus: options.cpus,
-		memoryMiB: options.memoryMiB,
+		cpus,
+		memoryMiB,
 	};
 }
 
