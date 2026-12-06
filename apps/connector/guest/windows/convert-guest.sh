@@ -154,7 +154,7 @@ cleanup() {
 trap cleanup EXIT
 
 # 1. The copy. A fixed VHD is the raw disk followed by a 512-byte footer that starts with "conectix".
-size=$(stat -c %s "$source")
+size=$(stat -L -c %s "$source")
 if [[ "$(tail -c 512 "$source" | head -c 8)" == conectix ]]; then
   [[ "$(tail -c 512 "$source" | od -An -tu1 -j 60 -N 4 | tr -s ' ')" == " 0 0 0 2" ]] ||
     refuse "$source is a dynamic or differencing VHD. Convert it to raw first: qemu-img convert -O raw $source disk.raw"
