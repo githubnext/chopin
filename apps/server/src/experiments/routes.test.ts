@@ -3175,6 +3175,7 @@ async function builderRestart(
 		document: string;
 		image: string;
 		cores: number;
+		sql: SQL;
 	}) => Promise<void>,
 	before?: (storage: PostgresStorage) => void,
 ) {
@@ -3202,7 +3203,7 @@ async function builderRestart(
 			pools.push(b);
 			b.context.clock.offset = offsetMs;
 			await b.context.runtime.runnersRead();
-			await then({ b, first, job, document, image, cores });
+			await then({ b, first, job, document, image, cores, sql });
 		} finally {
 			for (let pool of pools) await pool.close();
 			if (lease) await aStorage.leases.release(lease);
@@ -3239,6 +3240,49 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 				await send(b.context, "GET", "/api/pool/demand", { cookie: b.context.alice.cookie });
 				expect(b.context.runtime.runnerState(first.machine.id)).toMatchObject({
 					closeWhy: "built",
+				});
+			})
+		),
+);
+
+test.skipIf(!process.env.TEST_DATABASE_URL)(
+	"a server whose clock jumps two hours while a builder runs asks the database before letting it go, and keeps it",
+	() =>
+		withImds(fixture =>
+			builderRestart(fixture, 0, async () => {}, async ({ b, first, job, image, cores, sql }) => {
+				// Its machine connects to the new server, as its connector does after a restart.
+				let connected = await b.context.request(
+					"/api/connector/connections",
+					{ label: "vm-builder", checkouts: [] },
+					undefined,
+					first.token,
+					{
+						...CURRENT,
+						[CONNECTOR_CAPABILITIES_HEADER]: `os:linux,arch:x64,size:${cores},image:${image}`,
+					},
+				);
+				expect(connected.status).toBe(200);
+				await send(b.context, "GET", "/api/pool/demand", { cookie: b.context.alice.cookie });
+				expect(b.context.runtime.runnerState(first.machine.id)).toMatchObject({ vm: "open" });
+				// This server's clock steps two hours on; the database's doesn't.
+				b.context.clock.offset = 2 * 60 * 60_000;
+				await send(b.context, "GET", "/api/pool/demand", { cookie: b.context.alice.cookie });
+				await send(b.context, "GET", "/api/pool/demand", { cookie: b.context.alice.cookie });
+				expect(b.context.runtime.runnerState(first.machine.id)).toMatchObject({
+					vm: "open",
+					builder: { id: job.leaseId },
+				});
+				// Once the database says its lease ended, the next settle lets it go.
+				await sql`
+					UPDATE builder_leases
+					SET leased_at = clock_timestamp() - interval '1 hour',
+						expires_at = clock_timestamp() - interval '1 second'
+					WHERE id = ${job.leaseId}
+				`;
+				b.context.clock.offset += 61 * 60_000;
+				await send(b.context, "GET", "/api/pool/demand", { cookie: b.context.alice.cookie });
+				expect(b.context.runtime.runnerState(first.machine.id)).toMatchObject({
+					closeWhy: "max-life",
 				});
 			})
 		),
