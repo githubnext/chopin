@@ -140,6 +140,7 @@ import type { CredentialPurpose } from "./machine-may";
 import { runnerPhase, runnerPosition } from "./runner-phase";
 import {
 	admits,
+	awake,
 	canTransmitTurn,
 	closingAt,
 	holds,
@@ -1469,6 +1470,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	function breakerHolds(documentId: string) {
 		if (startBreaker.phase === "closed" || startBreaker.probe === documentId) return false;
+		if (typingWakeSpent(documentId, auth.clock().getTime())) return false;
 		let item = poolQueue.waiting().find(value =>
 			value.kind === "planner" && value.documentId === documentId
 		);
@@ -1553,8 +1555,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	function plannerCanLease(item: PoolItem) {
 		return plannerRequests.has(item.documentId) && plannerLeasable(item.documentId)
-			&& !typingWakeExpired(item.documentId, auth.clock().getTime())
-			&& !(typingWakes.has(item.documentId) && typingLeased.has(item.documentId))
+			&& !typingWakeSpent(item.documentId, auth.clock().getTime())
 			&& auth.sessions.signedIn(item.userId);
 	}
 
@@ -2336,7 +2337,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let last = lastWork.get(documentId);
 		return last !== undefined && now - last < FOCUS_KEEPALIVE_MS
 			&& Array.from(runnerStates?.values() ?? []).some(state =>
-				runnerDocument(state) === documentId && state.vm === "open" && !state.gone
+				runnerDocument(state) === documentId && awake(state)
 			);
 	}
 	/**
@@ -2346,6 +2347,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function typingWakeExpired(documentId: string, now: number): boolean {
 		let at = typingWakes.get(documentId);
 		return at !== undefined && (now - at >= TYPING_WAKE_EXPIRY_MS || now < at);
+	}
+	/**
+	 * Whether `documentId`'s request is a wake typing started that may take no runner now: past its
+	 * time (`typingWakeExpired`), or one that already leased its one machine (`typingLeased`). Such a
+	 * one is leased nothing, and the pool's demand asks the scaler for no machine for it.
+	 */
+	function typingWakeSpent(documentId: string, now: number): boolean {
+		return typingWakeExpired(documentId, now)
+			|| typingWakes.has(documentId) && typingLeased.has(documentId);
 	}
 	/**
 	 * Typing's wakes that no message followed within `TYPING_WAKE_EXPIRY_MS` let go: a request still
@@ -5876,6 +5886,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * needs, its OS (the pool's default where it names none) and the pool's size for it.
 	 */
 	function runnerWaits() {
+		let now = auth.clock().getTime();
 		let found = new Map<string, { item: PoolItem; os: RunnerOs; needs: string[] }>();
 		// Whether a Planner already asks for a VM as the half-open start breaker's one try.
 		let trying = false;
@@ -5884,10 +5895,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let open = liveRunner(runnerKey(item.documentId, item.userId));
 			if (open && !closing(open)) continue;
 			// A Planner whose person isn't signed in asks for none, nor is the start breaker's try: it
-			// can't start until they are back.
+			// can't start until they are back. Nor does a wake typing started that may take no runner.
 			if (
 				item.kind === "planner" && (
 					!plannerRequests.has(item.documentId) || !auth.sessions.signedIn(item.userId)
+					|| typingWakeSpent(item.documentId, now)
 				)
 			) continue;
 			// A Planner the start breaker holds back asks for no VM: while it is open, none does, and

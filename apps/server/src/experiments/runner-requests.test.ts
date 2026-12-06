@@ -219,8 +219,15 @@ test("a typing wake past its five minutes leases no runner, even before the swee
 		let doc = env.channel.id;
 		await env.connectPool("pool-windows", "os:windows,arch:x64,size:8");
 		await env.runtime.plannerAsked(doc, "composer-typing", "U_member");
+		let demand = await (await env.req("GET", "/api/pool/demand", { login: "member" })).json();
+		expect(demand.unplaceable).toEqual([
+			expect.objectContaining({ count: 1, reason: "no-capable-connected" }),
+		]);
 		env.advance(TYPING_WAKE_EXPIRY_MS + 1_000);
-		// No sweep yet: a machine that can take it connects and asks.
+		// No sweep yet: the scaler is asked for no machine for it.
+		demand = await (await env.req("GET", "/api/pool/demand", { login: "member" })).json();
+		expect(demand.unplaceable).toEqual([]);
+		// And a machine that can take it connects and asks.
 		let spare = await env.connectPool("pool-1", LINUX);
 		expect(await spare.poll([])).toEqual({ waiting: true });
 		expect(env.runtime.runnerState(spare.id).lease).toBeUndefined();
@@ -239,7 +246,9 @@ test("a wake typing started takes one machine: one lost before its Planner attac
 		// The machine goes away before its Planner attaches, and stays away.
 		await first.disconnect();
 		env.advance(POOL_RUNNER_RECOVERY_MS + 1_000);
-		await env.req("GET", "/api/pool/demand", { login: "member" });
+		// The scaler is asked for no machine to replace it.
+		let demand = await (await env.req("GET", "/api/pool/demand", { login: "member" })).json();
+		expect(demand.unplaceable).toEqual([]);
 		let second = await env.connectPool("pool-2", LINUX);
 		expect(await second.poll([])).toEqual({ waiting: true });
 		expect(env.runtime.runnerState(second.id).lease).toBeUndefined();
