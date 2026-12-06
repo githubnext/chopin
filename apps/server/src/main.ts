@@ -54,7 +54,9 @@ import {
 import {
 	answerBy,
 	notAttachedRefusal,
+	PlannerAsks,
 	PlannerAttachments,
+	RequestWait,
 	startingRefusal,
 	untilAnswer,
 } from "./harness/remote/attachments";
@@ -1058,6 +1060,8 @@ function conversation(
 	cause?: LeaseCause,
 	requested?: RequestStarted,
 ): Chat.Room {
+	// Whether this request's wait for the Planner ran out, which words its refusal at once.
+	let wait = new RequestWait();
 	let opened = room.plan!;
 	let context: Chat.Room = conversationRuntime.bind({
 		chat: opened.chat,
@@ -1112,29 +1116,31 @@ function conversation(
 		// A Build kept for a sleeping Planner hears its draft turn's output, which keeps it waiting for it.
 		turnOutput: () => buildHoldService?.heard(room.id),
 		plannerNotAttached: plannerAttachments
-			? async () => {
-				// On a runner that closes (its life is up, or its OS changed), it takes no new turn: the
-				// next starts on a fresh pool machine.
-				let askedBy = cause !== undefined && mayLease(cause) ? person?.userId : undefined;
-				let ready = await plannerAttachments!.turnReady(
-					room.id,
-					async () => !!await experiments?.runnerTurnHeld(room.id, askedBy),
-				);
-				if (ready === "ready") return undefined;
-				if (ready === "held") return refusal("runner-moving");
-				let channel = await storage.channels.get(room.id);
-				let path = channel
-					? await documentUrl(channel, storage.channels)
-					: `/channels/${room.id}`;
-				return plannerNotAttached(
-					room.id,
-					new URL(path, hostedAuth.config.origin).href,
-					`${repository.owner}/${repository.name}`,
-				);
-			}
+			? () =>
+				wait.refusal(plannerAttachments!, room.id, async () => {
+					// On a runner that closes (its life is up, or its OS changed), it takes no new turn: the
+					// next starts on a fresh pool machine.
+					let askedBy = cause !== undefined && mayLease(cause) ? person?.userId : undefined;
+					let ready = await plannerAttachments!.turnReady(
+						room.id,
+						async () => !!await experiments?.runnerTurnHeld(room.id, askedBy),
+					);
+					if (ready === "ready") return undefined;
+					if (ready === "held") return refusal("runner-moving");
+					let channel = await storage.channels.get(room.id);
+					let path = channel
+						? await documentUrl(channel, storage.channels)
+						: `/channels/${room.id}`;
+					return plannerNotAttached(
+						room.id,
+						new URL(path, hostedAuth.config.origin).href,
+						`${repository.owner}/${repository.name}`,
+					);
+				})
 			: undefined,
 		plannerStarting: plannerAttachments && cause
-			? by => plannerStarting(room.parentChannelId ?? room.id, cause, by, requested)
+			? by =>
+				wait.starting(() => plannerStarting(room.parentChannelId ?? room.id, cause, by, requested))
 			: undefined,
 		...(experiments ? { setNeeds: experiments.setNeeds } : {}),
 		aiAccount: plannerAttachments
@@ -1843,6 +1849,9 @@ async function plannerReady(channelId: string): Promise<boolean> {
 	) === "ready";
 }
 
+/** The asks of each document's Planner under way (`askPlanner`). */
+const plannerAsks = new PlannerAsks();
+
 /** Told as a request asks for the document's Planner; `since` is when the request began (`performance.now()`). */
 type RequestStarted = ((channelId: string, at: Date) => void) & { since?: number };
 
@@ -1917,9 +1926,9 @@ async function plannerStarting(
 	cause: LeaseCause,
 	by?: string,
 	requested?: RequestStarted,
-): Promise<void> {
-	if (!plannerAttachments) return;
-	await untilAnswer(
+): Promise<boolean> {
+	if (!plannerAttachments) return true;
+	return await untilAnswer(
 		plannerAttachments,
 		channelId,
 		left => askPlanner(channelId, cause, by, requested, left),
@@ -1940,6 +1949,19 @@ async function askPlanner(
 ): Promise<boolean> {
 	if (!plannerAttachments || !mayLease(cause)) return false;
 	requested?.(channelId, hostedAuth.clock());
+	// One ask of a document's Planner at a time: one a request was let go of at its bound still runs,
+	// and the next joins it rather than start another under the pool's locks (`PlannerAsks`).
+	return await plannerAsks.ask(channelId, () => askOnce(channelId, cause, by, left));
+}
+
+/** `askPlanner`'s asking itself, once at a time per document. */
+async function askOnce(
+	channelId: string,
+	cause: LeaseCause,
+	by: string | undefined,
+	left: () => number,
+): Promise<boolean> {
+	if (!plannerAttachments) return false;
 	// A message to its Planner fixes its document's OS from now on, whether or not it runs yet; its
 	// first turn does too (`runnerTurnStart`), so one this can't fix still is before it runs.
 	await experiments?.fixOs(channelId).catch(err =>

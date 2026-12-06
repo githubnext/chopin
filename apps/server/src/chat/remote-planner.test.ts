@@ -8,7 +8,9 @@ import { refusal } from "@chopin/protocol/reasons";
 import {
 	answerBy,
 	notAttachedRefusal,
+	PlannerAsks,
 	PlannerAttachments,
+	RequestWait,
 	startingRefusal,
 	untilAnswer,
 } from "../harness/remote/attachments";
@@ -427,13 +429,14 @@ test("@chopin and invoke_planner are refused as still starting within the bound 
 	// A machine is starting the document's Planner, as the pool says, and it never attaches. The
 	// bound is a test's, so the wait it allows is short.
 	let bound = 200;
-	context.plannerStarting = () =>
-		untilAnswer(
+	context.plannerStarting = async () => {
+		await untilAnswer(
 			room.server.attachments,
 			room.channel.id,
 			async () => true,
 			answerBy(performance.now(), bound),
 		);
+	};
 	context.plannerNotAttached = async () => startingRefusal();
 
 	let start = performance.now();
@@ -491,6 +494,74 @@ test("a Planner request is let go at its bound even when asking for the Planner 
 	let waited = performance.now() - start;
 	expect(waited).toBeGreaterThanOrEqual(130);
 	expect(waited).toBeLessThan(1_000);
+});
+
+test("a Planner request whose wait ran out is refused at once, without waiting on the lookups that would word it", async () => {
+	let room = await remoteRoom();
+	let { context } = room;
+	let bound = 150;
+	// Asking for the Planner hangs, and so do the lookups a refusal would read.
+	let stalled = () => new Promise<never>(() => {});
+	let request = () => {
+		let wait = new RequestWait();
+		context.plannerStarting = () =>
+			wait.starting(() =>
+				untilAnswer(
+					room.server.attachments,
+					room.channel.id,
+					stalled,
+					answerBy(performance.now(), bound),
+				)
+			);
+		context.plannerNotAttached = () =>
+			wait.refusal(room.server.attachments, room.channel.id, stalled);
+	};
+
+	request();
+	let start = performance.now();
+	expect(await room.send("@chopin draft the plan")).toMatchObject({
+		kind: "session:error",
+		code: "planner-not-attached",
+		reason: "still-starting",
+	});
+	let sent = performance.now() - start;
+	request();
+	start = performance.now();
+	expect(await Chat.invoke(context, RIVAL, "Run the review")).toBe("planner-not-attached");
+	let invoked = performance.now() - start;
+	for (let waited of [sent, invoked]) {
+		expect(waited).toBeGreaterThanOrEqual(bound - 20);
+		expect(waited).toBeLessThan(bound + 800);
+	}
+	expect(context.chat.entries).toEqual([]);
+});
+
+test("one ask of a document's Planner runs at a time: requests that time out while it is held join it instead of starting another", async () => {
+	let room = await remoteRoom();
+	let asks = new PlannerAsks();
+	let started = 0;
+	let held = Promise.withResolvers<boolean>();
+	let ask = () => {
+		started++;
+		return held.promise;
+	};
+	let request = () =>
+		untilAnswer(
+			room.server.attachments,
+			room.channel.id,
+			() => asks.ask(room.channel.id, ask),
+			answerBy(performance.now(), 50),
+		);
+	// Three requests, each let go at its bound while the first ask is still held.
+	expect(await request()).toBe(false);
+	expect(await request()).toBe(false);
+	expect(await request()).toBe(false);
+	expect(started).toBe(1);
+	// Once it settles, the next request asks again.
+	held.resolve(false);
+	await Bun.sleep(0);
+	expect(await request()).toBe(true);
+	expect(started).toBe(2);
 });
 
 test("a Planner request waits for a Planner coming back in its hand-over window no longer than its bound", async () => {
