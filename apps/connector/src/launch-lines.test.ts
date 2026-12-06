@@ -46,6 +46,15 @@ test("a launch's lines are its launcher's first, wherever they came, then the la
 	expect(launchLines().lines()).toEqual([]);
 });
 
+test("a line forgotten is no longer told, only its last time, and the rest stay as they were", () => {
+	let heard = launchLines();
+	heard.hear("same\nfirst\nsame\nthe last\n");
+	heard.forget("same");
+	expect(heard.lines().map(line => line.text)).toEqual(["same", "first", "the last"]);
+	heard.forget("never heard");
+	expect(heard.lines().map(line => line.text)).toEqual(["same", "first", "the last"]);
+});
+
 test("each line is scrubbed of the launch's secrets and of what a terminal reads as a control, and cut to its bound", () => {
 	let secret = "launch-only-secret-value";
 	let heard = launchLines();

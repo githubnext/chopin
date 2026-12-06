@@ -38,7 +38,7 @@ windows::core::link!("ntdll.dll" "system" fn NtMakeTemporaryObject(handle: HANDL
 use super::sid::{sid_string, token_user};
 use super::STATE_KEY;
 use crate::helper::{JobTarget, Processes};
-use crate::jobs::{is_job_name, launch_words, resolve, sweep, Job, Limits, Sweep, FULL_RATE, LAUNCH_ENV};
+use crate::jobs::{exit_marker, is_job_name, launch_words, resolve, sweep, Job, Limits, Sweep, FULL_RATE, LAUNCH_ENV};
 
 /// `JOB_OBJECT_ASSIGN_PROCESS`, `JOB_OBJECT_QUERY` and `READ_CONTROL`: all a launch's account may do
 /// to its job, join it, read it, and read its owner and access.
@@ -581,7 +581,13 @@ pub fn launch(name: &str) -> i32 {
 	let ran = std::process::Command::new(&program).args(&words[1..]).env_remove(LAUNCH_ENV).status();
 	drop(job);
 	match ran {
-		Ok(status) => status.code().unwrap_or(1),
+		Ok(status) => {
+			let code = status.code().unwrap_or(1);
+			if let Some(line) = exit_marker(code) {
+				eprintln!("{line}");
+			}
+			code
+		}
 		Err(err) => {
 			eprintln!("Couldn't start {program}: {err}");
 			1

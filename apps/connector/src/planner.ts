@@ -53,6 +53,7 @@ import {
 	stopLaunchStore,
 } from "./machine-store";
 import { atMost, background, later } from "./background";
+import { wholeExit } from "./windows-exit";
 import { errorLine, redacted, shownText } from "./terminal-text";
 import { type LaunchLines, launchLines } from "./launch-lines";
 import { PlannerImage, PlannerSnapshotBlocked } from "./planner-image";
@@ -336,8 +337,13 @@ export function dispatchedPlanners(options: {
  * ended where it is an exit code or a signal, and the kind of failure its last line tells. Its last
  * lines go to Chopin apart from these, scrubbed, and only where it takes them (`lines`).
  */
-function toldChopin(how: string, line?: string): Pick<PlannerStartFailure, "how" | "reason"> {
-	return { how: checkedHow(how) ?? "", reason: startFailureKind(how, line) };
+export function toldChopin(
+	how: string,
+	line?: string,
+	/** How it ended in full, where its launcher named more than `how` says (see `wholeExit`): words only. */
+	shown?: string,
+): Pick<PlannerStartFailure, "how" | "reason"> {
+	return { how: checkedHow(shown ?? how) ?? "", reason: startFailureKind(how, line) };
 }
 
 type ServedPlanner = {
@@ -625,7 +631,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 		let mcp: McpTokenFile | undefined;
 		/** Where its backend keeps its Atomic sessions: its people's AI accounts in Chopin. */
 		let sessions: Promise<SessionStore | undefined> = Promise.resolve(undefined);
-		let outcome: { how: string; reason?: string; heard?: LaunchLines } | undefined;
+		let outcome: { how: string; shown?: string; reason?: string; heard?: LaunchLines } | undefined;
 		let github: GitHubToken | undefined;
 		let handled = false;
 		// It boots once its GitHub token and checkout are there: it waits for a slot of the machine's
@@ -886,7 +892,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				);
 			}
 		}
-		let { how, reason, heard } = outcome!;
+		let { how, shown: whole, reason, heard } = outcome!;
 		booted();
 		await releaseDisk?.();
 		await github?.stop();
@@ -915,7 +921,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			options.failures?.failed({
 				kind: "planner",
 				document: shown,
-				how,
+				how: whole ?? how,
 				...(lines.length ? { lines } : {}),
 				at,
 				...(retryAt === undefined ? {} : { retryAt }),
@@ -935,7 +941,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			reported = true;
 			report(reportedAs, {
 				attempts: streak,
-				...toldChopin(how, reason),
+				...toldChopin(how, reason, whole),
 				// Where Chopin takes them: an older one refuses a failure with lines.
 				...(credential.takesLines && lines.length ? { lines } : {}),
 				at: ended,
@@ -944,7 +950,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 		output.say(
 			output.style.dim(
 				`… Planner for ${shownText(shown)} exited (${
-					shownText(how, { masked })
+					shownText(whole ?? how, { masked })
 				}); starting it again in ${Math.ceil(wait / 1000)}s.`,
 			),
 		);
@@ -1127,7 +1133,7 @@ async function launch(
 	repository: string,
 	tokens?: PlannerTokenFile,
 	mcp?: McpTokenFile,
-): Promise<{ how: string; reason?: string; heard?: LaunchLines }> {
+): Promise<{ how: string; shown?: string; reason?: string; heard?: LaunchLines }> {
 	let child;
 	try {
 		child = spawnIn(options.sandbox, {
@@ -1234,8 +1240,20 @@ async function launch(
 	if (how === undefined || process.platform !== "win32") await stopBackend(child);
 	how ??= await exited;
 	await atMost(drained, 500);
+	// On Windows Bun keeps only an exit code's low byte: the session helper's launcher names the
+	// rest last, a line that is the connector's to read, never the backend's why.
+	let whole = wholeExit(how, tail);
+	if (whole) {
+		tail.pop();
+		heard.forget(whole.line);
+	}
 	let reason = startFailureReason(tail);
-	return { how, ...(reason ? { reason } : {}), ...(noRoom ? {} : { heard }) };
+	return {
+		how,
+		...(whole ? { shown: whole.how } : {}),
+		...(reason ? { reason } : {}),
+		...(noRoom ? {} : { heard }),
+	};
 }
 
 /**
