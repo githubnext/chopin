@@ -143,16 +143,17 @@ export function keysInMemory(paths: HostSnapshotPaths | undefined, facts = HOST_
 }
 
 /**
- * Whether no core dump of this process, or of what it starts, can be kept: its core file limit is 0
- * (as the service unit's `LimitCORE=0` sets it), and the kernel writes core dumps to a file, which
- * that limit stops, not to a program, which the kernel hands them to whatever the limit (core(5)).
- * Not where either can't be read.
+ * Whether no core dump of this process, or of what it starts, can be kept: its core file limit is 0,
+ * soft and hard (as the service unit's `LimitCORE=0` sets both), so neither it nor anything it starts
+ * can raise it, and the kernel writes core dumps to a file, which that limit stops, not to a program,
+ * which the kernel hands them to whatever the limit (core(5)). Not where either can't be read.
  */
 export function coreDumpsOff(facts = HOST_FACTS) {
 	try {
 		if (facts.corePattern().trimStart().startsWith("|")) return false;
 		let line = facts.limits().split("\n").find(found => found.startsWith("Max core file size"));
-		return line?.slice("Max core file size".length).trim().split(/\s+/)[0] === "0";
+		let [soft, hard] = line?.slice("Max core file size".length).trim().split(/\s+/) ?? [];
+		return soft === "0" && hard === "0";
 	} catch {
 		return false;
 	}

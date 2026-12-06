@@ -299,6 +299,14 @@ test.skipIf(process.platform !== "linux")(
 						"Max core file size        unlimited            unlimited            bytes\n",
 				}),
 			).toBe(false);
+			// A soft limit of 0 under a hard one that isn't: the engine, or anything it starts, could raise it.
+			expect(
+				keysInMemory(paths, {
+					...facts,
+					limits: () =>
+						"Max core file size        0                    unlimited            bytes\n",
+				}),
+			).toBe(false);
 			// Swap turned on between two requests: the next says nothing of keys.
 			swaps += "/swapfile\tfile\t4194300\t0\t-2\n";
 			expect(keysInMemory(paths, facts)).toBe(false);
