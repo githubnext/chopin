@@ -5,6 +5,7 @@ import { INTERNAL } from "@chopin/protocol/plain-words";
 
 import { offersSavedPoints } from "./chat";
 import {
+	keptSavedPoints,
 	recheckSavedPoints,
 	restoreSaid,
 	SAVED_POINTS_NOTE,
@@ -66,6 +67,15 @@ test("the chip asks again while there is no saved point yet, or the list couldn'
 	// Once there is one, opening the menu reads it again; where this Chopin keeps none, nothing asks.
 	expect(recheckSavedPoints(points)).toBeUndefined();
 	expect(recheckSavedPoints(undefined)).toBeUndefined();
+});
+
+test("a refresh that fails keeps the saved points last read, so the chip stays, and a later one shows what it reads", () => {
+	expect(keptSavedPoints(points, "unreadable")).toBe(points);
+	expect(keptSavedPoints(undefined, "unreadable")).toBeUndefined();
+	let later = { ...points, latest: 4 };
+	expect(keptSavedPoints(points, later)).toBe(later);
+	// Where this Chopin keeps none any more (snapshot images off), the chip goes.
+	expect(keptSavedPoints(points, undefined)).toBeUndefined();
 });
 
 test("each refusal says what happened and what to do, in plain words", () => {
