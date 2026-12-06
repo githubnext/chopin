@@ -2,6 +2,7 @@ import { authenticate, content, edit, expect, openIsolatedRoom, ready, test } fr
 import { chatInput, expectChatValue } from "./chat-input";
 import { expectInsideViewport, expectNoHorizontalOverflow, RESPONSIVE_SOURCE } from "./responsive";
 import { installVisualViewport, setVisualViewport } from "./visual-viewport";
+import { pauseClockNow } from "./page-clock";
 
 import type { Browser, Locator, Page } from "@playwright/test";
 
@@ -330,8 +331,7 @@ test("content swaps retain one interactive destination across pointer and immedi
 	// The page's clock stands still, so the switch is still under way when motion is reduced, and
 	// only reducing it can end the switch: its own timer never runs.
 	await page.emulateMedia({ reducedMotion: "no-preference" });
-	await page.clock.install();
-	await page.clock.pauseAt(Date.now());
+	await pauseClockNow(page);
 	await document.click();
 	await expect(visible).toHaveCount(2);
 	await page.emulateMedia({ reducedMotion: "reduce" });
