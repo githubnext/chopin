@@ -8,7 +8,7 @@ Four roles participate in a build lifecycle:
 
 - **Planner:** Reads the document and drafts or updates the task dependency graph (`read_implementation_graph` and `edit_implementation_graph`).
 - **Writer (or write-authorized MCP caller):** Clicking **Build plan** (or calling MCP `build_plan` or `orchestrate build`) approves the task graph and queues the build on the hosted runner pool.
-- **Pool runner (`chopin` CLI):** Fetches the repository on the host using a 1-hour GitHub App token bound to the run's recorded machine (`alone: true`), clones the exact base commit into an isolated [Linux MXC sandbox](sessions/linux.md) or [Windows isolation session](sessions/windows.md), runs the coding agent over Agent Client Protocol (ACP), claims the task graph, and exposes run-scoped MCP tools pinned to that document and run.
+- **Pool runner (`chopin` CLI):** Fetches the repository on the host using a 1-hour GitHub App token bound to the run's recorded machine (ignoring the machine's own Git configuration), clones the exact base commit into an isolated [Linux MXC sandbox](sessions/linux.md) or [Windows isolation session](sessions/windows.md), runs the coding agent over Agent Client Protocol (ACP), claims the task graph, and exposes run-scoped MCP tools pinned to that document and run.
 - **External coding agent (`/mcp`):** Any write-authorized agent can read an approved task graph over `/mcp` and drive the lifecycle directly.
 
 ## Drafting tasks and starting a build
