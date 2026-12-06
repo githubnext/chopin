@@ -161,7 +161,7 @@ import {
 } from "./mcp/invoke";
 import { answerDecisionFingerprint, IdempotentDecisionAnswers } from "./mcp/decisions";
 import { createNewDocument } from "./agent/new-documents";
-import { senderWrites } from "./chat/sender-access";
+import { senderSignedIn, senderWrites } from "./chat/sender-access";
 import { buildState, orchestrate } from "./agent/orchestrate";
 import type { NewDocumentDeps } from "./agent/new-documents";
 import type { OrchestrateDeps, PlannerState } from "./agent/orchestrate";
@@ -605,6 +605,7 @@ function presence(server: Server<SocketData>, room: Rooms.Room): void {
 function documentBackend(): Service.Backend {
 	return {
 		documentTitles: true,
+		continuesCutTurns: config.harness === "atomic",
 		rejoinPlannerQuestions: (plan, server) =>
 			plannerAttachments?.rejoinInputs(plan.id, plannerQuestions(plan, server)),
 		onChannelRenamed: announceChannel,
@@ -1074,6 +1075,7 @@ function conversation(
 			? { plannerRefusal: (payer: Payer | undefined) => attachedLink(room.id)?.refusal(payer) }
 			: {}),
 		writes: (userId, sessionId, handle) => memberWrites(repository, userId, sessionId, handle),
+		signedIn: (userId, sessionId) => senderSignedIn(storage, userId, sessionId, new Date()),
 		persist: chat => Service.persist(opened, chat),
 		...(room.parentChannelId
 			? {

@@ -513,9 +513,11 @@ test("a Chat whose turn could not be saved keeps the instruction waiting behind 
 	await until(() => h.chat.closed);
 	expect(heard).toEqual(["reached"]);
 	expect(unread(h)).toBe(false);
+	// What was saved still says ana's turn runs, as its end couldn't be saved: her message, which
+	// only read, waits ahead of the instruction again.
 	expect(
 		Chat.restore(saved, false, await h.line.list("room")).queue.map(item => item.text),
-	).toEqual(["Add rate limiting."]);
+	).toEqual(["plan the rollout", "Add rate limiting."]);
 	expect(h.prompts).toHaveLength(1);
 });
 

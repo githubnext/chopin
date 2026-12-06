@@ -145,6 +145,29 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("a person is signed in while a login of theirs is unexpired and no browser signed out of it, held or not", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let userId = await person(storage);
+				let other = await person(storage);
+				await login(storage, other);
+				expect(await storage.sessions.signedIn(userId, LATER)).toBe(false);
+				let sessionId = await login(storage, userId);
+				expect(await storage.sessions.signedIn(userId, LATER)).toBe(true);
+				// Expired by then.
+				expect(await storage.sessions.signedIn(userId, new Date(NOW.getTime() + 25 * 60 * 60_000)))
+					.toBe(false);
+				await storage.sessions.rest(sessionId, id("planner"), turnOf(), NOW, lease);
+				expect((await storage.sessions.signOut(sessionId, LATER, lease)).outcome).toBe("held");
+				// Kept only for the turn resting on it.
+				expect(await storage.sessions.signedIn(userId, LATER)).toBe(false);
+				expect(await storage.sessions.signedIn(other, LATER)).toBe(true);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("a second sign-out of a held login, at once or later, keeps it as the first kept it", async () => {
 			let storage = await openedStorage(factory);
 			try {

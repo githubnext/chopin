@@ -1,0 +1,668 @@
+/**
+ * A process that dies while a turn runs (killed, so nothing of its own shutdown runs) leaves the
+ * reply as it was last saved. The next process sends the person's message whose reply it cut off
+ * back to wait in line once, as a restart's cut does, where that is safe: run again as at first when
+ * the cut attempt called nothing but reads, gone on with from the agent's saved session when it
+ * called a write and its harness keeps one. Otherwise Chat says the reply was not run again, and
+ * offers Retry.
+ */
+import { afterEach, expect, test } from "bun:test";
+
+import * as Chat from "./service";
+import { appendEntries } from "./chronology";
+import { harness, installJobCleanup, member, socket, until } from "./job.test-fixtures";
+import { queueRows } from "./job-harness.test-fixtures";
+import { MemoryStorage } from "../storage/memory/adapter";
+import { testLease } from "../storage/contract-support";
+import { senderSignedIn } from "./sender-access";
+
+import type { Chat as Wire } from "@chopin/protocol";
+import type { Socket } from "../wire";
+
+installJobCleanup();
+afterEach(() => Chat.holdStarts(false));
+
+const WAITS = "Chopin stopped during this reply, so @ana's message waits to be answered again.";
+
+function speaking(handle: string): Socket {
+	return { data: { handle, principalId: `U_${handle}` }, send() {} } as unknown as Socket;
+}
+
+/** Emits the calls `made` on the running turn (read_plan reads, refine_decision writes). */
+async function calls(h: ReturnType<typeof harness>, made: Array<"read_plan" | "refine_decision">) {
+	let before = h.chat.entries.flatMap(entry => entry.tools ?? []).length;
+	h.emit("assistant.message_delta", { messageId: `m${before}`, deltaContent: "Writing" });
+	made.forEach((toolName, at) => {
+		h.emit("tool.execution_start", { toolCallId: `call-${before + at}`, toolName });
+	});
+	await until(() =>
+		h.chat.entries.flatMap(entry => entry.tools ?? []).length === before + made.length
+	);
+}
+
+/** A Chat whose saves keep a copy of its transcript as saved (`saved`), as storage would. */
+function recorded(h = harness()) {
+	let saved: Wire.Entry[] = [];
+	h.context.persist = async () => {
+		saved = structuredClone(h.chat.entries);
+	};
+	return Object.assign(h, { saved: () => saved });
+}
+
+/** A turn on @ana's message, sent while nothing ran, that has made the calls `made`. */
+async function running(made: Array<"read_plan" | "refine_decision">, setUp = (_: Recorded) => {}) {
+	let h = recorded();
+	setUp(h);
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => h.prompts.length === 1);
+	await calls(h, made);
+	return h;
+}
+
+type Recorded = ReturnType<typeof recorded>;
+
+/**
+ * What a process killed now leaves behind, opened by the next one: the transcript as it last saved
+ * it and the line's rows, nothing of this process's shutdown run. The next process's own saves are
+ * kept too, for a kill of it in turn.
+ */
+async function killed(h: Recorded, options: Chat.RestoreOptions = {}) {
+	let line = queueRows();
+	for (let row of h.line.rows.values()) await line.put(undefined, structuredClone(row));
+	let next = recorded(harness(true, line));
+	let restored = Chat.restore(
+		structuredClone(h.saved()),
+		false,
+		await line.list("room"),
+		"",
+		options,
+	);
+	Object.assign(next.chat, {
+		entries: restored.entries,
+		queue: restored.queue,
+		...(restored.staleRows ? { staleRows: restored.staleRows } : {}),
+	});
+	return next;
+}
+
+function atomic(h: Recorded): void {
+	h.context.config.harness = "atomic";
+	h.context.sessionForks = { prepareTurn: () => ({}), finishTurn: () => {} };
+}
+
+test("a reply that only read, cut off by a process that died, is run again by the next process, once, as at first", async () => {
+	let h = await running(["read_plan"]);
+	let next = await killed(h);
+	expect(next.chat.entries.at(-1)?.text).toBe(WAITS);
+	// Nobody is offered a Retry of a message that waits to be answered.
+	expect(next.chat.entries.at(-1)?.turnFailure?.request).toBeUndefined();
+	expect(next.chat.queue.map(item => item.text)).toEqual(["write the plan"]);
+
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	expect(next.prompts[0]).toContain("write the plan");
+	expect(next.chat.entries.map(entry => entry.text)).toEqual(["write the plan"]);
+	next.emit("assistant.message_delta", { messageId: "again", deltaContent: "Done." });
+	next.emit("session.idle");
+	await until(() => !next.chat.busy);
+	expect(next.chat.entries.map(entry => entry.text)).toEqual(["write the plan", "Done."]);
+	// Its turn ended here: nothing is left running, and its row is gone.
+	expect(next.line.rows.size).toBe(0);
+	expect(next.chat.entries.some(entry => "turnRunning" in entry)).toBe(false);
+});
+
+test("a message that waited in line, its reply cut off by a process that died, waits in line again", async () => {
+	let h = recorded();
+	h.context.steers = () => false;
+	await Chat.send(h.context, speaking("bo"), member("@chopin draft it"));
+	await until(() => h.prompts.length === 1);
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => h.chat.queue.length === 1);
+	h.emit("session.idle");
+	await until(() => h.prompts.length === 2);
+	// Its row stays while its turn runs.
+	expect([...h.line.rows.values()].map(row => row.handle)).toEqual(["ana"]);
+	await calls(h, ["read_plan"]);
+
+	let next = await killed(h);
+	expect(next.chat.entries.at(-1)?.text).toBe(WAITS);
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	expect(next.prompts[0]).toContain("write the plan");
+});
+
+test("a reply that called a write is gone on with from the saved session, told what each call came to, where the harness keeps one", async () => {
+	let h = await running(["read_plan", "refine_decision"]);
+	let next = await killed(h, { continues: true });
+	expect(next.chat.entries.at(-1)?.text).toBe(WAITS);
+	atomic(next);
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	let prompt = next.prompts[0]!;
+	expect(prompt).toContain("Chopin restarted while you were answering @ana's message");
+	expect(prompt).toContain(
+		"- refine_decision: No result: a restart interrupted the turn before this call reported one. It may have been applied.",
+	);
+	expect(prompt).toContain("Do not repeat a call that took effect");
+	// The saved session may hold neither the message nor the reply: both are given again.
+	expect(prompt).toContain("@ana: write the plan");
+	expect(prompt).toContain("What you had written of the reply:\nWriting");
+	// What the cut attempt wrote stays: the reply goes on after it.
+	expect(next.chat.entries.map(entry => entry.text)).toContain("Writing");
+});
+
+test("a reply gone on with after a restart is told again which child document was open", async () => {
+	let h = await running(["read_plan", "refine_decision"]);
+	for (let row of h.line.rows.values()) row.focus = { channelId: "C_child", title: "Rollout" };
+	let next = await killed(h, { continues: true });
+	atomic(next);
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	expect(next.prompts[0]).toContain(
+		'The member is viewing the nested document "Rollout" (child id C_child).',
+	);
+});
+
+test("a thread's answer copied into Chat after a cut message is not part of its cut reply: not given again, and not taken out", async () => {
+	for (let continues of [false, true]) {
+		let h = await running(continues ? ["read_plan", "refine_decision"] : ["read_plan"]);
+		// A thread's answer to a message also sent to Chat lands in Chat meanwhile, as a copy.
+		appendEntries(h.chat, {
+			id: "thread-answer",
+			author: { kind: "agent" },
+			text: "The thread's answer.",
+			ts: 0,
+			fromThread: "thread-root",
+		});
+		await h.context.persist();
+		let next = await killed(h, { continues });
+		if (continues) atomic(next);
+		Chat.resume(next.context);
+		await until(() => next.prompts.length === 1);
+		expect(next.prompts[0]).not.toContain("The thread's answer.");
+		expect(next.chat.entries.map(entry => entry.id)).toContain("thread-answer");
+	}
+});
+
+test("a reply that called a write where no session is kept is not run again: Chat says so, and offers Retry", async () => {
+	let h = await running(["refine_decision"]);
+	let request = h.chat.entries[0]!.id;
+	let next = await killed(h);
+	expect(next.chat.queue).toEqual([]);
+	expect(next.chat.entries.at(-1)?.text).toBe(Chat.RESTART_INTERRUPTED);
+	expect(next.chat.entries.at(-1)?.turnFailure).toMatchObject({ kind: "error", request });
+	Chat.resume(next.context);
+	await Bun.sleep(10);
+	expect(next.prompts).toEqual([]);
+});
+
+test("a message is sent back once: its reply cut off again by a process that died, it is not run a third time", async () => {
+	let h = await running(["read_plan"]);
+	let next = await killed(h);
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	await calls(next, ["read_plan"]);
+
+	let third = await killed(next);
+	expect(third.chat.queue).toEqual([]);
+	expect(third.chat.entries.at(-1)?.text).toBe(Chat.RESTART_INTERRUPTED);
+	Chat.resume(third.context);
+	await Bun.sleep(10);
+	expect(third.prompts).toEqual([]);
+});
+
+test("a message sent back whose sender can no longer edit is let go, saying why, and not run", async () => {
+	let h = await running(["read_plan"]);
+	let next = await killed(h);
+	next.context.writes = async () => false;
+	Chat.resume(next.context);
+	await until(() =>
+		next.chat.entries.some(entry => /did not read @ana's message/.test(entry.text))
+	);
+	await Bun.sleep(10);
+	expect(next.prompts).toEqual([]);
+	expect(next.chat.queue).toEqual([]);
+});
+
+test("a row left behind for a message that was answered is never run again when a later reply is cut off", async () => {
+	let h = recorded();
+	h.context.steers = () => false;
+	await Chat.send(h.context, socket(), member("@chopin answered already"));
+	await until(() => h.prompts.length === 1);
+	let remove = h.line.delete;
+	h.line.delete = async () => {
+		throw new Error("storage is down");
+	};
+	h.emit("assistant.message_delta", { messageId: "a1", deltaContent: "Done." });
+	h.emit("session.idle");
+	await until(() => !h.chat.busy);
+	h.line.delete = remove;
+	expect(h.line.rows.size).toBe(1);
+	// The next message's row cannot be saved: its turn runs, unmarked.
+	let put = h.line.put;
+	h.line.put = async () => {
+		throw new Error("storage is down");
+	};
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => h.prompts.length === 2);
+	h.line.put = put;
+	await calls(h, ["read_plan"]);
+	// Something else saves the transcript while the reply runs.
+	await h.context.persist();
+
+	let next = await killed(h);
+	expect(next.chat.queue).toEqual([]);
+	expect(next.chat.entries.at(-1)?.text).toBe(Chat.RESTART_INTERRUPTED);
+	Chat.resume(next.context);
+	await until(() => next.line.rows.size === 0);
+	await Bun.sleep(10);
+	expect(next.prompts).toEqual([]);
+});
+
+test("a reply that ended leaves no row and no running mark, and no client is ever sent the mark", async () => {
+	let h = await running(["read_plan"]);
+	let request = h.chat.entries[0]!;
+	expect("turnRunning" in request).toBe(true);
+	expect("turnRunning" in Chat.publicEntry(request)).toBe(false);
+	h.emit("tool.execution_complete", {
+		toolCallId: "call-0",
+		success: true,
+		result: { content: "{}" },
+	});
+	h.emit("session.idle");
+	await until(() => !h.chat.busy);
+	expect("turnRunning" in request).toBe(false);
+	expect(h.line.rows.size).toBe(0);
+	let next = await killed(h);
+	expect(next.chat.queue).toEqual([]);
+	expect(next.chat.entries.map(entry => entry.text)).toEqual(["write the plan", "Writing"]);
+});
+
+test("a change is saved as one the turn may have made before it runs, so a reply cut off before its line was saved is never run again as at first", async () => {
+	let h = await running(["read_plan"]);
+	// What a call that may change something waits for before it runs.
+	await h.chat.beforeWrite!();
+	let next = await killed(h);
+	expect(next.chat.queue).toEqual([]);
+	expect(next.chat.entries.at(-1)?.text).toBe(Chat.RESTART_INTERRUPTED);
+	expect(next.chat.entries.at(-1)?.turnFailure?.request).toBe(h.chat.entries[0]!.id);
+});
+
+test("a machine's Planner's reply cut off by a process that died is never run again by itself: Chat says so, and offers Retry", async () => {
+	let h = await running(["read_plan"], h => h.context.config.harness = "remote");
+	let next = await killed(h);
+	expect(next.chat.queue).toEqual([]);
+	expect(next.chat.entries.at(-1)?.text).toBe(Chat.RESTART_INTERRUPTED);
+	expect(next.chat.entries.at(-1)?.turnFailure?.request).toBe(h.chat.entries[0]!.id);
+});
+
+test("a change waits for that save, and is refused when it fails; the next change tries the save again", async () => {
+	let h = await running(["read_plan"]);
+	let persist = h.context.persist;
+	h.context.persist = async () => {
+		throw new Error("storage is down");
+	};
+	await expect(h.chat.beforeWrite!()).rejects.toThrow(
+		"Chopin couldn't save its progress before this change, so the change wasn't made.",
+	);
+	h.context.persist = persist;
+	await h.chat.beforeWrite!();
+	expect("turnWrote" in h.saved()[0]!).toBe(true);
+});
+
+for (
+	let [signedIn, why] of [
+		["signed-out", "its sender signed out of Chopin after a restart stopped its reply."],
+		["refused", "GitHub refused its sender's sign-in after a restart stopped its reply."],
+	] as const
+) {
+	test(`a message sent back whose sender ${signedIn === "refused" ? "GitHub refused" : "signed out"} meanwhile is let go, saying why, and not run`, async () => {
+		let h = await running(["read_plan"]);
+		let next = await killed(h);
+		let asked: Array<[string, string | undefined]> = [];
+		next.context.signedIn = async (userId, sessionId) => {
+			asked.push([userId, sessionId]);
+			return signedIn;
+		};
+		Chat.resume(next.context);
+		await until(() => next.chat.entries.some(entry => entry.text.endsWith(why)));
+		await Bun.sleep(10);
+		expect(asked).toEqual([["U_ana", "session"]]);
+		expect(next.prompts).toEqual([]);
+		expect(next.chat.queue).toEqual([]);
+		expect(next.line.rows.size).toBe(0);
+	});
+}
+
+test("an MCP caller's message sent back, whose sender's only login a browser signed out of, though kept for other work, is let go and not run", async () => {
+	let h = await running(["read_plan"]);
+	// Its row as an MCP caller's is saved: with no login of theirs.
+	for (let row of h.line.rows.values()) delete row.sessionId;
+	let storage = new MemoryStorage();
+	let now = new Date();
+	await storage.users.put({ id: "U_ana", login: "ana", avatarUrl: "", now });
+	await storage.sessions.create({
+		id: "L_ana",
+		userId: "U_ana",
+		createdAt: now,
+		expiresAt: new Date(now.getTime() + 60 * 60_000),
+		credentials: { secretHash: new Uint8Array(32), ciphertext: new Uint8Array(8), revision: 1 },
+	});
+	let lease = await testLease(storage);
+	await storage.sessions.rest(
+		"L_ana",
+		"planner",
+		{ session: "S_other", turn: "T_other" },
+		now,
+		lease,
+	);
+	expect((await storage.sessions.signOut("L_ana", now, lease)).outcome).toBe("held");
+	let next = await killed(h);
+	let asked: Array<string | undefined> = [];
+	next.context.signedIn = (userId, sessionId) => {
+		asked.push(sessionId);
+		return senderSignedIn(storage, userId, sessionId, new Date());
+	};
+	Chat.resume(next.context);
+	await until(() =>
+		next.chat.entries.some(entry =>
+			entry.text.endsWith("its sender signed out of Chopin after a restart stopped its reply.")
+		)
+	);
+	await Bun.sleep(10);
+	expect(asked).toEqual([undefined]);
+	expect(next.prompts).toEqual([]);
+	expect(next.chat.queue).toEqual([]);
+});
+
+for (
+	let [signedIn, why] of [
+		["signed-out", "its sender signed out of Chopin after a restart stopped its reply."],
+		["refused", "GitHub refused its sender's sign-in after a restart stopped its reply."],
+		[
+			"pending",
+			"whether its sender is still signed in to Chopin couldn't be confirmed after a restart stopped its reply.",
+		],
+	] as const
+) {
+	test(`a message sent back whose sender's sign-in becomes ${signedIn} as its start is saved never reaches the Planner: Chat says why, and nothing is left running`, async () => {
+		let h = await running(["read_plan"]);
+		let next = await killed(h);
+		let now: Chat.Room["signedIn"] = async () => "live";
+		next.context.signedIn = (...args) => now!(...args);
+		let save = next.context.persist;
+		next.context.persist = async (...args) => {
+			// The sign-in changes while the line saves that the message started.
+			if (next.chat.entries.some(entry => "turnRunning" in entry)) now = async () => signedIn;
+			return save(...args);
+		};
+		Chat.resume(next.context);
+		await until(() => next.chat.entries.some(entry => entry.text.endsWith(why)));
+		await until(() => !next.chat.busy);
+		await Bun.sleep(10);
+		expect(next.prompts).toEqual([]);
+		expect(next.saved().some(entry => "turnRunning" in entry)).toBe(false);
+		expect(next.line.rows.size).toBe(0);
+	});
+}
+
+test("a message sent back whose sender's refusal can't be confirmed yet waits, and runs once it can", async () => {
+	let h = await running(["read_plan"]);
+	let next = await killed(h);
+	let signedIn: Chat.Room["signedIn"] = async () => "pending";
+	next.context.signedIn = (...args) => signedIn!(...args);
+	Chat.resume(next.context);
+	await until(() => !!next.chat.entries[0]?.queued?.held);
+	await Bun.sleep(10);
+	expect(next.prompts).toEqual([]);
+	signedIn = async () => "live";
+	Chat.holdStarts(false);
+	next.chat.heldSenders?.clear();
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	expect(next.prompts[0]).toContain("write the plan");
+});
+
+test("a message that waited in line and was never cut off starts without being asked whether its sender is signed in", async () => {
+	let h = recorded();
+	h.context.steers = () => false;
+	let asked = 0;
+	h.context.signedIn = async () => {
+		asked++;
+		return "signed-out";
+	};
+	await Chat.send(h.context, speaking("bo"), member("@chopin draft it"));
+	await until(() => h.prompts.length === 1);
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => h.chat.queue.length === 1);
+	h.emit("session.idle");
+	await until(() => h.prompts.length === 2);
+	expect(asked).toBe(0);
+});
+
+/** A turn whose reply part and calls `made` all finished, saved before its next step, its end not. */
+async function between(made: Array<"read_plan" | "refine_decision">, setUp = (_: Recorded) => {}) {
+	let h = await running(made, setUp);
+	made.forEach((_, at) =>
+		h.emit("tool.execution_complete", {
+			toolCallId: `call-${at}`,
+			success: true,
+			result: { content: "{}" },
+		})
+	);
+	h.emit("assistant.message", { messageId: "m0" });
+	await until(() =>
+		h.chat.entries.flatMap(entry => entry.tools ?? []).every(tool => tool.status === "done")
+		&& !h.chat.entries.some(entry => entry.streaming)
+	);
+	await h.context.persist();
+	return h;
+}
+
+test("a reply cut off between its steps, nothing of it mid-way, is still picked up: run again when it only read", async () => {
+	let h = await between(["read_plan"]);
+	let next = await killed(h);
+	expect(next.chat.entries.at(-1)?.text).toBe(WAITS);
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	expect(next.prompts[0]).toContain("write the plan");
+});
+
+test("a reply cut off between its steps after a write is gone on with where the harness keeps the session, and says so with Retry where not", async () => {
+	let kept = await between(["refine_decision"]);
+	let next = await killed(kept, { continues: true });
+	expect(next.chat.entries.at(-1)?.text).toBe(WAITS);
+	atomic(next);
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	expect(next.prompts[0]).toContain("- refine_decision: it completed");
+
+	let lost = await between(["refine_decision"]);
+	let without = await killed(lost);
+	expect(without.chat.queue).toEqual([]);
+	expect(without.chat.entries.at(-1)?.text).toBe(Chat.RESTART_INTERRUPTED);
+	expect(without.chat.entries.at(-1)?.turnFailure?.request).toBe(lost.chat.entries[0]!.id);
+});
+
+test("a turn whose end couldn't be saved keeps its row, so a process that takes over still sends its message back", async () => {
+	let h = await running(["read_plan"]);
+	h.context.persist = async () => {
+		throw new Error("storage is down");
+	};
+	h.emit("tool.execution_complete", {
+		toolCallId: "call-0",
+		success: true,
+		result: { content: "{}" },
+	});
+	h.emit("assistant.message_delta", { messageId: "m9", deltaContent: "Done." });
+	h.emit("session.idle");
+	await until(() => !h.chat.busy);
+	expect(h.line.rows.size).toBe(1);
+	let next = await killed(h);
+	expect(next.chat.entries.at(-1)?.text).toBe(WAITS);
+	expect(next.chat.queue.map(item => item.text)).toEqual(["write the plan"]);
+});
+
+/**
+ * bo's turn runs while ana's message waits in line, bo's reply lands after it, then ana's turn starts
+ * and, before saving anything of its own, the process dies.
+ */
+async function behindAReply(setUp = (_: Recorded) => {}) {
+	let h = recorded();
+	h.context.steers = () => false;
+	setUp(h);
+	await Chat.send(h.context, speaking("bo"), member("@chopin draft it"));
+	await until(() => h.prompts.length === 1);
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => h.chat.queue.length === 1);
+	h.emit("assistant.message_delta", { messageId: "bo", deltaContent: "Drafted." });
+	h.emit("session.idle");
+	await until(() => h.prompts.length === 2);
+	return h;
+}
+
+test("a message that waited behind an earlier reply, cut off before saving anything of its own, waits in line again and the earlier reply stays", async () => {
+	let h = await behindAReply();
+	let next = await killed(h);
+	expect(next.chat.entries.at(-1)?.text).toBe(WAITS);
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	expect(next.prompts[0]).toContain("write the plan");
+	expect(next.chat.entries.map(entry => entry.text)).toEqual([
+		"draft it",
+		"write the plan",
+		"Drafted.",
+	]);
+});
+
+test("on a machine's Planner, a message that waited behind an earlier reply and was cut off says so, with Retry", async () => {
+	let h = await behindAReply(h => h.context.config.harness = "remote");
+	let request = h.chat.entries.find(entry => entry.text === "write the plan")!.id;
+	let next = await killed(h);
+	expect(next.chat.queue).toEqual([]);
+	expect(next.chat.entries.at(-1)?.text).toBe(Chat.RESTART_INTERRUPTED);
+	expect(next.chat.entries.at(-1)?.turnFailure?.request).toBe(request);
+});
+
+test("where the harness keeps the session, a message whose turn saved nothing of its own is not gone on with: Chat says so, with Retry", async () => {
+	let h = await behindAReply();
+	await h.chat.beforeWrite!();
+	let next = await killed(h, { continues: true });
+	expect(next.chat.queue).toEqual([]);
+	expect(next.chat.entries.at(-1)?.text).toBe(Chat.RESTART_INTERRUPTED);
+});
+
+test("a restart that sends a message back from behind an earlier reply keeps that reply when the message runs again", async () => {
+	let h = await behindAReply();
+	await calls(h, ["read_plan"]);
+	Chat.holdStarts();
+	Chat.interrupt(h.chat, Chat.RESTART_INTERRUPTED);
+	await Chat.settled(h.chat);
+	await until(() => !h.chat.busy);
+	Chat.holdStarts(false);
+	let next = await killed(h);
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	expect(next.chat.entries.map(entry => entry.text)).toEqual([
+		"draft it",
+		"write the plan",
+		"Drafted.",
+	]);
+});
+
+test("a message sent while nothing ran, its process killed once the message was saved and before anything else was, waits in line again", async () => {
+	let h = recorded();
+	let save = h.context.persist;
+	let saves = 0;
+	// Only the save that keeps the message lands: the process dies before any other.
+	h.context.persist = async (...args) => {
+		if (++saves === 1) await save(...args);
+	};
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => h.prompts.length === 1);
+	let next = await killed(h);
+	expect(next.chat.entries.at(-1)?.text).toBe(WAITS);
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	expect(next.prompts[0]).toContain("write the plan");
+});
+
+test("a Retry whose process is killed once the retry was saved and before anything else was waits in line again", async () => {
+	let h = recorded();
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => h.prompts.length === 1);
+	h.emit("session.error", { message: "503 Service Unavailable" });
+	await until(() => !h.chat.busy);
+	let request = h.chat.entries.at(-1)?.turnFailure?.request;
+	expect(request).toBeString();
+	let save = h.context.persist;
+	let saves = 0;
+	// Only the save that takes the failed attempt out lands: the process dies before any other.
+	h.context.persist = async (...args) => {
+		if (++saves === 1) await save(...args);
+	};
+	await Chat.retry(h.context, socket(), {
+		kind: "chat:retry",
+		rid: crypto.randomUUID(),
+		ts: 0,
+		message: request!,
+	});
+	await until(() => h.prompts.length === 2);
+	let next = await killed(h);
+	expect(next.chat.entries.map(entry => entry.text)).toEqual(["write the plan", WAITS]);
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	expect(next.prompts[0]).toContain("write the plan");
+});
+
+test("a save of the transcript while a Retry's row is being saved still shows the failed attempt and its Retry", async () => {
+	let h = recorded();
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => h.prompts.length === 1);
+	h.emit("session.error", { message: "503 Service Unavailable" });
+	await until(() => !h.chat.busy);
+	let request = h.chat.entries.at(-1)?.turnFailure?.request;
+	expect(request).toBeString();
+	let put = h.line.put;
+	let entered = Promise.withResolvers<void>();
+	let release = Promise.withResolvers<void>();
+	h.line.put = async (...args) => {
+		entered.resolve();
+		await release.promise;
+		return put(...args);
+	};
+	let retrying = Chat.retry(h.context, socket(), {
+		kind: "chat:retry",
+		rid: crypto.randomUUID(),
+		ts: 0,
+		message: request!,
+	});
+	await entered.promise;
+	// Another save of the transcript lands meanwhile, and the process dies after it.
+	await h.context.persist();
+	let next = await killed(h);
+	expect(next.chat.entries.at(-1)?.turnFailure?.request).toBe(request);
+	release.resolve();
+	await retrying;
+	// Here, where nothing died, the Retry runs.
+	await until(() => h.prompts.length === 2);
+	expect(h.saved().map(entry => entry.text)).toEqual(["write the plan"]);
+});
+
+test("an instruction an MCP caller gave while nothing ran, its process killed once it was saved and before anything else was, waits in line again", async () => {
+	let h = recorded();
+	let save = h.context.persist;
+	let saves = 0;
+	// Only the save that keeps the instruction lands: the process dies before any other.
+	h.context.persist = async (...args) => {
+		if (++saves === 1) await save(...args);
+	};
+	expect(await Chat.invoke(h.context, { id: "U_ana", login: "ana" }, "write the plan"))
+		.toBeUndefined();
+	await until(() => h.prompts.length === 1);
+	let next = await killed(h);
+	expect(next.chat.entries.at(-1)?.text).toBe(WAITS);
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	expect(next.prompts[0]).toContain("write the plan");
+});

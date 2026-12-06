@@ -689,6 +689,7 @@ function buildThreadRoom(
 		...(topContext.plannerRefusal ? { plannerRefusal: topContext.plannerRefusal } : {}),
 		// A thread's waiting message is its sender's request as much as one in Chat is.
 		writes: topContext.writes,
+		signedIn: topContext.signedIn,
 		activeOwner: topContext.activeOwner,
 		openPlannerSession: topContext.openPlannerSession,
 		modelChoice: topContext.modelChoice,

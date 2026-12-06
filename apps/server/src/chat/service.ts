@@ -87,10 +87,12 @@ import {
 	type Queued,
 	renumber,
 	rowOf,
+	waiting as waitsInLine,
 } from "./message-queue";
 import type { ChannelRecord, ChatQueueRow, Lease } from "../storage/model";
 import type { NeedsOutcome } from "../experiments/needs";
 import type { ChatQueueStore } from "../storage/port";
+import type { SignedIn } from "./sender-access";
 import { ChatCommandError, ChatMentionError, ChatReferenceError } from "./references";
 import {
 	createJobQueue,
@@ -181,6 +183,19 @@ type MemberEntry = Wire.Entry & {
 	answeredIntents?: string[];
 	recovery?: Recovery;
 	/**
+	 * Set, once its row is saved, while the turn answering this message runs, and saved with the
+	 * transcript: a process that dies without ending the turn leaves it, so the next one knows whose
+	 * message the reply it cut off was answering (`restore`). It names the entry the turn's own
+	 * entries come after: a reply to an earlier message can come after this one, when this one was
+	 * sent while that turn ran.
+	 */
+	turnRunning?: string;
+	/**
+	 * Set, and saved, before the first call of that turn that may change something runs: a process
+	 * that takes over after this one died never runs the message again as at first (`crashCut`).
+	 */
+	turnWrote?: true;
+	/**
 	 * The remote turn armed as it ran (`turn-reattach`) whose end was saved with this entry: the
 	 * message it answered, or else its last entry. A process that takes over finds the reply whole
 	 * and does not take the turn back.
@@ -200,6 +215,8 @@ type Recovery = {
 	kind: "retry" | "continue";
 	/** The cut's notice, which a retry takes out with the attempt. */
 	notice: string;
+	/** The entry the cut attempt's own entries come after, where it was known (`turnRunning`). */
+	since?: string;
 	pending?: true;
 };
 
@@ -301,6 +318,16 @@ type MemberRequest = Pick<ActiveMemberRequest, "entryId" | "userId" | "focus"> &
 	 * the message, which its saved session already holds.
 	 */
 	continued?: string;
+	/**
+	 * The row its running turn needs is already saved, and the message marked running: by the send,
+	 * instruction or Retry that started it, or kept from the line.
+	 */
+	rowKept?: true;
+	/**
+	 * A message a restart sent back (`pickUp`): whether its sender is still signed in is asked again
+	 * just before its prompt goes out, after every wait of the turn's start.
+	 */
+	sentBack?: true;
 };
 
 /** How a turn started by an instruction finished, for whoever started it. */
@@ -848,11 +875,85 @@ async function requeueCut(context: Room, notice: string): Promise<boolean> {
 		console.error("[chat] could not send a message a restart cut off back to wait in line:", err);
 		return false;
 	}
-	entry.recovery = { attempts: (entry.recovery?.attempts ?? 0) + 1, kind, notice, pending: true };
+	let since = entry.turnRunning
+		?? (chat.turn && chat.turn.entryOffset > 0
+			? chat.entries[chat.turn.entryOffset - 1]?.id
+			: undefined);
+	entry.recovery = {
+		attempts: (entry.recovery?.attempts ?? 0) + 1,
+		kind,
+		notice,
+		...(since ? { since } : {}),
+		pending: true,
+	};
 	lineUp(context, entry, item);
 	chat.queue.splice(placeOf(chat.queue, item, seqOf(chat)), 0, item);
 	for (let changed of renumber(chat.queue, chat.entries)) announce(server, room, changed);
 	return true;
+}
+
+/**
+ * What came of a reply a process cut off by dying while it ran, with no hand-over: the person's
+ * message it was answering (its entry kept the mark of its running turn), that message's row, and how
+ * the line can pick it up again, once, as `recoveryOf` decides for a restart's cut. A call that may
+ * change something saves that it may have run before it runs (`mayHaveWritten`, from
+ * `MemberEntry.turnWrote`), so what was saved never shows fewer: the saved rows of the cut attempt's
+ * calls only add to it (a call they do not name as a read counts as a write). No `kind` where it
+ * cannot be picked up: its row is gone, it was another document's instruction, a restart already
+ * sent it back once, or it may have changed something and the agent's saved session is not kept or
+ * holds none of the reply.
+ */
+export function crashCut(
+	entries: readonly Wire.Entry[],
+	rows: readonly ChatQueueRow[],
+	thread: string,
+	id: string,
+	continues: boolean,
+	mayHaveWritten = false,
+	since?: string,
+): { entry: MemberEntry; row?: ChatQueueRow; kind?: Recovery["kind"] } | undefined {
+	let entry = entries.find(value => value.id === id) as MemberEntry | undefined;
+	if (!entry || entry.author.kind !== "member") return undefined;
+	let row = rows.find(value => value.thread === thread && value.entryId === id);
+	if (!row) return { entry };
+	if (row.orchestrated || (entry.recovery?.attempts ?? 0) >= 1) return { entry, row };
+	let own = turnEntries(entries, id, thread, since);
+	let wrote = mayHaveWritten
+		|| own.flatMap(value => value.tools ?? []).some(call => !READ_TOOLS.has(call.name));
+	// Going on from the saved session needs it to hold the message: something of the reply was saved.
+	let kind: Recovery["kind"] | undefined = !wrote
+		? "retry"
+		: continues && own.length > 0
+		? "continue"
+		: undefined;
+	return { entry, row, ...(kind ? { kind } : {}) };
+}
+
+/**
+ * The agent's entries of the turn answering the message `id`: after it, and after `since`, the entry
+ * the turn's own entries come after where it was known. A reply to an earlier message that came
+ * after this one, while its turn ran, is not this turn's.
+ */
+function turnEntries(
+	entries: readonly Wire.Entry[],
+	id: string,
+	thread: string,
+	since?: string,
+): Wire.Entry[] {
+	let from = Math.max(
+		entries.findIndex(entry => entry.id === id),
+		since === undefined ? -1 : entries.findIndex(entry => entry.id === since),
+	);
+	return entries.slice(from + 1).filter(entry =>
+		entry.author.kind === "agent" && (thread !== "" || entry.fromThread === undefined)
+	);
+}
+
+/** What Chat says of a reply a process cut off by dying, whose message waits to be answered again. */
+export function crashWaits(handle: string): ClassifiedReason {
+	return chopinWords(
+		`Chopin stopped during this reply, so @${handle}'s message waits to be answered again.`,
+	);
 }
 
 /**
@@ -865,14 +966,25 @@ function pickUp(
 	chat: Chat,
 	entry: MemberEntry,
 	handle: string,
+	thread: string,
 ): { removed: string[]; retry?: true; continued?: string } {
 	let recovery = entry.recovery;
 	if (!recovery?.pending) return { removed: [] };
 	delete recovery.pending;
 	let at = chat.entries.indexOf(entry);
 	let notice = chat.entries.findIndex(value => value.id === recovery.notice);
-	let attempt = notice > at
-		? chat.entries.slice(at + 1, notice).filter(value => value.author.kind === "agent")
+	// The cut attempt's own entries: a reply to an earlier message that came after this one is not.
+	let from = Math.max(
+		at,
+		recovery.since === undefined
+			? -1
+			: chat.entries.findIndex(value => value.id === recovery.since),
+	);
+	// A thread's answer copied into Chat meanwhile is the thread's, not the cut attempt's (`turnEntries`).
+	let attempt = notice > from
+		? chat.entries.slice(from + 1, notice).filter(value =>
+			value.author.kind === "agent" && (thread !== "" || value.fromThread === undefined)
+		)
 		: [];
 	if (recovery.kind === "retry") {
 		return notice > at
@@ -884,10 +996,14 @@ function pickUp(
 			call.status === "done" ? "it completed" : (call.result ?? call.status).slice(0, 300)
 		}`
 	);
+	// The agent's saved session may hold none of the reply: what of it was saved is given again.
+	let written = attempt.map(value => value.text.trim()).filter(Boolean).join("\n\n");
 	return {
 		removed: [],
 		continued: [
-			`Chopin restarted while you were answering @${handle}'s message, and your reply stopped there.`,
+			`Chopin restarted while you were answering @${handle}'s message, given again below, and `
+			+ "your reply stopped there.",
+			...(written ? ["What you had written of the reply:", written.slice(-CONTINUED_WRITTEN)] : []),
 			...(calls.length
 				? ["What each call you made in that reply came to:", ...calls]
 				: ["You had made no calls in that reply."]),
@@ -896,6 +1012,9 @@ function pickUp(
 		].join("\n"),
 	};
 }
+
+/** How much of the cut reply's text, its end, a continuation is given again. */
+const CONTINUED_WRITTEN = 4_000;
 
 /** Resolves when the turn running now, and the ones it starts after it, have ended. */
 export async function settled(chat: Chat): Promise<void> {
@@ -1049,6 +1168,12 @@ export type Chat = {
 	turn?: Wire.Turn;
 	/** Private provenance for the member message driving only the current turn. */
 	activeRequest?: ActiveMemberRequest;
+	/**
+	 * Saves, once a turn, before its first call that may change something runs, that the turn's
+	 * person's message may have had something done for it (`MemberEntry.turnWrote`). Set while a
+	 * person's own message's turn runs, marked as running.
+	 */
+	beforeWrite?: () => Promise<void>;
 	/** The person whose saved Decision answer the current turn hands over, bound to it alike. */
 	savedRequest?: Requester & { turnId: string; lifecycle: number };
 	/**
@@ -1315,6 +1440,12 @@ export type RestoreOptions = {
 	lastSeq?: number;
 	/** The document's turn the process before this one handed over, while this one holds it. */
 	handed?: HandedTurn;
+	/**
+	 * Whether a reply that called a write can be gone on with from the agent's saved session (the
+	 * atomic harness keeps one): a message whose reply a process that died cut off after a write waits
+	 * in line again only then.
+	 */
+	continues?: boolean;
 };
 
 /**
@@ -1325,6 +1456,8 @@ export type RestoreOptions = {
  * interrupted: it is as complete as it is ever going to be. The one exception is a turn the process
  * before handed over (`handed`) whose entries are just as it committed them: it is held open for its
  * client to take back (`adopt`). A handed-over turn that is not says what each of its writes came to.
+ * A reply the process before cut off by dying, with no hand-over, sends the person's message it was
+ * answering back to wait in line once, as a restart's cut does (`crashCut`), where that is safe.
  */
 export function restore(
 	entries: Wire.Entry[],
@@ -1348,6 +1481,11 @@ export function restore(
 		!adopting ? [] : rebuild ? rebuiltEntries(entries, rebuild.afterSeq) : half!.entries,
 	);
 	let decided = new Map((handed?.held.decided ?? []).map(call => [call.call, call]));
+	// The message whose turn was running: still running if it is held open here, else cut off.
+	let adoptedRequest = adopting ? half!.request?.entryId : undefined;
+	let answered: string | undefined;
+	let since: string | undefined;
+	let wrote = false;
 	let cut = false;
 	let restored = entries.map(entry => {
 		// A message an earlier release kept for a machine reads as an ordinary one: nothing is kept.
@@ -1355,8 +1493,18 @@ export function restore(
 			streaming,
 			deliveryState: _state,
 			deliveryFailure: _failure,
+			turnRunning,
+			turnWrote,
 			...rest
-		} = entry as Wire.Entry & { deliveryState?: unknown; deliveryFailure?: unknown };
+		} = entry as MemberEntry & { deliveryState?: unknown; deliveryFailure?: unknown };
+		if (turnRunning && entry.id === adoptedRequest) {
+			(rest as MemberEntry).turnRunning = turnRunning;
+			if (turnWrote) (rest as MemberEntry).turnWrote = true;
+		} else if (turnRunning && (thread !== "" || entry.fromThread === undefined)) {
+			answered = entry.id;
+			since = turnRunning;
+			if (turnWrote) wrote = true;
+		}
 		if (kept.has(entry.id)) return streaming ? { ...rest, streaming } : rest;
 		if (streaming) cut = true;
 		if (!rest.tools?.some(tool => tool.status === "running")) return rest;
@@ -1392,9 +1540,34 @@ export function restore(
 			});
 		}
 	}
+	// A message still marked as answered by a running turn: its turn's end was never saved, whether or
+	// not a part of its reply was mid-way, so the process that died cut it off.
+	if (!handed && answered !== undefined) cut = true;
+	// A reply a process that died cut off, with no hand-over: the message it answered waits in line
+	// again, at the place it was sent, for this process to pick up once, where that is safe.
+	let crashed = cut && !handed && answered !== undefined
+		? crashCut(restored, rows, thread, answered, !!options.continues, wrote, since)
+		: undefined;
+	let notice = ulid();
+	if (crashed?.kind) {
+		let { entry } = crashed;
+		entry.recovery = {
+			attempts: (entry.recovery?.attempts ?? 0) + 1,
+			kind: crashed.kind,
+			notice,
+			...(since ? { since } : {}),
+			pending: true,
+		};
+		entry.queued = { rev: (entry.queued?.rev ?? 0) + 1, position: 1 };
+	}
 	// What waited in line waits still: its turn starts once the Chat is resumed (`resume`). An entry
-	// that says it waits with no row does not; a row whose entry no longer waits is let go then.
+	// that says it waits with no row does not; a row whose entry no longer waits is let go then, but
+	// for the row of a turn held open here, which goes as that turn ends.
 	let line = fromEntries(restored, rows, thread);
+	if (adoptedRequest !== undefined) {
+		line.stale = line.stale.filter(row => row.entryId !== adoptedRequest);
+	}
+	if (crashed?.kind) renumber(line.queue, restored);
 	for (let entry of line.orphans) leave(entry);
 	// A sender whose access could not be read is asked again by this process.
 	for (let entry of restored) {
@@ -1426,9 +1599,29 @@ export function restore(
 		chat.turn = { ...half!.turn };
 		if (half!.writing) chat.writing = half!.writing;
 		if (half!.tooling) chat.tooling = half!.tooling;
+	} else if (crashed?.kind) {
+		// Nobody is offered a Retry of a message that waits to be answered.
+		let text = crashWaits(crashed.row!.handle);
+		appendEntries(
+			chat,
+			failureEntry(
+				text,
+				turnFailureOf({ error: new ChopinTurnError(text), interruption: text, suspended: false }),
+				now(),
+				notice,
+			),
+		);
 	} else if (cut) {
 		let text = handed ? handedEnd(handed.why, handed.login, handed.origin) : RESTART_INTERRUPTED;
-		let request = half?.request;
+		// The message the cut reply answered, which its Retry runs again: the one the process before
+		// handed over, or the one whose turn was running when it died.
+		let request = half?.request
+			?? (crashed
+				? {
+					entryId: crashed.entry.id,
+					...(crashed.row?.focus ? { focus: crashed.row.focus } : {}),
+				}
+				: undefined);
 		appendEntries(
 			chat,
 			failureEntry(
@@ -1566,6 +1759,8 @@ export function publicEntry(value: Wire.Entry): Wire.Entry {
 		viaReaction: _via,
 		answeredIntents: _answered,
 		recovery: _recovery,
+		turnRunning: _running,
+		turnWrote: _wrote,
 		endedTurn: _ended,
 		...entry
 	} = value as MemberEntry;
@@ -1798,6 +1993,11 @@ export type Room = {
 		sessionId: string | undefined,
 		handle: string,
 	) => Promise<boolean | undefined>;
+	/**
+	 * Whether the sender of a message a restart sent back is still signed in to Chopin, asked as it is
+	 * about to start again (`SignedIn`). Absent where nothing keeps sign-ins: it starts as any other.
+	 */
+	signedIn?: (userId: string, sessionId: string | undefined) => Promise<SignedIn>;
 	activeOwner?: () => Promise<ActiveOwnerBinding | undefined>;
 	/** Saves the Chat. */
 	persist: (chat?: () => Pick<Chat, "entries" | "initiativePaused">) => Promise<void>;
@@ -2277,6 +2477,104 @@ async function forgetRow(context: RowContext, entry: string): Promise<void> {
 	}
 }
 
+/**
+ * Marks the person's message whose turn starts now as running, once the row that says what its turn
+ * needs is saved: written here unless what started the turn saved it already, with the message
+ * marked (`rowKept`: a send, an MCP caller's instruction, a Retry, or the line). A row that could not
+ * be saved leaves it unmarked: the turn runs, and a process that dies under it says so rather than
+ * sending it back.
+ */
+async function markRunning(
+	context: Room,
+	member: MemberRequest,
+	handle: string,
+	text: string,
+	sessionId: string | undefined,
+): Promise<MemberEntry | undefined> {
+	let entry = context.chat.entries.find(value => value.id === member.entryId) as
+		| MemberEntry
+		| undefined;
+	if (!entry || entry.author.kind !== "member" || !lineStore(context)) return undefined;
+	if (!member.rowKept) {
+		if (!await keepRow(context, runningRow(context, entry, member, handle, text, sessionId))) {
+			return undefined;
+		}
+		markEntry(context, entry);
+		// Saved now, not with whatever the turn saves next: a reply may save nothing until it ends.
+		await context.persist().catch(err =>
+			console.error("[chat] could not save that a message's turn is running:", err)
+		);
+	}
+	// A message started from the line was marked as its start was saved.
+	if (!entry.turnRunning) markEntry(context, entry);
+	return entry;
+}
+
+/** The row a person's running turn keeps, so a process that dies under it can send it back. */
+function runningRow(
+	context: Room,
+	entry: Wire.Entry,
+	member: Pick<MemberRequest, "userId" | "focus">,
+	handle: string,
+	text: string,
+	sessionId: string | undefined,
+): Queued {
+	return {
+		entry: entry.id,
+		handle,
+		text,
+		...(entry.references?.length ? { references: entry.references } : {}),
+		userId: member.userId,
+		...(sessionId ? { sessionId } : {}),
+		...(member.focus ? { focus: member.focus } : {}),
+		...(context.invokedBy ? { invoked: true as const } : {}),
+		repository: context.repository,
+	};
+}
+
+/** Saves a running turn's row; false where it could not be, and the turn runs unmarked. */
+async function keepRow(context: Room, row: Queued): Promise<boolean> {
+	try {
+		await saveRow(context, row);
+		return true;
+	} catch (err) {
+		console.error("[chat] could not save what a running turn needs to be sent back:", err);
+		return false;
+	}
+}
+
+/**
+ * Marks a person's message as the one the turn starting now answers. On a machine's Planner
+ * (`HARNESS=remote`), which runs calls of its own that Chopin cannot hold back until it has saved
+ * that they may have run, the turn counts from its start as one that may change something.
+ */
+function markEntry(context: Room, entry: MemberEntry): void {
+	// Nothing of the turn's own is in the transcript yet: what comes after its last entry is.
+	entry.turnRunning = context.chat.entries.at(-1)?.id ?? entry.id;
+	if (context.config.harness === "remote") entry.turnWrote = true;
+	else delete entry.turnWrote;
+}
+
+/**
+ * Saves, once, that the turn running for `entry`'s message may have changed something, before the
+ * first of its calls that may runs: each such call waits for that save. A save that fails refuses the
+ * call that waited for it, and the next such call tries again.
+ */
+function aheadOfWrites(context: Room, entry: MemberEntry): () => Promise<void> {
+	let saved: Promise<void> | undefined = entry.turnWrote ? Promise.resolve() : undefined;
+	return () =>
+		saved ??= (async () => {
+			entry.turnWrote = true;
+			await context.persist();
+		})().catch(err => {
+			saved = undefined;
+			console.error("[chat] could not save that a turn may change something:", err);
+			throw new Error(
+				"Chopin couldn't save its progress before this change, so the change wasn't made.",
+			);
+		});
+}
+
 /** Opens the line of a document restored from the archive again. */
 export function reopenLine(chat: Chat): void {
 	chat.lineClosed = undefined;
@@ -2700,6 +2998,29 @@ const ACCESS_UNKNOWN = "whether its sender can still edit this document couldn't
 /** Why a message waiting in line is let go when its sender can no longer edit the document. */
 const NO_ACCESS = "its sender can no longer edit this document.";
 
+/** Why a message a restart sent back is let go when its sender signed out of Chopin since. */
+const SIGNED_OUT_SINCE = "its sender signed out of Chopin after a restart stopped its reply.";
+
+/** Why a message a restart sent back is let go when GitHub refused its sender's sign-in since. */
+const GITHUB_REFUSED_SINCE =
+	"GitHub refused its sender's sign-in after a restart stopped its reply.";
+
+/**
+ * Why a message a restart sent back is let go when, just before its prompt goes out, whether its
+ * sender is still signed in can't be confirmed.
+ */
+const SIGN_IN_UNCONFIRMED =
+	"whether its sender is still signed in to Chopin couldn't be confirmed after a restart stopped its reply.";
+
+/** Why a message a restart sent back is let go, for its sender's sign-in as it was found. */
+function signedInReason(signedIn: SignedIn | undefined): string {
+	return signedIn === "refused"
+		? GITHUB_REFUSED_SINCE
+		: signedIn === "signed-out"
+		? SIGNED_OUT_SINCE
+		: SIGN_IN_UNCONFIRMED;
+}
+
 /** Why the messages waiting in line are let go when their document is archived. */
 export const ARCHIVED = "this document was archived.";
 
@@ -2935,6 +3256,9 @@ export async function invoke(
 		// Nothing starts ahead of a message while it is saved to wait in line.
 		if (item) chat.lining = (chat.lining ?? 0) + 1;
 		let lined = !!item;
+		// A person's own instruction that starts a turn at once is saved marked as running, its row
+		// first, so a process that dies before its turn saves anything else sends it back (`restore`).
+		let rowKept = false;
 		try {
 			if (!entry) {
 				let fresh: Wire.Entry = {
@@ -2944,15 +3268,28 @@ export async function invoke(
 					ts: now(),
 				};
 				if (item) lineUp(context, fresh, item);
+				let row = idle && !source && lineStore(context)
+					? runningRow(
+						{ ...context, invokedBy: user.id },
+						fresh,
+						{ userId: user.id, ...(focus ? { focus } : {}) },
+						user.login,
+						text,
+						context.claimantSessionId,
+					)
+					: undefined;
 				let saved = false;
 				try {
 					if (item) await saveRow(context, item);
 					saved = true;
+					rowKept = !!row && await keepRow(context, row);
 					appendEntries(chat, fresh);
+					if (rowKept) markEntry(context, fresh as MemberEntry);
 					await context.persist();
 				} catch (error) {
 					chat.entries = chat.entries.filter(value => value !== fresh);
 					if (item && saved) dropRow(context, item.entry);
+					if (rowKept) dropRow(context, fresh.id);
 					if (idle) unreserve();
 					throw error;
 				}
@@ -3040,6 +3377,7 @@ export async function invoke(
 					userId: user.id,
 					...(focus ? { focus } : {}),
 					...(source ? { orchestrated: source.source } : {}),
+					...(rowKept ? { rowKept: true as const } : {}),
 					...(waiter || interrupt
 						? {
 							delivered: began => {
@@ -3367,11 +3705,18 @@ async function processSend(
 		delivery: savedDelivery,
 	};
 	let item: Queued | undefined;
+	// The row of the turn it starts at once, saved before it: the message is saved marked as running,
+	// so a process that dies before its turn saves anything else still sends it back (`restore`).
+	let row: Queued | undefined;
 	if (idle) {
 		// The turn holds the Chat from here; people are told it is running once the machine has its
 		// prompt.
 		chat.busy = true;
 		chat.turn = begin(chat, handle, chat.entries.length + 1);
+		if (lineStore(context) && !context.threadRoot) {
+			let requester = { userId: ws.data.principalId, ...(focus ? { focus } : {}) };
+			row = runningRow(context, entry, requester, handle, text, context.claimantSessionId);
+		}
 	} else if (!steer) {
 		// No turn can take it now: it waits in line, saved with its place, for a turn of its own.
 		item = {
@@ -3392,11 +3737,14 @@ async function processSend(
 		// What its turn needs is saved first, so an entry that says it waits always has it.
 		if (item) await saveRow(context, item);
 		saved = true;
+		if (row && !await keepRow(context, row)) row = undefined;
 		appendEntries(chat, entry);
+		if (row) markEntry(context, entry);
 		await context.persist();
 	} catch {
 		chat.entries = chat.entries.filter(value => value.id !== entry.id);
 		if (item && saved) dropRow(context, item.entry);
+		if (row) dropRow(context, row.entry);
 		if (item) unline(context);
 		if (idle) {
 			chat.busy = false;
@@ -3440,7 +3788,12 @@ async function processSend(
 			undefined,
 			context.claimantSessionId,
 			true,
-			{ entryId: entry.id, userId: ws.data.principalId, ...(focus ? { focus } : {}) },
+			{
+				entryId: entry.id,
+				userId: ws.data.principalId,
+				...(focus ? { focus } : {}),
+				...(row ? { rowKept: true as const } : {}),
+			},
 			references,
 		);
 	} else if (!item) {
@@ -3546,15 +3899,40 @@ async function processRetry(
 	let target = retryTarget(ownEntries(context), message, ws.data.handle);
 	if ("refusal" in target) return fail(ws, rid, target.refusal);
 	let { request, removed } = target;
+	chat.busy = true;
+	let turn = begin(chat, request.author.handle, chat.entries.length);
+	chat.turn = turn;
+	// Its row is saved first, while the failed attempt and its Retry still show: a save of the
+	// transcript meanwhile keeps both. Then the attempt goes and the message is marked running at
+	// once, in the save that follows, so a process that dies before the turn saves anything else
+	// still sends the message back (`restore`).
+	let retried = chat.entries.find(entry => entry.id === request.id) as MemberEntry | undefined;
+	let requester = { userId: ws.data.principalId, ...(focus ? { focus } : {}) };
+	let row = retried && lineStore(context) && !context.threadRoot
+		? runningRow(
+			context,
+			retried,
+			requester,
+			request.author.handle,
+			request.text,
+			context.claimantSessionId,
+		)
+		: undefined;
+	let marked = row && await keepRow(context, row) ? retried : undefined;
 	let before = chat.entries;
 	takeOut(chat, removed);
-	chat.busy = true;
-	chat.turn = begin(chat, request.author.handle, chat.entries.length);
+	turn.entryOffset = chat.entries.length;
+	if (marked) markEntry(context, marked);
 	try {
 		await context.persist();
 	} catch {
 		let added = chat.entries.filter(entry => !before.includes(entry));
 		chat.entries = [...before, ...added];
+		if (marked) {
+			delete marked.turnRunning;
+			delete marked.turnWrote;
+			dropRow(context, marked.id);
+		}
 		chat.busy = false;
 		chat.turn = undefined;
 		state(chat, server, room);
@@ -3576,6 +3954,7 @@ async function processRetry(
 			userId: ws.data.principalId,
 			...(focus ? { focus } : {}),
 			retry: true,
+			...(marked ? { rowKept: true as const } : {}),
 		},
 		request.references,
 	);
@@ -5118,7 +5497,17 @@ async function run(
 	let heldOwner = chat.owner;
 	let heldReferences = held ? new Map(chat.referenceCache) : undefined;
 	let handedOver = false;
+	// A turn taken back from the process before goes on running the message it was answering.
+	let marked = adopted?.chat.request
+		? chat.entries.find(entry =>
+			entry.id === adopted.chat.request?.entryId && (entry as MemberEntry).turnRunning
+		) as MemberEntry | undefined
+		: undefined;
 	try {
+		if (member && !member.orchestrated && chat.turn && !context.threadRoot) {
+			marked = await markRunning(context, member, handle, text, claimantSessionId);
+		}
+		chat.beforeWrite = marked ? aheadOfWrites(context, marked) : undefined;
 		if (about?.authorize && !await about.authorize()) {
 			skipped = true;
 			turnController.abort();
@@ -5176,8 +5565,19 @@ async function run(
 		if (jobTurn) {
 			prompt = jobTurn.prompt;
 		} else if (member?.continued) {
-			// Its saved session holds the message and the reply the restart cut off.
-			prompt = member.continued;
+			// What its saved session holds of the message isn't known after a restart: the message is
+			// given again, after what became of the cut reply, or before it where the message is a
+			// command, which has to open the prompt.
+			retainReferences(chat, references);
+			let available = references.filter(reference => chat.referenceCache.has(reference.id));
+			let message = compose([], handle, text, references, available, !!context.invokedBy);
+			if (commandReference(references)) {
+				prompt = message;
+				turnContext = member.continued;
+			} else {
+				let focus = chat.focus;
+				prompt = [member.continued, ...(focus ? [focusContext(focus)] : []), message].join("\n\n");
+			}
 		} else if (adopted) {
 			// Its client already has its prompt: the harness takes the turn it runs.
 			prompt = "Go on with the turn Chopin handed over.";
@@ -5213,14 +5613,32 @@ async function run(
 			noted = !!notes;
 			if (notes && opening) turnContext = notes;
 			else if (notes) prompt = `${notes}\n\n${prompt}`;
-			if (member && chat.entries.find(value => value.id === member.entryId)?.attachments?.length) {
-				let sent = await context.auth.storage.chatAttachments.forEntry(room, member.entryId);
-				if (sent.length) {
-					files = {
-						attachments: sent,
-						readsImages: !!await context.readsImages?.(chat.payer?.userId).catch(() => false),
-					};
-				}
+		}
+		// The message's files go with it, as given again to a continuation too.
+		if (
+			member && !jobTurn && !adopted && !reader
+			&& chat.entries.find(value => value.id === member.entryId)?.attachments?.length
+		) {
+			let sent = await context.auth.storage.chatAttachments.forEntry(room, member.entryId);
+			if (sent.length) {
+				files = {
+					attachments: sent,
+					readsImages: !!await context.readsImages?.(chat.payer?.userId).catch(() => false),
+				};
+			}
+		}
+		// A message a restart sent back runs again only for a sender still signed in, asked again here,
+		// after every wait of the turn's start: they may have signed out since the line asked.
+		if (member?.sentBack && context.signedIn) {
+			let signedIn = await context.signedIn(member.userId, claimantSessionId).catch(() =>
+				undefined
+			);
+			if (signedIn !== "live") {
+				skipped = true;
+				turnController.abort();
+				await postNotice(context, unread(handle, signedInReason(signedIn)), undefined, ulid())
+					.catch(err => console.error("[chat] could not say that a message was not read:", err));
+				throw new Error("The sender of a message a restart sent back is no longer signed in.");
 			}
 		}
 		// Recorded as sending first, so a restart never sends it again; one that can't be is not sent.
@@ -5523,17 +5941,31 @@ async function run(
 				console.error("[chat] could not save session fork state:", err);
 			}
 		}
+		// The turn ended here, so its message is no longer running: saved so, then its row goes, unless
+		// a restart sent the message back to wait in line (`requeueCut`), whose row it is now.
+		chat.beforeWrite = undefined;
+		if (marked && !handedOver) {
+			delete marked.turnRunning;
+			delete marked.turnWrote;
+		}
+		let ended = false;
 		try {
 			if (!chat.closed) {
 				// Saved with the reply, so a process that takes over after this save leaves the turn ended.
 				if (armed && !handedOver) markEnded(chat, armed, began.request);
 				await context.persist();
+				ended = true;
 				// Its end saved, a remote turn armed as it ran is kept for the next process no more.
 				opened?.session.endSaved?.();
 			}
 		} catch (err) {
 			persistenceError = err;
 			console.error("[chat] could not save a finished turn:", err);
+		}
+		// Its row goes only once the turn's end is saved: until then, what was saved still says the
+		// turn runs, and a process that takes over needs the row to send its message back.
+		if (marked && ended && !handedOver && !waitsInLine(marked)) {
+			await forgetRow(context, marked.id);
 		}
 		if (jobTurn) {
 			if (chat.closed) outcome = { status: "failed", reason: DOCUMENT_CLOSED };
@@ -5721,39 +6153,55 @@ async function startQueued(
 		let writes = context.writes
 			? await context.writes(item.userId, item.sessionId, item.handle).catch(() => undefined)
 			: true;
+		// A message a restart sent back runs again only for a sender still signed in to Chopin, as
+		// storage says now: not after they signed out, or GitHub refused them, since.
+		let recovery = (entry as MemberEntry).recovery;
+		let sentBack = !!recovery?.pending;
+		let signedIn: SignedIn | undefined = sentBack && context.signedIn
+			? await context.signedIn(item.userId, item.sessionId).catch(() => undefined)
+			: "live";
 		if (chat.closed) return "closed";
 		if (startsHeld) return "held";
 		// Edited, taken out or started by another call meanwhile: the line is read again.
 		if (chat.queue.find(waiting => !held(chat, waiting)) !== item) continue;
-		if (writes === undefined) {
-			// Who may edit could not be read: this sender's messages wait, and the others go on.
+		if (writes === undefined || signedIn === undefined || signedIn === "pending") {
+			// Who may edit, or whether GitHub refused them, could not be read yet: this sender's
+			// messages wait, and the others go on.
 			await hold(context, item);
 			continue;
 		}
 		release(context, item.userId);
 		chat.queue.splice(chat.queue.indexOf(item), 1);
-		if (writes === false) {
+		if (writes === false || signedIn !== "live") {
+			if (recovery) delete recovery.pending;
 			leave(entry);
 			announce(server, room, entry);
 			item.delivered?.("access");
 			settleItem(item);
 			reline(context);
-			await postNotice(context, unread(item.handle, NO_ACCESS), undefined, ulid()).catch(err =>
+			let reason = writes === false ? NO_ACCESS : signedInReason(signedIn);
+			await postNotice(context, unread(item.handle, reason), undefined, ulid()).catch(err =>
 				console.error("[chat] could not say that a waiting message was not read:", err)
 			);
 			await forgetRow(context, item.entry);
 			continue;
 		}
 		leave(entry, now());
+		// A person's own message keeps its row while its turn runs, and is saved as running with its
+		// start, for a process that dies under it to send it back (`restore`).
+		let rowKept = !item.orchestrated && !context.threadRoot;
 		// A message a restart sent back is picked up as its record says, once.
-		let picked = pickUp(chat, entry as MemberEntry, item.handle);
+		let picked = pickUp(chat, entry as MemberEntry, item.handle, lineThread(context));
 		if (picked.removed.length) takeOut(chat, picked.removed);
+		if (rowKept) markEntry(context, entry as MemberEntry);
 		reline(context);
 		try {
 			await context.persist();
 		} catch (err) {
 			// The line as last saved still holds it, so the Chat that opens it next starts it.
 			console.error("[chat] could not save that a waiting message started:", err);
+			delete (entry as MemberEntry).turnRunning;
+			delete (entry as MemberEntry).turnWrote;
 			item.delivered?.("kept");
 			settleItem(item);
 			stopAfterPersistenceFailure(chat, server, room);
@@ -5764,8 +6212,8 @@ async function startQueued(
 			broadcast(server, room, { kind: "chat:removed", ts: 0, ids: picked.removed });
 		}
 		announce(server, room, entry);
-		// Its start is saved, so a restart does not start it again: its row can go.
-		await forgetRow(context, item.entry);
+		// Its start is saved, so a restart does not start it again: any other's row can go.
+		if (!rowKept) await forgetRow(context, item.entry);
 		// Its own request, read as it was sent: an MCP caller's or another document's instruction as
 		// written, a person's message as theirs.
 		let { invokedBy: _invokedBy, draft: _draft, ...shared } = context;
@@ -5788,6 +6236,8 @@ async function startQueued(
 				...(item.delivered ? { delivered: item.delivered } : {}),
 				...(picked.retry ? { retry: true as const } : {}),
 				...(picked.continued ? { continued: picked.continued } : {}),
+				...(rowKept ? { rowKept: true as const } : {}),
+				...(sentBack ? { sentBack: true as const } : {}),
 			},
 			item.references ?? [],
 		] as const;
@@ -6186,6 +6636,9 @@ export function translate(context: Room, part: TextStreamPart<ToolSet>): void {
 				args: argsText(part.input),
 				startedAt: chat.timings.get(part.toolCallId),
 			});
+			// A call the machine runs itself is not Chopin's to hold back: that it may change something
+			// is saved, with its row, as soon as it is seen.
+			if (!READ_TOOLS.has(part.toolName)) void chat.beforeWrite?.().catch(() => {});
 			return;
 		}
 		case "tool-result":

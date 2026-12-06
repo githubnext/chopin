@@ -557,6 +557,10 @@ export class MemoryStorage implements StorageAdapter {
 				.toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
 				.slice(0, limit)
 				.map(session),
+		signedIn: async (userId, now) =>
+			[...this.#sessions.values()].some(value =>
+				value.userId === userId && value.expiresAt > now && !value.signedOutAt
+			),
 		rotate: async (id, expectedRevision, credentials, lease) => {
 			if (lease) {
 				try {

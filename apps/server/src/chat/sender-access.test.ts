@@ -5,7 +5,9 @@
  */
 import { expect, test } from "bun:test";
 
-import { senderWrites } from "./sender-access";
+import { MemoryStorage } from "../storage/memory/adapter";
+import { testLease } from "../storage/contract-support";
+import { senderSignedIn, senderWrites } from "./sender-access";
 
 import type { SenderAccessDeps } from "./sender-access";
 
@@ -135,4 +137,60 @@ test("with a login of the sender's, their own token is asked, as a send asks it"
 		false,
 	);
 	expect(gitHub.revoked).toEqual([]);
+});
+
+/** Mona, signed in to Chopin from one browser (`L_one`) and another (`L_two`), with sealed logins. */
+async function signedInWorld() {
+	let storage = new MemoryStorage();
+	let now = new Date();
+	await storage.users.put({ id: "U_mona", login: "mona", avatarUrl: "", now });
+	let expiresAt = new Date(now.getTime() + 60 * 60_000);
+	let credentials = { secretHash: new Uint8Array(32), ciphertext: new Uint8Array(8), revision: 1 };
+	for (let id of ["L_one", "L_two"]) {
+		await storage.sessions.create({ id, userId: "U_mona", expiresAt, createdAt: now, credentials });
+	}
+	let lease = await testLease(storage);
+	return {
+		storage,
+		lease,
+		ask: (sessionId?: string) => senderSignedIn(storage, "U_mona", sessionId, new Date()),
+	};
+}
+
+test("a sender still signed in from the browser they sent from, or from any for an MCP caller, may have their message run again", async () => {
+	let { ask } = await signedInWorld();
+	expect(await ask("L_one")).toBe("live");
+	expect(await ask()).toBe("live");
+});
+
+test("a sender whose browser signed out, or who was signed out everywhere, since is signed out", async () => {
+	let world = await signedInWorld();
+	await world.storage.sessions.signOut("L_one", new Date(), world.lease);
+	expect(await world.ask("L_one")).toBe("signed-out");
+	expect(await world.ask("L_two")).toBe("live");
+	await world.storage.sessions.deleteForUser("U_mona", new Date(), world.lease);
+	expect(await world.ask("L_two")).toBe("signed-out");
+	expect(await world.ask()).toBe("signed-out");
+});
+
+test("a sender GitHub refused is refused, and one whose refusal Chopin can't confirm yet is pending", async () => {
+	let pending = await signedInWorld();
+	await pending.storage.githubRefusals.pend("U_mona", new Date(Date.now() + 1_000), "check-failed");
+	expect(await pending.ask("L_one")).toBe("pending");
+	let refused = await signedInWorld();
+	expect(
+		await refused.storage.githubRefusals.refuse("U_mona", new Date(), new Date(Date.now() + 1_000)),
+	)
+		.toBe(true);
+	expect(await refused.ask("L_one")).toBe("refused");
+});
+
+test("an MCP caller whose only login was signed out of, though kept for a turn resting on it, is signed out", async () => {
+	let world = await signedInWorld();
+	await world.storage.sessions.signOut("L_two", new Date(), world.lease);
+	let turn = { session: "S_planner", turn: "T_one" };
+	await world.storage.sessions.rest("L_one", "planner", turn, new Date(), world.lease);
+	expect((await world.storage.sessions.signOut("L_one", new Date(), world.lease)).outcome)
+		.toBe("held");
+	expect(await world.ask()).toBe("signed-out");
 });

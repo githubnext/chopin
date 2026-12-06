@@ -1,0 +1,171 @@
+/**
+ * A call that may change something runs only after Chat has saved that the turn may have changed
+ * something: a process that dies under the turn never leaves a transcript that says less, whether or
+ * not the call's own line was saved yet.
+ */
+import { expect, test } from "bun:test";
+
+import * as Chat from "./service";
+import * as Plan from "../plan/service";
+import { openPlan } from "../testing/plan";
+import { authenticatedMemory } from "./job-authenticated-memory.test-fixtures";
+import { createPlannerAgent } from "../harness/agents";
+import { openPlannerSession } from "../harness/session";
+
+import type { HarnessV1 } from "@ai-sdk/harness";
+import type { JsonValue } from "../storage/model";
+import type { Socket } from "../wire";
+
+const FINISH = {
+	type: "finish-step",
+	finishReason: { unified: "stop", raw: undefined },
+	usage: {
+		inputTokens: { total: 0, noCache: 0, cacheRead: 0, cacheWrite: 0 },
+		outputTokens: { total: 0, text: 0, reasoning: 0 },
+	},
+} as const;
+
+/** A Planner whose turn calls `toolName` once and ends when the call reports. */
+function calling(toolName: string, input: () => Record<string, unknown>): HarnessV1 {
+	return {
+		specificationVersion: "harness-v1",
+		harnessId: "write-ahead",
+		builtinTools: {},
+		async doStart(start) {
+			return {
+				sessionId: start.sessionId,
+				isResume: false,
+				async doPromptTurn(options) {
+					let done = Promise.withResolvers<void>();
+					options.abortSignal?.addEventListener("abort", () => done.resolve(), { once: true });
+					queueMicrotask(() =>
+						options.emit({
+							type: "tool-call",
+							toolCallId: "call-1",
+							toolName,
+							input: JSON.stringify(input()),
+						})
+					);
+					return {
+						done: done.promise,
+						async submitToolResult(value) {
+							options.emit({
+								type: "tool-result",
+								toolCallId: value.toolCallId,
+								toolName,
+								result: value.output as string,
+							});
+							options.emit(FINISH);
+							done.resolve();
+						},
+					};
+				},
+				async doDestroy() {},
+				async doCompact() {},
+				async doContinueTurn() {
+					throw new Error("unused");
+				},
+				async doSuspendTurn() {
+					throw new Error("unused");
+				},
+				async doDetach() {
+					throw new Error("unused");
+				},
+				async doStop() {
+					throw new Error("unused");
+				},
+			};
+		},
+	};
+}
+
+/** Whether the saved transcript says the turn answering `text` may have changed something. */
+function savedWrote(sidecar: JsonValue | undefined, text: string): boolean {
+	let transcript = (sidecar as { transcript?: Array<Record<string, unknown>> } | undefined)
+		?.transcript ?? [];
+	return transcript.some(entry => entry.text === text && entry.turnWrote === true);
+}
+
+/**
+ * Runs a turn that calls `toolName` once. The save that says the turn may have changed something is
+ * held a moment, and `ranWhileHeld` says whether the call began meanwhile: `edit_plan` reads where
+ * the document lives as it begins.
+ */
+async function run(toolName: string) {
+	let opened = await openPlan("# Plan\n\nBefore.\n");
+	let identity = await authenticatedMemory(opened);
+	let commits: Array<{ edit: boolean; wrote: boolean }> = [];
+	let holding = false;
+	let ranWhileHeld = false;
+	let commit = opened.storage.collaboration.commit.bind(opened.storage.collaboration);
+	opened.storage.collaboration.commit = async input => {
+		let wrote = savedWrote(input.sidecar, "rewrite it");
+		commits.push({ edit: !!input.update, wrote });
+		if (wrote && !commits.slice(0, -1).some(earlier => earlier.wrote)) {
+			holding = true;
+			await Bun.sleep(30);
+			holding = false;
+		}
+		return commit(input);
+	};
+	let earlier = opened.storage.channels.earlierSlugs.bind(opened.storage.channels);
+	opened.storage.channels.earlierSlugs = async id => {
+		if (holding) ranWhileHeld = true;
+		return earlier(id);
+	};
+	let harness = calling(toolName, () =>
+		toolName === "edit_plan"
+			? {
+				revision: opened.plan.revision,
+				operations: [{ op: "replace_root", source: "# Plan\n\nAfter.\n" }],
+			}
+			: {});
+	identity.context.openPlannerSession = (owner, channel) =>
+		openPlannerSession(owner, channel, {
+			agent: createPlannerAgent(harness),
+			githubTools: async () => ({ ok: true, value: {} }),
+			createSandbox: async () =>
+				({
+					defaultWorkingDirectory: "/tmp",
+					async run() {
+						return { exitCode: 0, stdout: "", stderr: "" };
+					},
+					async destroy() {},
+				}) as never,
+			registerCredential: () => () => {},
+		});
+	let socket = { data: { handle: "ana", principalId: "U_test" }, send() {} } as unknown as Socket;
+	try {
+		await Chat.send(identity.context, socket, {
+			kind: "chat:send",
+			rid: "first",
+			requestId: crypto.randomUUID(),
+			text: "@chopin rewrite it",
+			to: "planner",
+			ts: 0,
+		});
+		await opened.plan.chat.running;
+		return { commits, ranWhileHeld, source: Plan.source(opened.plan) };
+	} finally {
+		identity.revokeAll();
+		await Plan.close(opened.plan);
+	}
+}
+
+test("a document edit runs only after a save that says the turn may have changed something", async () => {
+	let { commits, ranWhileHeld, source } = await run("edit_plan");
+	expect(source).toContain("After.");
+	expect(ranWhileHeld).toBe(false);
+	let edit = commits.findIndex(commit => commit.edit);
+	let ahead = commits.findIndex(commit => commit.wrote);
+	expect(edit).toBeGreaterThan(-1);
+	expect(ahead).toBeGreaterThan(-1);
+	expect(ahead).toBeLessThan(edit);
+	// The turn ended: nothing it saved last says it is running or may have changed something.
+	expect(commits.at(-1)?.wrote).toBe(false);
+});
+
+test("a read saves nothing ahead of it", async () => {
+	let { commits } = await run("read_plan");
+	expect(commits.some(commit => commit.wrote)).toBe(false);
+});

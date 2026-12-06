@@ -12,6 +12,7 @@
  */
 
 import type { GitHubApp } from "../github/app";
+import type { GitHubRefusalStore, SessionStore } from "../storage/port";
 
 type Repository = { id: string; owner: string; name: string };
 
@@ -69,4 +70,33 @@ export async function senderWrites<Login extends { user: { id: string } }>(
 		log("chopin: GitHub could not say whether a waiting message's sender can edit -", err);
 		return undefined;
 	}
+}
+
+/**
+ * Whether the sender of a message a restart sent back is still signed in to Chopin (`live`), as
+ * storage says now, before it runs again: not when the login they sent it from has ended, its browser
+ * signed out, or they were signed out everywhere (`signed-out`); not when GitHub refused them since
+ * they last signed in (`refused`); and not yet while Chopin can't tell whether GitHub did (`pending`),
+ * when it waits. A message sent from no login of theirs (an MCP caller's) needs a login of theirs
+ * that no browser signed out of: one kept after its sign-out only for work resting on it isn't.
+ */
+export type SignedIn = "live" | "signed-out" | "refused" | "pending";
+
+export async function senderSignedIn(
+	storage: {
+		sessions: Pick<SessionStore, "get" | "signedIn">;
+		githubRefusals: Pick<GitHubRefusalStore, "status">;
+	},
+	userId: string,
+	sessionId: string | undefined,
+	now: Date,
+): Promise<SignedIn> {
+	let refusal = await storage.githubRefusals.status(userId);
+	if (refusal.refusedAt) return "refused";
+	if (refusal.pending) return "pending";
+	if (sessionId === undefined) {
+		return await storage.sessions.signedIn(userId, now) ? "live" : "signed-out";
+	}
+	let login = await storage.sessions.get(sessionId, now);
+	return login?.userId === userId && !login.signedOutAt ? "live" : "signed-out";
 }
