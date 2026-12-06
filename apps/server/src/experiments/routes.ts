@@ -1677,12 +1677,27 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	};
 	/** The runs this process saw end, so a credential checked as one ended isn't handed out. */
 	let endedRuns = new EndedRuns();
+	/**
+	 * A run, a build or an investigation, ended here: nothing more is handed out for it, and its
+	 * login to its repository's database ends, whichever machine holds it.
+	 */
+	function runEnded(runId: string) {
+		endedRuns.ended(runId);
+		void options.repositoryStores?.runEnded(runId).catch(error => {
+			console.error(
+				"chopin: could not end an ended run's database login; the sweep ends it -",
+				error instanceof MachineStoreRefusal
+					? error.message
+					: "the database server is out of reach",
+			);
+		});
+	}
 	let service = new Experiments(
 		auth.storage.experiments,
 		options.lease,
 		changed,
 		() => auth.clock().getTime(),
-		id => endedRuns.ended(id),
+		runEnded,
 	);
 	/** Image hashes each spike run uploaded; a run may only cite its own screenshots. */
 	let uploads = new Map<string, Set<string>>();
@@ -7629,7 +7644,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		 * tokens of each of the document's runs that is over.
 		 */
 		buildEnded: (documentId: string, buildId: string) => {
-			endedRuns.ended(buildId);
+			runEnded(buildId);
 			appTokens?.ended(buildId);
 			void appTokens?.check(documentId);
 		},

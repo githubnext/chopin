@@ -7226,8 +7226,24 @@ async function runLoginAsk(
 				role: (await server.repositoryLogins()).find(role => role.login === login)?.state,
 			};
 		},
+		/** The run's login as storage and the database server keep it, once every end under way is done. */
+		login: async () => {
+			await repositoryStores.close();
+			let login = server.calls.find(call => call.startsWith("login "))?.slice("login ".length);
+			return {
+				kept: await storage.repositoryLogins.bySlot(`run:${id}`),
+				role: (await server.repositoryLogins()).find(role => role.login === login)?.state,
+			};
+		},
 	};
 }
+
+test("a build's login to its repository's database ends as the build stops", async () => {
+	let asking = await runLoginAsk({});
+	expect(await asking.ask()).toMatchObject({ status: 200, role: "live" });
+	asking.stop();
+	expect(await asking.login()).toEqual({ kept: undefined, role: "retired" });
+});
 
 test("a run that moves while Chopin reads its machine before reading the run gets no login, and the login made for it ends", async () => {
 	// The machine's token, then the machine's own gate, are read before the run.

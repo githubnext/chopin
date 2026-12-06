@@ -298,6 +298,52 @@ describe("repository database logins", () => {
 		});
 	}
 
+	test("end a run's login as the run ends, whichever machine holds it, and no other run's, once however often it is told", async () => {
+		let { storage, server, stores, paired, launch, now } = await setup();
+		let laptop = await paired("doc-1");
+		let desktop = await paired("doc-2");
+		let run = (machineId: string, documentId: string, runId: string) =>
+			stores.open(launch(machineId, "repo-a", { kind: "run", documentId, runId }));
+		let ending = await run(laptop.id, "doc-1", "run-1");
+		let other = await run(desktop.id, "doc-2", "run-2");
+		await stores.runEnded("run-1");
+		await stores.runEnded("run-1");
+		await stores.runEnded("run-3");
+		let database = repositoryStoreName("repo-a");
+		expect(await storage.repositoryLogins.bySlot("run:run-1")).toBeUndefined();
+		expect(server.admits(ending.login, ending.password, database, now())).toBe(false);
+		expect(server.admits(other.login, other.password, database, now())).toBe(true);
+	});
+
+	test("end a run's login only after an ask under way for it, and the login that ask handed out", async () => {
+		let { storage, server, stores, paired, launch, now } = await setup();
+		let laptop = await paired("doc-1");
+		let slot = { kind: "run" as const, documentId: "doc-1", runId: "run-1" };
+		// The ask is held while the database server makes its login.
+		let release = Promise.withResolvers<void>();
+		let reached = Promise.withResolvers<void>();
+		server.beforeLogins.push(async () => {
+			reached.resolve();
+			await release.promise;
+		});
+		let asking = stores.open(launch(laptop.id, "repo-a", slot));
+		await reached.promise;
+		let order: string[] = [];
+		let ending = stores.runEnded("run-1").then(() => order.push("ended"));
+		let handed = asking.then(login => {
+			order.push("handed");
+			return login;
+		});
+		release.resolve();
+		let login = await handed;
+		await ending;
+		expect(order).toEqual(["handed", "ended"]);
+		expect(await storage.repositoryLogins.bySlot("run:run-1")).toBeUndefined();
+		expect(server.admits(login.login, login.password, repositoryStoreName("repo-a"), now())).toBe(
+			false,
+		);
+	});
+
 	test("drop a login's role once its deadline passed, and give it back unchanged to its launch asking again", async () => {
 		let { server, stores, paired, launch, advance, now } = await setup();
 		let laptop = await paired("doc-1");

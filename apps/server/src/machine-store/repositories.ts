@@ -116,6 +116,19 @@ export class RepositoryStores {
 		}
 	}
 
+	/**
+	 * Ends the login of run `runId`, on whichever machine holds it, as the run ends: through the run's
+	 * own slot queue, so an ask under way for it finishes first and the login it handed out ends right
+	 * after. Nothing for a run that holds none, and again nothing once it is ended.
+	 */
+	runEnded(runId: string): Promise<void> {
+		let key = slotKey("", { kind: "run", documentId: "", runId });
+		return this.#serial(key, async () => {
+			let record = await this.#options.storage.repositoryLogins.bySlot(key);
+			if (record) await this.#serial(record.role, () => this.#dropKept(record.role));
+		});
+	}
+
 	/** Ends the login its machine says its launch no longer needs; false for none it holds. */
 	end(machineId: string, role: string): Promise<boolean> {
 		return this.#serial(role, async () => {
