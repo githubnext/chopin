@@ -30,7 +30,7 @@ The new slot claims the lease within about 100 ms, returns `200` from `/api/heal
 
 ## Reverse proxy requirements
 
-Your reverse proxy must actively poll `/api/health/ready` at an interval shorter than `HANDOVER_UNREADY_MS` (about 250 ms), queue and retry all HTTP methods while no slot is ready, leave open WebSockets alone, and never synthesize `4xx` errors during failover. When no slot is ready within the time it holds a request, it must answer `503` with `Retry-After`, never its own `502`. On `/oauth/token` and `/oauth/revoke`, it must answer the JSON error `temporarily_unavailable`, as Chopin's own `503` does. MCP clients and OAuth apps ask again after a `503` that says when, and give up on a `502`. A `502`, `503` or `504` that Chopin itself sends passes through unchanged.
+Your reverse proxy must actively poll `/api/health/ready` at an interval shorter than `HANDOVER_UNREADY_MS` (about 250 ms), queue and retry all HTTP methods while no slot is ready, leave open WebSockets alone, and never synthesize `4xx` errors during failover. When no slot is ready within the time it holds a request, it answers `503` with `Retry-After`. On `/oauth/token` and `/oauth/revoke`, it answers the JSON error `temporarily_unavailable`, as Chopin's own `503` does. It answers this way only when it sent the request to no slot. A `502` or `504` from the proxy can come after a slot read the request, so it isn't answered as one to send again. Any status Chopin itself sends passes through unchanged.
 
 The following snippet from [`deploy/overlap/Caddyfile`](../deploy/overlap/Caddyfile) shows a verified Caddy 2.11 configuration:
 
@@ -44,7 +44,7 @@ reverse_proxy chopin-a:8787 chopin-b:8787 {
 	health_timeout 1s
 	health_status 200
 }
-handle_errors 502 503 504 {
+handle_errors 503 {
 	header Retry-After 5
 	@oauth path /oauth/token /oauth/revoke
 	handle @oauth {

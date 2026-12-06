@@ -22,12 +22,12 @@
 		health_timeout 1s
 		health_status 200
 	}
-	# While no slot answers, as when the serving one stops at its writer lease's deadline in a
-	# database outage before the other is ready, Caddy's own 502 or 503 says nothing of when to come
-	# back, and an MCP client doesn't ask again. Answer 503 with Retry-After, and on the OAuth token
-	# and revoke routes RFC 6749's temporarily_unavailable error, as Chopin's own 503 does. A 502,
-	# 503 or 504 that Chopin itself sends is passed on as it is.
-	handle_errors 502 503 504 {
+	# While no slot is ready, as when the serving one stops at its writer lease's deadline in a
+	# database outage before the other is, Caddy answers 503 once lb_try_duration has passed, having
+	# sent the request nowhere. Say when to ask again, and on the OAuth token and revoke routes give
+	# RFC 6749's temporarily_unavailable error, as Chopin's own 503 does. Caddy's 502 or 504 can come
+	# after a slot read the request, so it is left as it is, and so is any status Chopin sends.
+	handle_errors 503 {
 		header Retry-After 5
 		@oauth path /oauth/token /oauth/revoke
 		handle @oauth {
