@@ -994,6 +994,26 @@ describe("the build a socket names", () => {
 		}
 	});
 
+	it("loads in a page served without HTTPS, which has no randomUUID", async () => {
+		let randomUUID = crypto.randomUUID;
+		Object.defineProperty(crypto, "randomUUID", {
+			value: undefined,
+			configurable: true,
+			writable: true,
+		});
+		try {
+			// A specifier of its own, so the module is evaluated again rather than taken from the cache.
+			let loaded = (await import(`./wire?${"without-random-uuid"}`)) as typeof import("./wire");
+			expect(typeof loaded.Wire).toBe("function");
+		} finally {
+			Object.defineProperty(crypto, "randomUUID", {
+				value: randomUUID,
+				configurable: true,
+				writable: true,
+			});
+		}
+	});
+
 	it("names the page load the same on every connection the page makes", async () => {
 		let service = restartable();
 		let wire = connect(service.port, []);

@@ -159,8 +159,15 @@ function endpoint(options: WireOptions): string {
 	return url.href;
 }
 
-/** This page load, the same on each of its connections (`PAGE_PARAM`). */
-const PAGE = crypto.randomUUID().replaceAll("-", "").slice(0, 16);
+/**
+ * This page load, the same on each of its connections (`PAGE_PARAM`): 8 random bytes in hex. Not
+ * `randomUUID`, which a page served without HTTPS lacks.
+ */
+const PAGE = Array.from(
+	crypto.getRandomValues(new Uint8Array(8)),
+	byte => byte.toString(16).padStart(2, "0"),
+)
+	.join("");
 
 function rid(): string {
 	return crypto.randomUUID().slice(0, 8);
