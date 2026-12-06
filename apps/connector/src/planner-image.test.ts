@@ -337,12 +337,17 @@ test.skipIf(process.platform !== "linux")(
 	async () => {
 		let said =
 			"This pool machine has no private folder in memory to hand Chopin's encryption keys to its snapshot engine in, so it can't restore or save this Planner's files. Run its connector as its user's systemd service, whose runtime folder ($XDG_RUNTIME_DIR) is in memory.";
-		// A folder on a disk, as the image's own folder is: never one for a key.
+		// A folder on a disk, as the image's own folder is: never one for a key. Nor a private folder in
+		// memory under one anybody may write to, where it could be replaced.
 		let disk = await mkdtemp(join(import.meta.dir, ".keys-on-disk-"));
+		let open = await mkdtemp("/dev/shm/keys-open-parent-");
 		try {
 			await chmod(disk, 0o700);
+			await chmod(open, 0o777);
+			let replaceable = join(open, "keys");
+			await mkdir(replaceable, { mode: 0o700 });
 			expect([0x01021994, 0x858458f6]).not.toContain(statfsSync(disk).type >>> 0);
-			for (let keys of [disk, undefined]) {
+			for (let keys of [disk, replaceable, undefined]) {
 				let f = await fixture();
 				try {
 					let image = new PlannerImage({ ...f.paths, keys }, DOCUMENT, NO_SWAP);
@@ -372,6 +377,7 @@ test.skipIf(process.platform !== "linux")(
 			}
 		} finally {
 			await rm(disk, { recursive: true, force: true });
+			await rm(open, { recursive: true, force: true });
 		}
 	},
 );
