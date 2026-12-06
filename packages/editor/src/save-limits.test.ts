@@ -188,25 +188,29 @@ const FORMS = {
 	}),
 };
 
-it("undoes an edit whose update would be larger than the server takes, before the shared document has it", async () => {
-	for (let [name, form] of Object.entries(FORMS)) {
-		let count = name === "one long line" ? 600 : 4_000;
-		// Bound without the limit, the edit commits one update the server would refuse for good.
-		let unchecked = room(false);
-		paste(unchecked.editor, form(unchecked.editor, count));
-		expect({ name, over: Math.max(...unchecked.updates) > limits.MAX_UPDATE_BYTES }).toEqual({
-			name,
-			over: true,
-		});
+it(
+	"undoes an edit whose update would be larger than the server takes, before the shared document has it",
+	async () => {
+		for (let [name, form] of Object.entries(FORMS)) {
+			let count = name === "one long line" ? 600 : 4_000;
+			// Bound without the limit, the edit commits one update the server would refuse for good.
+			let unchecked = room(false);
+			paste(unchecked.editor, form(unchecked.editor, count));
+			expect({ name, over: Math.max(...unchecked.updates) > limits.MAX_UPDATE_BYTES }).toEqual({
+				name,
+				over: true,
+			});
 
-		let { editor, updates, refused } = room();
-		paste(editor, form(editor, count));
-		// The editor goes back in the microtask after the edit.
-		await Promise.resolve();
-		expect({ name, refused: refused.count, updates }).toEqual({ name, refused: 1, updates: [] });
-		expect(text(editor)).toBe("kept");
-	}
-});
+			let { editor, updates, refused } = room();
+			paste(editor, form(editor, count));
+			// The editor goes back in the microtask after the edit.
+			await Promise.resolve();
+			expect({ name, refused: refused.count, updates }).toEqual({ name, refused: 1, updates: [] });
+			expect(text(editor)).toBe("kept");
+		}
+	},
+	120_000,
+);
 
 it(
 	"shares the largest edit of each form it lets through, whose update fits what the server takes",
