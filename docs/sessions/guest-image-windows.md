@@ -146,10 +146,10 @@ At every wake of a Planner's virtual machine, after the agent answers and before
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Chopin Guest\identity.ps1" -Chain CHAIN -Hostname NAME
 ```
 
-Replace `CHAIN` with the chain's id (1 to 64 letters, digits, `-`, or `_`) and `NAME` with the guest's host name (one lower-case DNS label of at most 15 characters). When Windows just booted, add `-ColdBoot`. The script prints one JSON line with the fingerprint of each SSH host key, which the host pins for the chain:
+Replace `CHAIN` with the chain's id (1 to 64 letters, digits, `-`, or `_`) and `NAME` with the guest's host name (one lower-case DNS label of at most 15 characters). When Windows just booted, add `-ColdBoot`. The script prints one JSON line with the fingerprint of each SSH host key, and the Ed25519 host key itself, which the host pins for the chain:
 
 ```text
-{"changed":true,"restarting":false,"sshHostKeys":["ecdsa-sha2-nistp256 SHA256:FINGERPRINT","ssh-ed25519 SHA256:FINGERPRINT","ssh-rsa SHA256:FINGERPRINT"]}
+{"changed":true,"restarting":false,"sshHostKeys":["ecdsa-sha2-nistp256 SHA256:FINGERPRINT","ssh-ed25519 SHA256:FINGERPRINT","ssh-rsa SHA256:FINGERPRINT"],"sshHostKey":"ssh-ed25519 PUBLIC_KEY"}
 ```
 
 - **Same chain as last time:** nothing changes, and the script prints `"changed":false` and the same fingerprints as before.

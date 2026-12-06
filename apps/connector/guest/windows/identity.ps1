@@ -18,8 +18,8 @@
 # The old chain's record is removed first and the new one is recorded last, so a guest stopped or failing halfway does it
 # all again at its next wake.
 #
-# Prints one JSON line, with the fingerprint of each SSH host key, for the host to pin:
-#   {"changed":true,"restarting":false,"sshHostKeys":["ssh-ed25519 SHA256:..."]}
+# Prints one JSON line, with the fingerprint of each SSH host key and the Ed25519 host key itself, for the host to pin:
+#   {"changed":true,"restarting":false,"sshHostKeys":["ssh-ed25519 SHA256:..."],"sshHostKey":"ssh-ed25519 AAAA..."}
 # "restarting":true means Windows restarts within 5 seconds: wait for the agent to answer after the restart and run the
 # script again, until it answers "restarting":false. Only then is the new computer name in use.
 # Exit codes: 0 done; 2 refused (a chain or name of the wrong form; nothing changed); 1 failed.
@@ -63,8 +63,16 @@ function Request-Restart {
 	}
 }
 
+# The Ed25519 host key as "ssh-ed25519 KEY", without its comment, or $null when there is none yet.
+function Get-HostKey {
+	$Public = Join-Path $Ssh 'ssh_host_ed25519_key.pub'
+	if (-not (Test-Path -LiteralPath $Public)) { return $null }
+	$Parts = (Get-Content -LiteralPath $Public -TotalCount 1).Split(' ')
+	"$($Parts[0]) $($Parts[1])"
+}
+
 function Write-Result([bool]$Changed, [bool]$Restarting) {
-	ConvertTo-Json -Compress -InputObject ([ordered]@{ changed = $Changed; restarting = $Restarting; sshHostKeys = [string[]](Get-HostKeys) })
+	ConvertTo-Json -Compress -InputObject ([ordered]@{ changed = $Changed; restarting = $Restarting; sshHostKeys = [string[]](Get-HostKeys); sshHostKey = (Get-HostKey) })
 }
 
 $Key = 'HKLM:\SOFTWARE\Chopin\Guest'
