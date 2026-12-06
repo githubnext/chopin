@@ -22,7 +22,13 @@ describe("the scopes of Chopin's OAuth grants", () => {
 				return needed.length === 1 && needed[0] === READ;
 			})
 			.map(tool => tool.name);
-		expect(reading.toSorted()).toEqual(["list_documents", "read_document", "read_implementation"]);
+		expect(reading.toSorted()).toEqual([
+			"list_documents",
+			"read_branch_rules",
+			"read_document",
+			"read_implementation",
+			"read_pull_request",
+		]);
 	});
 
 	it("needs documents:write and work:start to answer a decision or orchestrate", () => {
