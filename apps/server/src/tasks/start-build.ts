@@ -150,6 +150,12 @@ export type StartPlanBuildInput = {
 	 * a draft of its own; never for one it joined.
 	 */
 	drafting?: (draftId: string) => void;
+	/**
+	 * When the person asked for it, on the database's clock, before their sign-in was last checked
+	 * for it, as a kept Build plan press was stamped: what any build this call leads to counts from
+	 * (`ExplicitBuildInput.asked`), however long a draft takes.
+	 */
+	asked?: Date;
 };
 
 /**
@@ -267,6 +273,11 @@ export type ExplicitBuildInput = {
 	mayQueue?: () => Promise<boolean | undefined>;
 	/** Refuses `open-decisions` while a decision is open, as the build is recorded. */
 	requireSettledDecisions?: boolean;
+	/**
+	 * When it was asked for, on the database's clock, before its person's sign-in was read
+	 * (`BuildStarterDeps.now`); read as it is queued where not given.
+	 */
+	asked?: Date;
 };
 
 export type ExplicitRebuildInput = {
@@ -275,6 +286,8 @@ export type ExplicitRebuildInput = {
 	userId: string;
 	/** Asked last, after every lookup, just before the rebuild is committed. */
 	mayQueue?: () => Promise<boolean | undefined>;
+	/** As `ExplicitBuildInput.asked`. */
+	asked?: Date;
 };
 
 /**
@@ -422,7 +435,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		input: ExplicitBuildInput,
 	): ReturnType<BuildStarter["queueExplicitBuild"]> {
 		let { documentId: id, repositoryId, userId } = input;
-		let asked = deps.now ? await deps.now() : new Date();
+		let asked = input.asked ?? (deps.now ? await deps.now() : new Date());
 		let refused = await checkUnavailable(userId, repositoryId, id);
 		if (refused) return refused;
 		let connection = await line(userId, repositoryId, id);
@@ -510,7 +523,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		input: ExplicitRebuildInput,
 	): ReturnType<BuildStarter["queueExplicitRebuild"]> {
 		let { documentId: id, repositoryId, userId } = input;
-		let asked = deps.now ? await deps.now() : new Date();
+		let asked = input.asked ?? (deps.now ? await deps.now() : new Date());
 		let refused = await checkUnavailable(userId, repositoryId, id);
 		if (refused) return refused;
 		// A pressed rebuild waits in the pool's line, as a build does.
@@ -655,6 +668,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 				requireBuildRequestedBy: user.id,
 				...(input.mayQueue ? { mayQueue: input.mayQueue } : {}),
 				...(input.requireSettledDecisions ? { requireSettledDecisions: true } : {}),
+				...(input.asked ? { asked: input.asked } : {}),
 			});
 			if (queued.ok) {
 				outcome = { kind: "queued", build: queued.build };
@@ -878,6 +892,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 				repositoryId: channel.repositoryId,
 				userId: user.id,
 				...(input.mayQueue ? { mayQueue: input.mayQueue } : {}),
+				...(input.asked ? { asked: input.asked } : {}),
 			});
 			if (rebuilt.ok) return { status: "rebuilding", build: rebuilt.build, ...rebuilt.waiting };
 			return {
@@ -957,6 +972,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 			...(input.idempotencyKey ? { operationKey: input.idempotencyKey } : {}),
 			...(input.mayQueue ? { mayQueue: input.mayQueue } : {}),
 			...(input.requireSettledDecisions ? { requireSettledDecisions: true } : {}),
+			...(input.asked ? { asked: input.asked } : {}),
 		});
 		if (queued.ok) {
 			return queued.waiting

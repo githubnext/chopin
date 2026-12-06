@@ -46,6 +46,10 @@ export const DRAFT_STOPPED = "Chopin stopped this draft: it produced nothing for
 export const REVISION_CHANGED = "the document changed after Build plan was pressed. "
 	+ "Select Build plan to build it as it is now";
 
+/** Why a Build plan press was refused when its presser's sign-in ended while it was admitted. */
+export const PRESSER_SIGNED_OUT = "You were signed out of Chopin as you pressed Build plan. "
+	+ "Sign in again, then select Build plan.";
+
 /** Why a Build plan press was refused when the document changed between its read and the press. */
 export const DOCUMENT_CHANGED_AS_PRESSED = "The document changed as you pressed Build plan. "
 	+ "Select Build plan to build it as it is now.";
@@ -54,6 +58,11 @@ export type BuildHoldDeps = {
 	store: BuildHoldStore;
 	lease: () => Lease;
 	now: () => Date;
+	/**
+	 * Now on the database's clock, which signing a person out everywhere is stamped on
+	 * (`signedOutSince`): when a Build plan press is made. `now` where there is none.
+	 */
+	storedNow?: () => Promise<Date>;
 	/** Whether the document's Planner is attached and may take a turn now. */
 	attached: (channelId: string) => Promise<boolean>;
 	/** Asks for a runner for the document's Planner, as the press does (cause `build`). */
@@ -121,7 +130,9 @@ export type Admission =
 	/** The page read the document before an edit: nothing was asked or kept. */
 	| { kind: "stale" }
 	/** Nothing would ever start its session: the session's own reason, and nothing kept. */
-	| { kind: "refused"; refusal: Refusal };
+	| { kind: "refused"; refusal: Refusal }
+	/** The login it was pressed under is no longer signed in: nothing was kept. */
+	| { kind: "signed-out" };
 
 export type BuildHolds = ReturnType<typeof buildHolds>;
 
@@ -354,6 +365,8 @@ export function buildHolds(deps: BuildHoldDeps) {
 					: {}),
 				...(options.operationKey !== undefined ? { idempotencyKey: options.operationKey } : {}),
 				...(options.retry !== undefined ? { retry: options.retry } : {}),
+				// A press counts from when it was made, however long it was kept.
+				...(options.asked !== undefined ? { asked: new Date(options.asked) } : {}),
 				settled: outcome => void settle(hold, outcome),
 				mayQueue: () => mayStart(hold),
 				drafting: id => {
@@ -505,13 +518,24 @@ export function buildHolds(deps: BuildHoldDeps) {
 		current: () => number | Promise<number>;
 		ask: () => Promise<void>;
 		refusal: () => Promise<Refusal | undefined>;
+		/** The Chopin login it was pressed under, read again last, just before it is kept. */
+		sessionId?: string;
 	}): Promise<Admission> {
-		let { press } = input;
+		// Made as of now on the database's clock, before its login is read again below: the build it
+		// leads to counts from here, so signing its presser out everywhere from here on refuses it.
+		let asked = deps.storedNow ? await deps.storedNow() : deps.now();
+		let press: BuildPress = {
+			...input.press,
+			options: { ...input.press.options ?? { retry: true }, asked: asked.toISOString() },
+		};
 		if (press.planRevision !== await input.current()) return { kind: "stale" };
 		await input.ask();
 		let refused = await input.refusal();
 		if (refused?.reason === "no-machine" || refused?.reason === "no-client") {
 			return { kind: "refused", refusal: refused };
+		}
+		if (input.sessionId !== undefined && !await deps.sessionLive(input.sessionId)) {
+			return { kind: "signed-out" };
 		}
 		let hold = await pressHold(press);
 		return {

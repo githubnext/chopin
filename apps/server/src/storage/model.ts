@@ -135,6 +135,11 @@ export type BuildHoldOptions = {
 	 * sign-out, even one followed by a new sign-in, refuses it for good.
 	 */
 	sessionId?: string;
+	/**
+	 * When a Build plan press was made, on the database's clock, as it was kept (ISO 8601): what the
+	 * build it leads to counts from, so signing its presser out everywhere after it refuses that build.
+	 */
+	asked?: string;
 };
 
 export type PutChatAttachment =

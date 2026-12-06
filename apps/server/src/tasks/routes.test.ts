@@ -3,7 +3,7 @@ import { MICROVMS } from "../testing/microvms";
 import { roomRefusal } from "@chopin/protocol/agent-failure";
 import { NO_ROOM as CONNECTOR_NO_ROOM } from "../../../connector/src/told-chopin";
 import { Machines } from "../auth/machines";
-import { Sessions } from "../auth/session";
+import { Sessions, signedOutSince } from "../auth/session";
 import { Admission } from "../auth/admission";
 import { Router } from "../http/router";
 import { openPlan, openSiblingPlan } from "../testing/plan";
@@ -13,6 +13,7 @@ import { CONNECTOR_PROTOCOLS, registerExperimentRoutes } from "../experiments/ro
 import { implementationGraphs } from "./plan-graphs";
 import { registerImplementationRoutes } from "./routes";
 import { queueRebuild, requestBuild } from "./builds";
+import { buildHolds } from "./build-holds";
 import { announceImplementation, implementationStatus } from "./notifications";
 import { buildNotices } from "./build-notices";
 import { ExperimentError } from "@chopin/experiment";
@@ -29,6 +30,7 @@ import type { GitHubApp } from "../github/app";
 import { PROVIDER_SECRETS, providerWordsWithSecrets } from "../chat/provider-secrets.test-fixtures";
 import type { GitHub } from "../github/client";
 import type { HostedAuth } from "../auth/routes";
+import type { StorageAdapter } from "../storage/port";
 import type { BuildNotice } from "./build-notices";
 import type { PlanState } from "./plan-state";
 
@@ -101,6 +103,123 @@ test("Build names required investigations and refuses to queue until they are re
 		await Plan.close(context.plan);
 	}
 });
+/**
+ * Build plan presses kept while the document's Planner sleeps, around the real build starter: `press`
+ * keeps one under the browser login `cookie` names (the setup's own by default), and `attach` lets the
+ * Planner run, which starts the build each kept press asked for. The database's clock is `ahead` of
+ * this process's (behind, where negative), and moves on a second with each read.
+ */
+async function keptPresses(context: Awaited<ReturnType<typeof setup>>, ahead: number) {
+	let database = Date.now() + ahead;
+	let adapter: StorageAdapter = context.storage;
+	adapter.now = async () => new Date(database += 1_000);
+	let attached = false;
+	let holds = buildHolds({
+		store: context.storage.buildHolds,
+		lease: () => context.lease,
+		now: () => new Date(),
+		storedNow: () => adapter.now!(),
+		attached: async () => attached,
+		ask: async () => {},
+		writes: async () => true,
+		sessionLive: async sessionId => context.auth.sessions.isLive(sessionId),
+		channel: id => context.storage.channels.get(id),
+		start: input => context.implementations.startPlanBuild(input),
+		built: async () => false,
+		forget: async () => "forgotten",
+		busy: () => undefined,
+		withdraw: async () => {},
+		notice: async () => {},
+		changed: () => {},
+	});
+	let channelId = context.plan.id;
+	return {
+		press: async (cookie = context.cookie) => {
+			let session = await context.auth.sessions.authenticate(
+				new Request(`${context.auth.config.origin}/`, {
+					headers: { cookie: cookie.split(";")[0]! },
+				}),
+			);
+			return holds.admit({
+				press: {
+					channelId,
+					id: crypto.randomUUID(),
+					userId: "U_test",
+					handle: "test",
+					repository: {
+						id: "R_test",
+						owner: "owner",
+						name: "repository",
+						defaultBranch: "main",
+					},
+					planRevision: context.plan.revision,
+				},
+				current: () => context.plan.revision,
+				ask: async () => {},
+				refusal: async () => ({ reason: "waiting", message: "Waiting for a machine." }),
+				sessionId: session!.session.id,
+			});
+		},
+		attach: async () => {
+			attached = true;
+			await holds.run(channelId);
+			return context.plan.builds.at(-1)!;
+		},
+	};
+}
+
+test("a Build plan press kept while the Planner slept, whose presser was then signed out everywhere, builds nothing more once its Planner drafts", async () => {
+	let context = await setup();
+	try {
+		let connection = await paired(context);
+		// This process's clock runs ten minutes ahead of the database's.
+		let kept = await keptPresses(context, -10 * 60_000);
+		expect(await kept.press()).toMatchObject({ kind: "held" });
+		await context.auth.sessions.signOutEverywhere("U_test");
+		let built = await kept.attach();
+		expect(await signedOutSince(context.storage, "U_test", Date.parse(built.createdAt))).toBe(true);
+		// Its machine can't claim it, so no run of it gets a run token, or a token minted with one.
+		let claim = await tool(context, connection.token, "claim_implementation_build", {
+			id: built.id,
+		});
+		expect(claim.isError).toBe(true);
+		expect(claim.content[0].text).toStartWith(
+			"invalid-state: @test was signed out of Chopin everywhere, so this run goes no further.",
+		);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a Build plan press made after its presser signed in again builds, though this process's clock is behind the database's", async () => {
+	let context = await setup();
+	try {
+		let connection = await paired(context);
+		let kept = await keptPresses(context, 10 * 60_000);
+		await context.auth.sessions.signOutEverywhere("U_test");
+		let again = await context.auth.sessions.issue("U_test", {
+			accessToken: "test",
+			accessExpiresIn: 28_800,
+			refreshToken: "refresh",
+			refreshExpiresIn: 15_897_600,
+		});
+		expect(await kept.press(again.cookie)).toMatchObject({ kind: "held" });
+		let built = await kept.attach();
+		expect(await signedOutSince(context.storage, "U_test", Date.parse(built.createdAt))).toBe(
+			false,
+		);
+		await tool(context, connection.token, "claim_implementation_build", { id: built.id });
+		let running = await tool(context, connection.token, "report_implementation_build", {
+			id: built.id,
+			state: "running",
+			session: "acp-session",
+		});
+		expect(running.isError).toBeUndefined();
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
 test("a member marks the plan a draft or ready, and Build waits while it is a draft", async () => {
 	let marked: string[] = [];
 	let context = await setup({
