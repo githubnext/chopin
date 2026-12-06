@@ -2492,6 +2492,16 @@ export class PostgresMachineStore implements MachineStore {
 					FOR UPDATE
 				`;
 					if (!copy) return undefined;
+					// The copier that reported it, its token still the one that asked, and unrevoked: held
+					// until this write commits.
+					if (tokenHash) {
+						let [copier] = await transaction<{ id: string }[]>`
+						SELECT id FROM machines
+						WHERE id = ${machineId} AND token_hash = ${tokenHash} AND revoked_at IS NULL
+						FOR UPDATE
+					`;
+						if (!copier) return undefined;
+					}
 					let state: SnapshotState | undefined;
 					if (outcome === "recorded") {
 						let [found] = await transaction<{ state: SnapshotState | string }[]>`
@@ -2502,8 +2512,8 @@ export class PostgresMachineStore implements MachineStore {
 						state = found && parsed(found.state);
 						if (!state?.fork || state.head || !head || head.generation !== 1) return undefined;
 						// Its saved point's signer revoked meanwhile, or past its time by the database's clock
-						// as read now, with the copy's, the fork's and the signer's rows all held: no copy is
-						// recorded.
+						// as read now, with the copy's, the copier's, the fork's and the signer's rows all held,
+						// last: no copy is recorded.
 						if (await signerRevoked(transaction, state.fork.record.signerMachineId)) {
 							outcome = "failed";
 						} else {
@@ -2512,16 +2522,6 @@ export class PostgresMachineStore implements MachineStore {
 						`;
 							if (!time?.live) outcome = "expired";
 						}
-					}
-					// The copier that reported it, its token still the one that asked, and unrevoked: held
-					// until this write commits.
-					if (tokenHash) {
-						let [copier] = await transaction<{ id: string }[]>`
-						SELECT id FROM machines
-						WHERE id = ${machineId} AND token_hash = ${tokenHash} AND revoked_at IS NULL
-						FOR UPDATE
-					`;
-						if (!copier) return undefined;
 					}
 					if (outcome === "recorded" && state?.fork && head) {
 						let { fork, ...rest } = state;
