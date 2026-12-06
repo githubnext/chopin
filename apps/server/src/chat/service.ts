@@ -2662,16 +2662,22 @@ function lineStore(
 async function saveRow(context: Room, item: Queued): Promise<void> {
 	let line = lineStore(context);
 	let thread = lineThread(context);
-	await rowTurn(context.room, thread, item.entry, async () => {
-		await line?.store.put(line.lease(), rowOf(context.room, thread, item, new Date()));
-		// Its message's row written again is the one to keep: an earlier one that could not be let go
-		// is no longer to be (`forgetRow`), as that would let this one go.
+	// Its message's row written again is the one to keep: an earlier one that could not be let go is
+	// no longer to be (`forgetRow`), as that would let this one go. That holds from when the write is
+	// asked for, and again once the steps asked for its row before it have run, as one of them may
+	// have failed to let the old one go: a resume while it is written would let it go after it.
+	let keep = () => {
 		let stale = context.chat.staleRows;
 		if (stale?.some(row => row.entryId === item.entry && row.thread === thread)) {
 			context.chat.staleRows = stale.filter(row =>
 				row.entryId !== item.entry || row.thread !== thread
 			);
 		}
+	};
+	keep();
+	await rowTurn(context.room, thread, item.entry, async () => {
+		keep();
+		await line?.store.put(line.lease(), rowOf(context.room, thread, item, new Date()));
 	});
 }
 

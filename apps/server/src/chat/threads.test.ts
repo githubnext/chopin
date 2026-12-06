@@ -18,6 +18,7 @@ import * as Chat from "./service";
 import { sessionContextOf } from "./session-context";
 import { MAX_UNREAD_NOTES } from "./thread-notes";
 import * as Threads from "./threads";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { refusal } from "@chopin/protocol/reasons";
 
 import type { ServerMessageOf } from "@chopin/agent-link";
@@ -2690,5 +2691,64 @@ describe("a thread's messages waiting in line", () => {
 		expect(w.prompts).toHaveLength(1);
 		expect(thread.entries.find(entry => entry.id === waitingId)?.queued?.position).toBeUndefined();
 		expect(await w.storage.chatQueue.list(w.channel.id)).toEqual([]);
+	});
+});
+
+describe("messages waiting for the document's machine, in Chat and in a thread", () => {
+	/** A world whose Planner is being started, with a message to it waiting in Chat and one in a thread. */
+	async function waitingForMachine() {
+		let w = await buildWorld();
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		w.context.plannerNotAttached = async () => refusal("still-starting");
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "in-chat",
+			requestId: crypto.randomUUID(),
+			to: "planner",
+			text: "in Chat",
+			ts: 0,
+		});
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "in-thread",
+			requestId: crypto.randomUUID(),
+			to: "planner",
+			thread: rootId,
+			text: "in the thread",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		expect(w.plan.chat.queue.map(item => item.text)).toEqual(["in Chat"]);
+		expect(thread.queue.map(item => item.text)).toEqual(["in the thread"]);
+		return { w, thread };
+	}
+
+	test("both end, in Chat and in the thread, as its machine doesn't start", async () => {
+		let { w, thread } = await waitingForMachine();
+		let why = (handle: string) =>
+			chopinWords(`Its machine didn't start, so @${handle}'s message wasn't answered.`);
+		expect(await Threads.endWaitingForMachine(w.context, why)).toBe(2);
+		expect(w.plan.chat.queue).toEqual([]);
+		expect(thread.queue).toEqual([]);
+		expect(w.plan.chat.entries.at(-1)?.turnFailure).toMatchObject({ code: "machine-didnt-start" });
+		expect(thread.entries.at(-1)?.turnFailure).toMatchObject({ code: "machine-didnt-start" });
+	});
+
+	test("both start, in Chat and in the thread, as its Planner attaches", async () => {
+		let { w } = await waitingForMachine();
+		w.context.plannerNotAttached = undefined;
+		await Threads.resumeLines(w.context);
+		await settle(() => w.prompts.length === 2);
+		expect(w.prompts.map(prompt => prompt.prompt).join("\n")).toContain("in Chat");
+		expect(w.prompts.map(prompt => prompt.prompt).join("\n")).toContain("in the thread");
 	});
 });

@@ -214,15 +214,22 @@ test("a start that already failed, or a machine that is away, still refuses the 
 	}
 });
 
-test("a message sent while the pool finds its session a machine waits the same way", async () => {
-	let h = harness();
-	h.context.plannerNotAttached = async () => refusal("waiting", 2);
-	let ask = member("@chopin draft it");
-	await Chat.send(h.context, speaking("ana"), ask);
-	expect(entryOf(h, ask.requestId).queued).toMatchObject({ position: 1, machine: true });
-	attach(h);
-	await until(() => h.prompts.length === 1);
-});
+for (
+	let [what, refused] of [
+		["the pool finds its session a machine", refusal("waiting", 2)],
+		["its session moves to another machine", refusal("runner-moving")],
+	] as const
+) {
+	test(`a message sent while ${what} waits the same way`, async () => {
+		let h = harness();
+		h.context.plannerNotAttached = async () => refused;
+		let ask = member("@chopin draft it");
+		await Chat.send(h.context, speaking("ana"), ask);
+		expect(entryOf(h, ask.requestId).queued).toMatchObject({ position: 1, machine: true });
+		attach(h);
+		await until(() => h.prompts.length === 1);
+	});
+}
 
 test("an end that can't be saved leaves the message waiting with its row, so the next process still has it", async () => {
 	let h = harness();
@@ -302,6 +309,11 @@ for (
 			"no machine will take its lease",
 			refusal("no-machine"),
 			"No machine for this session yet, so @ana's message wasn't answered.",
+		],
+		[
+			"no agent client is attached, on a server that runs no machines",
+			refusal("no-client", "https://chopin.test", "owner/repo"),
+			"This session has no agent client yet, so @ana's message wasn't answered.",
 		],
 	] as const
 ) {
@@ -599,12 +611,294 @@ test("a Retry sent while its message's end is being saved, which then fails, cha
 		saving.reject(new Error("the transcript can't be written"));
 		await ending;
 		await retried;
-		expect(frames.at(-1)).toMatchObject({ kind: "session:error" });
+		expect(frames.at(-1)).toMatchObject({ kind: "session:error", message: "chat is closed" });
 		expect(h.prompts).toEqual([]);
 		// The next process finds it waiting, with its row, as last saved.
 		let restored = Chat.restore(saved, false, await h.line.list("room"));
 		expect(restored.queue.map(item => item.entry)).toEqual([ask.requestId]);
 	} finally {
+		logged.mockRestore();
+	}
+});
+
+test("a Retry's own running row stays though the line is resumed while it is being written, its message's old row not let go when it ended", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	let remove = h.line.delete.bind(h.line);
+	h.line.delete = async () => {
+		throw new Error("the row can't be deleted now");
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await Chat.endWaitingForMachine(h.context, DIDNT_START);
+	} finally {
+		logged.mockRestore();
+		h.line.delete = remove;
+	}
+	h.context.plannerNotAttached = undefined;
+	h.context.steers = () => false;
+	// The Retry's running row is being written when the line is resumed, as a reconnect resumes it.
+	let put = h.line.put.bind(h.line);
+	let writing = Promise.withResolvers<void>();
+	let written = Promise.withResolvers<void>();
+	h.line.put = async (...args) => {
+		h.line.put = put;
+		writing.resolve();
+		await written.promise;
+		return await put(...args);
+	};
+	let retried = Chat.retry(h.context, speaking("ana"), retrying(ask.requestId));
+	await writing.promise;
+	Chat.resume(h.context);
+	written.resolve();
+	await retried;
+	await until(() => h.prompts.length === 1);
+	await Bun.sleep(10);
+	expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([ask.requestId]);
+});
+
+test("a Retry's row written again keeps only its own message's old row from being let go: another's that couldn't be let go still goes as the line is resumed", async () => {
+	let h = harness();
+	starting(h);
+	let first = member("@chopin draft it");
+	await Chat.send(h.context, speaking("bo"), first);
+	let ask = member("@chopin and the tests");
+	await Chat.send(h.context, speaking("ana"), ask);
+	let remove = h.line.delete.bind(h.line);
+	h.line.delete = async () => {
+		throw new Error("the row can't be deleted now");
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		expect(await Chat.endWaitingForMachine(h.context, DIDNT_START)).toBe(2);
+	} finally {
+		logged.mockRestore();
+		h.line.delete = remove;
+	}
+	expect(h.chat.staleRows?.map(row => row.entryId)).toEqual([first.requestId, ask.requestId]);
+	// The machine is back; the later message's sender asks again, and its turn runs with a row of its own.
+	h.context.plannerNotAttached = undefined;
+	h.context.steers = () => false;
+	await Chat.retry(h.context, speaking("ana"), retrying(ask.requestId));
+	await until(() => h.prompts.length === 1);
+	expect(h.chat.staleRows?.map(row => row.entryId)).toEqual([first.requestId]);
+	// Resumed: the other message's old row goes, and the Retry's stays.
+	Chat.resume(h.context);
+	await until(() => h.line.rows.size === 1);
+	expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([ask.requestId]);
+});
+
+test("a closed Chat ends nothing: what waited for its machine still waits, with its row, for the Chat that opens next", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	await Chat.close(h.chat);
+	expect(await Chat.endWaitingForMachine(h.context, DIDNT_START)).toBe(0);
+	expect(entryOf(h, ask.requestId).queued).toMatchObject({ position: 1, machine: true });
+	expect(h.chat.entries.some(entry => entry.turnFailure)).toBe(false);
+	expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([ask.requestId]);
+});
+
+test("with nothing waiting for its machine, ending what waits ends nothing and saves nothing", async () => {
+	let h = harness();
+	let saves = 0;
+	h.context.persist = async () => {
+		saves++;
+	};
+	expect(await Chat.endWaitingForMachine(h.context, DIDNT_START)).toBe(0);
+	expect(saves).toBe(0);
+});
+
+test("a message waiting for its machine behind one already answered is the one that ends", async () => {
+	let h = harness();
+	await Chat.send(h.context, speaking("ana"), member("@chopin hello"));
+	await until(() => h.prompts.length === 1);
+	h.emit("assistant.message_delta", { messageId: "reply-1", deltaContent: "Hi." });
+	h.emit("session.idle");
+	await until(() => !h.chat.busy);
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	expect(await Chat.endWaitingForMachine(h.context, DIDNT_START)).toBe(1);
+	expect(h.chat.entries.at(-1)?.turnFailure).toMatchObject({ request: ask.requestId });
+});
+
+test("everyone in the room is told a message that waited for its machine no longer waits", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	await Chat.endWaitingForMachine(h.context, DIDNT_START);
+	let shown = h.frames
+		.filter(frame => frame.kind === "chat:message")
+		.map(frame => frame.entry as Wire.Entry)
+		.filter(entry => entry.id === ask.requestId);
+	expect(shown.at(-1)?.queued).toBeDefined();
+	expect(shown.at(-1)?.queued?.position).toBeUndefined();
+});
+
+test("a message that waited for its machine with a child document open says which, for its Retry", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	h.chat.queue[0]!.focus = { channelId: "C_child", title: "Rollout" };
+	await Chat.endWaitingForMachine(h.context, DIDNT_START);
+	expect(h.chat.entries.at(-1)?.turnFailure).toMatchObject({
+		request: ask.requestId,
+		focus: "C_child",
+	});
+});
+
+test("one message ending past its hour moves the one behind it up to first in line", async () => {
+	let h = harness();
+	starting(h);
+	let first = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), first);
+	let second = member("@chopin and the tests");
+	await Chat.send(h.context, speaking("bo"), second);
+	expect(entryOf(h, second.requestId).queued?.position).toBe(2);
+	entryOf(h, first.requestId).ts -= 60 * 60;
+	let at = Date.now();
+	expect(
+		await Chat.endWaitingForMachine(h.context, DIDNT_START, e => Chat.machineWaitOver(e, at)),
+	).toBe(1);
+	expect(entryOf(h, second.requestId).queued).toMatchObject({ position: 1, machine: true });
+});
+
+test("as the Planner attaches, only the message past its hour ends: the one behind it starts", async () => {
+	let h = harness();
+	starting(h);
+	let first = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), first);
+	let second = member("@chopin and the tests");
+	await Chat.send(h.context, speaking("bo"), second);
+	entryOf(h, first.requestId).ts -= 60 * 60;
+	attach(h);
+	await until(() => h.prompts.length === 1);
+	expect(h.prompts[0]).toContain("and the tests");
+	expect(h.chat.entries.find(entry => entry.turnFailure)?.turnFailure).toMatchObject({
+		request: first.requestId,
+	});
+});
+
+test("only a message still waiting for its machine can have waited its hour: not one that never waited, nor one that started", async () => {
+	let h = harness();
+	let hour = 60 * 60 * 1000;
+	let direct = member("@chopin hello");
+	await Chat.send(h.context, speaking("ana"), direct);
+	await until(() => h.prompts.length === 1);
+	h.emit("session.idle");
+	await until(() => !h.chat.busy);
+	let never = entryOf(h, direct.requestId);
+	expect(Chat.machineWaitOver(never, never.ts * 1000 + hour)).toBe(false);
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	attach(h);
+	await until(() => h.prompts.length === 2);
+	let started = entryOf(h, ask.requestId);
+	expect(Chat.machineWaitOver(started, started.ts * 1000 + hour)).toBe(false);
+});
+
+test("resuming a Chat with nothing in line holds its room open for nothing", async () => {
+	let h = harness();
+	let holds = 0;
+	h.context.hold = () => {
+		holds++;
+		return () => {};
+	};
+	Chat.resume(h.context);
+	expect(holds).toBe(0);
+	starting(h);
+	await Chat.send(h.context, speaking("ana"), member("@chopin draft it"));
+	expect(holds).toBe(1);
+});
+
+test("a Retry's row stays though the old row's second delete, under way as it is asked for, fails too, and the line is resumed after", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	let remove = h.line.delete.bind(h.line);
+	let deletes = 0;
+	let deleting = Promise.withResolvers<void>();
+	let deleted = Promise.withResolvers<void>();
+	h.line.delete = async (...args) => {
+		// The first delete, as the message ends, fails; the next, as the line resumes, is held, then
+		// fails too.
+		if (++deletes === 1) throw new Error("the row can't be deleted now");
+		if (deletes === 2) {
+			deleting.resolve();
+			await deleted.promise;
+			throw new Error("the row can't be deleted now");
+		}
+		await remove(...args);
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await Chat.endWaitingForMachine(h.context, DIDNT_START);
+		Chat.resume(h.context);
+		await deleting.promise;
+		h.context.plannerNotAttached = undefined;
+		h.context.steers = () => false;
+		let retried = Chat.retry(h.context, speaking("ana"), retrying(ask.requestId));
+		await Bun.sleep(10);
+		deleted.resolve();
+		await retried;
+		await until(() => h.prompts.length === 1);
+		// Resumed again, as a reconnect resumes it: the old row isn't let go now, as that would be the
+		// Retry's.
+		Chat.resume(h.context);
+		await Bun.sleep(10);
+		expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([ask.requestId]);
+	} finally {
+		deleted.resolve();
+		logged.mockRestore();
+	}
+});
+
+test("a Retry's row in a Chat opened again stays though that Chat's line is resumed while the closed Chat's delete of the old row is under way", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	let remove = h.line.delete.bind(h.line);
+	let deletes = 0;
+	let deleting = Promise.withResolvers<void>();
+	let deleted = Promise.withResolvers<void>();
+	h.line.delete = async (...args) => {
+		if (++deletes === 1) throw new Error("the row can't be deleted now");
+		if (deletes === 2) {
+			deleting.resolve();
+			await deleted.promise;
+		}
+		await remove(...args);
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await Chat.endWaitingForMachine(h.context, DIDNT_START);
+		Chat.resume(h.context);
+		await deleting.promise;
+		// The room closes and opens again while that delete is under way: the Chat opened again finds
+		// the old row with no message waiting for it.
+		let next = await reopened(h);
+		expect(next.chat.staleRows?.map(row => row.entryId)).toEqual([ask.requestId]);
+		next.context.steers = () => false;
+		let retried = Chat.retry(next.context, speaking("ana"), retrying(ask.requestId));
+		await Bun.sleep(10);
+		// Its line is resumed, as a reconnect resumes it, before the closed Chat's delete is done.
+		Chat.resume(next.context);
+		deleted.resolve();
+		await retried;
+		await until(() => next.prompts.length === 1);
+		await Bun.sleep(10);
+		expect([...next.line.rows.values()].map(row => row.entryId)).toEqual([ask.requestId]);
+	} finally {
+		deleted.resolve();
 		logged.mockRestore();
 	}
 });
