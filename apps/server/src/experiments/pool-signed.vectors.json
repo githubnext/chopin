@@ -230,14 +230,15 @@
 				"os": "linux",
 				"environment": "env-1",
 				"baseId": "builder-image-1",
+				"position": 2,
 				"digest": "4444444444444444444444444444444444444444444444444444444444444444"
 			},
-			"canonicalPayload": "{\"baseId\":\"builder-image-1\",\"digest\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"environment\":\"env-1\",\"expiresAt\":1833318000000,\"os\":\"linux\",\"purpose\":\"base\",\"repository\":\"octo/repo\"}",
+			"canonicalPayload": "{\"baseId\":\"builder-image-1\",\"digest\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"environment\":\"env-1\",\"expiresAt\":1833318000000,\"os\":\"linux\",\"position\":2,\"purpose\":\"base\",\"repository\":\"octo/repo\"}",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
-				"payload": "eyJiYXNlSWQiOiJidWlsZGVyLWltYWdlLTEiLCJkaWdlc3QiOiI0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0IiwiZW52aXJvbm1lbnQiOiJlbnYtMSIsImV4cGlyZXNBdCI6MTgzMzMxODAwMDAwMCwib3MiOiJsaW51eCIsInB1cnBvc2UiOiJiYXNlIiwicmVwb3NpdG9yeSI6Im9jdG8vcmVwbyJ9",
-				"signature": "MY4r2gy9bgpO0rFD7yzVYpdMrI23GTTw4OhQw6UPngrT8ngQecdSrDPrkazzjJTGGU_uu_CduG97pHz_T8GxDw"
+				"payload": "eyJiYXNlSWQiOiJidWlsZGVyLWltYWdlLTEiLCJkaWdlc3QiOiI0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0IiwiZW52aXJvbm1lbnQiOiJlbnYtMSIsImV4cGlyZXNBdCI6MTgzMzMxODAwMDAwMCwib3MiOiJsaW51eCIsInBvc2l0aW9uIjoyLCJwdXJwb3NlIjoiYmFzZSIsInJlcG9zaXRvcnkiOiJvY3RvL3JlcG8ifQ",
+				"signature": "j7dDMFO_RXhhtvugFEt6h6W3bJOA8ZMHbaeSa-kgIjlspsRn9dx6mmYrjtplO3sV3Hv6d29cwkRTm15yDSX5AQ"
 			}
 		}
 	],
