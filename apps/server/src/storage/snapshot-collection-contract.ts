@@ -353,6 +353,38 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 			}
 		});
 
+		it("lists the generations a document's current chain recorded, oldest first, none after a reset, and nothing of a deleted document", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				expect(await save(storage, lease, channelId, runner, base, 2)).toBe(true);
+				let listed = await storage.machines.snapshotGenerations(channelId);
+				expect(listed?.chain).toBe("planner-0");
+				expect(listed?.generations.map(saved => [saved.generation, saved.turn, saved.digest]))
+					.toEqual([
+						[1, "turn-1", "1".repeat(64)],
+						[2, "turn-2", "2".repeat(64)],
+					]);
+				expect(listed?.generations[0]).toMatchObject({
+					baseId: base.id,
+					signerMachineId: runner.machine.id,
+					snapshotId: `snap-${"1".repeat(32)}`,
+					manifestSha256: "1".repeat(64),
+					recordedAt: expect.any(Number),
+				});
+				await storage.channels.markPlannerReset(channelId, new Date(Date.now() + 1_000));
+				let reset = await storage.machines.snapshotGenerations(channelId);
+				expect(reset?.chain).not.toBe("planner-0");
+				expect(reset?.generations).toEqual([]);
+				expect(await storage.machines.spend(lease, runner.machine.id, new Date())).toBe(true);
+				await storage.channels.delete({ id: channelId, lease });
+				expect(await storage.machines.snapshotGenerations(channelId)).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("keeps what each document's last collection found, the newest collection's word winning", async () => {
 			let storage = await openedStorage(factory);
 			try {
