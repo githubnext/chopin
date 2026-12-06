@@ -675,7 +675,7 @@ describe("admitting a Build plan press while the Planner sleeps", () => {
 		}
 	});
 
-	test("keeps a press whose ask ran out without waiting on the lookups that would say why", async () => {
+	test("keeps a press whose ask ran out without waiting on the lookups that would say why, even once a link attached", async () => {
 		let w = await world();
 		let asks = new PlannerAsks();
 		let back = Promise.withResolvers<boolean>();
@@ -699,10 +699,11 @@ describe("admitting a Build plan press while the Planner sleeps", () => {
 							),
 						answerBy(performance.now(), 100),
 					),
-				// The lookups that word why the session isn't there hang.
+				// A link attached while the ask still waits on storage, and the lookups that would confirm it,
+				// or word why the session isn't there, hang.
 				refusal: () =>
 					wait.refusal(
-						{ attached: () => false, unavailable: () => undefined },
+						{ attached: () => true, unavailable: () => undefined },
 						w.channelId,
 						() => new Promise<never>(() => {}),
 					),

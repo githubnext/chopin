@@ -638,6 +638,23 @@ test("an ask that fails answers its requests at once, as if no machine were star
 	expect(performance.now() - start).toBeLessThan(1_000);
 });
 
+test("a request whose asking answers only once its bound is spent ran out, and looks nothing up", async () => {
+	let wait = new RequestWait();
+	// Answered before the bound's timer fires, but after the bound.
+	await wait.asking(async () => true, answerBy(performance.now() - 500, 200));
+	let looked = false;
+	let answer = await wait.refusal(
+		{ attached: () => false, unavailable: () => undefined },
+		"doc",
+		async () => {
+			looked = true;
+			return undefined;
+		},
+	);
+	expect(looked).toBe(false);
+	expect(answer).toMatchObject({ reason: "still-starting" });
+});
+
 test("a request that did not run out is refused with the reason the lookups give, such as no machine", async () => {
 	let attachments = { attached: () => false, unavailable: () => refusal("reconnecting") };
 	let diagnose = async () => refusal("no-machine");
