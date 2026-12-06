@@ -729,10 +729,14 @@
 .composer-os-menu .composer-saved-point {
 	justify-content: flex-start;
 }
+.composer-saved-point-time,
 .composer-saved-point-detail {
-	margin-inline-start: auto;
 	padding-inline-start: var(--menu-item-padding-inline-normal);
 	color: var(--color-text-tertiary);
+}
+/* The time follows the name in every row; the tags after it sit at the end. */
+.composer-saved-point-time + .composer-saved-point-detail {
+	margin-inline-start: auto;
 }
 
 .composer-os-check {
