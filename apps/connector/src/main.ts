@@ -983,6 +983,8 @@ export async function connect(
 	};
 	process.on("uncaughtException", uncaught);
 	process.on("unhandledRejection", uncaught);
+	/** Ends the settling of guest machines earlier starts left, once it began. */
+	let stopGuests: (() => Promise<void>) | undefined;
 	try {
 		if (runsAgentsApart(report)) runAgentsIn(report);
 		// Every request says this connector runs guest launches apart (see `guests.ts`) where its
@@ -1060,7 +1062,8 @@ export async function connect(
 			},
 		);
 		// A Linux pool machine whose image sets guest machines opens them before it takes any work.
-		let { guests, buildsOnHost, ready: guestsSettled } = !installing && process.platform === "linux"
+		let { guests, buildsOnHost, ready: guestsSettled, stop: endGuests } = !installing
+				&& process.platform === "linux"
 				&& capabilities.some(label => label.startsWith("image:"))
 			? await poolGuests({
 				env: process.env,
@@ -1071,7 +1074,8 @@ export async function connect(
 				log: { say: line => output.say(line), error: line => output.error(line) },
 				signal: abort.signal,
 			})
-			: { buildsOnHost: true, ready: () => true };
+			: { buildsOnHost: true, ready: () => true, stop: () => Promise.resolve() };
+		stopGuests = endGuests;
 		// An image that meant its bases to be built in guest machines builds none on the host instead.
 		let baseBuilder = !installing && (guests || buildsOnHost)
 			? poolBaseBuilder({
@@ -1213,6 +1217,8 @@ export async function connect(
 		unwatchState();
 		closeCap?.();
 		try {
+			// What settles guest machines an earlier start left ends before the state folder is let go.
+			await stopGuests?.();
 			await sandbox.close();
 			await release();
 		} finally {

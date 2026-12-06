@@ -391,6 +391,8 @@ export function vmCleanups(folder: string) {
 				rmSync(probe, { force: true });
 				writeFileSync(probe, "", { mode: 0o600, flag: "wx" });
 				rmSync(probe, { force: true });
+				// And read as a later start, or the next connector, reads it.
+				readdirSync(folder);
 			} catch {
 				throw new VmRefused(
 					"launch-unrecorded",

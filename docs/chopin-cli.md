@@ -300,8 +300,8 @@ The connector then says whether guest machines are on and, if they are off, why.
 
 - A size over any bound is refused, never made smaller.
 - When the setting is set but can't be used, or the helper's check fails, the machine builds no bases at all, rather than building them on the host.
-- While a guest machine that an earlier start left isn't confirmed down, the machine builds no bases, on the host or in guests. The connector waits up to a minute for this at start, then tries again every minute for as long as it runs, and says when each is down.
-- Before each base build, the connector checks the size against the runners' budget as it is then. While the budget is smaller, no base build starts.
+- While a guest machine that an earlier start left isn't confirmed down, the machine builds no bases, on the host or in guests. The connector waits up to a minute for this at start, then tries again every minute for as long as it runs, and says when each is down. It stops trying, and ends any stop under way, before it lets go of its state folder.
+- Before each base build, and again as its guest machine starts, the connector checks the size against the runners' budget as it is then. While the budget is smaller, no base build starts, and a build already taken ends without running.
 - The record is the `vm-launches` folder in the connector's state folder. If it is a link, or a folder that another user can write, the connector reads and stops nothing it names, and builds no bases until you make it a folder that only the connector's user can write (mode `0700`).
 
 ### `chopin status --json`

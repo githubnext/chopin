@@ -2,7 +2,13 @@ import { join } from "node:path";
 import { background, every, later } from "./background";
 import { errorCode } from "./machine";
 import { imageHelperReply } from "./pool-image-helper";
-import { type GuestMachines, openGuestMachines, vmCleanups, type VmLaunches } from "./vm-session";
+import {
+	type GuestMachines,
+	openGuestMachines,
+	vmCleanups,
+	type VmLaunches,
+	VmRefused,
+} from "./vm-session";
 
 /**
  * Whether a Linux pool machine runs work in guest virtual machines: only where its image sets
@@ -149,17 +155,25 @@ function guestRecovery(options: {
 	};
 	/** The settle under way: while it is, nothing counts as settled. */
 	let settling: Promise<void> | undefined;
-	let settle = () =>
-		settling ??= (async () => {
+	let settle = () => {
+		if (settling) return settling;
+		let current: Promise<void> | undefined;
+		current = (async () => {
+			// Kept as under way before it can end, however soon that is.
+			await Promise.resolve();
 			try {
 				if (helper) await launches.settle(helper, signal);
 			} catch {
 				// What it couldn't settle stays outstanding, for the next try.
 			} finally {
-				settling = undefined;
+				if (settling === current) settling = undefined;
 				if (!signal.aborted) tell(left());
 			}
 		})();
+		settling = current;
+		return current;
+	};
+	let stopRepeating: (() => void) | undefined;
 	return {
 		/**
 		 * Settles what is owed at the connector's start, waiting at most a minute, or until the connector
@@ -183,7 +197,7 @@ function guestRecovery(options: {
 			stopWaiting?.();
 			// A connector that is stopping tries nothing more; its next start does.
 			if (signal.aborted) return;
-			let stop = options.every(
+			stopRepeating = options.every(
 				"settle the guest machines an earlier start left",
 				RECOVERY_RETRY_MS,
 				() => {
@@ -191,7 +205,12 @@ function guestRecovery(options: {
 					background("settle the guest machines an earlier start left", settle());
 				},
 			);
-			signal.addEventListener("abort", stop, { once: true });
+		},
+		/** Stops trying, and waits for a settle under way to end; its stops end with `signal`. */
+		async stop() {
+			stopRepeating?.();
+			stopRepeating = undefined;
+			await settling;
 		},
 		/** Whether nothing an earlier start left is still owed, or being settled. */
 		settled() {
@@ -218,6 +237,12 @@ export type PoolGuests = {
 	 * the machine builds no bases, in guests or on the host.
 	 */
 	ready(): boolean;
+	/**
+	 * Ends the recovery of what earlier starts left, and waits for any stop under way to end: before
+	 * the connector lets go of its state folder, on every way it stops, so no other connector shares
+	 * the record with it.
+	 */
+	stop(): Promise<void>;
 };
 
 /**
@@ -246,9 +271,12 @@ export async function poolGuests(options: {
 	every?: Every;
 	later?: (what: string, ms: number, run: () => void) => () => void;
 }): Promise<PoolGuests> {
-	let { log, helper, signal } = options;
+	let { log, helper } = options;
 	let folder = join(options.directory, "vm-launches");
 	let launches = vmCleanups(folder);
+	// Its own lifetime, which ends with the connector's or with `stop`, whichever comes first.
+	let lifetime = new AbortController();
+	let signal = AbortSignal.any([options.signal, lifetime.signal]);
 	let recovery = guestRecovery({
 		launches,
 		helper,
@@ -260,11 +288,15 @@ export async function poolGuests(options: {
 			return () => clearTimeout(timer);
 		}),
 	});
+	let stop = async () => {
+		lifetime.abort();
+		await recovery.stop();
+	};
 	await recovery.start();
 	let buildsOnHost = options.env[GUEST_VMS] === undefined;
 	let off = (why: string) => {
 		log.say(`Guest VMs: off (${why}).`);
-		return { buildsOnHost, ready: () => recovery.settled() };
+		return { buildsOnHost, ready: () => recovery.settled(), stop };
 	};
 	let refused = (error: string) => {
 		log.error(error);
@@ -333,5 +365,21 @@ export async function poolGuests(options: {
 		toldOver = now;
 		return !now;
 	};
-	return { guests: machines, buildsOnHost: false, ready: () => recovery.settled() && fits() };
+	// Checked again as a guest machine starts, after the job was claimed: one that no longer fits
+	// doesn't start, and its build ends without running.
+	let guests: GuestMachines = {
+		...machines,
+		startVm: (helper, request, startSignal) => {
+			if (!fits()) {
+				return Promise.reject(
+					new VmRefused(
+						"over-budget",
+						"The guest machine doesn't fit this machine's runner budget now, so it didn't start.",
+					),
+				);
+			}
+			return machines.startVm(helper, request, startSignal);
+		},
+	};
+	return { guests, buildsOnHost: false, ready: () => recovery.settled() && fits(), stop };
 }
