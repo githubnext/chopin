@@ -6958,14 +6958,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			z.object({ planner: z.string().min(1).max(1024) }).strict(),
 			await body(request),
 		);
-		// The Planner waits for a machine that can take its keys, as for one whose engine can't fork.
+		let held = () => snapshotPlanner(machine, planner);
+		let { issued, channel } = await held();
+		// Its Planner checked first: the Planner waits for a machine that can take its keys, as for one
+		// whose engine can't fork. No key has opened.
 		let unfit = keysUnfit(request);
 		if (unfit) {
 			snapshotStartWaiters.add(machine.id);
 			return unfit;
 		}
-		let held = () => snapshotPlanner(machine, planner);
-		let { issued, channel } = await held();
 		let os = poolLabels(machine.capabilities);
 		if (os.ok && os.labels.os !== "linux") {
 			return json({
