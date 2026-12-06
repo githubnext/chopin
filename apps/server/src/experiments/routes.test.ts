@@ -61,6 +61,7 @@ import { Connections } from "./connections";
 import { testLease } from "../storage/contract-support";
 import type { ImplementationConnector } from "../tasks/connector";
 import type { RepositoryLaunch } from "../machine-store/repositories";
+import { AiCredentialError } from "../ai/credentials";
 import type { AiCredentials, AiLaunch, AiLaunchGrants, SessionLaunch } from "../ai/credentials";
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
 import { MachineStores } from "../machine-store/service";
@@ -6164,9 +6165,10 @@ test("a build's AI launch is for whoever asked for it, on the build's machine an
 
 test("a build whose launch would be given no provider is refused before its agent starts, saying why, and one whose document ended is refused as ended", async () => {
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
-	let answer: Pick<AiLaunchGrants, "withheld" | "ended"> = { withheld: [] };
+	let answer: Pick<AiLaunchGrants, "withheld" | "ended"> | AiCredentialError = { withheld: [] };
 	let credentials = {
 		async launch() {
+			if (answer instanceof AiCredentialError) throw answer;
 			return { launchId: "launch-1", launchToken: "chopin_launch_1", grants: [], ...answer };
 		},
 	} as unknown as AiCredentials;
@@ -6217,6 +6219,12 @@ test("a build whose launch would be given no provider is refused before its agen
 	expect(unchecked.body.message).not.toMatch(/subscription/i);
 	answer = { withheld: [], ended: true };
 	expect(await ask()).toMatchObject({ status: 409, body: { error: "launch-ended" } });
+	// While GitHub's answer about the starter is pending the run asks again; once GitHub refused
+	// them, nothing of theirs starts until they sign in again.
+	answer = new AiCredentialError("GitHub hasn't confirmed this person's sign-in yet", 503);
+	expect(await ask()).toMatchObject({ status: 503, body: { error: "unavailable" } });
+	answer = new AiCredentialError("GitHub refused this person's authorization of Chopin", 403);
+	expect(await ask()).toMatchObject({ body: { error: "starter-cannot-push" } });
 });
 
 test("a build's MCP token acts as whoever asked for it, on the build's machine, until it ends", async () => {
@@ -7427,6 +7435,16 @@ test("an AI launch's credential is exchanged for a model relay token on the mach
 	expect(tokens.readAiLaunch(body.access_token, Date.now())).toBeDefined();
 	await auth.storage.githubRefusals.settle("bob", new Date(at.getTime() + 1));
 	expect((await exchange(asked)).status).toBe(200);
+	// A refusal that becomes pending while the token is made: it doesn't go out.
+	let seen = auth.machines.seen.bind(auth.machines);
+	let again = new Date(at.getTime() + 2);
+	auth.machines.seen = async machine => {
+		await auth.storage.githubRefusals.pend("bob", again, "check-failed");
+		return seen(machine);
+	};
+	expect((await exchange(asked)).status).toBe(503);
+	auth.machines.seen = seen;
+	await auth.storage.githubRefusals.settle("bob", new Date(again.getTime() + 1));
 	expect(await auth.storage.githubRefusals.refuse("bob", new Date(), new Date())).toBe(true);
 	expect(await (await exchange(asked)).json()).toMatchObject({
 		error: "invalid_grant",

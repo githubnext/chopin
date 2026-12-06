@@ -1020,20 +1020,10 @@ export class AiCredentials {
 	 */
 	async launch(input: AiLaunch, steps?: LaunchSteps): Promise<AiLaunchGrants> {
 		// Nothing new is launched on the word of a person GitHub refused, or whose refusal waits for
-		// GitHub's answer (`GitHubRefusalStore.pend`); launches handed out before go on.
-		let refusal = await this.#storage.githubRefusals.status(input.userId);
-		if (refusal.refusedAt) {
-			throw new AiCredentialError(
-				"GitHub refused this person's authorization of Chopin. They sign in to Chopin again to go on.",
-				403,
-			);
-		}
-		if (refusal.pending) {
-			throw new AiCredentialError(
-				"GitHub hasn't confirmed this person's sign-in yet, and Chopin asks it again within minutes. Try again then, or sign in to Chopin again.",
-				503,
-			);
-		}
+		// GitHub's answer (`GitHubRefusalStore.pend`); launches handed out before go on. Asked first,
+		// so nothing is prepared, and again once the launch is stored, right before it is handed out.
+		let refused = await this.#githubRefusal(input.userId);
+		if (refused) throw refused;
 		let mark = performance.now();
 		/** Adds the time since the last mark to `step`, when the launch's steps are timed. */
 		let took = (step: "document" | "stored" | "checked") => {
@@ -1085,6 +1075,15 @@ export class AiCredentials {
 				cutoffs = this.#storage.aiPlaceholders.cutoffs();
 				open = await this.#prepared(input, generation, rows);
 			}
+			// Read after the launch is stored: a refusal recorded before then stops it here; one
+			// recorded after this read finds a launch handed out before it.
+			let refused = await this.#githubRefusal(input.userId);
+			if (refused) {
+				if (grants.length) {
+					await this.#storage.aiPlaceholders.deleteLaunch(this.#lease(), launchId);
+				}
+				throw refused;
+			}
 			took("checked");
 			let held = this.#storage.aiCredentials.version(input.userId) === version
 				&& this.#storage.aiPlaceholders.cutoffs() === cutoffs
@@ -1106,6 +1105,27 @@ export class AiCredentials {
 			"Your AI accounts kept changing while this launch was prepared. Start it again.",
 			503,
 		);
+	}
+
+	/**
+	 * Why no launch is made on `userId`'s word now: GitHub refused them, or their refusal waits for
+	 * GitHub's answer. Undefined while neither holds.
+	 */
+	async #githubRefusal(userId: string): Promise<AiCredentialError | undefined> {
+		let refusal = await this.#storage.githubRefusals.status(userId);
+		if (refusal.refusedAt) {
+			return new AiCredentialError(
+				"GitHub refused this person's authorization of Chopin. They sign in to Chopin again to go on.",
+				403,
+			);
+		}
+		if (refusal.pending) {
+			return new AiCredentialError(
+				"GitHub hasn't confirmed this person's sign-in yet, and Chopin asks it again within minutes. Try again then, or sign in to Chopin again.",
+				503,
+			);
+		}
+		return undefined;
 	}
 
 	/**

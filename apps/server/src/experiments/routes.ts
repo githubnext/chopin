@@ -4214,22 +4214,29 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		// No new relay token on the word of a person GitHub refused, or whose refusal waits for
 		// GitHub's answer, as for their other launch tokens; one minted before goes on to its deadline.
-		let refusal = await auth.storage.githubRefusals.status(held.userId);
-		if (refusal.refusedAt || refusal.pending) {
-			let person = await auth.storage.users.get(held.userId);
-			refuseUnadmitted(
-				refusal.refusedAt ? "refused" : "pending",
-				person?.login ?? "this launch's person",
-				"a model relay token",
-			);
-		}
+		// Asked again as the token goes out (`stillLive`).
+		await vouchedByGitHub(held.userId, "a model relay token");
 		let expiresAt = Math.min(held.expiresAt, mcpSources.now() + LAUNCH_TOKEN_MS);
 		let token = mcpSources.tokens.mintAiLaunch({
 			...held,
 			expiresAt,
 			machineToken: Buffer.from(machine.tokenHash).toString("base64url"),
 		});
-		return { token, expiresAt };
+		return { minted: { token, expiresAt }, userId: held.userId };
+	}
+	/**
+	 * Refuses what would be `what` for `userId` while GitHub's refusal of them is recorded or waits
+	 * for GitHub's answer (`GitHubRefusalStore.pend`), as launch tokens are refused.
+	 */
+	async function vouchedByGitHub(userId: string, what: string) {
+		let refusal = await auth.storage.githubRefusals.status(userId);
+		if (!refusal.refusedAt && !refusal.pending) return;
+		let person = await auth.storage.users.get(userId);
+		refuseUnadmitted(
+			refusal.refusedAt ? "refused" : "pending",
+			person?.login ?? "this launch's person",
+			what,
+		);
 	}
 	/**
 	 * Token exchange at `/oauth/token` (RFC 8693): a launch's token for one resource, for the
@@ -4245,9 +4252,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if ("run" in asked.subject) {
 				await resumeInvestigationCredential(asked.subject.run, machine.id);
 			}
-			let minted = "aiLaunch" in asked.subject
-				? await aiLaunchToken(machine, asked.subject.aiLaunch)
-				: await mintMcpToken(mcpSources, machine, asked.subject);
+			if ("aiLaunch" in asked.subject) {
+				let { minted, userId } = await aiLaunchToken(machine, asked.subject.aiLaunch);
+				await auth.machines.seen(machine);
+				// Its person's refusal is read last, after the machine's token, as the token goes out.
+				return await stillLive(
+					asked.request,
+					minted,
+					() => vouchedByGitHub(userId, "a model relay token"),
+				);
+			}
+			let minted = await mintMcpToken(mcpSources, machine, asked.subject);
 			await auth.machines.seen(machine);
 			return await stillLive(asked.request, minted);
 		} catch (error) {
@@ -4255,13 +4270,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 	}
 	/**
-	 * A launch token as answered: only while the machine still has the token it asked with, and the
-	 * token still has time left by the clock read after that, the last wait before it goes out. The
-	 * route's own check after this finds nothing more to ask.
+	 * A launch token as answered: only while the machine still has the token it asked with, then,
+	 * with `last`, while that still holds, and the token still has time left by the clock read after
+	 * that, the last wait before it goes out. The route's own check after this finds nothing more to
+	 * ask.
 	 */
-	async function stillLive<T extends { expiresAt: number }>(request: Request, minted: T) {
+	async function stillLive<T extends { expiresAt: number }>(
+		request: Request,
+		minted: T,
+		last?: () => Promise<void>,
+	) {
 		await stillAsked(request);
 		askedAs.delete(request);
+		await last?.();
 		if (minted.expiresAt <= auth.clock().getTime()) {
 			fail(
 				"credential-invalid",
@@ -4293,6 +4314,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			await body(request),
 		);
 		let live = await liveRun(mcpSources, machine, run, "ai-launch");
+		await auth.machines.seen(machine);
 		let expiresAt = auth.clock().getTime() + RUN_AI_LAUNCH_MS;
 		let handed;
 		try {
@@ -4305,6 +4327,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				owner: `run:${live.runId}`,
 			});
 		} catch (error) {
+			// GitHub refused the run's person: nothing more of theirs is launched until they sign in.
+			if (error instanceof AiCredentialError && error.status === 403) {
+				fail("starter-cannot-push", error.message);
+			}
 			if (error instanceof AiCredentialError) fail("unavailable", error.message);
 			if (error instanceof AiLaunchRefused && error.code === "no-ai-account") {
 				fail("no-ai-account", error.unchecked ? AI_ACCOUNT_UNCHECKED_RUN : NO_AI_ACCOUNT_RUN);
@@ -4314,7 +4340,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 			throw error;
 		}
-		await auth.machines.seen(machine);
+		// Nothing more is read here before it goes out: the launch was checked against its person's
+		// refusal after it was stored (`AiCredentials.launch`).
 		return json(handed.grants);
 	});
 	/**
