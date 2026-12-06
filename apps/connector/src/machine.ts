@@ -1055,7 +1055,7 @@ async function pairPoolImage(
 		throw new ConnectorError(
 			"pool-image-challenge-wait",
 			lastRefusal === "attestation-not-registered"
-				? "Chopin hasn't registered this VM for pairing. The scaler registers each VM as it creates it, and a VM that already paired once, even one that never got its token, can't pair again: if this VM paired before, the scaler replaces it. Otherwise check the scaler's log for this VM."
+				? "Chopin has no usable pairing registration for this VM's resource ID: the scaler hasn't registered it, the server's pool settings (CHOPIN_POOL_ATTESTATION_RESOURCES and CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES) don't allow it, or it already paired once, even without getting its token, and can't pair again. Check the scaler's log for this VM and the server's pool settings. A VM that paired before is replaced by the scaler."
 				: "Chopin didn't issue a pairing challenge in time. Check the scaler registration and server availability.",
 		);
 	}

@@ -489,7 +489,7 @@ test.skipIf(process.platform !== "linux").each(
 			"not registered",
 			503,
 			"attestation-not-registered",
-			"Chopin hasn't registered this VM for pairing. The scaler registers each VM as it creates it, and a VM that already paired once, even one that never got its token, can't pair again: if this VM paired before, the scaler replaces it.",
+			"Chopin has no usable pairing registration for this VM's resource ID: the scaler hasn't registered it, the server's pool settings (CHOPIN_POOL_ATTESTATION_RESOURCES and CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES) don't allow it, or it already paired once, even without getting its token, and can't pair again.",
 		],
 		["busy", 429, "attestation-busy", "Chopin didn't issue a pairing challenge in time."],
 	] as const,
