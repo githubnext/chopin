@@ -1965,10 +1965,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	let snapshotHelpers = new Set<string>();
 	let snapshotStartWaiters = new Set<string>();
 	/**
-	 * Each machine's last wake of a Planner from its repository's base, by machine, until its ready
-	 * report says how far the branch moved since: the base's commit, and the wake it was for.
+	 * Each machine's wake of a Planner from its repository's base, by machine, until its ready report
+	 * says how far the branch moved since: the base's commit, and the wake, one per machine and chain
+	 * (a pool machine runs one document's Planner, and a reset starts a new chain).
 	 */
 	let baseWakes = new Map<string, { document: string; baseCommit: string; wake: string }>();
+	/** The base wakes whose ready report was taken: a grant renewed for one doesn't arm it again. */
+	let baseWakesTold = new Set<string>();
 	let snapshotRestoreStages = new Map<string, string>();
 	/**
 	 * The Planners a machine couldn't start for want of restoring their saved files, by item, and that
@@ -6366,12 +6369,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			fail("credential-invalid", "That Planner credential has expired; ask with a new one.");
 		}
 		snapshotStartWaiters.delete(machine.id);
-		if (wake.generation === 0 && built !== undefined) {
-			baseWakes.set(machine.id, {
-				document: channel.id,
-				baseCommit: built,
-				wake: crypto.randomUUID(),
-			});
+		let baseWake = `${machine.id}:${wake.chain}`;
+		if (wake.generation === 0 && built !== undefined && !baseWakesTold.has(baseWake)) {
+			baseWakes.set(machine.id, { document: channel.id, baseCommit: built, wake: baseWake });
 		} else baseWakes.delete(machine.id);
 		return json({
 			...grant,
@@ -6455,6 +6455,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					baseCommit && head && granted?.document === document && granted.baseCommit === baseCommit
 				) {
 					baseWakes.delete(machine.id);
+					baseWakesTold.add(granted.wake);
 					note = { baseCommit, head, wake: granted.wake };
 				}
 			} else if (startingDispatched(runner)) {

@@ -212,29 +212,31 @@ export const PREPARE = [
 ].join("\n");
 
 /**
- * The settings of a restored repository's own config that name a program Git may run, or change
- * where Git reads, fetches or writes: their presence alone keeps it where it is (`FAST_FORWARD`).
+ * The only settings a restored repository may hold for its fast-forward (`FAST_FORWARD`): what a
+ * plain clone writes. Any other, in any scope Git reads, keeps it where it is.
  */
-const RESTORED_RISK =
-	"^(core\\.(fsmonitor|hookspath|sshcommand|gitproxy|askpass|pager|editor|attributesfile"
-	+ "|worktree|alternaterefscommand)$|credential\\.|filter\\.|diff\\.|merge\\.|gpg\\.|uploadpack\\.|receivepack\\."
-	+ "|uploadarchive\\.|remote\\..*\\.(uploadpack|receivepack|proxy|vcs)$|url\\.|include\\.|includeif\\.|protocol\\."
-	+ "|http\\.|pager\\.|alias\\.|sequence\\.|interactive\\.|lfs\\.|submodule\\.|fetch\\.|transfer\\.)";
+const RESTORED_SETTINGS =
+	"^(core\\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase"
+	+ "|precomposeunicode|symlinks)|remote\\.origin\\.(url|fetch)|branch\\.[A-Za-z0-9_./-]+\\.(remote|merge))$";
 
 /**
  * What a Planner restored from its repository's base runs before its agent: its restored repository
  * moves to the branch's head, fetched from the host's git directory, only while it has no changes of
  * its own and the head follows from it. Anything else leaves it as it is; the agent starts either way.
- * The restored repository is untrusted: Git runs on it with none of the launch's variables (so none
- * of its credentials), no system or user settings, no hooks or file monitor, and only local fetches;
- * a repository whose own settings name a program, or change where Git reads or writes, isn't moved.
+ * The restored repository is untrusted. Git runs on it with none of the launch's variables (so none
+ * of its credentials), no system or user settings, no hooks or file monitor, and only local fetches,
+ * and only when its `.git` is a plain folder of its own and every setting Git reads for it, in every
+ * scope, is one a plain clone writes.
  */
 export const FAST_FORWARD = [
 	'H="$CHOPIN_GUEST_HEAD"; S="$CHOPIN_GUEST_SOURCE"; unset CHOPIN_GUEST_HEAD CHOPIN_GUEST_SOURCE',
 	'g() { env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null'
 	+ " GIT_TERMINAL_PROMPT=0 git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsmonitor=false"
 	+ ' -c submodule.recurse=false -c protocol.allow=never -c protocol.file.allow=always "$@"; }',
-	`if { g config --local --includes --name-only --get-regexp '${RESTORED_RISK}' >/dev/null 2>&1; [ $? -eq 1 ]; } \\`,
+	'if [ -d .git ] && [ ! -L .git ] && [ ! -e .git/commondir ] && [ "$(g rev-parse --git-dir 2>/dev/null)" = .git ] \\',
+	// Every scope Git reads for the repository, but this script's own overrides on the command line.
+	" && settings=$(g config --list --name-only --includes --show-scope 2>/dev/null) \\",
+	` && ! printf '%s\\n' "$settings" | grep -v '^command\t' | cut -f2 | grep -Eqv '${RESTORED_SETTINGS}' \\`,
 	' && changes=$(g status --porcelain 2>/dev/null) && [ -z "$changes" ] \\',
 	' && g fetch -q --no-tags --no-recurse-submodules "$S" "$H" >/dev/null 2>&1 \\',
 	' && g merge-base --is-ancestor HEAD "$H" 2>/dev/null',
