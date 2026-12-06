@@ -32,7 +32,7 @@ Complete these prerequisites before enabling snapshot pairing:
      sudo install -D -m 0600 -o SERVICE_USER pool-signing.pem /etc/chopin/pool-signing.pem
      ```
 
-     Replace `SERVICE_USER` with the Linux user running Chopin (`1000` for the Docker image's `bun` user). Then set `POOL_SIGNING_KEY_FILE=/etc/chopin/pool-signing.pem`. In Docker, mount the copy read-only with `-v /etc/chopin/pool-signing.pem:/run/secrets/pool-signing.pem:ro` and set `POOL_SIGNING_KEY_FILE=/run/secrets/pool-signing.pem`.
+     Replace `SERVICE_USER` with the Linux user running Chopin (`1000` for the Docker image's `bun` user). Then set `POOL_SIGNING_KEY_FILE=/etc/chopin/pool-signing.pem`. In Docker, mount the copy read-only with `docker run --mount type=bind,source=/etc/chopin/pool-signing.pem,target=/run/secrets/pool-signing.pem,readonly` and set `POOL_SIGNING_KEY_FILE=/run/secrets/pool-signing.pem`. Unlike `-v`, this form refuses to start the container when the file is missing, instead of mounting an empty folder in its place.
    - `POOL_SIGNING_KEY`: the contents of `pool-signing.pem`. A Docker Compose `env_file` can hold it as a quoted value of several lines.
 
    Set only one of them: with both, or with a key the server can't read, the server refuses to start and names the setting to fix. Don't put the private key in the pool image.
