@@ -311,32 +311,48 @@ test.skipIf(!run || (installed && !ci))(
 );
 
 test.skipIf(!run)(
-	"setup gives the person's own agent-desktop lock folder exactly agent-desktop's access again, keeping what is in it, and refuses one that isn't theirs",
+	"setup keeps the person's own agent-desktop lock folder as agent-desktop keeps it, and refuses, never repairs, one whose access or owner isn't",
 	() => {
 		let mine = join("C:\\ProgramData\\agent-desktop", me);
 		elevated({ action: "setup", from: PROGRAMS!, programs: programs() });
-		// Access agent-desktop refuses (every account may change it), with a lock in it.
+		// As agent-desktop keeps it, with a lock in it: kept as it is.
 		writeFileSync(join(mine, "interaction.lock"), "");
+		expect(elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result.failed)
+			.toBeNull();
+		expect(existsSync(join(mine, "interaction.lock"))).toBe(true);
+		// Access agent-desktop refuses (every account may change it): refused, saying how to fix it, and left as it is.
 		execFileSync("icacls.exe", [mine, "/grant", "*S-1-5-32-545:(OI)(CI)F", "/q"]);
-		let { result } = elevated({ action: "setup", from: PROGRAMS!, programs: programs() });
-		expect({ failed: result.failed, error: result.error }).toEqual({ failed: null, error: null });
+		let refused = elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result;
+		expect(refused.failed).toBe("locks");
+		expect(refused.error).toContain("its access lets others in");
+		expect(access(mine)).toContain("BUILTIN\\Users:(OI)(CI)(F)");
+		// Someone else's in its place: refused too.
+		execFileSync("icacls.exe", [mine, "/remove:g", "*S-1-5-32-545", "/q"]);
+		execFileSync("icacls.exe", [mine, "/setowner", "*S-1-5-18", "/q"]);
+		expect(elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result.failed).toBe(
+			"locks",
+		);
+		expect(powershell(`(Get-Acl -LiteralPath '${mine}').Owner`)).toBe("NT AUTHORITY\\SYSTEM");
+		// Once an administrator removes it, setup makes it again, the person's alone.
+		execFileSync("cmd.exe", ["/c", "rmdir", "/s", "/q", mine]);
+		// A link in the parent stops setup before it changes any access, and what it leads to is untouched.
+		let target = mkdtempSync(join(tmpdir(), "chopin-locks-target-"));
+		let before = access(target);
+		let link = join("C:\\ProgramData\\agent-desktop", "S-1-5-21-1-2-3-9999");
+		execFileSync("cmd.exe", ["/c", "mklink", "/J", link, target]);
+		let linked = elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result;
+		expect(linked.failed).toBe("locks");
+		expect(linked.error).toContain("is a link, which chopin never follows");
+		expect(access(target)).toBe(before);
+		execFileSync("cmd.exe", ["/c", "rmdir", link]);
+		rmSync(target, { recursive: true, force: true });
+		expect(elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result.failed)
+			.toBeNull();
 		expect(powershell(`(Get-Acl -LiteralPath '${mine}').Sddl`)).toMatch(
 			new RegExp(
 				`^O:${me}G:[^:]+D:PAI\\(A;OICI;FA;;;SY\\)\\(A;OICI;FA;;;BA\\)\\(A;OICI;FA;;;${me}\\)$`,
 			),
 		);
-		expect(existsSync(join(mine, "interaction.lock"))).toBe(true);
-		// Someone else's in its place is refused, saying how to fix it, and left as it is.
-		execFileSync("icacls.exe", [mine, "/setowner", "*S-1-5-18", "/q"]);
-		let refused = elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result;
-		expect(refused.failed).toBe("locks");
-		expect(refused.error).toContain("isn't the folder of the person chopin runs as");
-		expect(powershell(`(Get-Acl -LiteralPath '${mine}').Owner`)).toBe("NT AUTHORITY\\SYSTEM");
-		// Once an administrator removes it, setup makes it again.
-		execFileSync("cmd.exe", ["/c", "rmdir", "/s", "/q", mine]);
-		expect(elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result.failed)
-			.toBeNull();
-		expect(existsSync(mine)).toBe(true);
 	},
 	600_000,
 );

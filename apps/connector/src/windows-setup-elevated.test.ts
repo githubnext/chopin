@@ -119,9 +119,19 @@ test("setup makes agent-desktop's lock folder the administrators' before it inst
 	expect(SETUP_SCRIPT).toContain(
 		'Secure $h "O:$($owner)G:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$owner)"',
 	);
-	// A folder of the person's already there is kept only if it is theirs and no link.
+	// A folder of the person's already there is kept only as agent-desktop keeps one, and is never repaired: changing
+	// its access would reach into what the person keeps in it.
 	expect(SETUP_SCRIPT).toContain(
-		"isn't the folder of the person chopin runs as: it is a link, a file, or someone else's.",
+		"isn't the folder of the person chopin runs as, as agent-desktop keeps one: it is a link, a file, someone else's, or its access lets others in.",
+	);
+	expect(SETUP_SCRIPT).toContain("$acl.AreAccessRulesProtected");
+	// The parent is sealed only with no link in it, and the person's folder gets its access only when new and empty:
+	// no access change of setup's reaches through a link, or into what a person keeps.
+	expect(SETUP_SCRIPT).toMatch(
+		/foreach \(\$c in @\(Microsoft\.PowerShell\.Management\\Get-ChildItem -LiteralPath \$locks -Force\)\) \{\n\t\t\tif \(Link \$c\.FullName\) \{ throw/,
+	);
+	expect(SETUP_SCRIPT.indexOf('Secure $h "O:$($owner)')).toBeGreaterThan(
+		SETUP_SCRIPT.indexOf("[void][IO.Directory]::CreateDirectory($mine, (Private ''))"),
 	);
 	// Made before the helper that relies on it is installed.
 	expect(SETUP_SCRIPT).toContain("function Install {\n\tLocks\n\tStage");

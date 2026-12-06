@@ -270,23 +270,37 @@ function Locks {
 	$pd = [IO.Path]::Combine([IO.Path]::GetPathRoot($sys), 'ProgramData')
 	if (Link $pd) { throw "$pd is a link, which chopin never follows." }
 	$locks = [IO.Path]::Combine($pd, 'agent-desktop')
-	if (Exists $locks) { if (Link $locks) { throw "$locks is a link, which chopin never follows. Have an administrator remove it." } } else { [void][IO.Directory]::CreateDirectory($locks, (Private '(A;;0x1200a9;;;BU)')) }
+	if (Exists $locks) {
+		if (Link $locks) { throw "$locks is a link, which chopin never follows. Have an administrator remove it." }
+		# Sealing it passes its inheritable access on to what is in it, so nothing in it may be a link that would carry
+		# that elsewhere.
+		foreach ($c in @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $locks -Force)) {
+			if (Link $c.FullName) { throw "$($c.FullName) is a link, which chopin never follows. Have an administrator remove it, then run the same command again." }
+		}
+	} else { [void][IO.Directory]::CreateDirectory($locks, (Private '(A;;0x1200a9;;;BU)')) }
 	Seal $locks '(A;;0x1200a9;;;BU)'
 	$mine = [IO.Path]::Combine($locks, $owner)
-	# One already there must be the owner's own folder; anything else is refused, never used or followed.
-	if ((Exists $mine) -and ((Link $mine) -or -not (Item $mine).PSIsContainer -or (Microsoft.PowerShell.Security\Get-Acl -LiteralPath $mine).GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $owner)) {
-		throw "$mine isn't the folder of the person chopin runs as: it is a link, a file, or someone else's. Have an administrator remove it, then run the same command again."
-	}
-	if (-not (Exists $mine)) { [void][IO.Directory]::CreateDirectory($mine, (Private '')) }
-	# The owner's, with the access agent-desktop gives a folder of its own, and accepts on no other: SYSTEM's, the
-	# Administrators' and theirs, inheriting nothing. One already theirs is given exactly that again, and what is in
-	# it is left as it is.
-	Privileged {
-		$h = Handle $mine 0xE0080
-		try {
-			if (((Attributes $h) -band 0x410) -ne 0x10 -or (Final $h) -ne $mine) { throw "$mine is a link, which chopin never follows." }
-			Secure $h "O:$($owner)G:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$owner)"
-		} finally { $h.Dispose() }
+	if (Exists $mine) {
+		# One already there is the person's own only as agent-desktop keeps one: a folder, no link, theirs, with
+		# access, inheriting nothing, for SYSTEM, the Administrators and them alone. Anything else is refused and left
+		# as it is: never repaired, as changing its access would reach into what is in it.
+		$acl = Microsoft.PowerShell.Security\Get-Acl -LiteralPath $mine
+		$sid = [Security.Principal.SecurityIdentifier]
+		$others = @($acl.GetAccessRules($true, $true, $sid) | Microsoft.PowerShell.Core\Where-Object { $_.AccessControlType -ne 'Allow' -or @('S-1-5-18', 'S-1-5-32-544', $owner) -notcontains $_.IdentityReference.Value })
+		if ((Link $mine) -or -not (Item $mine).PSIsContainer -or $acl.GetOwner($sid).Value -cne $owner -or -not $acl.AreAccessRulesProtected -or $others.Count) {
+			throw "$mine isn't the folder of the person chopin runs as, as agent-desktop keeps one: it is a link, a file, someone else's, or its access lets others in. Have an administrator remove it, then run the same command again."
+		}
+	} else {
+		[void][IO.Directory]::CreateDirectory($mine, (Private ''))
+		# The person's, new and empty, with the access agent-desktop gives a folder of its own: SYSTEM's, the
+		# Administrators' and theirs, inheriting nothing.
+		Privileged {
+			$h = Handle $mine 0xE0080
+			try {
+				if (((Attributes $h) -band 0x410) -ne 0x10 -or (Final $h) -ne $mine) { throw "$mine is a link, which chopin never follows." }
+				Secure $h "O:$($owner)G:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$owner)"
+			} finally { $h.Dispose() }
+		}
 	}
 	Did 'locks'
 }
