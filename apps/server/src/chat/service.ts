@@ -5569,6 +5569,16 @@ async function run(
 			!jobTurn && command === undefined,
 			adopted?.handed.sessionId,
 		);
+		// A session that opens only after the turn gave up on it is nobody's: it is ended, never left
+		// open beside the next turn's.
+		void opening.then(late => {
+			if (!giveUp.done) return;
+			if (chat.agent === late.session) chat.agent = undefined;
+			late.binding.release();
+			return late.session.destroy();
+		}, () => {}).catch(err =>
+			console.error("[chat] could not end a session that opened late:", err)
+		);
 		let { bootstrap, ...repositoryOpened } = await untilStopped(giveUp, opening);
 		opened = repositoryOpened;
 		// Given once, with the session's first prompt.
@@ -5899,10 +5909,19 @@ async function run(
 				if (chat.agent === opened?.session) chat.agent = undefined;
 				chat.owner = undefined;
 				kept = true;
-			} else if (opened && !chat.closed && !isolated) kept = retain(context, opened);
+			} else if (opened && !chat.closed && !isolated && !giveUp.done) {
+				kept = retain(context, opened);
+			}
 			if (!kept) {
-				if (!isolated && chat.retained?.session === opened?.session) await chat.retained?.release();
-				else await opened?.session.destroy();
+				let ending = !isolated && chat.retained?.session === opened?.session
+					? chat.retained?.release()
+					: opened?.session.destroy();
+				// A session the turn gave up on may not answer its end either: it is ended without waiting.
+				if (giveUp.done) {
+					void ending?.catch(err =>
+						console.error("[chat] could not end a session that stopped answering:", err)
+					);
+				} else await ending;
 			}
 		} catch (err) {
 			console.error("[chat] could not close a finished turn:", err);

@@ -261,31 +261,46 @@ test("the server stops a draft turn that hangs, saying why", async () => {
 });
 
 test(
-	"a stopped draft ends even when its session never opens or never answers, and the next one starts afresh",
+	"a stopped draft ends even when its session never opens or never answers, and the next one starts afresh on the only live session",
 	async () => {
+		/** The sessions open now, by name: one is ended when its `destroy` is called. */
+		let live = new Set<string>();
+		let session = (name: string, stream: () => Promise<unknown>, ends = true) => {
+			live.add(name);
+			return {
+				ok: true as const,
+				value: {
+					stream,
+					destroy: () => {
+						live.delete(name);
+						return ends ? Promise.resolve() : new Promise<void>(() => {});
+					},
+				} as never,
+			};
+		};
+		let late = Promise.withResolvers<void>();
 		/** Ways a session can leave a turn waiting forever, deaf to the turn's stop. */
 		let hangs: Record<string, () => Chat.Room["openPlannerSession"]> = {
-			"a session that never opens": () => () => new Promise(() => {}),
-			"a session whose reply never begins": () => async () => ({
-				ok: true,
-				value: { stream: () => new Promise(() => {}), destroy: async () => {} } as never,
-			}),
-			"a session whose reply never says anything": () => async () => ({
-				ok: true,
-				value: {
-					stream: async () => ({
-						fullStream: (async function*() {
-							await new Promise(() => {});
-							yield { type: "finish" };
-						})(),
-					}),
-					destroy: async () => {},
-				} as never,
-			}),
+			"a session that opens only after its turn gave up": () => async () => {
+				await late.promise;
+				return session("late", () => new Promise(() => {}));
+			},
+			"a session whose reply never begins": () => async () =>
+				session("hung", () => new Promise(() => {})),
+			"a session whose reply and whose end never answer": () => async () =>
+				session("hung", () => new Promise(() => {}), false),
+			"a session whose reply never says anything": () => async () =>
+				session("hung", async () => ({
+					fullStream: (async function*() {
+						await new Promise(() => {});
+						yield { type: "finish" };
+					})(),
+				})),
 		};
 		for (let [hang, open] of Object.entries(hangs)) {
+			live.clear();
 			let { context, events, prompts, releases, turnOpened } = await setup();
-			let normal = context.openPlannerSession;
+			let normal = context.openPlannerSession!;
 			context.openPlannerSession = open();
 			let told: Array<string | undefined> = [];
 			let first = await Chat.draftTasks(
@@ -304,22 +319,28 @@ test(
 			});
 			await context.chat.running;
 			expect({ hang, busy: context.chat.busy, draft: context.chat.draft, told: told.length })
-				.toEqual(
-					{
-						hang,
-						busy: false,
-						draft: undefined,
-						told: 1,
-					},
-				);
+				.toEqual({
+					hang,
+					busy: false,
+					draft: undefined,
+					told: 1,
+				});
 			expect(drafting(events)).toEqual(["running", "ended"]);
-			// The next draft is a new one on a session that answers, not the stopped one joined.
-			context.openPlannerSession = normal;
+			// A session that opens after its turn gave up on it is ended at once, not kept.
+			late.resolve();
+			await Bun.sleep(20);
+			// The next draft is a new one, on the only session open: the stopped one's was ended first.
+			let openedBeside: string[] = [];
+			context.openPlannerSession = async (...args) => {
+				openedBeside = [...live];
+				return normal(...args);
+			};
 			let started = turnOpened();
 			let next = await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
 			expect(next).toMatchObject({ ok: true, existing: false });
 			expect(next.ok && next.draft.id !== draftId).toBe(true);
 			await started;
+			expect({ hang, openedBeside }).toEqual({ hang, openedBeside: [] });
 			expect(prompts.at(-1)).toBe("@ana: Prepare.");
 			releases.at(-1)!();
 			await context.chat.running;
