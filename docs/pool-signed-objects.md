@@ -1,7 +1,7 @@
 # Pool signed objects
 
 This reference is for anyone who implements a verifier or signer of Chopin's pool signed objects, such as a pool
-machine's privileged image helper. It describes the envelope, how to sign and verify one, the purposes, key rotation
+machine's privileged image helper. It describes the envelope, how to sign and verify one, the purposes, key rotation,
 and the test vectors. It doesn't describe what each purpose's fields mean to the operation that uses them; each
 operation's own documentation does.
 
@@ -10,10 +10,12 @@ The implementation is `apps/server/src/experiments/pool-signed.ts`, and the test
 
 ## Terms
 
+This page uses the following terms:
+
 - **Signed object:** a set of fields, with a purpose and an expiry, signed with Ed25519.
 - **Envelope:** a signed object as it travels, a JSON object with four fields.
 - **Canonical JSON:** JSON with object keys sorted by their UTF-16 code units, no whitespace, and integers only.
-  Strings are written as ECMAScript's `JSON.stringify` writes them: only `"`, `\` and control characters are
+  Strings are written as ECMAScript's `JSON.stringify` writes them: only `"`, `\`, and control characters are
   escaped, so `"n"` is never written `"\u006e"`. Strings and keys are well-formed Unicode: one with a lone
   surrogate can't be signed and is refused.
 - **Key ID:** the first 16 hex digits of the SHA-256 of an Ed25519 public key's 32 raw bytes, in lowercase.
@@ -76,7 +78,7 @@ To verify an envelope against a set of trusted public keys, for one purpose, at 
 Stop at the first step that fails, and refuse the object for the reason in brackets:
 
 1. If the envelope arrives as text, check that it's at most 16 KiB in UTF-8 (`too-large`), and parse it (`malformed`).
-2. Check that it's an object with exactly `v`, `keyId`, `payload` and `signature`, that `v` is `1`, that `keyId` is
+2. Check that it's an object with exactly `v`, `keyId`, `payload`, and `signature`, that `v` is `1`, that `keyId` is
    16 lowercase hex digits, and that `payload` and `signature` are strings (`malformed`). Then check that its JSON,
    with those four fields, is at most 16 KiB in UTF-8 (`too-large`).
 3. Decode `payload` and `signature` from base64url, and check that each is the one base64url encoding of its bytes,
@@ -107,7 +109,7 @@ keeps the ones it has accepted until they expire, and limits how far ahead `expi
 
 A verifier trusts only the keys allowed to sign the purpose it checks:
 
-- **`pair`, `register-key`, `record` and `builder-lease`:** Chopin's pool signing keys.
+- **`pair`, `register-key`, `record`, and `builder-lease`:** Chopin's pool signing keys.
 - **`checkpoint` and `base`:** the one helper key registered for the machine the object must come from. Never a set
   shared with other machines, and never Chopin's keys.
 
@@ -153,8 +155,8 @@ test keys, published on purpose; never use them for anything else. It contains:
 
 - `signingKey` and `otherKey`: two Ed25519 keys, as PKCS#8 PEM, with their raw public keys and key IDs;
 - `now`: the time at which to verify;
-- `keyProof`: the domain, public key, challenge payload and detached signature for a helper key proof;
-- `valid`: objects signed with `signingKey`, each with its fields, its canonical payload and its envelope. Ed25519
+- `keyProof`: the domain, public key, challenge payload, and detached signature for a helper key proof;
+- `valid`: objects signed with `signingKey`, each with its fields, its canonical payload, and its envelope. Ed25519
   signatures are deterministic, so signing the same fields gives the same envelope byte for byte;
 - `refused`: envelopes that a verifier trusting `signingKey` alone refuses, each with the reason (`why`), the time
   to verify at, if it differs from `now`, and sometimes a `note` saying what's wrong with it. Some are signed by
@@ -171,5 +173,5 @@ way. Run it in your implementation's tests, and copy the file byte for byte when
 - `cases`: each envelope as the JSON text a verifier reads, with its verdict for the purposes `record` and `pair`.
   A verdict is a refusal reason, or the `expiresAt` and fields the verifier accepts.
 
-The cases cover every refusal reason and the limits on size, depth, encoding and expiry. A lone surrogate appears
+The cases cover every refusal reason and the limits on size, depth, encoding, and expiry. A lone surrogate appears
 only as a `\uXXXX` escape inside an envelope's text, so the file itself is well-formed Unicode.
