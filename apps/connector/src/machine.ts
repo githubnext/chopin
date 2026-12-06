@@ -915,7 +915,10 @@ async function exchanges(url: string, signal?: AbortSignal) {
 	let known = exchanging.get(url);
 	if (known !== undefined) return known;
 	try {
-		let response = await fetch(url + "/.well-known/oauth-authorization-server", { signal });
+		let response = await fetch(url + "/.well-known/oauth-authorization-server", {
+			signal,
+			redirect: "error",
+		});
 		if (response.status === 404) {
 			exchanging.set(url, false);
 			return false;
@@ -967,6 +970,8 @@ async function exchangeMcpToken(
 			actor_token: token,
 			actor_token_type: MACHINE_TOKEN_TYPE,
 		}),
+		// The machine's token is in the body, which a redirect would send on: none is followed.
+		redirect: "error",
 		signal,
 	});
 	let value = await jsonObject(response);
