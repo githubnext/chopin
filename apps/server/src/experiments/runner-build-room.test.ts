@@ -122,7 +122,8 @@ describe("a document's Planner and its builds share its pool runner", () => {
 			await env.req("POST", path, { login: "member", body: { id, brief: "Measure startup" } });
 			await env.req("POST", `${path}/${id}/run`, { login: "member", body: {} });
 			await vm.pollWork();
-			expect((await env.runtime.service.store.get(id))?.connectionId).not.toBe(POOL_CHOICE);
+			expect((await env.runtime.service.store.get(id))?.connectionId)
+				.toBe(env.runtime.connections.newest(vm.id)!.id);
 			expect(env.runtime.runnerState(vm.id)).toMatchObject({ vm: "open", planner: "idle" });
 		} finally {
 			await env.cleanup();
@@ -137,6 +138,26 @@ describe("a document's Planner and its builds share its pool runner", () => {
 			await vm.pollWork();
 			expect(env.builds.get("b1")).toEqual({ state: "queued", connectionId: POOL_CHOICE });
 			expect(env.runtime.pool.waitingForPlanner("b1")).toMatchObject({ unsaved: true });
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("a connector that stops holding them under one budget is admitted by summed sizes again, and by slots once it holds them again", async () => {
+		let env = await poolServer();
+		try {
+			let { vm } = await plannerAfterTurn(env, false, true, SHARED);
+			// It falls back (say, a launch's own share of the pool couldn't be made) and says so.
+			vm.setResources(ONE_AT_A_TIME);
+			await vm.pollWork();
+			await askBuild(env);
+			await vm.pollWork();
+			expect(env.builds.get("b1")).toEqual({ state: "queued", connectionId: POOL_CHOICE });
+			expect(env.runtime.pool.waitingForPlanner("b1")).toMatchObject({ unsaved: true });
+			// It holds them under one budget again.
+			vm.setResources(SHARED);
+			await vm.pollWork();
+			expect(env.builds.get("b1")).toMatchObject({ state: "queued", machineId: vm.id });
 		} finally {
 			await env.cleanup();
 		}
@@ -217,7 +238,8 @@ describe("a build of a document whose runner has room for its Planner or the bui
 			expect((await env.req("POST", `${path}/${id}/run`, { login: "member", body: {} })).status)
 				.toBe(200);
 			await vm.pollWork();
-			expect((await env.runtime.service.store.get(id))?.connectionId).not.toBe(POOL_CHOICE);
+			expect((await env.runtime.service.store.get(id))?.connectionId)
+				.toBe(env.runtime.connections.newest(vm.id)!.id);
 			expect(await stopped(env, vm)).toBe(
 				"pool-1 runs this document's investigation in the room its Planner had, so the Planner "
 					+ "stopped once it had saved its work. It starts again the next time it's used.",

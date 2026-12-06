@@ -469,6 +469,10 @@ function resourcesLine(report: ResourcesReport | undefined) {
 					applied.sizes ? [applied.sizes[kind].processors, applied.sizes[kind].memoryMib] : []
 				),
 				applied.builds ?? "",
+				...applied.held
+					? [applied.held.builds, applied.held.planners, applied.held.memoryMib]
+					: ["", "", ""],
+				applied.sharedBudget ?? "",
 			]
 			: [],
 	].join();
