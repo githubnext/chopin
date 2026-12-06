@@ -371,7 +371,16 @@ export async function runCredentials(
 			return certified ? EXIT.done : EXIT.blocked;
 		}
 		case "acknowledge": {
-			if (await store.acknowledge(command.attempt)) {
+			// One still waiting for Key Vault, or under way, may yet store what it got: it isn't the
+			// operator's to drop, only one whose outcome is unknown is.
+			let record = (await store.custody()).find(value => value.attempt === command.attempt);
+			if (record && !record.unknownAt) {
+				print(
+					`Not acknowledged: ${command.attempt} is still waiting for Key Vault or under way, and may yet store what it got. It can be acknowledged only once its outcome is unknown; until then, wait for Key Vault to answer, then run the census again.`,
+				);
+				return EXIT.blocked;
+			}
+			if (record && await store.acknowledge(command.attempt)) {
 				print(
 					`Acknowledged ${command.attempt}: its custody record is gone, and what it got, if anything, is lost.`,
 				);

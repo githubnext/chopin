@@ -293,14 +293,45 @@ describe("retiring a form", () => {
 });
 
 describe("an operator's acknowledgements", () => {
-	test("drops a custody record by its attempt, and exits 3 for one that isn't there", async () => {
-		let done = await run(["acknowledge", ATTEMPT], { acknowledge: async () => true });
+	test("drops a custody record whose outcome is unknown, by its attempt, and exits 3 for one that isn't there", async () => {
+		let record = {
+			attempt: ATTEMPT,
+			kind: "login-renewal" as const,
+			table: "web_sessions" as const,
+			row: "s1",
+			form: VERSION,
+			createdAt: new Date("2026-12-06T22:00:00.000Z"),
+			unknownAt: new Date("2026-12-06T22:01:00.000Z"),
+		};
+		let done = await run(["acknowledge", ATTEMPT], {
+			custody: async () => [record],
+			acknowledge: async () => true,
+		});
 		expect(done.status).toBe(EXIT.done);
 		expect(done.lines).toEqual([
 			`Acknowledged ${ATTEMPT}: its custody record is gone, and what it got, if anything, is lost.`,
 		]);
-		let none = await run(["acknowledge", ATTEMPT], { acknowledge: async () => false });
+		let none = await run(["acknowledge", ATTEMPT], { custody: async () => [] });
 		expect(none.status).toBe(EXIT.notFound);
+		expect(none.asked).toEqual(["custody()"]);
+	});
+
+	test("refuses to drop a custody record still waiting for Key Vault or under way, which may yet store what it got", async () => {
+		let live = await run(["acknowledge", ATTEMPT], {
+			custody: async () => [{
+				attempt: ATTEMPT,
+				kind: "login-renewal",
+				table: "web_sessions",
+				row: "s1",
+				form: VERSION,
+				createdAt: new Date("2026-12-06T22:00:00.000Z"),
+			}],
+		});
+		expect(live.status).toBe(EXIT.blocked);
+		expect(live.asked).toEqual(["custody()"]);
+		expect(live.lines).toEqual([
+			`Not acknowledged: ${ATTEMPT} is still waiting for Key Vault or under way, and may yet store what it got. It can be acknowledged only once its outcome is unknown; until then, wait for Key Vault to answer, then run the census again.`,
+		]);
 	});
 
 	test("drops an earlier release's claims on one sign-in", async () => {

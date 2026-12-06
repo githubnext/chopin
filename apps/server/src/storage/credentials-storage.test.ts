@@ -131,6 +131,9 @@ function procedure(name: string, open: () => Promise<StorageAdapter>) {
 				expect(retired.text).toContain(
 					"It is waiting for Key Vault or still under way: wait for Key Vault to answer, then run the census again.",
 				);
+				// Not the operator's to drop while it may yet store what it got.
+				expect((await credentials(storage, "acknowledge", attempt)).status).toBe(2);
+				expect((await credentials(storage, "census", form)).status).toBe(2);
 				expect(await storage.credentialForms.settle(attempt)).toBe(true);
 				expect((await credentials(storage, "census", form)).status).toBe(0);
 			} finally {
