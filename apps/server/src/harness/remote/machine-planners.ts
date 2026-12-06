@@ -195,7 +195,8 @@ export class MachinePlanners {
 		let issued = TOKEN.test(token)
 			? await this.#auth.storage.plannerCredentials.find(
 				digest(token),
-				new Date(await this.#storedNow()),
+				// Judged on storage's own clock in the read, where it has one.
+				this.#auth.storage.now ? undefined : new Date(this.#now()),
 			)
 			: undefined;
 		if (!issued?.requester) return undefined;

@@ -57,15 +57,17 @@ if (url) {
 				});
 				await restarted.withdraw(paired.machine.id, channelId);
 				expect(await restarted.redeem(withdrawn.token)).toBeUndefined();
-				let again = await restarted.issue(leased, channelId, userId);
-				// Past its end by storage's clock, the database's, whatever this process's clock says. The
-				// database's clock is stood in for here: it can't be moved.
+				// Handed out just over 15 minutes ago by the database's clock, so past its end by that
+				// clock, which judges it as it is read, whatever this process's clock says. Only the
+				// stamp is stood in for here: the database's clock can't be moved.
 				let databaseNow = second.now.bind(second);
-				second.now = async () => new Date(again.expiresAt + 1);
-				let behind = planners(second, () => new Date(again.expiresAt - 3_600_000));
-				expect(await behind.redeem(again.token)).toBeUndefined();
+				second.now = async () => new Date((await databaseNow()).getTime() - 15 * 60_000 - 1);
+				let ended = await restarted.issue(leased, channelId, userId);
 				second.now = databaseNow;
-				expect(await restarted.redeem(again.token)).toMatchObject({ channelId });
+				let behind = planners(second, () => new Date(Date.now() - 3_600_000));
+				expect(await behind.redeem(ended.token)).toBeUndefined();
+				let again = await restarted.issue(leased, channelId, userId);
+				expect(await behind.redeem(again.token)).toMatchObject({ channelId });
 			} finally {
 				await second.close();
 			}

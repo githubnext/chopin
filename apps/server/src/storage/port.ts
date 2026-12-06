@@ -1095,8 +1095,10 @@ export interface PlannerCredentialStore {
 	 * The credential for this digest while it has not expired at `now`. Each read here leaves out a
 	 * credential whose requester was signed out everywhere at or after it was handed out
 	 * (`SessionStore.deleteForUser`), and one without a `createdAt` once its requester ever was.
+	 * Without `now`, each of these reads judges expiry on the store's own clock as it reads: the
+	 * database's, in the same statement, so no time read earlier stands in for it.
 	 */
-	find(digest: Uint8Array, now: Date): Promise<PlannerCredential | undefined>;
+	find(digest: Uint8Array, now?: Date): Promise<PlannerCredential | undefined>;
 	/**
 	 * The credential for this digest while it has not expired at `now`, read in one step with what
 	 * it rests on: whether its machine is live with the token `tokenHash`, and its document's archive
@@ -1104,11 +1106,11 @@ export interface PlannerCredentialStore {
 	 * something that can't be taken back on facts read together. It leaves out a credential as `find`
 	 * does once its requester was signed out everywhere since it was handed out.
 	 */
-	standing(digest: Uint8Array, tokenHash: Uint8Array, now: Date): Promise<
+	standing(digest: Uint8Array, tokenHash: Uint8Array, now?: Date): Promise<
 		PlannerCredentialStanding | undefined
 	>;
 	/** One machine's credentials for one document that have not expired at `now`. */
-	forDocument(machineId: string, channelId: string, now: Date): Promise<PlannerCredential[]>;
+	forDocument(machineId: string, channelId: string, now?: Date): Promise<PlannerCredential[]>;
 	/** Every credential that has not expired at `now`, as a starting server finds them. */
 	live(now: Date): Promise<PlannerCredential[]>;
 	delete(digest: Uint8Array): Promise<boolean>;

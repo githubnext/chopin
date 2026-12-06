@@ -953,6 +953,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * storage reads alike, or this process's when storage is kept in it.
 	 */
 	let storedNow = async () => auth.storage.now ? await auth.storage.now() : auth.clock();
+	/**
+	 * The time a read of Planner credentials judges them at: none where storage has a clock of its
+	 * own, which judges them on it in the statement that reads them, so no time read earlier stands in
+	 * for it; else this process's.
+	 */
+	let storedAt = () => auth.storage.now ? undefined : auth.clock();
 	/** What mints every token a launch is handed or used for, with the App: the signer alone. */
 	let signer = options.signer ?? (options.app
 		? new AppSigner({
@@ -5221,9 +5227,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Judged on the database's clock, as it was stamped: a process whose clock is behind takes no
 		// credential past its expiry.
 		plannerCredential: async (digest: Uint8Array) => {
-			let at = await storedNow();
-			let found = await auth.storage.plannerCredentials.find(digest, at);
-			return found && { ...found, at: at.getTime() };
+			let found = await auth.storage.plannerCredentials.find(digest, storedAt());
+			// What else it is judged by, as a token's own end, it is judged by no earlier than the read.
+			return found && { ...found, at: (await storedNow()).getTime() };
 		},
 		runCredential(token: string): ReturnType<McpTokenSources["runCredential"]> {
 			try {
@@ -5273,7 +5279,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if ("run" in from) await resumeInvestigationCredential(from.run, machine.id);
 		let minted = await mintMcpToken(mcpSources, machine, from);
 		await auth.machines.seen(machine);
-		return json(await stillLive(request, minted, undefined, "planner" in from));
+		return json((await stillLive(request, minted, undefined, "planner" in from)).minted);
 	});
 	// The git proxy's process asks these, with the secret the two share; see `git-routes.ts`.
 	if (auth.config.gitProxy) {
@@ -5425,20 +5431,30 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if ("aiLaunch" in asked.subject) {
 				let { minted, userId } = await aiLaunchToken(machine, asked.subject.aiLaunch);
 				await auth.machines.seen(machine);
-				return await stillLive(asked.request, minted, userId);
+				return exchanged(await stillLive(asked.request, minted, userId));
 			}
 			let minted = await mintMcpToken(mcpSources, machine, asked.subject);
 			await auth.machines.seen(machine);
-			return await stillLive(asked.request, minted, undefined, "planner" in asked.subject);
+			return exchanged(
+				await stillLive(asked.request, minted, undefined, "planner" in asked.subject),
+			);
 		} catch (error) {
 			return { refused: exchangeRefusal(error) };
 		}
 	}
 	/**
+	 * An exchange's answer: its end on this process's clock, which `/oauth/token` answers `expires_in`
+	 * by, as much later than now as the token has left on the clock it is timed by.
+	 */
+	function exchanged(live: { minted: { token: string }; left: number }): ExchangeAnswer {
+		return { token: live.minted.token, expiresAt: auth.clock().getTime() + live.left };
+	}
+	/**
 	 * A launch token as answered: only while the machine still has the token it asked with (and,
 	 * for a model relay token, while `person`, whose word it rests on, still has Chopin's: see
 	 * `handedOut`), and the token still has time left by the clock read after that, the last wait
-	 * before it goes out. The route's own check after this finds nothing more to ask.
+	 * before it goes out; with that time left. The route's own check after this finds nothing more to
+	 * ask.
 	 */
 	async function stillLive<T extends { expiresAt: number }>(
 		request: Request,
@@ -5463,7 +5479,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				"The credential expired while its token was made; ask with a renewed one.",
 			);
 		}
-		return minted;
+		return { minted, left: minted.expiresAt - now };
 	}
 	if (auth.machines.durable) {
 		auth.oauth?.serveExchange(exchangeLaunchToken, options.ai ? ["mcp", "ai"] : ["mcp"]);
@@ -5775,7 +5791,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let live = await auth.storage.plannerCredentials.forDocument(
 			machineId,
 			documentId,
-			await storedNow(),
+			storedAt(),
 		);
 		if (new Set(live.map(value => value.requester)).size > 1) {
 			fail("unavailable", "This document's Planner is moving between people on this machine.");
@@ -6340,7 +6356,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let standing = await auth.storage.plannerCredentials.standing(
 			credentialDigest(planner),
 			machine.tokenHash,
-			await storedNow(),
+			storedAt(),
 		);
 		if (standing && !standing.machineHolds) fail("machine-revoked");
 		if (

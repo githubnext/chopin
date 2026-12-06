@@ -29,6 +29,11 @@ const STANDS = `NOT EXISTS (
 			OR planner_credentials.created_at <= everywhere.signed_out_at)
 )`;
 
+/** The time a read judges expiry at: `now`, or else the database's clock as the statement runs. */
+function judgedAt(sql: SQL, now: Date | undefined) {
+	return now ?? sql`clock_timestamp()`;
+}
+
 function credential(row: CredentialRow): PlannerCredential {
 	return {
 		digest: new Uint8Array(row.digest),
@@ -100,16 +105,17 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 				return true;
 			}));
 	}
-	find(digest: Uint8Array, now: Date) {
+	find(digest: Uint8Array, now?: Date) {
 		return this.run("read a Planner credential", async () => {
 			let [row] = await this.sql<CredentialRow[]>`
 				SELECT ${this.sql.unsafe(COLUMNS)} FROM planner_credentials
-				WHERE digest = ${digest} AND expires_at > ${now} AND ${this.sql.unsafe(STANDS)}
+				WHERE digest = ${digest} AND expires_at > ${judgedAt(this.sql, now)}
+					AND ${this.sql.unsafe(STANDS)}
 			`;
 			return row && credential(row);
 		});
 	}
-	standing(digest: Uint8Array, tokenHash: Uint8Array, now: Date) {
+	standing(digest: Uint8Array, tokenHash: Uint8Array, now?: Date) {
 		return this.run("read a Planner credential and what it rests on", async () => {
 			// One statement, so the credential, its machine's token and its document are read at one
 			// moment.
@@ -131,7 +137,8 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 					c.planner_reset_at AS "plannerResetAt"
 				FROM (
 					SELECT ${this.sql.unsafe(COLUMNS)} FROM planner_credentials
-					WHERE digest = ${digest} AND expires_at > ${now} AND ${this.sql.unsafe(STANDS)}
+					WHERE digest = ${digest} AND expires_at > ${judgedAt(this.sql, now)}
+						AND ${this.sql.unsafe(STANDS)}
 				) pc
 				LEFT JOIN channels c ON c.id = pc."channelId"
 			`;
@@ -149,12 +156,12 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 			return standing;
 		});
 	}
-	forDocument(machineId: string, channelId: string, now: Date) {
+	forDocument(machineId: string, channelId: string, now?: Date) {
 		return this.run("read a document's Planner credentials", async () => {
 			let rows = await this.sql<CredentialRow[]>`
 				SELECT ${this.sql.unsafe(COLUMNS)} FROM planner_credentials
-				WHERE machine_id = ${machineId} AND channel_id = ${channelId} AND expires_at > ${now}
-					AND ${this.sql.unsafe(STANDS)}
+				WHERE machine_id = ${machineId} AND channel_id = ${channelId}
+					AND expires_at > ${judgedAt(this.sql, now)} AND ${this.sql.unsafe(STANDS)}
 			`;
 			return rows.map(credential);
 		});

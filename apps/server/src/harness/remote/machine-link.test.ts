@@ -429,15 +429,19 @@ describe("a pool machine's Planner", () => {
 		(storage as { now?: () => Promise<Date> }).now = async () =>
 			new Date(Date.now() + database.offsetMs);
 		let member = await pair("member", "U_member");
+		// Handed out just over 15 minutes ago by the database's clock, which reads now again since.
+		database.offsetMs = -(15 * 60_000 + 1);
 		let { body } = await credential(member.token, channel.id);
+		database.offsetMs = 0;
 		let upgrade = (token: string) =>
 			upgradeRequest(server.url, { authorization: `Bearer ${token}` });
-		expect(await planners.redeem(body.token)).toMatchObject({ channelId: channel.id });
-		// The database's clock is past the credential's 15 minutes; this process's runs two hours behind.
-		database.offsetMs = 15 * 60_000 + 1;
+		// This process's clock runs two hours behind, by which the credential has time left.
 		time.offsetMs = -2 * 60 * 60_000;
 		expect(await planners.redeem(body.token)).toBeUndefined();
 		expect((await upgrade(body.token)).status).toBe(401);
+		// One handed out now still opens its link.
+		let fresh = await credential(member.token, channel.id);
+		expect(await planners.redeem(fresh.body.token)).toMatchObject({ channelId: channel.id });
 	});
 
 	it("accepts a credential in a process that starts after it was issued, with no wait for a renewal", async () => {

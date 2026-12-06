@@ -8718,8 +8718,10 @@ test("a Planner credential is judged on storage's clock at /mcp: past its expiry
 	expect(await mint()).toMatchObject({ error: "credential-invalid" });
 });
 
-test("a Planner credential's token is minted at /api/connector/mcp-token from a process whose clock runs ahead, while storage's clock holds the credential live", async () => {
-	let { documentId, request, pairRunner, storage, clock } = await setup();
+test("a Planner credential's token is minted at /api/connector/mcp-token and by token exchange from a process whose clock runs ahead, while storage's clock holds the credential live", async () => {
+	let { documentId, request, pairRunner, storage, clock, router } = await setup(undefined, {
+		oauth: true,
+	});
 	let connection = await pairRunner(documentId);
 	// Storage's clock, the database's, is real time; this process's runs twenty minutes ahead.
 	(storage as { now?: () => Promise<Date> }).now = async () => new Date();
@@ -8741,6 +8743,42 @@ test("a Planner credential's token is minted at /api/connector/mcp-token from a 
 	expect(minted.token).toStartWith("chopin_mcp2_");
 	expect(minted.expiresAt).toBeLessThanOrEqual(Date.now() + 900_000);
 	expect(minted.expiresAt).toBeGreaterThan(Date.now());
+	// The exchange answers the time the token has left on that clock, not on this process's.
+	let exchanged = await exchanging(router)({
+		resource: "https://chopin.test/mcp",
+		subject_token: credential,
+		subject_token_type: PLANNER_CREDENTIAL_TYPE,
+		actor_token: connection.machineToken,
+		actor_token_type: MACHINE_TOKEN_TYPE,
+	});
+	expect(exchanged.status).toBe(200);
+	let body = await exchanged.json();
+	expect(body.access_token).toStartWith("chopin_mcp2_");
+	expect(body.expires_in).toBeGreaterThan(890);
+	expect(body.expires_in).toBeLessThanOrEqual(900);
+});
+
+test("a Planner credential past its end on storage's clock as it is read gets no token, though storage's clock read before said it had time", async () => {
+	let { documentId, request, pairRunner, storage } = await setup();
+	let connection = await pairRunner(documentId);
+	// Storage's clock as a read before the credential's would have it, ten minutes earlier.
+	(storage as { now?: () => Promise<Date> }).now = async () => new Date(Date.now() - 600_000);
+	let credential = "chopin_p_" + "e".repeat(43);
+	await storage.plannerCredentials.put({
+		digest: credentialDigest(credential),
+		machineId: connection.machine,
+		channelId: documentId,
+		expiresAt: new Date(Date.now() - 1_000),
+		requester: "alice",
+	});
+	let answer = await request(
+		"/api/connector/mcp-token",
+		{ planner: credential },
+		undefined,
+		connection.machineToken,
+	);
+	expect(answer.status).toBe(409);
+	expect((await answer.json()).error).toBe("credential-invalid");
 });
 
 test("what Chopin reads on GitHub for a launch it reads with the App, never with a machine's grant", async () => {

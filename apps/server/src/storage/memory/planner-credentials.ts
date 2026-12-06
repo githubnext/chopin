@@ -88,14 +88,15 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 			&& found.expiresAt.getTime() > Date.now()
 			&& (found.machineTokenHash ? hex(found.machineTokenHash) === hex(tokenHash) : !rotated);
 	}
-	async find(digest: Uint8Array, now: Date) {
+	// Kept in this process, whose clock is the store's own.
+	async find(digest: Uint8Array, now = new Date()) {
 		let found = this.#credentials.get(hex(digest));
 		return found && found.expiresAt > now && this.#stands(found) ? copy(found) : undefined;
 	}
 	async standing(
 		digest: Uint8Array,
 		tokenHash: Uint8Array,
-		now: Date,
+		now = new Date(),
 	): Promise<PlannerCredentialStanding | undefined> {
 		let found = this.#credentials.get(hex(digest));
 		if (!found || found.expiresAt <= now || !this.#stands(found)) return undefined;
@@ -106,7 +107,7 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 			...(document ? { document } : {}),
 		};
 	}
-	async forDocument(machineId: string, channelId: string, now: Date) {
+	async forDocument(machineId: string, channelId: string, now = new Date()) {
 		return [...this.#credentials.values()]
 			.filter(value =>
 				value.machineId === machineId && value.channelId === channelId && value.expiresAt > now
