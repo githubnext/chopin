@@ -171,48 +171,80 @@ export class PostgresOAuthStore implements OAuthStore {
 	redeem(id: string, at: Date) {
 		return this.run("redeem an OAuth code", () =>
 			this.sql.begin(async sql => {
-				if (await this.#pending(sql, id)) return "pending" as const;
-				let rows = await sql<{ id: string }[]>`
+				// A code that can't be redeemed is said so first, so its reuse is found, hold or not.
+				let held = await this.#held(sql, id);
+				if (!held) return false;
+				let { grant } = held;
+				if (grant.generation !== 0 || grant.ended || grant.codeExpiresAt <= at) return false;
+				if (held.pending) return "pending" as const;
+				await sql`
 					UPDATE oauth_grants SET generation = 1, rotated_at = ${at}, used_at = ${at}
-					WHERE id = ${id} AND generation = 0 AND ended_at IS NULL
-						AND code_expires_at > ${at}
-					RETURNING id
+					WHERE id = ${id}
 				`;
-				return rows.length > 0;
+				return true;
 			}));
 	}
 
 	rotate(id: string, from: number, at: Date) {
 		return this.run("rotate an OAuth refresh token", () =>
 			this.sql.begin(async sql => {
-				if (await this.#pending(sql, id)) return "pending" as const;
-				let rows = await sql<{ id: string }[]>`
+				let held = await this.#held(sql, id);
+				if (!held || from < 1 || held.grant.generation !== from || held.grant.ended) return false;
+				if (held.pending) return "pending" as const;
+				await sql`
 					UPDATE oauth_grants SET generation = ${from + 1}, rotated_at = ${at},
 						used_at = GREATEST(used_at, ${at})
-					WHERE id = ${id} AND generation = ${from} AND generation > 0 AND ended_at IS NULL
-					RETURNING id
+					WHERE id = ${id}
 				`;
-				return rows.length > 0;
+				return true;
 			}));
 	}
 
+	standsAt(id: string, generation: number) {
+		return this.run(
+			"read an OAuth grant and its person's refusal",
+			() =>
+				this.sql.begin(async sql => {
+					let held = await this.#held(sql, id);
+					if (!held || held.grant.generation !== generation || held.grant.ended) return false;
+					return held.pending ? "pending" as const : true;
+				}),
+		);
+	}
+
 	/**
-	 * Whether a GitHub refusal of grant `id`'s person is pending, read holding their row: a pending
-	 * refusal recorded meanwhile (`GitHubRefusalStore.pend`, which takes that row too) waits for this
-	 * transaction, or this for it.
+	 * Grant `id` and whether a GitHub refusal of its person is pending, read as one decision: the
+	 * person's row is held first, so a pending refusal recorded meanwhile (`GitHubRefusalStore.pend`)
+	 * or a refusal recorded from one (`refusePending`, which ends the grant), both of which take that
+	 * row, waits for this transaction, or this for it; and the grant's row, for the change to it.
 	 */
-	async #pending(sql: TransactionSQL, id: string): Promise<boolean> {
+	async #held(sql: TransactionSQL, id: string) {
 		let [person] = await sql<{ id: string }[]>`
 			SELECT id FROM users
 			WHERE id = (SELECT user_id FROM oauth_grants WHERE id = ${id})
 			FOR SHARE
 		`;
-		if (!person) return false;
-		// Read after the row is held, so it sees a pending refusal recorded before this took it.
+		if (!person) return undefined;
+		// Read after the person's row is held, so they see what was recorded before this took it.
+		let [grant] = await sql<
+			{ generation: number | string; ended: boolean; codeExpiresAt: Date | string }[]
+		>`
+			SELECT generation, ended_at IS NOT NULL AS ended, code_expires_at AS "codeExpiresAt"
+			FROM oauth_grants WHERE id = ${id}
+			FOR UPDATE
+		`;
+		if (!grant) return undefined;
 		let [pending] = await sql`
 			SELECT 1 FROM github_refusals WHERE user_id = ${person.id} AND pending_since IS NOT NULL
 		`;
-		return !!pending;
+		return {
+			grant: {
+				generation: Number(grant.generation),
+				ended: grant.ended,
+				codeExpiresAt: new Date(grant.codeExpiresAt),
+			},
+			pending: !!pending,
+		};
 	}
 
 	revoke(id: string, at: Date) {

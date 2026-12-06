@@ -930,6 +930,84 @@ describe("Chopin's OAuth authorization server for /mcp", () => {
 		expect((await refresh(clientId, tokens.refresh_token)).status).toBe(200);
 	});
 
+	it("finds a code redeemed twice though a pending refusal landed between them, and ends its grant", async () => {
+		let { register, signIn, consent, authorizePath, handle, storage, clock } = setup();
+		let clientId = await register();
+		let path = authorizePath(clientId, {}, await challengeOf(VERIFIER));
+		let { cookie } = await signIn(path);
+		let fields = await consent(path, cookie);
+		let approved = await handle(
+			"/oauth/authorize",
+			form({ ...fields, decision: "approve" }, { cookie, origin: ORIGIN }),
+		);
+		let code = new URL(approved.headers.get("location")!).searchParams.get("code")!;
+		let redeem = () =>
+			handle(
+				"/oauth/token",
+				form({
+					grant_type: "authorization_code",
+					client_id: clientId,
+					code,
+					code_verifier: VERIFIER,
+					redirect_uri: "http://127.0.0.1:43123/callback",
+					resource: RESOURCE,
+				}),
+			);
+		// Both read the unused code; the first redeems it, then the refusal becomes pending.
+		let read = storage.oauth.byCode.bind(storage.oauth);
+		let bothRead = Promise.withResolvers<void>();
+		let reads = 0;
+		storage.oauth.byCode = async hash => {
+			let found = await read(hash);
+			if (++reads === 2) bothRead.resolve();
+			await bothRead.promise;
+			return found;
+		};
+		let write = storage.oauth.redeem.bind(storage.oauth);
+		let pended = Promise.withResolvers<void>();
+		let writes = 0;
+		storage.oauth.redeem = async (id, at) => {
+			if (++writes > 1) {
+				await pended.promise;
+				return write(id, at);
+			}
+			let redeemed = await write(id, at);
+			clock.advance(1);
+			await storage.githubRefusals.pend("U_alice", clock.now, "check-failed");
+			pended.resolve();
+			return redeemed;
+		};
+		let [first, second] = await Promise.all([redeem(), redeem()]);
+		expect([first.status, second.status].toSorted()).toEqual([200, 400]);
+		expect((await (first.status === 400 ? first : second).json()).error).toBe("invalid_grant");
+		expect(await storage.oauth.list("U_alice")).toEqual([]);
+	});
+
+	it("answers no lost refresh again once the person's refusal is recorded while it is read", async () => {
+		let { register, connect, refresh, storage, clock } = setup();
+		let clientId = await register();
+		let tokens = await connect(clientId);
+		expect((await refresh(clientId, tokens.refresh_token)).status).toBe(200);
+		// The client lost that answer and asks again; as its grant is read, GitHub's refusal of the
+		// person becomes pending and is then recorded, which ends the grant.
+		let read = storage.oauth.grant.bind(storage.oauth);
+		let refused = false;
+		storage.oauth.grant = async id => {
+			let found = await read(id);
+			if (!refused) {
+				refused = true;
+				clock.advance(1);
+				await storage.githubRefusals.pend("U_alice", clock.now, "check-failed");
+				expect(await storage.githubRefusals.refusePending("U_alice", clock.now, clock.now)).toBe(
+					true,
+				);
+			}
+			return found;
+		};
+		let again = await refresh(clientId, tokens.refresh_token);
+		expect([again.status, (await again.json()).error]).toEqual([400, "invalid_grant"]);
+	});
+
 	it("ends a grant whose earlier refresh token comes back past its grace, even while a refusal is pending", async () => {
 		let { register, connect, refresh, storage, clock } = setup();
 		let clientId = await register();
