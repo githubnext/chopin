@@ -4,17 +4,22 @@ import { renewedCredential } from "./planner";
 
 import type { IssuedCredential } from "./planner";
 
-/** Credentials Chopin issues in turn, `undefined` for a request it didn't answer. */
-function issuer(answers: Array<IssuedCredential | undefined>, answerAfterMs = 0) {
-	let asked = 0;
+/**
+ * Credentials Chopin issues in turn, each made as it is answered (so its end counts from then), or
+ * `undefined` for a request it didn't answer.
+ */
+function issuer(answers: Array<(() => IssuedCredential) | undefined>, answerAfterMs = 0) {
+	let asked: number[] = [];
 	return {
 		get asked() {
-			return asked;
+			return asked.length;
 		},
+		/** When each request was made (`performance.now()`). */
+		at: asked,
 		issue: async () => {
-			asked++;
+			asked.push(performance.now());
 			if (answerAfterMs) await Bun.sleep(answerAfterMs);
-			return answers.shift();
+			return answers.shift()?.();
 		},
 	};
 }
@@ -37,7 +42,7 @@ const QUICK = { renewBeforeMs: 40, retryMs: 10, floorMs: 0 };
 
 describe("a load backend's Planner credential", () => {
 	it("is renewed before the one it holds ends, by when Chopin said it ends, and the renewed one is current", async () => {
-		let chopin = issuer([endingIn("second", 60), endingIn("third", 1_000)]);
+		let chopin = issuer([() => endingIn("second", 300), () => endingIn("third", 1_000)]);
 		let credential = renewedCredential(chopin.issue, endingIn("first", 60), QUICK);
 		try {
 			expect(credential.current()).toBe("first");
@@ -50,7 +55,7 @@ describe("a load backend's Planner credential", () => {
 	});
 
 	it("keeps the one it has when a renewal isn't answered, and asks again soon, still in time", async () => {
-		let chopin = issuer([undefined, endingIn("second", 1_000)]);
+		let chopin = issuer([undefined, () => endingIn("second", 1_000)]);
 		let credential = renewedCredential(chopin.issue, endingIn("first", 200), QUICK);
 		try {
 			await until(() => chopin.asked === 1);
@@ -64,7 +69,7 @@ describe("a load backend's Planner credential", () => {
 
 	it("counts a credential that ended while its renewal, asked in time, was still being answered", async () => {
 		// Asked 10 ms in, answered 100 ms later: the first ended at 50 ms meanwhile.
-		let chopin = issuer([endingIn("second", 1_000)], 100);
+		let chopin = issuer([() => endingIn("second", 1_000)], 100);
 		let credential = renewedCredential(chopin.issue, endingIn("first", 50), QUICK);
 		try {
 			await Bun.sleep(70);
@@ -77,7 +82,7 @@ describe("a load backend's Planner credential", () => {
 	});
 
 	it("counts one that ended between a renewal that wasn't answered and one that was", async () => {
-		let chopin = issuer([undefined, endingIn("second", 1_000)]);
+		let chopin = issuer([undefined, () => endingIn("second", 1_000)]);
 		let credential = renewedCredential(chopin.issue, endingIn("first", 50), {
 			...QUICK,
 			retryMs: 60,
@@ -90,8 +95,24 @@ describe("a load backend's Planner credential", () => {
 		}
 	});
 
+	it("asks again for a renewal that wasn't answered after its retry time, not the floor kept for one just issued", async () => {
+		let chopin = issuer([undefined, () => endingIn("second", 10_000)]);
+		// Its renewal is due at once, so it waits the floor (300 ms) for the first; the retry is 20 ms.
+		let credential = renewedCredential(chopin.issue, endingIn("first", 10), {
+			renewBeforeMs: 40,
+			retryMs: 20,
+			floorMs: 300,
+		});
+		try {
+			await until(() => chopin.asked === 2);
+			expect(chopin.at[1]! - chopin.at[0]!).toBeLessThan(200);
+		} finally {
+			credential.stop();
+		}
+	});
+
 	it("asks for nothing once stopped", async () => {
-		let chopin = issuer([endingIn("second", 1_000)]);
+		let chopin = issuer([() => endingIn("second", 1_000)]);
 		let credential = renewedCredential(chopin.issue, endingIn("first", 1_000), {
 			...QUICK,
 			renewBeforeMs: 980,

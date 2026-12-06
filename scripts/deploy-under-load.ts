@@ -441,6 +441,8 @@ export async function run(options: Options): Promise<{ report: Report; passed: b
 				abandoned,
 			};
 		});
+		// Read once, so the gate and the report say the same of the credentials.
+		let credentials = planners.credentials();
 		let measures: Measures = {
 			budgetMs: BUDGET_MS,
 			graceMs: GRACE_MS,
@@ -471,7 +473,7 @@ export async function run(options: Options): Promise<{ report: Report; passed: b
 			},
 			connector: { withdrawn: planners.connector.withdrawn.length },
 			api: { calls: planners.calls.calls, failures: planners.calls.failures.length },
-			credentials: planners.credentials(),
+			credentials,
 			...(built ? { build: built } : {}),
 		};
 		let list = gates(measures);
@@ -512,7 +514,7 @@ export async function run(options: Options): Promise<{ report: Report; passed: b
 				},
 				api: { calls: planners.calls.calls, failures: planners.calls.failures.slice(0, 10) },
 				credentials: {
-					...planners.credentials(),
+					...credentials,
 					renewalCalls: planners.renewals.calls,
 					renewalFailures: planners.renewals.failures.slice(0, 10),
 				},

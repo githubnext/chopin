@@ -82,10 +82,12 @@ export function renewedCredential(
 	};
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let stopped = false;
-	// Never sooner than `floorMs`, so a clock far ahead of Chopin's doesn't ask again and again.
 	let schedule = (ms: number) => {
-		timer = setTimeout(renew, Math.max(floorMs, ms));
+		timer = setTimeout(renew, ms);
 	};
+	// The next renewal of one just issued, never sooner than `floorMs`, so a clock far ahead of
+	// Chopin's doesn't ask again and again; a renewal not answered is asked again after `retryMs`.
+	let renewHeld = () => schedule(Math.max(floorMs, held.expiresAt - renewBeforeMs - now()));
 	let renew = async () => {
 		let renewed = await issue().catch(() => undefined);
 		if (stopped) return;
@@ -94,13 +96,13 @@ export function renewedCredential(
 			held = renewed;
 			lapsed = false;
 			report.renewed++;
-			schedule(held.expiresAt - renewBeforeMs - now());
+			renewHeld();
 		} else {
 			report.retried++;
 			schedule(retryMs);
 		}
 	};
-	schedule(held.expiresAt - renewBeforeMs - now());
+	renewHeld();
 	return {
 		current() {
 			check();
