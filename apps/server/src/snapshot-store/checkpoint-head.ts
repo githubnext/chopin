@@ -71,6 +71,12 @@ export type AliasCandidate =
 	| Skipped
 	| Unavailable;
 
+/** The restored saved point a waking machine published as the chain's next generation. */
+export type RollbackCandidate =
+	| { kind: "candidate"; generation: number; snapshotId: string; manifestSha256: string }
+	| Skipped
+	| Unavailable;
+
 export type SnapshotObjectReader = (key: string, cap: number) => Promise<Response>;
 
 // Missing or oversized objects cannot supply a checkpoint. Only a failed read defers settlement.
@@ -285,6 +291,53 @@ export async function readAliasCandidate(
 	) return { kind: "skipped" };
 	return {
 		kind: "candidate",
+		snapshotId: head.snapshotId,
+		manifestSha256: manifest.manifestSha256,
+	};
+}
+
+/**
+ * The saved point `source` restored as generation `generation`, one or two after `head` (two where
+ * the store held one save Chopin never accepted): accepted only where the store's head is that
+ * generation of this chain, on the expected base, says it was restored from `source`, and holds
+ * exactly `source`'s content and signed record, read from `source`'s own manifest as Chopin accepted
+ * it.
+ */
+export async function readRollbackCandidate(
+	chain: string,
+	expected: { source: AliasSource; head: number; generation: number },
+	get: SnapshotObjectReader,
+): Promise<RollbackCandidate> {
+	let { source, head: recorded, generation } = expected;
+	if (
+		(generation !== recorded + 1 && generation !== recorded + 2) || !source.snapshotId
+		|| !source.manifestSha256
+	) return { kind: "skipped" };
+	let sourceManifest = await readManifest(source.snapshotId, get, source.manifestSha256);
+	if (sourceManifest === "unreachable") return { kind: "unreachable" };
+	if (
+		typeof sourceManifest === "string"
+		|| !matches(sourceManifest, chain, source.snapshotId, source.generation, source)
+		|| checkpointFingerprint(sourceManifest.data.attestation) !== source.attestationFingerprint
+	) return { kind: "skipped" };
+	let content = contentHash(sourceManifest.raw);
+	if (!content) return { kind: "skipped" };
+	let head = await readHead(chain, get);
+	if (head === "unreachable") return { kind: "unreachable" };
+	if (typeof head === "string" || head.generation !== generation) return { kind: "skipped" };
+	let manifest = await readManifest(head.snapshotId, get, head.manifestSha256);
+	if (manifest === "unreachable") return { kind: "unreachable" };
+	if (
+		typeof manifest === "string"
+		|| !matches(manifest, chain, head.snapshotId, generation, source)
+		|| manifest.data.rolledBackFromGeneration !== source.generation
+		|| manifest.data.forkedFrom !== undefined
+		|| checkpointFingerprint(manifest.data.attestation) !== source.attestationFingerprint
+		|| contentHash(manifest.raw) !== content
+	) return { kind: "skipped" };
+	return {
+		kind: "candidate",
+		generation,
 		snapshotId: head.snapshotId,
 		manifestSha256: manifest.manifestSha256,
 	};

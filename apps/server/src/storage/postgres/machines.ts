@@ -33,6 +33,7 @@ import type {
 	SnapshotAccess,
 	SnapshotBase,
 	SnapshotChange,
+	SnapshotGeneration,
 	SnapshotState,
 	SnapshotUsage,
 	SnapshotView,
@@ -1348,6 +1349,7 @@ export class PostgresMachineStore implements MachineStore {
 				let signers = new Set([
 					access?.baseSignerId,
 					state?.chain === chain ? state.head?.signerMachineId : undefined,
+					state?.chain === chain ? state.rollback?.record.signerMachineId : undefined,
 				]);
 				for (let originId of signers) {
 					if (!originId) continue;
@@ -1642,6 +1644,43 @@ export class PostgresMachineStore implements MachineStore {
 				bytes: Number(row.bytes),
 				measuredAt: new Date(row.measuredAt),
 			}));
+		});
+	}
+	snapshotGenerations(document: string) {
+		return this.run("read a document's saved generations", async () => {
+			let [channel] = await this.sql<{ chain: string }[]>`
+				SELECT 'planner-' || COALESCE(floor(EXTRACT(EPOCH FROM planner_reset_at) * 1000)::bigint, 0)
+					AS chain
+				FROM channels WHERE id = ${document}
+			`;
+			if (!channel) return undefined;
+			let rows = await this.sql<
+				Array<
+					Omit<SnapshotGeneration, "generation" | "recordedAt" | "aliasedFrom"> & {
+						generation: string;
+						recordedAt: Date | string;
+						aliasedFrom: string | null;
+					}
+				>
+			>`
+				SELECT generation::text AS generation, base_id AS "baseId", digest, turn_id AS turn,
+					signer_key_id AS "signerKeyId", signer_machine_id AS "signerMachineId",
+					recorded_at AS "recordedAt", attestation_fingerprint AS "attestationFingerprint",
+					snapshot_id AS "snapshotId", manifest_sha256 AS "manifestSha256",
+					aliased_from::text AS "aliasedFrom"
+				FROM snapshot_generations
+				WHERE document = ${document} AND chain = ${channel.chain}
+				ORDER BY generation
+			`;
+			return {
+				chain: channel.chain,
+				generations: rows.map(({ generation, recordedAt, aliasedFrom, ...row }) => ({
+					...row,
+					generation: Number(generation),
+					recordedAt: new Date(recordedAt).getTime(),
+					...(aliasedFrom === null ? {} : { aliasedFrom: Number(aliasedFrom) }),
+				})),
+			};
 		});
 	}
 	revokeSnapshotSigner(lease: Lease, id: string, now: Date) {

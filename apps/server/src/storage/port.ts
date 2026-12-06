@@ -134,6 +134,7 @@ import type {
 	SnapshotAccess,
 	SnapshotBase,
 	SnapshotChange,
+	SnapshotGeneration,
 	SnapshotUsage,
 	SnapshotView,
 	StagedChatAttachments,
@@ -1008,6 +1009,13 @@ export interface MachineStore {
 	recordSnapshotUsage(lease: Lease, epoch: number, usage: SnapshotUsage): Promise<void>;
 	/** What each document's prefix held at its last collection, the largest first. */
 	snapshotUsage(): Promise<SnapshotUsage[]>;
+	/**
+	 * The generations a document's current chain recorded, oldest first, and that chain; none for a
+	 * document that doesn't exist.
+	 */
+	snapshotGenerations(
+		document: string,
+	): Promise<{ chain: string; generations: SnapshotGeneration[] } | undefined>;
 }
 
 /** What operators keep for the pool: pairing keys, status tokens and per-person caps. */
