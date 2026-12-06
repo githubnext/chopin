@@ -160,6 +160,24 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 		expect(asked.filter(item => item.op === "stop-vm")).toHaveLength(1);
 	});
 
+	test(
+		"a start whose cleanup can't be confirmed hands the caller that cleanup, to try again",
+		async () => {
+			let busy = { ok: false, op: "stop-vm", code: "busy" };
+			let { path, asked } = helper(["lost"], [busy, busy, busy]);
+			let error = await startVm(path, request, new AbortController().signal).catch(e => e);
+			expect(error).toBeInstanceOf(VmRefused);
+			expect((error as VmRefused).code).toBe("cleanup-unconfirmed");
+			expect(asked.filter(item => item.op === "stop-vm")).toHaveLength(3);
+			// The caller tries again, as before giving the machine's disk back; now the helper confirms it.
+			await (error as VmRefused).cleanup!(new AbortController().signal);
+			expect(asked.filter(item => item.op === "stop-vm")).toEqual(
+				Array(4).fill({ op: "stop-vm", imageId: "planner-1", launchId: "launch-1" }),
+			);
+		},
+		15_000,
+	);
+
 	test("a start whose answer was lost takes down the machine it may have started, and only it", async () => {
 		let { path, asked } = helper(["lost"]);
 		let error = await startVm(path, request, new AbortController().signal).catch(e => e);
