@@ -8,7 +8,7 @@ Four roles participate in a build lifecycle:
 
 - **Planner:** Reads the document and drafts or updates the task dependency graph (`read_implementation_graph` and `edit_implementation_graph`).
 - **Writer (or write-authorized MCP caller):** Clicking **Build plan** (or calling MCP `build_plan` or `orchestrate build`) approves the task graph and queues the build on the hosted runner pool.
-- **Pool runner (`chopin` CLI):** Clones the exact base commit inside an isolated [Linux MXC sandbox](sessions/linux.md) or [Windows isolation session](sessions/windows.md), runs the coding agent over Agent Client Protocol (ACP), claims the task graph, and exposes run-scoped MCP tools pinned to that document and run.
+- **Pool runner (`chopin` CLI):** Fetches the repository on the host using a 1-hour GitHub App token bound to the run's recorded machine (`alone: true`), clones the exact base commit into an isolated [Linux MXC sandbox](sessions/linux.md) or [Windows isolation session](sessions/windows.md), runs the coding agent over Agent Client Protocol (ACP), claims the task graph, and exposes run-scoped MCP tools pinned to that document and run.
 - **External coding agent (`/mcp`):** Any write-authorized agent can read an approved task graph over `/mcp` and drive the lifecycle directly.
 
 ## Drafting tasks and starting a build
@@ -53,7 +53,7 @@ Build duration, Planner handoffs, and boundaries follow these rules:
 
 - **No fixed time limit:** Builds run until finished, stopped, failed, or unreachable past `CHOPIN_BUILD_RESUME_MS` (default 10 minutes; configurable from 1 second to 60 minutes). Pool runners renew GitHub App tokens, MCP tokens, and AI launches automatically, surviving brief server restarts (`503` triggers retries).
 - **Failure handoff to the Planner:** When a build ends blocked, failed, unfinished, or returned for changes (or a rebuild fails), Chopin posts a one-line summary in Chat. Chopin asks the Planner to explain the result and recommend next steps without starting a new build. If the Planner is asleep, Chopin waits until it attaches after another request. This handoff doesn't start a runner. Manual stops and successes trigger no handoff.
-- **Where a build works:** the agent's repository is its own clone in the run's sandbox, and it adds extra worktrees in a folder beside it. The build's prompt names both paths, and `CHOPIN_RUN_WORKTREES` holds the worktrees folder, so tools and hooks can find it without parsing the prompt.
+- **Where a build works:** The agent's repository is its own clone in the run's sandbox, and it adds extra worktrees in a folder beside it. The build's prompt names both paths, and `CHOPIN_RUN_WORKTREES` holds the worktrees folder, so tools and hooks can find it without parsing the prompt.
 - **Known limits:** Only ACP-compatible agents are supported, the agent schedules ready tasks from the graph, reported PRs always wait for human review, and mid-build blockers don't auto-resume.
 
 ## Draft or ready to build
@@ -90,7 +90,7 @@ The following table lists the MCP task lifecycle tools:
 | `report_verification`         | Submits whole-graph verification evidence; failures reopen named tasks.                                                                                            |
 | `request_revision`            | Unlocks the document so the plan can be revised.                                                                                                                   |
 
-Every call after `start_implementation` requires a unique `idempotencyKey` and the permanent document UUID. Queuing or starting a build locks the document against planning edits, Planner writes, and Decision changes until the build ends. External `/mcp` callers authenticate with a GitHub bearer token (read access to inspect, write access to claim or report).
+Every call after `start_implementation` requires a unique `idempotencyKey` and the permanent document UUID. Queuing or starting a build locks the document against planning edits, Planner writes, and Decision changes until the build ends. External `/mcp` callers sign in with OAuth (`documents:read` and repository read access to inspect; `work:start` and repository write access to start builds, claim a graph, or report lifecycle updates); a GitHub bearer token remains accepted as a deprecated fallback unless `MCP_GITHUB_BEARER=deny` is set (see [Connect a coding agent over MCP](local-agent-mcp.md)).
 
 ## When a model provider asks to wait
 
