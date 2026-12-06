@@ -1,5 +1,13 @@
 import { expect, test } from "bun:test";
-import { Connections, POOL_LOGIN, POOL_MACHINE_CONNECTIONS, POOL_OWNER } from "./connections";
+import {
+	Connections,
+	ConnectLater,
+	POOL_LOGIN,
+	POOL_MACHINE_CONNECTIONS,
+	POOL_MACHINE_OPENS,
+	POOL_OPEN_WINDOW_MS,
+	POOL_OWNER,
+} from "./connections";
 
 /** A connection of Alice's machine whose connector runs `builds` builds at once. */
 function shared(connections: Connections, builds: number) {
@@ -75,14 +83,20 @@ test("a machine that runs fewer builds at once gives back the latest slot not cl
 
 /** Opens a connection of a pool machine, or says why Chopin refused it. */
 function poolConnect(connections: Connections, machineId: string) {
+	return poolRefusal(connections, machineId)?.code ?? connections.all().at(-1)!;
+}
+
+/** Opens a connection of a pool machine: the refusal, if Chopin refused it, else nothing. */
+function poolRefusal(connections: Connections, machineId: string) {
 	try {
-		return connections.open(
+		connections.open(
 			{ id: machineId, owner: POOL_OWNER, login: POOL_LOGIN, autoRun: false },
 			machineId,
 			[],
-		).connection;
+		);
 	} catch (error) {
-		return (error as { code?: string }).code;
+		if (!(error instanceof ConnectLater)) throw error;
+		return { code: error.code, status: error.status, retryAfter: error.retryAfter };
 	}
 }
 
@@ -138,4 +152,58 @@ test("a person's machines keep their own limit together, which the pool's connec
 	// Another person, and the pool, are untouched by Alice's limit.
 	expect(personConnect(connections, "bob-0", "bob")).toMatchObject({ owner: "bob" });
 	expect(poolConnect(connections, "pool-50")).toMatchObject({ machineId: "pool-50" });
+});
+
+test("a pool machine refused for its live connections is told to try again as its oldest one expires", () => {
+	let now = 0;
+	let connections = new Connections(() => now);
+	for (let index = 0; index < POOL_MACHINE_CONNECTIONS; index++) {
+		poolConnect(connections, "pool-0");
+		now += 10_000;
+	}
+	// Its oldest connection, opened at 0, expires at 90 s; it is now 40 s.
+	expect(poolRefusal(connections, "pool-0")).toEqual({
+		code: "connection-limit",
+		status: 429,
+		retryAfter: 50,
+	});
+});
+
+test("a pool machine that opens connections in a loop is slowed, and a refused open doesn't count", () => {
+	let now = 0;
+	let connections = new Connections(() => now);
+	for (let index = 0; index < POOL_MACHINE_OPENS; index++) {
+		expect(poolRefusal(connections, "pool-0"), `open ${index}`).toBeUndefined();
+		// Each one ends at once, as a connector that crashes and starts again leaves it.
+		void connections.revoke(connections.all().at(-1)!.id);
+		now += 5_000;
+	}
+	// Six opens at 0, 5, … 25 s: the next may come once the first leaves the window, at 60 s.
+	expect(poolRefusal(connections, "pool-0")).toEqual({
+		code: "connection-rate-limited",
+		status: 429,
+		retryAfter: 30,
+	});
+	// Refusals don't add to the wait.
+	now = POOL_OPEN_WINDOW_MS - 1_000;
+	expect(poolRefusal(connections, "pool-0")).toMatchObject({ retryAfter: 1 });
+	now = POOL_OPEN_WINDOW_MS;
+	expect(poolRefusal(connections, "pool-0")).toBeUndefined();
+	// Another pool machine was never slowed.
+	expect(poolRefusal(connections, "pool-1")).toBeUndefined();
+});
+
+test("a server's pool takes no more live connections than it is set to, and people's machines aren't counted", () => {
+	let connections = new Connections(() => 0, undefined, 3);
+	for (let index = 0; index < 3; index++) {
+		expect(poolRefusal(connections, `pool-${index}`), `pool-${index}`).toBeUndefined();
+	}
+	expect(poolRefusal(connections, "pool-3")).toEqual({
+		code: "pool-connections-full",
+		status: 503,
+		retryAfter: 30,
+	});
+	expect(personConnect(connections, "alice-0")).toMatchObject({ owner: "alice" });
+	void connections.revoke(connections.all()[0]!.id);
+	expect(poolRefusal(connections, "pool-3")).toBeUndefined();
 });

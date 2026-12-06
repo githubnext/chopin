@@ -7,7 +7,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ConnectorStopped, failureCause, failureKind, serveWork } from "./connection";
-import { PAIR_AGAIN } from "./machine";
+import { PAIR_AGAIN, register } from "./machine";
 import { ConnectorError, refusalCode, remote, reportOnRequests } from "./mcp";
 import { delay } from "./reconnect";
 import { createOutput } from "./output";
@@ -1566,3 +1566,52 @@ test("a connection whose first call after registering fails each time climbs the
 	expect(waits).toEqual([999, 1_999, 3_999, 7_999, 15_999]);
 	expect(registrations).toBe(5);
 });
+
+test.each(
+	[
+		["whole seconds", "30", 30_000],
+		["past the longest wait", "3600", 600_000],
+		["unreadable", "soon", 500],
+	] as const,
+)(
+	"a pool machine told to connect later waits as Chopin says, and keeps going (Retry-After %s)",
+	async (_label, retryAfter, wait) => {
+		let asked = 0;
+		let server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch() {
+				asked++;
+				return Response.json({
+					error: "connection-limit",
+					message: "This pool machine already has 4 live connections.",
+				}, { status: 429, headers: { "retry-after": retryAfter } });
+			},
+		});
+		servers.push(server);
+		let abort = new AbortController();
+		let waits: number[] = [];
+		let { output } = terminal();
+		await serveWork({
+			connect: async signal => {
+				await register(
+					`http://127.0.0.1:${server.port}`,
+					"token",
+					{ label: "pool", checkouts: [] },
+					signal,
+				);
+				throw new Error("unreachable");
+			},
+			signal: abort.signal,
+			output,
+			random: () => 0.5,
+			sleep: async ms => {
+				waits.push(ms);
+				abort.abort();
+			},
+			run: async () => {},
+		});
+		expect(asked).toBe(1);
+		expect(waits).toEqual([wait]);
+	},
+);

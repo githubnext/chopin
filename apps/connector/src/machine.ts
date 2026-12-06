@@ -632,7 +632,22 @@ function chopinRefusal(response: Response, value: Record<string, unknown>) {
 	let words = Object.hasOwn(MESSAGES, code)
 		? MESSAGES[code]!
 		: said ?? `Chopin refused the request (${shownText(code) || `http-${response.status}`}).`;
-	return new ConnectorError(code, words, response.status, said);
+	return new ConnectorError(
+		code,
+		words,
+		response.status,
+		said,
+		retryAfterMs(response.headers.get("retry-after")),
+	);
+}
+
+/**
+ * How long a refusal's `Retry-After` says to wait, in milliseconds: whole seconds, or an HTTP date
+ * as Chopin's proxies may write it; none for anything else.
+ */
+export function retryAfterMs(value: string | null) {
+	let wait = imageRetryAfter(value);
+	return value === null || !Number.isFinite(wait) ? undefined : wait;
 }
 
 /**

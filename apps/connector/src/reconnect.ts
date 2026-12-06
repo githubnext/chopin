@@ -55,6 +55,8 @@ export const CONNECT_TIMEOUT_MS = 15_000;
 
 /** A connection up this long has recovered; its next failure starts the backoff over. */
 export const HEALTHY_MS = 60_000;
+/** The longest a connector waits on Chopin's `Retry-After` before connecting again. */
+export const RETRY_AFTER_MOST_MS = 10 * 60_000;
 
 /** Wait `ms`, or less when `signal` aborts first. */
 export function delay(ms: number, signal: AbortSignal) {

@@ -26,6 +26,7 @@ export function configured(overrides: Record<string, string | undefined> = {}) {
 		RESEARCH_EVIDENCE_TIMEOUT_MS: undefined,
 		CHOPIN_BUILD_RESUME_MS: undefined,
 		POOL_RUNNER_RELEASE_MINUTES: undefined,
+		POOL_CONNECTIONS_MAX: undefined,
 		MAX_STORED_IMAGE_BYTES: undefined,
 		CONVERSATION_PLAN: undefined,
 		CONVERSATION_INITIATIVE_MODEL: undefined,

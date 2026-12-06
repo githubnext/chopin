@@ -3701,6 +3701,24 @@ test("a pool machine is told its size's limits as it connects, the same whatever
 	expect(e8.resources).toEqual(d8.resources);
 });
 
+test("a pool machine past its own connections is told when to connect again, never refused for good", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let { token } = await context.auth.machines.pairPool("pool-linux-1");
+	let connect = () =>
+		context.request(
+			"/api/connector/connections",
+			{ label: "pool-linux-1", checkouts: [] },
+			undefined,
+			token,
+			POOL_LINUX,
+		);
+	for (let index = 0; index < 4; index++) expect((await connect()).status, `${index}`).toBe(200);
+	let refused = await connect();
+	expect(refused.status).toBe(429);
+	expect(Number(refused.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+	expect(await refused.json()).toMatchObject({ error: "connection-limit" });
+});
+
 test("only an operator mints a pool scaler token, which reads demand and drains, undrains and retires pool machines until revoked", async () => {
 	let context = await setup(undefined, { operators: ["alice"] });
 	let { machine } = await context.auth.machines.pairPool("pool-linux-1");

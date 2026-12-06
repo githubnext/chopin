@@ -29,6 +29,7 @@ The server reads these pool settings from its environment:
 | `POOL_PLANNERS_PER_USER`             | unset      | Optional max concurrent Planners per person (1–100).                                                                   |
 | `POOL_RUNS_PER_USER`                 | unset      | Optional max concurrent builds and investigations per person (1–100).                                                  |
 | `POOL_RUNNER_RELEASE_MINUTES`        | `30`       | Minutes a runner stays idle with its Planner saved before it is released (5–120).                                      |
+| `POOL_CONNECTIONS_MAX`               | `4096`     | Most live pool connections one server process takes at once (32–100,000). Each pool VM holds at most 4.                |
 | `CHOPIN_POOL_ATTESTATION_TENANT`     | unset      | Microsoft Entra tenant ID for Azure VM managed-identity pairing (set with the next four, or none).                     |
 | `CHOPIN_POOL_ATTESTATION_AUDIENCE`   | unset      | Token audience requested from the Azure Instance Metadata Service (IMDS), for example `https://management.azure.com/`. |
 | `CHOPIN_POOL_ATTESTATION_RESOURCES`  | unset      | Comma-separated allowed Azure resource group or Flexible Virtual Machine Scale Sets (VMSS) IDs.                        |
@@ -194,6 +195,7 @@ Boot registration follows these rules:
 
 - `--install-service` checks that the agent answers within 30 seconds, pairs the VM, connects once asking for no work (so no runner is leased to a run that would leave with it), and installs and starts the background service (delegated `systemd` user service on Linux; Task Scheduler sign-in task on Windows), which takes the work.
 - A revoked or retired pool VM stops its service and never re-pairs itself.
+- A pool VM holds at most 4 live connections to Chopin and opens at most 6 in any minute. Past either limit, or when the server already holds `POOL_CONNECTIONS_MAX` pool connections, Chopin answers `429` or `503` with `Retry-After`. `chopin` then waits that long, at most 10 minutes, and connects again without exiting.
 
 If the server enables snapshot pairing for Linux, provision the VM's resource ID and helper socket at boot. See [Pair a Linux pool VM on first boot](pool-image-pairing.md#pair-a-linux-pool-vm-on-first-boot) for flags, environment variables, and retry behavior.
 
