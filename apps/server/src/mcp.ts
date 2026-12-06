@@ -21,7 +21,7 @@ import { prepareUpdate } from "./mcp/update";
 import { MAX_IMAGE_DATA_LENGTH, MAX_IMAGE_REQUEST_BYTES, prepareImage } from "./mcp/image";
 import { IMAGE_TYPES } from "./images/format";
 import { isLifecycleTool, LIFECYCLE_TOOLS, lifecycleCall } from "./mcp/lifecycle";
-import { toolScopes } from "./oauth/scopes";
+import { READ, toolScopes } from "./oauth/scopes";
 import { isPullRequestTool, PULL_REQUEST_TOOLS, pullRequestCall } from "./mcp/pull-requests";
 import { normalizedTitle } from "./channels/title";
 import { documentText, NOTE_BYTES, READING_IN_PARTS, ReadRangeError } from "./document-reading";
@@ -371,8 +371,9 @@ export type McpOptions<Caller> = {
 	 */
 	refuse?: (request: Request) => Response;
 	/**
-	 * Whether `caller` acts for nobody whose AI accounts could pay (a Planner's call made in no live
-	 * turn): it may read and edit, and is refused every tool that starts a model or a build.
+	 * Whether `caller` acts for nobody who could be credited with a change or pay for work (a
+	 * Planner's call made in no live turn): it may only read, and make a client's own writes
+	 * (`CLIENT_WRITES`), and is refused every other tool.
 	 */
 	unpaid?: (caller: Caller) => boolean;
 	/**
@@ -1675,13 +1676,14 @@ function acceptsEvents(request: Request): boolean {
 }
 
 /**
- * What a Planner's call made outside any live turn of its session is told, for a tool that starts a
- * model or a build: they run on the accounts of the person whose turn asks for them.
+ * What a Planner's call made outside any live turn of its session is told, for a tool that writes or
+ * starts work: each change is credited to, and each build, Planner turn and answer runs on the AI
+ * accounts of, the person whose turn asks for it.
  */
 export const TURN_REQUIRED =
-	"This call wasn't made in a Planner turn Chopin can name a person for, "
-	+ "so it starts nothing: builds, Planner turns and answers run on the AI accounts of the person "
-	+ "whose turn asks for them. Make it from within a turn.";
+	"This call wasn't made in a Planner turn Chopin can name a person for, so it can only read: "
+	+ "Chopin credits each change to the person whose turn makes it, and runs builds, Planner turns "
+	+ "and answers on their AI accounts. Make it from within a turn.";
 
 /**
  * What an MCP call is answered when it reached a server standing by to take over that couldn't
@@ -1699,11 +1701,27 @@ export const RESTARTING = JSON.stringify({
 	},
 });
 
-/** Whether a tool call starts a model or a build, on somebody's AI accounts. */
-function startsWork(tool: { name: string; arguments: Record<string, unknown> }): boolean {
-	if (["build_plan", "invoke_planner", "answer_decision"].includes(tool.name)) return true;
-	return tool.name === "orchestrate"
-		&& ["build", "instruct", "answer"].includes(String(tool.arguments.operation));
+/** The `orchestrate` operations that change nothing. */
+const ORCHESTRATE_READS = ["list", "read", "decisions"];
+
+/**
+ * The writes a Planner's client makes itself in a turn, not through its model's tool calls: a picture
+ * it uploads, and the commit it pushed a plan's files on. A client may not send the turn's launch with
+ * them yet, so a call made as nobody still makes them; an uploaded picture is its requester's.
+ */
+const CLIENT_WRITES = ["upload_image", "record_plan_source"];
+
+/**
+ * Whether a tool call only reads: what its token needs is `documents:read` alone (`toolScopes`), or
+ * it is one of `orchestrate`'s reading operations.
+ */
+function onlyReads(tool: { name: string; arguments: Record<string, unknown> }): boolean {
+	if (CLIENT_WRITES.includes(tool.name)) return true;
+	if (tool.name === "orchestrate") {
+		return ORCHESTRATE_READS.includes(String(tool.arguments.operation));
+	}
+	let needed = toolScopes(tool.name, isLifecycleTool);
+	return needed.length === 1 && needed[0] === READ;
 }
 
 function serviceInstructions(tools: Tool[]): string | undefined {
@@ -1878,8 +1896,9 @@ export function handler<Caller>(
 				if (!tool) {
 					return fail(-32602, "invalid tool arguments");
 				}
-				// A Planner's call made in no live turn is made as nobody: whose account would pay?
-				if (options.unpaid?.(caller) && startsWork(tool)) {
+				// A Planner's call made in no live turn is made as nobody: it reads, since nobody could be
+				// credited with a change or pay for work, and makes only a client's own writes.
+				if (options.unpaid?.(caller) && !onlyReads(tool)) {
 					return respond(text({ code: "turn-required", message: TURN_REQUIRED }, true));
 				}
 				if (tool.name === "list_documents") {
