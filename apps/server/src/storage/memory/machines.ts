@@ -67,6 +67,8 @@ export class MemoryMachineStore implements MachineStore {
 		private revoked: () => void,
 		/** Whether the pool scaler token with this digest is live now. */
 		private scalerLive: (digest: Uint8Array) => boolean = () => false,
+		/** GitHub's refusal of a person, as `GitHubRefusalStore.refusal` reads it, read at once. */
+		private refusal: (userId: string) => { refusedAt?: Date; lastRefusedAt?: Date } = () => ({}),
 	) {}
 	async create(
 		input: CreateMachine,
@@ -262,6 +264,10 @@ export class MemoryMachineStore implements MachineStore {
 	async get(id: string) {
 		let found = this.#machines.get(id);
 		return found && copy(found);
+	}
+	async getWithRefusal(id: string, userId: string) {
+		let found = this.#machines.get(id);
+		return found ? { machine: copy(found), ...this.refusal(userId) } : {};
 	}
 	async byToken(tokenHash: Uint8Array) {
 		let id = this.#tokens.get(hex(tokenHash));

@@ -75,11 +75,16 @@ export type LaunchGitHub = {
 	 */
 	people?: { mark(userId: string): number; endedSince(userId: string, mark: number): boolean };
 	/**
-	 * Whether GitHub's refusal of a person's authorization of Chopin stands, or GitHub refused it at
-	 * or after `since` (ms), even if they signed in again since: as storage has it, wherever it was
-	 * heard.
+	 * The machine as storage has it now, and whether GitHub's refusal of a person's authorization of
+	 * Chopin stands or came at or after `since` (ms), even if they signed in again since: read
+	 * together in one step, as both were at one moment, wherever the refusal was heard. Throws
+	 * `machine-revoked` for a machine revoked or gone. Without it, the machine alone is read.
 	 */
-	refusedSince?: (userId: string, since: number) => Promise<boolean>;
+	lastRead?: (
+		machineId: string,
+		userId: string,
+		since: number,
+	) => Promise<{ machine: StoredMachine; refused: boolean }>;
 	/** The time now, in ms, on the clock refusals and ends are recorded by. */
 	now?: () => number;
 	/**
@@ -366,12 +371,9 @@ export async function launchGitHubToken(
 		// A machine whose token was replaced while its token was minted gets none: the token it asked
 		// with is gone. It is read before and after the run's or Planner's placement, and must be the
 		// one asked with both times, so it was all through that read: a replaced token never comes back.
-		let tokenHeld = async () => {
-			if (!sameToken(await deps.machines.current(machine.id), machine.tokenHash)) {
-				throw new MachineError("machine-revoked");
-			}
-		};
-		await tokenHeld();
+		if (!sameToken(await deps.machines.current(machine.id), machine.tokenHash)) {
+			throw new MachineError("machine-revoked");
+		}
 		// A run that ended, or was taken back from this machine, while its token was minted gets none;
 		// nor does a Planner Chopin withdrew from the machine meanwhile, or placed there for another.
 		if (run && (await deps.run(request.run!, request.document))?.machineId !== machine.id) {
@@ -386,17 +388,15 @@ export async function launchGitHubToken(
 		if (deps.admitted) {
 			refuseUnadmitted(await deps.admitted(starter), login, `a token for ${repository}`);
 		}
-		// Nor does one for a person GitHub refused since their admission was checked, wherever Chopin
-		// heard it, though they signed in again since: asked on both sides of the last read of the
-		// machine's token, so a refusal stored while that read runs is seen too.
-		let refusedSince = async () => {
-			if (deps.refusedSince && await deps.refusedSince(starterId, vouchedAt)) {
-				refuseUnadmitted("refused", login, `a token for ${repository}`);
-			}
-		};
-		await refusedSince();
-		await tokenHeld();
-		await refusedSince();
+		// The last read takes the machine's token and GitHub's refusal of the person together, as they
+		// were at one moment: the token must still be the one asked with, and GitHub must not have
+		// refused the person since their admission was checked, wherever Chopin heard it, though they
+		// signed in again since.
+		let last = deps.lastRead
+			? await deps.lastRead(machine.id, starterId, vouchedAt)
+			: { machine: await deps.machines.current(machine.id), refused: false };
+		if (!sameToken(last.machine, machine.tokenHash)) throw new MachineError("machine-revoked");
+		if (last.refused) refuseUnadmitted("refused", login, `a token for ${repository}`);
 		// Last, with nothing awaited from here until the token goes out: an end this process heard
 		// meanwhile, of the run, of the Planner on this machine, of the machine or its token, or of its
 		// person, took the token from those kept or marked the run ended, and the token goes out to no

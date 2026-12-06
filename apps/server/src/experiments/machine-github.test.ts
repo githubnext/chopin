@@ -915,8 +915,10 @@ describe("an App installation token for a launch on a machine", () => {
 					...value,
 					admitted: async () => "admitted" as const,
 					people: { mark: () => ends, endedSince: (_userId, mark) => ends !== mark },
-					refusedSince: async (_userId, since) =>
-						refusal.standing || (refusal.at !== undefined && refusal.at >= since),
+					lastRead: async (_machineId, _userId, since) => ({
+						machine: MACHINE,
+						refused: refusal.standing || (refusal.at !== undefined && refusal.at >= since),
+					}),
 					// GitHub refuses alice's authorization while the token is minted: heard by this process,
 					// or stored by another, which may have heard her sign in again since.
 					signer: {
@@ -936,32 +938,35 @@ describe("an App installation token for a launch on a machine", () => {
 		}
 	});
 
-	it("goes to no one, and is revoked at once, when GitHub's refusal of its person is stored during the last read of the machine's token", async () => {
-		let github = app();
-		let { value } = deps(github, { run: { kind: "build", starter: "alice" } });
-		let refusedAt: number | undefined;
-		let reads = 0;
-		let revoked: string[] = [];
-		let error = await refused(launchGitHubToken(
-			{
-				...value,
-				admitted: async () => "admitted" as const,
-				refusedSince: async (_userId, since) => refusedAt !== undefined && refusedAt >= since,
-				// Another server stores the refusal as the machine's token is read the last time, and
-				// hears the person sign in again at once: only the time it came is left to see.
-				machines: {
-					current: async () => {
-						if (++reads === 2) refusedAt = Date.now();
-						return MACHINE;
-					},
+	it("goes to no one, and is revoked at once, when its last read finds the machine's token replaced or its person refused since admission", async () => {
+		for (let found of ["token replaced", "refused, then signed in again"] as const) {
+			let github = app();
+			let { value } = deps(github, { run: { kind: "build", starter: "alice" } });
+			let revoked: string[] = [];
+			let error = await launchGitHubToken(
+				{
+					...value,
+					admitted: async () => "admitted" as const,
+					// The last read takes the machine and GitHub's refusal of alice as storage had both at
+					// one moment: another server replaced the machine's token, or stored a refusal of alice
+					// after her admission was checked and heard her sign in again.
+					lastRead: async () =>
+						found === "token replaced"
+							? {
+								machine: { ...MACHINE, tokenIssuedAt: NOW, tokenHash: new Uint8Array(32) },
+								refused: false,
+							}
+							: { machine: MACHINE, refused: true },
+					issued: { kept: () => true, add: () => {}, revoke: token => void revoked.push(token) },
 				},
-				issued: { kept: () => true, add: () => {}, revoke: token => void revoked.push(token) },
-			},
-			MACHINE,
-			{ repository: "octo-org/score", purpose: "run", run: "run-1", document: "D_1" },
-		));
-		expect(error.code).toBe("starter-cannot-push");
-		expect(revoked).toEqual(["ghs_1"]);
+				MACHINE,
+				{ repository: "octo-org/score", purpose: "run", run: "run-1", document: "D_1" },
+			).then(() => undefined, (caught: unknown) => caught as { code: string });
+			expect(error?.code, found).toBe(
+				found === "token replaced" ? "machine-revoked" : "starter-cannot-push",
+			);
+			expect(revoked, found).toEqual(["ghs_1"]);
+		}
 	});
 
 	it("still goes out when GitHub refused its person before their admission was checked, and they signed in again since", async () => {
@@ -974,9 +979,9 @@ describe("an App installation token for a launch on a machine", () => {
 					...value,
 					now: () => NOW.getTime(),
 					admitted: async () => "admitted" as const,
-					refusedSince: async (_userId, since) => {
+					lastRead: async (_machineId, _userId, since) => {
 						asked.push(since);
-						return refusedAt >= since;
+						return { machine: MACHINE, refused: refusedAt >= since };
 					},
 				},
 				MACHINE,
@@ -984,7 +989,7 @@ describe("an App installation token for a launch on a machine", () => {
 			).then(grant => "token" in grant, () => false);
 		expect(await ask(NOW.getTime() - 1)).toBe(true);
 		// Asked about refusals since the admission check, by the clock refusals are recorded on.
-		expect(asked).toEqual([NOW.getTime(), NOW.getTime()]);
+		expect(asked).toEqual([NOW.getTime()]);
 	});
 
 	it("is kept as minted when its person's admission was checked, so a refusal sent after that check revokes it", async () => {

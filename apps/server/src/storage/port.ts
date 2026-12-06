@@ -257,6 +257,15 @@ export interface MachineStore {
 	): Promise<{ machineId?: string; uuidRequired?: true }>;
 	get(id: string): Promise<StoredMachine | undefined>;
 	/**
+	 * The machine, and GitHub's refusal of `userId` as `GitHubRefusalStore.refusal` reads it, read
+	 * together in one step: for a check that needs both as they were at one moment. Nothing for a
+	 * machine there is no record of.
+	 */
+	getWithRefusal(
+		id: string,
+		userId: string,
+	): Promise<{ machine?: StoredMachine; refusedAt?: Date; lastRefusedAt?: Date }>;
+	/**
 	 * The machine whose token, or pending token, has this hash. Revoked machines are returned too, so
 	 * callers can tell revocation apart.
 	 */
