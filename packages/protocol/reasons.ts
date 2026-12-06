@@ -365,7 +365,7 @@ export const RUN_REASONS = {
 	"machine-gone": () => "The machine this build waited for was disconnected from Chopin.",
 	/** The pool machine running it stopped: it may have pushed commits already. */
 	"machine-lost": () =>
-		"The machine running this build stopped. Its branch may have commits; press Retry to continue.",
+		"The machine running this build stopped. Its branch may have commits; try again to continue.",
 	/** The pool machine running an investigation stopped. */
 	"machine-lost-investigation": () =>
 		"The machine running this stopped. Propose a new attempt to retry.",
@@ -375,7 +375,7 @@ export const RUN_REASONS = {
 		+ "server to add a runner that has it.",
 	/** Its machine had no room for its agent in time; it goes back to its place in the line. */
 	"no-room": () =>
-		"Not run: its machine had no room for its agent in time. Select Retry once it has room.",
+		"Not run: its machine had no room for its agent in time. Try again once it has room.",
 	/** Its document was archived before it started. */
 	archived: () => "The document was archived before this build started.",
 	/** Its machine stopped taking it, as Chopin said before every machine took work from one line. */

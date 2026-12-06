@@ -52,7 +52,7 @@ const ONE_CLICK = [
 	draftRefusalCopy("anything", "planner-not-attached")!,
 ];
 
-/** Why a build that ran ended, read beside its Retry. */
+/** Why a build ended: a first build's, read beside Build plan, or a rebuild's, beside Retry. */
 const FAILED_BUILD = [
 	RUN_REASONS["no-room"](),
 	RUN_REASONS["machine-lost"](),
@@ -83,11 +83,17 @@ test("every one-click reason names only Build plan, the button its readers see",
 	}
 });
 
-test("every failed build's reason names only Retry, the button beside it", () => {
-	let beside = buttons({ kind: "failed", tip: "", retry: true });
-	expect(beside).toContain("Retry");
+test("every reason a build ended with names only a button both of its views show", () => {
+	// A first build that ended reads as stopped, beside Build plan; a rebuild that failed, beside Retry.
+	let first = buttons({ kind: "stopped", tip: "", retry: true });
+	let rebuild = buttons({ kind: "failed", tip: "", retry: true });
+	expect(first).toContain("Build plan");
+	expect(rebuild).toContain("Retry");
 	for (let reason of FAILED_BUILD) {
-		expect({ reason, named: named(reason) }).toEqual({ reason, named: ["Retry"] });
+		for (let label of named(reason)) {
+			expect({ reason, label, first: first.includes(label), rebuild: rebuild.includes(label) })
+				.toEqual({ reason, label, first: true, rebuild: true });
+		}
 	}
 });
 
