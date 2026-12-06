@@ -125,6 +125,8 @@ afterEach(async () => {
 async function setupBuildFixture(options: {
 	draftBuild?: DraftBuildStarter;
 	connectAgent?: boolean;
+	/** How long a build may wait for its machine after the server started (`CHOPIN_BUILD_RESUME_MS`). */
+	resumeMs?: number;
 } = {}) {
 	/** What Chat was told: a refused one-click Build, and members' plan marks. */
 	let notices: string[] = [];
@@ -193,6 +195,8 @@ async function setupBuildFixture(options: {
 		connections,
 		async id => `https://chopin.test/channels/${id}`,
 		async id => plans.has(id),
+		undefined,
+		options.resumeMs === undefined ? {} : { resumeMs: options.resumeMs },
 	);
 	let starter = createBuildStarter({
 		withPlan,
@@ -308,6 +312,7 @@ async function setupBuildFixture(options: {
 		connections,
 		line,
 		plans,
+		connector,
 		starter,
 		call,
 		tool,
@@ -549,6 +554,46 @@ describe("MCP build_plan and shared build starter", () => {
 			status: "already-building",
 			position: 2,
 			machine: "Chopin pool",
+		});
+	});
+
+	it("keeps a build waiting in the pool's line when build_plan is asked again, however long the server has run", async () => {
+		// The server started longer ago than a build may wait for its machine after a restart.
+		let ctx = await setupBuildFixture({ resumeMs: 0 });
+		await ctx.draftGraph();
+		ctx.line.ahead = 1;
+		let queued = await ctx.call({ id: ctx.channel.id, idempotencyKey: "build-once" });
+		expect(queued.result?.structuredContent).toMatchObject({ status: "queued", position: 2 });
+		let buildId = ctx.opened.plan.builds.at(-1)!.id;
+
+		// The caller asks again with the same key, and the sweep runs.
+		let repeat = await ctx.call({ id: ctx.channel.id, idempotencyKey: "build-once" });
+		expect(repeat.result?.isError).toBeUndefined();
+		expect(repeat.result?.structuredContent).toMatchObject({
+			status: "already-building",
+			position: 2,
+			machine: "Chopin pool",
+			build: { id: buildId, state: "queued", connectionId: POOL_CHOICE },
+		});
+		await ctx.connector.sweep();
+		expect(ctx.opened.plan.builds.at(-1)).toMatchObject({
+			id: buildId,
+			state: "queued",
+			connectionId: POOL_CHOICE,
+		});
+
+		// A pool machine admits it, and it moves there.
+		let machine = ctx.connections.open(
+			{ id: "pool-vm", owner: POOL_OWNER, login: "Chopin pool", autoRun: true },
+			"pool-vm",
+			[],
+		).connection;
+		expect(await ctx.connector.placePool(ctx.channel.id, buildId, machine)).toBe(true);
+		expect(ctx.opened.plan.builds.at(-1)).toMatchObject({
+			id: buildId,
+			state: "queued",
+			connectionId: machine.id,
+			machineId: "pool-vm",
 		});
 	});
 
