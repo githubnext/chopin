@@ -112,6 +112,42 @@ test.skipIf(!url)(
 						}, +now),
 				);
 			};
+			// Not saved, the turn's own word names what it couldn't save, and storage keeps it.
+			let aFile = [{ reason: "uncommitted", path: "a.ts", bytes: 12 }];
+			expect(
+				await one.machines.editSnapshots(
+					lease,
+					channelId,
+					runner.id,
+					view =>
+						acknowledgeSnapshot(
+							view,
+							channelId,
+							{ turn: "turn-1", flushed: false, omitted: aFile },
+							+now,
+						),
+				),
+			).toBe(false);
+			expect((await two.machines.get(runner.id))?.plannerUnsaved).toEqual(aFile);
+			// Asked with its Planner's credential, a change reads the time it has left on storage's clock.
+			let digest = crypto.getRandomValues(new Uint8Array(32));
+			let credential = {
+				digest,
+				machineId: runner.id,
+				channelId,
+				expiresAt: new Date(Date.now() + 10 * 60_000),
+				machineTokenHash: runner.tokenHash,
+			};
+			expect(await one.plannerCredentials.put(credential)).toBe(true);
+			let left = await one.machines.editSnapshots(
+				lease,
+				channelId,
+				runner.id,
+				view => ({ result: view.credentialLeftMs }),
+				{ credential },
+			);
+			expect(left).toBeGreaterThan(9 * 60_000);
+			expect(left).toBeLessThanOrEqual(10 * 60_000);
 			let [first, second] = await Promise.all([
 				save(one, 1, "1".repeat(64), "turn-1"),
 				save(two, 1, "2".repeat(64), "turn-1"),
@@ -127,6 +163,8 @@ test.skipIf(!url)(
 			expect(placement.documents).toContainEqual({ document: channelId, chain: "planner-0" });
 			expect(await save(two, 1, accepted, "turn-1")).toBe(true);
 			expect((await two.machines.get(runner.id))?.plannerSaved).toBe(true);
+			// Saved, nothing is left unsaved.
+			expect((await two.machines.get(runner.id))?.plannerUnsaved).toBeUndefined();
 			expect(
 				await one.machines.plannerRecord(lease, runner.id, {
 					plannerTurn: 2,

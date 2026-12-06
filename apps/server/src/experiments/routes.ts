@@ -6013,11 +6013,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (`planner-${standing.document.plannerResetAt?.getTime() ?? 0}` !== selected.chain) {
 			fail("credential-invalid", "This document's Planner was reset; ask again.");
 		}
+		// When the Planner's credential ends, as storage's clock read it with the wake's locks held,
+		// on this process's monotonic clock: what the last check before the answer reads.
+		let credentialEnds: number | undefined;
 		let wake = await auth.storage.machines.editSnapshots(
 			options.lease(),
 			channel.id,
 			machine.id,
 			view => {
+				credentialEnds = view.credentialLeftMs === undefined
+					? undefined
+					: performance.now() + view.credentialLeftMs;
 				if (view.chain !== selected.chain) return { result: { kind: "reset" as const } };
 				return view.machine && sameToken(view.machine, machine.tokenHash)
 					? prepareSnapshotWake(view, channel.id, base)
@@ -6054,14 +6060,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		) fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
 		let time = auth.clock().getTime();
 		let [grant, baseGrant] = grants;
-		// Nothing is awaited from here to the answer, so the Planner's credential, and the store's
-		// credentials minted for it, are live as the records are signed and sent.
+		// Nothing is awaited from here to the answer, so the Planner's credential, as storage's clock
+		// judged it, and the store's credentials this process minted for it, are live as the records
+		// are signed and sent.
 		let ends = Math.min(
-			now.issued.expiresAt.getTime(),
 			Date.parse(grant.credential.expiresAt),
 			Date.parse(baseGrant.credential.expiresAt),
 		);
-		if (!(ends > Math.max(time, Date.now()))) {
+		if (
+			credentialEnds === undefined || !(credentialEnds > performance.now())
+			|| !(ends > Math.max(time, Date.now()))
+		) {
 			fail("credential-invalid", "That Planner credential has expired; ask with a new one.");
 		}
 		snapshotStartWaiters.delete(machine.id);
@@ -8202,6 +8211,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						attestation: report.attestation,
 						...(job || late ? { session: report.session } : {}),
 						...(late ? { late } : {}),
+						...(report.omitted?.length ? { omitted: report.omitted } : {}),
 					}, auth.clock().getTime());
 					return { ...change, result: { saved: change.result, planner: change.planner } };
 				},

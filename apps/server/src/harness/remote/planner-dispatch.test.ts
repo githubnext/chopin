@@ -36,7 +36,7 @@ import {
 import { runnerKey } from "../../experiments/runner-key";
 import { signer, trustedKeys, verifySigned } from "../../experiments/pool-signed";
 import type { AuthConfig } from "../../auth/config";
-import { POOL_RUNNER_RECOVERY_MS } from "../../experiments/runner-machine";
+import { POOL_RUNNER_RECOVERY_MS, POOL_RUNNER_UNSAVED_MS } from "../../experiments/runner-machine";
 import { Router } from "../../http/router";
 import { linkAuth, linkServer, rawLink, upgradeRequest } from "../../testing/agent-link";
 import { createHumanInput } from "../atomic/human-input";
@@ -2286,10 +2286,15 @@ describe("the pool", () => {
 			headers,
 			body: { planner: await runner.credential() },
 		});
-		expect(wake.status).toBe(503);
-		expect(wake.headers.get("retry-after")).toBe("300");
+		expect(wake.status).toBe(409);
 		let answer = await wake.json();
-		expect(answer.message).toContain("no build of one is queued or running now");
+		expect(answer).toEqual({
+			error: "snapshot-launch-legacy",
+			message:
+				"This pool machine reports no single `image:` label, so Chopin has no base for it. The "
+				+ "Planner starts without snapshot images, from a plain clone. Label its pool image with "
+				+ "`chopin init --capability image:VERSION`.",
+		});
 	});
 
 	it("asks for its repository's base when a Planner wakes before one is recorded", async () => {
@@ -2348,6 +2353,46 @@ describe("the pool", () => {
 			channel.id,
 			"This session's machine stopped before the last reply's file changes were saved. Its conversation is kept.",
 		]]);
+	});
+
+	it("keeps what a snapshot Planner said it couldn't save, and names it when its runner lets it go", async () => {
+		let { first, visit, send, channel, server, storage, notices, skew, runtime } = await pooled(
+			undefined,
+			{
+				snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+				snapshotStore: fakeSnapshotStore(),
+			},
+		);
+		await visit();
+		await first.poll([]);
+		let granted = await send("/api/connector/snapshot-store", {
+			bearer: first.token,
+			headers: CONNECTOR,
+			body: { planner: await first.credential() },
+		});
+		expect(granted.status).toBe(200);
+		let link = await ranOneTurn(server, first, channel.id, false);
+		let turn = (await storage.machines.get(first.id))?.plannerTurnId;
+		let aFile = [{ reason: "uncommitted", path: "a.ts", bytes: 12 }];
+		// Its last word on its own latest turn replaces the earlier one.
+		link.send({
+			type: "flushed",
+			session: "planner-session",
+			turn,
+			flushed: false,
+			omitted: aFile,
+		});
+		let stored = async () => (await storage.machines.get(first.id))?.plannerUnsaved;
+		for (let i = 0; i < 40 && (await stored())?.[0]?.path !== "a.ts"; i++) await Bun.sleep(5);
+		expect(await stored()).toEqual(aFile);
+		await first.poll([channel.id], 50);
+		// Idle past its runner's bound on an unsaved Planner: let go, and Chat names what went.
+		skew.ms += POOL_RUNNER_UNSAVED_MS + 60_000;
+		await runtime.sweep();
+		await first.poll([channel.id], 50).catch(() => {});
+		await send("/api/pool/demand", { login: "member" });
+		for (let i = 0; i < 40 && !notices.length; i++) await Bun.sleep(5);
+		expect(notices.map(([, text]) => text)).toEqual([expect.stringContaining("`a.ts`")]);
 	});
 
 	it("grants the leased helper a signed wake record and a read-only base credential", async () => {
@@ -2747,6 +2792,35 @@ describe("the pool", () => {
 		let blocked = await grant(second);
 		expect(blocked.status).toBe(409);
 		expect((await blocked.json()).error).toBe("snapshot-signer-revoked");
+	});
+
+	it("hands out no wake whose Planner credential storage's clock says is ending, whatever this server's clock says", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+		});
+		let { second, storage } = world;
+		let { grant } = await savePoolImage(world, store.objects);
+		await second.poll([]);
+		let edit = storage.machines.editSnapshots.bind(storage.machines);
+		let told = false;
+		storage.machines.editSnapshots = async (lease, document, machineId, change, access) => {
+			if (!access?.credential) return edit(lease, document, machineId, change, access);
+			// Storage's clock reads the credential with 2 ms left, though by this server's it has minutes.
+			let done = await edit(lease, document, machineId, view => {
+				told = true;
+				return change({ ...view, credentialLeftMs: 2 });
+			}, access);
+			await Bun.sleep(10);
+			return done;
+		};
+		let wake = await grant(second);
+		expect(told).toBe(true);
+		expect(wake.status).not.toBe(200);
+		let refused = await wake.json();
+		expect(refused.error).toBe("credential-invalid");
+		expect(refused).not.toHaveProperty("record");
 	});
 
 	it("hands out no wake whose Planner credential ends as Chopin records it", async () => {
