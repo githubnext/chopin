@@ -219,6 +219,24 @@ test("setup that turned on Containers-HNS asks for a restart, says to run it aga
 			{ text: "Turned on the Projected File System." },
 		],
 	});
+	// Run again on a machine it set up, it says what was on already, and nothing restarts.
+	expect(elevatedOutcome({
+		done: ["check", "helper", "hns", "network", "projfs", "ntlm"],
+		said: [{ c: "helper-running" }, { c: "network" }, { c: "projfs-on" }, {
+			c: "ntlm-was-blocked",
+		}],
+		failed: null,
+		error: null,
+		left: [],
+	})).toEqual({
+		code: 0,
+		lines: [
+			{ text: "The session helper was already installed and running, for you." },
+			{ text: "Windows makes each launch a network of its own here." },
+			{ text: "The Projected File System was already on." },
+			{ text: "NTLM sign-ins to file shares were already refused." },
+		],
+	});
 	// A run that stopped asks for no restart: it says what is left, and fails.
 	expect(elevatedOutcome({
 		done: ["check", "lock", "folder", "stage", "programs", "helper"],
@@ -264,6 +282,11 @@ test("what the elevated step did is said in words", () => {
 	);
 	expect(saidWords({ c: "ntlm-blocked" }).line).toBe(
 		"NTLM sign-ins to file shares are refused now.",
+	);
+	// What was so before setup ran is said to have been: it turned nothing on.
+	expect(saidWords({ c: "projfs-on" }).line).toBe("The Projected File System was already on.");
+	expect(saidWords({ c: "ntlm-was-blocked" }).line).toBe(
+		"NTLM sign-ins to file shares were already refused.",
 	);
 	expect(saidWords({ c: "ntlm-unsupported" }).line).toContain(
 		"it needs Windows 11 24H2 or later",
