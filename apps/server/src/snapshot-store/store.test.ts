@@ -841,6 +841,26 @@ describe("the snapshot store's sweep", () => {
 	let now = Date.parse("2026-12-05T12:00:00Z");
 	let hour = 60 * 60_000;
 
+	test("keeps everything where the head's manifest is there but can't be read whole, or isn't a manifest", async () => {
+		let named = data("n");
+		// Past the 1 MiB a manifest may be, and a body that names nothing as a manifest would.
+		for (let body of ["x".repeat(1024 * 1024 + 65_536), "not a manifest"]) {
+			let azure = container({
+				"repo/doc/heads/planner-5.json": {
+					at: now,
+					body: JSON.stringify({ manifestKey: "manifests/snap-head.json" }),
+				},
+				"repo/doc/manifests/snap-head.json": { at: now, body },
+				[`repo/doc/${named}`]: now,
+			});
+			let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+			await store.sweep(
+				...collections({ documents: { "repo/doc": { chain: "planner-5", generations: [] } } }).args,
+			);
+			expect([body.length, azure.deleted]).toEqual([body.length, []]);
+		}
+	});
+
 	test("deletes chains a reset left and saves never recorded, keeps the current chain's recorded generations and head, and deletes day-old probes", async () => {
 		let kept = manifest("snap-1", [data("a"), data("b")]);
 		let unrecorded = manifest("snap-2", [data("a"), data("c")]);
