@@ -6,7 +6,7 @@ This Playwright suite verifies Chopin's development-mode startup, code splitting
 
 You need the following:
 
-- Playwright Chromium installed locally (`bun run e2e:browsers`), and on Linux its system libraries (`bun node_modules/@playwright/test/cli.js install-deps chromium`, which asks for `sudo`).
+- Playwright Chromium installed locally (`bun run e2e:browsers`), and on Linux its system libraries (`bun run e2e:deps`, which asks for `sudo` itself).
 - Port `5431` free on `127.0.0.1` (override with `STARTUP_PORT`).
 
 ## Run the startup checks

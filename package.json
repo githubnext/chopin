@@ -22,6 +22,7 @@
 		"e2e": "bun scripts/e2e.ts",
 		"e2e:ui": "bun scripts/e2e.ts --ui",
 		"e2e:browsers": "bun node_modules/@playwright/test/cli.js install chromium",
+		"e2e:deps": "bun node_modules/@playwright/test/cli.js install-deps chromium",
 		"design:test": "bun node_modules/@playwright/test/cli.js test --config e2e/design/playwright.config.ts",
 		"design:behavior": "bun node_modules/@playwright/test/cli.js test --config e2e/design/behavior.config.ts",
 		"diagrams:test": "bun node_modules/@playwright/test/cli.js test --config e2e/diagram-gallery/playwright.config.ts",
