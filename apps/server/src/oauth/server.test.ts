@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { createHash, createHmac, hkdfSync } from "node:crypto";
 import { SQL } from "bun";
 import { calculateJwkThumbprint, exportJWK, generateKeyPair, SignJWT } from "jose";
@@ -166,6 +166,8 @@ function setup<Storage extends MemoryStorage | PostgresStorage = MemoryStorage>(
 	documents?: DocumentFetching,
 	storage: Storage = new MemoryStorage() as Storage,
 	start = new Date("2026-09-01T09:00:00.000Z"),
+	/** How long OAuth waits on storage before it answers 503; the server's own by default. */
+	deadlineMs?: number,
 ) {
 	let now = start;
 	let github = new FakeGitHub();
@@ -178,6 +180,7 @@ function setup<Storage extends MemoryStorage | PostgresStorage = MemoryStorage>(
 		clock: () => now,
 		writer: () => lease.writing,
 		...(documents ? { clientDocuments: documents } : {}),
+		...(deadlineMs ? { oauthStorageDeadlineMs: deadlineMs } : {}),
 	});
 	registerMcpRoutes(router, auth);
 	let handle = async (path: string, init: RequestInit = {}) =>
@@ -374,6 +377,46 @@ function outage(storage: MemoryStorage, at = Infinity) {
 		restore: () => names.forEach((name, index) => (held[name] = real[index]!)),
 	};
 }
+
+/**
+ * PostgreSQL stops answering from the `at`-th call a request makes to the stores OAuth reads (1 is
+ * the first from now on): that call, and any later one, waits until `answer`, and then is made, so
+ * a write lands after the request has answered, as one on a connection that hung does.
+ */
+function hang(storage: MemoryStorage, at: number) {
+	let calls = 0;
+	let answered = Promise.withResolvers<void>();
+	let names = ["oauth", "githubRefusals", "sessions", "users"] as const;
+	let held = storage as unknown as Record<string, object>;
+	let real = names.map(name => held[name]!);
+	let late: Promise<unknown>[] = [];
+	names.forEach((name, index) => {
+		let store = real[index]!;
+		held[name] = new Proxy(store, {
+			get(target, property) {
+				let value = Reflect.get(target, property, target);
+				if (typeof value !== "function") return value;
+				return (...args: unknown[]) => {
+					if (++calls < at) return value.apply(target, args);
+					let made = answered.promise.then(() => value.apply(target, args));
+					late.push(made.catch(() => {}));
+					return made;
+				};
+			},
+		});
+	});
+	return {
+		/** PostgreSQL answers again: what hung is made now, and storage is as before. */
+		async answer() {
+			names.forEach((name, index) => (held[name] = real[index]!));
+			answered.resolve();
+			await Promise.all(late);
+		},
+	};
+}
+
+/** How long OAuth waits on a storage that hangs, in these tests. */
+const DEADLINE_MS = 20;
 
 const LIST = {
 	jsonrpc: "2.0",
@@ -4044,6 +4087,147 @@ describe("Chopin's OAuth endpoints while PostgreSQL can't be reached", () => {
 				expect([kind, at, await works(access_token)]).toEqual([kind, at, true]);
 			}
 		}
+	});
+});
+
+describe("Chopin's OAuth endpoints while PostgreSQL stops answering", () => {
+	/** The calls a request makes to the stores OAuth reads when nothing hangs. */
+	async function counted(request: () => Promise<Response>, storage: MemoryStorage) {
+		let counting = outage(storage);
+		expect((await request()).status).toBe(200);
+		counting.restore();
+		expect(counting.calls).toBeGreaterThan(0);
+		return counting.calls;
+	}
+
+	it("answers a revocation 503 with Retry-After wherever PostgreSQL hangs, and revokes when asked again, whatever landed late", async () => {
+		for (let kind of ["refresh token", "access token"] as const) {
+			let started = async () => {
+				let harness = setup(CONFIG, undefined, new MemoryStorage(), undefined, DEADLINE_MS);
+				let clientId = await harness.register();
+				let tokens = await harness.connect(clientId);
+				let revoke = () =>
+					harness.handle(
+						"/oauth/revoke",
+						form({
+							client_id: clientId,
+							token: kind === "access token" ? tokens.access_token : tokens.refresh_token,
+						}),
+					);
+				return { ...harness, tokens, revoke };
+			};
+			let first = await started();
+			let calls = await counted(first.revoke, first.storage);
+			for (let at = 1; at <= calls; at++) {
+				let { storage, revoke, mcp, tokens } = await started();
+				let hung = hang(storage, at);
+				let told = spyOn(console, "error").mockImplementation(() => {});
+				let answer = await revoke();
+				told.mockRestore();
+				expect([kind, at, held(answer)]).toEqual([kind, at, { status: 503, retryAfter: "5" }]);
+				await hung.answer();
+				expect([kind, at, (await revoke()).status]).toEqual([kind, at, 200]);
+				expect((await mcp(tokens.access_token, LIST)).status).toBe(401);
+			}
+		}
+	});
+
+	it("answers a refresh 503 with Retry-After wherever PostgreSQL hangs, and gives the same successor when asked again after the rotation landed late", async () => {
+		let started = async () => {
+			let harness = setup(CONFIG, undefined, new MemoryStorage(), undefined, DEADLINE_MS);
+			let clientId = await harness.register();
+			let tokens = await harness.connect(clientId);
+			return { ...harness, refreshed: () => harness.refresh(clientId, tokens.refresh_token) };
+		};
+		let first = await started();
+		let calls = await counted(first.refreshed, first.storage);
+		for (let at = 1; at <= calls; at++) {
+			let { storage, refreshed, mcp } = await started();
+			let hung = hang(storage, at);
+			let told = spyOn(console, "error").mockImplementation(() => {});
+			let answer = await refreshed();
+			told.mockRestore();
+			expect([at, held(answer)]).toEqual([at, { status: 503, retryAfter: "5" }]);
+			await hung.answer();
+			let again = await refreshed();
+			expect([at, again.status]).toEqual([at, 200]);
+			let { access_token } = (await again.json()) as { access_token: string };
+			expect((await mcp(access_token, LIST)).status).toBe(200);
+		}
+	});
+
+	it("asks an app to call /mcp again later wherever PostgreSQL hangs while its token is checked", async () => {
+		let tools = { jsonrpc: "2.0", id: 3, method: "tools/list" };
+		let harness = setup(CONFIG, undefined, new MemoryStorage(), undefined, DEADLINE_MS);
+		let tokens = await harness.connect(await harness.register());
+		let calls = await counted(() => harness.mcp(tokens.access_token, tools), harness.storage);
+		for (let at = 1; at <= calls; at++) {
+			let hung = hang(harness.storage, at);
+			let told = spyOn(console, "error").mockImplementation(() => {});
+			let answer = await harness.mcp(tokens.access_token, tools);
+			told.mockRestore();
+			expect([at, held(answer)]).toEqual([at, { status: 503, retryAfter: "5" }]);
+			expect(answer.headers.get("www-authenticate")).toBeNull();
+			await hung.answer();
+			expect((await harness.mcp(tokens.access_token, tools)).status).toBe(200);
+		}
+	});
+
+	it("answers a code's redemption 503 wherever PostgreSQL hangs; asked again, it redeems, or says the code was used if the first landed late, and a new sign-in works", async () => {
+		let started = async () => {
+			let harness = setup(CONFIG, undefined, new MemoryStorage(), undefined, DEADLINE_MS);
+			let clientId = await harness.register();
+			let code = async () => {
+				let path = harness.authorizePath(clientId, {}, await challengeOf(VERIFIER));
+				let { cookie } = await harness.signIn(path);
+				let fields = await harness.consent(path, cookie);
+				let approved = await harness.handle(
+					"/oauth/authorize",
+					form({ ...fields, decision: "approve" }, { cookie, origin: ORIGIN }),
+				);
+				return new URL(approved.headers.get("location")!).searchParams.get("code")!;
+			};
+			let redeem = (value: string) =>
+				harness.handle(
+					"/oauth/token",
+					form({
+						grant_type: "authorization_code",
+						client_id: clientId,
+						code: value,
+						code_verifier: VERIFIER,
+						redirect_uri: "http://127.0.0.1:43123/callback",
+					}),
+				);
+			return { ...harness, code, redeem };
+		};
+		let first = await started();
+		let firstCode = await first.code();
+		let calls = await counted(() => first.redeem(firstCode), first.storage);
+		let outcomes = new Set<number>();
+		for (let at = 1; at <= calls; at++) {
+			let { storage, code, redeem, mcp } = await started();
+			let value = await code();
+			let hung = hang(storage, at);
+			let told = spyOn(console, "error").mockImplementation(() => {});
+			let answer = await redeem(value);
+			told.mockRestore();
+			expect([at, held(answer)]).toEqual([at, { status: 503, retryAfter: "5" }]);
+			await hung.answer();
+			let again = await redeem(value);
+			outcomes.add(again.status);
+			if (again.status === 400) {
+				expect(await again.json()).toMatchObject({
+					error: "invalid_grant",
+					error_description: "The code was already used",
+				});
+			} else expect([at, again.status]).toEqual([at, 200]);
+			// Either way a new sign-in works.
+			let fresh = await redeem(await code());
+			let { access_token } = (await fresh.json()) as { access_token: string };
+			expect([at, (await mcp(access_token, LIST)).status]).toEqual([at, 200]);
+		}
+		// Somewhere the redemption landed late, and somewhere it didn't.
+		expect([...outcomes].toSorted()).toEqual([200, 400]);
 	});
 });
 
