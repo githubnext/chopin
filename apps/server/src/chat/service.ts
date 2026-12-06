@@ -139,7 +139,7 @@ import {
 	TOOL_UNAVAILABLE,
 	turnFailureOf,
 } from "./turn-failure";
-import { retryTarget } from "./retry";
+import { type RetryTarget, retryTarget } from "./retry";
 import { appendEntries, snapshotSeq, takeOut } from "./chronology";
 import { newestPage, pageBefore } from "./pages";
 import { READER_INSTRUCTIONS } from "./reaction-instructions";
@@ -4307,6 +4307,12 @@ export async function retry(context: Room, ws: Socket, msg: Request<Wire.Retry>)
 		return completed;
 	};
 	if (!context.plannerStarting) return enqueue();
+	// A Retry that is refused asks for no machine: it would end a stalled document's stall and start
+	// a runner for someone it refuses. Whatever it waits for is checked again as it runs.
+	if (!await retryable(context, ws, msg.rid, message)) {
+		chat.pendingSends--;
+		return;
+	}
 	return context.plannerStarting(ws.data.principalId).catch(() => {}).then(enqueue);
 }
 
@@ -4321,6 +4327,40 @@ function ownEntries(context: Room): Wire.Entry[] {
 	return entries.map(publicEntry);
 }
 
+/**
+ * The failed reply `message` names, if the account on `ws` may retry it now. Otherwise the Retry is
+ * refused here, and this is undefined. It only reads the Chat, so it may be asked again.
+ */
+async function retryable(
+	context: Room,
+	ws: Socket,
+	rid: string,
+	message: string,
+): Promise<RetryTarget | undefined> {
+	let { chat } = context;
+	if (chat.closed) return void refuseClosed(ws, rid);
+	if (!context.config.agent) return void fail(ws, rid, `${PLANNER_NAME} is not running here`);
+	// A message whose wait for its machine is still ending is retried once that end is done: if its
+	// failure couldn't be saved, it still waits, as last saved, and this Chat has closed.
+	await machineEnded(context, message);
+	if (chat.closed) return void refuseClosed(ws, rid);
+	let found = retryTarget(ownEntries(context), message);
+	if ("refusal" in found) return void fail(ws, rid, found.refusal);
+	// Its sender by account, never by login alone: another account may hold that login now.
+	let sender = chat.senders?.get(message);
+	if (sender === undefined) {
+		return void fail(
+			ws,
+			rid,
+			"Chopin restarted since this reply failed, so it can't be retried. Send the message again.",
+		);
+	}
+	if (sender !== ws.data.principalId) {
+		return void fail(ws, rid, "only the person who sent the message can retry its reply");
+	}
+	return found;
+}
+
 async function processRetry(
 	context: Room,
 	ws: Socket,
@@ -4328,26 +4368,8 @@ async function processRetry(
 	message: string,
 ): Promise<void> {
 	let { chat, room, server } = context;
-	if (chat.closed) return refuseClosed(ws, rid);
-	if (!context.config.agent) return fail(ws, rid, `${PLANNER_NAME} is not running here`);
-	// A message whose wait for its machine is still ending is retried once that end is done: if its
-	// failure couldn't be saved, it still waits, as last saved, and this Chat has closed.
-	await machineEnded(context, message);
-	if (chat.closed) return refuseClosed(ws, rid);
-	let found = retryTarget(ownEntries(context), message);
-	if ("refusal" in found) return fail(ws, rid, found.refusal);
-	// Its sender by account, never by login alone: another account may hold that login now.
-	let sender = chat.senders?.get(message);
-	if (sender === undefined) {
-		return fail(
-			ws,
-			rid,
-			"Chopin restarted since this reply failed, so it can't be retried. Send the message again.",
-		);
-	}
-	if (sender !== ws.data.principalId) {
-		return fail(ws, rid, "only the person who sent the message can retry its reply");
-	}
+	let found = await retryable(context, ws, rid, message);
+	if (!found) return;
 	let unattached = await context.plannerNotAttached?.();
 	if (unattached) {
 		return fail(ws, rid, unattached.message, "planner-not-attached", unattached.reason);
