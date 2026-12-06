@@ -119,7 +119,8 @@ function buildManagedThread(
 	reconciled: Reconciled = { removed: [], added: [] },
 ): ManagedThread {
 	let threadChat = Chat.restore(record.entries, false, rows, record.rootId);
-	// Its senders are its document's, kept with them (`sendersOf`).
+	// Its senders are its document's, kept with them (`sendersOf`): a message's id is the document's
+	// alone (`takenElsewhere`).
 	if (topChat.senders) {
 		for (let [entry, principal] of threadChat.senders ?? []) topChat.senders.set(entry, principal);
 		threadChat.senders = topChat.senders;
@@ -1057,6 +1058,28 @@ export async function changeQueued(
 }
 
 /** Route `chat:send` to either top-level Chat or a forked thread, handling `alsoToChat`. */
+/**
+ * Whether `requestId` already names a message in another of the document's transcripts than
+ * `thread` (Chat's is ""). Who sent each message is kept for the whole document by its id
+ * (`Chat.sendersOf`), so no message takes an id another transcript has; a thread message's copy in
+ * Chat is that same message.
+ */
+function takenElsewhere(
+	top: Chat.Chat,
+	state: ChannelThreads,
+	thread: string,
+	requestId: unknown,
+): boolean {
+	if (typeof requestId !== "string") return false;
+	if (thread && top.entries.some(entry => entry.id === requestId && entry.fromThread !== thread)) {
+		return true;
+	}
+	for (let [root, managed] of state.threads) {
+		if (root !== thread && managed.chat.entries.some(entry => entry.id === requestId)) return true;
+	}
+	return false;
+}
+
 export async function sendMessage(
 	topContext: Chat.Room,
 	ws: Socket,
@@ -1064,8 +1087,13 @@ export async function sendMessage(
 	override?: ThreadPersistence,
 ): Promise<void> {
 	let boundTop = bindTopLevel(topContext, override);
+	let requestId = (msg as { requestId?: unknown }).requestId;
 	if (msg.thread === undefined) {
-		await ensureLoaded(boundTop, override);
+		let state = await ensureLoaded(boundTop, override);
+		if (takenElsewhere(boundTop.chat, state, "", requestId)) {
+			fail(ws, msg.rid, "chat request id conflicts with existing state");
+			return;
+		}
 		await Chat.send(boundTop, ws, msg);
 		return;
 	}
@@ -1090,7 +1118,10 @@ export async function sendMessage(
 		fail(ws, msg.rid, "thread root message was not found");
 		return;
 	}
-	let requestId = (msg as { requestId?: unknown }).requestId;
+	if (takenElsewhere(boundTop.chat, state, msg.thread, requestId)) {
+		fail(ws, msg.rid, "chat request id conflicts with existing state");
+		return;
+	}
 	let also = msg.alsoToChat === true && typeof requestId === "string"
 		&& !managed.copied.has(requestId);
 	if (also) managed.copyNext.add(requestId as string);

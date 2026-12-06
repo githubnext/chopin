@@ -699,6 +699,11 @@ export declare namespace Chat {
 	 * access as starting a turn is required.
 	 */
 	export type Send = KIND<"chat:send"> & {
+		/**
+		 * The message's id, a UUIDv4 its browser chooses. Sent again with the same words to the same
+		 * place, it is the same message. One that another of the document's transcripts (its Chat or
+		 * a thread) already has is refused, but for a thread message's copy in Chat.
+		 */
 		requestId: string;
 		text: string;
 		to: Destination;
