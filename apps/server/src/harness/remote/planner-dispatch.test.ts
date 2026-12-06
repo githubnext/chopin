@@ -96,6 +96,23 @@ afterEach(async () => {
 const RUNNER_HELD = "This document's runner closes; its next turn starts on a fresh one.";
 
 /**
+ * The Planner credentials storage still keeps of `machineId` for `channelId`, once none is left or
+ * after two seconds: ending a copy follows the pool's look at it, a moment later.
+ */
+async function copyEnded(
+	storage: Awaited<ReturnType<typeof dispatchServer>>["storage"],
+	machineId: string,
+	channelId: string,
+) {
+	for (let tries = 0; tries < 40; tries++) {
+		let left = await storage.plannerCredentials.forDocument(machineId, channelId, new Date());
+		if (!left.length) return left;
+		await Bun.sleep(50);
+	}
+	return storage.plannerCredentials.forDocument(machineId, channelId, new Date());
+}
+
+/**
  * A HARNESS=remote server whose pool machines run a linked document's Planner over the agent
  * connection.
  */
@@ -1636,13 +1653,7 @@ describe("a document's Planner, placed by the line", () => {
 		skew.ms += POOL_RECOVERY_MS + 1_000;
 		await laptop.reconnect();
 		await laptop.poll([channel.id], 300);
-		expect(
-			await storage.plannerCredentials.forDocument(
-				laptop.id,
-				channel.id,
-				new Date(),
-			),
-		).toEqual([]);
+		expect(await copyEnded(storage, laptop.id, channel.id)).toEqual([]);
 	});
 
 	it("after a restart, adopts on a machine that came back within its time even when the pool first hears of it after the time", async () => {
@@ -1682,7 +1693,9 @@ describe("a document's Planner, placed by the line", () => {
 		});
 		await laptop.credential();
 		await restart();
-		// The server's clock stands still from here, so the laptop is back exactly as its wait ends.
+		// The server's clock stands still from here, so the laptop is back exactly as its wait ends;
+		// storage's keeps going, as the database's does, so what it issued is read as before.
+		(storage as { now?: () => Promise<Date> }).now = async () => new Date();
 		skew.at = Date.now();
 		await desk.reconnect();
 		await visit();
@@ -1690,13 +1703,12 @@ describe("a document's Planner, placed by the line", () => {
 		skew.ms += POOL_RECOVERY_MS;
 		await laptop.reconnect();
 		await laptop.poll([channel.id], 300);
-		expect(
-			await storage.plannerCredentials.forDocument(laptop.id, channel.id, new Date()),
-		).toEqual([]);
+		expect(await copyEnded(storage, laptop.id, channel.id)).toEqual([]);
 	});
 
 	it("after a restart, ends the copy on a machine back within its time that left and came back only after it", async () => {
-		let { machine, visit, channel, url, restart, skew, storage } = await dispatchServer();
+		let dispatch = await dispatchServer();
+		let { machine, visit, channel, url, restart, skew, storage } = dispatch;
 		let laptop = await machine("laptop");
 		let desk = await machine("desk");
 		await visit();
@@ -1714,11 +1726,19 @@ describe("a document's Planner, placed by the line", () => {
 		skew.ms += POOL_RECOVERY_MS - 10_000;
 		await laptop.reconnect();
 		await laptop.disconnect();
+		// Its connection gone before it comes back.
+		for (
+			let tries = 0;
+			dispatch.runtime.connections.machine(laptop.id).length && tries < 100;
+			tries++
+		) {
+			await Bun.sleep(10);
+		}
+		expect(dispatch.runtime.connections.machine(laptop.id)).toEqual([]);
 		skew.ms += 20_000;
 		await laptop.reconnect();
 		await laptop.poll([channel.id], 300);
-		expect(await storage.plannerCredentials.forDocument(laptop.id, channel.id, new Date()))
-			.toEqual([]);
+		expect(await copyEnded(storage, laptop.id, channel.id)).toEqual([]);
 	});
 
 	it("after a restart, counts no connection refused as it opened as the machine's return, and ends its copy on a later one after its time", async () => {
@@ -1739,16 +1759,20 @@ describe("a document's Planner, placed by the line", () => {
 		// Within its time, a connection whose token was replaced as it opened is refused: the machine
 		// wasn't back then.
 		skew.ms += POOL_RECOVERY_MS - 10_000;
-		// Storage no longer knows the token it opened with: the token was replaced meanwhile.
-		spyOn(dispatch.machines, "current").mockImplementationOnce(async () =>
-			undefined as unknown as Awaited<ReturnType<typeof dispatch.machines.current>>
-		);
+		// Storage no longer knows the token it opened with: the token was replaced meanwhile. Only the
+		// laptop's check is answered so, whatever else asks meanwhile.
+		let current = dispatch.machines.current.bind(dispatch.machines);
+		let refused = false;
+		spyOn(dispatch.machines, "current").mockImplementation(async id => {
+			if (id !== laptop.id || refused) return current(id);
+			refused = true;
+			return undefined as unknown as Awaited<ReturnType<typeof current>>;
+		});
 		await expect(laptop.reconnect()).rejects.toThrow();
 		skew.ms += 20_000;
 		await laptop.reconnect();
 		await laptop.poll([channel.id], 300);
-		expect(await storage.plannerCredentials.forDocument(laptop.id, channel.id, new Date()))
-			.toEqual([]);
+		expect(await copyEnded(storage, laptop.id, channel.id)).toEqual([]);
 	});
 
 	it("after a restart, counts a connection still being accepted as no return yet, not a late one", async () => {
@@ -1772,9 +1796,13 @@ describe("a document's Planner, placed by the line", () => {
 		let checking = Promise.withResolvers<void>();
 		let accepted = Promise.withResolvers<void>();
 		let current = dispatch.machines.current.bind(dispatch.machines);
-		spyOn(dispatch.machines, "current").mockImplementationOnce(async id => {
-			checking.resolve();
-			await accepted.promise;
+		let held = false;
+		spyOn(dispatch.machines, "current").mockImplementation(async id => {
+			if (id === laptop.id && !held) {
+				held = true;
+				checking.resolve();
+				await accepted.promise;
+			}
 			return current(id);
 		});
 		let reconnecting = laptop.reconnect();
@@ -1815,9 +1843,13 @@ describe("a document's Planner, placed by the line", () => {
 		let checking = Promise.withResolvers<void>();
 		let accepted = Promise.withResolvers<void>();
 		let current = dispatch.machines.current.bind(dispatch.machines);
-		spyOn(dispatch.machines, "current").mockImplementationOnce(async id => {
-			checking.resolve();
-			await accepted.promise;
+		let held = false;
+		spyOn(dispatch.machines, "current").mockImplementation(async id => {
+			if (id === laptop.id && !held) {
+				held = true;
+				checking.resolve();
+				await accepted.promise;
+			}
 			return current(id);
 		});
 		let reconnecting = laptop.reconnect();
@@ -1826,8 +1858,7 @@ describe("a document's Planner, placed by the line", () => {
 		// Past its time, with no accepted connection since the first ended, its copy there ends.
 		skew.ms += 20_000;
 		await desk.poll([], 300);
-		expect(await storage.plannerCredentials.forDocument(laptop.id, channel.id, new Date()))
-			.toEqual([]);
+		expect(await copyEnded(storage, laptop.id, channel.id)).toEqual([]);
 		accepted.resolve();
 		await reconnecting;
 	});
@@ -1855,7 +1886,11 @@ describe("a document's Planner, placed by the line", () => {
 		// Within its time, the laptop's connection passes its token check and then fails, the
 		// machine's last-seen time not written: the connector gets no token, so it isn't back.
 		skew.ms += POOL_RECOVERY_MS - 10_000;
-		spyOn(dispatch.machines, "seen").mockImplementationOnce(async () => {
+		let seen = dispatch.machines.seen.bind(dispatch.machines);
+		let failed = false;
+		spyOn(dispatch.machines, "seen").mockImplementation(async value => {
+			if (value.id !== laptop.id || failed) return seen(value);
+			failed = true;
 			throw new Error("storage didn't answer");
 		});
 		await expect(laptop.reconnect()).rejects.toThrow();
@@ -1863,8 +1898,46 @@ describe("a document's Planner, placed by the line", () => {
 			.toHaveLength(1);
 		skew.ms += 20_000;
 		await desk.poll([], 300);
+		expect(await copyEnded(storage, laptop.id, channel.id)).toEqual([]);
+	});
+
+	it("after a restart, counts no connection refused as its answer goes out as the machine's return, and ends the copy once its time is up", async () => {
+		let dispatch = await dispatchServer();
+		let { machine, visit, channel, url, restart, skew, storage } = dispatch;
+		let laptop = await machine("laptop");
+		let desk = await machine("desk");
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		await laptop.credential();
+		// Only the Planner's link says where it ran: storage keeps no runner lease for it.
+		let pool = storage.machines.pool.bind(storage.machines);
+		spyOn(storage.machines, "pool").mockImplementation(async () =>
+			(await pool()).map(({ lease: _lease, ...machine }) => machine)
+		);
+		await restart();
+		await desk.reconnect();
+		await visit();
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		// Within its time, the laptop's connection passes the route's own token check, and its
+		// token is found replaced as the answer goes out: the connector gets no token.
+		skew.ms += POOL_RECOVERY_MS - 10_000;
+		let current = dispatch.machines.current.bind(dispatch.machines);
+		let checks = 0;
+		spyOn(dispatch.machines, "current").mockImplementation(async id =>
+			id === laptop.id && ++checks === 2
+				? undefined as unknown as Awaited<ReturnType<typeof current>>
+				: current(id)
+		);
+		await expect(laptop.reconnect()).rejects.toThrow();
+		expect(checks).toBe(2);
 		expect(await storage.plannerCredentials.forDocument(laptop.id, channel.id, new Date()))
-			.toEqual([]);
+			.toHaveLength(1);
+		skew.ms += 20_000;
+		await desk.poll([], 300);
+		expect(await copyEnded(storage, laptop.id, channel.id)).toEqual([]);
 	});
 
 	it("runs nowhere while no machine can run Planners", async () => {
