@@ -1014,6 +1014,21 @@ export function machineContract(name: string, factory: StorageFactory) {
 				expect((await storage.machines.pool()).find(value => value.id === first.id)?.builder)
 					.toEqual({ id: built.id, at: written.leasedAt });
 				expect((await storage.machines.get(first.id))?.lease).toBeUndefined();
+				// A build a push asked for, of the same base, waits out the spacing since that one started.
+				let spaced = await helped();
+				let next = {
+					...builderOf(spaced.id),
+					repositoryId: built.repositoryId,
+					os: built.os,
+					image: built.image,
+				};
+				expect(
+					await storage.machines.leaseBuilder(lease, next, at, tokens.get(spaced.id)!, 15 * 60_000),
+				).toBe(false);
+				expect(await storage.machines.leaseBuilder(lease, next, at, tokens.get(spaced.id)!, 0))
+					.toBe(
+						true,
+					);
 				expect(
 					await storage.machines.leaseBuilder(
 						lease,

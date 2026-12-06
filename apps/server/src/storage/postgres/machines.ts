@@ -779,12 +779,29 @@ export class PostgresMachineStore implements MachineStore {
 			}
 		});
 	}
-	leaseBuilder(lease: Lease, builder: BuilderLeaseRecord, _now: Date, tokenHash: Uint8Array) {
+	leaseBuilder(
+		lease: Lease,
+		builder: BuilderLeaseRecord,
+		_now: Date,
+		tokenHash: Uint8Array,
+		everyMs?: number,
+	) {
 		return this.run("lease pool machine as a builder", async () => {
 			try {
 				return await this.sql.begin(async transaction => {
 					await this.fence(transaction, lease);
 					if (builder.expiresAt <= builder.leasedAt) return false;
+					if (everyMs !== undefined) {
+						// Spaced by the database's clock, which stamps `started_at`.
+						let recent = await transaction`
+							SELECT 1 FROM builder_leases
+							WHERE repository_id = ${builder.repositoryId} AND os = ${builder.os}
+								AND image = ${builder.image}
+								AND started_at > statement_timestamp() - (${everyMs} * interval '1 millisecond')
+							LIMIT 1
+						`;
+						if (recent.length) return false;
+					}
 					// The lease runs from the database's clock, which alone judges it, for its length.
 					let [clock] = await transaction<{ at: Date }[]>`SELECT clock_timestamp() AS at`;
 					let leasedAt = new Date(clock!.at);

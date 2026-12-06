@@ -425,13 +425,16 @@ export interface MachineStore {
 	 * machine leased so is never leased again, as a runner or a builder. The lease runs from storage's
 	 * own clock as it writes (the database's; `now` only for storage with no clock of its own), for as
 	 * long as `builder` says (none for a length that isn't positive), and `builderLease` reads it back
-	 * as stored.
+	 * as stored. Where `everyMs` is given, as for a build a push asked for, not while a builder lease
+	 * of the same repository, OS and image started within `everyMs` by storage's own clock (`now`
+	 * where it has none).
 	 */
 	leaseBuilder(
 		lease: Lease,
 		builder: BuilderLeaseRecord,
 		now: Date,
 		tokenHash: Uint8Array,
+		everyMs?: number,
 	): Promise<boolean>;
 	/** The builder lease `id`, if one was written. */
 	builderLease(id: string): Promise<BuilderLeaseRecord | undefined>;
