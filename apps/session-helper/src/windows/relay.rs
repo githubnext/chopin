@@ -842,14 +842,19 @@ mod tests {
 		// 64 KiB (> 4x BUF_CAP) followed immediately by FIN while client isn't reading yet.
 		let payload: Vec<u8> = (0..64 * 1024).map(|i| ((i * 19 + 7) & 0xff) as u8).collect();
 		let expected = payload.clone();
+		let (launch_line_read, launch_line_seen) = mpsc::channel();
 		let server = std::thread::spawn(move || {
 			let (mut conn, _) = upstream.accept().unwrap();
-			// The whole request, though the relay may send the launch line and "go" apart: a socket
-			// closed with a byte of it unread is reset, not ended, and the reset drops what the relay
-			// still held of the reply.
-			let mut request = [0u8; LAUNCH_LINE.len() + "bp\ngo".len()];
-			conn.read_exact(&mut request).unwrap();
-			assert_eq!(request.as_slice(), format!("{LAUNCH_LINE}bp\ngo").as_bytes());
+			// The request in the two parts the relay may send it in, each read whole: a socket closed
+			// with a byte of it unread is reset, not ended, and the reset drops what the relay still
+			// held of the reply.
+			let mut line = [0u8; LAUNCH_LINE.len() + "bp\n".len()];
+			conn.read_exact(&mut line).unwrap();
+			assert_eq!(line.as_slice(), format!("{LAUNCH_LINE}bp\n").as_bytes());
+			launch_line_read.send(()).unwrap();
+			let mut go = [0u8; 2];
+			conn.read_exact(&mut go).unwrap();
+			assert_eq!(&go, b"go");
 			conn.write_all(&payload).unwrap();
 			conn.shutdown(Shutdown::Write).unwrap();
 			// Closed only once the relay has passed on the client's FIN, so nothing it sends is unread.
@@ -873,9 +878,9 @@ mod tests {
 		.unwrap();
 
 		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
-		// After the launch line has gone on alone, as a busy machine can make it go: the reply's end
-		// was lost then, while the upstream here closed with "go" unread.
-		std::thread::sleep(Duration::from_millis(50));
+		// Only once the upstream has read the launch line, so it goes on alone, as a busy machine can
+		// make it go: the reply's end was lost then, while the upstream here closed with "go" unread.
+		launch_line_seen.recv_timeout(Duration::from_secs(5)).unwrap();
 		client.write_all(b"go").unwrap();
 		// Pause before draining so o2i fills while upstream has already sent FIN.
 		std::thread::sleep(Duration::from_millis(250));
