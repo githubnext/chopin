@@ -1414,6 +1414,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// A wake typing started takes one machine: missed there, it moves to no other, and the next
 		// message asks again.
 		let typed = typingWakes.delete(documentId);
+		typingLeased.delete(documentId);
 		if (missed < POOL_START_MISSES) {
 			let again: AgainReason = how === "start-deadline" ? "start-moved" : "start-failed";
 			starts.set(documentId, { missed, ...why, again });
@@ -1553,6 +1554,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function plannerCanLease(item: PoolItem) {
 		return plannerRequests.has(item.documentId) && plannerLeasable(item.documentId)
 			&& !typingWakeExpired(item.documentId, auth.clock().getTime())
+			&& !(typingWakes.has(item.documentId) && typingLeased.has(item.documentId))
 			&& auth.sessions.signedIn(item.userId);
 	}
 
@@ -1580,6 +1582,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let took = leased !== false && runnerOfKey(runnerOf(machineId), key);
 		// A half-open breaker's one try: the first Planner to take a runner once it is.
 		if (took && item.kind === "planner") breakerStep({ type: "try", document: item.documentId });
+		// A wake typing started has its one machine now, however that machine ends.
+		if (took && item.kind === "planner" && typingWakes.has(item.documentId)) {
+			typingLeased.add(item.documentId);
+		}
 		return took;
 	}
 	/**
@@ -2319,6 +2325,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * let go after `TYPING_WAKE_EXPIRY_MS` (`typingWakesExpired`).
 	 */
 	let typingWakes = new Map<string, number>();
+	/**
+	 * Documents whose pending typing wake has leased its one machine: it leases no other, whether that
+	 * machine's Planner missed its start, the machine was lost, or the Planner moved, until a message
+	 * converts the wake (`plannerAsked`) or it lets go.
+	 */
+	let typingLeased = new Set<string>();
 	/** Whether focus may keep `documentId`'s runner awake now: open, within its cap since real work. */
 	function focusKeepsAwake(documentId: string, now: number): boolean {
 		let last = lastWork.get(documentId);
@@ -2343,6 +2355,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		for (let documentId of Array.from(typingWakes.keys())) {
 			if (!typingWakeExpired(documentId, now)) continue;
 			typingWakes.delete(documentId);
+			typingLeased.delete(documentId);
 			if (!options.attachments?.()?.attached(documentId)) forgetPlannerRequest(documentId);
 		}
 	}
@@ -2368,6 +2381,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			inUse.set(channel.id, now);
 		} else {
 			typingWakes.delete(channel.id);
+			typingLeased.delete(channel.id);
 			lastWork.set(channel.id, now);
 		}
 		let holder = options.attachments?.()?.holding(channel.id);
