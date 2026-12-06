@@ -991,7 +991,8 @@ export const TOOLS: Tool[] = [
 			+ 'runner. With as: "system", an automatic follow-up never requests a runner. If the '
 			+ "remote Planner is asleep, Chopin keeps the follow-up for up to an hour and delivers it "
 			+ "after a later request makes the Planner available. Up to ten follow-ups can wait per "
-			+ "document. Only the document creator or the current Planner holder can request one; "
+			+ "document, its child documents included. Only the document creator or the current "
+			+ "Planner holder can request one (on a child document, the parent's); "
 			+ "Chopin checks that permission again before delivery. Acceptance doesn't mean a waiting "
 			+ "follow-up ran. Without an idempotencyKey, the same follow-up sent again while the first "
 			+ "waits starts nothing. When it runs, Chat "
@@ -1029,7 +1030,8 @@ export const TOOLS: Tool[] = [
 						"An automatic follow-up nobody typed, such as one a client sends when its own work ends: "
 						+ "Chat shows a system notice naming the caller, and the instruction goes to the "
 						+ "Planner alone. Only the document's creator, or the account whose client holds "
-						+ "its Planner, may use it, at most 10 times per document per hour.",
+						+ "its Planner, may use it (on a child document, the parent's), at most 10 times "
+						+ "an hour for a document and its child documents together.",
 				},
 				idempotencyKey: {
 					type: "string",

@@ -53,18 +53,16 @@ export type InvocationRoute = {
 
 export const MAX_SYSTEM_TURNS_PER_HOUR = 10;
 
-/** What a caller refused `system-turn-forbidden` is told. */
-export const SYSTEM_TURN_FORBIDDEN =
-	"Only the document's creator, or the account whose client holds "
-	+ 'its Planner, can send an automatic follow-up. Send it without as: "system" to post it as '
-	+ "your own message.";
+/** What a caller refused `system-turn-forbidden` is told: on a child, its parent decides. */
+export const SYSTEM_TURN_FORBIDDEN = "Only the creator of this document, or of its parent for a "
+	+ "child document, or the account whose client holds that document's Planner, can send an "
+	+ 'automatic follow-up. Send it without as: "system" to post it as your own message.';
 
 /** What a caller refused `system-turn-limited` is told: why, and when to send it again. */
-export const SYSTEM_TURNS_LIMITED =
-	`This document has taken ${MAX_SYSTEM_TURNS_PER_HOUR} automatic `
-	+ `follow-ups in the last hour, or ${MAX_WAITING_SYSTEM_INSTRUCTIONS} already wait for its `
-	+ "sleeping Planner. Send it again after the hour, or after a work request lets the waiting "
-	+ "ones run.";
+export const SYSTEM_TURNS_LIMITED = "A document and its child documents share their automatic "
+	+ `follow-ups: ${MAX_SYSTEM_TURNS_PER_HOUR} were sent in the last hour, or `
+	+ `${MAX_WAITING_SYSTEM_INSTRUCTIONS} already wait for their sleeping Planner. Send it again `
+	+ "after the hour, or after a work request lets the waiting ones run.";
 const HOUR_MS = 60 * 60_000;
 
 /** When each root's recent system turns were accepted, for its hourly limit. */
