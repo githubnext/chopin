@@ -7,6 +7,7 @@ import { createRemoteAdapter } from "../harness/remote/adapter";
 import { refusal } from "@chopin/protocol/reasons";
 import {
 	answerBy,
+	askOnce,
 	notAttachedRefusal,
 	PlannerAsks,
 	PlannerAttachments,
@@ -667,6 +668,27 @@ test("a request that did not run out is refused with the reason the lookups give
 	expect(await new RequestWait().refusal(attachments, "doc", diagnose)).toMatchObject({
 		reason: "no-machine",
 	});
+	// Nor one that only asked, in time.
+	let asked = new RequestWait();
+	await asked.asking(async () => true, answerBy(performance.now(), 10_000));
+	expect(await asked.refusal(attachments, "doc", diagnose)).toMatchObject({ reason: "no-machine" });
+});
+
+test("asking for a Planner that is there, or back from a restart, records the ask and starts nothing", async () => {
+	for (
+		let attachments of [
+			{ attached: () => true, reconnecting: () => false, resumed: async () => true },
+			{ attached: () => false, reconnecting: () => true, resumed: async () => true },
+		]
+	) {
+		let asked = 0;
+		let started = 0;
+		let starting = await askOnce(attachments, "doc", async () => void asked++, async () => {
+			started++;
+			return true;
+		});
+		expect([starting, asked, started]).toEqual([false, 1, 0]);
+	}
 });
 
 test("an explicit Retry, or another person's request, is asked on its own instead of joining another's", async () => {
