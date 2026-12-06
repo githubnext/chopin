@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { AGENT_FEATURES } from "@chopin/agent-link";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { poolServer } from "../testing/pool-runners";
@@ -159,6 +159,35 @@ describe("a document's Planner and its builds share its pool runner", () => {
 			await vm.pollWork();
 			expect(env.builds.get("b1")).toMatchObject({ state: "queued", machineId: vm.id });
 		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("a connector that stops holding them under one budget is heard at once though storage can't keep its report, and its report is kept once storage can", async () => {
+		let env = await poolServer();
+		let report = env.storage.machines.reportResources.bind(env.storage.machines);
+		let logged = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			let { vm } = await plannerAfterTurn(env, false, true, SHARED);
+			env.storage.machines.reportResources = async () => {
+				throw new Error("storage is down");
+			};
+			vm.setResources(ONE_AT_A_TIME);
+			await vm.pollWork();
+			await askBuild(env);
+			await vm.pollWork();
+			// Its build doesn't start beside its Planner, whose last turn isn't saved.
+			expect(env.builds.get("b1")).toEqual({ state: "queued", connectionId: POOL_CHOICE });
+			expect(env.runtime.pool.waitingForPlanner("b1")).toMatchObject({ unsaved: true });
+			expect((await env.storage.machines.get(vm.id))?.resourceReport?.applied?.sharedBudget)
+				.toBe(true);
+			// Its next request, once storage is back, keeps the report it already said.
+			env.storage.machines.reportResources = report;
+			await vm.pollWork();
+			expect((await env.storage.machines.get(vm.id))?.resourceReport).toEqual(ONE_AT_A_TIME);
+		} finally {
+			env.storage.machines.reportResources = report;
+			logged.mockRestore();
 			await env.cleanup();
 		}
 	});
