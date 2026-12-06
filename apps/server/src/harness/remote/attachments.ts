@@ -245,15 +245,14 @@ export function answerBy(since: number, ms = PLANNER_ANSWER_MS): () => number {
 /**
  * Waits for the document's Planner as a Planner request does, never past what `left` allows, and
  * says whether it finished within it (`false`: it ran out). `ask` asks for the Planner and says
- * whether a machine is starting it; it is handed `left` for any wait of its own, and a signal that
- * aborts at the bound, on which it stops waiting (`undefined`). If a machine is starting it, this
- * waits in what is left for it to attach. A request whose bound is already spent still asks, and
- * waits for none of it.
+ * whether a machine is starting it; it is handed a signal that aborts at the bound, on which it
+ * stops waiting (`undefined`). If a machine is starting it, this waits in what is left for it to
+ * attach. A request whose bound is already spent still asks, and waits for none of it.
  */
 export async function untilAnswer(
 	attachments: Pick<PlannerAttachments, "attachedWithin">,
 	channelId: string,
-	ask: (left: () => number, signal: AbortSignal) => Promise<boolean | undefined>,
+	ask: (signal: AbortSignal) => Promise<boolean | undefined>,
 	left: () => number,
 ): Promise<boolean> {
 	let bound = new AbortController();
@@ -263,7 +262,7 @@ export async function untilAnswer(
 	);
 	try {
 		// An ask that stops on the signal settles at the bound itself; one that doesn't is not waited.
-		let starting = await Promise.race([ask(left, bound.signal), ranOut]);
+		let starting = await Promise.race([ask(bound.signal), ranOut]);
 		if (starting === undefined || left() <= 0) return false;
 		if (!starting) return true;
 		// Not attached by the end of the wait, which is what was left: the request ran out.
@@ -271,6 +270,34 @@ export async function untilAnswer(
 	} finally {
 		clearTimeout(timer);
 	}
+}
+
+/**
+ * Asks once for the document's Planner, for every request that joins the ask (`PlannerAsks`), and
+ * says whether a machine is starting it. A Planner attached, or one a cut closed that comes back
+ * before its hand-over window ends, is there: `asked` records the ask, and nothing starts. Otherwise
+ * `start` asks the pool, which says whether a machine is starting it.
+ *
+ * Its wait for a Planner coming back ends with the window, never with one request's bound: each
+ * request that joined it stops waiting at its own (`untilAnswer`).
+ */
+export async function askOnce(
+	attachments: Pick<PlannerAttachments, "attached" | "reconnecting" | "resumed">,
+	channelId: string,
+	asked: () => Promise<void>,
+	start: () => Promise<boolean>,
+): Promise<boolean> {
+	if (attachments.attached(channelId)) {
+		await asked();
+		return false;
+	}
+	// A Planner a cut closed is shown as attached through its window and is on its way back: the
+	// request waits for it there, never refused for arriving first.
+	if (attachments.reconnecting(channelId) && await attachments.resumed(channelId)) {
+		await asked();
+		return false;
+	}
+	return await start();
 }
 
 /**

@@ -14,7 +14,7 @@ import {
 } from "../../testing/agent-link";
 import { createHumanInput, rejoinInput } from "../atomic/human-input";
 import { createRemoteAdapter } from "./adapter";
-import { PlannerAttachments } from "./attachments";
+import { answerBy, askOnce, PlannerAsks, PlannerAttachments, untilAnswer } from "./attachments";
 import { holdsMachineMay } from "../../testing/machine-may";
 
 import type { DocumentRoom } from "../../agent/tools";
@@ -294,6 +294,43 @@ describe("a remote Planner whose link a cut closed", () => {
 		expect(await next.attachments.confirmed(d.channel.id)).toBe(false);
 		// Nothing about the Planner changes for anyone until the window is over.
 		expect(next.changes).toEqual([]);
+	});
+
+	it("is waited for by each request that joined one ask of it, to that request's own bound", async () => {
+		let d = await deploy();
+		let next = await d.cut();
+		let asks = new PlannerAsks();
+		let started = 0;
+		let request = (ms: number) =>
+			untilAnswer(
+				next.attachments,
+				d.channel.id,
+				signal =>
+					asks.ask(
+						d.channel.id,
+						() =>
+							askOnce(next.attachments, d.channel.id, async () => {}, async () => {
+								started++;
+								return false;
+							}),
+						signal,
+					),
+				answerBy(performance.now(), ms),
+			);
+		let first = request(100);
+		let second = request(10_000);
+		let answered = false;
+		void second.then(() => answered = true);
+		expect(await first).toBe(false);
+		// The first request's bound is over, and its window is still open: the second waits on.
+		await Bun.sleep(100);
+		expect(answered).toBe(false);
+		// Back once its client says what it takes back of its earlier link's work.
+		let client = await returns(d, next);
+		client.send({ type: "resume", sessions: [{ session: d.sessionId, requests: [] }] });
+		await client.next("resumed");
+		expect(await second).toBe(true);
+		expect(started).toBe(0);
 	});
 
 	it("tells the client the window it has", async () => {

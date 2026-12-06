@@ -549,7 +549,7 @@ test("one ask of a document's Planner runs at a time: requests that time out whi
 		untilAnswer(
 			room.server.attachments,
 			room.channel.id,
-			(_left, signal) => asks.ask(room.channel.id, ask, signal),
+			signal => asks.ask(room.channel.id, ask, signal),
 			answerBy(performance.now(), 50),
 		);
 	// Three requests, each let go at its bound while the first ask is still held.
@@ -599,7 +599,7 @@ test("a request whose bound is already spent still asks for its Planner, and wai
 		await untilAnswer(
 			room.server.attachments,
 			room.channel.id,
-			(_left, signal) =>
+			signal =>
 				asks.ask("doc", async () => {
 					started++;
 					return true;
