@@ -414,8 +414,10 @@ test("a Planner turn under way when its person signs out of the browser runs to 
 			(await fetch("/auth/logout", { method: "POST" })).status
 		);
 		expect(signedOut).toBe(204);
-		// Nobody has the document open now; the turn's reply is still to come.
-		await page.goto("about:blank");
+		// Nobody has the document open now; the turn's reply is still to come. The page is closed
+		// rather than sent elsewhere: the sign-out may already be moving it, which a navigation of the
+		// test's own would race.
+		await page.close();
 		let early = await Promise.race([
 			ended.promise,
 			new Promise<"running">(resolve => setTimeout(() => resolve("running"), 45_000)),
