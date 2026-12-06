@@ -5767,6 +5767,16 @@ test("a retried investigation's earlier attempt gets no AI launch, and the launc
 	expect(await runtime.ownerRunLive(`run:${id}#0`, documentId)).toBe(false);
 });
 
+test("a run's database login of an earlier attempt, or of one before attempts were named, is no live run's to the sweep once the run is retried", async () => {
+	let world = await setup(undefined, { app: fakeApp(new Set(["bob"])).app });
+	let { id, first, second } = await bobsRetriedRunOnPool(world);
+	let { documentId, runtime } = world;
+	// What the sweep asks of each login it keeps: its slot, with the attempt it was asked for in.
+	expect(await runtime.runLive(id, documentId, { attempt: second.generation })).toBe(true);
+	expect(await runtime.runLive(id, documentId, { attempt: first.generation })).toBe(false);
+	expect(await runtime.runLive(id, documentId, {})).toBe(false);
+});
+
 test("a run named with its attempt, as a token now names it, is no run to a lookup that reads the whole name, as a server from before does", async () => {
 	let world = await setup(undefined, { app: fakeApp(new Set(["bob"])).app });
 	let { id, claim } = await bobsRunOnPool(world);
