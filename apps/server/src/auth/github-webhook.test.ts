@@ -807,3 +807,120 @@ describe("the GitHub App's webhook", () => {
 		expect(response.status).toBe(404);
 	});
 });
+
+/** A push to `octo-org/score`, as GitHub delivers it, changing `.atomic/blueprint.yaml` by default. */
+function push(
+	overrides: Record<string, unknown> = {},
+	commits: unknown[] = [{ added: [], removed: [], modified: [".atomic/blueprint.yaml"] }],
+) {
+	return {
+		ref: "refs/heads/main",
+		before: "a".repeat(40),
+		after: "b".repeat(40),
+		created: false,
+		deleted: false,
+		forced: false,
+		commits,
+		repository: {
+			id: 1296269,
+			node_id: "R_score",
+			name: "score",
+			full_name: "octo-org/score",
+			owner: { login: "octo-org", id: 1 },
+			default_branch: "main",
+		},
+		...overrides,
+	};
+}
+
+describe("a push to the GitHub App's webhook", () => {
+	/** The webhook, its bases built again for each push it takes, on a process that is the writer while `writer.is`. */
+	function pushes(rebuilt: number | undefined = 1) {
+		let asked: Array<{ id: string; owner: string; name: string }> = [];
+		let writer = { is: true };
+		let storage = new MemoryStorage();
+		let router = new Router();
+		registerGitHubWebhook(router, {
+			secret: SECRET,
+			storage,
+			sessions: new Sessions(storage, true),
+			clock: () => new Date(),
+			writer: () => writer.is,
+			onBaseChanged: async repository => {
+				asked.push(repository);
+				return rebuilt;
+			},
+		});
+		let deliver = async (payload: unknown, secret = SECRET) => {
+			let body = JSON.stringify(payload);
+			let response = (await router.handle(
+				new Request(`${ORIGIN}/api/github/webhook`, {
+					method: "POST",
+					headers: {
+						"x-github-event": "push",
+						"x-github-delivery": DELIVERY,
+						"x-hub-signature-256": signature(body, secret),
+					},
+					body,
+				}),
+			))!;
+			return { status: response.status, body: await response.json() };
+		};
+		return { asked, deliver, writer };
+	}
+	const SCORE = { id: "R_score", owner: "octo-org", name: "score" };
+
+	it("builds the repository's bases again when a push to its default branch changes its blueprint or a lockfile in any folder", async () => {
+		let { asked, deliver } = pushes();
+		expect(await deliver(push())).toEqual({ status: 202, body: { result: "rebuilding" } });
+		expect(
+			await deliver(push({}, [
+				{ added: [], removed: [], modified: ["README.md"] },
+				{ added: ["apps/web/pnpm-lock.yaml"], removed: [], modified: [] },
+			])),
+		).toEqual({ status: 202, body: { result: "rebuilding" } });
+		expect(await deliver(push({}, [{ added: [], removed: ["Cargo.lock"], modified: [] }])))
+			.toEqual({ status: 202, body: { result: "rebuilding" } });
+		expect(asked).toEqual([SCORE, SCORE, SCORE]);
+	});
+
+	it("builds nothing for a push that changes neither, to another branch or a tag, or that deletes the branch", async () => {
+		let { asked, deliver } = pushes();
+		let ignored = { status: 202, body: { result: "ignored" } };
+		expect(
+			await deliver(
+				push({}, [{ added: ["docs/blueprint.yaml"], removed: [], modified: ["README.md"] }]),
+			),
+		)
+			.toEqual(ignored);
+		expect(await deliver(push({ ref: "refs/heads/feature" }))).toEqual(ignored);
+		expect(await deliver(push({ ref: "refs/tags/v1.0.0" }))).toEqual(ignored);
+		expect(await deliver(push({ deleted: true }))).toEqual(ignored);
+		expect(asked).toEqual([]);
+	});
+
+	it("builds the bases again when the delivery doesn't list the push's changes whole", async () => {
+		let { asked, deliver } = pushes();
+		let readme = [{ added: [], removed: [], modified: ["README.md"] }];
+		expect((await deliver(push({ forced: true }, readme))).status).toBe(202);
+		expect((await deliver(push({ created: true }, readme))).status).toBe(202);
+		expect((await deliver(push({}, Array.from({ length: 2048 }, () => readme[0])))).status)
+			.toBe(202);
+		expect(asked).toEqual([SCORE, SCORE, SCORE]);
+	});
+
+	it("builds nothing for a push whose signature doesn't match, and says when nothing was asked for", async () => {
+		let { asked, deliver } = pushes(0);
+		expect((await deliver(push(), "another-secret-of-at-least-32-characters")).status).toBe(401);
+		expect(asked).toEqual([]);
+		expect(await deliver(push())).toEqual({ status: 202, body: { result: "ignored" } });
+		expect(asked).toEqual([SCORE]);
+	});
+
+	it("answers 503 to come back, asking for nothing, on a process that no longer holds the writer lease", async () => {
+		let { asked, deliver, writer } = pushes();
+		writer.is = false;
+		expect((await deliver(push())).status).toBe(503);
+		expect(asked).toEqual([]);
+	});
+});

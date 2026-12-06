@@ -2648,6 +2648,56 @@ test("a pool machine with a helper key is leased as a builder for a waiting base
 		expect((await older.ask("/api/connector/base-build")).status).toBe(204);
 	}));
 
+test("a push builds again the bases a repository's Planners asked for this week, one build at a time, and none of another repository", () =>
+	withImds(async fixture => {
+		let { context, builder } = await builderPool(fixture);
+		let { machine, ask } = await builder("vm-builder", crypto.randomUUID());
+		// A Planner's ask is remembered, with the repository's name then.
+		await context.runtime.requestBase(machine.id, context.documentId);
+		let asks = async () => await context.storage.machines.baseAsks(new Date(0), "repo");
+		for (let tries = 0; (await asks()).length === 0 && tries < 100; tries++) await Bun.sleep(5);
+		expect(await asks()).toEqual([{
+			repositoryId: "repo",
+			os: "linux",
+			image: IMAGE,
+			repositoryOwner: "org",
+			repositoryName: "repo",
+			askedAt: expect.any(Date),
+		}]);
+		expect((await ask("/api/connector/base-build")).status).toBe(200);
+		// A push while that build runs asks for one more, after it: never a second at once.
+		expect(await context.runtime.rebuildBases({ id: "repo", owner: "org", name: "repo" })).toBe(1);
+		let other = await builder("vm-builder-2", crypto.randomUUID());
+		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
+		// No Planner asked for this one's bases: a push builds nothing.
+		expect(await context.runtime.rebuildBases({ id: "repo-2", owner: "org", name: "repo-2" }))
+			.toBe(0);
+		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
+	}));
+
+test("the daily pass builds a base a Planner asked for this week, and none asked for only before then", () =>
+	withImds(async fixture => {
+		let { context, builder } = await builderPool(fixture);
+		let { ask } = await builder("vm-builder", crypto.randomUUID());
+		let day = 24 * 60 * 60_000;
+		let asked = (repositoryId: string, daysAgo: number) =>
+			context.storage.machines.baseAsked(context.lease, {
+				repositoryId,
+				os: "linux",
+				image: IMAGE,
+				repositoryOwner: "org",
+				repositoryName: repositoryId,
+				askedAt: new Date(Date.now() - daysAgo * day),
+			});
+		await asked("repo", 6);
+		await asked("repo-2", 8);
+		await context.runtime.sweep();
+		let job = await (await ask("/api/connector/base-build")).json();
+		expect(job.repository).toMatchObject({ id: "repo", owner: "org", name: "repo" });
+		let other = await builder("vm-builder-2", crypto.randomUUID());
+		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
+	}));
+
 test("a builder's base is recorded once, as its own helper key signed it for what its lease builds, and the builder is spent", () =>
 	withImds(async fixture => {
 		let { context, written, builder, github } = await builderPool(fixture);

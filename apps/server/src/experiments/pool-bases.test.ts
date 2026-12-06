@@ -279,6 +279,48 @@ describe("the base builds Chopin wants", () => {
 		expect(await wanted.request(KEY, REPOSITORY, "doc-2")).toEqual({ building: true });
 	});
 
+	test("builds a fresh base again after a change, while the current one serves, and once more after a build that began before it", async () => {
+		let fresh = recorded(NOW - 1);
+		let { wanted } = builds([fresh]);
+		// A day hasn't passed, so a Planner's ask builds nothing.
+		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({
+			base: fresh,
+			building: false,
+		});
+		wanted.rebuild(KEY, REPOSITORY);
+		expect(wanted.waiting().map(wait => wait.key)).toEqual([KEY]);
+		// More changes before a builder takes it build the same, latest commit once.
+		wanted.rebuild(KEY, { owner: "octo-org", name: "renamed" });
+		expect(wanted.waiting().map(wait => wait.repository.name)).toEqual(["renamed"]);
+		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ base: fresh, building: true });
+		wanted.take(wanted.waiting()[0]!, "lease-1");
+		// A change while it builds may come after the commit it builds: one more build follows it.
+		wanted.rebuild(KEY, REPOSITORY);
+		wanted.rebuild(KEY, REPOSITORY);
+		expect(wanted.waiting()).toEqual([]);
+		wanted.ended("lease-1", "recorded");
+		expect(wanted.waiting().map(wait => [wait.key, [...wait.documents]])).toEqual([[KEY, []]]);
+		wanted.take(wanted.waiting()[0]!, "lease-2");
+		wanted.ended("lease-2", "recorded");
+		expect(wanted.waiting()).toEqual([]);
+	});
+
+	test("tries a build that left no base again at once after a change, and follows one that fails after a change with another", async () => {
+		let { wanted, clock } = builds();
+		await wanted.request(KEY, REPOSITORY, "doc-1");
+		wanted.take(wanted.waiting()[0]!, "lease-1");
+		wanted.ended("lease-1", "none");
+		clock.now += 1;
+		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ building: false });
+		// The change may be the fix: no hour's wait.
+		wanted.rebuild(KEY, REPOSITORY);
+		expect(wanted.waiting()).toHaveLength(1);
+		wanted.take(wanted.waiting()[0]!, "lease-2");
+		wanted.rebuild(KEY, REPOSITORY);
+		wanted.ended("lease-2", "none");
+		expect(wanted.waiting()).toHaveLength(1);
+	});
+
 	test("counts a builder read back after a restart as building its lease's base", async () => {
 		let { wanted } = builds();
 		let helper = freshKey();

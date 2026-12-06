@@ -24,7 +24,7 @@ Configure the following settings on your GitHub App:
 
 - Turn on **Expire user authorization tokens** and **Redirect on update** (when **Setup URL** is set).
 - Turn off **OAuth during installation** and **Device flow** (unless you run [local device-flow sign-in](#local-device-flow-sign-in)).
-- Turn off **Webhooks**, or turn them on for a hosted deployment as [End sign-ins when someone revokes the App](#end-sign-ins-when-someone-revokes-the-app) describes. Subscribe to no events either way.
+- Turn off **Webhooks**, or turn them on for a hosted deployment as [End sign-ins when someone revokes the App](#end-sign-ins-when-someone-revokes-the-app) describes. Subscribe to no events, except **Push** where you want pool bases built again after a push (see [Build bases again after a push](#build-bases-again-after-a-push)).
 - Allow installation on **Any account** and prefer **Only select repositories**.
 
 ### Repository permissions
@@ -413,7 +413,21 @@ Set up the webhook on hosted deployments only. GitHub can't deliver to a loopbac
 7. In **Webhook secret**, enter the same secret.
 8. Click **Save changes**.
 
-Leave every event under **Permissions & events > Subscribe to events** cleared: GitHub sends `github_app_authorization` to every App with an active webhook.
+Leave every event under **Permissions & events > Subscribe to events** cleared, unless you want pool bases built again after a push (see [Build bases again after a push](#build-bases-again-after-a-push)): GitHub sends `github_app_authorization` to every App with an active webhook.
+
+### Build bases again after a push
+
+On a deployment that builds pool bases (see [Build repository bases on pool builders](pool-image-bases.md)), the webhook can tell Chopin when a push to a repository's default branch changes its setup: its `.atomic/blueprint.yaml` or a lockfile. Chopin then builds that repository's bases again right away, rather than when they are a day old.
+
+To turn it on, set up the webhook as [Set up the webhook](#set-up-the-webhook) describes, then:
+
+1. On the App's settings page, go to **Permissions & events**.
+2. Under **Subscribe to events**, select **Push**. GitHub offers it because the App reads repository contents.
+3. Click **Save changes**.
+
+To confirm that it works, push a change to `.atomic/blueprint.yaml` on the default branch of a repository whose Planners ran on a pool machine this week. The push's delivery under **Recent deliveries** shows `202` with `{"result":"rebuilding"}`, and the pool's demand lists a base build for the repository.
+
+Chopin reads only which files a push changed. It ignores pushes to other branches and tags, a branch deleted, and a push to a repository whose Planners didn't ask for a base in the last 7 days. GitHub doesn't redeliver a failed delivery: a push missed during a deploy's hand-over is built by the daily pass once the base is a day old.
 
 ### How Chopin checks a revocation
 
@@ -431,7 +445,8 @@ The App's **Advanced** page lists each delivery under **Recent deliveries**, wit
 | `200`, `{"result":"already handled"}` | Chopin took this delivery before. While the refusal stands, it ended any sign-in left from before it; otherwise nothing changed.                                                                                                                                         |
 | `202`, `{"result":"stale"}`           | GitHub still takes a token of the person's, or they signed in again while Chopin took the delivery. A pending refusal an earlier try of the delivery left ends; nothing else changed.                                                                                    |
 | `202`, `{"result":"pending"}`         | Chopin couldn't confirm the revocation yet, and holds the person's refusal pending: nothing new is minted on their word until GitHub answers Chopin's next check. A redelivery checks again at once.                                                                     |
-| `202`, `{"result":"ignored"}`         | Another event or action, a person who never signed in to Chopin, or a delivery ID Chopin took for another person. Nothing changed.                                                                                                                                       |
+| `202`, `{"result":"rebuilding"}`      | A push to the repository's default branch changed its setup, and Chopin asked for its bases to be built again.                                                                                                                                                           |
+| `202`, `{"result":"ignored"}`         | Another event or action, a push that changes no base, a person who never signed in to Chopin, or a delivery ID Chopin took for another person. Nothing changed.                                                                                                          |
 | `400`                                 | The delivery has no `X-GitHub-Event` or `X-GitHub-Delivery` header. Nothing changed.                                                                                                                                                                                     |
 | `401`                                 | The signature is missing or doesn't match: `GITHUB_APP_WEBHOOK_SECRET` differs from the App's **Webhook secret**. Nothing changed.                                                                                                                                       |
 | `408` or `413`                        | The body took over 3 seconds to arrive, or is larger than 1 MiB, which no revocation is. Chopin read no more of it and changed nothing.                                                                                                                                  |
