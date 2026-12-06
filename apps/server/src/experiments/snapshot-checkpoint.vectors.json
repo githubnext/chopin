@@ -1,5 +1,5 @@
 {
-	"description": "Test vectors for a pool helper's `checkpoint` attestation as Chopin verifies it (docs/pool-signed-objects.md): the disk alone, or the disk and the whole memory set, and Chopin's verdict on each, for the record `expected` at `now`, trusting `helperKey` alone. `resumable` says whether a wake may resume the memory image an accepted checkpoint records. The keys are the published test keys of pool-signed.vectors.json.",
+	"description": "Test vectors for a pool helper's `checkpoint` attestation as Chopin verifies it (docs/pool-signed-objects.md): the disk alone, or the disk and the whole memory set, and Chopin's verdict on each, for the record `expected` at `now`, trusting `helperKey` alone. `resumable` says whether a wake may resume the memory image an accepted checkpoint records. The keys are the published test keys of pool-signed.vectors.json. `anchors` are checkpoints a pool image helper signed with its own key, each with that key, the time to verify at, and its record.",
 	"helperKey": {
 		"publicKey": "_U9gwG8pAa6G0Fg7v2cC77u8vdw6t97pPLZvoz7QAu0",
 		"keyId": "b184520a24c21584"
@@ -672,6 +672,89 @@
 				"keyId": "b184520a24c21584",
 				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
 				"signature": "1hbejzqU2FJ79e1t4XlPdFygNPwSgTfkp8p2g9W1f3liGgOGFXyDPjxCdMVghGFOLNlWSu9BvKrsMc_0ZcO6Cg"
+			}
+		}
+	],
+	"anchors": [
+		{
+			"name": "A pool image helper's disk-only checkpoint of a running guest, as it signed it.",
+			"verdict": "accept",
+			"resumable": false,
+			"publicKey": "U9_OBRIB5y0Kq-sCHkV_aJ_rRhOlGZ9lfmILRQ5qY6U",
+			"now": 1796569014160,
+			"expiresAt": 1831129014160,
+			"expected": {
+				"document": "doc-1",
+				"chain": "planner-0",
+				"generation": 4,
+				"baseId": "base-1",
+				"turn": "01JBZ8F5T3W2K9Q4M6N7P8R0SV"
+			},
+			"fields": {
+				"baseId": "base-1",
+				"chain": "planner-0",
+				"digest": "a8527db84510f11bc4a32ad4e895c76aefe8da0ff0ab1a523f6f4a1c46d04cce",
+				"document": "doc-1",
+				"generation": 4,
+				"turn": "01JBZ8F5T3W2K9Q4M6N7P8R0SV"
+			},
+			"envelope": {
+				"keyId": "48343b73c8cfce76",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImRpZ2VzdCI6ImE4NTI3ZGI4NDUxMGYxMWJjNGEzMmFkNGU4OTVjNzZhZWZlOGRhMGZmMGFiMWE1MjNmNmY0YTFjNDZkMDRjY2UiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMxMTI5MDE0MTYwLCJnZW5lcmF0aW9uIjo0LCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInR1cm4iOiIwMUpCWjhGNVQzVzJLOVE0TTZON1A4UjBTViJ9",
+				"signature": "x_9dQN-Qe6YaSPH9Ur7Vsl4ReHPCYV9sDBuEAhkSxoTBUmQSevRAjM-yPRIilFztmRJbmg2r4WhdhPHI4ZO5DA",
+				"v": 1
+			}
+		},
+		{
+			"name": "A pool image helper's sleep checkpoint with its memory, as it signed it: no CPU profile pinned, so never resumed.",
+			"verdict": "accept",
+			"resumable": false,
+			"publicKey": "U9_OBRIB5y0Kq-sCHkV_aJ_rRhOlGZ9lfmILRQ5qY6U",
+			"now": 1796569030736,
+			"expiresAt": 1831129030736,
+			"expected": {
+				"document": "doc-1",
+				"chain": "planner-0",
+				"generation": 5,
+				"baseId": "base-1",
+				"turn": "01JBZ8F5T3W2K9Q4M6N7P8R0SV"
+			},
+			"fields": {
+				"baseId": "base-1",
+				"chain": "planner-0",
+				"compat": {
+					"cpuFeatures": null,
+					"cpuModel": null,
+					"devices": "b13e7f0a5a449a33736a08fa90452d67d909e9b4de70681922f13fc525c29e3b",
+					"firmware": "dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624",
+					"memoryBytes": 1073741824,
+					"snapshotFormat": 1,
+					"toolsDisk": null,
+					"vmm": "ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59"
+				},
+				"config": {
+					"digest": "0d2b3aebd0d9a38f6b4fc0e29e8d5f0041b1e98880bba0bc9fd6dc24e70e2eb2"
+				},
+				"digest": "15af702f611438c1e2e696dc7be83f267175f383dc11a400a723038aad15a11d",
+				"document": "doc-1",
+				"generation": 5,
+				"memory": {
+					"bytes": 1073741824,
+					"digest": "2f66924db7a68f67a10ab584c6473cd2fc7f1dc70acb8bbc21373940c4a5254f"
+				},
+				"parent": null,
+				"state": {
+					"bytes": 57502,
+					"digest": "2155b3802a80480b5e29975c7ecfc61ad9e6151b3d7f768fc225443d8ed2a82c"
+				},
+				"terminal": true,
+				"turn": "01JBZ8F5T3W2K9Q4M6N7P8R0SV"
+			},
+			"envelope": {
+				"keyId": "48343b73c8cfce76",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6bnVsbCwiY3B1TW9kZWwiOm51bGwsImRldmljZXMiOiJiMTNlN2YwYTVhNDQ5YTMzNzM2YTA4ZmE5MDQ1MmQ2N2Q5MDllOWI0ZGU3MDY4MTkyMmYxM2ZjNTI1YzI5ZTNiIiwiZmlybXdhcmUiOiJkYzJmYzhmMGU0M2I5NjcxMmQ5ZmNjYzUyYTNhNTkwNzY5NjA2NDEyYjNlMWJjOTExZDIxN2FkZGQzYmVmNjI0IiwibWVtb3J5Qnl0ZXMiOjEwNzM3NDE4MjQsInNuYXBzaG90Rm9ybWF0IjoxLCJ0b29sc0Rpc2siOm51bGwsInZtbSI6ImNlNzEzM2JmNTM1ZWQ1YTRlMmE2M2VhMWYyNjAyNTQ0NWE1YjEyNDFmNzNkZGZiODFmZjJmYmNiMmU4MDNhNTkifSwiY29uZmlnIjp7ImRpZ2VzdCI6IjBkMmIzYWViZDBkOWEzOGY2YjRmYzBlMjllOGQ1ZjAwNDFiMWU5ODg4MGJiYTBiYzlmZDZkYzI0ZTcwZTJlYjIifSwiZGlnZXN0IjoiMTVhZjcwMmY2MTE0MzhjMWUyZTY5NmRjN2JlODNmMjY3MTc1ZjM4M2RjMTFhNDAwYTcyMzAzOGFhZDE1YTExZCIsImRvY3VtZW50IjoiZG9jLTEiLCJleHBpcmVzQXQiOjE4MzExMjkwMzA3MzYsImdlbmVyYXRpb24iOjUsIm1lbW9yeSI6eyJieXRlcyI6MTA3Mzc0MTgyNCwiZGlnZXN0IjoiMmY2NjkyNGRiN2E2OGY2N2ExMGFiNTg0YzY0NzNjZDJmYzdmMWRjNzBhY2I4YmJjMjEzNzM5NDBjNGE1MjU0ZiJ9LCJwYXJlbnQiOm51bGwsInB1cnBvc2UiOiJjaGVja3BvaW50Iiwic3RhdGUiOnsiYnl0ZXMiOjU3NTAyLCJkaWdlc3QiOiIyMTU1YjM4MDJhODA0ODBiNWUyOTk3NWM3ZWNmYzYxYWQ5ZTYxNTFiM2Q3Zjc2OGZjMjI1NDQzZDhlZDJhODJjIn0sInRlcm1pbmFsIjp0cnVlLCJ0dXJuIjoiMDFKQlo4RjVUM1cySzlRNE02TjdQOFIwU1YifQ",
+				"signature": "xBXQjlCL0iATHP8nApbpdSp1sootY7ltPZ-yUSmnDwFV4B0kSzBbc3-wcsHxK4tXiuLwYfTwgfoOgAR80JTSBA",
+				"v": 1
 			}
 		}
 	]

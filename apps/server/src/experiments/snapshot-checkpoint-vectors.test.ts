@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+	canonicalJson,
 	type CanonicalValue,
 	type SignedEnvelope,
 	SignedObjectRefused,
@@ -24,6 +25,17 @@ type Vectors = {
 		why?: string;
 		resumable?: boolean;
 		fields?: Record<string, CanonicalValue>;
+		envelope: SignedEnvelope;
+	}>;
+	anchors: Array<{
+		name: string;
+		verdict: "accept";
+		resumable: boolean;
+		publicKey: string;
+		now: number;
+		expiresAt: number;
+		expected: { document: string; chain: string; generation: number; baseId: string; turn: string };
+		fields: Record<string, CanonicalValue>;
 		envelope: SignedEnvelope;
 	}>;
 };
@@ -71,6 +83,30 @@ describe("the checkpoint attestation vectors", () => {
 				: undefined;
 			expect(refusal(vector.envelope), vector.name).toBe(atSignature);
 		}
+	});
+
+	test("hold checkpoints a pool image helper signed, in exactly the bytes Chopin signs the same fields in", () => {
+		expect(vectors.anchors.map(anchor => "memory" in anchor.fields)).toEqual([false, true]);
+		for (let anchor of vectors.anchors) {
+			let verified = verifySigned(
+				anchor.envelope,
+				trustedKeys([anchor.publicKey]),
+				"checkpoint",
+				anchor.now,
+			);
+			expect(verified, anchor.name).toEqual({
+				purpose: "checkpoint",
+				expiresAt: anchor.expiresAt,
+				fields: anchor.fields,
+			});
+			expect(Buffer.from(anchor.envelope.payload, "base64url").toString("utf8"), anchor.name).toBe(
+				canonicalJson({ ...anchor.fields, purpose: "checkpoint", expiresAt: anchor.expiresAt }),
+			);
+		}
+		let [disk] = vectors.anchors;
+		let fields: Record<string, unknown> = { ...disk!.fields };
+		expect(verifyCheckpoint(disk!.envelope, disk!.publicKey, disk!.expected, disk!.now))
+			.toMatchObject(fields);
 	});
 
 	test("accept a turn's end, the disk alone, as checkpoints have always been", () => {
