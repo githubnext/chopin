@@ -3902,6 +3902,12 @@ async function processRetry(
 		if (!child) return fail(ws, rid, "the open child document is unavailable");
 		focus = { channelId: child.id, title: child.title };
 	}
+	// Asked again after what was awaited: the machine may have gone meanwhile, and a Retry takes the
+	// failed reply out only for a turn that can start.
+	unattached = await context.plannerNotAttached?.();
+	if (unattached) {
+		return fail(ws, rid, unattached.message, "planner-not-attached", unattached.reason);
+	}
 	if (chat.closed) return refuseClosed(ws, rid);
 	if (chat.busy || chat.starting) return fail(ws, rid, `${PLANNER_NAME} is already replying`);
 	if (lineAhead(chat) || chat.lining) {
