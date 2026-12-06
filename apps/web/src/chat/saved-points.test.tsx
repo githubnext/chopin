@@ -30,7 +30,7 @@ let points = {
 test("the menu lists the Planner's saved points newest first, says which it restored, and keeps the latest out of reach", () => {
 	let menu = open(<SavedPointsList onRestore={() => {}} points={points} timeZone="UTC" />);
 	expect(words(menu)).toBe(
-		`${SAVED_POINTS_NOTE} Saved point 3 · Dec 6, 11:05 AM restored saved point 1 Latest Saved point 2 · Dec 6, 10:42 AM Saved point 1 · Dec 6, 10:01 AM`,
+		`${SAVED_POINTS_NOTE} Saved point 3 Dec 6, 11:05 AM restored saved point 1 Latest Saved point 2 Dec 6, 10:42 AM Saved point 1 Dec 6, 10:01 AM`,
 	);
 	let items = [...menu.matchAll(/<div[^>]*role="menuitem"[^>]*>/g)].map(([item]) => item);
 	expect(items).toHaveLength(3);
@@ -47,7 +47,7 @@ test("a restore asked for says the Planner continues from it at its next message
 			timeZone="UTC"
 		/>,
 	);
-	expect(words(menu)).toContain("Saved point 1 · Dec 6, 10:01 AM Next message");
+	expect(words(menu)).toContain("Saved point 1 Dec 6, 10:01 AM Next message");
 	expect(words(menu)).toContain("chopin starts again from saved point 1 at its next message.");
 	expect(menu).toContain('role="status"');
 	expect([...menu.matchAll(/aria-disabled="true"/g)]).toHaveLength(0);
