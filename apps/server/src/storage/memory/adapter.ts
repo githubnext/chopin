@@ -323,6 +323,15 @@ export class MemoryStorage implements StorageAdapter {
 		machineHolds: (id, tokenHash) => this.#machines.holds(id, tokenHash),
 		channelExists: id => this.#channels.has(id),
 		userExists: id => this.#users.has(id),
+		document: id => {
+			let channel = this.#channels.get(id);
+			if (!channel) return undefined;
+			let reset = this.#plannerResets.get(id);
+			return {
+				...(channel.archivedAt ? { archivedAt: new Date(channel.archivedAt) } : {}),
+				...(reset ? { plannerResetAt: new Date(reset) } : {}),
+			};
+		},
 	});
 	readonly plannerCredentials: PlannerCredentialStore = this.#plannerCredentials;
 	readonly machineDatabases: MachineDatabaseStore = new MemoryMachineDatabaseStore({

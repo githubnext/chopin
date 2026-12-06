@@ -67,6 +67,42 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 			}
 		});
 
+		test("reads a credential with its machine's token and its document's archive and reset, together", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { credential, channelId, tokenHash, replace } = await paired(storage);
+				let stored = credential(later(900));
+				await storage.plannerCredentials.put(stored);
+				let standing = () => storage.plannerCredentials.standing(stored.digest, tokenHash, AT);
+				expect(await standing()).toEqual({ credential: stored, machineHolds: true, document: {} });
+				// Another token is not the machine's.
+				expect(
+					(await storage.plannerCredentials.standing(stored.digest, digest(), AT))?.machineHolds,
+				).toBe(false);
+				// Expired, or unknown: nothing.
+				expect(await storage.plannerCredentials.standing(stored.digest, tokenHash, later(900)))
+					.toBeUndefined();
+				expect(await storage.plannerCredentials.standing(digest(), tokenHash, AT)).toBeUndefined();
+				// A reset and an archive are read with it.
+				await storage.channels.markPlannerReset(channelId, later(1));
+				expect((await standing())?.document).toEqual({ plannerResetAt: later(1) });
+				await storage.channels.archive({
+					id: channelId,
+					now: later(2),
+					lease: await testLease(storage),
+				});
+				expect((await standing())?.document).toEqual({
+					archivedAt: later(2),
+					plannerResetAt: later(1),
+				});
+				// Once the machine's token is replaced, the token asked about is no longer its.
+				await replace();
+				expect((await standing())?.machineHolds).toBe(false);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("refuses a digest already stored, an unknown machine and an unknown document", async () => {
 			let storage = await openedStorage(factory);
 			try {

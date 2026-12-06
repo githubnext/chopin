@@ -832,6 +832,14 @@ export interface RepositoryLoginStore {
 	list(): Promise<StoredRepositoryLogin[]>;
 }
 
+/** A Planner credential and what it rests on, read together (`PlannerCredentialStore.standing`). */
+export type PlannerCredentialStanding = {
+	credential: PlannerCredential;
+	/** Its machine is live and its token is the one asked about. */
+	machineHolds: boolean;
+	document?: { archivedAt?: Date; plannerResetAt?: Date };
+};
+
 /**
  * Credentials a paired machine hands to a Planner backend, by digest. A row is written before
  * its credential is handed out, so a process that starts later accepts it while it lasts.
@@ -844,6 +852,15 @@ export interface PlannerCredentialStore {
 	put(credential: PlannerCredential): Promise<boolean>;
 	/** The credential for this digest while it has not expired at `now`. */
 	find(digest: Uint8Array, now: Date): Promise<PlannerCredential | undefined>;
+	/**
+	 * The credential for this digest while it has not expired at `now`, read in one step with what
+	 * it rests on: whether its machine is live with the token `tokenHash`, and its document's archive
+	 * time and last Planner reset (`document` undefined once the document is gone). For handing out
+	 * something that can't be taken back on facts read together.
+	 */
+	standing(digest: Uint8Array, tokenHash: Uint8Array, now: Date): Promise<
+		PlannerCredentialStanding | undefined
+	>;
 	/** One machine's credentials for one document that have not expired at `now`. */
 	forDocument(machineId: string, channelId: string, now: Date): Promise<PlannerCredential[]>;
 	/** Every credential that has not expired at `now`, as a starting server finds them. */
