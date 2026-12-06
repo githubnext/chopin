@@ -4077,6 +4077,18 @@ describe("the pool", () => {
 			message: said,
 		}]);
 		expect(rolledBack.notices).toContainEqual([rolledBack.fork, said]);
+		// Files sealed while encryption was on, which is off now, can't be read for a fork either.
+		await world.storage.machines.editSnapshots(
+			(await world.storage.leases.acquire("writer", "test", 60_000))!,
+			channel.id,
+			undefined,
+			view => ({ result: undefined, state: { ...view.state!, sealed: true as const } }),
+		);
+		let sealedSource = await runtime.forkRefusal(channel.id, 1, channel.repositoryId);
+		expect([sealedSource?.status, (await sealedSource?.json())?.message]).toEqual([
+			409,
+			"Chopin can't start a document from that saved point: its files were saved with snapshot encryption on, which is off now.",
+		]);
 		let encrypted = await forkable({
 			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(3)),
 		});
