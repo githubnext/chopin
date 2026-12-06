@@ -8343,6 +8343,21 @@ test("a run begun before its person signed out everywhere gets nothing again, af
 	}
 });
 
+test("an investigation kept before its attempts were timed counts as begun before any sign-out everywhere of its person, whatever its card's own time says", async () => {
+	let world = await setup(undefined, { app: fakeApp(new Set(["bob"])).app });
+	let { id, claim, machine } = await bobsRunOnPool(world);
+	expect(typeof (await machine("/api/connector/mcp-token", { run: claim.runToken })).token)
+		.toBe("string");
+	// Its attempt's time isn't kept, as for one queued before attempts were timed; its card's time is
+	// some process's clock.
+	let card = (await world.storage.experiments.get(id))!;
+	spyOn(world.storage.experiments, "attemptAt").mockImplementation(async () => undefined);
+	// Signed out everywhere at a time that clock puts before the card.
+	await world.storage.sessions.deleteForUser("bob", new Date(card.createdAt - 60_000), world.lease);
+	expect((await machine("/api/connector/mcp-token", { run: claim.runToken })).token)
+		.toBeUndefined();
+});
+
 test("an investigation's run gets nothing more from the connector's tools once its person is signed out everywhere, and its failure is still told", async () => {
 	let world = await setup(undefined, { app: fakeApp(new Set(["bob"])).app });
 	let { tool, sessions, request, documentId } = world;

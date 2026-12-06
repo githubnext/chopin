@@ -5330,14 +5330,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * Whether the person an investigation's latest attempt runs for was signed out everywhere at or
-	 * after that attempt was asked for (`attemptAt`; one asked for before it was kept counts from its
-	 * card): a Run after they signed in again is a new attempt, and runs.
+	 * after that attempt was asked for (`attemptAt`, on the database's clock): a Run after they
+	 * signed in again is a new attempt, and runs. One whose attempt's time isn't kept, queued before
+	 * attempts were timed, counts as begun before any sign-out of theirs: its card's time is some
+	 * process's clock, which can't be compared with the sign-out's.
 	 */
 	async function attemptSignedOut(investigation: Investigation): Promise<boolean> {
 		let starter = investigation.input?.authorizer ?? investigation.requester;
-		let began = await auth.storage.experiments.attemptAt(investigation.id)
-			?? investigation.createdAt;
-		return signedOutSince(auth.storage, starter, began);
+		return signedOutSince(
+			auth.storage,
+			starter,
+			await auth.storage.experiments.attemptAt(investigation.id),
+		);
 	}
 	/** Whether a build still under way began before its person was signed out everywhere. */
 	async function buildSignedOut(documentId: string, id: string): Promise<boolean> {
