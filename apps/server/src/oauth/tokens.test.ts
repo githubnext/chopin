@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 
 import { maskedTokens } from "@chopin/protocol/secret-text";
-import { newCode, OAuthTokens, verifies } from "./tokens";
+import { isChallenge, isCode, newCode, OAuthTokens, verifies } from "./tokens";
 
 const NOW = new Date("2026-09-01T09:00:00.000Z");
 const GRANT = "0f8fad5b-d9cb-469f-a165-70867728950e";
@@ -101,5 +101,61 @@ describe("Chopin's OAuth tokens", () => {
 		) {
 			expect(maskedTokens(`token ${secret} here`)).toBe("token [redacted] here");
 		}
+	});
+
+	it("makes and reads the very tokens an earlier release made, so a deploy ends none of them", () => {
+		// Recorded from the release that first issued them: each is derived from the key alone, by
+		// the same labels and separators, so a refresh token, an access token or a client ID made
+		// before a deploy is read after it.
+		let tokens = new OAuthTokens(new Uint8Array(32).fill(7));
+		let grant = "6f9619ff-8b86-4011-b42d-00c04fc964ff";
+		let refresh =
+			"chopin_rt_6f9619ff-8b86-4011-b42d-00c04fc964ff_3_lXTSb4uxD5Cr3sy6Cb-JRkUJ1_lUzXQdc3DfcAYJXRM";
+		let access =
+			"chopin_at_eyJ2IjoxLCJnIjoiNmY5NjE5ZmYtOGI4Ni00MDExLWI0MmQtMDBjMDRmYzk2NGZmIiwiYXVkIjoiaHR0cHM6Ly9jaG9waW4uZXhhbXBsZS9tY3AiLCJzY29wZSI6ImRvY3VtZW50czpyZWFkIGRvY3VtZW50czp3cml0ZSIsImV4cCI6MTc3MjM2MjgwMH0_uDR1z1fyFcH7Ny3RDaqzeUL4uHjm-TWqI_jx_UDexeY";
+		let client =
+			"chopin_ci_eyJ2IjoxLCJrIjoiRUozS1pJZWMtNHhSYnFVZSIsIm4iOiJFeGFtcGxlIGFwcCIsInIiOlsiaHR0cDovLzEyNy4wLjAuMS9jYWxsYmFjayJdLCJ0IjoxNzcyMzU5MjAwfQ_7I7Q7hZ2FOmktTUv-02SjaWmhjGxo991TIfQ5Tfy9KE";
+		let made = new Date("2026-03-01T10:00:00.000Z");
+		expect(tokens.refresh(grant, 3)).toBe(refresh);
+		expect(tokens.readRefresh(refresh)).toEqual({ grantId: grant, generation: 3 });
+		expect(
+			tokens.access(
+				grant,
+				"https://chopin.example/mcp",
+				["documents:read", "documents:write"],
+				made,
+			)
+				.token,
+		).toBe(access);
+		expect(tokens.readAccess(access, "https://chopin.example/mcp", made)).toEqual({
+			grantId: grant,
+			scopes: ["documents:read", "documents:write"],
+			expiresAt: new Date(made.getTime() + 3_600_000),
+		});
+		expect(tokens.readClient(client)).toEqual({
+			name: "Example app",
+			redirectUris: ["http://127.0.0.1/callback"],
+			issuedAt: made,
+		});
+	});
+
+	it("reads a token, a code, a client ID or a challenge only as the whole value, with nothing before or after it", () => {
+		let tokens = new OAuthTokens(new Uint8Array(32).fill(7));
+		let refresh = tokens.refresh(GRANT, 1);
+		let access = tokens.access(GRANT, "https://chopin.test/mcp", ["documents:read"], NOW).token;
+		let client = tokens.client({
+			name: "App",
+			redirectUris: ["http://127.0.0.1/cb"],
+			issuedAt: NOW,
+		});
+		for (let extra of [(value: string) => `x${value}`, (value: string) => `${value}x`]) {
+			expect(tokens.readRefresh(extra(refresh))).toBeUndefined();
+			expect(tokens.readAccess(extra(access), "https://chopin.test/mcp", NOW)).toBeUndefined();
+			expect(tokens.readClient(extra(client))).toBeUndefined();
+			let { code } = newCode();
+			expect(isCode(extra(code))).toBe(false);
+			expect(isChallenge(extra("c".repeat(43)))).toBe(false);
+		}
+		expect(isChallenge("c".repeat(43))).toBe(true);
 	});
 });
