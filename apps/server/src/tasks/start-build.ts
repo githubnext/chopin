@@ -557,7 +557,17 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 				by: userId,
 				asked,
 				...(generation === undefined ? {} : { signOutGeneration: generation }),
+				// One kept for its person, as `mayQueue` says, is recorded only while they stand.
+				...(input.mayQueue ? { standing: true } : {}),
 			}));
+		if (result.kind === "not-allowed") {
+			return {
+				ok: false,
+				code: "build-not-allowed",
+				message: "build-not-allowed",
+				httpStatus: 403,
+			};
+		}
 		if (result.kind === "busy") {
 			return {
 				ok: false,
