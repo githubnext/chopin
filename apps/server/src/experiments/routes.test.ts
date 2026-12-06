@@ -550,7 +550,7 @@ test("only an operator mints a pool pairing key, signed in or with their own Git
 	let said = await misnamed.json() as { error: string; message: string };
 	expect(said.error).toBe("invalid-request");
 	expect(said.message).toBe(
-		"The request body doesn't fit this route: name: Invalid input: expected string, received "
+		"The request doesn't fit this route: name: Invalid input: expected string, received "
 			+ 'undefined; Unrecognized key: "label".',
 	);
 	expect(said.message).not.toContain("scaler-secret-label");
