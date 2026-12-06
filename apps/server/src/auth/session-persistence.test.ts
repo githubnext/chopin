@@ -764,30 +764,27 @@ describe("encrypted hosted sessions", () => {
 		}
 	});
 
-	it("takes the token the last writer stored while GitHub was asked about the person, rather than ending the login", async () => {
-		let leavingUse: Promise<unknown> = Promise.resolve();
-		let write = Promise.withResolvers<void>();
-		let { storage, clock, advance, github, laptop, phone, writer } = await laptopAndPhone({
-			// The leaving writer's late answer lands while GitHub is asked about the phone.
-			checkToken: async token => {
-				write.resolve();
-				await leavingUse;
-				return github.checkToken(token);
-			},
-		});
+	it("takes the token the last writer stored once its renewal's write lands, rather than presenting the token it spent", async () => {
+		let { storage, clock, advance, github, laptop, phone, writer } = await laptopAndPhone();
 		let taking = writer();
 		expect(await taking.restoreSealed()).toBe(2);
 		let leaving = new Sessions(storage, true, clock, { persistence, refresh: github.refresh });
 		expect(await leaving.restoreSealed()).toBe(2);
 		let rotate = storage.sessions.rotate.bind(storage.sessions);
+		let write = Promise.withResolvers<void>();
 		storage.sessions.rotate = async (...args) => {
 			await write.promise;
 			return rotate(...args);
 		};
 		advance(63 * 60_000);
 		// GitHub spends the laptop's refresh token for the leaving writer, whose write waits.
-		leavingUse = leaving.resolve(laptop.id);
+		let leavingUse = leaving.resolve(laptop.id);
 		await Bun.sleep(1);
+		// Presented by that renewal, it is presented nowhere else: the token held serves meanwhile.
+		expect((await taking.resolve(laptop.id))?.access.token).toBe("ghu_laptop");
+		write.resolve();
+		storage.sessions.rotate = rotate;
+		await leavingUse;
 		expect((await taking.resolve(laptop.id))?.access.token).toBe("ghu_rotated_2");
 		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
 		expect(await storage.sessions.get(laptop.id, clock())).toBeDefined();
@@ -925,44 +922,47 @@ describe("encrypted hosted sessions", () => {
 		expect((await storage.sessions.get(phone.id, clock()))?.credentials?.revision).toBe(4);
 	});
 
-	it("a refresh the leaving writer stores after the next writer decided to end the login doesn't land, rather than being stored and then deleted", async () => {
+	it("the next writer presents nothing a leaving writer's renewal presented, and takes that renewal's write once it lands", async () => {
 		let storage = new MemoryStorage();
 		let now = new Date("2026-08-13T12:00:00.000Z");
 		let clock = () => now;
 		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
 		let github = new GitHubTokens();
-		let leaving = new Sessions(storage, true, clock, { persistence, refresh: github.refresh });
+		let asked: string[] = [];
+		let refresh = (refreshToken: string) => {
+			asked.push(refreshToken);
+			return github.refresh(refreshToken);
+		};
+		let leaving = new Sessions(storage, true, clock, { persistence, refresh });
 		let laptop = await leaving.issue("U_test", github.grant("laptop"));
-		let write = Promise.withResolvers<void>();
-		let leavingUse: Promise<unknown> = Promise.resolve();
 		let taking = new Sessions(storage, true, clock, {
 			persistence,
-			refresh: github.refresh,
+			refresh,
 			checkToken: github.checkToken,
-			// The leaving writer's late write is tried as the login ends here, before it is deleted.
-			onRevoked: async () => {
-				write.resolve();
-				await leavingUse;
-			},
 		});
 		expect(await taking.restoreSealed()).toBe(1);
 		let rotate = storage.sessions.rotate.bind(storage.sessions);
-		let leavingWrote: boolean[] = [];
+		let write = Promise.withResolvers<void>();
 		now = new Date(now.getTime() + grant.accessExpiresIn * 1_000 - 60_000);
 		storage.sessions.rotate = async (...args) => {
 			await write.promise;
-			let landed = await rotate(...args);
-			leavingWrote.push(landed);
-			return landed;
+			return rotate(...args);
 		};
 		// GitHub spends the laptop's refresh token for the leaving writer, whose write waits.
-		leavingUse = leaving.resolve(laptop.id);
+		let leavingUse = leaving.resolve(laptop.id);
 		await Bun.sleep(1);
+		// The next writer presents it nowhere: it serves the token it holds meanwhile.
+		expect((await taking.resolve(laptop.id))?.access.token).toBe("ghu_laptop");
+		expect(asked).toEqual(["ghr_laptop"]);
+		// The leaving writer's write lands: the next writer takes it, and ends nothing.
+		write.resolve();
 		storage.sessions.rotate = rotate;
-		expect(await taking.resolve(laptop.id)).toBeUndefined();
-		expect(await leavingUse).toBeUndefined();
-		expect(leavingWrote).toEqual([false]);
-		expect(await storage.sessions.get(laptop.id, clock())).toBeUndefined();
+		expect((await leavingUse as { access: { token: string } } | undefined)?.access.token).toBe(
+			"ghu_rotated_1",
+		);
+		expect((await taking.resolve(laptop.id))?.access.token).toBe("ghu_rotated_1");
+		expect(asked).toEqual(["ghr_laptop"]);
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
 	});
 
 	it("a process whose writer lease passed, though its own clock hasn't seen it, writes nothing to end a refused login, so the next writer's refresh of it lands", async () => {
@@ -1000,8 +1000,9 @@ describe("encrypted hosted sessions", () => {
 		};
 		let takingUse = taking.resolve(laptop.id);
 		await Bun.sleep(1);
-		// The leaving process finds the laptop's refresh token spent, and nothing newer stored yet.
-		await expect(leaving.resolve(laptop.id)).rejects.toMatchObject({ failure: "unavailable" });
+		// The leaving process finds the laptop's refresh token presented by the next writer's renewal,
+		// whose answer isn't stored yet: it presents it nowhere, and serves the token it holds.
+		expect((await leaving.resolve(laptop.id))?.access.token).toBe("ghu_laptop");
 		write.resolve();
 		expect((await takingUse)?.access.token).toBe("ghu_rotated_1");
 		expect((await storage.sessions.get(laptop.id, clock()))?.credentials?.revision).toBe(2);
@@ -3985,5 +3986,118 @@ describe("GitHub's refusals, ordered on the database's clock", () => {
 		advance(30 * 60_000);
 		await taking.settlePending();
 		expect(await storage.githubRefusals.refusedAt("U_test")).toEqual(await adapter.now());
+	});
+});
+
+describe("revocations owed for ended sign-ins", () => {
+	/** A writer of `storage` holding its own lease, revoking at GitHub into `revoked`. */
+	async function writerOf(
+		storage: MemoryStorage,
+		clock: () => Date,
+		options: Partial<ConstructorParameters<typeof Sessions>[3]> & { revoked: string[] },
+	) {
+		let lease = (await storage.leases.acquire(`writer-${crypto.randomUUID()}`, "owner", 60_000))!;
+		let { revoked, ...rest } = options;
+		return new Sessions(storage, true, clock, {
+			persistence,
+			revokeToken: async token => {
+				revoked.push(token);
+			},
+			lease: () => lease,
+			...rest,
+		});
+	}
+
+	it("revokes a sign-in signed out everywhere while Key Vault couldn't open it, once Key Vault answers", async () => {
+		let { key, state } = heldKeys();
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let vaulted = { ...persistence, vault: { key, seal: "key-vault" as const } };
+		let first = new Sessions(storage, true, clock, { persistence: vaulted });
+		await first.issue("U_test", { ...grant, accessToken: "ghu_vault" });
+		// The next writer starts while Key Vault is down, and the person is signed out everywhere.
+		state.up = false;
+		let revoked: string[] = [];
+		let next = await writerOf(storage, clock, { persistence: vaulted, revoked });
+		expect(await next.restoreSealed()).toBe(0);
+		expect(await next.signOutEverywhere("U_test")).toBe(1);
+		await next.revocations();
+		expect(revoked).toEqual([]);
+		// Still owed while Key Vault is down; revoked once it answers.
+		let warn = spyOn(console, "warn").mockImplementation(() => {});
+		expect(await next.revokeOwed()).toBe(0);
+		warn.mockRestore();
+		state.up = true;
+		now = new Date(now.getTime() + 60 * 60_000);
+		expect(await next.revokeOwed()).toBe(1);
+		expect(revoked).toEqual(["ghu_vault"]);
+		expect((await storage.revocationsOwed.count()).count).toBe(0);
+	});
+
+	it("leaves what a writer couldn't revoke as it drained to the next writer, which revokes it", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let revoked: string[] = [];
+		let leaving = await writerOf(storage, clock, { refresh: github.refresh, revoked });
+		let issued = await leaving.issue("U_test", github.grant("laptop"));
+		let cookie = issued.cookie.split(";", 1)[0]!;
+		let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+		// Its access token has run out as the writer drains; then the browser signs out there.
+		now = new Date(now.getTime() + grant.accessExpiresIn * 1_000 + 60_000);
+		leaving.stopRefreshing();
+		expect(await leaving.revoke(request)).toBe(issued.id);
+		await leaving.revocations();
+		expect(revoked).toEqual([]);
+		let next = await writerOf(storage, clock, { refresh: github.refresh, revoked });
+		expect(await next.revokeOwed()).toBe(1);
+		expect(revoked).toEqual(["ghu_rotated_1"]);
+		expect((await storage.revocationsOwed.count()).count).toBe(0);
+	});
+
+	it("never presents a refresh token a renewal presented, though the answer was lost with its process", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let asked: string[] = [];
+		let revoked: string[] = [];
+		let lost = new Promise<GitHubTokenGrant>(() => {});
+		let leaving = await writerOf(storage, clock, {
+			refresh: async refreshToken => {
+				asked.push(refreshToken);
+				await github.refresh(refreshToken);
+				// GitHub spent it, and the answer never reaches the process.
+				return lost;
+			},
+			revoked,
+		});
+		let issued = await leaving.issue("U_test", github.grant("laptop"));
+		let cookie = issued.cookie.split(";", 1)[0]!;
+		let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+		now = new Date(now.getTime() + grant.accessExpiresIn * 1_000 - 60_000);
+		void leaving.resolve(issued.id);
+		await Bun.sleep(1);
+		// The next writer: the token runs out, and the browser signs out.
+		let next = await writerOf(storage, clock, {
+			refresh: async refreshToken => {
+				asked.push(refreshToken);
+				return github.refresh(refreshToken);
+			},
+			revoked,
+		});
+		expect(await next.restoreSealed()).toBe(1);
+		now = new Date(now.getTime() + 120_000);
+		expect(await next.revoke(request)).toBe(issued.id);
+		await next.revocations();
+		// Nothing GitHub would take is left to present: the grant it gave died with the process.
+		expect(await next.revokeOwed()).toBe(1);
+		expect(asked).toEqual(["ghr_laptop"]);
+		expect((await storage.revocationsOwed.count()).count).toBe(0);
 	});
 });

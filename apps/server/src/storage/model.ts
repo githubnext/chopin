@@ -314,6 +314,8 @@ export type StoredWebSession = WebSession & {
 	signedOutAt?: Date;
 	/** The work resting on it now (`SessionStore.rest`), as storage read it with the login. */
 	rests?: LoginRest[];
+	/** The SHA-256 of the refresh token a renewal presented for its revision (`SessionStore.present`). */
+	presented?: Uint8Array;
 };
 
 /**

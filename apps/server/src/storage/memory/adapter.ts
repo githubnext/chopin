@@ -111,6 +111,7 @@ import type {
 	McpSessionStore,
 	NavigationStore,
 	OAuthStore,
+	OwedRevocation,
 	PlannerCatalogStore,
 	PlannerCredentialStore,
 	PlannerLinkHoldStore,
@@ -118,6 +119,7 @@ import type {
 	PoolStore,
 	RepositoryLoginStore,
 	ResearchWorkspaceStore,
+	RevocationOwedStore,
 	SessionStore,
 	StorageAdapter,
 	UserStore,
@@ -140,6 +142,7 @@ function session(value: StoredWebSession): StoredWebSession {
 		...value,
 		expiresAt: new Date(value.expiresAt),
 		createdAt: new Date(value.createdAt),
+		...(value.presented ? { presented: bytes(value.presented) } : {}),
 		...(value.credentials
 			? {
 				credentials: {
@@ -582,14 +585,30 @@ export class MemoryStorage implements StorageAdapter {
 			if (credentials.revision !== expectedRevision + 1) {
 				throw conflict("invalid credential revision");
 			}
+			let { presented: _, ...next } = current;
 			this.#sessions.set(
 				id,
 				session({
-					...current,
+					...next,
 					credentials,
 					...(createdAt ? { createdAt: new Date(createdAt) } : {}),
 				}),
 			);
+			return true;
+		},
+		present: async (id, revision, presented, lease) => {
+			if (lease) {
+				try {
+					this.#assertLease(lease);
+				} catch (err) {
+					throw unavailable("a renewal needs the writer lease", err);
+				}
+			}
+			let current = this.#sessions.get(id);
+			if (current?.credentials?.revision !== revision) return false;
+			if (presented && current.presented) return false;
+			let { presented: _, ...rest } = current;
+			this.#sessions.set(id, session(presented ? { ...rest, presented } : rest));
 			return true;
 		},
 		delete: async (id, lease, now) => {
@@ -698,6 +717,7 @@ export class MemoryStorage implements StorageAdapter {
 			);
 			let removed = [...this.#sessions.keys()].filter(id => !kept(id));
 			for (let id of removed) {
+				this.#owe(id);
 				this.#sessions.delete(id);
 				this.#rests.delete(id);
 			}
@@ -734,8 +754,74 @@ export class MemoryStorage implements StorageAdapter {
 		}
 	}
 
+	/** Owes the revocation of login `id`'s grant, if it holds credentials, as it is deleted. */
+	#owe(id: string): void {
+		let value = this.#sessions.get(id);
+		if (!value?.credentials || this.#owed.has(id)) return;
+		this.#owed.set(id, {
+			session: { id, userId: value.userId, createdAt: value.createdAt, expiresAt: value.expiresAt },
+			credentials: value.credentials,
+			...(value.presented ? { presented: value.presented } : {}),
+			endedAt: new Date(),
+			attempts: 0,
+			nextAt: new Date(0),
+		});
+	}
+
+	/** Revocations owed for ended logins, by login. */
+	#owed = new Map<string, OwedRevocation & { nextAt: Date }>();
+
+	readonly revocationsOwed: RevocationOwedStore = {
+		due: async (now, limit) =>
+			[...this.#owed.values()]
+				.filter(owed => owed.nextAt <= now)
+				.toSorted((a, b) => a.endedAt.getTime() - b.endedAt.getTime())
+				.slice(0, limit)
+				.map(({ nextAt: _, ...owed }) => ({
+					...owed,
+					session: { ...owed.session },
+					credentials: {
+						...owed.credentials,
+						secretHash: bytes(owed.credentials.secretHash),
+						ciphertext: bytes(owed.credentials.ciphertext),
+					},
+					...(owed.presented ? { presented: bytes(owed.presented) } : {}),
+				})),
+		present: async (sessionId, presented, lease) => {
+			this.#assertLease(lease);
+			let owed = this.#owed.get(sessionId);
+			if (!owed || owed.presented) return false;
+			owed.presented = bytes(presented);
+			return true;
+		},
+		unpresent: async (sessionId, presented) => {
+			let owed = this.#owed.get(sessionId);
+			if (owed?.presented && Buffer.from(owed.presented).equals(presented)) delete owed.presented;
+		},
+		failed: async (sessionId, nextAt, lease) => {
+			this.#assertLease(lease);
+			let owed = this.#owed.get(sessionId);
+			if (!owed) return;
+			owed.attempts++;
+			owed.nextAt = new Date(nextAt);
+		},
+		done: async (sessionId, lease) => {
+			this.#assertLease(lease);
+			this.#owed.delete(sessionId);
+		},
+		count: async () => {
+			let all = [...this.#owed.values()];
+			let oldest = all.reduce<Date | undefined>(
+				(found, owed) => !found || owed.endedAt < found ? owed.endedAt : found,
+				undefined,
+			);
+			return { count: all.length, ...(oldest ? { oldest } : {}) };
+		},
+	};
+
 	/** Deletes these logins, their rests and the Planner ownership they held; returns those deleted. */
 	#deleteSessions(ids: readonly string[], now = new Date()): string[] {
+		for (let id of ids) this.#owe(id);
 		let deleted = ids.filter(id => this.#sessions.delete(id));
 		for (let id of ids) this.#rests.delete(id);
 		if (deleted.length) {
