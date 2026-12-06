@@ -12,6 +12,7 @@ import {
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { background, every } from "./background";
+import { MAX_FILE } from "./guest-protocol";
 import { SandboxRefused } from "./sandbox";
 
 /**
@@ -21,15 +22,21 @@ import { SandboxRefused } from "./sandbox";
  * guest: only these bytes cross, by name.
  */
 
-/** The most bytes one credential file may hold, and the most files a launch may have. */
-export const MAX_CREDENTIAL_BYTES = 256 * 1024;
+/**
+ * The most bytes one credential file may hold, as the launcher takes one in a `put` (`MAX_FILE`),
+ * and the most files a launch may have.
+ */
+export const MAX_CREDENTIAL_BYTES = MAX_FILE;
 export const MAX_CREDENTIALS = 32;
 
 /** A credential file's name, as the launcher takes one: a plain file name, never a path. */
 const NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
 
-/** A file the connector is still writing (see `writeOwn`): it takes the real name once written. */
-const WRITING = /\.\d+\.tmp$/;
+/**
+ * A file the connector is still writing (see `writeOwn`): `<name>.<pid>.tmp`, a regular file that
+ * takes its real name once written. That suffix is reserved for it.
+ */
+const WRITING = /^(.+)\.\d+\.tmp$/;
 
 /**
  * The credential files in `folder`, the connector's own token folder for a launch: each a regular
@@ -56,7 +63,14 @@ export function readCredentials(folder: string): Map<string, Buffer> {
 	}
 	let files = new Map<string, Buffer>();
 	for (let name of readdirSync(folder)) {
-		if (WRITING.test(name)) continue;
+		let writing = WRITING.exec(name);
+		if (writing) {
+			// Only a regular file being written under a credential's name is passed over.
+			let entry = lstatSync(join(folder, name), { throwIfNoEntry: false });
+			if (!entry) continue;
+			if (entry.isFile() && NAME.test(writing[1]!)) continue;
+			refuse(`${join(folder, name)} isn't a credential file being written`);
+		}
 		if (!NAME.test(name)) refuse(`${join(folder, name)} isn't named as a credential file is`);
 		if (files.size >= MAX_CREDENTIALS) refuse(`${folder} holds more than ${MAX_CREDENTIALS} files`);
 		let path = join(folder, name);
@@ -71,6 +85,10 @@ export function readCredentials(folder: string): Map<string, Buffer> {
 		try {
 			let stat = fstatSync(fd);
 			if (!stat.isFile()) refuse(`${path} isn't a regular file`);
+			// The connector's own, under this one name only: no file another user made or linked here.
+			if ((process.getuid && stat.uid !== process.getuid()) || stat.nlink !== 1) {
+				refuse(`${path} isn't a file of the connector's own under this name only`);
+			}
 			if (stat.size > MAX_CREDENTIAL_BYTES) {
 				refuse(`${path} is larger than ${MAX_CREDENTIAL_BYTES} bytes`);
 			}
@@ -100,12 +118,14 @@ export type CredentialLauncher = {
 const MIRROR_EVERY_MS = 5_000;
 
 /**
- * Keeps launch `launch`'s credential files in its guest the same as in the host token folder `folder`:
- * each file written there (a renewal) is put again, and each removed there (a revoke) is removed
- * there, in order, one request at a time, at each change the folder reports and every few seconds.
- * The first copy is made before it returns, so the launch starts with its credentials. A copy that
- * fails, or a folder that turns into something it can't read, ends the mirror and says so through
- * `failed`, once: the launch must end, as when its credentials lapse.
+ * Keeps launch `launch`'s credential files in its guest the same as the latest state of the host token
+ * folder `folder`: a file written there (a renewal) is put again, and one removed there (a revoke) is
+ * removed there, one request at a time, at each change the folder reports and every few seconds.
+ * Changes close together may reach the guest as one: what it copies is the folder as it is then, not
+ * each step on the way. The first copy is made, and made again for any change heard meanwhile, before
+ * it returns, so the launch starts with its credentials as they are. A copy that fails, or a folder
+ * that turns into something it can't read, ends the mirror and says so through `failed`, once: the
+ * launch must end, as when its credentials lapse.
  */
 export async function mirrorCredentials(options: {
 	folder: string;
@@ -168,11 +188,27 @@ export async function mirrorCredentials(options: {
 		syncing = current;
 		return current;
 	};
-	// The launch starts with what the folder holds now, or doesn't start.
-	await sync();
+	// Heard from before the first copy, so a change made while it is under way is copied too.
+	let heard = false;
+	let first = true;
 	let watcher = (options.watchFolder ?? watchFolder)(folder, () => {
+		if (first) {
+			heard = true;
+			return;
+		}
 		background("copy a launch's renewed credentials to its guest", request());
 	});
+	// The launch starts with what the folder holds then, or doesn't start.
+	try {
+		do {
+			heard = false;
+			await sync();
+		} while (heard);
+	} catch (error) {
+		watcher.close();
+		throw error;
+	}
+	first = false;
 	let stopRepeat = (options.repeat ?? (run => {
 		let timer = every("compare a launch's credentials with its guest's", MIRROR_EVERY_MS, run);
 		timer.unref?.();
