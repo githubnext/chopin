@@ -914,7 +914,15 @@ describe("each launch's own share of the pool, on Linux", () => {
 			jest.advanceTimersByTime(ADMIT_POLL_MS);
 			expect(changes).toBe(0);
 			expect(cap.shared!()).toBe(false);
-			// The earlier chopin's launch ends.
+			// Its first process ends, leaving one it started; then the cgroup can't be read.
+			files.set(`${DIR}/agents/launches/cgroup.procs`, "5151\n");
+			jest.advanceTimersByTime(ADMIT_POLL_MS);
+			expect(cap.shared!()).toBe(false);
+			files.delete(`${DIR}/agents/launches/cgroup.procs`);
+			jest.advanceTimersByTime(ADMIT_POLL_MS);
+			expect(cap.shared!()).toBe(false);
+			expect(changes).toBe(0);
+			// A read finds it empty: the earlier chopin's launches have all ended.
 			files.set(`${DIR}/agents/launches/cgroup.procs`, "");
 			jest.advanceTimersByTime(ADMIT_POLL_MS);
 			expect(changes).toBe(1);

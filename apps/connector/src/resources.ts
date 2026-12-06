@@ -722,16 +722,22 @@ export function cgroupCap(
 	let plain = posix.join(agents, "launches");
 	let procs = (dir: string) =>
 		files.read(posix.join(dir, "cgroup.procs")).split("\n").map(pid => pid.trim()).filter(Boolean);
+	/** Whether a read of that one found no process in it: one that can't be read may hold some. */
+	let empty = () => {
+		try {
+			return procs(plain).length === 0;
+		} catch {
+			return false;
+		}
+	};
 	/**
-	 * The processes of launches an earlier chopin left running in that one, with no share of their
-	 * own: until they have gone, not every launch has one.
+	 * Whether launches an earlier chopin left running in that one, with no share of their own, may
+	 * still be there: until a read finds it empty, not every launch has one.
 	 */
-	let inherited = new Set<string>();
+	let inherited = false;
 	if (shares) {
 		files.mkdir(plain);
-		try {
-			inherited = new Set(procs(plain));
-		} catch { /* Read as none. */ }
+		inherited = !empty();
 	}
 	/** The memory limit last set, in bytes, which a Planner's floor is a part of. */
 	let limit: number | undefined;
@@ -742,10 +748,10 @@ export function cgroupCap(
 	let unshared = 0;
 	/** Why the first of them had none, while any runs. */
 	let failedWhy: string | undefined;
-	let shared = () => shares && unshared === 0 && inherited.size === 0;
+	let shared = () => shares && unshared === 0 && !inherited;
 	let why = () =>
 		busy
-			?? (inherited.size
+			?? (inherited
 				? "a launch an earlier chopin started still runs without a share of its own"
 				: unshared
 				? failedWhy
@@ -758,17 +764,12 @@ export function cgroupCap(
 		heard = now;
 		options.sharesChanged?.();
 	};
-	// The launches an earlier chopin left are looked for until they have gone.
-	let looking = inherited.size
+	// The launches an earlier chopin left are looked for until a read finds none: what they started
+	// stays in their cgroup after them, and a read that fails says nothing.
+	let looking = inherited
 		? every("look whether the launches an earlier chopin left have ended", ADMIT_POLL_MS, () => {
-			let left: string[];
-			try {
-				left = procs(plain);
-			} catch {
-				left = [];
-			}
-			for (let pid of inherited) if (!left.includes(pid)) inherited.delete(pid);
-			if (inherited.size) return;
+			if (!empty()) return;
+			inherited = false;
 			clearInterval(looking);
 			looking = undefined;
 			changed();
