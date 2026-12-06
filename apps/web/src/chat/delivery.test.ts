@@ -437,6 +437,15 @@ describe("where a message stands in line", () => {
 		});
 	});
 
+	it("says Sent, starting the machine, while it waits for its session's machine, never a place in line", () => {
+		expect(queuedLabel({ rev: 1, position: 1, machine: true }, 100, time, day)).toEqual({
+			state: "Sent",
+			detail: "starting the machine",
+			edited: false,
+			spoken: "Sent, waiting while this session's machine starts",
+		});
+	});
+
 	it("names a place in line as an English ordinal", () => {
 		expect([1, 2, 3, 4, 11, 12, 13, 21, 22, 23, 101, 111].map(ordinal)).toEqual([
 			"1st",

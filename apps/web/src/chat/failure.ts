@@ -42,6 +42,9 @@ const TITLE: Record<Chat.TurnFailure["kind"], string> = {
 	dropped: "The reply stopped because this session's machine disconnected.",
 };
 
+/** A message that waited for its session's machine, which didn't start: no reply began. */
+const MACHINE_DIDNT_START = "This session's machine didn't start, so the message wasn't answered.";
+
 /** Whether sending the same turn again can help: not for one that was refused, which would be again. */
 const RETRYABLE: Record<Chat.TurnFailure["kind"], boolean> = {
 	error: true,
@@ -70,7 +73,7 @@ export function failureView(
 	let detail = [failure.detail, wait].filter(Boolean).join(" ");
 	return {
 		kind: failure.kind,
-		title: TITLE[failure.kind],
+		title: failure.code === "machine-didnt-start" ? MACHINE_DIDNT_START : TITLE[failure.kind],
 		...(detail ? { detail } : {}),
 		retry: RETRYABLE[failure.kind],
 		...(waiting !== undefined ? { retryAt: waiting } : {}),

@@ -97,6 +97,14 @@ export function queuedLabel(
 		return sentFormat.format(new Date(seconds * 1000));
 	},
 ): QueuedLabel | undefined {
+	if (queued.position !== undefined && queued.machine) {
+		return {
+			state: "Sent",
+			detail: "starting the machine",
+			edited: queued.edited !== undefined,
+			spoken: "Sent, waiting while this session's machine starts",
+		};
+	}
 	if (queued.position !== undefined && queued.held) {
 		return {
 			state: "Queued",

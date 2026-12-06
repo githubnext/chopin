@@ -1,0 +1,259 @@
+/**
+ * A message to the Planner sent while its session's machine is being started, which the message
+ * itself asks for, waits in line for it, saved, instead of being refused: it starts once, as its
+ * sender's request, when the Planner runs, and in the next process too after a restart. If the
+ * machine doesn't start, or the message has waited an hour, it ends failed, with Retry for its
+ * sender. A start that already failed, or a machine that is away, still refuses it.
+ */
+import { expect, spyOn, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
+import { refusal } from "@chopin/protocol/reasons";
+
+import * as Chat from "./service";
+import { harness, installJobCleanup, member, reopened, until } from "./job.test-fixtures";
+
+import type { Chat as Wire, Request } from "@chopin/protocol";
+import type { Socket } from "../wire";
+
+installJobCleanup();
+
+type Frame = { kind: string; [key: string]: unknown };
+
+function speaking(handle: string, frames: Frame[] = []): Socket {
+	return {
+		data: { handle, principalId: `U_${handle}` },
+		send: (raw: string) => frames.push(JSON.parse(raw) as Frame),
+	} as unknown as Socket;
+}
+
+/** The document's Planner is being started, as a machine is leased or boots for it. */
+function starting(h: ReturnType<typeof harness>): void {
+	h.context.plannerNotAttached = async () => refusal("still-starting");
+}
+
+/** Its Planner attaches: the line is told, as `resumeLine` tells it. */
+function attach(h: ReturnType<typeof harness>): void {
+	h.context.plannerNotAttached = undefined;
+	Chat.resume(h.context);
+}
+
+function entryOf(h: ReturnType<typeof harness>, id: string): Wire.Entry {
+	let found = h.chat.entries.find(entry => entry.id === id);
+	if (!found) throw new Error("not in the transcript");
+	return found;
+}
+
+const DIDNT_START = (handle: string) =>
+	chopinWords(
+		`This session can't start: its machine didn't boot, so @${handle}'s message wasn't answered.`,
+	);
+
+function retrying(message: string): Request<Wire.Retry> {
+	return { kind: "chat:retry", rid: crypto.randomUUID(), ts: 0, message };
+}
+
+test("a message sent while its machine starts is kept and shown as sent, waits for it, and starts once, as its sender's request, when the Planner attaches", async () => {
+	let h = harness();
+	starting(h);
+	let frames: Frame[] = [];
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana", frames), ask);
+	expect(frames).toEqual([expect.objectContaining({ kind: "chat:send", id: ask.requestId })]);
+	expect(entryOf(h, ask.requestId).queued).toMatchObject({ position: 1, machine: true });
+	expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([ask.requestId]);
+	await Bun.sleep(10);
+	expect(h.prompts).toEqual([]);
+	// The attach is told twice, as a room hears it from the attachment and again from its runner.
+	attach(h);
+	Chat.resume(h.context);
+	await until(() => h.prompts.length === 1);
+	await Bun.sleep(10);
+	expect(h.prompts).toEqual(["@ana: draft it"]);
+	expect(h.chat.activeRequest?.userId).toBe("U_ana");
+	expect(entryOf(h, ask.requestId).queued?.position).toBeUndefined();
+});
+
+test("a sender's second message waits behind their first, and both start in the order they were sent", async () => {
+	let h = harness();
+	h.context.steers = () => false;
+	starting(h);
+	let first = member("@chopin one");
+	let second = member("@chopin two");
+	await Chat.send(h.context, speaking("ana"), first);
+	await Chat.send(h.context, speaking("ana"), second);
+	expect([first, second].map(ask => entryOf(h, ask.requestId).queued?.position)).toEqual([1, 2]);
+	attach(h);
+	await until(() => h.prompts.length === 1);
+	h.emit("session.idle");
+	await until(() => h.prompts.length === 2);
+	expect(h.prompts).toEqual(["@ana: one", "@ana: two"]);
+});
+
+test("a restart while it waits leaves it waiting in the next process, which starts it once when the Planner attaches", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	let next = await reopened(h);
+	starting(next);
+	expect(next.chat.queue.map(item => item.entry)).toEqual([ask.requestId]);
+	expect(entryOf(next, ask.requestId).queued).toMatchObject({ machine: true });
+	Chat.resume(next.context);
+	await Bun.sleep(10);
+	expect(next.prompts).toEqual([]);
+	attach(next);
+	attach(next);
+	await until(() => next.prompts.length === 1);
+	await Bun.sleep(10);
+	expect(next.prompts).toEqual(["@ana: draft it"]);
+});
+
+test("a machine that didn't start ends the message as failed, saying why, with Retry for its sender alone, and no process starts it afterwards", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	let told: Array<[string, Wire.Yours]> = [];
+	h.context.tellAccount = (principalId, frame) => told.push([principalId, frame]);
+	expect(await Chat.endWaitingForMachine(h.context, DIDNT_START)).toBe(1);
+	expect(h.chat.queue).toEqual([]);
+	expect(entryOf(h, ask.requestId).queued?.position).toBeUndefined();
+	expect(entryOf(h, ask.requestId).queued?.machine).toBeUndefined();
+	expect(h.chat.entries.at(-1)).toMatchObject({
+		text: "This session can't start: its machine didn't boot, so @ana's message wasn't answered.",
+		turnFailure: { kind: "error", code: "machine-didnt-start", request: ask.requestId },
+	});
+	expect([...h.line.rows.values()]).toEqual([]);
+	expect(told).toEqual([["U_ana", { kind: "chat:yours", ts: 0, requests: [ask.requestId] }]]);
+	expect(Chat.yoursOf(h.chat, speaking("ana"))).toEqual([ask.requestId]);
+	expect(Chat.yoursOf(h.chat, speaking("bo"))).toEqual([]);
+	// Neither this process nor the next starts it once a Planner attaches.
+	let next = await reopened(h);
+	attach(next);
+	attach(h);
+	await Bun.sleep(20);
+	expect(h.prompts).toEqual([]);
+	expect(next.prompts).toEqual([]);
+	// Its sender's Retry runs it, once.
+	let frames: Frame[] = [];
+	await Chat.retry(h.context, speaking("ana", frames), retrying(ask.requestId));
+	await until(() => h.prompts.length === 1);
+	expect(frames).toEqual([expect.objectContaining({ kind: "chat:retry", message: ask.requestId })]);
+	expect(h.prompts).toEqual(["@ana: draft it"]);
+});
+
+test("a message ends the same way once it has waited an hour for its machine, and not a moment before", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	let sent = entryOf(h, ask.requestId).ts * 1000;
+	let entry = entryOf(h, ask.requestId);
+	expect(Chat.machineWaitOver(entry, sent + Chat.MACHINE_WAIT_MS - 1)).toBe(false);
+	expect(Chat.machineWaitOver(entry, sent + Chat.MACHINE_WAIT_MS)).toBe(true);
+	let at = sent + Chat.MACHINE_WAIT_MS - 1;
+	expect(await Chat.endWaitingForMachine(h.context, DIDNT_START, e => Chat.machineWaitOver(e, at)))
+		.toBe(0);
+	expect(h.chat.queue.map(item => item.entry)).toEqual([ask.requestId]);
+	at += 1;
+	expect(await Chat.endWaitingForMachine(h.context, DIDNT_START, e => Chat.machineWaitOver(e, at)))
+		.toBe(1);
+	expect(h.chat.entries.at(-1)?.turnFailure).toMatchObject({ code: "machine-didnt-start" });
+});
+
+test("a message the line was starting as its machine's start failed either starts or ends failed, never both", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	// The line reads it and waits on its sender's access, as the Planner attaches.
+	let reading = Promise.withResolvers<void>();
+	let answer = Promise.withResolvers<boolean>();
+	h.context.writes = async () => {
+		reading.resolve();
+		return await answer.promise;
+	};
+	attach(h);
+	await reading.promise;
+	// Its machine's start failed meanwhile: it ends at once.
+	let ending = Chat.endWaitingForMachine(h.context, DIDNT_START);
+	answer.resolve(true);
+	expect(await ending).toBe(1);
+	await Bun.sleep(20);
+	expect(h.prompts).toEqual([]);
+	expect(h.chat.busy).toBe(false);
+	expect(h.chat.entries.at(-1)?.turnFailure).toMatchObject({ request: ask.requestId });
+});
+
+test("a start that already failed, or a machine that is away, still refuses the message and keeps nothing", async () => {
+	for (
+		let refused of [
+			refusal("cant-start", "Its machine didn't boot."),
+			refusal("start-stalled"),
+			refusal("pool-start-paused"),
+			refusal("offline"),
+			refusal("reconnecting"),
+			refusal("no-machine"),
+		]
+	) {
+		let h = harness();
+		h.context.plannerNotAttached = async () => refused;
+		let frames: Frame[] = [];
+		let ask = member("@chopin draft it");
+		await Chat.send(h.context, speaking("ana", frames), ask);
+		expect(frames).toEqual([
+			expect.objectContaining({
+				kind: "session:error",
+				code: "planner-not-attached",
+				reason: refused.reason,
+			}),
+		]);
+		expect(h.chat.entries.some(entry => entry.id === ask.requestId)).toBe(false);
+		expect([...h.line.rows.values()]).toEqual([]);
+	}
+});
+
+test("a message sent while the pool finds its session a machine waits the same way", async () => {
+	let h = harness();
+	h.context.plannerNotAttached = async () => refusal("waiting", 2);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	expect(entryOf(h, ask.requestId).queued).toMatchObject({ position: 1, machine: true });
+	attach(h);
+	await until(() => h.prompts.length === 1);
+});
+
+test("an end that can't be saved leaves the message waiting with its row, so the next process still has it", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	h.context.persist = async () => {
+		throw new Error("the transcript can't be written");
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await Chat.endWaitingForMachine(h.context, DIDNT_START);
+	} finally {
+		logged.mockRestore();
+	}
+	expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([ask.requestId]);
+});
+
+test("Chat says why a message that waited for its machine wasn't answered, in the start's own words", () => {
+	let at = new Date(0).toISOString();
+	let said = (failure?: Parameters<typeof Chat.machineDidntStart>[0]) =>
+		String(Chat.machineDidntStart(failure)("ana"));
+	expect(said()).toBe(
+		"This session's machine didn't start within an hour, so @ana's message wasn't answered.",
+	);
+	expect(said({ attempts: 2, reason: "Its machine's sandbox couldn't start it", at })).toBe(
+		"This session can't start: its machine's sandbox couldn't start it, so @ana's message wasn't answered.",
+	);
+	expect(said({ attempts: 2, reason: "", at, code: "start-stalled" })).toBe(
+		"This session didn't start on 2 machines in a row, so @ana's message wasn't answered.",
+	);
+	expect(said({ attempts: 3, reason: "", at, code: "pool-start-paused" })).toBe(
+		"Chopin paused new sessions after several in a row failed to start, so @ana's message wasn't answered.",
+	);
+});

@@ -235,7 +235,7 @@ import { decisionGeneration } from "./questions/card-actions";
 import { createHumanInput, rejoinInput } from "./harness/atomic/human-input";
 import type { RejoinHost } from "./harness/remote/link";
 import { deterministicChannelId } from "./channels/id";
-import type { Incoming, Research as ResearchWire } from "@chopin/protocol";
+import type { Incoming, Research as ResearchWire, Session } from "@chopin/protocol";
 import { investigationFinding } from "./experiments/document";
 import { backfillPlannerAskThreads } from "./questions/backfill";
 import { registerResearchWorkspaceRoutes } from "./research/routes";
@@ -402,6 +402,8 @@ let stopExperimentSweeps: ReturnType<typeof startExperimentSweeps> | undefined;
 let sessionCleanup: ReturnType<typeof setInterval> | undefined;
 let refusalRecheck: ReturnType<typeof setInterval> | undefined;
 let pendingSweep: ReturnType<typeof setInterval> | undefined;
+/** Ends, each minute, the messages that waited for their session's machine an hour (`endMachineWait`). */
+let machineWaitSweep: ReturnType<typeof setInterval> | undefined;
 let settlingPending: Promise<void> | undefined;
 let recheckingRefusals: Promise<void> | undefined;
 let restSweep: ReturnType<typeof setInterval> | undefined;
@@ -2201,6 +2203,31 @@ function announceRunner(channelId: string): void {
 	});
 }
 
+/** How often waiting messages are looked at for having waited an hour for their machine. */
+const MACHINE_WAIT_SWEEP_MS = 60_000;
+
+/**
+ * Ends, as failed with Retry, the messages of a document's Chat and threads that wait for its
+ * machine (`Queued.machine`): every one when its start failed (`failure`), else the ones that have
+ * waited `Chat.MACHINE_WAIT_MS`. Chat says why, in the start's own words.
+ */
+async function endMachineWait(
+	channelId: string,
+	failure?: Session.PlannerStartFailure,
+): Promise<void> {
+	let room = Rooms.get(channelId);
+	let opened = room?.plan;
+	if (!room || !opened || opened.chat.closed || opened.parentChannelId) return;
+	let repository = (opened.chat.queue[0] ?? Threads.waitingMessage(opened.chat))?.repository;
+	if (!repository) return;
+	let at = Date.now();
+	await Threads.endWaitingForMachine(
+		conversation(room, undefined, repository),
+		Chat.machineDidntStart(failure),
+		failure === undefined ? entry => Chat.machineWaitOver(entry, at) : undefined,
+	);
+}
+
 /** Tell everyone in the document who holds its Planner now, or whose machine is starting it. */
 function announcePlanner(channelId: string): void {
 	// Its Planner attaching is its runner's first launch started, or not.
@@ -2213,6 +2240,12 @@ function announcePlanner(channelId: string): void {
 		plannerAnnouncements.delete(channelId);
 		if (server && !cutting) {
 			broadcast(server, channelId, { kind: "session:planner", ts: 0, planner });
+		}
+		// Messages that waited for this machine end as failed, with Retry, once its start failed.
+		if (planner.state === "starting" && planner.failure) {
+			void endMachineWait(channelId, planner.failure).catch(err =>
+				console.error("chopin: could not end messages whose machine didn't start -", err)
+			);
 		}
 	}, err => {
 		if (plannerAnnouncements.get(channelId) === turn) plannerAnnouncements.delete(channelId);
@@ -3577,6 +3610,7 @@ function drain(graceful: boolean): Promise<void> {
 		if (sessionCleanup) clearInterval(sessionCleanup);
 		if (refusalRecheck) clearInterval(refusalRecheck);
 		if (pendingSweep) clearInterval(pendingSweep);
+		if (machineWaitSweep) clearInterval(machineWaitSweep);
 		if (recoveringResearch) await attempt(() => recoveringResearch!);
 		for (
 			let result of await Promise.allSettled([
@@ -5795,6 +5829,18 @@ pendingSweep = setInterval(() => {
 		settlingPending = undefined;
 	});
 }, PENDING_SWEEP_MS);
+machineWaitSweep = setInterval(() => {
+	for (let room of Rooms.all()) {
+		let opened = room.plan;
+		if (!opened || opened.chat.closed || opened.parentChannelId) continue;
+		let at = Date.now();
+		let chats = [opened.chat, ...opened.chat.childChats?.values() ?? []];
+		if (!chats.some(chat => chat.entries.some(entry => Chat.machineWaitOver(entry, at)))) continue;
+		void endMachineWait(room.id).catch(err =>
+			console.error("chopin: could not end messages that waited an hour for their machine -", err)
+		);
+	}
+}, MACHINE_WAIT_SWEEP_MS);
 
 try {
 	// Before anything is served or attaches, with the lease renewing meanwhile: every login storage
@@ -5907,6 +5953,7 @@ try {
 	if (sessionCleanup) clearInterval(sessionCleanup);
 	if (refusalRecheck) clearInterval(refusalRecheck);
 	if (pendingSweep) clearInterval(pendingSweep);
+	if (machineWaitSweep) clearInterval(machineWaitSweep);
 	if (restSweep) clearInterval(restSweep);
 	await sweeping;
 	let stoppingLease = writerLease.stop();
