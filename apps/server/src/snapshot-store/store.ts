@@ -608,6 +608,9 @@ export class SnapshotStore {
 			(await collections.memoryImages(document))
 				.filter(image =>
 					image.keyVersion !== begun.memoryKeyVersion || image.erased || image.consumed
+					// Issued with no image recorded: gone only because no runner lease lives now, as
+					// `beginDocumentCollection` refuses while one does; with one live, its upload could be under way.
+					|| image.image === null
 				)
 				.map(image => image.snapshotId),
 		);
