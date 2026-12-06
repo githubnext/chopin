@@ -18,7 +18,7 @@ import { mxcError, mxcWords } from "./mxc-error";
 import { shownText } from "./terminal-text";
 import { VERSION } from "./version";
 import { timedOut } from "./told-chopin";
-import { background, later } from "./background";
+import { atMost, background, later } from "./background";
 
 /** How long a stopped agent's process group has to exit before it is killed. */
 const AGENT_STOP = { ...PROCESSES, graceMs: 1000 };
@@ -227,10 +227,7 @@ function startAgent(
 		async failure(error: unknown): Promise<AgentFailure> {
 			// Its exit, and the rest of its stderr, may come just after the failure they caused. A
 			// process it left holding stderr open is not waited on past a second.
-			await Promise.race([
-				exited.then(() => closed),
-				Bun.sleep(1000),
-			]);
+			await atMost(exited.then(() => closed), 1000);
 			let line = head.split("\n").map(text => text.trim()).find(Boolean);
 			return {
 				how: ended ?? (error instanceof Error ? error.message : String(error)),

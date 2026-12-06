@@ -29,6 +29,22 @@ export function every(what: string, ms: number, run: () => unknown) {
 }
 
 /**
+ * `work`, waited on for at most `ms`: what it settles to, or undefined once `ms` passed first. Its
+ * timer goes as soon as either happens, so a wait that is over never keeps chopin's process alive.
+ */
+export async function atMost<T>(work: PromiseLike<T>, ms: number): Promise<T | undefined> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let over = new Promise<undefined>(resolve => {
+		timer = setTimeout(() => resolve(undefined), ms);
+	});
+	try {
+		return await Promise.race([work, over]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
  * Removes `path`, chopin's own, where failing does no harm but to leave it: gone already is done;
  * anything else, as a file a launch still holds open on Windows (EBUSY), is said and left. Never
  * rejects; answers whether it is gone.
