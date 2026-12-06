@@ -6,6 +6,7 @@ import { Admission } from "../auth/admission";
 import { Router } from "../http/router";
 import { GitHubError } from "../github/client";
 import { MemoryStorage } from "../storage/memory/adapter";
+import { StorageUnreachable } from "../storage/errors";
 import { registerMcpRoutes } from "./routes";
 
 import type { HostedAuth } from "../auth/routes";
@@ -95,9 +96,11 @@ function grant(accessToken: string): GitHubTokenGrant {
 	};
 }
 
-function setup(overrides: Partial<HostedAuth["config"]> = {}) {
+function setup(
+	overrides: Partial<HostedAuth["config"]> = {},
+	storage: MemoryStorage = new MemoryStorage(),
+) {
 	let now = new Date("2026-08-17T12:00:00.000Z");
-	let storage = new MemoryStorage();
 	let github = new GitHubBoundary();
 	let key = new Uint8Array(32).fill(3);
 	let config = {
@@ -120,6 +123,38 @@ function setup(overrides: Partial<HostedAuth["config"]> = {}) {
 	let router = new Router();
 	registerMcpRoutes(router, auth);
 	return { github, router };
+}
+
+/**
+ * `storage`, which refuses every call at once while `refused.now`, as PostgreSQL's connections are
+ * refused or reset while it fails over.
+ */
+function refusing(storage: MemoryStorage): { storage: MemoryStorage; refused: { now: boolean } } {
+	let refused = { now: false };
+	let refuse = () => {
+		throw new StorageUnreachable(
+			"PostgreSQL refused the connection",
+			"connection refused",
+			new Error("connect ECONNREFUSED"),
+		);
+	};
+	let wrapped = new Proxy(storage, {
+		get(target, property, receiver) {
+			let value = Reflect.get(target, property, receiver);
+			if (typeof value === "function") {
+				return (...args: unknown[]) => refused.now ? refuse() : value.apply(target, args);
+			}
+			if (!value || typeof value !== "object") return value;
+			return new Proxy(value, {
+				get(store, name) {
+					let member = Reflect.get(store, name);
+					if (typeof member !== "function") return member;
+					return (...args: unknown[]) => refused.now ? refuse() : member.apply(store, args);
+				},
+			});
+		},
+	});
+	return { storage: wrapped, refused };
 }
 
 function request(method: string, init: RequestInit = {}): Request {
@@ -211,6 +246,35 @@ describe("the hosted MCP route", () => {
 		expect(text).toBe("MCP request failed");
 		expect(text).not.toContain("access-token");
 		expect(text).not.toContain("Private roadmap");
+	});
+
+	it("answers 503 with Retry-After and a JSON-RPC error while storage refuses its connections, as in a failover", async () => {
+		let { storage, refused } = refusing(new MemoryStorage());
+		let { router } = setup({}, storage);
+		refused.now = true;
+		for (
+			let body of [
+				{ jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+				JSON.parse(listDocuments().body as string),
+			]
+		) {
+			let response = await router.handle(request("POST", {
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(body),
+			}));
+			expect(response?.status).toBe(503);
+			expect(response?.headers.get("retry-after")).toBe("5");
+			expect(response?.headers.get("content-type")).toContain("application/json");
+			expectProtected(response);
+			let answer = await response?.json();
+			expect(answer).toMatchObject({
+				jsonrpc: "2.0",
+				id: null,
+				error: { code: -32000, data: { retryAfterSeconds: 5 } },
+			});
+			expect(answer.error.message).toContain("database");
+			expect(JSON.stringify(answer)).not.toContain("ECONNREFUSED");
+		}
 	});
 
 	it("distinguishes denied and temporarily unverifiable organization admission", async () => {
