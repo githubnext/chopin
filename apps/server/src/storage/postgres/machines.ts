@@ -282,8 +282,15 @@ export class PostgresMachineStore implements MachineStore {
 	constructor(
 		private sql: SQL,
 		private run: <T>(action: string, execute: () => Promise<T>) => Promise<T>,
-		/** Throws unless `lease` is held, in the transaction a revocation is written in. */
-		private fence: (transaction: TransactionSQL, lease: Lease) => Promise<void>,
+		/**
+		 * Throws unless `lease` is held, in the transaction a revocation is written in. `shared` runs
+		 * beside other shared fenced writes, for a single-row write whose WHERE decides it.
+		 */
+		private fence: (
+			transaction: TransactionSQL,
+			lease: Lease,
+			mode?: "exclusive" | "shared",
+		) => Promise<void>,
 		/** Told once a revocation settles, committed or not, before its caller hears so. */
 		private revoked: () => void,
 	) {}
@@ -757,7 +764,9 @@ export class PostgresMachineStore implements MachineStore {
 							SELECT set_config('statement_timeout', ${left}, true), set_config('lock_timeout', ${left}, true)
 						`;
 					}
-					await this.fence(transaction, lease);
+					// A single UPDATE whose WHERE decides it, and the runner key's unique index: it waits for no
+					// other document's write.
+					await this.fence(transaction, lease, "shared");
 					let updated = await transaction<{ id: string }[]>`
 						UPDATE machines
 						SET runner_key = ${runner.key}, leased_document = ${runner.document},
@@ -1126,7 +1135,7 @@ export class PostgresMachineStore implements MachineStore {
 	spend(lease: Lease, id: string, now: Date) {
 		return this.run("spend pool machine", () =>
 			this.sql.begin(async transaction => {
-				await this.fence(transaction, lease);
+				await this.fence(transaction, lease, "shared");
 				let updated = await transaction<{ id: string }[]>`
 					UPDATE machines SET spent_at = ${now}
 					WHERE id = ${id} AND kind = 'pool' AND spent_at IS NULL
@@ -1142,7 +1151,7 @@ export class PostgresMachineStore implements MachineStore {
 		let unsaved = record.plannerUnsaved?.length ? JSON.stringify(record.plannerUnsaved) : null;
 		return this.run("record a pool machine's Planner", () =>
 			this.sql.begin(async transaction => {
-				await this.fence(transaction, lease);
+				await this.fence(transaction, lease, "shared");
 				let updated = await transaction<{ id: string }[]>`
 					UPDATE machines
 					SET planner_turn = ${record.plannerTurn}, planner_turn_id = ${

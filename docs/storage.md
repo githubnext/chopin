@@ -116,7 +116,12 @@ The browser cache enforces these bounds and safety rules:
 
 ## Writer lease and migrations
 
-Only one Chopin server process writes to PostgreSQL at a time, enforced by the `chopin:writer` lease, which has a 30-second time to live (TTL) and renews every 10 seconds on a dedicated connection. Writes acquire `FOR KEY SHARE` plus an advisory lock so renewals don't stall behind writes, and standby `HANDOVER=wait` processes poll lock-free with `leases.peek`.
+Only one Chopin server process writes to PostgreSQL at a time, enforced by the `chopin:writer` lease, which has a 30-second time to live (TTL) and renews every 10 seconds on a dedicated connection. Each write holds the lease row `FOR KEY SHARE`, so a takeover waits for every write in flight and renewals don't stall behind writes. Standby `HANDOVER=wait` processes poll lock-free with `leases.peek`.
+
+Writes also take the lease's advisory lock:
+
+- **Shared:** a document's commit (unless it changes the title), its checkpoint, and a pool machine's lease, spend, or Planner record. These lock every row they decide on, so writes to different documents and machines run at the same time.
+- **Exclusive:** every other write. It waits for the shared writes already in progress, and shared writes that start after it wait for it.
 
 The server checks the lease in the same transaction that marks a runner spent, saves its Planner's record, or creates, changes, or deletes a repository login record. An outgoing server cannot make these changes after another server takes the lease. This check protects the records in Chopin's database, not the roles on a separate repository database server.
 
