@@ -94,7 +94,7 @@ The launcher handles requests as follows:
 - **`forget`** drops an ended launch with its output. The host signals a running launch first.
 - **`identity`** makes the guest the machine of `chain`. See [Guest identity](#guest-identity).
 
-A launch ID is used once: after its launch ends, `start` with that ID answers the ended launch, and after `forget`, `start` and `put` with that ID are refused with `ended`.
+The launcher keeps its launches, and the IDs it has forgotten, in its own process. While it runs, a launch ID is used once: after its launch ends, `start` with that ID answers the ended launch, and after `forget`, `start` and `put` with that ID are refused with `ended`. If the launcher stops, `systemd` ends every launch it started and starts a new launcher, which holds no launches and remembers no IDs: `list` answers none, and `attach` to an earlier launch is refused with `unknown-launch`. `hello`'s boot ID doesn't change when only the launcher restarts.
 
 Launch IDs and file names are 1-64 characters of letters, digits, `.`, `_`, and `-`, and don't start with `.`.
 
