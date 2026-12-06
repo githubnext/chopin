@@ -5,6 +5,7 @@ import { join, posix } from "node:path";
 import {
 	type Admission,
 	ADMIT_POLL_MS,
+	capRefusal,
 	cgroupCap,
 	type CgroupFiles,
 	keepLimits,
@@ -16,6 +17,7 @@ import {
 	windowsCap,
 } from "./resources";
 import { pass } from "./testing/clock";
+import { unsupportedWords } from "./launch-spec";
 import { CONNECTOR_SHARED_BUDGET_HEADER, type UncappedReason } from "@chopin/protocol/connector";
 
 const GIB = 1024 ** 3;
@@ -659,6 +661,31 @@ function cgroupTree(
 	};
 	return { fs, files, writes, removed };
 }
+
+describe("a pool machine's service that can't hold its agents to the machine's limits, on Linux", () => {
+	test("takes no work, saying why and how to fix it, where its agents' cgroup or its first limits couldn't be set", () => {
+		let refused = capRefusal("linux", "cgroup-failed", "EACCES: permission denied");
+		expect(refused && unsupportedWords(refused)).toEqual([
+			"This pool machine can't take Chopin's work: its service runs every agent within the machine's limits, and can't set them here. chopin couldn't make its agents' cgroup (EACCES: permission denied).",
+			"Fix: Check that chopin's service owns its cgroup (Delegate=yes) and can write to it, then start the service again.",
+		]);
+		for (
+			let reason of ["old-service", "no-cgroup-v2", "no-memory-controller", "cap-failed"] as const
+		) {
+			expect({ reason, refused: capRefusal("linux", reason)?.supported }).toEqual({
+				reason,
+				refused: false,
+			});
+		}
+	});
+
+	test("a terminal's connect, a missing CPU controller, a capped pool and Windows take work as before", () => {
+		expect(capRefusal("linux", "not-service")).toBeUndefined();
+		expect(capRefusal("linux", "no-cpu-controller")).toBeUndefined();
+		expect(capRefusal("linux", undefined)).toBeUndefined();
+		expect(capRefusal("win32", "cap-failed")).toBeUndefined();
+	});
+});
 
 describe("one cgroup for the pool, on Linux", () => {
 	let tree = (controllers = "cpu memory pids", own = UNIT) => ({
