@@ -4,7 +4,7 @@ import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { classifyConnectorError } from "./machine";
 import type { ErrorClass } from "./machine";
 import { ConnectorError } from "./mcp";
-import { backoff } from "./reconnect";
+import { backoff, connectHold } from "./reconnect";
 
 /** How the MCP client reports a refused HTTP call: the status and the server's JSON body. */
 function http(status: number, code?: string) {
@@ -62,4 +62,24 @@ test("backoff draws a full-jitter delay below a doubling ceiling capped at five 
 		expect(value).toBeGreaterThanOrEqual(0);
 		expect(value).toBeLessThan(Math.min(300_000, 1000 * 2 ** attempt));
 	}
+});
+
+test("a wait to connect again also waits out a longer one set while it waited", async () => {
+	let ends = new Map<number, () => void>();
+	let hold = connectHold(ms => new Promise<void>(resolve => ends.set(ms, resolve)));
+	void hold.hold(30_000);
+	let done = false;
+	let waited = hold.waited().then(() => {
+		done = true;
+	});
+	// Another attempt is refused while the first wait goes on, with a longer wait.
+	void hold.hold(60_000);
+	ends.get(30_000)!();
+	await Bun.sleep(1);
+	expect(done).toBe(false);
+	ends.get(60_000)!();
+	await waited;
+	expect(done).toBe(true);
+	// Nothing held: no wait at all.
+	await connectHold(() => new Promise(() => {})).waited();
 });
