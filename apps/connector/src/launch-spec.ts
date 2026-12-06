@@ -221,34 +221,38 @@ export const PREPARE = [
  * restored objects, index and work tree named by `GIT_OBJECT_DIRECTORY`, `GIT_INDEX_FILE` and
  * `GIT_WORK_TREE`, none of the launch's variables (so none of its credentials), no system or user
  * settings, no hooks or file monitor, and only local fetches. The restored HEAD and branch are read
- * and written as files, never through Git.
+ * and written as files, never through Git, and only where no part of their path is a link; the
+ * branch moves by renaming a file made beside it, and the files move back if it can't. A restored
+ * repository whose objects borrow from elsewhere, or whose index or objects are links, stays as it is.
  */
 export const FAST_FORWARD = [
 	'H="$CHOPIN_GUEST_HEAD"; S="$CHOPIN_GUEST_SOURCE"; unset CHOPIN_GUEST_HEAD CHOPIN_GUEST_SOURCE',
 	'W=$(pwd -P); D="$W/.git"; T=$(mktemp -d 2>/dev/null) || exec "$@"',
-	'g() { env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null'
-	+ ' GIT_TERMINAL_PROMPT=0 GIT_DIR="$T" GIT_WORK_TREE="$W" GIT_OBJECT_DIRECTORY="$D/objects"'
-	+ " GIT_INDEX_FILE=\"$D/index\" git -c safe.directory='*' -c core.bare=false -c core.hooksPath=/dev/null"
-	+ ' -c core.fsmonitor=false -c submodule.recurse=false -c protocol.allow=never -c protocol.file.allow=always "$@"; }',
-	"c=; ref=",
-	'if [ -d "$D" ] && [ ! -L "$D" ] && [ -d "$D/objects" ] && [ ! -e "$D/commondir" ] && [ ! -e "$D/reftable" ] \\',
-	' && [ -f "$D/HEAD" ] && [ ! -L "$D/HEAD" ]; then',
+	'g() { env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_DIR="$T" GIT_WORK_TREE="$W" GIT_OBJECT_DIRECTORY="$D/objects" GIT_INDEX_FILE="$D/index" git -c safe.directory=\'*\' -c core.bare=false -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.allow=never -c protocol.file.allow=always "$@"; }',
+	'plain() { p="$D"; set -f; IFS=/; for part in $1; do p="$p/$part"; if [ -L "$p" ]; then unset IFS; set +f; return 1; fi; done; unset IFS; set +f; }',
+	"c=; ref=HEAD; n=",
+	'if [ -d "$D" ] && [ ! -L "$D" ] && [ -d "$D/objects" ] && [ ! -L "$D/objects" ] && [ ! -e "$D/objects/info/alternates" ] \\',
+	' && [ ! -e "$D/objects/info/http-alternates" ] && [ ! -e "$D/commondir" ] && [ ! -e "$D/reftable" ] \\',
+	' && [ -f "$D/index" ] && [ ! -L "$D/index" ] && [ ! -L "$D/packed-refs" ] && [ -f "$D/HEAD" ] && [ ! -L "$D/HEAD" ]; then',
 	' head=$(cat "$D/HEAD")',
 	' case "$head" in',
-	'  "ref: refs/heads/"*) ref=${head#ref: }; case "$ref" in *..*|*//*) ref=;; esac',
-	'   [ -z "$ref" ] || c=$(cat "$D/$ref" 2>/dev/null || awk -v r="$ref" \'$2 == r { print $1 }\' "$D/packed-refs" 2>/dev/null);;',
+	'  "ref: refs/heads/"*) ref=\${head#ref: }; case "$ref" in *..*|*//*|*/) ref=;; esac',
+	'   if [ -n "$ref" ] && plain "$ref"; then',
+	'    c=$(cat "$D/$ref" 2>/dev/null || awk -v r="$ref" \'$2 == r { print $1 }\' "$D/packed-refs" 2>/dev/null)',
+	"   fi;;",
 	"  *) c=$head;;",
 	" esac",
 	"fi",
-	`if expr "$c" : '[0-9a-f]\\{40\\}$' >/dev/null && [ "\${#c}" -eq 40 ] && mkdir "$T/refs" "$T/objects" \\`,
+	'if expr "$c" : \'[0-9a-f]\\{40\\}$\' >/dev/null && [ "\${#c}" -eq 40 ] && mkdir "$T/refs" "$T/objects" \\',
 	' && printf \'[core]\\n\\trepositoryformatversion = 0\\n\' > "$T/config" && printf \'%s\\n\' "$c" > "$T/HEAD" \\',
+	' && mkdir -p "$(dirname "$D/$ref")" && plain "$ref" && n=$(mktemp "$(dirname "$D/$ref")/.chopin-head.XXXXXX") \\',
 	' && changes=$(g status --porcelain 2>/dev/null) && [ -z "$changes" ] \\',
 	' && g fetch -q --no-tags --no-recurse-submodules "$S" "$H" >/dev/null 2>&1 \\',
-	' && g merge-base --is-ancestor "$c" "$H" 2>/dev/null && g read-tree -u -m "$c" "$H" >/dev/null 2>&1',
-	"then",
-	' if [ -n "$ref" ]; then mkdir -p "$(dirname "$D/$ref")" && printf \'%s\\n\' "$H" > "$D/$ref"',
-	' else printf \'%s\\n\' "$H" > "$D/HEAD"; fi',
+	' && g merge-base --is-ancestor "$c" "$H" 2>/dev/null && printf \'%s\\n\' "$H" > "$n" \\',
+	' && g read-tree -u -m "$c" "$H" >/dev/null 2>&1',
+	'then mv -f "$n" "$D/$ref" 2>/dev/null || g read-tree -u -m "$H" "$c" >/dev/null 2>&1 || :',
 	"fi",
+	'[ -z "$n" ] || rm -f "$n"',
 	'rm -rf "$T"',
 	'exec "$@"',
 ].join("\n");
