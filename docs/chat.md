@@ -23,6 +23,8 @@ Write in Chat normally, or mention `@chopin` (or select the sparkle button) to c
 
   Before a message sent back this way runs, Chopin checks that the sender can still edit the document and is still signed in to Chopin: from the browser they sent it from, or, for a message that didn't come from a browser, from any browser where their sign-in hasn't expired and they haven't signed out. If they've signed out, been signed out everywhere, or GitHub refused their sign-in since, Chat, or the thread, says the message wasn't read. While Chopin can't yet confirm whether GitHub refused them, the message waits. Chopin checks their sign-in once more just before the Planner gets the message; if it can't confirm it then, Chat, or the thread, says the message wasn't read.
 
+- **When the Planner's machine disconnects during a reply:** If the reply can't go on, for example because the machine's `chopin` service restarted and stopped the Planner with it, Chat says "The machine's connection dropped during this reply. Its open questions are kept; ask again once it has reconnected." Once the Planner is running again, Chat shows "The reply stopped: this session's machine disconnected while it replied." in its place, and offers **Retry** to the person who sent the message. Retry runs the same message again, and the stopped reply leaves Chat. While the machine is still away, Retry isn't offered, and Chopin doesn't run the message again by itself.
+
 ## Files and dictation
 
 Chat supports file attachments and speech dictation:
