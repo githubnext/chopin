@@ -6180,6 +6180,7 @@ const CONNECTOR_ROUTES = {
 	"POST /api/connector/repository-store/end": "only ends a login",
 	"POST /api/connector/snapshot-store": "probe",
 	"POST /api/connector/snapshot-store/alias": "probe",
+	"POST /api/connector/snapshot-store/rollback": "probe",
 	"POST /api/connector/snapshot-probe": "probe",
 	"POST /api/connector/base-build":
 		"leases only the asking machine as a builder, and hands its job back only while the token is current (`route`)",
@@ -6520,6 +6521,13 @@ test("every connector route writes or hands back what a machine's token asks for
 						...(action === "finish" ? { generation: 3 } : {}),
 					}, paired);
 				}
+			},
+		},
+		"POST /api/connector/snapshot-store/rollback": {
+			"{planner, generation}": async () => {
+				let paired = await fresh();
+				let { token: planner } = await plannerCredential(paired);
+				await refused("/api/connector/snapshot-store/rollback", { planner, generation: 3 }, paired);
 			},
 		},
 		"POST /api/connector/repository-store": {

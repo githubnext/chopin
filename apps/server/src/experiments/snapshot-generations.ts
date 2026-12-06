@@ -173,6 +173,11 @@ type Wake =
 		digest: string;
 		helperKeyId: string;
 		turn?: string;
+		/**
+		 * A person asked to restore the saved point `generation` names: it is restored and published as
+		 * the generation after `head`, Chopin's latest.
+		 */
+		rollback?: { head: number };
 	}
 	| { kind: "pending" | "revoked" | "changed" | "legacy" | "reset" };
 
@@ -198,14 +203,18 @@ export function prepareSnapshotWake(
 	if (state?.loss && !state.loss.settled) return { result: { kind: "pending" } };
 	if (state && state.baseId !== base.id) return { result: { kind: "changed" } };
 	let [helperKeyId] = trustedKeys([machine.helperPublicKey]).keys();
+	// A saved point a person asked to restore is what this wake restores, then publishes as the next
+	// generation.
+	let restore = state?.head && state.rollback?.record;
 	return {
 		result: {
 			kind: "ready",
 			chain,
-			generation: state?.head?.generation ?? 0,
-			digest: state?.head?.digest ?? base.digest,
-			...(state?.head ? { turn: state.head.turn } : {}),
+			generation: restore?.generation ?? state?.head?.generation ?? 0,
+			digest: restore?.digest ?? state?.head?.digest ?? base.digest,
+			...(restore ? { turn: restore.turn } : state?.head ? { turn: state.head.turn } : {}),
 			helperKeyId: helperKeyId!,
+			...(restore ? { rollback: { head: state!.head!.generation } } : {}),
 		},
 		...(machine.snapshotMode?.chain === chain ? {} : { mode: "image" }),
 		...(state?.machineId === machine.id ? {} : {
@@ -220,6 +229,7 @@ export function prepareSnapshotWake(
 				},
 				...(notices?.length ? { notices } : {}),
 				...(state?.head ? { head: state.head } : {}),
+				...(state?.rollback ? { rollback: state.rollback } : {}),
 			},
 		}),
 	};

@@ -670,6 +670,7 @@ export class MemoryMachineStore implements MachineStore {
 		let signerRevoked = [
 			access?.baseSignerId,
 			state?.chain === chain ? state.head?.signerMachineId : undefined,
+			state?.chain === chain ? state.rollback?.record.signerMachineId : undefined,
 		]
 			.some(originId => {
 				if (!originId) return false;
@@ -838,6 +839,14 @@ export class MemoryMachineStore implements MachineStore {
 		let found = this.#usage.get(usage.document);
 		if (found && found.epoch >= epoch) return;
 		this.#usage.set(usage.document, { ...usage, epoch, measuredAt: new Date() });
+	}
+	async snapshotGenerations(document: string) {
+		let chain = this.documentOf(document)?.chain;
+		if (chain === undefined) return undefined;
+		let generations = (this.#generations.get(document) ?? [])
+			.filter(recorded => recorded.chain === chain)
+			.map(({ chain: _, ...recorded }) => structuredClone(recorded));
+		return { chain, generations };
 	}
 	async snapshotUsage(): Promise<SnapshotUsage[]> {
 		return [...this.#usage.values()]
