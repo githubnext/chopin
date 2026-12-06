@@ -1,4 +1,15 @@
 import { z } from "zod";
+import { ExperimentError } from "@chopin/experiment";
+
+/**
+ * Reads `value` as `schema` does, or refuses it (`invalid-request`), saying what didn't fit as
+ * `unreadBody` does with `schema` at hand, so it can name the fields `schema` declares.
+ */
+export function fit<Schema extends z.ZodType>(schema: Schema, value: unknown): z.output<Schema> {
+	let read = schema.safeParse(value);
+	if (read.success) return read.data;
+	throw new ExperimentError("invalid-request", unreadBody(read.error, schema)!);
+}
 
 /** A type a field needs, in words, where "a" and its name don't read right. */
 const TYPE_WORDS: Partial<Record<string, string>> = {
@@ -47,35 +58,120 @@ function fieldNeeds(issue: z.core.$ZodIssue): string {
  * Why a request was refused, in words a caller can act on: what didn't fit, up to three things,
  * each the body or a field and what the route's schema says it needs, or that there is a field the
  * route doesn't take; or that it wasn't JSON. Nothing the request sent is quoted: a field is named
- * only by a path of at most three plain identifiers and indexes, and a field the route doesn't take
- * is never named.
+ * only where `schema`, the schema that refused it, declares it, by the names and indexes of at most
+ * three steps; any other field, a key the request chose included, is "a field". Without `schema`,
+ * no field is named.
  */
-export function unreadBody(error: unknown) {
+export function unreadBody(error: unknown, schema?: z.ZodType) {
 	if (error instanceof SyntaxError) return "The request body isn't JSON.";
 	if (!(error instanceof z.ZodError)) return undefined;
-	let said = error.issues.flatMap(formIssues).slice(0, 3).map(issue => {
-		if (issue.code === "unrecognized_keys") return "it has a field this route doesn't take";
-		let what = fieldNeeds(issue);
-		if (!issue.path.length) return `the body ${what}`;
-		let named = issue.path.length <= 3
-			&& issue.path.every(part =>
-				typeof part === "number"
-				|| typeof part === "string" && /^[A-Za-z][A-Za-z0-9]{0,39}$/.test(part)
-			);
-		return named ? `${issue.path.join(".")} ${what}` : `a field ${what}`;
-	});
+	let said = error.issues.flatMap(issue => found(issue, schema)).slice(0, 3).map(
+		({ issue, named, forms }) => {
+			if (issue.code === "unrecognized_keys") return "it has a field this route doesn't take";
+			let what = forms ? `needs one of these forms: ${forms}` : fieldNeeds(issue);
+			if (!issue.path.length) return `the body ${what}`;
+			return named && issue.path.length <= 3
+				? `\`${issue.path.join(".")}\` ${what}`
+				: `a field ${what}`;
+		},
+	);
 	return `The request doesn't fit this route: ${[...new Set(said)].join("; ")}.`;
 }
 
 /**
- * What didn't fit where a body, or a field, fits none of the forms it may take: of the one form whose
- * fields are all it names, what of that form didn't fit; with none or several such forms, only that.
+ * What didn't fit, each with whether `schema` declares its whole path (`named`). Where a body or a
+ * field fits none of the forms it takes, and every form is an object that takes no other field, the
+ * one form whose fields are all it names says what of it didn't fit; with none or several such
+ * forms, the fields of each form (`forms`); with forms of another kind, only that it fits none.
  */
-function formIssues(issue: z.core.$ZodIssue): z.core.$ZodIssue[] {
-	if (issue.code !== "invalid_union") return [issue];
-	let named = issue.errors.filter(form =>
-		!form.some(inner => inner.code === "unrecognized_keys" && !inner.path.length)
-	);
-	if (named.length !== 1) return [issue];
-	return named[0]!.flatMap(inner => formIssues({ ...inner, path: [...issue.path, ...inner.path] }));
+function found(
+	issue: z.core.$ZodIssue,
+	schema: z.core.$ZodType | undefined,
+): Array<{ issue: z.core.$ZodIssue; named: boolean; forms?: string }> {
+	let at = declared(schema, issue.path);
+	if (issue.code === "invalid_union") {
+		let forms = unwrapped(at)?._zod.def;
+		let options = forms?.type === "union" ? (forms as z.core.$ZodUnionDef).options : [];
+		if (options.length === issue.errors.length && options.every(strictObject)) {
+			let named = issue.errors.flatMap((form, index) =>
+				form.some(inner => inner.code === "unrecognized_keys" && !inner.path.length) ? [] : [index]
+			);
+			if (named.length === 1) {
+				let [index] = named as [number];
+				return issue.errors[index]!.flatMap(inner => found(inner, options[index]))
+					.map(({ issue: inner, named }) => ({
+						issue: { ...inner, path: [...issue.path, ...inner.path] },
+						named,
+					}));
+			}
+			let forms = formsOf(options);
+			if (forms) return [{ issue, named: at !== undefined, forms }];
+		}
+	}
+	return [{ issue, named: at !== undefined }];
+}
+
+/**
+ * The forms an object takes, each by its fields, an optional one marked `?`: "`{ needs }` or
+ * `{ os }`". Undefined where that would be longer than a message should say.
+ */
+function formsOf(options: readonly z.core.$ZodType[]) {
+	let forms = options.map(option => {
+		let { shape } = unwrapped(option)!._zod.def as z.core.$ZodObjectDef;
+		let fields = Object.keys(shape).map(key =>
+			shape[key]!._zod.optin === "optional" ? `${key}?` : key
+		);
+		return `\`{ ${fields.join(", ")} }\``;
+	});
+	let said = forms.length > 2
+		? `${forms.slice(0, -1).join(", ")}, or ${forms.at(-1)}`
+		: forms.join(" or ");
+	return said.length <= 200 ? said : undefined;
+}
+
+/** What `schema` declares at `path`, through its objects' own fields and its lists' items only. */
+function declared(
+	schema: z.core.$ZodType | undefined,
+	path: readonly PropertyKey[],
+): z.core.$ZodType | undefined {
+	let at = schema;
+	for (let part of path) {
+		let def = unwrapped(at)?._zod.def;
+		if (def?.type === "object") {
+			let { shape } = def as z.core.$ZodObjectDef;
+			at = typeof part === "string" && Object.hasOwn(shape, part) ? shape[part] : undefined;
+		} else if (def?.type === "array") {
+			at = typeof part === "number" ? (def as z.core.$ZodArrayDef).element : undefined;
+		} else at = undefined;
+		if (!at) return undefined;
+	}
+	return at;
+}
+
+/** `schema` without what only wraps it: optional, nullable, a default, a transform after it. */
+function unwrapped(schema: z.core.$ZodType | undefined): z.core.$ZodType | undefined {
+	let def = schema?._zod.def;
+	switch (def?.type) {
+		case "optional":
+		case "nullable":
+		case "default":
+		case "prefault":
+		case "nonoptional":
+		case "readonly":
+		case "catch":
+			return unwrapped((def as z.core.$ZodOptionalDef).innerType);
+		case "pipe":
+			return unwrapped((def as z.core.$ZodPipeDef).in);
+		case "lazy":
+			return unwrapped((def as z.core.$ZodLazyDef).getter());
+		default:
+			return schema;
+	}
+}
+
+/** Whether `schema` is an object that takes no field it doesn't declare. */
+function strictObject(schema: z.core.$ZodType) {
+	let def = unwrapped(schema)?._zod.def;
+	return def?.type === "object"
+		&& (def as z.core.$ZodObjectDef).catchall?._zod.def.type === "never";
 }
