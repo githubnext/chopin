@@ -363,9 +363,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The design behaviour suite in eight shards placed by `e2e/design/shard-timings.json`, served
-  # from a production build of the design audit, and the diagram gallery on a runner of its own,
-  # served by a Vite dev server.
+  # The design behaviour suite in eight shards placed by `e2e/design/shard-timings.json`, and the
+  # diagram gallery on a runner of its own, both served from a production build of the design audit
+  # (which serves the development pages).
   browser-design:
     name: browser ${{ matrix.suite }}${{ matrix.shard && format(' ({0}/8)', matrix.shard) || '' }}
     runs-on: ubuntu-latest
@@ -404,7 +404,6 @@ jobs:
       # node_modules.
       - name: Restore a design audit client built from these sources
         id: audit-client
-        if: ${{ matrix.suite == 'design' }}
         uses: actions/cache@v6
         with:
           path: e2e/.scratch/design-audit-client
@@ -422,15 +421,12 @@ jobs:
         id: audit
         background: true
         run: |
-          if [ "$SUITE" != design ]; then
-            echo "The $SUITE suite runs on the dev server; no design audit client to build."
-          elif [ "$CLIENT_RESTORED" = true ]; then
+          if [ "$CLIENT_RESTORED" = true ]; then
             echo "Design audit client restored for these sources; not rebuilding."
           else
             bun run --cwd apps/web build:design-audit
           fi
         env:
-          SUITE: ${{ matrix.suite }}
           CLIENT_RESTORED: ${{ steps.audit-client.outputs.cache-hit }}
 
       - name: Resolve the Playwright version
@@ -466,6 +462,8 @@ jobs:
       - name: Diagram gallery (rendering and keyboard behaviour)
         if: ${{ matrix.suite == 'diagrams' }}
         run: bun run diagrams:test
+        env:
+          DESIGN_AUDIT_CLIENT_BUILT: "1"
 
       - name: Save the design shard's report
         if: ${{ !cancelled() && matrix.suite == 'design' }}
