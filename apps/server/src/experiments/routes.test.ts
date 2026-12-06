@@ -4465,7 +4465,15 @@ test("the pool scaler alone says a retired pool machine's VM is gone, once, and 
 	// Said again, as a scaler retrying does: the same answer, the first time kept.
 	expect(await answer(await deleted({ token }))).toEqual([204, undefined]);
 	expect((await context.storage.machines.get(machine.id))?.deletedAt).toEqual(at);
-	expect(await answer(await deleted({ token }, crypto.randomUUID()))).toEqual([404, "not-found"]);
+	// No such pool machine has a code of its own, which a Chopin without the route never answers; the
+	// route is said in the connector's version answer.
+	expect(await answer(await deleted({ token }, crypto.randomUUID()))).toEqual([
+		404,
+		"pool-machine-not-found",
+	]);
+	expect(await (await context.request("/api/connector/version")).json()).toMatchObject({
+		poolMachineDeleted: true,
+	});
 });
 
 test("only an operator mints a pool scaler token, which reads demand and drains, undrains and retires pool machines until revoked", async () => {
@@ -7302,7 +7310,11 @@ test("the connector versions this server wants are public", async () => {
 	let { request } = await setup();
 	let response = await request("/api/connector/version");
 	expect(response.status).toBe(200);
-	expect(await response.json()).toEqual({ protocol: CONNECTOR_PROTOCOLS, version: "0.1.3" });
+	expect(await response.json()).toEqual({
+		protocol: CONNECTOR_PROTOCOLS,
+		version: "0.1.3",
+		poolMachineDeleted: true,
+	});
 });
 
 test("stopping the waits wakes every connector that waits for work, and none waits again", async () => {

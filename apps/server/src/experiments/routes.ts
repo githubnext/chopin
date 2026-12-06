@@ -4351,7 +4351,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 								|| code === "attestation-required"
 						? 403
 						: code === "not-found" || code === "pool-disabled" || code === "attestation-disabled"
-								|| code === "snapshot-images-off"
+								|| code === "snapshot-images-off" || code === "pool-machine-not-found"
 						? 404
 						: code === "pool-labels-invalid"
 						? 422
@@ -4376,6 +4376,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			...(auth.config.snapshotImages ? { snapshotImages: true, snapshotImagesOs: ["linux"] } : {}),
 			// Pool machines build repositories' bases (`/api/connector/base-build`).
 			...(baseBuilds ? { baseBuilds: true } : {}),
+			// The pool scaler says when a retired pool machine's VM is gone
+			// (`POST /api/pool/machines/:id/deleted`).
+			poolMachineDeleted: true,
 		}));
 	let imageAdmission = new PoolImageAdmission();
 	if (auth.config.snapshotImages) {
@@ -8094,7 +8097,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			params.id,
 			auth.clock(),
 		);
-		if (!said) fail("not-found");
+		// A code of its own, which a Chopin without this route never answers.
+		if (!said) fail("pool-machine-not-found", "This Chopin has no pool machine with that ID.");
 		if (said === "not-retired") {
 			fail(
 				"machine-not-retired",
