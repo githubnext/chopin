@@ -265,35 +265,41 @@ function Stage {
 # agent-desktop keeps each account's interaction lock in a folder of that account's own, in
 # ProgramData\agent-desktop on Windows' own drive. No launch account may add to it: the session helper
 # makes each launch account's folder as its launch starts. The person chopin runs as gets theirs here.
+# Setup changes the access of nothing already there: changing a folder's access passes its inheritable
+# access on to what is in it. What is there is checked, and anything not as setup makes it is refused,
+# naming the fix; what isn't there is made with its access from the start.
 function Locks {
 	$script:step = 'locks'
+	$sid = [Security.Principal.SecurityIdentifier]
+	# What lets a trustee add to, remove from or change a folder: write data, append data, write extended
+	# attributes, delete children, write attributes, delete, change permissions, take ownership, and the
+	# generic all and write rights.
+	$changes = 0x500D0156
 	$pd = [IO.Path]::Combine([IO.Path]::GetPathRoot($sys), 'ProgramData')
 	if (Link $pd) { throw "$pd is a link, which chopin never follows." }
 	$locks = [IO.Path]::Combine($pd, 'agent-desktop')
 	if (Exists $locks) {
-		if (Link $locks) { throw "$locks is a link, which chopin never follows. Have an administrator remove it." }
-		# Sealing it passes its inheritable access on to what is in it, so nothing in it may be a link that would carry
-		# that elsewhere.
-		foreach ($c in @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $locks -Force)) {
-			if (Link $c.FullName) { throw "$($c.FullName) is a link, which chopin never follows. Have an administrator remove it, then run the same command again." }
+		# The Administrators' or SYSTEM's, inheriting nothing, letting no one else add to it or change it.
+		$acl = Microsoft.PowerShell.Security\Get-Acl -LiteralPath $locks
+		$others = @($acl.GetAccessRules($true, $true, $sid) | Microsoft.PowerShell.Core\Where-Object { $_.AccessControlType -eq 'Allow' -and $trusted -notcontains $_.IdentityReference.Value -and ([int64]$_.FileSystemRights -band $changes) })
+		if ((Link $locks) -or -not (Item $locks).PSIsContainer -or $trusted -notcontains $acl.GetOwner($sid).Value -or -not $acl.AreAccessRulesProtected -or $others.Count) {
+			throw "$locks isn't the Administrators' alone, as chopin makes it: it is a link, a file, someone else's, or its access lets others add to it. Have an administrator remove it, then run the same command again."
 		}
 	} else { [void][IO.Directory]::CreateDirectory($locks, (Private '(A;;0x1200a9;;;BU)')) }
-	Seal $locks '(A;;0x1200a9;;;BU)'
 	$mine = [IO.Path]::Combine($locks, $owner)
 	if (Exists $mine) {
-		# One already there is the person's own only as agent-desktop keeps one: a folder, no link, theirs, with
-		# access, inheriting nothing, for SYSTEM, the Administrators and them alone. Anything else is refused and left
-		# as it is: never repaired, as changing its access would reach into what is in it.
+		# The person's own only as agent-desktop keeps one: a folder, no link, theirs, inheriting nothing, with full
+		# access for them and access for SYSTEM and the Administrators alone.
 		$acl = Microsoft.PowerShell.Security\Get-Acl -LiteralPath $mine
-		$sid = [Security.Principal.SecurityIdentifier]
-		$others = @($acl.GetAccessRules($true, $true, $sid) | Microsoft.PowerShell.Core\Where-Object { $_.AccessControlType -ne 'Allow' -or @('S-1-5-18', 'S-1-5-32-544', $owner) -notcontains $_.IdentityReference.Value })
-		if ((Link $mine) -or -not (Item $mine).PSIsContainer -or $acl.GetOwner($sid).Value -cne $owner -or -not $acl.AreAccessRulesProtected -or $others.Count) {
-			throw "$mine isn't the folder of the person chopin runs as, as agent-desktop keeps one: it is a link, a file, someone else's, or its access lets others in. Have an administrator remove it, then run the same command again."
+		$rules = @($acl.GetAccessRules($true, $true, $sid))
+		$others = @($rules | Microsoft.PowerShell.Core\Where-Object { $_.AccessControlType -ne 'Allow' -or @('S-1-5-18', 'S-1-5-32-544', $owner) -notcontains $_.IdentityReference.Value })
+		$theirs = @($rules | Microsoft.PowerShell.Core\Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -ceq $owner -and (($_.FileSystemRights -band 'FullControl') -eq 'FullControl' -or ([int64]$_.FileSystemRights -band 0x10000000)) })
+		if ((Link $mine) -or -not (Item $mine).PSIsContainer -or $acl.GetOwner($sid).Value -cne $owner -or -not $acl.AreAccessRulesProtected -or $others.Count -or -not $theirs.Count) {
+			throw "$mine isn't the folder of the person chopin runs as, as agent-desktop keeps one: it is a link, a file, someone else's, or its access isn't theirs alone. Have an administrator remove it, then run the same command again."
 		}
 	} else {
+		# New and empty: the person's, with the access agent-desktop gives a folder of its own, from the start.
 		[void][IO.Directory]::CreateDirectory($mine, (Private ''))
-		# The person's, new and empty, with the access agent-desktop gives a folder of its own: SYSTEM's, the
-		# Administrators' and theirs, inheriting nothing.
 		Privileged {
 			$h = Handle $mine 0xE0080
 			try {
