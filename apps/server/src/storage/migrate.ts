@@ -1,10 +1,9 @@
-import { load } from "../config";
+import { storageConfig } from "../config";
 import { createStorage } from "./registry";
 
-let config = load();
-let storage = createStorage(config.storage);
-
+let storage: ReturnType<typeof createStorage> | undefined;
 try {
+	storage = createStorage(storageConfig());
 	await storage.migrate();
 	console.log(`chopin: ${storage.driver} storage is up to date`);
 } catch (err) {
@@ -12,5 +11,5 @@ try {
 	console.error(`chopin: storage migration failed - ${reason}`);
 	process.exitCode = 1;
 } finally {
-	await storage.close().catch(() => {});
+	await storage?.close().catch(() => {});
 }

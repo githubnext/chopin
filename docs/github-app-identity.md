@@ -78,7 +78,7 @@ You need the following:
    ```
 
    Replace `APP_ID` with the numeric App ID from step 3. In Docker, mount `--volume /etc/chopin/github-app.pem:/run/secrets/github-app.pem:ro` and set `GITHUB_APP_PRIVATE_KEY_FILE=/run/secrets/github-app.pem`.
-7. Restart Chopin. Both the server and `bun run migrate` validate key format at startup, failing fast on non-numeric `GITHUB_APP_ID`, missing or unreadable keys, more than one key variable set at once, or non-RSA PEM data.
+7. Restart Chopin. The server validates key format at startup, failing fast on non-numeric `GITHUB_APP_ID`, missing or unreadable keys, more than one key variable set at once, or non-RSA PEM data.
 
 Confirm that token minting works by starting a pool launch and checking the server logs for one redacted line per minted token:
 

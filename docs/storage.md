@@ -90,7 +90,7 @@ Only one Chopin server process writes to PostgreSQL at a time, enforced by the `
 
 The server checks the lease in the same transaction that marks a runner spent, saves its Planner's record, or creates, changes, or deletes a repository login record. An outgoing server cannot make these changes after another server takes the lease. This check protects the records in Chopin's database, not the roles on a separate repository database server.
 
-To run migrations manually from source with all required runtime environment variables set, run:
+Migrations read only `STORAGE_DRIVER` and `DATABASE_URL`, so they run before you configure GitHub or an AI model. To run them manually from source, run:
 
 ```bash
 bun run migrate
