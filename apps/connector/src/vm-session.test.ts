@@ -1,0 +1,220 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync, statfsSync } from "node:fs";
+import { connect, createServer, type Server, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { serveLauncher } from "./guest-launcher";
+import { helperStream, startVm, VmRefused } from "./vm-session";
+
+const TMPFS_MAGIC = 0x01021994;
+const linux = process.platform === "linux" && existsSync("/dev/shm")
+	&& statfsSync("/dev/shm").type === TMPFS_MAGIC;
+
+let cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+	for (let cleanup of cleanups.toReversed()) await cleanup();
+	cleanups = [];
+});
+
+/** A guest agent that answers the resync and `guest-shutdown`, as the stock agent does. */
+function guestAgent(socket: Socket, said: string[]) {
+	let held = "";
+	socket.on("data", chunk => {
+		held += chunk.toString("latin1");
+		let lines = held.split("\n");
+		held = lines.pop()!;
+		for (let line of lines) {
+			let command = JSON.parse(line.replace(/^\xff/, ""));
+			said.push(command.execute);
+			if (command.execute === "guest-sync-delimited") {
+				socket.write(
+					Buffer.concat([
+						Buffer.from([0xff]),
+						Buffer.from(`{"return": ${command.arguments.id}}\n`),
+					]),
+				);
+			} else if (command.execute === "guest-shutdown") socket.end();
+		}
+	});
+}
+
+/**
+ * A pool image helper on a unix socket: `start-vm` answers as `answers` says, in turn, and `vsock`
+ * carries a stream to the guest's launcher (a real one, on its own socket) or its agent.
+ */
+function helper(answers: Array<Record<string, unknown>>) {
+	let root = mkdtempSync("/dev/shm/chopin-vm-session-");
+	let launcherSocket = join(root, "launcher.sock");
+	let served = serveLauncher({ socket: launcherSocket, root });
+	let folder = mkdtempSync(join(tmpdir(), "chopin-helper-"));
+	let path = join(folder, "helper.sock");
+	let asked: Array<Record<string, unknown>> = [];
+	let agent: string[] = [];
+	let sockets = new Set<Socket>();
+	let server: Server = createServer(socket => {
+		sockets.add(socket);
+		socket.once("data", chunk => {
+			let request = JSON.parse(chunk.toString().split("\n")[0]!);
+			asked.push(request);
+			if (request.op === "start-vm") {
+				socket.end(`${JSON.stringify(answers.shift())}\n`);
+			} else if (request.op === "stop-vm") {
+				socket.end(`${JSON.stringify({ ok: true, op: "stop-vm" })}\n`);
+			} else if (request.op === "vsock" && request.port === 1002) {
+				let guest = connect(launcherSocket);
+				sockets.add(guest);
+				guest.once("connect", () => {
+					socket.write(`${JSON.stringify({ ok: true, op: "vsock" })}\n`);
+					socket.pipe(guest).pipe(socket);
+				});
+			} else if (request.op === "vsock" && request.port === 1001) {
+				socket.write(`${JSON.stringify({ ok: true, op: "vsock" })}\n`);
+				guestAgent(socket, agent);
+			} else socket.end(`${JSON.stringify({ ok: false, op: request.op, code: "bad-request" })}\n`);
+		});
+	});
+	server.listen(path);
+	cleanups.push(
+		() => {
+			for (let socket of sockets) socket.destroy();
+			return new Promise<void>(resolve => server.close(() => resolve()));
+		},
+		() => served.close(),
+		() => rmSync(root, { recursive: true, force: true }),
+		() => rmSync(folder, { recursive: true, force: true }),
+	);
+	return { path, asked, agent };
+}
+
+const request = { imageId: "planner-1", cpus: 2, memoryMiB: 2048, tap: true, launchId: "launch-1" };
+const started = { ok: true, op: "start-vm", slot: 0, proxy: "http://172.29.0.1:3128" };
+
+describe.skipIf(!linux)("a guest machine started through the pool image helper", () => {
+	test("is reached only through the helper, its launcher answering, and stops in order", async () => {
+		let { path, asked, agent } = helper([{ ...started, restored: true }]);
+		let session = await startVm(path, { ...request, fenced: true }, new AbortController().signal);
+		expect({ slot: session.slot, proxy: session.proxy, restored: session.restored }).toEqual({
+			slot: 0,
+			proxy: "http://172.29.0.1:3128",
+			restored: true,
+		});
+		// The helper is asked for the machine and for its two guest ports, nothing else.
+		expect(asked).toEqual([
+			{ op: "start-vm", ...request, fenced: true },
+			{ op: "vsock", imageId: "planner-1", port: 1002 },
+			{ op: "vsock", imageId: "planner-1", port: 1001 },
+		]);
+		expect(session.credentialFile("launch-1", "planner-token")).toBe(
+			"/run/chopin/launch-1/planner-token",
+		);
+		// The launcher behind the relay runs a launch.
+		let launched = await session.launcher.start("echo-1", {
+			argv: ["/bin/sh", "-c", "echo hi"],
+			env: {},
+			cwd: "/",
+		});
+		expect(launched).toMatchObject({ launch: "echo-1" });
+		await session.stop(new AbortController().signal);
+		await session.stop(new AbortController().signal);
+		expect(agent).toEqual(["guest-sync-delimited", "guest-shutdown"]);
+		expect(asked.filter(item => item.op === "stop-vm")).toEqual([
+			{ op: "stop-vm", imageId: "planner-1" },
+		]);
+	});
+
+	test("a boot that timed out is tried once more; any other refusal names the helper's code", async () => {
+		let retried = helper([{ ok: false, op: "start-vm", code: "boot-timeout" }, started]);
+		let session = await startVm(retried.path, request, new AbortController().signal);
+		expect(retried.asked.filter(item => item.op === "start-vm")).toHaveLength(2);
+		await session.stop(new AbortController().signal);
+
+		for (
+			let code of ["boot-timeout", "kvm-unavailable", "disk-unverified", "busy", "not-configured"]
+		) {
+			let refused = helper([
+				{ ok: false, op: "start-vm", code },
+				{ ok: false, op: "start-vm", code },
+			]);
+			let error = await startVm(refused.path, request, new AbortController().signal).catch(e => e);
+			expect(error, code).toBeInstanceOf(VmRefused);
+			expect((error as VmRefused).code, code).toBe(code);
+			// Nothing was started, so nothing is reached or taken down.
+			expect(refused.asked.filter(item => item.op !== "start-vm"), code).toEqual([]);
+		}
+	});
+
+	test("an answer it can't use takes the machine down and starts nothing", async () => {
+		for (
+			let answer of [
+				{ ...started, slot: -1 },
+				{ ...started, proxy: "http://example.com:3128" },
+				{ ...started, proxy: "file:///etc/passwd" },
+				{ ok: true, op: "stop-vm" },
+			]
+		) {
+			let { path, asked } = helper([answer]);
+			let error = await startVm(path, request, new AbortController().signal).catch(e => e);
+			expect((error as VmRefused).code, JSON.stringify(answer)).toBe("malformed");
+			expect(asked.map(item => item.op), JSON.stringify(answer)).toEqual(["start-vm", "stop-vm"]);
+		}
+	});
+});
+
+describe.skipIf(process.platform === "win32")("a stream through the helper", () => {
+	test("starts after the helper's ok line, with the bytes that came with it", async () => {
+		let folder = mkdtempSync(join(tmpdir(), "chopin-helper-"));
+		let path = join(folder, "helper.sock");
+		let server = createServer(socket =>
+			socket.once(
+				"data",
+				() => socket.write(`${JSON.stringify({ ok: true, op: "console" })}\nboot log`),
+			)
+		);
+		server.listen(path);
+		cleanups.push(
+			() => new Promise<void>(resolve => server.close(() => resolve())),
+			() => rmSync(folder, { recursive: true, force: true }),
+		);
+		let stream = await helperStream(
+			path,
+			{ op: "console", imageId: "planner-1" },
+			new AbortController().signal,
+		);
+		let first = await new Promise<string>(resolve =>
+			stream.once("data", chunk => resolve(chunk.toString())).resume()
+		);
+		stream.destroy();
+		expect(first).toBe("boot log");
+	});
+
+	test("a refusal, a wrong op or no answer fails with a code, never a stream", async () => {
+		let folder = mkdtempSync(join(tmpdir(), "chopin-helper-"));
+		cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
+		let serve = (name: string, answer: (socket: Socket) => void) => {
+			let path = join(folder, `${name}.sock`);
+			let server = createServer(socket => socket.once("data", () => answer(socket)));
+			server.listen(path);
+			cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+			return path;
+		};
+		let refused = serve(
+			"refused",
+			socket => socket.end(`${JSON.stringify({ ok: false, op: "vsock", code: "not-running" })}\n`),
+		);
+		let wrong = serve(
+			"wrong",
+			socket => socket.write(`${JSON.stringify({ ok: true, op: "console" })}\n`),
+		);
+		let closed = serve("closed", socket => socket.end());
+		let ask = (path: string) =>
+			helperStream(
+				path,
+				{ op: "vsock", imageId: "planner-1", port: 1002 },
+				new AbortController().signal,
+			)
+				.catch((error: VmRefused) => error.code);
+		expect(await ask(refused)).toBe("not-running");
+		expect(await ask(wrong)).toBe("malformed");
+		expect(await ask(closed)).toBe("closed");
+	});
+});
