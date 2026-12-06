@@ -763,13 +763,21 @@ describe("a note to Chopin that a writer's stop kept from its turn", () => {
 		let turns: Turn[] = [];
 		let next = { ...fixture, backend, lease, plan };
 		let context = await roomFor(next, turns);
-		let access = { writes: true as boolean | undefined };
+		let access = {
+			writes: true as boolean | undefined,
+			/** Runs while the sender's write access is read, as anything else may meanwhile. */
+			meanwhile: () => {},
+		};
 		/** The context the next writer opens for the note's sender. */
 		// The sender's sign-in, as the next process restores it from storage.
 		let open = (mark: Comments.Resend): Chat.Room => ({
 			...context,
 			person: { userId: mark.userId, handle: mark.handle },
-			writes: async () => access.writes,
+			writes: async () => {
+				await Bun.sleep(0);
+				access.meanwhile();
+				return access.writes;
+			},
 			signedIn: async () => "live" as const,
 		});
 		return {
@@ -819,6 +827,45 @@ describe("a note to Chopin that a writer's stop kept from its turn", () => {
 		await Bun.sleep(20);
 		expect(next.turns).toHaveLength(1);
 		expect(sent(next.plan)).toBe(asked + 1);
+	});
+
+	it("is recorded as taken on the thread as it is now, when the document moved while its sender was checked", async () => {
+		let before = await cutOff();
+		let next = await nextWriter(before);
+		// An edit rebases every thread meanwhile, which replaces each record with a moved copy.
+		next.access.meanwhile = () => Comments.rebase(next.plan);
+
+		await Comments.resume(next.plan, next.open);
+		await next.started();
+
+		expect(next.plan.threads.get(before.id)?.resend).toMatchObject({ state: "picked" });
+		expect(await storedThread(next.storage, next.plan, before.id)).toMatchObject({
+			resend: { state: "picked" },
+		});
+	});
+
+	it("is forgotten once its turn is answered, when the document moved while the answer was saved", async () => {
+		let before = await cutOff();
+		let next = await nextWriter(before);
+		await Comments.resume(next.plan, next.open);
+		await next.started();
+		let commit = next.storage.collaboration.commit.bind(next.storage.collaboration);
+		let first = true;
+		next.storage.collaboration.commit = (async (...args: Parameters<typeof commit>) => {
+			if (first) {
+				first = false;
+				Comments.rebase(next.plan);
+			}
+			return await commit(...args);
+		}) as typeof commit;
+
+		next.turns[0]!.finish(said("Shortened it."));
+		await next.plan.chat.running;
+		await Bun.sleep(20);
+
+		let stored = await storedThread(next.storage, next.plan, before.id);
+		expect(stored).not.toHaveProperty("resend");
+		expect(stored).not.toHaveProperty("failed");
 	});
 
 	it("fails, with Retry, when the writer that took it ended before its turn did", async () => {
