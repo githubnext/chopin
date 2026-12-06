@@ -19,7 +19,16 @@ import type { BackgroundJob, StoredDocumentVersion } from "../storage/model";
 
 function stored(id: string, source: string, sourceHash: string): StoredDocumentVersion {
 	let at = new Date(2026, 9, 14);
-	return { id, channelId: "doc", revision: 1, source, sourceHash, startedAt: at, updatedAt: at };
+	return {
+		id,
+		channelId: "doc",
+		authors: [],
+		revision: 1,
+		source,
+		sourceHash,
+		startedAt: at,
+		updatedAt: at,
+	};
 }
 
 function execution(input: VersionSummaryInput): JobExecution<VersionSummaryInput> {

@@ -1,16 +1,21 @@
-import { rememberAvatars } from "@chopin/editor/people";
+import { personName, PLANNER_NAME, rememberAvatars } from "@chopin/editor/people";
 
 import { response } from "./api";
 
 export type VersionAuthor = { login: string; avatarUrl?: string };
 
-/** One editing session: whoever made it (absent for Chopin) and when it began and last changed. */
+/**
+ * One editing session: who made it (absent for Chopin) and when it began and last changed. A
+ * burst of people editing together is one session, `author` the first of them.
+ */
 export type DocumentVersionSummary = {
 	id: string;
 	revision: number;
 	startedAt: string;
 	updatedAt: string;
 	author?: VersionAuthor;
+	/** Everyone whose edits it holds, in the order of their first edit; empty for Chopin's. */
+	authors?: VersionAuthor[];
 	/** One line on what the session did, once written. */
 	summary?: string;
 };
@@ -37,10 +42,32 @@ export async function documentHistory(
 	);
 	// Each author arrives with the picture the server stored for them; every face for them uses it.
 	rememberAvatars(
-		[history.created.author, ...history.versions.map(version => version.author)]
+		[history.created.author, ...history.versions.flatMap(versionAuthors)]
 			.flatMap(author => author ? [{ login: author.login, avatarUrl: author.avatarUrl }] : []),
 	);
 	return history;
+}
+
+/** Who made a session or the document, as a row names them: "You", "Mona", or the Planner. */
+export function who(author: VersionAuthor | undefined, self: string): string {
+	if (!author) return PLANNER_NAME;
+	return author.login === self ? "You" : personName(author.login);
+}
+
+/** A session's people, as a row names them: "You and Mona", "Mona, Lin and 2 others". */
+export function whoAll(authors: VersionAuthor[], self: string): string {
+	let names = authors.map((author, index) =>
+		author.login === self ? (index === 0 ? "You" : "you") : personName(author.login)
+	);
+	if (names.length < 2) return who(authors[0], self);
+	if (names.length === 2) return `${names[0]} and ${names[1]}`;
+	let others = names.length - 2;
+	return `${names[0]}, ${names[1]} and ${others === 1 ? "1 other" : `${others} others`}`;
+}
+
+/** Everyone whose edits a session holds, first editor first; none for Chopin's own. */
+export function versionAuthors(version: DocumentVersionSummary): VersionAuthor[] {
+	return version.authors?.length ? version.authors : version.author ? [version.author] : [];
 }
 
 export function documentVersion(

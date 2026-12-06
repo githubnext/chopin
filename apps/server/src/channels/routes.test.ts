@@ -1420,7 +1420,27 @@ describe("channel routes", () => {
 		});
 		expect(body.versions.map((version: { revision: number }) => version.revision)).toEqual([2, 1]);
 		expect(body.versions[0].author).toBeUndefined();
+		expect(body.versions[0].authors).toEqual([]);
 		expect(body.versions[1].author).toEqual({ login: "hubot", avatarUrl: "avatar" });
+		expect(body.versions[1].authors).toEqual([{ login: "hubot", avatarUrl: "avatar" }]);
+		// People editing together are one session, with everyone in it.
+		await storage.versions.record({
+			channelId: channel.id,
+			authorIds: ["U_hubot", "U_octocat"],
+			revision: 3,
+			source: "# Plan 3\n",
+			sourceHash: "hash-3",
+			now: new Date(now.getTime() + 3 * 60_000),
+			idleMs: 10 * 60_000,
+		});
+		let together = await (await router.handle(
+			request(`/api/channels/${channel.id}/versions`, cookie),
+		))!.json();
+		expect(together.versions[0]).toMatchObject({
+			revision: 3,
+			author: { login: "hubot", avatarUrl: "avatar" },
+			authors: [{ login: "hubot", avatarUrl: "avatar" }, { login: "octocat", avatarUrl: "avatar" }],
+		});
 
 		let version = await router.handle(
 			request(`/api/channels/${channel.id}/versions/${first!.id}`, cookie),

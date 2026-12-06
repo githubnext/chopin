@@ -514,7 +514,7 @@ export function registerChannelRoutes(
 		}
 	});
 
-	/** The document's editing sessions, newest first, for its Activity panel. */
+	/** The document's editing sessions, newest first, each with everyone who edited in it, for Activity. */
 	router.on("GET", "/api/channels/:channelId/versions", async (request, _url, params) => {
 		try {
 			let readable = await readableChannel(auth, request, params.channelId!);
@@ -538,6 +538,7 @@ export function registerChannelRoutes(
 					...(version.authorLogin
 						? { author: versionAuthor(version.authorLogin, version.authorAvatarUrl) }
 						: {}),
+					authors: version.authors.map(author => versionAuthor(author.login, author.avatarUrl)),
 				})),
 			});
 		} catch (err) {

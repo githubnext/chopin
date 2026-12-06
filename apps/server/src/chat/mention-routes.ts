@@ -173,7 +173,9 @@ export function registerMentionRoutes(
 				people.push({ login, avatarUrl: avatarUrl ?? "" });
 			};
 			add(creator?.login, creator?.avatarUrl);
-			for (let version of versions) add(version.authorLogin, version.authorAvatarUrl);
+			for (let version of versions) {
+				for (let author of version.authors) add(author.login, author.avatarUrl);
+			}
 			let body: DocumentPeople = { people, authoritative: false };
 			return json(body);
 		} catch (error) {
