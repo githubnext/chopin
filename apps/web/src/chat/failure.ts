@@ -3,8 +3,9 @@
  *
  * Two things feed it: a Planner turn that ended without finishing its reply (the server's system
  * notice carries a structured `turnFailure`), and a refused room message. Both are the one failure
- * family of `ErrorState`. A machine whose connection dropped under a reply is not one of them: it
- * is the connection's to tell (`connection-phase.ts`), so one cause never shows two banners.
+ * family of `ErrorState`. A reply cut off as its machine's connection dropped is the connection's to
+ * tell while the machine is away (`connection-phase.ts`), so one cause never shows two banners; once
+ * the machine is back, it is a failed reply its sender may ask again.
  * The words are a machine's and a person's own, none of Chopin's terms (`status-copy.test.tsx`).
  */
 
@@ -14,7 +15,7 @@ import { clockTime } from "@chopin/protocol/provider-wait";
 import type { Chat } from "@chopin/protocol";
 import type { SendFailure } from "./references";
 
-export type FailureKind = Exclude<Chat.TurnFailure["kind"], "dropped"> | "send";
+export type FailureKind = Chat.TurnFailure["kind"] | "send";
 
 export type FailureView = {
 	kind: FailureKind;
@@ -31,25 +32,36 @@ export type FailureView = {
 	retryAt?: number;
 };
 
-const TITLE: Record<Exclude<Chat.TurnFailure["kind"], "dropped">, string> = {
+const TITLE: Record<Chat.TurnFailure["kind"], string> = {
 	error: "Couldn't finish the reply.",
 	refused: "The reply stopped: it needed something it isn't allowed to use.",
 	tool: "The reply stopped: a tool it needed isn't available.",
 	"timed-out": "The reply took too long.",
 	unreachable: "Couldn't reach this session's machine to reply.",
+	dropped: "The reply stopped: this session's machine disconnected while it replied.",
 };
 
 /** Whether sending the same turn again can help: not for one that was refused, which would be again. */
-const RETRYABLE: Record<Exclude<Chat.TurnFailure["kind"], "dropped">, boolean> = {
+const RETRYABLE: Record<Chat.TurnFailure["kind"], boolean> = {
 	error: true,
 	refused: false,
 	tool: true,
 	"timed-out": true,
 	unreachable: true,
+	dropped: true,
 };
 
-export function failureView(failure: Chat.TurnFailure, now = Date.now()): FailureView | undefined {
-	if (failure.kind === "dropped") return undefined;
+/**
+ * What the banner says of `failure` and offers. A reply cut off as its machine's connection dropped
+ * says nothing until the machine is back (`machineBack`: its Planner attached again), as the
+ * connection tells it until then.
+ */
+export function failureView(
+	failure: Chat.TurnFailure,
+	now = Date.now(),
+	machineBack = false,
+): FailureView | undefined {
+	if (failure.kind === "dropped" && !machineBack) return undefined;
 	let waiting = failure.retryAt !== undefined && now < failure.retryAt
 		? failure.retryAt
 		: undefined;
@@ -110,19 +122,21 @@ export type FailureBanner = FailureView & {
  * notice after it, such as a pause, does not end it. `retry` is also false unless this person
  * asked for the reply that failed, in a message that was sent to the Planner: nobody runs
  * another's message again. Retry runs that message's turn again (`chat:retry`); it sends nothing new.
- * While the wait its model's provider asked for lasts (`retryAt`), Retry is there but held.
+ * While the wait its model's provider asked for lasts (`retryAt`), Retry is there but held. A reply
+ * cut off as its machine's connection dropped is told only once the machine is back (`machineBack`).
  */
 export function failureBanner(
 	entries: readonly Chat.Entry[],
 	turn: Chat.Turn | undefined,
 	handle: string,
 	now = Date.now(),
+	machineBack = false,
 ): FailureBanner | undefined {
 	if (turn) return undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		let entry = entries[index]!;
 		if (entry.turnFailure) {
-			let view = failureView(entry.turnFailure, now);
+			let view = failureView(entry.turnFailure, now, machineBack);
 			if (!view) return undefined;
 			let asked = entry.turnFailure.request
 				? entries.find(candidate => candidate.id === entry.turnFailure!.request)

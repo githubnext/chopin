@@ -14,9 +14,10 @@ export type RetryTarget = {
  * turn's failure: no agent entry, Planner message or other failure comes after its notice, so the
  * attempt is the one Chat ends with. Only a turn a person began with a message to the Planner, a
  * failure that asking again can help (once the wait its model's provider asked for has ended), and
- * the message's own sender qualify. Everything the agent wrote between the message and the notice
- * is the attempt's own: one turn runs at a time, and what members said meanwhile, and system
- * notices such as an opened decision, stay.
+ * the message's own sender qualify. A turn its machine's dropped connection cut off is one: it runs
+ * again once the machine is back, which `processRetry` checks first. Everything the agent wrote
+ * between the message and the notice is the attempt's own: one turn runs at a time, and what
+ * members said meanwhile, and system notices such as an opened decision, stay.
  */
 export function retryTarget(
 	entries: readonly Wire.Entry[],
@@ -42,7 +43,7 @@ export function retryTarget(
 			entry.author.kind === "agent" || entry.author.kind === "member" && entry.to === "planner"
 		)
 	) return { refusal: "that reply did not fail, or another has run since" };
-	if (failure.kind === "refused" || failure.kind === "dropped") {
+	if (failure.kind === "refused") {
 		return { refusal: "asking again would end the same way" };
 	}
 	// Its model's provider said when it takes requests again; until then it ends the same way.
