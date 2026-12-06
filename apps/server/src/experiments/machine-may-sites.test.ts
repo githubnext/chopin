@@ -32,6 +32,10 @@ const CREDENTIAL_CALLS: Record<CredentialPurpose, readonly string[]> = {
 /** Where a read or a call needn't pass `machineMay`, each with why. */
 const EXCUSED = new Map([
 	[
+		"github/as-app.ts, token(): deps.signer.mint",
+		"a token the hosted pull request tools keep on the server for one call; no machine is handed it",
+	],
+	[
 		"experiments/routes.ts, cloneToken(): signer.mint",
 		"a builder's clone token, for one repository and no document: its live builder lease is its gate (`builderHandoff`), as `machineMay` says yes only for a document's launch",
 	],
