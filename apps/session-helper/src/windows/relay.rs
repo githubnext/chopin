@@ -844,11 +844,18 @@ mod tests {
 		let expected = payload.clone();
 		let server = std::thread::spawn(move || {
 			let (mut conn, _) = upstream.accept().unwrap();
-			// Read the launch line before replying.
-			let mut head = [0u8; 64];
-			let _ = conn.read(&mut head).unwrap();
+			// The whole request, though the relay may send the launch line and "go" apart: a socket
+			// closed with a byte of it unread is reset, not ended, and the reset drops what the relay
+			// still held of the reply.
+			let mut request = [0u8; LAUNCH_LINE.len() + "bp\ngo".len()];
+			conn.read_exact(&mut request).unwrap();
+			assert_eq!(request.as_slice(), format!("{LAUNCH_LINE}bp\ngo").as_bytes());
 			conn.write_all(&payload).unwrap();
-			let _ = conn.shutdown(Shutdown::Write);
+			conn.shutdown(Shutdown::Write).unwrap();
+			// Closed only once the relay has passed on the client's FIN, so nothing it sends is unread.
+			let mut rest = Vec::new();
+			conn.read_to_end(&mut rest).unwrap();
+			assert!(rest.is_empty());
 		});
 
 		let total = Arc::new(AtomicUsize::new(0));
@@ -866,6 +873,9 @@ mod tests {
 		.unwrap();
 
 		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
+		// After the launch line has gone on alone, as a busy machine can make it go: the reply's end
+		// was lost then, while the upstream here closed with "go" unread.
+		std::thread::sleep(Duration::from_millis(50));
 		client.write_all(b"go").unwrap();
 		// Pause before draining so o2i fills while upstream has already sent FIN.
 		std::thread::sleep(Duration::from_millis(250));
