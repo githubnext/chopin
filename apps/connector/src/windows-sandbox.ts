@@ -933,13 +933,18 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 					ENDED_ASK_MS,
 					resolve,
 				);
-				helper.ended().then(ended => {
-					let end = ended.get(agent);
-					if (end?.outOfMemory) outOfMemory ??= end.reason;
-				}, () => {}).finally(() => {
+				let answered = () => {
 					clearTimeout(timer);
 					resolve();
-				});
+				};
+				background(
+					"ask the helper how a launch ended",
+					helper.ended().then(ended => {
+						let end = ended.get(agent);
+						if (end?.outOfMemory) outOfMemory ??= end.reason;
+						answered();
+					}, answered),
+				);
 			});
 		held.observe = observe;
 		let stopping: Promise<void> | undefined;
