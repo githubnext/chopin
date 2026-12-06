@@ -116,7 +116,7 @@ Non-404 GitHub errors—such as `403` from missing or unaccepted **Members: Read
 
 ## Session boundary
 
-Hosted sessions use an `HttpOnly`, `SameSite=Lax` cookie containing a session ID and a 256-bit secret. PostgreSQL stores only a secret hash and AES-256-GCM encrypted GitHub tokens keyed from `SESSION_ENCRYPTION_KEY` and bound to origin, Client ID, session ID, user ID, expiry, and credential revision. Plaintext tokens live only in server memory.
+Hosted sessions use an `HttpOnly`, `SameSite=Lax` cookie containing a session ID and a 256-bit secret. PostgreSQL stores only a secret hash and AES-256-GCM encrypted GitHub tokens, bound to origin, Client ID, session ID, user ID, expiry, and credential revision. They are encrypted with a key derived from `SESSION_ENCRYPTION_KEY`, or, with `CREDENTIAL_SEAL=key-vault`, with a key of their own that a Key Vault key wraps (see [Seal stored credentials under a Key Vault key](self-hosting.md#seal-stored-credentials-under-a-key-vault-key)). Plaintext tokens live only in server memory.
 
 A browser request restores its login only by presenting its cookie's secret. When a process takes the writer lease, it also opens every unexpired login stored in PostgreSQL (`Sessions.restoreSealed`, one log line per login) so Planners and background work keep running on their own sign-in across a deploy even when no browser is open. Restored background logins never authenticate browser requests; every browser request still requires its cookie secret. Signing out, expiry, or GitHub refusing a token refresh ends both.
 
