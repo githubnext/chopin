@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import { NOTE_MARKER } from "./attribution";
 import { GitHubRefusal } from "./pull-requests";
+import type { PullRequestView } from "./pull-requests";
 import { DOCUMENT, DOCUMENT_URL, FORK_ID, MONA, OTHER, world } from "./as-app.test-fixtures";
 
 const note =
@@ -482,6 +483,37 @@ describe("the branch's lock fences open_pull_request against pushes through Chop
 		expect(outcome).toMatchObject({ code: "hold-lapsed" });
 		expect(github.writes).toEqual([]);
 		expect(github.locks.has("refs/heads/chopin/fix")).toBe(false);
+	});
+
+	test("an answer naming another pull request than the one asked for closes and records nothing", async () => {
+		for (
+			let [what, answer] of [
+				[
+					"another base",
+					(pull: PullRequestView) => ({ ...pull, base: { ...pull.base, ref: "release" } }),
+				],
+				[
+					"another head",
+					(pull: PullRequestView) => ({ ...pull, head: { ...pull.head, ref: "theirs" } }),
+				],
+				[
+					"another repository",
+					(pull: PullRequestView) => ({ ...pull, base: { ...pull.base, repositoryId: "R_other" } }),
+				],
+			] as const
+		) {
+			let github = world();
+			github.push(DOCUMENT, "chopin/fix", "c1");
+			github.hooks.answer = answer;
+			let outcome = await github.tools().openPullRequest({
+				head: "chopin/fix",
+				base: "main",
+				title: "Fix",
+			});
+			expect(outcome, what).toMatchObject({ code: "github-unavailable" });
+			expect(github.writes.map(write => write.op), what).toEqual(["open"]);
+			expect(github.rows.size, what).toBe(0);
+		}
 	});
 
 	test("no GitHub write starts with less of the hold left than the write can take", async () => {
