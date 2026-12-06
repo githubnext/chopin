@@ -124,11 +124,20 @@ export type PlannerTurnId = string & { readonly [plannerTurnBrand]: true };
 /**
  * A turn about to start: one of the Planner's own, by its id, or a background job's, in its session;
  * with the person who caused it (`payer`), whose accounts it runs on, and the AI launch the session
- * holds for it (`launch`), where it names them.
+ * holds for it (`launch`), where it names them. A job's says whether the client it is sent to, as
+ * its link negotiated, says when the files a turn left are saved (`reportsSaved`, from
+ * `portable-idle`): without it, nothing will ever say so of this turn.
  */
 export type TurnStart =
 	| { kind: "planner"; session: string; turn: PlannerTurnId; payer?: string; launch?: string }
-	| { kind: "job"; session: string; turn: string; payer?: string; launch?: string };
+	| {
+		kind: "job";
+		session: string;
+		turn: string;
+		payer?: string;
+		launch?: string;
+		reportsSaved: boolean;
+	};
 
 export type TurnReservation = {
 	transmit: (send: (committed: () => void) => boolean) => Promise<boolean>;
@@ -2128,10 +2137,11 @@ class RemoteSession {
 				...(payer === undefined ? {} : { payer: payer.userId }),
 				...(this.#launchId === undefined ? {} : { launch: this.#launchId }),
 			};
+			let reportsSaved = !!this.#port.features?.includes(AGENT_FEATURES.portableIdle);
 			let admission = await this.#port.turnHeld(
 				plannerTurn
 					? { kind: "planner", session: this.id, turn: plannerTurn, ...causedBy }
-					: { kind: "job", session: this.id, turn: id, ...causedBy },
+					: { kind: "job", session: this.id, turn: id, ...causedBy, reportsSaved },
 			);
 			if (typeof admission === "string") throw new Error(admission);
 			unsent = admission?.unsent;
