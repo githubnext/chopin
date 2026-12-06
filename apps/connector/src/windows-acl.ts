@@ -629,9 +629,16 @@ function opensAsNamed(handle: number, path: string) {
 /**
  * The access `sddl` (`D:`, its flags, then its entries) with one more entry, letting every account
  * read the folder's attributes, on it alone (`(A;;0x80;;;BU)`): after the folder's own entries and
- * before those it inherits (`ID`), the order Windows keeps them in.
+ * before those it inherits (`ID`), the order Windows keeps them in. An access that takes part in
+ * Windows' automatic inheritance (`AI`) asks to keep doing so (`AR`), which Windows otherwise
+ * drops as the access is set on a handle; it carries nothing to what is in the folder by that.
  */
 function seeing(sddl: string) {
+	let entries = sddl.indexOf("(");
+	let flags = sddl.slice(2, entries < 0 ? sddl.length : entries);
+	if (flags.includes("AI") && !flags.includes("AR")) {
+		sddl = `D:${flags.replace("AI", "ARAI")}${entries < 0 ? "" : sddl.slice(entries)}`;
+	}
 	let at = sddl.length;
 	let depth = 0;
 	let start = 0;
