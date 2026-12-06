@@ -23,6 +23,7 @@ const ENDED: Record<RunCode, string | undefined> = {
 	"machine-lost-investigation": undefined,
 	"no-capable": undefined,
 	"no-room": undefined,
+	"out-of-memory": undefined,
 	archived: undefined,
 	withdrawn: undefined,
 	"stopped-in-chopin": undefined,

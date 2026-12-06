@@ -23,6 +23,7 @@ import {
 	NO_AI_ACCOUNT,
 	NO_RESULT,
 	NO_ROOM,
+	OUT_OF_MEMORY,
 	outOfReach,
 	RESTARTED,
 	SESSIONS_UNAVAILABLE,
@@ -61,7 +62,7 @@ import type { AgentInfo } from "./acp";
 import { createOutput } from "./output";
 import { endingOf } from "./ending";
 import type { JobKind, Output } from "./output";
-import { NoRoom, type Sandbox } from "./sandbox";
+import { NoRoom, OutOfMemory, type Sandbox } from "./sandbox";
 import {
 	type AgentStore,
 	GuestStoreUnavailable,
@@ -818,6 +819,8 @@ export async function runWork(
 			? MACHINE_SESSIONS_UNAVAILABLE
 			: error instanceof NoRoom
 			? NO_ROOM
+			: error instanceof OutOfMemory
+			? OUT_OF_MEMORY
 			: implementation
 			? BUILD_FAILED
 			: WORK_FAILED;

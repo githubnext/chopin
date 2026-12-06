@@ -134,12 +134,28 @@ export function systemSupportHost(): SupportHost {
 export const JOIN_POOL = 'echo $$ > "$1" || exit 125; shift; ';
 
 /**
+ * How a launch's shell puts it first for the kernel to end when the pool's memory runs out (see
+ * `LaunchShare.oomScoreAdj`): it raises its own `oom_score_adj` to its first argument, which every
+ * process it starts inherits, then goes on. One that can't starts nothing.
+ */
+export const ENDED_FIRST = 'echo "$1" > /proc/self/oom_score_adj || exit 125; shift; ';
+
+/**
  * A launch the machine's pool had no room for in time (see `ResourcePool.admit`), in the
  * connector's own words, which name what the machine runs (`roomRefusal`). A launch that ends so
  * emits `no-room` with it before it exits, and its run tells Chopin `NO_ROOM_RUN`.
  */
 export class NoRoom extends Error {
 	override name = "NoRoom";
+}
+
+/**
+ * A launch the machine ended because its pool's memory ran out while it ran (`LaunchShare.ended`).
+ * The launch emits `out-of-memory` with it as it exits, and its run tells Chopin
+ * `OUT_OF_MEMORY_RUN`.
+ */
+export class OutOfMemory extends Error {
+	override name = "OutOfMemory";
 }
 
 /** A launch's start, once it may start, and what lets go of what it holds if it never does. */
@@ -244,6 +260,8 @@ export function awaitingStart(
 			for (let chunk of queue) started.stdin?.write(chunk);
 			queue = [];
 			if (ending) started.stdin?.end();
+			// What ended it is said before its exit, as the started process says it.
+			started.once("out-of-memory", error => launch.emit("out-of-memory", error));
 			started.once("exit", (code, signal) => {
 				launch.exitCode = code;
 				launch.signalCode = signal;

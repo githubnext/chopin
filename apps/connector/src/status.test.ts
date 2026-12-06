@@ -244,6 +244,25 @@ test("status says how many builds the running connector runs at once, and whethe
 	expect(formatStatus(saved)).toContain(
 		"              Runs one build at a time (as saved in Chopin)",
 	);
+	// Where the machine gives each launch a share of its own of the pool, it says whether each has.
+	await writeFile(
+		join(directory, `${lock}.builds.json`),
+		JSON.stringify({ count: 1, saved: false, shares: { own: true } }),
+	);
+	let shared = await collectStatus({ directory, server: "https://x", source: "config", host });
+	expect(shared.connectors[0]?.builds).toEqual({ count: 1, saved: false, shares: { own: true } });
+	expect(formatStatus(shared)).toContain(
+		"              Each launch has its own share of the machine's memory: a Planner's is reclaimed last, and a build is stopped first if it runs out, unless the build lowers its own out-of-memory score",
+	);
+	await writeFile(
+		join(directory, `${lock}.builds.json`),
+		JSON.stringify({ count: 1, saved: false, shares: { own: false, why: "its cgroup is busy" } }),
+	);
+	expect(
+		formatStatus(await collectStatus({ directory, server: "https://x", source: "config", host })),
+	).toContain(
+		"              Launches have no share of their own in the machine's memory now, so a build isn't stopped before its Planner if it runs out: its cgroup is busy",
+	);
 	// Anything else in the file is read as saying nothing.
 	await writeFile(join(directory, `${lock}.builds.json`), JSON.stringify({ count: "3" }));
 	let unread = await collectStatus({ directory, server: "https://x", source: "config", host });

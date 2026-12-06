@@ -30,8 +30,10 @@ import {
 import type { Admission, ResourcePool } from "./resources";
 import {
 	awaitingStart,
+	ENDED_FIRST,
 	JOIN_POOL,
 	type Launch,
+	OutOfMemory,
 	type Sandbox,
 	SandboxRefused,
 	type Spawned,
@@ -325,6 +327,7 @@ export type MxcSandboxOptions = {
 		args: string[],
 		stdin: "pipe" | "ignore",
 		procs?: string,
+		oomScoreAdj?: number,
 	) => ChildProcess;
 	/**
 	 * False for the check `--install-service` makes once its connector stopped, whose launches' folders
@@ -453,20 +456,48 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 						background("remove a run's folder", rm(work, { recursive: true, force: true }));
 					}
 				};
-				let child: ChildProcess;
+				// Its own share of the pool where the machine gives each launch one, else the pool's.
+				let share = pool.share?.(kind);
+				/** Its share goes once its processes have, saying first whether memory ended them. */
+				let shareEnded = false;
+				let endShare = () => {
+					if (shareEnded || !share) return;
+					shareEnded = true;
+					if (share.ended().outOfMemory && child) {
+						child.emit(
+							"out-of-memory",
+							new OutOfMemory("Its machine's memory ran out, so the machine ended it."),
+						);
+					}
+				};
+				let child: ChildProcess | undefined;
+				let started: ChildProcess;
 				try {
-					child = start(options.lxcExec, [file], launch.stdin, pool.join?.procs);
+					started = start(
+						options.lxcExec,
+						[file],
+						launch.stdin,
+						share?.procs ?? pool.join?.procs,
+						share?.oomScoreAdj,
+					);
 				} catch (error) {
+					endShare();
 					finish();
 					throw error;
 				}
-				child.once("spawn", () => {
+				child = started;
+				started.once("spawn", () => {
 					admission.booted();
-					child.emit("workload");
+					started.emit("workload");
 				});
-				child.once("close", finish);
-				child.once("error", finish);
-				return child as Spawned;
+				// Before anything else hears its exit, so its run says why it ended.
+				started.once("exit", endShare);
+				started.once("close", finish);
+				started.once("error", () => {
+					endShare();
+					finish();
+				});
+				return started as Spawned;
 			};
 			let admitted = pool.admitNow(kind, what);
 			if (admitted) return run(admitted);
@@ -507,13 +538,30 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 
 /**
  * Starts lxc-exec on a request file: in the machine's pool where it holds launches to its limits
- * (`procs`, see `JOIN_POOL`), in a process group of its own, and ended with the connector, which
- * ends bubblewrap and everything in the sandbox with it (bubblewrap's `--die-with-parent`).
+ * (`procs`, see `JOIN_POOL`), first for the kernel to end when the pool's memory runs out where
+ * `oomScoreAdj` says so (see `ENDED_FIRST`), in a process group of its own, and ended with the
+ * connector, which ends bubblewrap and everything in the sandbox with it (bubblewrap's
+ * `--die-with-parent`).
  */
-function startLxcExec(program: string, args: string[], stdin: "pipe" | "ignore", procs?: string) {
-	let launcher = `${procs ? JOIN_POOL : ""}exec setpriv --pdeathsig KILL -- "$0" "$@"`;
-	return spawn("/bin/sh", ["-c", launcher, program, ...procs ? [procs] : [], ...args], {
-		stdio: [stdin, "pipe", "pipe"],
-		detached: true,
-	});
+export function startLxcExec(
+	program: string,
+	args: string[],
+	stdin: "pipe" | "ignore",
+	procs?: string,
+	oomScoreAdj?: number,
+) {
+	let launcher = `${procs ? JOIN_POOL : ""}${oomScoreAdj === undefined ? "" : ENDED_FIRST}`
+		+ 'exec setpriv --pdeathsig KILL -- "$0" "$@"';
+	return spawn(
+		"/bin/sh",
+		[
+			"-c",
+			launcher,
+			program,
+			...procs ? [procs] : [],
+			...oomScoreAdj === undefined ? [] : [String(oomScoreAdj)],
+			...args,
+		],
+		{ stdio: [stdin, "pipe", "pipe"], detached: true },
+	);
 }
