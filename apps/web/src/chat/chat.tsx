@@ -641,8 +641,7 @@ export function Chat(
 	// A reply whose model's provider asked to wait shows again as that wait ends, with Retry free.
 	let now = useNowUntil(failureWait(entries));
 	// A reply its machine's dropped connection cut off is told, with Retry, once the Planner is back.
-	let plannerBack = plannerPlace === "attached";
-	let failed = failureBanner(entries, turn, handle, now, plannerBack);
+	let failed = failureBanner(entries, turn, handle, now, plannerPlace);
 	let sendBanner = shownSend ? sendFailureView(shownSend, shownSend.code) : undefined;
 	// Retry runs the same message's turn again: nothing new is sent, and the failed attempt leaves
 	// the transcript for everyone (`chat:removed`) as the turn starts.
@@ -1678,7 +1677,7 @@ export function Chat(
 					onStop={() =>
 						frames.stop(() => wire?.send("chat:abort", { thread: openThreadView.rootId }))}
 					people={people}
-					plannerBack={plannerBack}
+					plannerPlace={plannerPlace}
 					readonly={readonly}
 					root={entries.find(entry => entry.id === openThreadView.rootId)}
 					referencesEnabled={referencesEnabled}

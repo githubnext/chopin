@@ -72,6 +72,7 @@ import type { PointerOption } from "../mention-sources";
 import type { MentionCandidate } from "../mentions";
 import type { ComposerDraft, ReferenceTarget, SendFailure } from "../references";
 import type { RetryRefusal } from "../failure";
+import type { PlannerPlace } from "../model-picker-state";
 import type { TranscriptDecisions } from "../transcript";
 import type { ComposerModel } from "../use-model-choice";
 import type { ThreadViewState } from "./thread-model";
@@ -88,10 +89,10 @@ export type ThreadPanelProps = {
 	offline: boolean;
 	connected: boolean;
 	/**
-	 * The document's Planner is attached to its machine again, so a reply its dropped connection cut
-	 * off may be asked again.
+	 * Where the document's Planner is, as the room last said: once it is attached again, a reply its
+	 * machine's dropped connection cut off may be asked again.
 	 */
-	plannerBack?: boolean;
+	plannerPlace?: PlannerPlace;
 	readonly: boolean;
 	archived: boolean;
 	handle: string;
@@ -123,7 +124,7 @@ export function ThreadPanel(
 		alone,
 		offline,
 		connected,
-		plannerBack = false,
+		plannerPlace,
 		readonly,
 		archived,
 		handle,
@@ -467,7 +468,7 @@ export function ThreadPanel(
 		view.transcript.turn,
 		handle,
 		now,
-		plannerBack,
+		plannerPlace,
 	);
 	// One's own message waiting in this thread's line: changed or taken out in the thread, and one
 	// that may not have been read sent again as a new reply to Chopin.
