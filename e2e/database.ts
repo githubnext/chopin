@@ -234,6 +234,28 @@ export async function seedChannel(
 	return seed(port, id, source, state, storedDocument);
 }
 
+/**
+ * A session of Chopin's in the document's history, holding `source`, that ended `minutes` ago:
+ * long enough before, people's next edits start a session of their own.
+ */
+export async function seedEarlierVersion(
+	port: number,
+	id: string,
+	source: string,
+	minutes: number,
+): Promise<void> {
+	let at = new Date(Date.now() - minutes * 60_000);
+	await sql(port, database =>
+		database`
+			INSERT INTO document_versions (
+				id, channel_id, revision, source, source_hash, started_at, updated_at
+			) VALUES (
+				${crypto.randomUUID()}, ${id}, 0, ${source},
+				${`sha256:${createHash("sha256").update(source).digest("hex")}`}, ${at}, ${at}
+			)
+		`);
+}
+
 /** Store an image as this channel's own upload, as `upload_image` would, by an e2e account. */
 export async function seedChannelImage(
 	port: number,
