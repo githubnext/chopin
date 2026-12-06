@@ -4987,14 +4987,12 @@ buildHoldService = plannerAttachments && config.agent
 		ask: (channelId, userId) =>
 			experiments?.plannerAsked(channelId, "build", userId) ?? Promise.resolve(),
 		writes: hold => memberWrites(hold.repository, hold.userId, undefined, hold.handle),
-		// Its caller's live login and last sign-out everywhere, as stored, which a kept request compares
-		// as it is: a sign-out since, even followed by a new sign-in, refuses it.
-		signIn: async userId => {
-			let signedOutAt = await storage.sessions.signedOutEverywhereAt(userId);
-			return {
-				live: !!await hostedAuth.sessions.forUser(userId),
-				...(signedOutAt ? { signedOutAt } : {}),
-			};
+		// The very login a kept agent request was asked under: signed out, it never comes back.
+		sessionLive: async sessionId => {
+			if (!hostedAuth.sessions.isLive(sessionId)) return false;
+			let resolved = await hostedAuth.sessions.resolve(sessionId);
+			// Its browser may have signed out while it was read.
+			return !!resolved && hostedAuth.sessions.isLive(sessionId);
 		},
 		channel: channelId => storage.channels.get(channelId),
 		start: input => implementations!.startPlanBuild(input),

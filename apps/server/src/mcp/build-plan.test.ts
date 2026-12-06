@@ -243,7 +243,7 @@ async function setupBuildFixture(options: {
 			attached: async () => sleeping.attached(),
 			ask: async () => {},
 			writes: async () => true,
-			signIn: async () => ({ live: true }),
+			sessionLive: async () => true,
 			channel: id => storage.channels.get(id),
 			start: input => starter.startPlanBuild(input),
 			built: async hold => builtAfter(opened.plan.builds, hold.afterBuild),
@@ -263,16 +263,20 @@ async function setupBuildFixture(options: {
 		hosted(auth, { lease: () => opened.lease }, {
 			startBuild: input =>
 				holds
-					? holds.startOrKeep(input, {
-						read: async () => ({
-							revision: opened.plan.revision,
-							...(opened.plan.builds.length ? { lastBuild: opened.plan.builds.at(-1)!.id } : {}),
-						}),
-						refusal: async () => ({
-							reason: "still-starting",
-							message: "This session is still starting, so this message wasn't sent.",
-						}),
-					})
+					? holds.startOrKeep(
+						// Alice asks signed in to Chopin in a browser, as the hosted route finds her.
+						{ ...input, session: input.session ?? { session: { id: "login-alice" } } as never },
+						{
+							read: async () => ({
+								revision: opened.plan.revision,
+								...(opened.plan.builds.length ? { lastBuild: opened.plan.builds.at(-1)!.id } : {}),
+							}),
+							refusal: async () => ({
+								reason: "still-starting",
+								message: "This session is still starting, so this message wasn't sent.",
+							}),
+						},
+					)
 					: starter.startPlanBuild(input),
 			...(holds ? { heldBuild: (id: string) => holds!.view(id) } : {}),
 			// A launch's MCP token: the Planner's own agent, for alice's machine, or one of another

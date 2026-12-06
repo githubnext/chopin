@@ -131,10 +131,10 @@ export type BuildHoldOptions = {
 	/** An agent's request: it starts nothing once its person has no live Chopin sign-in here. */
 	signIn?: boolean;
 	/**
-	 * Its person's last sign-out everywhere when it was kept, as stored (an ISO time; none if they
-	 * had none): any other one since refuses it, whatever either process's clock said.
+	 * The Chopin login it was asked under: it runs only while that very login is signed in, so a
+	 * sign-out, even one followed by a new sign-in, refuses it for good.
 	 */
-	signedOutAt?: string;
+	sessionId?: string;
 };
 
 export type PutChatAttachment =
