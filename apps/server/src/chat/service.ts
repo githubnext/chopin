@@ -2640,9 +2640,9 @@ async function markRunning(
 		| undefined;
 	if (!entry || entry.author.kind !== "member" || !lineStore(context)) return undefined;
 	if (!member.rowKept) {
-		if (!await keepRow(context, runningRow(context, entry, member, handle, text, sessionId))) {
-			return undefined;
-		}
+		// Marked as running whether or not its row is kept: without one, a process that dies before
+		// the turn saves anything leaves the next one to say its reply was cut off, never nothing.
+		await keepRow(context, runningRow(context, entry, member, handle, text, sessionId));
 		markEntry(context, entry);
 		// Saved now, not with whatever the turn saves next: a reply may save nothing until it ends.
 		await context.persist().catch(err =>
@@ -3451,7 +3451,8 @@ export async function invoke(
 					saved = true;
 					rowKept = !!row && await keepRow(context, row);
 					appendEntries(chat, fresh);
-					if (rowKept) markEntry(context, fresh as MemberEntry);
+					// Saved marked as running whether or not its row was kept, as a message is (`processSend`).
+					if (row) markEntry(context, fresh as MemberEntry);
 					await context.persist();
 				} catch (error) {
 					chat.entries = chat.entries.filter(value => value !== fresh);
@@ -3904,9 +3905,12 @@ async function processSend(
 		// What its turn needs is saved first, so an entry that says it waits always has it.
 		if (item) await saveRow(context, item);
 		saved = true;
-		if (row && !await keepRow(context, row)) row = undefined;
+		let kept = !!row && await keepRow(context, row);
 		appendEntries(chat, entry);
+		// Saved marked as running whether or not its row was kept: without one, a process that dies
+		// before its turn saves anything leaves it to the next one to say the reply was cut off.
 		if (row) markEntry(context, entry);
+		if (!kept) row = undefined;
 		await context.persist();
 	} catch {
 		chat.entries = chat.entries.filter(value => value.id !== entry.id);

@@ -319,7 +319,7 @@ test("a row left behind for a message that was answered is never run again when 
 	await until(() => !h.chat.busy);
 	h.line.delete = remove;
 	expect(h.line.rows.size).toBe(1);
-	// The next message's row cannot be saved: its turn runs, unmarked.
+	// The next message's row cannot be saved: its turn runs, marked as running with no row.
 	let put = h.line.put;
 	h.line.put = async () => {
 		throw new Error("storage is down");
