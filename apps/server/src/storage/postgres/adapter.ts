@@ -680,7 +680,7 @@ const LEASE_RENEW_STALL_MS = LEASE_RENEW_TIMEOUT_MS + 1_000;
  */
 const FORCE_CLOSE = { timeout: 0.001 };
 
-/** How long the start's health check waits for the database to answer once connected. */
+/** How long each step of the start's health check waits for the database to answer once connected. */
 const HEALTH_ANSWER_MS = 5_000;
 
 type LeaseConnection = { sql: SQL; name: string };
@@ -1516,28 +1516,35 @@ export class PostgresStorage implements StorageAdapter {
 
 	async health(): Promise<void> {
 		await this.#run("check storage", async () => {
-			// First on a connection of its own that gives up after 3 s to connect and 5 s to answer, not
-			// the pool's 10 s and no limit: a start that waits for the database asks again sooner, and a
-			// database that takes the connection but never answers can't hold the start.
+			// Each step gives up after 5 s without an answer, so a database that takes a connection, or a
+			// query, and never answers can't hold the start: a start that waits for the database asks again.
+			let answered = async <T>(step: PromiseLike<T>): Promise<T> => {
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				let silent = new Promise<never>((_, reject) => {
+					timer = setTimeout(
+						() =>
+							reject(
+								new StorageUnreachable("cannot check storage", "no answer within 5 s", undefined),
+							),
+						HEALTH_ANSWER_MS,
+					);
+				});
+				try {
+					return await Promise.race([step, silent]);
+				} finally {
+					clearTimeout(timer);
+				}
+			};
+			// First on a connection of its own that gives up after 3 s to connect, not the pool's 10 s: a
+			// start that waits for the database asks again sooner.
 			let probe = new SQL(this.#url, { connectionTimeout: 3, idleTimeout: 1, max: 1 });
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			let silent = new Promise<never>((_, reject) => {
-				timer = setTimeout(
-					() =>
-						reject(
-							new StorageUnreachable("cannot check storage", "no answer within 5 s", undefined),
-						),
-					HEALTH_ANSWER_MS,
-				);
-			});
 			try {
-				await Promise.race([probe`SELECT 1`, silent]);
+				await answered(probe`SELECT 1`);
 			} finally {
-				clearTimeout(timer);
 				await probe.close(FORCE_CLOSE).catch(() => {});
 			}
-			await this.#sql`SELECT 1`;
-			await verifyMigrations(this.#sql);
+			await answered(this.#sql`SELECT 1`);
+			await answered(verifyMigrations(this.#sql));
 		});
 	}
 

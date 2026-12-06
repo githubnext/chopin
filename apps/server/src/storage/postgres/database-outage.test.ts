@@ -182,6 +182,36 @@ if (database) {
 		});
 
 		it(
+			"takes a database that answers the first check but then stops answering as one it can't reach, within seconds",
+			async () => {
+				await migrate();
+				// Another session holds the migrations table, so the check of what is applied waits for it.
+				let holder = new SQL(database!, { max: 1 });
+				let storage = new PostgresStorage(database!);
+				let release = Promise.withResolvers<void>();
+				let holding = Promise.withResolvers<void>();
+				let held = holder.begin(async tx => {
+					await tx`LOCK TABLE chopin_migrations IN ACCESS EXCLUSIVE MODE`;
+					holding.resolve();
+					await release.promise;
+				});
+				try {
+					await holding.promise;
+					let started = performance.now();
+					let failure = await storage.health().then(() => undefined, (err: unknown) => err);
+					expect(failure).toBeInstanceOf(StorageUnreachable);
+					expect(performance.now() - started).toBeLessThan(12_000);
+				} finally {
+					release.resolve();
+					await held.catch(() => {});
+					await holder.close();
+					await storage.close().catch(() => {});
+				}
+			},
+			20_000,
+		);
+
+		it(
 			"a server that starts while the database can't be reached waits for it, then serves",
 			async () => {
 				await migrate();
