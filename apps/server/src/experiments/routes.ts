@@ -15,6 +15,7 @@ import type {
 	ChannelRecord,
 	RepositoryLoginSlot,
 	SnapshotBase,
+	SnapshotChange,
 	SnapshotState,
 	StoredMachine,
 } from "../storage/model";
@@ -155,6 +156,7 @@ import {
 	resolveSnapshotLoss,
 	storeIssuedSnapshotTurn,
 } from "./snapshot-generations";
+import type { SnapshotWake } from "./snapshot-generations";
 import {
 	lacking,
 	osOf as documentOs,
@@ -6334,16 +6336,32 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// this process's monotonic clock (`SnapshotView.credentialEnds`): what the last check before the
 		// answer reads.
 		let credentialEnds: number | undefined;
+		// Whether this deployment seals Planners' saved files under their documents' data keys now.
+		let sealing = !!options.snapshotKeys;
 		let wake = await auth.storage.machines.editSnapshots(
 			options.lease(),
 			channel.id,
 			machine.id,
-			view => {
+			(view): SnapshotChange<SnapshotWake | { kind: "sealing-changed" }> => {
 				credentialEnds = view.credentialEnds;
 				if (view.chain !== selected.chain) return { result: { kind: "reset" as const } };
-				return view.machine && sameToken(view.machine, machine.tokenHash)
-					? prepareSnapshotWake(view, channel.id, base)
-					: { result: { kind: "changed" as const } };
+				if (!view.machine || !sameToken(view.machine, machine.tokenHash)) {
+					return { result: { kind: "changed" as const } };
+				}
+				// Saved files sealed while encryption was off, or plain while it is on, are ones the engine
+				// can't restore now: never handed to it, which would refuse them at every wake.
+				let kept = view.state?.chain === view.chain ? view.state : undefined;
+				let saved = !!(kept?.head || kept?.loss);
+				if (saved && !!kept?.sealed !== sealing) {
+					return { result: { kind: "sealing-changed" as const } };
+				}
+				let change = prepareSnapshotWake(view, channel.id, base);
+				// A chain with no saved files yet takes encryption as it is now.
+				let state = change.state
+					?? (kept && !saved && !!kept.sealed !== sealing ? kept : undefined);
+				if (!state || state.head) return change;
+				let { sealed: _, ...plain } = state;
+				return { ...change, state: sealing ? { ...plain, sealed: true as const } : plain };
 			},
 			// Withdrawn between that check and this write: no wake is recorded or handed out. The write
 			// checks the credential under the machine's token as storage holds it, so `route`'s own check
@@ -6356,6 +6374,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			},
 		);
 		askedAs.delete(request);
+		if (wake?.kind === "sealing-changed") {
+			snapshotStartWaiters.add(machine.id);
+			return snapshotStartBlocked(
+				channel.id,
+				selected.chain,
+				"snapshot-encryption-changed",
+				sealing
+					? "This Planner's files were saved before snapshot encryption was turned on, so Chopin can't restore them. Reset the Planner to start again from the repository's base."
+					: "This Planner's files were saved with snapshot encryption on, which is off now, so Chopin can't restore them. Turn snapshot encryption back on, or reset the Planner to start again from the repository's base.",
+			);
+		}
 		if (wake?.kind === "pending") return snapshotPending();
 		if (wake?.kind === "legacy") return snapshotLaunchLegacy();
 		if (wake?.kind === "reset") {
@@ -7631,8 +7660,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	route("GET", "/api/pool/snapshot-storage", async request => {
 		await poolReader(request);
 		let documents = await auth.storage.machines.snapshotUsage();
+		// With encryption on: the documents the last cleanup kept whole, as it couldn't read them.
+		let unreadable = options.snapshotStore?.unreadable();
 		return json({
 			store: options.snapshotStore ? "on" : "off",
+			...(unreadable
+				? {
+					unreadable: {
+						keyUnavailable: unreadable.keyUnavailable,
+						unopened: unreadable.unopened,
+						measuredAt: new Date(unreadable.measuredAt).toISOString(),
+					},
+				}
+				: {}),
 			bytes: documents.reduce((sum, usage) => sum + usage.bytes, 0),
 			documents: documents.map(({ document, repositoryId, bytes, objects, measuredAt }) => ({
 				document,
