@@ -10,6 +10,8 @@ import * as Chat from "./service";
 import { harness, installJobCleanup, member, socket, until } from "./job.test-fixtures";
 import { createRemoteAdapter } from "../harness/remote/adapter";
 import { attach, linkAuth, linkServer } from "../testing/agent-link";
+import { steerRefusal } from "../harness/remote/link";
+import { SteerUnsent } from "../harness/turn-errors";
 
 import type { AgentHandlers } from "@chopin/agent-link/client";
 
@@ -123,4 +125,18 @@ test("a message the machine refuses unread, its turn having ended there, runs as
 	} finally {
 		await link.close();
 	}
+});
+
+test("a refused steer says it never reached the turn only on a link that took steer-unsent", () => {
+	let refused = { message: "The turn has ended.", unsent: true as const };
+	expect(steerRefusal(refused, ["steer-turn", "steer-unsent"])).toBeInstanceOf(SteerUnsent);
+	// A link that took only steer-turn: whatever it says, the message may have been read.
+	for (let features of [["steer-turn"], [], undefined]) {
+		let error = steerRefusal(refused, features);
+		expect(error).not.toBeInstanceOf(SteerUnsent);
+		expect(error.message).toBe("The turn has ended.");
+	}
+	expect(steerRefusal({ message: "The model is between steps." }, ["steer-turn", "steer-unsent"]))
+		.not.toBeInstanceOf(SteerUnsent);
+	expect(steerRefusal({}, ["steer-turn"]).message).toBe("The machine refused.");
 });
