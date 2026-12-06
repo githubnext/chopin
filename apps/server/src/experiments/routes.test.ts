@@ -2526,8 +2526,10 @@ test("an operator's probe takes no body or {}, names the protocol header it lack
 	expect(headerless.status).toBe(409);
 	let refused = await headerless.json() as { error: string; message: string };
 	expect(refused.error).toBe(CONNECTOR_UPDATE_REQUIRED);
-	expect(refused.message).toStartWith(
-		`This connector sent no chopin-connector-protocol header, so it speaks connector protocol 1, but https://chopin.test needs protocol ${CONNECTOR_PROTOCOLS.min} to ${CONNECTOR_PROTOCOLS.max}.`,
+	expect(refused.message).toBe(
+		`This connector sent no chopin-connector-protocol header, so it speaks connector protocol 1, but https://chopin.test needs protocol ${CONNECTOR_PROTOCOLS.min} to ${CONNECTOR_PROTOCOLS.max}. `
+			+ "To call https://chopin.test yourself, send the chopin-connector-protocol header with a protocol from GET /api/connector/version. "
+			+ "To update a connector, download it again: mkdir -p ~/.chopin && curl -fsSL https://chopin.test/connector.js -o ~/.chopin/connector.js",
 	);
 	let off = await setup();
 	let pool = await off.pairPool();
@@ -2572,7 +2574,7 @@ test("a probe whose store Chopin can't reach, or can't write to, answers snapsho
 			],
 			[
 				"no data role",
-				"Give this VM's managed identity the Storage Blob Data Contributor role on the container snapshots.",
+				"Give this VM's managed identity the Storage Blob Data Contributor role on the container snapshots, and check that the container exists in the storage account chopinsnap.",
 			],
 		] as const
 	) {

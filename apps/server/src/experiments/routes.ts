@@ -694,7 +694,11 @@ function compatible(
 	if (protocol >= min && protocol <= max) return;
 	// Only a release version is echoed.
 	let release = releaseVersion(request);
-	let fix = !release
+	let fix = !sent
+		? `To call ${origin} yourself, send the ${CONNECTOR_PROTOCOL_HEADER} header with a protocol `
+			+ `from GET /api/connector/version. To update a connector, download it again: mkdir -p `
+			+ `~/.chopin && curl -fsSL ${origin}/connector.js -o ~/.chopin/connector.js`
+		: !release
 		? "Download the connector again: mkdir -p ~/.chopin && curl -fsSL "
 			+ `${origin}/connector.js -o ~/.chopin/connector.js`
 		: recommended || protocol < min

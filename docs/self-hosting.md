@@ -277,7 +277,7 @@ You need the following:
    ```bash
    az network vnet subnet update --resource-group "$RESOURCE_GROUP" \
      --vnet-name "$VNET" --name SUBNET_NAME \
-     --service-endpoints Microsoft.Storage
+     --service-endpoints Microsoft.Storage --output none
    ```
 
    Replace `SUBNET_NAME` with the subnet's name. `--service-endpoints` replaces the subnet's whole list, so if the subnet already has service endpoints, list them too, for example `--service-endpoints Microsoft.Storage Microsoft.KeyVault`. To see them, run `az network vnet subnet show --resource-group "$RESOURCE_GROUP" --vnet-name "$VNET" --name SUBNET_NAME --query "serviceEndpoints[].service"`.
@@ -290,7 +290,7 @@ You need the following:
      --sku Standard_LRS --kind StorageV2 \
      --allow-shared-key-access false --allow-blob-public-access false \
      --min-tls-version TLS1_2 --https-only true \
-     --public-network-access Enabled --default-action Deny
+     --public-network-access Enabled --default-action Deny --output none
    ```
 
    Together, `--public-network-access Enabled` and `--default-action Deny` allow only the networks you add in the next step. Don't set public network access to `Disabled`: Azure then accepts only private endpoints, ignores virtual network rules, and refuses Chopin with `AuthorizationFailure`.
@@ -301,7 +301,8 @@ You need the following:
 
    ```bash
    az storage account network-rule add --resource-group "$RESOURCE_GROUP" \
-     --account-name "$ACCOUNT" --vnet-name "$VNET" --subnet SUBNET_NAME
+     --account-name "$ACCOUNT" --vnet-name "$VNET" --subnet SUBNET_NAME \
+     --output none
    ```
 
    Replace `SUBNET_NAME` with the subnet's name. Use virtual network rules, not IP rules: Azure doesn't apply IP rules to traffic from VMs in the account's own region.
@@ -311,7 +312,7 @@ You need the following:
    ```bash
    az storage account blob-service-properties update \
      --resource-group "$RESOURCE_GROUP" --account-name "$ACCOUNT" \
-     --enable-delete-retention true --delete-retention-days 7
+     --enable-delete-retention true --delete-retention-days 7 --output none
    ```
 
    Don't add a lifecycle management rule that deletes blobs: Chopin's cleanup deletes what no document needs any more (see [How the snapshot store works](#how-the-snapshot-store-works)).
@@ -320,7 +321,8 @@ You need the following:
 
    ```bash
    az storage container-rm create --resource-group "$RESOURCE_GROUP" \
-     --storage-account "$ACCOUNT" --name "$CONTAINER" --public-access off
+     --storage-account "$ACCOUNT" --name "$CONTAINER" --public-access off \
+     --output none
    ```
 
 7. Get the principal ID of Chopin's managed identity:
@@ -346,11 +348,12 @@ You need the following:
      --name "$ACCOUNT" --query id --output tsv)
    az role assignment create --assignee-object-id "$PRINCIPAL_ID" \
      --assignee-principal-type ServicePrincipal \
-     --role "Storage Blob Delegator" --scope "$ACCOUNT_ID"
+     --role "Storage Blob Delegator" --scope "$ACCOUNT_ID" --output none
    az role assignment create --assignee-object-id "$PRINCIPAL_ID" \
      --assignee-principal-type ServicePrincipal \
      --role "Storage Blob Data Contributor" \
-     --scope "$ACCOUNT_ID/blobServices/default/containers/$CONTAINER"
+     --scope "$ACCOUNT_ID/blobServices/default/containers/$CONTAINER" \
+     --output none
    ```
 
    The second scope ends in `/blobServices/default/containers/CONTAINER`, so the identity reaches this container and no other. A new role assignment can take a few minutes to apply.
@@ -433,7 +436,7 @@ Chopin's startup check runs from Chopin's VM. Pool machines reach the store from
    200
    ```
 
-   A refused request prints only its status, such as `403` (see [Snapshot store errors](#snapshot-store-errors)). Chopin's cleanup deletes the blob after a day.
+   A refused request prints curl's one-line error, such as `curl: (22) The requested URL returned error: 403`, then its status, and never the URL or Azure's answer (see [Snapshot store errors](#snapshot-store-errors)). Chopin's cleanup deletes the blob after a day.
 
 A `200` from the probe proves the following:
 
@@ -446,26 +449,26 @@ It doesn't prove that the pool machine's subnet reaches the store: only the writ
 
 The following table lists what the snapshot store's routes answer, and the server log lines that say why. Each log line says what to change and never holds a credential:
 
-| Answer or log line                                                                               | Cause                                                                                                                             | Fix                                                                                                                                                     |
-| ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Startup log: `chopin: snapshots are off:` and a reason                                           | `SNAPSHOT_STORE_URL` isn't an account's Blob endpoint and a container, or `SNAPSHOT_STORE_CLIENT_ID` isn't a client ID.           | Change the part the line names.                                                                                                                         |
-| `404 not-found`, "This Chopin has no snapshot store"                                             | `SNAPSHOT_STORE_URL` is unset or unusable.                                                                                        | Set it, and check the startup log.                                                                                                                      |
-| `404 not-found`, "Only a pool machine has a probe prefix"                                        | The token is a person's machine's.                                                                                                | Run the probe on a pool machine.                                                                                                                        |
-| `409 connector-update-required`, "sent no chopin-connector-protocol header"                      | The request has no protocol header, or one outside the range Chopin takes.                                                        | Send `chopin-connector-protocol` with `protocol.max` from `GET /api/connector/version`.                                                                 |
-| `409 invalid-request`, "This route takes no fields"                                              | The probe's body isn't empty or `{}`.                                                                                             | Send no body, or `{}`.                                                                                                                                  |
-| `429 snapshot-probe-busy`, with a `Retry-After` header                                           | Chopin checked this machine's prefix less than 10 seconds ago, is checking it now, or is running its most checks at once.         | Wait the seconds `Retry-After` names, then ask again.                                                                                                   |
-| `401 machine-revoked`                                                                            | The token isn't the machine's current token, or the machine was revoked.                                                          | Read the token from `machine.json` again, or pair the machine again.                                                                                    |
-| `503 snapshot-store-unavailable`                                                                 | Chopin couldn't hand out a credential.                                                                                            | Read the line `chopin: could not hand out a snapshot probe credential:` (or `snapshot store credential:`) in the server log, and follow the rows below. |
-| Log: `Chopin couldn't reach ACCOUNT.blob.core.windows.net (its name doesn't resolve: ENOTFOUND)` | The account name in `SNAPSHOT_STORE_URL` is wrong, or Chopin's VM can't resolve it.                                               | Correct the account name.                                                                                                                               |
-| Log: `Chopin couldn't reach ACCOUNT.blob.core.windows.net (no answer within ...)`                | Chopin's VM has no network path to the store.                                                                                     | Check the VM's outbound rules.                                                                                                                          |
-| Log: `Chopin couldn't reach Azure's instance metadata service at 169.254.169.254`                | Chopin doesn't run on an Azure VM, or something blocks the VM's metadata service.                                                 | Run Chopin on an Azure VM with a managed identity.                                                                                                      |
-| Log: `This VM's managed identity gave no token for Azure Storage (400)`                          | No identity attached to Chopin's VM has that client ID, or the VM has several identities and `SNAPSHOT_STORE_CLIENT_ID` is unset. | Set `SNAPSHOT_STORE_CLIENT_ID` to the client ID of a user-assigned identity attached to the VM (step 9).                                                |
-| Log: `(403 AuthorizationPermissionMismatch). Give ... the Storage Blob Delegator role`           | The identity has no Storage Blob Delegator role on the account.                                                                   | Assign it (step 8).                                                                                                                                     |
-| Log: `(403 AuthorizationPermissionMismatch). Give ... the Storage Blob Data Contributor role`    | The identity has no Storage Blob Data Contributor role on the container.                                                          | Assign it, scoped to the container (step 8).                                                                                                            |
-| Log: `(403 AuthorizationFailure)`                                                                | The account doesn't allow Chopin's subnet, or its public network access is `Disabled`.                                            | Add the service endpoint and network rule (steps 2 and 4), and set public network access to `Enabled` (step 3).                                         |
-| Log: `(404 ContainerNotFound)`                                                                   | The container doesn't exist.                                                                                                      | Create it (step 6), or correct `SNAPSHOT_STORE_URL`.                                                                                                    |
-| A pool machine's write answers `403 AuthorizationFailure`                                        | The account doesn't allow the pool machines' subnet.                                                                              | Add the service endpoint and network rule for that subnet (steps 2 and 4).                                                                              |
-| A pool machine's write answers `403 AuthenticationFailed`                                        | The probe credential ended after 15 minutes.                                                                                      | Ask for a new one (step 2).                                                                                                                             |
+| Answer or log line                                                                               | Cause                                                                                                                                                       | Fix                                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Startup log: `chopin: snapshots are off:` and a reason                                           | `SNAPSHOT_STORE_URL` isn't an account's Blob endpoint and a container, or `SNAPSHOT_STORE_CLIENT_ID` isn't a client ID.                                     | Change the part the line names.                                                                                                                         |
+| `404 not-found`, "This Chopin has no snapshot store"                                             | `SNAPSHOT_STORE_URL` is unset or unusable.                                                                                                                  | Set it, and check the startup log.                                                                                                                      |
+| `404 not-found`, "Only a pool machine has a probe prefix"                                        | The token is a person's machine's.                                                                                                                          | Run the probe on a pool machine.                                                                                                                        |
+| `409 connector-update-required`, "sent no chopin-connector-protocol header"                      | The request has no protocol header, or one outside the range Chopin takes.                                                                                  | Send `chopin-connector-protocol` with `protocol.max` from `GET /api/connector/version`, as step 2 does.                                                 |
+| `409 invalid-request`, "This route takes no fields"                                              | The probe's body isn't empty or `{}`.                                                                                                                       | Send no body, or `{}`.                                                                                                                                  |
+| `429 snapshot-probe-busy`, with a `Retry-After` header                                           | Chopin checked this machine's prefix less than 10 seconds ago, is checking it now, or is running its most checks at once.                                   | Wait the seconds `Retry-After` names, then ask again.                                                                                                   |
+| `401 machine-revoked`                                                                            | The token isn't the machine's current token, or the machine was revoked.                                                                                    | Read the token from `machine.json` again, or pair the machine again.                                                                                    |
+| `503 snapshot-store-unavailable`                                                                 | Chopin couldn't hand out a credential.                                                                                                                      | Read the line `chopin: could not hand out a snapshot probe credential:` (or `snapshot store credential:`) in the server log, and follow the rows below. |
+| Log: `Chopin couldn't reach ACCOUNT.blob.core.windows.net (its name doesn't resolve: ENOTFOUND)` | The account name in `SNAPSHOT_STORE_URL` is wrong, or Chopin's VM can't resolve it.                                                                         | Correct the account name.                                                                                                                               |
+| Log: `Chopin couldn't reach ACCOUNT.blob.core.windows.net (no answer within ...)`                | Chopin's VM has no network path to the store.                                                                                                               | Check the VM's outbound rules.                                                                                                                          |
+| Log: `Chopin couldn't reach Azure's instance metadata service at 169.254.169.254`                | Chopin doesn't run on an Azure VM, or something blocks the VM's metadata service.                                                                           | Run Chopin on an Azure VM with a managed identity.                                                                                                      |
+| Log: `This VM's managed identity gave no token for Azure Storage (400)`                          | No identity attached to Chopin's VM has that client ID, or the VM has several identities and `SNAPSHOT_STORE_CLIENT_ID` is unset.                           | Set `SNAPSHOT_STORE_CLIENT_ID` to the client ID of a user-assigned identity attached to the VM (step 9).                                                |
+| Log: `(403 AuthorizationPermissionMismatch). Give ... the Storage Blob Delegator role`           | The identity has no Storage Blob Delegator role on the account.                                                                                             | Assign it (step 8).                                                                                                                                     |
+| Log: `(403 AuthorizationPermissionMismatch). Give ... the Storage Blob Data Contributor role`    | The identity has no Storage Blob Data Contributor role on the container, or the container doesn't exist: Azure checks a role scoped to the container first. | Assign the role, scoped to the container (step 8), and check that the container exists (step 6).                                                        |
+| Log: `(403 AuthorizationFailure)`                                                                | The account doesn't allow Chopin's subnet, or its public network access is `Disabled`.                                                                      | Add the service endpoint and network rule (steps 2 and 4), and set public network access to `Enabled` (step 3).                                         |
+| Log: `(404 ContainerNotFound)`                                                                   | The container doesn't exist.                                                                                                                                | Create it (step 6), or correct `SNAPSHOT_STORE_URL`.                                                                                                    |
+| A pool machine's write answers `403 AuthorizationFailure`                                        | The account doesn't allow the pool machines' subnet.                                                                                                        | Add the service endpoint and network rule for that subnet (steps 2 and 4).                                                                              |
+| A pool machine's write answers `403 AuthenticationFailed`                                        | The probe credential ended after 15 minutes.                                                                                                                | Ask for a new one (step 2).                                                                                                                             |
 
 `POST /api/connector/snapshot-store`, which a pool machine's connector asks with a Planner credential, also answers `409 microvm-required` when the connector doesn't run agents in a sandbox of their own, `409 credential-invalid` when the Planner credential, its document, or its reset no longer match, and `409 run-unknown` when Chopin no longer runs that Planner on the machine.
 
