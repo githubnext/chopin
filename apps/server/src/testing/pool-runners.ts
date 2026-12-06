@@ -332,9 +332,12 @@ export async function poolServer(opts: {
 			setDraining: (value: boolean) => {
 				draining = value;
 			},
-			/** Its connector reports `report` as its resources from its next request on. */
-			setResources: (report: ResourcesReport) => {
-				reported = resourcesHeaders(report);
+			/**
+			 * Its connector reports `report` as its resources from its next request on, or none, as one
+			 * from before machine resources.
+			 */
+			setResources: (report: ResourcesReport | undefined) => {
+				reported = report ? resourcesHeaders(report) : {};
 			},
 			connect: async () => {
 				conn = await open();
