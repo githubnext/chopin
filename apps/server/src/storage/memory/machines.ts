@@ -77,6 +77,7 @@ export class MemoryMachineStore implements MachineStore {
 	#asks = new Map<string, BaseAsk>();
 	#pushes = new Map<string, BasePush & { takenAt?: Date }>();
 	#wanted = new Map<string, Omit<WantedBase, "sinceStartMs">>();
+	#wantedRevision = 0;
 	constructor(
 		private userExists: (id: string) => boolean,
 		/** Throws unless `lease` is held now, as a revocation must be written under it. */
@@ -525,6 +526,7 @@ export class MemoryMachineStore implements MachineStore {
 					image: ask.image,
 					repositoryOwner: push.repositoryOwner,
 					repositoryName: push.repositoryName,
+					revision: ++this.#wantedRevision,
 					wantedAt: new Date(now),
 				});
 			}
@@ -548,12 +550,11 @@ export class MemoryMachineStore implements MachineStore {
 	async fulfilBase(
 		lease: Lease,
 		key: { repositoryId: string; os: PoolOs; image: string },
-		wantedAt: Date,
+		revision: number,
 	) {
 		this.assertLease(lease);
 		let text = `${key.repositoryId}\n${key.os}\n${key.image}`;
-		let found = this.#wanted.get(text);
-		if (found && found.wantedAt <= wantedAt) this.#wanted.delete(text);
+		if (this.#wanted.get(text)?.revision === revision) this.#wanted.delete(text);
 	}
 	async baseBuilds(now: Date) {
 		let bases = [...this.#bases.values()];

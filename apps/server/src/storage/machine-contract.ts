@@ -1376,10 +1376,15 @@ export function machineContract(name: string, factory: StorageFactory) {
 					repositoryName: "score",
 				});
 				expect(wanted!.sinceStartMs).toBeUndefined();
-				// A builder that took a build after an older push leaves it wanted; one after this push doesn't.
-				await storage.machines.fulfilBase(lease, key, new Date(wanted!.wantedAt.getTime() - 1));
+				// A later take moves the revision on: a builder that took a build at the earlier revision
+				// leaves the base wanted; one at this revision doesn't.
+				expect(await storage.machines.basePushed(push("b", "c", 5, 25), at(0))).toBe("recorded");
+				await storage.machines.takeBasePushes(lease, at(32), at(0), at(0));
+				let [moved] = await ours();
+				expect(moved!.revision).toBeGreaterThan(wanted!.revision);
+				await storage.machines.fulfilBase(lease, key, wanted!.revision);
 				expect(await ours()).toHaveLength(1);
-				await storage.machines.fulfilBase(lease, key, wanted!.wantedAt);
+				await storage.machines.fulfilBase(lease, key, moved!.revision);
 				expect(await ours()).toEqual([]);
 				// A taken push is forgotten once older than asked, and then kept again.
 				await storage.machines.takeBasePushes(lease, at(50), at(0), at(21));
@@ -1387,7 +1392,7 @@ export function machineContract(name: string, factory: StorageFactory) {
 				await storage.leases.release(lease);
 				await expect(storage.machines.takeBasePushes(lease, at(60), at(0), at(0))).rejects
 					.toThrow();
-				await expect(storage.machines.fulfilBase(lease, key, at(60))).rejects.toThrow();
+				await expect(storage.machines.fulfilBase(lease, key, moved!.revision)).rejects.toThrow();
 			} finally {
 				await storage.close();
 			}
