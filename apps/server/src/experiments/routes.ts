@@ -3954,13 +3954,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	let poolRecovery: Promise<void> | undefined;
 	/** When this process started: what an earlier one left is what was issued before it. */
 	let started = auth.clock().getTime();
-	/**
-	 * The same moment on storage's clock, which Planner credentials are stamped by, so one an earlier
-	 * process just handed out is never taken for this one's when the two clocks differ.
-	 */
-	let startedStored: Promise<number> = auth.storage.now
-		? auth.storage.now().then(at => at.getTime(), () => started)
-		: Promise.resolve(started);
+	/** The same moment by a monotonic clock, to find it on storage's clock later (`recoverPool`). */
+	let startedMonotonic = performance.now();
 	function resumingInvestigation(value: StoredInvestigation) {
 		return !!value.claim && !!value.connectionId && !connections.known(value.connectionId)
 			&& (value.state === "running" || value.state === "publishing")
@@ -4070,7 +4065,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function recoverPool() {
 		poolRecovery ??= (async () => {
 			let now = await storedNow();
-			let startedAt = await startedStored;
+			// This process's start on storage's clock, which Planner credentials are stamped by: one an
+			// earlier process just handed out is never taken for this one's when the two clocks differ.
+			let startedAt = now.getTime() - (performance.now() - startedMonotonic);
 			// Expired ones too, while what their launch was given may still last.
 			let credentials = await auth.storage.plannerCredentials.live(
 				new Date(now.getTime() - PLANNER_CREDENTIAL_KEPT_MS),
@@ -5276,7 +5273,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if ("run" in from) await resumeInvestigationCredential(from.run, machine.id);
 		let minted = await mintMcpToken(mcpSources, machine, from);
 		await auth.machines.seen(machine);
-		return json(await stillLive(request, minted));
+		return json(await stillLive(request, minted, undefined, "planner" in from));
 	});
 	// The git proxy's process asks these, with the secret the two share; see `git-routes.ts`.
 	if (auth.config.gitProxy) {
@@ -5432,7 +5429,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 			let minted = await mintMcpToken(mcpSources, machine, asked.subject);
 			await auth.machines.seen(machine);
-			return await stillLive(asked.request, minted);
+			return await stillLive(asked.request, minted, undefined, "planner" in asked.subject);
 		} catch (error) {
 			return { refused: exchangeRefusal(error) };
 		}
@@ -5447,13 +5444,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		request: Request,
 		minted: T,
 		person?: string,
+		storageTimed = false,
 	) {
+		// A Planner's token is timed on storage's clock, as its credential is: read before the last
+		// check, so that check stays the last wait, and carried past it by a monotonic clock.
+		let stored = storageTimed
+			? { at: (await storedNow()).getTime(), read: performance.now() }
+			: undefined;
 		if (person) await handedOut(request, person, "a model relay token");
 		else {
 			await stillAsked(request);
 			askedAs.delete(request);
 		}
-		if (minted.expiresAt <= auth.clock().getTime()) {
+		let now = stored ? stored.at + (performance.now() - stored.read) : auth.clock().getTime();
+		if (minted.expiresAt <= now) {
 			fail(
 				"credential-invalid",
 				"The credential expired while its token was made; ask with a renewed one.",
