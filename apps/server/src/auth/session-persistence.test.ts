@@ -2487,6 +2487,27 @@ describe("a login sealed under Key Vault", () => {
 			expect(revoked).toEqual(["ghu_vault"]);
 		});
 
+		it("is still tried again after a failed read of when GitHub last refused its person", async () => {
+			let { state, storage, revoked, process, held, sweeps, stored } = await world();
+			let login = await held("D_planning", "key-vault", "ghu_vault");
+			state.up = false;
+			let next = process();
+			expect(await next.restoreSealed()).toBe(0);
+			state.up = true;
+			let last = storage.githubRefusals.lastRefusedAt.bind(storage.githubRefusals);
+			let failures = 1;
+			storage.githubRefusals.lastRefusedAt = async userId => {
+				if (failures-- > 0) throw new Error("PostgreSQL didn't answer");
+				return last(userId);
+			};
+			login.end();
+			let warn = spyOn(console, "warn").mockImplementation(() => {});
+			await sweeps(next, 8);
+			warn.mockRestore();
+			expect(await stored(login.id)).toBe(false);
+			expect(revoked).toEqual(["ghu_vault"]);
+		});
+
 		it("doesn't hold up ending the logins this writer opened while Key Vault doesn't answer", async () => {
 			let { key, state, revoked, process, held, sweeps, stored } = await world();
 			let vaulted = await held("D_planning", "key-vault", "ghu_vault");

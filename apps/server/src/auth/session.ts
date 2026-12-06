@@ -941,13 +941,18 @@ export class Sessions {
 					read,
 				);
 			} catch (error) {
-				// Key Vault couldn't open it now: kept to try again, for `forUser`, and told once a
-				// minute by the sealer rather than once for each login.
-				if (error instanceof CredentialKeyUnavailable) {
+				// Key Vault couldn't open it now, or, as it is tried again, storage couldn't say what it
+				// needed: kept to try again. One this deployment didn't seal never opens.
+				if (
+					error instanceof CredentialKeyUnavailable
+					|| (only?.has(stored.id)
+						&& !(error instanceof StorageError && error.failure === "corrupt"))
+				) {
 					unavailable.add(stored.id);
 					this.#unopened(stored.userId, stored.id, true);
-					return;
 				}
+				// Key Vault's failures are told once a minute by the sealer rather than once for each login.
+				if (error instanceof CredentialKeyUnavailable) return;
 				console.warn(
 					`[sessions] could not restore sign-in ${stored.id.slice(0, 8)}… from storage -`,
 					error instanceof Error ? error.message : String(error),
