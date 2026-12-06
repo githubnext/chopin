@@ -192,6 +192,8 @@ export type PlannerSession = {
 	arming?: (chat: ((turn: string) => JsonValue | undefined) | undefined) => void;
 	/** The turn handed over cannot be kept for the next process: its client is told to abort it. */
 	abandonHandOver?: () => void;
+	/** Chat saved the end of the turn: one armed as it ran is no longer kept for the next process. */
+	endSaved?: () => void;
 };
 
 export type PlannerSessionDependencies = {
@@ -521,6 +523,7 @@ export async function openPlannerSession(
 							remote.armedChat = chat;
 						},
 						abandonHandOver: () => remote.abandonHandOver?.(),
+						endSaved: () => remote.endSaved?.(),
 					}
 					: {}),
 				stream: (prompt, abortSignal, choice, files, message, context) => {

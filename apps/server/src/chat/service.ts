@@ -5499,7 +5499,11 @@ async function run(
 			}
 		}
 		try {
-			if (!chat.closed) await context.persist();
+			if (!chat.closed) {
+				await context.persist();
+				// Its end saved, a remote turn armed as it ran is kept for the next process no more.
+				opened?.session.endSaved?.();
+			}
 		} catch (err) {
 			persistenceError = err;
 			console.error("[chat] could not save a finished turn:", err);
