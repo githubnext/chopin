@@ -63,6 +63,8 @@ export function world(options: { permissions?: Record<string, string>; installed
 		add?: () => boolean;
 		/** The head commit GitHub's create answer names, as when the branch moved meanwhile. */
 		openedAt?: string;
+		/** What GitHub's create answer says instead of the pull request it opened. */
+		answer?: (opened: PullRequestView) => PullRequestView;
 	} = {};
 	let next = 1;
 
@@ -151,7 +153,8 @@ export function world(options: { permissions?: Record<string, string>; installed
 			};
 			pulls.set(number, pull);
 			let opened = view(pull);
-			return { ...opened, head: { ...opened.head, sha } };
+			let answered = { ...opened, head: { ...opened.head, sha } };
+			return hooks.answer ? hooks.answer(answered) : answered;
 		},
 		async branchTip(_token, _repository, branch) {
 			return branches.get(branch);

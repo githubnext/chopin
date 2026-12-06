@@ -562,10 +562,23 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 				body: withNote(input.body ?? "", note),
 			})
 		);
-		// GitHub opened it from the branch by name: when its head isn't the commit just checked, or
-		// it isn't in the document's repository, the branch changed in between and the pull request
-		// isn't the document's work. It is closed and nothing is recorded.
-		if (pull.head.sha !== owner.sha || !ours(pull)) {
+		// Only a pull request from this branch into this base, both in the document's repository, is
+		// the one this call asked for: any other GitHub's answer names isn't this call's to close or
+		// record, and is left alone.
+		if (!ours(pull) || pull.head.ref !== input.head || pull.base.ref !== input.base) {
+			audit("open_pull_request", `answer named #${pull.number}, not the one asked for`);
+			return refused(
+				"github-unavailable",
+				`GitHub's answer to opening a pull request from ${input.head} into ${input.base} named `
+					+ `pull request #${pull.number}, which isn't one from that branch into that base in `
+					+ `${full}, so Chopin closed and recorded nothing. Look for the pull request on GitHub `
+					+ "before trying again.",
+			);
+		}
+		// GitHub opened it from the branch by name: when its head isn't the commit just checked, the
+		// branch changed in between and the pull request isn't the document's work. It is closed and
+		// nothing is recorded.
+		if (pull.head.sha !== owner.sha) {
 			let closed = await hold.send(() => deps.api.close(write.token, repository, pull.number))
 				.then(() => true, () => false);
 			audit(
