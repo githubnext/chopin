@@ -197,10 +197,12 @@ Replace the following:
 
 With snapshot images on, also add `--capability image:IMAGE_VERSION`, where `IMAGE_VERSION` is a version that's new for each image you build. Chopin builds each repository's base per pool image. See [Set up bases](pool-image-bases.md#set-up-bases).
 
-On a Linux pool image with the image helper and the snapshot engine, also give `chopin init` where they are and how large a base image is:
+On a Linux pool image with the image helper and the snapshot engine, also give `chopin init` where they are and how large a base image is. For a Planner whose files the snapshot engine saves, and for repository bases built on the machine, add these options to the command above:
 
 ```sh
 CHOPIN_URL=https://CHOPIN_HOST chopin init --agent atomic \
+  --planner-command PLANNER_COMMAND \
+  --planner-install 'npm install -g PLANNER_PACKAGE' \
   --capability image:IMAGE_VERSION \
   --snapshot-root SNAPSHOT_DISK \
   --image-helper HELPER_SOCKET \
@@ -209,10 +211,13 @@ CHOPIN_URL=https://CHOPIN_HOST chopin init --agent atomic \
 
 Replace the following:
 
+- `PLANNER_COMMAND` and `PLANNER_PACKAGE`: as in the previous example.
 - `SNAPSHOT_DISK`: the absolute path of the image's snapshot disk, such as `/var/lib/chopin-snapshots`, with the snapshot engine at `SNAPSHOT_DISK/engine/bin/atomic`.
 - `HELPER_SOCKET`: the absolute path of the image helper's Unix socket, such as `/run/chopin-images.sock`.
 
-`chopin init` checks only that both paths are absolute and that the size is valid, because the disk and the socket may appear only at boot. The VM's `chopin connect` and its service run on what `init` saved, and check those folders when they start; see [The snapshot disk](#the-snapshot-disk---snapshot-root).
+Without `--planner-command`, the image's Planners don't run on the machine, so only its base builds and its pairing use these settings.
+
+`chopin init` checks only that both paths are absolute and that the size is valid, because the disk and the socket may appear only at boot. The VM's first `chopin connect` checks the helper's socket before it pairs. When the service it installs starts, it checks the socket, and also the snapshot disk and engine if it runs Planners or builds bases. See [The snapshot disk](#the-snapshot-disk---snapshot-root).
 
 Every option `chopin init` takes is in [Commands and environment](#commands-and-environment).
 
