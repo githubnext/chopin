@@ -372,7 +372,6 @@ test("init stages a pool machine's image with the settings given, and pairs noth
 				"--pool-resource-id",
 				"/subscriptions/S/resourceGroups/G/providers/Microsoft.Compute/virtualMachines/V",
 			],
-			["--image-helper", "/run/pool-image-helper.sock"],
 		]
 	) {
 		let said = await connect("nothing", [
@@ -398,6 +397,28 @@ test("init stages a pool machine's image with the settings given, and pairs noth
 	);
 	expect(sized.requests).toEqual([]);
 	expect(existsSync(join(sized.directory, "config.json"))).toBe(false);
+	// A Linux pool image's snapshot tools and image helper are settings of the image: init saves them,
+	// a size in GiB as bytes, for its boot and the service to run on.
+	let snapshots = await connect("nothing", [
+		"init",
+		"--snapshot-root",
+		"/srv/snapshots",
+		"--image-helper",
+		"/run/pool/images.sock",
+		"--snapshot-image-size",
+		"64GiB",
+		"--",
+		"agent",
+	]);
+	expect(snapshots.code, snapshots.stderr).toBe(0);
+	expect(snapshots.requests).toEqual([]);
+	expect(
+		JSON.parse(await readFile(join(snapshots.directory, "config.json"), "utf8")).connect.image,
+	).toEqual({
+		snapshotRoot: "/srv/snapshots",
+		imageHelper: "/run/pool/images.sock",
+		snapshotImageBytes: 64 * 1024 ** 3,
+	});
 });
 
 test("a connect with no agent, where config.json holds no settings to run, is refused as called wrongly", async () => {
@@ -449,6 +470,24 @@ test("words wrong on their own are refused before the state folder is made or to
 				// A Planner command with an empty word is no command.
 				["init", "--agent", "atomic", "--planner-command", "''"],
 				["connect", "--agent", "atomic", "--planner-command", "planner ''"],
+				// A pool image's snapshot settings that can't be used: a path that isn't absolute, a
+				// snapshot root with no image helper, a size with no snapshot root or in another unit.
+				["init", "--agent", "atomic", "--image-helper", "run/images.sock"],
+				["init", "--agent", "atomic", "--snapshot-root", "srv", "--image-helper", "/run/i.sock"],
+				["init", "--agent", "atomic", "--snapshot-root", "/srv/snapshots"],
+				["init", "--agent", "atomic", "--snapshot-image-size", "64GiB"],
+				[
+					"init",
+					"--agent",
+					"atomic",
+					"--snapshot-root",
+					"/srv/snapshots",
+					"--image-helper",
+					"/run/i.sock",
+					"--snapshot-image-size",
+					"64G",
+				],
+				["connect", "--agent", "atomic", "--snapshot-root", "/srv/snapshots"],
 				["status", "extra"],
 			]
 		) {
@@ -743,6 +782,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 						capabilities: ["tool:cuda"],
 						env: { TOOL_IMAGE: "1" },
 						...installFrom ? { installFrom } : {},
+						image: { imageHelper: "/run/pool/images.sock" },
 						prepared: {
 							version,
 							mxc: { version: "1.1.0", sha256: "" },
@@ -783,6 +823,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 		env: { TOOL_IMAGE: "1" },
 		capabilities: ["tool:cuda", "size:8"],
 		prepared: { version: VERSION },
+		image: { imageHelper: "/run/pool/images.sock" },
 	});
 	// Settings of its own are refused: the image is where they come from.
 	let given = await connect(
@@ -796,6 +837,26 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 	expect(given.stderr).toContain(
 		"This pool machine was prepared for its image and runs on the settings saved then, so it takes no --env or an agent command.",
 	);
+	// Its snapshot tools and image helper too: the image says where they are.
+	let helper = await connect(
+		"nothing",
+		[
+			"--capability",
+			"size:8",
+			"--image-helper",
+			"/run/other.sock",
+			"--snapshot-root",
+			"/srv/other",
+		],
+		undefined,
+		{ CHOPIN_POOL_KEY: key },
+		prepare(VERSION),
+	);
+	expect(helper.code).toBe(2);
+	expect(helper.stderr).toContain(
+		"This pool machine was prepared for its image and runs on the settings saved then, so it takes no --snapshot-root or --image-helper.",
+	);
+	expect(helper.requests).toEqual([]);
 	// Another chopin, or a folder its tools were built from that changed since: nothing starts.
 	let older = await connect(
 		"nothing",
@@ -1798,23 +1859,34 @@ test("--help or -h with any command, or chopin windows alone, shows the help and
 		expect(shown).not.toContain("size:CORES");
 		expect(shown).not.toContain("CHOPIN_POOL_KEY");
 		expect(shown).not.toContain("--pool-resource-id");
-		expect(shown).not.toContain("CHOPIN_POOL_RESOURCE_ID");
-		expect(shown).not.toContain("--image-helper");
-		expect(shown).not.toContain("CHOPIN_IMAGE_HELPER");
+		// A pool image's snapshot tools are init's to save.
+		expect(shown).toContain("\n  --image-helper SOCKET ");
+		expect(shown).toContain("\n  --snapshot-root DIRECTORY ");
+		expect(shown).toContain("\n  --snapshot-image-size SIZE ");
 		shown = "";
 		await runCli(["connect", "--help"], { host });
 		expect(shown).toContain("\nOptions:\n  --agent AGENT_ID");
 		expect(shown).toContain("--capability size:CORES");
 		expect(shown).toContain("\nOptions for pairing at boot:\n  --name MACHINE_NAME");
 		expect(shown).toContain("\n  --pool-resource-id RESOURCE_ID\n");
-		expect(shown).toContain("\n  --image-helper PATH ");
-		expect(shown).toContain("\n  CHOPIN_POOL_RESOURCE_ID ");
-		expect(shown).toContain("\n  CHOPIN_IMAGE_HELPER ");
+		expect(shown).toContain("\n  --image-helper SOCKET ");
 		expect(shown).toContain("\n  3     The VM already used its pairing token");
 		// The whole help is `chopin help`'s.
 		shown = "";
 		await runCli(["help"], { host });
 		expect(shown).toStartWith(`Usage: ${SELF} <command>`);
+		// Each setting has one name: the image's snapshot settings are init's options, not variables.
+		for (
+			let gone of [
+				"CHOPIN_POOL_RESOURCE_ID",
+				"CHOPIN_IMAGE_HELPER",
+				"CHOPIN_HOST_ATOMIC",
+				"CHOPIN_SNAPSHOT_ROOT",
+				"CHOPIN_SNAPSHOT_IMAGE_BYTES",
+			]
+		) {
+			expect(shown).not.toContain(gone);
+		}
 		expect(calls).toEqual([]);
 	} finally {
 		console.log = log;
@@ -1909,6 +1981,19 @@ test("each command's help is its usage, what it does, the sections it takes and 
 			"  --sandbox-host HOST           Repeatable. Allows sandboxed agents to reach",
 			"                                HOST, *.HOST, or HOST:PORT beyond the built-in",
 			"                                allowlist.",
+			"  --image-helper SOCKET         Absolute path of the Unix socket of a Linux",
+			"                                pool image's privileged helper. The VM pairs",
+			"                                through it when Chopin has snapshot images",
+			"                                on, and snapshots use it.",
+			"  --snapshot-root DIRECTORY     Absolute path of a Linux pool image's",
+			"                                root-owned snapshot disk, with its snapshot",
+			"                                engine at DIRECTORY/engine/bin/atomic.",
+			"                                Requires --image-helper. Without it, Planners",
+			"                                save no snapshots and no base is built here.",
+			"  --snapshot-image-size SIZE    Size of a repository base image built on this",
+			"                                machine, in bytes or GiB, such as 64GiB: at",
+			"                                least 1 GiB, in whole 4096-byte blocks.",
+			"                                Requires --snapshot-root.",
 		];
 		let agent = [
 			"  --agent AGENT_ID              Built-in agent recipe (copilot, atomic). Pass",
@@ -1943,6 +2028,10 @@ test("each command's help is its usage, what it does, the sections it takes and 
 				"Example:",
 				"  Stage a pool machine image:",
 				`    CHOPIN_URL=https://chopin.example ${SELF} init --agent atomic`,
+				"  Stage a Linux pool image whose Planners save snapshots:",
+				`    CHOPIN_URL=https://chopin.example ${SELF} init --agent atomic \\`,
+				"      --snapshot-root /var/lib/chopin-snapshots \\",
+				"      --image-helper /run/chopin-images.sock --snapshot-image-size 64GiB",
 				"",
 				ending,
 			].join("\n"),
@@ -1975,8 +2064,6 @@ test("each command's help is its usage, what it does, the sections it takes and 
 				...environment,
 				"  CHOPIN_POOL_KEY  One-time operator pairing key for non-Azure machines. Never",
 				"                   pass on the command line; mutually exclusive with --attest.",
-				"  CHOPIN_POOL_RESOURCE_ID  Azure VM resource ID when --pool-resource-id is omitted.",
-				"  CHOPIN_IMAGE_HELPER      Helper socket path when --image-helper is omitted.",
 				"",
 				"Example:",
 				"  Boot and register a prepared 8-core Azure VM:",

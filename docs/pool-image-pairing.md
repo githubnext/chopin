@@ -69,22 +69,27 @@ For Linux, UUID removal replaces name fencing. To supersede a name fence recorde
 
 When the server advertises snapshot images for Linux, `chopin connect --attest` uses the pool image's privileged helper. The connector doesn't read the Azure Instance Metadata Service (IMDS) on this path. Windows keeps its existing Azure managed-identity pairing when the server advertises snapshot images only for Linux.
 
-Before boot, stage [the pool image](chopin-cli.md#2-stage-the-image-chopin-init) and configure its privileged helper with the identity and audience for pairing. Set `CHOPIN_POOL_RESOURCE_ID` to the full Azure resource ID supplied by provisioning for this VM. Set `CHOPIN_IMAGE_HELPER` to the helper's Unix socket path. Neither has a default.
+Before boot, configure the image's privileged helper with the identity and audience for pairing, and stage [the pool image](chopin-cli.md#2-stage-the-image-chopin-init) with its socket:
 
-- To pass the resource ID and socket as flags instead, run this command on the prepared VM:
+```sh
+CHOPIN_URL=https://CHOPIN_HOST chopin init --agent atomic --image-helper SOCKET_PATH
+```
 
-  ```sh
-  chopin connect --attest AUDIENCE --capability size:8 \
-    --pool-resource-id RESOURCE_ID --image-helper SOCKET_PATH --install-service
-  ```
+At the VM's first boot, pair it with its resource ID from provisioning:
 
-  Replace the following values:
+```sh
+chopin connect --attest AUDIENCE --capability size:8 \
+  --pool-resource-id RESOURCE_ID --install-service
+```
 
-  - `AUDIENCE`: The audience configured for Azure pairing, such as `https://management.azure.com/`.
-  - `RESOURCE_ID`: The full Azure resource ID for this VM from provisioning, not its name or UUID.
-  - `SOCKET_PATH`: The local Unix socket path from the pool image's helper configuration.
+Replace the following values:
 
-A flag takes precedence over its matching environment variable. If the helper isn't configured or the socket isn't reachable, the connector stops instead of reading IMDS. After a successful run, check `chopin status` for the connection and installed service.
+- `CHOPIN_HOST`: Your Chopin server's host.
+- `SOCKET_PATH`: The absolute path of the Unix socket from the pool image's helper configuration.
+- `AUDIENCE`: The audience configured for Azure pairing, such as `https://management.azure.com/`.
+- `RESOURCE_ID`: The full Azure resource ID for this VM from provisioning, not its name or UUID.
+
+If the image wasn't staged with `--image-helper` or the socket isn't reachable, the connector stops instead of reading IMDS. After a successful run, check `chopin status` for the connection and installed service.
 
 The connector waits up to 57 seconds for each helper answer, or less when the challenge expires sooner. Keep each helper request within that, and give the helper's service a longer start limit, such as a `TimeoutStartSec` of 60 seconds, so that the connector reports a stuck helper itself. If the helper doesn't answer in time, or ends the connection without answering (for example, because systemd stopped its service), `chopin connect` exits with code 1. When it finds the socket unit that listens on the helper's path, it names the helper's log, such as `journalctl -u NAME.socket -u 'NAME@*.service'` for a socket that starts one service per connection. When it doesn't, it gives the `systemctl list-sockets` command that finds the unit.
 
@@ -123,16 +128,25 @@ Register the key before the connector takes work. There is no re-enrollment afte
 
 ## Prepare a pool image for repository base builds
 
-To let a prepared Linux pool machine build repository bases, give it one `image:` capability label. Use the VM image version as the label value, such as `image:2026.1205.1345`. Supply these settings to the connector service:
+To let a prepared Linux pool machine build repository bases, stage its image with one `image:` capability label and its snapshot settings. Use the VM image version as the label value, such as `image:2026.1205.1345`. Run the following command during the image build:
 
-| Setting                       | Value                                                                                                                                                              |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `CHOPIN_HOST_ATOMIC`          | The absolute path to the installed snapshot engine launcher. The launcher must be a root-owned executable file.                                                    |
-| `CHOPIN_HOST_ATOMIC_MODULES`  | The absolute path to the dedicated, root-owned `node_modules` directory for that same release.                                                                     |
-| `CHOPIN_HOST_ATOMIC_PACKAGE`  | The `@bastani/atomic` package directory inside `CHOPIN_HOST_ATOMIC_MODULES`.                                                                                       |
-| `CHOPIN_SNAPSHOT_ROOT`        | The absolute path to the root-owned snapshot directory, with `images`, `exports`, and `staging` folders. The connector service must be able to write to `staging`. |
-| `CHOPIN_SNAPSHOT_IMAGE_BYTES` | The size of the base image in bytes, at least 1 GiB and a multiple of 4096 bytes.                                                                                  |
-| `CHOPIN_IMAGE_HELPER`         | The local Unix socket for the image helper, if you don't pass `--image-helper`.                                                                                    |
+```sh
+CHOPIN_URL=https://CHOPIN_HOST chopin init --agent atomic \
+  --capability image:IMAGE_VERSION \
+  --snapshot-root SNAPSHOT_DISK \
+  --image-helper HELPER_SOCKET \
+  --snapshot-image-size 64GiB
+```
+
+Replace `CHOPIN_HOST` with your Chopin server's host, `IMAGE_VERSION` with the image's version, and `SNAPSHOT_DISK` and `HELPER_SOCKET` as the following table describes. `chopin init` takes these options:
+
+| Option                          | Value                                                                                                                                                                                                                                                                                                                             |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--snapshot-root SNAPSHOT_DISK` | The absolute path to the root-owned snapshot directory, with `images`, `exports`, and `staging` folders. The connector's user must be able to write to `staging`. Install the snapshot engine's launcher at `SNAPSHOT_DISK/engine/bin/atomic` and that release's packages in `SNAPSHOT_DISK/engine/node_modules`, all root-owned. |
+| `--image-helper HELPER_SOCKET`  | The absolute path to the image helper's Unix socket.                                                                                                                                                                                                                                                                              |
+| `--snapshot-image-size SIZE`    | The size of the base image, in bytes or GiB, such as `64GiB`: at least 1 GiB and a multiple of 4096 bytes.                                                                                                                                                                                                                        |
+
+`chopin init` saves them with the image's other settings, and the VM's `chopin connect` and its service run on them. See [The snapshot disk](chopin-cli.md#the-snapshot-disk---snapshot-root) for the ownership rules the connector checks at start.
 
 Confirm that `GET /api/connector/version` returns `baseBuilds: true` and `snapshotImages: true`. Without both set, the connector doesn't ask for a base build. Windows machines don't take builder leases.
 

@@ -147,7 +147,7 @@ test("guest VMs are on only when the image sets them, within the machine's budge
 		[
 			"no helper",
 			{ value: "4:8192", helper: undefined },
-			"Guest VMs: off (no image helper: set CHOPIN_IMAGE_HELPER).",
+			"Guest VMs: off (no image helper: make the image again with chopin init --image-helper SOCKET).",
 		],
 		[
 			"more CPUs than the machine",
@@ -463,7 +463,7 @@ test("a record that can't be read, or no helper to stop what it names, keeps bas
 		expect(decided.buildsOnHost).toBe(true);
 		expect(decided.ready()).toBe(false);
 		expect(started.errors).toEqual([
-			"Guest VMs: 1 guest machine an earlier start left isn't confirmed down (1 with a record that can't be read), so this machine builds no repository bases until an image helper (CHOPIN_IMAGE_HELPER) can stop them.",
+			"Guest VMs: 1 guest machine an earlier start left isn't confirmed down (1 with a record that can't be read), so this machine builds no repository bases until an image helper (chopin init --image-helper) can stop them.",
 		]);
 	} finally {
 		rmSync(directory, { recursive: true, force: true });

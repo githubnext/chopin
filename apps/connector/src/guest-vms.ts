@@ -148,7 +148,7 @@ function guestRecovery(options: {
 				`Guest VMs: ${words}, so this machine builds no repository bases until ${
 					helper
 						? "the image helper confirms them down. It tries again every minute"
-						: "an image helper (CHOPIN_IMAGE_HELPER) can stop them"
+						: "an image helper (chopin init --image-helper) can stop them"
 				}.`,
 			);
 		} else log.say("Guest VMs: every guest machine an earlier start left is confirmed down.");
@@ -312,7 +312,9 @@ export async function poolGuests(options: {
 		return refused((error as Error).message);
 	}
 	if (!size) return off(`${GUEST_VMS} isn't set`);
-	if (!helper) return off("no image helper: set CHOPIN_IMAGE_HELPER");
+	if (!helper) {
+		return off("no image helper: make the image again with chopin init --image-helper SOCKET");
+	}
 	if (size.cpus > options.size) {
 		return refused(
 			`${GUEST_VMS} asks for ${size.cpus} CPUs, more than this machine's ${options.size} (size:${options.size}).`,

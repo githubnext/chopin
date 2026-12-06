@@ -169,7 +169,15 @@ async function poolImage(options: {
 		socketPath,
 		pairChallenge: () => pairChallenge,
 		stored: () => readFile(join(home, "machine.json"), "utf8"),
-		async connect(flags: string[] = [], env: Record<string, string> = {}) {
+		/**
+		 * `chopin connect` at the VM's first boot, through the image helper at `helper` with this VM's
+		 * resource ID, unless either is `""`.
+		 */
+		async connect(
+			flags: string[] = [],
+			env: Record<string, string> = {},
+			{ helper = socketPath, resourceId = RESOURCE_ID } = {},
+		) {
 			let child = Bun.spawn([
 				process.execPath,
 				"--no-env-file",
@@ -179,6 +187,8 @@ async function poolImage(options: {
 				"https://management.azure.com/",
 				"--capability",
 				"size:8",
+				...helper ? ["--image-helper", helper] : [],
+				...resourceId ? ["--pool-resource-id", resourceId] : [],
 				...flags,
 				"--",
 				process.execPath,
@@ -188,9 +198,7 @@ async function poolImage(options: {
 					...process.env,
 					CHOPIN_URL: url,
 					CHOPIN_HOME: home,
-					CHOPIN_IMAGE_HELPER: socketPath,
 					CHOPIN_POOL_KEY: "",
-					CHOPIN_POOL_RESOURCE_ID: RESOURCE_ID,
 					...env,
 				},
 				stdout: "pipe",
@@ -320,15 +328,7 @@ test.skipIf(process.platform !== "linux")(
 	"snapshot pairing registers the helper key before opening a connection",
 	async () => {
 		let image = await poolImage();
-		let result = await image.connect([
-			"--pool-resource-id",
-			RESOURCE_ID,
-			"--image-helper",
-			image.socketPath,
-		], {
-			CHOPIN_POOL_RESOURCE_ID: "wrong-environment-resource",
-			CHOPIN_IMAGE_HELPER: `${image.socketPath}.missing`,
-		});
+		let result = await image.connect();
 		expect(result.code, result.stderr).toBe(0);
 		expect(image.calls.map(call => call.path)).toEqual([
 			VERSION_PATH,
@@ -379,15 +379,15 @@ test.skipIf(process.platform !== "linux")(
 
 test.skipIf(process.platform !== "linux").each(
 	[
-		["", "Set --image-helper PATH or CHOPIN_IMAGE_HELPER", [VERSION_PATH]],
+		["", "Make the image again with chopin init --image-helper SOCKET", [VERSION_PATH]],
 		["missing", "Can't reach the pool image helper", [VERSION_PATH, CHALLENGE_PATH]],
 	] as const,
 )(
 	"advertised snapshot pairing fails closed without a usable helper (%s)",
 	async (setting, message, paths) => {
 		let image = await poolImage();
-		let result = await image.connect([], {
-			CHOPIN_IMAGE_HELPER: setting ? `${image.socketPath}.missing` : "",
+		let result = await image.connect([], {}, {
+			helper: setting ? `${image.socketPath}.missing` : "",
 		});
 		expect(result.code).toBe(1);
 		expect(result.stderr).toContain(message);
@@ -414,11 +414,9 @@ test.skipIf(process.platform !== "linux")(
 	"the connector does not pair when the provisioned resource ID is missing",
 	async () => {
 		let image = await poolImage();
-		let result = await image.connect([], { CHOPIN_POOL_RESOURCE_ID: "" });
+		let result = await image.connect([], {}, { resourceId: "" });
 		expect(result.code).toBe(1);
-		expect(result.stderr).toContain(
-			"Set --pool-resource-id RESOURCE_ID or CHOPIN_POOL_RESOURCE_ID",
-		);
+		expect(result.stderr).toContain("Pass --pool-resource-id RESOURCE_ID from VM provisioning.");
 		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH]);
 		expect(image.helperRequests).toEqual([]);
 	},
@@ -907,7 +905,7 @@ test.skipIf(process.platform !== "linux")(
 		]);
 		expect(await image.stored()).not.toContain("helperKeyPending");
 		image.calls.length = 0;
-		expect((await image.connect([], { CHOPIN_IMAGE_HELPER: "" })).code).toBe(0);
+		expect((await image.connect([], {}, { helper: "" })).code).toBe(0);
 		expect(image.calls.map(call => call.path)).toEqual([
 			"/api/connector/machine-store",
 			CONNECTION_PATH,

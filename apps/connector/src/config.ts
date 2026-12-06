@@ -55,6 +55,25 @@ export type ConnectSettings = {
 	 * when what is staged differs from what was recorded.
 	 */
 	prepared?: PreparedPool;
+	/** Where a Linux pool image keeps its snapshot tools and its image helper, as `init` was told. */
+	image?: PoolImage;
+};
+
+/**
+ * A Linux pool image's snapshot tools, which only `chopin init` takes: the boot's `connect` and the
+ * service run on what it saved, and each checks at start that only root could have placed them
+ * (see `hostSnapshotPaths`).
+ */
+export type PoolImage = {
+	/**
+	 * `--snapshot-root`: the image's snapshot disk, by absolute path. Its engine is
+	 * `engine/bin/atomic` under it, with that release's packages in `engine/node_modules`.
+	 */
+	snapshotRoot?: string;
+	/** `--image-helper`: the Unix socket of the image's privileged helper, by absolute path. */
+	imageHelper?: string;
+	/** `--snapshot-image-size`: how large a repository base image built on the host is, in bytes. */
+	snapshotImageBytes?: number;
 };
 
 /** What `init` staged: by which chopin, the MXC program, and the folder the installs read. */

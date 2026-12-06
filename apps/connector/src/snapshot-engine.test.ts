@@ -56,11 +56,11 @@ function machine(
 ): PathFacts {
 	let files: Record<string, { kind: "file" | "folder" | "socket"; uid: number; mode: number }> = {
 		"/": { kind: "folder", uid: 0, mode: 0o755 },
-		"/opt": { kind: "folder", uid: 0, mode: 0o755 },
-		"/opt/pool": { kind: "folder", uid: 0, mode: 0o755 },
-		"/opt/pool/atomic": { kind: "file", uid: 0, mode: 0o755 },
 		"/srv": { kind: "folder", uid: 0, mode: 0o755 },
 		"/srv/snapshots": { kind: "folder", uid: 0, mode: 0o755 },
+		"/srv/snapshots/engine": { kind: "folder", uid: 0, mode: 0o755 },
+		"/srv/snapshots/engine/bin": { kind: "folder", uid: 0, mode: 0o755 },
+		"/srv/snapshots/engine/bin/atomic": { kind: "file", uid: 0, mode: 0o755 },
 		"/srv/snapshots/staging": { kind: "folder", uid: 1000, mode: 0o700 },
 		"/run": { kind: "folder", uid: 0, mode: 0o755 },
 		"/run/pool": { kind: "folder", uid: 0, mode: 0o750 },
@@ -86,8 +86,10 @@ function machine(
 	};
 }
 
-const POOL_ENV = { CHOPIN_HOST_ATOMIC: "/opt/pool/atomic", CHOPIN_SNAPSHOT_ROOT: "/srv/snapshots" };
 const HELPER = "/run/pool/images.sock";
+/** What `chopin init --snapshot-root /srv/snapshots --image-helper /run/pool/images.sock` saves. */
+const IMAGE = { snapshotRoot: "/srv/snapshots", imageHelper: HELPER };
+const ENGINE = "/srv/snapshots/engine/bin/atomic";
 
 test.skipIf(process.platform !== "linux")(
 	"the connector uses the pool's snapshot tools only where nobody but root could have placed them",
@@ -95,23 +97,33 @@ test.skipIf(process.platform !== "linux")(
 		// XFS, Btrfs and tmpfs count as ext4 does.
 		expect(
 			hostSnapshotPaths(
-				POOL_ENV,
-				HELPER,
-				machine({}, {}, { "/srv/snapshots": 0x58465342, "/run": 0x01021994, "/opt": 0x9123683e }),
+				IMAGE,
+				machine({}, {}, {
+					"/srv/snapshots": 0x58465342,
+					"/run": 0x01021994,
+					"/srv/snapshots/engine": 0x9123683e,
+				}),
 			),
 		).toBeDefined();
-		expect(hostSnapshotPaths(POOL_ENV, HELPER, machine())).toMatchObject({
-			engine: "/opt/pool/atomic",
+		expect(hostSnapshotPaths(IMAGE, machine())).toMatchObject({
+			engine: ENGINE,
 			helper: HELPER,
 			staging: "/srv/snapshots/staging",
 		});
 		let refused: Array<[string, PathFacts]> = [
-			["an engine others can change", machine({ "/opt/pool/atomic": { mode: 0o775 } })],
-			["an engine the pool user owns", machine({ "/opt/pool/atomic": { uid: 1000 } })],
-			["an engine nobody may run", machine({ "/opt/pool/atomic": { mode: 0o644 } })],
-			["an engine reached through a link", machine({}, { "/opt/pool/atomic": "/tmp/atomic" })],
-			["an engine in a folder the pool user owns", machine({ "/opt/pool": { uid: 1000 } })],
-			["an engine under a folder others can change", machine({ "/opt": { mode: 0o777 } })],
+			["no engine under the snapshot root", machine({ [ENGINE]: { kind: "folder" } })],
+			["an engine others can change", machine({ [ENGINE]: { mode: 0o775 } })],
+			["an engine the pool user owns", machine({ [ENGINE]: { uid: 1000 } })],
+			["an engine nobody may run", machine({ [ENGINE]: { mode: 0o644 } })],
+			["an engine reached through a link", machine({}, { [ENGINE]: "/tmp/atomic" })],
+			[
+				"an engine in a folder the pool user owns",
+				machine({ "/srv/snapshots/engine/bin": { uid: 1000 } }),
+			],
+			[
+				"an engine under a folder others can change",
+				machine({ "/srv/snapshots/engine": { mode: 0o777 } }),
+			],
 			["a snapshot disk the pool user owns", machine({ "/srv/snapshots": { uid: 1000 } })],
 			["a snapshot disk under a folder others can change", machine({ "/srv": { mode: 0o1777 } })],
 			["a helper that is no socket", machine({ [HELPER]: { kind: "file" } })],
@@ -125,16 +137,31 @@ test.skipIf(process.platform !== "linux")(
 			["staging that is no folder", machine({ "/srv/snapshots/staging": { kind: "file" } })],
 			["staging reached through a link", machine({}, { "/srv/snapshots/staging": "/tmp/staging" })],
 			// Owners and modes mean what they say only on a local filesystem with POSIX permissions.
-			["an engine on NFS", machine({}, {}, { "/opt/pool/atomic": 0x6969 })],
-			["an engine under a FUSE folder", machine({}, {}, { "/opt": 0x65735546 })],
+			["an engine on NFS", machine({}, {}, { [ENGINE]: 0x6969 })],
+			["an engine under a FUSE folder", machine({}, {}, { "/srv/snapshots/engine": 0x65735546 })],
 			["a helper socket in an overlay folder", machine({}, {}, { "/run/pool": 0x794c7630 })],
 			["staging on SMB", machine({}, {}, { "/srv/snapshots/staging": 0xfe534d42 })],
 			["a snapshot disk on CIFS", machine({}, {}, { "/srv/snapshots": 0xff534d42 })],
 		];
 		for (let [layout, facts] of refused) {
-			expect(() => hostSnapshotPaths(POOL_ENV, HELPER, facts), layout).toThrow(
-				"The pool snapshot tools aren't set up",
+			expect(() => hostSnapshotPaths(IMAGE, facts), layout).toThrow(
+				"The pool snapshot tools aren't usable",
 			);
 		}
+		// Settings a hand edited: a root with no helper, or paths that aren't absolute.
+		for (
+			let image of [
+				{ snapshotRoot: "/srv/snapshots" },
+				{ snapshotRoot: "srv/snapshots", imageHelper: HELPER },
+				{ snapshotRoot: "/srv/snapshots", imageHelper: "pool/images.sock" },
+			]
+		) {
+			expect(() => hostSnapshotPaths(image, machine()), JSON.stringify(image)).toThrow(
+				"Make the image again with chopin init --snapshot-root DIRECTORY --image-helper SOCKET.",
+			);
+		}
+		// An image with no snapshot root has no snapshot tools, whatever else it was given.
+		expect(hostSnapshotPaths(undefined, machine())).toBeUndefined();
+		expect(hostSnapshotPaths({ imageHelper: HELPER }, machine())).toBeUndefined();
 	},
 );

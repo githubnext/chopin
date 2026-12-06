@@ -2,10 +2,12 @@ import { expect, setSystemTime, test } from "bun:test";
 import {
 	baseCheckpoint,
 	baseEngineArgs,
+	imageSizeBytes,
 	jobOf,
 	poolBaseBuilder,
 	refuseBaseBuild,
 } from "./base-builder";
+import type { PoolImage } from "./config";
 import { createOutput } from "./output";
 import type { Sandbox } from "./sandbox";
 
@@ -314,7 +316,7 @@ test.skipIf(process.platform !== "linux")(
 	() => {
 		let built = (
 			capabilities: string[],
-			env: Record<string, string> = {},
+			image: PoolImage = {},
 			engine = "mxc",
 		) => {
 			let text = "";
@@ -322,12 +324,12 @@ test.skipIf(process.platform !== "linux")(
 			let builder = poolBaseBuilder({
 				url: "http://127.0.0.1:1",
 				machine: "machine-credential",
-				env: {
-					CHOPIN_HOST_ATOMIC: "/usr/local/bin/atomic",
-					CHOPIN_SNAPSHOT_IMAGE_BYTES: String(4 * 1024 ** 3),
-					...env,
+				image: {
+					snapshotRoot: "/srv/snapshots",
+					imageHelper: "/run/pool/images.sock",
+					snapshotImageBytes: 4 * 1024 ** 3,
+					...image,
 				},
-				helper: undefined,
 				capabilities,
 				sandbox: { report: { engine } } as unknown as Sandbox,
 				output: createOutput(stream, stream, {}),
@@ -338,43 +340,69 @@ test.skipIf(process.platform !== "linux")(
 		for (let capabilities of [[], ["os:linux"], ["image:1", "image:2"], ["image:"]]) {
 			expect(built(capabilities), capabilities.join(",")).toEqual({ builder: undefined, text: "" });
 		}
-		// No host tools, or a sandbox other than MXC: none either.
-		expect(built(["image:1"], { CHOPIN_HOST_ATOMIC: "" })).toEqual({
+		// No snapshot root (init took no --snapshot-root), or a sandbox other than MXC: none either.
+		expect(built(["image:1"], { snapshotRoot: undefined })).toEqual({
 			builder: undefined,
 			text: "",
 		});
 		expect(built(["image:1"], {}, "bubblewrap")).toEqual({ builder: undefined, text: "" });
-		// An image size it can't use: none, and the machine's log says how to set it. Only whole decimal digits
-		// count, so a sign, a space, hex or a fraction, which Number() would take, is refused too.
+		// No image size, or a saved one the engine can't use: none, and the machine's log says how to set it.
 		for (
-			let size of [
-				"",
-				"1024",
-				String(1024 ** 3 - 4096),
-				String(1024 ** 3 + 1),
-				"4GiB",
-				String(2 ** 60),
-				` ${4 * 1024 ** 3}`,
-				`${4 * 1024 ** 3} `,
-				`+${4 * 1024 ** 3}`,
-				"0x100000000",
-				`${4 * 1024 ** 3}.0`,
-			]
+			let size of [undefined, 1024, 1024 ** 3 - 4096, 1024 ** 3 + 1, 2 ** 60, 1024 ** 3 + 0.5]
 		) {
-			let { builder, text } = built(["image:1"], { CHOPIN_SNAPSHOT_IMAGE_BYTES: size });
-			expect(builder, size).toBeUndefined();
-			expect(text, size).toContain("CHOPIN_SNAPSHOT_IMAGE_BYTES");
+			let { builder, text } = built(["image:1"], { snapshotImageBytes: size });
+			expect(builder, String(size)).toBeUndefined();
+			expect(text, String(size)).toContain("chopin init --snapshot-image-size SIZE");
 		}
 		// A size it can use, 1 GiB itself among them, gets past that check: what stops these is the host tools, which
 		// aren't set up here.
-		for (let size of [String(1024 ** 3), String(4 * 1024 ** 3), String(1024 ** 3 + 4096)]) {
-			let { builder, text } = built(["image:1"], { CHOPIN_SNAPSHOT_IMAGE_BYTES: size });
-			expect(builder, size).toBeUndefined();
-			expect(text, size).not.toContain("CHOPIN_SNAPSHOT_IMAGE_BYTES");
-			expect(text, size).toContain("The pool snapshot tools aren't set up.");
+		for (let size of [1024 ** 3, 4 * 1024 ** 3, 1024 ** 3 + 4096]) {
+			let { builder, text } = built(["image:1"], { snapshotImageBytes: size });
+			expect(builder, String(size)).toBeUndefined();
+			expect(text, String(size)).not.toContain("--snapshot-image-size");
+			expect(text, String(size)).toContain("The pool snapshot tools aren't usable");
 		}
 	},
 );
+
+test("init's --snapshot-image-size is whole bytes or whole GiB, in whole 4 KiB blocks, at least 1 GiB", () => {
+	for (
+		let [size, bytes] of [
+			["1073741824", 1024 ** 3],
+			["1GiB", 1024 ** 3],
+			["64GiB", 64 * 1024 ** 3],
+			["1073745920", 1024 ** 3 + 4096],
+		] as const
+	) {
+		expect(imageSizeBytes(size), size).toBe(bytes);
+	}
+	// Only whole decimal digits count, so a sign, a space, hex or a fraction, which Number() would
+	// take, is refused, as are other units and a size the engine can't use.
+	for (
+		let size of [
+			"",
+			"1024",
+			String(1024 ** 3 - 4096),
+			String(1024 ** 3 + 1),
+			"0GiB",
+			"01073741824",
+			String(2 ** 60),
+			"9999999999999999GiB",
+			" 64GiB",
+			"64GiB ",
+			"64 GiB",
+			"+4294967296",
+			"0x100000000",
+			"4294967296.0",
+			"1.5GiB",
+			"64gib",
+			"64G",
+			"64GB",
+		]
+	) {
+		expect(imageSizeBytes(size), size).toBeUndefined();
+	}
+});
 
 test.skipIf(process.platform !== "linux")(
 	"a pool machine with guest machines builds in them whatever its sandbox, with no host image size or blueprint",
@@ -386,8 +414,7 @@ test.skipIf(process.platform !== "linux")(
 			machine: "machine-credential",
 			// No image size and no blueprint runner on the host: a guest has its prepared disk's size and
 			// the tools disk's Atomic. The host tools are still checked, and these aren't set up.
-			env: { CHOPIN_HOST_ATOMIC: "/usr/local/bin/atomic" },
-			helper: undefined,
+			image: { snapshotRoot: "/srv/snapshots", imageHelper: "/run/pool/images.sock" },
 			capabilities: ["image:1"],
 			sandbox: { report: { engine: "bubblewrap" } } as unknown as Sandbox,
 			output: createOutput(stream, stream, {}),
@@ -398,8 +425,8 @@ test.skipIf(process.platform !== "linux")(
 			},
 		});
 		expect(builder).toBeUndefined();
-		expect(text).toContain("The pool snapshot tools aren't set up.");
-		expect(text).not.toContain("CHOPIN_SNAPSHOT_IMAGE_BYTES");
+		expect(text).toContain("The pool snapshot tools aren't usable");
+		expect(text).not.toContain("--snapshot-image-size");
 		expect(text).not.toContain("blueprint runner");
 	},
 );

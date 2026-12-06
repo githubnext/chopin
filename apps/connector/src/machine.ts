@@ -1178,7 +1178,7 @@ async function pairOnce(
 		let path = imageHelperPath(image.helperPath);
 		if (!image.resourceId) {
 			throw new Error(
-				"Snapshot pairing requires this VM's Azure resource ID. Set --pool-resource-id RESOURCE_ID or CHOPIN_POOL_RESOURCE_ID from VM provisioning.",
+				"Snapshot pairing requires this VM's Azure resource ID. Pass --pool-resource-id RESOURCE_ID from VM provisioning.",
 			);
 		}
 		token = await pairPoolImage(options.url, path, image.resourceId, options.signal);
