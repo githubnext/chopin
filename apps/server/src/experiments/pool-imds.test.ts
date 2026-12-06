@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { azureSubscription, azureVm, imdsFixture } from "./pool-imds.test-fixtures";
+import { azureSubscription, azureVm, imdsFixture, imdsKeys } from "./pool-imds.test-fixtures";
 import { verifyImdsDocument } from "./pool-imds";
 
 const openssl = Bun.which("openssl")!;
@@ -154,6 +154,8 @@ test("refuses a document whose signed content was changed, or whose signature is
 });
 
 test("takes a signer named metadata.azure.com or a name under it, and no other name", async () => {
+	// One set of keys for every name: each chain differs only in its leaf's name.
+	let keys = imdsKeys();
 	for (
 		let [dns, taken] of [
 			["metadata.azure.com", true],
@@ -166,7 +168,7 @@ test("takes a signer named metadata.azure.com or a name under it, and no other n
 			["xmetadata.azure.com", false],
 		] as const
 	) {
-		let fixture = imdsFixture(dns);
+		let fixture = imdsFixture(dns, false, false, keys);
 		try {
 			let read = await verdict(
 				verifyImdsDocument(fixture.document("0123456789", new Date()), openssl, fixture.trust),
