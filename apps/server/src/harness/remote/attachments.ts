@@ -1104,6 +1104,9 @@ export class PlannerAttachments {
 				let refused = await this.#authority(request);
 				if (pending.invalidated) return pending.invalidated;
 				if (refused) return refused;
+				// A link that ended while its authority was read can't take the document: what the hold
+				// parked stays for its own client.
+				if (link.ended) return LINK_ENDED;
 			}
 			if (this.#holds.get(channelId) === held) {
 				this.#drop(held);

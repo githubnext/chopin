@@ -923,6 +923,58 @@ describe("a pool machine's Planner whose link dropped with its work kept", () =>
 		expect(p.status()).toBe("open");
 	});
 
+	it("keeps the hold and its Decision when an app of the same account disconnects while its grant is read to take the document", async () => {
+		let p = await parkedMachine();
+		let origin = p.auth.config.origin;
+		let agent = `${origin}/api/v1/agent`;
+		let ended = new Set<string>();
+		let reads = 0;
+		let held = Promise.withResolvers<void>();
+		let person = {
+			grantId: "G_app",
+			sessionId: "S_approved",
+			user: { id: "U_member", login: "member", avatarUrl: "" },
+			githubToken: MEMBER_TOKEN,
+			scopes: ["planner:attach"],
+		};
+		let standing = (grantId: string, resource: string) =>
+			grantId === "G_app" && resource === agent && !ended.has(grantId) ? person : undefined;
+		Object.assign(p.auth, {
+			oauth: {
+				resource: `${origin}/mcp`,
+				metadata: `${origin}/.well-known/oauth-protected-resource/mcp`,
+				agent: {
+					resource: agent,
+					metadata: `${origin}/.well-known/oauth-protected-resource/api/v1/agent`,
+				},
+				accept: async (token: string, resource: string) =>
+					token === "chopin_at_app" ? standing("G_app", resource) : undefined,
+				current: async (grantId: string, resource: string) => {
+					// Its checks before the document's queue read the grant four times; the fifth, in the
+					// queue before the hold is ended, waits.
+					if (++reads === 5) await held.promise;
+					return standing(grantId, resource);
+				},
+				signingOut: async () => {},
+				sweep: async () => 0,
+				serveExchange: () => {},
+			},
+		});
+		let app = await rawLink(p.server.url, "chopin_at_app", "resumable-sessions");
+		app.send({ type: "attach", version: AGENT_VERSION, document: p.channel.id });
+		await until(() => reads >= 5);
+		app.socket.close();
+		await app.closed;
+		await Bun.sleep(50);
+		held.resolve();
+		await Bun.sleep(100);
+		expect(p.server.attachments.status(p.channel.id)).toEqual({
+			state: "disconnected",
+			login: "member",
+		});
+		expect(p.status()).toBe("open");
+	});
+
 	it("ends the hold while keeping the Decision open when the same account attaches with its browser sign-in", async () => {
 		let p = await parkedMachine();
 		let browser = await rawLink(p.server.url, MEMBER_TOKEN, "resumable-sessions");
