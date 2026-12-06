@@ -19,6 +19,11 @@ export class PoolImageReplacement extends ConnectorError {
 	}
 }
 
+/** A helper's or engine's code as said in a log and to Chopin: a plain code, never its other words. */
+export function plainCode(code: unknown) {
+	return typeof code === "string" && /^[a-z][a-z0-9-]{0,63}$/.test(code) ? code : "unknown";
+}
+
 function helperError(message: string) {
 	return new ConnectorError("pool-image-helper", message);
 }
@@ -150,7 +155,9 @@ export async function askImageHelper(
 			);
 		}
 		throw helperError(
-			"The pool image helper refused the request. Check the helper's service logs.",
+			`The pool image helper refused ${plainCode(request.op)} (${
+				plainCode(reply.code)
+			}). Check the helper's service logs.`,
 		);
 	}
 	if (reply?.ok !== true || reply.op !== request.op) throw malformed();
