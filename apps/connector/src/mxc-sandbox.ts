@@ -11,7 +11,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { SandboxReport } from "@chopin/protocol/connector";
 import { startAiRelay } from "./ai-relay";
 import { background } from "./background";
@@ -174,16 +174,41 @@ export function mxcRequest(spec: VmSpec, proxy: string, reads: readonly string[]
  * the sandbox's own root to `work`, its host folder for them, so every path a launch is told of (in
  * its environment, its command and its prompts) means the same in its sandbox.
  */
-export function inWork(command: string[], work: string): string[] {
+export function inWork(command: string[], work: string, createScratch = false): string[] {
 	return [
 		"/bin/sh",
 		"-c",
-		'ln -s "$1" "$2" || exit 125; shift 2; exec "$@"',
+		createScratch
+			? 'ln -s "$1" "$2" && mkdir -p -- "$2/.tmp" || exit 125; shift 2; exec "$@"'
+			: 'ln -s "$1" "$2" || exit 125; shift 2; exec "$@"',
 		"mxc-work",
 		work,
 		GUEST_WORK,
 		...command,
 	];
+}
+
+function snapshotShares(snapshot: NonNullable<Launch["snapshot"]>) {
+	let { exportsDirectory, slot } = snapshot;
+	let refused = () =>
+		new SandboxRefused("Not run: the pool image helper didn't prepare safe work and home folders.");
+	if (!isAbsolute(exportsDirectory) || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(slot)) throw refused();
+	let work = join(exportsDirectory, `${slot}.work`);
+	let home = join(exportsDirectory, `${slot}.home`);
+	try {
+		let directory = lstatSync(exportsDirectory);
+		let mount = lstatSync(work);
+		let homeMount = lstatSync(home);
+		if (
+			!directory.isDirectory() || directory.uid !== 0 || (directory.mode & 0o022) !== 0
+			|| realpathSync(exportsDirectory) !== resolve(exportsDirectory)
+			|| !mount.isDirectory() || !homeMount.isDirectory()
+			|| mount.dev === directory.dev || mount.dev !== homeMount.dev
+		) throw refused();
+	} catch {
+		throw refused();
+	}
+	return { work, home };
 }
 
 /** What lxc-exec says this machine can run, as far as Chopin's launches need it. */
@@ -381,23 +406,30 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 			}
 			// A Planner's folder lasts between its launches; a run's is made once it is let in, and goes
 			// at its end.
+			let snapshot = given.snapshot && snapshotShares(given.snapshot);
+			if (snapshot && given.disk) {
+				throw new SandboxRefused("Not run: a snapshot launch cannot use a second disk.");
+			}
 			if (given.disk) mkdirSync(given.disk, { recursive: true, mode: 0o700 });
-			let lasting = given.disk ? realpathSync(given.disk) : undefined;
+			let lasting = snapshot?.work ?? (given.disk ? realpathSync(given.disk) : undefined);
 			let work = lasting ?? join(launches, randomBytes(8).toString("hex"));
-			// Its repositories and scratch are its own to write; there is no disk.
-			let launch: Launch = { ...given, writable: [...given.writable ?? [], work] };
+			let launch: Launch = {
+				...given,
+				writable: [...given.writable ?? [], ...snapshot ? [] : [work]],
+			};
 			delete launch.disk;
 			let spec = vmSpec(launch, {
 				base: directory,
 				image: { path, environment: {} },
 				hosts,
+				...(snapshot ? { snapshot } : {}),
 			});
 			// Its scratch is on disk in its own folder, never in the sandbox's /tmp, which is memory, and
 			// named through the sandbox's own short link to it: a socket made in TMPDIR, as Chrome makes
 			// its singleton's, has a path that can't be 108 bytes long, which one under the state
 			// directory's launches can be.
 			spec.environment.TMPDIR = join(GUEST_WORK, ".tmp");
-			spec.command = inWork(spec.command, work);
+			spec.command = inWork(spec.command, work, !!snapshot);
 			let request = mxcRequest(spec, proxy.url, [
 				...reads,
 				bridge,
@@ -405,7 +437,7 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 			]);
 			let { kind, what } = launch;
 			let run = (admission: Admission) => {
-				mkdirSync(join(work, ".tmp"), { recursive: true, mode: 0o700 });
+				if (!snapshot) mkdirSync(join(work, ".tmp"), { recursive: true, mode: 0o700 });
 				// The request names the launch's environment, its tokens among them: it is never on a
 				// command line, is the connector's alone (0600), and goes when the launch ends.
 				let file = join(launches, `${randomBytes(8).toString("hex")}.json`);
