@@ -615,7 +615,7 @@ The following table lists what the snapshot store's routes answer, and the serve
 
   - Chains that a Planner reset left behind.
   - Saves that Chopin never recorded, such as a save that its runner made before it lost its lease.
-  - Memory images (`memory/<id>/`) that no wake can resume: one a wake already resumed, one whose key Chopin erased, one Chopin issued an ID for that no save recorded, and every image but the chain head's own.
+  - Memory images (`memory/<id>/`) that no wake can resume: one a wake consumed, one whose key Chopin erased, one Chopin issued an ID for that no save recorded, and every image but the chain head's own.
   - Everything in a deleted document's prefix.
   - Bases that no Planner needs, and the folders of builds that recorded no base. See [Storage that bases take](pool-image-bases.md#storage-that-bases-take).
 
@@ -624,7 +624,7 @@ The following table lists what the snapshot store's routes answer, and the serve
   - Chopin cleans one document's prefix at a time, and only while no runner lease of the document lives and no lost runner's last save waits to be checked. A document whose Planner stays awake is cleaned once its runner goes to sleep. While Chopin cleans a document, a wake of it waits with `503 snapshot-settlement-pending`, and nothing records a save of it. One cleanup deletes at most 1,000 blobs, so that wait stays short; the rest go at the next cleanup.
   - Chopin cleans a repository's bases only while none of its builds is under way. While it cleans, no builder of the repository starts, and no new chain starts from a base.
   - In a document that still exists, Chopin deletes only the names the snapshot engine writes: chain heads (`heads/`), manifests (`manifests/`), data objects (`data/`), and the manifest and chunks of a memory image whose ID Chopin issued (`memory/mem-<32 hex>/`). Anything else stays, including any memory image Chopin never issued an ID for.
-  - The chain head's memory image stays while a wake can still resume it: its key is kept and no wake has consumed it. Because a cleanup runs only while no runner lease of the document lives, and wakes wait for it, no image is recorded, resumed or given an ID while it runs.
+  - The chain head's memory image stays while a wake can still resume it: its key is kept and no wake has consumed it. A wake consumes the image as it starts to resume it, before the resume is known to work, so an image whose resume failed is deleted too, and the next wake starts that Planner from its saved disk. Because a cleanup runs only while no runner lease of the document lives, and wakes wait for it, no image is recorded, resumed or given an ID while it runs.
   - Before its first delete, Chopin writes in PostgreSQL what it deletes, each blob with the ETag it was listed with. Until every blob on that list is gone, the document's wakes keep waiting.
   - Each blob goes only with the ETag it was listed with, so one written since stays.
   - A prefix whose listing Chopin can't fully read keeps everything. So does a document whose recorded manifest Chopin can't read, or that differs from the one it recorded, and one whose current head, or the manifest the head names, is there but too large to read whole or isn't one Chopin can read.

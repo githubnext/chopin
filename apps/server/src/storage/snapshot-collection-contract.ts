@@ -644,6 +644,11 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 					...listed({ erased: true, consumed: true }),
 					{ ...second, erased: true },
 				]);
+				// The wake that consumed the head's image still holds its lease while its runner restores it: no
+				// cleanup begins, so none deletes the image under it.
+				expect(await storage.machines.beginDocumentCollection(lease, repositoryId, channelId)).toBe(
+					"busy",
+				);
 				// A collection, once no runner holds the document, reads the version the head's image is under.
 				expect(await storage.machines.spend(lease, runner.machine.id, new Date())).toBe(true);
 				let begun = await storage.machines.beginDocumentCollection(lease, repositoryId, channelId);
