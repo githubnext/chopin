@@ -164,6 +164,7 @@ import {
 } from "./question-page";
 import { ResearchRequestStore } from "./research-requests";
 import { GitHubReferenceCache } from "./github-references";
+import { keepFocusAlive } from "./focus-keepalive";
 import { Wire } from "./wire";
 import { adoptEarlyRoom } from "./early-room";
 import { readsConnected } from "./wire-loss";
@@ -556,6 +557,13 @@ export function RoomWorkspace(
 	}: HostedWorkspaceProps,
 ) {
 	let [wire, setWire] = useState<Wire>();
+	// While this document is in view with focus, its runner stays awake; a hidden tab keeps nothing.
+	useEffect(() => {
+		if (!wire) return;
+		return keepFocusAlive(() => {
+			if (wire.connected) wire.send("session:focus");
+		});
+	}, [wire]);
 	let [sourceDestination, setSourceDestination] = useState<ChatDestination | undefined>(undefined);
 	let sourceToken = useRef(0);
 	let conversationStore = useMemo(() => new ConversationPlanStore(room), [room]);

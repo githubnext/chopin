@@ -107,9 +107,10 @@ export type Admitting = {
 
 /**
  * Frames that change nothing of the document and are over at once (who is typing, where a cursor
- * is): they wait for no other frame, and one sent while the document opens is dropped, not kept.
+ * is, that it is in view with focus): they wait for no other frame, and one sent while the document
+ * opens is dropped, not kept.
  */
-export const FLEETING = new Set(["chat:typing", "plan:awareness"]);
+export const FLEETING = new Set(["chat:typing", "plan:awareness", "session:focus"]);
 
 /**
  * The room a frame is for, once it may be handled there: nothing if the socket is closed, the cut

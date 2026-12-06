@@ -274,8 +274,11 @@ type Options = {
 	signer?: AppSigner;
 	/** Who holds each document's Planner under HARNESS=remote, which a chosen machine's backend joins. */
 	attachments?: () => PlannerAttachments | undefined;
-	/** Whether someone has a document open in Chopin now, or one of its children. */
-	documentOpen?: (documentId: string) => boolean;
+	/**
+	 * Whether someone has a document, or one of its children, in view with focus in Chopin now: a
+	 * page open but hidden or unfocused doesn't count.
+	 */
+	documentFocused?: (documentId: string) => boolean;
 	/** Says something in a document's Chat about its Planner, such as what a lost machine took with it. */
 	plannerNotice?: (documentId: string, text: string) => void;
 	/**
@@ -2273,6 +2276,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await useDocument(documentId);
 	}
 
+	/**
+	 * Someone has `documentId` in view with focus (`focused-view`): it is in use now, and an open
+	 * runner of it starts its release time again, as activity does. Nothing is leased, woken or placed
+	 * again: `mayLease("focused-view")` is false, so this never reaches `plannerAsked`.
+	 */
+	async function plannerFocused(documentId: string): Promise<void> {
+		let channel = await useDocument(documentId);
+		if (!channel) return;
+		await connections.locked("pool", async () => {
+			for (let [runner, state] of Array.from(runnerStates ?? [])) {
+				if (runnerDocument(state) === channel.id) await runnerEvent(runner, { type: "focused" });
+			}
+		});
+	}
+
 	async function plannerAsked(documentId: string, cause: LeaseCause, by?: string) {
 		if (!mayLease(cause)) return;
 		let channel = await useDocument(documentId);
@@ -2432,7 +2450,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		for (let [documentId, seen] of inUse) {
 			let attached = options.attachments?.();
 			if (
-				options.documentOpen?.(documentId) || attached?.waiting(documentId)
+				options.documentFocused?.(documentId) || attached?.waiting(documentId)
 				|| attached?.busy(documentId) || attached?.starting(documentId)
 			) {
 				inUse.set(documentId, now);
@@ -7957,6 +7975,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		mayTake,
 		plannerChanged,
 		plannerSeen,
+		plannerFocused,
 		plannerAsked,
 		forgetPlannerRequest,
 		plannerStarting,
