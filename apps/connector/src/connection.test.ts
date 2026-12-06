@@ -1615,3 +1615,110 @@ test.each(
 		expect(waits).toEqual([wait]);
 	},
 );
+
+test("a connection refused at a connection limit is tried again in this process, the waits growing to a minute", async () => {
+	let asked = 0;
+	let server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch() {
+			asked++;
+			if (asked <= 8) {
+				return Response.json({
+					error: "connection-limit",
+					message: "This machine's owner already has 32 live connections.",
+				}, { status: 409 });
+			}
+			return Response.json({ token: "connection" });
+		},
+	});
+	servers.push(server);
+	let abort = new AbortController();
+	let waits: number[] = [];
+	let { output, text } = terminal();
+	await serveWork({
+		connect: async signal => {
+			await register(
+				`http://127.0.0.1:${server.port}`,
+				"token",
+				{ label: "laptop", checkouts: [] },
+				signal,
+			);
+			// Registered: the test ends here, as Ctrl-C would.
+			abort.abort();
+			throw new DOMException("stopped", "AbortError");
+		},
+		signal: abort.signal,
+		output,
+		random: () => 0.5,
+		sleep: async ms => {
+			waits.push(ms);
+		},
+		run: async () => {},
+	});
+	expect(asked).toBe(9);
+	// Each wait doubles, with full jitter at its middle here, and none passes a minute.
+	expect(waits).toEqual([500, 1000, 2000, 4000, 8000, 16_000, 32_000, 60_000]);
+	// Chopin's reason, at every attempt.
+	expect(text().split("This machine's owner already has 32 live connections.").length - 1).toBe(8);
+	expect(text()).toContain("Connecting again in 60s.");
+});
+
+test("a run's call that connects again waits as long as Chopin's refusal said, like the connector's own loop", async () => {
+	let flaky = true;
+	let fake = chopin({
+		wait_for_work: () => ({ id: "work-1", kind: "experiment" }),
+		claim_experiment: () => ({}),
+		renew_experiment() {
+			if (!flaky) return { accepted: true };
+			flaky = false;
+			throw new Error("unavailable: Chopin is busy");
+		},
+	});
+	let abort = new AbortController();
+	let connects = 0;
+	let events: string[] = [];
+	let renewed: string[] = [];
+	await serveWork({
+		connect: async () => {
+			connects++;
+			events.push(`connect ${connects}`);
+			if (connects === 2) {
+				let said = "This pool machine already has 4 live connections.";
+				throw new ConnectorError("connection-limit", said, 429, said, 30_000);
+			}
+			return remote(fake.url, `token-${connects}`);
+		},
+		signal: abort.signal,
+		output: terminal().output,
+		random: () => 0.999,
+		// Chopin's wait ends only when the test says so; every other wait ends at once.
+		sleep: (ms, signal) => {
+			events.push(`sleep ${ms}`);
+			if (ms !== 30_000) return Promise.resolve();
+			return new Promise<void>(resolve => {
+				setTimeout(() => {
+					events.push("waited");
+					resolve();
+				}, 50);
+				signal.addEventListener("abort", () => resolve());
+			});
+		},
+		async run(api) {
+			for (let attempt = 0; attempt < 3; attempt++) {
+				renewed.push(
+					await api.call("renew_experiment", { id: "work-1" }).then(
+						() => "ok",
+						() => "failed",
+					),
+				);
+			}
+			abort.abort();
+		},
+	});
+	// The first renewal drops the connection, the second meets the refusal, and the third connects
+	// only once the wait Chopin asked for is over.
+	expect(renewed).toEqual(["failed", "failed", "ok"]);
+	expect(events.indexOf("waited")).toBeGreaterThan(events.indexOf("connect 2"));
+	expect(events.indexOf("waited")).toBeLessThan(events.indexOf("connect 3"));
+});

@@ -121,6 +121,13 @@ function lines(out: Stream, err: Stream, env: Record<string, string | undefined>
 		reconnecting(ms: number) {
 			say(s.dim(ms ? `  Reconnecting in ${Math.ceil(ms / 1000)}s.` : "  Reconnecting now."));
 		},
+		/** Chopin refused the connection for now, at a connection limit, saying why in `reason`. */
+		refusedForNow(reason: string, ms: number) {
+			say(
+				`${s.dim("…")} Chopin refused the connection for now (${shownText(reason)}).`,
+				s.dim(`  Connecting again in ${Math.ceil(ms / 1000)}s.`),
+			);
+		},
 		stillReconnecting() {
 			say(s.dim("  Still reconnecting, at most 5 minutes apart. Ctrl-C stops."));
 		},

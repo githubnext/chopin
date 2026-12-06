@@ -245,7 +245,10 @@ export class Connections {
 	#ended = new Map<string, number>();
 	/** When each live connection opened, by id. */
 	#opened = new Map<string, number>();
-	/** When each pool machine opened its connections in the last `POOL_OPEN_WINDOW_MS`, oldest first. */
+	/**
+	 * When each pool machine opened its connections in the last `POOL_OPEN_WINDOW_MS`, oldest first,
+	 * on the clock that only moves forward (`elapsed`).
+	 */
 	#poolOpens = new Map<string, number[]>();
 	#waiters = new Map<string, Set<() => void>>();
 	/** How many times each machine's polls were woken for it (`wakeMachine`). */
@@ -285,6 +288,11 @@ export class Connections {
 		key?: Uint8Array,
 		/** POOL_CONNECTIONS_MAX: how many live pool connections this process takes at once. */
 		private poolConnectionsMax = POOL_CONNECTIONS_MAX,
+		/**
+		 * A clock that only moves forward, which times a pool machine's opens: a step of the wall clock
+		 * neither lets a machine open more nor makes it wait longer.
+		 */
+		private elapsed = () => performance.now(),
 	) {
 		this.#runKey = key
 			? Buffer.from(hkdfSync("sha256", key, "", RUN_CONTEXT, 32))
@@ -407,7 +415,7 @@ export class Connections {
 		this.#connections.set(connection.id, connection);
 		this.#opened.set(connection.id, this.now());
 		if (machine.owner === POOL_OWNER) {
-			this.#poolOpens.set(machine.id, [...this.#poolOpens.get(machine.id) ?? [], this.now()]);
+			this.#poolOpens.set(machine.id, [...this.#poolOpens.get(machine.id) ?? [], this.elapsed()]);
 		}
 		// A machine that had no live connection starts what waited for it, as this one says it may.
 		this.#promote(machine.id);
@@ -432,14 +440,17 @@ export class Connections {
 				secondsUntil(Math.min(...own.map(value => value.expiresAt)), now),
 			);
 		}
-		let opens = (this.#poolOpens.get(machineId) ?? []).filter(at => at > now - POOL_OPEN_WINDOW_MS);
+		let elapsed = this.elapsed();
+		let opens = (this.#poolOpens.get(machineId) ?? []).filter(at =>
+			at > elapsed - POOL_OPEN_WINDOW_MS
+		);
 		this.#poolOpens.set(machineId, opens);
 		if (opens.length >= POOL_MACHINE_OPENS) {
 			throw new ConnectLater(
 				"connection-rate-limited",
 				`This pool machine opened ${POOL_MACHINE_OPENS} connections in the last minute. Connect again after the time in Retry-After.`,
 				429,
-				secondsUntil(opens[0]! + POOL_OPEN_WINDOW_MS, now),
+				secondsUntil(opens[0]! + POOL_OPEN_WINDOW_MS, elapsed),
 			);
 		}
 		if (live.filter(isPool).length >= this.poolConnectionsMax) {
@@ -888,8 +899,9 @@ export class Connections {
 			void ended.then(forget, forget);
 		}
 		for (let [id, at] of this.#ended) if (at <= this.now() - ENDED_MS) this.#ended.delete(id);
+		let elapsed = this.elapsed();
 		for (let [id, opens] of this.#poolOpens) {
-			if ((opens.at(-1) ?? 0) <= this.now() - POOL_OPEN_WINDOW_MS) this.#poolOpens.delete(id);
+			if ((opens.at(-1) ?? -Infinity) <= elapsed - POOL_OPEN_WINDOW_MS) this.#poolOpens.delete(id);
 		}
 	}
 	#waitForExpiry() {

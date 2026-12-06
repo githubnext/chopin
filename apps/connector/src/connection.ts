@@ -18,6 +18,8 @@ import {
 	delay,
 	FORGET_MS,
 	HEALTHY_MS,
+	LIMITED_CAP_MS,
+	LIMITED_CODES,
 	RETRY_AFTER_MOST_MS,
 	transient,
 } from "./reconnect";
@@ -233,6 +235,11 @@ export async function serveWork(options: {
 	let connectedAt: number | undefined;
 	/** Since when every failure has been a `forgotten` refusal. */
 	let forgottenSince: number | undefined;
+	/**
+	 * The wait Chopin asked for when it refused a connection at a limit, which every way of
+	 * connecting waits out first: the loop here, and a run's call that connects again by itself.
+	 */
+	let held: Promise<void> | undefined;
 	/** Whether any connection has been up, so a failure is a drop rather than a failed start. */
 	let connected = false;
 	let current: Api | undefined;
@@ -325,6 +332,7 @@ export async function serveWork(options: {
 	// fails after the time limit, so the backoff advances instead of waiting out the outage. A
 	// connection that opens after its attempt gave up is closed unused.
 	let open = async (outer?: AbortSignal) => {
+		if (held) await held;
 		let timeout = new AbortController();
 		let timer = later(
 			"give up connecting",
@@ -346,9 +354,22 @@ export async function serveWork(options: {
 			let opened = await abandoned(opening, attempt);
 			applied = Math.max(applied, request);
 			return opened;
+		} catch (error) {
+			// Chopin said when to connect again: no way of connecting tries sooner.
+			if (error instanceof ConnectorError && error.retryAfterMs !== undefined) {
+				hold(Math.min(error.retryAfterMs, RETRY_AFTER_MOST_MS));
+			}
+			throw error;
 		} finally {
 			clearTimeout(timer);
 		}
+	};
+	/** Holds every way of connecting for `ms`, as long as any hold set before it. */
+	let hold = (ms: number) => {
+		let until = sleep(ms, signal);
+		let before = held;
+		held = before ? Promise.all([before, until]).then(() => {}) : until;
+		return held;
 	};
 	// A call that fails transiently drops its connection, so a run's next report connects anew,
 	// as the token of a connection the server forgot is refused for good. A call Ctrl-C cut short
@@ -466,6 +487,9 @@ export async function serveWork(options: {
 			let wait = failures === 1 && attempt === 0 && api && answered
 				? 0
 				: backoff(attempt++, options.random);
+			// A connection limit frees up as connections end: the backoff waits no more than a minute.
+			let limited = cause instanceof ConnectorError && LIMITED_CODES.has(cause.code);
+			if (limited) wait = Math.min(wait, LIMITED_CAP_MS);
 			// Chopin said when to try again, as it does when this machine's connections or the pool's
 			// are at their limit: wait that long, up to ten minutes.
 			if (cause instanceof ConnectorError && cause.retryAfterMs !== undefined) {
@@ -475,10 +499,16 @@ export async function serveWork(options: {
 			if (forgottenSince !== undefined) {
 				wait = Math.min(wait, forgottenSince + forgetMs - now());
 			}
-			if (failures === 1) output.unreachable(failureCause(cause), connected);
-			if (failures <= ANNOUNCED) output.reconnecting(wait);
-			else if (failures === ANNOUNCED + 1) output.stillReconnecting();
-			if (wait) await sleep(wait, signal);
+			// A refusal at a connection limit says Chopin's reason at every attempt, as it may change.
+			if (limited) {
+				output.refusedForNow((cause as ConnectorError).said ?? failureCause(cause), wait);
+			} else {
+				if (failures === 1) output.unreachable(failureCause(cause), connected);
+				if (failures <= ANNOUNCED) output.reconnecting(wait);
+				else if (failures === ANNOUNCED + 1) output.stillReconnecting();
+			}
+			if (wait && limited) await hold(wait);
+			else if (wait) await sleep(wait, signal);
 		}
 	}
 	await ended();

@@ -171,7 +171,7 @@ test("a pool machine refused for its live connections is told to try again as it
 
 test("a pool machine that opens connections in a loop is slowed, and a refused open doesn't count", () => {
 	let now = 0;
-	let connections = new Connections(() => now);
+	let connections = new Connections(() => now, undefined, undefined, () => now);
 	for (let index = 0; index < POOL_MACHINE_OPENS; index++) {
 		expect(poolRefusal(connections, "pool-0"), `open ${index}`).toBeUndefined();
 		// Each one ends at once, as a connector that crashes and starts again leaves it.
@@ -206,4 +206,63 @@ test("a server's pool takes no more live connections than it is set to, and peop
 	expect(personConnect(connections, "alice-0")).toMatchObject({ owner: "alice" });
 	void connections.revoke(connections.all()[0]!.id);
 	expect(poolRefusal(connections, "pool-3")).toBeUndefined();
+});
+
+test("a step of the wall clock neither lets a pool machine open more nor makes it wait longer", () => {
+	let wall = 1_000_000;
+	let elapsed = 0;
+	let connections = new Connections(() => wall, undefined, undefined, () => elapsed);
+	for (let index = 0; index < POOL_MACHINE_OPENS; index++) {
+		expect(poolRefusal(connections, "pool-0"), `open ${index}`).toBeUndefined();
+		void connections.revoke(connections.all().at(-1)!.id);
+		elapsed += 5_000;
+	}
+	// An hour forward on the wall: still the same minute of opens.
+	wall += 3_600_000;
+	expect(poolRefusal(connections, "pool-0")).toMatchObject({
+		code: "connection-rate-limited",
+		retryAfter: 30,
+	});
+	// An hour back: the wait isn't stretched by it.
+	wall -= 7_200_000;
+	expect(poolRefusal(connections, "pool-0")).toMatchObject({ retryAfter: 30 });
+	elapsed = POOL_OPEN_WINDOW_MS;
+	expect(poolRefusal(connections, "pool-0")).toBeUndefined();
+});
+
+test("while connections aren't being expired, one whose time is up still counts toward no limit", () => {
+	let now = 0;
+	let connections = new Connections(() => now, undefined, undefined, () => now);
+	// As a server handing over to another stops expiring connections, so they stay in its list.
+	void connections.stopExpiring();
+	for (let index = 0; index < POOL_MACHINE_CONNECTIONS; index++) poolConnect(connections, "pool-0");
+	for (let index = 0; index < 32; index++) personConnect(connections, `alice-${index}`);
+	expect(poolRefusal(connections, "pool-0")).toMatchObject({ code: "connection-limit" });
+	expect(personConnect(connections, "alice-32")).toBe("connection-limit");
+	// A connection lives 90 s from its last renewal: at 90 s exactly, it no longer counts.
+	now = 90_000;
+	expect(poolRefusal(connections, "pool-0")).toBeUndefined();
+	expect(personConnect(connections, "alice-32")).toMatchObject({ owner: "alice" });
+});
+
+test("an older connector serves one repository at a time, at most 8 of a person's connections each", () => {
+	let connections = new Connections(() => 0);
+	let open = (machineId: string, repositoryId: string, protocol: number) => {
+		try {
+			return connections.open(
+				{ id: machineId, owner: "alice", login: "alice", autoRun: false, protocol },
+				machineId,
+				[{ repository: `org/${repositoryId}`, repositoryId, commit: "a".repeat(40) }],
+			).connection;
+		} catch (error) {
+			return (error as { code?: string }).code;
+		}
+	};
+	for (let index = 0; index < 8; index++) {
+		expect(open(`old-${index}`, "repo", 4), `old ${index}`).toMatchObject({ owner: "alice" });
+	}
+	expect(open("old-8", "repo", 4)).toBe("connection-limit");
+	// Another repository, and a connector of protocol 5 or later, which serves any, aren't held back.
+	expect(open("old-9", "other", 4)).toMatchObject({ owner: "alice" });
+	expect(open("new-0", "repo", 5)).toMatchObject({ owner: "alice" });
 });
