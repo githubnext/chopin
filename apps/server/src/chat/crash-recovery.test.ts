@@ -16,6 +16,8 @@ import { MemoryStorage } from "../storage/memory/adapter";
 import { testLease } from "../storage/contract-support";
 import { senderSignedIn } from "./sender-access";
 import { SteerUnsent } from "../harness/turn-errors";
+import { HandedTurn } from "../harness/remote/handed-turns";
+import { guard } from "./handover";
 
 import type { Chat as Wire } from "@chopin/protocol";
 import type { Socket } from "../wire";
@@ -1016,4 +1018,155 @@ test("a message given to the running turn that the turn's machine refused waits 
 	let next = await killed(h);
 	expect(next.chat.entries.find(entry => entry.id === given)?.unconfirmed).toBeUndefined();
 	expect(next.chat.queue.map(item => item.entry)).toContain(given);
+});
+
+test("a message going into line from the turn it was given to, killed while its row is being saved and the transcript is saved meanwhile, is never silently lost", async () => {
+	let { h, given, release } = await steeredThenKilled(["read_plan"], true);
+	let put = h.line.put;
+	let saving = Promise.withResolvers<void>();
+	let held = Promise.withResolvers<void>();
+	h.line.put = async (...args) => {
+		saving.resolve();
+		await held.promise;
+		return put(...args);
+	};
+	release();
+	await saving.promise;
+	// Another save of the transcript lands while its row is being saved; the process dies after it.
+	await h.context.persist();
+	let next = await killed(h);
+	let entry = next.chat.entries.find(value => value.id === given);
+	expect(entry?.unconfirmed === true || next.chat.queue.some(item => item.entry === given)).toBe(
+		true,
+	);
+	held.resolve();
+});
+
+test("a message going into line from the turn it was given to as the Chat closes, its row refused, is never silently lost", async () => {
+	let { h, given, release } = await steeredThenKilled(["read_plan"], true);
+	h.line.put = async () => {
+		throw new Error("storage refused the row");
+	};
+	let closing = Chat.close(h.chat);
+	release();
+	await closing;
+	await h.context.persist();
+	let next = await killed(h);
+	let entry = next.chat.entries.find(value => value.id === given);
+	expect(entry?.unconfirmed === true || next.chat.queue.some(item => item.entry === given)).toBe(
+		true,
+	);
+});
+
+/** A turn handed to this process with ana's message, and her second message given to it. */
+function handedWithAGivenMessage() {
+	let h = recorded();
+	let request: Wire.Entry = {
+		id: "message",
+		text: "draft it",
+		ts: 0,
+		author: { kind: "member", handle: "ana" },
+		to: "planner",
+	};
+	let given = {
+		id: "given",
+		text: "and add a timeline",
+		ts: 1,
+		author: { kind: "member" as const, handle: "ana" },
+		to: "planner" as const,
+		turnGiven: true as const,
+	};
+	let entries = [request, given as Wire.Entry];
+	let handed = new HandedTurn({
+		channelId: "room",
+		sessionId: "s",
+		userId: "U_ana",
+		login: "ana",
+		adoptable: true,
+		until: new Date(Date.now() + 60_000),
+		held: {
+			id: "turn",
+			after: 0,
+			withinMs: 10_000,
+			decided: [],
+			rerun: [],
+			hostIds: [],
+			own: [],
+			ownCalls: [],
+			chat: {
+				turn: { id: "turn", handle: "ana", started: 0, entryOffset: 1, responded: false },
+				messageIds: [],
+				toolEntries: [],
+				captured: [],
+				entries: [],
+				guard: guard(entries, []),
+				request: { entryId: request.id, userId: "U_ana", claimantSessionId: "session" },
+			},
+		},
+	});
+	Object.assign(h.chat, Chat.restore(structuredClone(entries), false, [], "", { handed }));
+	return { h, handed, given: given.id };
+}
+
+test("a message given to a turn handed to this process, which its client never takes back, is said to be one that may not have been read", async () => {
+	let { h, handed, given } = handedWithAGivenMessage();
+	let done = Chat.adopt(h.context);
+	handed.end("unnamed");
+	await done;
+	let saved = h.saved().find(entry => entry.id === given)!;
+	expect(saved.unconfirmed).toBe(true);
+	expect(saved).not.toHaveProperty("turnGiven");
+});
+
+test("a message given to a turn handed to this process stays marked given while that turn is held for its client, so dying again says it may not have been read", async () => {
+	let { h, given } = handedWithAGivenMessage();
+	expect(h.chat.entries.find(entry => entry.id === given)).toHaveProperty("turnGiven", true);
+	await h.context.persist();
+	let next = await killed(h);
+	expect(next.chat.entries.find(entry => entry.id === given)?.unconfirmed).toBe(true);
+});
+
+test("a message given to a turn handed to this process, which its client takes back and that turn finishes, ends with it, not said to be unread", async () => {
+	let { h, handed, given } = handedWithAGivenMessage();
+	let done = Chat.adopt(h.context);
+	expect(handed.adopt()).toBe(true);
+	await until(() => h.prompts.length === 1);
+	h.emit("session.idle");
+	await done;
+	await until(() => !h.chat.busy);
+	let saved = h.saved().find(entry => entry.id === given)!;
+	expect(saved).not.toHaveProperty("turnGiven");
+	expect(saved.unconfirmed).toBeUndefined();
+	let next = await killed(h);
+	expect(next.chat.entries.find(entry => entry.id === given)?.unconfirmed).toBeUndefined();
+});
+
+test("a message given to a turn handed to this process, which its client takes back and that turn then fails, is said to be one that may not have been read", async () => {
+	let { h, handed, given } = handedWithAGivenMessage();
+	let done = Chat.adopt(h.context);
+	expect(handed.adopt()).toBe(true);
+	await until(() => h.prompts.length === 1);
+	h.emit("session.error", { message: "503 Service Unavailable" });
+	await done;
+	await until(() => !h.chat.busy);
+	let saved = h.saved().find(entry => entry.id === given)!;
+	expect(saved.unconfirmed).toBe(true);
+	expect(saved).not.toHaveProperty("turnGiven");
+});
+
+test("a message the running turn took, which that turn then fails, is said to be one that may not have been read", async () => {
+	let { h, given, release } = await steeredThenKilled();
+	release();
+	await until(() => h.steered.length === 1);
+	h.emit("session.error", { message: "503 Service Unavailable" });
+	await until(() => !h.chat.busy);
+	let saved = h.saved().find(entry => entry.id === given)!;
+	expect(saved.unconfirmed).toBe(true);
+	expect(saved).not.toHaveProperty("turnGiven");
+	expect(h.frames).toContainEqual(
+		expect.objectContaining({
+			kind: "chat:message",
+			entry: expect.objectContaining({ id: given, unconfirmed: true }),
+		}),
+	);
 });

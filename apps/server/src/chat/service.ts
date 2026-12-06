@@ -751,6 +751,10 @@ export function adopt(
 			if (chat.adopting !== adopting) return;
 			chat.adopting = undefined;
 			chat.taking = adopting;
+			// What was given to the turn goes on with it: its end says how it ended for them.
+			chat.givenTaken = new Set(
+				chat.entries.filter(entry => (entry as MemberEntry).turnGiven).map(entry => entry.id),
+			);
 			let rebuild = half.rebuild;
 			if (rebuild) {
 				// Its reply is written again from its first frame, each write answered as it came to: the
@@ -836,6 +840,8 @@ async function endAdopting(context: Room, adopting: Adopting, why: HandedTurnEnd
 	chat.toolEntries = undefined;
 	chat.writing = undefined;
 	chat.tooling = undefined;
+	// What was given to it may not have been read: said so, saved with its end.
+	unreadGiven(context, chat.entries.filter(entry => (entry as MemberEntry).turnGiven));
 	let notice = handedEnd(why, handed.login, handed.origin);
 	let request = half.request;
 	// Its sender's own browsers hear it is theirs to retry, before the notice reaches them.
@@ -1598,9 +1604,10 @@ export function restore(
 		// Given to a turn the process that died never saw end with it: that turn may or may not have
 		// read it, so it is said to be one that may not have been read, as a steer its machine didn't
 		// confirm is (`unconfirmed`), never run again by itself, and its sender may send it again. A
-		// turn handed to this process goes on, and what it was given with it.
-		if (turnGiven && !adopting && (thread !== "" || entry.fromThread === undefined)) {
-			rest.unconfirmed = true;
+		// turn handed to this process goes on, with what it was given still marked so (`adopt`).
+		if (turnGiven && (thread !== "" || entry.fromThread === undefined)) {
+			if (adopting) (rest as MemberEntry).turnGiven = true;
+			else rest.unconfirmed = true;
 		}
 		if (turnRunning && entry.id === adoptedRequest) {
 			(rest as MemberEntry).turnRunning = turnRunning;
@@ -3273,21 +3280,26 @@ async function lineUpSaved(context: Room, entry: Wire.Entry, item: Queued): Prom
 		}
 		return;
 	}
-	// No longer given to a turn: it waits in line, saved with its place.
-	delete (entry as MemberEntry).turnGiven;
+	// Still given to the turn until its row is saved: a save meanwhile, or a refused row, keeps the
+	// mark, so a process that dies says it may not have been read rather than nothing.
 	lineUp(context, entry, item);
 	if (chat.closed) {
 		// Closing, it starts nothing more; its row keeps it for the Chat that opens it next, and the
 		// close saves the entry with its place.
-		await saveRow(context, item).catch(err =>
-			console.error("[chat] could not save a message's place in line:", err)
-		);
+		try {
+			await saveRow(context, item);
+			delete (entry as MemberEntry).turnGiven;
+		} catch (err) {
+			console.error("[chat] could not save a message's place in line:", err);
+		}
 		return;
 	}
 	joinLine(context, item);
 	announce(context.server, context.room, entry);
 	try {
 		await saveRow(context, item);
+		// No longer given to a turn: it waits in line, saved with its place.
+		delete (entry as MemberEntry).turnGiven;
 		await context.persist();
 	} catch (err) {
 		console.error("[chat] could not save a message's place in line:", err);
@@ -3312,6 +3324,19 @@ async function unconfirmed(context: Room, id: string): Promise<void> {
 
 /** How long a closing Chat waits for messages given to its last turn to go into line. */
 const CLOSE_GIVING_MS = 1_000;
+
+/**
+ * Marks messages given to a turn that ended without being known to have read them as ones that may
+ * not have been read (`unconfirmed`), shown to everyone; saved with whatever the caller saves next.
+ */
+function unreadGiven(context: Room, entries: readonly Wire.Entry[]): void {
+	for (let entry of entries) {
+		if (!(entry as MemberEntry).turnGiven) continue;
+		delete (entry as MemberEntry).turnGiven;
+		entry.unconfirmed = true;
+		announce(context.server, context.room, entry);
+	}
+}
 
 /** How long a sender whose access could not be read is held before it is asked again, at first. */
 const HOLD_FIRST_MS = 30_000;
@@ -5951,6 +5976,8 @@ async function run(
 	let drained: Said[] = [];
 	let noted = false;
 	let delivered = false;
+	// Whether it got to its end, not stopped: what it took of messages given to it, it had.
+	let reachedEnd = false;
 	// Whether its prompt was handed to the session, so it may have gone out; whether `sending`
 	// refused it; and whether `sent` has been told.
 	let streamed = false;
@@ -6358,6 +6385,8 @@ async function run(
 				}
 				: { status: "done", output: chat.jobOutput };
 		}
+		// It got to its end, not stopped: what it was given, it had.
+		reachedEnd = !turnController.signal.aborted;
 	} catch (err) {
 		// A turn whose prompt never went out read nothing the room said, nor what threads told it:
 		// the next one does.
@@ -6601,12 +6630,14 @@ async function run(
 			delete marked.turnRunning;
 			delete marked.turnWrote;
 		}
-		// What was given to it and it took ended with it: saved so with its end.
+		// What was given to it and it took ended with it, saved so with its end: as read where the turn
+		// finished, and as one that may not have been read where it didn't (it failed, was stopped or
+		// cut). Handed on, the turn goes on in the next process with them still marked given.
 		if (!handedOver) {
-			for (let id of chat.givenTaken ?? []) {
-				delete (chat.entries.find(entry => entry.id === id) as MemberEntry | undefined)?.turnGiven;
-			}
+			let taken = chat.entries.filter(entry => chat.givenTaken?.has(entry.id));
 			chat.givenTaken = undefined;
+			if (reachedEnd) { for (let entry of taken) delete (entry as MemberEntry).turnGiven; }
+			else unreadGiven(context, taken);
 		}
 		let ended = false;
 		try {
