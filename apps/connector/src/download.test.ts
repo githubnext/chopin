@@ -194,6 +194,8 @@ function sources(folder: string): string[] {
 const REQUESTS = new Set([
 	"ai-relay.ts startAiRelay",
 	"github-token.ts revokeGitHubToken",
+	"machine.ts exchangeMcpToken",
+	"machine.ts exchanges",
 	"machine.ts post",
 	"machine.ts takes",
 	"mcp.ts remote",

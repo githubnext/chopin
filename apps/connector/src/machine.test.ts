@@ -27,6 +27,13 @@ import {
 import { createOutput } from "./output";
 import { shellWord } from "./images";
 import { ConnectorError } from "./mcp";
+import { CONNECTOR_PROTOCOL } from "./version";
+import {
+	MACHINE_TOKEN_TYPE,
+	PLANNER_CREDENTIAL_TYPE,
+	RUN_CREDENTIAL_TYPE,
+	TOKEN_EXCHANGE,
+} from "@chopin/protocol/token-exchange";
 import { POOL_STORE_ANSWER } from "@chopin/protocol/machine-store.test-fixtures";
 
 const MACHINE_TOKEN = `chopin_m_${"T".repeat(43)}`;
@@ -1008,7 +1015,12 @@ test("while its agents run in sandboxes of their own here, every request for a c
 		hostname: "127.0.0.1",
 		port: 0,
 		fetch(request) {
-			seen.set(new URL(request.url).pathname, sandboxHeaders(request.headers));
+			let path = new URL(request.url).pathname;
+			// A Chopin without token exchange: its metadata, which says nothing of agents, is no ask.
+			if (path === "/.well-known/oauth-authorization-server") {
+				return new Response(null, { status: 404 });
+			}
+			seen.set(path, sandboxHeaders(request.headers));
 			return Response.json({});
 		},
 	});
@@ -1042,4 +1054,169 @@ test("while its agents run in sandboxes of their own here, every request for a c
 	expect(Object.fromEntries(seen)).toEqual({
 		"/api/connector/planner": { "chopin-connector-sandbox": "windows" },
 	});
+});
+
+/** A Chopin that says, in its metadata, whether it exchanges tokens, and records what it is asked. */
+function exchangingChopin(options: {
+	metadata: Response | (() => Response);
+	exchange?: (form: Record<string, string>) => Response;
+}) {
+	let asked: Array<
+		{ path: string; form?: Record<string, string>; headers: Record<string, string> }
+	> = [];
+	let server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			let path = new URL(request.url).pathname;
+			if (path === "/.well-known/oauth-authorization-server") {
+				asked.push({ path, headers: {} });
+				let metadata = options.metadata;
+				return typeof metadata === "function" ? metadata() : metadata.clone();
+			}
+			let headers = {
+				...sandboxHeaders(request.headers),
+				protocol: request.headers.get("chopin-connector-protocol") ?? "",
+				authorization: request.headers.get("authorization") ?? "",
+			};
+			if (path === "/oauth/token") {
+				let form = Object.fromEntries(new URLSearchParams(await request.text()));
+				asked.push({ path, form, headers });
+				return options.exchange?.(form) ?? new Response(null, { status: 404 });
+			}
+			asked.push({ path, headers });
+			return Response.json({ token: "chopin_mcp2_route", expiresAt: 1_900_000_000_000 });
+		},
+	});
+	cleanup.push(() => server.stop(true));
+	return { url: `http://127.0.0.1:${server.port}`, asked };
+}
+
+const TAKES_EXCHANGE = Response.json({
+	grant_types_supported: ["authorization_code", "refresh_token", TOKEN_EXCHANGE],
+});
+
+test("a Chopin that says it exchanges tokens gets asked for a launch's /mcp token at /oauth/token, the machine's token its actor", async () => {
+	runAgentsIn({ engine: "mxc" });
+	cleanup.push(() => runAgentsIn(undefined));
+	let { url, asked } = exchangingChopin({
+		metadata: TAKES_EXCHANGE,
+		exchange: () =>
+			Response.json({
+				access_token: "chopin_mcp2_exchanged",
+				issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+				token_type: "Bearer",
+				expires_in: 3_600,
+			}),
+	});
+	let before = Date.now();
+	let run = await machineMcpToken(url, MACHINE_TOKEN, { run: "run-credential" });
+	expect(run.token).toBe("chopin_mcp2_exchanged");
+	expect(run.expiresAt).toBeGreaterThanOrEqual(before + 3_600_000);
+	expect(run.expiresAt).toBeLessThanOrEqual(Date.now() + 3_600_000);
+	await machineMcpToken(url, MACHINE_TOKEN, { planner: "planner-credential" });
+	let exchange = {
+		grant_type: TOKEN_EXCHANGE,
+		resource: `${url}/mcp`,
+		actor_token: MACHINE_TOKEN,
+		actor_token_type: MACHINE_TOKEN_TYPE,
+	};
+	// Its metadata is read once; the machine's token goes in the form, never as a bearer.
+	expect(asked).toEqual([
+		{ path: "/.well-known/oauth-authorization-server", headers: {} },
+		{
+			path: "/oauth/token",
+			form: {
+				...exchange,
+				subject_token: "run-credential",
+				subject_token_type: RUN_CREDENTIAL_TYPE,
+			},
+			headers: {
+				"chopin-connector-sandbox": "mxc",
+				protocol: String(CONNECTOR_PROTOCOL),
+				authorization: "",
+			},
+		},
+		{
+			path: "/oauth/token",
+			form: {
+				...exchange,
+				subject_token: "planner-credential",
+				subject_token_type: PLANNER_CREDENTIAL_TYPE,
+			},
+			headers: {
+				"chopin-connector-sandbox": "mxc",
+				protocol: String(CONNECTOR_PROTOCOL),
+				authorization: "",
+			},
+		},
+	]);
+});
+
+test("a refused exchange is refused with Chopin's own code, and a Chopin that stopped exchanging is asked at its own route from then on", async () => {
+	let answers = [
+		Response.json({
+			error: "invalid_grant",
+			error_description: "Chopin has no such run on this machine now.",
+			chopin_error: "run-unknown",
+		}, { status: 400 }),
+		Response.json({ error: "unsupported_grant_type", error_description: "No" }, { status: 400 }),
+	];
+	let { url, asked } = exchangingChopin({
+		metadata: TAKES_EXCHANGE,
+		exchange: () => answers.shift()!,
+	});
+	let refused = await machineMcpToken(url, MACHINE_TOKEN, { run: "run-credential" }).then(
+		() => undefined,
+		(error: unknown) => error,
+	);
+	expect(refused).toBeInstanceOf(ConnectorError);
+	expect((refused as ConnectorError).code).toBe("run-unknown");
+	// Rolled back to a Chopin without token exchange: its own route, now and from then on.
+	expect(await machineMcpToken(url, MACHINE_TOKEN, { run: "run-credential" })).toEqual({
+		token: "chopin_mcp2_route",
+		expiresAt: 1_900_000_000_000,
+	});
+	await machineMcpToken(url, MACHINE_TOKEN, { run: "run-credential" });
+	expect(asked.map(item => item.path)).toEqual([
+		"/.well-known/oauth-authorization-server",
+		"/oauth/token",
+		"/oauth/token",
+		"/api/connector/mcp-token",
+		"/api/connector/mcp-token",
+	]);
+	expect(asked.at(-1)?.headers.authorization).toBe(`Bearer ${MACHINE_TOKEN}`);
+});
+
+test("a Chopin whose metadata names no token exchange, or that has none, gets asked at its own route", async () => {
+	for (
+		let metadata of [
+			Response.json({ grant_types_supported: ["authorization_code", "refresh_token"] }),
+			new Response(null, { status: 404 }),
+		]
+	) {
+		let { url, asked } = exchangingChopin({ metadata });
+		expect((await machineMcpToken(url, MACHINE_TOKEN, { run: "run-credential" })).token)
+			.toBe("chopin_mcp2_route");
+		expect(asked.map(item => item.path)).toEqual([
+			"/.well-known/oauth-authorization-server",
+			"/api/connector/mcp-token",
+		]);
+	}
+	// Metadata it couldn't read is read again next time; meanwhile the route is used.
+	let reads = 0;
+	let { url, asked } = exchangingChopin({
+		metadata: () => reads++ === 0 ? new Response(null, { status: 503 }) : TAKES_EXCHANGE.clone(),
+		exchange: () => Response.json({ access_token: "chopin_mcp2_exchanged", expires_in: 60 }),
+	});
+	expect((await machineMcpToken(url, MACHINE_TOKEN, { run: "run-credential" })).token)
+		.toBe("chopin_mcp2_route");
+	expect((await machineMcpToken(url, MACHINE_TOKEN, { run: "run-credential" })).token)
+		.toBe("chopin_mcp2_exchanged");
+	expect(asked.map(item => item.path)).toEqual([
+		"/.well-known/oauth-authorization-server",
+		"/api/connector/mcp-token",
+		"/.well-known/oauth-authorization-server",
+		"/oauth/token",
+	]);
 });

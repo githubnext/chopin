@@ -25,6 +25,12 @@ import {
 } from "@chopin/protocol/connector";
 import { CONNECTOR_HEADERS, ConnectorError, jsonObject, refusal, reportedHeaders } from "./mcp";
 import {
+	MACHINE_TOKEN_TYPE,
+	PLANNER_CREDENTIAL_TYPE,
+	RUN_CREDENTIAL_TYPE,
+	TOKEN_EXCHANGE,
+} from "@chopin/protocol/token-exchange";
+import {
 	AI_ACCOUNT_UNCHECKED_RUN,
 	type AiProviderGrant,
 	isAiProvider,
@@ -877,7 +883,8 @@ export async function machineGitHubToken(
 
 /**
  * A token for Chopin's own tools at `/mcp`, for one launch: minted from the launch's own
- * credential, a Planner's or a run's, and lasting no longer than it.
+ * credential, a Planner's or a run's, and lasting no longer than it. A Chopin whose metadata says it
+ * takes token exchange is asked at `/oauth/token`; any other at `/api/connector/mcp-token`.
  */
 export async function machineMcpToken(
 	url: string,
@@ -885,11 +892,103 @@ export async function machineMcpToken(
 	credential: { planner: string } | { run: string },
 	signal?: AbortSignal,
 ) {
+	if (await exchanges(url, signal)) {
+		let exchanged = await exchangeMcpToken(url, token, credential, signal);
+		if (exchanged) return exchanged;
+	}
 	let value = await post(url + "/api/connector/mcp-token", credential, token, signal);
 	if (typeof value.token !== "string" || typeof value.expiresAt !== "number") {
 		throw new Error("Missing token for Chopin's tools.");
 	}
 	return { token: value.token, expiresAt: value.expiresAt };
+}
+
+/** Whether each Chopin, by its URL, takes token exchange, as its metadata said when last read. */
+let exchanging = new Map<string, boolean>();
+
+/**
+ * Whether the Chopin at `url` takes token exchange at `/oauth/token` (RFC 8693), as its
+ * authorization server metadata says (RFC 8414). Read once; an answer that couldn't be read is
+ * read again next time, and meanwhile the connector's own route is used.
+ */
+async function exchanges(url: string, signal?: AbortSignal) {
+	let known = exchanging.get(url);
+	if (known !== undefined) return known;
+	try {
+		let response = await fetch(url + "/.well-known/oauth-authorization-server", { signal });
+		if (response.status === 404) {
+			exchanging.set(url, false);
+			return false;
+		}
+		if (!response.ok) return false;
+		let grants = (await jsonObject(response)).grant_types_supported;
+		let takes = Array.isArray(grants) && grants.includes(TOKEN_EXCHANGE);
+		exchanging.set(url, takes);
+		return takes;
+	} catch (error) {
+		if (signal?.aborted) throw error;
+		return false;
+	}
+}
+
+/** Forgets what each Chopin's metadata said of token exchange, as a restart does. */
+export function forgetExchanges() {
+	exchanging.clear();
+}
+
+/**
+ * The `/mcp` token a token exchange answers for `credential`, with this machine's token as the
+ * actor; undefined when that Chopin no longer exchanges tokens after all (as after a rollback), which
+ * it then isn't asked to again. A refusal is thrown as the connector's own route would throw it,
+ * with Chopin's own code for it.
+ */
+async function exchangeMcpToken(
+	url: string,
+	token: string,
+	credential: { planner: string } | { run: string },
+	signal?: AbortSignal,
+) {
+	let [subject, type] = "planner" in credential
+		? [credential.planner, PLANNER_CREDENTIAL_TYPE]
+		: [credential.run, RUN_CREDENTIAL_TYPE];
+	let response = await fetch(url + "/oauth/token", {
+		method: "POST",
+		headers: {
+			"content-type": "application/x-www-form-urlencoded",
+			...agentsRun,
+			...reportedHeaders(),
+			...CONNECTOR_HEADERS,
+		},
+		body: new URLSearchParams({
+			grant_type: TOKEN_EXCHANGE,
+			resource: url + "/mcp",
+			subject_token: subject,
+			subject_token_type: type,
+			actor_token: token,
+			actor_token_type: MACHINE_TOKEN_TYPE,
+		}),
+		signal,
+	});
+	let value = await jsonObject(response);
+	if (response.status === 404 || value.error === "unsupported_grant_type") {
+		exchanging.set(url, false);
+		return undefined;
+	}
+	if (!response.ok) {
+		let code = typeof value.chopin_error === "string"
+			? value.chopin_error
+			: typeof value.error === "string"
+			? value.error
+			: undefined;
+		throw chopinRefusal(response, {
+			...(code ? { error: code } : {}),
+			...(typeof value.error_description === "string" ? { message: value.error_description } : {}),
+		});
+	}
+	if (typeof value.access_token !== "string" || typeof value.expires_in !== "number") {
+		throw new Error("Missing token for Chopin's tools.");
+	}
+	return { token: value.access_token, expiresAt: Date.now() + value.expires_in * 1_000 };
 }
 
 /**

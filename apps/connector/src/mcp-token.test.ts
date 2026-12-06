@@ -7,13 +7,19 @@ import { mcpTokenFile } from "./mcp-token";
 import { busyRemoving } from "./testing/busy-files";
 import { removals } from "./testing/removals";
 
-/** A Chopin whose mcp-token route answers the nth request with `answer(n)`. */
+/**
+ * A Chopin whose mcp-token route answers the nth request with `answer(n)`, and that has no token
+ * exchange: it serves no authorization server metadata.
+ */
 function chopin(answer: (n: number) => Response) {
 	let asked = 0;
 	let server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
-		fetch: () => answer(++asked),
+		fetch: request =>
+			new URL(request.url).pathname === "/.well-known/oauth-authorization-server"
+				? new Response(null, { status: 404 })
+				: answer(++asked),
 	});
 	return {
 		url: `http://127.0.0.1:${server.port}`,
