@@ -407,6 +407,28 @@ test("a machine's newest connection is the one it opened last, and how long it h
 	expect(connections.connectedFor("machine")).toBe(15_000);
 });
 
+test("only live connections are listed: one unheard for its life leaves the list, and no machine reads as connected", () => {
+	let elapsed = 0;
+	let connections = new Connections(() => 0, undefined, undefined, () => elapsed);
+	let connection = shared(connections, 1);
+	expect(connections.all().map(value => value.id)).toEqual([connection.id]);
+	elapsed += 90_000;
+	expect(connections.all()).toEqual([]);
+	expect(connections.any()).toBe(false);
+});
+
+test("a connection is fresh until it has gone 45 seconds unheard, not at that moment, and again once it is heard from", () => {
+	let elapsed = 0;
+	let connections = new Connections(() => 0, undefined, undefined, () => elapsed);
+	let connection = shared(connections, 1);
+	elapsed += 45_000 - 1;
+	expect(connections.fresh(connection)).toBe(true);
+	elapsed += 1;
+	expect(connections.fresh(connection)).toBe(false);
+	expect(connections.touch(connection)).toBe(true);
+	expect(connections.fresh(connection)).toBe(true);
+});
+
 test("a connection lives as long as it is heard from on the clock that only moves forward, whatever steps the wall clock takes", () => {
 	let now = 10_000_000;
 	let elapsed = 0;
