@@ -2514,7 +2514,9 @@ test("an operator's probe takes no body or {}, names the protocol header it lack
 		) as Promise<Response>;
 	let protocol = { [CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOLS.max) };
 	for (let body of [undefined, "", "{}"]) {
-		expect((await probe(context, paired.machineToken, protocol, body)).status, body).toBe(200);
+		// One machine each, as a machine is probed once every 10 seconds at most.
+		let machine = await context.pairPool();
+		expect((await probe(context, machine.machineToken, protocol, body)).status, body).toBe(200);
 	}
 	let fields = await probe(context, paired.machineToken, protocol, '{"machine":"other"}');
 	expect([fields.status, await fields.json()]).toEqual([409, {
@@ -2563,7 +2565,6 @@ test("a probe whose store Chopin can't reach, or can't write to, answers snapsho
 			return azure.fetch(url, init);
 		}),
 	});
-	let paired = await context.pairPool();
 	for (
 		let [kind, reason] of [
 			[
@@ -2577,6 +2578,7 @@ test("a probe whose store Chopin can't reach, or can't write to, answers snapsho
 		] as const
 	) {
 		failure = kind;
+		let paired = await context.pairPool();
 		let logged = spyOn(console, "error").mockImplementation(() => {});
 		try {
 			let answer = await context.request(
@@ -2601,6 +2603,28 @@ test("a probe whose store Chopin can't reach, or can't write to, answers snapsho
 			logged.mockRestore();
 		}
 	}
+});
+
+test("a machine probed moments ago is told when to try again, and Azure isn't asked", async () => {
+	let azure = fakeAzure();
+	let context = await setup(undefined, { snapshotStore: fakeSnapshotStore(azure.fetch) });
+	let paired = await context.pairPool();
+	let probe = () =>
+		context.request(
+			"/api/connector/snapshot-probe",
+			{},
+			undefined,
+			paired.machineToken,
+			POOL_LINUX,
+		);
+	expect((await probe()).status).toBe(200);
+	let asked = azure.asked.length;
+	let again = await probe();
+	expect(again.status).toBe(429);
+	expect(Number(again.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+	expect(Number(again.headers.get("retry-after"))).toBeLessThanOrEqual(10);
+	expect((await again.json()).error).toBe("snapshot-probe-busy");
+	expect(azure.asked).toHaveLength(asked);
 });
 
 test("an operator's notice is posted once in each listed document that is still there, and nobody else may post one", async () => {

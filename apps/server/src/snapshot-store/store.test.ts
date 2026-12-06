@@ -4,6 +4,7 @@ import { fakeAzure as azure } from "./fake-azure.test-fixtures";
 import {
 	SNAPSHOT_SAS_MS,
 	snapshotCorrelation,
+	SnapshotProbeBusy,
 	SnapshotStore,
 	snapshotStoreConfig,
 	SnapshotStoreError,
@@ -297,6 +298,97 @@ describe("a probe", () => {
 					expect(message, `${step} ${how}`).not.toContain(secret);
 				}
 			}
+		}
+	});
+
+	test("tries to delete what it wrote even when the read back fails", async () => {
+		for (let how of ["refused", "other bytes", "unresolved"]) {
+			let deleted: string[] = [];
+			let fetch = failing("read", how);
+			let store = new SnapshotStore(config, {
+				fetch: async (url, init) => {
+					if (init?.method === "DELETE") deleted.push(new URL(url).pathname);
+					return fetch(url, init);
+				},
+			});
+			await expect(store.probe("machine-1"), how).rejects.toThrow(SnapshotStoreError);
+			expect(deleted, how).toHaveLength(1);
+			expect(deleted[0], how).toStartWith("/snapshots/_probe/machine-1/chopin-check-");
+		}
+	});
+
+	test("probes one name once every 10 seconds and four at once at most, asking Azure nothing beyond", async () => {
+		let now = Date.parse("2026-12-05T12:00:00Z");
+		let release!: () => void;
+		let gate = new Promise<void>(resolve => {
+			release = resolve;
+		});
+		let held = true;
+		let { asked, fetch } = azure();
+		let store = new SnapshotStore(config, {
+			now: () => now,
+			fetch: async (url, init) => {
+				if (held && init?.method === "PUT") await gate;
+				return fetch(url, init);
+			},
+		});
+		let running = ["a", "b", "c", "d"].map(name => store.probe(name));
+		await Bun.sleep(0);
+		let before = asked.length;
+		let busy = async (name: string) =>
+			await store.probe(name).then(() => undefined, (error: unknown) => error);
+		let fifth = await busy("e");
+		expect(fifth).toBeInstanceOf(SnapshotProbeBusy);
+		expect(await busy("a")).toBeInstanceOf(SnapshotProbeBusy);
+		expect(asked).toHaveLength(before);
+		held = false;
+		release();
+		await Promise.all(running);
+		now += 4_000;
+		let soon = await busy("a");
+		expect(soon).toBeInstanceOf(SnapshotProbeBusy);
+		expect((soon as SnapshotProbeBusy).retryAfterMs).toBe(6_000);
+		expect((await store.probe("e")).url).toEndWith("/_probe/e");
+		now += 6_000;
+		expect((await store.probe("a")).url).toEndWith("/_probe/a");
+	});
+
+	test("never follows a redirect, and asks the metadata service directly, not through a proxy", async () => {
+		let inits: Array<[string, RequestInit & { proxy?: unknown }]> = [];
+		let { fetch } = azure();
+		let store = new SnapshotStore(config, {
+			fetch: async (url, init) => {
+				inits.push([url, init ?? {}]);
+				return fetch(url, init);
+			},
+		});
+		await store.probe("machine-1");
+		expect(inits.length).toBeGreaterThanOrEqual(5);
+		for (let [url, init] of inits) {
+			expect(init.redirect, url).toBe("manual");
+			expect(init.proxy, url).toBe(url.startsWith("http://169.254.169.254/") ? false : undefined);
+		}
+		let elsewhere = "https://elsewhere.example/steal?sig=SECRET";
+		for (let step of ["token", "key", "write", "read"]) {
+			let redirecting = new SnapshotStore(config, {
+				fetch: async (url, init) => {
+					let method = init?.method ?? "GET";
+					let at = url.startsWith("http://169.254.169.254/")
+						? "token"
+						: url.includes("comp=userdelegationkey")
+						? "key"
+						: method === "PUT"
+						? "write"
+						: "read";
+					return at === step
+						? new Response(null, { status: 307, headers: { location: elsewhere } })
+						: fetch(url, init);
+				},
+			});
+			let error = await redirecting.probe("m").then(() => undefined, (error: unknown) => error);
+			expect(error, step).toBeInstanceOf(SnapshotStoreError);
+			expect((error as Error).message, step).toContain("answered with a redirect (307)");
+			expect((error as Error).message, step).not.toContain("elsewhere");
 		}
 	});
 

@@ -208,7 +208,11 @@ import { GitHubError } from "../github/client";
 import { imagePath } from "../images/format";
 import { MAX_IMAGE_REQUEST_BYTES, prepareImage } from "../mcp/image";
 import { spikeReport, spikeSubmissionSchema } from "./spikes";
-import { snapshotCorrelation, SnapshotStoreError } from "../snapshot-store/store";
+import {
+	snapshotCorrelation,
+	SnapshotProbeBusy,
+	SnapshotStoreError,
+} from "../snapshot-store/store";
 import type { SnapshotStore } from "../snapshot-store/store";
 
 export type ExperimentRuntime = ReturnType<typeof registerExperimentRoutes>;
@@ -5061,7 +5065,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * `_probe/<machine id>/`, read, create and write for 15 minutes: an operator's health check
 	 * (`atomic snapshots status --check`) proves from the machine that it reaches the store with a
 	 * prefix credential, and no document's saved files is within its reach. Chopin answers only once
-	 * it wrote and read a blob there with that credential itself (`SnapshotStore.probe`). Asked with
+	 * it wrote and read a blob there with that credential itself (`SnapshotStore.probe`), which it
+	 * does for one machine at most once every 10 seconds (`snapshot-probe-busy` otherwise). Asked with
 	 * the machine's own token, so its credential never leaves the machine, and with no fields.
 	 */
 	route("POST", "/api/connector/snapshot-probe", async request => {
@@ -5075,11 +5080,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		let grant = await snapshots.probe(machine.id, snapshotCorrelation(machine.id, "_probe"))
 			.catch((error: unknown) => {
+				if (error instanceof SnapshotProbeBusy) return error;
 				if (!(error instanceof SnapshotStoreError)) throw error;
 				console.error(`chopin: could not hand out a snapshot probe credential: ${error.message}`);
 				return undefined;
 			});
 		if (!grant) return snapshotStoreUnavailable();
+		if (grant instanceof SnapshotProbeBusy) {
+			let seconds = Math.max(1, Math.ceil(grant.retryAfterMs / 1000));
+			let busy = json({
+				error: "snapshot-probe-busy",
+				message: `Chopin is already checking the snapshot store for this machine, checked it `
+					+ `moments ago, or is checking it for others. Try again in ${seconds} s.`,
+			}, 429);
+			busy.headers.set("retry-after", String(seconds));
+			return busy;
+		}
 		return json(grant);
 	});
 	/**
