@@ -1297,6 +1297,52 @@ describe("a remote turn armed as it started, whose process is killed", () => {
 		);
 	});
 
+	it("is handed over by the process that took it back when that one restarts, and the next goes on with it once, never from its armed record", async () => {
+		let a = await armed();
+		let before = a.first.plan.revision;
+		await write(a.raw, a.client, before);
+		let applied = a.first.plan.revision;
+		let { next, raw } = await afterKill(a);
+		let client = frames(raw, a.session, a.turn, 1);
+		await write(raw, client, before);
+		// The process that took it back restarts: the turn is handed over, not kept as armed.
+		let { handed, rows } = await cutProcess(a.linked, next);
+		expect(handed).toBeTruthy();
+		expect(rows.flatMap(row => row.sessions.flatMap(session => session.turn ?? []))).toEqual([
+			expect.objectContaining({ id: a.turn, after: 4 }),
+		]);
+		expect(rows[0]!.sessions[0]!.turn!.armed).toBeUndefined();
+		await until(() => !next.context.chat.busy);
+
+		let third = await takeOver({ linked: a.linked }, { name: "third" });
+		await third.browserReturns();
+		let back = await resume(a, third);
+		expect((await back.next("resumed")).turns).toEqual([{
+			session: a.session,
+			turn: a.turn,
+			after: 4,
+		}]);
+		expect((await result(back, "call-edit")).output).toContain('"ok": true');
+		await result(back, "call-read");
+		let rest = frames(back, a.session, a.turn, 5);
+		rest.text("t1", " more.");
+		rest.finish();
+		rest.end();
+		await third.adopted;
+		await until(() => !third.context.chat.busy);
+		expect(third.plan.revision).toBe(applied);
+		expect(Plan.source(third.plan).match(/Applied once\./g)).toHaveLength(1);
+		expect(said(third.context).filter(text => text.includes("Writing"))).toEqual(["Writing more."]);
+		expect(said(third.context).some(text => /restart|stopped/i.test(text))).toBe(false);
+		// Nothing of it is left for a later process to take back.
+		expect(handedTurn(a.linked.channel.id)).toBeUndefined();
+		await until(async () =>
+			!(await a.linked.storage.plannerHolds.list()).some(row =>
+				row.sessions.some(session => session.turn)
+			)
+		);
+	});
+
 	it("answers a write whose outcome was never kept as not known, and does not run it again", async () => {
 		let edits = 0;
 		let stuck = Promise.withResolvers<void>();
