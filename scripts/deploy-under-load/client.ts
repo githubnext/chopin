@@ -15,6 +15,12 @@ import type { Request, RequestKind } from "./analysis";
 export const GRACE_MS = 1_500;
 /** An update not acknowledged in this long is sent again, as the provider does. */
 const RESEND_MS = 2_000;
+/**
+ * The most one frame carries when the outbox is sent again, as the provider merges it
+ * (`MERGE_BYTES` in packages/editor/src/provider.ts): a backlog goes in a few large frames, not one
+ * frame a word, which the server's intake would refuse by closing the socket.
+ */
+const MERGE_BYTES = 64 * 1024;
 
 export type Attempt = {
 	/** When the attempt started, after the loss. */
@@ -87,6 +93,8 @@ export class EditorClient {
 		{ resolve: (frame: Frame) => void; reject: (error: Error) => void }
 	>();
 	readonly #outbox = new Map<string, Uint8Array>();
+	/** The words each merged outbox entry carries, by its id: an entry not here carries one. */
+	readonly #carries = new Map<string, string[]>();
 	readonly #sentAt = new Map<string, number>();
 	readonly #firstSentAt = new Map<string, number>();
 	#socket: WebSocket | undefined;
@@ -116,7 +124,9 @@ export class EditorClient {
 
 	/** Words typed that the server has not acknowledged. */
 	get unacknowledged(): number {
-		return this.#outbox.size;
+		let words = 0;
+		for (let id of this.#outbox.keys()) words += this.#carries.get(id)?.length ?? 1;
+		return words;
 	}
 
 	/** The document's current revision, as the page reads it from the implementation snapshot. */
@@ -386,13 +396,14 @@ export class EditorClient {
 		if (this.#epoch !== undefined && this.#epoch !== epoch) {
 			this.resets.push({ at: performance.now(), reason: "replaced" });
 			this.#outbox.clear();
+			this.#carries.clear();
 		}
 		this.#epoch = epoch;
 		this.revision = Number(reply.revision ?? 0);
 		await this.#peer.receive(decode(String(reply.update)));
 		this.#synced = true;
 		if (loss) loss.reopenedAt = performance.now();
-		for (let id of this.#outbox.keys()) this.#send(id);
+		for (let id of this.#merge([...this.#outbox.keys()])) this.#send(id);
 		for (let release of this.#waiting.splice(0)) release();
 	}
 
@@ -409,14 +420,51 @@ export class EditorClient {
 			update: encode(update),
 		}));
 		this.#sentAt.set(id, performance.now());
-		if (!this.#firstSentAt.has(id)) this.#firstSentAt.set(id, performance.now());
+		for (let word of this.#carries.get(id) ?? [id]) {
+			if (!this.#firstSentAt.has(word)) this.#firstSentAt.set(word, performance.now());
+		}
 	}
 
 	#resend(): void {
 		if (!this.#synced) return;
-		for (let id of this.#outbox.keys()) {
-			if (performance.now() - (this.#sentAt.get(id) ?? 0) > RESEND_MS) this.#send(id);
+		let overdue = [...this.#outbox.keys()].filter(id =>
+			performance.now() - (this.#sentAt.get(id) ?? 0) > RESEND_MS
+		);
+		for (let id of this.#merge(overdue)) this.#send(id);
+	}
+
+	/**
+	 * Replaces the outbox entries `ids` with as few merged ones as stay under `MERGE_BYTES`, as the
+	 * provider does, and returns the ids that now hold them. A merged entry has a new id, so a late
+	 * acknowledgement of one it replaced settles nothing; its own settles every word it carries.
+	 */
+	#merge(ids: string[]): string[] {
+		let groups: string[][] = [];
+		let size = 0;
+		for (let id of ids) {
+			let bytes = this.#outbox.get(id)?.byteLength;
+			if (bytes === undefined) continue;
+			let group = groups.at(-1);
+			if (!group || size + bytes > MERGE_BYTES) {
+				groups.push([id]);
+				size = bytes;
+			} else {
+				group.push(id);
+				size += bytes;
+			}
 		}
+		return groups.map(group => {
+			if (group.length === 1) return group[0]!;
+			let id = `${this.marker}-merged-${this.#counter++}`;
+			this.#outbox.set(id, Y.mergeUpdates(group.map(part => this.#outbox.get(part)!)));
+			this.#carries.set(id, group.flatMap(part => this.#carries.get(part) ?? [part]));
+			for (let part of group) {
+				this.#outbox.delete(part);
+				this.#carries.delete(part);
+				this.#sentAt.delete(part);
+			}
+			return id;
+		});
 	}
 
 	#receive(raw: string): void {
@@ -438,15 +486,20 @@ export class EditorClient {
 			case "plan:ack": {
 				let id = String(frame.id);
 				if (this.#outbox.delete(id)) {
-					this.acknowledged++;
-					let first = this.#firstSentAt.get(id);
-					if (first !== undefined) {
-						let ms = performance.now() - first;
-						this.ackMs.push(ms);
-						this.acks.push({ at: performance.now(), ms });
-					}
-					this.#firstSentAt.delete(id);
+					let words = this.#carries.get(id) ?? [id];
+					this.#carries.delete(id);
 					this.#sentAt.delete(id);
+					// Each word's own wait, from when it was first sent.
+					for (let word of words) {
+						this.acknowledged++;
+						let first = this.#firstSentAt.get(word);
+						if (first !== undefined) {
+							let ms = performance.now() - first;
+							this.ackMs.push(ms);
+							this.acks.push({ at: performance.now(), ms });
+						}
+						this.#firstSentAt.delete(word);
+					}
 				}
 				break;
 			}
