@@ -777,6 +777,76 @@ describe("a runner decides on what is so now, and every request of it is its own
 		}
 	});
 
+	for (let answered of ["while", "after"] as const) {
+		it(`M8e. a read back begun while its machine's revocation is being written, answered ${answered} it is written, isn't adopted`, async () => {
+			let env = await poolServer();
+			try {
+				let m1 = await env.connectPool("pool-1");
+				let revokeIn = env.storage.machines.revokePool.bind(env.storage.machines);
+				let revoking!: () => void;
+				let revokeStarted = new Promise<void>(resolve => revoking = resolve);
+				let writeRevocation!: () => void;
+				let revocationWritten = new Promise<void>(resolve => writeRevocation = resolve);
+				env.storage.machines.revokePool = (async (...args: Parameters<typeof revokeIn>) => {
+					revoking();
+					await revocationWritten;
+					return revokeIn(...args);
+				}) as typeof revokeIn;
+				let leaseIn = env.storage.machines.lease.bind(env.storage.machines);
+				// The lease lands, and admission stopped waiting before it heard: its write ends only once
+				// the revocation has started, so the read back begins during the revocation.
+				let ended = revokeStarted.then(() => {});
+				env.storage.machines.lease = async (lease, id, runner, now, within) => {
+					expect(await leaseIn(lease, id, runner, now, within)).toBe(true);
+					throw new WriteGivenUp(`cannot lease pool machine within ${within} ms`, ended);
+				};
+				let getIn = env.storage.machines.get.bind(env.storage.machines);
+				let readDone!: () => void;
+				let read = new Promise<void>(resolve => readDone = resolve);
+				let answerRead!: () => void;
+				let readAnswered = new Promise<void>(resolve => answerRead = resolve);
+				env.storage.machines.get = async (id: string) => {
+					if (id === m1.id && new Error().stack?.includes("readBack")) {
+						// Read before the revocation is written, as rows are.
+						let row = structuredClone(await getIn(id));
+						readDone();
+						await readAnswered;
+						return row;
+					}
+					return getIn(id);
+				};
+				await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+				expect(await m1.poll([])).toEqual({ waiting: true });
+				let revoked = env.req("POST", `/api/pool/machines/${m1.id}/revoke`, {
+					login: "member",
+					body: {},
+				});
+				await ended;
+				expect(await m1.poll([])).toEqual({ waiting: true });
+				await read;
+				if (answered === "while") {
+					answerRead();
+					await Bun.sleep(50);
+					await env.runtime.connections.locked("pool", async () => {});
+					expect(env.runtime.runnerState(m1.id).lease).toBeUndefined();
+					writeRevocation();
+					expect((await revoked).status).toBeLessThan(300);
+				} else {
+					writeRevocation();
+					expect((await revoked).status).toBeLessThan(300);
+					await Bun.sleep(50);
+					await env.runtime.connections.locked("pool", async () => {});
+					answerRead();
+				}
+				await Bun.sleep(50);
+				await env.runtime.connections.locked("pool", async () => {});
+				expect(env.runtime.runnerState(m1.id).lease).toBeUndefined();
+			} finally {
+				await env.cleanup();
+			}
+		});
+	}
+
 	it(
 		"M7. the pool's demand answers within its wait while a settle is held up, and readers queue one settle between them",
 		async () => {

@@ -1105,13 +1105,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function runnerChanged(machineId: string) {
 		runnerChanges.set(machineId, (runnerChanges.get(machineId) ?? 0) + 1);
 	}
+	/** Pool machines a revocation is being written for here, with how many. */
+	let revoking = new Map<string, number>();
 	/**
-	 * Revoke a pool machine in storage. Its runner counts as changed before the revocation is
-	 * written, so no read back begun before it is adopted over it (`readBack`).
+	 * Revoke a pool machine in storage. Its runner counts as changed as the revocation starts and
+	 * again once its outcome is known, and no read back is adopted for it meanwhile, so none read
+	 * before or during the revocation is adopted over it (`readBack`).
 	 */
-	function revokePoolMachine(id: string, token?: string) {
+	async function revokePoolMachine(id: string, token?: string) {
+		revoking.set(id, (revoking.get(id) ?? 0) + 1);
 		runnerChanged(id);
-		return auth.machines.revokePool(id, token);
+		try {
+			return await auth.machines.revokePool(id, token);
+		} finally {
+			runnerChanged(id);
+			let left = (revoking.get(id) ?? 1) - 1;
+			if (left > 0) revoking.set(id, left);
+			else revoking.delete(id);
+		}
 	}
 	/**
 	 * Whether a pool machine may take work now: true unless it waits to be read back (`unread`). Once
@@ -1129,8 +1140,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * machine's admission. Then, under the lock, and only while the machine still waits for this read
 	 * back, its runner, where it has no lease here, becomes what storage holds; its next poll takes
 	 * work again. A runner that changed here since the read began, or whose machine was lost or
-	 * revoked, keeps what it is now, and the machine waits for a read back begun after that. A read
-	 * that fails leaves it waiting: the next poll reads again.
+	 * revoked, or is being revoked, keeps what it is now, and the machine waits for a read back begun
+	 * after that. A read that fails leaves it waiting: the next poll reads again.
 	 */
 	async function readBack(machineId: string, waiting: { ended: boolean; reading: boolean }) {
 		waiting.reading = true;
@@ -1140,7 +1151,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let live = machine && !machine.revokedAt ? machine : undefined;
 			await connections.locked("pool", async () => {
 				if (unread.get(machineId) !== waiting) return;
-				if ((runnerChanges.get(machineId) ?? 0) !== before) return;
+				if ((runnerChanges.get(machineId) ?? 0) !== before || revoking.has(machineId)) return;
 				// Never over a runner holding a lease, or owing anything, here.
 				let now = runnerOf(machineId);
 				if (live && !now.lease && now.pending.length === 0) {
