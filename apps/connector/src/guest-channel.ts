@@ -1,0 +1,571 @@
+import { connect, type Socket } from "node:net";
+import {
+	encode,
+	type Ended,
+	GUEST_PROTOCOL_VERSION,
+	type GuestEvent,
+	GuestProtocolError,
+	type LaunchState,
+	LineSplitter,
+	type Offsets,
+	parseFromGuest,
+	type RefusalCode,
+	type Reply,
+	type Request,
+	type Signal,
+	type Stream,
+} from "./guest-protocol";
+
+/**
+ * The host's end of a Planner virtual machine's channels: a stream to a port of the guest's vsock
+ * through its virtual machine monitor, the guest launcher's requests and attached output, and the
+ * stock QEMU guest agent's commands. Every byte from the guest is the guest's word only: lines are
+ * bounded, every read has a deadline, output is handed on as it arrives and never piles up here, and
+ * a message that breaks the protocol ends the channel with a `GuestChannelError`, never a crash.
+ */
+
+/** Why a channel to a guest failed: a stable code to branch on, and words that say what happened. */
+export class GuestChannelError extends Error {
+	override name = "GuestChannelError";
+	constructor(
+		readonly code: "unreachable" | "timeout" | "closed" | "protocol" | "refused" | "version",
+		message: string,
+		/** For `refused`: the launcher's own code. */
+		readonly refusal?: RefusalCode,
+		options?: { cause?: unknown },
+	) {
+		super(message, options);
+	}
+}
+
+/** How long a request to a guest may take before its channel gives up on it. */
+export const REQUEST_MS = 10_000;
+
+/** The longest line `CONNECT` is answered with. */
+const MAX_HANDSHAKE = 64;
+
+function abortError(signal: AbortSignal) {
+	return signal.reason instanceof Error ? signal.reason : new Error("Aborted.");
+}
+
+/**
+ * Opens a stream to `port` of the guest whose virtual machine monitor serves its vsock on the unix
+ * socket `path` (Cloud Hypervisor's and Firecracker's way: `CONNECT <port>` is answered `OK <port>`).
+ * Rejects with `unreachable` when nothing listens on that port yet, and `timeout` after `timeoutMs`.
+ */
+export function openVsock(
+	path: string,
+	port: number,
+	options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<Socket> {
+	let timeoutMs = options.timeoutMs ?? REQUEST_MS;
+	return new Promise((resolve, reject) => {
+		let socket = connect(path);
+		let held = Buffer.alloc(0);
+		let settled = false;
+		let fail = (error: Error) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			options.signal?.removeEventListener("abort", aborted);
+			socket.destroy();
+			reject(error);
+		};
+		let aborted = () => fail(abortError(options.signal!));
+		let timer = setTimeout(
+			() =>
+				fail(
+					new GuestChannelError(
+						"timeout",
+						`The guest didn't answer on vsock port ${port} within ${timeoutMs} ms.`,
+					),
+				),
+			timeoutMs,
+		);
+		if (options.signal?.aborted) return aborted();
+		options.signal?.addEventListener("abort", aborted, { once: true });
+		socket.once("connect", () => socket.write(`CONNECT ${port}\n`));
+		socket.on(
+			"error",
+			error =>
+				fail(
+					new GuestChannelError(
+						"unreachable",
+						`Couldn't reach the guest's vsock at ${path}.`,
+						undefined,
+						{ cause: error },
+					),
+				),
+		);
+		socket.once(
+			"close",
+			() =>
+				fail(
+					new GuestChannelError(
+						"unreachable",
+						`Nothing in the guest listens on vsock port ${port} yet.`,
+					),
+				),
+		);
+		let reading = (chunk: Buffer) => {
+			held = Buffer.concat([held, chunk]);
+			let end = held.indexOf(10);
+			if (end === -1) {
+				if (held.length > MAX_HANDSHAKE) {
+					fail(new GuestChannelError("protocol", "The vsock answer to CONNECT is too long."));
+				}
+				return;
+			}
+			let answer = held.subarray(0, end).toString("latin1");
+			if (!/^OK \d{1,10}$/.test(answer)) {
+				return fail(new GuestChannelError("protocol", "The vsock answer to CONNECT isn't OK."));
+			}
+			settled = true;
+			clearTimeout(timer);
+			options.signal?.removeEventListener("abort", aborted);
+			socket.off("data", reading);
+			socket.removeAllListeners("error");
+			socket.removeAllListeners("close");
+			socket.pause();
+			let rest = held.subarray(end + 1);
+			if (rest.length) socket.unshift(rest);
+			resolve(socket);
+		};
+		socket.on("data", reading);
+	});
+}
+
+/** What a host hears of one launch it attached to. */
+export type AttachHandlers = {
+	/** The launch's bytes from `offset` on, in order, each byte once. */
+	output(stream: Stream, data: Buffer, offset: number): void;
+	/** The launcher no longer held the bytes from `from` up to `to`: they are lost. */
+	skipped?(stream: Stream, from: number, to: number): void;
+	/** How the launch ended, after every byte the launcher still held. */
+	exit(ended: Ended): void;
+};
+
+type Pending = {
+	resolve(reply: Reply): void;
+	reject(error: GuestChannelError): void;
+	timer: ReturnType<typeof setTimeout>;
+};
+
+type Reader = { next: Offsets; handlers: AttachHandlers; exited: boolean };
+
+/**
+ * The host's side of the guest launcher over one connection (see `guest-launcher.ts`). Its requests
+ * run concurrently, each with its own deadline. An attached launch's output reaches its handlers
+ * once and in order: a message repeating bytes already handed on is cut to what is new, so
+ * attaching again from `offsets(launch)` after the channel dropped neither repeats nor loses bytes;
+ * output past the next byte expected, without the launcher's note that bytes were lost, ends the
+ * channel.
+ */
+export class GuestLauncher {
+	#socket: Socket;
+	#lines = new LineSplitter();
+	#pending = new Map<number, Pending>();
+	#readers = new Map<string, Reader>();
+	#nextId = 1;
+	#failure?: GuestChannelError;
+	#timeoutMs: number;
+	/** Settles with why the channel ended, once it has. */
+	readonly closed: Promise<GuestChannelError>;
+
+	constructor(socket: Socket, options: { timeoutMs?: number } = {}) {
+		this.#socket = socket;
+		this.#timeoutMs = options.timeoutMs ?? REQUEST_MS;
+		let ended: (error: GuestChannelError) => void;
+		this.closed = new Promise(resolve => ended = resolve);
+		let close = (error: GuestChannelError) => {
+			if (this.#failure) return;
+			this.#failure = error;
+			socket.destroy();
+			for (let pending of this.#pending.values()) {
+				clearTimeout(pending.timer);
+				pending.reject(error);
+			}
+			this.#pending.clear();
+			ended(error);
+		};
+		this.#close = close;
+		socket.on(
+			"error",
+			error =>
+				close(
+					new GuestChannelError("closed", "The channel to the guest broke.", undefined, {
+						cause: error,
+					}),
+				),
+		);
+		socket.on(
+			"close",
+			() => close(new GuestChannelError("closed", "The channel to the guest closed.")),
+		);
+		socket.on("data", (chunk: Buffer) => {
+			try {
+				for (let line of this.#lines.push(chunk)) this.#receive(parseFromGuest(line));
+			} catch (error) {
+				close(
+					error instanceof GuestChannelError
+						? error
+						: new GuestChannelError(
+							"protocol",
+							`The guest broke the protocol: ${(error as Error).message}`,
+							undefined,
+							{ cause: error },
+						),
+				);
+			}
+		});
+		socket.resume();
+	}
+
+	#close: (error: GuestChannelError) => void;
+
+	#receive(message: Reply | GuestEvent) {
+		if ("event" in message) return this.#event(message);
+		let pending = this.#pending.get(message.id);
+		if (!pending) return;
+		this.#pending.delete(message.id);
+		clearTimeout(pending.timer);
+		pending.resolve(message);
+	}
+
+	#event(event: GuestEvent) {
+		let reader = this.#readers.get(event.launch);
+		if (!reader) return;
+		if (event.event === "exit") {
+			if (reader.exited) return;
+			reader.exited = true;
+			reader.handlers.exit({ code: event.code, signal: event.signal });
+			return;
+		}
+		let next = reader.next[event.stream];
+		if (event.event === "skipped") {
+			if (event.to <= next) return;
+			reader.next[event.stream] = event.to;
+			reader.handlers.skipped?.(event.stream, next, event.to);
+			return;
+		}
+		if (event.offset > next) {
+			throw new GuestProtocolError(
+				`Output of ${event.launch} jumped from byte ${next} to ${event.offset}.`,
+			);
+		}
+		let data = Buffer.from(event.data, "base64");
+		if (event.offset + data.length <= next) return;
+		let fresh = data.subarray(next - event.offset);
+		reader.next[event.stream] = event.offset + data.length;
+		reader.handlers.output(event.stream, fresh, next);
+	}
+
+	async #ask(
+		request: Request extends infer R ? R extends { id: number } ? Omit<R, "id"> : never : never,
+	) {
+		if (this.#failure) throw this.#failure;
+		let id = this.#nextId++;
+		let reply = await new Promise<Reply>((resolve, reject) => {
+			let timer = setTimeout(() => {
+				this.#pending.delete(id);
+				let error = new GuestChannelError(
+					"timeout",
+					`The guest launcher didn't answer ${request.op} within ${this.#timeoutMs} ms.`,
+				);
+				reject(error);
+				this.#close(error);
+			}, this.#timeoutMs);
+			this.#pending.set(id, { resolve, reject, timer });
+			this.#socket.write(encode({ id, ...request } as Request));
+		});
+		if (!reply.ok) {
+			throw new GuestChannelError(
+				"refused",
+				`The guest launcher refused ${request.op}: ${reply.message}`,
+				reply.code,
+			);
+		}
+		return reply;
+	}
+
+	/**
+	 * Checks the launcher speaks this protocol. Answers the guest's boot id, which a reboot changes
+	 * and a restored checkpoint keeps, and whether the guest kernel reseeds its random number
+	 * generator when a checkpoint of its memory is restored.
+	 */
+	async hello() {
+		let reply;
+		try {
+			reply = await this.#ask({ op: "hello", version: GUEST_PROTOCOL_VERSION });
+		} catch (error) {
+			if (error instanceof GuestChannelError && error.refusal === "version") {
+				throw new GuestChannelError("version", error.message, "version");
+			}
+			throw error;
+		}
+		if (!("version" in reply) || reply.version !== GUEST_PROTOCOL_VERSION) {
+			throw new GuestChannelError("version", "The guest launcher speaks another protocol version.");
+		}
+		return { boot: reply.boot, reseeds: reply.reseeds };
+	}
+
+	/**
+	 * Starts `argv` as `launch` in the guest, or answers the launch already started under that id: a
+	 * start retried after a dropped channel never starts a second process.
+	 */
+	async start(
+		launch: string,
+		process: { argv: string[]; env: Record<string, string>; cwd: string },
+	) {
+		let reply = await this.#ask({ op: "start", launch, ...process });
+		return (reply as { launch: LaunchState }).launch;
+	}
+
+	/**
+	 * Hears `launch`'s output from `from` on, and its end, through `handlers`, until this channel
+	 * ends. Attaching again replaces the earlier handlers.
+	 */
+	async attach(launch: string, from: Offsets, handlers: AttachHandlers) {
+		this.#readers.set(launch, { next: { ...from }, handlers, exited: false });
+		try {
+			let reply = await this.#ask({ op: "attach", launch, from });
+			return (reply as { launch: LaunchState }).launch;
+		} catch (error) {
+			this.#readers.delete(launch);
+			throw error;
+		}
+	}
+
+	/** The next byte of each of `launch`'s streams this channel expects: where to attach again from. */
+	offsets(launch: string): Offsets | undefined {
+		let reader = this.#readers.get(launch);
+		return reader && { ...reader.next };
+	}
+
+	/** Sends `signal` to `launch`'s process group; a launch that has ended is left as it is. */
+	async signal(launch: string, signal: Signal) {
+		await this.#ask({ op: "signal", launch, signal });
+	}
+
+	/**
+	 * Writes `data` as the credential file `name` of `launch`, in the guest's tmpfs, replacing the
+	 * old file whole.
+	 */
+	async put(launch: string, name: string, data: Uint8Array) {
+		await this.#ask({ op: "put", launch, name, data: Buffer.from(data).toString("base64") });
+	}
+
+	/** Lets the launcher drop an ended launch, its output and its credentials. */
+	async forget(launch: string) {
+		this.#readers.delete(launch);
+		await this.#ask({ op: "forget", launch });
+	}
+
+	/** Every launch the launcher holds, running or ended. */
+	async list() {
+		let reply = await this.#ask({ op: "list" });
+		return (reply as { launches: LaunchState[] }).launches;
+	}
+
+	/** Ends the channel; the guest's launches keep running. */
+	close() {
+		this.#close(new GuestChannelError("closed", "The host closed the channel to the guest."));
+	}
+}
+
+/** The sentinel byte the guest agent's resync starts with, and which never appears in its JSON. */
+const SENTINEL = 0xff;
+
+/** The longest line the guest agent's commands that Chopin sends are answered with. */
+const MAX_AGENT_LINE = 64 * 1024;
+
+/**
+ * The stock QEMU guest agent over one stream: the vsock port `GUEST_AGENT_PORT` of a Linux guest, or a
+ * Windows guest's serial port socket. `open` resynchronises first, as libvirt does: a 0xFF byte
+ * clears whatever an earlier client left half written, and `guest-sync-delimited` with a fresh id is
+ * answered after a 0xFF of the agent's own, so every byte before it is thrown away. Commands then run
+ * one at a time, each with a deadline.
+ */
+export class GuestAgent {
+	#socket: Socket;
+	#bytes = Buffer.alloc(0);
+	#waiting?: () => void;
+	#failure?: GuestChannelError;
+	#queue = Promise.resolve();
+	/** While resynchronising, the id the agent's delimited answer must carry. */
+	#syncing?: number;
+
+	private constructor(socket: Socket) {
+		this.#socket = socket;
+		let fail = (error: GuestChannelError) => {
+			this.#failure ??= error;
+			this.#waiting?.();
+		};
+		socket.on(
+			"error",
+			error =>
+				fail(
+					new GuestChannelError("closed", "The channel to the guest agent broke.", undefined, {
+						cause: error,
+					}),
+				),
+		);
+		socket.on(
+			"close",
+			() => fail(new GuestChannelError("closed", "The channel to the guest agent closed.")),
+		);
+		socket.on("data", (chunk: Buffer) => {
+			this.#bytes = Buffer.concat([this.#bytes, chunk]);
+			if (this.#syncing !== undefined) this.#skipToSync();
+			else if (this.#bytes.length > 2 * MAX_AGENT_LINE) {
+				fail(new GuestChannelError("protocol", "The guest agent sent more than it was asked for."));
+				socket.destroy();
+			}
+			this.#waiting?.();
+		});
+		socket.resume();
+	}
+
+	/**
+	 * Drops what came before the agent's answer to the resync: a serial port hands a new client all
+	 * the guest wrote while nobody read it, console output included, and only a line after a 0xFF
+	 * that carries the resync's id ends it. Bytes after that answer stay for the first command.
+	 */
+	#skipToSync() {
+		let bytes = this.#bytes;
+		for (;;) {
+			let at = bytes.indexOf(SENTINEL);
+			if (at === -1) {
+				bytes = Buffer.alloc(0);
+				break;
+			}
+			bytes = bytes.subarray(at);
+			let end = bytes.indexOf(10);
+			if (end === -1) {
+				if (bytes.length > MAX_AGENT_LINE) {
+					bytes = bytes.subarray(1);
+					continue;
+				}
+				break;
+			}
+			let line = bytes.subarray(1, end);
+			bytes = bytes.subarray(end + 1);
+			let reply: unknown;
+			try {
+				reply = JSON.parse(line.toString("utf8"));
+			} catch {
+				continue;
+			}
+			if ((reply as { return?: unknown } | null)?.return === this.#syncing) {
+				this.#syncing = undefined;
+				break;
+			}
+		}
+		this.#bytes = bytes;
+	}
+
+	/** Takes over `socket` and resynchronises with the agent on it. */
+	static async open(socket: Socket, options: { timeoutMs?: number } = {}) {
+		let agent = new GuestAgent(socket);
+		let deadline = Date.now() + (options.timeoutMs ?? REQUEST_MS);
+		let id = Math.floor(Math.random() * 2 ** 31);
+		agent.#syncing = id;
+		socket.write(Buffer.from([SENTINEL]));
+		socket.write(encodeAgent("guest-sync-delimited", { id }));
+		while (agent.#syncing !== undefined) await agent.#more(deadline);
+		return agent;
+	}
+
+	#more(deadline: number) {
+		if (this.#failure) return Promise.reject(this.#failure);
+		return new Promise<void>((resolve, reject) => {
+			let timer = setTimeout(() => {
+				this.#waiting = undefined;
+				let error = new GuestChannelError("timeout", "The guest agent didn't answer in time.");
+				this.#failure ??= error;
+				this.#socket.destroy();
+				reject(error);
+			}, Math.max(0, deadline - Date.now()));
+			this.#waiting = () => {
+				clearTimeout(timer);
+				this.#waiting = undefined;
+				if (this.#failure) reject(this.#failure);
+				else resolve();
+			};
+		});
+	}
+
+	/** The next line the agent sends, parsed; a line that isn't a JSON object ends the channel. */
+	async #line(deadline: number): Promise<Record<string, unknown>> {
+		for (;;) {
+			let end = this.#bytes.indexOf(10);
+			if (end !== -1) {
+				let line = this.#bytes.subarray(0, end);
+				this.#bytes = this.#bytes.subarray(end + 1);
+				if (line.length > MAX_AGENT_LINE) {
+					throw this.#broken("The guest agent sent too long a line.");
+				}
+				let value: unknown;
+				try {
+					value = JSON.parse(line.toString("utf8"));
+				} catch {
+					throw this.#broken("The guest agent sent a line that isn't JSON.");
+				}
+				if (!value || typeof value !== "object" || Array.isArray(value)) {
+					throw this.#broken("The guest agent sent a line that isn't a JSON object.");
+				}
+				return value as Record<string, unknown>;
+			}
+			if (this.#bytes.length > MAX_AGENT_LINE) {
+				throw this.#broken("The guest agent sent too long a line.");
+			}
+			await this.#more(deadline);
+		}
+	}
+
+	#broken(message: string) {
+		let error = new GuestChannelError("protocol", message);
+		this.#failure ??= error;
+		this.#socket.destroy();
+		return error;
+	}
+
+	/**
+	 * Runs `command` with `args` and answers what it returned; an error the agent answers rejects
+	 * with `refused`, carrying the agent's own words.
+	 */
+	execute(
+		command: string,
+		args?: Record<string, unknown>,
+		options: { timeoutMs?: number } = {},
+	): Promise<unknown> {
+		let run = async () => {
+			if (this.#failure) throw this.#failure;
+			let deadline = Date.now() + (options.timeoutMs ?? REQUEST_MS);
+			this.#socket.write(encodeAgent(command, args));
+			for (;;) {
+				let reply = await this.#line(deadline);
+				if ("return" in reply) return reply.return;
+				if ("error" in reply) {
+					let error = reply.error as { desc?: unknown } | undefined;
+					let words = typeof error?.desc === "string"
+						? error.desc.slice(0, 500)
+						: "no reason given";
+					throw new GuestChannelError("refused", `The guest agent refused ${command}: ${words}`);
+				}
+			}
+		};
+		let result = this.#queue.then(run);
+		this.#queue = result.then(() => {}, () => {});
+		return result;
+	}
+
+	/** Ends the channel; a freeze it started is not thawed by this. */
+	close() {
+		this.#socket.destroy();
+	}
+}
+
+function encodeAgent(command: string, args?: Record<string, unknown>) {
+	return `${JSON.stringify(args ? { execute: command, arguments: args } : { execute: command })}\n`;
+}

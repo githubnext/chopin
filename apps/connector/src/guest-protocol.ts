@@ -1,0 +1,396 @@
+/**
+ * What a Planner's virtual machine and the machine that runs it say to each other: the guest
+ * launcher's messages, one JSON object a line each way, read by both ends from this module.
+ *
+ * A Linux guest has one vsock device, its CID `GUEST_CID`. The stock QEMU guest agent listens on
+ * `GUEST_AGENT_PORT`, and the launcher on `LAUNCHER_PORT`. Both are below 1024, so only root in the
+ * guest can listen on them. The launcher starts processes in the guest, keeps each one's recent
+ * output and how it ended, and writes its credentials into `CREDENTIALS_ROOT`, a tmpfs. A
+ * connection that drops never stops a process: the host attaches again and reads on from the
+ * offsets it reached.
+ *
+ * Nothing here trusts the other end. Every line is bounded (`MAX_LINE`), every field is checked, and
+ * a message that breaks these rules is refused, never half read.
+ */
+
+/** The version of these messages; `hello` names it, and a launcher of another version is refused. */
+export const GUEST_PROTOCOL_VERSION = 1;
+
+/** The guest's vsock address; every guest has its own device, so they all use the same one. */
+export const GUEST_CID = 3;
+
+/** Where the stock QEMU guest agent listens in a Linux guest. */
+export const GUEST_AGENT_PORT = 1001;
+
+/** Where the launcher listens in a Linux guest. */
+export const LAUNCHER_PORT = 1002;
+
+/** The tmpfs folder that holds the launcher's socket and each launch's credentials. */
+export const CREDENTIALS_ROOT = "/run/chopin";
+
+/** The longest line either end reads; a longer one ends the connection. */
+export const MAX_LINE = 1024 * 1024;
+
+/** The most output one `output` message carries, before base64. */
+export const MAX_CHUNK = 64 * 1024;
+
+/** How much of each of a launch's streams the launcher keeps for a host that attaches later. */
+export const TAIL_BYTES = 256 * 1024;
+
+/** The largest credential file `put` writes. */
+export const MAX_FILE = 64 * 1024;
+
+/** A launch's id, and a credential file's name: short, and never a path. */
+const NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
+
+/** The signals a host may send a launch's process group. */
+export const SIGNALS = ["SIGTERM", "SIGKILL", "SIGINT", "SIGHUP"] as const;
+
+export type Signal = (typeof SIGNALS)[number];
+export type Stream = "stdout" | "stderr";
+const STREAMS: ReadonlySet<unknown> = new Set<Stream>(["stdout", "stderr"]);
+
+/** Where a host reads a launch's streams from: the next byte offset of each. */
+export type Offsets = Record<Stream, number>;
+
+/** How a launch ended: its exit code, or the signal that ended it. */
+export type Ended = { code: number | null; signal: string | null };
+
+/** What the host asks the launcher. Every request carries an `id` its reply repeats. */
+export type Request =
+	| { id: number; op: "hello"; version: number }
+	| {
+		id: number;
+		op: "start";
+		launch: string;
+		argv: string[];
+		env: Record<string, string>;
+		cwd: string;
+	}
+	| { id: number; op: "attach"; launch: string; from: Offsets }
+	| { id: number; op: "signal"; launch: string; signal: Signal }
+	| { id: number; op: "put"; launch: string; name: string; data: string }
+	| { id: number; op: "forget"; launch: string }
+	| { id: number; op: "list" };
+
+/** One launch as `list` and `start` describe it. */
+export type LaunchState = { launch: string; pid: number; ended: Ended | null; written: Offsets };
+
+/** Why the launcher refused a request. */
+export type RefusalCode =
+	| "bad-request"
+	| "version"
+	| "unknown-launch"
+	| "spawn-failed"
+	| "running"
+	| "ended"
+	| "not-tmpfs"
+	| "failed";
+
+export type Reply =
+	| { id: number; ok: true; version: number; boot: string; reseeds: boolean }
+	| { id: number; ok: true; launch: LaunchState }
+	| { id: number; ok: true; launches: LaunchState[] }
+	| { id: number; ok: true }
+	| { id: number; ok: false; code: RefusalCode; message: string };
+
+/**
+ * What the launcher sends on its own once a host attached: a launch's output from an offset on, a
+ * note that output before `to` is gone from the launcher's tail, and how the launch ended, which
+ * comes after all the output the launcher still held.
+ */
+export type GuestEvent =
+	| { event: "output"; launch: string; stream: Stream; offset: number; data: string }
+	| { event: "skipped"; launch: string; stream: Stream; to: number }
+	| { event: "exit"; launch: string; code: number | null; signal: string | null };
+
+/** A line the other end sent that breaks these rules; the connection that carried it ends. */
+export class GuestProtocolError extends Error {
+	override name = "GuestProtocolError";
+}
+
+/** One message as a line on the wire. */
+export function encode(message: Request | Reply | GuestEvent): string {
+	return `${JSON.stringify(message)}\n`;
+}
+
+/**
+ * Splits what a connection carries into lines, holding at most `MAX_LINE` bytes of one unfinished
+ * line: `push` hands back each whole line, without its newline, and throws a `GuestProtocolError`
+ * once an unfinished line passes `max`.
+ */
+export class LineSplitter {
+	#held: Buffer[] = [];
+	#heldBytes = 0;
+	constructor(private readonly max = MAX_LINE) {}
+
+	push(chunk: Buffer): Buffer[] {
+		let lines: Buffer[] = [];
+		let at = 0;
+		for (let end = chunk.indexOf(10, at); end !== -1; end = chunk.indexOf(10, at)) {
+			let part = chunk.subarray(at, end);
+			if (this.#heldBytes + part.length > this.max) throw this.#tooLong();
+			lines.push(this.#heldBytes ? Buffer.concat([...this.#held, part]) : part);
+			this.#held = [];
+			this.#heldBytes = 0;
+			at = end + 1;
+		}
+		let rest = chunk.subarray(at);
+		if (rest.length) {
+			if (this.#heldBytes + rest.length > this.max) throw this.#tooLong();
+			this.#held.push(rest);
+			this.#heldBytes += rest.length;
+		}
+		return lines;
+	}
+
+	#tooLong() {
+		return new GuestProtocolError(`A line passed ${this.max} bytes.`);
+	}
+}
+
+function object(line: Buffer): Record<string, unknown> {
+	let value: unknown;
+	try {
+		value = JSON.parse(line.toString("utf8"));
+	} catch {
+		throw new GuestProtocolError("A line isn't JSON.");
+	}
+	if (!value || typeof value !== "object" || Array.isArray(value)) {
+		throw new GuestProtocolError("A line isn't a JSON object.");
+	}
+	return value as Record<string, unknown>;
+}
+
+function offset(value: unknown): value is number {
+	return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+/** Whether `value` names a launch or a credential file: no path, no dot or dot-dot. */
+export function isName(value: unknown): value is string {
+	return typeof value === "string" && NAME.test(value) && value !== "." && value !== "..";
+}
+
+function strings(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every(item => typeof item === "string");
+}
+
+function environment(value: unknown): value is Record<string, string> {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	return Object.entries(value).every(([key, item]) =>
+		key.length > 0 && !key.includes("=") && !key.includes("\0") && typeof item === "string"
+		&& !item.includes("\0")
+	);
+}
+
+function offsets(value: unknown): value is Offsets {
+	if (!value || typeof value !== "object") return false;
+	let given = value as Record<string, unknown>;
+	return offset(given.stdout) && offset(given.stderr);
+}
+
+function base64(value: unknown, most: number): value is string {
+	return typeof value === "string" && value.length <= Math.ceil(most / 3) * 4
+		&& /^[A-Za-z0-9+/]*={0,2}$/.test(value) && value.length % 4 === 0;
+}
+
+function bad(message: string): never {
+	throw new GuestProtocolError(message);
+}
+
+/**
+ * The request on `line`, checked field by field. A line that isn't a request at all throws a
+ * `GuestProtocolError`; one with an `id` but a bad field throws a `BadRequest` the launcher answers.
+ */
+export function parseRequest(line: Buffer): Request {
+	let message = object(line);
+	let id = message.id;
+	if (!Number.isSafeInteger(id) || (id as number) < 0) bad("A request has no id.");
+	let refuse = (why: string): never => {
+		throw new BadRequest(id as number, why);
+	};
+	let launch = () =>
+		isName(message.launch) ? message.launch : refuse("Its launch isn't a launch id.");
+	switch (message.op) {
+		case "hello":
+			if (!Number.isSafeInteger(message.version)) refuse("It names no version.");
+			return { id: id as number, op: "hello", version: message.version as number };
+		case "start": {
+			let name = launch();
+			if (!strings(message.argv) || message.argv.length === 0 || !message.argv[0]) {
+				refuse("Its argv isn't a list of strings with a program first.");
+			}
+			if ((message.argv as string[]).some(arg => arg.includes("\0"))) {
+				refuse("Its argv holds a NUL.");
+			}
+			if (!environment(message.env)) refuse("Its env isn't a map of strings.");
+			if (typeof message.cwd !== "string" || !message.cwd.startsWith("/")) {
+				refuse("Its cwd isn't an absolute path.");
+			}
+			return {
+				id: id as number,
+				op: "start",
+				launch: name,
+				argv: message.argv as string[],
+				env: message.env as Record<string, string>,
+				cwd: message.cwd as string,
+			};
+		}
+		case "attach": {
+			let name = launch();
+			if (!offsets(message.from)) refuse("Its offsets aren't two whole numbers.");
+			let from = message.from as Offsets;
+			return {
+				id: id as number,
+				op: "attach",
+				launch: name,
+				from: { stdout: from.stdout, stderr: from.stderr },
+			};
+		}
+		case "signal": {
+			let name = launch();
+			if (!(SIGNALS as readonly unknown[]).includes(message.signal)) {
+				refuse("It names no signal a host may send.");
+			}
+			return { id: id as number, op: "signal", launch: name, signal: message.signal as Signal };
+		}
+		case "put": {
+			let name = launch();
+			if (!isName(message.name)) refuse("Its name isn't a file name.");
+			if (!base64(message.data, MAX_FILE)) {
+				refuse(`Its data isn't base64 of at most ${MAX_FILE} bytes.`);
+			}
+			return {
+				id: id as number,
+				op: "put",
+				launch: name,
+				name: message.name as string,
+				data: message.data as string,
+			};
+		}
+		case "forget":
+			return { id: id as number, op: "forget", launch: launch() };
+		case "list":
+			return { id: id as number, op: "list" };
+		default:
+			return refuse("It names no operation the launcher knows.");
+	}
+}
+
+/** A request with an `id` whose fields are wrong: the launcher refuses it and keeps the connection. */
+export class BadRequest extends Error {
+	override name = "BadRequest";
+	constructor(readonly id: number, message: string) {
+		super(message);
+	}
+}
+
+function ended(value: Record<string, unknown>): Ended {
+	let code = value.code;
+	let signal = value.signal;
+	if (code !== null && !Number.isSafeInteger(code)) bad("An exit code isn't a whole number.");
+	if (signal !== null && (typeof signal !== "string" || !/^SIG[A-Z0-9]{1,16}$/.test(signal))) {
+		bad("An exit signal isn't a signal name.");
+	}
+	return { code: code as number | null, signal: signal as string | null };
+}
+
+function launchState(value: unknown): LaunchState {
+	if (!value || typeof value !== "object") bad("A launch isn't an object.");
+	let given = value as Record<string, unknown>;
+	if (!isName(given.launch)) bad("A launch has no id.");
+	if (!Number.isSafeInteger(given.pid) || (given.pid as number) <= 0) bad("A launch has no pid.");
+	if (!offsets(given.written)) bad("A launch's offsets aren't whole numbers.");
+	let written = given.written as Offsets;
+	return {
+		launch: given.launch,
+		pid: given.pid as number,
+		ended: given.ended === null
+			? null
+			: ended((given.ended ?? bad("A launch says nothing of its end.")) as Record<string, unknown>),
+		written: { stdout: written.stdout, stderr: written.stderr },
+	};
+}
+
+const REFUSALS: ReadonlySet<unknown> = new Set<RefusalCode>([
+	"bad-request",
+	"version",
+	"unknown-launch",
+	"spawn-failed",
+	"running",
+	"ended",
+	"not-tmpfs",
+	"failed",
+]);
+
+/**
+ * A reply or event on `line` from the launcher, checked field by field; anything else throws a
+ * `GuestProtocolError`. Its text fields are cut to 1,000 characters.
+ */
+export function parseFromGuest(line: Buffer): Reply | GuestEvent {
+	let message = object(line);
+	if ("event" in message) {
+		if (!isName(message.launch)) bad("An event names no launch.");
+		let launch = message.launch;
+		switch (message.event) {
+			case "output":
+				if (!STREAMS.has(message.stream)) bad("Output names no stream.");
+				if (!offset(message.offset)) bad("Output has no offset.");
+				if (!base64(message.data, MAX_CHUNK)) {
+					bad(`Output isn't base64 of at most ${MAX_CHUNK} bytes.`);
+				}
+				return {
+					event: "output",
+					launch,
+					stream: message.stream as Stream,
+					offset: message.offset as number,
+					data: message.data as string,
+				};
+			case "skipped":
+				if (!STREAMS.has(message.stream)) bad("A skip names no stream.");
+				if (!offset(message.to)) bad("A skip has no offset.");
+				return {
+					event: "skipped",
+					launch,
+					stream: message.stream as Stream,
+					to: message.to as number,
+				};
+			case "exit":
+				return { event: "exit", launch, ...ended(message) };
+			default:
+				return bad("An event the host doesn't know.");
+		}
+	}
+	let id = message.id;
+	if (!Number.isSafeInteger(id) || (id as number) < 0) bad("A reply has no id.");
+	if (message.ok === false) {
+		if (!REFUSALS.has(message.code)) bad("A refusal has no code.");
+		let text = typeof message.message === "string" ? message.message.slice(0, 1000) : "";
+		return { id: id as number, ok: false, code: message.code as RefusalCode, message: text };
+	}
+	if (message.ok !== true) bad("A reply is neither ok nor a refusal.");
+	if ("version" in message) {
+		if (!Number.isSafeInteger(message.version)) bad("A hello has no version.");
+		if (typeof message.boot !== "string" || message.boot.length > 64) {
+			bad("A hello has no boot id.");
+		}
+		if (typeof message.reseeds !== "boolean") bad("A hello doesn't say whether the guest reseeds.");
+		return {
+			id: id as number,
+			ok: true,
+			version: message.version as number,
+			boot: message.boot,
+			reseeds: message.reseeds,
+		};
+	}
+	if ("launch" in message) {
+		return { id: id as number, ok: true, launch: launchState(message.launch) };
+	}
+	if ("launches" in message) {
+		if (!Array.isArray(message.launches) || message.launches.length > 1000) {
+			bad("A list isn't a list.");
+		}
+		return { id: id as number, ok: true, launches: message.launches.map(launchState) };
+	}
+	return { id: id as number, ok: true };
+}
