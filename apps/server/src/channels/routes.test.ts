@@ -1,4 +1,5 @@
 import * as Service from "../plan/service";
+import { join } from "node:path";
 import type { Server } from "bun";
 import type { SocketData } from "../wire";
 import { Machines } from "../auth/machines";
@@ -474,6 +475,29 @@ describe("channel routes", () => {
 		// Both fields may be left out: Chopin names it, on the pool's default OS.
 		let defaults = await sent("{}");
 		expect(defaults![0]).toBe(201);
+	});
+
+	it("has the web app's API client as its only caller in Chopin's own code", async () => {
+		// Making a document over HTTP is the web app's: Chopin's MCP create_document and orchestrate's
+		// open make documents in storage, and the chopin CLI makes none. A new caller of the route shows
+		// here, to be added to the test below with the bodies it sends.
+		let root = join(import.meta.dir, "..", "..", "..", "..");
+		let route = /\/api\/repositories\/[^\n]*?\/channels(?![\w/])/;
+		let callers: string[] = [];
+		for (
+			let glob of [
+				"apps/*/src/**/*.{ts,tsx}",
+				"apps/connector/install/**/*.{ts,sh,ps1}",
+				"packages/*/**/*.ts",
+			]
+		) {
+			for await (let file of new Bun.Glob(glob).scan({ cwd: root })) {
+				if (/\.test(-fixtures)?\.tsx?$|\/node_modules\//.test(file)) continue;
+				if (file === "apps/server/src/channels/routes.ts") continue;
+				if (route.test(await Bun.file(join(root, file)).text())) callers.push(file);
+			}
+		}
+		expect(callers.sort()).toEqual(["apps/web/src/api.ts"]);
 	});
 
 	it("takes every body the web app sends to make a document, the only caller of this route", async () => {
