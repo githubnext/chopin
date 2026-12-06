@@ -2290,8 +2290,7 @@ describe("the pool", () => {
 		expect(wake.status).toBe(503);
 		expect(wake.headers.get("retry-after")).toBe("300");
 		let answer = await wake.json();
-		expect(answer.message).toContain("none is being built now");
-		expect(answer.message).not.toContain("preparing");
+		expect(answer.message).toContain("no build of one is queued or running now");
 	});
 
 	it("asks for its repository's base when a Planner wakes before one is recorded", async () => {
@@ -2319,7 +2318,7 @@ describe("the pool", () => {
 		expect(wake.headers.get("retry-after")).toBe("30");
 		expect(await wake.json()).toMatchObject({
 			error: "snapshot-base-unavailable",
-			message: expect.stringContaining("A pool builder is preparing one"),
+			message: expect.stringContaining("A build of one is queued or running"),
 		});
 		// The build of its base waits for a builder of its OS and pool image, as the scaler sees it.
 		let demand = await (await send("/api/pool/demand", { login: "member" })).json();
