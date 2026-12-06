@@ -994,7 +994,7 @@ describe.skipIf(!linux)("a guest machine's own proxy", () => {
 });
 
 describe.skipIf(!linux)("a relay into a guest machine", () => {
-	/** A helper that answers each relay request as `answer` says for its try, or never. */
+	/** A helper that answers each relay request as `answer` says for its try (each connection made), or never. */
 	function relays(answer: (tries: number) => Record<string, unknown> | undefined) {
 		let folder = mkdtempSync(join(tmpdir(), "chopin-relay-"));
 		let path = join(folder, "helper.sock");
@@ -1002,8 +1002,10 @@ describe.skipIf(!linux)("a relay into a guest machine", () => {
 		let sockets = new Set<Socket>();
 		let server = createServer(socket => {
 			sockets.add(socket);
+			// A try is a connection made, whether or not its request came.
+			let count = ++tries.count;
 			socket.once("data", () => {
-				let said = answer(++tries.count);
+				let said = answer(count);
 				if (said) socket.end(`${JSON.stringify(said)}\n`);
 			});
 		}).listen(path);
@@ -1029,6 +1031,20 @@ describe.skipIf(!linux)("a relay into a guest machine", () => {
 		expect(tries.count).toBe(3);
 		expect(took).toBeGreaterThan(1_400);
 		expect(took).toBeLessThan(2_500);
+	});
+
+	test("asks no more once a wait between tries ended past its whole wait", async () => {
+		let { path, tries } = relays(() => busy);
+		let asking = relayStream(path, relay, new AbortController().signal, 600).catch(e => e);
+		// Asked once and refused; its next try is due at 250 ms. Nothing runs until past 600 ms.
+		await Bun.sleep(50);
+		let held = performance.now();
+		while (performance.now() - held < 700) {
+			// The connector's process busy elsewhere, as a wait can end late.
+		}
+		let error = await asking;
+		expect((error as VmRefused).code).toBe("timeout");
+		expect(tries.count).toBe(1);
 	});
 
 	test("stops waiting to ask again as soon as its caller gives up", async () => {

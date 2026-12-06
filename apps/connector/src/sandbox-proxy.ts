@@ -122,6 +122,37 @@ export function launchSecrets(): LaunchSecrets {
 /** The user a proxy URL names beside a launch's secret (`http://chopin:<secret>@HOST:PORT`). */
 export const PROXY_USER = "chopin";
 
+/** An HTTP token: a method, or a field's name. */
+const TOKEN = "[!#$%&'*+.^_`|~0-9A-Za-z-]+";
+const REQUEST_LINE = new RegExp(`^${TOKEN} [\\x21-\\x7e]+ HTTP/1\\.[01]$`);
+const FIELD_NAME = new RegExp(`^${TOKEN}:`);
+/** A field's value: visible characters, spaces and tabs, and nothing else. */
+const FIELD_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
+
+/**
+ * A request's fields, each written again as `name: value`, where its head is one every HTTP/1.1
+ * parser reads the same way: a plain request line, then fields of a token name and a value of
+ * visible characters, spaces and tabs. Undefined for any other head: a lone CR or LF, a folded line,
+ * a control character, or a space before a field's colon could be read by a destination as a field
+ * this proxy never checked or stripped.
+ */
+function checkedHead(line: string, fields: string[]): string[] | undefined {
+	if (!REQUEST_LINE.test(line)) return undefined;
+	let checked: string[] = [];
+	for (let field of fields) {
+		let name = FIELD_NAME.exec(field);
+		if (!name) return undefined;
+		let value = field.slice(name[0].length);
+		if (!FIELD_VALUE.test(value)) return undefined;
+		let from = 0;
+		let to = value.length;
+		while (from < to && (value[from] === " " || value[from] === "\t")) from++;
+		while (to > from && (value[to - 1] === " " || value[to - 1] === "\t")) to--;
+		checked.push(`${name[0]} ${value.slice(from, to)}`);
+	}
+	return checked;
+}
+
 /** The launch secret a request's `Proxy-Authorization: Basic …` header names, or none. */
 function proxySecret(headers: string[]) {
 	let found = headers.filter(header => /^proxy-authorization:/i.test(header));
@@ -335,6 +366,17 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 			let head = buffered.subarray(0, end).toString("latin1");
 			let rest = buffered.subarray(end + HEAD_END.length);
 			let [line = "", ...headers] = head.split("\r\n");
+			if (options.secretIn === "authorization") {
+				// Only a head read the same way here and at its destination is checked, and goes on.
+				let checked = checkedHead(line, headers);
+				if (!checked) {
+					clearTimeout(waiting);
+					client.off("data", onData);
+					client.end("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+					return;
+				}
+				headers = checked;
+			}
 			if (launches && options.secretIn === "authorization") {
 				// The launch's secret, as proxy authentication: held with the connection, or refused.
 				let given = proxySecret(headers);
@@ -412,6 +454,9 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 					let bytes = length ? Number(length[1]) : 0;
 					framed = bytes - Math.min(bytes, rest.length);
 					rest = rest.subarray(0, bytes);
+					// The length it goes on with is the one it was framed by, written plainly.
+					kept = kept.filter(header => !/^content-length:/i.test(header));
+					if (length) kept.push(`content-length: ${bytes}`);
 				}
 				forward = Buffer.concat([
 					Buffer.from(
