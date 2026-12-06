@@ -7,7 +7,7 @@ This reference documents `chopin-session-helper` and `chopin-checkout-projection
 - **Network compartment:** Creates a Host Networking Service (HNS) host namespace and makes its **network compartment** (isolated Windows network stack) the session's default. Every process in the session receives its own `127.0.0.1` and no network adapter.
 - **Authenticated proxy relay:** Listens on the session's `127.0.0.1` at the port of the owner's allow-list proxy and forwards connections to the proxy in the host's compartment. Each launch runs in one non-blocking `WSAPoll` loop with per-relay and global concurrency caps, connect and idle timeouts, and a per-launch secret header so the proxy serves only live launches.
 - **Service and desktop blocks:** Inserts a deny Access Control Entry (ACE) at the front of the Discretionary Access Control List (DACL) for the agent account on named Advanced Local Procedure Call (ALPC) ports of services that could bypass its network compartment—the DNS Client, WinHTTP's auto-proxy service, and the print spooler—and on every other interactive session's UI ports (text input, desktop composition, and shell). The helper removes these deny entries on detach.
-- **Resource job objects:** Creates a `SYSTEM`-owned Windows job object per launch capping memory, CPU share, and process count (default `1,024`; `chopin-session-helper launch` joins before starting programs, and a 250 ms sweep catches other processes), and scales active jobs together every second to enforce machine-wide pool limits.
+- **Resource job objects:** Creates a `SYSTEM`-owned Windows job object per launch capping memory, CPU share, and process count (default `1,024`; `chopin-session-helper launch` joins before starting programs, and a 250 ms sweep catches other processes), and scales active jobs together every second to enforce machine-wide pool limits. On a pool runner whose launches share one budget, it ends the largest build when the Planner needs the memory.
 - **Planner local groups and cleanup:** Manages `chopin-*` Security Account Manager (SAM) local groups (`join` and `drop`) so a Planner's persistent folder stays accessible across launches, and sweeps orphaned sessions, networks, jobs, and groups left by dead connectors.
 
 ## Pipe interface and commands
@@ -27,9 +27,20 @@ The following rules govern the eight pipe operations:
 - **`attach`:** Acts only on an agent account that Windows recorded for the installed owner under a Chopin app (`RegistrationId` and `SID` in `HKLM\SYSTEM\CurrentControlSet\Services\IsolationSession\Data2\Users`), signed in to one session matching the token Security Identifier (SID). It refuses if the account's SID is missing, if a prior record is still deleting, or if any required endpoint block fails (rolling back all partial steps). The relay forwards only to a port where every listener belongs to the owner, rechecked on every connection.
 - **`detach` and `sweep`:** Act only on sessions the helper itself recorded for the owner, never touching another app's network namespaces. A record stays until both its endpoint deny entries and its HNS namespace are removed.
 - **`join` and `drop`:** Manage only `chopin-HEX8-HEX16` local groups scoped to the requesting Chopin instance (`HEX8` is the 8-character app ID suffix and `HEX16` is the 16-character Planner ID).
-- **`pool`:** Sets combined memory (`memoryMib`) and optional CPU (`cpus`) limits for all launches belonging to an `appId` and reports current committed memory and launch count.
+- **`pool`:** Sets combined memory (`memoryMib`) and optional CPU (`cpus`) limits for all launches belonging to an `appId` and reports current committed memory and launch count. With `"sharedBudget": true`, the launches share the pool as one budget (see [Shared runner budget](#shared-runner-budget)) and the answer includes `"sharedBudget": true`. An older helper that doesn't know the field refuses the request as `malformed`.
 - **`probe`:** Creates and deletes one test HNS network compartment to confirm Windows can isolate launches before the connector takes work.
-- **`status`:** Reports helper version, active record count, pending group removals (`leaving`), and any launches marked as ended (`ended`).
+- **`status`:** Reports helper version, active record count, pending group removals (`leaving`), and any launches marked as ended (`ended`), each with its `reason`. A build the helper ended because its pool's memory was full also has `"code": "out-of-memory"`.
+
+### Shared runner budget
+
+On a pool runner, a document's Planner and its builds share the runner's memory and CPU. Each launch's `attach` gives its share (`memoryMib`, `cpus`) and its `kind`, `planner` or `build`; a launch of no kind is held as a build but never ended. Each launch runs in a Windows session of its own, and a job holds one session only, so no single job can hold the pool. Instead, the helper sets every job's limits from one reading of what each commits, every second and whenever Windows reports a job's memory on the helper's completion port:
+
+- **Builds:** Together they may commit what the Planner's use, a margin above it (a sixteenth of the pool, at most 512 MiB), and the Planner's floor (a quarter of the pool, at most 4 GiB) leave, shared out as in any pool. Windows reports a build 1 MiB before its limit.
+- **Planner:** It may commit all the memory its builds don't hold. Windows reports it one margin before that.
+- **Ending builds:** When a build reaches its limit with no room left to grow, or its limit stops an allocation, the helper ends that build. When the Planner and the builds together pass the pool less the margin, the helper ends builds largest first until they fit. Each build's record says why (`Stopped for memory: …`, code `out-of-memory`) before its job is terminated, and `status` lists it. The helper never ends a Planner.
+- **CPU:** Jobs share the CPU by weight (Planner 9, builds 5) with no cap, unless the pool has fewer processors than the machine. In that case each job keeps a hard cap, as in any pool.
+
+A Planner that grows by more than the margin before the helper ends a build can have one allocation refused. The helper acts on Windows' report within milliseconds, unless another request holds its state lock; the pass each second is the backstop.
 
 ### Install behavior
 

@@ -71,6 +71,17 @@ impl WindowsPlatform {
 	pub fn stop_all_relays(&self) {
 		self.relays.stop_all();
 	}
+
+	/// Whether Windows tells the helper of its launches' jobs' memory (`memory_event`).
+	pub fn hears_memory(&self) -> bool {
+		self.jobs.hears()
+	}
+
+	/// What Windows said next of a launch's job's memory, waiting at most `wait_ms`
+	/// (`Helper::memory_event` acts on it).
+	pub fn memory_event(&self, wait_ms: u32) -> Option<(String, crate::jobs::MemoryEvent)> {
+		self.jobs.next_event(wait_ms)
+	}
 }
 
 /// Windows' Host Compute Network service, as `crate::namespace` makes a launch's namespace with it.
@@ -453,6 +464,10 @@ impl Platform for WindowsPlatform {
 
 	fn set_job_limits(&self, name: &str, limits: Limits) -> Result<(), String> {
 		self.jobs.set_limits(name, limits)
+	}
+
+	fn end_job(&self, name: &str) -> Result<(), String> {
+		self.jobs.end(name)
 	}
 
 	fn job_memory(&self, name: &str) -> Option<u64> {
