@@ -1131,8 +1131,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * Pool machines whose lease write may have landed though admission didn't hear it did: it failed
-	 * after it began, or admission stopped waiting for it. By machine, whether that write has ended,
-	 * and whether its row is being read back (`readBack`). Each takes nothing until it is read back.
+	 * after it began, or admission stopped waiting for it. Also each whose lease storage refused while
+	 * its runner here was a spare: storage holds it, or the lease's key, as this process doesn't know.
+	 * By machine, whether that write has ended, and whether the pool's rows are being read back
+	 * (`readBack`). Each takes nothing until it is read back.
 	 */
 	let unread = new Map<string, { ended: boolean; reading: boolean }>();
 	/**
@@ -1174,32 +1176,38 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return false;
 	}
 	/**
-	 * Read a machine's row back, apart from the line's lock, so a slow database holds no other
-	 * machine's admission. Then, under the lock, and only while the machine still waits for this read
-	 * back, its runner, where it is no live runner here, isn't spent and owes nothing, becomes what
-	 * storage holds, a drain mark included; its next poll takes
-	 * work again. A runner that changed here since the read began, or whose machine was lost or
-	 * revoked, or is being revoked, keeps what it is now, and the machine waits for a read back begun
-	 * after that. A read that fails leaves it waiting: the next poll reads again.
+	 * Read the pool's rows back for a machine, apart from the line's lock, so a slow database holds no
+	 * other machine's admission. Then, under the lock, and only while the machine still waits for this
+	 * read back: its runner becomes what storage holds, as does any other machine's that storage holds
+	 * leased (the runner of the key a refused lease was for), drain marks included. Each only where it
+	 * is no live runner here, isn't spent and owes nothing, hasn't changed here, nor been lost or
+	 * revoked, since the read began, and isn't being revoked; a
+	 * change to the machine itself leaves it waiting for a read back begun after. Their next polls
+	 * take work again. A read that fails leaves it waiting: the next poll reads again.
 	 */
 	async function readBack(machineId: string, waiting: { ended: boolean; reading: boolean }) {
 		waiting.reading = true;
 		try {
-			let before = runnerChanges.get(machineId) ?? 0;
-			let machine = await auth.storage.machines.get(machineId);
-			let live = machine && !machine.revokedAt ? machine : undefined;
+			let before = new Map(runnerChanges);
+			let unchanged = (id: string) =>
+				(runnerChanges.get(id) ?? 0) === (before.get(id) ?? 0) && !revoking.has(id);
+			let machines = await auth.storage.machines.pool();
 			await connections.locked("pool", async () => {
-				if (unread.get(machineId) !== waiting) return;
-				if ((runnerChanges.get(machineId) ?? 0) !== before || revoking.has(machineId)) return;
-				// Never over a live runner, a spent one, or one owing anything here; and never from a row
-				// that holds a builder lease, which only the pool's start reads back, with storage's clock.
-				if (live && !live.builder && readableBack(runnerOf(machineId))) {
-					runners().set(machineId, storedRunner(live));
-					runnerChanged(machineId);
+				if (unread.get(machineId) !== waiting || !unchanged(machineId)) return;
+				for (let machine of machines) {
+					if (machine.id !== machineId && !machine.lease) continue;
+					// Never over a live runner, a spent one, or one owing anything here; and never from a
+					// row that holds a builder lease, which only the pool's start reads back, with storage's
+					// clock.
+					if (machine.builder || !unchanged(machine.id) || !readableBack(runnerOf(machine.id))) {
+						continue;
+					}
+					runners().set(machine.id, storedRunner(machine));
+					runnerChanged(machine.id);
 				}
 				unread.delete(machineId);
 			});
-			connections.wakeMachine(machineId);
+			connections.wakePool();
 		} catch (error) {
 			console.error(`chopin: could not read pool machine ${machineId} back -`, error);
 		} finally {
@@ -1897,8 +1905,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * `busy` where storage didn't write the lease in time (`POOL_LEASE_WITHIN_MS`), or failed, or did
 	 * so less than that long ago (`leasesPausedUntil`): nothing is offered, and the item may take a
 	 * machine on a later try. A write that may have landed leaves the machine unread (`readBack`).
+	 * `refused` where storage refused the lease though this spare could take it: nothing is offered,
+	 * and the machine takes nothing until it is read back.
 	 */
-	async function leaseRunner(machineId: string, item: PoolItem): Promise<boolean | "busy"> {
+	async function leaseRunner(
+		machineId: string,
+		item: PoolItem,
+	): Promise<boolean | "busy" | "refused"> {
 		let key = runnerKey(item.documentId, item.userId);
 		if (!spare(runnerOf(machineId))) {
 			if (!admits(runnerOf(machineId)) || closing(machineId)) return false;
@@ -1937,6 +1950,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// What the step committed decides: one that threw after its lease was written took it.
 		let took = leased !== false && runnerOfKey(runnerOf(machineId), key);
 		if (!took && threw) return "busy";
+		if (!took && leased === false) {
+			// Storage holds this machine, or the item's key, as this process doesn't know.
+			unread.set(machineId, { ended: true, reading: false });
+			console.error(
+				`chopin: storage refused to lease pool machine ${machineId}, which the server took for a spare; its launch keeps its place in line, and the machine takes nothing until it is read back`,
+			);
+			return "refused";
+		}
 		// A half-open breaker's one try: the first Planner to take a runner once it is.
 		if (took && item.kind === "planner") breakerStep({ type: "try", document: item.documentId });
 		// A wake typing started has its one machine now, however that machine ends.
@@ -3406,7 +3427,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * lock, each bound to it in storage before the next is admitted: a build or an investigation
 	 * moves from the line to this connection. What no longer waits is let go. One whose runner storage
 	 * didn't lease in time waits again at its place, and admission stops there, letting the line's
-	 * lock go: the machine's next poll tries again. A machine whose lease write may have landed takes
+	 * lock go: the machine's next poll tries again. One whose lease storage refused waits again at its
+	 * place too. A machine whose lease write may have landed, or whose lease storage refused, takes
 	 * nothing until it is read back (`readBack`).
 	 */
 	async function admitPool(connection: Connection): Promise<boolean> {
@@ -3438,7 +3460,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					item = poolQueue.admit(connection.machineId)
 				) {
 					let bound = await bindPool(item, connection);
-					if (bound === "busy") {
+					if (bound === "busy" || bound === "refused") {
 						poolQueue.requeue(item.id);
 						busy = true;
 						return;
@@ -3633,10 +3655,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * Bind an item the line admitted to a machine's connection; false when it no longer waits. A pool
 	 * machine is leased as the item's runner first, in storage, unless it is that runner already:
-	 * false, and nothing offered, where it can't be; `busy` where storage didn't lease it in time
-	 * (`leaseRunner`).
+	 * false, and nothing offered, where it can't be; `busy` where storage didn't lease it in time,
+	 * and `refused` where storage refused it (`leaseRunner`).
 	 */
-	async function bindPool(item: PoolItem, connection: Connection): Promise<boolean | "busy"> {
+	async function bindPool(
+		item: PoolItem,
+		connection: Connection,
+	): Promise<boolean | "busy" | "refused"> {
 		let lease = async () => !isPool(connection) || await leaseRunner(connection.machineId, item);
 		if (item.kind === "planner") {
 			let channel = await auth.storage.channels.get(item.documentId);
