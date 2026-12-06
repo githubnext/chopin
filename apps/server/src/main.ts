@@ -238,6 +238,7 @@ import {
 import { placeResearchReference as placeResearch } from "./research/placement";
 import * as Rooms from "./rooms";
 import { admit, admitSidebar, refused } from "./socket/admission";
+import { cooling, Overflowed, tooFast } from "./socket/overflowed";
 import { refreshAuthorization } from "./socket/authorization";
 import {
 	recheckDecisionWatch,
@@ -269,7 +270,7 @@ import {
 } from "./wire";
 
 import { AGENT_PATH, LINK_CLOSE } from "@chopin/agent-link";
-import { SERVICE_RESTART } from "@chopin/protocol/restart";
+import { BUILD_PARAM, SERVICE_RESTART } from "@chopin/protocol/restart";
 import { PLANNER_NAME } from "@chopin/protocol/address";
 
 import type { Server, ServerWebSocket } from "bun";
@@ -2185,6 +2186,9 @@ async function plannerWritable(
 }
 
 /** What letting a frame into its room reads of this process (`admitFrame`). */
+/** Tabs whose socket sent more than the intake holds, refused a while so an older page doesn't send it again at once. */
+const overflowed = new Overflowed();
+
 const admitting: Admitting = {
 	cutting: () => cutting,
 	rooms: id => Rooms.get(id),
@@ -2210,7 +2214,7 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 	}
 	let taken = await inTurn(ws.data, raw.length, () => admitFrame(ws, incoming, admitting), enter);
 	// More waiting to be let in than any client sends while a document opens.
-	if (!taken && !ws.data.closed) ws.close(Service.TOO_FAST, "frames too fast");
+	if (!taken && !ws.data.closed) tooFast(ws, overflowed);
 }
 
 /** A frame let into its room (`admitFrame`, `letIn`), handled there. */
@@ -3230,8 +3234,13 @@ async function route(
 			readOnly: channelId => archivingChannels.has(channelId),
 		});
 		if ("status" in outcome) return refused(outcome);
+		let build = url.searchParams.get(BUILD_PARAM);
+		let data: SocketData = { ...outcome.data, ...(build ? { build } : {}) };
+		// A tab whose socket sent more than the intake holds is told to reload, not let in to send it again.
+		let cool = cooling(overflowed, data);
+		if (cool) return refused(cool);
 		let pages = url.searchParams.get("chatPages") === "1";
-		return upgraded(req, self, pages ? { ...outcome.data, chatPages: true } : outcome.data);
+		return upgraded(req, self, pages ? { ...data, chatPages: true } : data);
 	}
 	if (url.pathname === AGENT_PATH) {
 		let outcome = await admitAgent(
