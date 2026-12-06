@@ -540,22 +540,35 @@ The following table lists what the snapshot store's routes answer, and the serve
   If a machine disappears before confirming its last save, Chopin checks for that save with a separate read-only credential. If it can't reach the store, the next wake retries. While that check is pending, the route returns `503 snapshot-settlement-pending` and doesn't authorize a restore. If Azure refuses a storage credential, the route returns `503 snapshot-store-unavailable`.
 
   If you revoke a machine with `POST /api/pool/machines/MACHINE_ID/revoke`, where `MACHINE_ID` is the machine's ID, while snapshot images are on, Chopin blocks fresh grants for files it signed. Retiring a drained machine doesn't block its saved files. If Chopin can't find the pinned starting image, or if its signer is revoked, the Planner doesn't start. Chat explains how to reset it. A live chain keeps the starting image it was created with, even when the repository has a newer base.
-- **Cleanup:** once an hour at most, the Chopin process that holds the writer lease deletes the saved files nothing needs, and probe prefixes older than a day. A document keeps every recorded generation of its current chain, so every saved point of its Planner stays restorable. An archived document keeps its chain. Chopin deletes these:
+- **Cleanup:** once an hour at most, the Chopin process that holds the writer lease deletes the saved files nothing needs, and probe prefixes older than a day. A document keeps every recorded generation of its current chain, so every saved point of its Planner stays restorable. An archived document keeps its chain.
+
+  What a cleanup deletes:
+
   - Chains that a Planner reset left behind.
   - Saves that Chopin never recorded, such as a save that its runner made before it lost its lease.
   - Everything in a deleted document's prefix.
   - Bases that no Planner needs, and the folders of builds that recorded no base. See [Storage that bases take](pool-image-bases.md#storage-that-bases-take).
 
-  If a cleanup fails, Chopin logs one line, `chopin: could not sweep the snapshot store:` and the reason, and tries again an hour later, or a minute later when it left a cleanup unfinished. Chopin logs each misconfiguration once: whichever of the startup check and a cleanup meets it first logs it, and neither logs it again until a cleanup works again. These rules keep a cleanup from deleting what a Planner still needs:
+  What keeps a cleanup from deleting what a Planner needs:
+
   - Chopin cleans one document's prefix at a time, and only while no runner lease of the document lives and no lost runner's last save waits to be checked. A document whose Planner stays awake is cleaned once its runner goes to sleep. While Chopin cleans a document, a wake of it waits with `503 snapshot-settlement-pending`, and nothing records a save of it. One cleanup deletes at most 1,000 blobs, so that wait stays short; the rest go at the next cleanup.
   - Chopin cleans a repository's bases only while none of its builds is under way. While it cleans, no builder of the repository starts, and no new chain starts from a base.
   - In a document that still exists, Chopin deletes only the names the snapshot engine writes: chain heads (`heads/`), manifests (`manifests/`), and data objects (`data/`). Anything else stays.
-  - Before its first delete, Chopin writes in PostgreSQL what it deletes, each blob with the ETag it was listed with. Until every blob on that list is gone, the document's wakes keep waiting. If a server process stops partway, or Azure doesn't answer a delete, the next cleanup, in any server process, finishes that list a minute later before it does anything else. If Azure refuses the deletes of a cleanup Chopin has just begun, as when Chopin's identity lacks the Storage Blob Data Contributor role, Chopin ends that cleanup, logs the fix, and tries again an hour later. A cleanup left unfinished keeps the document's wakes waiting until its deletes go through, as a delete that went unanswered may still land; Chopin tries it every minute and logs the fix.
+  - Before its first delete, Chopin writes in PostgreSQL what it deletes, each blob with the ETag it was listed with. Until every blob on that list is gone, the document's wakes keep waiting.
   - Each blob goes only with the ETag it was listed with, so one written since stays.
   - A prefix whose listing Chopin can't fully read keeps everything, and so does a document whose recorded manifest Chopin can't read, or that differs from the one it recorded.
   - A top-level name starting with `_` is never a repository's.
   - On an account with a hierarchical namespace, Chopin deletes the files first, then the empty folders, deepest first, and a deleted document's own folder last. A folder that something was written to since stays.
   - Nothing is deleted for its age, and no clock decides what is deleted.
+
+  When a cleanup fails, Chopin logs one line, `chopin: could not sweep the snapshot store:` and the reason:
+
+  - If a cleanup of a document or of a repository's bases fails, as when Azure doesn't answer a delete, Chopin tries again a minute later.
+  - A cleanup that wrote its list and didn't finish it, because it failed or its server process stopped, is finished first by the next cleanup, in any server process. Until then, the document's wakes keep waiting, as a delete that went unanswered may still land.
+  - If Azure refuses the deletes of a cleanup Chopin has just begun, as when Chopin's identity lacks the Storage Blob Data Contributor role, Chopin ends that cleanup, logs the fix, and tries again an hour later. A refusal while Chopin finishes an unfinished cleanup doesn't end it: Chopin tries again every minute and logs the fix.
+  - If Chopin can't list the store at all, as when it gets no token, it tries again an hour later.
+
+  Chopin logs each misconfiguration once: whichever of the startup check and a cleanup meets it first logs it, and neither logs it again until a cleanup works again.
 - **Storage per document:** each cleanup records what each document's prefix holds afterwards. An operator, or a pool status token, reads it with `GET /api/pool/snapshot-storage`. It answers `store`, `off` while `SNAPSHOT_STORE_URL` is unset, the total `bytes`, and each document's `document`, `repository`, `bytes`, `objects`, and `measuredAt`, the time of its last cleanup, the largest first. A document that no cleanup has measured yet isn't listed:
 
   ```bash
