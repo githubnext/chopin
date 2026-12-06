@@ -5517,6 +5517,7 @@ async function run(
 	else about?.signal?.addEventListener("abort", invalidate, { once: true });
 	chat.stopCause = undefined;
 	chat.turnController = turnController;
+	let giveUp: GiveUp = { signal: turnController.signal, done: false };
 	let held = isolated ? chat.retained : undefined;
 	let heldBinding = held?.binding;
 	let heldOwner = chat.owner;
@@ -5559,7 +5560,7 @@ async function run(
 		// their fresh sessions are told what the room said in their instructions instead.
 		let command = jobTurn || reader ? undefined : commandReference(references);
 		await context.sessionForks?.load?.();
-		let { bootstrap, ...repositoryOpened } = await repositorySession(
+		let opening = repositorySession(
 			context,
 			claimantSessionId,
 			member?.entryId,
@@ -5568,6 +5569,7 @@ async function run(
 			!jobTurn && command === undefined,
 			adopted?.handed.sessionId,
 		);
+		let { bootstrap, ...repositoryOpened } = await untilStopped(giveUp, opening);
 		opened = repositoryOpened;
 		// Given once, with the session's first prompt.
 		let withBootstrap = (text: string) => {
@@ -5688,17 +5690,21 @@ async function run(
 		let signal = AbortSignal.any([ownerWatch.signal, turnController.signal]);
 		if (jobTurn) releaseJobAbort = watchJobAbort(chat, jobTurn, signal);
 		if (jobTurn) {
-			let result = await opened.session.stream(prompt, signal, choice);
-			for await (let part of result.fullStream) {
-				if (turnController.signal.aborted) break;
-				translate(context, part);
-			}
+			let session = opened.session;
+			let streaming = (async () => {
+				let result = await session.stream(prompt, signal, choice);
+				for await (let part of result.fullStream) {
+					if (turnController.signal.aborted) break;
+					translate(context, part);
+				}
+			})();
+			await untilStopped(giveUp, streaming);
 		} else {
 			let existingDecisions = new Set(plan.records.keys());
 			let session = opened.session;
 			// Only the first attempt runs the message again; a repair continues it.
 			let retrying = !!member?.retry;
-			await publishPlannerReplies({
+			let replies = publishPlannerReplies({
 				session: {
 					stream: async (text, abort, _choice, sent) => {
 						let answers = member
@@ -5718,6 +5724,7 @@ async function run(
 							answers,
 							context,
 						);
+						if (giveUp.done) return result;
 						// Its first call is made: a message given to the turn now reaches it, and
 						// people are told the turn is running, as the machine has its prompt.
 						steered?.open(session);
@@ -5743,15 +5750,20 @@ async function run(
 						&& record.origin === "planner" && !!record.followUp && holdsQuestion(record.status)
 					).length,
 				publish: part => {
+					if (giveUp.done) return;
 					context.turnOutput?.();
 					translate(context, part);
 				},
-				quiet: quiet => quieten(chat, server, room, quiet),
+				quiet: quiet => {
+					if (!giveUp.done) quieten(chat, server, room, quiet);
+				},
 				beginAttempt: () => {
+					if (giveUp.done) return;
 					chat.toolEntries = new Map();
 					if (chat.turnImages) chat.turnImages.calls = new Set();
 				},
 			});
+			await untilStopped(giveUp, replies);
 		}
 		if (jobTurn && chat.closed) throw new ChopinTurnError(DOCUMENT_CLOSED);
 		if (chat.interruption) throw new ChopinTurnError(chat.interruption);
@@ -6444,6 +6456,35 @@ async function startNext(
 	if (context.ownerAvailable && !chat.closed && ended.outcome?.status !== "deferred") {
 		void context.ownerAvailable().catch(() => {});
 	}
+}
+
+/** How long a stopped turn's session has to wind down before the turn ends without it. */
+const STOP_GRACE_MS = 2_000;
+
+/** A turn's stop, and whether the turn gave up waiting on its session after it. */
+type GiveUp = { signal: AbortSignal; done: boolean };
+
+/**
+ * `work`, or, once the turn has been stopped for `STOP_GRACE_MS` without `work` settling, a
+ * rejection: a stopped turn ends even when its session never opens or never answers, so Chat moves
+ * on and whoever waits on it is told. What its session says after that (`giveUp.done`) is dropped.
+ */
+function untilStopped<T>(giveUp: GiveUp, work: Promise<T>): Promise<T> {
+	return new Promise((resolve, reject) => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let stopped = () => {
+			timer = setTimeout(() => {
+				giveUp.done = true;
+				reject(new Error("The turn was stopped."));
+			}, STOP_GRACE_MS);
+		};
+		if (giveUp.signal.aborted) stopped();
+		else giveUp.signal.addEventListener("abort", stopped, { once: true });
+		work.then(resolve, reject).finally(() => {
+			clearTimeout(timer);
+			giveUp.signal.removeEventListener("abort", stopped);
+		});
+	});
 }
 
 function startRun(

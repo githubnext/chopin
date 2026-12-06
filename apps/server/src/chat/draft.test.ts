@@ -260,6 +260,74 @@ test("the server stops a draft turn that hangs, saying why", async () => {
 	expect(Chat.stopDraft(context, draftId, "silent")).toBe(false);
 });
 
+test(
+	"a stopped draft ends even when its session never opens or never answers, and the next one starts afresh",
+	async () => {
+		/** Ways a session can leave a turn waiting forever, deaf to the turn's stop. */
+		let hangs: Record<string, () => Chat.Room["openPlannerSession"]> = {
+			"a session that never opens": () => () => new Promise(() => {}),
+			"a session whose reply never begins": () => async () => ({
+				ok: true,
+				value: { stream: () => new Promise(() => {}), destroy: async () => {} } as never,
+			}),
+			"a session whose reply never says anything": () => async () => ({
+				ok: true,
+				value: {
+					stream: async () => ({
+						fullStream: (async function*() {
+							await new Promise(() => {});
+							yield { type: "finish" };
+						})(),
+					}),
+					destroy: async () => {},
+				} as never,
+			}),
+		};
+		for (let [hang, open] of Object.entries(hangs)) {
+			let { context, events, prompts, releases, turnOpened } = await setup();
+			let normal = context.openPlannerSession;
+			context.openPlannerSession = open();
+			let told: Array<string | undefined> = [];
+			let first = await Chat.draftTasks(
+				context,
+				"ana",
+				3,
+				"Prepare.",
+				"@ana asked.",
+				failure => void told.push(failure),
+			);
+			let draftId = first.ok ? first.draft.id : "";
+			await Bun.sleep(20);
+			expect({ hang, stopped: Chat.stopDraft(context, draftId, "silent") }).toEqual({
+				hang,
+				stopped: true,
+			});
+			await context.chat.running;
+			expect({ hang, busy: context.chat.busy, draft: context.chat.draft, told: told.length })
+				.toEqual(
+					{
+						hang,
+						busy: false,
+						draft: undefined,
+						told: 1,
+					},
+				);
+			expect(drafting(events)).toEqual(["running", "ended"]);
+			// The next draft is a new one on a session that answers, not the stopped one joined.
+			context.openPlannerSession = normal;
+			let started = turnOpened();
+			let next = await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+			expect(next).toMatchObject({ ok: true, existing: false });
+			expect(next.ok && next.draft.id !== draftId).toBe(true);
+			await started;
+			expect(prompts.at(-1)).toBe("@ana: Prepare.");
+			releases.at(-1)!();
+			await context.chat.running;
+		}
+	},
+	20_000,
+);
+
 test("a stop meant for a draft that has ended leaves the next draft running", async () => {
 	let { context, releases, turnOpened } = await setup();
 	let started = turnOpened();

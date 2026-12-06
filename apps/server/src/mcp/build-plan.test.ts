@@ -248,6 +248,11 @@ async function setupBuildFixture(options: {
 		},
 	});
 	let sleeping = options.sleeping;
+	/** The kept requests' timers, and the clock a draft's silence is timed on, moved by `pass`. */
+	let timers: Array<{ at: number; action: () => void; stopped: boolean }> = [];
+	let mono = { now: 0 };
+	/** Draft turns the server stopped, with why. */
+	let stopped: string[] = [];
 	let holds = sleeping
 		? buildHolds({
 			store: storage.buildHolds,
@@ -269,9 +274,27 @@ async function setupBuildFixture(options: {
 			withdraw: async () => {},
 			notice: async (_id, text) => void notices.push(text),
 			changed: () => {},
-			after: () => () => {},
+			stopDraft: (_id, draftId, cause) => void stopped.push(`${draftId}: ${cause}`),
+			monotonic: () => mono.now,
+			after: (ms, action) => {
+				let timer = { at: mono.now + ms, action, stopped: false };
+				timers.push(timer);
+				return () => {
+					timer.stopped = true;
+				};
+			},
 		})
 		: undefined;
+	/** Moves the kept requests' clock on by `ms`, firing their timers due by then. */
+	let pass = async (ms: number) => {
+		mono.now += ms;
+		for (let timer of timers.splice(0)) {
+			if (timer.stopped) continue;
+			if (timer.at <= mono.now) timer.action();
+			else timers.push(timer);
+		}
+		for (let i = 0; i < 20; i++) await Bun.sleep(1);
+	};
 	let mcp = handler(
 		hosted(auth, { lease: () => opened.lease }, {
 			startBuild: input =>
@@ -386,6 +409,8 @@ async function setupBuildFixture(options: {
 		tool,
 		notices,
 		draftGraph,
+		pass,
+		stopped,
 	};
 }
 
@@ -1267,6 +1292,108 @@ describe("MCP build_plan and shared build starter", () => {
 		draftEnded.resolve();
 		for (let i = 0; i < 40 && ctx.opened.plan.builds.length === 0; i++) await Bun.sleep(5);
 		expect(ctx.opened.plan.builds).toHaveLength(1);
+	});
+
+	it("ends a request whose session started twice and never answered within 10 minutes, then drafts afresh", async () => {
+		let attached = false;
+		let drafts: string[] = [];
+		let ended: PromiseWithResolvers<string | void> | undefined;
+		let ctx = await setupBuildFixture({
+			sleeping: { attached: () => attached },
+			draftBuild: async ({ planRevision }) => {
+				if (!attached) {
+					return {
+						kind: "planner-not-attached",
+						message: "This session is still starting, so this message wasn't sent.",
+					};
+				}
+				let draftId = `draft-${drafts.length + 1}`;
+				drafts.push(draftId);
+				ended = Promise.withResolvers<string | void>();
+				return { kind: "drafting", planRevision, draftId, ended: ended.promise };
+			},
+		});
+		let id = ctx.channel.id;
+		// Asked while the session starts: kept. Asked again with the same key: the same, nothing started.
+		let first = await ctx.call({ id, idempotencyKey: "release-build-1" });
+		expect(first.result?.structuredContent).toMatchObject({
+			status: "held",
+			held: { state: "waiting" },
+		});
+		expect((await ctx.call({ id, idempotencyKey: "release-build-1" })).result?.structuredContent)
+			.toMatchObject({ status: "held", held: { state: "waiting" } });
+		// The session starts twice, the first start dropped: its request drafts once, on the first.
+		attached = true;
+		await Promise.all([ctx.holds!.run(id), ctx.holds!.run(id)]);
+		expect(drafts).toEqual(["draft-1"]);
+		expect((await ctx.holds!.view(id))?.state).toBe("drafting");
+		// Its draft never says anything: 10 minutes on, it ends, saying why, and its draft is stopped.
+		await ctx.pass(10 * 60_000);
+		let silent =
+			"Build didn’t start: Chopin stopped answering while drafting tasks; nothing was built. "
+			+ "Select Build plan to try again.";
+		expect((await ctx.tool("read_implementation", { id })).result?.structuredContent).toMatchObject(
+			{
+				code: "implementation-unavailable",
+				buildHeld: { state: "ended", ended: silent },
+			},
+		);
+		expect(ctx.stopped).toEqual([
+			"draft-1: Chopin stopped this draft: it produced nothing for 10 minutes",
+		]);
+		// Asked again, it drafts afresh, followed as drafting, and builds once its tasks are drafted.
+		let again = await ctx.call({ id, idempotencyKey: "release-build-2" });
+		expect(again.result?.structuredContent).toMatchObject({ status: "drafting" });
+		expect(drafts).toEqual(["draft-1", "draft-2"]);
+		expect((await ctx.tool("read_implementation", { id })).result?.structuredContent).toMatchObject(
+			{
+				buildHeld: { state: "drafting" },
+			},
+		);
+		await ctx.draftGraph(ctx.opened.plan.revision);
+		ended!.resolve();
+		for (let i = 0; i < 40 && ctx.opened.plan.builds.length === 0; i++) await Bun.sleep(5);
+		expect(ctx.opened.plan.builds).toHaveLength(1);
+		for (let i = 0; i < 40 && (await ctx.holds!.view(id))?.state !== "built"; i++) {
+			await Bun.sleep(5);
+		}
+		expect((await ctx.holds!.view(id))?.state).toBe("built");
+	});
+
+	it("ends a request whose Planner was running but whose draft never answered, at 10 minutes, saying so", async () => {
+		let ctx = await setupBuildFixture({
+			sleeping: { attached: () => true },
+			draftBuild: async ({ planRevision }) => ({
+				kind: "drafting",
+				planRevision,
+				draftId: "draft-1",
+				ended: new Promise(() => {}),
+			}),
+		});
+		let id = ctx.channel.id;
+		let answered = await ctx.call({ id, idempotencyKey: "release-build-1" });
+		expect(answered.result?.structuredContent).toMatchObject({ status: "drafting" });
+		expect((await ctx.tool("read_implementation", { id })).result?.structuredContent).toMatchObject(
+			{
+				buildHeld: { state: "drafting" },
+			},
+		);
+		await ctx.pass(10 * 60_000 - 1);
+		expect((await ctx.holds!.view(id))?.state).toBe("drafting");
+		await ctx.pass(1);
+		expect((await ctx.tool("read_implementation", { id })).result?.structuredContent).toMatchObject(
+			{
+				buildHeld: {
+					state: "ended",
+					ended:
+						"Build didn’t start: Chopin stopped answering while drafting tasks; nothing was built. "
+						+ "Select Build plan to try again.",
+				},
+			},
+		);
+		expect(ctx.stopped).toEqual([
+			"draft-1: Chopin stopped this draft: it produced nothing for 10 minutes",
+		]);
 	});
 
 	it("names to its caller only a draft it started, never one it joined", async () => {
