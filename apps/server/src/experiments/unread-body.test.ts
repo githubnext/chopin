@@ -243,6 +243,21 @@ describe("which fields are named", () => {
 			{ privateLabel: "x" },
 			"a field needs a number",
 		],
+		[
+			"a key the request chose that its own check refuses",
+			z.record(z.string().min(2), z.number()),
+			{ a: 1 },
+			"a field isn't accepted",
+		],
+		[
+			"a field only the second form declares",
+			z.union([
+				z.object({ os: z.enum(["linux", "windows"]) }).strict(),
+				z.object({ needs: z.array(z.string().max(3)) }).strict(),
+			]),
+			{ needs: ["four"] },
+			"`needs.0` needs at most 3 characters",
+		],
 		["a key the request chose, under a field the schema names", z.object({ labels: keyed }), {
 			labels: { privateLabel: "x" },
 		}, "a field needs a number"],
@@ -368,6 +383,10 @@ describe("unions the schema reads", () => {
 		]);
 		expect(told(kinds, { kind: 3n })).toBe(refused("`kind` takes one of 1, 2"));
 		expect(told(z.object({ u: z.literal(undefined) }), { u: 1 })).toBe(
+			refused("`u` isn't accepted"),
+		);
+		// One value with no written form among others hides them all, rather than say an empty one.
+		expect(told(z.object({ u: z.literal([1, undefined]) }), { u: 2 })).toBe(
 			refused("`u` isn't accepted"),
 		);
 	});
