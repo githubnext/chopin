@@ -1491,10 +1491,6 @@ test("--help or -h with any command, or chopin windows alone, shows the help and
 
 test("each command's help is its usage, what it does, the sections it takes and the exit codes, word for word", async () => {
 	let shown = "";
-	let log = console.log;
-	console.log = (text: string) => {
-		shown += `${text}\n`;
-	};
 	let { host } = recordingHost(await mkdtemp(join(scratch, "home-")));
 	let help = async (...argv: string[]) => {
 		shown = "";
@@ -1503,12 +1499,33 @@ test("each command's help is its usage, what it does, the sections it takes and 
 		expect(process.exitCode, argv.join(" ")).toBe(0);
 		return shown;
 	};
+	// Every command's help ends with the exit codes the guide documents, and where the rest is.
+	let ending = [
+		"Exit codes:",
+		"  0     The command succeeded.",
+		"  1     The command ran and failed, or a value it was given can't be used,",
+		"        such as an --env, --capability, or --install-from folder that isn't",
+		"        valid. The message says why and what to do.",
+		"  2     The command was called wrongly: no command, an unknown command,",
+		"        option, or built-in agent, a missing value, no agent, or an option",
+		"        init or a prepared boot doesn't take. The message says what to change.",
+		"  3     The VM already used its pairing token, Chopin refused to pair it again",
+		"        after a lost answer, or the VM can't register its helper key any more.",
+		"        Stop retrying; the scaler replaces the VM.",
+		"  130   Interrupted by a second Ctrl+C while stopping.",
+		"  3010  windows setup enabled a Windows feature that requires a reboot; restart",
+		"        and re-run the same command.",
+		"",
+		`Run \`${SELF} help\` for every command.`,
+		"",
+	].join("\n");
+	let log = console.log;
+	console.log = (text: string) => {
+		shown += `${text}\n`;
+	};
 	try {
-		let whole = await help("help");
-		let ending = `${
-			whole.slice(whole.indexOf("Exit codes:\n")).trimEnd()
-		}\n\nRun \`${SELF} help\` for every command.\n`;
-		expect(ending).toStartWith("Exit codes:\n  0     The command succeeded.\n");
+		// The whole help ends with the same exit codes.
+		expect(await help("help")).toEndWith(`${ending.slice(0, ending.indexOf("\n\nRun"))}\n`);
 		expect(await help("status", "--help")).toBe(
 			[
 				`Usage: ${SELF} status [--json]`,
