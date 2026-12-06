@@ -327,7 +327,7 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 						...item.builds.shares
 							? [
 								item.builds.shares.own
-									? "  Each launch has its own share of the machine's memory: a Planner keeps a floor, and a build is stopped first if it runs out"
+									? "  Each launch has its own share of the machine's memory: a Planner's is reclaimed last, and a build is stopped first if it runs out, unless the build lowers its own out-of-memory score"
 									: `  Launches have no share of their own in the machine's memory now, so a build isn't stopped before its Planner if it runs out: ${
 										item.builds.shares.why ?? "chopin couldn't give them one"
 									}`,

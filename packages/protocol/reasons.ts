@@ -384,8 +384,9 @@ export const RUN_REASONS = {
 	"no-room": () =>
 		"Not run: its machine had no room for its agent in time. Try again once it has room.",
 	/**
-	 * Its machine's memory ran out while it ran, and the machine ended it, whole, before its
-	 * document's Planner (a build or an investigation, as its connector says).
+	 * Its machine's memory ran out while it ran, and the machine ended it, whole: a build or an
+	 * investigation, as its connector says, which the kernel ends before its document's Planner
+	 * unless it lowered its own out-of-memory score.
 	 */
 	"out-of-memory": () =>
 		"Ran out of memory: its machine's memory was full, so chopin stopped it. Start it again; if it "

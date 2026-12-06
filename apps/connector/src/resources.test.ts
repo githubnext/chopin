@@ -862,7 +862,7 @@ describe("each launch's own share of the pool, on Linux", () => {
 			cap,
 		});
 		expect(resourcesWords(pool)).toEndWith(
-			"one build runs at a time. Each launch has its own share of it: a Planner keeps at least 4 GiB, and a build is stopped first if memory runs out.",
+			"one build runs at a time. Each launch has its own share of it: a Planner's first 4 GiB are reclaimed last, and a build is stopped first if memory runs out, unless it lowers its own out-of-memory score.",
 		);
 		let build = pool.share!("build")!;
 		expect(resourcesWords(pool)).toContain(
@@ -871,7 +871,7 @@ describe("each launch's own share of the pool, on Linux", () => {
 		build.ended();
 		// On a smaller machine the floor is a quarter of the limit.
 		expect(sharesWords({ own: true }, 6144)).toBe(
-			" Each launch has its own share of it: a Planner keeps at least 1.5 GiB, and a build is stopped first if memory runs out.",
+			" Each launch has its own share of it: a Planner's first 1.5 GiB are reclaimed last, and a build is stopped first if memory runs out, unless it lowers its own out-of-memory score.",
 		);
 	});
 
