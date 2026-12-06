@@ -1168,8 +1168,11 @@ export type Chat = {
 	queue: Queued[];
 	/** Keeps the room open while anything waits in line, until the last one's turn has ended. */
 	queueHold?: () => void;
-	/** Rows whose entry no longer waits, let go once the Chat is resumed. */
-	staleRows?: Pick<ChatQueueRow, "thread" | "entryId">[];
+	/**
+	 * Rows whose entry no longer waits, let go once the Chat is resumed, each with when it was found
+	 * so (`since`, on `rowAsks`' count): one written again since is not let go (`forgetRow`).
+	 */
+	staleRows?: Array<Pick<ChatQueueRow, "thread" | "entryId"> & { since: number }>;
 	/**
 	 * Who sent each member message whose turn started in this process, by account (its verified
 	 * GitHub user ID): only that account may Retry the message's reply, whatever login another holds
@@ -1671,11 +1674,21 @@ export function restore(
 		let { held: _held, ...rest } = entry.queued;
 		entry.queued = { ...rest, rev: rest.rev + 1 };
 	}
+	// Found stale now, after every write of a row asked for so far in this process.
+	let found = ++rowAsks;
 	let chat: Chat = {
 		initiativePaused,
 		entries: restored,
 		queue: line.queue,
-		...(line.stale.length ? { staleRows: line.stale } : {}),
+		...(line.stale.length
+			? {
+				staleRows: line.stale.map(row => ({
+					thread: row.thread,
+					entryId: row.entryId,
+					since: found,
+				})),
+			}
+			: {}),
 		...(failedRow ? { senders: new Map([[failedRow.entryId, failedRow.userId]]) } : {}),
 		waiting: [],
 		sending: Promise.resolve(),
@@ -2596,24 +2609,26 @@ function lineStore(
 async function saveRow(context: Room, item: Queued): Promise<void> {
 	let line = lineStore(context);
 	let thread = lineThread(context);
-	// Its message's row written again is the one to keep: an earlier one that could not be let go is
-	// no longer to be (`forgetRow`), as that would let this one go. That holds from when the write is
-	// asked for, and again once the steps asked for its row before it have run, as one of them may
-	// have failed to let the old one go: a resume while it is written would let it go after it.
-	let keep = () => {
-		let stale = context.chat.staleRows;
-		if (stale?.some(row => row.entryId === item.entry && row.thread === thread)) {
-			context.chat.staleRows = stale.filter(row =>
-				row.entryId !== item.entry || row.thread !== thread
-			);
-		}
-	};
-	keep();
+	// Written again, its row is the one to keep: a delete of an old one found stale before now is not
+	// made (`forgetRow`), as it would let this one go.
+	rowWrites.set(JSON.stringify([context.room, thread, item.entry]), ++rowAsks);
 	await rowTurn(context.room, thread, item.entry, async () => {
-		keep();
 		await line?.store.put(line.lease(), rowOf(context.room, thread, item, new Date()));
 	});
 }
+
+/**
+ * Counts each row write or delete asked for in this process, in the order asked: what tells a delete
+ * of a row found stale whether the row was asked to be written since (`rowWrites`).
+ */
+let rowAsks = 0;
+
+/**
+ * When each message's row was last asked to be written in this process, on `rowAsks`' count, by
+ * document, thread and message, across Chat lifetimes: until a delete of its row asked for after
+ * that has been made.
+ */
+let rowWrites = new Map<string, number>();
 
 /**
  * Each message's row writes and deletes under way in this process, by document, thread and message:
@@ -2645,30 +2660,44 @@ async function rowTurn(
 /** What a row is found by: its Chat's document and thread. */
 type RowContext = Pick<Room, "chat" | "plan" | "room"> & Partial<Pick<Room, "auth" | "threadRoot">>;
 
-/** Lets an item's row go, once its turn has started or it left the line. */
-function dropRow(context: RowContext, entry: string): void {
-	void forgetRow(context, entry);
+/** Lets an item's row go, once its turn has started or it left the line, or it was found stale. */
+function dropRow(context: RowContext, entry: string, since?: number): void {
+	void forgetRow(context, entry, since);
 }
 
 /**
  * Lets an item's row go, once its entry says its turn started or it was let go, and resolves once
  * it has, or could not. The entry is what says whether a message waits, so a row left behind starts
- * nothing; one that could not be deleted is tried again as the Chat is resumed, or opened again.
+ * nothing; one that could not be deleted is tried again as the Chat is resumed, or opened again. A
+ * row found stale (`since`, `Chat.staleRows`) is let go only if it wasn't asked to be written since:
+ * that write's row is to be kept.
  */
-async function forgetRow(context: RowContext, entry: string): Promise<void> {
-	await rowTurn(context.room, lineThread(context), entry, () => deleteRow(context, entry));
+async function forgetRow(context: RowContext, entry: string, since?: number): Promise<void> {
+	let thread = lineThread(context);
+	let asked = ++rowAsks;
+	await rowTurn(context.room, thread, entry, async () => {
+		let written = rowWrites.get(JSON.stringify([context.room, thread, entry])) ?? 0;
+		if (since !== undefined && written > since) return;
+		await deleteRow(context, entry, asked);
+	});
 }
 
-/** Deletes a message's row now, in its row's turn (`rowTurn`), as `forgetRow` says. */
-async function deleteRow(context: RowContext, entry: string): Promise<void> {
+/**
+ * Deletes a message's row now, in its row's turn (`rowTurn`), as a delete asked for at `asked` (on
+ * `rowAsks`' count) says.
+ */
+async function deleteRow(context: RowContext, entry: string, asked: number): Promise<void> {
 	let line = lineStore(context);
 	if (!line) return;
 	let thread = lineThread(context);
+	let key = JSON.stringify([context.room, thread, entry]);
 	try {
 		await line.store.delete(line.lease(), context.room, thread, entry);
+		// Gone: a write asked for before this delete has nothing left to keep.
+		if ((rowWrites.get(key) ?? 0) < asked) rowWrites.delete(key);
 	} catch (err) {
 		console.error("[chat] could not let a waiting message's record go:", err);
-		(context.chat.staleRows ??= []).push({ thread, entryId: entry });
+		(context.chat.staleRows ??= []).push({ thread, entryId: entry, since: asked });
 	}
 }
 
@@ -2865,7 +2894,7 @@ export function resume(context: Room): void {
 	let { chat } = context;
 	// A closed Chat lets nothing go: the Chat that opens its document next reads its rows again.
 	if (chat.closed) return;
-	for (let row of chat.staleRows?.splice(0) ?? []) dropRow(context, row.entryId);
+	for (let row of chat.staleRows?.splice(0) ?? []) dropRow(context, row.entryId, row.since);
 	if (startsHeld || !lineAhead(chat)) return;
 	chat.queueHold ??= context.hold?.();
 	advance(context);
@@ -2966,11 +2995,12 @@ export async function endWaitingForMachine(
 	// save failed.
 	let saved = Promise.withResolvers<boolean>();
 	let thread = lineThread(context);
-	let deletes = gone.map(item =>
-		rowTurn(context.room, thread, item.entry, async () => {
-			if (await saved.promise) await deleteRow(context, item.entry);
-		})
-	);
+	let deletes = gone.map(item => {
+		let asked = ++rowAsks;
+		return rowTurn(context.room, thread, item.entry, async () => {
+			if (await saved.promise) await deleteRow(context, item.entry, asked);
+		});
+	});
 	// A Retry of one of them, in this Chat or one opened again, waits for its own message's end: its
 	// failure saved or not, and its row let go or kept (`machineEnded`).
 	let keys = gone.map(item => JSON.stringify([context.room, thread, item.entry]));
