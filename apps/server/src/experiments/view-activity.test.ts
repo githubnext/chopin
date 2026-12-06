@@ -76,6 +76,14 @@ describe("a page's focus and typing, as they bear on a runner", () => {
 
 	test("a focus report counts on the monotonic clock: a wall clock stepped back doesn't stretch it", () => {
 		let socket: { focusedAt?: number; focusTakenAt?: number } = {};
+		// The monotonic clock as a server's that has run a few minutes reads it: 200000.002 ms at the report, at which
+		// `reported + FOCUS_FRESH_MS - reported` is 149999.99999999997, then on as it runs.
+		let real = performance.now.bind(performance);
+		let started = real();
+		let reads = 0;
+		let monotonic = spyOn(performance, "now").mockImplementation(() =>
+			reads++ === 0 ? 200_000.002 : 200_000.002 + (real() - started)
+		);
 		let reported = viewNow();
 		focusReport(socket, reported);
 		// The wall clock steps two hours back after the report.
@@ -85,10 +93,14 @@ describe("a page's focus and typing, as they bear on a runner", () => {
 			let now = viewNow();
 			expect(now).toBeGreaterThanOrEqual(reported);
 			expect(inView(socket.focusedAt, now)).toBe(true);
-			// Once FOCUS_FRESH_MS has passed on the clock the report is timed on, it no longer counts.
-			expect(inView(socket.focusedAt, reported + FOCUS_FRESH_MS)).toBe(false);
+			// It counts until FOCUS_FRESH_MS has passed on the clock the report is timed on, and not after: checked a
+			// millisecond either side, as at such a reading the sum's rounding moves the exact boundary, which the test
+			// above checks on whole milliseconds.
+			expect(inView(socket.focusedAt, reported + FOCUS_FRESH_MS - 1)).toBe(true);
+			expect(inView(socket.focusedAt, reported + FOCUS_FRESH_MS + 1)).toBe(false);
 		} finally {
 			stepped.mockRestore();
+			monotonic.mockRestore();
 		}
 	});
 });
