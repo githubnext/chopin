@@ -417,9 +417,28 @@ describe("channel routes", () => {
 		expect(stored?.osFixed).toBeUndefined();
 		let plain = await create({ title: "Server app" });
 		expect((await storage.channels.get((await plain!.json()).channel.id))?.needs).toBeUndefined();
-		let refused = await create({ title: "Mac app", os: "macos" });
-		expect(refused!.status).toBe(400);
-		expect(await refused!.json()).toEqual({ error: "os must be linux or windows" });
+		// A body that doesn't fit is refused as every route refuses one, naming the field and what it
+		// takes, never what was sent.
+		let refusal = async (body: unknown) => {
+			let answer = await router.handle(
+				request("/api/repositories/octo-org/score/channels", cookie, {
+					method: "POST",
+					headers: { "content-type": "application/json", origin: "https://chopin.test" },
+					body: JSON.stringify(body),
+				}),
+			);
+			return [answer!.status, await answer!.json()];
+		};
+		let refused = (said: string) => [400, {
+			error: "invalid-request",
+			message: `The request doesn't fit this route: ${said}.`,
+		}];
+		expect(await refusal({ title: "Mac app", os: "macos" })).toEqual(
+			refused('`os` takes one of "linux", "windows"'),
+		);
+		expect(await refusal({ title: 7 })).toEqual(refused("`title` needs a string"));
+		expect(await refusal({ title: "Bell\u0007" })).toEqual(refused("`title` isn't accepted"));
+		expect(await refusal(["Desktop app"])).toEqual(refused("the body needs an object"));
 	});
 
 	it("exposes child parents without accepting them on top-level creation", async () => {

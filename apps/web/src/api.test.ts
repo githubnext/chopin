@@ -210,6 +210,25 @@ describe("an answer", () => {
 		}
 	});
 
+	it("refusing a body that doesn't fit fails with the server's words for it, not its code", async () => {
+		let said = 'The request doesn\'t fit this route: `os` takes one of "linux", "windows".';
+		answering(() => Response.json({ error: "invalid-request", message: said }, { status: 400 }));
+		await expect(Api.createChannel("octo-org", "score", "Mac app")).rejects.toMatchObject({
+			status: 400,
+			message: said,
+		});
+		// Any other refusal still fails with its code, which callers tell apart.
+		answering(() =>
+			Response.json({ error: "operator-required", message: "Sign in as an operator." }, {
+				status: 403,
+			})
+		);
+		await expect(Api.response("/api/pool/machines")).rejects.toMatchObject({
+			status: 403,
+			message: "operator-required",
+		});
+	});
+
 	it("with no body, as a 204 has, is nothing, and one that isn't JSON fails with its status", async () => {
 		answering(() => new Response(null, { status: 204 }));
 		expect(await Api.response("/api/channels/one")).toBeUndefined();

@@ -146,9 +146,15 @@ async function decoded<T>(result: Response): Promise<T> {
 	}
 	if (!result.ok) {
 		if (result.status === 401 && typeof location !== "undefined") location.reload();
-		let message = value && typeof value === "object" && "error" in value
-				&& typeof value.error === "string"
-			? value.error
+		let refusal = value && typeof value === "object"
+			? value as { error?: unknown; message?: unknown }
+			: {};
+		// A body that didn't fit is told in words for a person; any other refusal by its code, which
+		// callers tell apart.
+		let message = refusal.error === "invalid-request" && typeof refusal.message === "string"
+			? refusal.message
+			: typeof refusal.error === "string"
+			? refusal.error
 			: `request failed (${result.status})`;
 		throw new ApiError(message, result.status);
 	}
