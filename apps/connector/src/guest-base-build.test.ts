@@ -65,7 +65,9 @@ function launcher(log: string[], steps: Record<string, Step> = {}) {
 	return { fake, started, put };
 }
 
-function session(log: string[], launches: GuestLaunches): VmSession {
+/** A running guest machine; its first `stopFailures` stops aren't confirmed. */
+function session(log: string[], launches: GuestLaunches, stopFailures = 0): VmSession {
+	let stops = 0;
 	return {
 		slot: 0,
 		proxy: "http://172.29.0.1:3128",
@@ -74,6 +76,7 @@ function session(log: string[], launches: GuestLaunches): VmSession {
 		tools: { node: "/opt/chopin/node/bin/node", atomic: "/opt/chopin/atomic/index.js" },
 		async stop() {
 			log.push("stop");
+			if (++stops <= stopFailures) throw new VmRefused("busy", "The helper is busy.");
 		},
 	};
 }
@@ -86,6 +89,7 @@ function steps(
 		disk?: string;
 		startVm?: "refused" | "unconfirmed";
 		cleanupFailures?: number;
+		stopFailures?: number;
 		cloneLeft?: number;
 		revoke?: "refused" | "github";
 	} = {},
@@ -122,7 +126,7 @@ function steps(
 						},
 					);
 				}
-				return session(log, launches);
+				return session(log, launches, options.stopFailures);
 			},
 		},
 		helper: "/run/pool/helper.sock",
@@ -381,6 +385,34 @@ test(
 				expect(log).not.toContain("helper detach");
 				expect(log).toContain("kept");
 			}
+		}
+	},
+	60_000,
+);
+
+test(
+	"a machine whose stop isn't confirmed is stopped again at the build's end before the disk is let go, or the disk is kept",
+	async () => {
+		for (let [failures, released] of [[2, true], [9, false]] as const) {
+			let log: string[] = [];
+			let { built } = steps(log, {
+				launches: launcher(log, { clone: { code: 128 } }).fake,
+				stopFailures: failures,
+			});
+			expect(await build(built), String(failures)).toBe("failed");
+			let tried = log.filter(entry => entry === "stop").length;
+			if (released) {
+				expect(tried).toBe(3);
+				expect(log.indexOf("helper detach")).toBeGreaterThan(log.lastIndexOf("stop"));
+				expect(log).not.toContain("kept");
+			} else {
+				// Never confirmed: the build's one teardown tries a bounded number of times, keeps the
+				// disk, and says so in the connector's own words.
+				expect(tried).toBe(4);
+				expect(log).not.toContain("helper detach");
+				expect(log).toContain("kept");
+			}
+			expect(log.at(-1)).toBe(`report ${JSON.stringify({ lease: LEASE, failed: true })}`);
 		}
 	},
 	60_000,

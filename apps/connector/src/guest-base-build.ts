@@ -270,13 +270,15 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 		},
 		async detach() {
 			try {
-				await session?.stop(AbortSignal.timeout(CLEANUP_MS));
-				// The helper lets no disk go while its machine may still run: a start that couldn't confirm
-				// its machine down is cleaned up first, a few times, as this teardown is the build's only one.
-				for (let attempt = 1; cleanup; attempt++) {
+				// The helper lets no disk go while its machine may still run: the machine is stopped first,
+				// or a start that couldn't confirm its machine down is cleaned up, a few times, as this
+				// teardown is the build's only one.
+				let vm = session;
+				let down = vm ? (stopSignal: AbortSignal) => vm.stop(stopSignal) : cleanup;
+				for (let attempt = 1; down; attempt++) {
 					try {
-						await cleanup(AbortSignal.timeout(CLEANUP_MS));
-						cleanup = undefined;
+						await down(AbortSignal.timeout(CLEANUP_MS));
+						down = cleanup = undefined;
 					} catch (error) {
 						if (attempt >= CLEANUP_TRIES) {
 							steps.kept?.();

@@ -263,24 +263,27 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 		// A stop that didn't see its machine down owes the same cleanup.
 		owed.begin("builder-2", "launch-9");
 		owed.move("builder-2", "launch-9", "stopping");
-		// A machine whose session answered is its engine's: settle leaves it alone.
+		// A machine whose session this connector holds is its engine's: settle leaves it alone.
 		owed.begin("planner-3", "launch-3");
 		owed.move("planner-3", "launch-3", "running");
+		owed.hold("planner-3", "launch-3");
+		// One running that no session holds, as a connector that stopped left it, is owed too.
+		owed.begin("planner-5", "launch-5");
+		owed.move("planner-5", "launch-5", "running");
 		// What can't be read as a launch is left for someone to look at.
 		writeFileSync(join(folder, "planner-4.launch"), "{");
-		let { path, asked } = helper([], [{ ok: true, op: "stop-vm" }, {
-			ok: false,
-			op: "stop-vm",
-			code: "busy",
-		}]);
+		let { path, asked } = helper([], [{ ok: true, op: "stop-vm" }, busy]);
 		await owed.settle(path);
 		expect(asked.map(item => `${item.imageId} ${item.launchId}`).sort()).toEqual([
 			"builder-2 launch-9",
 			"planner-1 launch-1",
+			"planner-5 launch-5",
 		]);
-		// One confirmed, one still owed (which one depends on the folder's order).
-		expect([owed.owed("planner-1"), owed.owed("builder-2")].filter(Boolean)).toHaveLength(1);
-		expect(asked.some(item => item.imageId === "planner-3")).toBe(false);
+		// Only the unconfirmed one is still owed (which one depends on the folder's order).
+		expect(
+			[owed.owed("planner-1"), owed.owed("builder-2"), owed.owed("planner-5")].filter(Boolean),
+		).toHaveLength(1);
+		expect(owed.find("planner-3")).toEqual({ launchId: "launch-3", state: "running" });
 		expect(readFileSync(join(folder, "planner-4.launch"), "utf8")).toBe("{");
 	});
 
@@ -353,18 +356,47 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 		expect(readdirSync(folder)).toEqual([]);
 	});
 
-	test("a stop that can't write down what it owes still stops, and says so if it fails", async () => {
+	test("a stop that couldn't write down what it owes and failed still leaves its cleanup owed", async () => {
 		let folder = recordFolder();
 		let kept = failingMove(folder, "stopping");
-		let { path, asked } = helper([started], [busy]);
-		let session = await createStartVm(kept)(path, request, new AbortController().signal);
-		let error = await session.stop(new AbortController().signal).catch(e => e);
-		expect((error as VmRefused).code).toBe("stop-unrecorded");
-		expect(asked.filter(item => item.op === "stop-vm")).toHaveLength(1);
+		let first = helper([started], [busy]);
+		let session = await createStartVm(kept)(first.path, request, new AbortController().signal);
+		expect(await session.stop(new AbortController().signal).catch(e => e)).toBeInstanceOf(
+			VmRefused,
+		);
 		expect(kept.find("planner-1")).toEqual({ launchId: "launch-1", state: "running" });
-		// Tried again, the helper confirms it down, and it is forgotten.
-		await session.stop(new AbortController().signal);
+		// No session holds it any more: without the old session, the next start of its image takes it
+		// down first.
+		expect(kept.owed("planner-1")).toBe("launch-1");
+		let next = helper([started]);
+		let later = await createStartVm(kept)(
+			next.path,
+			{ ...request, launchId: "launch-2" },
+			new AbortController().signal,
+		);
+		expect(next.asked[0]).toEqual({ op: "stop-vm", imageId: "planner-1", launchId: "launch-1" });
+		expect(next.asked[1]?.op).toBe("start-vm");
+		expect(kept.find("planner-1")).toEqual({ launchId: "launch-2", state: "running" });
+		await later.stop(new AbortController().signal).catch(() => {});
+	});
+
+	test("a machine whose connector stopped after its start is taken down by the next connector's settle", async () => {
+		let folder = recordFolder();
+		let { path } = helper([started]);
+		// Started and handed over, then its connector stops: only the record is left.
+		let session = await createStartVm(vmCleanups(folder))(
+			path,
+			request,
+			new AbortController().signal,
+		);
+		let next = vmCleanups(folder);
+		expect(next.owed("planner-1")).toBe("launch-1");
+		let settled = helper([]);
+		await next.settle(settled.path);
+		expect(settled.asked).toEqual([{ op: "stop-vm", imageId: "planner-1", launchId: "launch-1" }]);
 		expect(readdirSync(folder)).toEqual([]);
+		// The stand-in for the stopped connector's own streams.
+		await session.stop(AbortSignal.abort());
 	});
 
 	test("what can't be read as a launch is never replaced, and no machine starts on that disk", async () => {
