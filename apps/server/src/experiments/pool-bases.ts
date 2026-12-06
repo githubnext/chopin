@@ -240,6 +240,13 @@ export class BaseBuilds {
 	#ending = new Map<string, number>();
 	/** The revision of each key's last build that ended, recorded or not, here. */
 	#done = new Map<string, number>();
+	/** How many builds of each key ended here, so a read of its base from before one is read again. */
+	#ends = new Map<string, number>();
+	/**
+	 * The latest revision of each key storage was told is built, from here: a read of storage from
+	 * before that, which still wants it, doesn't ask for it again.
+	 */
+	#told = new Map<string, number>();
 
 	constructor(
 		/**
@@ -262,9 +269,14 @@ export class BaseBuilds {
 		repository: RepositoryName,
 		documentId?: string,
 	): Promise<{ base?: SnapshotBase; building: boolean }> {
-		let current = await this.current(key);
-		let base = current?.base;
 		let text = keyText(key);
+		let current: { base: SnapshotBase; due: boolean } | undefined;
+		// A build that ends during the read may have recorded a newer base than it read.
+		for (let ends = -1; ends !== (this.#ends.get(text) ?? 0);) {
+			ends = this.#ends.get(text) ?? 0;
+			current = await this.current(key);
+		}
+		let base = current?.base;
 		let held = [...this.#building.values()].find(value => keyText(value.key) === text);
 		let tell = (documents: Set<string>) => {
 			if (!base && documentId !== undefined) documents.add(documentId);
@@ -346,10 +358,14 @@ export class BaseBuilds {
 		});
 	}
 
-	/** Whether a wait or a running build carries revision `wanted` of `key` (`rebuild`). */
+	/**
+	 * Whether a wait, a running build, or one that ended carries revision `wanted` of `key`
+	 * (`rebuild`), or storage was told the base is built at it.
+	 */
 	carries(key: BaseKey, wanted: number): boolean {
 		let text = keyText(key);
 		return this.#waits.get(text)?.wanted === wanted || this.#ending.get(text) === wanted
+			|| this.#told.get(text) === wanted
 			|| [...this.#building.values()].some(held =>
 				keyText(held.key) === text && held.wanted === wanted
 			);
@@ -426,10 +442,14 @@ export class BaseBuilds {
 		return this.#building.get(lease)?.wanted;
 	}
 
-	/** Storage no longer wants `key`'s base at revision `wanted`, or couldn't be told so. */
-	fulfilled(key: BaseKey, wanted: number) {
+	/**
+	 * Storage was `told` it no longer wants `key`'s base at revision `wanted`, or couldn't be told so,
+	 * and then still wants it.
+	 */
+	fulfilled(key: BaseKey, wanted: number, told: boolean) {
 		let text = keyText(key);
 		if (this.#ending.get(text) === wanted) this.#ending.delete(text);
+		if (told && wanted > (this.#told.get(text) ?? -Infinity)) this.#told.set(text, wanted);
 	}
 
 	/** What builder lease `lease` builds, if a builder holds it. */
@@ -448,6 +468,7 @@ export class BaseBuilds {
 		if (!held) return [];
 		this.#building.delete(lease);
 		let text = keyText(held.key);
+		this.#ends.set(text, (this.#ends.get(text) ?? 0) + 1);
 		// Carried on until storage stops wanting the base at it (`fulfilled`), so it isn't asked again.
 		if (how !== "lost" && held.wanted !== undefined) {
 			this.#ending.set(text, held.wanted);
