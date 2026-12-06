@@ -309,7 +309,13 @@ function offersSubprotocol(request: Request): boolean {
 	return offered.split(",").some(protocol => protocol.trim() === AGENT_SUBPROTOCOL);
 }
 
-const SUPPORTED_FEATURES = new Set<string>(Object.values(AGENT_FEATURES));
+/**
+ * Every feature the protocol names but `turn-reattach`: this server sends no `turn` armed for a
+ * process that stops without warning, and no `turn-applied`, so it does not offer it.
+ */
+const SUPPORTED_FEATURES = new Set<string>(
+	Object.values(AGENT_FEATURES).filter(feature => feature !== AGENT_FEATURES.turnReattach),
+);
 
 /**
  * The supported features the request's `Chopin-Agent-Features` header names, if it has one. A turn
