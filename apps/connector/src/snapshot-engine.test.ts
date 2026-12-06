@@ -89,6 +89,7 @@ function machine(
 		realpath: path => links[path] ?? path,
 		// ext4 unless said.
 		statfs: path => ({ type: filesystems[path] ?? 0xef53 }),
+		swaps: () => "Filename\tType\tSize\tUsed\tPriority\n",
 	};
 }
 
@@ -183,8 +184,10 @@ test.skipIf(process.platform !== "linux")(
 				"#!/bin/sh\nprintf '  [--encryption-key-file <path>] [--base-encryption-key-file <path>]\\n'\n",
 				{ mode: 0o600 },
 			);
-			// It couldn't start: asked again next time, never kept as "can't".
-			expect(await engineReadsKeyFiles(engine)).toBe(false);
+			// It couldn't start: every caller asking meanwhile is told no alike, and it's asked again next
+			// time, never kept as "can't".
+			expect(await Promise.all([engineReadsKeyFiles(engine), engineReadsKeyFiles(engine)]))
+				.toEqual([false, false]);
 			await chmod(engine, 0o700);
 			expect(await engineReadsKeyFiles(engine)).toBe(true);
 			// Once its help ran to its end, the answer stands.
