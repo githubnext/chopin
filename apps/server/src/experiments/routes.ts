@@ -1237,6 +1237,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					}
 					runners().set(machine.id, storedRunner(machine));
 					runnerChanged(machine.id);
+					forgetUnreported(machine.id);
 				}
 				unread.delete(machineId);
 			});
@@ -1458,6 +1459,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			documentId === starting && startingOs ? startingOs : plannerOs(documentId, machineId);
 		runners().set(machineId, state);
 		runnerChanged(machineId);
+		forgetUnreported(machineId);
 		for (let effect of effects) {
 			if (effect.type === "released" || effect.type === "planner-started" && admits(state)) {
 				if (effect.document) plannerRequests.delete(effect.document);
@@ -8839,24 +8841,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				machineId,
 				effects,
 				savedBefore: savedBeforeUnsentTurn(runnerOf(machineId), start.turn),
+				key: runnerLease(runnerOf(machineId))?.key,
 			};
 		});
 		if (!begun) return undefined;
 		if (!begun.effects) return "unrecorded";
 		if (begun.effects.some(effect => effect.type === "hold-turn")) return "held";
 		let { machineId } = begun;
-		if (start.kind === "job") {
-			// Only a job its runner still counts pending needs remembering.
-			let pending = plannerTurns.get(machineId)?.jobs ?? {};
-			let silent = unreportedJobs.get(documentId) ?? new Map<string, string>();
-			for (let session of silent.keys()) {
-				if (!Object.hasOwn(pending, session)) silent.delete(session);
-			}
-			if (start.reportsSaved) silent.delete(start.session);
-			else silent.set(start.session, start.turn);
-			if (silent.size) unreportedJobs.set(documentId, silent);
-			else unreportedJobs.delete(documentId);
-		}
 		let before: PlannerTurnRecord | undefined;
 		let rollback = () =>
 			connections.locked("pool", async () => {
@@ -8876,6 +8867,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!recorded) {
 			await rollback();
 			return "unrecorded";
+		}
+		// A job its client will never say is saved, kept for the runner it began on while that runner
+		// counts it pending.
+		let { key } = begun;
+		if (
+			start.kind === "job" && !start.reportsSaved && key !== undefined
+			&& runnerLease(runnerOf(machineId))?.key === key
+			&& plannerTurns.get(machineId)?.jobs[start.session] === start.turn
+		) {
+			let kept = unreportedJobs.get(machineId);
+			if (kept?.key !== key) unreportedJobs.set(machineId, kept = { key, turns: new Map() });
+			kept.turns.set(start.session, start.turn);
 		}
 		return {
 			transmit: send =>
@@ -8986,16 +8989,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * never on one spent.
 	 */
 	function runnerUnsaved(documentId: string, turn: { session: string; turn: string }): boolean {
-		// A job's files wait for its client's word that they are saved. A job whose client said, as it
-		// started, that it never gives it (no `portable-idle`) would stay pending for good, and keep the
-		// login it rested on: it counts only while its link runs it (`plannerWorkRunning`). One not
-		// known so, as after a restart, counts as pending.
-		let silent = unreportedJobs.get(documentId)?.get(turn.session) === turn.turn;
 		for (let [machineId, record] of plannerTurns) {
 			let runner = runnerOf(machineId);
 			if (spent(runner) || runnerDocument(runner) !== documentId) continue;
 			if (record.n > 0 && record.turn === turn.turn && record.saved !== true) return true;
-			if (!silent && record.jobs[turn.session] === turn.turn) return true;
+			if (record.jobs[turn.session] !== turn.turn) continue;
+			// A job's files wait for its client's word that they are saved. A job whose client said, as
+			// it started, that it never gives it (no `portable-idle`) would stay pending for good, and
+			// keep the login it rested on: it counts only while its link runs it
+			// (`plannerWorkRunning`). One not known so, as after a restart, counts as pending.
+			let kept = unreportedJobs.get(machineId);
+			let silent = kept?.key === runnerLease(runner)?.key
+				&& kept?.turns.get(turn.session) === turn.turn;
+			if (!silent) return true;
 		}
 		return false;
 	}
@@ -9071,7 +9077,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			);
 			if (!ack?.planner) return ack?.saved ?? false;
 			let planner = ack.planner;
-			plannerTurns.set(machineId, {
+			let record: PlannerTurnRecord = {
 				n: planner.plannerTurn,
 				...(planner.plannerTurnId === undefined
 					? {}
@@ -9079,7 +9085,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				...(planner.plannerSaved === undefined ? {} : { saved: planner.plannerSaved }),
 				jobs: planner.plannerJobs ?? {},
 				...(planner.plannerUnsaved ? { unsaved: planner.plannerUnsaved } : {}),
-			});
+			};
+			plannerTurns.set(machineId, record);
+			forgetUnreported(machineId, record);
 			return ack.saved;
 		});
 		if (!report.flushed && report.omitted?.some(item => item.reason === "store-unavailable")) {
@@ -9169,11 +9177,31 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let plannerTurns = new Map<string, PlannerTurnRecord>();
 	/**
-	 * By document, then job session, the turn begun last there whose client said, as it started,
-	 * that it never tells whether a turn's files are saved (`TurnStart.reportsSaved`). Kept in this
-	 * process only: after a restart no job is known so, and each counts as pending again.
+	 * By pool machine, the runner lease (`key`) and, by job session, the turn begun there whose
+	 * client said, as it started, that it never tells whether a turn's files are saved
+	 * (`TurnStart.reportsSaved`). Each is kept only while that runner is the machine's and counts the
+	 * turn pending (`forgetUnreported`). In this process only: after a restart no job is known so,
+	 * and each counts as pending again.
 	 */
-	let unreportedJobs = new Map<string, Map<string, string>>();
+	let unreportedJobs = new Map<string, { key: string; turns: Map<string, string> }>();
+	/**
+	 * Drops what `unreportedJobs` keeps for a pool machine whose runner is no longer the one it was
+	 * kept for (spent, released or another's), and, given the runner's Planner record as it now is,
+	 * each job turn the record no longer counts pending.
+	 */
+	function forgetUnreported(machineId: string, record?: PlannerTurnRecord) {
+		let kept = unreportedJobs.get(machineId);
+		if (!kept) return;
+		if (runnerLease(runnerOf(machineId))?.key !== kept.key) {
+			unreportedJobs.delete(machineId);
+			return;
+		}
+		if (!record) return;
+		for (let [session, turn] of kept.turns) {
+			if (record.jobs[session] !== turn) kept.turns.delete(session);
+		}
+		if (kept.turns.size === 0) unreportedJobs.delete(machineId);
+	}
 	/** Each pool runner's Planner record's changes, one after another, in the order they were asked. */
 	let plannerWrites = new Map<string, Promise<unknown>>();
 	function queuePlannerWrite<T>(machineId: string, write: () => Promise<T>): Promise<T> {
@@ -9206,6 +9234,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}, from?.n);
 			if (!written) return false;
 			plannerTurns.set(machineId, to);
+			forgetUnreported(machineId, to);
 			return true;
 		});
 	}
