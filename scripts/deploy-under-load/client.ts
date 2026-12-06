@@ -455,8 +455,11 @@ export class EditorClient {
 		let overdue = [...this.#outbox.keys()].filter(id =>
 			!queued.has(id) && performance.now() - (this.#sentAt.get(id) ?? 0) > RESEND_MS
 		);
-		for (let id of this.#merge(overdue)) {
-			if (this.#room(this.#outbox.get(id)!.byteLength)) this.#send(id);
+		for (let group of this.#group(overdue)) {
+			// Checked before merging, so what isn't sent keeps its ids and is settled by their
+			// acknowledgements, as the provider does.
+			let bytes = group.reduce((sum, id) => sum + this.#outbox.get(id)!.byteLength, 0);
+			if (this.#room(bytes)) this.#send(this.#combine(group));
 		}
 	}
 
@@ -502,6 +505,11 @@ export class EditorClient {
 	 * acknowledgement of one it replaced settles nothing; its own settles every word it carries.
 	 */
 	#merge(ids: string[]): string[] {
+		return this.#group(ids).map(group => this.#combine(group));
+	}
+
+	/** Splits `ids` into runs that stay under `MERGE_BYTES` together, changing nothing yet. */
+	#group(ids: string[]): string[][] {
 		let groups: string[][] = [];
 		let size = 0;
 		for (let id of ids) {
@@ -516,18 +524,21 @@ export class EditorClient {
 				size += bytes;
 			}
 		}
-		return groups.map(group => {
-			if (group.length === 1) return group[0]!;
-			let id = `${this.marker}-merged-${this.#counter++}`;
-			this.#outbox.set(id, Y.mergeUpdates(group.map(part => this.#outbox.get(part)!)));
-			this.#carries.set(id, group.flatMap(part => this.#carries.get(part) ?? [part]));
-			for (let part of group) {
-				this.#outbox.delete(part);
-				this.#carries.delete(part);
-				this.#sentAt.delete(part);
-			}
-			return id;
-		});
+		return groups;
+	}
+
+	/** Replaces the outbox entries `group` with one merged entry, and returns the id that holds it. */
+	#combine(group: string[]): string {
+		if (group.length === 1) return group[0]!;
+		let id = `${this.marker}-merged-${this.#counter++}`;
+		this.#outbox.set(id, Y.mergeUpdates(group.map(part => this.#outbox.get(part)!)));
+		this.#carries.set(id, group.flatMap(part => this.#carries.get(part) ?? [part]));
+		for (let part of group) {
+			this.#outbox.delete(part);
+			this.#carries.delete(part);
+			this.#sentAt.delete(part);
+		}
+		return id;
 	}
 
 	#receive(raw: string): void {

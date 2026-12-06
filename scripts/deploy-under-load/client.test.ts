@@ -20,13 +20,16 @@ afterEach(() => {
 /**
  * A Chopin stand-in for one document whose paragraph starts with `ed1`: it answers every open with
  * the document, records each update frame, and acknowledges updates only while `acking` is set.
+ * While `holding` is set it keeps updates unacknowledged, as a document still opening does, until
+ * `release` acknowledges them in the order they came.
  */
 async function stand() {
 	let document = await Room.create("# Plan\n\ned1\n");
 	let state = Buffer.from(Y.encodeStateAsUpdate(document.doc)).toString("base64");
 	let updates: Frame[] = [];
 	let sockets = new Set<ServerWebSocket<unknown>>();
-	let at = { acking: false };
+	let at = { acking: false, holding: false };
+	let held: Array<{ ws: ServerWebSocket<unknown>; id: unknown }> = [];
 	let server = Bun.serve({
 		port: 0,
 		fetch(request, server) {
@@ -54,6 +57,7 @@ async function stand() {
 				} else if (frame.kind === "plan:update") {
 					updates.push(frame);
 					if (at.acking) ws.send(JSON.stringify({ kind: "plan:ack", id: frame.id }));
+					else if (at.holding) held.push({ ws, id: frame.id });
 				}
 			},
 		},
@@ -63,6 +67,10 @@ async function stand() {
 		origin: `http://127.0.0.1:${server.port}`,
 		updates,
 		at,
+		release: () => {
+			at.holding = false;
+			for (let { ws, id } of held.splice(0)) ws.send(JSON.stringify({ kind: "plan:ack", id }));
+		},
 		/** Drops every connection, as a restart does. */
 		drop: () => {
 			for (let ws of sockets) ws.close(1012, "restarting");
@@ -140,6 +148,38 @@ describe("the load run's editor", () => {
 			server.at.acking = true;
 			expect(await client.drain(20_000)).toBe(true);
 			expect(client.unacknowledged).toBe(0);
+		},
+		30_000,
+	);
+
+	it(
+		"counts each word acknowledged once what waited for the document is acknowledged, without sending it again",
+		async () => {
+			let server = await stand();
+			let client = new EditorClient({
+				origin: server.origin,
+				cookie: "",
+				document: "doc",
+				marker: "ed1",
+				typeMs: 20,
+				jitterMs: 0,
+			});
+			clients.push(client);
+			await client.start();
+			server.at.holding = true;
+			client.typeContinuously();
+			while (client.tokens.length < 70) await Bun.sleep(5);
+			client.stopTyping();
+			// Past several resend checks, with what the server holds over the window.
+			await Bun.sleep(3_000);
+			let sent = server.updates.length;
+
+			server.release();
+			await Bun.sleep(200);
+			expect(client.unacknowledged).toBe(0);
+			expect(client.acknowledged).toBe(client.tokens.length);
+			await Bun.sleep(2_500);
+			expect(server.updates.length).toBe(sent);
 		},
 		30_000,
 	);
