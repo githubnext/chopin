@@ -135,6 +135,8 @@ function buildManagedThread(
 	// The thread says what became of its own entries: Chat's copy of one the thread doesn't have (the
 	// first words of a reply a restart cut off, saved in Chat but not in the thread) leaves Chat.
 	let copied = new Set<string>();
+	let shown = snapshotSeq(topChat);
+	let removing = reconciled.removed.length;
 	topChat.entries = topChat.entries.flatMap(entry => {
 		if (entry.fromThread !== record.rootId) return [entry];
 		let own = threadChat.entries.find(value => value.id === entry.id);
@@ -147,7 +149,9 @@ function buildManagedThread(
 		return [];
 	});
 	// As a Retry's taking out does: a copy of Chat taken after this says it is newer than one with them.
-	if (reconciled.removed.length) topChat.lastSeq = snapshotSeq(topChat) + 1;
+	if (reconciled.removed.length > removing) {
+		topChat.lastSeq = Math.max(snapshotSeq(topChat), shown) + 1;
+	}
 	// What the thread's restore says of a cut reply to a message also sent to Chat, its notice with
 	// Retry, Chat says too, as it would have heard it live.
 	for (let entry of threadChat.entries) {
