@@ -75,6 +75,12 @@ export const AGENT_FEATURES = {
 	 */
 	steerTurn: "steer-turn",
 	/**
+	 * With `steer-turn`: a `steer` the client refuses because the turn it names is no longer
+	 * running is answered `unsent: true`. Nothing of it reached the turn, so the server may start
+	 * the message as a turn of its own instead of saying it may not have been read.
+	 */
+	steerUnsent: "steer-unsent",
+	/**
 	 * A turn a person's Chat message began names that message in `message`. When a turn failed and
 	 * its sender pressed Retry, the turn that runs it again carries the same `message` and
 	 * `retry: true`, and its prompt is the message as first given: the client drops from what it
@@ -667,6 +673,11 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
 		request: id,
 		ok: z.boolean(),
 		message: note.optional(),
+		/**
+		 * With `steer-unsent`, on a refused `steer`: the turn it named was no longer running, and
+		 * nothing of it reached the turn.
+		 */
+		unsent: z.literal(true).optional(),
 	}),
 	z.strictObject({ type: z.literal("detach") }),
 	/**

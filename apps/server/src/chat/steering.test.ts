@@ -7,6 +7,7 @@ import { expect, test } from "bun:test";
 import { ulid } from "@chopin/dialect";
 
 import * as Chat from "./service";
+import { SteerUnsent } from "../harness/turn-errors";
 import {
 	harness,
 	installJobCleanup,
@@ -474,6 +475,24 @@ for (
 		expect(h.chat.entries.some(entry => /did not read/.test(entry.text))).toBe(false);
 	});
 }
+
+test("a message the machine says never reached its turn, which had ended, runs as a turn of its own and is not said maybe unread", async () => {
+	let h = harness();
+	await Chat.send(h.context, socket(), member("@chopin draft it"));
+	await until(() => h.prompts.length === 1);
+	// The turn ended on the machine just before the message reached it: the machine refused it unread.
+	h.context.chat.agent!.steer = () => Promise.reject(new SteerUnsent("The turn has ended."));
+	let ask = member("@chopin keep it short");
+	await Chat.send(h.context, speaking("bo"), ask);
+	h.emit("session.idle");
+	await until(() => h.prompts.length === 2);
+	expect(h.prompts[1]).toContain("keep it short");
+	expect(entryOf(h, ask).unconfirmed).toBeUndefined();
+	h.emit("session.idle");
+	await until(() => !h.chat.busy);
+	await Bun.sleep(10);
+	expect(h.prompts).toHaveLength(2);
+});
 
 test("an idle Chat starts a turn for the message, as it always did, and nothing is steered", async () => {
 	let h = harness();

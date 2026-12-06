@@ -32,6 +32,7 @@ export const WIRE = {
 	attachments: "attachments",
 	sessionForks: "session-forks",
 	steerTurn: "steer-turn",
+	steerUnsent: "steer-unsent",
 	retryTurn: "retry-turn",
 	sessionChoice: "session-choice",
 	aiCredentials: "ai-credentials",
@@ -102,8 +103,8 @@ export type AgentHandlers = {
 	destroy?(message: ServerMessageOf<"destroy">): void;
 	/**
 	 * Gives a person's message to the turn that is running, to read at its next step. Throw to say
-	 * the turn could not take it. Having it asks for `steer-turn`; a turn that has already ended is
-	 * answered without calling it.
+	 * the turn could not take it. Having it asks for `steer-turn` and `steer-unsent`; a turn that has
+	 * already ended is answered without calling it, saying nothing of the message reached it.
 	 */
 	steer?(message: ServerMessageOf<"steer">): void | Promise<void>;
 	/**
@@ -341,7 +342,7 @@ export function linkSocket(
 				...(catalog ? [WIRE.capabilityCatalog] : []),
 				...(attachments ? [WIRE.attachments] : []),
 				...(sessionForks ? [WIRE.sessionForks] : []),
-				...(steering ? [WIRE.steerTurn] : []),
+				...(steering ? [WIRE.steerTurn, WIRE.steerUnsent] : []),
 				...(retryTurns ? [WIRE.retryTurn] : []),
 				...(sessionChoice ? [WIRE.sessionChoice] : []),
 				...(aiCredentials ? [WIRE.aiCredentials] : []),
@@ -883,16 +884,25 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 			}
 			case "steer": {
 				let running = turns.get(`${message.session}/${message.turn}`);
+				if (
+					!options.handlers.steer || !running || running.ended
+					|| running.controller.signal.aborted
+				) {
+					// Nothing of it reached the turn, and a server that takes `steer-unsent` hears so.
+					send({
+						type: "control-result",
+						request: message.request,
+						ok: false,
+						message: "The turn has ended.",
+						...(features.includes(WIRE.steerUnsent) ? { unsent: true as const } : {}),
+					});
+					return;
+				}
 				try {
-					if (
-						!options.handlers.steer || !running || running.ended
-						|| running.controller.signal.aborted
-					) {
-						throw new Error("The turn has ended.");
-					}
 					await options.handlers.steer(message);
 					send({ type: "control-result", request: message.request, ok: true });
 				} catch (error) {
+					// The handler had it: how much of it the turn read is unknown.
 					send({
 						type: "control-result",
 						request: message.request,

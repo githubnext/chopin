@@ -340,6 +340,7 @@ describe("Agent connection messages", () => {
 			attachments: AGENT_FEATURES.attachments,
 			sessionForks: AGENT_FEATURES.sessionForks,
 			steerTurn: AGENT_FEATURES.steerTurn,
+			steerUnsent: AGENT_FEATURES.steerUnsent,
 			retryTurn: AGENT_FEATURES.retryTurn,
 			sessionChoice: AGENT_FEATURES.sessionChoice,
 			aiCredentials: AGENT_FEATURES.aiCredentials,
@@ -378,6 +379,21 @@ describe("Agent connection messages", () => {
 		expect(parseServerMessage(JSON.stringify({ ...steer, extra: 1 }))).toMatchObject({ ok: false });
 		// Only the server steers: a client that sends one is malformed.
 		expect(parseClientMessage(JSON.stringify(steer))).toMatchObject({ ok: false });
+	});
+
+	it("lets a refused steer say nothing of it reached the turn, with steer-unsent, and nothing else", () => {
+		expect(AGENT_FEATURES.steerUnsent).toBe("steer-unsent");
+		let refused = {
+			type: "control-result",
+			request: "r",
+			ok: false,
+			message: "The turn has ended.",
+			unsent: true,
+		} as const;
+		expect(parseClientMessage(encodeMessage(refused))).toEqual({ ok: true, message: refused });
+		expect(parseClientMessage(JSON.stringify({ ...refused, unsent: false }))).toMatchObject({
+			ok: false,
+		});
 	});
 
 	it("may name the document's chosen model and level on a session's start or fork, as strings", () => {

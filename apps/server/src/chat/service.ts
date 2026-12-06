@@ -28,7 +28,7 @@ import type { ToolImage } from "./images";
 
 import { ulid } from "@chopin/dialect";
 import { chopinWords, type ClassifiedReason } from "@chopin/protocol/agent-failure";
-import { ChopinTurnError, OwnerRecheckFailed } from "../harness/turn-errors";
+import { ChopinTurnError, OwnerRecheckFailed, SteerUnsent } from "../harness/turn-errors";
 
 import { PLANNER_TOOL_NAMES } from "../harness/tool-names";
 import type {
@@ -2961,11 +2961,13 @@ async function deliver(
 		} catch (err) {
 			console.error("[chat] a message could not be given to the running turn:", err);
 			// Its machine may have taken it without saying so: it is never given or started again, so
-			// nothing is read twice, and Chat says it may not have been read.
-			if (sent) {
+			// nothing is read twice, and Chat says it may not have been read. Unless nothing of it
+			// reached the turn, which had ended (`SteerUnsent`): it goes on as one never given to it.
+			if (sent && !(err instanceof SteerUnsent)) {
 				if (!message.invoked) await unconfirmed(context, message.entry);
 				return "unknown";
 			}
+			if (message.waiter) message.waiter.sent = false;
 		}
 	}
 	uncount();
