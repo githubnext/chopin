@@ -755,7 +755,7 @@ export class Sessions {
 			|| !equal(hash(parsed.secret), found.secretHash)
 			|| !this.#browsed(found.session.id)
 		) return undefined;
-		let current = await this.#servable(found);
+		let current = this.#writing() ? found : await this.#servable(found);
 		if (!current) return undefined;
 		let resolved = await this.#resolve(current);
 		// Its browser may have signed out while it was checked: no browser request uses it then.
@@ -1139,10 +1139,12 @@ export class Sessions {
 
 	/** Resolve an already-authorized internal owner from this process. */
 	async resolve(id: string): Promise<AuthenticatedSession | undefined> {
-		let current = this.#sessions.get(id);
-		return current && current.session.expiresAt > this.#clock()
-			? this.#resolve(current)
-			: undefined;
+		let held = this.#sessions.get(id);
+		if (!held || held.session.expiresAt <= this.#clock()) return undefined;
+		// The writer's memory is the login, as it was: storage is read only by another process.
+		if (this.#writing()) return this.#resolve(held);
+		let current = await this.#servable(held);
+		return current && this.#resolve(current);
 	}
 
 	/**
@@ -1180,7 +1182,7 @@ export class Sessions {
 			if (held.session.userId !== userId || held.source || !this.#browsed(held.session.id)) {
 				continue;
 			}
-			let current = await this.#servable(held);
+			let current = this.#writing() ? held : await this.#servable(held);
 			if (!current) continue;
 			let resolved = await this.resolve(current.session.id);
 			// Its browser may have signed out while it was checked: then it starts nothing new.
@@ -1410,7 +1412,9 @@ export class Sessions {
 	/** Read current credentials without triggering rotation from inside an active agent callback. */
 	async inspect(id: string): Promise<AuthenticatedSession | undefined> {
 		if (this.#refreshes.has(id) || this.#revocations.has(id)) return undefined;
-		let current = this.#sessions.get(id);
+		let held = this.#sessions.get(id);
+		if (!held) return undefined;
+		let current = this.#writing() ? held : await this.#servable(held);
 		if (
 			!current
 			|| current.session.expiresAt <= this.#clock()
@@ -1422,6 +1426,9 @@ export class Sessions {
 	/** Resolve a copied agent credential without yielding before its request starts. */
 	token(id: string, revision: number): string | undefined {
 		if (this.#refreshes.has(id) || this.#revocations.has(id)) return undefined;
+		// Without yielding, storage can't be read again: only the writer, which alone ends a login,
+		// hands a login's token out of its memory.
+		if (!this.#writing()) return undefined;
 		let current = this.#sessions.get(id);
 		return current
 				&& current.revision === revision
@@ -1747,6 +1754,11 @@ export class Sessions {
 		return newer;
 	}
 
+	/** Whether this process is the writer now: it holds the writer lease, and still renews logins. */
+	#writing(): boolean {
+		return this.#options.writer?.() !== false && this.#refreshing;
+	}
+
 	/**
 	 * `current` as a request may be served it. The writer's memory is the login: only the writer
 	 * ends a login. Another process, past or not yet holding the writer lease, or `checked`, serves it
@@ -1755,11 +1767,17 @@ export class Sessions {
 	 */
 	async #servable(current: MemorySession, checked = false): Promise<MemorySession | undefined> {
 		if (!this.#key || current.source) return current;
-		if (!checked && this.#options.writer?.() !== false && this.#refreshing) return current;
+		if (!checked && this.#writing()) return current;
 		let id = current.session.id;
 		let stored = await this.#storage.sessions.get(id, this.#clock());
 		if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
-		if (!stored?.credentials || stored.signedOutAt) {
+		// Signed out of, it is kept only for the work still resting on it: a rest storage keeps that
+		// this process holds too. Its browser is refused elsewhere (`#browsed`).
+		let resting = stored?.signedOutAt
+			&& (this.#rests.get(id) ?? []).some(rest =>
+				stored.rests?.some(kept => kept.restId === rest.restId && kept.work === rest.work)
+			);
+		if (!stored?.credentials || (stored.signedOutAt && !resting)) {
 			this.#sessions.delete(id);
 			this.#options.invalidate?.(current.accessToken);
 			return undefined;

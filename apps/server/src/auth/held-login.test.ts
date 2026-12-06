@@ -89,6 +89,32 @@ describe("a sign-out with a Planner turn resting on the login", () => {
 		expect(signedOut).toHaveLength(1);
 	});
 
+	it("keeps the login for its turn on a process that stops renewing while it renews, as storage keeps that rest", async () => {
+		let { sessions, issued, request, storage, clock, options, advance } = await fixture();
+		expect(await sessions.rest(issued.id, planning, turn)).toBe(true);
+		expect(await sessions.revoke(request)).toBe(issued.id);
+		let asked = 0;
+		// Another process holds the held login, and starts draining as its renewal begins.
+		let draining: Sessions = new Sessions(
+			storage,
+			true,
+			clock,
+			options({
+				refresh: async () => {
+					asked++;
+					return grant;
+				},
+				beforeRefresh: async () => draining.stopRefreshing(),
+			}),
+		);
+		expect(await draining.restoreSealed()).toBe(1);
+		advance(grant.accessExpiresIn * 1_000 - 60_000);
+		// The turn resting on the login goes on with the token it has; GitHub is asked nothing.
+		expect((await draining.forWork("U_test", document))?.access.token).toBe(grant.accessToken);
+		expect(asked).toBe(0);
+		expect(await draining.authenticate(request)).toBeUndefined();
+	});
+
 	it("deletes the login, and revokes its token at GitHub, once its turn has been seen not running for the quiet time", async () => {
 		let { storage, sessions, issued, request, clock, advance, revoked, ended } = await fixture();
 		await sessions.rest(issued.id, planning, turn);

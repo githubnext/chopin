@@ -342,7 +342,8 @@ export class CredentialSealer {
 				new CredentialKeyUnavailable(
 					`Key Vault didn't unwrap a stored credential's key, sealed with ${named}.${
 						why(err)
-					} The server's managed identity must be allowed to unwrap with that key, and that version must be enabled.`,
+						|| " The server's managed identity must be allowed to unwrap with that key, and that version must be enabled."
+					}`,
 					{ cause: err },
 				),
 			);
