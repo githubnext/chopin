@@ -79,7 +79,7 @@ import { openaiTranscriber } from "./transcription/openai";
 import { registerTranscriptionRoutes } from "./transcription/routes";
 import type { ExperimentRuntime } from "./experiments/routes";
 import type { MachineMay } from "./experiments/machine-may";
-import { workDocument } from "./auth/session";
+import { signedOutSince, workDocument } from "./auth/session";
 import type { SessionEnd } from "./auth/session";
 import type { Instruction, ServerInstructionDeps } from "./chat/server-instruction";
 import { fingerprint } from "./experiments/service";
@@ -4987,7 +4987,11 @@ buildHoldService = plannerAttachments && config.agent
 		ask: (channelId, userId) =>
 			experiments?.plannerAsked(channelId, "build", userId) ?? Promise.resolve(),
 		writes: hold => memberWrites(hold.repository, hold.userId, undefined, hold.handle),
-		signedIn: async userId => !!await hostedAuth.sessions.forUser(userId),
+		// Its caller signed in now, and not signed out everywhere since it was kept: a later sign-in
+		// never brings it back.
+		signedIn: async (userId, since) =>
+			!!await hostedAuth.sessions.forUser(userId)
+			&& !await signedOutSince(storage, userId, since),
 		channel: channelId => storage.channels.get(channelId),
 		start: input => implementations!.startPlanBuild(input),
 		built: hold =>

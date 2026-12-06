@@ -77,8 +77,11 @@ export type BuildHoldDeps = {
 	notice: (channelId: string, text: string) => Promise<void>;
 	/** The document's hold changed: its people read its build again. */
 	changed: (channelId: string) => void;
-	/** Whether the person has a live Chopin sign-in here now. */
-	signedIn: (userId: string) => Promise<boolean>;
+	/**
+	 * Whether the person has a live Chopin sign-in here now and wasn't signed out everywhere at or
+	 * after `since` (`signedOutSince`): a later sign-in never brings back what was asked before.
+	 */
+	signedIn: (userId: string, since: Date) => Promise<boolean>;
 	/** Runs `action` after `ms`; the function it returns stops it. */
 	after?: (ms: number, action: () => void) => () => void;
 	/** A clock that only moves forward, in milliseconds, that a draft's silence is timed on. */
@@ -161,13 +164,20 @@ export function buildHolds(deps: BuildHoldDeps) {
 	 * agent's request, a live Chopin sign-in, without which nothing new starts for them.
 	 */
 	async function mayStart(hold: BuildHold): Promise<boolean | undefined> {
-		if (hold.options?.signIn && !await deps.signedIn(hold.userId)) return false;
-		return deps.writes(hold);
+		if (hold.options?.signIn && !await deps.signedIn(hold.userId, hold.createdAt)) return false;
+		let writes = await deps.writes(hold);
+		// The App can still read write access after a sign-out: the sign-in is the last thing read.
+		if (
+			writes === true && hold.options?.signIn && !await deps.signedIn(hold.userId, hold.createdAt)
+		) {
+			return false;
+		}
+		return writes;
 	}
 
 	/** Why the hold's person may not start its work: signed out, or no longer able to edit. */
 	async function notAllowed(hold: BuildHold): Promise<string> {
-		return hold.options?.signIn && !await deps.signedIn(hold.userId)
+		return hold.options?.signIn && !await deps.signedIn(hold.userId, hold.createdAt)
 			? signedOut(hold)
 			: lostAccess(hold);
 	}
@@ -475,6 +485,14 @@ export function buildHolds(deps: BuildHoldDeps) {
 			let asked = input.planRevision ?? before.revision;
 			let kept = await deps.store.get(channelId);
 			if (kept && !kept.endedAt && kept.planRevision === asked && asked === before.revision) {
+				// It answers this request only when it builds as this one asks.
+				if (!sameTerms(kept.options, input)) {
+					return {
+						status: "refused",
+						code: "implementation-active",
+						message: KEPT_OTHERWISE,
+					};
+				}
 				let shown = await view(channelId);
 				if (shown) return { status: "held", held: shown };
 			}
@@ -486,7 +504,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 				return result;
 			}
 			// What lets it run later is its caller's sign-in here: with none, nothing is kept.
-			if (!await deps.signedIn(input.user.id)) return result;
+			if (!await deps.signedIn(input.user.id, deps.now())) return result;
 			let admitted = await admit({
 				press: {
 					channelId,
@@ -553,6 +571,23 @@ export function buildHolds(deps: BuildHoldDeps) {
 
 		view,
 	};
+}
+
+/** Why an agent's request isn't answered by a kept one of the same revision that builds otherwise. */
+export const KEPT_OTHERWISE = "A build of this revision is already kept for this document with "
+	+ "other terms (its decisions gate or retry). Wait for it, or cancel it, then ask again.";
+
+/**
+ * Whether a kept request builds as `input` asks: the same decisions gate and the same retry (none
+ * asked is false). Its operation key is only a label on the approval, so it needn't match.
+ */
+function sameTerms(
+	options: BuildHoldOptions | undefined,
+	input: Pick<StartPlanBuildInput, "requireSettledDecisions" | "retry">,
+): boolean {
+	let kept = options ?? { retry: true };
+	return !!kept.requireSettledDecisions === !!input.requireSettledDecisions
+		&& !!kept.retry === !!input.retry;
 }
 
 /** Its presser can no longer edit the document. */
