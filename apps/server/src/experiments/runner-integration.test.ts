@@ -14,6 +14,8 @@ import { NOTICES } from "@chopin/protocol/reasons";
 import { wakePlanner } from "../chat/wake";
 import { rawLink } from "../testing/agent-link";
 import { poolServer } from "../testing/pool-runners";
+import { plannerWork } from "../auth/session";
+import { plannerWorkRunning } from "../harness/remote/turn-rests";
 import { PoolQueue } from "./pool-queue";
 import { runnerKey } from "./runner-key";
 import {
@@ -1786,7 +1788,7 @@ describe("a background job's files on a runner", () => {
 		return { env, m1, link, own, flushed, jobTurn, close };
 	}
 
-	it("leaves nothing of a job pending for a client that never says its files are saved, so the job stops counting as running once it ends", async () => {
+	it("keeps a job's turn running while its link runs it, and leaves nothing pending for a client that never says its files are saved, so it stops counting as running once it ends", async () => {
 		let env = await poolServer();
 		try {
 			let m1 = await env.connectPool("pool-1");
@@ -1806,11 +1808,26 @@ describe("a background job's files on a runner", () => {
 			await started;
 			let running = job.doPromptTurn({ prompt: "job", skills: [], tools: [], emit: () => {} });
 			let { turn } = await link.next("turn");
+			// What keeps the login the job rests on: while the job runs, its link says so.
+			let rest = {
+				work: plannerWork(env.channel.id),
+				restId: "rest",
+				turn: { session: "job-1", turn },
+			};
+			let runs = () =>
+				plannerWorkRunning(
+					env.server.attachments,
+					(channelId, turn) => env.runtime.runnerUnsaved(channelId, turn),
+					rest,
+				);
+			expect(runs()).toBe(true);
 			link.send({ type: "turn-end", session: "job-1", turn, status: "finished" });
 			await running;
 			await Bun.sleep(20);
 			expect((await env.storage.machines.get(m1.id))?.plannerJobs).toBeUndefined();
 			expect(env.runtime.runnerUnsaved(env.channel.id, { session: "job-1", turn })).toBe(false);
+			// Once it ends, nothing says it runs: its rest goes with the sweep.
+			expect(runs()).toBe(false);
 		} finally {
 			await env.cleanup();
 		}
