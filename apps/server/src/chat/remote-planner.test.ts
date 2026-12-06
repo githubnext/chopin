@@ -1057,7 +1057,7 @@ test("a drop in the middle of a reply keeps the question, and Chat does not invi
 	expect(context.plan.records.get(id)?.status).toBe("open");
 	expect(down.said().some(text => /try again/i.test(text))).toBe(false);
 	expect(down.said()).toContain(
-		"The machine's connection dropped during this reply. Its open questions are kept; ask again once it has reconnected.",
+		"This session's machine disconnected during this reply. Its open questions are kept, and whoever sent the message can retry it once the machine is back.",
 	);
 });
 
@@ -2471,7 +2471,7 @@ test("an unplanned disconnect mid-turn with no open input-request ends the turn 
 	expect(failed[0]!.turnFailure).toEqual({ kind: "dropped", request: ask.id });
 	// The link closed for good: nothing of the session is kept, so its words don't say so.
 	expect(failed[0]!.text).toBe(
-		"The machine's connection closed during this reply. You can retry once it's back.",
+		"This session's machine disconnected during this reply. Whoever sent the message can retry it once the machine is back.",
 	);
 });
 
