@@ -4954,10 +4954,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			await auth.storage.machines.vmProblem(machine.id, undefined, machine.tokenHash);
 		}
 		// A connection says what its machine has and applies; one from before machine resources
-		// says nothing.
-		if (!sameResources(about.resources, machine.resourceReport)) {
-			await auth.storage.machines.reportResources(machine.id, about.resources, machine.tokenHash);
-		}
+		// says nothing. Kept with the machine's admission, in the order its reports come.
+		await connections.admitting(machine.id, async () => {
+			let saved = resourcesSaved.has(machine.id)
+				? resourcesSaved.get(machine.id)
+				: machine.resourceReport;
+			if (!sameResources(about.resources, saved)) {
+				await auth.storage.machines.reportResources(machine.id, about.resources, machine.tokenHash);
+			}
+			resourcesSaved.set(machine.id, about.resources);
+		});
 		// Kept with the machine, so a launch it could take is told so while it is away.
 		if ((about.capabilities ?? []).join(",") !== (machine.capabilities ?? []).join(",")) {
 			await auth.storage.machines.reportCapabilities(
@@ -9418,37 +9424,34 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function limitsOf(connection: Connection, machine: StoredMachine): ResourceLimits {
 		return poolLimits(connection.about?.capabilities ?? machine.capabilities) ?? {};
 	}
+	/** How many of each connection's resources reports wait for its machine's admission. */
+	let resourcesWaiting = new WeakMap<Connection, number>();
 	/**
-	 * Per connection: how many of its resources reports wait for its machine's admission, and the
-	 * report storage last kept from it (what it opened with, until one is heard).
+	 * Per machine: the resources report storage last kept, as this process wrote it, or found it as
+	 * a connection of the machine opened. Each is written with the machine's admission, so these are
+	 * in the order its reports came.
 	 */
-	let resourcesHeard = new WeakMap<
-		Connection,
-		{ waiting: number; saved: ResourcesReport | undefined }
-	>();
+	let resourcesSaved = new Map<string, ResourcesReport | undefined>();
 	/**
 	 * What a connector reports of its machine's resources on a request of its connection, heard when
 	 * it changed: applied to the machine's admission and then stored, so the pool's list reports the
 	 * limits it applies. A request that reports none changes nothing. Reports are heard one at a time
-	 * with the machine's admission, in the order they came, so a later one (a withdrawn shared budget
-	 * included) is never undone by an earlier one, and storage keeps them in that order. One storage
-	 * can't keep is still applied, as it is the connector's word of what it holds, and is logged and
-	 * stored on a later request: the report never fails the connector's call.
+	 * with the machine's admission, as its connections open, in the order they came, so a later one
+	 * (a withdrawn shared budget included) is never undone by an earlier one, and storage keeps them
+	 * in that order. One storage can't keep is still applied, as it is the connector's word of what
+	 * it holds, and is logged and stored on a later request: the report never fails the connector's
+	 * call.
 	 */
 	async function reportedResources(connection: Connection, request: Request) {
 		let report = parseResourcesReport(name => request.headers.get(name) ?? undefined);
 		if (!report) return;
-		let heard = resourcesHeard.get(connection);
-		if (!heard) {
-			heard = { waiting: 0, saved: connection.about?.resources };
-			resourcesHeard.set(connection, heard);
-		}
+		let waiting = resourcesWaiting.get(connection) ?? 0;
 		if (
-			!heard.waiting && sameResources(report, connection.about?.resources)
-			&& sameResources(report, heard.saved)
+			!waiting && sameResources(report, connection.about?.resources)
+			&& resourcesSaved.has(connection.machineId)
+			&& sameResources(report, resourcesSaved.get(connection.machineId))
 		) return;
-		let reported = heard;
-		reported.waiting++;
+		resourcesWaiting.set(connection, waiting + 1);
 		try {
 			// Applied between claims, never during one: it may run more builds at once now, or fewer.
 			await connections.admitting(connection.machineId, async () => {
@@ -9456,14 +9459,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					connection.about = { ...connection.about, resources: report };
 					connections.resized(connection.id);
 				}
-				if (sameResources(report, reported.saved)) return;
+				if (
+					resourcesSaved.has(connection.machineId)
+					&& sameResources(report, resourcesSaved.get(connection.machineId))
+				) return;
 				try {
 					await auth.storage.machines.reportResources(
 						connection.machineId,
 						report,
 						connection.tokenHash,
 					);
-					reported.saved = report;
+					resourcesSaved.set(connection.machineId, report);
 				} catch (error) {
 					console.error(
 						`chopin: could not record the resources of machine ${connection.machineId} -`,
@@ -9472,7 +9478,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				}
 			});
 		} finally {
-			reported.waiting--;
+			resourcesWaiting.set(connection, (resourcesWaiting.get(connection) ?? 1) - 1);
 		}
 	}
 	/**
