@@ -3582,6 +3582,36 @@ describe("the pool", () => {
 		expect((await refused.json()).error).toBe("snapshot-signer-revoked");
 	});
 
+	it("hands out nothing to a runner whose own signature is revoked while its wake's key is opened, before its token is", async () => {
+		let store = fakeSnapshotStore();
+		let local = localWrapper(new Uint8Array(32).fill(7));
+		let opening: (() => Promise<unknown>) | undefined;
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: {
+				...local,
+				unwrap: async (wrapped, wrapperId, context) => {
+					if (context.includes("\0disk\0")) await opening?.();
+					return local.unwrap(wrapped, wrapperId, context);
+				},
+			},
+		});
+		let { second, storage } = world;
+		let { grant } = await savePoolImage(world, store.objects);
+		await second.poll([]);
+		opening = async () => {
+			opening = undefined;
+			// An operator's revocation marks the waking runner's signature revoked first; its token is revoked after.
+			let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+			await storage.machines.revokeSnapshotSigner(lease, second.id, new Date());
+		};
+		let refused = await grant(second);
+		expect(opening).toBeUndefined();
+		expect(refused.status).toBe(409);
+		expect((await refused.json()).error).toBe("snapshot-signer-revoked");
+	});
+
 	it("hands out nothing whose signing machine was revoked as the recipient's standing was read the last time", async () => {
 		let store = fakeSnapshotStore();
 		let world = await pooled(undefined, {

@@ -233,8 +233,9 @@ type Wake =
 		 */
 		rollback?: { head: number };
 		/**
-		 * The machines whose signatures what this wake restores rests on (its base's, its head's, and a
-		 * restored saved point's), as the write found them unrevoked: read again before anything goes out.
+		 * The machines whose signatures the wake rests on (its base's, its head's, a restored saved point's,
+		 * and its own runner's, which signs what it saves), as the write found them unrevoked: read again
+		 * before anything goes out.
 		 */
 		signers: string[];
 		/**
@@ -304,6 +305,7 @@ export function prepareSnapshotWake(
 				base.machineId,
 				state?.head?.signerMachineId,
 				state?.rollback?.record.signerMachineId,
+				machine.id,
 			]),
 		].filter(signer => signer !== undefined),
 		...(restore ? { rollback: { head: state!.head!.generation } } : {}),
