@@ -105,4 +105,42 @@ describe("the load run's editor", () => {
 		},
 		30_000,
 	);
+
+	it(
+		"sends a large backlog again a window at a time after a reconnect, as a tab does",
+		async () => {
+			let server = await stand();
+			let client = new EditorClient({
+				origin: server.origin,
+				cookie: "",
+				document: "doc",
+				marker: "ed1",
+				typeMs: 1,
+				jitterMs: 0,
+			});
+			clients.push(client);
+			await client.start();
+			// 40 blocks of 200 KiB pasted and deleted again: about 8 MB, none of it acknowledged.
+			for (let i = 0; i < 40; i++) client.pasteAndDelete(200 * 1024);
+			await Bun.sleep(20);
+			let sentBefore = server.updates.length;
+
+			server.drop();
+			while (client.losses.at(-1)?.reopenedAt === undefined) await Bun.sleep(5);
+			await Bun.sleep(1_000);
+			let replayed = server.updates.slice(sentBefore);
+			let bytes = replayed.reduce(
+				(sum, frame) => sum + Buffer.from(String(frame.update), "base64").length,
+				0,
+			);
+			expect(replayed.length).toBeGreaterThan(0);
+			expect(replayed.length).toBeLessThanOrEqual(64);
+			expect(bytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+
+			server.at.acking = true;
+			expect(await client.drain(20_000)).toBe(true);
+			expect(client.unacknowledged).toBe(0);
+		},
+		30_000,
+	);
 });
