@@ -2326,6 +2326,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let askedAs = new WeakMap<Request, StoredMachine>();
 	/**
+	 * What a route does once its answer is final, past `stillAsked` as `route` returns it: nothing it
+	 * does there outlives a refusal of the answer.
+	 */
+	let onAnswered = new WeakMap<Request, () => void>();
+	/**
 	 * The machine whose token `request` bears, or carries as `token` (a token exchange's actor),
 	 * which `stillAsked` checks again before it answers.
 	 */
@@ -4537,7 +4542,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				) fail("origin-forbidden");
 				let answer = await action(request, params);
 				// One whose machine's token was replaced as it was answered gets nothing.
-				if (answer.ok) await stillAsked(request);
+				if (answer.ok) {
+					await stillAsked(request);
+					onAnswered.get(request)?.();
+				}
 				return answer;
 			} catch (error) {
 				if (error instanceof PoolImageTimingRefused) {
@@ -5120,16 +5128,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		} catch (error) {
 			console.error(`chopin: could not move the queued builds of machine ${machine.id} -`, error);
 		}
-		// Back since now, for a Planner it held before this process started (`claimPool`), unless
-		// another of its accepted connections was open all along. Only a connection accepted is: past
-		// its token check and every step that can still fail it, so one refused or failed counts for
-		// nothing.
-		if (!poolClaimed) {
+		// Back since its answer is final, for a Planner it held before this process started
+		// (`claimPool`), unless another of its accepted connections was open all along. Only a
+		// connection accepted is: past every check that can still refuse it, the last as its answer
+		// goes out (`onAnswered`), so one refused or failed counts for nothing.
+		onAnswered.set(request, () => {
+			if (
+				poolClaimed || !connections.machine(machine.id).some(value => value.id === connection.id)
+			) {
+				return;
+			}
 			if (!acceptedOn(machine.id, connection.id) || !poolReturned.has(machine.id)) {
 				poolReturned.set(machine.id, auth.clock().getTime());
 			}
 			poolAccepted.add(connection.id);
-		}
+		});
 		connections.wakeConnection(connection);
 		// What waits in the line may go to it now.
 		void plannersMoved(machine.id).catch(error =>
