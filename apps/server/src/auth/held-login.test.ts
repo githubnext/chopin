@@ -306,6 +306,75 @@ describe("a turn starting as its login is signed out of", () => {
 	});
 });
 
+describe("what a sign-out tells what rests on the apps a login approved", () => {
+	/** An app the login approved, its code redeemed, at the agent link. */
+	async function approved(storage: MemoryStorage, sessionId: string, now: Date) {
+		let clientId = `chopin_ci_${crypto.randomUUID()}`;
+		let id = crypto.randomUUID();
+		expect(
+			await storage.oauth.approve({
+				id,
+				userId: "U_test",
+				clientId,
+				resource: `${persistence.origin}/api/v1/agent`,
+				scopes: ["planner:attach"],
+				sessionId,
+				createdAt: now,
+				codeHash: crypto.getRandomValues(new Uint8Array(32)),
+				codeChallenge: "challenge",
+				redirectUri: "",
+				codeExpiresAt: new Date(now.getTime() + 60_000),
+				generation: 0,
+				usedAt: now,
+			}, { id: clientId, name: "Agent", redirectUris: [], createdAt: now, usedAt: now }),
+		).toBe(true);
+		expect(await storage.oauth.redeem(id, now)).toBe(true);
+		return async () => (await storage.oauth.grant(id))?.endedAt !== undefined;
+	}
+
+	it("tells a browser sign-out that holds the login once the apps it approved have ended", async () => {
+		let { storage, issued, request, clock, options } = await fixture();
+		let seen: boolean[] = [];
+		let app = await approved(storage, issued.id, clock());
+		let sessions = new Sessions(
+			storage,
+			true,
+			clock,
+			options({
+				onSignedOut: async () => {
+					seen.push(await app());
+				},
+			}),
+		);
+		expect(await sessions.restoreSealed()).toBe(1);
+		await sessions.rest(issued.id, planning, turn);
+		expect(await sessions.revoke(request)).toBe(issued.id);
+		expect(sessions.held(issued.id)).toBe(true);
+		expect(seen).toEqual([true]);
+	});
+
+	it("tells a sign-out everywhere, with no login left, once every app of the person has ended", async () => {
+		let { storage, issued, clock, options } = await fixture();
+		let app = await approved(storage, issued.id, clock());
+		// Its login expired, which leaves its app connected: the person has no login left.
+		expect(await storage.sessions.deleteExpired(new Date(issued.expiresAt.getTime() + 1))).toBe(1);
+		expect(await app()).toBe(false);
+		let seen: boolean[] = [];
+		let everywhere = new Sessions(
+			storage,
+			true,
+			clock,
+			options({
+				onSignedOutEverywhere: async () => {
+					seen.push(await app());
+				},
+			}),
+		);
+		expect(await everywhere.signOutEverywhere("U_test")).toBe(0);
+		expect(seen).toEqual([true]);
+	});
+});
+
 describe("signing out everywhere", () => {
 	it("ends every login of the person at once, held or not, and says why", async () => {
 		let { storage, sessions, issued, request, clock, ended } = await fixture();

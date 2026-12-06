@@ -687,6 +687,18 @@ describe("the agent link as a protected resource", () => {
 		await raw.closed;
 	});
 
+	it("rechecks every link of a person signed out everywhere with no login of theirs left", async () => {
+		let { server, channel, ended, granted } = await setup({ revalidateEveryMs: 60 * 60_000 });
+		let raw = await attached(server.url, AGENT_TOKEN, channel.id);
+		ended.add("G_agent");
+		granted.ended(undefined, "U_rival");
+		await Bun.sleep(50);
+		expect(server.links).toHaveLength(1);
+		granted.ended(undefined, "U_member");
+		expect(await raw.next("refused")).toMatchObject({ code: "access-revoked" });
+		await raw.closed;
+	});
+
 	it("never moves a link to another person, even when its grant now names one", async () => {
 		let { server, channel, state } = await setup({ revalidateEveryMs: 20 });
 		let raw = await attached(server.url, AGENT_TOKEN, channel.id);
