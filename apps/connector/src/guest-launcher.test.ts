@@ -1,0 +1,384 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statfsSync, statSync } from "node:fs";
+import { connect, createServer, type Server, type Socket } from "node:net";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { GuestAgent, GuestChannelError, GuestLauncher, openVsock } from "./guest-channel";
+import { serveLauncher } from "./guest-launcher";
+import { type Ended, MAX_LINE, type Offsets, type Stream, TAIL_BYTES } from "./guest-protocol";
+
+const TMPFS_MAGIC = 0x01021994;
+const linux = process.platform === "linux" && existsSync("/dev/shm")
+	&& statfsSync("/dev/shm").type === TMPFS_MAGIC;
+
+let cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+	for (let cleanup of cleanups.toReversed()) await cleanup();
+	cleanups = [];
+});
+
+/** A launcher of its own on a unix socket, keeping credentials in a fresh root-only tmpfs folder. */
+function launcher() {
+	let root = mkdtempSync("/dev/shm/chopin-launcher-");
+	let socket = join(root, "launcher.sock");
+	let served = serveLauncher({ socket, root });
+	cleanups.push(() => served.close(), () => rmSync(root, { recursive: true, force: true }));
+	return { root, socket };
+}
+
+async function channel(socketPath: string, options?: { timeoutMs?: number }) {
+	let socket = connect(socketPath);
+	await new Promise<void>((resolve, reject) =>
+		socket.once("connect", resolve).once("error", reject)
+	);
+	let client = new GuestLauncher(socket, options);
+	cleanups.push(() => client.close());
+	return client;
+}
+
+/** Everything `launch` prints from `from` on, until its end, over `client`. */
+function hear(client: GuestLauncher, launch: string, from: Offsets = { stdout: 0, stderr: 0 }) {
+	let out: Record<Stream, Buffer[]> = { stdout: [], stderr: [] };
+	let skips: Array<[Stream, number, number]> = [];
+	let ended = new Promise<Ended>(resolve => {
+		void client.attach(launch, from, {
+			output: (stream, data) => out[stream].push(Buffer.from(data)),
+			skipped: (stream, start, to) => skips.push([stream, start, to]),
+			exit: resolve,
+		});
+	});
+	return {
+		ended,
+		skips,
+		text: (stream: Stream) => Buffer.concat(out[stream]).toString(),
+		bytes: (stream: Stream) => Buffer.concat(out[stream]),
+	};
+}
+
+const sh = (script: string) => ({
+	argv: ["/bin/sh", "-c", script],
+	env: { PATH: "/usr/bin:/bin" },
+	cwd: "/",
+});
+
+describe.skipIf(!linux)("the guest launcher", () => {
+	test("a launch's output reaches the host in order on each stream, and its end after every byte", async () => {
+		let { socket } = launcher();
+		let client = await channel(socket);
+		expect(await client.hello()).toEqual({
+			boot: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
+			reseeds: expect.any(Boolean),
+		});
+		await client.start("one", sh("for i in 1 2 3; do echo out$i; echo err$i >&2; done; exit 3"));
+		let heard = hear(client, "one");
+		expect(await heard.ended).toEqual({ code: 3, signal: null });
+		expect(heard.text("stdout")).toBe("out1\nout2\nout3\n");
+		expect(heard.text("stderr")).toBe("err1\nerr2\nerr3\n");
+	});
+
+	test("a host that attaches again from the offsets it reached hears every byte once, and the process never noticed", async () => {
+		let { socket } = launcher();
+		let first = await channel(socket);
+		let started = await first.start(
+			"steady",
+			sh("for i in $(seq 1 40); do echo line$i; sleep 0.01; done"),
+		);
+		let parts: Buffer[] = [];
+		await first.attach("steady", { stdout: 0, stderr: 0 }, {
+			output: (_stream, data) => parts.push(Buffer.from(data)),
+			exit: () => {},
+		});
+		await Bun.sleep(120);
+		let reached = first.offsets("steady")!;
+		first.close();
+		await Bun.sleep(100);
+		let second = await channel(socket);
+		let rest = hear(second, "steady", reached);
+		expect(await rest.ended).toEqual({ code: 0, signal: null });
+		let all = Buffer.concat([...parts, rest.bytes("stdout")]).toString();
+		expect(all).toBe(Array.from({ length: 40 }, (_, i) => `line${i + 1}\n`).join(""));
+		expect((await second.list()).map(launch => launch.pid)).toEqual([started.pid]);
+	});
+
+	test("starting a launch id again, on any channel, answers the launch already running", async () => {
+		let { socket } = launcher();
+		let one = await channel(socket);
+		let two = await channel(socket);
+		let spec = sh("echo started; sleep 30");
+		let [a, b] = await Promise.all([one.start("same", spec), two.start("same", spec)]);
+		let c = await (await channel(socket)).start("same", spec);
+		expect(new Set([a.pid, b.pid, c.pid]).size).toBe(1);
+		expect((await one.list()).length).toBe(1);
+		await one.signal("same", "SIGKILL");
+	});
+
+	test("output the launcher no longer holds is reported lost, then the rest arrives", async () => {
+		let { socket } = launcher();
+		let client = await channel(socket);
+		let total = TAIL_BYTES + 100_000;
+		await client.start("loud", sh(`head -c ${total} /dev/zero; sleep 0.2`));
+		await Bun.sleep(150);
+		let heard = hear(client, "loud");
+		await heard.ended;
+		expect(heard.skips).toEqual([["stdout", 0, total - TAIL_BYTES]]);
+		expect(heard.bytes("stdout").length).toBe(TAIL_BYTES);
+	});
+
+	test("a signal reaches the launch's process group, and its end names the signal", async () => {
+		let { socket } = launcher();
+		let client = await channel(socket);
+		await client.start("sleeper", sh("sleep 30 & wait"));
+		let heard = hear(client, "sleeper");
+		await client.signal("sleeper", "SIGTERM");
+		expect(await heard.ended).toEqual({ code: null, signal: "SIGTERM" });
+		await client.signal("sleeper", "SIGTERM");
+	});
+
+	test("a program that can't start is refused, and starting it again tries again", async () => {
+		let { socket } = launcher();
+		let client = await channel(socket);
+		let missing = { argv: ["/no/such/program"], env: {}, cwd: "/" };
+		for (let attempt = 0; attempt < 2; attempt++) {
+			let error = await client.start("missing", missing).catch(error => error);
+			expect(error).toBeInstanceOf(GuestChannelError);
+			expect(error.refusal).toBe("spawn-failed");
+		}
+		expect(await client.list()).toEqual([]);
+	});
+
+	test("a running launch is not forgotten; an ended one is, with its output", async () => {
+		let { socket } = launcher();
+		let client = await channel(socket);
+		await client.start("brief", sh("sleep 0.3"));
+		expect((await client.forget("brief").catch(error => error)).refusal).toBe("running");
+		await hear(client, "brief").ended;
+		await client.forget("brief");
+		expect(await client.list()).toEqual([]);
+		let again = await client.attach("brief", { stdout: 0, stderr: 0 }, { output() {}, exit() {} })
+			.catch(error => error);
+		expect(again.refusal).toBe("unknown-launch");
+	});
+
+	test("credentials are written whole into root-only folders on the tmpfs, and removed when the launch ends", async () => {
+		let { root, socket } = launcher();
+		let client = await channel(socket);
+		await client.put("tokened", "planner", new TextEncoder().encode("first"));
+		let file = join(root, "launches", "tokened", "planner");
+		await client.start("tokened", sh(`cat ${file}; sleep 0.3; cat ${file}`));
+		let heard = hear(client, "tokened");
+		await Bun.sleep(100);
+		await client.put("tokened", "planner", new TextEncoder().encode("second"));
+		expect(statSync(file).mode & 0o777).toBe(0o600);
+		expect(statSync(join(root, "launches", "tokened")).mode & 0o777).toBe(0o700);
+		expect(readFileSync(file, "utf8")).toBe("second");
+		await heard.ended;
+		expect(heard.text("stdout")).toBe("firstsecond");
+		expect(existsSync(join(root, "launches", "tokened"))).toBe(false);
+		let late = await client.put("tokened", "planner", new TextEncoder().encode("third")).catch(
+			error => error,
+		);
+		expect(late.refusal).toBe("ended");
+	});
+
+	test("a credential is never written outside a tmpfs", async () => {
+		let disk = process.cwd();
+		if (statfsSync(disk).type === TMPFS_MAGIC) return;
+		let socketFolder = mkdtempSync("/dev/shm/chopin-launcher-");
+		cleanups.push(() => rmSync(socketFolder, { recursive: true, force: true }));
+		let served = serveLauncher({ socket: join(socketFolder, "launcher.sock"), root: disk });
+		cleanups.push(() => served.close());
+		let client = await channel(join(socketFolder, "launcher.sock"));
+		let error = await client.put("x", "planner", new TextEncoder().encode("secret")).catch(error =>
+			error
+		);
+		expect(error.refusal).toBe("not-tmpfs");
+		expect(existsSync(join(disk, "launches"))).toBe(false);
+	});
+
+	test("a host of another protocol version, or a malformed request, is refused and the channel stays open", async () => {
+		let { socket } = launcher();
+		let raw = connect(socket);
+		let lines: string[] = [];
+		raw.on("data", chunk => lines.push(...chunk.toString().split("\n").filter(Boolean)));
+		raw.write(`${JSON.stringify({ id: 1, op: "hello", version: 2 })}\n`);
+		raw.write(`${JSON.stringify({ id: 2, op: "put", launch: "../x", name: "a", data: "" })}\n`);
+		raw.write(`${JSON.stringify({ id: 3, op: "hello", version: 1 })}\n`);
+		await Bun.sleep(100);
+		raw.destroy();
+		let replies = lines.map(line => JSON.parse(line)).sort((a, b) => a.id - b.id);
+		expect(replies.map(reply => [reply.id, reply.ok, reply.code])).toEqual([
+			[1, false, "version"],
+			[2, false, "bad-request"],
+			[3, true, undefined],
+		]);
+	});
+});
+
+const base64 = (text: string) => Buffer.from(text).toString("base64");
+
+/** A stand-in guest on a unix socket that answers each connection with `serve`. */
+function fakeGuest(serve: (socket: Socket) => void) {
+	let folder = mkdtempSync(join(tmpdir(), "chopin-fake-guest-"));
+	let path = join(folder, "guest.sock");
+	let sockets = new Set<Socket>();
+	let server: Server = createServer(socket => {
+		sockets.add(socket);
+		serve(socket);
+	});
+	server.listen(path);
+	cleanups.push(
+		() => {
+			for (let socket of sockets) socket.destroy();
+			return new Promise<void>(resolve => server.close(() => resolve()));
+		},
+		() => rmSync(folder, { recursive: true, force: true }),
+	);
+	return path;
+}
+
+describe.skipIf(process.platform === "win32")("the host's channel to a guest", () => {
+	test("a vsock CONNECT answered OK gives a stream that starts with the guest's first byte", async () => {
+		let path = fakeGuest(socket => {
+			socket.once("data", chunk => {
+				expect(chunk.toString()).toBe("CONNECT 1002\n");
+				socket.write("OK 1073741824\nhello");
+			});
+		});
+		let stream = await openVsock(path, 1002);
+		let first = await new Promise<string>(resolve =>
+			stream.once("data", chunk => resolve(chunk.toString())).resume()
+		);
+		stream.destroy();
+		expect(first).toBe("hello");
+	});
+
+	test("a vsock port nothing listens on, or a wrong answer, fails with a code to branch on", async () => {
+		let closing = fakeGuest(socket => socket.once("data", () => socket.end()));
+		expect((await openVsock(closing, 1002).catch(error => error)).code).toBe("unreachable");
+		let wrong = fakeGuest(socket => socket.once("data", () => socket.write("NO\n")));
+		expect((await openVsock(wrong, 1002).catch(error => error)).code).toBe("protocol");
+		let silent = fakeGuest(() => {});
+		expect((await openVsock(silent, 1002, { timeoutMs: 50 }).catch(error => error)).code).toBe(
+			"timeout",
+		);
+	});
+
+	async function hostile(reply: (socket: Socket) => void, options?: { timeoutMs?: number }) {
+		let path = fakeGuest(socket => socket.once("data", () => reply(socket)));
+		let socket = connect(path);
+		await new Promise(resolve => socket.once("connect", resolve));
+		let client = new GuestLauncher(socket, options);
+		cleanups.push(() => client.close());
+		let error = await client.list().catch(error => error);
+		return { error, closed: await client.closed };
+	}
+
+	test("a guest that sends a line past the limit, or one that isn't JSON, ends the channel without a crash", async () => {
+		let long = await hostile(socket => socket.write(Buffer.alloc(MAX_LINE + 2, 0x61)));
+		expect([long.error.code, long.closed.code]).toEqual(["protocol", "protocol"]);
+		let garbage = await hostile(socket => socket.write("{not json\n"));
+		expect([garbage.error.code, garbage.closed.code]).toEqual(["protocol", "protocol"]);
+	});
+
+	test("a guest that never answers fails the request at its deadline and ends the channel", async () => {
+		let { error, closed } = await hostile(() => {}, { timeoutMs: 50 });
+		expect([error.code, closed.code]).toEqual(["timeout", "timeout"]);
+	});
+
+	test("output that repeats bytes is cut to what is new; output that jumps ahead ends the channel", async () => {
+		let path = fakeGuest(socket => {
+			socket.once("data", chunk => {
+				let { id } = JSON.parse(chunk.toString());
+				let send = (message: object) => socket.write(`${JSON.stringify(message)}\n`);
+				send({
+					id,
+					ok: true,
+					launch: { launch: "x", pid: 7, ended: null, written: { stdout: 6, stderr: 0 } },
+				});
+				send({ event: "output", launch: "x", stream: "stdout", offset: 0, data: base64("abc") });
+				send({ event: "output", launch: "x", stream: "stdout", offset: 1, data: base64("bcd") });
+				send({ event: "output", launch: "x", stream: "stdout", offset: 9, data: base64("z") });
+			});
+		});
+		let socket = connect(path);
+		await new Promise(resolve => socket.once("connect", resolve));
+		let client = new GuestLauncher(socket);
+		cleanups.push(() => client.close());
+		let heard: string[] = [];
+		await client.attach("x", { stdout: 0, stderr: 0 }, {
+			output: (_s, data) => heard.push(data.toString()),
+			exit() {},
+		});
+		expect((await client.closed).code).toBe("protocol");
+		expect(heard).toEqual(["abc", "d"]);
+	});
+
+	test("the guest agent is resynchronised past what an earlier client left, then runs commands in order", async () => {
+		let path = fakeGuest(socket => {
+			let held = "";
+			socket.on("data", chunk => {
+				held += chunk.toString("latin1");
+				let lines = held.split("\n");
+				held = lines.pop()!;
+				for (let line of lines) {
+					let command = JSON.parse(line.replace(/^\xff/, ""));
+					if (command.execute === "guest-sync-delimited") {
+						socket.write('{"return": 1}\n{"error": {"desc": "old"}}\n');
+						socket.write(
+							Buffer.concat([
+								Buffer.from([0xff]),
+								Buffer.from(`{"return": ${command.arguments.id}}\n`),
+							]),
+						);
+					} else if (command.execute === "guest-ping") {
+						socket.write('{"return": {}}\n');
+					} else {
+						socket.write('{"error": {"class": "CommandNotFound", "desc": "not allowed"}}\n');
+					}
+				}
+			});
+		});
+		let agent = await GuestAgent.open(await openRaw(path));
+		cleanups.push(() => agent.close());
+		expect(await agent.execute("guest-ping")).toEqual({});
+		let refused = await agent.execute("guest-exec", { path: "/bin/true" }).then(
+			() => undefined,
+			(error: GuestChannelError) => error,
+		);
+		expect([refused?.code, refused?.message]).toEqual([
+			"refused",
+			"The guest agent refused guest-exec: not allowed",
+		]);
+		expect(await agent.execute("guest-ping")).toEqual({});
+	});
+
+	test("the guest agent is found past a burst of console output larger than any answer", async () => {
+		let path = fakeGuest(socket => {
+			socket.once("data", chunk => {
+				let { arguments: { id } } = JSON.parse(chunk.toString("latin1").replace(/^\xff/, ""));
+				let console = Buffer.alloc(200 * 1024, "boot log line\n");
+				let stale = Buffer.concat([Buffer.from([0xff]), Buffer.from('{"return": 1}\n')]);
+				socket.write(Buffer.concat([console, stale, console]));
+				setTimeout(() => {
+					socket.write(Buffer.concat([Buffer.from([0xff]), Buffer.from(`{"return": ${id}}\n`)]));
+					socket.on("data", () => socket.write('{"return": {}}\n'));
+				}, 20);
+			});
+		});
+		let agent = await GuestAgent.open(await openRaw(path));
+		cleanups.push(() => agent.close());
+		expect(await agent.execute("guest-ping")).toEqual({});
+	});
+
+	test("a guest agent that never answers fails at the deadline", async () => {
+		let path = fakeGuest(() => {});
+		let error = await GuestAgent.open(await openRaw(path), { timeoutMs: 50 }).catch(error => error);
+		expect(error.code).toBe("timeout");
+	});
+});
+
+async function openRaw(path: string) {
+	let socket = connect(path);
+	await new Promise(resolve => socket.once("connect", resolve));
+	return socket;
+}

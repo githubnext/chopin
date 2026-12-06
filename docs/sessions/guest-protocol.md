@@ -1,0 +1,152 @@
+# Guest protocol for Planner virtual machines
+
+This page is for contributors who work on the connector's side of a Planner's virtual machine or on the guest image it boots. It describes how the host reaches the guest, what the guest image sets up, and every message the host and the guest launcher exchange. It doesn't cover the sandboxes that run Planners without a virtual machine; for those, see [Isolated agent sessions](README.md).
+
+## How the host reaches a guest
+
+Each guest has one virtio-vsock device with the guest address (CID) `3`. The host reaches a guest port through the unix socket that Cloud Hypervisor creates for `cloud-hypervisor --vsock cid=3,socket=PATH`, where `PATH` is the socket's path: the host connects to that socket, writes a line such as `CONNECT 1002`, and reads a line that starts with `OK` before the stream to that guest port starts. `openVsock` in `apps/connector/src/guest-channel.ts` does this.
+
+The guest listens on the following ports, bound to its own address `3`, so only the host reaches them. Both are below 1024, so only root in the guest can listen on them:
+
+| Port   | Service                            | What the host uses it for                                                                           |
+| ------ | ---------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `1001` | Stock QEMU guest agent (`qemu-ga`) | Trimming, freezing, and thawing the guest's file systems around a save, and shutting the guest down |
+| `1002` | Chopin launcher                    | Starting processes, reading their output, and writing their credentials                             |
+
+## What the guest image sets up
+
+Run `apps/connector/guest/linux/prepare-guest.sh` once, as root, inside an Ubuntu 24.04 guest while its base disk is built, for example as the cloud-init user data of its first boot. The script:
+
+- Installs `qemu-guest-agent` and runs it on vsock port `1001` with only the commands in [Guest agent commands](#guest-agent-commands) allowed.
+- Installs `linux-modules-extra` for the running kernel and loads `vmgenid`, the driver that reseeds the kernel's random number generator each time a memory checkpoint of the guest is restored.
+- Mounts the read-only tools disk the host attaches with serial `chopin-tools` at `/opt/chopin`, and runs the launcher from it: `/opt/chopin/node/bin/node /opt/chopin/guest/launcher.mjs`.
+- Passes each connection on vsock port `1002` to the launcher's unix socket `/run/chopin/launcher.sock` through `systemd-socket-proxyd`.
+- Gives each of the pool VM's two guest slots a fixed address, chosen by the network card's MAC address, with no gateway and no DNS server, so the guest reaches only the host's proxy:
+
+  | Slot | Guest MAC address   | Guest address   | Host address |
+  | ---- | ------------------- | --------------- | ------------ |
+  | 0    | `52:54:00:70:dd:00` | `172.29.0.2/30` | `172.29.0.1` |
+  | 1    | `52:54:00:70:dd:01` | `172.29.0.6/30` | `172.29.0.5` |
+
+- Turns swap off and masks `swap.target`, so credentials in `/run/chopin` never reach the disk.
+- Turns crash dumps off: apport is disabled, `kernel.core_pattern` pipes cores to `/bin/false`, and `systemd-coredump` stores nothing, so a crashed process's memory, credentials included, never reaches the disk.
+- Sets the boot-time check of `/boot` and `/boot/efi` to `0` in `/etc/fstab`, which avoids a race between that check and udev that can stop a boot in emergency mode.
+- Turns cloud-init off from the next boot on.
+
+Running the script again changes nothing more.
+
+## Guest agent commands
+
+The guest agent allows only these commands; it refuses every other one, for example with `Command guest-exec has been disabled`:
+
+| Command                                                                 | Purpose                                                                        |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `guest-sync`, `guest-sync-delimited`                                    | Resynchronize the channel before the first command                             |
+| `guest-ping`, `guest-info`                                              | Check that the agent answers                                                   |
+| `guest-fstrim`                                                          | Discard the guest's freed blocks before a save, so they don't count as changes |
+| `guest-fsfreeze-freeze`, `guest-fsfreeze-thaw`, `guest-fsfreeze-status` | Hold writes while the host clones the disk                                     |
+| `guest-get-time`                                                        | Read the guest's clock                                                         |
+| `guest-shutdown`                                                        | Power the guest off                                                            |
+
+The agent serves one connection at a time and never thaws by itself. After a freeze, the agent answers a command outside this list with `the agent is in frozen state` even once it has thawed; read `guest-fsfreeze-status` to learn whether the guest is frozen. To thaw after a save timed out, close the saver's connection first, then connect again. `/boot/efi` is a FAT file system, which can't be frozen, so the agent skips it.
+
+`GuestAgent.open` resynchronizes first: it sends a `0xFF` byte, which clears anything an earlier client left half written, then `guest-sync-delimited` with a new random ID, and discards every byte up to the agent's own `0xFF` and the reply with that ID. `GuestAgent.execute` then runs one command at a time, each with a deadline.
+
+## Launcher messages
+
+The host and the launcher exchange one JSON object per line. The host sends requests; each carries an `id` that its reply repeats. The launcher answers a refused request with its code and the reason, and keeps the connection open, for example:
+
+```json
+{
+	"id": 7,
+	"ok": false,
+	"code": "unknown-launch",
+	"message": "No launch planner-doc1 runs in this guest."
+}
+```
+
+The launcher refuses a request with a malformed field with `bad-request`. A line that isn't a request at all ends the connection.
+
+### Requests
+
+The host sends the following requests:
+
+| `op`     | Fields                                                                                            | Reply                                                                                                                                                      | Refused with                    |
+| -------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| `hello`  | `version`: `1`                                                                                    | `version`, `boot` (the guest's boot ID, which a reboot changes and a restored checkpoint keeps), and `reseeds` (`true` when the `vmgenid` driver is bound) | `version`                       |
+| `start`  | `launch`, `argv`, `env`, `cwd`                                                                    | `launch`: the launch's state                                                                                                                               | `spawn-failed`                  |
+| `attach` | `launch`, `from` (the next byte offset of each stream, for example `{"stdout": 69, "stderr": 0}`) | `launch`: the launch's state; then events                                                                                                                  | `unknown-launch`, `bad-request` |
+| `signal` | `launch`, `signal`: `SIGTERM`, `SIGKILL`, `SIGINT`, or `SIGHUP`                                   | `{}`                                                                                                                                                       | `unknown-launch`                |
+| `put`    | `launch`, `name`, `data` (base64)                                                                 | `{}`                                                                                                                                                       | `ended`, `not-tmpfs`, `failed`  |
+| `forget` | `launch`                                                                                          | `{}`                                                                                                                                                       | `running`                       |
+| `list`   | none                                                                                              | `launches`: every launch's state                                                                                                                           | none                            |
+
+A launch's state is `{"launch", "pid", "ended", "written"}`: `ended` is `null` while it runs and `{"code", "signal"}` after it ends, and `written` holds the number of bytes each stream has written so far.
+
+The launcher handles requests as follows:
+
+- **`start`** runs `argv` as root in its own process group, with exactly `env`, in `cwd`, with stdin closed. A launch ID that the launcher already holds answers that launch instead of starting another process, so a host can retry a start after its connection dropped.
+- **`attach`** sends the launch's output from `from` on, then its end. Attaching again on the same connection replaces the earlier offsets.
+- **`signal`** sends the signal to the launch's whole process group. A launch that has ended is left as it is.
+- **`put`** writes the file `/run/chopin/launches/LAUNCH/NAME`, where `LAUNCH` is the launch ID and `NAME` is the file name. See [Credentials](#credentials).
+- **`forget`** drops an ended launch with its output. The host signals a running launch first.
+
+Launch IDs and file names are 1-64 characters of letters, digits, `.`, `_`, and `-`, and don't start with `.`.
+
+### Events
+
+After `attach`, the launcher sends these events on its own:
+
+| `event`   | Fields                                        | Meaning                                                             |
+| --------- | --------------------------------------------- | ------------------------------------------------------------------- |
+| `output`  | `launch`, `stream`, `offset`, `data` (base64) | Bytes of `stream` from byte `offset` on                             |
+| `skipped` | `launch`, `stream`, `to`                      | The launcher no longer holds the bytes before `to`                  |
+| `exit`    | `launch`, `code`, `signal`                    | How the launch ended, sent after every byte the launcher still held |
+
+`GuestLauncher` hands each byte to its handlers once and in order. It cuts an `output` event that repeats bytes it already handed on to the new bytes. Output that starts past the next byte it expects, without a `skipped` event first, ends the connection with a `protocol` error.
+
+### Dropped connections
+
+A dropped connection never stops a launch. After a memory checkpoint is restored, or after the connector restarts, the host connects again, checks `hello`'s `boot` (the same boot ID means the guest's processes are still there), and calls `attach` with the offsets from `GuestLauncher.offsets()`. Output the launcher held is neither repeated nor lost; output it no longer held arrives as one `skipped` event.
+
+## Credentials
+
+`put` writes credentials only into `/run/chopin`, which must be a tmpfs that only root can open; the launcher refuses with `not-tmpfs` otherwise. Each file is written whole: a new file with mode `0600` is renamed over the old one, so a process reading it sees the old file or the new one, never part of either. Each launch's folder has mode `0700`. The launcher removes a launch's folder when the launch ends, and refuses `put` for an ended launch with `ended`. The launcher logs launch IDs only, never what a launch prints or is given.
+
+## Limits
+
+The following limits bound what each side holds:
+
+| Limit                                | Value                                           | Where                                                                |
+| ------------------------------------ | ----------------------------------------------- | -------------------------------------------------------------------- |
+| Longest line either side reads       | 1 MiB (`MAX_LINE`); 64 KiB from the guest agent | A longer line ends the connection with a `protocol` error            |
+| Output per `output` event            | 64 KiB (`MAX_CHUNK`)                            | Launcher                                                             |
+| Output the launcher keeps per stream | 256 KiB (`TAIL_BYTES`)                          | Launcher; older bytes are reported with `skipped`                    |
+| Credential file                      | 64 KiB (`MAX_FILE`)                             | Launcher                                                             |
+| Request deadline                     | 10 seconds by default (`REQUEST_MS`)            | Host; a request past its deadline ends the connection with `timeout` |
+
+The host doesn't buffer a launch's output: it hands each event's bytes to the handlers as they arrive.
+
+## Errors
+
+The host's calls reject with a `GuestChannelError` whose `code` is one of the following:
+
+| `code`        | Meaning                                                                                         |
+| ------------- | ----------------------------------------------------------------------------------------------- |
+| `unreachable` | Nothing in the guest listens on the port yet, or the vsock socket can't be reached              |
+| `timeout`     | The guest didn't answer within the deadline                                                     |
+| `closed`      | The connection ended                                                                            |
+| `protocol`    | The guest sent a line that breaks the protocol; the connection ended                            |
+| `refused`     | The launcher or the guest agent refused the request; for the launcher, `refusal` holds its code |
+| `version`     | The launcher speaks another protocol version                                                    |
+
+## Where the code is
+
+The protocol lives in the following files:
+
+| File                                          | Responsibility                                                  |
+| --------------------------------------------- | --------------------------------------------------------------- |
+| `apps/connector/src/guest-protocol.ts`        | Messages, limits, and the checks both sides run on every line   |
+| `apps/connector/src/guest-launcher.ts`        | The launcher that runs inside the guest                         |
+| `apps/connector/src/guest-channel.ts`         | The host's side: `openVsock`, `GuestLauncher`, and `GuestAgent` |
+| `apps/connector/guest/linux/prepare-guest.sh` | The guest image setup                                           |
