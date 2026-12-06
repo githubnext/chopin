@@ -1,7 +1,7 @@
 import { appIdFor } from "./windows-session";
 import { windowsCommand, windowsSetupReport } from "./windows-setup";
 import { endWhole, setExitCode } from "./exit";
-import { appendFileSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, resolve } from "node:path";
 import { acpCommand, AGENTS } from "@chopin/protocol/agents";
@@ -36,7 +36,13 @@ import { createOutput } from "./output";
 import { commandWords, dispatchedPlanners } from "./planner";
 import { launchGate } from "./launch-gate";
 import { runWork } from "./run";
-import { type ConnectSettings, type PreparedPool, readConfig, updateConfig } from "./config";
+import {
+	configFile,
+	type ConnectSettings,
+	type PreparedPool,
+	readConfig,
+	updateConfig,
+} from "./config";
 import {
 	CONNECT_FIRST,
 	installService,
@@ -491,6 +497,31 @@ function connectArguments(args: string[], mode: "connect" | "init") {
 	}
 	let agent = parsed.options.get("agent");
 	if (agent !== undefined) builtInAgent(agent);
+	if (mode === "connect") {
+		let service = parsed.flags.has("service");
+		if (
+			service
+			&& (parsed.rest || parsed.lists.size || parsed.options.size || parsed.flags.size > 1)
+		) {
+			throw new UsageError(
+				`${SELF} connect --service takes no other arguments; it runs what --install-service saved.`,
+			);
+		}
+		if (!service) {
+			attestingIdentity(
+				attestedAs(parsed.options.get("attest")),
+				parsed.options.get("attest-client-id"),
+			);
+		}
+		// Settings come from config.json, a service's or a prepared image's: with none here, the service
+		// has nothing to run, and a connect's agent comes from its own words.
+		if (!existsSync(configFile(stateDirectory()))) {
+			if (service) throw new Error(CONNECT_FIRST);
+			if (agent === undefined && !parsed.rest?.length) {
+				throw new UsageError(`${SELF} connect needs an agent. ${NAME_AN_AGENT}`);
+			}
+		}
+	}
 	return parsed;
 }
 
@@ -521,14 +552,6 @@ export async function connect(
 	let prepared = !service && !preparing && config.connect?.prepared ? config.connect : undefined;
 	if (prepared) refusePreparedWith(parsed);
 	let given = saved ?? prepared;
-	if (
-		service
-		&& (parsed.rest || parsed.lists.size || parsed.options.size || parsed.flags.size > 1)
-	) {
-		throw new Error(
-			`${SELF} connect --service takes no other arguments; it runs what --install-service saved.`,
-		);
-	}
 	if (service && !saved) throw new Error(CONNECT_FIRST);
 	/** `--capability`: what this machine has that a launch may need, besides its OS and architecture. */
 	let capabilities = prepared

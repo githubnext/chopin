@@ -418,6 +418,12 @@ test("words wrong on their own are refused before the state folder is made or to
 				["connect", "--prepare"],
 				["connect", "atomic"],
 				["connect", "--agent", "claude-code"],
+				// With nothing saved here, a connect needs its agent from its own words.
+				["connect", "--name", "m1"],
+				// The service runs what --install-service saved, with nothing beside it.
+				["connect", "--service", "--name", "m1"],
+				["connect", "--install-service", "--service"],
+				["connect", "--attest-client-id", "client-1", "--agent", "atomic"],
 				["status", "extra"],
 			]
 		) {
@@ -430,10 +436,33 @@ test("words wrong on their own are refused before the state folder is made or to
 			expect(said, argv.join(" ")).toEndWith(`${HINT}\n`);
 			expect(existsSync(state), argv.join(" ")).toBe(false);
 		}
+		// --attest beside a pool pairing key is refused before anything, and the key goes no further.
+		let state = join(scratch, "never-made-attest-and-key");
+		process.env.CHOPIN_HOME = state;
+		process.env.CHOPIN_POOL_KEY = `chopin_pk_${"K".repeat(43)}`;
+		said = "";
+		process.exitCode = 0;
+		await runCli(["connect", "--attest", "api://pool", "--agent", "atomic"], { host });
+		expect(process.exitCode).toBe(2);
+		expect(said).toEndWith(`${HINT}\n`);
+		expect(said).not.toContain("K".repeat(43));
+		expect(process.env.CHOPIN_POOL_KEY).toBeUndefined();
+		expect(existsSync(state)).toBe(false);
+		// The service with nothing saved isn't called wrongly: it says to connect first, still making
+		// nothing.
+		let unsaved = join(scratch, "never-made-service");
+		process.env.CHOPIN_HOME = unsaved;
+		said = "";
+		process.exitCode = 0;
+		await runCli(["connect", "--service"], { host });
+		expect(process.exitCode).toBe(1);
+		expect(said).not.toContain(HINT);
+		expect(existsSync(unsaved)).toBe(false);
 		expect(calls).toEqual([]);
 	} finally {
 		process.stderr.write = write;
 		process.exitCode = 0;
+		delete process.env.CHOPIN_POOL_KEY;
 		if (before === undefined) delete process.env.CHOPIN_HOME;
 		else process.env.CHOPIN_HOME = before;
 	}
@@ -933,10 +962,12 @@ test("connect --service stops until --install-service has saved what it runs", a
 		"Run chopin connect --install-service, which installs the service once it has connected.\n",
 	);
 	expect(result.requests).toEqual([]);
+	// The service with anything beside it was called wrongly, saved settings or not.
 	for (let args of [["--service", "--", "agent"], ["--service", "--planner-command", "planner"]]) {
 		let refused = await connect("pairing", args, directory);
-		expect(refused.code).toBe(1);
+		expect(refused.code).toBe(2);
 		expect(refused.stderr).toContain("connect --service takes no other arguments");
+		expect(refused.stderr).toEndWith(`${HINT}\n`);
 	}
 });
 
