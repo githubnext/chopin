@@ -85,6 +85,7 @@ export function imageChallenge(value: unknown) {
 function malformed() {
 	return helperError(
 		"The pool image helper returned an invalid reply. Check the helper's service logs.",
+		"pool-image-helper-malformed",
 	);
 }
 
