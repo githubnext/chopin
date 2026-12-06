@@ -20,9 +20,11 @@
 #     a crashed process's memory, credentials included, never lands on the disk;
 #   - the kernel zeroing every page it frees (init_on_free=1), so a credential a launch held doesn't
 #     linger in free memory, where root in the guest or a memory checkpoint could find it;
-#   - no cache flushes from the root file system (barrier=0): each one would cost an fsync of the disk
-#     image on the host, whose local disk is scratch; the host's checkpoint, which clones the image
-#     with every write the guest completed, is where a save becomes durable;
+#   - no cache flushes from the root file system (barrier=0). This assumes what pool runners
+#     guarantee: the disk image lives on the pool VM's scratch disk, which doesn't outlive the pool
+#     VM, so a flush would cost an fsync there and protect nothing; a save is durable only once the
+#     host has uploaded it and Chopin has recorded it. Don't use this script for a guest whose disk
+#     image is itself the durable copy;
 #   - no file system check of /boot and /boot/efi at boot, which avoids Ubuntu's race between
 #     that check and udev that can stop a boot in emergency mode;
 #   - the hostname on a 127.0.1.1 line of /etc/hosts, so sudo and others resolve it without DNS;
@@ -187,10 +189,11 @@ awk 'BEGIN { OFS = "\t" }
 cat /etc/fstab.chopin > /etc/fstab
 rm -f /etc/fstab.chopin
 
-if ! grep -q '^127\.0\.1\.1[[:space:]]' /etc/hosts; then
-	say "naming the guest's hostname in /etc/hosts"
-	printf '127.0.1.1\t%s\n' "$(hostname)" >> /etc/hosts
-fi
+say "naming the guest's hostname in /etc/hosts"
+grep -v '^127\.0\.1\.1[[:space:]]' /etc/hosts > /etc/hosts.chopin || true
+printf '127.0.1.1\t%s\n' "$(hostname)" >> /etc/hosts.chopin
+cat /etc/hosts.chopin > /etc/hosts
+rm -f /etc/hosts.chopin
 
 if [ -d /etc/cloud ]; then
 	say "turning cloud-init off from the next boot on"
