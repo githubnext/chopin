@@ -451,7 +451,20 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 					manifestSha256: "c".repeat(64),
 					recordedAt: Date.now(),
 				};
-				expect(await storage.machines.endCopy(lease, second.id, two, "recorded", head)).toBe(
+				// Reported with a token that isn't the copier's: nothing ends.
+				expect(
+					await storage.machines.endCopy(
+						lease,
+						second.id,
+						two,
+						"recorded",
+						head,
+						new Uint8Array(32).fill(1),
+					),
+				).toBeUndefined();
+				expect((await storage.machines.openCopy(two))?.id).toBe(second.id);
+				let token = (await storage.machines.get(two))!.tokenHash;
+				expect(await storage.machines.endCopy(lease, second.id, two, "recorded", head, token)).toBe(
 					"recorded",
 				);
 				expect(await storage.machines.endCopy(lease, second.id, two, "recorded", head))

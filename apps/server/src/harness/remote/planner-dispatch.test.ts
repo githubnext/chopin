@@ -3354,6 +3354,38 @@ describe("the pool", () => {
 		expect(await storage.machines.forkCopies(fork)).toMatchObject([{ outcome: "expired" }]);
 	});
 
+	it("records nothing from a copier whose token another server replaced while its report was checked", async () => {
+		let world = await forkable({ snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(6)) });
+		let { fork, storage } = world;
+		let { copier, report } = await copying(world);
+		let elsewhere = new Machines(storage, () => new Date(Date.now() + 60_000), {
+			key: new Uint8Array(32).fill(7),
+		});
+		// The token is replaced once the report's copy has been read, before it is recorded.
+		let open = storage.machines.openCopy.bind(storage.machines);
+		storage.machines.openCopy = async (...args: Parameters<typeof open>) => {
+			storage.machines.openCopy = open;
+			let found = await open(...args);
+			let issued = await elsewhere.issueToken(await elsewhere.current(copier.id));
+			if (!("token" in issued)) throw new Error("no new token");
+			await elsewhere.authenticate(issued.token);
+			return found;
+		};
+		let answer = await report();
+		expect([answer.status, (await answer.json()).error]).toEqual([401, "machine-revoked"]);
+		let kept = await storage.machines.editSnapshots(
+			(await storage.leases.acquire("writer", "test", 60_000))!,
+			fork,
+			undefined,
+			view => ({ result: view.state }),
+		);
+		expect([kept?.head, kept?.fork?.document]).toEqual([undefined, world.channel.id]);
+		// Still open, for its time to end it.
+		expect((await storage.machines.forkCopies(fork)).map(copy => copy.outcome)).toEqual([
+			undefined,
+		]);
+	});
+
 	it("hands nothing to a copier whose token changed while its keys open", async () => {
 		let local = localWrapper(new Uint8Array(32).fill(6));
 		let opened: (() => Promise<void>) | undefined;

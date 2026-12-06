@@ -853,10 +853,12 @@ export class MemoryMachineStore implements MachineStore {
 		machineId: string,
 		outcome: "recorded" | "failed" | "expired",
 		head?: SnapshotGeneration,
+		tokenHash?: Uint8Array,
 	) {
 		this.assertLease(lease);
 		let copy = this.#copies.get(id);
 		if (!copy || copy.outcome || copy.machineId !== machineId) return undefined;
+		if (tokenHash && !this.holds(machineId, tokenHash)) return undefined;
 		let state = this.#snapshotState.get(copy.destination);
 		if (outcome === "recorded") {
 			if (!state?.fork || state.head || !head || head.generation !== 1) return undefined;

@@ -2036,6 +2036,7 @@ export class PostgresMachineStore implements MachineStore {
 		machineId: string,
 		outcome: "recorded" | "failed" | "expired",
 		head?: SnapshotGeneration,
+		tokenHash?: Uint8Array,
 	) {
 		return this.run(
 			"end a fork copy",
@@ -2068,6 +2069,16 @@ export class PostgresMachineStore implements MachineStore {
 						`;
 							if (!time?.live) outcome = "expired";
 						}
+					}
+					// The copier that reported it, its token still the one that asked, and unrevoked: held
+					// until this write commits.
+					if (tokenHash) {
+						let [copier] = await transaction<{ id: string }[]>`
+						SELECT id FROM machines
+						WHERE id = ${machineId} AND token_hash = ${tokenHash} AND revoked_at IS NULL
+						FOR UPDATE
+					`;
+						if (!copier) return undefined;
 					}
 					if (outcome === "recorded" && state?.fork && head) {
 						let { fork, ...rest } = state;
