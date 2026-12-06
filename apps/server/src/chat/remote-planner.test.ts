@@ -889,6 +889,14 @@ test("a Stop pressed while the attached Planner's link is down withdraws a quest
 	expect(said().at(-1)).toBe("@rival stopped chopin and withdrew its open question.");
 	expect(context.chat.retained).toBeUndefined();
 	await until(() => context.plan.records.get(id)?.status === "cancelled");
+	// Saved as it is said: no turn is running whose saves would carry it.
+	let loaded = await down.storage.collaboration.load(down.channel.id, new Date());
+	let saved = (loaded?.sidecar ?? loaded?.snapshot?.sidecar) as {
+		transcript: Array<{ text: string }>;
+	};
+	expect(saved.transcript.at(-1)?.text).toBe(
+		"@rival stopped chopin and withdrew its open question.",
+	);
 
 	await down.reconnect();
 	expect(await down.asked()).toMatchObject({ status: "cancelled" });

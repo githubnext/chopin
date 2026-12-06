@@ -4190,13 +4190,15 @@ export function instruct(
 
 		if (occupied(chat)) {
 			if (full(chat)) {
-				say(chat, server, room, {
-					id: ulid(),
-					author: { kind: "system" },
-					text: `${PLANNER_NAME} has too much to do already. Try again when it has caught up.`,
-					ts: now(),
-				});
-				return report(about, { status: "failed" });
+				// Saved as it is said: nothing else saves Chat until the turn running now ends.
+				let text = `${PLANNER_NAME} has too much to do already. Try again when it has caught up.`;
+				return postNotice(context, text, undefined, ulid()).then(
+					() => report(about, { status: "failed" }),
+					err => {
+						console.error("[chat] could not save that the Planner has too much to do:", err);
+						return report(about, { status: "failed" });
+					},
+				);
 			}
 			let { comment: _comment, notice: _notice, asked: _asked, ...rest } = about;
 			chat.waiting.push({

@@ -633,6 +633,22 @@ describe("instructing the agent without a message", () => {
 		);
 	});
 
+	it("saves saying it has too much to do, as it says it", async () => {
+		let { chat, context } = room({ busy: true });
+		let saved: string[] = [];
+		context.persist = async () => {
+			saved = chat.entries.map(entry => entry.text);
+		};
+		for (let i = 0; chat.waiting.length < 20; i++) {
+			await Chat.instruct(context, "ana", `turn ${i}`, `notice ${i}`);
+		}
+		await Chat.instruct(context, "ana", "one more", "notice past the limit");
+
+		expect(saved.at(-1)).toBe(
+			"chopin has too much to do already. Try again when it has caught up.",
+		);
+	});
+
 	/**
 	 * `AGENT=off` runs the room without one. The decision that got here is
 	 * already recorded; only the turn is impossible. Saying so beats a session
