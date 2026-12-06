@@ -4023,7 +4023,16 @@ async function processRetry(
 		undo(before);
 		return fail(ws, rid, "could not retry the reply", PASSING);
 	}
-	// From here it goes on as a message sent now does: a machine that goes while that is saved ends
+	// A process that started to stop while that was saved starts no turn, and says nothing: the
+	// message, saved as running with its row, is the next process's to pick up (`restore`), as one
+	// cut off as it ran.
+	if (startsHeld || chat.closed) {
+		chat.busy = false;
+		chat.turn = undefined;
+		state(chat, server, room);
+		return refuseClosed(ws, rid);
+	}
+	// From here it goes on as a message sent now does: a machine that goes while that was saved ends
 	// the turn it starts as dropped, with a Retry of its own.
 	reply(ws, rid, { kind: "chat:retry", ts: 0, message });
 	if (chat.closed) return;
@@ -5219,6 +5228,9 @@ async function repositorySession(
 				&& (code === "no-ai-account" || code === "no-payer" || code === "planner-outdated"
 					|| code === "planner-restoring")
 			) throw cause;
+			// Its machine went before the turn could start there: the turn ends as dropped, as one its
+			// link closed under does.
+			if (isPlannerDisconnectedError(cause)) throw cause;
 			throw new Error(`Chopin's session is unavailable (${result.error.kind})`);
 		}
 		opened = result.value;

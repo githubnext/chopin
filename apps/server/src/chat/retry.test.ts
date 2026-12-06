@@ -495,6 +495,62 @@ for (let what of ["the Planner check fails", "this process starts to stop"] as c
 	});
 }
 
+test("a turn that runs into no Planner as it starts, its machine's link gone, ends as dropped, as one its link closed under does", async () => {
+	let h = harness();
+	// What the remote harness answers once its machine's link is gone (`attachedTarget`), as when a
+	// Retry is let in just before its machine goes.
+	h.context.openPlannerSession = async () => ({
+		ok: false,
+		error: {
+			kind: "Unavailable",
+			cause: new PlannerLinkClosedError("No machine is connected to this document."),
+		},
+	});
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	await until(() => h.chat.entries.at(-1)?.turnFailure !== undefined);
+	expect(h.chat.entries.at(-1)?.turnFailure).toEqual({ kind: "dropped", request: ask.requestId });
+});
+
+test("a Retry whose process starts to stop as the transcript is saved starts no turn there, and the next process picks its message up", async () => {
+	let h = recording();
+	let ask = await failedTurn(h, "draft it", "503");
+	let held = Promise.withResolvers<void>();
+	let release = Promise.withResolvers<void>();
+	let persist = h.context.persist;
+	let first = true;
+	h.context.persist = async (...args) => {
+		if (first) {
+			first = false;
+			held.resolve();
+			await release.promise;
+		}
+		await persist(...args);
+	};
+	let frames: Frame[] = [];
+	try {
+		let retried = Chat.retry(h.context, speaking("ana", frames), retrying(ask.requestId));
+		await held.promise;
+		Chat.holdStarts();
+		release.resolve();
+		await retried;
+		// Nothing is said, and nothing starts here.
+		expect(frames).toEqual([]);
+		expect(h.chat.busy).toBe(false);
+		expect(h.given).toHaveLength(1);
+	} finally {
+		Chat.holdStarts(false);
+	}
+	// The next process finds the message as one cut off as it ran.
+	let next = await reopened(h);
+	expect(next.chat.entries.map(entry => entry.text)).toContain("draft it");
+	expect(
+		next.chat.queue.map(item => item.entry).concat(
+			next.chat.entries.flatMap(entry => entry.turnFailure?.request ?? []),
+		),
+	).toContain(ask.requestId);
+});
+
 test("the failed attempt is what the agent wrote between the message and its failure; what members said stays", () => {
 	let ask: Wire.Entry = {
 		id: "ask",
