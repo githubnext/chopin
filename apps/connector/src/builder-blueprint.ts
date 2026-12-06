@@ -4,17 +4,19 @@ import type { BaseSetup } from "./base-build";
 
 export type BuilderBlueprint = { modules: string; entry: string };
 
-export function builderBlueprint(env: NodeJS.ProcessEnv): BuilderBlueprint {
-	let modules = env.CHOPIN_HOST_ATOMIC_MODULES;
-	let pkg = env.CHOPIN_HOST_ATOMIC_PACKAGE;
+/**
+ * The blueprint runner of the snapshot engine's own release, under the snapshot root `chopin init`
+ * was given (`engine/node_modules/@bastani/atomic`), used only where nobody but root could have
+ * placed it.
+ */
+export function builderBlueprint(root: string): BuilderBlueprint {
+	let modules = join(root, "engine", "node_modules");
 	let refused = () =>
 		new Error(
-			"The pool image has no trusted blueprint runner. Check CHOPIN_HOST_ATOMIC_MODULES and CHOPIN_HOST_ATOMIC_PACKAGE in the pool image.",
+			`The pool image has no trusted blueprint runner: ${modules}/@bastani/atomic must be root's, in folders only root can change.`,
 		);
-	if (!modules || !pkg || !isAbsolute(modules) || pkg !== join(modules, "@bastani", "atomic")) {
-		throw refused();
-	}
-	let entry = join(pkg, "dist", "index.js");
+	if (!isAbsolute(root)) throw refused();
+	let entry = join(modules, "@bastani", "atomic", "dist", "index.js");
 	try {
 		if (realpathSync(entry) !== resolve(entry) || !lstatSync(entry).isFile()) throw refused();
 		for (let path = entry; path !== "/"; path = dirname(path)) {

@@ -11,6 +11,7 @@ import { type Launch, type Sandbox, spawnIn } from "./sandbox";
 import { stopBackend } from "./planner";
 import { cloneBaseSource } from "./checkouts";
 import type { Output } from "./output";
+import type { PoolImage } from "./config";
 import { runGuestBase } from "./guest-base-build";
 import {
 	baseEngine,
@@ -27,6 +28,23 @@ const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
 const COMMIT = /^[0-9a-f]{40}$/;
 const GIB = 1024 ** 3;
+
+/** A repository base image's size the snapshot engine takes: whole 4 KiB blocks, at least 1 GiB. */
+export function imageSize(bytes: number) {
+	return Number.isSafeInteger(bytes) && bytes >= GIB && bytes % 4096 === 0;
+}
+
+/**
+ * `chopin init --snapshot-image-size SIZE` in bytes: a whole number of bytes, or of GiB (`64GiB`),
+ * as {@link imageSize} takes; anything else is `undefined`.
+ */
+export function imageSizeBytes(size: string) {
+	let match = /^([1-9][0-9]{0,15})(GiB)?$/.exec(size);
+	if (!match) return undefined;
+	let bytes = Number(match[1]) * (match[2] ? GIB : 1);
+	return imageSize(bytes) ? bytes : undefined;
+}
+
 /** The longest builder lease Chopin gives. */
 const BUILDER_LEASE_MS = 60 * 60_000;
 
@@ -112,8 +130,8 @@ export type BuilderJob = NonNullable<ReturnType<typeof jobOf>>;
 export type PoolBuilderOptions = {
 	url: string;
 	machine: string;
-	env: NodeJS.ProcessEnv;
-	helper: string | undefined;
+	/** The snapshot tools and image helper `chopin init` was given for this machine's image. */
+	image: PoolImage | undefined;
 	capabilities: readonly string[];
 	sandbox: Sandbox;
 	output: Output;
@@ -125,10 +143,11 @@ export type PoolBuilderOptions = {
 };
 
 export function poolBaseBuilder(options: PoolBuilderOptions) {
-	let { env, capabilities, sandbox, output } = options;
+	let { capabilities, sandbox, output } = options;
 	let labels = capabilities.filter(label => label.startsWith("image:"));
 	let image = labels.length === 1 ? labels[0]!.slice(6) : undefined;
-	if (!image || !env.CHOPIN_HOST_ATOMIC) return;
+	let root = options.image?.snapshotRoot;
+	if (!image || !root) return;
 	if (process.platform !== "linux") {
 		output.error(
 			"This machine can't build repository bases. Use a Linux pool image with the image helper.",
@@ -137,25 +156,20 @@ export function poolBaseBuilder(options: PoolBuilderOptions) {
 	}
 	let { guests } = options;
 	if (!guests && sandbox.report.engine !== "mxc") return;
-	let raw = env.CHOPIN_SNAPSHOT_IMAGE_BYTES;
-	let sizeBytes = Number(raw);
+	let sizeBytes = options.image?.snapshotImageBytes ?? 0;
 	let tools: ReturnType<typeof hostSnapshotPaths>;
 	// A guest machine runs the blueprint with the tools disk's own Atomic, so the host needs none.
 	let blueprint: ReturnType<typeof builderBlueprint> | undefined;
 	try {
 		// A guest machine's disk has the size of the pool image's prepared guest disk.
-		if (
-			!guests
-			&& (!raw || !/^\d+$/.test(raw) || !Number.isSafeInteger(sizeBytes) || sizeBytes < GIB
-				|| sizeBytes % 4096 !== 0)
-		) {
+		if (!guests && !imageSize(sizeBytes)) {
 			throw new Error(
-				"Set CHOPIN_SNAPSHOT_IMAGE_BYTES in the pool image to a whole multiple of 4096 bytes, at least 1 GiB.",
+				"This pool image builds repository bases on the host but has no base image size. Make the image again with chopin init --snapshot-image-size SIZE, such as 64GiB.",
 			);
 		}
-		tools = hostSnapshotPaths(env, options.helper);
+		tools = hostSnapshotPaths(options.image);
 		if (!tools) return;
-		if (!guests) blueprint = builderBlueprint(env);
+		if (!guests) blueprint = builderBlueprint(root);
 	} catch (error) {
 		output.error(
 			error instanceof Error ? error.message : "The pool image's base tools aren't set up.",

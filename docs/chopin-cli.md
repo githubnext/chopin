@@ -197,6 +197,23 @@ Replace the following:
 
 With snapshot images on, also add `--capability image:IMAGE_VERSION`, where `IMAGE_VERSION` is a version that's new for each image you build. Chopin builds each repository's base per pool image. See [Set up bases](pool-image-bases.md#set-up-bases).
 
+On a Linux pool image with the image helper and the snapshot engine, also give `chopin init` where they are and how large a base image is:
+
+```sh
+CHOPIN_URL=https://CHOPIN_HOST chopin init --agent atomic \
+  --capability image:IMAGE_VERSION \
+  --snapshot-root SNAPSHOT_DISK \
+  --image-helper HELPER_SOCKET \
+  --snapshot-image-size 64GiB
+```
+
+Replace the following:
+
+- `SNAPSHOT_DISK`: the absolute path of the image's snapshot disk, such as `/var/lib/chopin-snapshots`, with the snapshot engine at `SNAPSHOT_DISK/engine/bin/atomic`.
+- `HELPER_SOCKET`: the absolute path of the image helper's Unix socket, such as `/run/chopin-images.sock`.
+
+`chopin init` checks only that both paths are absolute and that the size is valid, because the disk and the socket may appear only at boot. The VM's `chopin connect` and its service run on what `init` saved, and check those folders when they start; see [The snapshot disk](#the-snapshot-disk---snapshot-root).
+
 Every option `chopin init` takes is in [Commands and environment](#commands-and-environment).
 
 ### 3. Boot and join the pool
@@ -223,7 +240,7 @@ Boot registration follows these rules:
 - A revoked or retired pool VM stops its service and never re-pairs itself.
 - A pool VM holds at most 4 live connections to Chopin and opens at most 6 in any minute. Past either limit, or when the server already holds `POOL_CONNECTIONS_MAX` pool connections, Chopin answers `429` or `503` with `Retry-After`. `chopin` then waits that long, at most 10 minutes, and connects again without exiting. Without `Retry-After`, as for a person's machine at its limit of 32 connections, its waits double up to a minute, and it says Chopin's reason at each attempt.
 
-If the server enables snapshot pairing for Linux, provision the VM's resource ID and helper socket at boot. See [Pair a Linux pool VM on first boot](pool-image-pairing.md#pair-a-linux-pool-vm-on-first-boot) for flags, environment variables, and retry behavior.
+If the server enables snapshot pairing for Linux, give `chopin init` the image helper's socket (`--image-helper`), and give `chopin connect` the VM's resource ID at boot (`--pool-resource-id`). See [Pair a Linux pool VM on first boot](pool-image-pairing.md#pair-a-linux-pool-vm-on-first-boot) for retry behavior.
 
 ## Sandbox
 
@@ -246,8 +263,7 @@ All Git pushes and pull requests use Chopin's GitHub App bot (`APP_SLUG[bot]`, w
 | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `chopin init [OPTIONS]`                                                                                                         | Stages a pool image during the image build: installs MXC, runs the sandbox checks, builds the agents' tools, and saves the settings. It pairs nothing.                             |
 | `chopin connect --attest AUDIENCE [--attest-client-id CLIENT_ID] --name MACHINE_NAME --capability size:CORES --install-service` | At an Azure VM's first boot: pairs it by managed identity, connects, and installs the background service.                                                                          |
-| `chopin connect … --pool-resource-id RESOURCE_ID`                                                                               | At an Azure VM's first boot, when the server pairs Linux VMs through the image helper: sets the VM's full resource ID from provisioning. Overrides `CHOPIN_POOL_RESOURCE_ID`.      |
-| `chopin connect … --image-helper PATH`                                                                                          | At an Azure VM's first boot, when the server pairs Linux VMs through the image helper: sets the Unix socket of the image's privileged helper. Overrides `CHOPIN_IMAGE_HELPER`.     |
+| `chopin connect … --pool-resource-id RESOURCE_ID`                                                                               | At an Azure VM's first boot, when the server pairs Linux VMs through the image helper: sets the VM's full resource ID from provisioning.                                           |
 | `CHOPIN_POOL_KEY=PAIRING_KEY chopin connect --name MACHINE_NAME --capability size:CORES --install-service`                      | At another VM's first boot: pairs it with an operator's one-time key, connects, and installs the background service.                                                               |
 | `chopin status [--json]`                                                                                                        | Shows the server, pairing, connector, service, sandbox, capabilities, and log path.                                                                                                |
 | `chopin windows setup --for LOCAL_USER`                                                                                         | On Windows, once, from an elevated shell: installs the session helper and checkout projection for `LOCAL_USER`, turns on HNS and ProjFS, and refuses NTLM sign-ins to file shares. |
@@ -265,8 +281,11 @@ All Git pushes and pull requests use Chopin's GitHub App bot (`APP_SLUG[bot]`, w
 | `--install COMMAND`, `--planner-install COMMAND` | Runs a command that installs a custom agent or Planner into the tools. Repeatable.                                                                                                  |
 | `--install-from DIRECTORY`                       | Lets the install commands read `DIRECTORY` (at `/install-from` on Linux).                                                                                                           |
 | `--sandbox-host HOST`                            | Lets launches reach `HOST`, `*.HOST`, or `HOST:PORT` through the proxy. Repeatable.                                                                                                 |
+| `--image-helper SOCKET`                          | Sets the absolute path of a Linux pool image's privileged helper socket. The VM pairs through it when Chopin has snapshot images on, and snapshots use it.                          |
+| `--snapshot-root DIRECTORY`                      | Sets the absolute path of a Linux pool image's snapshot disk, with the snapshot engine at `DIRECTORY/engine/bin/atomic`. Requires `--image-helper`.                                 |
+| `--snapshot-image-size SIZE`                     | Sets the size of a repository base image built on the machine, in bytes or GiB, such as `64GiB`: at least 1 GiB, in whole 4096-byte blocks. Requires `--snapshot-root`.             |
 
-A machine that `chopin init` staged runs on the settings it saved. At boot, give `chopin connect` only `--name`, `--attest`, `--attest-client-id`, `--pool-resource-id`, `--image-helper`, `--capability size:CORES`, and `--install-service`.
+A machine that `chopin init` staged runs on the settings it saved. At boot, give `chopin connect` only `--name`, `--attest`, `--attest-client-id`, `--pool-resource-id`, `--capability size:CORES`, and `--install-service`.
 
 ### Exit codes
 
@@ -288,21 +307,22 @@ These environment variables configure the `chopin` CLI:
 - **`CHOPIN_URL`:** Server origin without path (`https://chopin.example`; `http://` only for loopback). Without it, `connect` uses the server saved in `config.json` (by `chopin init` or an earlier `connect`), else Chopin's own. Saved to `config.json` on `connect` and copied into the service on `--install-service`, which runs on that server.
 - **`CHOPIN_HOME`:** Overrides the default state directory (`$XDG_STATE_HOME/chopin/connector` or `~/.local/state/chopin/connector`). On Windows, keep `CHOPIN_HOME` inside the pool user's `%USERPROFILE%`.
 - **`CHOPIN_POOL_KEY`:** One-time `chopin_pk_…` pairing key (read from the environment only, never saved).
-- **`CHOPIN_POOL_RESOURCE_ID`:** Full Azure VM resource ID for snapshot pairing when you omit `--pool-resource-id`. No default.
-- **`CHOPIN_IMAGE_HELPER`:** Unix socket path for the privileged helper when you omit `--image-helper`. No default.
-- **`CHOPIN_HOST_ATOMIC`:** Absolute path to the pool image's pinned host snapshot executable. No default.
 - **`CHOPIN_GUEST_VMS`:** Each guest virtual machine's size on a Linux pool machine, as `<cpus>:<memoryMiB>` in whole numbers, such as `4:8192`. Set it to build repository bases in guest machines; see [Guest machines on a pool machine](#guest-machines-on-a-pool-machine). No default: without it, the connector starts no guest machine.
-- **`CHOPIN_SNAPSHOT_ROOT`:** Absolute path to the pool image's snapshot data disk. Its `images`, `base`, `staging`, `slots`, and `exports` directories hold image data, cache, temporary files, mount points, and guest shares. The host snapshot executable downloads a base into `images` only when that folder and every folder above it are owned by root or the pool user and no other user can rename entries in them. Give `images` mode `0755` or `0700`. No default.
 
-When your Linux pool image sets `CHOPIN_HOST_ATOMIC` and `CHOPIN_SNAPSHOT_ROOT`, the connector runs the host snapshot executable for Planners that receive a signed snapshot grant. Neither setting turns on snapshots at the server. See [Planner snapshot store](self-hosting.md#planner-snapshot-store-snapshot_store_url).
+#### The snapshot disk (`--snapshot-root`)
+
+When `chopin init` was given `--snapshot-root DIRECTORY`, the connector runs the snapshot engine, `DIRECTORY/engine/bin/atomic`, for Planners that receive a signed snapshot grant, and builds repository bases with that release's packages in `DIRECTORY/engine/node_modules`. Neither turns on snapshots at the server. See [Planner snapshot store](self-hosting.md#planner-snapshot-store-snapshot_store_url).
+
+The disk's `images`, `base`, `staging`, `slots`, and `exports` folders hold image data, cache, temporary files, mount points, and guest shares. The snapshot engine downloads a base into `images` only when that folder and every folder above it are owned by root or the pool user and no other user can rename entries in them. Give `images` mode `0755` or `0700`.
 
 A Planner that starts from its repository's base, rather than from its own saved files, moves to the branch's current commit before its agent starts, when it has no changes of its own. The move happens on a copy made beside the repository, its files hard links to the repository's own. The copy takes the repository's place, by swapping the two folders in one step, only once its branch, index and files all name the new commit, so the repository's folder always holds one whole repository, even if the machine stops part way; the repository's own files are never changed. Whether the repository has changes of its own is judged by its files' contents, not by the times and sizes its index records. The copy is made in a folder beside the repository whose name the connector picks at random and keeps with the Planner's image. If any step fails, the copy is removed and the Planner starts on its repository as it was; what a stopped machine left in that folder is removed at every later start of the Planner from that image, whether or not it moves again, and nothing else beside the repository is ever removed. The connector runs Git for this with none of the launch's credentials, and Git never reads the restored repository's own settings, hooks, or info: it works on a git directory the connector makes, with only the copy's objects, index, and files, so no program the restored repository names, such as a filter, a file monitor, or a credential helper, runs. If the branch moved on since the base was built, Chopin then sends the Planner an automatic follow-up, after the turn already asked for, saying that the repository's setup steps didn't run again for the newer commits.
 
 The connector doesn't start when another user could have placed or changed these tools. Set up the pool image so that:
 
-- The executable is a regular file that root owns and can run, and only root can write.
+- The engine, `DIRECTORY/engine/bin/atomic`, is a regular file that root owns and can run, and only root can write.
+- `DIRECTORY/engine/node_modules/@bastani/atomic` and every folder above it are owned by root, and no group or other user can write them.
 - The helper socket is owned by root, and only root and the socket's group can open it.
-- The snapshot disk, every folder above it, and every folder above the executable and the helper socket are owned by root, and no group or other user can write them.
+- The snapshot disk, every folder above it, and every folder above the engine and the helper socket are owned by root, and no group or other user can write them.
 - `staging` on the snapshot disk belongs to the connector's user and has mode `0700`. The connector writes credential files there.
 - Each path is a real path, not a link.
 - Each path is on a local ext4, XFS, Btrfs, or tmpfs filesystem. The connector refuses NFS, SMB, FUSE, and overlayfs, where owners and modes don't say who can change a file.
@@ -311,7 +331,7 @@ Key files in `CHOPIN_HOME` include `machine.json` (`0600` machine token), `confi
 
 #### Guest machines on a pool machine
 
-When your Linux pool image sets `CHOPIN_GUEST_VMS`, the connector builds repository bases in guest virtual machines that the image helper (`CHOPIN_IMAGE_HELPER`) starts, instead of on the host. Agents keep their sandbox.
+When your Linux pool image sets `CHOPIN_GUEST_VMS`, the connector builds repository bases in guest virtual machines that the image helper (`chopin init --image-helper`) starts, instead of on the host. Agents keep their sandbox.
 
 At start, before it takes any work, the connector:
 

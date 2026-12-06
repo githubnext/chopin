@@ -46,7 +46,7 @@ export function imageHelperPath(path: string | undefined) {
 	if (!path) {
 		throw helperError(
 			"Snapshot pairing needs the pool image's privileged helper. "
-				+ "Set --image-helper PATH or CHOPIN_IMAGE_HELPER to its Unix socket.",
+				+ "Make the image again with chopin init --image-helper SOCKET, its Unix socket.",
 		);
 	}
 	return path;
@@ -186,7 +186,7 @@ export async function imageHelperReply(
 		}
 		if (!connected) {
 			throw helperError(
-				"Can't reach the pool image helper. Start its service and check --image-helper or CHOPIN_IMAGE_HELPER.",
+				"Can't reach the pool image helper. Start its service, and check the socket the image's chopin init --image-helper names.",
 			);
 		}
 	} finally {

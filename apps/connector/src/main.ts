@@ -3,7 +3,7 @@ import { windowsCommand, windowsSetupReport } from "./windows-setup";
 import { endWhole, setExitCode } from "./exit";
 import { appendFileSync, existsSync, statSync } from "node:fs";
 import { hostname } from "node:os";
-import { basename, resolve } from "node:path";
+import { basename, isAbsolute, resolve } from "node:path";
 import { acpCommand, AGENTS } from "@chopin/protocol/agents";
 import { checkAgent, failureWords } from "./acp";
 import { sweepGitFolders } from "./git-host";
@@ -41,6 +41,7 @@ import { CONNECTOR_STOPPING, runWork } from "./run";
 import {
 	configFile,
 	type ConnectSettings,
+	type PoolImage,
 	type PreparedPool,
 	readConfig,
 	updateConfig,
@@ -71,7 +72,7 @@ import {
 	systemSupportHost,
 } from "./sandbox";
 import { machineRecipes, openMachineSandbox } from "./machine-sandbox";
-import { poolBaseBuilder } from "./base-builder";
+import { imageSizeBytes, poolBaseBuilder } from "./base-builder";
 import { poolGuests } from "./guest-vms";
 import type { SupportHost } from "./launch-spec";
 import { machineStores, provideMachineStore, storeReport } from "./machine-store";
@@ -393,7 +394,14 @@ export function refusalWords(host: string, port: number, why: string) {
 
 /** The settings a connect may be given, which a prepared image's boot is given none of. */
 const SETTINGS_LISTS = ["env", "sandbox-host", "install", "planner-install", "capability"];
-const SETTINGS_OPTIONS = ["planner-command", "agent", "install-from"];
+const SETTINGS_OPTIONS = [
+	"planner-command",
+	"agent",
+	"install-from",
+	"snapshot-root",
+	"image-helper",
+	"snapshot-image-size",
+];
 
 /**
  * `init` stages a pool machine's image: it takes nothing that pairs, names the machine or
@@ -402,7 +410,7 @@ const SETTINGS_OPTIONS = ["planner-command", "agent", "install-from"];
 function refusePrepareWith(parsed: ReturnType<typeof parseArgs>) {
 	let refused = [
 		...["install-service", "service"].filter(flag => parsed.flags.has(flag)),
-		...["name", "attest", "attest-client-id", "pool-resource-id", "image-helper"].filter(option =>
+		...["name", "attest", "attest-client-id", "pool-resource-id"].filter(option =>
 			parsed.options.has(option)
 		),
 	];
@@ -463,6 +471,48 @@ async function checkPrepared(record: PreparedPool, installFrom: string | undefin
 }
 
 /**
+ * `--snapshot-root`, `--image-helper` and `--snapshot-image-size`, the snapshot tools of a Linux
+ * pool image, as `init` or a connect saves them; refused from their words alone when they can't be
+ * used: a path that isn't absolute, a size the engine can't use, or one without what it needs.
+ */
+function poolImageArguments(parsed: ReturnType<typeof parseArgs>): PoolImage | undefined {
+	let snapshotRoot = parsed.options.get("snapshot-root");
+	let imageHelper = parsed.options.get("image-helper");
+	let size = parsed.options.get("snapshot-image-size");
+	for (let [option, path] of [["snapshot-root", snapshotRoot], ["image-helper", imageHelper]]) {
+		if (path !== undefined && !isAbsolute(path)) {
+			throw new UsageError(
+				`--${option} takes an absolute path, such as ${
+					option === "snapshot-root" ? "/var/lib/chopin-snapshots" : "/run/chopin-images.sock"
+				}.`,
+			);
+		}
+	}
+	if (snapshotRoot !== undefined && imageHelper === undefined) {
+		throw new UsageError(
+			"--snapshot-root needs --image-helper SOCKET: the image helper mounts the snapshot images.",
+		);
+	}
+	if (size !== undefined && snapshotRoot === undefined) {
+		throw new UsageError(
+			"--snapshot-image-size sizes the base images built under --snapshot-root DIRECTORY, and none is given.",
+		);
+	}
+	let snapshotImageBytes = size === undefined ? undefined : imageSizeBytes(size);
+	if (size !== undefined && snapshotImageBytes === undefined) {
+		throw new UsageError(
+			"--snapshot-image-size takes whole bytes or whole GiB, such as 64GiB: at least 1 GiB, in whole 4096-byte blocks.",
+		);
+	}
+	if (!snapshotRoot && !imageHelper) return undefined;
+	return {
+		...snapshotRoot ? { snapshotRoot } : {},
+		...imageHelper ? { imageHelper } : {},
+		...snapshotImageBytes ? { snapshotImageBytes } : {},
+	};
+}
+
+/**
  * What `init` or `connect` is given, refused here when its words alone are wrong, before the state
  * folder is touched: an option it doesn't take, a word before `--`, a built-in agent there is none
  * of, and for `init`, what only a boot's `connect` takes.
@@ -478,10 +528,13 @@ function connectArguments(args: string[], mode: "connect" | "init") {
 			"attest",
 			"attest-client-id",
 			"pool-resource-id",
+			"snapshot-root",
 			"image-helper",
+			"snapshot-image-size",
 		],
 		lists: ["env", "sandbox-host", "install", "planner-install", "capability"],
 	});
+	poolImageArguments(parsed);
 	// A pool machine's connect takes no checkout: every launch clones its own repository.
 	if (parsed.positional.length) {
 		throw new UsageError(
@@ -646,6 +699,8 @@ export async function connect(
 	let agentInstall = given?.install ?? parsed.lists.get("install");
 	let plannerInstall = given?.plannerInstall ?? parsed.lists.get("planner-install");
 	let installFrom = given ? given.installFrom : installFolder(parsed.options.get("install-from"));
+	/** Where a Linux pool image keeps its snapshot tools and its image helper (`--snapshot-root` …). */
+	let image = given ? given.image : poolImageArguments(parsed);
 	// What a prepared image staged is what this chopin finds, or nothing is paired.
 	/**
 	 * What `init` staged for the settings this runs on: a prepared image's boot, or the service it
@@ -717,6 +772,7 @@ export async function connect(
 				...(capabilities.length ? { capabilities } : {}),
 				...(attest === undefined ? {} : { attest }),
 				...(preparedRecord ? { prepared: preparedRecord } : {}),
+				...(image ? { image } : {}),
 			};
 		});
 	// A pool machine connects once, as it first boots: the service it installed then runs on, and a
@@ -1013,9 +1069,9 @@ export async function connect(
 		// A pool machine pairs only with its VM's attested identity or a pool pairing key.
 		if (!stored && !attestPairing && !poolPairing) poolKey();
 		let audience = attestPairing;
-		let helperPath = parsed.options.get("image-helper") ?? process.env.CHOPIN_IMAGE_HELPER;
+		let helperPath = image?.imageHelper;
 		let snapshot = !installing && plannerCommand.length && report.engine === "mxc"
-			? hostSnapshotPaths(process.env, helperPath)
+			? hostSnapshotPaths(image)
 			: undefined;
 		let machine = stored
 			?? await pair({
@@ -1030,8 +1086,7 @@ export async function connect(
 						attestation: {
 							legacy: () => vmIdentity(audience, { clientId: attestClientId }),
 							helperPath,
-							resourceId: parsed.options.get("pool-resource-id")
-								?? process.env.CHOPIN_POOL_RESOURCE_ID,
+							resourceId: parsed.options.get("pool-resource-id"),
 						},
 					}
 					: {},
@@ -1096,8 +1151,7 @@ export async function connect(
 			? poolBaseBuilder({
 				url,
 				machine,
-				env: process.env,
-				helper: helperPath,
+				image,
 				capabilities,
 				sandbox,
 				output,
@@ -1418,6 +1472,19 @@ const HELP = [
 	"  --sandbox-host HOST           Repeatable. Allows sandboxed agents to reach",
 	"                                HOST, *.HOST, or HOST:PORT beyond the built-in",
 	"                                allowlist.",
+	"  --image-helper SOCKET         Absolute path of the Unix socket of a Linux",
+	"                                pool image's privileged helper. The VM pairs",
+	"                                through it when Chopin has snapshot images",
+	"                                on, and snapshots use it.",
+	"  --snapshot-root DIRECTORY     Absolute path of a Linux pool image's",
+	"                                root-owned snapshot disk, with its snapshot",
+	"                                engine at DIRECTORY/engine/bin/atomic.",
+	"                                Requires --image-helper. Without it, Planners",
+	"                                save no snapshots and no base is built here.",
+	"  --snapshot-image-size SIZE    Size of a repository base image built on this",
+	"                                machine, in bytes or GiB, such as 64GiB: at",
+	"                                least 1 GiB, in whole 4096-byte blocks.",
+	"                                Requires --snapshot-root.",
 	"",
 	"Options for connect only:",
 	"  --name MACHINE_NAME           Machine label used when pairing. Default: host",
@@ -1429,11 +1496,8 @@ const HELP = [
 	"                                direct Azure metadata pairing. Requires --attest.",
 	"  --pool-resource-id RESOURCE_ID",
 	"                                Full Azure VM resource ID from provisioning.",
-	"                                Required for snapshot pairing unless",
-	"                                CHOPIN_POOL_RESOURCE_ID is set.",
-	"  --image-helper PATH           Unix socket for the pool image's privileged",
-	"                                helper. Required for snapshot pairing unless",
-	"                                CHOPIN_IMAGE_HELPER is set. No default.",
+	"                                Required when the VM pairs through the image",
+	"                                helper.",
 	"  --install-service             If set, checks that the agent answers within 30",
 	"                                seconds, connects once, installs a background",
 	"                                service (systemd on Linux or Task Scheduler on",
@@ -1452,12 +1516,14 @@ const HELP = [
 	"                   (~/.local/state/chopin/connector).",
 	"  CHOPIN_POOL_KEY  One-time operator pairing key for non-Azure machines. Never",
 	"                   pass on the command line; mutually exclusive with --attest.",
-	"  CHOPIN_POOL_RESOURCE_ID  Azure VM resource ID when --pool-resource-id is omitted.",
-	"  CHOPIN_IMAGE_HELPER      Helper socket path when --image-helper is omitted.",
 	"",
 	"Examples:",
 	"  Stage a pool machine image:",
 	`    CHOPIN_URL=https://chopin.example ${SELF} init --agent atomic`,
+	"  Stage a Linux pool image whose Planners save snapshots:",
+	`    CHOPIN_URL=https://chopin.example ${SELF} init --agent atomic \\`,
+	"      --snapshot-root /var/lib/chopin-snapshots \\",
+	"      --image-helper /run/chopin-images.sock --snapshot-image-size 64GiB",
 	"",
 	"  Boot and register a prepared 8-core Azure VM:",
 	`    ${SELF} connect --attest AUDIENCE --name linux-01 --capability size:8 \\`,
@@ -1494,8 +1560,6 @@ function shownFor(command: string, title: string, blocks: Map<string, string[]>)
 	};
 	left("  --capability size:CORES");
 	left("  CHOPIN_POOL_KEY");
-	left("  CHOPIN_POOL_RESOURCE_ID");
-	left("  CHOPIN_IMAGE_HELPER");
 	return lines;
 }
 

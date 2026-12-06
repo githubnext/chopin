@@ -1,6 +1,7 @@
 import { constants, lstatSync, realpathSync, statfsSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { background, later } from "./background";
+import type { PoolImage } from "./config";
 import { readSnapshotJson, snapshotObject } from "./snapshot-json";
 
 const REPORT_BYTES = 256 * 1024;
@@ -64,25 +65,33 @@ function rootsOnly(path: string, facts: PathFacts) {
 	}
 }
 
+/** Where a pool image's snapshot engine is under its snapshot root (`chopin init --snapshot-root`). */
+export function snapshotEngine(root: string) {
+	return join(root, "engine", "bin", "atomic");
+}
+
 /**
- * The pool image's snapshot tools, used only where nobody but root could have placed them: the
- * engine, the snapshot disk and the helper's socket, each at its real path in folders only root can
- * change, and the socket closed to other users. The connector keeps its credential files in the
- * disk's `staging`, a folder only its own user may enter.
+ * The pool image's snapshot tools, as `chopin init` was given them, used only where nobody but root
+ * could have placed them: the engine, the snapshot disk and the helper's socket, each at its real
+ * path in folders only root can change, and the socket closed to other users. The connector keeps
+ * its credential files in the disk's `staging`, a folder only its own user may enter.
  */
 export function hostSnapshotPaths(
-	env: NodeJS.ProcessEnv,
-	helper = env.CHOPIN_IMAGE_HELPER,
+	image: PoolImage | undefined,
 	facts = HOST_FACTS,
 ): HostSnapshotPaths | undefined {
-	let { CHOPIN_HOST_ATOMIC: engine, CHOPIN_SNAPSHOT_ROOT: root } = env;
-	if (process.platform !== "linux" || (!engine && !root)) return undefined;
-	let message =
-		"The pool snapshot tools aren't set up. Check CHOPIN_HOST_ATOMIC, CHOPIN_SNAPSHOT_ROOT, and CHOPIN_IMAGE_HELPER in the pool image.";
-	if (!engine || !root || !helper || ![engine, root, helper].every(isAbsolute)) {
-		throw new Error(message);
+	let root = image?.snapshotRoot;
+	if (process.platform !== "linux" || !root) return undefined;
+	let helper = image?.imageHelper;
+	if (!helper || ![root, helper].every(isAbsolute)) {
+		throw new Error(
+			`This pool image's snapshot settings aren't whole. Make the image again with chopin init --snapshot-root DIRECTORY --image-helper SOCKET.`,
+		);
 	}
+	let engine = snapshotEngine(root);
 	let staging = join(root, "staging");
+	let message =
+		`The pool snapshot tools aren't usable: ${engine}, ${root} and the image helper's socket ${helper} must be root's, in folders only root can change, on ext4, XFS, Btrfs or tmpfs, and ${staging} must be this user's own folder with mode 0700.`;
 	try {
 		let binary = facts.lstat(engine);
 		let socket = facts.lstat(helper);
