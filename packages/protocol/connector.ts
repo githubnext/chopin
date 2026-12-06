@@ -142,14 +142,14 @@ export type SandboxReport =
 	| { engine: "none"; reason: string; fix?: string };
 
 /**
- * Whether `report` says the connector runs each agent apart: in a microVM, an MXC sandbox, a
- * virtual machine, or a session, of its own.
+ * Whether `report` says the connector runs each agent apart: in a microVM, an MXC sandbox, or a
+ * session, of its own. A connector that says it runs each in a virtual machine (`vm`) is shown as
+ * saying so but takes no work yet: no connector of this release runs agents that way.
  */
 export function runsAgentsApart(
 	report: SandboxReport | undefined,
-): report is Exclude<SandboxReport, { engine: "none" }> {
-	return report?.engine === "nvx" || report?.engine === "mxc" || report?.engine === "vm"
-		|| report?.engine === "windows";
+): report is Exclude<SandboxReport, { engine: "none" | "vm" }> {
+	return report?.engine === "nvx" || report?.engine === "mxc" || report?.engine === "windows";
 }
 
 /** The longest reason and fix a server keeps. */
