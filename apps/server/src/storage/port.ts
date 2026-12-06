@@ -404,9 +404,9 @@ export interface MachineStore {
 	 * true only for the call that leased it. False for anything else, and while another machine is
 	 * a live (unspent) runner of the same key: a key has one live runner at a time.
 	 *
-	 * With `within`, the lease lands within that many milliseconds or not at all: storage that can't
-	 * write it by then (no connection free, a lock held) throws `unavailable` and leaves the machine
-	 * as it was.
+	 * With `within`, its caller waits that many milliseconds at most: storage that hasn't written
+	 * the lease by then throws `WriteGivenUp`. Where the write hadn't begun, nothing was written;
+	 * otherwise it may still land until its `ended` settles.
 	 */
 	lease(
 		lease: Lease,

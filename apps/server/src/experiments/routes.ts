@@ -206,6 +206,7 @@ import {
 } from "./runner-machine";
 import type {
 	PendingEffect,
+	PersistedRunner,
 	RunnerEffect,
 	RunnerEvent,
 	RunnerFacts,
@@ -254,7 +255,12 @@ import type { Source } from "@chopin/experiment";
 import type { BuildRequest, PlanSource } from "@chopin/protocol/implementation";
 import { REPOSITORY_LOGIN } from "../machine-store/names";
 import { MachineStoreRefusal } from "../machine-store/server";
-import { PoolImageProofRequired, PoolVmMappingMissing, StorageError } from "../storage/errors";
+import {
+	PoolImageProofRequired,
+	PoolVmMappingMissing,
+	StorageError,
+	WriteGivenUp,
+} from "../storage/errors";
 import type { MachineStores } from "../machine-store/service";
 import type { RepositoryLaunch, RepositoryStores } from "../machine-store/repositories";
 import { Experiments, fail } from "./service";
@@ -964,7 +970,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * Each pool machine as a runner (`runner-machine.ts`), by machine: what it is, what of its
 	 * document holds it, and what it owes. None until storage's are read (`readPoolRunners`), once,
 	 * before anything is admitted: `runners()` throws if asked before, so nothing reads or changes a
-	 * runner before then. From then on a runner changes only through `runnerEvent`, under the line's
+	 * runner before then. From then on a runner changes only through `runnerEvent`, or as its row is
+	 * read again after a lease write admission stopped waiting for (`readAgain`), under the line's
 	 * lock (this process alone writes leases and spends). A pool machine paired since is a spare until
 	 * leased.
 	 */
@@ -1019,48 +1026,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					? await auth.storage.machines.builderLeaseState(machine.builder.id, auth.clock())
 					: undefined;
 				let left = found && "leftMs" in found ? found.leftMs : undefined;
-				if (machine.plannerTurn !== undefined) {
-					plannerTurns.set(machine.id, {
-						n: machine.plannerTurn,
-						// Storage keeps only what a Planner session's turn wrote there.
-						...(machine.plannerTurnId === undefined
-							? {}
-							: { turn: machine.plannerTurnId as PlannerTurnId }),
-						...(machine.plannerSaved === undefined ? {} : { saved: machine.plannerSaved }),
-						jobs: machine.plannerJobs ?? {},
-						...(machine.plannerUnsaved ? { unsaved: machine.plannerUnsaved } : {}),
-					});
-				}
-				let state = restore({
-					...(machine.lease
+				let state = storedRunner(
+					machine,
+					machine.builder
 						? {
-							lease: {
-								key: machine.lease.key,
-								document: machine.lease.document,
-								userId: machine.lease.userId,
-								at: machine.lease.at.getTime(),
-							},
+							id: machine.builder.id,
+							at: left === undefined
+								? machine.builder.at.getTime()
+								: asked + left - POOL_BUILDER_LIFE_MS,
+							...(left !== undefined
+								? {}
+								: { ended: found ? "built" as const : "over" as const }),
 						}
-						: {}),
-					...(machine.builder
-						? {
-							builder: {
-								id: machine.builder.id,
-								at: left === undefined
-									? machine.builder.at.getTime()
-									: asked + left - POOL_BUILDER_LIFE_MS,
-								...(left !== undefined
-									? {}
-									: { ended: found ? "built" as const : "over" as const }),
-							},
-						}
-						: {}),
-					spent: !!machine.spentAt,
-					draining: !!machine.drainingAt,
-					connected: connections.machine(machine.id).length > 0,
-					...plannerSavedOf(machine),
-					plannerKnown: machine.plannerTurn !== undefined,
-				}, auth.clock().getTime());
+						: undefined,
+				);
 				read.set(machine.id, state);
 				// A builder still building holds its base build: no other is leased for it meanwhile.
 				let building = builderOf(state);
@@ -1078,6 +1057,65 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			throw error;
 		});
 		return poolRunnersRead;
+	}
+	/** A pool machine's runner as storage holds it, as a starting server reads it back. */
+	function storedRunner(machine: StoredMachine, builder?: PersistedRunner["builder"]): RunnerState {
+		if (machine.plannerTurn !== undefined) {
+			plannerTurns.set(machine.id, {
+				n: machine.plannerTurn,
+				// Storage keeps only what a Planner session's turn wrote there.
+				...(machine.plannerTurnId === undefined
+					? {}
+					: { turn: machine.plannerTurnId as PlannerTurnId }),
+				...(machine.plannerSaved === undefined ? {} : { saved: machine.plannerSaved }),
+				jobs: machine.plannerJobs ?? {},
+				...(machine.plannerUnsaved ? { unsaved: machine.plannerUnsaved } : {}),
+			});
+		}
+		return restore({
+			...(machine.lease
+				? {
+					lease: {
+						key: machine.lease.key,
+						document: machine.lease.document,
+						userId: machine.lease.userId,
+						at: machine.lease.at.getTime(),
+					},
+				}
+				: {}),
+			...(builder ? { builder } : {}),
+			spent: !!machine.spentAt,
+			draining: !!machine.drainingAt,
+			connected: connections.machine(machine.id).length > 0,
+			...plannerSavedOf(machine),
+			plannerKnown: machine.plannerTurn !== undefined,
+		}, auth.clock().getTime());
+	}
+	/**
+	 * Pool machines whose lease write admission stopped waiting for after it began, by machine, and
+	 * whether that write has ended: it may have landed, so each takes nothing until its write has
+	 * ended and its row is read again (`readAgain`).
+	 */
+	let unread = new Map<string, { ended: boolean }>();
+	/**
+	 * Whether a pool machine may take work: true unless it waits to be read again (`unread`). Once
+	 * its write has ended, its row is read again: a runner with no lease here becomes what storage
+	 * holds. False while its write runs, or where storage can't be read now. Under the line's lock.
+	 */
+	async function readAgain(machineId: string): Promise<boolean> {
+		let waiting = unread.get(machineId);
+		if (!waiting) return true;
+		if (!waiting.ended) return false;
+		let machine = await auth.storage.machines.get(machineId).catch(error => {
+			console.error(`chopin: could not read pool machine ${machineId} again -`, error);
+			return null;
+		});
+		if (machine === null) return false;
+		if (machine && !machine.revokedAt && !runnerOf(machineId).lease) {
+			runners().set(machineId, storedRunner(machine));
+		}
+		unread.delete(machineId);
+		return true;
 	}
 	/** The pool's runners, once storage's are read; throws before, as nothing may be decided then. */
 	function runners(): Map<string, RunnerState> {
@@ -1751,8 +1789,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * A pool machine takes `item`: leased as the runner of its key first where it is a spare, in
 	 * storage, before anything is offered it; false where it can't be, and nothing is offered.
 	 * `busy` where storage didn't write the lease in time (`POOL_LEASE_WITHIN_MS`), or failed, or did
-	 * so less than that long ago (`leasesPausedUntil`): the machine is as it was, and the item may
-	 * take it on a later try.
+	 * so less than that long ago (`leasesPausedUntil`): nothing is offered, and the item may take a
+	 * machine on a later try. A write that may still land leaves the machine unread (`readAgain`).
 	 */
 	async function leaseRunner(machineId: string, item: PoolItem): Promise<boolean | "busy"> {
 		let key = runnerKey(item.documentId, item.userId);
@@ -1777,6 +1815,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}).catch((error: unknown) => {
 			threw = true;
 			leasesPausedUntil = performance.now() + POOL_LEASE_WITHIN_MS;
+			// Its write had begun: it may still land, so the machine takes nothing until it is read again.
+			if (error instanceof WriteGivenUp && error.ended) {
+				let waiting = { ended: false };
+				unread.set(machineId, waiting);
+				void error.ended.finally(() => waiting.ended = true);
+			}
 			console.error(
 				`chopin: pool machine ${machineId} wasn't leased now; its launch keeps its place in line, and no runner is leased for ${POOL_LEASE_WITHIN_MS} ms -`,
 				error,
@@ -3236,7 +3280,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * lock, each bound to it in storage before the next is admitted: a build or an investigation
 	 * moves from the line to this connection. What no longer waits is let go. One whose runner storage
 	 * didn't lease in time waits again at its place, and admission stops there, letting the line's
-	 * lock go: the machine's next poll tries again.
+	 * lock go: the machine's next poll tries again. A machine whose lease write may still land takes
+	 * nothing until it is read again (`readAgain`).
 	 */
 	async function admitPool(connection: Connection): Promise<boolean> {
 		// A machine that drains takes nothing new, but what it let go of still ends there now.
@@ -3256,6 +3301,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await connections.locked("pool", async () => {
 			await settlePool();
 			await givenBack(connection);
+			if (!await readAgain(connection.machineId)) return;
 			let busy = false;
 			let admitAll = async () => {
 				for (

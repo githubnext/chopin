@@ -17,6 +17,18 @@ export class WriterLeaseLost extends StorageError {
 	}
 }
 
+/**
+ * A write its caller stopped waiting for at its bound. Where its transaction had begun, `ended`
+ * settles once that transaction ends: until then the write may still land, so what storage holds
+ * isn't known. Without `ended`, nothing was written.
+ */
+export class WriteGivenUp extends StorageError {
+	constructor(message: string, readonly ended?: Promise<void>) {
+		super("unavailable", message);
+		this.name = "WriteGivenUp";
+	}
+}
+
 export class PoolVmMappingMissing extends StorageError {
 	constructor() {
 		super("conflict", "The Azure VM is not registered for pairing");

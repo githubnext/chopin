@@ -92,8 +92,12 @@ const EXCUSED = new Map([
 		"whether a pool machine is a spare the line may lease, which hands nothing out",
 	],
 	[
-		"experiments/routes.ts, readPoolRunners(): machine.spentAt",
-		"reads the pool's runners from storage, which hands nothing out",
+		"experiments/routes.ts, storedRunner(): machine.spentAt",
+		"reads a pool machine's runner from storage, as the pool's runners are read or one is read again, which hands nothing out",
+	],
+	[
+		"experiments/routes.ts, readAgain(): machine.revokedAt",
+		"reads a pool machine's row again after a lease write admission stopped waiting for, which hands nothing out",
 	],
 	[
 		"experiments/routes.ts, leasedRunner(): machine.revokedAt",

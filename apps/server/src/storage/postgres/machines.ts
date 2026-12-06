@@ -1,7 +1,7 @@
 import type { SQL, TransactionSQL } from "bun";
 import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
 import type { UnsavedThing } from "@chopin/protocol/reasons";
-import { conflict, PoolImageProofRequired, PoolVmMappingMissing, unavailable } from "../errors";
+import { conflict, PoolImageProofRequired, PoolVmMappingMissing, WriteGivenUp } from "../errors";
 import {
 	machineUser,
 	POOL_IMAGE_CHALLENGE_CAP,
@@ -213,15 +213,15 @@ function unique(error: unknown): boolean {
 		|| (error as { code?: unknown } | undefined)?.code === "23505";
 }
 
-/** A write given up before its transaction began, which rolls back once it does. */
+/** A transaction whose write was given up before it began: it rolls back as it starts. */
 class GivenUp extends Error {}
 
 /**
- * Run a transaction that lands within `within` milliseconds or not at all. Its callback calls
- * `begin` first: while the bound hasn't passed, that returns the milliseconds left, for its
- * `lock_timeout`; past it, it throws and the transaction rolls back. Once begun, the transaction is
- * waited for to its end, which its `lock_timeout` keeps near the bound. One still waiting for a
- * connection as the bound passes is given up: its caller hears `unavailable`, and it writes nothing.
+ * Run a write its caller waits for `within` milliseconds at most. Its transaction calls `begin`
+ * first: before the bound that returns the milliseconds left, for its statement and lock timeouts;
+ * once the bound has passed, or the caller stopped waiting, it throws and the transaction rolls
+ * back. At the bound the caller hears `WriteGivenUp`: with nothing written where the transaction
+ * hadn't begun, else with `ended`, as it may still land until it ends.
  */
 function landsWithin<T>(
 	action: string,
@@ -230,19 +230,35 @@ function landsWithin<T>(
 ): Promise<T> {
 	let deadline = performance.now() + within;
 	let state: "waiting" | "begun" | "given-up" = "waiting";
-	let begin = () => {
-		if (state === "given-up") throw new GivenUp();
-		state = "begun";
-		// Never 0, which PostgreSQL takes as no limit.
-		return Math.max(1, Math.ceil(deadline - performance.now()));
-	};
+	let message = `cannot ${action} within ${within} ms`;
 	return new Promise<T>((resolve, reject) => {
+		let begin = () => {
+			let left = Math.ceil(deadline - performance.now());
+			if (state === "waiting" && left <= 0) {
+				// Past the bound before the timer has run: given up now, before anything is written.
+				state = "given-up";
+				reject(new WriteGivenUp(`${message}, so nothing was written`));
+			}
+			if (state === "given-up") throw new GivenUp();
+			state = "begun";
+			return left;
+		};
+		let written = write(begin);
 		let timer = setTimeout(() => {
-			if (state !== "waiting") return;
-			state = "given-up";
-			reject(unavailable(`cannot ${action} within ${within} ms, so nothing was written`));
+			if (state === "waiting") {
+				state = "given-up";
+				reject(new WriteGivenUp(`${message}, so nothing was written`));
+			} else if (state === "begun") {
+				state = "given-up";
+				reject(
+					new WriteGivenUp(
+						`${message}; it may still be written until its transaction ends`,
+						written.then(() => {}, () => {}),
+					),
+				);
+			}
 		}, within);
-		write(begin).then(
+		written.then(
 			value => {
 				clearTimeout(timer);
 				resolve(value);
@@ -728,8 +744,11 @@ export class PostgresMachineStore implements MachineStore {
 			let write = (begin?: () => number) =>
 				this.sql.begin(async transaction => {
 					if (begin) {
-						// Every lock it waits for, the writer's included, is waited for only as long as is left.
-						await transaction`SELECT set_config('lock_timeout', ${`${begin()}ms`}, true)`;
+						// No statement of it, nor any lock it waits for, the writer's included, runs past the bound.
+						let left = `${begin()}ms`;
+						await transaction`
+							SELECT set_config('statement_timeout', ${left}, true), set_config('lock_timeout', ${left}, true)
+						`;
 					}
 					await this.fence(transaction, lease);
 					let updated = await transaction<{ id: string }[]>`

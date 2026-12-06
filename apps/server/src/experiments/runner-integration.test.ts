@@ -9,7 +9,7 @@ import {
 } from "@chopin/protocol/connector";
 import { maskedTokens } from "@chopin/protocol/secret-text";
 import { GitHubTokenError } from "../github/client";
-import { unavailable } from "../storage/errors";
+import { unavailable, WriteGivenUp } from "../storage/errors";
 import { NOTICES } from "@chopin/protocol/reasons";
 import { wakePlanner } from "../chat/wake";
 import { rawLink } from "../testing/agent-link";
@@ -624,6 +624,46 @@ describe("a runner decides on what is so now, and every request of it is its own
 			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
 				env.channel.id,
 			]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("M8. a lease that lands after admission stopped waiting is read back before its machine takes anything, and the machine runs the Planner as storage says", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await env.connectPool("pool-1");
+			let leaseIn = env.storage.machines.lease.bind(env.storage.machines);
+			let land!: () => void;
+			let landing = new Promise<void>(resolve => land = resolve);
+			let ended: Promise<void> | undefined;
+			let tries = 0;
+			env.storage.machines.lease = async (lease, id, runner, now, within) => {
+				tries++;
+				if (ended) return leaseIn(lease, id, runner, now, within);
+				// Its transaction had begun: it lands only after admission stopped waiting for it.
+				ended = landing.then(async () => {
+					await leaseIn(lease, id, runner, now);
+				});
+				throw new WriteGivenUp(
+					`cannot lease pool machine within ${within} ms; it may still be written until its transaction ends`,
+					ended,
+				);
+			};
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			expect(await m1.poll([])).toEqual({ waiting: true });
+			expect(tries).toBe(1);
+			await Bun.sleep(POOL_LEASE_WITHIN_MS);
+			// Its write may still land: the machine takes nothing, and nothing is leased again.
+			expect(await m1.poll([])).toEqual({ waiting: true });
+			expect(tries).toBe(1);
+			land();
+			await ended;
+			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
+				env.channel.id,
+			]);
+			expect(tries).toBe(1);
+			expect(env.runtime.runnerState(m1.id).lease?.document).toBe(env.channel.id);
 		} finally {
 			await env.cleanup();
 		}
