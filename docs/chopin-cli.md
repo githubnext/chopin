@@ -268,7 +268,16 @@ These environment variables configure the `chopin` CLI:
 - **`CHOPIN_HOST_ATOMIC`:** Absolute path to the pool image's pinned host snapshot executable. No default.
 - **`CHOPIN_SNAPSHOT_ROOT`:** Absolute path to the pool image's snapshot data disk. Its `images`, `base`, `staging`, `slots`, and `exports` directories hold image data, cache, temporary files, mount points, and guest shares. The host snapshot executable downloads a base into `images` only when that folder and every folder above it are owned by root or the pool user and no other user can rename entries in them. Give `images` mode `0755` or `0700`. No default.
 
-When your Linux pool image sets the last two variables, the connector runs the host executable for Planners that receive a signed snapshot grant. Neither setting turns on snapshots at the server. The connector refuses to start when another user could have placed or changed these tools. The executable must be a root-owned file that only root can change. The helper socket must be owned by root and closed to users outside its group. The snapshot disk, and every folder above it, the executable, and the helper socket, must be owned by root and writable by no group or other user. The connector writes credential files in `staging`, which must belong to the connector's user with mode `0700`. Use real paths, not links, on local ext4, XFS, Btrfs, or tmpfs filesystems, where owners and modes say who can change a file; the connector refuses these tools on any other filesystem, such as NFS, SMB, FUSE, or overlayfs. See [Planner snapshot store](self-hosting.md#planner-snapshot-store-snapshot_store_url).
+When your Linux pool image sets `CHOPIN_HOST_ATOMIC` and `CHOPIN_SNAPSHOT_ROOT`, the connector runs the host snapshot executable for Planners that receive a signed snapshot grant. Neither setting turns on snapshots at the server. See [Planner snapshot store](self-hosting.md#planner-snapshot-store-snapshot_store_url).
+
+The connector doesn't start when another user could have placed or changed these tools. Set up the pool image so that:
+
+- The executable is a regular file that root owns and can run, and only root can write.
+- The helper socket is owned by root, and only root and the socket's group can open it.
+- The snapshot disk, every folder above it, and every folder above the executable and the helper socket are owned by root, and no group or other user can write them.
+- `staging` on the snapshot disk belongs to the connector's user and has mode `0700`. The connector writes credential files there.
+- Each path is a real path, not a link.
+- Each path is on a local ext4, XFS, Btrfs, or tmpfs filesystem. The connector refuses NFS, SMB, FUSE, and overlayfs, where owners and modes don't say who can change a file.
 
 Key files in `CHOPIN_HOME` include `machine.json` (`0600` machine token), `config.json` (`0600` saved connect and prepared settings), `chopin.log`, `*.lock`, `mxc/` (pinned MXC, Linux tools, and launch folders), `guests/` (`0700` per-launch clones, tokens, and state, swept at exit and startup), `git/`, and `agent-store/`.
 
