@@ -786,6 +786,13 @@ function imageChallengeTimeLeft(expiresAt: number) {
 
 type ImageRetryEndpoint = "pair-challenges" | "pairings" | "register-key";
 
+/** The refusals Chopin answers a pairing with before it pairs anything: any other `503` may follow one. */
+const BEFORE_PAIRING = new Set([
+	"attestation-clock",
+	"attestation-busy",
+	"attestation-not-registered",
+]);
+
 function retryImageReply(endpoint: ImageRetryEndpoint, status: number, error: unknown) {
 	if (endpoint === "pairings") {
 		return status === 429 || status === 502 || status === 503 || status === 504;
@@ -825,11 +832,12 @@ async function retryImagePost(
 				throw new PoolImageReplacement("pairing-conflict");
 			}
 			if (!retryImageReply(endpoint, response.status, response.value?.error)) return response;
-			// A gateway's error or timeout, not Chopin's own refusal, can follow a pairing Chopin made.
+			// A gateway's error or timeout, or any 503 but Chopin's refusals before pairing, can follow a
+			// pairing Chopin made.
 			if (
 				endpoint === "pairings"
 				&& (response.status === 502 || response.status === 504
-					|| response.status === 503 && typeof response.value?.error !== "string")
+					|| response.status === 503 && !BEFORE_PAIRING.has(String(response.value?.error)))
 			) lostAnswer = true;
 			failure = undefined;
 			retryAfter = imageRetryAfter(response.retryAfter);

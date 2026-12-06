@@ -682,7 +682,7 @@ test.skipIf(process.platform !== "linux")(
 test.skipIf(process.platform !== "linux")(
 	"a pairing conflict after a gateway's error stops the boot for replacement without a second proof",
 	async () => {
-		for (let status of [502, 503, 504]) {
+		for (let [status, said] of [[502, ""], [503, ""], [504, ""], [503, "unavailable"]] as const) {
 			let attempts = 0;
 			let image = await poolImage({
 				connectTimeoutMs: 14_000,
@@ -690,12 +690,15 @@ test.skipIf(process.platform !== "linux")(
 					if (++attempts > 1) {
 						return Response.json({ error: "attestation-in-use" }, { status: 409 });
 					}
-					// A gateway answers in its own words, not Chopin's JSON.
-					return new Response("upstream timed out", { status, headers: { "Retry-After": "1" } });
+					// A gateway's own words, or a 503 that isn't one of Chopin's refusals before pairing.
+					let headers = { "Retry-After": "1" };
+					return said
+						? Response.json({ error: said }, { status, headers })
+						: new Response("upstream timed out", { status, headers });
 				},
 			});
 			let result = await image.connect();
-			expect(result.code, `${status}: ${result.stderr}`).toBe(3);
+			expect(result.code, `${status} ${said}: ${result.stderr}`).toBe(3);
 			expect(result.stderr).toContain(
 				"Chopin refused to pair this VM again, and the connector did not receive a machine token",
 			);
@@ -705,7 +708,7 @@ test.skipIf(process.platform !== "linux")(
 			expect(image.helperRequests.map(request => request.op)).toEqual(["identity-token"]);
 		}
 	},
-	45_000,
+	60_000,
 );
 
 test.skipIf(process.platform !== "linux")(
