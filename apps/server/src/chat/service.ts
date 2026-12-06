@@ -5932,11 +5932,18 @@ async function run(
 				let ending = !isolated && chat.retained?.session === opened?.session
 					? chat.retained?.release()
 					: opened?.session.destroy();
-				// A session the turn gave up on may not answer its end either: it is ended without waiting.
+				// A session the turn gave up on may not answer its end either: it is ended without waiting,
+				// and said in the log once its end has waited `END_WARN_MS`, so none runs on unseen.
 				if (giveUp.done) {
+					let unended = setTimeout(() =>
+						console.warn(
+							`[chat] a session of document ${room} that stopped answering hasn't ended after `
+								+ `${END_WARN_MS / 1000} s`,
+						), END_WARN_MS);
+					unended.unref?.();
 					void ending?.catch(err =>
 						console.error("[chat] could not end a session that stopped answering:", err)
-					);
+					).finally(() => clearTimeout(unended));
 				} else await ending;
 			}
 		} catch (err) {
@@ -6495,6 +6502,8 @@ async function startNext(
 
 /** How long a stopped turn's session has to wind down before the turn ends without it. */
 const STOP_GRACE_MS = 2_000;
+/** How long the end of a session a stopped turn gave up on may take before the log says so. */
+const END_WARN_MS = 30_000;
 
 /** A turn's stop, and whether the turn gave up waiting on its session after it. */
 type GiveUp = { signal: AbortSignal; done: boolean };
