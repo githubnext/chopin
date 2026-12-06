@@ -91,12 +91,13 @@ export type Relaunch = (signal: AbortSignal) => Promise<GuestLaunches & { close(
 export class GuestStepUnconfirmed extends Error {
 	override name = "GuestStepUnconfirmed";
 	/** What failed the step first, when anything did: the cleanup's own failure is the `cause`. */
-	failure?: unknown;
-	constructor(readonly launch: string, options?: { cause?: unknown }) {
+	readonly failure: unknown;
+	constructor(readonly launch: string, options: { cause: unknown; failure: unknown }) {
 		super(
 			`The guest's launcher couldn't confirm step ${launch} was killed and forgotten. Stop the guest machine before anything else runs in it.`,
-			options,
+			{ cause: options.cause },
 		);
+		this.failure = options.failure;
 	}
 }
 
@@ -111,12 +112,14 @@ const FORGET_AGAIN_MS = 100;
 /**
  * Kills `launch` when `kill` says so, then forgets it, which removes its credential files: on
  * `launcher`, then, when that connection fails for anything but the launcher's own answer, on a fresh
- * one from `relaunch`. Throws `GuestStepUnconfirmed` when neither confirms both.
+ * one from `relaunch`. Throws `GuestStepUnconfirmed`, carrying `failure`, what failed the step
+ * first, when neither confirms both.
  */
 async function endLaunch(
 	launcher: GuestLaunches,
 	launch: string,
 	kill: boolean,
+	failure: unknown,
 	relaunch?: Relaunch,
 ) {
 	let end = async (guest: GuestLaunches) => {
@@ -127,15 +130,17 @@ async function endLaunch(
 			});
 		}
 		// The launcher answers a kill before the step has ended, and refuses to forget a step that
-		// still runs: the forget is asked again until it ends, for at most STOP_MS.
+		// still runs: the forget is asked again until it ends. None is asked once STOP_MS has passed;
+		// the last one asked waits for its answer as long as any request to the launcher does.
 		let deadline = performance.now() + STOP_MS;
 		for (;;) {
 			try {
 				await guest.forget(launch);
 				return;
 			} catch (error) {
-				if (!refused(error, "running") || performance.now() >= deadline) throw error;
+				if (!refused(error, "running")) throw error;
 				await delay(FORGET_AGAIN_MS, new AbortController().signal);
+				if (performance.now() >= deadline) throw error;
 			}
 		}
 	};
@@ -145,7 +150,7 @@ async function endLaunch(
 	} catch (error) {
 		// The launcher answered, refusing: another connection would hear the same answer.
 		if (!relaunch || (error instanceof GuestChannelError && error.code === "refused")) {
-			throw new GuestStepUnconfirmed(launch, { cause: error });
+			throw new GuestStepUnconfirmed(launch, { cause: error, failure });
 		}
 	}
 	let fresh: (GuestLaunches & { close(): void }) | undefined;
@@ -153,7 +158,7 @@ async function endLaunch(
 		fresh = await relaunch(AbortSignal.timeout(STOP_MS));
 		await end(fresh);
 	} catch (error) {
-		throw new GuestStepUnconfirmed(launch, { cause: error });
+		throw new GuestStepUnconfirmed(launch, { cause: error, failure });
 	} finally {
 		fresh?.close();
 	}
@@ -190,7 +195,6 @@ export async function runInGuest(
 	let attached = false;
 	let ended = false;
 	let killed = false;
-	let failed = false;
 	let failure: unknown;
 	try {
 		signal.throwIfAborted();
@@ -218,7 +222,6 @@ export async function runInGuest(
 			truncated,
 		};
 	} catch (error) {
-		failed = true;
 		failure = error;
 		// A step whose output is followed is killed on its own connection first, so its end can be
 		// awaited; when that kill fails, endLaunch below kills it, on a fresh connection if need be.
@@ -232,12 +235,7 @@ export async function runInGuest(
 		// Forgotten whatever happened, which removes its credential files and keeps a start never asked
 		// for from beginning later; killed first unless it ended or was never asked to start. A cleanup
 		// that can't be confirmed carries what failed the step first.
-		try {
-			await endLaunch(launcher, launch, asked && !ended && !killed, relaunch);
-		} catch (error) {
-			if (error instanceof GuestStepUnconfirmed && failed) error.failure = failure;
-			throw error;
-		}
+		await endLaunch(launcher, launch, asked && !ended && !killed, failure, relaunch);
 	}
 }
 

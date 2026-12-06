@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, jest, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
 	chmodSync,
@@ -1149,6 +1149,44 @@ test("a killed step the launcher still reports running is forgotten once it has 
 		`own forget ${id("setup")}`,
 	]);
 	expect(forgets).toBeGreaterThan(1);
+});
+
+test("no forget is asked again once the stop allowance has passed, even when the launcher's refusal came just before it", async () => {
+	jest.useFakeTimers();
+	try {
+		let began = performance.now();
+		let asked: number[] = [];
+		let own = stand([], "own", {
+			start: async () => {
+				throw lostStart();
+			},
+			async forget(launch) {
+				asked.push(performance.now() - began);
+				// The launcher answers that the step still runs 50 ms before the allowance ends.
+				jest.advanceTimersByTime(9_950);
+				throw new GuestChannelError("refused", `Launch ${launch} still runs.`, "running");
+			},
+		});
+		let call = runInGuest(
+			own,
+			id("setup"),
+			{ argv: ["true"], env: {}, cwd: "/" },
+			new AbortController().signal,
+		)
+			.catch((caught: unknown) => caught);
+		// Lets each wait between forgets pass: 10 s in all, besides the launcher's own answers.
+		for (let turn = 0; turn < 100; turn++) {
+			for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+			jest.advanceTimersByTime(100);
+		}
+		let error = await call;
+		expect(asked).toEqual([0]);
+		expect(error).toBeInstanceOf(GuestStepUnconfirmed);
+		expect(String((error as GuestStepUnconfirmed).cause)).toContain("still runs");
+		expect(String((error as GuestStepUnconfirmed).failure)).toContain("didn't answer start");
+	} finally {
+		jest.useRealTimers();
+	}
 });
 
 test("a step whose launcher connection broke is killed and forgotten over a fresh connection, and the step's own failure is what the call says", async () => {
