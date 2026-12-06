@@ -9572,7 +9572,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (found.grant.run) await target(found.connection, found.grant.run.documentId);
 		if (!connections.get(found.connection.id)) fail("connection-unavailable");
 		await auth.machines.seen(machine);
-		connections.touch(found.connection);
+		// One that ended or ran out of life while its machine was saved as seen is refused.
+		if (!connections.touch(found.connection)) fail("connection-unavailable");
 		return { ...found, machine, wakes };
 	}
 	/**

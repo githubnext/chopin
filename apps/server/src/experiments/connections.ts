@@ -546,12 +546,17 @@ export class Connections {
 		let value = this.#connections.get(id);
 		return value && this.#live(value) ? value : undefined;
 	}
-	touch(connection: Connection) {
-		connection.expiresAt = this.now() + CONNECTION_MS;
-		// One that ended, or whose life ran out, while it was heard stays so.
-		if (this.#connections.get(connection.id) === connection && this.#live(connection)) {
-			this.#heard.set(connection.id, this.elapsed());
+	/**
+	 * Hears from `connection`, which lives `CONNECTION_MS` on, and answers whether it did: one that
+	 * ended, or whose life ran out, while it was heard stays so.
+	 */
+	touch(connection: Connection): boolean {
+		if (this.#connections.get(connection.id) !== connection || !this.#live(connection)) {
+			return false;
 		}
+		connection.expiresAt = this.now() + CONNECTION_MS;
+		this.#heard.set(connection.id, this.elapsed());
+		return true;
 	}
 	/** How long a connection has left to live unless it is heard from: none once it has ended. */
 	#left(connection: Connection) {

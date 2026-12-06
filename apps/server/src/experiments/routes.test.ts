@@ -6094,6 +6094,31 @@ test("a machine asks with its own token for a new one, which alone works from it
 	expect((await ask(token)).status).toBe(200);
 });
 
+test("a connector request whose connection ends while its machine is saved as seen is refused, and the connection stays ended", async () => {
+	let { request, pairPool, auth, runtime } = await setup();
+	let pool = await pairPool();
+	let ping = async () => {
+		let answer = await request(
+			"/connector/mcp",
+			{ jsonrpc: "2.0", id: 1, method: "ping" },
+			undefined,
+			pool.token,
+		);
+		return answer.status === 200 ? "ok" : (await answer.json()).error;
+	};
+	expect(await ping()).toBe("ok");
+	let seen = auth.machines.seen.bind(auth.machines);
+	auth.machines.seen = async machine => {
+		// The connection ends, as another request revokes it, while the machine is saved.
+		runtime.connections.revoke(pool.connection.id);
+		return await seen(machine);
+	};
+	expect(await ping()).toBe("connection-unavailable");
+	auth.machines.seen = seen;
+	expect(runtime.connections.get(pool.connection.id)).toBeUndefined();
+	expect(await ping()).toBe("connection-unavailable");
+});
+
 test("a connection a machine's replaced token opened ends, here and where another process replaced it", async () => {
 	for (let elsewhere of [false, true]) {
 		let { alice, request, pairPool, openPool, clock, storage, config } = await setup(undefined, {
