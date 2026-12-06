@@ -69,61 +69,76 @@ function git(cwd: string, global: string, env: Record<string, string>, ...args: 
 	});
 }
 
-test("a launch's token is asked for with what it is for, and gh and git read it, renewed, from the launch's own files", async () => {
-	let first = `ghs_${"A".repeat(36)}`;
-	let second = `ghs_${"B".repeat(36)}`;
-	let server = chopin([issued(first, Date.now() + 1000), issued(second)]);
-	let folder = await mkdtemp(join(tmpdir(), "chopin-github-token-"));
-	try {
-		let github = await githubToken({
-			url: server.url,
-			machine: MACHINE,
-			repository: "org/repo",
-			purpose: "run",
-			run: "run-1",
-			document: "doc-1",
-			folder,
-			// Due at once: the first token is replaced as soon as it is written.
-			renewBeforeMs: 60_000,
-		});
-		expect(server.asked[0]).toEqual({
-			repository: "org/repo",
-			purpose: "run",
-			run: "run-1",
-			document: "doc-1",
-		});
-		expect(github.identity).toEqual(BOT);
-		expect(github.starter).toEqual(STARTER);
-		for (let i = 0; i < 100 && server.asked.length < 2; i++) await Bun.sleep(10);
-		for (let i = 0; i < 100 && !(await readFile(github.file, "utf8")).includes(second); i++) {
-			await Bun.sleep(10);
-		}
-		expect(await readFile(github.file, "utf8")).toBe(`${second}\n`);
-		expect((await Bun.file(github.file).stat()).mode & 0o777).toBe(0o600);
-		let env = githubEnvironment(github, "org/repo");
-		// gh itself, as an agent runs it, finds the renewed token in the launch's configuration.
-		if (Bun.which("gh")) {
-			let gh = spawnSync("gh", ["auth", "token", "--hostname", "github.com"], {
-				encoding: "utf8",
-				env: { PATH: process.env.PATH, HOME: folder, ...env },
+/**
+ * Waits for `done` until `ms` have passed, however slowly a starved runner gives this process the
+ * CPU: a count of short sleeps would run out sooner there than the time it was meant to give.
+ */
+async function until(done: () => boolean | Promise<boolean>, ms = 10_000) {
+	for (let deadline = Date.now() + ms; !await done() && Date.now() < deadline;) await Bun.sleep(10);
+}
+
+// gh and git each start as a process of their own, and a CI shard runs four test files at once on
+// four CPUs, so starting them can take seconds there: more than bun's 5-second default leaves.
+test(
+	"a launch's token is asked for with what it is for, and gh and git read it, renewed, from the launch's own files",
+	async () => {
+		let first = `ghs_${"A".repeat(36)}`;
+		let second = `ghs_${"B".repeat(36)}`;
+		let server = chopin([issued(first, Date.now() + 1000), issued(second)]);
+		let folder = await mkdtemp(join(tmpdir(), "chopin-github-token-"));
+		try {
+			let github = await githubToken({
+				url: server.url,
+				machine: MACHINE,
+				repository: "org/repo",
+				purpose: "run",
+				run: "run-1",
+				document: "doc-1",
+				folder,
+				// Due at once: the first token is replaced as soon as it is written.
+				renewBeforeMs: 60_000,
 			});
-			expect(gh.stdout.trim()).toBe(second);
+			expect(server.asked[0]).toEqual({
+				repository: "org/repo",
+				purpose: "run",
+				run: "run-1",
+				document: "doc-1",
+			});
+			expect(github.identity).toEqual(BOT);
+			expect(github.starter).toEqual(STARTER);
+			await until(() => server.asked.length >= 2);
+			await until(async () => (await readFile(github.file, "utf8")).includes(second));
+			expect(await readFile(github.file, "utf8")).toBe(`${second}\n`);
+			expect((await Bun.file(github.file).stat()).mode & 0o777).toBe(0o600);
+			let env = githubEnvironment(github, "org/repo");
+			// gh itself, as an agent runs it, finds the renewed token in the launch's configuration.
+			if (Bun.which("gh")) {
+				let gh = spawnSync("gh", ["auth", "token", "--hostname", "github.com"], {
+					encoding: "utf8",
+					env: { PATH: process.env.PATH, HOME: folder, ...env },
+					timeout: 20_000,
+				});
+				expect({ status: gh.status, error: gh.error?.message, stderr: gh.stderr })
+					.toMatchObject({ status: 0 });
+				expect(gh.stdout.trim()).toBe(second);
+			}
+			// git is shown it for github.com, whatever helper the person's configuration names.
+			let global = join(folder, "gitconfig");
+			await writeFile(global, `[credential]\n\thelper = "!echo password=theirs; :"\n`);
+			let filled = git(folder, global, env, "credential", "fill");
+			expect(filled.stdout).toContain(`password=${second}\n`);
+			expect(filled.stdout).not.toContain("theirs");
+			expect(github.secrets()).toEqual([first, second]);
+			await github.stop();
+			expect(existsSync(github.file)).toBe(false);
+			expect(existsSync(github.config)).toBe(false);
+		} finally {
+			server.stop();
+			await rm(folder, { recursive: true, force: true });
 		}
-		// git is shown it for github.com, whatever helper the person's configuration names.
-		let global = join(folder, "gitconfig");
-		await writeFile(global, `[credential]\n\thelper = "!echo password=theirs; :"\n`);
-		let filled = git(folder, global, env, "credential", "fill");
-		expect(filled.stdout).toContain(`password=${second}\n`);
-		expect(filled.stdout).not.toContain("theirs");
-		expect(github.secrets()).toEqual([first, second]);
-		await github.stop();
-		expect(existsSync(github.file)).toBe(false);
-		expect(existsSync(github.config)).toBe(false);
-	} finally {
-		server.stop();
-		await rm(folder, { recursive: true, force: true });
-	}
-});
+	},
+	30_000,
+);
 
 test("every refusal stops the launch before anything starts, naming the repository and never the machine's own login", async () => {
 	for (
