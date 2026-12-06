@@ -201,27 +201,39 @@ describe("a launch's installation token", () => {
 		}
 	});
 
-	it("for git and mcp launches is minted once however many ask, reused until five minutes before it expires", async () => {
+	it("for mcp launches is minted once however many ask, reused until five minutes before it expires", async () => {
 		let given = github();
 		let signs = signer(given);
-		let asked = { contents: "write", metadata: "read" } as const;
+		let asked = { pull_requests: "write", metadata: "read" } as const;
 		let tokens = await Promise.all([
-			signs.mint({ kind: "git", repository: SCORE }, asked),
-			signs.mint({ kind: "git", repository: SCORE }, { metadata: "read", contents: "write" }),
+			signs.mint({ kind: "mcp", repository: SCORE }, asked),
+			signs.mint({ kind: "mcp", repository: SCORE }, { metadata: "read", pull_requests: "write" }),
 		]);
 		expect(tokens.map(token => token.token)).toEqual(["ghs_1", "ghs_1"]);
 		// Other permissions are another token.
-		expect((await signs.mint({ kind: "mcp", repository: SCORE }, { pull_requests: "write" })).token)
+		expect((await signs.mint({ kind: "mcp", repository: SCORE }, { pull_requests: "read" })).token)
 			.toBe("ghs_2");
 		given.clock.now += 54 * 60_000;
-		expect((await signs.mint({ kind: "git", repository: SCORE }, asked)).token).toBe("ghs_1");
+		expect((await signs.mint({ kind: "mcp", repository: SCORE }, asked)).token).toBe("ghs_1");
 		given.clock.now += 2 * 60_000;
-		expect((await signs.mint({ kind: "git", repository: SCORE }, asked)).token).toBe("ghs_3");
+		expect((await signs.mint({ kind: "mcp", repository: SCORE }, asked)).token).toBe("ghs_3");
 		// GitHub's number for the repository was asked once.
 		expect(given.calls.filter(call => call.startsWith("number"))).toHaveLength(1);
 	});
 
-	it("for git and mcp launches is minted anew once GitHub stopped accepting the one shared, for that repository only", async () => {
+	it("for a git launch is minted anew each time: the git proxy keeps its own, and asks again once GitHub stops taking one", async () => {
+		let given = github();
+		let signs = signer(given);
+		let asked = { contents: "read", metadata: "read" } as const;
+		let tokens = await Promise.all([
+			signs.mint({ kind: "git", repository: SCORE }, asked),
+			signs.mint({ kind: "git", repository: SCORE }, asked),
+		]);
+		expect(new Set(tokens.map(token => token.token)).size).toBe(2);
+		expect((await signs.mint({ kind: "git", repository: SCORE }, asked)).token).toBe("ghs_3");
+	});
+
+	it("for mcp launches is minted anew once GitHub stopped accepting the one shared, for that repository only", async () => {
 		let given = github();
 		let signs = signer(given);
 		let asked = { pull_requests: "write" } as const;

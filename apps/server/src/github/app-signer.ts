@@ -7,8 +7,8 @@
  * Whoever asks must have decided, at that call, that the launch is live, and done any check of the
  * person it acts for (such as whether they may push): the git proxy's and the hosted tools' check of
  * a presented launch token, or a paired machine's checks of its run or Planner. The signer checks
- * neither, and a token it shares between git or mcp launches is keyed by repository and permissions
- * alone, never by person.
+ * neither, and a token it shares between mcp launches is keyed by repository and permissions alone,
+ * never by person.
  */
 
 import type { AppInstallation, AppPermissions, GitHubApp, InstallationToken } from "./app";
@@ -103,9 +103,10 @@ export class AppSigner {
 	/** GitHub's number for each repository node ID, which never changes once found. */
 	readonly #numbers = new Map<string, Promise<number>>();
 	/**
-	 * Tokens Chopin keeps on its own side (git and mcp launches), by repository and permissions,
-	 * asked once however many ask at once. A token a machine is handed is never shared: its launch's
-	 * end revokes it.
+	 * Tokens the hosted tools keep on Chopin's side (mcp launches), by repository and permissions,
+	 * asked once however many ask at once. A git launch's token is never shared: the git proxy keeps
+	 * its own for each person and revokes one whose launch ended, and a token GitHub stopped taking is
+	 * asked for anew. Nor is one a machine is handed: its launch's end revokes it.
 	 */
 	readonly #held = new Map<string, { until: number; token: Promise<InstallationToken> }>();
 
@@ -151,7 +152,7 @@ export class AppSigner {
 				`A ${kind} launch's token for ${full} can't hold ${canonical(permissions)}.`,
 			);
 		}
-		if (kind === "machine") return this.#mint(repository, permissions);
+		if (kind !== "mcp") return this.#mint(repository, permissions);
 		let key = `${repository.id}\n${canonical(permissions)}`;
 		let now = this.#clock();
 		for (let [held, entry] of this.#held) {
