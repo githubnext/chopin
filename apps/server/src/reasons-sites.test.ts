@@ -84,6 +84,13 @@ const name = (node: unknown) =>
 		? (node as Node).name as string
 		: undefined;
 
+/** The notices whose one value is the list of files a session dropped (`droppedFiles`). */
+const DROPPED_FILES_NOTICES = new Set([
+	"idle-reclaimed-unsaved",
+	"idle-released-unsaved",
+	"closed-unsaved",
+]);
+
 /**
  * Each table entry's own words, as written: whole where it takes no value, else each part around
  * the values it takes, whatever their length, and the wording of a row whose values are optional
@@ -109,11 +116,14 @@ function ownWords() {
 					return "undefined";
 				}
 			})();
+			// A notice whose value is the list of files a session dropped, not words, is read with
+			// none.
+			let valued = table === "NOTICES" && DROPPED_FILES_NOTICES.has(code)
+				? ""
+				: text(row("\u0000", "\u0000", "\u0000"));
 			return [
 				// A value no row knows reads as `undefined`, which is no word of its own.
-				...text(row("\u0000", "\u0000", "\u0000")).replaceAll("undefined", "\u0000").split(
-					"\u0000",
-				),
+				...valued.replaceAll("undefined", "\u0000").split("\u0000"),
 				...bare.includes("undefined") ? [] : [bare],
 			].map(part => part.trim()).filter(part => /[A-Za-z]/.test(part))
 				.map(part => ({ table, code, part }));
