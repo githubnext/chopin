@@ -182,16 +182,18 @@ fi && docker run --detach --name chopin --restart unless-stopped \
 
 The stop gives the old container up to 60 seconds to finish its work. If stopping or removing it fails, the new container doesn't start: fix what the error says, then run the commands again. For an upgrade with no gap between the two containers, see [Zero-downtime deploys](zero-downtime-deploys.md).
 
-To confirm that the new container serves, run this, which waits up to a minute for it to start:
+To confirm that the new container serves, run this, which waits up to two minutes for it to start:
 
 ```bash
+ready=
 for attempt in $(seq 30); do
-  curl -fsS http://127.0.0.1:8787/api/health/ready && break
+  if curl -fsS --max-time 2 http://127.0.0.1:8787/api/health/ready; then ready=yes; break; fi
   sleep 2
 done
+[ -n "$ready" ] || { echo "Chopin isn't ready: read docker logs chopin" >&2; false; }
 ```
 
-It prints `ready` once Chopin takes requests.
+It prints `ready` once Chopin takes requests. If Chopin doesn't start in time, it says so and fails; read the container's log with `docker logs chopin`.
 
 Configure your reverse proxy (Caddy/Nginx) to terminate TLS at `APP_ORIGIN` (root `/`), forward `Host`, `Origin`, `Authorization`, `Sec-WebSocket-Protocol`, and `Sec-WebSocket-Extensions`, proxy WebSockets on `/ws`, `/ws/sidebar`, and `/api/v1/agent`, and preserve Chopin's `x-chopin-refusal: 1` header.
 
