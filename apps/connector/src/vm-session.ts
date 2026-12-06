@@ -554,11 +554,13 @@ async function startMachine(
 	}
 	let launcher: GuestLauncher | undefined;
 	let agent: GuestAgent | undefined;
+	let boot: string | undefined;
 	try {
 		launcher = new GuestLauncher(
 			await helperStream(helper, { op: "vsock", imageId, port: LAUNCHER_PORT }, signal),
 		);
-		await launcher.hello();
+		// Which boot of the guest answered: any later connection must reach this one.
+		({ boot } = await launcher.hello());
 		agent = await GuestAgent.open(
 			await helperStream(helper, { op: "vsock", imageId, port: GUEST_AGENT_PORT }, signal),
 		);
@@ -583,6 +585,8 @@ async function startMachine(
 	cleanups.hold(imageId, launchId);
 	let stopping: Promise<void> | undefined;
 	let stopped = false;
+	/** Its stop began: from then on, nothing new reaches the machine. */
+	let ended = false;
 	return {
 		slot,
 		proxy,
@@ -590,22 +594,45 @@ async function startMachine(
 		launcher,
 		agent,
 		credentialFile: (launch, name) => `${credentialFolder(launch)}/${name}`,
+		// Only while this session lasts, and only to this boot of its guest: the helper finds a guest
+		// by its image, which a later launch on the same disk shares.
 		connectLauncher: async connectSignal => {
+			let gone = () =>
+				new VmRefused(
+					"vm-stopped",
+					"This guest machine's session has ended, so nothing reaches it.",
+				);
+			if (ended) throw gone();
 			let another = new GuestLauncher(
 				await helperStream(helper, { op: "vsock", imageId, port: LAUNCHER_PORT }, connectSignal),
 			);
+			// A caller that gives up before the launcher answers gets no connection.
+			let abandon = () => another.close();
+			connectSignal.addEventListener("abort", abandon, { once: true });
 			try {
-				await another.hello();
+				connectSignal.throwIfAborted();
+				let answered = await another.hello();
+				connectSignal.throwIfAborted();
+				if (ended) throw gone();
+				if (answered.boot !== boot) {
+					throw new VmRefused(
+						"other-boot",
+						"The guest launcher that answered isn't this machine's, so it isn't used.",
+					);
+				}
+				return another;
 			} catch (error) {
 				another.close();
-				throw error;
+				throw connectSignal.aborted ? connectSignal.reason : error;
+			} finally {
+				connectSignal.removeEventListener("abort", abandon);
 			}
-			return another;
 		},
 		tools: GUEST_TOOLS,
 		// One stop at a time; once it confirmed the machine down, stopping again does nothing, and a
 		// stop that failed may be tried again.
 		stop: stopSignal => {
+			ended = true;
 			if (stopped) return Promise.resolve();
 			return stopping ??= (async () => {
 				try {

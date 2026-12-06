@@ -710,3 +710,151 @@ describe.skipIf(process.platform === "win32")("a stream through the helper", () 
 		expect(await ask(long)).toBe("malformed");
 	});
 });
+
+/**
+ * A helper that runs one launch of image `one-image` at a time, as the real one does, and finds its
+ * guest by the image alone: its launcher answers hello with the launch it runs as its boot. `route`
+ * swaps the guest behind the image, and `holdHello` keeps the next hello's answer until released.
+ */
+async function routedHelper() {
+	let root = mkdtempSync(join(tmpdir(), "chopin-vm-routed-"));
+	let path = join(root, "helper.sock");
+	let sockets = new Set<Socket>();
+	let running: string | undefined;
+	let launcherDials = 0;
+	let held: ((answer: () => void) => void) | undefined;
+	let server = createServer(socket => {
+		sockets.add(socket);
+		// An answer to a connector that already hung up goes nowhere.
+		socket.on("error", () => {});
+		let first = true;
+		let next: ((line: string) => void) | undefined;
+		let pending = "";
+		let send = (answer: unknown, end = false) => {
+			if (socket.destroyed) return;
+			if (end) socket.end(`${JSON.stringify(answer)}\n`);
+			else socket.write(`${JSON.stringify(answer)}\n`);
+		};
+		socket.on("data", chunk => {
+			pending += chunk.toString("latin1");
+			let lines = pending.split("\n");
+			pending = lines.pop()!;
+			for (let line of lines) {
+				if (!first) {
+					next?.(line);
+					continue;
+				}
+				first = false;
+				let request = JSON.parse(line);
+				if (request.op === "start-vm") {
+					running = request.launchId;
+					send({ ok: true, op: "start-vm", slot: 0, proxy: "http://172.29.0.1:3128" }, true);
+				} else if (request.op === "stop-vm") {
+					if (request.launchId === running) running = undefined;
+					send({ ok: true, op: "stop-vm" }, true);
+				} else if (request.op !== "vsock" || !running) {
+					send({ ok: false, op: request.op, code: "not-running" }, true);
+				} else {
+					let boot = running;
+					send({ ok: true, op: "vsock" });
+					if (request.port === 1002) {
+						launcherDials++;
+						next = text => {
+							let hello = JSON.parse(text);
+							let answer = () =>
+								send({ id: hello.id, ok: true, version: hello.version, boot, reseeds: true });
+							let hold = held;
+							held = undefined;
+							if (hold) hold(answer);
+							else answer();
+						};
+					} else {
+						next = text => {
+							let command = JSON.parse(text.replace(/^\xff/, ""));
+							if (command.execute === "guest-sync-delimited") {
+								socket.write(`\xff{"return": ${command.arguments.id}}\n`, "latin1");
+							} else socket.end();
+						};
+					}
+				}
+			}
+		});
+	});
+	await new Promise<void>(resolve => server.listen(path, resolve));
+	cleanups.push(
+		() => {
+			for (let socket of sockets) socket.destroy();
+			return new Promise<void>(resolve => server.close(() => resolve()));
+		},
+		() => rmSync(root, { recursive: true, force: true }),
+	);
+	let machines = await openGuestMachines({
+		folder: join(root, "launches"),
+		helper: path,
+		cpus: 2,
+		memoryMiB: 2048,
+	});
+	return {
+		start: (launchId: string) =>
+			machines.startVm(
+				path,
+				{ imageId: "one-image", cpus: 2, memoryMiB: 2048, tap: true, launchId },
+				new AbortController().signal,
+			),
+		dials: () => launcherDials,
+		route(launchId: string) {
+			running = launchId;
+		},
+		holdHello: () => {
+			let answer = Promise.withResolvers<() => void>();
+			held = answer.resolve;
+			return answer.promise;
+		},
+	};
+}
+
+describe.skipIf(!linux)("a launch's own connection to its guest's launcher", () => {
+	test("a stopped session reaches no launcher, the next launch's on its disk included", async () => {
+		let routed = await routedHelper();
+		let old = await routed.start("old");
+		await old.stop(AbortSignal.abort());
+		let replacement = await routed.start("replacement");
+		let dials = routed.dials();
+		let error = await old.connectLauncher(new AbortController().signal).catch(e => e);
+		expect((error as VmRefused).code).toBe("vm-stopped");
+		expect(routed.dials()).toBe(dials);
+		await replacement.stop(AbortSignal.abort());
+	});
+
+	test("a launcher that answers for another boot of the disk is closed, never handed out", async () => {
+		let routed = await routedHelper();
+		let session = await routed.start("first");
+		routed.route("second");
+		let error = await session.connectLauncher(new AbortController().signal).catch(e => e);
+		expect((error as VmRefused).code).toBe("other-boot");
+		routed.route("first");
+		let own = await session.connectLauncher(new AbortController().signal);
+		own.close();
+		await session.stop(AbortSignal.abort());
+	});
+
+	test("a caller that gives up, or a stop that begins, before the launcher answers gets no connection", async () => {
+		let routed = await routedHelper();
+		let session = await routed.start("held");
+		let answer = routed.holdHello();
+		let controller = new AbortController();
+		let given = session.connectLauncher(controller.signal).catch(e => e);
+		// The helper relayed, the launcher heard hello; the caller gives up before its answer.
+		let reply = await answer;
+		controller.abort(new Error("Cancelled."));
+		reply();
+		expect(((await given) as Error).message).toBe("Cancelled.");
+		// The session's stop begins while the launcher hasn't answered yet.
+		answer = routed.holdHello();
+		let racing = session.connectLauncher(new AbortController().signal).catch(e => e);
+		let release = await answer;
+		await session.stop(AbortSignal.abort());
+		release();
+		expect(((await racing) as VmRefused).code).toBe("vm-stopped");
+	});
+});
