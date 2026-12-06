@@ -56,6 +56,8 @@ export type SocketData = Identity & {
 	closed?: boolean;
 	/** The browser asked for Chat's history in pages (`chatPages=1`): it is greeted with the newest. */
 	chatPages?: true;
+	/** When this socket's page last said its document was in view with focus (`session:focus`). */
+	focusedAt?: number;
 };
 
 export type Socket = ServerWebSocket<SocketData>;

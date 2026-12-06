@@ -41,7 +41,7 @@ export type Request<T> = T & { rid: string };
  * invite frames that disagree with the connection that carried them.
  */
 export declare namespace Session {
-	export type Incoming = Request<Ping>;
+	export type Incoming = Request<Ping> | Focus;
 
 	export type Outgoing =
 		| Hello
@@ -334,6 +334,13 @@ export declare namespace Session {
 
 	/** Liveness, and the smallest thing that proves request correlation works. */
 	export type Ping = KIND<"session:ping">;
+
+	/**
+	 * The document is in view with focus: the page is visible and its window has focus. Sent when it
+	 * gains focus and every minute while it keeps it, never while hidden. It keeps a runner the
+	 * document already has from going to sleep; it never starts one.
+	 */
+	export type Focus = KIND<"session:focus">;
 }
 
 /**

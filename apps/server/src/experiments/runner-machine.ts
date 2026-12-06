@@ -188,6 +188,11 @@ export type RunnerEvent =
 	 * `PLANNER_IDLE_MS` (`plannersIdle`).
 	 */
 	| { type: "unused" }
+	/**
+	 * Someone has its document in view with focus now (`plannerFocused`): an open runner's release
+	 * time starts again from now, as activity does. It leases, wakes and reopens nothing.
+	 */
+	| { type: "focused" }
 	/** Its caller carried out what it owed first of that kind, ok or not: one not ok is still owed. */
 	| { type: "effect-done"; effect: PendingEffect["type"]; ok: boolean }
 	/** Its Planner left it another way (moved, or yielded): whoever moved it ends its copy here. */
@@ -1018,6 +1023,11 @@ export function step(
 		}
 		case "unused":
 			if (state.vm === "open") state.unused = true;
+			break;
+		case "focused":
+			if (state.vm !== "open" || state.gone) break;
+			delete state.unused;
+			if (state.quietSince !== undefined) state.quietSince = Math.max(state.quietSince, now);
 			break;
 		case "planner-left":
 			if (state.planner === "none" || stopping()) break;

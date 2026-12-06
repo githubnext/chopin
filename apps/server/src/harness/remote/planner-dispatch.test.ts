@@ -213,7 +213,7 @@ async function dispatchServer(
 				...stores ? { repositoryStores: stores } : {},
 				...snapshotStore ? { snapshotStore } : {},
 				attachments: () => server.attachments,
-				documentOpen: id => open.has(id),
+				documentFocused: id => open.has(id),
 				plannerStatus: id => announced.push(id),
 				plannerNotice: (id, text) => notices.push([id, text]),
 				// No builds run anywhere; only the Planner poll is exercised, and a build a test puts in

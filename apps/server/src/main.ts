@@ -271,6 +271,7 @@ import type { DocumentSummaryInput } from "./jobs/document-summary";
 import type { JobDefinition } from "./jobs/registry";
 import type { InvestigationPlacement } from "./plan/room";
 import { type LeaseCause, mayLease } from "./experiments/lease-cause";
+import { focusTaken, inView, TypingWakes, typingWakes } from "./experiments/view-activity";
 import type {
 	ChannelRecord,
 	JsonValue,
@@ -2083,6 +2084,15 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 		case "session:ping":
 			return tell(ws, { kind: "session:ping", ts: 0, rid: frame.rid });
 
+		case "session:focus": {
+			// In view with focus: a runner the document has stays awake. Taken once a while per socket.
+			let now = Date.now();
+			let taken = focusTaken(ws.data.focusedAt, now);
+			ws.data.focusedAt = now;
+			if (taken) await experiments?.plannerFocused(room.id);
+			return;
+		}
+
 		case "plan:open": {
 			// Answered with the document once it is restored, ahead of its Chat, which is still read.
 			let answered: Promise<void> | undefined;
@@ -2202,6 +2212,7 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 				seq: frame.seq,
 				at: frame.at,
 			});
+			if (frame.active) await typingWake(room, ws);
 			return;
 		}
 
@@ -2658,8 +2669,31 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 	}
 }
 
+/** When each document's Planner was last asked to wake for someone typing (`typingWake`). */
+let typingWakesTaken = new TypingWakes();
+
+/**
+ * Someone typed in `room`'s composer: where they may write and its Planner isn't attached, its wake
+ * starts now (`composer-typing`), before they send, at most once per `TYPING_WAKE_MS` per document.
+ */
+async function typingWake(room: Rooms.Room, ws: Socket): Promise<void> {
+	if (!experiments || !plannerAttachments) return;
+	let wakes = typingWakes(
+		{ canEdit: ws.data.canEdit, archived: !!ws.data.channelArchivedAt },
+		{
+			attached: plannerAttachments.attached(room.id),
+			reconnecting: plannerAttachments.reconnecting(room.id),
+		},
+	);
+	if (!wakes || !typingWakesTaken.take(room.id, Date.now())) return;
+	await experiments.plannerAsked(room.id, "composer-typing", ws.data.principalId).catch(err =>
+		console.error("chopin: could not wake a Planner for someone typing -", err)
+	);
+}
+
 const VIEWER_ALLOWED = new Set([
 	"session:ping",
+	"session:focus",
 	"chat:react",
 	"plan:open",
 	"plan:close",
@@ -4476,7 +4510,11 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 	...(config.auth.app ? { app: new GitHubAppClient(config.auth.app) } : {}),
 	planners: machinePlanners,
 	attachments: () => plannerAttachments,
-	documentOpen: id => Rooms.all().some(room => room.id === id || room.parentChannelId === id),
+	documentFocused: id =>
+		Rooms.all().some(room =>
+			(room.id === id || room.parentChannelId === id)
+			&& Array.from(room.members.values()).some(member => inView(member.data.focusedAt, Date.now()))
+		),
 	plannerStatus: announcePlanner,
 	runnerChanged: announceRunner,
 	operatorNotice: (id, notice) => announceBuildNotice(id, notice),

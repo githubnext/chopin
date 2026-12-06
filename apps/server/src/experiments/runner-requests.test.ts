@@ -61,6 +61,62 @@ test(
 	30_000,
 );
 
+test("keeping a document in view with focus leases no machine", async () => {
+	let env = await poolServer();
+	try {
+		let spare = await env.connectPool("pool-1", LINUX);
+		for (let report = 0; report < 4; report++) await env.runtime.plannerFocused(env.channel.id);
+		expect(await env.runtime.plannerStarting(env.channel.id)).toBeUndefined();
+		await env.runtime.sweep();
+		expect(await spare.poll([])).toEqual({ waiting: true });
+		expect(env.runtime.runnerState(spare.id).lease).toBeUndefined();
+	} finally {
+		await env.cleanup();
+	}
+});
+
+test(
+	"a document kept in view with focus keeps its runner awake past its release time, which sleeps once focus stops",
+	async () => {
+		let env = await poolServer({ poolRunnerReleaseMs: RELEASE_MS });
+		try {
+			let doc = env.channel.id;
+			let active = await env.connectPool("pool-1", LINUX);
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+			expect((await active.poll([])).planners).toHaveLength(1);
+			let link = await active.backend(AGENT_FEATURES.portableIdle);
+			await link.next("attached");
+			await active.poll([doc]);
+			let minute = async (focused: boolean) => {
+				env.advance(60_000);
+				if (focused) await env.runtime.plannerFocused(doc);
+				await env.runtime.sweep();
+				await env.req("GET", "/api/pool/demand", { login: "member" });
+				await active.poll([doc]).catch(() => {});
+			};
+			for (let at = 0; at < 2 * RELEASE_MS; at += 60_000) await minute(true);
+			expect(env.runtime.runnerState(active.id).vm).toBe("open");
+			for (let at = 0; at <= RELEASE_MS; at += 60_000) await minute(false);
+			expect(env.runtime.runnerState(active.id).closeWhy).toBe("idle");
+		} finally {
+			await env.cleanup();
+		}
+	},
+	30_000,
+);
+
+test("typing in a sleeping document's composer starts its Planner's wake", async () => {
+	let env = await poolServer();
+	try {
+		let spare = await env.connectPool("pool-1", LINUX);
+		await env.runtime.plannerAsked(env.channel.id, "composer-typing", "U_member");
+		expect((await spare.poll([])).planners).toHaveLength(1);
+		expect(env.runtime.runnerState(spare.id).lease?.document).toBe(env.channel.id);
+	} finally {
+		await env.cleanup();
+	}
+});
+
 test("Build leases only one runner", async () => {
 	let env = await poolServer();
 	try {
@@ -164,6 +220,8 @@ const causes: Array<[LeaseCause, boolean]> = [
 	["build", true],
 	["investigation-run", true],
 	["investigation-from-turn", true],
+	["composer-typing", true],
+	["focused-view", false],
 	["system", false],
 	["background", false],
 ];

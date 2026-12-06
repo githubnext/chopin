@@ -204,6 +204,52 @@ describe("a pool runner", () => {
 		expect(live(state)).toBe(true);
 	});
 
+	test("kept in view with focus, a quiet runner's release time starts again at each report, and it sleeps one release time after the last", () => {
+		let events: Array<[number, RunnerEvent]> = [
+			[0, { ...LEASE, kind: "planner" }],
+			[0, { type: "planner-attached", saved: true }],
+			[1, { type: "tick" }],
+		];
+		// Focus reported each minute keeps it open well past its release time.
+		for (let at = 60_000; at <= 2 * POOL_RUNNER_RELEASE_MS; at += 60_000) {
+			events.push([at, { type: "focused" }], [at, { type: "tick" }]);
+		}
+		let last = 2 * POOL_RUNNER_RELEASE_MS;
+		let kept = run(events);
+		expect(kept.state.vm).toBe("open");
+		expect(kept.effects).not.toContain("released");
+		expect(run([...events, [last + POOL_RUNNER_RELEASE_MS - 1, { type: "tick" }]]).state.vm).toBe(
+			"open",
+		);
+		expect(run([...events, [last + POOL_RUNNER_RELEASE_MS, { type: "tick" }]]).state).toMatchObject(
+			{
+				vm: "closing",
+				closeWhy: "idle",
+			},
+		);
+		// A focus report also takes back an unused mark not yet acted on.
+		let unused = run([...events.slice(0, 3), [2, { type: "unused" }], [3, { type: "focused" }], [
+			4,
+			{ type: "tick" },
+		]]);
+		expect(unused.state.vm).toBe("open");
+	});
+
+	test("a focus report leases, reopens and wakes nothing: a spare and a closing runner stay as they are", () => {
+		let spare = spareRunner(true);
+		expect(step(spare, { type: "focused" }, 5)).toEqual({ state: spare, effects: [] });
+		let released = run([
+			[0, { ...LEASE, kind: "planner" }],
+			[0, { type: "planner-attached", saved: true }],
+			[1, { type: "tick" }],
+			[POOL_RUNNER_RELEASE_MS + 1, { type: "tick" }],
+		]);
+		expect(released.state.vm).toBe("closing");
+		let focused = step(released.state, { type: "focused" }, POOL_RUNNER_RELEASE_MS + 2);
+		expect(focused.state.vm).toBe("closing");
+		expect(focused.effects).toEqual([]);
+	});
+
 	test("is released after half an hour with nothing of its document to do: its Planner's copy ends first, and only then is it spent", () => {
 		expect(POOL_RUNNER_RELEASE_MS).toBe(30 * 60_000);
 		let events: Array<[number, RunnerEvent]> = [
