@@ -5,6 +5,7 @@ import { readOwn, writeOwn } from "./ai-agent";
 import { FAST_FORWARD_FOLDER } from "./launch-spec";
 import { askImageHelper, imageTooLarge, plainCode } from "./pool-image-helper";
 import {
+	coreDumpsOff,
 	engineReadsKeyFiles,
 	HOST_FACTS,
 	type HostSnapshotPaths,
@@ -199,6 +200,13 @@ export class PlannerImage {
 		use: (keys: string[]) => Promise<T>,
 	): Promise<T> {
 		if (!grant.encryption) return await use([]);
+		// A core dump a collector keeps could hold a key, whatever this process's limit says.
+		if (!coreDumpsOff(this.facts)) {
+			throw new PlannerSnapshotBlocked(
+				"snapshot-refused",
+				"This pool machine could keep a core dump that holds Chopin's encryption keys: its kernel sends core dumps to a program, such as apport or systemd-coredump, or its connector's core file limit isn't 0. It can't restore or save this Planner's files. Set kernel.core_pattern to a file in the pool image, and run the connector as its service.",
+			);
+		}
 		// With swap on, a key in a file in memory or in a process could be written to a disk.
 		if (!swapOff(this.facts)) {
 			throw new PlannerSnapshotBlocked(

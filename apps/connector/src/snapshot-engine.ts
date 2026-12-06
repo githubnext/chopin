@@ -46,6 +46,10 @@ export type PathFacts = {
 	statfs(path: string): { type: number };
 	/** The machine's swap areas, as `/proc/swaps` lists them under its heading. */
 	swaps(): string;
+	/** Where the kernel sends a core dump (`/proc/sys/kernel/core_pattern`). */
+	corePattern(): string;
+	/** This process's resource limits, as `/proc/self/limits` lists them. */
+	limits(): string;
 	/** The connector's own user. */
 	uid: number;
 };
@@ -55,6 +59,8 @@ export const HOST_FACTS: PathFacts = {
 	realpath: path => realpathSync(path),
 	statfs: path => statfsSync(path),
 	swaps: () => readFileSync("/proc/swaps", "utf8"),
+	corePattern: () => readFileSync("/proc/sys/kernel/core_pattern", "utf8"),
+	limits: () => readFileSync("/proc/self/limits", "utf8"),
 	get uid() {
 		return process.getuid!();
 	},
@@ -120,8 +126,9 @@ export function swapOff(facts = HOST_FACTS) {
  * Whether this machine passes the preflight for Chopin's keys now, as each request says it
  * (`CONNECTOR_SNAPSHOT_KEYS_HEADER`): read anew each time from swap and the key folder, and from the
  * engine's own help, once that ran to its end (`engineReadsKeyFiles`, asked in the background where
- * it wasn't yet). A preflight at that moment, not a promise for later: the pool image keeps swap off
- * and core dumps off for the connector's service (`LimitCORE=0`), and each command checks again.
+ * it wasn't yet), and from where core dumps go. A preflight at that moment, not a promise for later:
+ * the pool image keeps swap off and core dumps in a file its service's `LimitCORE=0` stops, and each
+ * command checks again.
  */
 export function keysInMemory(paths: HostSnapshotPaths | undefined, facts = HOST_FACTS) {
 	if (!paths?.keys) return false;
@@ -131,8 +138,24 @@ export function keysInMemory(paths: HostSnapshotPaths | undefined, facts = HOST_
 			engineReadsKeyFiles(paths.engine),
 		);
 	}
-	return keyFileAnswers.get(paths.engine) === true && swapOff(facts)
+	return keyFileAnswers.get(paths.engine) === true && swapOff(facts) && coreDumpsOff(facts)
 		&& privateMemoryFolder(paths.keys, facts);
+}
+
+/**
+ * Whether no core dump of this process, or of what it starts, can be kept: its core file limit is 0
+ * (as the service unit's `LimitCORE=0` sets it), and the kernel writes core dumps to a file, which
+ * that limit stops, not to a program, which the kernel hands them to whatever the limit (core(5)).
+ * Not where either can't be read.
+ */
+export function coreDumpsOff(facts = HOST_FACTS) {
+	try {
+		if (facts.corePattern().trimStart().startsWith("|")) return false;
+		let line = facts.limits().split("\n").find(found => found.startsWith("Max core file size"));
+		return line?.slice("Max core file size".length).trim().split(/\s+/)[0] === "0";
+	} catch {
+		return false;
+	}
 }
 
 /**
