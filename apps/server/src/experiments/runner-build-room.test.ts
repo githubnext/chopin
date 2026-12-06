@@ -246,6 +246,24 @@ describe("a document's Planner and its builds share its pool runner", () => {
 		}
 	});
 
+	it("only a machine's newest connection speaks for it in storage: an older one still polling with what it held changes nothing", async () => {
+		let env = await poolServer();
+		try {
+			let { vm } = await plannerAfterTurn(env, false, true, SHARED);
+			let older = await vm.reconnect();
+			vm.setResources(ONE_AT_A_TIME);
+			await vm.reconnect();
+			expect((await env.storage.machines.get(vm.id))?.resourceReport).toEqual(ONE_AT_A_TIME);
+			// The process that holds the older connection still polls on it, saying what it held.
+			vm.setResources(SHARED);
+			await vm.pollWork(80, older);
+			expect((await env.storage.machines.get(vm.id))?.resourceReport).toEqual(ONE_AT_A_TIME);
+			expect(env.runtime.connections.newest(vm.id)?.about?.resources).toEqual(ONE_AT_A_TIME);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("build slots still bound runs on a pool runner", async () => {
 		let env = await poolServer();
 		try {

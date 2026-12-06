@@ -4953,17 +4953,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (machine.vmProblem) {
 			await auth.storage.machines.vmProblem(machine.id, undefined, machine.tokenHash);
 		}
-		// A connection says what its machine has and applies; one from before machine resources
-		// says nothing. Kept with the machine's admission, in the order its reports come.
-		await connections.admitting(machine.id, async () => {
-			let saved = resourcesSaved.has(machine.id)
-				? resourcesSaved.get(machine.id)
-				: machine.resourceReport;
-			if (!sameResources(about.resources, saved)) {
-				await auth.storage.machines.reportResources(machine.id, about.resources, machine.tokenHash);
-			}
-			resourcesSaved.set(machine.id, about.resources);
-		});
 		// Kept with the machine, so a launch it could take is told so while it is away.
 		if ((about.capabilities ?? []).join(",") !== (machine.capabilities ?? []).join(",")) {
 			await auth.storage.machines.reportCapabilities(
@@ -4992,6 +4981,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (machine.drainingAt && !connections.drained(machine.id)) connections.drain(machine.id, true);
 		if (machineUser(machine) === undefined) poolPaired = true;
 		let { connection, token } = await connections.admitting(machine.id, async () => {
+			// A connection says what its machine has and applies; one from before machine resources
+			// says nothing. Kept as it opens, with the machine's admission, so no report of its last
+			// connection comes between: from now on this one's reports are the machine's.
+			let saved = resourcesSaved.has(machine.id)
+				? resourcesSaved.get(machine.id)
+				: machine.resourceReport;
+			if (!sameResources(about.resources, saved)) {
+				await auth.storage.machines.reportResources(machine.id, about.resources, machine.tokenHash);
+			}
+			resourcesSaved.set(machine.id, about.resources);
 			let opened = connections.open(
 				{
 					id: machine.id,
@@ -9448,8 +9447,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let waiting = resourcesWaiting.get(connection) ?? 0;
 		if (
 			!waiting && sameResources(report, connection.about?.resources)
-			&& resourcesSaved.has(connection.machineId)
-			&& sameResources(report, resourcesSaved.get(connection.machineId))
+			&& (connections.newest(connection.machineId)?.id !== connection.id
+				|| resourcesSaved.has(connection.machineId)
+					&& sameResources(report, resourcesSaved.get(connection.machineId)))
 		) return;
 		resourcesWaiting.set(connection, waiting + 1);
 		try {
@@ -9459,9 +9459,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					connection.about = { ...connection.about, resources: report };
 					connections.resized(connection.id);
 				}
+				// Only its machine's newest connection speaks for it in storage: an older one still
+				// polling says what it held.
 				if (
-					resourcesSaved.has(connection.machineId)
-					&& sameResources(report, resourcesSaved.get(connection.machineId))
+					connections.newest(connection.machineId)?.id !== connection.id
+					|| resourcesSaved.has(connection.machineId)
+						&& sameResources(report, resourcesSaved.get(connection.machineId))
 				) return;
 				try {
 					await auth.storage.machines.reportResources(
