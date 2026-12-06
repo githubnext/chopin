@@ -166,6 +166,8 @@ async function setup(
 		pullRequestApi?: PullRequestApi;
 		/** Where the server's attached Planners are held; none unless said. */
 		attachments?: () => PlannerAttachments | undefined;
+		/** The most live pool connections this server takes at once (POOL_CONNECTIONS_MAX). */
+		poolConnectionsMax?: number;
 	} = {},
 ) {
 	let storage = shared?.storage ?? new MemoryStorage();
@@ -4434,6 +4436,23 @@ test("a pool machine past its own connections is told when to connect again, nev
 	expect(refused.status).toBe(429);
 	expect(Number(refused.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
 	expect(await refused.json()).toMatchObject({ error: "connection-limit" });
+});
+
+test("a pool machine that finds the server's pool full is told to connect again in 30 s", async () => {
+	let context = await setup(undefined, { poolConnectionsMax: 2 });
+	for (let label of ["pool-linux-1", "pool-linux-2"]) {
+		let { token } = await context.auth.machines.pairPool(label);
+		expect((await context.openPool(token)).status, label).toBe(200);
+	}
+	let { token } = await context.auth.machines.pairPool("pool-linux-3");
+	let refused = await context.openPool(token);
+	expect(refused.status).toBe(503);
+	expect(refused.headers.get("retry-after")).toBe("30");
+	expect(await refused.json()).toEqual({
+		error: "pool-connections-full",
+		message:
+			"This server already has its most live pool connections (POOL_CONNECTIONS_MAX, 2). Connect again after the time in Retry-After.",
+	});
 });
 
 test("only an operator mints a pool scaler token, which reads demand and drains, undrains and retires pool machines until revoked", async () => {
