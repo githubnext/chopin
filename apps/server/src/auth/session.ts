@@ -472,6 +472,8 @@ export class Sessions {
 	readonly #unopenedByUser = new Map<string, Set<string>>();
 	readonly #reopenedAt = new Map<string, number>();
 	#sweptOpenAt = -Infinity;
+	/** `sweep`'s try at opening them again, while it runs. */
+	#sweepOpening: Promise<void> | undefined;
 	readonly #reopening = new Map<string, Promise<number>>();
 	readonly #sessions = new Map<string, MemorySession>();
 	readonly #restores = new Map<string, Promise<MemorySession | undefined>>();
@@ -952,9 +954,6 @@ export class Sessions {
 				);
 			}
 		});
-		for (let stored of sealed) {
-			if (!unavailable.has(stored.id)) this.#unopened(stored.userId, stored.id, false);
-		}
 		// When GitHub last refused each person whose logins were opened, read again in one read after
 		// every open, right before any is held: a refusal recorded meanwhile, even one a newer sign-in
 		// has lifted since, keeps out the logins it covers. Where it can't be read, none is held.
@@ -966,6 +965,15 @@ export class Sessions {
 			console.warn(
 				"[sessions] could not read when GitHub last refused the people whose sign-ins were being restored -",
 				error instanceof Error ? error.message : String(error),
+			);
+		}
+		// One Key Vault couldn't open stays to be tried again, and so does one tried again now that
+		// couldn't be held because that read failed.
+		for (let stored of sealed) {
+			this.#unopened(
+				stored.userId,
+				stored.id,
+				unavailable.has(stored.id) || (!cutoffs && !!only?.has(stored.id)),
 			);
 		}
 		let restored: string[] = [];
@@ -1322,13 +1330,23 @@ export class Sessions {
 	): Promise<void> {
 		if (this.#options.writer?.() === false) return;
 		let now = this.#clock().getTime();
-		// Logins Key Vault couldn't open as this writer started are opened once it can: until then
-		// their rests aren't known here, and nothing ends them.
-		if (this.#unopenedByUser.size && now - this.#sweptOpenAt >= REOPEN_EVERY_MS) {
+		// Logins Key Vault couldn't open as this writer started are tried again, one try at a time,
+		// while this sweep goes on: until one opens, its rests aren't known here, and nothing ends it.
+		if (
+			this.#unopenedByUser.size && !this.#sweepOpening
+			&& now - this.#sweptOpenAt >= REOPEN_EVERY_MS
+		) {
 			this.#sweptOpenAt = now;
-			await this.restoreSealed(
-				new Set([...this.#unopenedByUser.values()].flatMap(ids => [...ids])),
-			);
+			let ids = new Set([...this.#unopenedByUser.values()].flatMap(waiting => [...waiting]));
+			let opening = this.restoreSealed(ids).then(() => {}, error => {
+				console.warn(
+					"[sessions] could not open again the sign-ins Key Vault couldn't open -",
+					error instanceof Error ? error.message : String(error),
+				);
+			}).finally(() => {
+				if (this.#sweepOpening === opening) this.#sweepOpening = undefined;
+			});
+			this.#sweepOpening = opening;
 		}
 		let seen = new Set<string>();
 		for (let [id, rests] of this.#rests) {
