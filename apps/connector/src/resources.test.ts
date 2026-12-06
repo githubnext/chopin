@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import {
 	type Admission,
+	ADMIT_POLL_MS,
 	cgroupCap,
 	type CgroupFiles,
 	keepLimits,
@@ -886,6 +887,44 @@ describe("each launch's own share of the pool, on Linux", () => {
 		expect(pool.headers()).not.toHaveProperty(CONNECTOR_SHARED_BUDGET_HEADER);
 		build.ended();
 		expect(pool.headers()[CONNECTOR_SHARED_BUDGET_HEADER]).toBe("1");
+	});
+
+	test("a restarted chopin says each launch has its own share only once the launches an earlier one left without one have gone, and Chopin hears it then", () => {
+		jest.useFakeTimers();
+		let left = { ...tree, [`${DIR}/agents/launches/cgroup.procs`]: "5150\n" };
+		let { fs, files } = cgroupTree(left);
+		let changes = 0;
+		let cap = cgroupCap({
+			service: true,
+			files: fs,
+			root: ROOT,
+			delegated: () => true,
+			sharesChanged: () => changes++,
+		});
+		try {
+			if ("reason" in cap) throw new Error(cap.reason);
+			let pool = resourcePool({ host: { processors: 8, memoryMib: 32_768, multiVcpu: true }, cap });
+			expect(cap.shared!()).toBe(false);
+			expect(cap.unshared!()).toBe(
+				"a launch an earlier chopin started still runs without a share of its own",
+			);
+			expect(pool.headers()).not.toHaveProperty(CONNECTOR_SHARED_BUDGET_HEADER);
+			// Its own launches have their shares meanwhile.
+			expect(cap.share!("build")!.procs).toMatch(/\/agents\/build-[0-9a-f]{12}\/cgroup.procs$/);
+			jest.advanceTimersByTime(ADMIT_POLL_MS);
+			expect(changes).toBe(0);
+			expect(cap.shared!()).toBe(false);
+			// The earlier chopin's launch ends.
+			files.set(`${DIR}/agents/launches/cgroup.procs`, "");
+			jest.advanceTimersByTime(ADMIT_POLL_MS);
+			expect(changes).toBe(1);
+			expect(cap.shared!()).toBe(true);
+			expect(cap.unshared!()).toBeUndefined();
+			expect(pool.headers()[CONNECTOR_SHARED_BUDGET_HEADER]).toBe("1");
+		} finally {
+			if (!("reason" in cap)) cap.close?.();
+			jest.useRealTimers();
+		}
 	});
 
 	test("a pool whose agents' cgroup can't hand its controllers on holds every launch together as before, and says none has its own", () => {
