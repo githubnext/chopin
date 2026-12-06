@@ -12,6 +12,7 @@ import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } f
 import { readFileSync } from "node:fs";
 
 import { KeyVaultKey, keyVaultKeyId, managedIdentityToken } from "../azure/key-vault";
+import type { KeyVaultKeyId } from "../azure/key-vault";
 
 import type { Lease, SnapshotKeyPurpose, StoredSnapshotKey } from "../storage/model";
 import type { MachineStore } from "../storage/port";
@@ -185,7 +186,7 @@ export function snapshotKeyWrapper(
 		let clientId = env.AZURE_CLIENT_ID?.trim();
 		return keyVaultWrapper(
 			new KeyVaultKey(
-				keyVaultKeyId(vault, "SNAPSHOT_KEY_VAULT_KEY"),
+				snapshotKeyVaultKey(vault),
 				managedIdentityToken({ ...(clientId ? { clientId } : {}), env }),
 			),
 		);
@@ -195,10 +196,38 @@ export function snapshotKeyWrapper(
 			"SNAPSHOT_ENCRYPTION=on needs the key that wraps documents' snapshot keys: set SNAPSHOT_KEY_VAULT_KEY to a Key Vault RSA key, or SNAPSHOT_KEY_FILE to a file holding a 32-byte secret",
 		);
 	}
-	return localWrapper(
-		readSnapshotSecret(file, "SNAPSHOT_KEY_FILE"),
-		previous ? [readSnapshotSecret(previous, "SNAPSHOT_PREVIOUS_KEY_FILE")] : [],
-	);
+	let secret = readSnapshotSecret(file, "SNAPSHOT_KEY_FILE");
+	let replaced = previous ? readSnapshotSecret(previous, "SNAPSHOT_PREVIOUS_KEY_FILE") : undefined;
+	// Both naming one secret is a rotation that overwrote the secret it rotates away from: no key
+	// wrapped under that one would open again.
+	if (replaced && Buffer.from(replaced).equals(Buffer.from(secret))) {
+		throw new Error(
+			`SNAPSHOT_PREVIOUS_KEY_FILE holds the same secret as SNAPSHOT_KEY_FILE, so nothing rotates. Set it to the file of the secret you rotate away from: move that secret aside before you make a new one (mv ${file} ${file}.previous), then set SNAPSHOT_PREVIOUS_KEY_FILE=${file}.previous`,
+		);
+	}
+	return localWrapper(secret, replaced ? [replaced] : []);
+}
+
+/**
+ * SNAPSHOT_KEY_VAULT_KEY's key, without a version: Chopin wraps under the key's newest version, so a
+ * new version rotates it. A version would pin every wrap to itself, and rotate nothing.
+ */
+function snapshotKeyVaultKey(value: string): KeyVaultKeyId {
+	let example = "https://VAULT.vault.azure.net/keys/NAME";
+	let id: KeyVaultKeyId;
+	try {
+		id = keyVaultKeyId(value, "SNAPSHOT_KEY_VAULT_KEY");
+	} catch {
+		throw new Error(
+			`SNAPSHOT_KEY_VAULT_KEY must be a Key Vault key identifier without a version, such as ${example}`,
+		);
+	}
+	if (id.version) {
+		throw new Error(
+			`SNAPSHOT_KEY_VAULT_KEY names a version of its key: drop the /VERSION part, as in ${example}. Chopin wraps under the key's newest version, so creating a new version rotates it.`,
+		);
+	}
+	return id;
 }
 
 /** A document's data key for one purpose, opened, with its version. */
@@ -249,7 +278,7 @@ export class SnapshotKeys {
 	/**
 	 * Rewraps every data key not under today's wrapping key, at most `limit` of them, each only while
 	 * it is still as it was read. Resolves with how many were rewrapped. The data keys themselves
-	 * never change.
+	 * never change. The writer-lease holder runs it every 5 minutes, with its session cleanup.
 	 */
 	async rewrap(lease: Lease, limit = 500): Promise<number> {
 		// Which wrapping key is today's is learned from a wrap: one of a throwaway key, where none was yet.
