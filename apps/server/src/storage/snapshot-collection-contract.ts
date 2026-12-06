@@ -367,6 +367,176 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 			}
 		});
 
+		it("leases one single-use copier at a time to a sealed fork, spends it however the copy ends, and keeps the copy it records as the fork's first generation", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { userId, channelId, repositoryId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				expect(await storage.machines.spend(lease, runner.machine.id, new Date())).toBe(true);
+				let document = async () => {
+					let created = id("forked");
+					await storage.channels.create({
+						id: created,
+						repositoryId,
+						repositoryOwner: "octo-org",
+						repositoryName: "score",
+						title: `Fork ${created.slice(-6)}`,
+						createdBy: userId,
+						now: new Date(),
+					});
+					return created;
+				};
+				let sealed = await document();
+				let plain = await document();
+				expect(
+					await storage.machines.startFork(lease, sealed, channelId, 1, {
+						by: userId,
+						sealed: true,
+					}),
+				)
+					.toBe("forked");
+				expect(await storage.machines.startFork(lease, plain, channelId, 1)).toBe("forked");
+				let waiting = async () =>
+					(await storage.machines.copiesWaiting()).map(copy => copy.destination).filter(found =>
+						found === sealed || found === plain
+					);
+				// Only a fork whose saved files are sealed waits on a copier.
+				expect(await waiting()).toEqual([sealed]);
+				let copier = async () => (await helper(storage, userId)).machine.id;
+				let [one, two, three] = [await copier(), await copier(), await copier()];
+				let copy = (destination: string, machineId: string, forMs = 30 * 60_000) =>
+					storage.machines.leaseCopier(lease, {
+						id: crypto.randomUUID(),
+						destination,
+						machineId,
+						forMs,
+					});
+				expect(await copy(plain, one)).toBe("busy");
+				expect(await copy(sealed, one)).toBe("leased");
+				// One open copy of a fork at a time.
+				expect(await copy(sealed, two)).toBe("busy");
+				expect(await waiting()).toEqual([]);
+				let open = (await storage.machines.openCopy(one))!;
+				expect(open).toMatchObject({ destination: sealed, machineId: one });
+				expect(open.fork).toMatchObject({ document: channelId, by: userId });
+				expect(open.fork.record.generation).toBe(1);
+				// Its time left, by storage's clock, and its saved point's signer standing.
+				expect(open.leftMs).toBeGreaterThan(29 * 60_000);
+				expect(open.leftMs).toBeLessThanOrEqual(30 * 60_000);
+				expect(open.signerRevoked).toBe(false);
+				// A copy that fails spends its machine, and the fork waits for another.
+				expect(await storage.machines.endCopy(lease, open.id, two, "failed")).toBeUndefined();
+				expect(await storage.machines.endCopy(lease, open.id, one, "failed")).toBe("failed");
+				expect((await storage.machines.get(one))?.spentAt).toBeInstanceOf(Date);
+				expect(await storage.machines.openCopy(one)).toBeUndefined();
+				expect(await waiting()).toEqual([sealed]);
+				expect(await storage.machines.forkCopies(sealed)).toMatchObject([{
+					machineId: one,
+					outcome: "failed",
+					erased: false,
+				}]);
+				expect(await storage.machines.markMachineDeleted(lease, one, new Date())).toBe("recorded");
+				expect((await storage.machines.forkCopies(sealed))[0]?.erased).toBe(true);
+				// A machine copies once, whatever came of it.
+				expect(await copy(sealed, one)).toBe("busy");
+				expect(await copy(sealed, two)).toBe("leased");
+				let second = (await storage.machines.openCopy(two))!;
+				let head = {
+					...open.fork.record,
+					generation: 1,
+					turn: "copy-turn",
+					signerMachineId: two,
+					attestationFingerprint: "c".repeat(64),
+					snapshotId: `snap-${"c".repeat(32)}`,
+					manifestSha256: "c".repeat(64),
+					recordedAt: Date.now(),
+				};
+				// Reported with a token that isn't the copier's: nothing ends.
+				expect(
+					await storage.machines.endCopy(
+						lease,
+						second.id,
+						two,
+						"recorded",
+						head,
+						new Uint8Array(32).fill(1),
+					),
+				).toBeUndefined();
+				expect((await storage.machines.openCopy(two))?.id).toBe(second.id);
+				let token = (await storage.machines.get(two))!.tokenHash;
+				expect(await storage.machines.endCopy(lease, second.id, two, "recorded", head, token)).toBe(
+					"recorded",
+				);
+				expect(await storage.machines.endCopy(lease, second.id, two, "recorded", head))
+					.toBeUndefined();
+				let forked = await storage.machines.editSnapshots(lease, sealed, undefined, view => ({
+					result: view.state,
+				}));
+				expect(forked?.fork).toBeUndefined();
+				expect(forked?.forkedFrom).toEqual({ document: channelId, generation: 1 });
+				expect(forked?.head?.generation).toBe(1);
+				expect(
+					(await storage.machines.snapshotGenerations(sealed))?.generations.map(found =>
+						found.generation
+					),
+				).toEqual([1]);
+				expect((await storage.machines.get(two))?.spentAt).toBeInstanceOf(Date);
+				expect(await storage.machines.forkCopies(sealed)).toMatchObject([
+					{ machineId: one, outcome: "failed", erased: true },
+					{ machineId: two, outcome: "recorded", erased: false },
+				]);
+				// A copy past its time is found, to be ended as expired.
+				let late = await document();
+				expect(await storage.machines.startFork(lease, late, channelId, 1, { sealed: true })).toBe(
+					"forked",
+				);
+				expect(await copy(late, three, 0)).toBe("leased");
+				let expired = (await storage.machines.expiredCopies(new Date())).map(found =>
+					found.machineId
+				);
+				expect(expired).toContain(three);
+				expect(expired).not.toContain(two);
+				// Past its time by storage's clock, a copy records nothing, though no sweep ended it yet.
+				let lateCopy = (await storage.machines.openCopy(three))!;
+				expect(lateCopy.leftMs).toBe(0);
+				expect(
+					await storage.machines.endCopy(lease, lateCopy.id, three, "recorded", {
+						...head,
+						signerMachineId: three,
+					}),
+				).toBe("expired");
+				let stateOf = (document: string) =>
+					storage.machines.editSnapshots(lease, document, undefined, view => ({
+						result: view.state,
+					}));
+				expect((await stateOf(late))?.head).toBeUndefined();
+				expect((await storage.machines.get(three))?.spentAt).toBeInstanceOf(Date);
+				// The saved point's signer revoked: a copy leased before records nothing, and no copier
+				// takes the fork again.
+				let revoked = await document();
+				expect(await storage.machines.startFork(lease, revoked, channelId, 1, { sealed: true }))
+					.toBe("forked");
+				let [four, five] = [await copier(), await copier()];
+				expect(await copy(revoked, four)).toBe("leased");
+				await storage.machines.revokeSnapshotSigner(lease, runner.machine.id, new Date());
+				let held = (await storage.machines.openCopy(four))!;
+				expect(held.signerRevoked).toBe(true);
+				expect(
+					await storage.machines.endCopy(lease, held.id, four, "recorded", {
+						...head,
+						signerMachineId: four,
+					}),
+				).toBe("failed");
+				expect((await stateOf(revoked))?.head).toBeUndefined();
+				expect((await storage.machines.get(four))?.spentAt).toBeInstanceOf(Date);
+				expect((await storage.machines.copiesWaiting()).map(found => found.destination)).not
+					.toContain(revoked);
+				expect(await copy(revoked, five)).toBe("busy");
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("keeps when a retired or spent pool machine's VM is gone, once, and never of one in service", async () => {
 			let storage = await openedStorage(factory);
 			try {

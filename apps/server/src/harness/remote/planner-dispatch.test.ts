@@ -18,6 +18,7 @@ import {
 	CONNECTOR_SNAPSHOT_KEYS_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
 	CONNECTOR_VERSION_HEADER,
+	COPIER_ROLE,
 	POOL_CHOICE,
 	resourcesHeaders,
 	SNAPSHOT_FORK_CAPABILITY,
@@ -2884,7 +2885,7 @@ describe("the pool", () => {
 						`os:linux,arch:x64,size:8,image:test-image,${SNAPSHOT_FORK_CAPABILITY}`,
 				},
 			});
-		return { ...world, ...saved, signing, fork, forker };
+		return { ...world, ...saved, signing, store, fork, forker };
 	}
 
 	it("starts a new document's Planner from another's saved point, its disk only, read through a credential that can't write", async () => {
@@ -2905,7 +2906,7 @@ describe("the pool", () => {
 			404,
 			"fork-source-not-found",
 		]);
-		expect(await runtime.startFork(fork, channel.id, 1)).toBeUndefined();
+		expect(await runtime.startFork(fork, channel.id, 1, "member")).toBeUndefined();
 		// The fork's first wake names saved point 1's disk at the new chain's generation 0.
 		await visit(fork);
 		// The source's own Planner, asked for again, goes to the other machine.
@@ -2930,6 +2931,606 @@ describe("the pool", () => {
 		expect(new URLSearchParams(woken.credential.sas).get("sp")).toBe("rcw");
 		// A fork's first wake never carries a memory record or memory key: memory never crosses documents.
 		expect(JSON.stringify(woken)).not.toMatch(/memory/i);
+	});
+
+	/** The saved point a copier saves a fork's generation 1 as. */
+	const COPIED_SNAPSHOT = `snap-${"c".repeat(32)}`;
+
+	it("copies a sealed fork's saved point on a copier alone, records it, and wakes the fork only once every copier is gone", async () => {
+		let wrapper = localWrapper(new Uint8Array(32).fill(6));
+		let world = await forkable({ snapshotKeyWrapper: wrapper });
+		let { runtime, channel, fork, grant, visit, second, storage, send, signing, base, digest } =
+			world;
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		// No copier in the pool: a fork of sealed files can't be made yet.
+		let refused = await runtime.forkRefusal(channel.id, 1, channel.repositoryId);
+		expect([refused?.status, (await refused?.json())?.error]).toEqual([409, "fork-unavailable"]);
+		let copier = await world.machine("copier", {
+			headers: {
+				[CONNECTOR_CAPABILITIES_HEADER]:
+					`os:linux,arch:x64,size:8,image:test-image,${COPIER_ROLE},${SNAPSHOT_FORK_CAPABILITY}`,
+			},
+		});
+		expect(await runtime.forkRefusal(channel.id, 1, channel.repositoryId)).toBeUndefined();
+		expect(await runtime.startFork(fork, channel.id, 1, "U_member")).toBeUndefined();
+		// The fork's own Planner gets nothing while its saved point is being copied.
+		await visit(fork);
+		expect((await second.poll([])).planners).toEqual([expect.objectContaining({ id: channel.id })]);
+		let other = await world.machine("other", {
+			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8,image:test-image" },
+		});
+		expect((await other.poll([])).planners).toEqual([expect.objectContaining({ id: fork })]);
+		let waiting = await grant(other, fork);
+		expect([waiting.status, (await waiting.json()).error]).toEqual([
+			503,
+			"snapshot-settlement-pending",
+		]);
+		// The copier takes the copy, with exactly what it needs.
+		let claim = () =>
+			send("/api/connector/fork-copy", { bearer: copier.token, headers: CONNECTOR, body: {} });
+		let answer = await claim();
+		expect(answer.status).toBe(200);
+		let job = await answer.json();
+		expect(Object.keys(job).sort()).toEqual([
+			"base",
+			"chain",
+			"copy",
+			"copyOf",
+			"document",
+			"expiresAt",
+			"expiresInMs",
+			"record",
+			"source",
+			"store",
+			"turn",
+		]);
+		// An hour, by storage's clock, less what the answer took.
+		expect(job.expiresInMs).toBeGreaterThan(59 * 60_000);
+		expect(job.expiresInMs).toBeLessThanOrEqual(60 * 60_000);
+		expect(JSON.stringify(job)).not.toMatch(/memory/i);
+		let keys = new SnapshotKeys(wrapper, storage.machines);
+		let b64 = async (opened: Promise<{ key: Uint8Array }>) =>
+			Buffer.from((await opened).key).toString("base64url");
+		expect(job.source.key.key).toBe(await b64(keys.key(lease, channel.id, "disk")));
+		expect(job.store.key.key).toBe(await b64(keys.key(lease, fork, "disk")));
+		expect(job.base.key.key).toBe(await b64(keys.baseKey(lease, channel.repositoryId)));
+		expect(new URLSearchParams(job.source.credential.sas).get("sp")).toBe("r");
+		expect(new URLSearchParams(job.store.credential.sas).get("sp")).toBe("rcw");
+		expect(new URLSearchParams(job.base.credential.sas).get("sp")).toBe("r");
+		expect(job.source.url.endsWith(`/${channel.repositoryId}/${channel.id}`)).toBe(true);
+		expect(job.store.url.endsWith(`/${channel.repositoryId}/${fork}`)).toBe(true);
+		expect(
+			verifySigned(job.record, trustedKeys([signing.publicKey]), "record", Date.now()).fields,
+		).toMatchObject({ document: fork, generation: 0, digest });
+		// It asks again: the same copy.
+		expect((await (await claim()).json()).copy).toBe(job.copy);
+		// It saves the saved point as the fork's generation 1, as its helper signs it for that copy.
+		let attestation = (fields: Record<string, unknown>) =>
+			copier.helper!.sign("checkpoint", Date.now() + 60_000, {
+				document: fork,
+				chain: job.chain,
+				generation: 1,
+				baseId: base.id,
+				digest,
+				turn: job.turn,
+				...fields,
+			});
+		let copied = attestation({ copyOf: job.copyOf });
+		let manifest = JSON.stringify(
+			savedManifest({
+				chain: job.chain,
+				generation: 1,
+				snapshotId: COPIED_SNAPSHOT,
+				attestation: copied,
+			}, base),
+		);
+		world.store.objects.set(`manifests/${COPIED_SNAPSHOT}.json`, manifest);
+		let manifestSha256 = createHash("sha256").update(manifest).digest("hex");
+		world.store.objects.set(
+			`heads/${job.chain}.json`,
+			JSON.stringify({
+				version: 1,
+				generation: 1,
+				snapshotId: COPIED_SNAPSHOT,
+				manifestKey: `manifests/${COPIED_SNAPSHOT}.json`,
+				manifestSha256,
+			}),
+		);
+		let report = await send("/api/connector/fork-copy/report", {
+			bearer: copier.token,
+			headers: CONNECTOR,
+			body: {
+				copy: job.copy,
+				generation: 1,
+				snapshot: COPIED_SNAPSHOT,
+				manifestSha256,
+				attestation: copied,
+			},
+		});
+		expect([report.status, await report.json()]).toEqual([200, { generation: 1 }]);
+		expect((await storage.machines.get(copier.id))?.spentAt).toBeInstanceOf(Date);
+		// Recorded, but its copier's VM isn't gone yet: the fork still waits.
+		let still = await grant(other, fork);
+		expect([still.status, (await still.json()).error]).toEqual([
+			503,
+			"snapshot-settlement-pending",
+		]);
+		expect(await storage.machines.markMachineDeleted(lease, copier.id, new Date())).toBe(
+			"recorded",
+		);
+		let woken = await grant(other, fork);
+		expect(woken.status).toBe(200);
+		let wake = await woken.json();
+		expect(
+			verifySigned(wake.record, trustedKeys([signing.publicKey]), "record", Date.now()).fields,
+		).toMatchObject({ document: fork, generation: 1, digest });
+		expect(wake.encryption.disk.key).toBe(job.store.key.key);
+		expect(wake.fork).toBeUndefined();
+	});
+
+	it("refuses a copy whose checkpoint doesn't name the saved point it copied, spending the copier, and any copy field elsewhere", async () => {
+		let world = await forkable({ snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(6)) });
+		let { runtime, channel, fork, send, storage, base, digest } = world;
+		let copier = await world.machine("copier", {
+			headers: {
+				[CONNECTOR_CAPABILITIES_HEADER]:
+					`os:linux,arch:x64,size:8,image:test-image,${COPIER_ROLE},${SNAPSHOT_FORK_CAPABILITY}`,
+			},
+		});
+		expect(await runtime.startFork(fork, channel.id, 1, "U_member")).toBeUndefined();
+		let job = await (await send("/api/connector/fork-copy", {
+			bearer: copier.token,
+			headers: CONNECTOR,
+			body: {},
+		})).json();
+		// A copier's checkpoint without the copy it made is no copy.
+		let unnamed = copier.helper!.sign("checkpoint", Date.now() + 60_000, {
+			document: fork,
+			chain: job.chain,
+			generation: 1,
+			baseId: base.id,
+			digest,
+			turn: job.turn,
+		});
+		// The store holds that very save as the fork's head: only the missing copy refuses it.
+		let manifest = JSON.stringify(
+			savedManifest({
+				chain: job.chain,
+				generation: 1,
+				snapshotId: COPIED_SNAPSHOT,
+				attestation: unnamed,
+			}, base),
+		);
+		world.store.objects.set(`manifests/${COPIED_SNAPSHOT}.json`, manifest);
+		let manifestSha256 = createHash("sha256").update(manifest).digest("hex");
+		world.store.objects.set(
+			`heads/${job.chain}.json`,
+			JSON.stringify({
+				version: 1,
+				generation: 1,
+				snapshotId: COPIED_SNAPSHOT,
+				manifestKey: `manifests/${COPIED_SNAPSHOT}.json`,
+				manifestSha256,
+			}),
+		);
+		let report = await send("/api/connector/fork-copy/report", {
+			bearer: copier.token,
+			headers: CONNECTOR,
+			body: {
+				copy: job.copy,
+				generation: 1,
+				snapshot: COPIED_SNAPSHOT,
+				manifestSha256,
+				attestation: unnamed,
+			},
+		});
+		expect([report.status, (await report.json()).error]).toEqual([409, "fork-copy-refused"]);
+		expect((await storage.machines.get(copier.id))?.spentAt).toBeInstanceOf(Date);
+		expect(await storage.machines.forkCopies(fork)).toMatchObject([{ outcome: "failed" }]);
+		// A spent copier copies nothing again; a machine outside the copier set takes no copy.
+		expect(
+			(await send("/api/connector/fork-copy", {
+				bearer: copier.token,
+				headers: CONNECTOR,
+				body: {},
+			}))
+				.status,
+		).toBe(409);
+		let plain = await send("/api/connector/fork-copy", {
+			bearer: world.second.token,
+			headers: CONNECTOR,
+			body: {},
+		});
+		expect([plain.status, (await plain.json()).error]).toEqual([409, "copier-required"]);
+	});
+
+	/**
+	 * A sealed fork with a copier holding its copy: the job it was handed, and the report of the fork's
+	 * generation 1 it saved, as its helper signed it and the store holds it.
+	 */
+	async function copying(world: Awaited<ReturnType<typeof forkable>>) {
+		let { runtime, channel, fork, send, base, digest } = world;
+		let copier = await world.machine("copier", {
+			headers: {
+				[CONNECTOR_CAPABILITIES_HEADER]:
+					`os:linux,arch:x64,size:8,image:test-image,${COPIER_ROLE},${SNAPSHOT_FORK_CAPABILITY}`,
+			},
+		});
+		expect(await runtime.startFork(fork, channel.id, 1, "U_member")).toBeUndefined();
+		let claim = () =>
+			send("/api/connector/fork-copy", { bearer: copier.token, headers: CONNECTOR, body: {} });
+		let answer = await claim();
+		expect(answer.status).toBe(200);
+		let job = await answer.json();
+		let attestation = copier.helper!.sign("checkpoint", Date.now() + 60_000, {
+			document: fork,
+			chain: job.chain,
+			generation: 1,
+			baseId: base.id,
+			digest,
+			turn: job.turn,
+			copyOf: job.copyOf,
+		});
+		let manifest = JSON.stringify(
+			savedManifest(
+				{ chain: job.chain, generation: 1, snapshotId: COPIED_SNAPSHOT, attestation },
+				base,
+			),
+		);
+		world.store.objects.set(`manifests/${COPIED_SNAPSHOT}.json`, manifest);
+		let manifestSha256 = createHash("sha256").update(manifest).digest("hex");
+		world.store.objects.set(
+			`heads/${job.chain}.json`,
+			JSON.stringify({
+				version: 1,
+				generation: 1,
+				snapshotId: COPIED_SNAPSHOT,
+				manifestKey: `manifests/${COPIED_SNAPSHOT}.json`,
+				manifestSha256,
+			}),
+		);
+		let report = () =>
+			send("/api/connector/fork-copy/report", {
+				bearer: copier.token,
+				headers: CONNECTOR,
+				body: {
+					copy: job.copy,
+					generation: 1,
+					snapshot: COPIED_SNAPSHOT,
+					manifestSha256,
+					attestation,
+				},
+			});
+		return { copier, job, claim, report };
+	}
+
+	/** Revokes, as an operator would, the signer of the source's saved point 1. */
+	async function revokeSourceSigner(world: Awaited<ReturnType<typeof forkable>>) {
+		let lease = (await world.storage.leases.acquire("writer", "test", 60_000))!;
+		let saved = (await world.storage.machines.snapshotGenerations(world.channel.id))!.generations
+			.find(found => found.generation === 1)!;
+		await world.storage.machines.revokeSnapshotSigner(lease, saved.signerMachineId, new Date());
+	}
+
+	const SOURCE_SIGNER_REVOKED =
+		"An operator revoked the machine that signed the saved point this copy is for, so Chopin doesn't copy it.";
+
+	it("records no copy of a saved point whose signer an operator revoked while it was copied, and the fork's wake says why", async () => {
+		let world = await forkable({ snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(6)) });
+		let { fork, storage, send, visit, second } = world;
+		let { copier, report } = await copying(world);
+		await revokeSourceSigner(world);
+		let refused = await report();
+		expect([refused.status, await refused.json()]).toEqual([409, {
+			error: "fork-copy-ended",
+			message: SOURCE_SIGNER_REVOKED,
+		}]);
+		expect(await storage.machines.forkCopies(fork)).toMatchObject([{ outcome: "failed" }]);
+		expect((await storage.machines.get(copier.id))?.spentAt).toBeInstanceOf(Date);
+		let kept = await storage.machines.editSnapshots(
+			(await storage.leases.acquire("writer", "test", 60_000))!,
+			fork,
+			undefined,
+			view => ({ result: view.state }),
+		);
+		expect([kept?.head, kept?.fork?.document]).toEqual([undefined, world.channel.id]);
+		// No copier takes it again, and its Planner is told why it can't start, never kept waiting.
+		let next = await world.machine("next", {
+			headers: {
+				[CONNECTOR_CAPABILITIES_HEADER]:
+					`os:linux,arch:x64,size:8,image:test-image,${COPIER_ROLE},${SNAPSHOT_FORK_CAPABILITY}`,
+			},
+		});
+		expect(
+			(await send("/api/connector/fork-copy", { bearer: next.token, headers: CONNECTOR, body: {} }))
+				.status,
+		).toBe(204);
+		await visit(fork);
+		expect((await second.poll([])).planners).toEqual([
+			expect.objectContaining({ id: world.channel.id }),
+		]);
+		let other = await world.machine("other", {
+			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8,image:test-image" },
+		});
+		expect((await other.poll([])).planners).toEqual([expect.objectContaining({ id: fork })]);
+		let wake = await world.grant(other, fork);
+		expect([wake.status, (await wake.json()).error]).toEqual([409, "snapshot-signer-revoked"]);
+	});
+
+	it("hands a copier nothing more once the saved point's signer is revoked, and ends its copy", async () => {
+		let world = await forkable({ snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(6)) });
+		let { fork, storage } = world;
+		let { copier, claim } = await copying(world);
+		await revokeSourceSigner(world);
+		let again = await claim();
+		let said = await again.text();
+		expect([again.status, JSON.parse(said)]).toEqual([409, {
+			error: "fork-copy-ended",
+			message: SOURCE_SIGNER_REVOKED,
+		}]);
+		expect(said).not.toContain("key");
+		expect(await storage.machines.forkCopies(fork)).toMatchObject([{ outcome: "failed" }]);
+		expect((await storage.machines.get(copier.id))?.spentAt).toBeInstanceOf(Date);
+	});
+
+	it("hands a copier nothing where the saved point's signer is revoked while its keys open", async () => {
+		let local = localWrapper(new Uint8Array(32).fill(6));
+		let opened: (() => Promise<void>) | undefined;
+		let world = await forkable({
+			snapshotKeyWrapper: {
+				...local,
+				unwrap: async (wrapped, wrapperId, context) => {
+					let key = await local.unwrap(wrapped, wrapperId, context);
+					await opened?.();
+					return key;
+				},
+			},
+		});
+		let { runtime, channel, fork, send, storage } = world;
+		let copier = await world.machine("copier", {
+			headers: {
+				[CONNECTOR_CAPABILITIES_HEADER]:
+					`os:linux,arch:x64,size:8,image:test-image,${COPIER_ROLE},${SNAPSHOT_FORK_CAPABILITY}`,
+			},
+		});
+		expect(await runtime.startFork(fork, channel.id, 1, "U_member")).toBeUndefined();
+		opened = async () => {
+			opened = undefined;
+			await revokeSourceSigner(world);
+		};
+		let claim = await send("/api/connector/fork-copy", {
+			bearer: copier.token,
+			headers: CONNECTOR,
+			body: {},
+		});
+		let said = await claim.text();
+		expect(opened).toBeUndefined();
+		expect([claim.status, JSON.parse(said)]).toEqual([409, {
+			error: "fork-copy-ended",
+			message: SOURCE_SIGNER_REVOKED,
+		}]);
+		expect(said).not.toContain("key");
+		expect(await storage.machines.forkCopies(fork)).toMatchObject([{ outcome: "failed" }]);
+	});
+
+	it("hands a copier no key once its last check has passed: a signer revoked after it, or a copy with no time left, gets nothing", async () => {
+		let world = await forkable({ snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(6)) });
+		let { runtime, channel, fork, send, storage, machines } = world;
+		let copier = await world.machine("copier", {
+			headers: {
+				[CONNECTOR_CAPABILITIES_HEADER]:
+					`os:linux,arch:x64,size:8,image:test-image,${COPIER_ROLE},${SNAPSHOT_FORK_CAPABILITY}`,
+			},
+		});
+		expect(await runtime.startFork(fork, channel.id, 1, "U_member")).toBeUndefined();
+		// Any read of the machine's token once the answer is decided revokes the saved point's signer
+		// first: a key that went out then would have gone out after its signer was revoked.
+		let revokedAfter = false;
+		let current = machines.current.bind(machines);
+		machines.current = async (id: string) => {
+			revokedAfter = true;
+			await revokeSourceSigner(world);
+			return current(id);
+		};
+		let claim = () =>
+			send("/api/connector/fork-copy", { bearer: copier.token, headers: CONNECTOR, body: {} });
+		let first = await claim();
+		let job = await first.json();
+		expect([first.status, revokedAfter]).toEqual([200, false]);
+		expect(job.source.key.key).toEqual(expect.any(String));
+		machines.current = current;
+		// Its time all but gone by storage's clock by the time its last check answers: nothing goes out.
+		let open = storage.machines.openCopy.bind(storage.machines);
+		storage.machines.openCopy = async (...args: Parameters<typeof open>) => {
+			let found = await open(...args);
+			await Bun.sleep(20);
+			return found && { ...found, leftMs: 5 };
+		};
+		let late = await claim();
+		let said = await late.text();
+		expect([late.status, JSON.parse(said).error]).toEqual([409, "fork-copy-ended"]);
+		expect(said).not.toContain("key");
+		storage.machines.openCopy = open;
+		expect(await storage.machines.forkCopies(fork)).toMatchObject([{ outcome: "expired" }]);
+	});
+
+	it("records nothing from a copier whose token another server replaced while its report was checked", async () => {
+		let world = await forkable({ snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(6)) });
+		let { fork, storage } = world;
+		let { copier, report } = await copying(world);
+		let elsewhere = new Machines(storage, () => new Date(Date.now() + 60_000), {
+			key: new Uint8Array(32).fill(7),
+		});
+		// The token is replaced once the report's copy has been read, before it is recorded.
+		let open = storage.machines.openCopy.bind(storage.machines);
+		storage.machines.openCopy = async (...args: Parameters<typeof open>) => {
+			storage.machines.openCopy = open;
+			let found = await open(...args);
+			let issued = await elsewhere.issueToken(await elsewhere.current(copier.id));
+			if (!("token" in issued)) throw new Error("no new token");
+			await elsewhere.authenticate(issued.token);
+			return found;
+		};
+		let answer = await report();
+		expect([answer.status, (await answer.json()).error]).toEqual([401, "machine-revoked"]);
+		let kept = await storage.machines.editSnapshots(
+			(await storage.leases.acquire("writer", "test", 60_000))!,
+			fork,
+			undefined,
+			view => ({ result: view.state }),
+		);
+		expect([kept?.head, kept?.fork?.document]).toEqual([undefined, world.channel.id]);
+		// Still open, for its time to end it.
+		expect((await storage.machines.forkCopies(fork)).map(copy => copy.outcome)).toEqual([
+			undefined,
+		]);
+	});
+
+	it("hands no key to a machine that doesn't say it keeps keys in memory alone, with encryption on", async () => {
+		let local = localWrapper(new Uint8Array(32).fill(6));
+		let unwrapped = 0;
+		let world = await forkable({
+			snapshotKeyWrapper: {
+				...local,
+				unwrap: async (wrapped, wrapperId, context) => {
+					unwrapped++;
+					return await local.unwrap(wrapped, wrapperId, context);
+				},
+			},
+		});
+		let { runtime, channel, fork, send, second, visit } = world;
+		let unfit = { ...CONNECTOR, [CONNECTOR_SNAPSHOT_KEYS_HEADER]: "" };
+		let said =
+			"This pool machine doesn't keep Chopin's encryption keys in memory alone: its swap is on, it has no private folder in memory to hand them over in, or its snapshot engine can't read them from files. Chopin hands it no key.";
+		await visit();
+		expect((await second.poll([])).planners).toEqual([expect.objectContaining({ id: channel.id })]);
+		// Counted from here: what the saved point's own save opened is no key handed to this machine.
+		unwrapped = 0;
+		let wake = await send("/api/connector/snapshot-store", {
+			bearer: second.token,
+			headers: unfit,
+			body: { planner: await second.credential() },
+		});
+		expect([wake.status, await wake.json()]).toEqual([409, {
+			error: "snapshot-keys-unfit",
+			message: said,
+		}]);
+		let copier = await world.machine("copier", {
+			headers: {
+				[CONNECTOR_CAPABILITIES_HEADER]:
+					`os:linux,arch:x64,size:8,image:test-image,${COPIER_ROLE},${SNAPSHOT_FORK_CAPABILITY}`,
+			},
+		});
+		expect(await runtime.startFork(fork, channel.id, 1, "U_member")).toBeUndefined();
+		let claim = await send("/api/connector/fork-copy", {
+			bearer: copier.token,
+			headers: unfit,
+			body: {},
+		});
+		expect([claim.status, (await claim.json()).error]).toEqual([409, "snapshot-keys-unfit"]);
+		// Nothing was leased to it, and no key was opened for either.
+		expect(await world.storage.machines.forkCopies(fork)).toEqual([]);
+		expect(unwrapped).toBe(0);
+		// A fit copier is handed its keys.
+		let fit = await send("/api/connector/fork-copy", {
+			bearer: copier.token,
+			headers: CONNECTOR,
+			body: {},
+		});
+		expect([fit.status, typeof (await fit.json()).source.key.key]).toEqual([200, "string"]);
+		expect(unwrapped).toBeGreaterThan(0);
+	});
+
+	it("hands nothing to a copier whose token changed while its keys open", async () => {
+		let local = localWrapper(new Uint8Array(32).fill(6));
+		let opened: (() => Promise<void>) | undefined;
+		let world = await forkable({
+			snapshotKeyWrapper: {
+				...local,
+				unwrap: async (wrapped, wrapperId, context) => {
+					let key = await local.unwrap(wrapped, wrapperId, context);
+					await opened?.();
+					return key;
+				},
+			},
+		});
+		let { runtime, channel, fork, send, storage } = world;
+		let copier = await world.machine("copier", {
+			headers: {
+				[CONNECTOR_CAPABILITIES_HEADER]:
+					`os:linux,arch:x64,size:8,image:test-image,${COPIER_ROLE},${SNAPSHOT_FORK_CAPABILITY}`,
+			},
+		});
+		expect(await runtime.startFork(fork, channel.id, 1, "U_member")).toBeUndefined();
+		// Another server replaces the copier's token while Key Vault answers.
+		let elsewhere = new Machines(storage, () => new Date(Date.now() + 60_000), {
+			key: new Uint8Array(32).fill(7),
+		});
+		opened = async () => {
+			opened = undefined;
+			let issued = await elsewhere.issueToken(await elsewhere.current(copier.id));
+			if (!("token" in issued)) throw new Error("no new token");
+			await elsewhere.authenticate(issued.token);
+		};
+		let claim = await send("/api/connector/fork-copy", {
+			bearer: copier.token,
+			headers: CONNECTOR,
+			body: {},
+		});
+		let said = await claim.text();
+		expect(opened).toBeUndefined();
+		expect([claim.status, JSON.parse(said).error]).toEqual([401, "machine-revoked"]);
+		expect(said).not.toContain("key");
+	});
+
+	it("hands a copy asked for again nothing once its starter can't be confirmed to read the repository", async () => {
+		let world = await forkable({ snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(6)) });
+		let { fork, storage } = world;
+		let { copier, claim } = await copying(world);
+		// Between the first answer and the copier asking again, the starter is someone Chopin can't
+		// confirm any more, as after they lost the repository.
+		await storage.machines.editSnapshots(
+			(await storage.leases.acquire("writer", "test", 60_000))!,
+			fork,
+			undefined,
+			view => ({
+				result: undefined,
+				state: { ...view.state!, fork: { ...view.state!.fork!, by: "U_gone" } },
+			}),
+		);
+		let again = await claim();
+		let said = await again.text();
+		expect([again.status, JSON.parse(said)]).toEqual([409, {
+			error: "fork-copy-ended",
+			message:
+				"Chopin couldn't confirm that the person who started this fork can still read its repository, so it ended this copy.",
+		}]);
+		expect(said).not.toContain("key");
+		expect(await storage.machines.forkCopies(fork)).toMatchObject([{ outcome: "failed" }]);
+		expect((await storage.machines.get(copier.id))?.spentAt).toBeInstanceOf(Date);
+	});
+
+	it("copies nothing for a fork whose starter Chopin can't confirm still reads the repository, and says so", async () => {
+		let world = await forkable({ snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(6)) });
+		let { runtime, channel, fork, send, notices } = world;
+		let copier = await world.machine("copier", {
+			headers: {
+				[CONNECTOR_CAPABILITIES_HEADER]:
+					`os:linux,arch:x64,size:8,image:test-image,${COPIER_ROLE},${SNAPSHOT_FORK_CAPABILITY}`,
+			},
+		});
+		// Started by someone Chopin no longer knows: their access can't be read, so nothing is copied.
+		expect(await runtime.startFork(fork, channel.id, 1, "U_gone")).toBeUndefined();
+		let claim = await send("/api/connector/fork-copy", {
+			bearer: copier.token,
+			headers: CONNECTOR,
+			body: {},
+		});
+		expect(claim.status).toBe(204);
+		expect(notices).toContainEqual([
+			fork,
+			"Chopin couldn't confirm that the person who started this document can still read the repository it started from, so it doesn't copy the saved point yet. Reset the Planner to start it from the repository's base instead.",
+		]);
 	});
 
 	it("takes no fork while the only pool machine that can fork is spent", async () => {
@@ -2988,7 +3589,7 @@ describe("the pool", () => {
 		let world = await forkable();
 		let { runtime, channel, fork, grant, visit, second, send, first } = world;
 		let forker = await world.forker("forker");
-		expect(await runtime.startFork(fork, channel.id, 1)).toBeUndefined();
+		expect(await runtime.startFork(fork, channel.id, 1, "member")).toBeUndefined();
 		expect(
 			(await send(`/api/pool/machines/${first.id}/revoke`, { login: "member", body: {} })).status,
 		).toBe(200);
@@ -3006,7 +3607,7 @@ describe("the pool", () => {
 		let world = await forkable();
 		let { runtime, channel, fork, grant, visit, second } = world;
 		let forker = await world.forker("forker");
-		expect(await runtime.startFork(fork, channel.id, 1)).toBeUndefined();
+		expect(await runtime.startFork(fork, channel.id, 1, "member")).toBeUndefined();
 		await visit(fork);
 		expect((await forker.poll([])).planners).toEqual([expect.objectContaining({ id: channel.id })]);
 		expect((await second.poll([])).planners).toEqual([expect.objectContaining({ id: fork })]);
@@ -3017,7 +3618,7 @@ describe("the pool", () => {
 		]);
 		// The pool went back to an image whose engine can't fork: the Planner is told, never left waiting.
 		let rolledBack = await forkable();
-		expect(await rolledBack.runtime.startFork(rolledBack.fork, rolledBack.channel.id, 1))
+		expect(await rolledBack.runtime.startFork(rolledBack.fork, rolledBack.channel.id, 1, "member"))
 			.toBeUndefined();
 		let plain = await rolledBack.machine("plain", {
 			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8,image:test-image" },
@@ -3060,7 +3661,7 @@ describe("the pool", () => {
 		);
 		expect([refused?.status, (await refused?.json())?.message]).toEqual([
 			409,
-			"Chopin can't start a document from a saved point while snapshot encryption is on: forks of encrypted saved files aren't available yet.",
+			"Chopin can't start a document from a saved point while snapshot encryption is on and the pool has no copier: a machine of its copier set copies sealed saved points. Its operator adds the copier set.",
 		]);
 	});
 

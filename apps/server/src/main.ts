@@ -3601,6 +3601,14 @@ function cleanSessions(): void {
 		// needs. An archived document keeps its chain. A misconfiguration the startup check, or the last
 		// sweep, logged isn't logged again.
 		if (writerLease.held) {
+			// A fork's copy past its time ends, its copier spent, so the fork waits for another.
+			await experiments?.expireForkCopies().catch(err => {
+				console.error(
+					`chopin: could not end fork copies past their time: ${
+						err instanceof Error ? err.message : String(err)
+					}`,
+				);
+			});
 			// Data keys a rotated wrapping key wrapped move under today's, up to 500 each 5-minute pass:
 			// this runs every SESSION_CLEANUP_MS, unlike the hourly snapshot store sweep below.
 			await snapshotKeys?.rewrap(heldLease()).catch(err => {
