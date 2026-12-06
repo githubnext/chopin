@@ -2265,6 +2265,34 @@ describe("the pool", () => {
 		});
 	}
 
+	it("says no base is being built for a Planner whose machine names no pool image", async () => {
+		let world = await dispatchServer({
+			app: teamApp().app,
+			operators: ["member"],
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: fakeSnapshotStore(),
+			snapshotBase: false,
+		});
+		let { machine, channel, visit, send } = world;
+		let headers = { ...CONNECTOR, [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" };
+		await visit();
+		let runner = await machine("pool-imageless", { headers });
+		expect(await runner.poll([])).toMatchObject({
+			kind: "planners",
+			planners: [{ id: channel.id }],
+		});
+		let wake = await send("/api/connector/snapshot-store", {
+			bearer: runner.token,
+			headers,
+			body: { planner: await runner.credential() },
+		});
+		expect(wake.status).toBe(503);
+		expect(wake.headers.get("retry-after")).toBe("300");
+		let answer = await wake.json();
+		expect(answer.message).toContain("none is being built now");
+		expect(answer.message).not.toContain("preparing");
+	});
+
 	it("asks for its repository's base when a Planner wakes before one is recorded", async () => {
 		let world = await dispatchServer({
 			app: teamApp().app,
@@ -2288,7 +2316,10 @@ describe("the pool", () => {
 		});
 		expect(wake.status).toBe(503);
 		expect(wake.headers.get("retry-after")).toBe("30");
-		expect((await wake.json()).error).toBe("snapshot-base-unavailable");
+		expect(await wake.json()).toMatchObject({
+			error: "snapshot-base-unavailable",
+			message: expect.stringContaining("A pool builder is preparing one"),
+		});
 		// The build of its base waits for a builder of its OS and pool image, as the scaler sees it.
 		let demand = await (await send("/api/pool/demand", { login: "member" })).json();
 		expect(demand.unplaceable).toEqual([

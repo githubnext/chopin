@@ -5937,11 +5937,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			: undefined;
 		// A chain not pinned yet starts from the repository's current base, and asking for it also
 		// asks for a build where none is current or it is a day old (`requestBase`).
-		let base = pinned
-			? await auth.storage.machines.base(pinned)
-			: os.ok && image
-			? (await requestBase(machine.id, channel.id))?.base
-			: undefined;
+		let asked = !pinned && os.ok && image ? await requestBase(machine.id, channel.id) : undefined;
+		let base = pinned ? await auth.storage.machines.base(pinned) : asked?.base;
 		if (!base || base.repositoryId !== channel.repositoryId || !os.ok || base.os !== os.labels.os) {
 			if (pinned) {
 				snapshotStartWaiters.add(machine.id);
@@ -5952,12 +5949,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					"Chopin can't find this Planner's saved starting image. Reset the Planner to start again from the repository's base.",
 				);
 			}
+			// Said to be on its way only where a build of it waits or runs now: none is asked for
+			// within an hour of one that left no base, nor for a machine that names no pool image.
+			let building = asked?.building === true;
 			let unavailable = json({
 				error: "snapshot-base-unavailable",
-				message: "Chopin has no base of this repository for this machine's pool image yet. It "
-					+ "asked a builder for one; ask again shortly.",
+				message: building
+					? "Chopin has no base of this repository for this machine's pool image yet. A pool "
+						+ "builder is preparing one; ask again shortly."
+					: "Chopin has no base of this repository for this machine's pool image, and none is "
+						+ "being built now. Its server's log says why a build left none.",
 			}, 503);
-			unavailable.headers.set("retry-after", "30");
+			unavailable.headers.set("retry-after", building ? "30" : "300");
 			return unavailable;
 		}
 		let correlation = snapshotCorrelation(machine.id, channel.id);
