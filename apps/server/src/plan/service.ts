@@ -561,7 +561,7 @@ function jsonState(
 ): { value: JsonValue; text: string; chat: ChatPart } {
 	let core = JSON.stringify(state(plan, chat));
 	let part = kept ?? chatPart(
-		entriesForStorage(chat.entries) as unknown as JsonValue,
+		entriesForStorage(Chat.storedChatEntries(chat.entries)) as unknown as JsonValue,
 		transcriptSeqOf(chat, plan.chat.lastSeq).transcriptSeq,
 	);
 	let value = {

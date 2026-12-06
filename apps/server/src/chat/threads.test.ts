@@ -2390,6 +2390,29 @@ describe("a thread's messages waiting in line", () => {
 		}
 	});
 
+	test("Chat's saved copy of a thread's message also sent to Chat never says a turn runs for it: the thread saves that, and clears it as the turn ends", async () => {
+		let { w, rootId, askedId, thread, release } = await midAnswerAlsoInChat();
+		let storedChat = async () => {
+			let loaded = (await w.storage.collaboration.load(w.channel.id, new Date()))!;
+			return ((loaded.sidecar ?? loaded.snapshot!.sidecar) as { transcript: Wire.Entry[] })
+				.transcript;
+		};
+		try {
+			expect(thread.entries.find(entry => entry.id === askedId)).toHaveProperty("turnRunning");
+			// Chat is saved while the thread's turn runs for the message; nothing saves Chat after it ends.
+			await Plan.persist(w.plan);
+			let copy = (await storedChat()).find(entry => entry.id === askedId);
+			expect(copy).toMatchObject({ fromThread: rootId });
+			for (let mark of ["turnRunning", "turnWrote", "turnGiven", "recovery"]) {
+				expect(copy).not.toHaveProperty(mark);
+			}
+		} finally {
+			release();
+		}
+		await settle(() => !thread.busy);
+		expect(thread.entries.find(entry => entry.id === askedId)).not.toHaveProperty("turnRunning");
+	});
+
 	test("a thread's reply also sent to Chat, cut off mid-answer after it may have changed something, gets Retry in the thread and in Chat", async () => {
 		let { w, rootId, askedId, thread: running, release } = await midAnswerAlsoInChat();
 		try {

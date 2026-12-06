@@ -1967,6 +1967,26 @@ export function storedThreadEntry(value: Wire.Entry): Wire.Entry {
 	return kept;
 }
 
+/**
+ * Chat's transcript as it is saved. A thread's message that Chat holds a copy of (`fromThread`) is
+ * one object with the thread's own, but only the thread picks it up after a restart: Chat's copy
+ * keeps nothing of a turn running for it, which the thread saves with its own (`storedThreadEntry`)
+ * and clears as that turn ends, whether or not Chat is saved again.
+ */
+export function storedChatEntries(entries: readonly Wire.Entry[]): Wire.Entry[] {
+	return entries.map(entry => {
+		if (entry.fromThread === undefined) return entry;
+		let {
+			recovery: _recovery,
+			turnRunning: _running,
+			turnWrote: _wrote,
+			turnGiven: _given,
+			...copy
+		} = entry as MemberEntry;
+		return copy;
+	});
+}
+
 export function validateDelivery(entry: Wire.Entry): void {
 	let saved = (entry as MemberEntry).delivery;
 	if (saved === undefined) return;
@@ -2787,7 +2807,13 @@ async function markRunning(
 	let entry = context.chat.entries.find(value => value.id === member.entryId) as
 		| MemberEntry
 		| undefined;
-	if (!entry || entry.author.kind !== "member" || !lineStore(context)) return undefined;
+	if (!entry || entry.author.kind !== "member") return undefined;
+	if (!lineStore(context)) {
+		// Nothing keeps its turn's mark here, but a message given to a turn that couldn't take it is
+		// given no more: it starts a turn of its own.
+		delete entry.turnGiven;
+		return undefined;
+	}
 	if (!member.rowKept) {
 		// Marked as running whether or not its row is kept: without one, a process that dies before
 		// the turn saves anything leaves the next one to say its reply was cut off, never nothing.
