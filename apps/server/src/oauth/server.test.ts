@@ -4812,20 +4812,28 @@ describe("Chopin's OAuth authorization page, to the letter and at its edges", ()
 		let html = await (await handle(path, { headers: { cookie } })).text();
 		let form = html.slice(html.indexOf("<form"), html.indexOf("</form>"));
 		let fields = form.slice(form.indexOf(">") + 1, form.indexOf("<button"));
-		expect([...fields.matchAll(/<input type="hidden" name="([^"]+)"/g)].map(found => found[1]))
-			.toEqual([
-				"response_type",
-				"client_id",
-				"redirect_uri",
-				"code_challenge",
-				"code_challenge_method",
-				"resource",
-				"scope",
-				"state",
-				"consent",
-			]);
-		// Whatever the markup's spacing, nothing but those fields comes before the buttons.
-		expect(fields.replace(/<input [^>]*>/g, "").trim()).toBe("");
+		// Each input's attributes, whatever their order.
+		let inputs = [...fields.matchAll(/<input\b([^>]*)>/g)].map(found => ({
+			tag: found[0],
+			attributes: Object.fromEntries(
+				[...found[1]!.matchAll(/([a-z-]+)="([^"]*)"/g)].map(pair => [pair[1]!, pair[2]!]),
+			),
+		}));
+		let hidden = inputs.filter(input => input.attributes.type === "hidden");
+		expect(hidden.map(input => input.attributes.name).toSorted()).toEqual([
+			"client_id",
+			"code_challenge",
+			"code_challenge_method",
+			"consent",
+			"redirect_uri",
+			"resource",
+			"response_type",
+			"scope",
+			"state",
+		]);
+		// Nothing but those hidden fields comes before the buttons, whatever the markup's spacing.
+		let rest = hidden.reduce((left, input) => left.replace(input.tag, ""), fields);
+		expect(rest.trim()).toBe("");
 	});
 
 	it("sets no cookie on a consent page reached without a sign-in round", async () => {
