@@ -1,3 +1,4 @@
+import type { UnsavedThing } from "@chopin/protocol/reasons";
 import { snapshotId, type StoreCheckpointHead } from "../snapshot-store/checkpoint-head";
 import type {
 	PlannerRecord,
@@ -39,7 +40,14 @@ function record(
 export function acknowledgeSnapshot(
 	{ chain, state, machine }: SnapshotView,
 	document: string,
-	report: CheckpointReport & { turn: string; session?: string; flushed?: boolean; late?: true },
+	report: CheckpointReport & {
+		turn: string;
+		session?: string;
+		flushed?: boolean;
+		late?: true;
+		/** What the client named as not saved, kept for its Planner's own latest turn alone. */
+		omitted?: UnsavedThing[];
+	},
 	now: number,
 ): SnapshotChange<boolean> {
 	let { generation, turn, session, flushed = true } = report;
@@ -52,20 +60,34 @@ export function acknowledgeSnapshot(
 		&& turn === (session === undefined ? machine.plannerTurnId : jobs[session]);
 	let image = machine.snapshotMode.kind === "image";
 	if (!latest && (!image || !flushed)) return { result: false };
+	// What its Planner said it couldn't save stays with it: a job's or a late report changes none of
+	// it; its own latest turn's word replaces it, and a save of that turn clears it.
 	let planner: PlannerRecord = {
 		plannerTurn: machine.plannerTurn,
 		...(machine.plannerTurnId === undefined ? {} : { plannerTurnId: machine.plannerTurnId }),
 		...(machine.plannerSaved === undefined ? {} : { plannerSaved: machine.plannerSaved }),
 		plannerJobs: { ...jobs },
+		...(machine.plannerUnsaved?.length ? { plannerUnsaved: machine.plannerUnsaved } : {}),
 	};
-	let unsaved = (): SnapshotChange<boolean> =>
-		latest && session === undefined
-			? { result: false, planner: { ...planner, plannerSaved: false } }
-			: { result: false };
+	let own = latest && session === undefined;
+	let unsaved = (): SnapshotChange<boolean> => {
+		if (!own) return { result: false };
+		let { plannerUnsaved: _said, ...kept } = planner;
+		return {
+			result: false,
+			planner: {
+				...kept,
+				plannerSaved: false,
+				...(report.omitted?.length ? { plannerUnsaved: report.omitted } : {}),
+			},
+		};
+	};
 	if (!flushed) return unsaved();
 	if (!image) {
-		if (session === undefined) planner.plannerSaved = true;
-		else delete planner.plannerJobs?.[session];
+		if (session === undefined) {
+			planner.plannerSaved = true;
+			delete planner.plannerUnsaved;
+		} else delete planner.plannerJobs?.[session];
 		return { result: true, planner };
 	}
 	if (
@@ -99,8 +121,10 @@ export function acknowledgeSnapshot(
 		turn,
 	}, now);
 	if (!checkpoint || (!next && head?.digest !== checkpoint.digest)) return unsaved();
-	if (session === undefined) planner.plannerSaved = true;
-	else delete planner.plannerJobs?.[session];
+	if (session === undefined) {
+		planner.plannerSaved = true;
+		delete planner.plannerUnsaved;
+	} else delete planner.plannerJobs?.[session];
 	return {
 		result: true,
 		...(latest ? { planner } : {}),

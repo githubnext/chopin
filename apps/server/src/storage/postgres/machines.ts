@@ -998,12 +998,15 @@ export class PostgresMachineStore implements MachineStore {
 				}
 				// The row lock above keeps the credential from being withdrawn, not from running out while
 				// the other locks were waited for: its deadline is read again, now that they are held.
+				let credentialLeftMs: number | undefined;
 				if (issued) {
-					let [live] = await transaction<{ live: number }[]>`
-					SELECT 1 AS live FROM planner_credentials
+					let [live] = await transaction<{ leftMs: number }[]>`
+					SELECT (EXTRACT(EPOCH FROM (expires_at - clock_timestamp())) * 1000)::float8 AS "leftMs"
+					FROM planner_credentials
 					WHERE digest = ${issued.digest} AND expires_at > clock_timestamp()
 				`;
 					if (!live) return undefined;
+					credentialLeftMs = Number(live.leftMs);
 				}
 				let next = change({
 					chain,
@@ -1011,6 +1014,7 @@ export class PostgresMachineStore implements MachineStore {
 					machine: current && machine(current),
 					priorLeaseActive,
 					signerRevoked,
+					...(credentialLeftMs === undefined ? {} : { credentialLeftMs }),
 				});
 				if (next.state) {
 					let head = next.state.head;
@@ -1041,9 +1045,13 @@ export class PostgresMachineStore implements MachineStore {
 				}
 				if (current && next.planner) {
 					let planner = next.planner;
+					let unsaved = planner.plannerUnsaved?.length
+						? JSON.stringify(planner.plannerUnsaved)
+						: null;
 					await transaction`
 					UPDATE machines SET planner_saved = ${planner.plannerSaved ?? null},
-						planner_jobs = ${JSON.stringify(planner.plannerJobs ?? {})}::text::jsonb
+						planner_jobs = ${JSON.stringify(planner.plannerJobs ?? {})}::text::jsonb,
+						planner_unsaved = ${unsaved}::text::jsonb
 					WHERE id = ${current.id}
 				`;
 				}

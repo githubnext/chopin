@@ -465,6 +465,12 @@ export type SnapshotView = {
 	machine: StoredMachine | undefined;
 	priorLeaseActive: boolean;
 	signerRevoked: boolean;
+	/**
+	 * With the request's Planner credential (`SnapshotAccess.credential`): the milliseconds it has
+	 * left as storage's own clock reads it, with every lock of the change held. What decides whether
+	 * it is still live when what the change made is handed out: no server process's clock.
+	 */
+	credentialLeftMs?: number;
 };
 
 export type SnapshotChange<T> = {

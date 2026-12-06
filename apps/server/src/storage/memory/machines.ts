@@ -556,6 +556,10 @@ export class MemoryMachineStore implements MachineStore {
 			machine: current && copy(current),
 			priorLeaseActive: !!prior && !prior.spentAt && !prior.revokedAt,
 			signerRevoked,
+			// This storage's clock is its one process's, as `credentialLive` reads it.
+			...(access?.credential
+				? { credentialLeftMs: access.credential.expiresAt.getTime() - Date.now() }
+				: {}),
 		});
 		if (next.state) this.#snapshotState.set(document, structuredClone(next.state));
 		if (current && next.mode && current.snapshotMode?.chain !== chain) {
