@@ -2088,6 +2088,30 @@ test("a build whose machine comes back without it after a restart ends as stoppe
 	}
 });
 
+test("a build its machine was starting as Chopin restarted waits out the window for that machine, as a running one does", async () => {
+	let context = await setup();
+	let clocks = clocksFor(context);
+	try {
+		let connection = await paired(context);
+		let built = await (await context.call(context.path, {
+			planRevision: 0,
+			graphVersion: 1,
+			graphRevision: 1,
+		})).json();
+		await tool(context, connection.token, "claim_implementation_build", { id: built.id });
+		expect(context.plan.builds.at(-1)).toMatchObject({ state: "starting", resumable: true });
+		context.restart();
+		await context.call(context.path);
+		await clocks.advance(120_000);
+		await context.implementations.sweep();
+		expect(context.plan.builds.at(-1)).toMatchObject({ state: "starting" });
+	} finally {
+		clocks.restore();
+		setSystemTime();
+		await Plan.close(context.plan);
+	}
+});
+
 test("a step of the wall clock after a restart neither ends the window a build's machine may come back in, nor its allowance once it has", async () => {
 	let context = await setup();
 	let clocks = clocksFor(context);

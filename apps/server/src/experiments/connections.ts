@@ -491,10 +491,6 @@ export class Connections {
 	all() {
 		return [...this.#connections.values()].filter(value => this.#live(value));
 	}
-	/** Live connections of pool machines. */
-	pooled() {
-		return [...this.#connections.values()].filter(value => isPool(value) && this.#live(value));
-	}
 	/** Live connections of one paired machine. */
 	machine(machineId: string) {
 		return [...this.#connections.values()].filter(value =>
@@ -573,13 +569,6 @@ export class Connections {
 	 */
 	fresh(connection: Connection) {
 		return this.#left(connection) > CONNECTION_MS - FRESH_MS;
-	}
-	/** Live connections that serve a repository, most recently heard from first. */
-	list(repositoryId: string, owner?: string) {
-		return [...this.#connections.values()].filter(value =>
-			serves(value, repositoryId) && this.#live(value)
-			&& (owner === undefined || value.owner === owner)
-		).sort((a, b) => this.#left(b) - this.#left(a));
 	}
 	/**
 	 * How many builds a connection's machine runs at once, as its connector last reported; one for a
