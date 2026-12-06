@@ -134,6 +134,10 @@ const EXCUSED = new Map([
 		"counts the sizes the pool's machines were made at, which hands nothing out",
 	],
 	[
+		"experiments/routes.ts, forkCapable(): machine.spentAt",
+		"tells whether a fork may be taken, which hands nothing out",
+	],
+	[
 		'experiments/routes.ts, route("POST", "/api/pool/machines/:id/retire"): machine.revokedAt',
 		"retires a pool machine for the scaler, which hands nothing out",
 	],
