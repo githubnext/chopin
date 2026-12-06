@@ -34,16 +34,16 @@ esac`;
 let ip = `
 links="$STATE/links"; mkdir -p "$links"
 case "$*" in
-  "tuntap add "*) touch "$links/$3" ;;
+  "tuntap add "*) touch "$links/$3"; [[ "$5 $6" != "tap user" ]] || echo "$7" > "$links/$3.owner" ;;
   "link set "*" up") [[ -e "$links/$3" ]] ;;
   "link delete "*)
     [[ ! -e "$STATE/fail-link-delete" ]] || { echo "RTNETLINK answers: Operation not permitted" >&2; exit 2; }
     [[ -e "$links/$3" ]] || { echo "Cannot find device \\"$3\\"" >&2; exit 1; }
-    rm -f "$links/$3" "$links/$3.address" ;;
+    rm -f "$links/$3" "$links/$3.address" "$links/$3.owner" ;;
   "-o link show")
     [[ ! -e "$STATE/fail-link-show" ]] || { echo "Cannot send dump request: Operation not permitted" >&2; exit 2; }
     echo "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536"
-    for link in "$links"/*; do [[ "$link" == *.address || ! -e "$link" ]] || echo "7: \${link##*/}: <BROADCAST> mtu 1500"; done ;;
+    for link in "$links"/*; do [[ "$link" == *.address || "$link" == *.owner || ! -e "$link" ]] || echo "7: \${link##*/}: <BROADCAST> mtu 1500"; done ;;
   "addr add "*) echo "$3" > "$links/$5.address" ;;
   "addr flush dev "*) [[ ! -e "$STATE/fail-addr-flush" ]] || exit 2; rm -f "$links/$4.address" ;;
   "-o -4 addr show dev "*)
@@ -58,6 +58,8 @@ case "$1" in
   -qw) [[ ! -e "$STATE/fail-sysctl" ]] || exit 255; echo "\${2#*=}" > "$settings/\${2%%=*}" ;;
 esac`;
 
+// pgrep -u: none of the user's processes (exit 1) unless $STATE/pgrep says another exit status.
+let pgrep = `exit "$(cat "$STATE/pgrep" 2>/dev/null || echo 1)"`;
 let awk = `
 [[ ! -e "$STATE/fail-awk" ]] || { echo "awk: out of memory" >&2; exit 2; }
 exec "${realAwk}" "$@"`;
@@ -70,7 +72,7 @@ async function machine(forwarding = "0") {
 	await mkdir(shims, { recursive: true });
 	await mkdir(join(state, "sysctl"), { recursive: true });
 	await writeFile(join(state, "sysctl", "net.ipv4.ip_forward"), `${forwarding}\n`);
-	let shimmed = { iptables, ip6tables: iptables, ip, sysctl, awk };
+	let shimmed = { iptables, ip6tables: iptables, ip, sysctl, awk, pgrep };
 	for (let [name, body] of Object.entries(shimmed)) {
 		await writeFile(join(shims, name), `#!/usr/bin/env bash\n${body}\n`);
 		await chmod(join(shims, name), 0o755);
@@ -82,7 +84,7 @@ async function machine(forwarding = "0") {
 				"-c",
 				`set -euo pipefail
 source "${module}"
-tap=cg7 egress=eth0 host_ip=192.168.249.1 guest_ip=192.168.249.2 kms_addresses=(20.118.99.224 40.83.235.53) ipv6=1
+tap=cg7 egress=eth0 host_ip=192.168.249.1 guest_ip=192.168.249.2 kms_addresses=(20.118.99.224 40.83.235.53) ipv6=1 vmm_uid=999
 ${steps}`,
 			],
 			env: { ...process.env, PATH: `${shims}:${process.env.PATH}`, STATE: state },
@@ -203,6 +205,43 @@ fence_down && echo "fence down" || echo "fence kept"`);
 		expect(result.stdout).toBe("fence down\n");
 		expect(await host.read("iptables/filter")).toBe("");
 		expect(await host.read("ip6tables/filter")).toBe("");
+	});
+
+	test("the device is made for the VMMs' user, so they open it with no capability", async () => {
+		let host = await machine();
+		host.run(`fence_up`);
+		expect(await host.read("links/cg7.owner")).toBe("999\n");
+	});
+
+	test("the VMMs' user is kept off the network, in IPv4 and IPv6, until a listing shows none of its processes", async () => {
+		let host = await machine();
+		let rule = "OUTPUT -m owner --uid-owner 999 -j DROP\n";
+		host.run(`owner_fence_up`);
+		expect(await host.read("iptables/filter")).toBe(rule);
+		expect(await host.read("ip6tables/filter")).toBe(rule);
+		for (let [status, what] of [["0", "running"], ["2", "a listing that fails"]]) {
+			let result = host.run(`owner_fenced=1; echo ${status} > "$STATE/pgrep"
+owner_fence_down && echo "fence down" || echo "fence kept"`);
+			expect(result.stdout, what).toBe("fence kept\n");
+			expect(result.stderr).toContain(
+				"processes of user 999 may still be running, so the rule that keeps them off the network stays",
+			);
+			expect(await host.read("iptables/filter")).toBe(rule);
+		}
+		let result = host.run(`owner_fenced=1; rm "$STATE/pgrep"
+owner_fence_down && echo "fence down" || echo "fence kept"`);
+		expect(result.stdout).toBe("fence down\n");
+		expect(await host.read("iptables/filter")).toBe("");
+		expect(await host.read("ip6tables/filter")).toBe("");
+	});
+
+	test("the VMMs' user's rule counts as still there when it can't be deleted or listed", async () => {
+		let host = await machine();
+		for (let broken of ["iptables-D", "iptables-S"]) {
+			let result = host.run(`owner_fence_up; touch "$STATE/fail-${broken}"
+owner_fence_down && echo "fence down" || echo "fence kept"; rm "$STATE/fail-${broken}"`);
+			expect(result.stdout, broken).toBe("fence kept\n");
+		}
 	});
 
 	test("a missing deny rule is reported before the guest boots with no network", async () => {

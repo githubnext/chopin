@@ -4,9 +4,11 @@
 #
 #   sudo ./convert-guest.sh --source windows.vhd --output windows-guest.img --firmware CLOUDHV.fd
 #
-# Run it as root on an Azure Linux VM with KVM (/dev/kvm), QEMU with OVMF, Cloud Hypervisor, Python 3, diffutils and
-# iptables. It must be an Azure VM, because Windows activates against Azure's KMS, which answers Azure VMs only. Put the
-# output on XFS with reflink=1 or on btrfs, so the copies it makes take no time or room.
+# Run it as root on an Azure Linux VM with KVM (/dev/kvm), QEMU with OVMF, Cloud Hypervisor, Python 3, diffutils,
+# iptables and util-linux. It must be an Azure VM, because Windows activates against Azure's KMS, which answers Azure VMs
+# only. Put the output on XFS with reflink=1 or on btrfs, so the copies it makes take no time or room. QEMU and Cloud
+# Hypervisor run as the system user chopin-guest-vmm, which it makes if it isn't there, with no capability and no
+# network of their own.
 #
 # The source is the prepared machine's whole disk, taken after Windows shut down cleanly: a raw disk, or a fixed VHD
 # such as an Azure managed disk's export. The machine must have booted from an NVMe disk, so Windows' own NVMe driver
@@ -64,7 +66,7 @@ done
 [[ -n "$source" && -n "$output" && -n "$firmware" ]] || usage
 (( EUID == 0 )) || refuse "run it as root (sudo $0 ...): it creates a network device and gives QEMU and Cloud Hypervisor /dev/kvm."
 [[ -c /dev/kvm ]] || refuse "/dev/kvm is missing. Run it on a machine with hardware virtualization (on Azure, a size that offers nested virtualization)."
-for tool in qemu-system-x86_64 cloud-hypervisor python3 cmp sha256sum ip iconv iptables sysctl timeout; do
+for tool in qemu-system-x86_64 cloud-hypervisor python3 cmp sha256sum ip iconv iptables sysctl timeout setpriv useradd pgrep; do
   command -v "$tool" >/dev/null || refuse "$tool isn't installed."
 done
 # With IPv6 on, the guest's network device is fenced for it too.
@@ -93,14 +95,30 @@ host_ip=192.168.249.1 guest_ip=192.168.249.2
 egress="$(ip -o route get "${kms_addresses[0]}" | sed -n 's/.* dev \([^ ]*\).*/\1/p')"
 [[ -n "$egress" ]] || refuse "this machine has no route to Azure's KMS (${kms_addresses[0]})."
 
+# QEMU and Cloud Hypervisor run as this unprivileged user, made here if it isn't there: with no capability, no new
+# privileges, and of all groups only the one /dev/kvm belongs to. Each disk they boot is theirs for its boot only, and
+# root's again after it, and reaches them as a file this script opened (/proc/self/fd/N), wherever it is; the rest they
+# read from root's folder, and their sockets go in a folder of their own.
+vmm_user=chopin-guest-vmm
+id -u "$vmm_user" >/dev/null 2>&1 ||
+  useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$vmm_user" ||
+  refuse "couldn't make the user $vmm_user, which QEMU and Cloud Hypervisor run as."
+vmm_uid="$(id -u "$vmm_user")" vmm_gid="$(id -g "$vmm_user")"
+as_vmm=(setpriv --reuid="$vmm_uid" --regid="$vmm_gid" --groups="$(stat -c %g /dev/kvm)" --no-new-privs --inh-caps=-all --bounding-set=-all --)
+
 partial="$output.partial"
 work="$(mktemp -d)"
+chmod 0711 "$work"
+run="$work/vmm"
+install -d -m 0700 -o "$vmm_uid" -g "$vmm_gid" "$run"
+install -m 0644 "$firmware" "$work/CLOUDHV.fd"
+install -m 0644 "$ovmf_code" "$work/OVMF_CODE.fd"
 tap="cg$$"
 copy=""
 # The VMs the script runs, each under timeout, which owns it and stops it at its time limit: the script never signals
 # a VMM by its PID, which another process may hold once the VMM has ended. It asks a VMM to stop through its control
 # socket (QEMU's QMP, Cloud Hypervisor's API) and waits for it.
-qemu_job="" ch_job="" ch_api=""
+qemu_job="" ch_job="" ch_api="" disk_fd=""
 # With IPv6 on this machine, network-fence.sh fences the guest's network device for it too.
 ipv6=""
 [[ ! -d /proc/sys/net/ipv6 ]] || ipv6=1
@@ -133,7 +151,7 @@ PY
 # Stops whichever VMM runs, through its control socket, and waits until it has ended (its timeout bounds the wait).
 vmm_stop() {
   if [[ -n "$qemu_job" ]]; then
-    vmm_control qemu "$work/qmp.sock" || true
+    vmm_control qemu "$run/qmp.sock" || true
     wait "$qemu_job" 2>/dev/null || true
     qemu_job=""
   fi
@@ -143,11 +161,26 @@ vmm_stop() {
     ch_job=""
   fi
 }
-# Stops the VMs, takes a grant away, and deletes the device and then its fence; each says on stderr what it leaves.
+# Lends disk $1 to the VMMs' user for a boot, opened as $disk_fd for the VMM to reach, or with $2 = back, closes it and
+# makes it root's again.
+disk_owner() {
+  if [[ "${2:-}" == back ]]; then
+    [[ -z "$disk_fd" ]] || exec {disk_fd}<&-
+    disk_fd=""
+    chown 0:0 "$1"
+  else
+    chown "$vmm_uid:$vmm_gid" "$1"
+    exec {disk_fd}<>"$1"
+  fi
+}
+# Stops the VMs and waits for them; takes a grant away, deletes the device and then its fence, and removes the owner
+# fence once no process of the VMMs' user is left, of this run or another; each says on stderr what it leaves.
 cleanup() {
   vmm_stop
   grant_close || true
   fence_down || true
+  owner_fence_down || true
+  [[ ! -e "$partial" ]] || disk_owner "$partial" back
   [[ -z "$copy" ]] || rm -f "$copy"
   rm -rf "$work"
 }
@@ -179,14 +212,15 @@ ch_wait_exit() {
   ch_job=""
   (( status == 0 )) || { cat "$work/ch.log" >&2; fail "Cloud Hypervisor exited $status, not 0, after Windows shut down (124: its time limit). $partial is left for you to look at."; }
 }
-# Starts Cloud Hypervisor on disk $1 with the devices a Planner's VM has, its agent socket $2, for at most $3 seconds.
+# Starts Cloud Hypervisor, as the VMMs' user, on the disk lent to it ($disk_fd) with the devices a Planner's VM has, its
+# agent socket $1, for at most $2 seconds.
 ch_start() {
-  rm -f "$2" "$work/api.sock"
-  ch_api="$work/api.sock"
-  timeout -k 10 "$3" cloud-hypervisor --api-socket path="$ch_api" --firmware "$firmware" \
-    --disk path="$1",image_type=raw,direct=off,pci_device_id=1,serial="$disk_serial" \
+  rm -f "$1" "$run/api.sock"
+  ch_api="$run/api.sock"
+  timeout -k 10 "$2" "${as_vmm[@]}" cloud-hypervisor --api-socket path="$ch_api" --firmware "$work/CLOUDHV.fd" \
+    --disk "path=/proc/self/fd/$disk_fd,image_type=raw,direct=off,pci_device_id=1,serial=$disk_serial" \
     --cpus boot="$cpus",kvm_hyperv=on --memory size="$memory" --net tap="$tap",pci_device_id=2 --rng src=/dev/urandom,pci_device_id=3 \
-    --serial socket="$2" --console off > "$work/ch.log" 2>&1 &
+    --serial socket="$1" --console off > "$work/ch.log" 2>&1 &
   ch_job=$!
 }
 # Runs PowerShell commands ($2) in the guest through the agent on socket $1, and prints their output.
@@ -198,19 +232,23 @@ guest_ps() {
 # 2. The QEMU boot that binds the virtio drivers. The first-boot task shuts Windows down when it's done. This boot has
 # no serial port, so the only one Windows keeps is Cloud Hypervisor's, as COM1.
 say "booting under QEMU to bind the virtio drivers"
-cp "$ovmf_vars" "$work/vars.fd"
-truncate -s 1M "$work/bind.img"
-timeout -k 10 1200 qemu-system-x86_64 -nodefaults -no-user-config -display none -machine q35,accel=kvm \
+owner_fence_up || fail "couldn't keep user $vmm_user, which the virtual machines run as, off the network."
+install -m 0600 -o "$vmm_uid" -g "$vmm_gid" "$ovmf_vars" "$run/vars.fd"
+install -m 0600 -o "$vmm_uid" -g "$vmm_gid" /dev/null "$run/bind.img"
+truncate -s 1M "$run/bind.img"
+disk_owner "$partial"
+timeout -k 10 1200 "${as_vmm[@]}" qemu-system-x86_64 -nodefaults -no-user-config -display none -machine q35,accel=kvm \
   -cpu host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time -smp "$cpus" -m "$memory" \
-  -drive if=pflash,format=raw,readonly=on,file="$ovmf_code" -drive if=pflash,format=raw,file="$work/vars.fd" \
-  -drive file="$partial",format=raw,if=none,id=boot,cache=none,aio=native,discard=unmap -device nvme,drive=boot,serial=boot \
-  -drive file="$work/bind.img",format=raw,if=none,id=bind -device virtio-blk-pci,drive=bind,disable-legacy=on \
+  -drive if=pflash,format=raw,readonly=on,file="$work/OVMF_CODE.fd" -drive if=pflash,format=raw,file="$run/vars.fd" \
+  -drive "file=/proc/self/fd/$disk_fd,format=raw,if=none,id=boot,cache=none,aio=native,discard=unmap" -device nvme,drive=boot,serial=boot \
+  -drive file="$run/bind.img",format=raw,if=none,id=bind -device virtio-blk-pci,drive=bind,disable-legacy=on \
   -netdev user,id=net,restrict=on -device virtio-net-pci,netdev=net,disable-legacy=on \
-  -qmp unix:"$work/qmp.sock",server=on,wait=off > "$work/qemu.log" 2>&1 &
+  -qmp unix:"$run/qmp.sock",server=on,wait=off > "$work/qemu.log" 2>&1 &
 qemu_job=$!
 qemu_status=0
 wait "$qemu_job" || qemu_status=$?
 qemu_job=""
+disk_owner "$partial" back
 if (( qemu_status == 124 || qemu_status == 137 )); then
   fail "the first-boot task didn't shut Windows down within 1200 s (did prepare-guest.ps1 finish, and did Windows shut down cleanly before the disk was taken? The task's log is C:\\ProgramData\\chopin-guest\\first-boot.log in the image). $partial is left for you to look at."
 fi
@@ -223,21 +261,22 @@ fi
 # the image file, which differs for every copy.
 say "booting under Cloud Hypervisor"
 fence_up || fail "couldn't make the guest's network device $tap behind its firewall rules."
-ch_start "$partial" "$work/agent.sock" 2400
-python3 "$qga" "$work/agent.sock" wait 900 || { cat "$work/ch.log" >&2; fail "the guest agent didn't answer on COM1 within 900 s under Cloud Hypervisor."; }
-os="$(python3 "$qga" "$work/agent.sock" call guest-get-osinfo)"
+disk_owner "$partial"
+ch_start "$run/agent.sock" 2400
+python3 "$qga" "$run/agent.sock" wait 900 || { cat "$work/ch.log" >&2; fail "the guest agent didn't answer on COM1 within 900 s under Cloud Hypervisor."; }
+os="$(python3 "$qga" "$run/agent.sock" call guest-get-osinfo)"
 say "running: $os"
 # Windows makes the isolation sessions each launch runs in from Windows 11 26H2, build 26300.9550, on: the rule chopin's
 # Windows launches hold to (apps/connector/src/windows-mxc.ts, probeMxc).
-build="$(guest_ps "$work/agent.sock" '$v = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion"; "$($v.CurrentBuild).$($v.UBR)"' 2>/dev/null | tr -d '\r' | tail -1)" || true
+build="$(guest_ps "$run/agent.sock" '$v = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion"; "$($v.CurrentBuild).$($v.UBR)"' 2>/dev/null | tr -d '\r' | tail -1)" || true
 [[ "$build" =~ ^([0-9]+)\.([0-9]+)$ ]] && (( BASH_REMATCH[1] > 26300 || (BASH_REMATCH[1] == 26300 && BASH_REMATCH[2] >= 9550) )) ||
   fail "the guest runs Windows build ${build:-unknown}, and a Planner's guest needs Windows 11 Enterprise 26H2, build 26300.9550 or later, where Windows makes the isolation sessions each launch runs in."
-frozen="$(python3 "$qga" "$work/agent.sock" call guest-fsfreeze-freeze)" || fail "VSS couldn't freeze the guest's volumes."
-thawed="$(python3 "$qga" "$work/agent.sock" call guest-fsfreeze-thaw)" || fail "the thaw after a freeze of $frozen volumes failed."
+frozen="$(python3 "$qga" "$run/agent.sock" call guest-fsfreeze-freeze)" || fail "VSS couldn't freeze the guest's volumes."
+thawed="$(python3 "$qga" "$run/agent.sock" call guest-fsfreeze-thaw)" || fail "the thaw after a freeze of $frozen volumes failed."
 [[ "$frozen" =~ ^[1-9][0-9]*$ && "$thawed" == "$frozen" ]] || fail "VSS froze $frozen volumes and thawed $thawed."
 say "VSS froze and thawed $frozen volumes"
-python3 "$qga" "$work/agent.sock" call guest-fstrim > /dev/null || fail "TRIM through the guest agent failed."
-if python3 "$qga" "$work/agent.sock" call guest-file-open '{"path":"C:\\Windows\\win.ini"}' > /dev/null 2>&1; then
+python3 "$qga" "$run/agent.sock" call guest-fstrim > /dev/null || fail "TRIM through the guest agent failed."
+if python3 "$qga" "$run/agent.sock" call guest-file-open '{"path":"C:\\Windows\\win.ini"}' > /dev/null 2>&1; then
   fail "the guest agent answers guest-file-open, so its list of allowed commands isn't set."
 fi
 # Each check is a PowerShell condition that holds in a good image, then ~~ and what's wrong when it doesn't. Each runs
@@ -269,11 +308,11 @@ checks=(
   '(Get-SmbClientConfiguration).BlockNTLM ~~ Windows doesn'"'"'t refuse NTLM sign-ins to file shares'
   '-not (Get-Service ChopinSessionHelper -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files\Chopin\*.exe") ~~ a program of chopin'"'"'s is installed, which the image holds none of'
 )
-failed="$(guest_ps "$work/agent.sock" 'Get-Content -LiteralPath C:\ProgramData\chopin-guest\first-boot-failed -ErrorAction SilentlyContinue' 2>/dev/null)" || true
+failed="$(guest_ps "$run/agent.sock" 'Get-Content -LiteralPath C:\ProgramData\chopin-guest\first-boot-failed -ErrorAction SilentlyContinue' 2>/dev/null)" || true
 [[ -z "$failed" ]] || fail "the first-boot task failed: $failed (its log is C:\\ProgramData\\chopin-guest\\first-boot.log in the image)."
 bad=()
 for check in "${checks[@]}"; do
-  guest_ps "$work/agent.sock" "if (${check% ~~ *}) { exit 0 } else { exit 1 }" > /dev/null || bad+=("${check#* ~~ }")
+  guest_ps "$run/agent.sock" "if (${check% ~~ *}) { exit 0 } else { exit 1 }" > /dev/null || bad+=("${check#* ~~ }")
 done
 (( ${#bad[@]} == 0 )) || fail "the guest failed its checks: $(IFS=';'; echo "${bad[*]}")."
 say "checks passed: agent allow list, TRIM, no cloud agent or provisioning files, administrator password replaced, page file on C: encrypted, no hibernation file, crash dump, error-report dump or script block log, no automatic updates, time zone, viostor boot driver, system disk write cache, sshd, identity.ps1, no chain, launch accounts refused in C:\ProgramData, agent-desktop's folder the administrators', Containers-HNS and Client-ProjFS on, NTLM to file shares refused, no program of chopin's"
@@ -285,14 +324,14 @@ grant_open || fail "couldn't give the guest its way out to Azure's KMS for the a
 # Windows' own license (its application ID), activated (LicenseStatus 1); and the guest's one network adapter.
 licensed="(Get-CimInstance SoftwareLicensingProduct -Filter \"PartialProductKey IS NOT NULL AND ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f'\").LicenseStatus -eq 1"
 adapter='(Get-NetAdapter -Physical | Where-Object Status -eq Up | Select-Object -First 1).ifIndex'
-guest_ps "$work/agent.sock" "\$i = $adapter; New-NetIPAddress -InterfaceIndex \$i -IPAddress $guest_ip -PrefixLength 30 -DefaultGateway $host_ip | Out-Null; Start-Sleep 3" > /dev/null ||
+guest_ps "$run/agent.sock" "\$i = $adapter; New-NetIPAddress -InterfaceIndex \$i -IPAddress $guest_ip -PrefixLength 30 -DefaultGateway $host_ip | Out-Null; Start-Sleep 3" > /dev/null ||
   fail "couldn't give the guest's network adapter the activation's address $guest_ip."
 answer=""
 for address in "${kms_addresses[@]}"; do
-  answer="$(guest_ps "$work/agent.sock" "cscript //nologo \$env:windir\System32\slmgr.vbs /skms $address:1688 | Out-Null; cscript //nologo \$env:windir\System32\slmgr.vbs /ato" 2>&1)" || true
-  guest_ps "$work/agent.sock" "if ($licensed) { exit 0 } else { exit 1 }" > /dev/null && break
+  answer="$(guest_ps "$run/agent.sock" "cscript //nologo \$env:windir\System32\slmgr.vbs /skms $address:1688 | Out-Null; cscript //nologo \$env:windir\System32\slmgr.vbs /ato" 2>&1)" || true
+  guest_ps "$run/agent.sock" "if ($licensed) { exit 0 } else { exit 1 }" > /dev/null && break
 done
-guest_ps "$work/agent.sock" "cscript //nologo \$env:windir\System32\slmgr.vbs /skms ${kms_addresses[0]}:1688 | Out-Null; \$i = $adapter; Remove-NetRoute -InterfaceIndex \$i -DestinationPrefix 0.0.0.0/0 -Confirm:\$false; Remove-NetIPAddress -InterfaceIndex \$i -IPAddress $guest_ip -Confirm:\$false; Set-NetIPInterface -InterfaceIndex \$i -Dhcp Enabled" > /dev/null ||
+guest_ps "$run/agent.sock" "cscript //nologo \$env:windir\System32\slmgr.vbs /skms ${kms_addresses[0]}:1688 | Out-Null; \$i = $adapter; Remove-NetRoute -InterfaceIndex \$i -DestinationPrefix 0.0.0.0/0 -Confirm:\$false; Remove-NetIPAddress -InterfaceIndex \$i -IPAddress $guest_ip -Confirm:\$false; Set-NetIPInterface -InterfaceIndex \$i -Dhcp Enabled" > /dev/null ||
   fail "couldn't take the activation's address off the guest's network adapter."
 activation=(
   "$licensed ~~ Windows isn't activated. Azure's KMS answers Azure VMs only: run the conversion on one whose network lets TCP 1688 out to ${kms_addresses[*]}. slmgr said: $(tr -s '\r\n' ' ' <<<"$answer")"
@@ -300,15 +339,16 @@ activation=(
   "-not (Get-NetIPAddress -IPAddress $guest_ip -ErrorAction SilentlyContinue) -and (Get-NetIPInterface -AddressFamily IPv4 -InterfaceIndex $adapter).Dhcp -eq 'Enabled' ~~ the activation's address is still on the guest's network adapter, or the adapter doesn't take DHCP"
 )
 for check in "${activation[@]}"; do
-  guest_ps "$work/agent.sock" "if (${check%% ~~ *}) { exit 0 } else { exit 1 }" > /dev/null || bad+=("${check#* ~~ }")
+  guest_ps "$run/agent.sock" "if (${check%% ~~ *}) { exit 0 } else { exit 1 }" > /dev/null || bad+=("${check#* ~~ }")
 done
 (( ${#bad[@]} == 0 )) || fail "$(IFS=';'; echo "${bad[*]}")."
 grant_close || fail "couldn't show that the guest's way out to Azure's KMS is gone, so the image isn't checked with no network. $partial is left for you to look at."
 say "Windows activated against Azure's KMS, which it renews against at ${kms_addresses[0]}:1688"
-guest_ps "$work/agent.sock" 'Stop-Service sshd; Get-ChildItem C:\ProgramData\ssh -Filter "ssh_host_*" | Remove-Item -Force' ||
+guest_ps "$run/agent.sock" 'Stop-Service sshd; Get-ChildItem C:\ProgramData\ssh -Filter "ssh_host_*" | Remove-Item -Force' ||
   fail "couldn't remove the SSH host keys sshd made at this boot."
-python3 "$qga" "$work/agent.sock" shutdown
+python3 "$qga" "$run/agent.sock" shutdown
 ch_wait_exit 300
+disk_owner "$partial" back
 
 # 4. The image is written again, in order, with a hole for each aligned 1 MiB of zeros. The guest's boots wrote the
 # copy in small pieces, and freeing every zero block of it leaves thousands of extents, which every reflink copy of the
@@ -353,18 +393,21 @@ say "checking that a new copy of the image boots activated with no network"
 copy="$partial.copy"
 fence_holds || fail "the guest's network device isn't behind its firewall rules, so the image isn't checked with no network. $partial is left for you to look at."
 for attempt in 1 2; do
-  rm -f "$copy" "$work/copy.sock"
+  rm -f "$copy" "$run/copy.sock"
   cp --reflink=auto --sparse=always "$partial" "$copy"
-  ch_start "$copy" "$work/copy.sock" 900
-  python3 "$qga" "$work/copy.sock" wait 300 && break
+  disk_owner "$copy"
+  ch_start "$run/copy.sock" 900
+  python3 "$qga" "$run/copy.sock" wait 300 && break
   vmm_stop
+  disk_owner "$copy" back
   (( attempt < 2 )) || { cat "$work/ch.log" >&2; fail "the guest agent of a new copy of the image didn't answer on COM1 within 300 s, twice."; }
   say "a new copy's agent didn't answer within 300 s; booting it again"
 done
-guest_ps "$work/copy.sock" "if ($licensed) { exit 0 } else { exit 1 }" > /dev/null ||
+guest_ps "$run/copy.sock" "if ($licensed) { exit 0 } else { exit 1 }" > /dev/null ||
   fail "a new copy of the image boots unactivated: Windows doesn't keep its activation on a Planner's hardware."
-python3 "$qga" "$work/copy.sock" shutdown
+python3 "$qga" "$run/copy.sock" shutdown
 ch_wait_exit 300
+disk_owner "$copy" back
 rm -f "$copy"
 copy=""
 
