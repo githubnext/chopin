@@ -26,8 +26,14 @@ Complete these prerequisites before enabling snapshot pairing:
 
 2. Give every server slot the key through one of these settings in its secret environment:
 
-   - `POOL_SIGNING_KEY_FILE`: the path to `pool-signing.pem` as the server sees it. Use this setting when your environment file can't hold a value of several lines, such as a Docker Compose `env_file`. In Docker, mount the key read-only with `-v /etc/chopin/pool-signing.pem:/run/secrets/pool-signing.pem:ro` and set `POOL_SIGNING_KEY_FILE=/run/secrets/pool-signing.pem`.
-   - `POOL_SIGNING_KEY`: the contents of `pool-signing.pem`.
+   - `POOL_SIGNING_KEY_FILE`: the path to a copy of the key that only the server's account can read. Use it when your environment file can't hold a value of several lines, such as one passed to `docker run --env-file`. Install the copy:
+
+     ```sh
+     sudo install -D -m 0600 -o SERVICE_USER pool-signing.pem /etc/chopin/pool-signing.pem
+     ```
+
+     Replace `SERVICE_USER` with the Linux user running Chopin (`1000` for the Docker image's `bun` user). Then set `POOL_SIGNING_KEY_FILE=/etc/chopin/pool-signing.pem`. In Docker, mount the copy read-only with `-v /etc/chopin/pool-signing.pem:/run/secrets/pool-signing.pem:ro` and set `POOL_SIGNING_KEY_FILE=/run/secrets/pool-signing.pem`.
+   - `POOL_SIGNING_KEY`: the contents of `pool-signing.pem`. A Docker Compose `env_file` can hold it as a quoted value of several lines.
 
    Set only one of them: with both, or with a key the server can't read, the server refuses to start and names the setting to fix. Don't put the private key in the pool image.
 3. Export the public key as 32 raw bytes in base64url without padding. Run this command on the host that holds `pool-signing.pem`:
@@ -37,7 +43,7 @@ Complete these prerequisites before enabling snapshot pairing:
      | tail -c 32 | openssl base64 -A | tr '+/' '-_' | tr -d '='
    ```
 
-   The output is a 43-character public key.
+   The output is a 43-character public key. If you installed a copy of the key in step 2, delete the working copy with `rm pool-signing.pem`.
 
 4. Put only that public key in the pool image.
 5. After you deploy compatible pool images, set `SNAPSHOT_IMAGES=on`.

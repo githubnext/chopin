@@ -414,7 +414,7 @@ function snapshotImages(
 
 /**
  * The pool's signing key, an Ed25519 PKCS#8 PEM, from POOL_SIGNING_KEY or from the file named by
- * POOL_SIGNING_KEY_FILE: exactly one of the two. The file suits an environment file, which can't
+ * POOL_SIGNING_KEY_FILE: exactly one of the two. The file suits an environment file that can't
  * hold a value of several lines. Neither the key nor the file's path is ever part of an error.
  */
 export function poolSigningKey(env: Record<string, string | undefined>): Signer {
