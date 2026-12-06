@@ -1633,18 +1633,19 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 		if (waiting.decision === "approved") {
 			let grant = waiting.grantId ? await storage.oauth.grant(waiting.grantId) : undefined;
 			if (!grant || grant.endedAt) return oauthError("invalid_grant", "The grant has ended");
+			if (grant.generation === 0 && grant.codeExpiresAt <= now) {
+				return oauthError("expired_token", "The device code has expired; start again");
+			}
+			// A device code is a code: its proof is spent once, before anything changes, so a proof
+			// sent again changes nothing, and it binds the grant to its key, as an authorization code's
+			// does.
+			let refused = await spend(proof);
+			if (refused) return refused;
 			if (grant.generation > 0) {
 				// A device code redeemed twice: whoever holds the first answer may not be this client.
 				await storage.oauth.revoke(grant.id, now);
 				return oauthError("invalid_grant", "The device code was already used");
 			}
-			if (grant.codeExpiresAt <= now) {
-				return oauthError("expired_token", "The device code has expired; start again");
-			}
-			// A device code is a code: its proof is spent once, and binds the grant to its key, as an
-			// authorization code's does.
-			let refused = await spend(proof);
-			if (refused) return refused;
 			let redeemed = await storage.oauth.redeem(grant.id, now, proof?.jkt);
 			// While GitHub's answer about the person is pending, nothing is minted and nothing changes:
 			// the device polls again.
