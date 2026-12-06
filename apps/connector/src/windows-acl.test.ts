@@ -167,45 +167,61 @@ test.skipIf(!windows)("a launch may see its own folder, and nothing in it by tha
 	expect(said).not.toMatch(/BUILTIN\\Users:\(OI\)|BUILTIN\\Users:\(CI\)/);
 });
 
+/** `path`'s owner, group and access as SDDL, as PowerShell reads them. */
+function sddl(path: string) {
+	return execFileSync("powershell.exe", [
+		"-NoProfile",
+		"-NonInteractive",
+		"-Command",
+		`(Get-Acl -LiteralPath '${path}').Sddl`,
+	]).toString().trim();
+}
+
 test.skipIf(!windows)(
-	"every account may see a folder of chopin's user's, its attributes alone and on it alone, kept in Windows' order; a link or another's is left as it is",
+	"every account may see a folder of chopin's user's, its attributes alone and on it alone, in Windows' order; a link, one reached through a link, or another's is left as it is",
 	() => {
 		let parent = base();
 		let folder = join(parent, "state");
 		mkdirSync(join(folder, "guests"), { recursive: true });
 		// One entry of its own beside those it inherits.
 		execFileSync(ICACLS, [folder, "/grant", "*S-1-5-32-551:(RX)", "/q"]);
+		let before = sddl(folder);
+		let inherited = before.search(/\([A-Z]+;[A-Z]*ID[A-Z]*;/);
+		expect(before.indexOf("(A;;0x1200a9;;;BO)")).toBeGreaterThan(0);
+		expect(inherited).toBeGreaterThan(before.indexOf("(A;;0x1200a9;;;BO)"));
 		let reach = stateEntry(folder)?.reach;
-		let inside = access(join(folder, "guests"));
+		let inside = sddl(join(folder, "guests"));
 		expect(letEveryoneSee(folder)).toBe(true);
-		let said = access(folder);
-		// icacls lists an access in its order: its own entries, the new one last of them, then the inherited.
-		let lines = said.split(/\r?\n/).filter(line => line.includes(":("));
-		let users = lines.findIndex(line => line.includes("BUILTIN\\Users:(RA)"));
-		expect(users).toBeGreaterThan(lines.findIndex(line => line.includes("Backup Operators:(RX)")));
-		expect(users).toBeLessThan(lines.findIndex(line => line.includes("(I)")));
-		expect(said.match(/BUILTIN\\Users/g)).toHaveLength(1);
+		// Its access as it was, flags and all, with the one entry after its own and before what it inherits.
+		let after = sddl(folder);
+		expect(after).toBe(`${before.slice(0, inherited)}(A;;0x80;;;BU)${before.slice(inherited)}`);
 		// Nothing twice, nothing in it changed, and seeing it alone reads nothing of chopin's state.
 		expect(letEveryoneSee(folder)).toBe(true);
-		expect(access(folder)).toBe(said);
-		expect(access(join(folder, "guests"))).toBe(inside);
+		expect(sddl(folder)).toBe(after);
+		expect(sddl(join(folder, "guests"))).toBe(inside);
 		expect(stateEntry(folder)?.reach).toBe(reach);
-		// A folder chopin keeps stays protected.
+		// A folder chopin keeps stays protected, inheriting nothing, and reached by no one.
 		let launches = join(parent, "launches");
 		makePrivateFolder(launches);
+		let kept = sddl(launches);
+		expect(kept).toMatch(/D:P\(/);
 		expect(letEveryoneSee(launches)).toBe(true);
-		expect(access(launches)).toContain("BUILTIN\\Users:(RA)");
-		expect(access(launches)).not.toContain("(I)");
+		expect(sddl(launches)).toBe(`${kept}(A;;0x80;;;BU)`);
 		expect(stateEntry(launches)?.reach).toBe("none");
-		// A link, and what it leads to, and Windows' own folder, are left as they are.
+		// A link, a folder reached through one on the way, and Windows' own folder are left as they
+		// are, and so are what the link leads to and what is in it.
 		let link = join(parent, "link");
-		symlinkSync(join(folder, "guests"), link, "junction");
+		symlinkSync(folder, link, "junction");
+		let linked = sddl(link);
 		expect(letEveryoneSee(link)).toBe(false);
-		expect(access(join(folder, "guests"))).toBe(inside);
+		expect(letEveryoneSee(join(link, "guests"))).toBe(false);
+		expect(sddl(link)).toBe(linked);
+		expect(sddl(folder)).toBe(after);
+		expect(sddl(join(folder, "guests"))).toBe(inside);
 		let windowsFolder = process.env.SystemRoot || "C:\\Windows";
-		let before = access(windowsFolder);
+		let theirs = sddl(windowsFolder);
 		expect(letEveryoneSee(windowsFolder)).toBe(false);
-		expect(access(windowsFolder)).toBe(before);
+		expect(sddl(windowsFolder)).toBe(theirs);
 	},
 );
 
