@@ -265,7 +265,10 @@ export class SnapshotStore {
 	#unreadable: UnreadableDocuments = { keyUnavailable: [], unopened: [] };
 	/** What the last sweep that read documents' manifests couldn't read, and when it ended. */
 	#lastUnreadable: (UnreadableDocuments & { measuredAt: number }) | undefined;
-	/** The documents this sweep kept whole because their kept saves name data the store doesn't hold. */
+	/**
+	 * The documents this sweep kept whole because their kept saves name data the store doesn't hold, or
+	 * their current head names a manifest it doesn't hold.
+	 */
 	#unmatched: string[] = [];
 	/** When each name was last probed, for `SNAPSHOT_PROBE_EVERY_MS`, and the names being probed. */
 	#probed = new Map<string, number>();
@@ -748,7 +751,9 @@ export class SnapshotStore {
 		let headKey = `heads/${begun.chain}.json`;
 		keep.add(headKey);
 		// A head, or the manifest it names, that is there but can't be read whole or as one names
-		// objects nobody can tell: everything is kept. Only one that isn't there names nothing more.
+		// objects nobody can tell: everything is kept. Only a head that isn't there names nothing more.
+		// The engine writes a manifest before the head that names it, so a head naming a manifest that
+		// isn't there means the chain and the store disagree: everything is kept, and said.
 		let head = await this.#readWhole(segments, headKey, HEAD_BYTES);
 		if (head === undefined) return keep;
 		let manifestKey = head === TOO_LARGE ? undefined : headManifest(head);
@@ -759,7 +764,10 @@ export class SnapshotStore {
 			this.#unreadable.keyUnavailable.push(segments[1]!);
 			return undefined;
 		}
-		if (text === undefined) return keep;
+		if (text === undefined) {
+			this.#unmatched.push(segments[1]!);
+			return undefined;
+		}
 		let names = text !== TOO_LARGE && text.length
 			? manifestNames(text.toString("utf8"))
 			: undefined;
