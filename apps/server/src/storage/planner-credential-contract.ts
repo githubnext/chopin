@@ -274,7 +274,12 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 					await storage.plannerCredentials.put(stored);
 				}
 				expect(await storage.plannerCredentials.find(before.digest, AT)).toEqual(before);
-				await storage.sessions.deleteForUser(userId, AT, lease);
+				let operation = crypto.randomUUID();
+				await storage.sessions.deleteForUser(userId, AT, lease, operation);
+				// Until the sign-out is finished, none of theirs is read, whenever it was handed out.
+				expect(await storage.plannerCredentials.find(after.digest, AT)).toBeUndefined();
+				expect(await storage.sessions.finishSignOutEverywhere(userId, operation, AT, lease))
+					.toBe(true);
 				for (let gone of [before, atTheTime, untimed]) {
 					expect(await storage.plannerCredentials.find(gone.digest, AT)).toBeUndefined();
 				}

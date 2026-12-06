@@ -4,6 +4,8 @@ import { MemoryStorage } from "../storage/memory/adapter";
 import { payerWork, plannerWork, REST_QUIET_MS, Sessions, signedOutSince } from "./session";
 
 import { GitHubError, GitHubTokenError } from "../github/client";
+import { StorageError } from "../storage/errors";
+import { testLease } from "../storage/contract-support";
 
 import type { GitHubTokenGrant } from "../github/client";
 import type { SessionEnd } from "./session";
@@ -675,6 +677,167 @@ describe("signing out everywhere", () => {
 		expect(await browsing).toBeUndefined();
 		expect(await sessions.resolve(issued.id)).toBeUndefined();
 		expect(sessions.isLive(issued.id)).toBe(false);
+	});
+
+	it("refuses a launch begun while it was being written, whose start was read before a check of their sign-in that still answered then", async () => {
+		let { storage, sessions, request, clock } = await fixture();
+		// The database's clock moves on with each read.
+		let at = clock().getTime();
+		let adapter: StorageAdapter = storage;
+		adapter.now = async () => new Date(at += 1_000);
+		let entered = Promise.withResolvers<void>();
+		let gate = Promise.withResolvers<void>();
+		let deleteForUser = storage.sessions.deleteForUser.bind(storage.sessions);
+		storage.sessions.deleteForUser = async (...args) => {
+			entered.resolve();
+			await gate.promise;
+			return deleteForUser(...args);
+		};
+		let ending = sessions.signOutEverywhere("U_test");
+		await entered.promise;
+		// A launch begins while the sign-out is written: its start is read on the database's clock,
+		// then its person's sign-in, which still answers.
+		let started = await adapter.now();
+		expect(await sessions.authenticate(request)).toBeDefined();
+		gate.resolve();
+		expect(await ending).toBe(1);
+		expect(await signedOutSince(storage, "U_test", started)).toBe(true);
+	});
+
+	it("tells what it ended while every launch of theirs is still refused, then lets launches after it run", async () => {
+		let { storage, clock, options } = await fixture();
+		let at = clock().getTime();
+		let adapter: StorageAdapter = storage;
+		adapter.now = async () => new Date(at += 1_000);
+		let refusedWhenTold: boolean[] = [];
+		let sessions = new Sessions(
+			storage,
+			true,
+			clock,
+			options({
+				onSignedOutEverywhere: async userId => {
+					refusedWhenTold.push(await signedOutSince(storage, userId, new Date(at + 60 * 60_000)));
+				},
+			}),
+		);
+		expect(await sessions.signOutEverywhere("U_test")).toBe(1);
+		expect(refusedWhenTold).toEqual([true]);
+		expect(await signedOutSince(storage, "U_test", new Date(at))).toBe(true);
+		expect(await signedOutSince(storage, "U_test", new Date(at + 1))).toBe(false);
+	});
+
+	it("refuses every launch of theirs until it is finished, when it can't be finished as it ends, and the writer's sweep finishes it without their signing out again", async () => {
+		let { storage, issued, clock, options } = await fixture();
+		let sessions = new Sessions(storage, true, clock, options());
+		let finish = storage.sessions.finishSignOutEverywhere.bind(storage.sessions);
+		storage.sessions.finishSignOutEverywhere = async () => {
+			throw new StorageError("unavailable", "the database is not there");
+		};
+		expect(await sessions.signOutEverywhere("U_test")).toBe(1);
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+		expect(await signedOutSince(storage, "U_test", new Date(clock().getTime() + 60 * 60_000)))
+			.toBe(true);
+		storage.sessions.finishSignOutEverywhere = finish;
+		let at = clock().getTime() + 5_000;
+		let adapter: StorageAdapter = storage;
+		adapter.now = async () => new Date(at);
+		await sessions.sweep();
+		expect(await storage.sessions.signedOutEverywhereAt("U_test")).toEqual(new Date(at));
+		expect(await signedOutSince(storage, "U_test", new Date(at + 1))).toBe(false);
+	});
+
+	it("left pending by a writer that stopped before finishing it, is finished by the next writer's sweep, which tells it again", async () => {
+		let { storage, clock, options } = await fixture();
+		let lease = await testLease(storage);
+		// The writer that signed them out stopped right after its write.
+		await storage.sessions.deleteForUser("U_test", clock(), lease);
+		expect(await storage.sessions.signedOutEverywhereAt("U_test")).toBe("pending");
+		let told: string[] = [];
+		let next = new Sessions(
+			storage,
+			true,
+			clock,
+			options({
+				lease: () => lease,
+				onSignedOutEverywhere: async userId => {
+					told.push(userId);
+				},
+			}),
+		);
+		let at = clock().getTime() + 10_000;
+		let adapter: StorageAdapter = storage;
+		adapter.now = async () => new Date(at);
+		await next.sweep();
+		expect(told).toEqual(["U_test"]);
+		expect(await storage.sessions.signedOutEverywhereAt("U_test")).toEqual(new Date(at));
+		// Their next launch, after they sign in again, runs.
+		expect(await signedOutSince(storage, "U_test", new Date(at + 1_000))).toBe(false);
+		expect(await storage.sessions.pendingSignOutsEverywhere()).toEqual([]);
+	});
+
+	it("is finished only by itself: an earlier one finishing after it was written leaves it pending until it has ended what it ends", async () => {
+		let { storage, clock, options } = await fixture();
+		let at = clock().getTime();
+		let adapter: StorageAdapter = storage;
+		adapter.now = async () => new Date(at += 1_000);
+		let telling = Promise.withResolvers<void>();
+		let told = Promise.withResolvers<void>();
+		let tells = 0;
+		let sessions = new Sessions(
+			storage,
+			true,
+			clock,
+			options({
+				onSignedOutEverywhere: async () => {
+					if (tells++ > 0) return;
+					telling.resolve();
+					await told.promise;
+				},
+			}),
+		);
+		// The first sign-out everywhere is telling what it ended.
+		let first = sessions.signOutEverywhere("U_test");
+		await telling.promise;
+		// They sign in again, and a second sign-out everywhere is written, its answer held.
+		let again = await sessions.issue("U_test", { ...grant, accessToken: "ghu_again" });
+		let request = new Request(`${persistence.origin}/api/session`, {
+			headers: { cookie: again.cookie.split(";", 1)[0]! },
+		});
+		let written = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		let deleteForUser = storage.sessions.deleteForUser.bind(storage.sessions);
+		storage.sessions.deleteForUser = async (...args) => {
+			let ended = await deleteForUser(...args);
+			written.resolve();
+			await answer.promise;
+			return ended;
+		};
+		let second = sessions.signOutEverywhere("U_test");
+		await written.promise;
+		// The first finishes now, which leaves the second's pending.
+		told.resolve();
+		expect(await first).toBe(1);
+		expect(await storage.sessions.signedOutEverywhereAt("U_test")).toBe("pending");
+		// A launch begins: its start is read, then the new sign-in, which still answers here.
+		let started = await adapter.now();
+		expect(await sessions.authenticate(request)).toBeDefined();
+		answer.resolve();
+		expect(await second).toBe(1);
+		expect(await signedOutSince(storage, "U_test", started)).toBe(true);
+	});
+
+	it("is finished no earlier than a launch's start read before it, though the database's clock stepped back meanwhile", async () => {
+		let { storage, sessions, request, clock } = await fixture();
+		let readings = [clock().getTime() + 60_000];
+		let adapter: StorageAdapter = storage;
+		adapter.now = async () => new Date(readings.shift() ?? clock().getTime());
+		adapter.latestNow = () => new Date(clock().getTime() + 60_000);
+		// A launch's start is read, then its person's sign-in, which answers.
+		let started = await adapter.now();
+		expect(await sessions.authenticate(request)).toBeDefined();
+		// The database's clock steps back a minute, and they are signed out everywhere.
+		expect(await sessions.signOutEverywhere("U_test")).toBe(1);
+		expect(await signedOutSince(storage, "U_test", started)).toBe(true);
 	});
 
 	it("is refused as unavailable past the writer lease, ending nothing", async () => {

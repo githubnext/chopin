@@ -449,13 +449,75 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 					expect((await storage.oauth.grant(grant.id))?.endedAt).toBeDefined();
 				}
 				expect((await storage.oauth.grant(strangers.id))?.endedAt).toBeUndefined();
-				expect(await storage.sessions.signedOutEverywhereAt(userId)).toEqual(LATER);
+				expect(await storage.sessions.signedOutEverywhereAt(userId)).toBe("pending");
 				expect(await storage.sessions.signedOutEverywhereAt(strangerId)).toBeUndefined();
-				// A later one moves the time on; one that reads an earlier clock never moves it back.
-				let latest = new Date(LATER.getTime() + 60_000);
-				await storage.sessions.deleteForUser(userId, latest, lease);
-				await storage.sessions.deleteForUser(userId, NOW, lease);
-				expect(await storage.sessions.signedOutEverywhereAt(userId)).toEqual(latest);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a sign-out everywhere stays pending until the operation that keeps it finishes it, once, and none is made for someone never signed out", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let userId = await person(storage);
+				let strangerId = await person(storage);
+				let [first, second] = [crypto.randomUUID(), crypto.randomUUID()];
+				await storage.sessions.deleteForUser(userId, NOW, lease, first);
+				expect(await storage.sessions.signedOutEverywhereAt(userId)).toBe("pending");
+				// Others signed out on the same storage may be pending too.
+				expect(await storage.sessions.pendingSignOutsEverywhere())
+					.toContainEqual({ userId, operation: first });
+				expect(await storage.sessions.finishSignOutEverywhere(userId, second, LATER, lease)).toBe(
+					false,
+				);
+				expect(await storage.sessions.signedOutEverywhereAt(userId)).toBe("pending");
+				expect(await storage.sessions.finishSignOutEverywhere(userId, first, LATER, lease)).toBe(
+					true,
+				);
+				expect(await storage.sessions.signedOutEverywhereAt(userId)).toEqual(LATER);
+				expect((await storage.sessions.pendingSignOutsEverywhere()).map(value => value.userId))
+					.not.toContain(userId);
+				// Finished once: a later finish moves nothing.
+				expect(await storage.sessions.finishSignOutEverywhere(userId, first, NOW, lease)).toBe(
+					false,
+				);
+				expect(await storage.sessions.signedOutEverywhereAt(userId)).toEqual(LATER);
+				expect(await storage.sessions.finishSignOutEverywhere(strangerId, first, LATER, lease))
+					.toBe(false);
+				expect(await storage.sessions.signedOutEverywhereAt(strangerId)).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a later sign-out everywhere is finished only by its own operation, never earlier than the last finished one", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let userId = await person(storage);
+				let [first, second, third] = [
+					crypto.randomUUID(),
+					crypto.randomUUID(),
+					crypto.randomUUID(),
+				];
+				await storage.sessions.deleteForUser(userId, NOW, lease, first);
+				// Signed out everywhere again before the first is finished: the first can't finish it.
+				await storage.sessions.deleteForUser(userId, NOW, lease, second);
+				expect(await storage.sessions.finishSignOutEverywhere(userId, first, LATER, lease)).toBe(
+					false,
+				);
+				expect(await storage.sessions.signedOutEverywhereAt(userId)).toBe("pending");
+				expect(await storage.sessions.finishSignOutEverywhere(userId, second, LATER, lease)).toBe(
+					true,
+				);
+				expect(await storage.sessions.signedOutEverywhereAt(userId)).toEqual(LATER);
+				// The database's clock stepped back before the next: it keeps the later time.
+				await storage.sessions.deleteForUser(userId, NOW, lease, third);
+				expect(await storage.sessions.finishSignOutEverywhere(userId, third, NOW, lease)).toBe(
+					true,
+				);
+				expect(await storage.sessions.signedOutEverywhereAt(userId)).toEqual(LATER);
 			} finally {
 				await storage.close();
 			}

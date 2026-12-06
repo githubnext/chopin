@@ -219,9 +219,11 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			},
 		},
 	);
+	/** Now on the database's clock, which signing a person out everywhere is stamped on. */
+	let storedNow = async () => auth.storage.now ? await auth.storage.now() : auth.clock();
 	let starter = createBuildStarter({
 		withPlan: options.withPlan,
-		now: async () => auth.storage.now ? await auth.storage.now() : auth.clock(),
+		now: storedNow,
 		connections: options.connections,
 		connector,
 		takers: options.takers,
@@ -243,9 +245,16 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			return json({ error: "implementation request failed" }, 500);
 		}
 	};
-	async function browser(request: Request, id: string) {
+	/**
+	 * The browser's signed-in person, the document and their access to its repository. With `timed`,
+	 * also `asked`: now on the database's clock, read once the cookie is known and before the sign-in
+	 * is handed over for the last time, for GitHub, so signing its person out everywhere from then on
+	 * refuses what is asked.
+	 */
+	async function browser(request: Request, id: string, timed = false) {
 		let session = await auth.sessions.authenticate(request);
 		if (!session) throw new GitHubError("authentication required", 401);
+		let asked = timed ? await storedNow() : undefined;
 		let channel = await auth.storage.channels.get(id);
 		if (!channel || channel.parentChannelId) throw new GitHubError("document not found", 404);
 		let { value: repository } = await auth.sessions.use(
@@ -255,7 +264,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 		if (!repository?.permissions.pull || repository.id !== channel.repositoryId) {
 			throw new GitHubError("document not found", 404);
 		}
-		return { session, channel, repository };
+		return { session, channel, repository, asked };
 	}
 	router.on(
 		"GET",
@@ -376,7 +385,9 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			if (!ownOrigin(auth.config, request.headers.get("origin"))) {
 				throw new GitHubError("origin is not allowed", 403);
 			}
-			let { session, channel, repository } = await browser(request, id);
+			// Asked for as of now on the database's clock, before the browser's sign-in is handed over
+			// for the last time: signing its person out everywhere from then on refuses the build.
+			let { session, channel, repository, asked } = await browser(request, id, true);
 			if (!repository.permissions.push && !repository.permissions.admin || channel.archivedAt) {
 				throw new GitHubError("repository write access is required", 403);
 			}
@@ -387,6 +398,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 				userId: session.user.id,
 				approvedBy: session.user.login,
 				...input,
+				asked,
 			});
 			if (!result.ok) {
 				if (result.machineRefused) {
@@ -454,7 +466,8 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			if (!ownOrigin(auth.config, request.headers.get("origin"))) {
 				throw new GitHubError("origin is not allowed", 403);
 			}
-			let { session, channel, repository } = await browser(request, id);
+			// As a build's: asked for before the browser's sign-in is handed over for the last time.
+			let { session, channel, repository, asked } = await browser(request, id, true);
 			if (!repository.permissions.push && !repository.permissions.admin || channel.archivedAt) {
 				throw new GitHubError("repository write access is required", 403);
 			}
@@ -462,6 +475,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 				documentId: id,
 				repositoryId: channel.repositoryId,
 				userId: session.user.id,
+				asked,
 			});
 			if (!result.ok) {
 				if (result.machineRefused) {
