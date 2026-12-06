@@ -286,10 +286,25 @@ export class CredentialSealer {
 		let kept = this.#unwrapped.get(
 			`${parts.keyId}\n${Buffer.from(parts.wrapped).toString("base64")}`,
 		);
+		if (!kept) {
+			await this.#unwrap(parts.keyId, parts.wrapped);
+			return true;
+		}
 		// One kept for more than half its time is unwrapped again, so a warm-up repeated as often keeps
-		// it, and a key version disabled since drops it.
-		if (kept && kept.until - this.#clock() > UNWRAPPED_FOR_MS / 2) return false;
-		await this.#unwrap(parts.keyId, parts.wrapped, true);
+		// it. Until Key Vault answers, and if it fails for a while, the one kept serves until its time;
+		// one Key Vault refuses, as for a key version disabled since, goes now.
+		if (kept.until - this.#clock() > UNWRAPPED_FOR_MS / 2) return false;
+		let name = `${parts.keyId}\n${Buffer.from(parts.wrapped).toString("base64")}`;
+		let again = this.#asked(parts.keyId, parts.wrapped);
+		try {
+			await again;
+			this.#keep(name, again);
+		} catch (err) {
+			let refused = err instanceof CredentialKeyUnavailable && err.cause instanceof KeyVaultError
+				&& !err.cause.transient;
+			if (refused && this.#unwrapped.get(name) === kept) this.#unwrapped.delete(name);
+			throw err;
+		}
 		return true;
 	}
 
@@ -336,7 +351,7 @@ export class CredentialSealer {
 		);
 	}
 
-	#unwrap(keyId: string, wrapped: Uint8Array, again = false): Promise<CryptoKey> {
+	#unwrap(keyId: string, wrapped: Uint8Array): Promise<CryptoKey> {
 		let vault = this.#vault;
 		let named = keyNamed(keyId);
 		if (!vault) {
@@ -355,12 +370,24 @@ export class CredentialSealer {
 			if (until <= now) this.#unwrapped.delete(other);
 		}
 		let kept = this.#unwrapped.get(name);
-		if (kept && kept.until > now && !again) {
+		if (kept && kept.until > now) {
 			this.#unwrapped.delete(name);
 			this.#unwrapped.set(name, kept);
 			return kept.key;
 		}
-		let key = vault.key.unwrap("RSA-OAEP-256", wrapped, keyId).then(
+		let key = this.#asked(keyId, wrapped);
+		this.#keep(name, key);
+		key.catch(() => {
+			if (this.#unwrapped.get(name)?.key === key) this.#unwrapped.delete(name);
+		});
+		return key;
+	}
+
+	/** The data key `wrapped` holds, as Key Vault unwraps it now, kept nowhere. */
+	#asked(keyId: string, wrapped: Uint8Array): Promise<CryptoKey> {
+		let vault = this.#vault!;
+		let named = keyNamed(keyId);
+		return vault.key.unwrap("RSA-OAEP-256", wrapped, keyId).then(
 			async opened => {
 				let dataKey = opened.value;
 				try {
@@ -387,11 +414,6 @@ export class CredentialSealer {
 				),
 			);
 		});
-		this.#keep(name, key);
-		key.catch(() => {
-			if (this.#unwrapped.get(name)?.key === key) this.#unwrapped.delete(name);
-		});
-		return key;
 	}
 
 	/** Keeps a data key for `UNWRAPPED_FOR_MS`, the newest `UNWRAPPED_KEPT` of them. */

@@ -33,7 +33,14 @@ function vault() {
 	let versions = new Map(
 		[V1, V2].map(version => [version, generateKeyPairSync("rsa", { modulusLength: 2048 })]),
 	);
-	let state = { current: V1, up: true, short: false, elsewhere: false, calls: [] as string[] };
+	let state = {
+		current: V1,
+		up: true,
+		busy: false,
+		short: false,
+		elsewhere: false,
+		calls: [] as string[],
+	};
 	let fetch = async (input: string | URL | Request, init?: RequestInit) => {
 		let url = new URL(String(input));
 		let body = JSON.parse(String(init!.body)) as { alg: string; value: string };
@@ -41,6 +48,7 @@ function vault() {
 		let used = operation ? version! : state.current;
 		state.calls.push(`${url.hostname} ${operation ?? version} ${used}`);
 		if (!state.up) return Response.json({ error: { code: "Forbidden" } }, { status: 403 });
+		if (state.busy) return Response.json({ error: { code: "Throttled" } }, { status: 503 });
 		// The key allows RSA-OAEP-256 only, as the docs create it.
 		if (body.alg !== "RSA-OAEP-256") {
 			return Response.json({ error: { code: "BadParameter" } }, { status: 400 });
@@ -301,20 +309,33 @@ describe("stored credentials sealed under Key Vault", () => {
 		expect(await standby.warm(sealed)).toBe(true);
 		expect(await standby.warm(sealed)).toBe(false);
 		expect([unwraps(), standby.kept(sealed)]).toEqual([1, true]);
-		// The warm-up repeated half the key's time later unwraps it again, so it lasts past the first.
+		// Half the key's time later, Key Vault busy: the warm-up fails, and the kept key still serves.
 		now += UNWRAPPED_FOR_MS / 2;
+		state.busy = true;
+		expect(await failure(standby.warm(sealed))).toBeInstanceOf(CredentialKeyUnavailable);
+		expect(standby.kept(sealed)).toBe(true);
+		expect(await standby.open("row-1", sealed)).toEqual({ secret: "one" });
+		// Answering again, it unwraps it again, so the key lasts past its first time.
+		state.busy = false;
+		let before = unwraps();
 		expect(await standby.warm(sealed)).toBe(true);
+		expect(unwraps()).toBe(before + 1);
 		now += UNWRAPPED_FOR_MS / 2 + 1;
 		state.up = false;
 		expect(await standby.open("row-1", sealed)).toEqual({ secret: "one" });
-		expect(unwraps()).toBe(2);
+		// Half its time on again, Key Vault refusing, as for a disabled version: the key goes.
+		now += UNWRAPPED_FOR_MS / 2;
+		expect(await failure(standby.warm(sealed))).toBeInstanceOf(CredentialKeyUnavailable);
+		expect(standby.kept(sealed)).toBe(false);
+		state.up = true;
 		// A credential sealed with SESSION_ENCRYPTION_KEY asks nothing; a forged one is refused first.
 		let local = await new CredentialSealer(SECRET, CONTEXT).seal("row-2", { secret: "two" });
 		expect(await standby.warm(local)).toBe(false);
 		let forged = new Uint8Array(sealed);
 		forged[forged.length - 1]! ^= 1;
+		let asked = unwraps();
 		expect(await failure(standby.warm(forged))).toBeInstanceOf(StorageError);
-		expect(unwraps()).toBe(2);
+		expect(unwraps()).toBe(asked);
 	});
 
 	it("wipe each raw data key from memory once Key Vault has wrapped or unwrapped it", async () => {
