@@ -2809,14 +2809,19 @@ export class PostgresStorage implements StorageAdapter {
 			}
 			if (input.standing) {
 				// Shared with any commit of the same person's, exclusive of a sign-out everywhere's write.
-				let [row] = await transaction<{ at: Timestamp; pending: boolean }[]>`
-					SELECT signed_out_at AS at, pending_id IS NOT NULL AS pending
+				let [row] = await transaction<
+					{ at: Timestamp; pending: boolean; generation: number | string }[]
+				>`
+					SELECT signed_out_at AS at, pending_id IS NOT NULL AS pending, generation
 					FROM signed_out_everywhere WHERE user_id = ${input.standing.userId}
 					FOR SHARE
 				`;
+				let { since, generation } = input.standing;
 				if (
 					row && (row.pending
-						|| input.standing.since.getTime() <= new Date(row.at).getTime())
+						|| (generation === undefined
+							? since.getTime() <= new Date(row.at).getTime()
+							: generation < Number(row.generation)))
 				) throw new StandingEnded(input.standing.userId);
 			}
 			let sequence = integer(locked.nextSequence, "channel sequence");

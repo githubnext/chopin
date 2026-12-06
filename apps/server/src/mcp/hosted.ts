@@ -56,6 +56,7 @@ import type { KeyedInvocation } from "./invoke";
 import type { Orchestrated } from "../chat/service";
 import type { GitHubUser, Repository as GitHubRepository } from "../github/client";
 import type { AuthenticatedSession } from "../auth/session";
+import { signOutGeneration } from "../auth/session";
 import type { HostedRepository } from "../agent/repository";
 import type { DocumentRoom } from "../agent/tools";
 import type { IndexWriter, PlannerState } from "../agent/orchestrate";
@@ -1372,9 +1373,11 @@ export function hosted(
 					? {
 						buildPlan: {
 							async build(caller, input) {
-								// Asked for as of now, before the caller's credential and their sign-in are
-								// read again below: signing them out everywhere from then on refuses the build.
+								// Asked for as of now, with the person's sign-out generation, before the caller's
+								// credential and their sign-in are read again below: signing them out
+								// everywhere from then on refuses the build.
 								let asked = await storedNow();
+								let generation = await signOutGeneration(auth.storage, caller.user.id);
 								let located = await locatedChannel(caller, input.id);
 								if (!located) {
 									return { status: "refused", code: "document-unavailable" };
@@ -1431,6 +1434,7 @@ export function hosted(
 									...(input.retry !== undefined ? { retry: input.retry } : {}),
 									...(input.rebuild !== undefined ? { rebuild: input.rebuild } : {}),
 									asked,
+									signOutGeneration: generation,
 								});
 							},
 						},
@@ -1703,6 +1707,7 @@ export function hosted(
 								...(callbacks.startBuild ? { startBuild: callbacks.startBuild } : {}),
 								// A build's start, read before its caller is authorized (`authorize`).
 								now: storedNow,
+								signOutGeneration: userId => signOutGeneration(auth.storage, userId),
 								authorize: async (_source, purpose) => {
 									if (!canWrite) return { ok: false, reason: "repository-forbidden" };
 									let session = await auth.sessions.forUser(caller.user.id);

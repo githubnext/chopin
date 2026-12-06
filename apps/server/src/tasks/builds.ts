@@ -406,7 +406,15 @@ export async function queueBuild(
 				await persistExclusive(
 					plan,
 					true,
-					mayCommit && asked ? { userId: buildFields.user, since: asked } : undefined,
+					mayCommit && asked
+						? {
+							userId: buildFields.user,
+							since: asked,
+							...(buildFields.signOutGeneration === undefined
+								? {}
+								: { generation: buildFields.signOutGeneration }),
+						}
+						: undefined,
 				);
 			} catch (error) {
 				Object.assign(plan, previous);

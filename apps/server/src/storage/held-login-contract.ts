@@ -462,7 +462,7 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 			try {
 				let { userId, channelId, lease } = await userAndChannel(storage);
 				let revision = 0;
-				let commit = async (since: Date) => {
+				let commit = async (since: Date, generation?: number) => {
 					let committed = await storage.collaboration.commit({
 						channelId,
 						lease,
@@ -472,13 +472,16 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 						sidecar: { builds: [{ id: id("build") }] },
 						events: [],
 						now: NOW,
-						standing: { userId, since },
+						standing: { userId, since, ...(generation === undefined ? {} : { generation }) },
 					});
 					revision = committed.revision;
 					return committed.revision;
 				};
-				let refused = async (since: Date) => {
-					let error = await commit(since).then(() => undefined, (caught: unknown) => caught);
+				let refused = async (since: Date, generation?: number) => {
+					let error = await commit(since, generation).then(
+						() => undefined,
+						(caught: unknown) => caught,
+					);
 					expect(error).toBeInstanceOf(StandingEnded);
 					// Nothing was stored: the next commit is still at the same revision.
 					expect((await storage.channels.get(channelId))?.revision).toBe(revision);
@@ -495,6 +498,11 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 				await refused(NOW);
 				await refused(LATER);
 				expect(await commit(new Date(LATER.getTime() + 1))).toBe(2);
+				// With the generation read as it was asked for, that decides, whatever the times say: one
+				// read before the sign-out is refused, one read after it lands.
+				let { generation } = await storage.sessions.signOutStanding(userId);
+				await refused(new Date(LATER.getTime() + 60_000), generation - 1);
+				expect(await commit(NOW, generation)).toBe(3);
 			} finally {
 				await storage.close();
 			}

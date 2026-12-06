@@ -1035,15 +1035,19 @@ export type CommitChannel = {
 	allowArchived?: boolean;
 	/**
 	 * The person whose standing what it records rests on, read in its own transaction: refused with
-	 * `StandingEnded`, writing nothing, while `userId`'s sign-out everywhere is pending or once it
-	 * was signed out everywhere at or after `since`. Read under a share lock, so a sign-out
-	 * everywhere commits wholly before the commit, which then refuses, or after it.
+	 * `StandingEnded`, writing nothing, while `userId`'s sign-out everywhere is pending, once their
+	 * sign-out generation grew past `generation`, or, with none, once they were signed out
+	 * everywhere at or after `since`. Read under a share lock, so a sign-out everywhere commits
+	 * wholly before the commit, which then refuses, or after it.
 	 */
 	standing?: CommitStanding;
 };
 
-/** Whose standing a commit rests on, as of when they asked for what it records. */
-export type CommitStanding = { userId: string; since: Date };
+/**
+ * Whose standing a commit rests on, as of when they asked for what it records, and their sign-out
+ * generation read then (`signedOutSince`).
+ */
+export type CommitStanding = { userId: string; since: Date; generation?: number };
 
 /** A commit refused because the person its record rests on was signed out everywhere since. */
 export class StandingEnded extends StorageError {

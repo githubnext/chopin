@@ -339,14 +339,18 @@ describe("orchestrate", () => {
 			database = new Date(database.getTime() + 60_000);
 			return signedIn(...args);
 		};
-		let asked: Array<Date | undefined> = [];
+		context.deps.signOutGeneration = async userId => {
+			read.push(`generation of ${userId}`);
+			return 4;
+		};
+		let asked: Array<{ at?: Date; generation?: number }> = [];
 		context.deps.startBuild = async input => {
-			asked.push(input.asked);
+			asked.push({ at: input.asked, generation: input.signOutGeneration });
 			return { status: "drafting", planRevision: 0 };
 		};
 		await context.call({ operation: "build", targets: [login!.id] });
-		expect(read).toEqual(["time", "sign-in"]);
-		expect(asked).toEqual([new Date("2026-01-02T03:00:00.000Z")]);
+		expect(read).toEqual(["time", "generation of U_mona", "sign-in"]);
+		expect(asked).toEqual([{ at: new Date("2026-01-02T03:00:00.000Z"), generation: 4 }]);
 	});
 
 	test("open creates each document linked to this one, and a retry makes none twice", async () => {

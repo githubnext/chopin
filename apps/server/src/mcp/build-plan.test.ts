@@ -521,8 +521,18 @@ describe("MCP build_plan and shared build starter", () => {
 		let started = await ctx.call({ id: ctx.channel.id });
 		expect(started.result?.isError).toBeUndefined();
 		let build = ctx.opened.plan.builds.at(-1)!;
-		// Its machine can't claim it, so no run of it gets a run token.
+		// It kept the sign-out generation read before the sign-out, so its machine can't claim it and
+		// no run of it gets a run token, whatever the times say.
+		expect(build.signOutGeneration).toBe(0);
 		expect(await signedOutSince(ctx.storage, alice.id, Date.parse(build.createdAt))).toBe(true);
+		expect(
+			await signedOutSince(
+				ctx.storage,
+				alice.id,
+				Date.now() + 60 * 60_000,
+				build.signOutGeneration,
+			),
+		).toBe(true);
 	});
 
 	it("refuses a draft plan with its reason, and records members' and agents' marks over set_plan_state", async () => {
