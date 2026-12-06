@@ -57,13 +57,16 @@ type Call = {
 	at: number;
 };
 
+/** A helper reply that resets the connection without a word, as a helper its service killed leaves it. */
+const RESET = Symbol("reset");
+
 let cleanup: Array<() => Promise<unknown> | unknown> = [];
 afterEach(async () => {
 	for (let close of cleanup.splice(0).toReversed()) await close();
 });
 
 async function poolImage(options: {
-	reply?: (request: { op: string; challenge?: unknown }) => string | undefined;
+	reply?: (request: { op: string; challenge?: unknown }) => string | typeof RESET | undefined;
 	version?: () => Response;
 	challenge?: () => Response | undefined;
 	pair?: (call: Call, setIdleTimeout: (seconds: number) => void) => Response;
@@ -83,7 +86,8 @@ async function poolImage(options: {
 			let request = JSON.parse(line);
 			helperRequests.push(request);
 			let reply = (options.reply ?? helperReply)(request);
-			if (reply !== undefined) socket.end(reply);
+			if (reply === RESET) socket.resetAndDestroy();
+			else if (reply !== undefined) socket.end(reply);
 		});
 	});
 	await new Promise<void>((resolve, reject) => {
@@ -428,13 +432,14 @@ test.skipIf(process.platform !== "linux").each(
 			"couldn't reach Azure metadata",
 		],
 		["malformed JSON", "{private reply text\n", "returned an invalid reply"],
-		["closed without answering", "", "closed the connection without answering"],
+		["closed without answering", "", "The pool image helper ended without answering."],
+		["killed mid-request", RESET, "The pool image helper ended without answering."],
 		[
 			"extra reply line",
 			'{"ok":true,"op":"identity-token"}\nprivate reply text\n',
 			"returned an invalid reply",
 		],
-		["timeout", undefined, "didn't answer in time"],
+		["timeout", undefined, "The pool image helper didn't answer within 1 s."],
 	] as const,
 )(
 	"the connector stops without posting proof when the helper fails (%s)",
