@@ -31,6 +31,10 @@ test("a migration list with a number taken twice, out of order, or a file not na
 		]),
 	)
 		.toBeUndefined();
+	// The second of that pair only right after the first: not after another migration of 017.
+	expect(migrationListProblem([entry("016_a"), entry("017_other"), entry("017_experiments")])).toBe(
+		"migration 017_experiments doesn't come after the number before it (017): give it the next free number",
+	);
 	expect(migrationListProblem([entry("017_experiments"), entry("017_unanswered_decisions")])).toBe(
 		"migration 017_unanswered_decisions doesn't come after the number before it (017): give it the next free number",
 	);
