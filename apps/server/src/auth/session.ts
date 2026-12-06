@@ -487,6 +487,11 @@ export class Sessions {
 	#vettingAll: Promise<void> = Promise.resolve();
 	/** Revocations at GitHub of ended logins' tokens under way (`revocations`). */
 	readonly #revoking = new Set<Promise<void>>();
+	/**
+	 * Each login GitHub has been asked to renew whose answer this process hasn't finished with: what
+	 * GitHub answered, once the renewal has kept that grant as the login's or revoked it.
+	 */
+	readonly #renewals = new Map<string, Promise<"granted" | "refused" | "failed">>();
 	readonly #revocations = new Map<string, Promise<boolean>>();
 	/**
 	 * Logins ended here whose storage delete is still to be made, each with when it was decided to
@@ -1689,6 +1694,15 @@ export class Sessions {
 			if (current.accessExpiresAt > now && rejectedRevision === undefined) return current;
 			throw new GitHubTokenError("GitHub token refresh is not configured");
 		}
+		// A login kept after sign-out is renewed only for a turn resting on it that still runs.
+		if (!this.#renewable(id)) {
+			return current.accessExpiresAt > now && rejectedRevision === undefined ? current : undefined;
+		}
+		// What GitHub answers, once this renewal has kept it as the login's or revoked it.
+		let renewal = Promise.withResolvers<"granted" | "refused" | "failed">();
+		let answered: GitHubTokenGrant | undefined;
+		let refused = false;
+		let kept = false;
 		try {
 			// Ready to seal before GitHub is asked: once GitHub has rotated the refresh token, only
 			// local work is left, so no Key Vault outage can lose the new one. Where Key Vault fails
@@ -1711,8 +1725,18 @@ export class Sessions {
 						=== current.revision,
 				writer: () => this.#refreshing && this.#options.writer?.() !== false,
 				current: () =>
-					this.#sessions.get(id) === current && !this.#agingOut.has(current.session.userId),
-			}, () => refresh(current.refreshToken));
+					this.#sessions.get(id) === current && !this.#agingOut.has(current.session.userId)
+					&& this.#renewable(id),
+			}, () => {
+				this.#renewals.set(id, renewal.promise);
+				return refresh(current.refreshToken).then(
+					value => answered = value,
+					error => {
+						refused = error instanceof GitHubTokenError && error.terminal && error.status === 401;
+						throw error;
+					},
+				);
+			});
 			if (grant === SUPERSEDED) {
 				if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
 				// Another writer rotated it since: what it stored is the login now, and GitHub is asked
@@ -1768,6 +1792,7 @@ export class Sessions {
 				if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
 			}
 			this.#sessions.set(id, replacement);
+			kept = true;
 			this.#options.invalidate?.(current.accessToken);
 			// GitHub took their authorization: a refusal pending since before is none.
 			await this.#settle(current.session.userId, askedAt);
@@ -1791,7 +1816,22 @@ export class Sessions {
 				return current;
 			}
 			throw err;
+		} finally {
+			if (this.#renewals.get(id) === renewal.promise) this.#renewals.delete(id);
+			// GitHub's answer is the login's newest grant. One this renewal didn't keep as the login's,
+			// as when the login ended meanwhile, nobody else holds: it is revoked at GitHub.
+			if (answered && !kept) this.#revokeToken(current.user.login, answered.accessToken);
+			renewal.resolve(answered ? "granted" : refused ? "refused" : "failed");
 		}
+	}
+
+	/**
+	 * Whether GitHub may be asked to renew login `id`: one a browser still reaches, or one kept after
+	 * sign-out while a turn resting on it runs, as this process sees it.
+	 */
+	#renewable(id: string): boolean {
+		return this.#browsed(id)
+			|| (this.#rests.get(id) ?? []).some(rest => this.#options.workRunning?.(rest) ?? true);
 	}
 
 	/**
@@ -1939,6 +1979,9 @@ export class Sessions {
 		// elsewhere (`#browsed`).
 		let resting = stored?.signedOutAt && (this.#rests.get(id) ?? []).some(kept);
 		if (!stored?.credentials || (stored.signedOutAt && !resting)) {
+			// On the writer, only this process ended it, and what ends it here revokes it at GitHub
+			// with the grant it holds: it is served nothing meanwhile, and left for that.
+			if (this.#writing()) return undefined;
 			this.#sessions.delete(id);
 			this.#options.invalidate?.(current.accessToken);
 			return undefined;
@@ -2502,44 +2545,64 @@ export class Sessions {
 	/**
 	 * An ended login's GitHub token is revoked at GitHub, in the background, tried again as GitHub
 	 * fails, and never holding up what ended it. Where its access token has run out, its refresh token
-	 * is what is left: it is refreshed once, and the token that gives is revoked. A login GitHub
-	 * refused has no refresh token left to end. A delegated login's token is its machine's, which
-	 * isn't Chopin's to revoke.
+	 * is what is left: it is refreshed once, and the token that gives is revoked, unless a renewal
+	 * under way spent it, whose grant that renewal revokes. A login GitHub refused has no refresh token
+	 * left to end. A delegated login's token is its machine's, which isn't Chopin's to revoke.
 	 */
 	#revokeAtGitHub(current: MemorySession, because?: SessionEnd["because"]): void {
-		let revoke = this.#options.revokeToken;
-		if (!revoke || current.source) return;
-		let login = current.user.login;
-		let task = (async () => {
-			let now = this.#clock();
-			let token = current.accessToken;
-			if (current.accessExpiresAt <= now) {
-				let refresh = this.#refreshing ? this.#options.refresh : undefined;
-				if (because === "refused" || current.refreshExpiresAt <= now || !refresh) return;
-				// The login has ended by design: only the writer that still refreshes spends its token.
-				let grant = await whileStill("github-refresh-to-revoke", {
-					writer: () => this.#refreshing && this.#options.writer?.() !== false,
-					current: () => true,
-				}, () => refresh(current.refreshToken));
-				if (grant === SUPERSEDED) return;
-				token = grant.accessToken;
+		if (!this.#options.revokeToken || current.source) return;
+		// A renewal GitHub was asked for spends the refresh token: GitHub's answer is the newest grant,
+		// and the renewal revokes it as it finds the login ended (`#rotateOnce`).
+		let renewing = this.#renewals.get(current.session.id);
+		this.#tracked(current.user.login, async () => {
+			let answer = await renewing;
+			if (current.accessExpiresAt > this.#clock()) {
+				await this.#revoked(current.accessToken);
+				return;
 			}
-			for (let attempt = 1;; attempt++) {
-				try {
-					await revoke(token);
-					return;
-				} catch (error) {
-					if (attempt >= REVOKE_ATTEMPTS) throw error;
-					await Bun.sleep(REVOKE_BACKOFF_MS * 4 ** (attempt - 1));
-				}
-			}
-		})().catch(error =>
+			// Its access token has run out: its refresh token is what is left, unless GitHub took it
+			// for that renewal, or refused it.
+			if (answer === "granted" || answer === "refused") return;
+			let refresh = this.#refreshing ? this.#options.refresh : undefined;
+			if (because === "refused" || current.refreshExpiresAt <= this.#clock() || !refresh) return;
+			// The login has ended by design: only the writer that still refreshes spends its token.
+			let grant = await whileStill("github-refresh-to-revoke", {
+				writer: () => this.#refreshing && this.#options.writer?.() !== false,
+				current: () => true,
+			}, () => refresh(current.refreshToken));
+			if (grant === SUPERSEDED) return;
+			await this.#revoked(grant.accessToken);
+		});
+	}
+
+	/** Revokes `token`, a grant of @`login`'s that nobody keeps, at GitHub, in the background. */
+	#revokeToken(login: string, token: string): void {
+		if (!this.#options.revokeToken) return;
+		this.#tracked(login, () => this.#revoked(token));
+	}
+
+	/** `work` revoking at GitHub, in the background, waited for by `revocations`, its failure told. */
+	#tracked(login: string, work: () => Promise<void>): void {
+		let task = work().catch(error =>
 			console.warn(
 				`[sessions] could not revoke @${login}'s ended sign-in at GitHub -`,
 				error instanceof Error ? error.message : String(error),
 			)
 		).finally(() => this.#revoking.delete(task));
 		this.#revoking.add(task);
+	}
+
+	/** Revokes `token` at GitHub, tried again as GitHub fails. */
+	async #revoked(token: string): Promise<void> {
+		for (let attempt = 1;; attempt++) {
+			try {
+				await this.#options.revokeToken!(token);
+				return;
+			} catch (error) {
+				if (attempt >= REVOKE_ATTEMPTS) throw error;
+				await Bun.sleep(REVOKE_BACKOFF_MS * 4 ** (attempt - 1));
+			}
+		}
 	}
 
 	/**
