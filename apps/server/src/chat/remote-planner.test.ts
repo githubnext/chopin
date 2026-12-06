@@ -478,6 +478,21 @@ test("time a Planner request spent before it asked counts against its bound", as
 	expect(performance.now() - start).toBeLessThan(50);
 });
 
+test("a Planner request is let go at its bound even when asking for the Planner itself does not answer", async () => {
+	let room = await remoteRoom();
+	// The pool's reads that asking makes hang: the request still goes on at its bound.
+	let start = performance.now();
+	await untilAnswer(
+		room.server.attachments,
+		room.channel.id,
+		() => new Promise<boolean>(() => {}),
+		answerBy(performance.now(), 150),
+	);
+	let waited = performance.now() - start;
+	expect(waited).toBeGreaterThanOrEqual(130);
+	expect(waited).toBeLessThan(1_000);
+});
+
 test("a Planner request waits for a Planner coming back in its hand-over window no longer than its bound", async () => {
 	let room = await remoteRoom();
 	let { channel, context, server } = room;

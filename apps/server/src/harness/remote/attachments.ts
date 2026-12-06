@@ -245,7 +245,8 @@ export function answerBy(since: number, ms = PLANNER_ANSWER_MS): () => number {
 /**
  * Waits for the document's Planner as a Planner request does, never past what `left` allows: `ask`
  * asks for it and says whether a machine is starting it, handed `left` for any wait of its own;
- * then, if one is, waits in what is left for it to attach.
+ * then, if one is, waits in what is left for it to attach. Asking reads storage, which may be slow:
+ * when what is left runs out first, the request goes on without it, and the asking finishes on its own.
  */
 export async function untilAnswer(
 	attachments: Pick<PlannerAttachments, "attachedWithin">,
@@ -253,9 +254,20 @@ export async function untilAnswer(
 	ask: (left: () => number) => Promise<boolean>,
 	left: () => number,
 ): Promise<void> {
-	if (!await ask(left)) return;
-	let ms = left();
-	if (ms > 0) await attachments.attachedWithin(channelId, ms);
+	let waiting = (async () => {
+		if (!await ask(left)) return;
+		let ms = left();
+		if (ms > 0) await attachments.attachedWithin(channelId, ms);
+	})();
+	// Its failure is the caller's while it waits, and nobody's once the bound let it go.
+	waiting.catch(() => {});
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let bound = new Promise<void>(resolve => timer = setTimeout(resolve, Math.max(0, left())));
+	try {
+		await Promise.race([waiting, bound]);
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 export function forbiddenMessage(repository: string): string {
