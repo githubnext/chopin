@@ -1,11 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, hkdfSync } from "node:crypto";
 import { SQL } from "bun";
 import { calculateJwkThumbprint, exportJWK, generateKeyPair, SignJWT } from "jose";
 
 import { registerAuthRoutes } from "../auth/routes";
 import { Router } from "../http/router";
 import { registerMcpRoutes } from "../mcp/routes";
+import { decrypted, imported } from "../auth/session";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { PostgresStorage } from "../storage/postgres/adapter";
 import { AdmissionDenied } from "../auth/admission";
@@ -324,6 +325,7 @@ function setup<Storage extends MemoryStorage | PostgresStorage = MemoryStorage>(
 		storage,
 		github,
 		lease,
+		router,
 		handle,
 		clock,
 		register,
@@ -4481,6 +4483,34 @@ describe("the metadata, registration and bodies of Chopin's OAuth server, to the
 		});
 	});
 
+	it("lets go of a body's lock and its read deadline once the body is read", async () => {
+		let { router } = setup();
+		let request = new Request(new URL("/oauth/token", ORIGIN), {
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: "grant_type=refresh_token&client_id=nobody",
+		});
+		let set = globalThis.setTimeout;
+		let clear = globalThis.clearTimeout;
+		let deadlines = new Set<unknown>();
+		globalThis.setTimeout = ((handler: () => void, ms?: number) => {
+			let timer = set(handler, ms);
+			if (ms === 10_000) deadlines.add(timer);
+			return timer;
+		}) as typeof setTimeout;
+		globalThis.clearTimeout = ((timer: Parameters<typeof clearTimeout>[0]) => {
+			deadlines.delete(timer);
+			clear(timer);
+		}) as typeof clearTimeout;
+		try {
+			expect((await router.handle(request))!.status).toBe(401);
+		} finally {
+			globalThis.setTimeout = set;
+			globalThis.clearTimeout = clear;
+		}
+		expect([deadlines.size, request.body?.locked]).toEqual([0, false]);
+	});
+
 	it("reads a form with no body as an empty one", async () => {
 		let { handle } = setup();
 		let answer = await handle("/oauth/token", {
@@ -4652,6 +4682,74 @@ describe("Chopin's OAuth authorization page, to the letter and at its edges", ()
 		expect(
 			await pageOf(await handle(back, { headers: { cookie: `${first.cookie}; ${first.resume}` } })),
 		).toEqual(expired);
+	});
+
+	it("keeps an app's request for the agent link across the sign-in round and the consent page", async () => {
+		let { register, authorizePath, signIn, consent, handle, auth } = setup();
+		let clientId = await register();
+		let path = authorizePath(
+			clientId,
+			{ resource: AGENT, scope: "planner:attach" },
+			await challengeOf(VERIFIER),
+		);
+		let { cookie, resume, response } = await signIn(path);
+		let fields = await consent(response.headers.get("location")!, `${cookie}; ${resume}`);
+		expect(fields.resource).toBe(AGENT);
+		let approved = await handle(
+			"/oauth/authorize",
+			form({ ...fields, decision: "approve" }, { cookie, origin: ORIGIN }),
+		);
+		let code = new URL(approved.headers.get("location")!).searchParams.get("code")!;
+		let redeemed = await handle(
+			"/oauth/token",
+			form({
+				grant_type: "authorization_code",
+				client_id: clientId,
+				code,
+				code_verifier: VERIFIER,
+				redirect_uri: "http://127.0.0.1:43123/callback",
+				resource: AGENT,
+			}),
+		);
+		expect(redeemed.status).toBe(200);
+		let { access_token } = (await redeemed.json()) as { access_token: string };
+		expect(await auth.oauth!.accept(access_token, AGENT)).toBeDefined();
+	});
+
+	it("seals its resume cookie and signs its consent page with the keys an earlier release derived, so a deploy in between breaks neither", async () => {
+		let { register, authorizePath, signIn, consent } = setup();
+		let clientId = await register();
+		let challenge = await challengeOf(VERIFIER);
+		let path = authorizePath(clientId, {}, challenge);
+		let { cookie, resume, response } = await signIn(path);
+		let id = new URL(response.headers.get("location")!, ORIGIN).searchParams.get("resume")!;
+		let derived = (label: string) =>
+			new Uint8Array(hkdfSync("sha256", CONFIG.encryptionKey, "", label, 32));
+		let sealed = resume.slice(resume.indexOf("=") + 1);
+		let kept = (await decrypted(
+			await imported(derived("chopin:oauth-resume:v1")),
+			`chopin:oauth-resume:v1:${ORIGIN}`,
+			new Uint8Array(Buffer.from(sealed, "base64url")),
+		)) as { id: string; expiresAt: string; parameters: [string, string][] };
+		expect([kept.id, kept.expiresAt]).toEqual([id, "2026-09-01T09:10:00.000Z"]);
+		expect(new Map(kept.parameters).get("resource")).toBe(RESOURCE);
+
+		let fields = await consent(path, cookie);
+		let sessionId = cookie.slice(cookie.indexOf("=") + 1, cookie.indexOf("."));
+		let signed = createHmac("sha256", Buffer.from(derived("chopin:oauth-consent:v1")))
+			.update(JSON.stringify([
+				sessionId,
+				clientId,
+				"Atomic",
+				"http://127.0.0.1:43123/callback",
+				true,
+				challenge,
+				RESOURCE,
+				["documents:read", "documents:write"],
+				"client-state",
+			]))
+			.digest("base64url");
+		expect(fields.consent).toBe(signed);
 	});
 
 	it("sets no cookie on a consent page reached without a sign-in round", async () => {
