@@ -239,6 +239,12 @@ bun run build            # build web client and chopin connector
 bun run ci               # formatting, lint, token, and design-contract checks
 ```
 
-Run `bun run e2e:browsers` once to install Chromium. The end-to-end (E2E) suite builds the web app and starts temporary PostgreSQL databases and Chopin servers automatically. For the full contributor guide, see [Working on Chopin](AGENTS.md).
+Run `bun run e2e:browsers` once to install Chromium. On Linux, Chromium also needs system libraries that a fresh machine lacks; without them the first `bun run e2e` fails with `libatk-1.0.so.0: cannot open shared object file`. To install them once, run the following command:
+
+```bash
+sudo bun node_modules/@playwright/test/cli.js install-deps chromium
+```
+
+The end-to-end (E2E) suite builds the web app and starts temporary PostgreSQL databases and Chopin servers automatically. For the full contributor guide, see [Working on Chopin](AGENTS.md).
 
 Report security issues through [SECURITY.md](SECURITY.md). Participation follows the [Code of Conduct](CODE_OF_CONDUCT.md), and the source is under the [MIT License](LICENSE.md).
