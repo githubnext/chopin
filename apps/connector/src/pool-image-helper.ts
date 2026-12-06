@@ -135,6 +135,13 @@ export async function askImageHelper(
 	} finally {
 		socket?.destroy();
 	}
+	// The helper ended the connection without a word, as when its service was stopped or ended
+	// before it answered: that says nothing about its reply.
+	if (!size) {
+		throw helperError(
+			"The pool image helper closed the connection without answering. Check its service logs.",
+		);
+	}
 	if (!complete) throw malformed();
 	let reply;
 	try {

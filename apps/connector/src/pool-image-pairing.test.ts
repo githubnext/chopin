@@ -428,6 +428,7 @@ test.skipIf(process.platform !== "linux").each(
 			"couldn't reach Azure metadata",
 		],
 		["malformed JSON", "{private reply text\n", "returned an invalid reply"],
+		["closed without answering", "", "closed the connection without answering"],
 		[
 			"extra reply line",
 			'{"ok":true,"op":"identity-token"}\nprivate reply text\n',
