@@ -71,6 +71,7 @@ test("serverGitRelay agrees with the real GET /api/connector/version route with 
 		version: "0.1.3",
 		gitRelay: true,
 		poolMachineDeleted: true,
+		poolVmScaleSet: true,
 	});
 	expect(await serverGitRelay(capableUrl, AbortSignal.timeout(5_000))).toBe(true);
 
@@ -79,6 +80,7 @@ test("serverGitRelay agrees with the real GET /api/connector/version route with 
 		protocol: CONNECTOR_PROTOCOLS,
 		version: "0.1.3",
 		poolMachineDeleted: true,
+		poolVmScaleSet: true,
 	});
 	expect(await serverGitRelay(legacyUrl, AbortSignal.timeout(5_000))).toBe(false);
 });

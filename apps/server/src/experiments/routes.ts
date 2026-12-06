@@ -5108,6 +5108,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// The pool scaler says when a retired pool machine's VM is gone
 			// (`POST /api/pool/machines/:id/deleted`).
 			poolMachineDeleted: true,
+			// The scaler's VM mappings take the scale set each VM belongs to (`scaleSet`), which a
+			// Chopin without this refuses.
+			poolVmScaleSet: true,
 		}));
 	let imageAdmission = new PoolImageAdmission();
 	if (auth.config.snapshotImages) {
