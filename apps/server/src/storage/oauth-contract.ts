@@ -72,6 +72,16 @@ function approval(
 	};
 }
 
+/**
+ * A grant's generation and times, for `toEqual`: bun's `toMatchObject` passes any `Date` for a
+ * `Date`, so it can't check a time.
+ */
+function stamps(grant: OAuthGrantRecord | undefined) {
+	if (!grant) return grant;
+	let { generation, rotatedAt, usedAt, endedAt } = grant;
+	return { generation, rotatedAt, usedAt, ...(endedAt ? { endedAt } : {}) };
+}
+
 /** A grant approved and redeemed. */
 async function connected(
 	storage: StorageAdapter,
@@ -152,7 +162,7 @@ export function oauthContract(name: string, factory: StorageFactory) {
 				expect(await storage.oauth.redeem(pending.id, later(MINUTE))).toBe(false);
 				expect(await storage.oauth.redeem(pending.id, later(1_000))).toBe(true);
 				expect(await storage.oauth.redeem(pending.id, later(2_000))).toBe(false);
-				expect(await storage.oauth.grant(pending.id)).toMatchObject({
+				expect(stamps(await storage.oauth.grant(pending.id))).toEqual({
 					generation: 1,
 					rotatedAt: later(1_000),
 					usedAt: later(1_000),
@@ -197,6 +207,143 @@ export function oauthContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("refuses an approval for a person not stored, or under a grant id already taken, and stores nothing", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let alice = await person(storage);
+				let client = app();
+				let nobody = { ...approval(alice, client.id), userId: `U_${crypto.randomUUID()}` };
+				await expect(storage.oauth.approve(nobody, client)).rejects.toMatchObject({
+					failure: "missing",
+				});
+				expect(await storage.oauth.grant(nobody.id)).toBeUndefined();
+				expect(await storage.oauth.client(client.id)).toBeUndefined();
+
+				let first = approval(alice, client.id);
+				expect(await storage.oauth.approve(first, client)).toBe(true);
+				let reused = { ...approval(alice, client.id, later(MINUTE)), id: first.id };
+				await expect(storage.oauth.approve(reused, client)).rejects.toMatchObject({
+					failure: "conflict",
+				});
+				expect(await storage.oauth.grant(first.id)).toEqual(first);
+				expect(await storage.oauth.byCode(reused.codeHash)).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("finds a grant by its code's whole digest only, never by a part of it", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let alice = await person(storage);
+				let client = app();
+				let whole = approval(alice, client.id);
+				expect(await storage.oauth.approve(whole, client)).toBe(true);
+				let part = whole.codeHash.slice(0, 16);
+				expect(await storage.oauth.byCode(part)).toBeUndefined();
+				// And a grant whose digest is that part is another grant, not a clash.
+				let short = { ...approval(alice, client.id), codeHash: part };
+				expect(await storage.oauth.approve(short, client)).toBe(true);
+				expect((await storage.oauth.byCode(part))?.id).toBe(short.id);
+				expect((await storage.oauth.byCode(whole.codeHash))?.id).toBe(whole.id);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("approves only in a login of the same person, until the moment that login expires", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let alice = await person(storage);
+				let bob = await person(storage);
+				let client = app();
+				let borrowed = approval({ userId: bob.userId, sessionId: alice.sessionId }, client.id);
+				expect(await storage.oauth.approve(borrowed, client)).toBe(false);
+				expect(await storage.oauth.grant(borrowed.id)).toBeUndefined();
+				// Her login lasts 30 days: an approval made at that very moment is refused, one a
+				// millisecond before is stored.
+				expect(await storage.oauth.approve(approval(alice, client.id, later(30 * DAY)), client))
+					.toBe(false);
+				expect(
+					await storage.oauth.approve(approval(alice, client.id, later(30 * DAY - 1)), client),
+				).toBe(true);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a grant read is a copy: changing it changes nothing stored", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let alice = await person(storage);
+				let grant = await connected(storage, alice);
+				expect(await storage.oauth.revoke(grant.id, later(MINUTE))).toBe(true);
+				let read = await storage.oauth.grant(grant.id);
+				let stored = { generation: 1, rotatedAt: AT, usedAt: AT, endedAt: later(MINUTE) };
+				expect(stamps(read)).toEqual(stored);
+				for (let at of [read!.createdAt, read!.usedAt, read!.rotatedAt!, read!.endedAt!]) {
+					at.setTime(0);
+				}
+				expect(stamps(await storage.oauth.grant(grant.id))).toEqual(stored);
+				expect((await storage.oauth.grant(grant.id))?.createdAt).toEqual(AT);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a refresh on a clock behind the grant's last use moves the generation but not that use back", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let alice = await person(storage);
+				let client = app();
+				let grant = approval(alice, client.id);
+				expect(await storage.oauth.approve(grant, client)).toBe(true);
+				expect(await storage.oauth.redeem(grant.id, later(10_000))).toBe(true);
+				// Another process, its clock five seconds behind, refreshes it.
+				expect(await storage.oauth.rotate(grant.id, 1, later(5_000))).toBe(true);
+				expect(stamps(await storage.oauth.grant(grant.id))).toEqual({
+					generation: 2,
+					rotatedAt: later(5_000),
+					usedAt: later(10_000),
+				});
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a login's sign-out counts from when it was first recorded, however often it is recorded again", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let alice = await person(storage);
+				let bob = await person(storage);
+				let client = app();
+				await storage.oauth.signOut(alice.sessionId, later(MINUTE));
+				await storage.oauth.signOut(alice.sessionId, later(DAY / 2));
+				// A GitHub refusal of Bob after he signed out of his login records it for his logins again;
+				// his sign-in afterwards lifts the refusal.
+				await storage.oauth.signOut(bob.sessionId, later(MINUTE));
+				expect(await storage.githubRefusals.refuse(bob.userId, later(DAY / 2), AT)).toBe(true);
+				await storage.githubRefusals.signedIn(bob.userId, later(DAY / 2 + MINUTE));
+				for (let who of [alice, bob]) await storage.sessions.delete(who.sessionId);
+
+				// A shared database may hold other tests' rows, which go too.
+				expect(await storage.oauth.sweep(later(MINUTE + OAUTH_SIGN_OUT_KEPT_MS)))
+					.toBeGreaterThanOrEqual(2);
+				for (let who of [alice, bob]) {
+					await storage.sessions.create({
+						id: who.sessionId,
+						userId: who.userId,
+						createdAt: later(2 * DAY),
+						expiresAt: later(32 * DAY),
+					});
+					expect(await storage.oauth.approve(approval(who, client.id, later(2 * DAY)), client))
+						.toBe(true);
+				}
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("moves a grant's generation only from the one a caller read", async () => {
 			let storage = await openedStorage(factory);
 			try {
@@ -212,7 +359,7 @@ export function oauthContract(name: string, factory: StorageFactory) {
 					storage.oauth.rotate(pending.id, 1, later(MINUTE)),
 				]);
 				expect([first, second].toSorted()).toEqual([false, true]);
-				expect(await storage.oauth.grant(pending.id)).toMatchObject({
+				expect(stamps(await storage.oauth.grant(pending.id))).toEqual({
 					generation: 2,
 					rotatedAt: later(MINUTE),
 					usedAt: later(MINUTE),
@@ -254,7 +401,7 @@ export function oauthContract(name: string, factory: StorageFactory) {
 				await storage.oauth.revoke(ended.id, later(MINUTE));
 				expect(await storage.oauth.acknowledge(ended.id, later(DAY))).toBe(false);
 				expect(await storage.oauth.grant(ended.id)).not.toHaveProperty("acknowledgedAt");
-				expect(await storage.oauth.grant(ended.id)).toMatchObject({ endedAt: later(MINUTE) });
+				expect((await storage.oauth.grant(ended.id))?.endedAt).toEqual(later(MINUTE));
 				expect(await storage.oauth.acknowledge(crypto.randomUUID(), AT)).toBe(false);
 			} finally {
 				await storage.close();
@@ -338,6 +485,9 @@ export function oauthContract(name: string, factory: StorageFactory) {
 				expect((await storage.oauth.grant(hers.id))?.endedAt).toEqual(later(DAY));
 				let during = approval(alice, client.id, later(DAY + MINUTE));
 				expect(await storage.oauth.approve(during, client)).toBe(false);
+				// Only her logins: another person's login approves as before.
+				expect(await storage.oauth.approve(approval(bob, client.id, later(DAY + MINUTE)), client))
+					.toBe(true);
 
 				await storage.githubRefusals.signedIn(alice.userId, later(2 * DAY));
 				expect(await storage.oauth.list(alice.userId)).toEqual([]);
