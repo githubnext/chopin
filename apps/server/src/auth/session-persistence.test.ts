@@ -2928,7 +2928,7 @@ describe("what a refusal GitHub can't confirm leaves, and when GitHub is asked a
 		expect((await taking.resolve(again.id))?.access.token).toMatch(/^ghu_rotated_/);
 	});
 
-	it("asks GitHub about a person whose refusal pends 24 hours while another person's sign-in is being refreshed", async () => {
+	it("records a refusal pending 24 hours while another person's sign-in is being refreshed", async () => {
 		let { storage, clock, advance, github } = await laptopAndPhone();
 		await storage.users.put({ id: "U_other", login: "octo", avatarUrl: "", now: clock() });
 		let answer = Promise.withResolvers<void>();
@@ -3078,7 +3078,7 @@ describe("what a refusal GitHub can't confirm leaves, and when GitHub is asked a
 		expect((await using).value).toBe("ghu_rotated_3");
 	});
 
-	it("takes storage, or GitHub, not saying within 20 seconds about another sign-in of the person's as unsure, and says so", async () => {
+	it("takes storage, or GitHub, not saying about another sign-in of the person's before the deadline as unsure, and says it was too slow", async () => {
 		for (let slow of ["storage", "GitHub"] as const) {
 			let real = Date.now;
 			let skew = 0;
@@ -3496,39 +3496,77 @@ describe("what a refusal GitHub can't confirm leaves, and when GitHub is asked a
 		let started = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
 		let answer = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
 		let checks = 0;
-		let { storage, clock, advance, writer } = await laptopAndPhone({
+		let asking = 0;
+		let overlapped = false;
+		let { storage, clock, advance, github } = await laptopAndPhone();
+		// Settles at the next reading of the clock: the one a sweep takes as it begins to decide for a
+		// person, right before its decision waits its turn.
+		let reading: (() => void) | undefined;
+		let deciding = () => {
+			let told = Promise.withResolvers<void>();
+			reading = told.resolve;
+			return told.promise;
+		};
+		let taking = new Sessions(storage, true, () => {
+			let told = reading;
+			reading = undefined;
+			told?.();
+			return clock();
+		}, {
+			persistence,
+			refresh: github.refresh,
 			// GitHub answers the first two checks late, and can't say.
 			checkToken: async () => {
 				let check = checks++;
-				started[check]?.resolve();
-				await answer[check]?.promise;
-				throw new GitHubError("GitHub's token check is unavailable");
+				if (asking++ > 0) overlapped = true;
+				try {
+					started[check]?.resolve();
+					await answer[check]?.promise;
+					throw new GitHubError("GitHub's token check is unavailable");
+				} finally {
+					asking--;
+				}
 			},
 		});
-		let taking = writer();
 		expect(await taking.restoreSealed()).toBe(2);
 		await storage.githubRefusals.pend("U_test", clock(), "github-unanswered");
 		let first = taking.settlePending();
 		await started[0]!.promise;
+		// A second sweep's decision waits for the first's, asking GitHub nothing meanwhile.
+		let queued = deciding();
 		let second = taking.settlePending();
+		await queued;
+		expect(checks).toBe(1);
 		answer[0]!.resolve();
 		await first;
 		await started[1]!.promise;
-		// The refusal has pended 24 hours as the second sweep waits for GitHub: a third waits its turn.
+		// The refusal has pended 24 hours as the second sweep waits for GitHub: a third sweep's decision
+		// waits its turn too. What a third deciding at once would do meanwhile is all in memory: one
+		// turn of the event loop gives it room to record the refusal.
 		advance(24 * 60 * 60 * 1_000);
+		queued = deciding();
 		let third = taking.settlePending();
-		await Bun.sleep(1);
+		await queued;
+		await Bun.sleep(0);
 		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
 		answer[1]!.resolve();
 		await Promise.all([second, third]);
 		expect(await storage.githubRefusals.refusedAt("U_test")).toEqual(clock());
+		expect(overlapped).toBe(false);
 	});
 
-	it("asks GitHub nothing for a refused sign-in signed out of while its decision waited for another of the person's", async () => {
+	it("asks GitHub nothing for a refused sign-in they signed out of before its decision's turn came, behind another of the person's", async () => {
 		let started = Promise.withResolvers<void>();
 		let answer = Promise.withResolvers<void>();
+		let refreshing = Promise.withResolvers<void>();
 		let checks = 0;
-		let { storage, clock, github, phone, writer } = await laptopAndPhone({
+		let { storage, clock, github, phone } = await laptopAndPhone();
+		let taking = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: async token => {
+				if (token === "ghr_rotated_1") refreshing.resolve();
+				return github.refresh(token);
+			},
 			// GitHub answers the first check late, and can't say.
 			checkToken: async () => {
 				if (checks++ === 0) {
@@ -3538,19 +3576,18 @@ describe("what a refusal GitHub can't confirm leaves, and when GitHub is asked a
 				throw new GitHubError("GitHub's token check is unavailable");
 			},
 		});
-		let taking = writer();
 		expect(await taking.restoreSealed()).toBe(2);
 		await storage.githubRefusals.pend("U_test", clock(), "github-unanswered");
 		let sweep = taking.settlePending();
 		await started.promise;
-		// The last writer lost what GitHub answered for the phone: its refresh is refused, and waits for
-		// the sweep's decision; meanwhile they sign out of it.
+		// The last writer lost what GitHub answered for the phone: its refresh is refused, and its
+		// decision can't come before the sweep's. Once GitHub is asked for it, they sign out of it.
 		await github.refresh("ghr_rotated_1");
 		let using = taking.use((await taking.resolve(phone.id))!, async token => {
 			if (token === "ghu_rotated_1") throw new GitHubError("Bad credentials", 401);
 			return token;
 		}).catch((error: unknown) => error);
-		await Bun.sleep(1);
+		await refreshing.promise;
 		await taking.end(phone.id);
 		answer.resolve();
 		await sweep;
@@ -3585,6 +3622,7 @@ describe("what a refusal GitHub can't confirm leaves, and when GitHub is asked a
 		answer.resolve();
 		expect(await using).toBeUndefined();
 	});
+
 	it("records GitHub refusing a person as of an admission check that took the refused sign-in's token while GitHub was asked, though they signed in again since the others", async () => {
 		let { storage, clock, advance, github, phone, laptop, tablet } = await phoneLaptopTablet();
 		// They signed out of the tablet, their latest sign-in.
@@ -3592,7 +3630,7 @@ describe("what a refusal GitHub can't confirm leaves, and when GitHub is asked a
 		expect(await leaving.restoreSealed()).toBe(3);
 		await leaving.end(tablet.id);
 		let admitting = Promise.withResolvers<void>();
-		let admitted = Promise.withResolvers<void>();
+		let checking: Promise<unknown> | undefined;
 		let taking = new Sessions(storage, true, clock, {
 			persistence,
 			refresh: github.refresh,
@@ -3601,19 +3639,17 @@ describe("what a refusal GitHub can't confirm leaves, and when GitHub is asked a
 			authorize: async (_user, accessToken) => {
 				if (accessToken === "ghu_laptop") return new Promise<boolean>(() => {});
 				await admitting.promise;
-				admitted.resolve();
 				return true;
 			},
 			checkToken: async token => {
 				admitting.resolve();
-				await admitted.promise;
-				await Bun.sleep(1);
+				await checking;
 				return github.checkToken(token);
 			},
 		});
 		expect(await taking.restoreSealed()).toBe(2);
 		advance(60 * 60_000);
-		let checking = taking.resolve(phone.id);
+		checking = taking.resolve(phone.id);
 		// GitHub refused their authorization: the phone's token is refused, and its refresh too.
 		github.revokeAuthorization();
 		let using = taking.use((await taking.inspect(phone.id))!, async () => {
