@@ -173,7 +173,9 @@ export const AGENT_FEATURES = {
 	 * names the turn in its next `resume`. A turn no `resumed` lists within `reattachWithinMs` of the
 	 * close is aborted. A `turn-handover` for an armed turn applies as it does for any other. A turn
 	 * whose kept frames pass the client's cap (32 MiB) is no longer armed and ends with its link. A
-	 * turn a link without the feature takes back is no longer armed. Without the feature no `turn`
+	 * turn a link without the feature takes back is no longer armed. `reattachWithinMs` is at most
+	 * `MAX_TURN_REATTACH_MS`, and a `turn-applied` counts only for an armed turn and an `after` no
+	 * later than the last frame the client sent. Without the feature no `turn`
 	 * carries `reattachWithinMs`, and a link that closes without a handover ends its turns as before.
 	 */
 	turnReattach: "turn-reattach",
@@ -222,6 +224,9 @@ export const MAX_LINK_MESSAGE_BYTES = 2 * 1024 * 1024;
  * turn's own message, which the cap above bounds, with room left for the prompt and the tools.
  */
 export const MAX_LINK_ATTACHMENT_BYTES = 1024 * 1024;
+
+/** With `turn-reattach`: the longest a `turn` may ask a client to keep it running after a close, 10 minutes. */
+export const MAX_TURN_REATTACH_MS = 10 * 60_000;
 
 /** WebSocket close codes a Chopin server uses to end a link. */
 export const LINK_CLOSE = {
@@ -854,7 +859,7 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
 		 * With `turn-reattach`: keep this turn running for this many milliseconds if the link closes
 		 * without a `turn-handover`, for the next server process to take back.
 		 */
-		reattachWithinMs: z.number().int().min(1).optional(),
+		reattachWithinMs: z.number().int().min(1).max(MAX_TURN_REATTACH_MS).optional(),
 		tools: z.array(toolSpec).max(MAX_TOOLS),
 		responseFormat: responseFormat.optional(),
 	}),
@@ -876,7 +881,8 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
 	/**
 	 * With `turn-reattach`: storage holds the armed turn's frames up to `after`, and every host call
 	 * among them is decided, so a server process that takes the turn over has them. Keep only the
-	 * frames after `after`.
+	 * frames after `after`. Ignore it for a turn that is not armed, and when `after` is past the
+	 * last frame you sent.
 	 */
 	z.strictObject({
 		type: z.literal("turn-applied"),

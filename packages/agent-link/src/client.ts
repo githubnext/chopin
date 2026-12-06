@@ -40,6 +40,8 @@ export const WIRE = {
 	accountIds: "account-ids",
 	turnHandover: "turn-handover",
 	turnReattach: "turn-reattach",
+	/** The longest time a `turn` may give with `turn-reattach`, 10 minutes: a longer one counts as this. */
+	maxTurnReattachMs: 10 * 60_000,
 	turnLaunches: "turn-launches",
 	portableIdle: "portable-idle",
 	/** The header a runner sends the launch's own credential in, to Chopin's credential proxy. */
@@ -683,8 +685,9 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 			calls: new Map(),
 			link,
 			...(features.includes(WIRE.turnHandover) ? { frames: { seq: 0, kept: [], size: 0 } } : {}),
-			...(features.includes(WIRE.turnReattach) && message.reattachWithinMs !== undefined
-				? { armed: message.reattachWithinMs }
+			...(features.includes(WIRE.turnReattach) && Number.isSafeInteger(message.reattachWithinMs)
+					&& message.reattachWithinMs! >= 1
+				? { armed: Math.min(message.reattachWithinMs!, WIRE.maxTurnReattachMs) }
 				: {}),
 		};
 		turns.set(key, state);
@@ -859,10 +862,14 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 				return;
 			}
 			case "turn-applied": {
-				// Storage has the turn through `after`: a process that takes it over needs only what
-				// follows.
+				// Storage has the armed turn through `after`: a process that takes it over needs only
+				// what follows. A cursor past the last frame sent, or for a turn not armed, counts for
+				// nothing.
 				let state = turns.get(`${message.session}/${message.turn}`);
-				if (state?.frames?.kept && !state.handover) keepAfter(state.frames, message.after);
+				if (
+					state?.armed !== undefined && state.frames?.kept && !state.handover
+					&& Number.isSafeInteger(message.after) && message.after <= state.frames.seq
+				) keepAfter(state.frames, message.after);
 				return;
 			}
 			case "steer": {

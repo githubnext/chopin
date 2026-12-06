@@ -1563,6 +1563,39 @@ describe("Agent connection client keeping an armed turn when its server stops wi
 		expect((await context).signal.aborted).toBe(false);
 	});
 
+	it("counts a turn-applied only for an armed turn and a cursor no later than the last frame sent", async () => {
+		for (let applies of ["past the last frame", "an unarmed turn"] as const) {
+			let { gates, context, handlers } = script();
+			let { server, client } = applies === "an unarmed turn"
+				? await running(handlers)
+				: await armed(handlers);
+			await frames(server, 2);
+			server.send(applied(applies === "an unarmed turn" ? 2 : 9));
+			// The server hands the turn over from the start, so it needs every frame again.
+			server.send(handover(0));
+			await read(server);
+			server.close();
+			let resumption = (await client.resumption)!;
+			gates[0].resolve();
+			await takeBack(server, handlers, resumption, 0);
+			expect(summary(await frames(server, 3)), applies).toEqual([
+				["part", 1],
+				["host-tool-call", 2, "read_plan"],
+				["part", 3],
+			]);
+			expect((await context).signal.aborted, applies).toBe(false);
+		}
+	});
+
+	it("keeps an armed turn no longer than 10 minutes after the close, whatever its turn asked", async () => {
+		let { handlers } = script();
+		let { server, client } = await armed(handlers, 1_000_000_000);
+		await frames(server, 2);
+		server.close();
+		expect((await client.closed).reconnectWithinMs).toBe(600_000);
+		(await client.resumption)!.turns.get("s/t")!.controller.abort();
+	});
+
 	it("aborts an armed turn no link takes back within reattachWithinMs of the close, and says how long to keep reconnecting", async () => {
 		let { gates, results, context, handlers } = script();
 		let { server, client } = await armed(handlers, 200);

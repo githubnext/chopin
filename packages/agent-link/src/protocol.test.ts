@@ -13,6 +13,7 @@ import {
 	MAX_LINK_ATTACHMENT_BYTES,
 	MAX_LINK_MESSAGE_BYTES,
 	MAX_LINK_NOTE_LENGTH,
+	MAX_TURN_REATTACH_MS,
 	parseClientMessage,
 	parseServerMessage,
 	RESTART_RESUME_RETRY_MS,
@@ -339,6 +340,7 @@ describe("Agent connection messages", () => {
 			accountIds: AGENT_FEATURES.accountIds,
 			turnHandover: AGENT_FEATURES.turnHandover,
 			turnReattach: AGENT_FEATURES.turnReattach,
+			maxTurnReattachMs: MAX_TURN_REATTACH_MS,
 			turnLaunches: AGENT_FEATURES.turnLaunches,
 			portableIdle: AGENT_FEATURES.portableIdle,
 			aiLaunchHeader: AI_LAUNCH_HEADER,
@@ -724,7 +726,12 @@ describe("Agent connection messages", () => {
 			reattachWithinMs: 120_000,
 		};
 		expect(parseServerMessage(encodeMessage(armed))).toEqual({ ok: true, message: armed });
-		for (let reattachWithinMs of [0, -1, 1.5, "120000"]) {
+		expect(MAX_TURN_REATTACH_MS).toBe(600_000);
+		expect(parseServerMessage(encodeMessage({ ...armed, reattachWithinMs: 600_000 })))
+			.toMatchObject({
+				ok: true,
+			});
+		for (let reattachWithinMs of [0, -1, 1.5, "120000", 600_001]) {
 			expect(parseServerMessage(JSON.stringify({ ...armed, reattachWithinMs }))).toMatchObject({
 				ok: false,
 			});
