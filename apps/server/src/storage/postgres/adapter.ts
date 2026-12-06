@@ -109,7 +109,9 @@ import type {
 	CollaborationStore,
 	LeaseStore,
 	NavigationStore,
+	OwedRevocation,
 	ResearchWorkspaceStore,
+	RevocationOwedStore,
 	SessionStore,
 	StorageAdapter,
 	UserStore,
@@ -135,6 +137,20 @@ type SessionRow = {
 	ciphertext: Uint8Array | null;
 	credentialRevision: Integer | null;
 	signedOutAt: Timestamp | null;
+	presented: Uint8Array | null;
+};
+
+type OwedRow = {
+	sessionId: string;
+	userId: string;
+	createdAt: Timestamp;
+	expiresAt: Timestamp;
+	secretHash: Uint8Array;
+	ciphertext: Uint8Array;
+	revision: Integer;
+	presented: Uint8Array | null;
+	endedAt: Timestamp;
+	attempts: Integer;
 };
 
 type ChannelRow = {
@@ -323,6 +339,26 @@ function session(row: SessionRow): StoredWebSession {
 		...(row.signedOutAt === null
 			? {}
 			: { signedOutAt: date(row.signedOutAt, "session sign-out time") }),
+		...(row.presented ? { presented: new Uint8Array(row.presented) } : {}),
+	};
+}
+
+function owed(row: OwedRow): OwedRevocation {
+	return {
+		session: {
+			id: row.sessionId,
+			userId: row.userId,
+			createdAt: date(row.createdAt, "owed revocation's login creation time"),
+			expiresAt: date(row.expiresAt, "owed revocation's login expiry"),
+		},
+		credentials: {
+			secretHash: new Uint8Array(row.secretHash),
+			ciphertext: new Uint8Array(row.ciphertext),
+			revision: integer(row.revision, "owed revocation's credential revision"),
+		},
+		...(row.presented ? { presented: new Uint8Array(row.presented) } : {}),
+		endedAt: date(row.endedAt, "owed revocation's end"),
+		attempts: integer(row.attempts, "owed revocation's attempts"),
 	};
 }
 
@@ -544,7 +580,8 @@ const SESSION_COLUMNS = `
 	COALESCE(secret_hash, held_secret_hash) AS "secretHash",
 	COALESCE(credential_ciphertext, held_ciphertext) AS "ciphertext",
 	COALESCE(credential_revision, held_revision) AS "credentialRevision",
-	signed_out_at AS "signedOutAt"
+	signed_out_at AS "signedOutAt",
+	presented
 `;
 
 const CHANNEL_COLUMNS = `
@@ -1057,7 +1094,9 @@ export class PostgresStorage implements StorageAdapter {
 							held_revision = CASE
 								WHEN signed_out_at IS NOT NULL THEN ${credentials.revision}::bigint
 							END,
-							created_at = COALESCE(${createdAt ?? null}::timestamptz, created_at)
+							created_at = COALESCE(${createdAt ?? null}::timestamptz, created_at),
+							-- The next revision's refresh token is presented to nobody yet.
+							presented = NULL
 						WHERE id = ${id}
 							AND COALESCE(credential_revision, held_revision) = ${expectedRevision}
 						RETURNING id
@@ -1070,6 +1109,31 @@ export class PostgresStorage implements StorageAdapter {
 						throw unavailable("ending a login needs the writer lease", err);
 					});
 					return rotate(transaction);
+				});
+			}),
+		present: (id, revision, presented, lease) =>
+			this.#run("record a renewal's refresh token", async () => {
+				let present = async (sql: SQL) => {
+					let updated = presented
+						? await sql<{ id: string }[]>`
+							UPDATE web_sessions SET presented = ${presented}
+							WHERE id = ${id} AND COALESCE(credential_revision, held_revision) = ${revision}
+								AND presented IS NULL
+							RETURNING id
+						`
+						: await sql<{ id: string }[]>`
+							UPDATE web_sessions SET presented = NULL
+							WHERE id = ${id} AND COALESCE(credential_revision, held_revision) = ${revision}
+							RETURNING id
+						`;
+					return updated.length > 0;
+				};
+				if (!lease) return present(this.#sql);
+				return this.#sql.begin(async transaction => {
+					await this.#assertLease(transaction, lease).catch((err: unknown) => {
+						throw unavailable("a renewal needs the writer lease", err);
+					});
+					return present(transaction);
 				});
 			}),
 		delete: (id, lease, now) =>
@@ -1362,6 +1426,64 @@ export class PostgresStorage implements StorageAdapter {
 	readonly plannerCredentials: PostgresPlannerCredentialStore;
 	readonly machineDatabases: PostgresMachineDatabaseStore;
 	readonly repositoryLogins: PostgresRepositoryLoginStore;
+	readonly revocationsOwed: RevocationOwedStore = {
+		due: (now, limit) =>
+			this.#run("read owed revocations", async () => {
+				let rows = await this.#sql<OwedRow[]>`
+					SELECT session_id AS "sessionId", user_id AS "userId", created_at AS "createdAt",
+						expires_at AS "expiresAt", secret_hash AS "secretHash", ciphertext, revision, presented,
+						ended_at AS "endedAt", attempts
+					FROM revocations_owed
+					WHERE next_at <= ${now}
+					ORDER BY ended_at, session_id
+					LIMIT ${limit}
+				`;
+				return rows.map(owed);
+			}),
+		present: (sessionId, presented, lease) =>
+			this.#run("record a revocation's refresh token", () =>
+				this.#sql.begin(async transaction => {
+					await this.#assertLease(transaction, lease);
+					let updated = await transaction<{ sessionId: string }[]>`
+						UPDATE revocations_owed SET presented = ${presented}
+						WHERE session_id = ${sessionId} AND presented IS NULL
+						RETURNING session_id AS "sessionId"
+					`;
+					return updated.length > 0;
+				})),
+		unpresent: (sessionId, presented) =>
+			this.#run("clear an owed revocation's refresh token", async () => {
+				await this.#sql`
+					UPDATE revocations_owed SET presented = NULL
+					WHERE session_id = ${sessionId} AND presented = ${presented}
+				`;
+			}),
+		failed: (sessionId, nextAt, lease) =>
+			this.#run("put off an owed revocation", () =>
+				this.#sql.begin(async transaction => {
+					await this.#assertLease(transaction, lease);
+					await transaction`
+						UPDATE revocations_owed SET attempts = attempts + 1, next_at = ${nextAt}
+						WHERE session_id = ${sessionId}
+					`;
+				})),
+		done: (sessionId, lease) =>
+			this.#run("remove an owed revocation", () =>
+				this.#sql.begin(async transaction => {
+					await this.#assertLease(transaction, lease);
+					await transaction`DELETE FROM revocations_owed WHERE session_id = ${sessionId}`;
+				})),
+		count: () =>
+			this.#run("count owed revocations", async () => {
+				let [row] = await this.#sql<{ count: Integer; oldest: Timestamp | null }[]>`
+					SELECT count(*) AS count, min(ended_at) AS oldest FROM revocations_owed
+				`;
+				return {
+					count: integer(row!.count, "owed revocations"),
+					...(row!.oldest ? { oldest: date(row!.oldest, "oldest owed revocation") } : {}),
+				};
+			}),
+	};
 	readonly aiCredentials: PostgresAiCredentialStore;
 	readonly aiPlaceholders: PostgresAiPlaceholderStore;
 	readonly copilotAnswers: PostgresCopilotAnswerStore;

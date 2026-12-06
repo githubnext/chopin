@@ -151,6 +151,7 @@ import type {
 	UserProject,
 	UserRecord,
 	WantedBase,
+	WebSession,
 } from "./model";
 import type { ExperimentStore } from "./experiments";
 import type { ResourcesReport } from "@chopin/protocol/connector";
@@ -164,6 +165,44 @@ export interface UserStore {
 	 * until they sign in again, so where two rows carry it the one saved last owns it.
 	 */
 	byLogins(logins: readonly string[]): Promise<UserRecord[]>;
+}
+
+/**
+ * A login's sealed GitHub credentials, kept after its delete until its grant is revoked at GitHub:
+ * every delete of a login that holds credentials owes one, in the same write.
+ */
+export type OwedRevocation = {
+	/** The ended login, as its credentials are sealed for. */
+	session: WebSession;
+	credentials: SessionCredentials;
+	/** The SHA-256 of a refresh token already presented to GitHub, which isn't presented again. */
+	presented?: Uint8Array;
+	endedAt: Date;
+	/** How many times revoking it failed so far. */
+	attempts: number;
+};
+
+/** The revocations owed for ended logins (`OwedRevocation`), worked through by the writer. */
+export interface RevocationOwedStore {
+	/** Up to `limit` owed revocations due by `now`, the oldest first. */
+	due(now: Date, limit: number): Promise<OwedRevocation[]>;
+	/**
+	 * Records `presented`, the SHA-256 of the refresh token about to be presented to GitHub to revoke
+	 * `sessionId`'s grant, unless one is recorded already. Under the writer lease; true where it wrote.
+	 */
+	present(sessionId: string, presented: Uint8Array, lease: Lease): Promise<boolean>;
+	/**
+	 * Clears `presented` where it is still what is recorded for `sessionId`: a renewal that recorded
+	 * it asked GitHub nothing after all, as the login ended meanwhile. Under any lease or none, as the
+	 * renewal's own records are.
+	 */
+	unpresent(sessionId: string, presented: Uint8Array): Promise<void>;
+	/** Puts `sessionId` off until `nextAt`, counting the attempt that failed. Under the writer lease. */
+	failed(sessionId: string, nextAt: Date, lease: Lease): Promise<void>;
+	/** `sessionId`'s grant is revoked, or nothing is left to revoke. Under the writer lease. */
+	done(sessionId: string, lease: Lease): Promise<void>;
+	/** How many are owed, and since when the oldest. */
+	count(): Promise<{ count: number; oldest?: Date }>;
 }
 
 export interface SessionStore {
@@ -213,6 +252,19 @@ export interface SessionStore {
 	 * unavailable.
 	 */
 	delete(id: string, lease?: Lease, now?: Date): Promise<boolean>;
+	/**
+	 * Records that a renewal of login `id` at `revision` presents `presented`, its refresh token's
+	 * SHA-256, to GitHub, before GitHub is asked: only while storage keeps that revision and records
+	 * no token presented for it, so a token GitHub may have spent is never presented again. Cleared
+	 * as the next revision is stored (`rotate`). With `presented` null, it clears what it recorded,
+	 * for a renewal that asked GitHub nothing after all. Under the writer lease; true where it wrote.
+	 */
+	present(
+		id: string,
+		revision: number,
+		presented: Uint8Array | null,
+		lease?: Lease,
+	): Promise<boolean>;
 	/**
 	 * Deletes every login of `userId`'s that GitHub's refusal of them covers, begun no later than it
 	 * was recorded, only while that refusal still stands, checked in the same transaction, so a
@@ -1769,6 +1821,7 @@ export interface StorageAdapter {
 	readonly driver: string;
 	readonly users: UserStore;
 	readonly sessions: SessionStore;
+	readonly revocationsOwed: RevocationOwedStore;
 	readonly navigation: NavigationStore;
 	readonly channels: ChannelStore;
 	readonly collaboration: CollaborationStore;
