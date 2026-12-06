@@ -3500,6 +3500,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let machineId = connection.machineId;
 		let others = connections.machine(machineId).filter(runsPlanners);
 		let last = !connections.machine(machineId).length;
+		// Gone, it is no longer back: a later connection is a return of its own (`poolReturned`).
+		if (last) poolReturned.delete(machineId);
 		let pooled = isPool(connection);
 		let farewell = farewells.delete(connection.id);
 		// Whether a pool machine with no connection left is waited for is decided first, however its
@@ -4129,12 +4131,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let poolUnclaimed = new Map<string, { machineId: string; item: PoolItem; until: number }>();
 	/**
-	 * When each machine first connected to this process, on this process's clock, the one
-	 * `poolUnclaimed`'s `until` is on: a Planner it held before this process started is adopted
-	 * there only if it came back before its wait ran out, however late the pool next looks
-	 * (`claimPool`).
+	 * Since when each machine has been connected without a break, on this process's clock, the one
+	 * `poolUnclaimed`'s `until` is on: set as a connection of it is accepted while none of its others
+	 * is open, and gone once its last one ends. A Planner it held before this process started is
+	 * adopted there only if it has been connected since before its wait ran out, however late the
+	 * pool next looks (`claimPool`). Kept only until every such Planner is settled.
 	 */
 	let poolReturned = new Map<string, number>();
+	/** Every Planner found at start is settled: nothing needs `poolReturned` any more. */
+	let poolClaimed = false;
 	let poolRecovery: Promise<void> | undefined;
 	/** When this process started: what an earlier one left is what was issued before it. */
 	let started = auth.clock().getTime();
@@ -4366,21 +4371,33 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				// Its document has a runner elsewhere, which runs its Planner: the copy here ends.
 				poolUnclaimed.delete(id);
 				poolCopies.set(id, { machineId, item, after: "move" });
-			} else if (connections.machine(machineId).length) {
+			} else if (back(machineId) !== undefined) {
 				poolUnclaimed.delete(id);
 				// Back before its time ran out, it runs there and is adopted. Back only at or after it, it
 				// may have run on unheard past it, so its copy there ends first, as for one that never came
 				// back, however soon the pool hears of it: a return at `until` itself is late, as the wait
-				// ends there (`now >= until`). One whose return this process didn't time is late too.
-				if ((poolReturned.get(machineId) ?? until) < until) {
+				// ends there (`now >= until`).
+				if (back(machineId)! < until) {
 					poolQueue.adopt(item, machineId);
 					defaults.set(item.documentId, machineId);
 				} else poolCopies.set(id, { machineId, item, after: "lost" });
 			} else if (now >= until) {
+				// Not back, nor accepted yet on a connection still opening: its time is up.
 				poolUnclaimed.delete(id);
 				poolCopies.set(id, { machineId, item, after: "lost" });
 			}
 		}
+		if (!poolUnclaimed.size) {
+			poolClaimed = true;
+			poolReturned.clear();
+		}
+	}
+	/**
+	 * Since when a machine has been back on an accepted connection that is still live, on this
+	 * process's clock (`poolReturned`); none while it has none.
+	 */
+	function back(machineId: string): number | undefined {
+		return connections.machine(machineId).length ? poolReturned.get(machineId) : undefined;
 	}
 	/**
 	 * End the copy a launch the pool took from a machine left there, should it run on unheard, so it
@@ -5044,8 +5061,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				[],
 				about,
 			);
-			// When the machine came back, for a Planner it held before this process started (`claimPool`).
-			if (!poolReturned.has(machine.id)) poolReturned.set(machine.id, auth.clock().getTime());
 			// A connection says what its machine has and applies; one from before machine resources
 			// says nothing. Kept once it opened, in the same turn of the machine's admission, so no
 			// report of its last connection comes between: from now on this one's reports are the
@@ -5082,6 +5097,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		) {
 			connections.revoke(connection.id);
 			fail("machine-revoked");
+		}
+		// Back since now, for a Planner it held before this process started (`claimPool`), unless
+		// another of its connections was open all along. Only an accepted connection counts.
+		if (
+			!poolClaimed
+			&& (!poolReturned.has(machine.id)
+				|| !connections.machine(machine.id).some(value => value.id !== connection.id))
+		) {
+			poolReturned.set(machine.id, auth.clock().getTime());
 		}
 		await auth.machines.seen(machine);
 		// Builds waiting on its machine's earlier connections wait on this one now; the connection
