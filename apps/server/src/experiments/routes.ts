@@ -4301,22 +4301,29 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			repositoryId: channel.repositoryId,
 			slot: { kind: "run", documentId: live.documentId, runId: live.runId },
 			// The same check again, as the login of another machine would end and as this one's is handed
-			// out: the run may have moved since this ask was let in. The machine's token is read first and
-			// the run's own record last, so nothing read after it can let a moved or ended run's ask through.
+			// out: the run may have moved since this ask was let in. The request's token must be the
+			// machine's both before and after the run is read, so it was all through that read, where the
+			// run is found on the machine; a token, once replaced, never comes back.
 			current: async () => {
-				if (
-					!sameToken(
-						await machineRefusal(() => auth.machines.current(machine.id)),
-						machine.tokenHash,
-					)
-				) fail("machine-revoked");
+				let tokenHeld = async () => {
+					if (
+						!sameToken(
+							await machineRefusal(() => auth.machines.current(machine.id)),
+							machine.tokenHash,
+						)
+					) fail("machine-revoked");
+				};
+				await tokenHeld();
+				let here: boolean;
 				try {
 					let now = await liveRun(mcpSources, machine, asked.run, "repository-login", live.userId);
-					return now.runId === live.runId && now.documentId === live.documentId;
+					here = now.runId === live.runId && now.documentId === live.documentId;
 				} catch (error) {
 					if (error instanceof ExperimentError) return false;
 					throw error;
 				}
+				if (here) await tokenHeld();
+				return here;
 			},
 		};
 	}
@@ -4348,8 +4355,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return machineStoreAnswer(async () => {
 			let opened = await stores.open(launch);
 			if (launch.slot.kind === "run") {
-				// Its last check read the machine's token, then the run (`current`): nothing more is read
-				// before it is handed out, here or as `route` answers.
+				// Its last check read the run between two reads of the machine's token (`current`): nothing
+				// more is read before it is handed out, here or as `route` answers.
 				askedAs.delete(request);
 				return json(opened);
 			}

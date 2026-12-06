@@ -4845,88 +4845,120 @@ test("a run's login ask checks again, as it acts, that its run is still on the m
 	expect(await launch?.current?.()).toBe(false);
 });
 
-test("a run that moves while Chopin reads its machine to hand out its login gets none, and the login made for it ends", async () => {
-	/** Asks for a run's login; the run moves during the `nth` read of a machine after its login is made. */
-	let ask = async (nth: number) => {
-		let storage = new MemoryStorage();
-		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
-		let server = new FakeMachineStoreServer();
-		let repositoryStores = new RepositoryStores({
-			storage,
-			lease: () => lease,
-			machineMay: storedMachineMay(storage.machines),
-			server,
-			key: new Uint8Array(32).fill(6),
-			clock: () => new Date(),
-			live: async () => undefined,
-		});
-		let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
-		let { app } = fakeApp();
-		let { documentId, request, pairRunner, runtime } = await setup({ storage, lease }, {
-			repositoryStores,
-			app,
-			implementations: () =>
-				({
-					build: async (document: string, id: string) => builds.get(`${document} ${id}`),
-					going: async () => [],
-					place: async () => {},
-					connected: async () => {},
-				}) as unknown as ImplementationConnector,
-		});
-		let laptop = await pairRunner(documentId, "bob");
-		let id = crypto.randomUUID();
-		let build = { repository: "org/repo", starter: "bob", machineId: laptop.machine };
-		builds.set(`${documentId} ${id}`, build);
-		let run = runtime.connections.runToken(
-			laptop.connection.id,
-			documentId,
-			id,
-			1,
-			"implementation",
-		);
-		let machines = storage.machines;
-		let read = machines.get.bind(machines);
-		let reads = 0;
-		let moved = false;
-		machines.get = async (machineId: string) => {
-			if (server.calls.some(call => call.startsWith("login ")) && ++reads === nth) {
-				moved = true;
-				builds.set(`${documentId} ${id}`, { ...build, machineId: crypto.randomUUID() });
-			}
-			return await read(machineId);
-		};
-		let answer = await request(
-			"/api/connector/repository-store",
-			{ run },
-			undefined,
-			laptop.machineToken,
-			CURRENT,
-		);
-		let made = server.calls.find(call => call.startsWith("login "))?.slice("login ".length);
-		return {
-			moved,
-			status: answer.status,
-			error: (await answer.json()).error,
-			kept: await storage.repositoryLogins.bySlot(`run:${id}`),
-			role: (await server.repositoryLogins()).find(role => role.login === made)?.state,
-		};
+/**
+ * A run's ask for its repository login, through the real route and store, with a hook on every read
+ * of a machine and of the run made after the login was made on the database server.
+ */
+async function runLoginAsk(
+	after: {
+		machineRead?: (nth: number) => Promise<void> | void;
+		runRead?: (nth: number) => Promise<void> | void;
+	},
+) {
+	let storage = new MemoryStorage();
+	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+	let server = new FakeMachineStoreServer();
+	let repositoryStores = new RepositoryStores({
+		storage,
+		lease: () => lease,
+		machineMay: storedMachineMay(storage.machines),
+		server,
+		key: new Uint8Array(32).fill(6),
+		clock: () => new Date(),
+		live: async () => undefined,
+	});
+	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let made = () => server.calls.some(call => call.startsWith("login "));
+	let runReads = 0;
+	let { app } = fakeApp();
+	let { documentId, request, pairRunner, runtime } = await setup({ storage, lease }, {
+		repositoryStores,
+		app,
+		implementations: () =>
+			({
+				build: async (document: string, id: string) => {
+					if (made()) await after.runRead?.(++runReads);
+					return builds.get(`${document} ${id}`);
+				},
+				going: async () => [],
+				place: async () => {},
+				connected: async () => {},
+			}) as unknown as ImplementationConnector,
+	});
+	let laptop = await pairRunner(documentId, "bob");
+	let id = crypto.randomUUID();
+	let build = { repository: "org/repo", starter: "bob", machineId: laptop.machine };
+	builds.set(`${documentId} ${id}`, build);
+	let run = runtime.connections.runToken(
+		laptop.connection.id,
+		documentId,
+		id,
+		1,
+		"implementation",
+	);
+	let machines = storage.machines;
+	let read = machines.get.bind(machines);
+	let machineReads = 0;
+	machines.get = async (machineId: string) => {
+		if (made()) await after.machineRead?.(++machineReads);
+		return await read(machineId);
 	};
-	expect((await ask(1)).moved).toBe(true);
-	// Whichever read it moves during, the login made for it is never handed out, and ends.
-	for (let nth of [1, 2, 3, 4]) {
-		let asked = await ask(nth);
-		if (!asked.moved) {
-			expect(asked.status).toBe(200);
-			continue;
-		}
-		expect({ nth, status: asked.status, error: asked.error }).toEqual({
+	let elsewhere = new Machines(storage, () => new Date(), { key: new Uint8Array(32).fill(3) });
+	return {
+		/** The run goes to another machine. */
+		move: () => builds.set(`${documentId} ${id}`, { ...build, machineId: crypto.randomUUID() }),
+		/** Another process replaces the asking machine's token. */
+		replace: async () => {
+			let machine = (await read(laptop.machine))!;
+			let replacement = "chopin_m_"
+				+ crypto.randomUUID().replaceAll("-", "").padEnd(43, "R").slice(0, 43);
+			await storage.machines.issueToken(machine.id, { tokenHash: machine.tokenHash }, {
+				hash: new Uint8Array(new Bun.CryptoHasher("sha256").update(replacement).digest()),
+				issuedAt: new Date(),
+			});
+			await elsewhere.authenticate(replacement);
+		},
+		ask: async () => {
+			let answer = await request(
+				"/api/connector/repository-store",
+				{ run },
+				undefined,
+				laptop.machineToken,
+				CURRENT,
+			);
+			let login = server.calls.find(call => call.startsWith("login "))?.slice("login ".length);
+			return {
+				status: answer.status,
+				error: (await answer.json()).error,
+				kept: await storage.repositoryLogins.bySlot(`run:${id}`),
+				role: (await server.repositoryLogins()).find(role => role.login === login)?.state,
+			};
+		},
+	};
+}
+
+test("a run that moves while Chopin reads its machine before reading the run gets no login, and the login made for it ends", async () => {
+	// The machine's token, then the machine's own gate, are read before the run.
+	for (let nth of [1, 2]) {
+		let asking = await runLoginAsk({ machineRead: at => void (at === nth && asking.move()) });
+		expect({ nth, ...await asking.ask() }).toEqual({
 			nth,
 			status: 503,
 			error: "machine-store-unavailable",
+			kept: undefined,
+			role: "retired",
 		});
-		expect(asked.kept).toBeUndefined();
-		expect(asked.role).toBe("retired");
 	}
+});
+
+test("a run whose machine's token is replaced while Chopin reads the run gets no login, and the login made for it ends", async () => {
+	let asking = await runLoginAsk({ runRead: async () => await asking.replace() });
+	expect(await asking.ask()).toEqual({
+		status: 401,
+		error: "machine-revoked",
+		kept: undefined,
+		role: "retired",
+	});
 });
 
 test("a launch gets a login of its own to its repository's database, shown its own credential", async () => {
