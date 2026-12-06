@@ -3,7 +3,7 @@ import { describe, expect, it } from "bun:test";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { payerWork, plannerWork, REST_QUIET_MS, Sessions } from "./session";
 
-import { GitHubError } from "../github/client";
+import { GitHubError, GitHubTokenError } from "../github/client";
 
 import type { GitHubTokenGrant } from "../github/client";
 import type { SessionEnd } from "./session";
@@ -669,5 +669,145 @@ describe("signing out everywhere", () => {
 			failure: "unavailable",
 		});
 		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
+	});
+});
+
+/**
+ * GitHub's side of a login's grants: each refresh token works once, and spends it as GitHub
+ * answers; a refresh can be held in flight.
+ */
+function github() {
+	let spent = new Set<string>();
+	let asked: string[] = [];
+	let next = 1;
+	let hold: { entered: PromiseWithResolvers<void>; gate: PromiseWithResolvers<void> } | undefined;
+	let refresh = async (refreshToken: string): Promise<GitHubTokenGrant> => {
+		asked.push(refreshToken);
+		if (spent.has(refreshToken)) {
+			throw new GitHubTokenError("The refresh token passed is incorrect or expired.", 401, true);
+		}
+		spent.add(refreshToken);
+		let answer = { ...grant, accessToken: `ghu_${next}`, refreshToken: `ghr_${next}` };
+		next++;
+		let held = hold;
+		hold = undefined;
+		if (held) {
+			held.entered.resolve();
+			await held.gate.promise;
+		}
+		return answer;
+	};
+	return {
+		refresh,
+		asked,
+		/** Holds the next refresh in flight, after GitHub has spent its token, until released. */
+		holdNext() {
+			hold = { entered: Promise.withResolvers(), gate: Promise.withResolvers() };
+			return hold;
+		},
+	};
+}
+
+describe("a login ended while GitHub renews it", () => {
+	for (let expired of [false, true]) {
+		it(
+			`has the grant GitHub answers revoked, and never presents the spent refresh token${
+				expired ? ", its access token expired" : ""
+			}`,
+			async () => {
+				let { storage, issued, request, clock, options, revoked, advance } = await fixture();
+				let gh = github();
+				let sessions = new Sessions(storage, true, clock, options({ refresh: gh.refresh }));
+				expect(await sessions.restoreSealed()).toBe(1);
+				// Due for renewal: the writer asks GitHub, which spends the token and answers late.
+				advance(grant.accessExpiresIn * 1_000 - 60_000);
+				let held = gh.holdNext();
+				let resolving = sessions.resolve(issued.id);
+				await held.entered.promise;
+				if (expired) advance(120_000);
+				// The browser signs out meanwhile, with nothing resting on the login.
+				expect(await sessions.revoke(request)).toBe(issued.id);
+				held.gate.resolve();
+				await resolving;
+				await sessions.revocations();
+				expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+				expect(gh.asked).toEqual([grant.refreshToken]);
+				expect(revoked).toContain("ghu_1");
+				if (expired) expect(revoked).not.toContain(grant.accessToken);
+			},
+		);
+	}
+});
+
+describe("a login signed out of while the writer goes to renew it", () => {
+	it("is revoked at GitHub by the sign-out, though the renewal found it gone first", async () => {
+		let { storage, issued, request, clock, options, revoked, advance } = await fixture();
+		let gh = github();
+		let renewing = Promise.withResolvers<void>();
+		let renew = Promise.withResolvers<void>();
+		let sessions = new Sessions(
+			storage,
+			true,
+			clock,
+			options({
+				refresh: gh.refresh,
+				beforeRefresh: async () => {
+					renewing.resolve();
+					await renew.promise;
+				},
+			}),
+		);
+		expect(await sessions.restoreSealed()).toBe(1);
+		advance(grant.accessExpiresIn * 1_000 - 60_000);
+		let resolving = sessions.resolve(issued.id);
+		await renewing.promise;
+		// The sign-out deletes the login in storage, and the renewal reads storage before it goes on.
+		let signOut = storage.sessions.signOut.bind(storage.sessions);
+		let deleted = Promise.withResolvers<void>();
+		let goOn = Promise.withResolvers<void>();
+		storage.sessions.signOut = async (...args) => {
+			let result = await signOut(...args);
+			deleted.resolve();
+			await goOn.promise;
+			return result;
+		};
+		let signingOut = sessions.revoke(request);
+		await deleted.promise;
+		renew.resolve();
+		expect(await resolving).toBeUndefined();
+		goOn.resolve();
+		expect(await signingOut).toBe(issued.id);
+		await sessions.revocations();
+		expect(gh.asked).toEqual([]);
+		expect(revoked).toEqual([grant.accessToken]);
+	});
+});
+
+describe("a held login's renewal", () => {
+	it("asks GitHub only while a turn resting on it runs", async () => {
+		let { storage, issued, request, clock, options, advance } = await fixture();
+		let gh = github();
+		let running = false;
+		let writer = new Sessions(storage, true, clock, options({ refresh: gh.refresh }));
+		expect(await writer.restoreSealed()).toBe(1);
+		expect(await writer.rest(issued.id, planning, turn)).toBe(true);
+		expect(await writer.revoke(request)).toBe(issued.id);
+		// The turn has ended, though its rest is still kept, as a new writer starts with the login due.
+		advance(grant.accessExpiresIn * 1_000 - 60_000);
+		let next = new Sessions(
+			storage,
+			true,
+			clock,
+			options({ refresh: gh.refresh, workRunning: () => running, authorize: async () => true }),
+		);
+		expect(await next.restoreSealed()).toBe(1);
+		await next.vetted();
+		expect(await next.forWork("U_test", { ...document, session: "S_planner" })).toBeUndefined();
+		expect(gh.asked).toEqual([]);
+		// Its turn runs again: then it is renewed for it.
+		running = true;
+		expect((await next.forWork("U_test", { ...document, session: "S_planner" }))?.access.token)
+			.toBe("ghu_1");
+		expect(gh.asked).toEqual([grant.refreshToken]);
 	});
 });
