@@ -1,14 +1,15 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 
 import { TwoClockMoment } from "./two-clocks";
 
 describe("TwoClockMoment", () => {
 	let steady = 5_000;
-	let monotonic = spyOn(performance, "now").mockImplementation(() => steady);
-	afterEach(() => {
-		monotonic.mockRestore();
+	let monotonic: ReturnType<typeof spyOn>;
+	beforeEach(() => {
+		steady = 5_000;
 		monotonic = spyOn(performance, "now").mockImplementation(() => steady);
 	});
+	afterEach(() => monotonic.mockRestore());
 
 	it("has all of a time limit left when neither clock has moved", () => {
 		let wall = 1_000_000;
@@ -32,6 +33,17 @@ describe("TwoClockMoment", () => {
 		// Suspended for a minute: the wall clock moved on, the monotonic clock didn't.
 		wall += 60_000;
 		expect(moment.left(60_000)).toBe(0);
+		expect(moment.left(90_000)).toBe(30_000);
+	});
+
+	it("counts a suspend between its two readings as time passed, not missed by both", () => {
+		let wall = 1_000_000;
+		// Suspended for a minute after the wall clock is read and before the monotonic clock is.
+		monotonic.mockImplementationOnce(() => {
+			wall += 60_000;
+			return steady;
+		});
+		let moment = new TwoClockMoment(() => wall);
 		expect(moment.left(90_000)).toBe(30_000);
 	});
 
