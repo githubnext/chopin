@@ -48,7 +48,7 @@ for (let scenario of ["link", "restart", "machine"] as const) {
 				})).then(handle => handle.done).catch((error: Error) => error.message);
 				await reached.promise;
 				if (scenario === "machine") {
-					await machine.disconnect();
+					await machine.lose();
 					await env.req("GET", "/api/pool/demand", { login: "member" });
 				} else link.socket.close();
 				await link.closed;

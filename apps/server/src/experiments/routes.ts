@@ -140,13 +140,14 @@ import type { CredentialPurpose } from "./machine-may";
 import { runnerPhase, runnerPosition } from "./runner-phase";
 import {
 	admits,
+	awaitsConnection,
 	awake,
 	canTransmitTurn,
 	closingAt,
 	holds,
 	launched,
+	live,
 	mayRevoke,
-	nothingStarted,
 	owed,
 	owes,
 	plannerUnsaved,
@@ -2086,6 +2087,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let machineId = poolQueue.machineOf(id);
 		let admitted = machineId && poolQueue.admittedTo(machineId).find(value => value.id === id);
 		if (machineId && admitted && readyFor(machineId, channel, admitted.userId)) return machineId;
+		// One whose machine is away while it is waited for, as it may only be restarting its connector,
+		// stays there for that machine's next connection (`mayWait`).
+		if (machineId && admitted && mayWait(machineId)) return machineId;
 		if (machineId && admitted) movePoolPlanner(admitted, machineId);
 		// Nor while the copy a machine it left holds isn't ended, or while a machine that held it
 		// before a start may still come back (`recoverPool`, which nothing is admitted before).
@@ -2758,11 +2762,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let others = connections.machine(machineId).filter(runsPlanners);
 		let last = !connections.machine(machineId).length;
 		let pooled = isPool(connection);
+		let farewell = farewells.delete(connection.id);
 		let ended = (async () => {
 			// Whether a pool machine with no connection left is waited for is decided first, however
 			// its connection ended, before anything of it stops (`waitedFor`).
 			// One that can't be told now is lost, as before any of this.
-			let waited = last && pooled && await waitedFor(machineId).catch(error => {
+			let waited = last && pooled && await waitedFor(machineId, farewell).catch(error => {
 				console.error(
 					"chopin: could not tell whether a pool machine that left is waited for -",
 					error,
@@ -2797,6 +2802,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	};
 	/** What follows a pool machine's last connection ending, until it is done (`onEnded`). */
 	let leaving = new Map<string, Promise<void>>();
+	/** Pool connections whose connector said goodbye as it ended them (`disconnect_workspace`). */
+	let farewells = new Set<string>();
+	/**
+	 * Pool machines whose last connection ended with their connector's goodbye, as it does as it
+	 * stops, a restart included (`awaitsConnection`): not one whose connection went silent.
+	 */
+	let saidGoodbye = new Set<string>();
 	/**
 	 * Admit to a machine what it can take now from the line, one item at a time under the line's
 	 * lock, each bound to it in storage before the next is admitted: a build or an investigation
@@ -3128,30 +3140,38 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * A pool machine's last connection ended. Its runner where nothing has started yet (no run
-	 * started there, no Planner attached) is away for `POOL_RUNNER_RECOVERY_MS`, as after a restart,
-	 * for the same machine's next connection to take it up: a boot's one-shot connection ends as its
-	 * service's connects. What it was given is offered again there. Past that, or for anything else,
-	 * the machine is lost (`poolMachineLost`).
+	 * started there, no Planner attached), or where its Planner alone started and its connector said
+	 * goodbye, is away for `POOL_RUNNER_RECOVERY_MS`, for the same machine's next connection to take
+	 * it up: a boot's one-shot connection ends as its service's connects, and a connector that
+	 * restarts comes back on the same VM, its Planner's files still there. What it was given is
+	 * offered again there. Past that, or where a build or investigation began there, or its
+	 * connection went silent, the machine is lost (`poolMachineLost`).
 	 */
 	/**
 	 * Whether a pool machine whose last connection ended is waited for (`POOL_RUNNER_RECOVERY_MS`),
 	 * as it may only be changing connections, as a boot's one-shot `--install-service` connection
-	 * hands over to its service's: its runner hears what of its document is there first, whatever
-	 * ended the connection, and nothing of its document began there (`nothingStarted`). It is away
-	 * meanwhile, and what it was given stays its own; its next connection takes it up.
+	 * hands over to its service's, or restarting its connector: its runner hears what of its document
+	 * is there first, and whether its connector said goodbye (`farewell`) as it ended the connection
+	 * (`awaitsConnection`). It is away meanwhile, and what it was given stays its own; its next
+	 * connection takes it up.
 	 */
-	async function waitedFor(machineId: string) {
+	async function waitedFor(machineId: string, farewell: boolean) {
 		return await connections.locked("pool", async () => {
 			await readPoolRunners();
 			if (runnerDocument(runnerOf(machineId)) !== undefined) {
 				await runnerEvent(machineId, { type: "tick" });
 			}
+			if (farewell) saidGoodbye.add(machineId);
+			else saidGoodbye.delete(machineId);
 			return mayWait(machineId);
 		});
 	}
 	/** Whether a pool machine is waited for now, as its runner last heard (`waitedFor`). */
 	function mayWait(machineId: string) {
-		return !!runnerStates && nothingStarted(runnerOf(machineId));
+		if (!runnerStates) return false;
+		let runner = runnerOf(machineId);
+		if (!live(runner)) saidGoodbye.delete(machineId);
+		return awaitsConnection(runner, saidGoodbye.has(machineId));
 	}
 	/**
 	 * A pool machine is gone: what the pool admitted there goes back in its line ahead of what was
@@ -7191,6 +7211,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (draining) await poolDrained(connection.machineId);
 	}
 	async function disconnect(connection: Connection) {
+		if (isPool(connection)) farewells.add(connection.id);
 		connections.revoke(connection.id);
 		let gone = !connections.machine(connection.machineId).length;
 		// A pool machine's work is the pool's: once the machine has no connection left it is waited
