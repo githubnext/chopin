@@ -67,18 +67,42 @@ test("running or retrying an investigation is told as an ask, and a refused run 
 	}) as unknown as typeof fetch;
 	let store = new ExperimentStore("document");
 	let heard: string[] = [];
-	let stop = store.onRun(event => heard.push(event));
+	let stop = store.onRun((event, attempt) => heard.push(`${event} ${attempt}`));
 	// Making the card, its state and its place are no ask of the machine.
 	await store.action("", "", { id: "investigation", brief: "Compare startup approaches" });
 	await store.action("investigation", "state", { view: "list", patch: {} });
 	expect(heard).toEqual([]);
 	await store.action("investigation", "run", {});
 	await store.action("investigation", "retry", {});
-	expect(heard).toEqual(["asked", "asked"]);
+	expect(heard).toEqual(["asked 1", "asked 2"]);
 	refuse = true;
 	await store.action("investigation", "run", {}).catch(() => {});
-	expect(heard).toEqual(["asked", "asked", "asked", "refused"]);
+	expect(heard).toEqual(["asked 1", "asked 2", "asked 3", "refused 3"]);
 	stop();
 	await store.action("investigation", "run", {}).catch(() => {});
 	expect(heard).toHaveLength(4);
+});
+
+test("two runs asked at once are told apart, so a refusal that comes last ends only its own run's ask", async () => {
+	let answers = new Map<string, PromiseWithResolvers<Response>>();
+	globalThis.fetch = (async (path: string, init?: RequestInit) => {
+		if (init?.method !== "POST") return Response.json({ experiments: [summary(2)] });
+		let answer = Promise.withResolvers<Response>();
+		answers.set(String(path), answer);
+		return answer.promise;
+	}) as unknown as typeof fetch;
+	let store = new ExperimentStore("document");
+	let heard: string[] = [];
+	store.onRun((event, attempt) => heard.push(`${event} ${attempt}`));
+	let first = store.action("first", "run", {}).catch(() => {});
+	let second = store.action("second", "run", {});
+	expect(heard).toEqual(["asked 1", "asked 2"]);
+	// The second run is taken and waits for a machine; the first is refused after it.
+	answers.get("/api/documents/document/experiments/second/run")!.resolve(Response.json(summary(2)));
+	await second;
+	answers.get("/api/documents/document/experiments/first/run")!.resolve(
+		Response.json({ error: "no-workspace" }, { status: 409 }),
+	);
+	await first;
+	expect(heard).toEqual(["asked 1", "asked 2", "refused 1"]);
 });

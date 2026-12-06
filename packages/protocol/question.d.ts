@@ -349,7 +349,17 @@ export declare namespace Question {
 			& KIND<"question:submit">
 			& { id: string }
 			& (
-				| { ok: true; answers: Answer[]; resolver: string }
+				| {
+					ok: true;
+					answers: Answer[];
+					resolver: string;
+					/**
+					 * Whether the Planner acts on this answer in a turn of its own, which may ask for the
+					 * document's machine: a Planner's decision nobody waits on. Not for an answer a waiting
+					 * turn reads, nor a card a person asked.
+					 */
+					plannerTurn?: boolean;
+				}
 				| { ok: false; reason: "stale"; current: number }
 				| { ok: false; reason: "invalid"; message: string }
 				| {

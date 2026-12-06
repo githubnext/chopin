@@ -207,8 +207,17 @@ type ManagedHello = Session.Hello & { archivedAt?: string; canManage: boolean };
 type ManagedChannel = Session.Channel & { archivedAt?: string; canManage: boolean };
 type ManagedAccess = Session.Access & { canManage: boolean };
 type WorkspaceMetadata = DocumentMetadata;
-/** What asked for the document's machine from this page: a message, a comment, Build, or Retry. */
-type MachineAsk = "chat" | "comment" | "build" | "retry" | "decision" | "investigation";
+/**
+ * What asked for the document's machine from this page: a message, a comment, Build, Retry, a saved
+ * answer, or one investigation run (each its own, as runs overlap).
+ */
+type MachineAsk =
+	| "chat"
+	| "comment"
+	| "build"
+	| "retry"
+	| "decision"
+	| `investigation ${number}`;
 const NO_ASKS: ReadonlySet<MachineAsk> = new Set();
 
 // Lives here rather than in `title-edit.ts` to keep it out of the initial bundle.
@@ -912,20 +921,22 @@ export function RoomWorkspace(
 		if (sessionFailing) setAsks(NO_ASKS);
 	}, [sessionFailing]);
 	useEffect(() => threads.onAsk(thread => askMachine("comment", thread)), [threads, askMachine]);
-	// A saved answer to a card chopin asked is the Planner's to act on: it asks for the machine too.
-	// The server answers the Save to this page alone, and a card a person asked starts nothing.
+	// A saved answer the Planner acts on in a turn of its own asks for the machine too, as the
+	// server's reply to this page alone says; an answer a turn waits for, or a person's card, doesn't.
 	useEffect(
 		() =>
 			wire?.on<Question.Submit.Reply>("question:submit", reply => {
-				if (savedAnswerAsks(reply, cardMeta.get(reply.id)?.origin)) askMachine("decision");
+				if (savedAnswerAsks(reply)) askMachine("decision");
 			}),
-		[wire, cardMeta, askMachine],
+		[wire, askMachine],
 	);
-	// Running or retrying an investigation asks for the machine; a refused run ends that ask.
+	// Running or retrying an investigation asks for the machine; a refused run ends its own ask only.
 	useEffect(
 		() =>
-			experiments.onRun(event =>
-				event === "asked" ? askMachine("investigation") : endAsk("investigation")
+			experiments.onRun((event, attempt) =>
+				event === "asked"
+					? askMachine(`investigation ${attempt}`)
+					: endAsk(`investigation ${attempt}`)
 			),
 		[experiments, askMachine, endAsk],
 	);

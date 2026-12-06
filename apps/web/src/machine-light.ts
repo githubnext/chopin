@@ -85,14 +85,12 @@ export function buildCardLight(
 
 /**
  * Whether a Save of a Decision card's answer asks for the document's machine: the server took it,
- * and chopin asked the card, so its answer is the Planner's to act on. A card a person asked starts
- * nothing, and a refused Save (stale, invalid, or already resolved) asks for nothing.
+ * and said the Planner acts on it in a turn of its own (`plannerTurn`). An answer a turn already
+ * waits for, a card a person asked, and a refused Save (stale, invalid, or already resolved) ask
+ * for nothing.
  */
-export function savedAnswerAsks(
-	reply: { ok: boolean },
-	origin: "planner" | "conversation" | "human" | undefined,
-): boolean {
-	return reply.ok && origin === "planner";
+export function savedAnswerAsks(reply: { ok: boolean; plannerTurn?: boolean }): boolean {
+	return reply.ok && reply.plannerTurn === true;
 }
 
 /**

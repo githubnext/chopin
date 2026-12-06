@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import * as Question from "@chopin/question";
+import type { Question as Wire } from "@chopin/protocol";
 
 import { serverInstruction } from "../chat/server-instruction";
 import * as Chat from "../chat/service";
@@ -38,8 +39,10 @@ async function opened() {
 	let told: Array<[string, number]> = [];
 	/** Who each Save reported as its saver, in the order `told` heard them. */
 	let savers: Saver[] = [];
+	/** What each Save's reply told its page: whether the Planner acts on it in a turn of its own. */
+	let turns: Array<[string, boolean | undefined]> = [];
 	// `restart` replaces `plan`, so every helper reads it from here.
-	let context = { ...await openPlan(SOURCE), told, savers };
+	let context = { ...await openPlan(SOURCE), told, savers, turns };
 	plans.push(context.plan);
 	/** Select an option, or write an answer, then Save it as `handle`. */
 	async function save(id: string, answer: { option: number } | { text: string }, handle = "ana") {
@@ -76,7 +79,9 @@ async function opened() {
 				savers.push(saver);
 			},
 		);
-		expect(actor.frames.at(-1)).toMatchObject({ kind: "question:submit", ok: true });
+		let reply = actor.frames.at(-1) as Wire.Submit.Reply;
+		expect(reply).toMatchObject({ kind: "question:submit", ok: true });
+		turns.push([id, reply.ok ? reply.plannerTurn : undefined]);
 	}
 	return Object.assign(context, { save });
 }
@@ -116,6 +121,8 @@ test("saving a decision the Planner left open hands its answer to the Planner on
 	await context.save(written, { text: "Keep it running." });
 
 	expect(context.told).toEqual([[choice, 1], [written, 1]]);
+	// Each Save's reply tells the page the Planner acts on it in a turn of its own.
+	expect(context.turns).toEqual([[choice, true], [written, true]]);
 });
 
 test("a browser's Save reports the person whose socket saved it", async () => {
@@ -198,6 +205,9 @@ test("an answer a turn or a workflow is waiting for reaches it directly and star
 	expect((await blocking)[0]).toMatchObject({ status: "answered", resolver: "ana" });
 	expect((await workflow)[0]).toMatchObject({ status: "answered", resolver: "ana" });
 	expect(context.told).toEqual([]);
+	// Nor does a Save's reply say a turn of its own acts on it: a waiting turn reads it, or a person
+	// asked the card.
+	expect(context.turns).toEqual([[asked, false], [hosted, false], [human, false]]);
 });
 
 /**
