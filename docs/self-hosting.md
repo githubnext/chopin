@@ -287,7 +287,7 @@ This section is for operators who run Chopin and its pool machines on Azure VMs.
 
 Snapshots are off until you set `SNAPSHOT_STORE_URL`. A value Chopin can't use also leaves them off: Chopin logs one line that names the part to change, and starts as usual.
 
-Snapshot images are off by default, including after an upgrade. To enable them on Linux pool machines, set `SNAPSHOT_IMAGES=on` and configure `SNAPSHOT_STORE_URL`. See [Pair Azure pool machines](pool-image-pairing.md) for the signing key and pool settings. If the store is missing, invalid, unreachable, or unauthorized, Chopin doesn't take a snapshot. It doesn't save files to a local fallback. Windows pool machines don't use snapshot images.
+Snapshot images are off by default, including after an upgrade. To enable them, use a Linux pool image with the host snapshot engine, XFS data disk, and image helper. Configure `SNAPSHOT_STORE_URL` and set `SNAPSHOT_IMAGES=on`. See [Pair Azure pool machines](pool-image-pairing.md) for the signing key and pool settings. If the store is missing, invalid, unreachable, or unauthorized, Chopin doesn't take a snapshot or write one to a local fallback. Windows pool machines don't use snapshot images.
 
 #### Before you begin
 
@@ -536,6 +536,10 @@ The following table lists what the snapshot store's routes answer, and the serve
   If a Planner already has saved files, it waits until a Linux pool machine can restore them. The Planner stays queued if no such machine is available. Chopin posts one line in Chat instead of starting without those files. If you turn snapshot images off, Chopin tells Chat before the Planner starts without restoring files from its earlier runs.
 
   If the store has one newer generation that Chopin didn't accept, the restored files can become a new generation. The connector calls `POST /api/connector/snapshot-store/alias` with `action: "begin"` before publishing and `action: "finish"` after. Chopin checks the saved files' references and signature against the original record before accepting the result. It keeps the original signer.
+
+  The connector runs the snapshot engine on the host with explicit settings. The Planner gets only the mounted work and home folders, not the image, helper socket, or storage credentials. A backend restart on the same machine keeps the mounted files if the connector confirms that the mount still belongs to that Planner's active chain.
+
+  During **Restoring saved files**, Chopin waits for the machine to restore the signed generation. Waiting for the snapshot store doesn't count as a failed machine start or extend its start deadline. If the store is unreachable, Chopin reports it in Chat at most once per UTC day. A save that the store refuses leaves the files unsaved on the current machine.
 
   If a machine disappears before confirming its last save, Chopin checks for that save with a separate read-only credential. If it can't reach the store, the next wake retries. While that check is pending, the route returns `503 snapshot-settlement-pending` and doesn't authorize a restore. If Azure refuses a storage credential, the route returns `503 snapshot-store-unavailable`.
 

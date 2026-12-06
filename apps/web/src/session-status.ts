@@ -16,6 +16,7 @@ export type SessionState =
 	| { kind: "idle" }
 	| { kind: "away" }
 	| { kind: "starting"; stopped?: string }
+	| { kind: "restoring" }
 	| { kind: "moved"; why: "start-moved" | "start-failed" }
 	| { kind: "resumed" }
 	| { kind: "machine-coming"; os: Os }
@@ -77,6 +78,13 @@ export function sessionStatus(state: SessionState): SessionStatus | undefined {
 				next: state.stopped
 					? `It stopped before it connected: ${lowerFirst(state.stopped)}. Chopin is trying again.`
 					: "It takes messages once it's running.",
+			};
+		case "restoring":
+			return {
+				tone: "neutral",
+				glyph: "connecting",
+				text: "Restoring saved files",
+				next: "The session starts after its machine restores the files.",
 			};
 		case "moved":
 			return {
@@ -260,6 +268,7 @@ export function plannerSessionState({ planner, runner }: SessionFacts): SessionS
 	if (planner.state === "attached") return { kind: "running" };
 	if (planner.state === "disconnected") return { kind: "away" };
 	if (planner.state === "held") return { kind: "reconnecting" };
+	if (runner?.reason === "restoring-snapshots") return { kind: "restoring" };
 	let code = planner.failure?.code;
 	// A stalled session waits for someone to ask for it, whatever the pool's starts do meanwhile.
 	if (code === "start-stalled") {

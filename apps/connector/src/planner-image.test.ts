@@ -1,0 +1,254 @@
+import { expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PlannerImage } from "./planner-image";
+import type { SnapshotGrant } from "./snapshot-grant";
+
+const DOCUMENT = "planner-document";
+const DIGEST = "a".repeat(64);
+const CONTENT = `base-${"b".repeat(32)}`;
+const EXPIRY = Date.now() + 300_000;
+const grant: SnapshotGrant = {
+	url: "https://poolaccount.blob.core.windows.net/snapshots/repo/planner-document",
+	host: "poolaccount.blob.core.windows.net",
+	credential: {
+		type: "azure-sas",
+		sas: "document-storage-secret",
+		expiresAt: new Date(EXPIRY).toISOString(),
+	},
+	chain: "planner-0",
+	generation: 0,
+	record: { v: 1, keyId: "c".repeat(16), payload: "record", signature: "A".repeat(86) },
+	recordExpiresAt: EXPIRY,
+	base: {
+		id: "pool-base",
+		contentId: CONTENT,
+		rawSha256: DIGEST,
+		compactSha256: DIGEST,
+		url: "https://poolaccount.blob.core.windows.net/snapshots/repo/_bases/pool-base",
+		host: "poolaccount.blob.core.windows.net",
+		credential: {
+			type: "azure-sas",
+			sas: "base-storage-secret",
+			expiresAt: new Date(EXPIRY).toISOString(),
+		},
+		record: { v: 1, keyId: "c".repeat(16), payload: "base-record", signature: "A".repeat(86) },
+	},
+};
+const alias = {
+	begin: async () => {
+		throw new Error("unexpected alias begin");
+	},
+	finish: async () => {
+		throw new Error("unexpected alias finish");
+	},
+};
+
+/** The value the engine was given after `flag`. */
+function after(args: string[], flag: string) {
+	return args[args.indexOf(flag) + 1];
+}
+
+async function fixture() {
+	let root = await mkdtemp(join(tmpdir(), "planner-image-"));
+	let sockets: Array<Promise<void>> = [];
+	let helperRequests: string[] = [];
+	let helper = createServer(socket => {
+		let line = "";
+		socket.on("data", async chunk => {
+			line += chunk.toString();
+			if (!line.endsWith("\n")) return;
+			let request = JSON.parse(line) as { op: string; imageId: string };
+			helperRequests.push(request.op);
+			let mounted = join(root, "staging", request.imageId ?? "unmounted", "fake-attached");
+			try {
+				if (request.op === "status") {
+					let raw = await readFile(mounted, "utf8").catch(() => "null");
+					socket.end(
+						JSON.stringify({ ok: true, op: "status", ...(JSON.parse(raw) ?? { attached: false }) })
+							+ "\n",
+					);
+				} else {
+					if (request.op === "detach") await rm(mounted, { force: true });
+					socket.end(JSON.stringify({ ok: true, op: request.op }) + "\n");
+				}
+			} catch {
+				socket.destroy();
+			}
+		});
+		sockets.push(new Promise(resolve => socket.once("close", resolve)));
+	});
+	let paths = {
+		engine: join(root, "engine"),
+		helper: join(root, "helper.sock"),
+		images: join(root, "images"),
+		baseCache: join(root, "base"),
+		staging: join(root, "staging"),
+		slotsDirectory: join(root, "slots"),
+		exportsDirectory: join(root, "exports"),
+	};
+	await Promise.all(
+		[paths.images, paths.staging, paths.baseCache, paths.slotsDirectory, paths.exportsDirectory]
+			.map(path => mkdir(path)),
+	);
+	await new Promise<void>((resolve, reject) => {
+		helper.once("error", reject);
+		helper.listen(paths.helper, resolve);
+	});
+	await writeFile(
+		paths.engine,
+		`#!/bin/sh
+set -eu
+printf '%s\n' "$2" >> commands
+printf '%s\n' "$*" >> arguments
+case "$2" in
+base) printf '{"base":{}}\n' ;;
+init)
+  s=$(basename "$PWD")
+  printf '{"attached":true,"document":"${DOCUMENT}","slot":"%s","generation":0,"chain":"planner-0","root":true,"work":true,"home":true}' "$s" > fake-attached
+  printf '{"chain":"planner-0"}\n' ;;
+save)
+  if [ -e refuse ]; then
+    printf '{"type":"result","saved":false,"error":{"code":"unreachable"}}\n'
+    exit 1
+  fi
+  if [ -e unchanged ]; then
+    printf '{"type":"result","saved":true,"unchanged":true,"generation":0}\n'
+    exit 0
+  fi
+  if [ -e skipped ]; then
+    printf '{"type":"result","saved":true,"generation":5,"snapshotId":"snap-5","attestation":{"v":1}}\n'
+    exit 0
+  fi
+  printf '{"type":"event","event":"checkpoint-captured"}\n'
+  printf '{"type":"result","saved":true,"generation":1,"snapshotId":"snap-1","attestation":{"v":1}}\n' ;;
+esac
+`,
+		{ mode: 0o700 },
+	);
+	return {
+		paths,
+		helperRequests,
+		async close() {
+			await new Promise<void>(resolve => helper.close(() => resolve()));
+			await Promise.all(sockets);
+			await rm(root, { recursive: true, force: true });
+		},
+	};
+}
+
+test.skipIf(process.platform !== "linux")(
+	"the host engine starts and saves the Planner's image only over the base and head Chopin granted",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			let image = new PlannerImage(f.paths, DOCUMENT);
+			await image.wake(grant, signal, alias);
+			let input = { session: "session", turn: "first-turn", kind: "turn" } as const;
+			expect(await image.save(grant, input, () => {}, [], signal)).toMatchObject({
+				saved: true,
+				generation: 1,
+			});
+			let [, init, save] = (await readFile(join(image.cwd, "arguments"), "utf8")).trim().split("\n")
+				.map(line => line.split(" "));
+			expect(init![1]).toBe("init");
+			expect(after(init!, "--expect-base")).toBe(CONTENT);
+			expect(after(init!, "--expect-raw-sha256")).toBe(DIGEST);
+			expect(after(init!, "--expect-compact-sha256")).toBe(DIGEST);
+			expect(after(init!, "--head-must-be")).toBe("0");
+			// The helper's base ID names a checkpoint's base, which only a save makes.
+			expect(init).not.toContain("--helper-base-id");
+			expect(save![1]).toBe("save");
+			expect(after(save!, "--head-must-be")).toBe("0");
+			expect(after(save!, "--helper-base-id")).toBe("pool-base");
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+for (
+	let [report, file, reason] of [
+		["changed nothing", "unchanged", "save-unchanged"],
+		["names another generation", "skipped", "save-failed"],
+	] as const
+) {
+	test.skipIf(process.platform !== "linux")(
+		`a save whose report ${report} records no new generation`,
+		async () => {
+			let f = await fixture();
+			try {
+				let signal = new AbortController().signal;
+				let image = new PlannerImage(f.paths, DOCUMENT);
+				await image.wake(grant, signal, alias);
+				await writeFile(join(image.cwd, file), "");
+				let input = { session: "session", turn: "first-turn", kind: "turn" } as const;
+				expect(await image.save(grant, input, () => {}, [], signal)).toEqual({
+					saved: false,
+					reason,
+				});
+				// The next save still expects the head this image was woken at.
+				await rm(join(image.cwd, file));
+				expect(await image.save(grant, input, () => {}, [], signal)).toMatchObject({
+					saved: true,
+					generation: 1,
+				});
+				let saves = (await readFile(join(image.cwd, "arguments"), "utf8")).trim().split("\n")
+					.map(line => line.split(" ")).filter(args => args[1] === "save");
+				expect(saves.map(args => after(args, "--head-must-be"))).toEqual(["0", "0"]);
+			} finally {
+				await f.close();
+			}
+		},
+	);
+}
+
+test.skipIf(process.platform !== "linux")(
+	"a connector restart keeps a live lease's image after a failed save",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			let first = new PlannerImage(f.paths, DOCUMENT);
+			expect(await first.wake(grant, signal, alias)).toEqual({ restored: "base" });
+			await writeFile(join(first.cwd, "refuse"), "");
+			let input = { session: "session", turn: "first-turn", kind: "turn" } as const;
+			let captured = 0;
+			let save = () => first.save(grant, input, () => captured++, ["launch-secret"], signal);
+			expect(await save()).toEqual({ saved: false, reason: "store-unavailable" });
+			expect(captured).toBe(0);
+			await expect(readFile(join(first.cwd, "store.json"))).rejects.toThrow();
+			let restarted = new PlannerImage(f.paths, DOCUMENT);
+			expect(await restarted.wake(grant, signal, alias)).toEqual({ restored: "base" });
+			expect(await readFile(join(restarted.cwd, "commands"), "utf8")).toBe("base\ninit\nsave\n");
+			expect(f.helperRequests).not.toContain("detach");
+			await restarted.detach();
+			expect(f.helperRequests).toContain("detach");
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"an unknown held image is left attached rather than replacing its files",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			let first = new PlannerImage(f.paths, DOCUMENT);
+			await first.wake(grant, signal, alias);
+			let restarted = new PlannerImage(f.paths, DOCUMENT);
+			await expect(restarted.wake({ ...grant, generation: 2 }, signal, alias)).rejects.toThrow(
+				"image stays attached",
+			);
+			expect(await readFile(join(restarted.cwd, "commands"), "utf8")).toBe("base\ninit\n");
+			expect(f.helperRequests).not.toContain("detach");
+		} finally {
+			await f.close();
+		}
+	},
+);
