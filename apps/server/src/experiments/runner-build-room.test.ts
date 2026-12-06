@@ -279,6 +279,29 @@ describe("a document's Planner and its builds share its pool runner", () => {
 		}
 	});
 
+	it("a connection that reports no resources, whose opening storage couldn't keep, has storage let its machine's earlier report go once it can", async () => {
+		let env = await poolServer();
+		let report = env.storage.machines.reportResources.bind(env.storage.machines);
+		let logged = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			let { vm } = await plannerAfterTurn(env, false, true, SHARED);
+			// Its connector starts again as one from before machine resources, as storage fails.
+			vm.setResources(undefined);
+			env.storage.machines.reportResources = async () => {
+				throw new Error("storage is down");
+			};
+			await vm.reconnect();
+			expect((await env.storage.machines.get(vm.id))?.resourceReport).toEqual(SHARED);
+			env.storage.machines.reportResources = report;
+			await vm.pollWork();
+			expect((await env.storage.machines.get(vm.id))?.resourceReport).toBeUndefined();
+		} finally {
+			env.storage.machines.reportResources = report;
+			logged.mockRestore();
+			await env.cleanup();
+		}
+	});
+
 	it("build slots still bound runs on a pool runner", async () => {
 		let env = await poolServer();
 		try {

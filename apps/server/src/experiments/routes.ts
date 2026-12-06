@@ -9252,36 +9252,37 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	async function reportedResources(connection: Connection, request: Request) {
 		let report = parseResourcesReport(name => request.headers.get(name) ?? undefined);
-		if (!report) return;
+		// What storage keeps of the machine where this connection speaks for it: what it reports, or,
+		// where it reports none, what it opened with, which a write storage refused as it opened
+		// still owes.
+		let kept = report ?? connection.about?.resources;
+		let speaks = () => connections.newest(connection.machineId)?.id === connection.id;
+		let stored = () =>
+			resourcesSaved.has(connection.machineId)
+			&& sameResources(kept, resourcesSaved.get(connection.machineId));
 		let waiting = resourcesWaiting.get(connection) ?? 0;
 		if (
-			!waiting && sameResources(report, connection.about?.resources)
-			&& (connections.newest(connection.machineId)?.id !== connection.id
-				|| resourcesSaved.has(connection.machineId)
-					&& sameResources(report, resourcesSaved.get(connection.machineId)))
+			!waiting && (!report || sameResources(report, connection.about?.resources))
+			&& (!speaks() || stored())
 		) return;
 		resourcesWaiting.set(connection, waiting + 1);
 		try {
 			// Applied between claims, never during one: it may run more builds at once now, or fewer.
 			await connections.admitting(connection.machineId, async () => {
-				if (!sameResources(report, connection.about?.resources)) {
+				if (report && !sameResources(report, connection.about?.resources)) {
 					connection.about = { ...connection.about, resources: report };
 					connections.resized(connection.id);
 				}
 				// Only its machine's newest connection speaks for it in storage: an older one still
 				// polling says what it held.
-				if (
-					connections.newest(connection.machineId)?.id !== connection.id
-					|| resourcesSaved.has(connection.machineId)
-						&& sameResources(report, resourcesSaved.get(connection.machineId))
-				) return;
+				if (!speaks() || stored()) return;
 				try {
 					await auth.storage.machines.reportResources(
 						connection.machineId,
-						report,
+						kept,
 						connection.tokenHash,
 					);
-					resourcesSaved.set(connection.machineId, report);
+					resourcesSaved.set(connection.machineId, kept);
 				} catch (error) {
 					console.error(
 						`chopin: could not record the resources of machine ${connection.machineId} -`,
