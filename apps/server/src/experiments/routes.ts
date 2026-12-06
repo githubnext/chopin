@@ -4594,11 +4594,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					},
 					now: () => auth.clock().getTime(),
 					refusedSince: async (userId, since) => {
-						let [now, last] = await Promise.all([
-							auth.storage.githubRefusals.refusedAt(userId),
-							auth.storage.githubRefusals.lastRefusedAt(userId),
-						]);
-						return !!now || (!!last && last.getTime() >= since);
+						// Both read in one step: a refusal and the sign-in that lifts it can't fall between.
+						let { refusedAt, lastRefusedAt } = await auth.storage.githubRefusals.refusal(userId);
+						return !!refusedAt || (!!lastRefusedAt && lastRefusedAt.getTime() >= since);
 					},
 					machineMay,
 					workflowEdits: repository =>
