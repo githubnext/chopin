@@ -4807,6 +4807,7 @@ test("an operator or a pool status token reads what each document's saved files 
 	for (let asked of [{ token }, { cookie: context.alice.cookie }]) {
 		let read = await send(context, "GET", "/api/pool/snapshot-storage", asked);
 		expect([read.status, await read.json()]).toEqual([200, {
+			store: "off",
 			bytes: 5_002_048,
 			documents: [
 				{
@@ -4814,20 +4815,36 @@ test("an operator or a pool status token reads what each document's saved files 
 					repository: channels[0]!.repositoryId,
 					bytes: 5_000_000,
 					objects: 40,
+					measuredAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT/),
 				},
 				{
 					document: channels[1]!.id,
 					repository: channels[1]!.repositoryId,
 					bytes: 2_048,
 					objects: 3,
+					measuredAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT/),
 				},
 			],
 		}]);
 	}
-	expect(
-		(await send(context, "GET", "/api/pool/snapshot-storage", { cookie: context.bob.cookie }))
-			.status,
-	).toBe(403);
+	let writer = await send(context, "GET", "/api/pool/snapshot-storage", {
+		cookie: context.bob.cookie,
+	});
+	expect([writer.status, await writer.json()]).toEqual([403, {
+		error: "operator-required",
+		message: "Only the pool's operators can do this: the people CHOPIN_OPERATORS names.",
+	}]);
+	let scaler = await send(context, "POST", "/api/pool/scaler-tokens", {
+		body: { name: "scaler" },
+		cookie: context.alice.cookie,
+	});
+	let refused = await send(context, "GET", "/api/pool/snapshot-storage", {
+		token: (await scaler.json()).token,
+	});
+	expect([refused.status, (await refused.json()).message]).toEqual([
+		403,
+		"A pool scaler token can't read this: use a pool status token, or an operator's GitHub token or sign-in.",
+	]);
 });
 
 test("a pool machine's probe credential reaches only its own scratch prefix, and a person's machine gets none", async () => {

@@ -130,6 +130,11 @@ const MANIFEST_BYTES = 1024 * 1024;
 const DELETE_TRIES = 3;
 /** How many deletes a collection has in flight at once. */
 const DELETES_AT_ONCE = 8;
+/**
+ * The most blobs one collection deletes, so the writes it holds back wait for one short carry-out;
+ * the rest go at the next sweep.
+ */
+export const COLLECTION_PLAN_CAP = 1_000;
 
 /** What a sweep asks storage: to begin, plan and end collections, and keep what each found. */
 export type SnapshotCollections = Pick<
@@ -207,6 +212,14 @@ function troubleOf(error: unknown): string {
 		: error instanceof Error
 		? error.message
 		: String(error);
+}
+
+/**
+ * Azure refused a collection's delete outright, as without a role that deletes: the collection
+ * ended, and the next sweep, an hour later, tries again.
+ */
+class SnapshotDeleteRefused extends SnapshotStoreError {
+	override name = "SnapshotDeleteRefused";
 }
 
 /** A probe asked for too soon after the last of its name, or while this server runs its most. */
@@ -441,11 +454,15 @@ export class SnapshotStore {
 		// A collection left unfinished holds back its scope's writes, so it is finished first: its plan to
 		// the last blob, whichever process wrote it.
 		for (let unfinished of await collections.unfinishedCollections()) {
+			let refused = false;
 			try {
-				if (unfinished.plan) deleted += await this.#carryOut(token, unfinished.plan);
+				if (unfinished.plan) {
+					deleted += await this.#carryOut(token, unfinished.plan, () => (refused = true));
+				}
 				await collections.endCollection(lease(), unfinished.epoch);
 			} catch (error) {
-				this.#nextSweep = now + UNFINISHED_RETRY_MS;
+				if (refused) await collections.endCollection(lease(), unfinished.epoch);
+				else this.#nextSweep = now + UNFINISHED_RETRY_MS;
 				throw error;
 			}
 		}
@@ -465,29 +482,37 @@ export class SnapshotStore {
 			// A name starting with `_` is the store's own, never a repository's.
 			if (!SEGMENT.test(repository) || repository.startsWith("_")) continue;
 			let children = await this.#list(token, top, "/");
-			for (let prefix of children.prefixes) {
+			let names = children.prefixes.flatMap(prefix => {
 				let [, name, rest] = prefix.split("/");
-				if (!name || rest !== "" || !SEGMENT.test(name)) continue;
+				return name && rest === "" && SEGMENT.test(name) ? [name] : [];
+			});
+			// Every document first, then the repository's bases, so the bases are judged on what its
+			// documents' chains hold after their own collections.
+			for (let name of names.filter(name => !name.startsWith("_"))) {
 				try {
-					if (name === BASES) {
-						deleted += await this.#collectBases(token, collections, lease, repository);
-					} else if (!name.startsWith("_")) {
-						deleted += await this.#collectDocument(
-							token,
-							collections,
-							lease,
-							repository,
-							name,
-							children.hierarchical,
-						);
-					}
+					deleted += await this.#collectDocument(
+						token,
+						collections,
+						lease,
+						repository,
+						name,
+						children.hierarchical,
+					);
+				} catch (error) {
+					failed ??= error;
+				}
+			}
+			if (names.includes(BASES)) {
+				try {
+					deleted += await this.#collectBases(token, collections, lease, repository);
 				} catch (error) {
 					failed ??= error;
 				}
 			}
 		}
 		if (failed !== undefined) {
-			this.#nextSweep = now + UNFINISHED_RETRY_MS;
+			// A collection left unfinished is finished a minute later; a refusal waits for the next hour.
+			if (!(failed instanceof SnapshotDeleteRefused)) this.#nextSweep = now + UNFINISHED_RETRY_MS;
 			throw failed;
 		}
 		this.#logged = undefined;
@@ -519,16 +544,17 @@ export class SnapshotStore {
 			// A live document keeps what it holds that the engine doesn't write; a deleted one keeps nothing
 			// no fork waits on.
 			let gone = begun.chain === undefined;
-			let doomed = files.filter(blob => {
+			let doomed: Listed["blobs"] = files.filter(blob => {
 				let name = blob.name.slice(prefix.length);
 				return (gone || ENGINE_NAME.test(name)) && !keep.has(name);
 			});
 			let deleted = 0;
+			doomed = doomed.slice(0, COLLECTION_PLAN_CAP);
 			if (doomed.length) {
 				let plan = doomed.map(({ name, etag }) => ({ name, etag }));
 				if (!await collections.planCollection(lease(), begun.epoch, plan)) return 0;
 				ended = false;
-				deleted = await this.#carryOut(token, plan);
+				deleted = await this.#carryOut(token, plan, () => (ended = true));
 				ended = true;
 			}
 			let left = files.filter(blob => !doomed.includes(blob));
@@ -563,6 +589,8 @@ export class SnapshotStore {
 	 * recorded: then the collection keeps everything.
 	 */
 	async #kept(segments: string[], begun: DocumentCollection): Promise<Set<string> | undefined> {
+		// What each recorded generation's own manifest names: a part of a generation saved under
+		// another manifest needs its own record here before a collection may run beside it.
 		let keep = new Set<string>();
 		for (let generation of begun.generations) {
 			let key = `manifests/${generation.snapshotId}.json`;
@@ -620,13 +648,15 @@ export class SnapshotStore {
 				});
 			}
 			if (!doomed.length && !folders.length) return 0;
-			let plan = doomed.map(({ name, etag }) => ({ name, etag }));
+			let plan = doomed.slice(0, COLLECTION_PLAN_CAP).map(({ name, etag }) => ({ name, etag }));
 			if (plan.length) {
 				if (!await collections.planCollection(lease(), begun.epoch, plan)) return 0;
 				ended = false;
 			}
-			let deleted = await this.#carryOut(token, plan);
+			let deleted = await this.#carryOut(token, plan, () => (ended = true));
 			ended = true;
+			// Folders go only once all their blobs went, which a capped plan may leave for a later sweep.
+			if (plan.length < doomed.length) return deleted;
 			// Deepest first: a hierarchical account refuses a folder that still holds anything.
 			folders.sort((a, b) => b.name.split("/").length - a.name.split("/").length);
 			if (listed.hierarchical) {
@@ -640,25 +670,46 @@ export class SnapshotStore {
 
 	/**
 	 * Deletes every blob of a written plan, each only as it was listed (its ETag), until Azure has
-	 * answered for each: deleted, gone already, or written since (412, so it stays). A blob Azure
-	 * doesn't answer for after `DELETE_TRIES` asks is a `SnapshotStoreError`, and its plan stays for the
-	 * next sweep. Resolves with how many blobs went.
+	 * answered for each: deleted, gone already, or written since (412, so it stays). The collection's
+	 * marker holds the scope's writes back until then, and must: the engine names objects by their
+	 * content and skips one that exists, so a save after the marker ended could name a planned blob
+	 * without writing it again, keeping its ETag, and a delete of the plan landing after would take
+	 * a blob a recorded generation needs. So a plan never runs after its marker ends.
+	 *
+	 * Where Azure refused a delete outright (any other 4xx, such as a role without delete), so that it
+	 * never ran, `refused` is told once every delete in flight has stopped: the collection may end, as
+	 * no delete of its plan can land after. Rejects with a `SnapshotStoreError` either way. Where a
+	 * delete got no answer after `DELETE_TRIES` asks, it may still land, so the plan stays for the
+	 * next sweep to finish. Resolves with how many blobs went.
 	 */
-	async #carryOut(token: string, plan: CollectionItem[]): Promise<number> {
+	async #carryOut(token: string, plan: CollectionItem[], refused?: () => void): Promise<number> {
 		let deleted = 0;
 		let next = 0;
-		let failed: unknown;
+		let unanswered: unknown;
+		let denied: SnapshotDeleteRefused | undefined;
 		let worker = async () => {
-			while (next < plan.length && failed === undefined) {
+			while (next < plan.length && unanswered === undefined && denied === undefined) {
 				let item = plan[next++]!;
+				// Whether an earlier ask of this blob may have run unanswered, and may still land.
+				let uncertain = false;
 				for (let tries = 1;; tries++) {
 					let answer = await this.#deleteAs(token, item).catch((error: unknown) => error);
 					if (answer === "deleted" || answer === "gone" || answer === "changed") {
 						if (answer === "deleted") deleted++;
 						break;
 					}
+					if (
+						typeof answer === "number" && answer >= 400 && answer < 500 && answer !== 408
+						&& answer !== 429 && !uncertain
+					) {
+						denied ??= new SnapshotDeleteRefused(
+							`Azure refused to delete a blob on ${this.host} (${answer}). Give Chopin's managed identity the Storage Blob Data Contributor role on the container ${this.config.container}.`,
+						);
+						return;
+					}
+					uncertain = true;
 					if (tries >= DELETE_TRIES) {
-						failed ??= answer instanceof Error
+						unanswered ??= answer instanceof Error
 							? answer
 							: new SnapshotStoreError(`Azure didn't answer a delete on ${this.host} (${answer}).`);
 						return;
@@ -667,7 +718,11 @@ export class SnapshotStore {
 			}
 		};
 		await Promise.all(Array.from({ length: Math.min(DELETES_AT_ONCE, plan.length) }, worker));
-		if (failed !== undefined) throw failed;
+		if (unanswered !== undefined) throw unanswered;
+		if (denied) {
+			refused?.();
+			throw denied;
+		}
 		return deleted;
 	}
 
@@ -1108,7 +1163,13 @@ function manifestNames(text: string): string[] | undefined {
 			names.push(dataKey);
 		}
 	}
-	return names;
+	// A name that isn't a plain path under the document's own prefix, as another document's would
+	// be, can't be judged here: the collection keeps everything.
+	return names.every(name =>
+			name.split("/").every(part => /^[A-Za-z0-9._-]{1,128}$/.test(part) && !/^\.+$/.test(part))
+		)
+		? names
+		: undefined;
 }
 
 /** The manifest a chain's head file names (`manifests/ID.json`), or none for a head that names none. */

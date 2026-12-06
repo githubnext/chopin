@@ -361,7 +361,10 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 				await storage.machines.recordSnapshotUsage(lease, 5, usage);
 				await storage.machines.recordSnapshotUsage(lease, 4, { ...usage, bytes: 99 });
 				let found = await storage.machines.snapshotUsage();
-				expect(found.find(kept => kept.document === channelId)).toEqual(usage);
+				expect(found.find(kept => kept.document === channelId)).toEqual({
+					...usage,
+					measuredAt: expect.any(Date),
+				});
 				await storage.machines.recordSnapshotUsage(lease, 6, { ...usage, bytes: 7 });
 				expect(
 					(await storage.machines.snapshotUsage()).find(kept => kept.document === channelId)?.bytes,
