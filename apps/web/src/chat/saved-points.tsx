@@ -114,7 +114,10 @@ export function SavedPointsList(
 						key={point.generation}
 						onClick={() => onRestore(point.generation)}
 					>
-						<span>Saved point {point.generation} · {savedPointTime(point.savedAt, timeZone)}</span>
+						<span>Saved point {point.generation}</span>
+						<span className="composer-saved-point-detail">
+							{savedPointTime(point.savedAt, timeZone)}
+						</span>
 						{from !== undefined && (
 							<span className="composer-saved-point-detail">restored saved point {from}</span>
 						)}
