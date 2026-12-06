@@ -13,9 +13,14 @@ import { runWork } from "./run";
 import type { Launch } from "./sandbox";
 import { hostSandbox } from "./testing/host-sandbox";
 import { answerTokens, testGitHubToken } from "./testing/github-grant";
-import { git } from "./workspace";
+import { git, startFailures } from "./workspace";
 import type { remote } from "./mcp";
-import { AgentStore } from "./machine-store";
+import {
+	AgentStore,
+	MACHINE_STORE_UNAVAILABLE_LINE,
+	type MachineStores,
+	machineStores,
+} from "./machine-store";
 import { runsGuestLaunches } from "./guests";
 
 let scratch = await realpath(await mkdtemp(join(tmpdir(), "chopin-guests-")));
@@ -88,7 +93,7 @@ const LAUNCH = {
 async function build(
 	state: string,
 	repos: Awaited<ReturnType<typeof repositories>>,
-	options: { ai?: boolean; agentStore?: AgentStore } = {},
+	options: { ai?: boolean; agentStore?: AgentStore; machineStore?: MachineStores } = {},
 ) {
 	let launches: Launch[] = [];
 	/** What each launch's own folders held as its sandbox started. */
@@ -143,6 +148,7 @@ async function build(
 		github: request => testGitHubToken(request.folder),
 		env: { OPERATOR_SETTING: "the-operator-s-value" },
 		...options.agentStore ? { agentStore: options.agentStore } : {},
+		...options.machineStore ? { machineStore: options.machineStore } : {},
 		...options.ai === false ? {} : {
 			ai: { launch: async () => structuredClone(LAUNCH), end: async () => {} },
 		},
@@ -443,6 +449,41 @@ test.skipIf(process.platform === "win32")(
 	60_000,
 );
 
+/** A machine store whose setup failed for `ADAPTER_FAILED`, and fails again each time it is asked. */
+function failedStore() {
+	let failed = {
+		state: "failed" as const,
+		reason: ADAPTER_FAILED,
+		told: "its storage adapter couldn't be set up",
+	};
+	return machineStores(failed, async () => failed, { retryMs: 0 });
+}
+
+/** Why the machine's own store couldn't be set up, as `provideMachineStore` said it on Windows. */
+const ADAPTER_FAILED =
+	"its storage adapter couldn't be set up: The argument 'args[2]' contains a cmd.exe special character and cannot be safely passed to a .bat/.cmd file";
+
+test.skipIf(process.platform === "win32")(
+	"a build on a machine whose database for agent sessions couldn't be set up doesn't start, rather than keep its sessions where no other machine finds them",
+	async () => {
+		let state = await mkdtemp(join(scratch, "state-"));
+		let repos = await repositories();
+		let ran = await build(state, repos, { machineStore: failedStore() });
+		expect(ran.launches).toEqual([]);
+		expect(ran.calls.at(-1)).toEqual([
+			"report_implementation_build",
+			expect.objectContaining({
+				state: "failed",
+				error:
+					"This machine couldn't set up its database for agent sessions, so the run didn't start here. Its owner finds why in chopin status.",
+			}),
+		]);
+		// Refused before it cloned anything: no guest folder was made.
+		expect(await readdir(join(state, "guests")).catch(() => [])).toEqual([]);
+	},
+	60_000,
+);
+
 test("only a sandbox that runs each launch apart says so to Chopin", () => {
 	expect(runsGuestLaunches({ engine: "mxc" })).toBe(true);
 	expect(runsGuestLaunches({ engine: "windows" })).toBe(true);
@@ -510,6 +551,97 @@ test.skipIf(process.platform === "win32")(
 		} finally {
 			abort.abort();
 			store.stop();
+			await chopin.stop(true);
+		}
+	},
+	60_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"a Planner on a machine whose database for agent sessions couldn't be set up doesn't start, saying why at once where Chopin and chopin status read it",
+	async () => {
+		let state = await mkdtemp(join(scratch, "state-"));
+		let repos = await repositories();
+		let chopin = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				let answered = await answerTokens(request);
+				if (answered) return answered;
+				if (new URL(request.url).pathname === "/api/connector/planner") {
+					return Response.json({
+						token: `chopin_p_${"P".repeat(43)}`,
+						expiresAt: Date.now() + 15 * 60_000,
+						document: { id: "D_1", repository: "org/repo" },
+						ai: "chopin",
+						guest: true,
+					});
+				}
+				return Response.json({ error: "not-found" }, { status: 404 });
+			},
+		});
+		let log = join(state, "backend.jsonl");
+		let script = join(state, "backend.mjs");
+		await writeFile(script, BACKEND);
+		let said = "";
+		let terminal = {
+			write: (text: string) => {
+				said += text;
+				return true;
+			},
+		};
+		let kept = startFailures(state, repos.upstream);
+		let recorded: Parameters<typeof kept.failed>[0][] = [];
+		let failures: typeof kept = {
+			...kept,
+			failed: (failure, secrets) => {
+				recorded.push(failure);
+				return kept.failed(failure, secrets);
+			},
+		};
+		let abort = new AbortController();
+		let asked = Date.now();
+		try {
+			let planners = dispatchedPlanners({
+				url: `http://127.0.0.1:${chopin.port}`,
+				machine: `chopin_m_${"M".repeat(43)}`,
+				command: [process.execPath, script, log],
+				checkouts: machineCheckouts(repos.upstream).checkouts,
+				directory: state,
+				output: createOutput(terminal, terminal, {}),
+				signal: abort.signal,
+				sandbox: hostSandbox(),
+				failures,
+				machineStore: failedStore(),
+			});
+			planners.assign([{ id: "D_1", url: "D_1" }]);
+			for (let deadline = Date.now() + 20_000; !said.includes("Can't start the Planner");) {
+				if (Date.now() > deadline) throw new Error(`It never said so: ${said}`);
+				await Bun.sleep(50);
+			}
+			// At once: well within the 30 s Chopin gives a Planner to start, never its deadline.
+			expect(Date.now() - asked).toBeLessThan(15_000);
+			expect(said).toContain(
+				`Can't start the Planner for D_1: This machine couldn't set up the database for agent sessions (${ADAPTER_FAILED}).`,
+			);
+			expect(await Bun.file(log).exists()).toBe(false);
+			// What chopin status, and Chopin's record of the failed start, read as what it printed.
+			for (let deadline = Date.now() + 5_000; !recorded.length;) {
+				if (Date.now() > deadline) throw new Error("No failure was recorded");
+				await Bun.sleep(20);
+			}
+			// Chopin is told fixed words: an installer's output in the reason stays on this machine.
+			expect(recorded[0]?.lines).toEqual([{
+				source: "backend",
+				text: MACHINE_STORE_UNAVAILABLE_LINE,
+			}]);
+			expect(recorded[0]?.how).toBe(
+				`This machine couldn't set up the database for agent sessions (${ADAPTER_FAILED}).`,
+			);
+			abort.abort();
+			await planners.stop();
+		} finally {
+			abort.abort();
 			await chopin.stop(true);
 		}
 	},

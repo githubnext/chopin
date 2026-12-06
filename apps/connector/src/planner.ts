@@ -41,6 +41,10 @@ import {
 	keepSessionsIn,
 	LaunchStore,
 	launchStore,
+	launchStores,
+	MACHINE_STORE_UNAVAILABLE_LINE,
+	type MachineStores,
+	MachineStoreUnavailable,
 	type SessionStore,
 	stopLaunchStore,
 } from "./machine-store";
@@ -146,6 +150,8 @@ export function dispatchedPlanners(options: {
 	/** Where each backend starts: a sandbox of its own. */
 	sandbox: Sandbox;
 	agentStore?: AgentStore;
+	/** The machine's store as each launch finds it as it starts, in place of `agentStore`. */
+	machineStore?: MachineStores;
 	/** How many Planners boot at once; a launch waits for a slot (see `launchGate`). */
 	gate?: LaunchGate;
 	/** How long a yielded Planner has to exit by itself (`YIELD_CLOSE_MS`); for tests. */
@@ -341,6 +347,7 @@ type ServedPlanner = {
 	renewGitHubBeforeMs?: number;
 	sandbox: Sandbox;
 	agentStore?: AgentStore;
+	machineStore?: MachineStores;
 	gate?: LaunchGate;
 	/**
 	 * Once the backend exits by itself, whether Chopin still asks for it, so it starts again.
@@ -533,11 +540,26 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 		// starts: a refusal stops this Planner with the reason. Chopin out of reach is retried, as a
 		// failed start is. It holds its disk until its backend exits. Held by another process, the
 		// launch fails and is tried again.
-		let releaseDisk = await holdDisk(plannerDisk(worktree)).catch((error: unknown) => {
-			outcome = { how: error instanceof Error ? error.message : String(error) };
+		// A machine that couldn't set up the store Chopin keeps starts no Planner, and says so before
+		// it asks GitHub or clones anything, so nothing else stands in front of why.
+		let stores = launchStores(options);
+		if (stores.storeProblem) {
+			let refused = new MachineStoreUnavailable(stores.storeProblem);
+			let heard = launchLines();
+			heard.hear(`${MACHINE_STORE_UNAVAILABLE_LINE}\n`);
+			outcome = { how: refused.message, heard };
 			handled = true;
-			return undefined;
-		});
+			output.error(
+				`Can't start the Planner for ${shownText(shown)}: ${shownText(refused.message)}`,
+			);
+		}
+		let releaseDisk = handled
+			? undefined
+			: await holdDisk(plannerDisk(worktree)).catch((error: unknown) => {
+				outcome = { how: error instanceof Error ? error.message : String(error) };
+				handled = true;
+				return undefined;
+			});
 		if (!handled) {
 			let asked = githubToken({
 				url: options.url,
@@ -575,7 +597,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			/** Why its login to its repository's database couldn't be had: it doesn't start. */
 			let storeRefused: Error | undefined;
 			sessions = launchStore(
-				options.agentStore,
+				stores.agentStore,
 				{ planner: credential.token },
 				privateAgentState(agentFolder(own.slot)).ATOMIC_CODING_AGENT_DIR,
 				{ signal },

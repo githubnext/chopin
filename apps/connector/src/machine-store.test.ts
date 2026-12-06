@@ -31,12 +31,15 @@ import {
 	GuestStoreUnavailable,
 	LaunchStore,
 	launchStore,
+	launchStores,
+	machineStores,
 	npmCommand,
 	npmInstall,
 	provideMachineStore,
 	storageSettings,
 	STORE_ADAPTER_RANGE,
 	STORE_ADAPTER_SPEC,
+	STORE_ADAPTER_VERSION,
 	storeAdapter,
 	storeFolder,
 	storeReport,
@@ -47,7 +50,7 @@ import { plannerEnvironment } from "./planner";
 import { pass } from "./testing/clock";
 import { ended } from "./testing/ended";
 
-import type { AdapterInstaller } from "./machine-store";
+import type { AdapterInstaller, MachineStoreOutcome } from "./machine-store";
 import type { RepositoryStoreLogin } from "@chopin/protocol/machine-store";
 
 /** A launch's login to its repository's database, as Chopin gives one. */
@@ -161,7 +164,6 @@ describe("the database for agent sessions on the connector", () => {
 		expect(command).toEqual([`${nodejs}\\node.exe`, cli]);
 		expect([...command, "install", STORE_ADAPTER_SPEC].some(part => /\.(cmd|bat)$/i.test(part)))
 			.toBe(false);
-		expect(STORE_ADAPTER_SPEC).toContain("^");
 		// npm installed in a global prefix of its own keeps the same layout, with Node elsewhere on PATH.
 		let prefix = "C:\\Users\\someone\\AppData\\Roaming\\npm";
 		expect(
@@ -223,6 +225,66 @@ describe("the database for agent sessions on the connector", () => {
 		},
 		240_000,
 	);
+
+	test("a store this machine couldn't set up is asked for again as launches start, at most once a minute and never waited on, and taken once set up", async () => {
+		let clock = 0;
+		let failed: MachineStoreOutcome = {
+			state: "failed",
+			reason: "its storage adapter couldn't be set up: npm install failed: network",
+			told: "its storage adapter couldn't be set up",
+		};
+		let ready: MachineStoreOutcome = { state: "ready", store: await machineStore() };
+		let answers = [failed, ready];
+		let asks = 0;
+		/** Each ask's answer comes only once the test lets it. */
+		let release: (() => void) | undefined;
+		let readied: string[] = [];
+		let stores = machineStores(failed, async () => {
+			let answer = answers[asks++]!;
+			await new Promise<void>(done => release = done);
+			return answer;
+		}, { now: () => clock, retryMs: 60_000, ready: store => readied.push(store.host) });
+		// Within the minute: the same answer, and no ask.
+		expect(launchStores({ machineStore: stores })).toEqual({ storeProblem: failed.reason });
+		expect(stores.told()).toBe("its storage adapter couldn't be set up");
+		expect(asks).toBe(0);
+		// A minute on, a launch has it asked again but takes the failure at once; a second launch
+		// meanwhile shares that one ask.
+		clock = 60_000;
+		expect(launchStores({ machineStore: stores })).toEqual({ storeProblem: failed.reason });
+		expect(launchStores({ machineStore: stores })).toEqual({ storeProblem: failed.reason });
+		expect(asks).toBe(1);
+		release!();
+		await stores.settled();
+		// Another minute on, it is asked once more and set up: the launch after takes it.
+		clock = 120_000;
+		expect(launchStores({ machineStore: stores }).storeProblem).toBe(failed.reason);
+		release!();
+		await stores.settled();
+		let found = launchStores({ machineStore: stores });
+		expect(found.storeProblem).toBeUndefined();
+		expect(found.agentStore?.host).toBe(readied[0]!);
+		expect(stores.told()).toBeUndefined();
+		// Set up, it is never asked for again.
+		clock = 500_000;
+		launchStores({ machineStore: stores });
+		expect(asks).toBe(2);
+		// A Chopin that keeps no store: launches keep their sessions in their own folders.
+		expect(
+			launchStores({
+				machineStore: machineStores({ state: "off" }, async () => ({ state: "off" })),
+			}),
+		)
+			.toEqual({});
+		expect(launchStores({})).toEqual({});
+	});
+
+	test("the adapter an install asks npm for is one exact release in range, with no character cmd.exe or a shell reads", () => {
+		expect(STORE_ADAPTER_SPEC).toBe(`${MACHINE_STORE_ADAPTER}@${STORE_ADAPTER_VERSION}`);
+		expect(STORE_ADAPTER_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+		expect(Bun.semver.satisfies(STORE_ADAPTER_VERSION, STORE_ADAPTER_RANGE)).toBe(true);
+		expect(STORE_ADAPTER_SPEC).not.toMatch(/[\^~<>=|&%!"'()*\s]/);
+	});
 
 	test("installs the storage adapter once and reuses it", async () => {
 		let directory = folder();
@@ -449,11 +511,13 @@ describe("the database for agent sessions on the connector", () => {
 		expect(refused).toEqual({
 			state: "failed",
 			reason: "a machine could still connect to the database template1",
+			told: "a machine could still connect to the database template1",
 		});
 		expect(storeReport(refused)?.line).toBe(
 			"Chopin couldn't set up the database for agent sessions here: a machine could still "
-				+ "connect to the database template1. Pairing still worked. Agents here keep their "
-				+ "sessions in their own folders until a later connect sets it up.",
+				+ "connect to the database template1. Pairing still worked, but launches here don't "
+				+ "start, rather than keep their sessions where no other machine finds them; each "
+				+ "launch asks for it again, once a minute at most.",
 		);
 		let unreachable = () =>
 			provideMachineStore({
@@ -468,6 +532,7 @@ describe("the database for agent sessions on the connector", () => {
 		expect(await unreachable()).toEqual({
 			state: "failed",
 			reason: "Chopin couldn't be asked (fetch failed)",
+			told: "Chopin couldn't be asked (fetch failed)",
 		});
 		let noAdapter = await provideMachineStore({
 			url: "https://chopin.example",
@@ -478,9 +543,11 @@ describe("the database for agent sessions on the connector", () => {
 			},
 			ask: answering(SERVER),
 		});
+		// npm's words stay on the machine: Chopin hears fixed ones.
 		expect(noAdapter).toEqual({
 			state: "failed",
 			reason: "its storage adapter couldn't be set up: npm install failed: E404",
+			told: "its storage adapter couldn't be set up",
 		});
 	});
 

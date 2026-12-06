@@ -270,6 +270,7 @@ const CONNECTOR = [
 	"Chopin couldn't give this run its AI models now. Start it again in a moment.",
 	"Chopin couldn't give this run its AI models, so it didn't start.",
 	"Chopin couldn't give this run a login to its repository's session database now, so it didn't start. Start it again in a moment.",
+	"This machine couldn't set up its database for agent sessions, so the run didn't start here. Its owner finds why in chopin status.",
 	NO_AI_ACCOUNT_RUN,
 	AI_ACCOUNT_UNCHECKED_RUN,
 	NO_ROOM_RUN,

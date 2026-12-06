@@ -70,7 +70,7 @@ import {
 } from "./sandbox";
 import { machineRecipes, openMachineSandbox } from "./machine-sandbox";
 import type { SupportHost } from "./launch-spec";
-import { provideMachineStore, storeReport } from "./machine-store";
+import { machineStores, provideMachineStore, storeReport } from "./machine-store";
 import type { MachineStoreOutcome } from "./machine-store";
 import { HOST_NAME, loopbackName, type SandboxSettings, validHostEntry } from "./sandbox-policy";
 import {
@@ -961,9 +961,18 @@ export async function connect(
 			signal: abort.signal,
 		});
 		sayStore(output, store);
-		let agentStore = store.state === "ready" ? store.store : undefined;
-		if (agentStore) sandbox.allow?.(agentStore.host);
-		let storeProblem = store.state === "failed" ? store.reason : undefined;
+		if (store.state === "ready") sandbox.allow?.(store.store.host);
+		// A store this machine couldn't set up is asked for again as launches start (see `machineStores`).
+		let machineStore = machineStores(
+			store,
+			() => provideMachineStore({ url, token: machine, directory, signal: abort.signal }),
+			{
+				ready: found => {
+					sandbox.allow?.(found.host);
+					sayStore(output, { state: "ready", store: found });
+				},
+			},
+		);
 		let announced = false;
 		/** Chopin refused the machine token: what its launches left goes once they stopped. */
 		let revoked = false;
@@ -984,7 +993,7 @@ export async function connect(
 				failures,
 				env,
 				sandbox,
-				...(agentStore ? { agentStore } : {}),
+				machineStore,
 				// How many Planner launches start at once, in the order they asked.
 				gate: launchGate(),
 			})
@@ -1005,7 +1014,7 @@ export async function connect(
 							plannerCommand: !installing && plannerCommand.length > 0,
 							agent: (await readConfig(directory)).agents?.[program],
 							sandbox: report,
-							...(storeProblem ? { storeProblem } : {}),
+							...(machineStore.told() ? { storeProblem: machineStore.told()! } : {}),
 							pool: true,
 						},
 					);
@@ -1051,7 +1060,7 @@ export async function connect(
 							env,
 							machine,
 							sandbox,
-							...(agentStore ? { agentStore } : {}),
+							machineStore,
 							alongside: () => going > 1,
 						});
 					} finally {
