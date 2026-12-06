@@ -41,6 +41,9 @@ export class GuestChannelError extends Error {
 /** How long a request to a guest may take before its channel gives up on it. */
 export const REQUEST_MS = 10_000;
 
+/** How long setting a guest's identity may take: it makes new SSH host keys. */
+const IDENTITY_MS = 60_000;
+
 /** The longest line `CONNECT` is answered with. */
 const MAX_HANDSHAKE = 64;
 
@@ -262,6 +265,7 @@ export class GuestLauncher {
 
 	async #ask(
 		request: Request extends infer R ? R extends { id: number } ? Omit<R, "id"> : never : never,
+		timeoutMs = this.#timeoutMs,
 	) {
 		if (this.#failure) throw this.#failure;
 		let id = this.#nextId++;
@@ -270,11 +274,11 @@ export class GuestLauncher {
 				this.#pending.delete(id);
 				let error = new GuestChannelError(
 					"timeout",
-					`The guest launcher didn't answer ${request.op} within ${this.#timeoutMs} ms.`,
+					`The guest launcher didn't answer ${request.op} within ${timeoutMs} ms.`,
 				);
 				reject(error);
 				this.#close(error);
-			}, this.#timeoutMs);
+			}, timeoutMs);
 			this.#pending.set(id, { resolve, reject, timer });
 			this.#socket.write(encode({ id, ...request } as Request));
 		});
@@ -291,7 +295,9 @@ export class GuestLauncher {
 			? "launch" in reply && reply.launch.launch === request.launch
 			: request.op === "list"
 			? "launches" in reply
-			: !("version" in reply || "launch" in reply || "launches" in reply);
+			: request.op === "identity"
+			? "changed" in reply
+			: !("version" in reply || "launch" in reply || "launches" in reply || "changed" in reply);
 		if (!fits) {
 			let error = new GuestChannelError(
 				"protocol",
@@ -376,6 +382,17 @@ export class GuestLauncher {
 	async forget(launch: string) {
 		this.#readers.delete(launch);
 		await this.#ask({ op: "forget", launch });
+	}
+
+	/**
+	 * Makes the guest the machine of `chain` before it reaches the network: on a guest whose disk was
+	 * recorded for another chain (a new document's first launch from a shared base, or a fork), a fresh
+	 * machine ID, new SSH host keys and `hostname`; on the same chain, nothing. Answers whether
+	 * anything changed. `hostname` is one RFC 1123 label.
+	 */
+	async identity(chain: string, hostname: string) {
+		let reply = await this.#ask({ op: "identity", chain, hostname }, IDENTITY_MS);
+		return (reply as { changed: boolean }).changed;
 	}
 
 	/** Every launch the launcher holds, running or ended. */

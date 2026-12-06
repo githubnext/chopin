@@ -195,6 +195,20 @@ describe.skipIf(!linux)("the guest launcher", () => {
 		expect(existsSync(join(disk, "launches"))).toBe(false);
 	});
 
+	test("an identity whose hostname isn't one RFC 1123 label, or whose chain isn't an id, is refused", async () => {
+		let { socket } = launcher();
+		let client = await channel(socket);
+		for (
+			let [chain, hostname] of [["doc-1", "Planner_1"], ["doc-1", "-planner"], [
+				"doc-1",
+				"a".repeat(64),
+			], ["../x", "planner"]]
+		) {
+			let error = await client.identity(chain!, hostname!).catch(error => error);
+			expect([chain, hostname, error.refusal]).toEqual([chain, hostname, "bad-request"]);
+		}
+	});
+
 	test("a host of another protocol version, or a malformed request, is refused and the channel stays open", async () => {
 		let { socket } = launcher();
 		let raw = connect(socket);

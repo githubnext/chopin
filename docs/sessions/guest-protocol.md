@@ -71,15 +71,16 @@ The launcher refuses a request with a malformed field with `bad-request`. A line
 
 The host sends the following requests:
 
-| `op`     | Fields                                                                                            | Reply                                                                                                                                                      | Refused with                    |
-| -------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| `hello`  | `version`: `1`                                                                                    | `version`, `boot` (the guest's boot ID, which a reboot changes and a restored checkpoint keeps), and `reseeds` (`true` when the `vmgenid` driver is bound) | `version`                       |
-| `start`  | `launch`, `argv`, `env`, `cwd`                                                                    | `launch`: the launch's state                                                                                                                               | `spawn-failed`                  |
-| `attach` | `launch`, `from` (the next byte offset of each stream, for example `{"stdout": 69, "stderr": 0}`) | `launch`: the launch's state; then events                                                                                                                  | `unknown-launch`, `bad-request` |
-| `signal` | `launch`, `signal`: `SIGTERM`, `SIGKILL`, `SIGINT`, or `SIGHUP`                                   | `{}`                                                                                                                                                       | `unknown-launch`                |
-| `put`    | `launch`, `name`, `data` (base64)                                                                 | `{}`                                                                                                                                                       | `ended`, `not-tmpfs`, `failed`  |
-| `forget` | `launch`                                                                                          | `{}`                                                                                                                                                       | `running`                       |
-| `list`   | none                                                                                              | `launches`: every launch's state                                                                                                                           | none                            |
+| `op`       | Fields                                                                                            | Reply                                                                                                                                                      | Refused with                    |
+| ---------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| `hello`    | `version`: `1`                                                                                    | `version`, `boot` (the guest's boot ID, which a reboot changes and a restored checkpoint keeps), and `reseeds` (`true` when the `vmgenid` driver is bound) | `version`                       |
+| `start`    | `launch`, `argv`, `env`, `cwd`                                                                    | `launch`: the launch's state                                                                                                                               | `spawn-failed`                  |
+| `attach`   | `launch`, `from` (the next byte offset of each stream, for example `{"stdout": 69, "stderr": 0}`) | `launch`: the launch's state; then events                                                                                                                  | `unknown-launch`, `bad-request` |
+| `signal`   | `launch`, `signal`: `SIGTERM`, `SIGKILL`, `SIGINT`, or `SIGHUP`                                   | `{}`                                                                                                                                                       | `unknown-launch`                |
+| `put`      | `launch`, `name`, `data` (base64)                                                                 | `{}`                                                                                                                                                       | `ended`, `not-tmpfs`, `failed`  |
+| `forget`   | `launch`                                                                                          | `{}`                                                                                                                                                       | `running`                       |
+| `list`     | none                                                                                              | `launches`: every launch's state                                                                                                                           | none                            |
+| `identity` | `chain`, `hostname`                                                                               | `changed`: whether the guest got a new identity                                                                                                            | `bad-request`, `failed`         |
 
 A launch's state is `{"launch", "pid", "ended", "written"}`: `ended` is `null` while it runs and `{"code", "signal"}` after it ends, and `written` holds the number of bytes each stream has written so far.
 
@@ -90,6 +91,7 @@ The launcher handles requests as follows:
 - **`signal`** sends the signal to the launch's whole process group. A launch that has ended is left as it is.
 - **`put`** writes the file `/run/chopin/launches/LAUNCH/NAME`, where `LAUNCH` is the launch ID and `NAME` is the file name. See [Credentials](#credentials).
 - **`forget`** drops an ended launch with its output. The host signals a running launch first.
+- **`identity`** makes the guest the machine of `chain`. See [Guest identity](#guest-identity).
 
 Launch IDs and file names are 1-64 characters of letters, digits, `.`, `_`, and `-`, and don't start with `.`.
 
@@ -109,6 +111,17 @@ After `attach`, the launcher sends these events on its own:
 
 A dropped connection never stops a launch. After a memory checkpoint is restored, or after the connector restarts, the host connects again, checks `hello`'s `boot` (the same boot ID means the guest's processes are still there), and calls `attach` with the offsets from `GuestLauncher.offsets()`. Output the launcher held is neither repeated nor lost; output it no longer held arrives as one `skipped` event.
 
+## Guest identity
+
+Every document's guest boots from a shared base disk, and a fork starts from another document's disk, so a guest's machine ID, SSH host keys, and hostname start out as another guest's. On every wake, after `hello` and before the guest reaches the network, the host sends `identity` with the document's chain ID and a hostname of one RFC 1123 label, for example `{"op": "identity", "chain": "doc-1", "hostname": "planner-doc-1"}`.
+
+The guest compares `chain` with the chain its disk records in `/var/lib/chopin/chain`:
+
+- **The same chain** changes nothing and answers `changed: false`, so a guest keeps its identity from one wake to the next.
+- **Another chain, or none** gets a new random `/etc/machine-id` (and `/var/lib/dbus/machine-id` when it's a file of its own), new SSH host keys from `ssh-keygen -A` with a running `ssh.service` restarted, and the new hostname in the kernel, `/etc/hostname`, and the `127.0.1.1` line of `/etc/hosts`. The guest records the chain last, so a guest stopped halfway does every step again on the next `identity`.
+
+Processes that already ran in a restored guest keep the old values they read before.
+
 ## Credentials
 
 `put` writes credentials only into `/run/chopin`, which must be a tmpfs that only root can open; the launcher refuses with `not-tmpfs` otherwise. Each file is written whole: a new file with mode `0600` is renamed over the old one, so a process reading it sees the old file or the new one, never part of either. Each launch's folder has mode `0700`. The launcher removes a launch's folder when the launch ends, and refuses `put` for an ended launch with `ended`. The launcher logs launch IDs only, never what a launch prints or is given.
@@ -117,13 +130,13 @@ A dropped connection never stops a launch. After a memory checkpoint is restored
 
 The following limits bound what each side holds:
 
-| Limit                                | Value                                           | Where                                                                |
-| ------------------------------------ | ----------------------------------------------- | -------------------------------------------------------------------- |
-| Longest line either side reads       | 1 MiB (`MAX_LINE`); 64 KiB from the guest agent | A longer line ends the connection with a `protocol` error            |
-| Output per `output` event            | 64 KiB (`MAX_CHUNK`)                            | Launcher                                                             |
-| Output the launcher keeps per stream | 256 KiB (`TAIL_BYTES`)                          | Launcher; older bytes are reported with `skipped`                    |
-| Credential file                      | 64 KiB (`MAX_FILE`)                             | Launcher                                                             |
-| Request deadline                     | 10 seconds by default (`REQUEST_MS`)            | Host; a request past its deadline ends the connection with `timeout` |
+| Limit                                | Value                                                           | Where                                                                |
+| ------------------------------------ | --------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Longest line either side reads       | 1 MiB (`MAX_LINE`); 64 KiB from the guest agent                 | A longer line ends the connection with a `protocol` error            |
+| Output per `output` event            | 64 KiB (`MAX_CHUNK`)                                            | Launcher                                                             |
+| Output the launcher keeps per stream | 256 KiB (`TAIL_BYTES`)                                          | Launcher; older bytes are reported with `skipped`                    |
+| Credential file                      | 64 KiB (`MAX_FILE`)                                             | Launcher                                                             |
+| Request deadline                     | 10 seconds by default (`REQUEST_MS`); 60 seconds for `identity` | Host; a request past its deadline ends the connection with `timeout` |
 
 The host doesn't buffer a launch's output: it hands each event's bytes to the handlers as they arrive.
 
