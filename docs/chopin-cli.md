@@ -127,13 +127,13 @@ Install a specific version with the verified installer scripts (`install.sh` on 
 On Linux, run:
 
 ```sh
-curl -fsSL https://github.com/githubnext/chopin/releases/latest/download/install.sh | sh -s -- 0.0.73
+curl -fsSL https://github.com/githubnext/chopin/releases/latest/download/install.sh | sh -s -- 0.0.74
 ```
 
 On Windows (PowerShell), run:
 
 ```powershell
-$env:CHOPIN_VERSION = '0.0.73'
+$env:CHOPIN_VERSION = '0.0.74'
 irm https://github.com/githubnext/chopin/releases/latest/download/install.ps1 | iex
 ```
 
