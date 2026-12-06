@@ -373,10 +373,13 @@ export async function poolServer(opts: {
 				});
 				return answered((await res.json()).result.content[0].text);
 			},
-			/** Its connector's work poll (`wait_for_work` with no Planners): the pool's line admits what it may take. */
-			pollWork: async (waitMs = 80) => {
+			/**
+			 * Its connector's work poll (`wait_for_work` with no Planners): the pool's line admits what
+			 * it may take. On `on`, a connection it opened before, as a process that still holds it does.
+			 */
+			pollWork: async (waitMs = 80, on = conn) => {
 				let res = await req("POST", "/connector/mcp", {
-					token: conn,
+					token: on,
 					headers: headersNow(),
 					body: {
 						jsonrpc: "2.0",
