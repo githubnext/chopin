@@ -193,9 +193,17 @@ export function status(page: Page) {
 	return page.locator(".plan-status");
 }
 
-/** Wait for canonical MDX to reach the durable checkpoint. */
+/**
+ * How long after an edit is stored a test's next step waits: past the editor's undo grouping
+ * (`captureTimeout`, 500 ms), so the next edit is a step of its own, as a person's next action
+ * after reading the screen is.
+ */
+const AFTER_WRITTEN_MS = 600;
+
+/** Wait for canonical MDX to be stored: its checkpoint and the updates after it. */
 export async function written(page: Page, room: string, text: string | RegExp): Promise<void> {
 	await expect
 		.poll(() => readSource(port(page.url()), room), { timeout: 15_000 })
 		.toMatch(text);
+	await page.waitForTimeout(AFTER_WRITTEN_MS);
 }
