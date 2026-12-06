@@ -78,6 +78,7 @@ import type {
 	JsonValue,
 	Lease,
 	LeasePeek,
+	LoginRest,
 	PublishChannelDescription,
 	PublishChannelDescriptionResult,
 	RenameChannel,
@@ -121,6 +122,7 @@ type SessionRow = {
 	secretHash: Uint8Array | null;
 	ciphertext: Uint8Array | null;
 	credentialRevision: Integer | null;
+	signedOutAt: Timestamp | null;
 };
 
 type ChannelRow = {
@@ -279,6 +281,9 @@ function session(row: SessionRow): StoredWebSession {
 				},
 			}
 			: {}),
+		...(row.signedOutAt === null
+			? {}
+			: { signedOutAt: date(row.signedOutAt, "session sign-out time") }),
 	};
 }
 
@@ -420,14 +425,28 @@ const USER_COLUMNS = `
 	updated_at AS "updatedAt"
 `;
 
+const REST_COLUMNS = `
+	work,
+	rest_id AS "restId",
+	turn_session AS "turnSession",
+	turn
+`;
+
+type RestRow = { work: string; restId: string; turnSession: string; turn: string };
+
+function loginRest(row: RestRow): LoginRest {
+	return { work: row.work, restId: row.restId, turn: { session: row.turnSession, turn: row.turn } };
+}
+
 const SESSION_COLUMNS = `
 	id,
 	user_id AS "userId",
 	expires_at AS "expiresAt",
 	created_at AS "createdAt",
-	secret_hash AS "secretHash",
-	credential_ciphertext AS "ciphertext",
-	credential_revision AS "credentialRevision"
+	COALESCE(secret_hash, held_secret_hash) AS "secretHash",
+	COALESCE(credential_ciphertext, held_ciphertext) AS "ciphertext",
+	COALESCE(credential_revision, held_revision) AS "credentialRevision",
+	signed_out_at AS "signedOutAt"
 `;
 
 const CHANNEL_COLUMNS = `
@@ -836,14 +855,15 @@ export class PostgresStorage implements StorageAdapter {
 				FROM web_sessions
 				WHERE id = ${id} AND expires_at > ${now}
 			`;
-				return found ? session(found) : undefined;
+				return found ? (await this.#withRests(this.#sql, [session(found)]))[0] : undefined;
 			}),
 		sealed: now =>
 			this.#run("read sealed login sessions", async () => {
 				let rows = await this.#sql<SessionRow[]>`
 				SELECT ${this.#sql.unsafe(SESSION_COLUMNS)}
 				FROM web_sessions
-				WHERE expires_at > ${now} AND credential_ciphertext IS NOT NULL
+				WHERE expires_at > ${now}
+					AND (credential_ciphertext IS NOT NULL OR held_ciphertext IS NOT NULL)
 					-- GitHub refused this person since they last signed in: none of theirs comes back.
 					AND NOT EXISTS (
 						SELECT 1 FROM github_refusals refusal
@@ -851,7 +871,7 @@ export class PostgresStorage implements StorageAdapter {
 					)
 				ORDER BY created_at DESC, id
 			`;
-				return rows.map(session);
+				return this.#withRests(this.#sql, rows.map(session));
 			}),
 		sealedOf: (userId, now, limit) =>
 			this.#run("read a person's sealed login sessions", async () => {
@@ -872,10 +892,25 @@ export class PostgresStorage implements StorageAdapter {
 				let rotate = async (sql: SQL) => {
 					let updated = await sql<{ id: string }[]>`
 						UPDATE web_sessions
-						SET secret_hash = ${credentials.secretHash},
-							credential_ciphertext = ${credentials.ciphertext},
-							credential_revision = ${credentials.revision}
-						WHERE id = ${id} AND credential_revision = ${expectedRevision}
+						SET secret_hash = CASE WHEN signed_out_at IS NULL THEN ${credentials.secretHash}::bytea END,
+							credential_ciphertext = CASE
+								WHEN signed_out_at IS NULL THEN ${credentials.ciphertext}::bytea
+							END,
+							credential_revision = CASE
+								WHEN signed_out_at IS NULL THEN ${credentials.revision}::bigint
+							END,
+							-- A held login's stay where an earlier release never reads them.
+							held_secret_hash = CASE
+								WHEN signed_out_at IS NOT NULL THEN ${credentials.secretHash}::bytea
+							END,
+							held_ciphertext = CASE
+								WHEN signed_out_at IS NOT NULL THEN ${credentials.ciphertext}::bytea
+							END,
+							held_revision = CASE
+								WHEN signed_out_at IS NOT NULL THEN ${credentials.revision}::bigint
+							END
+						WHERE id = ${id}
+							AND COALESCE(credential_revision, held_revision) = ${expectedRevision}
 						RETURNING id
 					`;
 					return updated.length > 0;
@@ -891,20 +926,8 @@ export class PostgresStorage implements StorageAdapter {
 		delete: (id, lease) =>
 			this.#run("delete login session", () =>
 				this.#sql.begin(async transaction => {
-					if (lease) {
-						await this.#assertLease(transaction, lease).catch((err: unknown) => {
-							throw unavailable("a sign-out needs the writer lease", err);
-						});
-					}
-					await transaction`
-					UPDATE agent_state
-					SET owner_session_id = NULL, status = 'unavailable', updated_at = now()
-					WHERE owner_session_id = ${id}
-				`;
-					let deleted = await transaction<{ id: string }[]>`
-					DELETE FROM web_sessions WHERE id = ${id} RETURNING id
-				`;
-					return deleted.length > 0;
+					await this.#signOutLease(transaction, lease);
+					return (await this.#deleteSessions(transaction, [id])).length > 0;
 				})),
 		deleteRefusedOf: (userId, held, { lease, notAfter } = {}) =>
 			this.#run("delete the logins GitHub refused", () =>
@@ -946,6 +969,141 @@ export class PostgresStorage implements StorageAdapter {
 					let absent = held.filter(id => !deleted.includes(id) && !present.has(id));
 					return { deleted, absent };
 				})),
+		rest: (id, work, turn, now, lease) =>
+			this.#run("rest work on a login session", () =>
+				this.#sql.begin(async transaction => {
+					await this.#signOutLease(transaction, lease);
+					// One rest of an agent session at a time, so two never both miss the other.
+					await transaction`
+					SELECT pg_advisory_xact_lock(hashtext('login_rests'), hashtext(${turn.session}))
+				`;
+					// Locked as a sign-out of it locks it, so the two never interleave.
+					let [login] = await transaction<{ id: string }[]>`
+					SELECT id FROM web_sessions
+					WHERE id = ${id} AND expires_at > ${now} AND signed_out_at IS NULL
+					FOR UPDATE
+				`;
+					if (!login) return { ended: [] };
+					// The agent session's earlier turns are over: their rests go, with any held login they leave.
+					let moved = await transaction<{ sessionId: string }[]>`
+					DELETE FROM login_rests
+					WHERE turn_session = ${turn.session} AND turn <> ${turn.turn}
+					RETURNING session_id AS "sessionId"
+				`;
+					let emptied = moved.length === 0 ? [] : await transaction<{ id: string }[]>`
+					SELECT id FROM web_sessions
+					WHERE id IN ${transaction([...new Set(moved.map(row => row.sessionId))])}
+						AND signed_out_at IS NOT NULL
+						AND NOT EXISTS (SELECT 1 FROM login_rests rest WHERE rest.session_id = web_sessions.id)
+					ORDER BY id
+					FOR UPDATE
+				`;
+					let ended = await this.#deleteSessions(transaction, emptied.map(row => row.id));
+					let restId = crypto.randomUUID();
+					await transaction`
+					INSERT INTO login_rests (session_id, work, turn_session, turn, rest_id, rested_at)
+					VALUES (${id}, ${work}, ${turn.session}, ${turn.turn}, ${restId}, ${now})
+					ON CONFLICT (session_id, work, turn_session) DO UPDATE
+					SET turn = EXCLUDED.turn, rest_id = EXCLUDED.rest_id, rested_at = EXCLUDED.rested_at
+				`;
+					return { restId, ended };
+				})),
+		unrest: (id, restId, lease) =>
+			this.#run(
+				"remove work resting on a login session",
+				() =>
+					this.#sql.begin(async transaction => {
+						await this.#signOutLease(transaction, lease);
+						let [login] = await transaction<{ signedOutAt: Timestamp | null }[]>`
+					SELECT signed_out_at AS "signedOutAt" FROM web_sessions WHERE id = ${id} FOR UPDATE
+				`;
+						let removed = await transaction`
+					DELETE FROM login_rests WHERE session_id = ${id} AND rest_id = ${restId} RETURNING work
+				`;
+						if (!login || login.signedOutAt === null || removed.length === 0) return false;
+						let [left] =
+							await transaction`SELECT 1 FROM login_rests WHERE session_id = ${id} LIMIT 1`;
+						if (left) return false;
+						return (await this.#deleteSessions(transaction, [id])).length > 0;
+					}),
+			),
+		signOut: (id, now, lease) =>
+			this.#run("sign out of a login session", () =>
+				this.#sql.begin(async transaction => {
+					await this.#signOutLease(transaction, lease);
+					let [login] = await transaction<{ id: string }[]>`
+					SELECT id FROM web_sessions WHERE id = ${id} FOR UPDATE
+				`;
+					if (!login) return { outcome: "missing" as const };
+					// The apps it approved are disconnected in the same write, whichever way it goes, and an
+					// approval in it waiting on its row finds it signed out of.
+					await transaction`
+					INSERT INTO oauth_sign_outs (session_id, signed_out_at) VALUES (${id}, ${now})
+					ON CONFLICT (session_id) DO NOTHING
+				`;
+					await transaction`
+					UPDATE oauth_grants SET ended_at = ${now} WHERE session_id = ${id} AND ended_at IS NULL
+				`;
+					let rests = await transaction<RestRow[]>`
+					SELECT ${transaction.unsafe(REST_COLUMNS)} FROM login_rests
+					WHERE session_id = ${id} ORDER BY work, turn_session
+				`;
+					if (rests.length === 0) {
+						await this.#deleteSessions(transaction, [id]);
+						return { outcome: "deleted" as const };
+					}
+					// An earlier release reads only the cookie's columns: it never restores this login.
+					await transaction`
+					UPDATE web_sessions
+					SET signed_out_at = ${now},
+						held_secret_hash = secret_hash,
+						held_ciphertext = credential_ciphertext,
+						held_revision = credential_revision,
+						secret_hash = NULL,
+						credential_ciphertext = NULL,
+						credential_revision = NULL
+					WHERE id = ${id}
+				`;
+					return {
+						outcome: "held" as const,
+						rests: rests.map(loginRest),
+						signedOutAt: new Date(now),
+					};
+				})),
+		deleteForUser: (userId, now, lease) =>
+			this.#run("sign a person out everywhere", () =>
+				this.#sql.begin(async transaction => {
+					await this.#signOutLease(transaction, lease);
+					// The person's row orders this with an approval of an app for them (OAuthStore.approve).
+					await transaction`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
+					await transaction`
+					INSERT INTO signed_out_everywhere (user_id, signed_out_at)
+					SELECT id, ${now} FROM users WHERE id = ${userId}
+					ON CONFLICT (user_id) DO UPDATE
+					SET signed_out_at = GREATEST(signed_out_everywhere.signed_out_at, EXCLUDED.signed_out_at)
+				`;
+					await transaction`
+					UPDATE oauth_grants SET ended_at = ${now} WHERE user_id = ${userId} AND ended_at IS NULL
+				`;
+					let ids = await transaction<{ id: string }[]>`
+					SELECT id FROM web_sessions WHERE user_id = ${userId} ORDER BY id FOR UPDATE
+				`;
+					if (ids.length) {
+						await transaction`
+						INSERT INTO oauth_sign_outs (session_id, signed_out_at)
+						SELECT id, ${now} FROM web_sessions WHERE id IN ${transaction(ids.map(row => row.id))}
+						ON CONFLICT (session_id) DO NOTHING
+					`;
+					}
+					return this.#deleteSessions(transaction, ids.map(row => row.id));
+				})),
+		signedOutEverywhereAt: userId =>
+			this.#run("read when a person was signed out everywhere", async () => {
+				let [row] = await this.#sql<{ at: Timestamp }[]>`
+				SELECT signed_out_at AS at FROM signed_out_everywhere WHERE user_id = ${userId}
+			`;
+				return row ? new Date(row.at) : undefined;
+			}),
 		deleteExpired: now =>
 			this.#run("delete expired login sessions", () =>
 				this.#sql.begin(async transaction => {
@@ -976,13 +1134,21 @@ export class PostgresStorage implements StorageAdapter {
 							JOIN web_sessions kept ON kept.id = hold.owner_session_id
 							WHERE hold.channel_id = agent_state.channel_id
 								AND hold.owner_session_id = agent_state.owner_session_id
-								AND kept.credential_ciphertext IS NOT NULL
+								AND (kept.credential_ciphertext IS NOT NULL OR kept.held_ciphertext IS NOT NULL)
 								AND kept.expires_at > ${now}
+								AND (kept.signed_out_at IS NULL OR EXISTS (
+									SELECT 1 FROM login_rests rest WHERE rest.session_id = kept.id
+								))
 						)
 				`;
 					let deleted = await transaction<{ id: string }[]>`
 					DELETE FROM web_sessions
-					WHERE credential_ciphertext IS NULL OR expires_at <= ${now}
+					WHERE (credential_ciphertext IS NULL AND held_ciphertext IS NULL)
+						OR expires_at <= ${now}
+						-- A held login nothing rests on any longer is never restored.
+						OR (signed_out_at IS NOT NULL AND NOT EXISTS (
+							SELECT 1 FROM login_rests rest WHERE rest.session_id = web_sessions.id
+						))
 					RETURNING id
 					`;
 					let [renewed] = await transaction<LeaseRow[]>`
@@ -2628,6 +2794,50 @@ export class PostgresStorage implements StorageAdapter {
 				RETURNING name
 			`;
 			return released.length > 0;
+		});
+	}
+
+	/** What a sign-out, or a rest of work on a login, needs: the writer lease, where one is given. */
+	async #signOutLease(transaction: TransactionSQL, lease: Lease | undefined): Promise<void> {
+		if (!lease) return;
+		await this.#assertLease(transaction, lease).catch((err: unknown) => {
+			throw unavailable("a sign-out needs the writer lease", err);
+		});
+	}
+
+	/** Deletes these logins, with their rests and the Planner ownership they held; returns those deleted. */
+	async #deleteSessions(transaction: TransactionSQL, ids: readonly string[]): Promise<string[]> {
+		if (ids.length === 0) return [];
+		await transaction`
+			UPDATE agent_state
+			SET owner_session_id = NULL, status = 'unavailable', updated_at = now()
+			WHERE owner_session_id IN ${transaction(ids)}
+		`;
+		let deleted = await transaction<{ id: string }[]>`
+			DELETE FROM web_sessions WHERE id IN ${transaction(ids)} RETURNING id
+		`;
+		return deleted.map(row => row.id);
+	}
+
+	/** Logins as read, each with the work resting on it now, where any does. */
+	async #withRests(
+		sql: SQL | TransactionSQL,
+		sessions: StoredWebSession[],
+	): Promise<StoredWebSession[]> {
+		if (sessions.length === 0) return sessions;
+		let rows = await sql<(RestRow & { sessionId: string })[]>`
+			SELECT session_id AS "sessionId", ${sql.unsafe(REST_COLUMNS)}
+			FROM login_rests
+			WHERE session_id IN ${sql(sessions.map(value => value.id))}
+			ORDER BY session_id, work, turn_session
+		`;
+		let rests = new Map<string, LoginRest[]>();
+		for (let row of rows) {
+			rests.set(row.sessionId, [...rests.get(row.sessionId) ?? [], loginRest(row)]);
+		}
+		return sessions.map(value => {
+			let found = rests.get(value.id);
+			return found ? { ...value, rests: found } : value;
 		});
 	}
 

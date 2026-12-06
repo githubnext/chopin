@@ -20,7 +20,7 @@ import type { GitHub, GitHubConditional } from "../github/client";
 import type { Router } from "../http/router";
 import type { DocumentFetching } from "../oauth/client-document";
 import type { OAuthServer } from "../oauth/server";
-import type { Lease } from "../storage/model";
+import type { Lease, LoginRest } from "../storage/model";
 import type { StorageAdapter } from "../storage/port";
 
 type Clock = () => Date;
@@ -38,6 +38,13 @@ type Dependencies = {
 	credentials?: LocalCredentials;
 	delay?: (ms: number, signal: AbortSignal) => Promise<void>;
 	onSessionRevoked?: (sessionId: string, ended?: SessionEnd) => Promise<void>;
+	/**
+	 * A browser signed out of a login while documents' Planner turns (`works`) rested on it: kept for
+	 * them alone; what else rests on the login ends now (`Sessions`' `onSignedOut`).
+	 */
+	onSignedOut?: (sessionId: string, works: readonly string[]) => Promise<void>;
+	/** Whether the turn a rest on a login was written for still runs (`Sessions`' `workRunning`). */
+	workRunning?: (rest: LoginRest) => boolean;
 	onCredentialsWillRotate?: (sessionId: string, revision: number) => Promise<void>;
 	/**
 	 * The writer lease this process holds, which revoking a machine and binding an allowed team are
@@ -251,6 +258,10 @@ export function registerAuthRoutes(
 			await local?.revoked(id);
 			await dependencies.onSessionRevoked?.(id, ended);
 		},
+		onSignedOut: async (id, works) => {
+			await dependencies.onSignedOut?.(id, works);
+		},
+		...(dependencies.workRunning ? { workRunning: dependencies.workRunning } : {}),
 		persist: config.local
 			? (id, grant, revision) => local!.persist(id, grant, revision)
 			: undefined,
@@ -587,6 +598,13 @@ export function registerAuthRoutes(
 			return json({ error: "origin is not allowed" }, 403);
 		}
 		try {
+			// Everywhere: every login of the signed-in person ends, and everything resting on them.
+			if (new URL(request.url).searchParams.get("everywhere") === "1") {
+				let signedIn = await sessions.authenticate(request);
+				if (!signedIn) return json({ error: "sign in to sign out everywhere" }, 401);
+				await sessions.signOutEverywhere(signedIn.user.id);
+				console.info(`[sessions] @${signedIn.user.login} signed out everywhere`);
+			}
 			// The apps this login approved are disconnected first, so a sign-out that has to be asked
 			// again never leaves them behind.
 			let signingOut = context.oauth && await sessions.named(request);

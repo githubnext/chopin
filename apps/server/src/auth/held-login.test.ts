@@ -1,0 +1,298 @@
+import { describe, expect, it } from "bun:test";
+
+import { MemoryStorage } from "../storage/memory/adapter";
+import { payerWork, plannerWork, REST_QUIET_MS, Sessions } from "./session";
+
+import type { GitHubTokenGrant } from "../github/client";
+import type { SessionEnd } from "./session";
+
+let persistence = {
+	key: new Uint8Array(32).fill(7),
+	origin: "https://chopin.test",
+	clientId: "test-app",
+};
+let grant: GitHubTokenGrant = {
+	accessToken: "ghu_held_secret",
+	accessExpiresIn: 28_800,
+	refreshToken: "ghr_held_secret",
+	refreshExpiresIn: 15_897_600,
+};
+let planning = plannerWork("D_planning");
+let other = plannerWork("D_other");
+/** The Planner's turn running when its person signs out. */
+let turn = { session: "S_planner", turn: "T_1" };
+/** The document's Planner's own work, as its turns' calls ask for it. */
+let document = { document: "D_planning" };
+
+async function fixture() {
+	let storage = new MemoryStorage();
+	let now = new Date("2026-08-13T12:00:00.000Z");
+	let clock = () => now;
+	await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+	let revoked: string[] = [];
+	let ended: { id: string; ended?: SessionEnd }[] = [];
+	let signedOut: { id: string; works: readonly string[] }[] = [];
+	let options = (extra: Partial<ConstructorParameters<typeof Sessions>[3]> = {}) => ({
+		persistence,
+		revokeToken: async (token: string) => {
+			revoked.push(token);
+		},
+		onRevoked: async (id: string, end?: SessionEnd) => {
+			ended.push({ id, ...(end ? { ended: end } : {}) });
+		},
+		onSignedOut: async (id: string, works: readonly string[]) => {
+			signedOut.push({ id, works });
+		},
+		...extra,
+	});
+	let sessions = new Sessions(storage, true, clock, options());
+	let issued = await sessions.issue("U_test", grant);
+	let cookie = issued.cookie.split(";", 1)[0]!;
+	let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+	return {
+		storage,
+		sessions,
+		issued,
+		request,
+		clock,
+		options,
+		revoked,
+		ended,
+		signedOut,
+		advance: (ms: number) => {
+			now = new Date(now.getTime() + ms);
+		},
+	};
+}
+
+describe("a sign-out with a Planner turn resting on the login", () => {
+	it("keeps the login, without its cookie, for that turn alone", async () => {
+		let { storage, sessions, issued, request, clock, revoked, ended, signedOut } = await fixture();
+		expect(await sessions.rest(issued.id, planning, turn)).toBe(true);
+		expect(await sessions.revoke(request)).toBe(issued.id);
+		expect(sessions.held(issued.id)).toBe(true);
+		expect(signedOut).toEqual([{ id: issued.id, works: [planning] }]);
+		expect(ended).toEqual([]);
+		// No browser reaches it, and nothing new finds it.
+		expect(await sessions.authenticate(request)).toBeUndefined();
+		expect(await sessions.forUser("U_test")).toBeUndefined();
+		expect(sessions.signedIn("U_test")).toBe(false);
+		expect(await sessions.rest(issued.id, other, { session: "S_other", turn: "T_9" })).toBe(false);
+		expect(await sessions.forWork("U_test", { document: "D_other" })).toBeUndefined();
+		// The turn resting on it renews through it, with the token GitHub still takes.
+		expect((await sessions.forWork("U_test", document))?.access.token).toBe(grant.accessToken);
+		expect((await storage.sessions.get(issued.id, clock()))?.signedOutAt).toEqual(clock());
+		await sessions.revocations();
+		expect(revoked).toEqual([]);
+		// A second sign-out with the same cookie changes nothing.
+		expect(await sessions.revoke(request)).toBe(issued.id);
+		expect(signedOut).toHaveLength(1);
+	});
+
+	it("deletes the login, and revokes its token at GitHub, once its turn has been seen not running for the quiet time", async () => {
+		let { storage, sessions, issued, request, clock, advance, revoked, ended } = await fixture();
+		await sessions.rest(issued.id, planning, turn);
+		await sessions.revoke(request);
+		let running = true;
+		await sessions.sweep(() => running);
+		running = false;
+		await sessions.sweep(() => running);
+		advance(REST_QUIET_MS - 1);
+		await sessions.sweep(() => running);
+		expect(sessions.held(issued.id)).toBe(true);
+		// Seen running again: its quiet time starts over.
+		running = true;
+		await sessions.sweep(() => running);
+		running = false;
+		await sessions.sweep(() => running);
+		advance(REST_QUIET_MS - 1);
+		await sessions.sweep(() => running);
+		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
+		advance(1);
+		await sessions.sweep(() => running);
+		expect(sessions.held(issued.id)).toBe(false);
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+		expect(await sessions.forWork("U_test", document)).toBeUndefined();
+		expect(ended).toEqual([{ id: issued.id, ended: { userId: "U_test" } }]);
+		await sessions.revocations();
+		expect(revoked).toEqual([grant.accessToken]);
+	});
+
+	it("never removes a newer turn's rest on the strength of an older look", async () => {
+		let { storage, sessions, issued, request, advance } = await fixture();
+		await sessions.rest(issued.id, planning, turn);
+		await sessions.sweep(() => false);
+		advance(REST_QUIET_MS);
+		// The next turn of the same Planner rests on the login while the removal is on its way.
+		let unrest = storage.sessions.unrest.bind(storage.sessions);
+		storage.sessions.unrest = async (id, restId, lease) => {
+			expect(await sessions.rest(issued.id, planning, { ...turn, turn: "T_2" })).toBe(true);
+			return unrest(id, restId, lease);
+		};
+		await sessions.sweep(() => false);
+		storage.sessions.unrest = unrest;
+		expect(await sessions.revoke(request)).toBe(issued.id);
+		expect(sessions.held(issued.id)).toBe(true);
+		expect(await sessions.forWork("U_test", document)).toBeDefined();
+	});
+
+	it("comes back held after a restart, its quiet time counted from the new process's own first look", async () => {
+		let { storage, issued, request, clock, advance, options } = await fixture();
+		let leaving = new Sessions(storage, true, clock, options());
+		expect(await leaving.restoreSealed()).toBe(1);
+		await leaving.rest(issued.id, planning, turn);
+		await leaving.revoke(request);
+		// Long after, a deploy: the next process restores it held, with what rests on it.
+		advance(10 * REST_QUIET_MS);
+		let taking = new Sessions(storage, true, clock, options());
+		expect(await taking.restoreSealed()).toBe(1);
+		expect(taking.held(issued.id)).toBe(true);
+		expect(await taking.authenticate(request)).toBeUndefined();
+		expect(await taking.forUser("U_test")).toBeUndefined();
+		expect((await taking.forWork("U_test", document))?.access.token).toBe(grant.accessToken);
+		await taking.sweep(() => false);
+		expect(taking.held(issued.id)).toBe(true);
+		advance(REST_QUIET_MS);
+		await taking.sweep(() => false);
+		expect(taking.held(issued.id)).toBe(false);
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+	});
+
+	it("moves to the person's next turn on another live login, and the signed-out one goes", async () => {
+		let { storage, sessions, issued, request, clock } = await fixture();
+		await sessions.rest(issued.id, planning, turn);
+		let second = await sessions.issue("U_test", { ...grant, accessToken: "ghu_second" });
+		await sessions.revoke(request);
+		expect(sessions.held(issued.id)).toBe(true);
+		// Its next turn runs on the login they still have: the signed-out one is left with nothing.
+		expect(await sessions.rest(second.id, planning, { ...turn, turn: "T_2" })).toBe(true);
+		expect(sessions.held(issued.id)).toBe(false);
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+		expect((await sessions.forWork("U_test", document))?.session.id).toBe(second.id);
+	});
+});
+
+describe("what a held login serves", () => {
+	it("only the agent session whose turn rests on it, and only while that very turn runs", async () => {
+		let { storage, issued, request, clock, options } = await fixture();
+		let running = true;
+		let sessions = new Sessions(storage, true, clock, options({ workRunning: () => running }));
+		expect(await sessions.restoreSealed()).toBe(1);
+		await sessions.rest(issued.id, planning, turn);
+		await sessions.revoke(request);
+		let session = (id: string) => ({ ...document, session: id });
+		expect((await sessions.forWork("U_test", session("S_planner")))?.session.id).toBe(issued.id);
+		// Another launch for the same person and document, as of another session, gets nothing.
+		expect(await sessions.forWork("U_test", session("S_other"))).toBeUndefined();
+		expect(await sessions.forWork("U_test", { document: "D_other", session: "S_planner" }))
+			.toBeUndefined();
+		// Once its turn has ended and its files are saved, not even its own session's calls.
+		running = false;
+		expect(await sessions.forWork("U_test", session("S_planner"))).toBeUndefined();
+		expect(await sessions.forWork("U_test", document)).toBeUndefined();
+	});
+
+	it("never the session's next turn: the payer's signed-out login goes as it starts on another's", async () => {
+		let { storage, sessions, issued, request, clock } = await fixture();
+		await storage.users.put({ id: "U_owner", login: "hubot", avatarUrl: "", now: clock() });
+		let owner = await sessions.issue("U_owner", { ...grant, accessToken: "ghu_owner" });
+		// Mona caused the turn of hubot's Planner, so her own login rests for it, as its payer.
+		await sessions.rest(owner.id, planning, turn);
+		await sessions.rest(issued.id, payerWork("D_planning"), turn);
+		await sessions.revoke(request);
+		expect(sessions.held(issued.id)).toBe(true);
+		let paying = { ...document, session: "S_planner" };
+		expect((await sessions.forWork("U_test", paying))?.session.id).toBe(issued.id);
+		// The session's next turn, hubot's own: Mona's login has nothing left, and goes.
+		expect(await sessions.rest(owner.id, planning, { ...turn, turn: "T_2" })).toBe(true);
+		expect(sessions.held(issued.id)).toBe(false);
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+		expect(await sessions.forWork("U_test", paying)).toBeUndefined();
+	});
+
+	it("no browser request, nor new work, that was being checked as its browser signed out", async () => {
+		let { storage, issued, request, clock, options } = await fixture();
+		let checking = false;
+		let entered = Promise.withResolvers<void>();
+		let gate = Promise.withResolvers<void>();
+		let sessions = new Sessions(
+			storage,
+			true,
+			clock,
+			options({
+				authorize: async () => {
+					if (checking) {
+						entered.resolve();
+						await gate.promise;
+					}
+					return true;
+				},
+			}),
+		);
+		expect(await sessions.restoreSealed()).toBe(1);
+		expect(await sessions.authenticate(request)).toBeDefined();
+		await sessions.rest(issued.id, planning, turn);
+		checking = true;
+		let browsing = sessions.authenticate(request);
+		let starting = sessions.forUser("U_test");
+		await entered.promise;
+		expect(await sessions.revoke(request)).toBe(issued.id);
+		expect(sessions.held(issued.id)).toBe(true);
+		gate.resolve();
+		expect(await browsing).toBeUndefined();
+		expect(await starting).toBeUndefined();
+	});
+});
+
+describe("a turn starting as its login is signed out of", () => {
+	it("rests on it while it still has its cookie, and is refused once it is gone: never on a deleted one", async () => {
+		for (let signOutFirst of [false, true]) {
+			let { storage, sessions, issued, request, clock } = await fixture();
+			let [rested] = signOutFirst
+				? (await Promise.all([sessions.revoke(request), sessions.rest(issued.id, planning, turn)]))
+					.toReversed() as [boolean, unknown]
+				: await Promise.all([sessions.rest(issued.id, planning, turn), sessions.revoke(request)]);
+			let kept = await storage.sessions.get(issued.id, clock());
+			if (rested) {
+				expect(sessions.held(issued.id)).toBe(true);
+				expect(kept?.rests?.map(rest => rest.turn)).toEqual([turn]);
+			} else {
+				expect(kept).toBeUndefined();
+			}
+			expect(await sessions.rest(issued.id, planning, turn)).toBe(false);
+		}
+	});
+});
+
+describe("signing out everywhere", () => {
+	it("ends every login of the person at once, held or not, and says why", async () => {
+		let { storage, sessions, issued, request, clock, ended } = await fixture();
+		await sessions.rest(issued.id, planning, turn);
+		await sessions.revoke(request);
+		let second = await sessions.issue("U_test", grant);
+		let machine = await sessions.delegate("U_test", async () => ({
+			token: "ghu_machine",
+			expiresAt: new Date(clock().getTime() + 60_000),
+		}));
+		expect(await sessions.signOutEverywhere("U_test")).toBe(3);
+		for (let id of [issued.id, second.id, machine]) {
+			expect(sessions.isLive(id)).toBe(false);
+			expect(await storage.sessions.get(id, clock())).toBeUndefined();
+		}
+		expect(ended.map(end => end.ended?.because)).toEqual([
+			"everywhere",
+			"everywhere",
+			"everywhere",
+		]);
+		expect(await sessions.forWork("U_test", document)).toBeUndefined();
+	});
+
+	it("is refused as unavailable past the writer lease, ending nothing", async () => {
+		let { storage, issued, clock, options } = await fixture();
+		let past = new Sessions(storage, true, clock, options({ writer: () => false }));
+		await expect(past.signOutEverywhere("U_test")).rejects.toMatchObject({
+			failure: "unavailable",
+		});
+		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
+	});
+});

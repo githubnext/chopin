@@ -251,8 +251,41 @@ export type SessionCredentials = {
 	revision: number;
 };
 
-export type StoredWebSession = WebSession & { credentials?: SessionCredentials };
-export type CreateWebSession = StoredWebSession;
+export type StoredWebSession = WebSession & {
+	credentials?: SessionCredentials;
+	/**
+	 * When its browser signed out while work rested on it: it is kept, without its cookie, only for
+	 * that work (`rests`), and deleted once none is left.
+	 */
+	signedOutAt?: Date;
+	/** The work resting on it now (`SessionStore.rest`), as storage read it with the login. */
+	rests?: LoginRest[];
+};
+
+/** A turn work rests on a login for: its agent session, and the turn's id in it. */
+export type RestTurn = { session: string; turn: string };
+
+/**
+ * Work resting on a login (`SessionStore.rest`): what it is, the agent session's turn it was written
+ * for, and the id this write of it got, which a removal names so it never removes a newer write.
+ */
+export type LoginRest = { work: string; restId: string; turn: RestTurn };
+export type CreateWebSession = WebSession & { credentials?: SessionCredentials };
+
+/**
+ * How a browser's sign-out went (`SessionStore.signOut`): the login is kept, without its cookie, for
+ * the work resting on it (`held`); it is deleted; or storage had no such login.
+ */
+export type SignedOut =
+	| { outcome: "held"; rests: LoginRest[]; signedOutAt: Date }
+	| { outcome: "deleted" }
+	| { outcome: "missing" };
+
+/**
+ * What a rest's write did: recorded, with its id, or not; and which held logins it left with no rest
+ * and deleted.
+ */
+export type Rested = { restId?: string; ended: string[] };
 
 /** One checkout a paired machine serves. */
 export type MachineRepository = {
@@ -1542,6 +1575,11 @@ export type PlannerCredential = {
 	 * works no more. None on one handed out before machine tokens were replaced.
 	 */
 	machineTokenHash?: Uint8Array;
+	/**
+	 * When it was handed out, which a sign-out everywhere of its requester at or after refuses. None
+	 * on one handed out before this was kept: it counts as handed out before any such sign-out.
+	 */
+	createdAt?: Date;
 };
 
 /**
@@ -1658,6 +1696,11 @@ export type AiPlaceholder = {
 	 */
 	account?: string;
 	expiresAt: Date;
+	/**
+	 * When it was handed out, which a sign-out everywhere of its person at or after refuses. None on
+	 * one handed out before this was kept: it counts as handed out before any such sign-out.
+	 */
+	createdAt?: Date;
 };
 
 /**

@@ -27,6 +27,7 @@ function copyPlaceholder(value: AiPlaceholder): AiPlaceholder {
 		digest: new Uint8Array(value.digest),
 		launchDigest: new Uint8Array(value.launchDigest),
 		expiresAt: new Date(value.expiresAt),
+		...value.createdAt ? { createdAt: new Date(value.createdAt) } : {},
 		...value.machineTokenHash ? { machineTokenHash: new Uint8Array(value.machineTokenHash) } : {},
 	};
 }

@@ -1,6 +1,6 @@
 # Hosted endpoints only: pool machines reach GitHub and Chopin only through Chopin
 
-> **Status:** Design proposal. It contains no code. Each phase below lands as its own small pull request with the tests listed in its [test plan](#test-plan).
+> **Status:** Design proposal. It contains no code. Each phase below lands as its own small pull request with the tests listed in its [test plan](#test-plan). Phase 1 ([A launch outlives a browser sign-out](#a-launch-outlives-a-browser-sign-out)) is built for Planners on machines; its **Today** paragraphs describe the server before it.
 >
 > **How choices were made:** each one follows [Devin](https://docs.devin.ai)'s documented behaviour for its cloud machines first. Codex Cloud, GitHub Codespaces, the GitHub Copilot cloud agent, GitHub Actions, OAuth 2.1 and the MCP specification are used where Devin documents nothing, or where Devin's choice would defeat a guarantee here. Each choice is cited at its [decision](#decisions).
 >
@@ -360,6 +360,8 @@ New work after a sign-out, such as a new Planner or a new turn asked for by that
   Done as two writes, a deploy between them restores a cookie-less login that nothing rests on.
 - **Resting on a login is a conditional write.** A launch that starts records "rests on login _l_" only if _l_ still has its cookie, in the same transaction; otherwise the start is refused as signed out. A held login takes no new launch. Without that, a start racing a sign-out records itself on a login the sign-out has just deleted, and that launch can never renew.
 - **Restoring after a deploy deletes** any cookie-less login with no running work, as a second guard.
+- **A rest names its turn.** Each rest records the agent session and the turn it was written for. A held login serves only a launch of that session, and only while that very turn runs or its files are unsaved. The session's next turn, on any login, lets go of the earlier turn's rests in its own write.
+- **Sign out everywhere is durable.** Its write deletes every login of the person, ends their grants and stores when it happened. Every launch of theirs that started at or before that time is refused from then on: builds and investigations by when they began, Planner credentials and AI launches by when they were handed out, and every token exchanged for them through those checks. A restart or a new sign-in changes none of this; work started after a new sign-in runs.
 - **`MachinePlanners`** counts a held login as the requester's login, for the running work only.
 - **`signInEnded`** is called only for sign-out everywhere and for refusals.
 - **Delegated logins** (`Sessions.delegate`) keep reading their GitHub token through their source, which now resolves held logins too.

@@ -334,6 +334,22 @@ function delay<T extends object, K extends keyof T>(target: T, method: K) {
 	};
 }
 
+test("a launch handed out before its person was signed out everywhere sends nothing more, and one handed out after does", async () => {
+	let { launch, proxy, submitted, storage, sessions, lease } = await owned();
+	let launched = await launch({ owner: "session:session-1" });
+	sessions.add(launched.launchId);
+	expect((await ask(proxy, launched, "openai")).status).toBe(200);
+	await storage.sessions.deleteForUser("U_mona", new Date(), lease);
+	await Bun.sleep(2);
+	let answer = await ask(proxy, launched, "openai");
+	expect(answer.status).toBe(401);
+	expect(await answer.json()).toMatchObject({ error: { code: "launch-ended" } });
+	let later = await launch({ owner: "session:session-2" });
+	sessions.add(later.launchId);
+	expect((await ask(proxy, later, "openai")).status).toBe(200);
+	expect(submitted).toHaveLength(2);
+});
+
 test("a request waiting when its run's end is asked is never sent, though storage has not ended the launch yet", async () => {
 	let { credentials, launch, proxy, submitted, storage, machine: paired } = await owned();
 	let launched = await launch({ owner: "run:run-1" });
@@ -624,6 +640,23 @@ test("a model relay token minted for a launch stands in for its credential on it
 	expect(await credentials.heldLaunch(launched.launchToken, replaced)).toBeUndefined();
 	// And what it was handed stops with the launch's credential.
 	expect(await credentials.launchStatus(token)).toBe("ended");
+});
+
+test("a model relay token of a launch handed out before its person was signed out everywhere is refused, and none is handed out for it again", async () => {
+	let { credentials, launch, machine: paired, storage, lease } = await world();
+	await credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+	let launched = await launch({ machineTokenHash: paired.tokenHash });
+	let placeholder = launched.grants[0]!.placeholder;
+	let held = (await credentials.heldLaunch(launched.launchToken, paired))!;
+	let token = new McpTokens(new Uint8Array(32).fill(7), ORIGIN).mintAiLaunch({
+		...held,
+		machineToken: Buffer.from(paired.tokenHash).toString("base64url"),
+	});
+	expect(await credentials.authorize(placeholder, "openai", token)).not.toHaveProperty("refused");
+	await storage.sessions.deleteForUser("U_mona", new Date(), lease);
+	expect(await credentials.authorize(placeholder, "openai", token))
+		.toEqual({ refused: "launch-ended" });
+	expect(await credentials.heldLaunch(launched.launchToken, paired)).toBeUndefined();
 });
 
 test("a request authenticated with a model relay token is sent no later than that token expires, though its launch goes on", async () => {

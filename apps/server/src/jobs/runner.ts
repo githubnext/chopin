@@ -190,11 +190,16 @@ export class JobRunner {
 		}
 	}
 
-	async ownerRevoked(ownerSessionId: string): Promise<void> {
+	/**
+	 * The login ended: jobs running on it pause. A browser that signed out of it while documents'
+	 * Planner turns rested on it (`resting`) pauses only the others' now.
+	 */
+	async ownerRevoked(ownerSessionId: string, resting?: ReadonlySet<string>): Promise<void> {
 		await Promise.all(
 			[...this.#active.values()].filter(attempt =>
 				attempt.credential?.credential.kind === "active-planner"
 				&& attempt.credential.credential.ownerSessionId === ownerSessionId
+				&& !resting?.has(attempt.job.channelId)
 			).map(attempt => this.#pause(attempt, "owner-unavailable")),
 		);
 	}

@@ -167,7 +167,7 @@ export class PostgresOAuthStore implements OAuthStore {
 		let [login] = await sql<{ id: string }[]>`
 					SELECT id FROM web_sessions
 					WHERE id = ${value.sessionId} AND user_id = ${value.userId}
-						AND expires_at > ${value.createdAt}
+						AND expires_at > ${value.createdAt} AND signed_out_at IS NULL
 					FOR SHARE
 				`;
 		if (!login) return false;

@@ -17,6 +17,7 @@ import type { AgentClient, AgentHandlers, TurnContext } from "@chopin/agent-link
 import type { AddressInfo, Socket } from "node:net";
 import type { ServerWebSocket } from "bun";
 import type { GitHubTokenGrant, Repository, RepositoryPage } from "../github/client";
+import type { SessionEnd } from "../auth/session";
 import type { AttachmentAuth, PlannerAttachmentOptions } from "../harness/remote/attachments";
 import type { AgentAi, AgentAuth, AgentHooks, AgentSocketData } from "../harness/remote/endpoint";
 import type { AgentLink } from "../harness/remote/link";
@@ -97,7 +98,7 @@ export async function linkAuth(
 		await storage.users.put({ id: account.id, login: account.login, avatarUrl: "", now });
 	}
 	let clock = { skewMs: 0 };
-	let revocations = new Set<(sessionId: string) => Promise<void>>();
+	let revocations = new Set<(sessionId: string, ended?: SessionEnd) => Promise<void>>();
 	let rotations = new Set<(sessionId: string, revision: number) => Promise<void>>();
 	let sessions = new Sessions(storage, false, () => new Date(Date.now() + clock.skewMs), {
 		...(options.persistent ? { persistence: LINK_PERSISTENCE } : {}),
@@ -105,8 +106,8 @@ export async function linkAuth(
 		beforeRefresh: async (id, revision) => {
 			for (let rotating of rotations) await rotating(id, revision);
 		},
-		onRevoked: async id => {
-			for (let revoked of revocations) await revoked(id);
+		onRevoked: async (id, ended) => {
+			for (let revoked of revocations) await revoked(id, ended);
 		},
 	});
 	let logins = new Map<string, string>();

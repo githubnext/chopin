@@ -573,6 +573,52 @@ describe("hosted authentication routes", () => {
 		expect(await gone!.json()).toEqual({ user: null, agent: true });
 	});
 
+	it("signs every sign-in of the person out at once with everywhere=1, and asks for a sign-in first", async () => {
+		let router = new Router();
+		let storage = new MemoryStorage();
+		let ended: Array<[string, string | undefined]> = [];
+		let auth = registerAuthRoutes(router, {
+			config: CONFIG,
+			storage,
+			github: new FakeGitHub(),
+			onSessionRevoked: async (id, end) => {
+				ended.push([id, end?.because]);
+			},
+		});
+		await storage.users.put({ id: "U_octocat", login: "octocat", avatarUrl: "", now: new Date() });
+		let grant = {
+			accessToken: "ghu_everywhere",
+			accessExpiresIn: 28_800,
+			refreshToken: "ghr_everywhere",
+			refreshExpiresIn: 86_400,
+		};
+		let browser = await auth.sessions.issue("U_octocat", grant);
+		let laptop = await auth.sessions.issue("U_octocat", grant);
+		let everywhere = (cookie?: string) =>
+			router.handle(
+				new Request("https://chopin.test/auth/logout?everywhere=1", {
+					method: "POST",
+					headers: {
+						origin: "https://chopin.test",
+						...(cookie ? { cookie: cookie.split(";", 1)[0]! } : {}),
+					},
+				}),
+			);
+		let anonymous = await everywhere();
+		expect(anonymous!.status).toBe(401);
+		expect(await anonymous!.json()).toEqual({ error: "sign in to sign out everywhere" });
+		let done = await everywhere(browser.cookie);
+		expect(done!.status).toBe(204);
+		expect(cookies(done!)[0]).toContain("Max-Age=0");
+		expect(ended.toSorted()).toEqual(
+			[[browser.id, "everywhere"], [laptop.id, "everywhere"]].toSorted() as typeof ended,
+		);
+		for (let id of [browser.id, laptop.id]) {
+			expect(await storage.sessions.get(id, new Date())).toBeUndefined();
+		}
+		expect(await auth.sessions.forUser("U_octocat")).toBeUndefined();
+	});
+
 	it("redirects to the configured App installation page", async () => {
 		let router = new Router();
 		registerAuthRoutes(router, {

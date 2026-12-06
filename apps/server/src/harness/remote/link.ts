@@ -108,10 +108,13 @@ declare const plannerTurnBrand: unique symbol;
  */
 export type PlannerTurnId = string & { readonly [plannerTurnBrand]: true };
 
-/** A turn about to start: one of the Planner's own, by its id, or a background job's, in its session. */
+/**
+ * A turn about to start: one of the Planner's own, by its id, or a background job's, in its session;
+ * with the person who caused it (`payer`), whose accounts it runs on, where it names one.
+ */
 export type TurnStart =
-	| { kind: "planner"; turn: PlannerTurnId }
-	| { kind: "job"; session: string; turn: string };
+	| { kind: "planner"; session: string; turn: PlannerTurnId; payer?: string }
+	| { kind: "job"; session: string; turn: string; payer?: string };
 
 export type TurnReservation = {
 	transmit: (send: (committed: () => void) => boolean) => Promise<boolean>;
@@ -667,6 +670,8 @@ class RemoteSession {
 	#current: Turn | undefined;
 	/** A turn is starting: let by its check (`turnHeld`), and not yet sent nor failed. */
 	#starting = false;
+	/** The id of the turn starting, while one is. */
+	#startingTurn: string | undefined;
 	#closed = false;
 	/** The session's AI launch: the one the client holds, ended when the session is. */
 	#launchId: string | undefined;
@@ -728,6 +733,11 @@ class RemoteSession {
 	/** Whether a turn is starting: asked whether it may (`turnHeld`), and not yet sent nor failed. */
 	get starting(): boolean {
 		return this.#starting;
+	}
+
+	/** The id of the turn starting, while one is (`starting`). */
+	get startingTurn(): string | undefined {
+		return this.#starting ? this.#startingTurn : undefined;
 	}
 
 	/** The id of the turn under way, if one is. */
@@ -1742,15 +1752,17 @@ class RemoteSession {
 		// From its check until it is sent, or fails to be, the turn is starting: where its runner counted
 		// it as running once its check let it, that holds meanwhile (`AgentLink.turnStarting`).
 		this.#starting = true;
+		this.#startingTurn = id;
 		let unsent: (() => Promise<void>) | undefined;
 		try {
 			let payer = this.planner.payer?.();
 			await this.#payFor(payer);
 			this.#ready();
+			let causedBy = payer === undefined ? {} : { payer: payer.userId };
 			let admission = await this.#port.turnHeld(
 				plannerTurn
-					? { kind: "planner", turn: plannerTurn }
-					: { kind: "job", session: this.id, turn: id },
+					? { kind: "planner", session: this.id, turn: plannerTurn, ...causedBy }
+					: { kind: "job", session: this.id, turn: id, ...causedBy },
 			);
 			if (typeof admission === "string") throw new Error(admission);
 			unsent = admission?.unsent;
@@ -1841,6 +1853,7 @@ class RemoteSession {
 			throw error;
 		} finally {
 			this.#starting = false;
+			this.#startingTurn = undefined;
 		}
 	}
 
@@ -2539,6 +2552,25 @@ export class AgentLink {
 		if (this.#inputs.size > 0 || this.#heldWaits > 0) return true;
 		for (let session of this.#sessions.values()) if (session.replying) return true;
 		return false;
+	}
+
+	/**
+	 * Whether `turn` of an agent session on this link still runs, or its files aren't known saved: it
+	 * is starting or under way, a question it asked is open, or the client hasn't said its files are
+	 * saved (`unsaved`). Any other turn of the session, an earlier or a later one, isn't it.
+	 */
+	runs(turn: { session: string; turn: string }): boolean {
+		if (this.#state !== "closed" && this.#state !== "suspended") {
+			let session = this.#sessions.get(turn.session);
+			if (session?.turn === turn.turn || session?.startingTurn === turn.turn) return true;
+			for (let input of this.#inputs.values()) {
+				if (input.session === turn.session && input.turn === turn.turn) return true;
+			}
+		}
+		if (!this.#options.features?.includes(AGENT_FEATURES.portableIdle)) return false;
+		let last = this.#lastTurn;
+		return last?.turn === turn.turn && last.flushed !== true
+			|| this.#jobsUnsaved.get(turn.session) === turn.turn;
 	}
 
 	/** Whether a turn is starting on the link: let by its check, and not yet sent nor failed. */

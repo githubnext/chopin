@@ -11,10 +11,23 @@ type CredentialRow = {
 	expiresAt: Date | string;
 	requester: string | null;
 	machineTokenHash: Uint8Array | null;
+	createdAt: Date | string | null;
 };
 
 const COLUMNS = `digest, machine_id AS "machineId", channel_id AS "channelId",
-	expires_at AS "expiresAt", requester_id AS "requester", machine_token_hash AS "machineTokenHash"`;
+	expires_at AS "expiresAt", requester_id AS "requester", machine_token_hash AS "machineTokenHash",
+	created_at AS "createdAt"`;
+
+/**
+ * A credential stands while its requester wasn't signed out everywhere at or after it was handed out;
+ * one without a time counts as handed out before any such sign-out.
+ */
+const STANDS = `NOT EXISTS (
+	SELECT 1 FROM signed_out_everywhere everywhere
+	WHERE everywhere.user_id = planner_credentials.requester_id
+		AND (planner_credentials.created_at IS NULL
+			OR planner_credentials.created_at <= everywhere.signed_out_at)
+)`;
 
 function credential(row: CredentialRow): PlannerCredential {
 	return {
@@ -24,6 +37,7 @@ function credential(row: CredentialRow): PlannerCredential {
 		expiresAt: new Date(row.expiresAt),
 		...(row.requester === null ? {} : { requester: row.requester }),
 		...(row.machineTokenHash ? { machineTokenHash: new Uint8Array(row.machineTokenHash) } : {}),
+		...(row.createdAt !== null ? { createdAt: new Date(row.createdAt) } : {}),
 	};
 }
 
@@ -49,12 +63,12 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 				}
 				await transaction`
 					INSERT INTO planner_credentials (
-						digest, machine_id, channel_id, expires_at, requester_id, machine_token_hash
+						digest, machine_id, channel_id, expires_at, requester_id, machine_token_hash, created_at
 					)
 					VALUES (
 						${credential.digest}, ${credential.machineId}, ${credential.channelId},
 						${credential.expiresAt}, ${credential.requester ?? null},
-						${credential.machineTokenHash ?? null}
+						${credential.machineTokenHash ?? null}, ${credential.createdAt ?? null}
 					)
 				`;
 				return true;
@@ -64,7 +78,7 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 		return this.run("read a Planner credential", async () => {
 			let [row] = await this.sql<CredentialRow[]>`
 				SELECT ${this.sql.unsafe(COLUMNS)} FROM planner_credentials
-				WHERE digest = ${digest} AND expires_at > ${now}
+				WHERE digest = ${digest} AND expires_at > ${now} AND ${this.sql.unsafe(STANDS)}
 			`;
 			return row && credential(row);
 		});
@@ -114,6 +128,7 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 			let rows = await this.sql<CredentialRow[]>`
 				SELECT ${this.sql.unsafe(COLUMNS)} FROM planner_credentials
 				WHERE machine_id = ${machineId} AND channel_id = ${channelId} AND expires_at > ${now}
+					AND ${this.sql.unsafe(STANDS)}
 			`;
 			return rows.map(credential);
 		});
@@ -121,7 +136,8 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 	live(now: Date) {
 		return this.run("read the live Planner credentials", async () => {
 			let rows = await this.sql<CredentialRow[]>`
-				SELECT ${this.sql.unsafe(COLUMNS)} FROM planner_credentials WHERE expires_at > ${now}
+				SELECT ${this.sql.unsafe(COLUMNS)} FROM planner_credentials
+				WHERE expires_at > ${now} AND ${this.sql.unsafe(STANDS)}
 			`;
 			return rows.map(credential);
 		});

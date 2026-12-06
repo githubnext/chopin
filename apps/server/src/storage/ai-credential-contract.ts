@@ -256,7 +256,8 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 			let storage = await openedStorage(factory);
 			try {
 				let { placeholder } = await launched(storage);
-				let stored = placeholder({ account: "keoxygQbhs5ZHomZItLVvy" });
+				// With when it was handed out, which a sign-out everywhere is compared with.
+				let stored = placeholder({ account: "keoxygQbhs5ZHomZItLVvy", createdAt: AT });
 				let unbound = placeholder({ provider: "anthropic" });
 				delete unbound.machineId;
 				delete unbound.channelId;

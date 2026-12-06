@@ -32,6 +32,7 @@ type PlaceholderRow = {
 	owner: string | null;
 	account: string | null;
 	expiresAt: Date | string;
+	createdAt: Date | string | null;
 };
 
 const CREDENTIAL_COLUMNS = `user_id AS "userId", provider, kind, ciphertext, tokens, suffix,
@@ -40,7 +41,7 @@ const PLACEHOLDER_COLUMNS = `digest, launch_id AS "launchId",
 	launch_digest AS "launchDigest", user_id AS "userId", provider,
 	machine_id AS "machineId", machine_token_hash AS "machineTokenHash", channel_id AS "channelId",
 	archive_generation AS "generation",
-	owner, account, expires_at AS "expiresAt"`;
+	owner, account, expires_at AS "expiresAt", created_at AS "createdAt"`;
 const PROVIDER_ORDER = `CASE provider WHEN 'github-copilot' THEN 0 WHEN 'openai' THEN 1
 	WHEN 'anthropic' THEN 2 WHEN 'chatgpt' THEN 3 ELSE 4 END`;
 
@@ -72,6 +73,7 @@ function placeholder(row: PlaceholderRow): AiPlaceholder {
 		...(row.owner !== null ? { owner: row.owner } : {}),
 		...(row.account !== null ? { account: row.account } : {}),
 		expiresAt: new Date(row.expiresAt),
+		...(row.createdAt !== null ? { createdAt: new Date(row.createdAt) } : {}),
 	};
 }
 
@@ -279,7 +281,7 @@ export class PostgresAiPlaceholderStore implements AiPlaceholderStore {
 					await transaction`
 						INSERT INTO ai_placeholders (
 							digest, launch_id, launch_digest, user_id, provider, machine_id, machine_token_hash,
-							channel_id, archive_generation, owner, account, expires_at
+							channel_id, archive_generation, owner, account, expires_at, created_at
 						)
 						VALUES (
 							${value.digest}, ${value.launchId}, ${value.launchDigest}, ${value.userId},
@@ -287,7 +289,8 @@ export class PostgresAiPlaceholderStore implements AiPlaceholderStore {
 							${value.machineId ?? null}, ${value.machineTokenHash ?? null},
 							${value.channelId ?? null},
 							${value.channelId === undefined ? null : value.generation ?? null},
-							${value.owner ?? null}, ${value.account ?? null}, ${value.expiresAt}
+							${value.owner ?? null}, ${value.account ?? null}, ${value.expiresAt},
+							${value.createdAt ?? null}
 						)
 					`;
 				}

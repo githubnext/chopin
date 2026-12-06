@@ -634,8 +634,9 @@ export function implementationConnector(
 		},
 		/**
 		 * A build of a document that is still queued or running, as the GitHub token for it needs it:
-		 * its repository, who asked for it and the machine it is on now: the one its record names, or,
-		 * for a build recorded before machines were, the machine of the live connection it names.
+		 * its repository, who asked for it and when, and the machine it is on now: the one its record
+		 * names, or, for a build recorded before machines were, the machine of the live connection it
+		 * names.
 		 */
 		async build(documentId: string, id: string) {
 			if (!await documentExists(documentId)) return undefined;
@@ -646,6 +647,7 @@ export function implementationConnector(
 				return {
 					repository: build.checkout.repository,
 					starter: build.user,
+					startedAt: Date.parse(build.createdAt),
 					...(machineId ? { machineId } : {}),
 				};
 			});
