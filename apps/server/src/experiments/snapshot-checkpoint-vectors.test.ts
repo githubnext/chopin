@@ -73,6 +73,35 @@ describe("the checkpoint attestation vectors", () => {
 		}
 	});
 
+	test("get Chopin's verdict on every one: accepted ones with their memory image, if any, as signed", () => {
+		for (let vector of vectors.vectors) {
+			let verified = verifyCheckpoint(
+				vector.envelope,
+				vectors.helperKey.publicKey,
+				vectors.expected,
+				vectors.now,
+			);
+			if (vector.verdict === "refuse") {
+				expect(verified, vector.name).toBeUndefined();
+				continue;
+			}
+			expect(verified, vector.name).toBeDefined();
+			let fields = vector.fields!;
+			if (fields.memory === undefined) {
+				expect(verified, vector.name).not.toHaveProperty("memory");
+			} else {
+				expect(verified!.memory as unknown, vector.name).toEqual({
+					memory: fields.memory,
+					state: fields.state,
+					config: fields.config,
+					parent: fields.parent,
+					compat: fields.compat,
+					terminal: fields.terminal,
+				});
+			}
+		}
+	});
+
 	test("accept a turn's end, the disk alone, as checkpoints have always been", () => {
 		let [disk] = vectors.vectors;
 		expect(disk!.fields).not.toHaveProperty("memory");
