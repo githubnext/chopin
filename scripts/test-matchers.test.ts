@@ -38,12 +38,20 @@ describe("toMatchObject, preloaded from scripts/test-matchers.ts", () => {
 			.toMatch("passes a Set whatever its entries");
 	});
 
-	test("refuses them under .not and .rejects too", async () => {
+	test("refuses them under .not, .rejects and .resolves too", () => {
 		expect(thrown(() => expect({ a: 1 }).not.toMatchObject({ at: new Date(0) }))).toMatch(OURS);
-		let failure = Promise.reject({ at: new Date(0) });
-		failure.catch(() => {});
-		let rejected = async () => await expect(failure).rejects.toMatchObject({ at: new Date(0) });
-		await expect(rejected()).rejects.toThrow(OURS);
+		// Bun's matcher waits for the promise it was given, here too, so none is left rejected
+		// unobserved: such a rejection would fail this test.
+		expect(
+			thrown(() =>
+				expect(Promise.reject({ at: new Date(0) })).rejects.toMatchObject({ at: new Date(0) })
+			),
+		).toMatch(OURS);
+		expect(
+			thrown(() =>
+				expect(Promise.resolve({ at: new Date(0) })).resolves.toMatchObject({ at: new Date(0) })
+			),
+		).toMatch(OURS);
 	});
 
 	test("leaves an assertion without one as Bun has it, passing or failing", () => {

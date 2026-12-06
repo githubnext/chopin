@@ -39,19 +39,28 @@ const matchers = Object.getPrototypeOf(expect(undefined)) as {
 };
 const toMatchObject = matchers.toMatchObject;
 
-matchers.toMatchObject = function(this: unknown, expected: unknown) {
-	let found = uncompared(expected);
+function refusal(found: "a Date" | "a Map" | "a Set"): Error {
 	if (found === "a Date") {
-		throw new Error(
+		return new Error(
 			"toMatchObject passes any Date for a Date, so this time is never compared. Compare it with "
 				+ "toEqual: the whole object, the field itself, or expect.objectContaining({ ... }).",
 		);
 	}
-	if (found) {
-		throw new Error(
-			`toMatchObject passes ${found} whatever its entries, so they are never compared. Compare it `
-				+ "with toEqual: the whole object, the field itself, or expect.objectContaining({ ... }).",
-		);
+	return new Error(
+		`toMatchObject passes ${found} whatever its entries, so they are never compared. Compare it `
+			+ "with toEqual: the whole object, the field itself, or expect.objectContaining({ ... }).",
+	);
+}
+
+matchers.toMatchObject = function(this: unknown, expected: unknown) {
+	let found = uncompared(expected);
+	if (!found) return toMatchObject.call(this, expected);
+	// Bun's own matcher still runs first: under `.resolves` or `.rejects` it waits for the promise it
+	// was given, so none is left rejected unobserved. Its verdict, either way, gives way to the refusal.
+	try {
+		toMatchObject.call(this, expected);
+	} catch {
+		throw refusal(found);
 	}
-	return toMatchObject.call(this, expected);
+	throw refusal(found);
 };
