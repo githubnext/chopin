@@ -176,11 +176,11 @@ export function aiUsageContract(name: string, factory: StorageFactory) {
 				).toBe("conflict");
 				expect(await storage.aiUsage.retire(second, later(5))).toBe(1);
 				expect(await storage.aiUsage.retire(second, later(6))).toBe(0);
-				expect(await storage.aiUsage.get(sent.id)).toMatchObject({
+				expect(await storage.aiUsage.get(sent.id)).toEqual(expect.objectContaining({
 					outcome: "unknown",
 					tokens: {},
 					completedAt: later(5),
-				});
+				}));
 				expect((await storage.aiUsage.get(ended.id))?.outcome).toBe("ok");
 				expect((await storage.aiUsage.get(own.id))?.outcome).toBe("pending");
 				expect(

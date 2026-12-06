@@ -103,7 +103,7 @@ export function githubRevocationContract(name: string, factory: StorageFactory) 
 				await storage.users.put({ id, login: id, avatarUrl: "", now: SIGNED_IN });
 				expect(await storage.githubRefusals.refuse(id, LATER, LATER)).toBe(true);
 				let taken = await storage.githubRefusals.revoked(id, crypto.randomUUID(), AT, false);
-				expect(taken).toMatchObject({ at: AT, refused: true, first: true });
+				expect(taken).toEqual(expect.objectContaining({ at: AT, refused: true, first: true }));
 				expect(await storage.githubRefusals.refusedAt(id)).toEqual(LATER);
 				// Two deliveries taken in one order and recorded in the other.
 				let other = `U_${crypto.randomUUID()}`;
