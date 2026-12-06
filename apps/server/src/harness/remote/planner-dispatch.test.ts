@@ -2685,6 +2685,34 @@ describe("the pool", () => {
 		expect((await blocked.json()).error).toBe("snapshot-signer-revoked");
 	});
 
+	it("hands out no wake whose Planner credential ends as Chopin records it", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+		});
+		let { second, storage, skew } = world;
+		let { grant } = await savePoolImage(world, store.objects);
+		await second.poll([]);
+		let edit = storage.machines.editSnapshots.bind(storage.machines);
+		let ended = false;
+		storage.machines.editSnapshots = async (...args) => {
+			let done = await edit(...args);
+			// The wake's own write, under its Planner's credential, which ends as it returns.
+			if (args[4]?.credential && !ended) {
+				ended = true;
+				skew.ms += 24 * 60 * 60_000;
+			}
+			return done;
+		};
+		let wake = await grant(second);
+		expect(ended).toBe(true);
+		expect(wake.status).not.toBe(200);
+		let refused = await wake.json();
+		expect(refused.error).toBe("credential-invalid");
+		expect(refused).not.toHaveProperty("record");
+	});
+
 	it("keeps saved files waiting for a capable runner and refuses a legacy attach without a start miss", async () => {
 		let signing = snapshotTestKey();
 		let store = fakeSnapshotStore();
