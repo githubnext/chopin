@@ -517,7 +517,7 @@ describe("MCP build_plan and shared build starter", () => {
 		expect(refused.result?.structuredContent).toMatchObject({
 			code: "sign-in-required",
 			message: "@alice signed out of Chopin, so no new build starts for them. "
-				+ "They can sign in again to start new work.",
+				+ "They can sign in again at https://chopin.test to start new work.",
 		});
 		expect(ctx.opened.plan.graph?.versions.at(-1)?.state).not.toBe("approved");
 		// Signed in again, the same launch's request starts it.

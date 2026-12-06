@@ -1339,7 +1339,7 @@ export function hosted(
 										status: "refused",
 										code: "sign-in-required",
 										message: `@${caller.user.login} signed out of Chopin, so no new build starts `
-											+ "for them. They can sign in again to start new work.",
+											+ `for them. They can sign in again at ${auth.config.origin} to start new work.`,
 									};
 								}
 								return callbacks.startBuild!({
