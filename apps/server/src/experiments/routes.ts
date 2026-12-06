@@ -7940,7 +7940,8 @@ const NOT_A_VM =
 
 /**
  * What a field a request got wrong needs, from what the route's own schema says (a type, a size,
- * the values it takes), never from what was sent.
+ * the values it takes), never from what was sent. It is safe only while those are public and fixed:
+ * a schema whose allowed values or bounds came from one tenant's data would show them to anyone.
  */
 function fieldNeeds(issue: z.core.$ZodIssue): string {
 	switch (issue.code) {
