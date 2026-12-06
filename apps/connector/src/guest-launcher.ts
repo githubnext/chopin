@@ -199,7 +199,7 @@ export function serveLauncher(
 		launch.ended = how;
 		finished.add(launch.id);
 		for (let stream of STREAMS) launch.child?.[stream]?.destroy();
-		rmSync(folder(launch.id), { recursive: true, force: true });
+		forgetCredentials(folder(launch.id));
 		log(`launch ${launch.id} ended`);
 		pump(launch);
 	};
@@ -355,7 +355,7 @@ export function serveLauncher(
 				}
 				launches.delete(request.launch);
 				finished.add(request.launch);
-				rmSync(folder(request.launch), { recursive: true, force: true });
+				forgetCredentials(folder(request.launch));
 				return { id: request.id, ok: true };
 			}
 			case "list":
@@ -450,6 +450,29 @@ export function serveLauncher(
 	};
 }
 
+/**
+ * Removes a launch's credential folder, each file overwritten with zeros first, so the tmpfs pages
+ * that held a credential don't keep it once they are freed.
+ */
+function forgetCredentials(into: string) {
+	let names: string[];
+	try {
+		names = readdirSync(into);
+	} catch {
+		return;
+	}
+	for (let name of names) {
+		let path = join(into, name);
+		try {
+			let found = lstatSync(path);
+			if (found.isFile()) writeFileSync(path, Buffer.alloc(found.size), { flag: "r+" });
+		} catch {
+			// Gone already, or not a file of ours: removed below all the same.
+		}
+	}
+	rmSync(into, { recursive: true, force: true });
+}
+
 /** Where the guest records the chain its disk belongs to. */
 const CHAIN_FILE = "/var/lib/chopin/chain";
 
@@ -490,6 +513,24 @@ function run(program: string, args: string[]) {
 			`${program} ${args.join(" ")} failed while setting the guest's identity.`,
 		);
 	}
+}
+
+/**
+ * What the identity step does with the SSH server, from what `systemctl show --property=LoadState
+ * --property=ActiveState ssh.service` printed: a server whose state is inactive or failed holds no
+ * keys and is left alone; any other state, running or on its way up or down, is restarted on the new
+ * keys, even when its unit file is gone; output that names no state is unknown.
+ */
+export function sshServer(shown: string): "leave" | "restart" | "unknown" {
+	let states = new Map(
+		shown.trim().split("\n").map(line => {
+			let at = line.indexOf("=");
+			return [line.slice(0, at), line.slice(at + 1)] as const;
+		}),
+	);
+	let active = states.get("ActiveState");
+	if (!states.get("LoadState") || !active) return "unknown";
+	return active === "inactive" || active === "failed" ? "leave" : "restart";
 }
 
 /**
@@ -537,24 +578,14 @@ function applyIdentity(chain: string, hostname: string, log: (line: string) => v
 			["show", "--property=LoadState", "--property=ActiveState", "ssh.service"],
 			{ encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 60_000 },
 		);
-		let states = new Map(
-			(shown.status === 0 ? shown.stdout : "").trim().split("\n").map(line => {
-				let at = line.indexOf("=");
-				return [line.slice(0, at), line.slice(at + 1)] as const;
-			}),
-		);
-		let load = states.get("LoadState");
-		let active = states.get("ActiveState");
-		if (!load || !active) {
+		let server = sshServer(shown.status === 0 ? shown.stdout : "");
+		if (server === "unknown") {
 			throw new Refused(
 				"failed",
 				"Couldn't tell whether the SSH server runs while setting the guest's identity.",
 			);
 		}
-		// Only a server that is absent, stopped or failed holds no keys; any other state, running or
-		// on its way up or down, is restarted, which must succeed.
-		let stopped = load === "not-found" || active === "inactive" || active === "failed";
-		if (!stopped) run("/usr/bin/systemctl", ["restart", "ssh.service"]);
+		if (server === "restart") run("/usr/bin/systemctl", ["restart", "ssh.service"]);
 	}
 	writeFileSync("/proc/sys/kernel/hostname", hostname);
 	replaceFile("/etc/hostname", `${hostname}\n`, 0o644);
