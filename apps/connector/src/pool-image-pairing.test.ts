@@ -170,7 +170,6 @@ async function poolImage(options: {
 				"--no-env-file",
 				CONNECTOR,
 				"connect",
-				"--pool",
 				"--attest",
 				"https://management.azure.com/",
 				"--capability",
