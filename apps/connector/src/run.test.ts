@@ -20,7 +20,7 @@ import { shellWord } from "./images";
 import { processesIn } from "./processes";
 import { localCheckouts } from "./testing/local-checkouts";
 import { RUN_AI } from "./testing/run-ai";
-import { runWork } from "./run";
+import { CONNECTOR_STOPPING, runWork } from "./run";
 import { AgentStore } from "./machine-store";
 import { startAiRelay } from "./ai-relay";
 import { connectors, git, lockWorkspace, startFailures } from "./workspace";
@@ -31,9 +31,10 @@ import { clockTime } from "@chopin/protocol/provider-wait";
 import { isFixedReason } from "@chopin/protocol/agent-failure";
 import { BOT, STARTER, testGitHubToken } from "./testing/github-grant";
 import { ended } from "./testing/ended";
-import { githubRefusal, NO_ROOM, STOPPED } from "./told-chopin";
+import { githubRefusal, MACHINE_STOPPED, NO_ROOM, STOPPED } from "./told-chopin";
 import { awaitingStart, NoRoom } from "./sandbox";
 import { NO_ROOM_RUN } from "@chopin/protocol/agent-failure";
+import { reasonOf } from "@chopin/protocol/reasons";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -194,6 +195,20 @@ test("a build its machine's pool had no room for in time tells Chopin so, in the
 		await release();
 		await rm(base, { recursive: true, force: true });
 	}
+});
+
+test("a build whose connector stops other than by a Ctrl-C at its terminal, as when its service restarts, tells Chopin the machine running it stopped", async () => {
+	let abort = new AbortController();
+	setTimeout(() => abort.abort(CONNECTOR_STOPPING), 300);
+	let { id, calls } = await run({}, ["--hang"], () => ({}), abort.signal);
+	let report = calls.findLast(([name]) => name === "report_implementation_build");
+	expect(report).toEqual(["report_implementation_build", {
+		id,
+		state: "failed",
+		error: MACHINE_STOPPED,
+	}]);
+	// Chopin reads it as its own reason for a pool machine it lost, never as a stop at the terminal.
+	expect(reasonOf(String(report![1].error))).toBe("machine-lost");
 });
 
 test("a build's agent has no time limit: it works on until it ends its turn or someone stops it", async () => {

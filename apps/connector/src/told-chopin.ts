@@ -7,6 +7,7 @@
 
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
 import { agentTimedOut, NO_ROOM_RUN } from "@chopin/protocol/agent-failure";
+import { RUN_REASONS } from "@chopin/protocol/reasons";
 
 declare const TOLD: unique symbol;
 
@@ -27,6 +28,13 @@ export const NO_ROOM = sentence(NO_ROOM_RUN);
 
 /** A person's Ctrl-C at the connector's terminal. */
 export const STOPPED = sentence("Stopped from the connector terminal.");
+/**
+ * The connector stopped while a build ran, other than by a person's Ctrl-C at its terminal, as when
+ * its service stops or restarts: the machine running it stopped, and its branch may have commits.
+ */
+export const MACHINE_STOPPED = sentence(RUN_REASONS["machine-lost"]());
+/** The same for an investigation. */
+export const MACHINE_STOPPED_INVESTIGATION = sentence(RUN_REASONS["machine-lost-investigation"]());
 /** An investigation whose agent finished its turn without submitting its result. */
 export const NO_RESULT = sentence(
 	"The local agent finished without submitting an investigation result.",
