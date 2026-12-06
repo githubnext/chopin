@@ -1489,6 +1489,39 @@ export function matchesAnchor(target: Document, anchor: Anchor, index: number): 
 }
 
 /**
+ * Where each block of a state is, by key, and which blocks each digest names: what carrying every
+ * anchor through an edit reads, read once per state. Only the current state's is kept.
+ */
+type BlockIndex = {
+	state: EditorState;
+	hashes: string[];
+	positions: Map<NodeKey, number>;
+	byDigest: Map<string, NodeKey[]>;
+};
+
+const blockIndexes = new WeakMap<Document, BlockIndex>();
+
+function blockIndex(target: Document): BlockIndex {
+	let state = target.editor.getEditorState();
+	let kept = blockIndexes.get(target);
+	if (kept?.state === state) return kept;
+	let hashes = digests(target);
+	let keys = state.read(() => addressable().map(node => node.getKey()));
+	let positions = new Map(keys.map((key, index) => [key, index]));
+	let byDigest = new Map<string, NodeKey[]>();
+	hashes.forEach((hash, index) => {
+		let key = keys[index];
+		if (!key) return;
+		let named = byDigest.get(hash);
+		if (named) named.push(key);
+		else byDigest.set(hash, [key]);
+	});
+	let index = { state, hashes, positions, byDigest };
+	blockIndexes.set(target, index);
+	return index;
+}
+
+/**
  * Bring anchors forward onto the document as it is now.
  *
  * Resolvable positions are re-expressed against the block they still name, so
@@ -1507,26 +1540,15 @@ export function rebase(
 	anchors: Anchor[],
 	options: { marking?: boolean } = {},
 ): Anchor[] {
-	let hashes = digests(target);
-	let keys: string[] = [];
-	target.editor.getEditorState().read(() => {
-		keys = addressable().map(node => node.getKey());
-	});
-
-	let byDigest = new Map<string, string[]>();
-	hashes.forEach((hash, index) => {
-		let key = keys[index];
-		if (!key) return;
-		byDigest.set(hash, [...byDigest.get(hash) ?? [], key]);
-	});
+	let { hashes, positions, byDigest } = blockIndex(target);
 
 	return anchors.map(anchor => {
 		if (anchor.orphaned) return { ...anchor, epoch: target.epoch };
 
 		let key = resolveAnchor(target, anchor);
 		if (key) {
-			let index = keys.indexOf(key);
-			let hash = hashes[index];
+			let index = positions.get(key);
+			let hash = index === undefined ? undefined : hashes[index];
 			if (hash) {
 				return {
 					...anchorForKey(target, key, hash),
