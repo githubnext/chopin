@@ -24,3 +24,14 @@ export class ChopinTurnError extends Error {
 		return chopinWords(this.message);
 	}
 }
+
+/**
+ * The owner binding a session was to open with failed its recheck as the open began: the owner or
+ * its credential changed meanwhile, which the caller may meet by opening again with a fresh binding.
+ */
+export class OwnerRecheckFailed extends Error {
+	constructor() {
+		super("Planner owner unavailable");
+		this.name = "OwnerRecheckFailed";
+	}
+}
