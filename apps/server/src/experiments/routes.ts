@@ -4804,10 +4804,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				);
 			}
 		}
-		let { machine, token } = await auth.machines.pairPool(label);
+		let { machine, token } = await auth.machines.pairPool(
+			label,
+			undefined,
+			undefined,
+			false,
+			capabilities,
+		);
 		poolPaired = true;
 		await auth.storage.pool.pairedWith(keyId, machine.id);
-		if (capabilities) await auth.storage.machines.reportCapabilities(machine.id, capabilities);
 		// A VM coming: the documents waiting for one of its OS may be starting now.
 		await runnersMoved();
 		return { token };
@@ -4889,6 +4894,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			vm.resourceId,
 			verified,
 			!!auth.config.snapshotImages,
+			capabilities,
 		).catch(
 			(error: unknown) => {
 				if (error instanceof PoolVmMappingMissing) throw error;
@@ -4905,9 +4911,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			},
 		);
 		console.info(`chopin: pool machine ${paired.machine.id} paired as ${vm.resourceId}`);
-		if (capabilities) {
-			await auth.storage.machines.reportCapabilities(paired.machine.id, capabilities);
-		}
 		await runnersMoved();
 		return { token: paired.token };
 	}

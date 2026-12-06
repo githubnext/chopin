@@ -1433,6 +1433,21 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		it("stores a machine with the capabilities it is created with, so its first read already has them", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { userId } = await userAndChannel(storage);
+				let input = { ...machine(userId), capabilities: ["os:linux", "size:8"] };
+				await storage.machines.create(input);
+				expect((await storage.machines.get(input.id))?.capabilities).toEqual([
+					"os:linux",
+					"size:8",
+				]);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("keeps the capabilities a machine reports, and what a document needs", async () => {
 			let storage = await openedStorage(factory);
 			try {

@@ -343,14 +343,16 @@ export class PostgresMachineStore implements MachineStore {
 				await transaction`
 				INSERT INTO machines (
 					id, kind, user_id, label, repositories, auto_run, token_hash,
-					credential_ciphertext, credential_revision, created_at, last_seen_at, resource_id, vm_id
+					credential_ciphertext, credential_revision, created_at, last_seen_at, resource_id, vm_id,
+					capabilities
 				) VALUES (
 					${input.id}, ${input.owner.kind}, ${machineUser(input) ?? null}, ${input.label}, ${
 					JSON.stringify(input.repositories)
 				}::text::jsonb,
 					${input.autoRun}, ${input.tokenHash}, ${input.credentials?.ciphertext ?? null},
 					${input.credentials?.revision ?? null}, ${input.createdAt}, ${input.lastSeenAt},
-					${input.resourceId ?? null}, ${input.vmId ?? null}::uuid
+					${input.resourceId ?? null}, ${input.vmId ?? null}::uuid,
+					${input.capabilities ? JSON.stringify(input.capabilities) : null}::text::jsonb
 				)
 			`;
 				if (input.resourceId !== undefined && challenge) {

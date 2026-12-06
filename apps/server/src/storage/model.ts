@@ -659,7 +659,6 @@ export type CreateMachine = Omit<
 	| "vmProblem"
 	| "resourceLimits"
 	| "resourceReport"
-	| "capabilities"
 	| "drainingAt"
 	| "tokenIssuedAt"
 	| "pendingToken"

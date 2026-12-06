@@ -124,12 +124,15 @@ export class Machines {
 	 * Pair a pool machine, which an operator's one-time key, or the Azure VM `resourceId`'s own
 	 * attestation, let pair: the server owns it, so it has no owner, no repositories of its own, no
 	 * automatic work and no GitHub authorization. Storage refuses a second live machine of one VM.
+	 * It is stored with the `capabilities` it paired with, so no read of the pool finds it without
+	 * the OS and size it said.
 	 */
 	async pairPool(
 		label: string,
 		resourceId?: string,
 		verified?: { vmId: string; challenge: PoolImageChallengeUse },
 		snapshotEnrollment = false,
+		capabilities?: string[],
 	): Promise<{ machine: StoredMachine; token: string }> {
 		let token = TOKEN_PREFIX + randomBytes(32).toString("base64url");
 		let now = this.#clock();
@@ -144,6 +147,7 @@ export class Machines {
 			lastSeenAt: now,
 			...(resourceId === undefined ? {} : { resourceId }),
 			...(verified ? { vmId: verified.vmId } : {}),
+			...(capabilities ? { capabilities: [...capabilities] } : {}),
 		};
 		await this.#storage.machines.create(machine, verified?.challenge, snapshotEnrollment);
 		return { machine, token };
