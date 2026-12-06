@@ -154,6 +154,8 @@ export type GuestBaseSteps = {
 	checkpoint(signal: AbortSignal, secrets: readonly string[]): Promise<BaseCheckpoint>;
 	/** Makes the build's private folder on the host, and removes it. */
 	scratch: { make(): Promise<void>; remove(): Promise<void> };
+	/** Says, in the connector's own words, that the guest machine wasn't confirmed down and its disk is kept. */
+	kept?(): void;
 	report: BaseBuildRuntime["report"];
 };
 
@@ -277,6 +279,7 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 						cleanup = undefined;
 					} catch (error) {
 						if (attempt >= CLEANUP_TRIES) {
+							steps.kept?.();
 							throw new VmRefused(
 								"cleanup-unconfirmed",
 								"The base build's guest machine isn't confirmed down, so its disk is kept.",
@@ -357,6 +360,10 @@ export async function runGuestBase(
 			},
 		},
 		report: (result, signal) => reportBase(url, machine, job.baseId, result, signal),
+		kept: () =>
+			output.error(
+				"This machine's guest machine for a repository base wasn't confirmed stopped, so its disk is kept. Check the pool image helper's service logs.",
+			),
 	});
 	let outcome = await runBaseBuild({
 		leaseId: job.leaseId,
