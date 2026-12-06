@@ -233,11 +233,16 @@ type Wake =
 		 */
 		rollback?: { head: number };
 		/**
+		 * The machines whose signatures what this wake restores rests on (its base's, its head's, and a
+		 * restored saved point's), as the write found them unrevoked: read again before anything goes out.
+		 */
+		signers: string[];
+		/**
 		 * For a runner that asked to resume memory: the image it resumes, consumed by this wake's own
 		 * write, or why it boots the saved disk.
 		 */
 		memory?:
-			| { resume: "memory"; image: SnapshotMemory; signer: string; key: StoredSnapshotKey }
+			| { resume: "memory"; image: SnapshotMemory; key: StoredSnapshotKey }
 			| { resume: "disk"; reason: DiskBootReason };
 	}
 	| { kind: "pending" | "revoked" | "changed" | "legacy" | "reset" };
@@ -294,6 +299,13 @@ export function prepareSnapshotWake(
 		digest: restore?.digest ?? state?.head?.digest ?? base.digest,
 		...(restore ? { turn: restore.turn } : state?.head ? { turn: state.head.turn } : {}),
 		helperKeyId: helperKeyId!,
+		signers: [
+			...new Set([
+				base.machineId,
+				state?.head?.signerMachineId,
+				state?.rollback?.record.signerMachineId,
+			]),
+		].filter(signer => signer !== undefined),
 		...(restore ? { rollback: { head: state!.head!.generation } } : {}),
 		...(decision?.resume === "disk" ? { memory: decision } : {}),
 	};
@@ -313,7 +325,7 @@ export function prepareSnapshotWake(
 						memory: !made
 							? { resume: "disk", reason: { code: "consumed" } }
 							: key
-							? { resume: "memory", image, signer: state!.head!.signerMachineId, key }
+							? { resume: "memory", image, key }
 							: { resume: "disk", reason: { code: "keys-unavailable" } },
 					}),
 				},

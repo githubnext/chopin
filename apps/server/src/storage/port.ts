@@ -1175,8 +1175,8 @@ export type PlannerCredentialStanding = {
 	/** Its machine is live and its token is the one asked about. */
 	machineHolds: boolean;
 	document?: { archivedAt?: Date; plannerResetAt?: Date };
-	/** With a `signer` asked about: that machine is there, and the saved files it signed are still trusted. */
-	signerStands?: boolean;
+	/** With `signers` asked about: each of those machines is there, and the saved files it signed are still trusted. */
+	signersStand?: boolean;
 };
 
 /**
@@ -1203,10 +1203,15 @@ export interface PlannerCredentialStore {
 	 * it rests on: whether its machine is live with the token `tokenHash`, and its document's archive
 	 * time and last Planner reset (`document` undefined once the document is gone). For handing out
 	 * something that can't be taken back on facts read together. It leaves out a credential as `find`
-	 * does once its requester was signed out everywhere since it was handed out. With `signer`, whether that
-	 * machine's signature on saved files still stands is read in the same step.
+	 * does once its requester was signed out everywhere since it was handed out. With `signers`, whether each of
+	 * those machines' signatures on saved files still stands is read in the same step.
 	 */
-	standing(digest: Uint8Array, tokenHash: Uint8Array, now: Date, signer?: string): Promise<
+	standing(
+		digest: Uint8Array,
+		tokenHash: Uint8Array,
+		now: Date,
+		signers?: readonly string[],
+	): Promise<
 		PlannerCredentialStanding | undefined
 	>;
 	/** One machine's credentials for one document that have not expired at `now`. */

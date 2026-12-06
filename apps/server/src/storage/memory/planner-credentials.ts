@@ -98,7 +98,7 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 		digest: Uint8Array,
 		tokenHash: Uint8Array,
 		now: Date,
-		signer?: string,
+		signers?: readonly string[],
 	): Promise<PlannerCredentialStanding | undefined> {
 		let found = this.#credentials.get(hex(digest));
 		if (!found || found.expiresAt <= now || !this.#stands(found)) return undefined;
@@ -107,7 +107,9 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 			credential: copy(found),
 			machineHolds: this.deps.machineHolds(found.machineId, tokenHash),
 			...(document ? { document } : {}),
-			...(signer === undefined ? {} : { signerStands: this.deps.signerStands(signer) }),
+			...(signers === undefined
+				? {}
+				: { signersStand: signers.every(id => this.deps.signerStands(id)) }),
 		};
 	}
 	async forDocument(machineId: string, channelId: string, now: Date) {

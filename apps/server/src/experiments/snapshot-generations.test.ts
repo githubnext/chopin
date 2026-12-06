@@ -153,6 +153,40 @@ test("reset starts a new chain on the same machine without accepting a turn from
 	).toBe("skipped");
 });
 
+test("a wake names every machine whose signature what it restores rests on, to be read again before it answers", () => {
+	let base = {
+		id: "base",
+		repositoryId: "repo",
+		digest: "3".repeat(64),
+		machineId: "builder",
+		contentId: "base-" + "a".repeat(32),
+		rawSha256: "1".repeat(64),
+		compactSha256: "2".repeat(64),
+	};
+	let saved = acknowledgeSnapshot(issued, "doc", {
+		turn: "first-turn",
+		generation: 1,
+		attestation,
+		snapshot: snapshotId,
+		manifestSha256,
+	}, now).state!;
+	let wake = (at: SnapshotState | undefined) =>
+		prepareSnapshotWake({ ...view, state: at }, "doc", base).result;
+	// From the base alone, from a head, and restoring an earlier saved point another machine signed.
+	expect(wake(undefined)).toMatchObject({ kind: "ready", signers: ["builder"] });
+	expect(wake(saved)).toMatchObject({ kind: "ready", signers: ["builder", "current"] });
+	expect(
+		wake({
+			...saved,
+			rollback: { record: { ...saved.head!, generation: 1, signerMachineId: "earlier" } },
+		}),
+	).toMatchObject({
+		kind: "ready",
+		rollback: { head: 1 },
+		signers: ["builder", "current", "earlier"],
+	});
+});
+
 test("an unreachable store defers the decision, but a settled loss cannot adopt late writes", () => {
 	let pending = { ...state, loss: { at: now } };
 	let lost = { ...view, state: pending };

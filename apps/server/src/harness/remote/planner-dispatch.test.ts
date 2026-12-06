@@ -3433,7 +3433,7 @@ describe("the pool", () => {
 		).toBe("consumed before");
 	});
 
-	it("resumes nothing whose signing machine an operator revoked while its key was opened, and keeps the image consumed", async () => {
+	it("hands out nothing whose signing machine an operator revoked while the image's key was opened, and keeps the image consumed", async () => {
 		let store = fakeSnapshotStore();
 		let local = localWrapper(new Uint8Array(32).fill(7));
 		let opening: (() => Promise<void>) | undefined;
@@ -3461,12 +3461,17 @@ describe("the pool", () => {
 				200,
 			);
 		};
-		let answer = await (await send("/api/connector/snapshot-store", {
+		let refused = await send("/api/connector/snapshot-store", {
 			bearer: second.token,
 			headers: CONNECTOR,
 			body: { planner: await second.credential(), runner: MEMORY_RUNNER },
-		})).json();
-		expect(answer.memory).toMatchObject({ resume: "disk", reason: { code: "quarantined" } });
+		});
+		// Nothing of the saved files the revoked machine signed is handed out, as a revocation before the wake
+		// refuses them.
+		expect(refused.status).toBe(409);
+		let said = await refused.text();
+		expect(JSON.parse(said).error).toBe("snapshot-signer-revoked");
+		expect(said).not.toContain("memory");
 		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
 		expect(
 			await storage.machines.editSnapshots(lease, channel.id, undefined, () => ({
@@ -3547,7 +3552,37 @@ describe("the pool", () => {
 		});
 	}
 
-	it("resumes nothing whose signing machine was revoked as the recipient's standing was read the last time", async () => {
+	it("hands out no saved files whose signing machine was revoked while a disk-only wake's key was opened", async () => {
+		let store = fakeSnapshotStore();
+		let local = localWrapper(new Uint8Array(32).fill(7));
+		let opening: (() => Promise<unknown>) | undefined;
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: {
+				...local,
+				unwrap: async (wrapped, wrapperId, context) => {
+					if (context.includes("\0disk\0")) await opening?.();
+					return local.unwrap(wrapped, wrapperId, context);
+				},
+			},
+		});
+		let { first, second, send } = world;
+		let { grant } = await savePoolImage(world, store.objects);
+		await second.poll([]);
+		opening = async () => {
+			opening = undefined;
+			expect(
+				(await send(`/api/pool/machines/${first.id}/revoke`, { login: "member", body: {} })).status,
+			).toBe(200);
+		};
+		let refused = await grant(second);
+		expect(opening).toBeUndefined();
+		expect(refused.status).toBe(409);
+		expect((await refused.json()).error).toBe("snapshot-signer-revoked");
+	});
+
+	it("hands out nothing whose signing machine was revoked as the recipient's standing was read the last time", async () => {
 		let store = fakeSnapshotStore();
 		let world = await pooled(undefined, {
 			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
@@ -3571,16 +3606,21 @@ describe("the pool", () => {
 			}
 			return standing(...args);
 		};
-		let answer = await (await send("/api/connector/snapshot-store", {
+		let refused = await send("/api/connector/snapshot-store", {
 			bearer: second.token,
 			headers: CONNECTOR,
 			body: { planner: await second.credential(), runner: MEMORY_RUNNER },
-		})).json();
+		});
 		expect(reads).toBe(2);
-		expect(answer.memory).toMatchObject({ resume: "disk", reason: { code: "quarantined" } });
+		// Nothing of the saved files the revoked machine signed is handed out, as a revocation before the wake
+		// refuses them.
+		expect(refused.status).toBe(409);
+		let said = await refused.text();
+		expect(JSON.parse(said).error).toBe("snapshot-signer-revoked");
+		expect(said).not.toContain("memory");
 	});
 
-	it("resumes nothing whose signing machine was revoked while the waking runner's write key was issued", async () => {
+	it("hands out nothing whose signing machine was revoked while the waking runner's write key was issued", async () => {
 		let store = fakeSnapshotStore();
 		let local = localWrapper(new Uint8Array(32).fill(7));
 		let wrapping: (() => Promise<void>) | undefined;
@@ -3608,12 +3648,17 @@ describe("the pool", () => {
 				200,
 			);
 		};
-		let answer = await (await send("/api/connector/snapshot-store", {
+		let refused = await send("/api/connector/snapshot-store", {
 			bearer: second.token,
 			headers: CONNECTOR,
 			body: { planner: await second.credential(), runner: MEMORY_RUNNER },
-		})).json();
-		expect(answer.memory).toMatchObject({ resume: "disk", reason: { code: "quarantined" } });
+		});
+		// Nothing of the saved files the revoked machine signed is handed out, as a revocation before the wake
+		// refuses them.
+		expect(refused.status).toBe(409);
+		let said = await refused.text();
+		expect(JSON.parse(said).error).toBe("snapshot-signer-revoked");
+		expect(said).not.toContain("memory");
 	});
 
 	it("boots the disk for a rollback, whose saved point starts from its files, and consumes nothing", async () => {
