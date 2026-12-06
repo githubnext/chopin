@@ -2,10 +2,10 @@
  * Storage calls that answer within a deadline. A PostgreSQL that accepts connections but never
  * answers, as in a network partition or a failover, otherwise leaves a call waiting on its
  * connection indefinitely. Past the deadline, the call fails as unavailable, as if PostgreSQL had
- * refused the connection, so the request answers 503 with Retry-After. The call itself goes on: it
- * holds its pooled connection until PostgreSQL answers or the connection closes, and a write may
- * still land after the request has answered. At most the pool's size of such calls wait at once;
- * past that, a new call waits for a connection, and its deadline covers that wait too.
+ * refused the connection, so the request answers 503 with Retry-After. The call itself goes on,
+ * waiting for a pooled connection or running on one, until PostgreSQL answers or the connection
+ * closes, and a write may still land after the request has answered. How many can is bounded by
+ * `answeringWithin`'s own count of calls under way, not by the pool.
  */
 
 import { StorageError } from "./errors";
@@ -95,8 +95,9 @@ export function answeringWithin(
 
 /** A store `answeringWithin` made: each of its methods answers a promise, its sub-stores' too. */
 export type Answering<T> = {
-	[K in keyof T]: T[K] extends (...args: never[]) => PromiseLike<unknown> ? T[K]
-		: T[K] extends (...args: infer A) => infer R ? (...args: A) => Promise<R>
+	[K in keyof T]: NonNullable<T[K]> extends (...args: never[]) => PromiseLike<unknown> ? T[K]
+		: NonNullable<T[K]> extends (...args: infer A) => infer R
+			? ((...args: A) => Promise<R>) | Extract<T[K], undefined>
 		: T[K] extends object ? Answering<T[K]>
 		: T[K];
 };
