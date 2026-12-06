@@ -1930,9 +1930,18 @@ describe("a thread's messages waiting in line", () => {
 	}
 
 	/** Opens what was saved, as the next process does, and lets it run. */
-	async function reopen(w: Awaited<ReturnType<typeof buildWorld>>, rootId: string) {
+	/**
+	 * Opens what was saved, as the next process does, and lets it run. `greeted` is the sequence a
+	 * client shown Chat's history before the threads loaded holds, which may be ahead of a thread's.
+	 */
+	async function reopen(
+		w: Awaited<ReturnType<typeof buildWorld>>,
+		rootId: string,
+		greeted?: number,
+	) {
 		let rows = await w.storage.chatQueue.list(w.channel.id);
 		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+		if (greeted !== undefined) fresh.lastSeq = greeted;
 		w.setMidAnswer(undefined);
 		await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: fresh }));
 		return { fresh, thread: fresh.childChats!.get(rootId)! };
@@ -1978,17 +1987,17 @@ describe("a thread's messages waiting in line", () => {
 			await running.beforeWrite!();
 			await Plan.persist(w.plan);
 			let told = w.broadcasts.length;
-			let { fresh, thread } = await reopen(w, rootId);
+			// The client was shown Chat's history with a sequence a minute past the thread's.
+			let greeted = Date.now() + 60_000;
+			let { fresh, thread } = await reopen(w, rootId, greeted);
 			await Bun.sleep(20);
 			expect(w.prompts).toHaveLength(1);
 			let notice = thread.entries.at(-1)!;
-			// Whoever was already shown Chat's history is told the notice too.
-			expect(w.broadcasts.slice(told)).toContainEqual(
-				expect.objectContaining({
-					kind: "chat:message",
-					entry: expect.objectContaining({ id: notice.id }),
-				}),
-			);
+			// Whoever was already shown Chat's history is told the notice too, as newer than what it holds.
+			let sent = w.broadcasts.slice(told).find(frame =>
+				frame.kind === "chat:message" && (frame as Wire.Message).entry.id === notice.id
+			) as Wire.Message | undefined;
+			expect(sent?.entry.seq).toBeGreaterThan(greeted);
 			expect(notice.text).toBe(Chat.RESTART_INTERRUPTED);
 			expect(notice.turnFailure?.request).toBe(askedId);
 			// Chat says it once, as the thread does: its own restore doesn't say it again.
@@ -2078,6 +2087,53 @@ describe("a thread's messages waiting in line", () => {
 			await Chat.close(fresh);
 		});
 	}
+
+	test("a thread's reply a restart cut off after it saved that a change is about to run is not run again: the thread offers Retry", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let hold = Promise.withResolvers<void>();
+		w.setEmitExtra(() => hold.promise);
+		let askedId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: askedId,
+			to: "planner",
+			thread: rootId,
+			text: "@chopin switch the store",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() => thread.busy && w.prompts.length === 1);
+		// A change is about to run, its line not shown yet: the thread saves that its turn may have
+		// changed something. Then the process restarts.
+		await thread.beforeWrite!();
+		Chat.holdStarts();
+		Chat.interrupt(thread, Chat.RESTART_INTERRUPTED);
+		hold.resolve();
+		await settle(() => !thread.busy);
+		await Plan.persist(w.plan);
+		let rows = await w.storage.chatQueue.list(w.channel.id);
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+		Chat.holdStarts(false);
+		w.setEmitExtra(undefined);
+		await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: fresh }));
+		let reopened = fresh.childChats!.get(rootId)!;
+		await Bun.sleep(20);
+		expect(w.prompts).toHaveLength(1);
+		expect(reopened.queue).toEqual([]);
+		expect(reopened.entries.at(-1)?.turnFailure?.request).toBe(askedId);
+		await Chat.close(fresh);
+	});
 
 	test("a thread's row that no longer has a waiting message goes when its thread is loaded, though nothing waits there", async () => {
 		let w = await buildWorld({}, { steers: () => false });
