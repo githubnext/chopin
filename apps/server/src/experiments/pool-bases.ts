@@ -36,8 +36,8 @@ export const BASE_ACTIVE_MS = 7 * 24 * 60 * 60_000;
  * between are built together by the next, so no repository's pushes take the pool's spare machines.
  */
 export const BASE_PUSH_EVERY_MS = 15 * 60_000;
-/** How many of a repository's push heads are remembered, so a push delivered again builds nothing. */
-const PUSH_HEADS_KEPT = 64;
+/** How many of a key's pushes are remembered, so a push delivered again builds nothing. */
+const PUSHES_KEPT = 64;
 
 /** A helper's digest of an image: the lowercase hex of a SHA-256. */
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -229,8 +229,8 @@ export class BaseBuilds {
 	#failed = new Map<string, number>();
 	/** Keys whose build running now started before a change asked for another (`rebuild`). */
 	#again = new Set<string>();
-	/** Each repository's push heads already acted on, newest last (`rebuild`). */
-	#heads = new Map<string, string[]>();
+	/** Each key's pushes already acted on, newest last (`rebuild`). */
+	#pushed = new Map<string, string[]>();
 	/** When a builder last took a build, by key: a build a push asks for starts 15 minutes after. */
 	#started = new Map<string, number>();
 
@@ -295,12 +295,12 @@ export class BaseBuilds {
 	 * builder reads the default branch's head as it takes it; a build running now is followed by one
 	 * more. The current base serves meanwhile.
 	 */
-	rebuild(key: BaseKey, repository: RepositoryName, head: string): boolean {
+	rebuild(key: BaseKey, repository: RepositoryName, push: string): boolean {
 		let text = keyText(key);
 		// The same push delivered again, or replayed, builds nothing more.
-		let heads = this.#heads.get(text) ?? [];
-		if (heads.includes(head)) return false;
-		this.#heads.set(text, [...heads, head].slice(-PUSH_HEADS_KEPT));
+		let pushed = this.#pushed.get(text) ?? [];
+		if (pushed.includes(push)) return false;
+		this.#pushed.set(text, [...pushed, push].slice(-PUSHES_KEPT));
 		this.#failed.delete(text);
 		let waiting = this.#waits.get(text);
 		if (waiting) {

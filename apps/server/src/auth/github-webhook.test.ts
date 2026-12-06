@@ -917,7 +917,7 @@ describe("a push to the GitHub App's webhook", () => {
 		expect(asked).toEqual([SCORE]);
 	});
 
-	it("passes the push's head commit on, and ignores a delivery without one", async () => {
+	it("passes the push on by the commits before and after it, and ignores a delivery without them", async () => {
 		let heads: string[] = [];
 		let storage = new MemoryStorage();
 		let router = new Router();
@@ -947,7 +947,8 @@ describe("a push to the GitHub App's webhook", () => {
 		};
 		expect(await deliver(push())).toBe(202);
 		expect(await deliver(push({ after: "not-a-commit" }))).toBe(202);
-		expect(heads).toEqual(["b".repeat(40)]);
+		expect(await deliver(push({ before: undefined }))).toBe(202);
+		expect(heads).toEqual([`${"a".repeat(40)}..${"b".repeat(40)}`]);
 	});
 
 	it("answers within GitHub's wait, asking again to come back, when storage is slow or unavailable", async () => {
