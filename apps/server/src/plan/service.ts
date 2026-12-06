@@ -1056,9 +1056,10 @@ export function checkpointDelay(journal: number, age: number): number {
 	return Math.max(0, Math.min(CHECKPOINT_IDLE_MS, CHECKPOINT_MAX_AGE_MS - age));
 }
 
-function scheduleCheckpoint(plan: Plan): void {
+/** `changed`: the commit added to the journal; one that didn't never puts off a checkpoint. */
+function scheduleCheckpoint(plan: Plan, changed = true): void {
 	let durable = plan.persistence;
-	if (durable.closing) return;
+	if (durable.closing || !changed && durable.checkpointTimer) return;
 	let now = performance.now();
 	durable.uncheckpointedSince ??= now;
 	if (durable.checkpointTimer) clearTimeout(durable.checkpointTimer);
@@ -1083,7 +1084,7 @@ async function commitHosted(
 		!update && captured.sidecarText === durable.lastSidecar
 		&& (captured.title === undefined || captured.title === durable.committedTitle)
 	) {
-		scheduleCheckpoint(plan);
+		scheduleCheckpoint(plan, false);
 		return;
 	}
 	try {
@@ -1985,6 +1986,8 @@ export async function open(
 			throw error;
 		}
 	}
+	// A journal an earlier process left is checkpointed as one this process wrote would be.
+	if (plan.persistence.sequence > plan.persistence.journalFrom) scheduleCheckpoint(plan);
 	rememberImplementationLock(plan);
 	backend.rejoinPlannerQuestions?.(plan, server);
 	return plan;

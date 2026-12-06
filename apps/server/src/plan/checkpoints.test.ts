@@ -70,7 +70,7 @@ async function typed() {
 		await Service.drain(plan);
 	};
 	let stored = async () => (await storage.collaboration.load(channel.id, now))!;
-	return { plan, peer, type, stored };
+	return { plan, peer, type, stored, reopen: () => Service.open(channel.id, backend, server) };
 }
 
 async function until(done: () => Promise<boolean>, ms = 10_000): Promise<void> {
@@ -127,6 +127,42 @@ describe("checkpoints of a document being edited", () => {
 		} finally {
 			peer.doc.destroy();
 			await Service.close(plan);
+		}
+	});
+
+	it("doesn't put a checkpoint off for commits that change nothing", async () => {
+		let { plan, peer, type, stored } = await typed();
+		try {
+			await type("one");
+			// Saving state that hasn't changed, more often than edits would have to pause.
+			for (let index = 0; index < 8; index++) {
+				await Service.persist(plan);
+				await Bun.sleep(400);
+			}
+			expect((await stored()).updates).toEqual([]);
+		} finally {
+			peer.doc.destroy();
+			await Service.close(plan);
+		}
+	});
+
+	it("checkpoints a journal that a process left behind once the document opens again", async () => {
+		let { plan, peer, type, stored, reopen } = await typed();
+		await type("one");
+		await type("two");
+		// The process stops before its checkpoint.
+		plan.persistence.closing = true;
+		clearTimeout(plan.persistence.checkpointTimer);
+		peer.doc.destroy();
+		expect((await stored()).updates).toHaveLength(2);
+
+		let reopened = await reopen();
+		try {
+			await until(async () => (await stored()).updates.length === 0);
+			expect((await stored()).snapshot!.source).toBe(Service.source(reopened));
+			expect(Service.source(reopened)).toContain("two");
+		} finally {
+			await Service.close(reopened);
 		}
 	});
 });
