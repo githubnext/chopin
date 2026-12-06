@@ -826,21 +826,23 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 				crypto.randomUUID(),
 				60_000,
 			);
+			let commit = Promise.withResolvers<void>();
+			let revocation: Promise<void> | undefined;
+			let put: ReturnType<typeof vmMapping> | undefined;
 			try {
 				let keys = await snapshotPairing();
 				let context = await setup({ storage, lease }, keys.config);
 				let controller = await scaler(context);
 				let resourceId = keys.resource(`revoked-${crypto.randomUUID().slice(0, 8)}`);
 				let revoking = Promise.withResolvers<void>();
-				let commit = Promise.withResolvers<void>();
 				// A revocation holds the token's row, uncommitted, while the mapping request arrives.
-				let revocation = sql.begin(async transaction => {
+				revocation = sql.begin(async transaction => {
 					await transaction`UPDATE pool_scaler_tokens SET revoked_at = now() WHERE id = ${controller.id}`;
 					revoking.resolve();
 					await commit.promise;
 				});
 				await revoking.promise;
-				let put = vmMapping(context, controller.token, resourceId, crypto.randomUUID());
+				put = vmMapping(context, controller.token, resourceId, crypto.randomUUID());
 				// The mapping write has read the token and waits on the revocation's row lock.
 				let blocked = async () => {
 					let [row] = await sql<{ waiting: number }[]>`
@@ -859,6 +861,8 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 				let [mapping] = await sql`SELECT 1 FROM pool_vm_mappings WHERE resource_id = ${resourceId}`;
 				expect(mapping).toBeUndefined();
 			} finally {
+				commit.resolve();
+				await Promise.allSettled([revocation, put]);
 				if (lease) await storage.leases.release(lease);
 			}
 		} finally {
