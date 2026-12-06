@@ -185,6 +185,11 @@ const createdDocument = z.object({
 	})
 		.optional(),
 	os: z.enum(["linux", "windows"]).optional(),
+	/** Another document's saved point the new document's Planner starts from, its files only. */
+	fork: z.object({
+		document: z.string().min(1).max(256),
+		generation: z.number().int().min(1),
+	}).strict().optional(),
 }).strict();
 
 function titleOf(
@@ -300,6 +305,23 @@ export function registerChannelRoutes(
 		onChannelRenamed?: (channel: ChannelRecord) => void;
 		/** A person created a document. */
 		onChannelCreated?: (channel: ChannelRecord) => void;
+		/**
+		 * Starting a new document's Planner from another document's saved point: `refusal` answers
+		 * before the document is made where it can't, and `start` keeps it on the new document, or
+		 * answers why not. None where this Chopin keeps no saved points.
+		 */
+		fork?: {
+			refusal: (
+				source: string,
+				generation: number,
+				repositoryId: string,
+			) => Promise<Response | undefined>;
+			start: (
+				document: string,
+				source: string,
+				generation: number,
+			) => Promise<Response | undefined>;
+		};
 		renameChannel?: (id: string, title: string) => Promise<RenameResult>;
 		/** Turns a document's Full width on or off; announced through `onChannelRenamed`. */
 		setFullWidth?: (id: string, fullWidth: boolean) => Promise<RenameResult>;
@@ -420,8 +442,26 @@ export function registerChannelRoutes(
 					);
 				}
 				// The OS its Planner runs on, the pool's default unless asked for: it may change until its
-				// Planner starts.
-				let { os } = asked.data;
+				// Planner starts. A fork's is its source's, Linux.
+				let { os, fork } = asked.data;
+				if (fork) {
+					if (!options.fork) {
+						return json({
+							error: "snapshot-images-off",
+							message:
+								"Snapshot images are off on this Chopin, so its Planners keep no saved points. Ask its operator to set SNAPSHOT_IMAGES=on as well as SNAPSHOT_STORE_URL.",
+						}, 404);
+					}
+					if (os === "windows") {
+						return json({
+							error: "fork-unavailable",
+							message: "A document started from a saved point runs on Linux, as its source does.",
+						}, 409);
+					}
+					let refused = await options.fork.refusal(fork.document, fork.generation, repo.id);
+					if (refused) return refused;
+					os = "linux";
+				}
 				let title = asked.data.title === undefined
 					? undefined
 					: normalizeDocumentTitle(asked.data.title);
@@ -451,6 +491,18 @@ export function registerChannelRoutes(
 					}
 				}
 				if (!channel) throw new StorageError("conflict", "could not reserve a generated title");
+				if (fork) {
+					// The source changed since it was checked: the new document goes again, as it was never
+					// shown.
+					let refused = await options.fork!.start(channel.id, fork.document, fork.generation);
+					if (refused) {
+						await options.onChannelDeleted(channel.id, {
+							id: session.user.id,
+							login: session.user.login,
+						});
+						return refused;
+					}
+				}
 				options.onChannelCreated?.(channel);
 				return json(
 					{

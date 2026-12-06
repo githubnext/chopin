@@ -67,6 +67,7 @@ import type {
 	EnqueueBackgroundJob,
 	FailBackgroundJob,
 	FixChannelOsInput,
+	ForkStarted,
 	GitStagingRef,
 	JsonValue,
 	Lease,
@@ -637,6 +638,20 @@ export interface MachineStore {
 		key: StoredSnapshotKey,
 		next: { wrapperId: string; wrapped: Uint8Array },
 	): Promise<boolean>;
+	/**
+	 * Start `document`'s Planner from saved point `generation` of `source`'s current chain, written
+	 * under `lease` with both documents' rows held: `forked` once the fork is kept on `document`'s
+	 * chain, pinned to that saved point's base; `unknown` where `source`, in `document`'s repository,
+	 * recorded no such saved point; `started` where `document`'s Planner keeps saved files already;
+	 * `busy` while either's saved files are being collected. None where `document` doesn't exist or
+	 * is archived.
+	 */
+	startFork(
+		lease: Lease,
+		document: string,
+		source: string,
+		generation: number,
+	): Promise<ForkStarted | undefined>;
 }
 
 /** What operators keep for the pool: pairing keys, status tokens and per-person caps. */

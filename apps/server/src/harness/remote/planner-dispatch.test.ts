@@ -20,6 +20,7 @@ import {
 	CONNECTOR_VERSION_HEADER,
 	POOL_CHOICE,
 	resourcesHeaders,
+	SNAPSHOT_FORK_CAPABILITY,
 } from "@chopin/protocol/connector";
 
 import { Machines } from "../../auth/machines";
@@ -2636,11 +2637,11 @@ describe("the pool", () => {
 		end: "lost" | "goodbye" = "lost",
 	) {
 		let { first, visit, send, channel, server, storage } = world;
-		let grant = async (machine: typeof first) =>
+		let grant = async (machine: typeof first, document = channel.id) =>
 			send("/api/connector/snapshot-store", {
 				bearer: machine.token,
 				headers: CONNECTOR,
-				body: { planner: await machine.credential() },
+				body: { planner: await machine.credential(document) },
 			});
 		await visit();
 		await first.poll([]);
@@ -2850,6 +2851,217 @@ describe("the pool", () => {
 			).fields,
 		)
 			.toMatchObject({ generation: 1, digest, helperKeyId: second.helper!.keyId });
+	});
+
+	/**
+	 * A document whose Planner saved point 1 on a pool machine, and a new document of its repository,
+	 * whose Planner no machine has started.
+	 */
+	async function forkable(more: Parameters<typeof pooled>[1] = {}) {
+		let signing = snapshotTestKey();
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing, openssl: "openssl" },
+			snapshotStore: store,
+			...more,
+		});
+		let saved = await savePoolImage(world, store.objects);
+		let fork = crypto.randomUUID();
+		await world.storage.channels.create({
+			id: fork,
+			repositoryId: world.channel.repositoryId,
+			repositoryOwner: world.channel.repositoryOwner,
+			repositoryName: world.channel.repositoryName,
+			title: "Started from a saved point",
+			createdBy: world.channel.createdBy,
+			now: new Date(),
+		});
+		/** A pool machine whose snapshot engine forks, as its connector says. */
+		let forker = (label: string) =>
+			world.machine(label, {
+				headers: {
+					[CONNECTOR_CAPABILITIES_HEADER]:
+						`os:linux,arch:x64,size:8,image:test-image,${SNAPSHOT_FORK_CAPABILITY}`,
+				},
+			});
+		return { ...world, ...saved, signing, fork, forker };
+	}
+
+	it("starts a new document's Planner from another's saved point, its disk only, read through a credential that can't write", async () => {
+		let world = await forkable();
+		let { runtime, channel, fork, grant, digest, base, signing, visit, second } = world;
+		// No pool machine says its engine forks: a fork that couldn't start is never taken.
+		let refused = await runtime.forkRefusal(channel.id, 1, channel.repositoryId);
+		expect([refused?.status, (await refused?.json())?.error]).toEqual([409, "fork-unavailable"]);
+		let forker = await world.forker("forker");
+		expect(await runtime.forkRefusal(channel.id, 1, channel.repositoryId)).toBeUndefined();
+		let unknown = await runtime.forkRefusal(channel.id, 7, channel.repositoryId);
+		expect([unknown?.status, (await unknown?.json())?.error]).toEqual([
+			404,
+			"saved-point-not-found",
+		]);
+		let elsewhere = await runtime.forkRefusal(channel.id, 1, "another-repository");
+		expect([elsewhere?.status, (await elsewhere?.json())?.error]).toEqual([
+			404,
+			"fork-source-not-found",
+		]);
+		expect(await runtime.startFork(fork, channel.id, 1)).toBeUndefined();
+		// The fork's first wake names saved point 1's disk at the new chain's generation 0.
+		await visit(fork);
+		// The source's own Planner, asked for again, goes to the other machine.
+		expect((await second.poll([])).planners).toEqual([expect.objectContaining({ id: channel.id })]);
+		expect((await forker.poll([])).planners).toEqual([expect.objectContaining({ id: fork })]);
+		let answer = await grant(forker, fork);
+		expect(answer.status).toBe(200);
+		let woken = await answer.json();
+		expect(woken.chain).toBe("planner-0");
+		expect(woken.turn).toBeUndefined();
+		expect(woken.rollback).toBeUndefined();
+		expect(woken.base.id).toBe(base.id);
+		expect(
+			verifySigned(woken.record, trustedKeys([signing.publicKey]), "record", Date.now()).fields,
+		).toEqual({ document: fork, generation: 0, digest, helperKeyId: expect.any(String) });
+		expect(woken.fork).toMatchObject({ chain: "planner-0", generation: 1 });
+		expect(woken.fork.url).toBe(
+			`https://chopinsnap.blob.core.windows.net/snapshots/${channel.repositoryId}/${channel.id}`,
+		);
+		// The source's files are read, never written, whatever the machine does with the credential.
+		expect(new URLSearchParams(woken.fork.credential.sas).get("sp")).toBe("r");
+		expect(new URLSearchParams(woken.credential.sas).get("sp")).toBe("rcw");
+		// A fork's first wake never carries a memory record or memory key: memory never crosses documents.
+		expect(JSON.stringify(woken)).not.toMatch(/memory/i);
+	});
+
+	it("takes no fork while the only pool machine that can fork is spent", async () => {
+		let world = await forkable();
+		let { runtime, channel, storage } = world;
+		let forker = await world.forker("forker");
+		expect(await runtime.forkRefusal(channel.id, 1, channel.repositoryId)).toBeUndefined();
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		expect(await storage.machines.spend(lease, forker.id, new Date())).toBe(true);
+		let refused = await runtime.forkRefusal(channel.id, 1, channel.repositoryId);
+		expect([refused?.status, (await refused?.json())?.error]).toEqual([409, "fork-unavailable"]);
+	});
+
+	it("keeps a fork's Planner waiting, and says why, while snapshot images are off", async () => {
+		let { runtime, storage, channel, first, notices } = await pooled();
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		// The source saved point 1 while images were on.
+		await storage.machines.editSnapshots(lease, channel.id, undefined, () => ({
+			result: undefined,
+			state: {
+				chain: "planner-0",
+				machineId: first.id,
+				baseId: crypto.randomUUID(),
+				head: {
+					generation: 1,
+					baseId: crypto.randomUUID(),
+					digest: "d".repeat(64),
+					turn: "turn-1",
+					signerKeyId: "key",
+					signerMachineId: first.id,
+					recordedAt: Date.now(),
+					attestationFingerprint: "f".repeat(64),
+					snapshotId: `snap-${"1".repeat(32)}`,
+					manifestSha256: "1".repeat(64),
+				},
+			},
+		}));
+		let fork = crypto.randomUUID();
+		await storage.channels.create({
+			id: fork,
+			repositoryId: channel.repositoryId,
+			repositoryOwner: channel.repositoryOwner,
+			repositoryName: channel.repositoryName,
+			title: "Started from a saved point",
+			createdBy: channel.createdBy,
+			now: new Date(),
+		});
+		expect(await storage.machines.startFork(lease, fork, channel.id, 1)).toBe("forked");
+		let said =
+			"This document starts from another document's saved point, which needs snapshot images, and they are off on this server. Its Planner starts once they are back on; to start it from the repository's base instead, reset the Planner.";
+		expect(await runtime.runnerSnapshotStart(fork, first.id)).toBe(said);
+		expect(notices).toContainEqual([fork, said]);
+	});
+
+	it("refuses a fork's first wake once an operator revokes the machine that signed the saved point it starts from", async () => {
+		let world = await forkable();
+		let { runtime, channel, fork, grant, visit, second, send, first } = world;
+		let forker = await world.forker("forker");
+		expect(await runtime.startFork(fork, channel.id, 1)).toBeUndefined();
+		expect(
+			(await send(`/api/pool/machines/${first.id}/revoke`, { login: "member", body: {} })).status,
+		).toBe(200);
+		await visit(fork);
+		expect((await second.poll([])).planners).toEqual([expect.objectContaining({ id: channel.id })]);
+		expect((await forker.poll([])).planners).toEqual([expect.objectContaining({ id: fork })]);
+		let answer = await grant(forker, fork);
+		let body = await answer.json();
+		expect([answer.status, body.error]).toEqual([409, "snapshot-signer-revoked"]);
+		expect(body.fork).toBeUndefined();
+		expect(body.record).toBeUndefined();
+	});
+
+	it("gives a fork's first wake only to a machine whose engine forks, and refuses forks of encrypted saved files", async () => {
+		let world = await forkable();
+		let { runtime, channel, fork, grant, visit, second } = world;
+		let forker = await world.forker("forker");
+		expect(await runtime.startFork(fork, channel.id, 1)).toBeUndefined();
+		await visit(fork);
+		expect((await forker.poll([])).planners).toEqual([expect.objectContaining({ id: channel.id })]);
+		expect((await second.poll([])).planners).toEqual([expect.objectContaining({ id: fork })]);
+		let answer = await grant(second, fork);
+		expect([answer.status, (await answer.json()).error]).toEqual([
+			409,
+			"snapshot-fork-unsupported",
+		]);
+		// The pool went back to an image whose engine can't fork: the Planner is told, never left waiting.
+		let rolledBack = await forkable();
+		expect(await rolledBack.runtime.startFork(rolledBack.fork, rolledBack.channel.id, 1))
+			.toBeUndefined();
+		let plain = await rolledBack.machine("plain", {
+			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8,image:test-image" },
+		});
+		await rolledBack.visit(rolledBack.fork);
+		expect((await rolledBack.second.poll([])).planners).toEqual([
+			expect.objectContaining({ id: rolledBack.channel.id }),
+		]);
+		expect((await plain.poll([])).planners).toEqual([
+			expect.objectContaining({ id: rolledBack.fork }),
+		]);
+		let stuck = await rolledBack.grant(plain, rolledBack.fork);
+		let said =
+			"No pool machine can start this Planner from the saved point it was made from now. Ask your Chopin operator to update the pool machines' image, or reset the Planner to start again from the repository's base.";
+		expect([stuck.status, await stuck.json()]).toEqual([409, {
+			error: "snapshot-fork-unavailable",
+			message: said,
+		}]);
+		expect(rolledBack.notices).toContainEqual([rolledBack.fork, said]);
+		// Files sealed while encryption was on, which is off now, can't be read for a fork either.
+		await world.storage.machines.editSnapshots(
+			(await world.storage.leases.acquire("writer", "test", 60_000))!,
+			channel.id,
+			undefined,
+			view => ({ result: undefined, state: { ...view.state!, sealed: true as const } }),
+		);
+		let sealedSource = await runtime.forkRefusal(channel.id, 1, channel.repositoryId);
+		expect([sealedSource?.status, (await sealedSource?.json())?.message]).toEqual([
+			409,
+			"Chopin can't start a document from that saved point: its files were saved with snapshot encryption on, which is off now.",
+		]);
+		let encrypted = await forkable({
+			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(3)),
+		});
+		await encrypted.forker("forker");
+		let refused = await encrypted.runtime.forkRefusal(
+			encrypted.channel.id,
+			1,
+			encrypted.channel.repositoryId,
+		);
+		expect([refused?.status, (await refused?.json())?.message]).toEqual([
+			409,
+			"Chopin can't start a document from a saved point while snapshot encryption is on: forks of encrypted saved files aren't available yet.",
+		]);
 	});
 
 	it("tells a person that saved points need snapshot images, which are off, and refuses saved point 0", async () => {

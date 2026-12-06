@@ -592,6 +592,24 @@ The following table lists what the snapshot store's routes answer, and the serve
 
   Chat names the saved point restored and when it was saved.
 
+  Anyone with write access to the repository can also start a new document of the same repository from a saved point. Its Planner starts from that saved point's files, with its programs started afresh, since a Planner's memory never moves to another document. To do so, create the document with `fork`:
+
+  ```bash
+  curl --fail-with-body -sS -X POST https://CHOPIN_HOST/api/repositories/OWNER/REPOSITORY/channels \
+    -H "Cookie: $CHOPIN_COOKIE" -H "Origin: https://CHOPIN_HOST" -H "Content-Type: application/json" \
+    -d '{"title": "TITLE", "fork": {"document": "DOCUMENT_ID", "generation": GENERATION}}'
+  ```
+
+  Replace `OWNER` and `REPOSITORY` with the repository's owner and name, `TITLE` with the new document's title, and `DOCUMENT_ID` and `GENERATION` with the source document and its saved point. Chopin answers `201` with the new document, as for any document, on Linux. Its Planner's first wake reads the saved point from the source document's files through a read-only credential, and its first save keeps them as its own first saved point. Until that save, the source's cleanups keep the saved point's files, even after the source is reset; resetting the new document's Planner first lets go of them. Chopin refuses before it makes the document in these cases:
+
+  - `404 snapshot-images-off`: this Chopin keeps no saved points. Its operator sets `SNAPSHOT_IMAGES=on` as well as `SNAPSHOT_STORE_URL`.
+  - `409 fork-unavailable`: the body asks for `"os": "windows"`; snapshot encryption is on; the source runs on Windows; the source's files were saved with encryption on, which is off now; or no pool machine's snapshot engine can start a document from a saved point yet. A pool machine's connector says its engine can by adding the `snapshot:fork` label itself, and only where its machine gives the new Planner an identity of its own (host name, machine ID and SSH host keys) before it reaches the network.
+  - `404 saved-point-not-found`: the source's current chain has no such saved point.
+  - `404 fork-source-not-found`: the repository has no document with that ID.
+  - `409 saved-points-busy`, with `Retry-After: 30`: a cleanup of the source's saved files is under way. Ask again after the wait.
+
+  The fork's first wake goes only to a pool machine whose connector reports `snapshot:fork`. Any other gets `409 snapshot-fork-unsupported`, and the Planner waits for one that can. If no pool machine reports it any more, as after the pool went back to an older image, the Planner doesn't wait: Chat says so, and either an updated pool image or a Planner reset lets it start. Its answer adds `fork`, a read-only credential for the source document's files with the saved point's `chain` and `generation`; its record names the new document at generation 0 with the saved point's digest. If the source document is deleted before that wake, or snapshot encryption is turned on, the Planner can't start from it: Chat says so, and resetting the Planner starts it from the repository's base. While snapshot images are off, the Planner waits and Chat says why; it never starts without the saved point it was made from.
+
   The wake answer for a restore carries `rollback: { "head": N }`, where `N` is Chopin's newest generation, and its record names the saved point to restore. The connector restores it with `atomic snapshots host rollback`, which publishes it as generation `N + 1`, or `N + 2` over one save Chopin never accepted. The connector then calls `POST /api/connector/snapshot-store/rollback` with `planner`, the saved point it restored as `from`, and that `generation`. A report of a restore a writer has since replaced changes nothing (`409 snapshot-rollback-changed`). Chopin reads the store's head and records it only when it holds exactly the saved point's content and signed record. Otherwise Chat says the restore couldn't be verified, and the Planner continues from its latest saved point.
 
   If a machine disappears before confirming its last save, Chopin checks for that save with a separate read-only credential. If it can't reach the store, the next wake retries. While that check is pending, the route returns `503 snapshot-settlement-pending` and doesn't authorize a restore. If Azure refuses a storage credential, the route returns `503 snapshot-store-unavailable`.

@@ -17,6 +17,7 @@ import type {
 	CollectionItem,
 	CreateMachine,
 	DocumentCollection,
+	ForkStarted,
 	KeptGeneration,
 	Lease,
 	MachineRepository,
@@ -182,6 +183,25 @@ type KeyRow = Omit<StoredSnapshotKey, "wrapped"> & { wrapped: Uint8Array | Buffe
 const KEY_COLUMNS = `document, purpose, version, wrapper_id AS "wrapperId", wrapped`;
 function snapshotKey(row: KeyRow): StoredSnapshotKey {
 	return { ...row, wrapped: new Uint8Array(row.wrapped) };
+}
+type GenerationRow = Omit<SnapshotGeneration, "generation" | "recordedAt" | "aliasedFrom"> & {
+	generation: string;
+	recordedAt: Date | string;
+	aliasedFrom: string | null;
+};
+const GENERATION_COLUMNS = `generation::text AS generation, base_id AS "baseId", digest,
+	turn_id AS turn, signer_key_id AS "signerKeyId", signer_machine_id AS "signerMachineId",
+	recorded_at AS "recordedAt", attestation_fingerprint AS "attestationFingerprint",
+	snapshot_id AS "snapshotId", manifest_sha256 AS "manifestSha256", aliased_from::text AS "aliasedFrom"`;
+function generationRecord(
+	{ generation, recordedAt, aliasedFrom, ...row }: GenerationRow,
+): SnapshotGeneration {
+	return {
+		...row,
+		generation: Number(generation),
+		recordedAt: new Date(recordedAt).getTime(),
+		...(aliasedFrom === null ? {} : { aliasedFrom: Number(aliasedFrom) }),
+	};
 }
 /** What a bases collection of a repository takes alone, and a base pin or a builder shares. */
 const BASES_LOCK = "chopin:snapshot-bases:";
@@ -1278,6 +1298,8 @@ export class PostgresMachineStore implements MachineStore {
 					access?.baseSignerId,
 					state?.chain === chain ? state.head?.signerMachineId : undefined,
 					state?.chain === chain ? state.rollback?.record.signerMachineId : undefined,
+					// The saved point a fork starts from, signed in another document's chain.
+					state?.chain === chain ? state.fork?.record.signerMachineId : undefined,
 				]);
 				for (let originId of signers) {
 					if (!originId) continue;
@@ -1365,7 +1387,7 @@ export class PostgresMachineStore implements MachineStore {
 				JOIN channels ON channels.id = snapshot_state.document
 				WHERE channels.archived_at IS NULL
 					AND state->>'chain' = 'planner-' || COALESCE(floor(EXTRACT(EPOCH FROM planner_reset_at) * 1000)::bigint, 0)
-					AND (state ? 'head' OR (state ? 'loss' AND NOT (state->'loss' ? 'settled')))
+					AND (state ? 'head' OR state ? 'fork' OR (state ? 'loss' AND NOT (state->'loss' ? 'settled')))
 			`;
 			return {
 				helpers: rows.filter(row => row.chain === null).map(row => row.id),
@@ -1411,14 +1433,36 @@ export class PostgresMachineStore implements MachineStore {
 				`;
 					if (held!.busy) return "busy";
 					let chain = channel ? `planner-${channel.reset?.getTime() ?? 0}` : undefined;
-					let generations = chain
-						? await transaction<Array<Omit<KeptGeneration, "generation"> & { generation: string }>>`
+					let generations: Array<Omit<KeptGeneration, "generation"> & { generation: string }> =
+						chain
+							? await transaction<
+								Array<Omit<KeptGeneration, "generation"> & { generation: string }>
+							>`
 						SELECT chain, generation::text AS generation, snapshot_id AS "snapshotId",
 							manifest_sha256 AS "manifestSha256"
 						FROM snapshot_generations WHERE document = ${document} AND chain = ${chain}
 						ORDER BY generation
 					`
-						: [];
+							: [];
+					// What another document's fork waits to copy from this one, whatever this one holds now: a
+					// fork its document's current chain still waits on, until it records its first generation.
+					let forks = await transaction<{ state: SnapshotState | string }[]>`
+					SELECT snapshot_state.state FROM snapshot_state
+					JOIN channels ON channels.id = snapshot_state.document
+					WHERE snapshot_state.state->'fork'->>'document' = ${document}
+						AND snapshot_state.state->>'chain'
+							= 'planner-' || COALESCE(floor(EXTRACT(EPOCH FROM channels.planner_reset_at) * 1000)::bigint, 0)
+				`;
+					for (let { state } of forks) {
+						let fork = parsed(state)?.fork;
+						if (!fork) continue;
+						generations.push({
+							chain: fork.chain,
+							generation: String(fork.record.generation),
+							snapshotId: fork.record.snapshotId,
+							manifestSha256: fork.record.manifestSha256,
+						});
+					}
 					let [begun] = await transaction<{ epoch: string }[]>`
 					INSERT INTO snapshot_collections (scope, repository_id, epoch)
 					VALUES (${document}, ${repositoryId}, nextval('snapshot_collection_epochs'))
@@ -1582,33 +1626,12 @@ export class PostgresMachineStore implements MachineStore {
 				FROM channels WHERE id = ${document}
 			`;
 			if (!channel) return undefined;
-			let rows = await this.sql<
-				Array<
-					Omit<SnapshotGeneration, "generation" | "recordedAt" | "aliasedFrom"> & {
-						generation: string;
-						recordedAt: Date | string;
-						aliasedFrom: string | null;
-					}
-				>
-			>`
-				SELECT generation::text AS generation, base_id AS "baseId", digest, turn_id AS turn,
-					signer_key_id AS "signerKeyId", signer_machine_id AS "signerMachineId",
-					recorded_at AS "recordedAt", attestation_fingerprint AS "attestationFingerprint",
-					snapshot_id AS "snapshotId", manifest_sha256 AS "manifestSha256",
-					aliased_from::text AS "aliasedFrom"
-				FROM snapshot_generations
+			let rows = await this.sql<GenerationRow[]>`
+				SELECT ${this.sql.unsafe(GENERATION_COLUMNS)} FROM snapshot_generations
 				WHERE document = ${document} AND chain = ${channel.chain}
 				ORDER BY generation
 			`;
-			return {
-				chain: channel.chain,
-				generations: rows.map(({ generation, recordedAt, aliasedFrom, ...row }) => ({
-					...row,
-					generation: Number(generation),
-					recordedAt: new Date(recordedAt).getTime(),
-					...(aliasedFrom === null ? {} : { aliasedFrom: Number(aliasedFrom) }),
-				})),
-			};
+			return { chain: channel.chain, generations: rows.map(generationRecord) };
 		});
 	}
 	snapshotKey(document: string, purpose: SnapshotKeyPurpose) {
@@ -1668,6 +1691,68 @@ export class PostgresMachineStore implements MachineStore {
 				`;
 				return updated.length > 0;
 			}));
+	}
+	startFork(lease: Lease, document: string, source: string, generation: number) {
+		return this.run(
+			"start a document's Planner from a saved point",
+			() =>
+				this.sql.begin(async (transaction): Promise<ForkStarted | undefined> => {
+					await this.fence(transaction, lease);
+					// Both documents' rows, in one order, held to the end: as every wake, save and collection of
+					// either holds its own.
+					let rows = await transaction<
+						{ id: string; reset: Date | null; repositoryId: string; archived: boolean }[]
+					>`
+					SELECT id, planner_reset_at AS reset, repository_id AS "repositoryId",
+						archived_at IS NOT NULL AS archived
+					FROM channels WHERE id IN (${document}, ${source}) ORDER BY id FOR UPDATE
+				`;
+					let target = rows.find(row => row.id === document);
+					let from = rows.find(row => row.id === source);
+					if (!target || target.archived) return undefined;
+					if (!from || source === document || from.repositoryId !== target.repositoryId) {
+						return "unknown";
+					}
+					// A collection of either under way read its roots without this fork: it waits for its end.
+					let [collecting] = await transaction<{ busy: boolean }[]>`
+					SELECT EXISTS (
+						SELECT 1 FROM snapshot_collections WHERE scope IN (${document}, ${source})
+					) AS busy
+				`;
+					if (collecting!.busy) return "busy";
+					let [started] = await transaction<{ started: boolean }[]>`
+					SELECT EXISTS (SELECT 1 FROM snapshot_state WHERE document = ${document})
+						OR EXISTS (SELECT 1 FROM snapshot_generations WHERE document = ${document}) AS started
+				`;
+					if (started!.started) return "started";
+					let fromChain = `planner-${from.reset?.getTime() ?? 0}`;
+					let [row] = await transaction<GenerationRow[]>`
+					SELECT ${transaction.unsafe(GENERATION_COLUMNS)} FROM snapshot_generations
+					WHERE document = ${source} AND chain = ${fromChain} AND generation = ${generation}
+				`;
+					if (!row) return "unknown";
+					let record = generationRecord(row);
+					let [kept] = await transaction<{ state: SnapshotState | string }[]>`
+					SELECT state FROM snapshot_state WHERE document = ${source}
+				`;
+					let sourceState = kept && parsed(kept.state);
+					let baseContent = sourceState?.chain === fromChain && sourceState.baseId === record.baseId
+						? sourceState.baseContent
+						: undefined;
+					let state: SnapshotState = {
+						chain: `planner-${target.reset?.getTime() ?? 0}`,
+						machineId: "",
+						baseId: record.baseId,
+						...(baseContent ? { baseContent } : {}),
+						fork: { document: source, chain: fromChain, record },
+					};
+					await transaction`
+					INSERT INTO snapshot_state (document, state)
+					VALUES (${document}, ${JSON.stringify(state)}::text::jsonb)
+				`;
+					return "forked";
+				}),
+		);
 	}
 	revokeSnapshotSigner(lease: Lease, id: string, now: Date) {
 		return this.run("revoke snapshot signer", () =>

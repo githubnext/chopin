@@ -5187,6 +5187,9 @@ registerChannelRoutes(router, hostedAuth, {
 	onChannelDeleted: (id, by) => documentDeletion.delete(id, by),
 	deletedChannel: id => documentDeletion.recent(id)?.channel,
 	onChannelCreated: announceCatalogue,
+	...(experiments
+		? { fork: { refusal: experiments.forkRefusal, start: experiments.startFork } }
+		: {}),
 	renameChannel: (id, title) =>
 		withImplementationPlan(
 			id,
