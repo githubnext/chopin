@@ -120,7 +120,7 @@ Only one Chopin server process writes to PostgreSQL at a time, enforced by the `
 
 Writes also take the lease's advisory lock:
 
-- **Shared:** a document's commit (unless it changes the title), its checkpoint, and a pool machine's lease, spend, or Planner record. These lock every row they decide on, so writes to different documents and machines run at the same time.
+- **Shared:** a document's commit, its checkpoint, and a pool machine's lease, spend, or Planner record. A commit that changes the document's title finds so under its channel's lock and starts again exclusive, as it reserves a slug among the repository's documents. These lock every row they decide on, so writes to different documents and machines run at the same time.
 - **Exclusive:** every other write. It waits for the shared writes already in progress, and shared writes that start after it wait for it.
 
 The server checks the lease in the same transaction that marks a runner spent, saves its Planner's record, or creates, changes, or deletes a repository login record. An outgoing server cannot make these changes after another server takes the lease. This check protects the records in Chopin's database, not the roles on a separate repository database server.

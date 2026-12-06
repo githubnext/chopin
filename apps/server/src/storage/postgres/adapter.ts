@@ -213,6 +213,9 @@ type ChannelLockRow = {
 	archivedAt: Timestamp | null;
 };
 
+/** A commit that changes its document's title, found so under the shared lock: it runs again alone. */
+class RetitlesAlone extends Error {}
+
 function date(value: Timestamp, field: string): Date {
 	let parsed = value instanceof Date ? new Date(value) : new Date(value);
 	if (Number.isNaN(parsed.getTime())) throw corrupt(`storage returned an invalid ${field}`);
@@ -2288,146 +2291,159 @@ export class PostgresStorage implements StorageAdapter {
 		return channel({ ...saved, slug });
 	}
 
+	/**
+	 * Commit a document's change beside other documents' commits: everything it reads to decide what
+	 * it writes is its channel's, locked first. One that changes the title reserves a slug among the
+	 * repository's documents, so it runs alone: found under the channel's lock, it starts again
+	 * exclusive, having written nothing. A title the commit carries unchanged changes nothing.
+	 */
 	#commit(input: CommitChannel): Promise<CommitResult> {
-		return this.#run("commit channel", () =>
-			this.#sql.begin(async transaction => {
-				// Beside other documents' commits: everything it reads to decide what it writes is its
-				// channel's, locked first. A new title reserves a repository's slug, so it runs alone.
-				await this.#assertLease(
-					transaction,
-					input.lease,
-					input.title === undefined ? "shared" : "exclusive",
-				);
-				let [locked] = await transaction<ChannelLockRow[]>`
-				SELECT revision, next_sequence AS "nextSequence", archived_at AS "archivedAt"
+		return this.#run("commit channel", async () => {
+			try {
+				return await this.#commitAs(input, "shared");
+			} catch (error) {
+				if (!(error instanceof RetitlesAlone)) throw error;
+				return await this.#commitAs(input, "exclusive");
+			}
+		});
+	}
+
+	#commitAs(input: CommitChannel, mode: "shared" | "exclusive"): Promise<CommitResult> {
+		return this.#sql.begin(async transaction => {
+			await this.#assertLease(transaction, input.lease, mode);
+			let [locked] = await transaction<(ChannelLockRow & { title: string })[]>`
+				SELECT revision, next_sequence AS "nextSequence", archived_at AS "archivedAt", title
 				FROM channels
 				WHERE id = ${input.channelId}
 				FOR UPDATE
 			`;
-				if (!locked) throw missing(`channel ${input.channelId} does not exist`);
-				let [previous] = await transaction<OperationRow[]>`
+			if (!locked) throw missing(`channel ${input.channelId} does not exist`);
+			if (mode === "shared" && input.title !== undefined && input.title !== locked.title) {
+				throw new RetitlesAlone();
+			}
+			let [previous] = await transaction<OperationRow[]>`
 				SELECT revision, sequence
 				FROM channel_operations
 				WHERE channel_id = ${input.channelId} AND operation_id = ${input.operationId}
 			`;
-				if (previous) {
-					return {
-						revision: integer(previous.revision, "operation revision"),
-						sequence: integer(previous.sequence, "operation sequence"),
-						repeated: true,
-						...(input.title !== undefined
-							? { channel: await this.#commitTitle(transaction, { ...input, title: undefined }) }
-							: {}),
-					};
-				}
-				if (locked.archivedAt !== null && !input.allowArchived) {
-					throw conflict(`channel ${input.channelId} is archived`);
-				}
-				if (input.allowArchived && (input.update || input.events.length > 0)) {
-					throw conflict("archived channel maintenance must be sidecar-only");
-				}
-				let current = integer(locked.revision, "channel revision");
-				if (current !== input.expectedRevision) {
-					throw conflict(
-						`channel ${input.channelId} is at revision ${current}, expected ${input.expectedRevision}`,
-					);
-				}
-				for (
-					let change of [...(input.researchProjections ?? [])].sort((a, b) =>
-						a.id.localeCompare(b.id)
-					)
-				) {
-					// Publication locks channel, workspace, initial turn, then job in this order.
-					let [workspace] = await transaction<
-						Array<{
-							id: string;
-							channelId: string;
-							origin: "inline" | "sidebar" | "planner";
-							publishedChannelId: string | null;
-						}>
-					>`
+			if (previous) {
+				return {
+					revision: integer(previous.revision, "operation revision"),
+					sequence: integer(previous.sequence, "operation sequence"),
+					repeated: true,
+					...(input.title !== undefined
+						? { channel: await this.#commitTitle(transaction, { ...input, title: undefined }) }
+						: {}),
+				};
+			}
+			if (locked.archivedAt !== null && !input.allowArchived) {
+				throw conflict(`channel ${input.channelId} is archived`);
+			}
+			if (input.allowArchived && (input.update || input.events.length > 0)) {
+				throw conflict("archived channel maintenance must be sidecar-only");
+			}
+			let current = integer(locked.revision, "channel revision");
+			if (current !== input.expectedRevision) {
+				throw conflict(
+					`channel ${input.channelId} is at revision ${current}, expected ${input.expectedRevision}`,
+				);
+			}
+			for (
+				let change of [...(input.researchProjections ?? [])].sort((a, b) =>
+					a.id.localeCompare(b.id)
+				)
+			) {
+				// Publication locks channel, workspace, initial turn, then job in this order.
+				let [workspace] = await transaction<
+					Array<{
+						id: string;
+						channelId: string;
+						origin: "inline" | "sidebar" | "planner";
+						publishedChannelId: string | null;
+					}>
+				>`
 						SELECT id, channel_id AS "channelId", origin,
 							published_channel_id AS "publishedChannelId"
 						FROM research_workspaces
 						WHERE id = ${change.id} AND channel_id = ${input.channelId}
 						FOR UPDATE
 					`;
-					let [initial] = workspace
-						? await transaction<
-							Array<{
-								id: string;
-								workspaceId: string;
-								kind: "initial" | "follow-up" | "search-more";
-								evidenceJobId: string | null;
-								answerJobId: string | null;
-							}>
-						>`
+				let [initial] = workspace
+					? await transaction<
+						Array<{
+							id: string;
+							workspaceId: string;
+							kind: "initial" | "follow-up" | "search-more";
+							evidenceJobId: string | null;
+							answerJobId: string | null;
+						}>
+					>`
 						SELECT id, workspace_id AS "workspaceId", kind,
 							evidence_job_id AS "evidenceJobId", answer_job_id AS "answerJobId"
 						FROM research_turns
 						WHERE workspace_id = ${change.id} AND ordinal = 1
 						FOR UPDATE
 					`
-						: [];
-					let jobId = initial?.answerJobId ?? initial?.evidenceJobId;
-					let [job] = jobId
-						? await transaction<
-							Array<{
-								channelId: string;
-								type: string;
-								targetKey: string;
-								state:
-									| "pending"
-									| "paused"
-									| "running"
-									| "completed"
-									| "failed"
-									| "cancelled"
-									| "superseded";
-							}>
-						>`
+					: [];
+				let jobId = initial?.answerJobId ?? initial?.evidenceJobId;
+				let [job] = jobId
+					? await transaction<
+						Array<{
+							channelId: string;
+							type: string;
+							targetKey: string;
+							state:
+								| "pending"
+								| "paused"
+								| "running"
+								| "completed"
+								| "failed"
+								| "cancelled"
+								| "superseded";
+						}>
+					>`
 						SELECT channel_id AS "channelId", type, target_key AS "targetKey", state
 						FROM background_jobs
 						WHERE id = ${jobId} AND channel_id = ${input.channelId}
 						FOR UPDATE
 					`
-						: [];
-					if (
-						!researchProjectionAllowed(
-							input.channelId,
-							change,
-							workspace
-								? { ...workspace, publishedChannelId: workspace.publishedChannelId ?? undefined }
-								: undefined,
-							initial
-								? {
-									...initial,
-									evidenceJobId: initial.evidenceJobId ?? undefined,
-									answerJobId: initial.answerJobId ?? undefined,
-								}
-								: undefined,
-							job,
-						)
-					) throw new ResearchProjectionConflict(change.id);
-				}
-				let sequence = integer(locked.nextSequence, "channel sequence");
-				let revision = current + 1;
-				await transaction`
+					: [];
+				if (
+					!researchProjectionAllowed(
+						input.channelId,
+						change,
+						workspace
+							? { ...workspace, publishedChannelId: workspace.publishedChannelId ?? undefined }
+							: undefined,
+						initial
+							? {
+								...initial,
+								evidenceJobId: initial.evidenceJobId ?? undefined,
+								answerJobId: initial.answerJobId ?? undefined,
+							}
+							: undefined,
+						job,
+					)
+				) throw new ResearchProjectionConflict(change.id);
+			}
+			let sequence = integer(locked.nextSequence, "channel sequence");
+			let revision = current + 1;
+			await transaction`
 				INSERT INTO channel_operations (channel_id, operation_id, sequence, revision)
 				VALUES (${input.channelId}, ${input.operationId}, ${sequence}, ${revision})
 			`;
-				if (input.update) {
-					await transaction`
+			if (input.update) {
+				await transaction`
 					INSERT INTO channel_updates (channel_id, sequence, revision, epoch, update)
 					VALUES (
 						${input.channelId}, ${sequence}, ${revision}, ${input.epoch}, ${input.update}
 					)
 				`;
-				}
-				if (input.sidecar !== undefined) {
-					let cards = input.openCards ?? sidecarOpenCards(input.sidecar);
-					let transcript = transcriptRows(input.sidecar);
-					await transaction`
+			}
+			if (input.sidecar !== undefined) {
+				let cards = input.openCards ?? sidecarOpenCards(input.sidecar);
+				let transcript = transcriptRows(input.sidecar);
+				await transaction`
 					UPDATE channel_state
 					SET
 						sidecar = ${storedSidecar(input.sidecar, transcript)}::jsonb,
@@ -2437,11 +2453,11 @@ export class PostgresStorage implements StorageAdapter {
 						history_revision = ${revision}
 					WHERE channel_id = ${input.channelId}
 				`;
-					await writeHistory(transaction, input.channelId, historyRows(input.sidecar));
-					await writeTranscript(transaction, input.channelId, transcript, revision);
-				} else {
-					// The sidecar is as it was: a summary true at the last revision is true at this one.
-					await transaction`
+				await writeHistory(transaction, input.channelId, historyRows(input.sidecar));
+				await writeTranscript(transaction, input.channelId, transcript, revision);
+			} else {
+				// The sidecar is as it was: a summary true at the last revision is true at this one.
+				await transaction`
 					UPDATE channel_state
 					SET
 						open_cards_revision = CASE
@@ -2462,9 +2478,9 @@ export class PostgresStorage implements StorageAdapter {
 							OR transcript_revision = ${current}
 						)
 				`;
-				}
-				for (let [ordinal, item] of input.events.entries()) {
-					await transaction`
+			}
+			for (let [ordinal, item] of input.events.entries()) {
+				await transaction`
 					INSERT INTO channel_events (
 						channel_id, sequence, ordinal, id, kind, payload, created_at
 					) VALUES (
@@ -2472,38 +2488,38 @@ export class PostgresStorage implements StorageAdapter {
 						${JSON.stringify(item.payload)}::jsonb, ${item.createdAt}
 					)
 				`;
-				}
-				await transaction`
+			}
+			await transaction`
 				UPDATE channels
 				SET revision = ${revision}, next_sequence = ${sequence + 1},
 					updated_at = GREATEST(updated_at, ${input.now})
 				WHERE id = ${input.channelId}
 			`;
-				let saved = input.title !== undefined
-					? await this.#commitTitle(transaction, input)
-					: undefined;
-				let sidecar = input.finalizeTitleReceipt && input.sidecar !== undefined && saved
-					? finalizeTitleReceipt(input.sidecar, saved)
-					: undefined;
-				if (sidecar !== undefined) {
-					// The receipt is outside the transcript, so the rows written above stay; only the core moves.
-					let core = transcriptCore(sidecar);
-					await transaction`
+			let saved = input.title !== undefined
+				? await this.#commitTitle(transaction, input)
+				: undefined;
+			let sidecar = input.finalizeTitleReceipt && input.sidecar !== undefined && saved
+				? finalizeTitleReceipt(input.sidecar, saved)
+				: undefined;
+			if (sidecar !== undefined) {
+				// The receipt is outside the transcript, so the rows written above stay; only the core moves.
+				let core = transcriptCore(sidecar);
+				await transaction`
 					UPDATE channel_state
 					SET
 						sidecar = ${core ?? JSON.stringify(sidecar)}::jsonb,
 						sidecar_core = ${core ?? null}::jsonb
 					WHERE channel_id = ${input.channelId}
 				`;
-				}
-				return {
-					revision,
-					sequence,
-					repeated: false,
-					...(saved ? { channel: saved } : {}),
-					...(sidecar !== undefined ? { sidecar } : {}),
-				};
-			}));
+			}
+			return {
+				revision,
+				sequence,
+				repeated: false,
+				...(saved ? { channel: saved } : {}),
+				...(sidecar !== undefined ? { sidecar } : {}),
+			};
+		});
 	}
 
 	#checkpoint(input: SaveCheckpoint): Promise<void> {
