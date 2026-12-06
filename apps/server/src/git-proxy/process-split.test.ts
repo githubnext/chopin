@@ -12,7 +12,7 @@ import { RemoteGitAccess } from "./access";
 import { type FakeGitHub, fakeGitHub } from "./fake-github.test-fixtures";
 import { ProxyInstallationTokens } from "./installation-tokens";
 import { InternalClient } from "./internal";
-import { FORBIDDEN_ENV, proxySettings, publicKeysOf, readGitKeys } from "./main";
+import { proxySettings, publicKeysOf, readGitKeys } from "./main";
 import { createGitProxy } from "./server";
 import { GitHubUpstream } from "./upstream";
 import type { StoredMachine } from "../storage/model";
@@ -189,7 +189,17 @@ test("the proxy refuses to start with any of the server's secrets, or without it
 		GIT_PROXY_SECRET: SECRET,
 	};
 	expect(proxySettings(base)).toMatchObject({ host: "127.0.0.1", port: 8788, drainMs: 300_000 });
-	for (let name of FORBIDDEN_ENV) {
+	for (
+		let name of [
+			"SESSION_ENCRYPTION_KEY",
+			"DATABASE_URL",
+			"GITHUB_APP_PRIVATE_KEY",
+			"GITHUB_APP_PRIVATE_KEY_FILE",
+			"GITHUB_APP_CLIENT_SECRET",
+			"POOL_SIGNING_KEY",
+			"POOL_SIGNING_KEY_FILE",
+		]
+	) {
 		expect(() => proxySettings({ ...base, [name]: "anything" })).toThrow(
 			`must not be given ${name}`,
 		);

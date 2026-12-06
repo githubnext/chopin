@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { generateKeyPairSync } from "node:crypto";
-import { loadAuth } from "./config";
+import { loadAuth, poolSigningKey } from "./config";
 
 let saved = { ...process.env };
 
@@ -316,6 +316,114 @@ test("snapshot image pairing is opt-in and requires an Azure config and a privat
 	}
 	process.env.PATH = "";
 	expect(() => loadAuth(8787, "127.0.0.1")).toThrow("requires openssl");
+});
+
+describe("the pool signing key", () => {
+	function ed25519() {
+		let keys = generateKeyPairSync("ed25519");
+		return {
+			pem: keys.privateKey.export({ format: "pem", type: "pkcs8" }).toString(),
+			publicKey: keys.publicKey.export({ format: "jwk" }).x,
+		};
+	}
+
+	test("comes from exactly one of POOL_SIGNING_KEY and POOL_SIGNING_KEY_FILE, never echoed in a refusal", async () => {
+		let dir = `${require("node:os").tmpdir()}/chopin-pool-key-${crypto.randomUUID()}`;
+		require("node:fs").mkdirSync(dir, { mode: 0o700 });
+		try {
+			let inlineKey = ed25519();
+			let fileKey = ed25519();
+			let rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({
+				format: "pem",
+				type: "pkcs8",
+			}).toString();
+			let files = {
+				valid: `${dir}/valid.pem`,
+				missing: `${dir}/missing.pem`,
+				text: `${dir}/text.pem`,
+				rsa: `${dir}/rsa.pem`,
+				folder: `${dir}/folder`,
+			};
+			await Bun.write(files.valid, fileKey.pem);
+			await Bun.write(files.text, "not a key\n");
+			await Bun.write(files.rsa, rsa);
+			require("node:fs").mkdirSync(files.folder);
+			let inlines: Record<string, string | undefined> = {
+				unset: undefined,
+				valid: inlineKey.pem,
+				text: "not a key",
+				rsa,
+			};
+			let paths: Record<string, string | undefined> = { unset: undefined, ...files };
+			let secrets = [inlineKey.pem, fileKey.pem, rsa].map(pem => pem.split("\n")[1]!);
+			for (let [inlineCase, inline] of Object.entries(inlines)) {
+				for (let [fileCase, file] of Object.entries(paths)) {
+					let env = { POOL_SIGNING_KEY: inline, POOL_SIGNING_KEY_FILE: file };
+					let label = `inline ${inlineCase}, file ${fileCase}`;
+					let expected: string | undefined;
+					if (inline && file) {
+						expected = "Set only one of POOL_SIGNING_KEY and POOL_SIGNING_KEY_FILE";
+					} else if (!inline && !file) {
+						expected = "set POOL_SIGNING_KEY_FILE to the path of its PEM file";
+					} else if (fileCase === "missing") {
+						expected = "POOL_SIGNING_KEY_FILE can't be read: no file at that path";
+					} else if (fileCase === "folder") {
+						expected = "POOL_SIGNING_KEY_FILE can't be read: the path is a folder";
+					} else if (fileCase === "text" || fileCase === "rsa") {
+						expected = "POOL_SIGNING_KEY_FILE must be an Ed25519 PKCS#8 PEM";
+					} else if (inlineCase === "text" || inlineCase === "rsa") {
+						expected = "POOL_SIGNING_KEY must be an Ed25519 PKCS#8 PEM";
+					}
+					let thrown: string | undefined;
+					let publicKey: string | undefined;
+					try {
+						publicKey = poolSigningKey(env).publicKey;
+					} catch (error) {
+						thrown = (error as Error).message;
+					}
+					if (!expected) {
+						expect(thrown, label).toBeUndefined();
+						expect(publicKey, label).toBe(inline ? inlineKey.publicKey : fileKey.publicKey);
+						continue;
+					}
+					expect(thrown, label).toContain(expected);
+					expect(thrown, label).not.toContain("PRIVATE KEY-----");
+					expect(thrown, label).not.toContain(dir);
+					for (let secret of secrets) expect(thrown, label).not.toContain(secret);
+				}
+			}
+		} finally {
+			require("node:fs").rmSync(dir, { force: true, recursive: true });
+		}
+	});
+
+	test("is read from the file when image pairing is on, and not at all when it is off", async () => {
+		let file = `${require("node:os").tmpdir()}/chopin-pool-key-${crypto.randomUUID()}.pem`;
+		let key = ed25519();
+		await Bun.write(file, key.pem);
+		let resource = "/subscriptions/99999999-2222-3333-4444-555555555555/resourcegroups/pool";
+		let pairing = {
+			CHOPIN_POOL_ATTESTATION_TENANT: "11111111-2222-3333-4444-555555555555",
+			CHOPIN_POOL_ATTESTATION_AUDIENCE: "https://management.azure.com/",
+			CHOPIN_POOL_ATTESTATION_RESOURCES: resource,
+			CHOPIN_POOL_ATTESTATION_PRINCIPALS: "aaaaaaaa-0000-0000-0000-000000000001",
+			CHOPIN_POOL_ATTESTATION_IDENTITIES:
+				`${resource}/providers/microsoft.managedidentity/userassignedidentities/pool`,
+			CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES: "",
+			CHOPIN_OPERATORS: "operator",
+		};
+		let note = spyOn(console, "info").mockImplementation(() => {});
+		try {
+			base({ ...pairing, SNAPSHOT_IMAGES: "on", POOL_SIGNING_KEY_FILE: file });
+			delete process.env.POOL_SIGNING_KEY;
+			expect(loadAuth(8787, "127.0.0.1").snapshotImages?.signing.publicKey).toBe(key.publicKey);
+			base({ SNAPSHOT_IMAGES: "off", POOL_SIGNING_KEY_FILE: `${file}.missing` });
+			expect(loadAuth(8787, "127.0.0.1").snapshotImages).toBeUndefined();
+		} finally {
+			note.mockRestore();
+			require("node:fs").rmSync(file, { force: true });
+		}
+	});
 });
 
 describe("GIT_PROXY", () => {
