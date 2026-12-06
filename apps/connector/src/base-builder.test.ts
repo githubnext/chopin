@@ -1,5 +1,13 @@
 import { expect, setSystemTime, test } from "bun:test";
-import { baseCheckpoint, baseEngineArgs, jobOf, refuseBaseBuild } from "./base-builder";
+import {
+	baseCheckpoint,
+	baseEngineArgs,
+	jobOf,
+	poolBaseBuilder,
+	refuseBaseBuild,
+} from "./base-builder";
+import { createOutput } from "./output";
+import type { Sandbox } from "./sandbox";
 
 const attestation = { v: 1, keyId: "c".repeat(16), payload: "base", signature: "A".repeat(86) };
 
@@ -104,6 +112,140 @@ test("a builder refuses a job without the time its lease has left, or with more 
 	}
 });
 
+test("a builder takes a whole job as Chopin sent it, its deadlines on its own monotonic clock", () => {
+	let serverNow = Date.parse("2026-12-06T12:00:00Z");
+	let sent = job(serverNow);
+	expect(jobOf(sent, "test-image", 1_000)).toEqual({
+		lease: { v: 1 },
+		leaseId: sent.leaseId,
+		baseId: sent.baseId,
+		commit: "a".repeat(40),
+		expiresAt: serverNow + 60 * 60_000,
+		deadline: 1_000 + 60 * 60_000,
+		repository: "octo/repo",
+		repositoryId: "R_kgDOabc123",
+		clone: { token: "ghs_clone", deadline: 1_000 + 30 * 60_000 },
+		store: {
+			url: sent.store.url,
+			credential: {
+				type: "azure-sas",
+				sas: "sv=1",
+				expiresAt: new Date(serverNow + 30 * 60_000).toISOString(),
+			},
+			deadline: 1_000 + 30 * 60_000,
+		},
+	});
+});
+
+test("a builder refuses a job missing any part, or with any part it can't trust", () => {
+	let serverNow = Date.parse("2026-12-06T12:00:00Z");
+	let base = job(serverNow);
+	let baseId = base.baseId;
+	let later = new Date(serverNow + 61 * 60_000).toISOString();
+	let before = new Date(serverNow - 1).toISOString();
+	/** The job with one part changed, by its path; `undefined` removes it. */
+	let changed = (path: string, value: unknown) => {
+		let copy = structuredClone(base) as Record<string, unknown>;
+		let keys = path.split(".");
+		let holder = keys.slice(0, -1).reduce((at, key) => at[key] as Record<string, unknown>, copy);
+		if (value === undefined) delete holder[keys.at(-1)!];
+		else holder[keys.at(-1)!] = value;
+		return copy;
+	};
+	let store = (url: string) => changed("store.url", url);
+	let cases: Array<[string, unknown]> = [
+		...[
+			"lease",
+			"leaseId",
+			"baseId",
+			"commit",
+			"os",
+			"image",
+			"expiresAt",
+			"repository",
+			"github",
+			"store",
+		]
+			.map(key => [`no ${key}`, changed(key, undefined)] as [string, unknown]),
+		...[
+			"repository.id",
+			"repository.owner",
+			"repository.name",
+			"github.token",
+			"github.expiresAt",
+			"store.url",
+			"store.host",
+			"store.credential",
+			"store.credential.type",
+			"store.credential.sas",
+			"store.credential.expiresAt",
+		]
+			.map(key => [`no ${key}`, changed(key, undefined)] as [string, unknown]),
+		["a lease that isn't an object", changed("lease", "signed")],
+		["a lease id that isn't a UUID", changed("leaseId", `x${base.leaseId}`)],
+		["a lease id with more after it", changed("leaseId", `${base.leaseId}x`)],
+		["a base id that isn't a UUID", changed("baseId", `${baseId}/..`)],
+		["a short commit", changed("commit", "a".repeat(39))],
+		["a commit with more after it", changed("commit", `${"a".repeat(40)}b`)],
+		["an upper-case commit", changed("commit", "A".repeat(40))],
+		["another OS", changed("os", "windows")],
+		["another image", changed("image", "other-image")],
+		["a repository id with a slash", changed("repository.id", "R_kg/DO")],
+		["a repository id too long", changed("repository.id", "R".repeat(129))],
+		["an owner of dots", changed("repository.owner", "..")],
+		["a name with a slash", changed("repository.name", "repo/x")],
+		["a clone token with a space", changed("github.token", "ghs clone")],
+		["an empty clone token", changed("github.token", "")],
+		["a clone credential past the lease", changed("github.expiresAt", later)],
+		["a clone credential already over", changed("github.expiresAt", before)],
+		["a store credential past the lease", changed("store.credential.expiresAt", later)],
+		["a store credential already over", changed("store.credential.expiresAt", before)],
+		["another credential type", changed("store.credential.type", "token")],
+		["an empty SAS", changed("store.credential.sas", "")],
+		[
+			"a store over http",
+			store(`http://account.blob.core.windows.net/snapshots/R_kgDOabc123/_bases/${baseId}`),
+		],
+		[
+			"a store on another port",
+			store(`https://account.blob.core.windows.net:8443/snapshots/R_kgDOabc123/_bases/${baseId}`),
+		],
+		[
+			"a store URL with a user",
+			store(`https://me@account.blob.core.windows.net/snapshots/R_kgDOabc123/_bases/${baseId}`),
+		],
+		[
+			"a store URL with a query",
+			store(`https://account.blob.core.windows.net/snapshots/R_kgDOabc123/_bases/${baseId}?sv=1`),
+		],
+		[
+			"a store URL with a fragment",
+			store(`https://account.blob.core.windows.net/snapshots/R_kgDOabc123/_bases/${baseId}#x`),
+		],
+		["a store that isn't blob storage", changed("store.host", "account.example.com")],
+		[
+			"a store for another repository",
+			store(`https://account.blob.core.windows.net/snapshots/R_other/_bases/${baseId}`),
+		],
+		[
+			"a store for another base",
+			store(`https://account.blob.core.windows.net/snapshots/R_kgDOabc123/_bases/${base.leaseId}`),
+		],
+		[
+			"a store deeper than a base",
+			store(`https://account.blob.core.windows.net/snapshots/x/R_kgDOabc123/_bases/${baseId}`),
+		],
+		["a store on another host than it says", changed("store.host", "other.blob.core.windows.net")],
+	];
+	expect(jobOf(base, "test-image", 0)).toBeDefined();
+	for (let [what, sent] of cases) expect(jobOf(sent, "test-image", 0), what).toBeUndefined();
+	// A store that isn't on blob storage, though it says so of its host.
+	let elsewhere = structuredClone(base);
+	elsewhere.store.url = `https://account.example.com/snapshots/R_kgDOabc123/_bases/${baseId}`;
+	elsewhere.store.host = "account.example.com";
+	expect(jobOf(elsewhere, "test-image", 0)).toBeUndefined();
+});
+
 test("a builder that can't use its job reports the build failed once, by its lease", async () => {
 	let results: unknown[] = [];
 	let server = Bun.serve({
@@ -129,3 +271,84 @@ test("a builder that can't use its job reports the build failed once, by its lea
 		await server.stop(true);
 	}
 });
+
+test(
+	"a builder's report of a build it can't use is tried three times while Chopin can't take it, and no more",
+	async () => {
+		let answers: number[] = [];
+		let posts = 0;
+		let server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () => {
+				posts++;
+				return new Response(null, { status: answers.shift() ?? 503 });
+			},
+		});
+		try {
+			let signal = new AbortController().signal;
+			let unusable = job(Date.now(), 60 * 60_000, false);
+			// Taken at the third try, after two answers that say to try again.
+			answers = [503, 502, 204];
+			await refuseBaseBuild(server.url.origin, "machine-credential", unusable, signal);
+			expect(posts).toBe(3);
+			// Never taken: three tries, then it gives up, without throwing.
+			posts = 0;
+			answers = [];
+			await refuseBaseBuild(server.url.origin, "machine-credential", unusable, signal);
+			expect(posts).toBe(3);
+			// Refused outright: once.
+			posts = 0;
+			answers = [409];
+			await refuseBaseBuild(server.url.origin, "machine-credential", unusable, signal);
+			expect(posts).toBe(1);
+		} finally {
+			await server.stop(true);
+		}
+	},
+	20_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+	"only a Linux pool machine of one image, with the host tools, an MXC sandbox and a valid image size builds bases",
+	() => {
+		let built = (
+			capabilities: string[],
+			env: Record<string, string> = {},
+			engine = "mxc",
+		) => {
+			let text = "";
+			let stream = { isTTY: false, write: (value: string) => text += value };
+			let builder = poolBaseBuilder({
+				url: "http://127.0.0.1:1",
+				machine: "machine-credential",
+				env: {
+					CHOPIN_HOST_ATOMIC: "/usr/local/bin/atomic",
+					CHOPIN_SNAPSHOT_IMAGE_BYTES: String(4 * 1024 ** 3),
+					...env,
+				},
+				helper: undefined,
+				capabilities,
+				sandbox: { report: { engine } } as unknown as Sandbox,
+				output: createOutput(stream, stream, {}),
+			});
+			return { builder, text };
+		};
+		// No image, or more than one: it builds none, and says nothing.
+		for (let capabilities of [[], ["os:linux"], ["image:1", "image:2"], ["image:"]]) {
+			expect(built(capabilities), capabilities.join(",")).toEqual({ builder: undefined, text: "" });
+		}
+		// No host tools, or a sandbox other than MXC: none either.
+		expect(built(["image:1"], { CHOPIN_HOST_ATOMIC: "" })).toEqual({
+			builder: undefined,
+			text: "",
+		});
+		expect(built(["image:1"], {}, "bubblewrap")).toEqual({ builder: undefined, text: "" });
+		// An image size it can't use: none, and the machine's log says how to set it.
+		for (let size of ["", "1024", String(1024 ** 3 + 1), "4GiB", String(2 ** 60)]) {
+			let { builder, text } = built(["image:1"], { CHOPIN_SNAPSHOT_IMAGE_BYTES: size });
+			expect(builder, size).toBeUndefined();
+			expect(text, size).toContain("CHOPIN_SNAPSHOT_IMAGE_BYTES");
+		}
+	},
+);
