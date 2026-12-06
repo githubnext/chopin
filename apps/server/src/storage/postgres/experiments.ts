@@ -2,15 +2,27 @@ import { investigationSchema } from "@chopin/experiment/records";
 import type { Investigation } from "@chopin/experiment/records";
 import type { SQL, TransactionSQL } from "bun";
 import { deterministicChannelId } from "../../channels/id";
-import type { ExperimentStore, InvestigationChildInput } from "../experiments";
+import {
+	type ExperimentStore,
+	type InvestigationChildInput,
+	type InvestigationClaim,
+	investigationClaimSchema,
+	type StoredInvestigation,
+} from "../experiments";
 import type { ChannelRecord, CreateChannel, Lease } from "../model";
 import { conflict, missing } from "../errors";
 import { restoredInvestigation } from "../../experiments/reasons";
 
-function decode(value: unknown): Investigation {
-	return restoredInvestigation(
-		investigationSchema.parse(typeof value === "string" ? JSON.parse(value) : value),
+type Row = { payload: unknown; claim: unknown };
+
+function decode({ payload, claim }: Row): StoredInvestigation {
+	let value = restoredInvestigation(
+		investigationSchema.parse(typeof payload === "string" ? JSON.parse(payload) : payload),
 	);
+	return claim == null ? value : {
+		...value,
+		claim: investigationClaimSchema.parse(typeof claim === "string" ? JSON.parse(claim) : claim),
+	};
 }
 
 export class PostgresExperimentStore implements ExperimentStore {
@@ -20,33 +32,34 @@ export class PostgresExperimentStore implements ExperimentStore {
 		private createChannel: (sql: TransactionSQL, input: CreateChannel) => Promise<ChannelRecord>,
 	) {}
 	async get(id: string) {
-		let [row] = await this.sql<
-			{ payload: unknown }[]
-		>`SELECT payload FROM experiments WHERE id = ${id}`;
-		return row ? decode(row.payload) : undefined;
+		let [row] = await this.sql<Row[]>`SELECT payload, claim FROM experiments WHERE id = ${id}`;
+		return row ? decode(row) : undefined;
 	}
 	async list(documentId: string) {
-		let rows = await this.sql<
-			{ payload: unknown }[]
-		>`SELECT payload FROM experiments WHERE channel_id = ${documentId} ORDER BY created_at DESC LIMIT 100`;
-		return rows.map(row => decode(row.payload));
+		let rows = await this.sql<Row[]>`SELECT payload, claim FROM experiments
+			WHERE channel_id = ${documentId} ORDER BY created_at DESC LIMIT 100`;
+		return rows.map(decode);
 	}
 	async published(childId: string) {
-		let [row] = await this.sql<
-			{ payload: unknown }[]
-		>`SELECT experiments.payload FROM experiments
+		let [row] = await this.sql<Row[]>`SELECT experiments.payload, experiments.claim FROM experiments
 			JOIN channels ON channels.id = experiments.channel_id
 			WHERE experiments.child_channel_id = ${childId}`;
-		return row ? decode(row.payload) : undefined;
+		return row ? decode(row) : undefined;
 	}
 	async active() {
-		let rows = await this.sql<
-			{ payload: unknown }[]
-		>`SELECT payload FROM experiments WHERE state IN ('queued', 'running', 'publishing')`;
-		return rows.map(row => decode(row.payload));
+		let rows = await this.sql<Row[]>`SELECT payload, claim FROM experiments
+			WHERE state IN ('queued', 'running', 'publishing')`;
+		return rows.map(decode);
 	}
-	async save(value: Investigation, expected: number | undefined, lease: Lease): Promise<boolean> {
-		let parsed = investigationSchema.parse(value);
+	async save(
+		value: StoredInvestigation,
+		expected: number | undefined,
+		lease: Lease,
+		assigned?: InvestigationClaim,
+	): Promise<boolean> {
+		let { claim, ...record } = value;
+		let parsed = investigationSchema.parse(record);
+		let assignment = claim ? JSON.stringify(investigationClaimSchema.parse(claim)) : null;
 		if (value.revision !== (expected === undefined ? 0 : expected + 1)) {
 			throw conflict("invalid experiment revision");
 		}
@@ -58,15 +71,21 @@ export class PostgresExperimentStore implements ExperimentStore {
 			if (channel.archived_at && !["failed", "cancelled", "interrupted"].includes(value.state)) {
 				throw conflict("experiment document archived");
 			}
+			if (assigned) {
+				let [machine] = await sql`SELECT id FROM machines WHERE id = ${assigned.machineId}
+					AND kind = 'pool' AND revoked_at IS NULL AND spent_at IS NULL
+					AND leased_document = ${value.documentId}
+					AND token_hash = ${Buffer.from(assigned.tokenHash, "hex")} FOR SHARE`;
+				if (!machine) return false;
+			}
 			let rows = expected === undefined
-				? await sql`INSERT INTO experiments (id, channel_id, revision, state, created_at, payload)
+				? await sql`INSERT INTO experiments (id, channel_id, revision, state, created_at, payload, claim)
 					VALUES (${value.id}, ${value.documentId}, 0, ${value.state}, ${new Date(
 					value.createdAt,
-				)}, ${JSON.stringify(parsed)}::jsonb)
+				)}, ${JSON.stringify(parsed)}::jsonb, ${assignment}::jsonb)
 					ON CONFLICT DO NOTHING RETURNING id`
-				: await sql`UPDATE experiments SET revision = ${value.revision}, state = ${value.state}, payload = ${
-					JSON.stringify(parsed)
-				}::jsonb
+				: await sql`UPDATE experiments SET revision = ${value.revision}, state = ${value.state},
+					payload = ${JSON.stringify(parsed)}::jsonb, claim = ${assignment}::jsonb
 					WHERE id = ${value.id} AND channel_id = ${value.documentId} AND revision = ${expected} RETURNING id`;
 			return rows.length === 1;
 		}) as boolean;
@@ -96,11 +115,11 @@ export class PostgresExperimentStore implements ExperimentStore {
 					archived_at AS "archivedAt"
 				FROM channels WHERE id = ${value.documentId} FOR UPDATE`;
 			if (!channel) throw missing("experiment document not found");
-			let [row] = await sql<{ revision: string | number; payload: unknown }[]>`
-				SELECT revision, payload FROM experiments
+			let [row] = await sql<(Row & { revision: string | number })[]>`
+				SELECT revision, payload, claim FROM experiments
 				WHERE id = ${value.id} AND channel_id = ${value.documentId} FOR UPDATE`;
 			if (!row) throw missing("experiment not found");
-			let current = decode(row.payload);
+			let current = decode(row);
 			if (current.childId) return current;
 			if (Number(row.revision) !== expected) return false;
 			if (channel.archivedAt) throw conflict("experiment document archived");
@@ -120,7 +139,7 @@ export class PostgresExperimentStore implements ExperimentStore {
 			});
 			let saved = investigationSchema.parse({ ...value, childId });
 			await sql`UPDATE experiments SET revision = ${saved.revision}, state = ${saved.state},
-				child_channel_id = ${childId}, payload = ${JSON.stringify(saved)}::jsonb
+				child_channel_id = ${childId}, payload = ${JSON.stringify(saved)}::jsonb, claim = NULL
 				WHERE id = ${saved.id}`;
 			return saved;
 		}) as Investigation | false;

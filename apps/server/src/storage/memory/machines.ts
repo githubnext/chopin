@@ -278,6 +278,11 @@ export class MemoryMachineStore implements MachineStore {
 		let found = this.#machines.get(id);
 		return !!found && !found.revokedAt && (!tokenHash || hex(found.tokenHash) === hex(tokenHash));
 	}
+	runnerHolds(machineId: string, documentId: string, tokenHash: string) {
+		let machine = this.#machines.get(machineId);
+		return machine?.owner.kind === "pool" && machine.lease?.document === documentId
+			&& !machine.revokedAt && !machine.spentAt && hex(machine.tokenHash) === tokenHash;
+	}
 	async seen(id: string, now: Date, tokenHash?: Uint8Array) {
 		if (this.holds(id, tokenHash)) this.#machines.get(id)!.lastSeenAt = new Date(now);
 	}

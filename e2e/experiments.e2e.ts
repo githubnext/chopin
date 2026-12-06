@@ -1,7 +1,12 @@
+import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join as pathJoin } from "node:path";
+
 import { performance } from "../packages/experiment/src/fixtures";
 import { testChannelPath } from "./database";
 import { content, expect, test } from "./room";
-import { poolConnection, poolTest } from "./pool";
+import { connectAi, poolConnection, poolMachine, poolTest } from "./pool";
+import { ROOT } from "./servers";
 
 import type { Page } from "@playwright/test";
 
@@ -73,6 +78,54 @@ async function investigate(page: Page, room: string, brief: string, after: strin
 	await expect(composer).toHaveCount(0);
 	return await created.json() as { id: string };
 }
+
+poolTest(
+	"a running pool investigation publishes its report after Chopin restarts",
+	async ({ join, pool, room, seed }) => {
+		test.setTimeout(150_000);
+		await seed(`# Investigation\n\n${PASSAGE}\n`);
+		let signals = await mkdtemp(pathJoin(tmpdir(), "chopin-investigation-restart-"));
+		let paused = pathJoin(signals, "paused");
+		let resume = pathJoin(signals, "resume");
+		let machine: Awaited<ReturnType<typeof poolMachine>> | undefined;
+		try {
+			machine = await poolMachine(pool, {
+				agent: [
+					"env",
+					`CHOPIN_TEST_PAUSED=${paused}`,
+					`CHOPIN_TEST_RESUME=${resume}`,
+					"bun",
+					pathJoin(ROOT, "apps/connector/src/testing/fake-agent.ts"),
+				],
+			});
+			let page = await join(person());
+			await connectAi(page, pool.origin);
+			let brief = "Compare startup after a server restart";
+			let investigation = await investigate(page, room, brief, PASSAGE);
+			await card(page, brief).getByRole("button", { name: "Run", exact: true }).click();
+			await expect.poll(() => access(paused).then(() => true, () => false), {
+				timeout: 30_000,
+				message: "the agent is running before Chopin stops",
+			}).toBe(true);
+			let output = machine.output;
+			await pool.stop();
+			await expect.poll(output, { timeout: 30_000 }).toContain("Lost contact with Chopin");
+			await pool.start();
+			await expect.poll(output, { timeout: 60_000 }).toMatch(
+				/Back in contact with Chopin after \d+ s\./,
+			);
+			await writeFile(resume, "");
+			await page.reload();
+			await expect(
+				content(page).locator(`[data-plan-investigation="${investigation.id}"]`)
+					.getByRole("button", { name: /^Open Startup comparison/ }),
+			).toBeVisible({ timeout: 30_000 });
+		} finally {
+			await machine?.remove();
+			await rm(signals, { recursive: true, force: true });
+		}
+	},
+);
 
 poolTest(
 	"a pool machine runs work and publishes evidence that survives disconnect",

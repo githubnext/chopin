@@ -5055,7 +5055,7 @@ try {
 			for (let row of rows) if (row.machineId) await experiments!.plannerSeen(row.channelId);
 		});
 	}
-	await timed("experiments", () => experiments!.service.recover(true));
+	await timed("experiments", () => experiments!.restoreInvestigations());
 	// Until the builds an earlier process left are found, nothing starts on any machine: what is
 	// asked for meanwhile waits in line, and those found join it by when they were asked for.
 	experiments!.connections.recovering();

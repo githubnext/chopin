@@ -1890,6 +1890,7 @@ if (url) {
 				"085_github_refusal_pending",
 				"087_document_refs",
 				"089_github_refusals_last",
+				"091_investigation_claim",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

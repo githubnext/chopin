@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { performance } from "@chopin/experiment/fixtures";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { userAndChannel } from "../storage/contract-support";
@@ -83,6 +83,50 @@ test("withdrawing an unstarted proposal clears its requirement but stopping a ru
 	expect(completed.buildBlocker).toBe("Choose approach");
 	await service.setBuildBlocker(documentId, completed.id, completed.revision, null);
 	expect((await storage.experiments.get(completed.id))?.buildBlocker).toBeUndefined();
+});
+
+test("an expiry sweep leaves a newly renewed investigation running", async () => {
+	let storage = new MemoryStorage();
+	let { userId, lease } = await userAndChannel(storage);
+	let channelId = crypto.randomUUID();
+	await storage.channels.create({
+		id: channelId,
+		repositoryId: "repo",
+		repositoryOwner: "org",
+		repositoryName: "repo",
+		title: "Investigation",
+		createdBy: userId,
+		now: new Date(),
+	});
+	let now = Date.now();
+	let service = new Experiments(storage.experiments, () => lease, undefined, () => now);
+	let draft = await service.create(channelId, userId, "Measure startup");
+	await service.authorize(draft.id, "connection", {
+		id: draft.id,
+		documentId: channelId,
+		requester: userId,
+		authorizer: userId,
+		brief: draft.brief,
+		context: "",
+		source: { repositoryId: "repo", repository: "org/repo", commit: "a".repeat(40) },
+	});
+	let claimed = await service.claim(draft.id, "connection");
+	let snapshot = await storage.experiments.active();
+	let read = spyOn(storage.experiments, "active").mockImplementationOnce(async () => {
+		now = claimed.expiresAt - 1;
+		await service.renew(draft.id, "connection", claimed.generation, "Still running");
+		now = claimed.expiresAt + 1;
+		return snapshot;
+	});
+	try {
+		await service.recover();
+		expect(await storage.experiments.get(draft.id)).toMatchObject({
+			state: "running",
+			progress: "Still running",
+		});
+	} finally {
+		read.mockRestore();
+	}
 });
 
 test("claims expire, stale workers cannot publish and completion replays atomically", async () => {
