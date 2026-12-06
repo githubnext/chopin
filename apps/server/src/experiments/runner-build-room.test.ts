@@ -63,7 +63,7 @@ async function plannerAfterTurn(env: Env, flushed: boolean, portable = true) {
 		});
 	}
 	await Bun.sleep(20);
-	return vm;
+	return { vm, session, link };
 }
 
 /** A build of the document, asked for on the pool. */
@@ -86,7 +86,7 @@ describe("a build of a document whose runner has room for its Planner or the bui
 	it("starts at once in the room of a Planner that saved its last turn and is idle", async () => {
 		let env = await poolServer();
 		try {
-			let vm = await plannerAfterTurn(env, true);
+			let { vm } = await plannerAfterTurn(env, true);
 			await askBuild(env);
 			await vm.pollWork();
 			expect(env.builds.get("b1")).toMatchObject({ state: "queued", machineId: vm.id });
@@ -105,7 +105,7 @@ describe("a build of a document whose runner has room for its Planner or the bui
 		let env = await poolServer();
 		try {
 			let leased = env.now();
-			let vm = await plannerAfterTurn(env, false);
+			let { vm } = await plannerAfterTurn(env, false);
 			await askBuild(env);
 			await vm.pollWork();
 			env.advance(60 * 60_000);
@@ -127,7 +127,7 @@ describe("a build of a document whose runner has room for its Planner or the bui
 		let env = await poolServer();
 		try {
 			let doc = env.channel.id;
-			let vm = await plannerAfterTurn(env, true);
+			let { vm } = await plannerAfterTurn(env, true);
 			let id = crypto.randomUUID();
 			let path = `/api/documents/${doc}/experiments`;
 			let created = await env.req("POST", path, {
@@ -151,7 +151,7 @@ describe("a build of a document whose runner has room for its Planner or the bui
 	it("takes the room of a Planner whose client can't say what it saved after 4 hours idle, naming the build", async () => {
 		let env = await poolServer();
 		try {
-			let vm = await plannerAfterTurn(env, false, false);
+			let { vm } = await plannerAfterTurn(env, false, false);
 			await askBuild(env);
 			await vm.pollWork();
 			env.advance(NONPORTABLE_YIELD_MS - 60_000);
@@ -228,7 +228,7 @@ describe("a build of a document whose runner has room for its Planner or the bui
 		let env = await poolServer();
 		try {
 			let doc = env.channel.id;
-			let vm = await plannerAfterTurn(env, false);
+			let { vm } = await plannerAfterTurn(env, false);
 			let id = crypto.randomUUID();
 			let path = `/api/documents/${doc}/experiments`;
 			await env.req("POST", path, { login: "member", body: { id, brief: "Measure startup" } });
@@ -238,6 +238,45 @@ describe("a build of a document whose runner has room for its Planner or the bui
 			await vm.pollWork();
 			expect(env.runtime.pool.waitingForPlanner(id)).toMatchObject({ unsaved: true });
 			expect(env.runtime.pool.waitingForPlanner("b1")).toBeUndefined();
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("never takes the room of a Planner whose next turn is starting, and takes it once that turn ends saved", async () => {
+		let env = await poolServer();
+		try {
+			let { vm, session, link } = await plannerAfterTurn(env, true);
+			// A person's message starts its next turn; the turn waits at its runner's check meanwhile.
+			let release!: () => void;
+			let gate = new Promise<void>(resolve => release = resolve);
+			let turnStart = env.runtime.runnerTurnStart;
+			env.runtime.runnerTurnStart = async (...args: Parameters<typeof turnStart>) => {
+				await gate;
+				return turnStart(...args);
+			};
+			let turn = session.doPromptTurn({ prompt: "more", skills: [], tools: [], emit: () => {} });
+			await Bun.sleep(20);
+			await askBuild(env);
+			await vm.pollWork();
+			expect(env.builds.get("b1")).toEqual({ state: "queued", connectionId: POOL_CHOICE });
+			expect(env.runtime.runnerState(vm.id).planner).not.toBe("none");
+			// The turn is sent and runs on; once it ends saved, the build takes the Planner's room.
+			release();
+			let { turn: id } = await link.next("turn");
+			link.send({ type: "turn-end", session: "s1", turn: id, status: "finished" });
+			await turn;
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn: id,
+				flushed: true,
+				snapshot: null,
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			await vm.pollWork();
+			expect(env.builds.get("b1")).toMatchObject({ state: "queued", machineId: vm.id });
 		} finally {
 			await env.cleanup();
 		}
