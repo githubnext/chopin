@@ -113,8 +113,9 @@ export class VmRefused extends Error {
 		 * down, for the caller to try again before it gives the machine's disk back.
 		 */
 		readonly cleanup?: (signal: AbortSignal) => Promise<void>,
+		options?: ErrorOptions,
 	) {
-		super(message);
+		super(message, options);
 	}
 }
 
