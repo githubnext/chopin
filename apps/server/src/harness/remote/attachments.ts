@@ -255,18 +255,30 @@ export async function untilAnswer(
 	ask: (signal: AbortSignal) => Promise<boolean | undefined>,
 	left: () => number,
 ): Promise<boolean> {
+	let starting = await askWithin(ask, left);
+	if (starting === undefined || left() <= 0) return false;
+	if (!starting) return true;
+	// Not attached by the end of the wait, which is what was left: the request ran out.
+	return await attachments.attachedWithin(channelId, left());
+}
+
+/**
+ * Asks for the document's Planner as a Planner request does (`ask`, which says whether a machine is
+ * starting it), never waiting past what `left` allows: `undefined` once that has passed. The ask is
+ * handed a signal that aborts then, on which it stops waiting; one that doesn't is not waited for,
+ * and goes on by itself.
+ */
+export async function askWithin(
+	ask: (signal: AbortSignal) => Promise<boolean | undefined>,
+	left: () => number,
+): Promise<boolean | undefined> {
 	let bound = new AbortController();
 	let timer = setTimeout(() => bound.abort(), Math.max(0, left()));
 	let ranOut = new Promise<undefined>(resolve =>
 		bound.signal.addEventListener("abort", () => resolve(undefined), { once: true })
 	);
 	try {
-		// An ask that stops on the signal settles at the bound itself; one that doesn't is not waited.
-		let starting = await Promise.race([ask(bound.signal), ranOut]);
-		if (starting === undefined || left() <= 0) return false;
-		if (!starting) return true;
-		// Not attached by the end of the wait, which is what was left: the request ran out.
-		return await attachments.attachedWithin(channelId, left());
+		return await Promise.race([ask(bound.signal), ranOut]);
 	} finally {
 		clearTimeout(timer);
 	}

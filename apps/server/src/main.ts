@@ -54,6 +54,7 @@ import {
 import {
 	answerBy,
 	askOnce,
+	askWithin,
 	notAttachedRefusal,
 	PlannerAsks,
 	PlannerAttachments,
@@ -1893,9 +1894,14 @@ async function holdBuildPress(
 			...(opened.builds.length ? { afterBuild: opened.builds.at(-1)!.id } : {}),
 		},
 		current: () => opened.revision,
+		// The press is kept within a Planner request's bound however long asking takes, which goes
+		// on by itself (`askWithin`).
 		ask: async () => {
 			await afterPlannerRequest(requested =>
-				askPlanner(room.id, "build", ws.data.principalId, requested)
+				askWithin(
+					signal => askPlanner(room.id, "build", ws.data.principalId, requested, signal),
+					answerBy(requested.since ?? performance.now()),
+				)
 			);
 		},
 		refusal: async () => await chat(room, ws).plannerNotAttached?.(),
