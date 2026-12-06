@@ -1,0 +1,161 @@
+import { useRef, useState } from "react";
+
+import * as Api from "./api";
+import { NavigationDialog } from "./navigation-dialog";
+import { TerminalAlert } from "./terminal-alert";
+
+import type { NavigationDialogMotion } from "./navigation-dialog";
+
+/** Signs out everywhere (`NavigationShell`); on success the page leaves, so it settles only on failure. */
+export type SignOutEverywhere = (options: {
+	/** An earlier try may have reached Chopin, so a sign-in found ended may be that try's doing. */
+	retried: boolean;
+	onWait: (milliseconds: number) => void;
+}) => Promise<void>;
+
+/** What went wrong, in words, and whether the try may have reached Chopin and signed out anyway. */
+export function everywhereFailure(reason: unknown): { message: string; reached: boolean } {
+	if (!(reason instanceof Api.ApiError)) {
+		return {
+			message:
+				"Couldn't reach Chopin, so you may not be signed out everywhere. Check your connection, then try again.",
+			reached: true,
+		};
+	}
+	if (reason.status === 401) {
+		return {
+			message:
+				"Your sign-in in this browser has already ended, so Chopin can't tell whose sign-ins to end. Sign in again, then choose Sign out everywhere.",
+			reached: false,
+		};
+	}
+	if (reason.status === 403) {
+		return {
+			message:
+				"Chopin refused this because it didn't come from Chopin's own page. Reload the page, then try again.",
+			reached: false,
+		};
+	}
+	if (reason.status === 503) {
+		return {
+			message:
+				"Chopin was restarting for too long to finish signing you out everywhere. Try again in a minute.",
+			reached: true,
+		};
+	}
+	if (reason.status === 502 || reason.status === 504) {
+		return {
+			message:
+				"Chopin stopped before it answered, so you may already be signed out everywhere. Try again to be sure.",
+			reached: true,
+		};
+	}
+	return {
+		message: `Chopin couldn't sign you out everywhere (error ${reason.status}). Try again.`,
+		reached: true,
+	};
+}
+
+/** How long until the next try, as the dialog says it. */
+export function waitLine(milliseconds: number): string {
+	let seconds = Math.max(1, Math.ceil(milliseconds / 1_000));
+	return `Chopin is restarting. Trying again in ${seconds} ${
+		seconds === 1 ? "second" : "seconds"
+	}…`;
+}
+
+/**
+ * Asks before signing the person out of every browser, saying what ends with it. Cancel, Escape or
+ * the backdrop back out while nothing runs; the red button signs out everywhere, says each wait
+ * while Chopin restarts, and lands on the sign-in page once a server signed out.
+ */
+export function SignOutEverywhereDialog(
+	{
+		login,
+		motion,
+		onDismiss,
+		signOut,
+	}: {
+		login: string;
+		motion: NavigationDialogMotion;
+		onDismiss: () => void;
+		signOut: SignOutEverywhere;
+	},
+) {
+	let cancel = useRef<HTMLButtonElement>(null);
+	let reached = useRef(false);
+	let [running, setRunning] = useState(false);
+	let [waiting, setWaiting] = useState<number>();
+	let [error, setError] = useState<{ message: string; ended: boolean }>();
+	let dismiss = () => {
+		if (!running) onDismiss();
+	};
+	let run = async () => {
+		if (running) return;
+		setRunning(true);
+		setError(undefined);
+		setWaiting(undefined);
+		try {
+			await signOut({ retried: reached.current, onWait: setWaiting });
+		} catch (reason) {
+			let failure = everywhereFailure(reason);
+			reached.current ||= failure.reached;
+			setError({
+				message: failure.message,
+				ended: reason instanceof Api.ApiError && reason.status === 401,
+			});
+			setWaiting(undefined);
+			setRunning(false);
+		}
+	};
+
+	return (
+		<NavigationDialog
+			initialFocus={cancel}
+			motion={motion}
+			onDismiss={dismiss}
+			title="Sign out everywhere?"
+		>
+			<p className="mt-2 text-sm text-text-secondary [overflow-wrap:anywhere]">
+				<strong className="font-semibold text-text-primary">@{login}</strong>{" "}
+				is signed out of Chopin in every browser, this one included, and every app you approved is
+				disconnected. Your Planners' running turns stop, and so do the builds, investigations and
+				runner launches you started. Work you start after you sign in again runs as usual.
+			</p>
+			{waiting !== undefined && (
+				<p className="mt-3 text-sm text-text-secondary" role="status">{waitLine(waiting)}</p>
+			)}
+			{error !== undefined && (
+				<TerminalAlert className="mt-3 text-sm text-destructive-ink">{error.message}</TerminalAlert>
+			)}
+			<div className="mt-4 flex justify-end gap-2">
+				<button
+					className="btn btn-md btn-secondary"
+					disabled={running}
+					onClick={dismiss}
+					ref={cancel}
+					type="button"
+				>
+					Cancel
+				</button>
+				{error?.ended
+					? (
+						<a className="btn btn-md btn-primary" href="/">
+							Sign in again
+						</a>
+					)
+					: (
+						<button
+							aria-busy={running || undefined}
+							className="btn btn-md btn-destructive"
+							disabled={running}
+							onClick={() => void run()}
+							type="button"
+						>
+							{running ? "Signing out…" : "Sign out everywhere"}
+						</button>
+					)}
+			</div>
+		</NavigationDialog>
+	);
+}

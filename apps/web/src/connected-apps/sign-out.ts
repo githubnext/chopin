@@ -10,32 +10,71 @@ const SIGNED_OUT_FRESH_MS = 2 * 60_000;
 /**
  * Keeps, before a sign-out, the names of the apps this browser approved, since its sign-out
  * disconnects them and nobody can ask once it's done; a reload the sign-out causes can come before
- * any code after it. Asking gives up after two seconds and never stops the sign-out. If the sign-out
- * fails, `forgetSignedOutApps` takes them back.
+ * any code after it. Signing out `everywhere` keeps every app the person approved, in any browser,
+ * and that every browser is signed out, whether or not they had any apps: kept first for the same
+ * reason: during the sign-out, only a server ending this browser's sign-in reloads the page, and
+ * here that is the sign-out's own write. Asking gives up after two seconds and never stops the sign-out.
+ * If the sign-out fails, `forgetSignedOutApps` takes them back.
  */
-export async function beforeSignOut(): Promise<void> {
+export async function beforeSignOut(everywhere = false): Promise<void> {
+	// Whatever an earlier sign-out kept is not this one's to say.
+	forgetSignedOutApps();
+	let names: string[] = [];
 	try {
-		let names = (await listConnectedApps(AbortSignal.timeout(2_000)))
-			.filter(app => app.thisSession)
+		names = (await listConnectedApps(AbortSignal.timeout(2_000)))
+			.filter(app => everywhere || app.thisSession)
 			.map(app => app.name);
-		if (names.length > 0) {
-			safeSessionStorage.setItem(SIGNED_OUT_APPS, JSON.stringify({ names, at: Date.now() }));
-		}
 	} catch {
 		// Not knowing which apps it disconnected never keeps anyone signed in.
 	}
+	if (names.length > 0 || everywhere) {
+		safeSessionStorage.setItem(
+			SIGNED_OUT_APPS,
+			JSON.stringify({ names, at: Date.now(), ...everywhere ? { everywhere: "confirmed" } : {} }),
+		);
+	}
 }
+
+/**
+ * Notes that signing out everywhere ended `unconfirmed` (`Api.logout`): this browser is signed out,
+ * but whether the others are isn't known, so the sign-in page says so instead.
+ */
+export function signedOutUnconfirmed(): void {
+	safeSessionStorage.setItem(
+		SIGNED_OUT_APPS,
+		JSON.stringify({ names: [], at: Date.now(), everywhere: "unconfirmed" }),
+	);
+}
+
+/** How a sign-out in this tab in the last two minutes went everywhere, as it kept it. */
+export type SignedOutEverywhere = "confirmed" | "unconfirmed";
 
 /** The apps a sign-out in this tab disconnected in the last two minutes, as it kept them. */
 export function signedOutApps(now = Date.now()): string[] {
+	return read(now)?.names ?? [];
+}
+
+/** Whether a sign-out in this tab in the last two minutes was everywhere, and how it ended. */
+export function signedOutEverywhere(now = Date.now()): SignedOutEverywhere | undefined {
+	return read(now)?.everywhere;
+}
+
+function read(now: number): { names: string[]; everywhere?: SignedOutEverywhere } | undefined {
 	try {
-		let kept: unknown = JSON.parse(safeSessionStorage.getItem(SIGNED_OUT_APPS) ?? "null");
-		if (!kept || typeof kept !== "object") return [];
-		let { at, names } = kept as { at?: unknown; names?: unknown };
-		if (typeof at !== "number" || now - at > SIGNED_OUT_FRESH_MS || now < at) return [];
-		return Array.isArray(names) ? names.filter(name => typeof name === "string") : [];
+		let stored: unknown = JSON.parse(safeSessionStorage.getItem(SIGNED_OUT_APPS) ?? "null");
+		if (!stored || typeof stored !== "object") return undefined;
+		let { at, everywhere, names } = stored as {
+			at?: unknown;
+			everywhere?: unknown;
+			names?: unknown;
+		};
+		if (typeof at !== "number" || now - at > SIGNED_OUT_FRESH_MS || now < at) return undefined;
+		return {
+			names: Array.isArray(names) ? names.filter(name => typeof name === "string") : [],
+			...everywhere === "confirmed" || everywhere === "unconfirmed" ? { everywhere } : {},
+		};
 	} catch {
-		return [];
+		return undefined;
 	}
 }
 
@@ -44,14 +83,40 @@ export function forgetSignedOutApps(): void {
 	safeSessionStorage.removeItem(SIGNED_OUT_APPS);
 }
 
-/** What the sign-in page says of the apps a sign-out disconnected, or nothing for none. */
-export function signedOutLine(names: readonly string[]): string | undefined {
+/**
+ * What the sign-in page says of a sign-out: the apps it disconnected, or nothing for none; and after
+ * signing out everywhere, that every browser is signed out, or that Chopin couldn't confirm it.
+ */
+export function signedOutLine(
+	names: readonly string[],
+	everywhere?: SignedOutEverywhere,
+): string | undefined {
+	if (everywhere === "unconfirmed") {
+		return "You're signed out of Chopin in this browser, but Chopin couldn't confirm that your other browsers are signed out too. To be sure, sign in, then choose Sign out everywhere again.";
+	}
+	if (everywhere === "confirmed") {
+		let signedOut = "You're signed out of Chopin in every browser";
+		if (names.length === 0) return `${signedOut}.`;
+		if (names.length === 1) {
+			return `${signedOut}, and ${
+				names[0]
+			}, which you approved, is disconnected. To use it again, connect it again from the app.`;
+		}
+		return `${signedOut}, and the ${names.length} apps you approved are disconnected: ${
+			list(names)
+		}. To use one again, connect it again from the app.`;
+	}
 	if (names.length === 0) return undefined;
 	if (names.length === 1) {
 		return `Signing out also disconnected ${
 			names[0]
 		}, which you approved in this browser. To use it again, connect it again from the app.`;
 	}
-	let list = new Intl.ListFormat("en", { type: "conjunction" }).format(names);
-	return `Signing out also disconnected ${names.length} apps you approved in this browser: ${list}. To use one again, connect it again from the app.`;
+	return `Signing out also disconnected ${names.length} apps you approved in this browser: ${
+		list(names)
+	}. To use one again, connect it again from the app.`;
+}
+
+function list(names: readonly string[]): string {
+	return new Intl.ListFormat("en", { type: "conjunction" }).format(names);
 }

@@ -202,7 +202,7 @@ test("the keyboard reaches the theme row in the menu's order and chooses along i
 	// Down leaves the row for the next item; Up comes back to its chosen segment.
 	await page.keyboard.press("ArrowRight");
 	await page.keyboard.press("ArrowDown");
-	await expect(page.getByRole("menuitem", { name: "Sign out" })).toBeFocused();
+	await expect(page.getByRole("menuitem", { name: "Sign out", exact: true })).toBeFocused();
 	await page.keyboard.press("ArrowUp");
 	await expect(segment(page, "Light")).toBeFocused();
 	await page.keyboard.press("ArrowUp");

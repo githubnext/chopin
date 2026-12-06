@@ -1,13 +1,18 @@
 import { GitHubIcon } from "@chopin/icons";
 import { useEffect, useState } from "react";
 
-import { forgetSignedOutApps, signedOutApps, signedOutLine } from "./connected-apps/sign-out";
+import {
+	forgetSignedOutApps,
+	signedOutApps,
+	signedOutEverywhere,
+	signedOutLine,
+} from "./connected-apps/sign-out";
 import { clearDocumentCache } from "./document-cache";
 import { LocalLoginShell } from "./local-login-shell";
 
 export function HostedLogin({ signInAgain }: { signInAgain?: "refused-since" }) {
 	let href = githubLoginHref(location.pathname, location.search, location.hash);
-	let [disconnected] = useState(() => signedOutLine(signedOutApps()));
+	let [disconnected] = useState(() => signedOutLine(signedOutApps(), signedOutEverywhere()));
 	// Nobody is signed in, so no document kept in this browser is anyone's to read.
 	useEffect(() => void clearDocumentCache(), []);
 	useEffect(forgetSignedOutApps, []);

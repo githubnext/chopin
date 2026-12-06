@@ -3,7 +3,13 @@ import { describe, expect, test } from "bun:test";
 import { approvedLine, noticeTitle, scopeLines, unseen, usedLine } from "./apps";
 import { safeSessionStorage } from "@chopin/editor/browser-storage";
 
-import { forgetSignedOutApps, signedOutApps, signedOutLine } from "./sign-out";
+import {
+	forgetSignedOutApps,
+	signedOutApps,
+	signedOutEverywhere,
+	signedOutLine,
+	signedOutUnconfirmed,
+} from "./sign-out";
 
 import type { ConnectedApp } from "@chopin/protocol/connected-apps";
 
@@ -99,6 +105,26 @@ describe("the sign-in page after a sign-out", () => {
 	});
 });
 
+describe("the sign-in page after signing out everywhere", () => {
+	test("says every browser is signed out, with every app the person approved", () => {
+		expect(signedOutLine([], "confirmed")).toBe(
+			"You're signed out of Chopin in every browser.",
+		);
+		expect(signedOutLine(["atomic"], "confirmed")).toBe(
+			"You're signed out of Chopin in every browser, and atomic, which you approved, is disconnected. To use it again, connect it again from the app.",
+		);
+		expect(signedOutLine(["atomic", "VS Code"], "confirmed")).toBe(
+			"You're signed out of Chopin in every browser, and the 2 apps you approved are disconnected: atomic and VS Code. To use one again, connect it again from the app.",
+		);
+	});
+
+	test("says Chopin couldn't confirm the other browsers, and how to be sure, when it couldn't", () => {
+		expect(signedOutLine(["atomic"], "unconfirmed")).toBe(
+			"You're signed out of Chopin in this browser, but Chopin couldn't confirm that your other browsers are signed out too. To be sure, sign in, then choose Sign out everywhere again.",
+		);
+	});
+});
+
 describe("what a sign-out kept for the sign-in page", () => {
 	const KEY = "chopin:apps-disconnected-at-sign-out";
 	const AT = Date.parse("2026-09-03T12:00:00.000Z");
@@ -110,6 +136,21 @@ describe("what a sign-out kept for the sign-in page", () => {
 		expect(signedOutApps(AT - 1)).toEqual([]);
 		forgetSignedOutApps();
 		expect(signedOutApps(AT)).toEqual([]);
+	});
+
+	test("keeps whether it was everywhere, and an unconfirmed one replaces it", () => {
+		safeSessionStorage.setItem(
+			KEY,
+			JSON.stringify({ names: ["atomic"], at: AT, everywhere: "confirmed" }),
+		);
+		expect(signedOutEverywhere(AT + 60_000)).toBe("confirmed");
+		expect(signedOutEverywhere(AT + 3 * 60_000)).toBeUndefined();
+		signedOutUnconfirmed();
+		expect(signedOutEverywhere()).toBe("unconfirmed");
+		expect(signedOutApps()).toEqual([]);
+		safeSessionStorage.setItem(KEY, JSON.stringify({ names: [], at: AT, everywhere: "maybe" }));
+		expect(signedOutEverywhere(AT)).toBeUndefined();
+		forgetSignedOutApps();
 	});
 
 	test("is nothing when what was kept can't be read", () => {

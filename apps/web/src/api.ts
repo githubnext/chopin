@@ -324,17 +324,37 @@ const LOGOUT_WINDOW_MS = 30_000;
 const LOGOUT_TRIES = 40;
 
 /**
- * Signs out. A 503 is a server that can't make the sign-out last yet, as one handing over to the
- * next: it is asked again, after the wait it names (Retry-After) or a growing one, until
- * `LOGOUT_WINDOW_MS` is up, the last wait cut to what is left of it, and this resolves only once a
- * server signed out, so nothing says signed out before one did. Woken past the window, as by a
- * computer that slept, it asks no more: a sign-in made since in another tab stays.
+ * How a sign-out ended: `signed-out` once a server answered that it did. Signing out everywhere can
+ * also end `unconfirmed`: asked again after a server couldn't answer, it found this browser's
+ * sign-in already ended, which the first try may have done along with the others, or may not.
  */
-export async function logout(): Promise<void> {
+export type LogoutOutcome = "signed-out" | "unconfirmed";
+
+/**
+ * Signs out of this browser, or with `everywhere` out of every browser of the person, with every app
+ * they approved and the work resting on their sign-in. A 503 is a server that can't make the sign-out
+ * last yet, as one handing over to the next: `onWait` hears how long until it is asked again, after
+ * the wait it names (Retry-After) or a growing one, until `LOGOUT_WINDOW_MS` is up, the last wait cut
+ * to what is left of it, and this resolves only once a server signed out, so nothing says signed out
+ * before one did. Woken past the window, as by a computer that slept, it asks no more: a sign-in made
+ * since in another tab stays. Signing out everywhere from a browser whose sign-in has ended is
+ * refused (401), since it can't say whose; after a 503, or `retried`, that is `unconfirmed` instead.
+ */
+export async function logout(
+	{ everywhere = false, onWait, retried = false }: {
+		everywhere?: boolean;
+		onWait?: (milliseconds: number) => void;
+		/** An earlier sign-out everywhere may have reached a server, as one that failed to answer. */
+		retried?: boolean;
+	} = {},
+): Promise<LogoutOutcome> {
 	let deadline = Date.now() + LOGOUT_WINDOW_MS;
 	for (let attempt = 1;; attempt++) {
-		let result = await fetch("/auth/logout", { method: "POST" });
-		if (result.ok) return;
+		let result = await fetch(everywhere ? "/auth/logout?everywhere=1" : "/auth/logout", {
+			method: "POST",
+		});
+		if (result.ok) return "signed-out";
+		if (everywhere && result.status === 401 && (attempt > 1 || retried)) return "unconfirmed";
 		let named = Number(result.headers.get("retry-after") || Number.NaN);
 		let wait = Math.max(
 			250,
@@ -343,6 +363,7 @@ export async function logout(): Promise<void> {
 		let failed = new ApiError(`logout failed (${result.status})`, result.status);
 		let left = deadline - Date.now();
 		if (result.status !== 503 || attempt >= LOGOUT_TRIES || left <= 0) throw failed;
+		onWait?.(Math.min(wait, left));
 		await new Promise(resolve => setTimeout(resolve, Math.min(wait, left)));
 		if (Date.now() > deadline + 1_000) throw failed;
 	}

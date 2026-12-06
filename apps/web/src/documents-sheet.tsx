@@ -99,6 +99,7 @@ export function DocumentsSheet(
 		onSidebarModeChange,
 		onConnectedApps,
 		onSignOut,
+		onSignOutEverywhere,
 		open,
 		opener,
 		pendingCreations,
@@ -125,6 +126,8 @@ export function DocumentsSheet(
 		/** Set where people connect apps with OAuth: opens Connected apps. */
 		onConnectedApps?: () => void;
 		onSignOut: () => void;
+		/** Set where people sign in with GitHub: asks first, then signs out of every browser. */
+		onSignOutEverywhere?: () => void;
 		open: boolean;
 		opener: RefObject<HTMLButtonElement | null>;
 		pendingCreations: ReadonlyMap<string, DocumentCreationPhase>;
@@ -573,6 +576,13 @@ export function DocumentsSheet(
 										? [{ action: "apps" as const, icon: LinkIcon, label: "Connected apps" }]
 										: []),
 									{ action: "sign-out", icon: SignInIcon, label: "Sign out" },
+									...(onSignOutEverywhere
+										? [{
+											action: "everywhere" as const,
+											icon: SignInIcon,
+											label: "Sign out everywhere…",
+										}]
+										: []),
 								]}
 								label={`Account: ${user.login}`}
 								onClose={() => setAccount(false)}
@@ -580,6 +590,7 @@ export function DocumentsSheet(
 									if (action === "access") {
 										window.open("/auth/github/install", "_blank", "noopener");
 									} else if (action === "apps") onConnectedApps?.();
+									else if (action === "everywhere") onSignOutEverywhere?.();
 									else onSignOut();
 								}}
 								title={user.login}

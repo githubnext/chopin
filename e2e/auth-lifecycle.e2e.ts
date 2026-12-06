@@ -131,7 +131,7 @@ test("hosted sign-in survives process replacement and logout survives another re
 	await page.keyboard.press("Escape");
 	await expect(page.getByRole("button", { name: "Close Add project" })).toHaveCount(0);
 	await page.getByRole("button", { name: "restarting", exact: true }).click();
-	await page.getByRole("menuitem", { name: "Sign out" }).click();
+	await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
 	await expect(page.getByText("Open your workspace")).toBeVisible();
 	await stop(child);
 	await server(directory, false, hosted);
@@ -242,7 +242,7 @@ test("local device approval, backend fallback, restart and logout", async ({ pag
 	await page.keyboard.press("Escape");
 	await expect(page.getByRole("button", { name: "Close Add project" })).toHaveCount(0);
 	await page.getByRole("button", { name: "octocat", exact: true }).click();
-	await page.getByRole("menuitem", { name: "Sign out" }).click();
+	await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
 	await expect(page.getByText("Open your workspace")).toBeVisible();
 	expect(await readdir(join(directory, "fake-vault"))).toHaveLength(0);
 	await stop(child);
@@ -302,7 +302,7 @@ test("local device approval, backend fallback, restart and logout", async ({ pag
 		await expect(page.getByRole("button", { name: "Close Add project" })).toHaveCount(0);
 	}
 	await page.getByRole("button", { name: "octocat", exact: true }).click();
-	await page.getByRole("menuitem", { name: "Sign out" }).click();
+	await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
 	await expect(page.getByText("Open your workspace")).toBeVisible();
 	expect(await readdir(join(directory, "config"))).toHaveLength(0);
 });

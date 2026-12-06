@@ -46,4 +46,16 @@ describe("the account menu", () => {
 		expect(open).toContain('aria-expanded="true"');
 		expect(open).toContain('id="account" role="menu"');
 	});
+
+	test("offers Sign out everywhere, which asks first, only where people sign in with GitHub", () => {
+		let local = renderToStaticMarkup(createElement(AccountMenu, { menu }));
+		let hosted = renderToStaticMarkup(createElement(AccountMenu, {
+			menu: { ...menu, onSignOutEverywhere() {} },
+		}));
+
+		expect(local).toContain("Sign out");
+		expect(local).not.toContain("Sign out everywhere");
+		expect(hosted).toContain("Sign out everywhere…");
+		expect(hosted.indexOf("Sign out everywhere…")).toBeGreaterThan(hosted.indexOf(">Sign out<"));
+	});
 });

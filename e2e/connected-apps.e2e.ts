@@ -230,7 +230,7 @@ test("signing out of the browser that approved an app says it disconnected the a
 	await expect(page.getByRole("heading", { name: "Runners", level: 1 })).toBeFocused();
 	await page.getByRole("complementary", { name: "Projects" }).getByRole("button", { name: handle })
 		.click();
-	await page.getByRole("menuitem", { name: "Sign out" }).click();
+	await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
 	await expect(page.getByRole("status").filter({ hasText: "Signing out also disconnected" }))
 		.toHaveText(
 			"Signing out also disconnected Atomic, which you approved in this browser. To use it again, connect it again from the app.",
@@ -239,6 +239,54 @@ test("signing out of the browser that approved an app says it disconnected the a
 	await page.reload();
 	await expect(page.getByRole("link", { name: "Continue with GitHub" })).toBeVisible();
 	await expect(page.getByText("Signing out also disconnected")).toHaveCount(0);
+});
+
+test("signing out everywhere from one browser ends the person's other browsers and every app they approved", async ({ baseURL, browser, page }) => {
+	let handle = person();
+	await authenticate(page, handle, baseURL!);
+	let elsewhere = await browserFor(browser, handle, baseURL!);
+	// Approved in the other browser, so only signing out everywhere ends it.
+	let token = await connectAtomic(elsewhere, baseURL!);
+	expect(await listDocuments(baseURL!, token)).not.toBe(401);
+	await open(elsewhere, "/runners");
+	await expect(elsewhere.getByRole("heading", { name: "Runners", level: 1 })).toBeFocused();
+
+	await open(page, "/runners");
+	await expect(page.getByRole("heading", { name: "Runners", level: 1 })).toBeFocused();
+	await page.getByRole("complementary", { name: "Projects" }).getByRole("button", { name: handle })
+		.click();
+	await page.getByRole("menuitem", { name: "Sign out everywhere…" }).click();
+	let dialog = page.getByRole("dialog", { name: "Sign out everywhere?" });
+	await expect(dialog).toContainText(
+		`@${handle} is signed out of Chopin in every browser, this one included, and every app you approved is disconnected.`,
+	);
+	await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+	// The first answer comes from a server past its writer lease, as during a takeover: the dialog
+	// says how long it waits, then the next try signs out.
+	let refused = 0;
+	await page.route("**/auth/logout?everywhere=1", async route => {
+		if (refused++ === 0) {
+			await route.fulfill({
+				status: 503,
+				headers: { "retry-after": "1", "content-type": "application/json" },
+				body: JSON.stringify({ error: "storage is unavailable" }),
+			});
+		} else await route.continue();
+	});
+	await dialog.getByRole("button", { name: "Sign out everywhere" }).click();
+	await expect(dialog.getByRole("status")).toHaveText(
+		"Chopin is restarting. Trying again in 1 second…",
+	);
+	await expect(page.getByRole("status").filter({ hasText: "every browser" })).toHaveText(
+		"You're signed out of Chopin in every browser, and Atomic, which you approved, is disconnected. To use it again, connect it again from the app.",
+	);
+	expect(refused).toBe(2);
+	expect(await listDocuments(baseURL!, token)).toBe(401);
+
+	// The other browser's sign-in ended with it: opened again, it shows the sign-in page.
+	await elsewhere.reload();
+	await expect(elsewhere.getByRole("link", { name: "Continue with GitHub" })).toBeVisible();
+	await expect(elsewhere.getByText("every browser")).toHaveCount(0);
 });
 
 test("Connected apps shows an app connected while it's open, within a minute", async ({ baseURL, browser, page }) => {
