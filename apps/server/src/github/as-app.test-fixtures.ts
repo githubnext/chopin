@@ -167,7 +167,7 @@ export function world(options: { permissions?: Record<string, string>; installed
 			pulls.get(number)!.reviewers.push(...reviewers);
 		},
 		async close(token, _repository, number) {
-			writes.push({ op: "close", token, body: { state: "closed" } });
+			writes.push({ op: "close", token, body: { number, state: "closed" } });
 			pulls.get(number)!.state = "closed";
 		},
 		async get(_token, _repository, number) {

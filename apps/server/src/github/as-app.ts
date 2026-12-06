@@ -576,6 +576,8 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 			still?.documentId !== actor.documentId || still.epoch !== owner.epoch
 			|| still.sha !== owner.sha
 		) {
+			// The hold is gone, so this close isn't held: it is only ever the pull request this call's
+			// own open just created, in the repository the token is scoped to by number.
 			let closed = await deps.api.close(write.token, repository, pull.number)
 				.then(() => true, () => false);
 			audit(

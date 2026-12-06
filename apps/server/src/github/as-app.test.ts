@@ -434,6 +434,37 @@ describe("the branch's lock fences open_pull_request against pushes through Chop
 		expect(github.rows.size).toBe(0);
 	});
 
+	test("a hold that runs short while the launch is checked again sends nothing", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		let outcome = await github.tools({}, {
+			live: async () => {
+				github.clock.now += 40_000;
+				return true;
+			},
+		}).openPullRequest({ head: "chopin/fix", base: "main", title: "Fix" });
+		expect(outcome).toMatchObject({ code: "hold-lapsed" });
+		expect(github.writes).toEqual([]);
+	});
+
+	test("a close after the hold ended is only ever the pull request this call just opened", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/other", "c3");
+		let theirs = github.outside.open("chopin/other");
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		github.hooks.open = async () => {
+			github.clock.now += 61_000;
+		};
+		await github.tools().openPullRequest({ head: "chopin/fix", base: "main", title: "Fix" });
+		let closes = github.writes.filter(write => write.op === "close");
+		expect(closes).toEqual([{
+			op: "close",
+			token: expect.any(String),
+			body: { number: 2, state: "closed" },
+		}]);
+		expect(github.pulls.get(theirs)!.state).toBe("open");
+	});
+
 	test("no GitHub write starts with less of the hold left than the write can take", async () => {
 		let github = world();
 		github.push(DOCUMENT, "chopin/fix", "c1");

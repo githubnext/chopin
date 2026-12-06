@@ -38,6 +38,7 @@ import { PostgresStorage } from "../storage/postgres/adapter";
 import type { StorageAdapter } from "../storage/port";
 import { CONNECTOR_PROTOCOLS, registerExperimentRoutes } from "./routes";
 import type { GitHubApp } from "../github/app";
+import type { PullRequestApi } from "../github/pull-requests";
 import type { PoolAttestationConfig } from "./pool-attestation";
 import { type SignedEnvelope, signer, trustedKeys, verifySigned } from "./pool-signed";
 import type { ImdsVerifier } from "./pool-imds";
@@ -155,6 +156,8 @@ async function setup(
 		operatorNotice?: (documentId: string, notice: { id: string; text: string }) => Promise<void>;
 		/** Whether `/mcp` offers launches the pull request tools (GITHUB_TOOLS=on). */
 		githubTools?: true;
+		/** GitHub's pull request endpoints for those tools; GitHub's own unless said. */
+		pullRequestApi?: PullRequestApi;
 	} = {},
 ) {
 	let storage = shared?.storage ?? new MemoryStorage();
@@ -6799,6 +6802,81 @@ test("a launch's token reaches Chopin's tools until its machine token is replace
 	)).json();
 	await request("/api/connector/machine", undefined, undefined, token);
 	expect(await caller(mcp)).toBeUndefined();
+});
+
+test("a Planner's pull request write sends nothing once the turn whose person it credits has ended, though the Planner stays live", async () => {
+	let { world: githubWorld } = await import("../github/as-app.test-fixtures");
+	let github = githubWorld();
+	github.named.nodeId = "repo";
+	github.outside.recreate("chopin/fix", "c1");
+	let sessions = new Map<string, SessionLaunch>();
+	let credentials = {
+		sessionLaunch: async (token: string) => sessions.get(token),
+	} as unknown as AiCredentials;
+	let { documentId, request, pairRunner, runtime, storage, lease } = await setup(undefined, {
+		ai: () => credentials,
+		app: {
+			...github.app,
+			installation: async () => ({
+				id: "77",
+				suspended: false,
+				permissions: { pull_requests: "write", contents: "write", metadata: "read" },
+			}),
+		},
+		pullRequestApi: github.api,
+		githubTools: true,
+	});
+	let connection = await pairRunner(documentId);
+	let credential = "chopin_p_" + "c".repeat(43);
+	await storage.plannerCredentials.put({
+		digest: credentialDigest(credential),
+		machineId: connection.machine,
+		channelId: documentId,
+		expiresAt: new Date(Date.now() + 900_000),
+		requester: "alice",
+	});
+	let minted = await (await request(
+		"/api/connector/mcp-token",
+		{ planner: credential },
+		undefined,
+		connection.machineToken,
+	)).json();
+	let key = { repositoryId: "repo", ref: "refs/heads/chopin/fix" };
+	let until = new Date(Date.now() + 60_000);
+	await storage.documentRefs.take(lease, {
+		...key,
+		holder: "proxy",
+		documentId,
+		operation: "create",
+		now: new Date(),
+		until,
+	});
+	await storage.documentRefs.created(lease, { ...key, holder: "proxy", sha: "c1" });
+	sessions.set("chopin_launch_alice", {
+		userId: "alice",
+		sessionId: "session-1",
+		machineId: connection.machine,
+		channelId: documentId,
+	});
+	github.nodeIds.set("alice", "alice");
+	github.pushers.add("alice");
+	let caller = await runtime.mcpCaller(minted.token, "chopin_launch_alice");
+	expect(caller?.user.id).toBe("alice");
+	// The turn ends while the call prepares, after the branch is held; the Planner and its token
+	// stay live.
+	let tip = github.api.branchTip.bind(github.api);
+	github.api.branchTip = async (...args) => {
+		sessions.delete("chopin_launch_alice");
+		return tip(...args);
+	};
+	let outcome = await caller!.launch!.github!.openPullRequest({
+		head: "chopin/fix",
+		base: "main",
+		title: "Fix",
+	});
+	expect(outcome).toMatchObject({ kind: "refused", code: "hold-lapsed" });
+	expect(github.writes).toEqual([]);
+	expect(await runtime.mcpCaller(minted.token)).toBeDefined();
 });
 
 test("a Planner's MCP call is made as the person whose live turn launch it carries, on its machine and document, and as nobody otherwise", async () => {
