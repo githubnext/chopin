@@ -251,4 +251,38 @@ describe("sending a large backlog again after an outage", () => {
 		},
 		60_000,
 	);
+
+	it(
+		"is saved once what waited in the intake is acknowledged, without sending it again",
+		async () => {
+			jest.useFakeTimers();
+			let room = server();
+			room.open();
+			let doc = new Y.Doc();
+			let provider = new PlanProvider({ wire: room.transport, doc });
+			await provider.connect();
+
+			// A new connection to a room still opening, and 70 small edits typed one by one meanwhile.
+			room.reconnect();
+			await provider.resume();
+			let text = doc.getText("typed");
+			for (let i = 0; i < 70; i++) {
+				text.insert(text.length, "x");
+				await run(20);
+			}
+			// Past several resend intervals, with the intake full of the edits.
+			await run(10_000);
+			let before = room.sent.length;
+
+			room.open();
+			await run(1_000);
+
+			expect(room.closed).toEqual([]);
+			expect(provider.unsaved).toBe(false);
+			expect(room.doc.getText("typed").toString()).toBe("x".repeat(70));
+			await run(60_000);
+			expect(room.sent.length).toBe(before);
+		},
+		60_000,
+	);
 });
