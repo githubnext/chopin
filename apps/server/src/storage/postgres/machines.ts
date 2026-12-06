@@ -18,6 +18,7 @@ import type {
 	CreateMachine,
 	DocumentCollection,
 	EarlierRunner,
+	ForkCopy,
 	ForkStarted,
 	KeptGeneration,
 	Lease,
@@ -194,6 +195,27 @@ class IssueConflict extends Error {}
 const KEY_COLUMNS = `document, purpose, version, wrapper_id AS "wrapperId", wrapped`;
 /** `KEY_COLUMNS` of `snapshot_keys k`. */
 const K_KEY_COLUMNS = `k.document, k.purpose, k.version, k.wrapper_id AS "wrapperId", k.wrapped`;
+type CopyRow = {
+	id: string;
+	destination: string;
+	machineId: string;
+	leasedAt: Date | string;
+	expiresAt: Date | string;
+	outcome: ForkCopy["outcome"] | null;
+};
+const COPY_COLUMNS = `fork_copies.id::text AS id, fork_copies.destination,
+	fork_copies.machine_id AS "machineId", fork_copies.leased_at AS "leasedAt",
+	fork_copies.expires_at AS "expiresAt", fork_copies.outcome`;
+function forkCopy(row: CopyRow): ForkCopy {
+	return {
+		id: row.id,
+		destination: row.destination,
+		machineId: row.machineId,
+		leasedAt: new Date(row.leasedAt),
+		expiresAt: new Date(row.expiresAt),
+		...(row.outcome ? { outcome: row.outcome } : {}),
+	};
+}
 type BaseKeyRow = Omit<StoredSnapshotBaseKey, "wrapped"> & { wrapped: Uint8Array | Buffer };
 const BASE_KEY_COLUMNS =
 	`repository_id AS "repositoryId", version, wrapper_id AS "wrapperId", wrapped`;
@@ -2251,7 +2273,13 @@ export class PostgresMachineStore implements MachineStore {
 				return updated.length > 0;
 			}));
 	}
-	startFork(lease: Lease, document: string, source: string, generation: number) {
+	startFork(
+		lease: Lease,
+		document: string,
+		source: string,
+		generation: number,
+		options: { by?: string; sealed?: boolean } = {},
+	) {
 		return this.run(
 			"start a document's Planner from a saved point",
 			() =>
@@ -2303,7 +2331,13 @@ export class PostgresMachineStore implements MachineStore {
 						machineId: "",
 						baseId: record.baseId,
 						...(baseContent ? { baseContent } : {}),
-						fork: { document: source, chain: fromChain, record },
+						fork: {
+							document: source,
+							chain: fromChain,
+							record,
+							...(options.by === undefined ? {} : { by: options.by }),
+						},
+						...(options.sealed ? { sealed: true as const } : {}),
 					};
 					await transaction`
 					INSERT INTO snapshot_state (document, state)
@@ -2312,6 +2346,154 @@ export class PostgresMachineStore implements MachineStore {
 					return "forked";
 				}),
 		);
+	}
+	leaseCopier(
+		lease: Lease,
+		copy: { id: string; destination: string; machineId: string; expiresAt: Date },
+	) {
+		return this.run(
+			"lease a fork's copier",
+			() =>
+				this.sql.begin(async (transaction): Promise<"leased" | "busy"> => {
+					await this.fence(transaction, lease);
+					// The fork's row, then the machine's, as a wake takes them.
+					let [found] = await transaction<{ state: SnapshotState | string; current: string }[]>`
+					SELECT snapshot_state.state, 'planner-' || COALESCE(floor(EXTRACT(EPOCH FROM channels.planner_reset_at) * 1000)::bigint, 0) AS current
+					FROM channels JOIN snapshot_state ON snapshot_state.document = channels.id
+					WHERE channels.id = ${copy.destination} FOR UPDATE OF channels
+				`;
+					let state = found && parsed(found.state);
+					if (!state?.fork || state.head || !state.sealed || state.chain !== found!.current) {
+						return "busy";
+					}
+					let [machine] = await transaction<{ id: string }[]>`
+					SELECT id FROM machines WHERE id = ${copy.machineId} AND kind = 'pool'
+						AND revoked_at IS NULL AND spent_at IS NULL
+					FOR UPDATE
+				`;
+					if (!machine) return "busy";
+					// One open copy per fork, and one copy per machine, ever.
+					let made = await transaction<{ id: string }[]>`
+					INSERT INTO fork_copies (id, destination, machine_id, expires_at)
+					VALUES (${copy.id}, ${copy.destination}, ${copy.machineId}, ${copy.expiresAt})
+					ON CONFLICT DO NOTHING
+					RETURNING id
+				`;
+					return made.length ? "leased" : "busy";
+				}),
+		);
+	}
+	openCopy(machineId: string) {
+		return this.run("read a machine's open fork copy", async () => {
+			let [row] = await this.sql<Array<CopyRow & { state: SnapshotState | string }>>`
+				SELECT ${this.sql.unsafe(COPY_COLUMNS)}, snapshot_state.state
+				FROM fork_copies JOIN snapshot_state ON snapshot_state.document = fork_copies.destination
+				WHERE fork_copies.machine_id = ${machineId} AND fork_copies.outcome IS NULL
+			`;
+			let fork = row && parsed(row.state)?.fork;
+			return row && fork ? { ...forkCopy(row), fork } : undefined;
+		});
+	}
+	copiesWaiting() {
+		return this.run("read forks waiting on a copy", async () => {
+			let rows = await this.sql<{ destination: string; state: SnapshotState | string }[]>`
+				SELECT snapshot_state.document AS destination, snapshot_state.state
+				FROM snapshot_state JOIN channels ON channels.id = snapshot_state.document
+				WHERE snapshot_state.state ? 'fork' AND NOT snapshot_state.state ? 'head'
+					AND snapshot_state.state->>'sealed' = 'true'
+					AND snapshot_state.state->>'chain' = 'planner-' || COALESCE(floor(EXTRACT(EPOCH FROM channels.planner_reset_at) * 1000)::bigint, 0)
+					AND NOT EXISTS (
+						SELECT 1 FROM fork_copies
+						WHERE fork_copies.destination = snapshot_state.document AND fork_copies.outcome IS NULL
+					)
+			`;
+			return rows.flatMap(row => {
+				let fork = parsed(row.state)?.fork;
+				return fork ? [{ destination: row.destination, fork }] : [];
+			});
+		});
+	}
+	expiredCopies(_now: Date) {
+		return this.run("read fork copies past their time", async () => {
+			// Past its time by the database's clock, which leased it: no server's own decides.
+			let rows = await this.sql<CopyRow[]>`
+				SELECT ${this.sql.unsafe(COPY_COLUMNS)} FROM fork_copies
+				WHERE outcome IS NULL AND expires_at <= statement_timestamp()
+			`;
+			return rows.map(forkCopy);
+		});
+	}
+	endCopy(
+		lease: Lease,
+		id: string,
+		machineId: string,
+		outcome: "recorded" | "failed" | "expired",
+		head?: SnapshotGeneration,
+	) {
+		return this.run(
+			"end a fork copy",
+			() =>
+				this.sql.begin(async (transaction): Promise<boolean> => {
+					await this.fence(transaction, lease);
+					let [copy] = await transaction<{ destination: string }[]>`
+					SELECT destination FROM fork_copies
+					WHERE id = ${id} AND machine_id = ${machineId} AND outcome IS NULL
+					FOR UPDATE
+				`;
+					if (!copy) return false;
+					if (outcome === "recorded") {
+						let [found] = await transaction<{ state: SnapshotState | string }[]>`
+						SELECT snapshot_state.state FROM channels
+						JOIN snapshot_state ON snapshot_state.document = channels.id
+						WHERE channels.id = ${copy.destination} FOR UPDATE OF channels
+					`;
+						let state = found && parsed(found.state);
+						if (!state?.fork || state.head || !head || head.generation !== 1) return false;
+						let { fork, ...rest } = state;
+						let next: SnapshotState = {
+							...rest,
+							head,
+							forkedFrom: { document: fork.document, generation: fork.record.generation },
+						};
+						await transaction`
+						INSERT INTO snapshot_generations (
+							document, chain, generation, base_id, digest, turn_id, signer_key_id,
+							signer_machine_id, attestation_fingerprint, snapshot_id, manifest_sha256, aliased_from,
+							recorded_at
+						) VALUES (
+							${copy.destination}, ${state.chain}, ${head.generation}, ${head.baseId}, ${head.digest},
+							${head.turn}, ${head.signerKeyId}, ${head.signerMachineId}, ${head.attestationFingerprint},
+							${head.snapshotId}, ${head.manifestSha256}, NULL, ${new Date(head.recordedAt)}
+						)
+					`;
+						await transaction`
+						UPDATE snapshot_state SET state = ${JSON.stringify(next)}::text::jsonb
+						WHERE document = ${copy.destination}
+					`;
+					}
+					// The copier is spent in the same write, whatever the copy came to.
+					await transaction`
+					UPDATE machines SET spent_at = COALESCE(spent_at, statement_timestamp())
+					WHERE id = ${machineId}
+				`;
+					await transaction`
+					UPDATE fork_copies SET outcome = ${outcome}, ended_at = statement_timestamp()
+					WHERE id = ${id}
+				`;
+					return true;
+				}),
+		);
+	}
+	forkCopies(destination: string) {
+		return this.run("read a fork's copies", async () => {
+			let rows = await this.sql<Array<CopyRow & { erased: boolean }>>`
+				SELECT ${this.sql.unsafe(COPY_COLUMNS)}, machines.deleted_at IS NOT NULL AS erased
+				FROM fork_copies JOIN machines ON machines.id = fork_copies.machine_id
+				WHERE fork_copies.destination = ${destination}
+				ORDER BY fork_copies.leased_at
+			`;
+			return rows.map(row => ({ ...forkCopy(row), erased: row.erased }));
+		});
 	}
 	revokeSnapshotSigner(lease: Lease, id: string, now: Date) {
 		return this.run("revoke snapshot signer", () =>

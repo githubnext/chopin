@@ -59,6 +59,11 @@ export const CONNECTOR_CAPABILITIES_HEADER = "chopin-connector-capabilities";
  * machine says it, and gives a fork's first wake only to one that does.
  */
 export const SNAPSHOT_FORK_CAPABILITY = "snapshot:fork";
+/**
+ * The label of a pool machine made only to copy a fork's sealed saved point, from the pool's copier
+ * set: it boots no guest and takes no other work, ever.
+ */
+export const COPIER_ROLE = "role:copier";
 /** A capability label: a kind and a value, such as `os:windows` or `tool:cuda`. */
 export const CAPABILITY_LABEL = /^[a-z0-9][a-z0-9._-]{0,31}:[a-z0-9][a-z0-9._-]{0,63}$/;
 /** At most this many labels a machine reports, and a document needs. */

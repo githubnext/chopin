@@ -6959,6 +6959,10 @@ const CONNECTOR_ROUTES = {
 		"leases only the asking machine as a builder, and hands its job back only while the token is current (`route`)",
 	"POST /api/connector/base-build/result":
 		"records a base only as the machine's own helper key signed it while it holds the lease; answers only while the token is current (`route`)",
+	"POST /api/connector/fork-copy":
+		"leases only the asking machine as a copier, and hands its job back only while the token is current (`route`)",
+	"POST /api/connector/fork-copy/report":
+		"records a copy only as the machine's own helper key signed it while it holds the copy; answers only while the token is current (`route`)",
 	"GET /api/connector/machines": "no machine token: a person's browser",
 } as const;
 

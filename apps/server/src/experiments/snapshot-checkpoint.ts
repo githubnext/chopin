@@ -23,6 +23,11 @@ const fields = z.strictObject({
 	baseId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
 	digest: z.string().regex(/^[0-9a-f]{64}$/),
 	turn: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+	/**
+	 * A fork copier's: the attestation fingerprint of the saved point it copied, which a helper signs
+	 * only for an image it checked has that saved point's digest.
+	 */
+	copyOf: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 });
 
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
@@ -73,7 +78,11 @@ export type Checkpoint = z.infer<typeof fields> & {
 	/** The memory image the helper attested with this checkpoint; none for a disk-only checkpoint. */
 	memory?: CheckpointMemory;
 };
-type Expect = Pick<Checkpoint, "document" | "chain" | "generation" | "baseId"> & { turn?: string };
+type Expect = Pick<Checkpoint, "document" | "chain" | "generation" | "baseId"> & {
+	turn?: string;
+	/** The saved point a copier's checkpoint must say it copied; none for any other's, which names none. */
+	copyOf?: string;
+};
 
 export function verifyCheckpoint(
 	attestation: unknown,
@@ -88,7 +97,7 @@ export function verifyCheckpoint(
 		let disk = fields.safeParse(verified.fields);
 		let withMemory = disk.success ? undefined : memoryFields.safeParse(verified.fields);
 		if (!disk.success && !withMemory?.success) return undefined;
-		let { document, chain, generation, baseId, turn, digest } = disk.success
+		let { document, chain, generation, baseId, turn, digest, copyOf } = disk.success
 			? disk.data
 			: withMemory!.data!;
 		if (
@@ -96,6 +105,8 @@ export function verifyCheckpoint(
 			|| generation !== expected.generation
 			|| baseId !== expected.baseId
 			|| (expected.turn !== undefined && turn !== expected.turn)
+			// A copy's checkpoint only from the copier of exactly that saved point, and from nobody else.
+			|| copyOf !== expected.copyOf
 		) return undefined;
 		let [signerKeyId] = keys.keys();
 		let memory = withMemory?.success
@@ -117,6 +128,7 @@ export function verifyCheckpoint(
 			turn,
 			signerKeyId: signerKeyId!,
 			attestationFingerprint: checkpointFingerprint(attestation)!,
+			...(copyOf === undefined ? {} : { copyOf }),
 			...(memory ? { memory } : {}),
 		};
 	} catch (error) {
