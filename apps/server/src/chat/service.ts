@@ -783,10 +783,9 @@ async function endAdopting(context: Room, adopting: Adopting, why: HandedTurnEnd
 	forgetHandedTurn(handed);
 	if (chat.closed) return adopting.done.resolve();
 	// A turn kept as it ran whose end was saved is never waited on (`endedTurn`): this one's end
-	// wasn't, so it is ended and said why, however little of its reply was saved. One that answered
-	// no message and wrote nothing, in a transcript with nothing to mark, left nothing to say it of.
-	let rebuild = half.rebuild;
-	if (rebuild && !half.request && rebuiltEntries(chat.entries, rebuild.afterSeq).length === 0) {
+	// wasn't, so it is ended and said why, however little of its reply was saved. Only a transcript
+	// with no entry at all had nowhere to mark a saved end, and one there says nothing either way.
+	if (half.rebuild && chat.entries.length === 0) {
 		adopting.done.resolve();
 		await drain(context, { job: false, outcome: undefined });
 		return;

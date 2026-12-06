@@ -1415,6 +1415,39 @@ describe("a remote turn armed as it started, whose process is killed", () => {
 		expect(said(next.context)).toEqual(before);
 	});
 
+	it("ends saying why, without Retry, when a turn no message asked for is not taken back before it wrote anything", async () => {
+		let a = await armed();
+		a.client.tools();
+		a.client.text("t1", "Done.");
+		a.client.finish();
+		a.client.end();
+		await until(() => !a.first.context.chat.busy);
+		// A turn Chopin starts with no message of anyone's, killed before it writes anything.
+		void Chat.instruct(a.first.context, "member", "Tidy the plan.", "", {
+			payer: { userId: "U_member", handle: "member" },
+		});
+		let start = await a.raw.next("start");
+		a.raw.send({ type: "started", session: start.session });
+		let turn = await a.raw.next("turn");
+		expect(turn.reattachWithinMs).toBe(120_000);
+		await a.first.kill();
+		a.raw.socket.close();
+		await until(() => !a.first.context.chat.busy);
+
+		let next = await takeOver(a);
+		expect(handedTurn(a.linked.channel.id)?.state).toBe("waiting");
+		await next.browserReturns();
+		// Its client comes back with the turn's session, without the turn.
+		let back = await resume({ ...a, session: start.session as string }, next, []);
+		expect(await back.next("resumed")).toMatchObject({ turns: [] });
+		await next.adopted;
+		await until(() => !next.context.chat.busy);
+		expect(said(next.context).at(-1)).toContain("came back without it");
+		let failure = next.context.chat.entries.at(-1)?.turnFailure;
+		expect(failure).toMatchObject({ kind: "error" });
+		expect(failure?.request).toBeUndefined();
+	});
+
 	it("fails as before when its link drops while its process runs on, kept for no client", async () => {
 		let a = await armed();
 		await write(a.raw, a.client, a.first.plan.revision);
