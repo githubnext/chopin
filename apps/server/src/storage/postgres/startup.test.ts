@@ -220,28 +220,37 @@ if (database) {
 				let held = (await setup.leases.acquire("chopin:writer", "stopped-instance", 8_000))!;
 				await setup.close();
 				let sql = new SQL(database);
-				// The seconds the lease has left now, on storage's clock, rounded up as the server says them.
-				let secondsLeft = async () => {
-					let [row] = await sql<{ seconds: string }[]>`
-						SELECT CEIL(GREATEST(0, CEIL(EXTRACT(EPOCH FROM expires_at - clock_timestamp()) * 1000)) / 1000.0)
-							AS seconds
-						FROM storage_leases WHERE name = 'chopin:writer'
+				let most: number, least: number, waiting: string, child: Subprocess;
+				try {
+					// The stopped server's lease as storage keeps it, to the microsecond: once it expires the started
+					// server's own takes its row.
+					let [{ expiry }] = await sql<{ expiry: string }[]>`
+						SELECT expires_at::text AS expiry FROM storage_leases WHERE name = 'chopin:writer'
 					`;
-					return Number(row!.seconds);
-				};
-				// Its start held for a second and a half, as a busy runner's can be, before it reads the lease.
-				let child = spawn(9079, "ignore", {}, "pipe", heldStart);
-				await Bun.sleep(1_500);
-				let most = await secondsLeft();
-				let stdin = child.stdin as FileSink;
-				stdin.write("\n");
-				await stdin.end();
-				let waiting = await printed(
-					child,
-					/for the previous server's writer lease to expire .*seconds after that\n/,
-				);
-				let least = await secondsLeft();
-				await sql.close();
+					// The seconds that lease has left now, on storage's clock, rounded up as the server says them.
+					let secondsLeft = async () => {
+						let [row] = await sql<{ seconds: string }[]>`
+							SELECT CEIL(
+								GREATEST(0, CEIL(EXTRACT(EPOCH FROM ${expiry}::timestamptz - clock_timestamp()) * 1000)) / 1000.0
+							) AS seconds
+						`;
+						return Number(row!.seconds);
+					};
+					// Its start held for a second and a half, as a busy runner's can be, before it reads the lease.
+					child = spawn(9079, "ignore", {}, "pipe", heldStart);
+					await Bun.sleep(1_500);
+					most = await secondsLeft();
+					let stdin = child.stdin as FileSink;
+					stdin.write("\n");
+					await stdin.end();
+					waiting = await printed(
+						child,
+						/for the previous server's writer lease to expire .*seconds after that\n/,
+					);
+					least = await secondsLeft();
+				} finally {
+					await sql.close();
+				}
 				// It read the lease between those two reads of it, so it says what was left at some moment
 				// between them.
 				let line = waiting.split("\n").find(text =>
