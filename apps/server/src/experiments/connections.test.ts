@@ -479,11 +479,14 @@ test("a heartbeat that comes in as its connection ends, or as its life runs out,
 	let connections = new Connections(() => 0, undefined, undefined, () => elapsed);
 	let ended = shared(connections, 1);
 	void connections.revoke(ended.id);
-	connections.touch(ended);
+	// It says it wasn't heard, which its request is refused on.
+	expect(connections.touch(ended)).toBe(false);
 	expect(connections.fresh(ended)).toBe(false);
 	expect(connections.get(ended.id)).toBeUndefined();
 	let lapsed = shared(connections, 1);
 	elapsed += 90_000;
-	connections.touch(lapsed);
+	expect(connections.touch(lapsed)).toBe(false);
 	expect(connections.get(lapsed.id)).toBeUndefined();
+	let live = shared(connections, 1);
+	expect(connections.touch(live)).toBe(true);
 });
