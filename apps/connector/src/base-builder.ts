@@ -102,6 +102,11 @@ export function baseCheckpoint(answer: Record<string, unknown>) {
 	return { handle, attestation, position };
 }
 
+/** A base build's call of the host snapshot CLI: one of its host commands, through the image helper. */
+export function baseEngineArgs(args: readonly string[], helper: string) {
+	return ["host", ...args, "--mount-helper", helper, "--json"];
+}
+
 type PoolBuilderOptions = {
 	url: string;
 	machine: string;
@@ -205,7 +210,7 @@ async function runPoolBase(
 		let result = await runHostSnapshots({
 			engine: host.engine,
 			cwd: scratch,
-			args: ["base", ...args, "--mount-helper", host.helper, "--json"],
+			args: baseEngineArgs(args, host.helper),
 			env: { baseCacheDir: join(scratch, "cache") },
 			signal,
 		});
