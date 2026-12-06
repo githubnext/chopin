@@ -4357,6 +4357,37 @@ describe("the pool", () => {
 		expect((await choice("member")).planner).toEqual({ state: "held", login: "rival", ...onPool });
 	});
 
+	it("after a restart, keeps a pool machine's idle Planner there when its machine comes back, before anyone opens its document again, until it is idle as long as any", async () => {
+		// Not spread, as `pooled` does: its runtime is the one running after a restart.
+		let dispatch = await dispatchServer({ app: teamApp().app, operators: ["member"] });
+		let headers = { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" };
+		let first = await dispatch.machine("pool-1", { headers });
+		let second = await dispatch.machine("pool-2", { headers });
+		let { channel, url, storage, skew, open } = dispatch;
+		let credentials = () =>
+			storage.plannerCredentials.forDocument(first.id, channel.id, new Date(Date.now() + skew.ms));
+		await dispatch.visit();
+		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		let link = await first.backend();
+		await link.next("attached");
+		// The server starts again. Its machine connects again, its Planner idle, and nobody has asked
+		// for the document in the new process yet. The pool's first look, as another machine polls,
+		// adopts the Planner there and keeps it: moving it off would end the copy whose link is just
+		// coming back.
+		await dispatch.restart();
+		await first.reconnect();
+		await second.reconnect();
+		expect(await second.poll([], 50)).toEqual({ waiting: true });
+		expect(await first.poll([channel.id], 300)).toEqual({ waiting: true });
+		expect(await credentials()).not.toEqual([]);
+		// Nobody uses it for as long as any idle Planner is kept: it goes as any does.
+		open.delete(channel.id);
+		skew.ms += PLANNER_IDLE_MS + 1_000;
+		await dispatch.runtime.sweep();
+		expect(await first.poll([channel.id])).toMatchObject({ kind: "planners", planners: [] });
+		expect(await credentials()).toEqual([]);
+	});
+
 	it("after a restart, starts a pool machine's Planner nowhere else until that machine keeps it or its copy has ended", async () => {
 		let { first, second, visit, channel, url, restart, skew, storage } = await pooled();
 		await visit();
