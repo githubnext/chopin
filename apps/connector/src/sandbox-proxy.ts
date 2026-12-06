@@ -357,6 +357,11 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 			let host: string;
 			let port: number;
 			let forward: Buffer | undefined;
+			/**
+			 * Where a request's secret is its own header, the one request it checked, and its body, is all
+			 * that goes on: the bytes of the body still to come, and none after it.
+			 */
+			let framed: number | undefined;
 			if (method === "CONNECT") {
 				let match = target.match(/^(\[[0-9a-f:]+\]|[^:]+):(\d{1,5})$/i);
 				if (!match) {
@@ -388,6 +393,26 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 				// next is checked against the list too.
 				let upgrading = kept.some(header => /^upgrade:\s*\S/i.test(header))
 					&& headers.some(header => /^connection:.*\bupgrade\b/i.test(header));
+				if (options.secretIn === "authorization") {
+					// One request, framed by its length: a body of another framing, an upgrade, or a request
+					// sent after it could carry what this one was checked for, so none goes on unchecked.
+					let lengths = kept.filter(header => /^content-length:/i.test(header));
+					let length = lengths.length
+						? /^content-length:\s*(\d{1,15})\s*$/i.exec(lengths[0]!)
+						: null;
+					if (
+						upgrading || kept.some(header => /^transfer-encoding:/i.test(header))
+						|| lengths.length > 1 || (lengths.length === 1 && !length)
+					) {
+						client.end(
+							"HTTP/1.1 411 Length Required\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+						);
+						return;
+					}
+					let bytes = length ? Number(length[1]) : 0;
+					framed = bytes - Math.min(bytes, rest.length);
+					rest = rest.subarray(0, bytes);
+				}
 				forward = Buffer.concat([
 					Buffer.from(
 						`${method} ${url.pathname}${url.search} HTTP/1.1\r\n${
@@ -416,7 +441,22 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 				client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
 				if (rest.length) upstream.write(rest);
 			}
-			client.pipe(upstream);
+			if (framed === undefined) client.pipe(upstream);
+			else {
+				// The rest of its body, and then nothing more of the client's.
+				let left = framed;
+				let body = (chunk: Buffer) => {
+					let part = chunk.subarray(0, left);
+					left -= part.length;
+					if (left === 0) client.off("data", body);
+					// Read no faster than the destination takes it, as a pipe would.
+					if (part.length && !upstream.write(part)) {
+						client.pause();
+						upstream.once("drain", () => client.resume());
+					}
+				};
+				if (left > 0) client.on("data", body);
+			}
 			upstream.pipe(client);
 			client.resume();
 		};

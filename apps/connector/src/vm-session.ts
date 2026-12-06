@@ -476,25 +476,42 @@ const RELAY_RETRY_MS = 30_000;
 /**
  * `helperStream`, asked for again, waiting a little longer each time, while the helper says it can't
  * open the relay now: it carries as many as it may already (`busy`), or the guest's port takes no
- * connection yet (`guest-refused`, as before its launcher listens); for at most `RELAY_RETRY_MS`.
+ * connection yet (`guest-refused`, as before its launcher listens); for at most `retryMs` in all.
  */
-async function relayStream(
+export async function relayStream(
 	helper: string,
 	request: Parameters<typeof helperStream>[1],
 	signal: AbortSignal,
+	retryMs = RELAY_RETRY_MS,
 ) {
-	let started = performance.now();
+	let until = performance.now() + retryMs;
 	for (let wait = 250;; wait = Math.min(wait * 2, 4_000)) {
+		// Each try answers within what the whole wait has left, so all of it ends in `retryMs`.
+		let left = until - performance.now();
 		try {
-			return await helperStream(helper, request, signal);
+			return await helperStream(
+				helper,
+				request,
+				signal,
+				Math.max(1, Math.min(STREAM_ANSWER_MS, left)),
+			);
 		} catch (error) {
 			let again = error instanceof VmRefused
 				&& (error.code === "busy" || error.code === "guest-refused") && !signal.aborted
-				&& performance.now() - started + wait <= RELAY_RETRY_MS;
+				&& performance.now() + wait < until;
 			if (!again) throw error;
-			await new Promise<void>(resolve =>
-				later("ask again for a relay into a guest machine", wait, () => resolve())
-			);
+			// A wait the caller gives up on ends at once.
+			await new Promise<void>((resolve, reject) => {
+				let stop = () => {
+					clearTimeout(timer);
+					reject(signal.reason ?? new Error("Stopped."));
+				};
+				let timer = later("ask again for a relay into a guest machine", wait, () => {
+					signal.removeEventListener("abort", stop);
+					resolve();
+				});
+				signal.addEventListener("abort", stop, { once: true });
+			});
 		}
 	}
 }
@@ -704,13 +721,14 @@ async function startMachine(
 		await served?.close().catch(() => {});
 	};
 	if (egress) {
-		let address = new URL(reached);
+		// The address and port as the helper named them, which its slot's rules let the guest reach.
+		let address = proxyAddress(reached)!;
 		try {
 			served = await startProxy({
 				hosts: egress.hosts,
 				launches: secrets,
 				secretIn: "authorization",
-				listen: { host: address.hostname, port: Number(address.port) },
+				listen: address,
 				...egress.refused ? { refused: egress.refused } : {},
 			});
 		} catch (error) {
@@ -723,7 +741,7 @@ async function startMachine(
 				),
 			);
 		}
-		reached = `http://${PROXY_USER}:${secret}@${address.host}`;
+		reached = `http://${PROXY_USER}:${secret}@${address.host}:${address.port}`;
 	}
 	let launcher: GuestLauncher | undefined;
 	let agent: GuestAgent | undefined;
@@ -769,7 +787,10 @@ async function startMachine(
 	return {
 		slot,
 		proxy: reached,
-		...secret ? { secrets: [secret] } : {},
+		// The secret as the guest's clients send it too, base64 in their proxy authentication.
+		...secret
+			? { secrets: [secret, Buffer.from(`${PROXY_USER}:${secret}`).toString("base64")] }
+			: {},
 		restored: reply.restored === true,
 		launcher,
 		agent,
@@ -865,13 +886,18 @@ async function startMachine(
 }
 
 /** `http://A.B.C.D:PORT`, an IPv4 address and a port the guest can reach, or nothing else. */
-function proxyAddress(proxy: string) {
+function proxyAddress(proxy: string): { host: string; port: number } | undefined {
 	let match = /^http:\/\/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{1,5})$/.exec(proxy);
-	if (!match) return false;
+	if (!match) return undefined;
 	let [, ...parts] = match;
 	let port = Number(parts.pop());
+	let host = parts.join(".");
+	// One address of one host: never every address, nor every host's.
+	if (host === "0.0.0.0" || host === "255.255.255.255") return undefined;
 	return parts.every(part => Number(part) <= 255 && String(Number(part)) === part) && port >= 1
-		&& port <= 65_535;
+			&& port <= 65_535
+		? { host, port }
+		: undefined;
 }
 
 /**
