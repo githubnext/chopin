@@ -15,10 +15,17 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 		return this.run("keep a system instruction for the Planner", () =>
 			this.sql.begin(async db => {
 				await this.fence(db, lease);
-				let [channel] = await db`
-				SELECT id FROM channels WHERE id = ${input.channelId} AND archived_at IS NULL FOR UPDATE
+				// The focused child's row too, so archiving it either comes first or removes this one.
+				let ids = [
+					input.channelId,
+					...input.instruction.focus ? [input.instruction.focus.channelId] : [],
+				];
+				let live = await db`
+				SELECT id FROM channels WHERE id IN ${
+					db(ids)
+				} AND archived_at IS NULL ORDER BY id FOR UPDATE
 			`;
-				if (!channel) return { result: "closed" as const, expired: false };
+				if (live.length < ids.length) return { result: "closed" as const, expired: false };
 				let removed = await db<{ delivered: boolean }[]>`
 				DELETE FROM planner_system_instructions WHERE channel_id = ${input.channelId}
 					AND expires_at <= ${input.queuedAt} RETURNING delivered
@@ -45,11 +52,11 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 				`;
 				}
 				await db`
-				INSERT INTO planner_system_instructions (channel_id, entry_id, request_key, instruction, queued_at, expires_at)
+				INSERT INTO planner_system_instructions
+					(channel_id, entry_id, request_key, focus_id, instruction, queued_at, expires_at)
 				VALUES (${input.channelId}, ${input.id}, ${input.key}, ${
-					JSON.stringify(input.instruction)
-				}::jsonb,
-					${input.queuedAt}, ${input.expiresAt})
+					input.instruction.focus?.channelId ?? null
+				}, ${JSON.stringify(input.instruction)}::jsonb, ${input.queuedAt}, ${input.expiresAt})
 			`;
 				return { result: "kept" as const, expired };
 			}));
@@ -65,6 +72,28 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 		});
 	}
 
+	waiting(channelId: string, key: string, now: Date) {
+		return this.run("find a waiting system instruction", async () => {
+			let [row] = await this.sql`
+				SELECT 1 FROM planner_system_instructions
+				WHERE channel_id = ${channelId} AND request_key = ${key} AND NOT delivered
+					AND expires_at > ${now}
+			`;
+			return !!row;
+		});
+	}
+
+	allow(lease: Lease, channelId: string, before: Date) {
+		return this.run("let system instructions reach the Planner", () =>
+			this.sql.begin(async db => {
+				await this.fence(db, lease);
+				await db`
+				UPDATE planner_system_instructions SET eligible = true
+				WHERE channel_id = ${channelId} AND queued_at < ${before} AND NOT delivered AND NOT eligible
+			`;
+			}));
+	}
+
 	claim(lease: Lease, input: Parameters<SystemInstructionStore["claim"]>[1]) {
 		return this.run("claim a system instruction for the Planner", () =>
 			this.sql.begin(async db => {
@@ -75,6 +104,7 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 					queuedAt: Date;
 					expiresAt: Date;
 					instruction: Body | string;
+					sending: boolean;
 				}[]>`
 				UPDATE planner_system_instructions AS instruction
 				SET claim_token = ${input.token}, claim_fence = ${lease.fencing}, claimed_until = ${input.until}
@@ -82,12 +112,13 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 					AND entry_id = (
 						SELECT p.entry_id FROM planner_system_instructions p JOIN channels c ON c.id = p.channel_id
 						WHERE p.channel_id = ${input.channelId} AND c.archived_at IS NULL
-							AND NOT p.delivered AND p.queued_at < ${input.before} AND p.expires_at > ${input.now}
+							AND NOT p.delivered AND p.eligible AND p.expires_at > ${input.now}
 						ORDER BY p.queued_at, p.entry_id LIMIT 1
 					)
 					AND NOT delivered AND (claimed_until IS NULL OR claimed_until <= ${input.now}
 						OR claim_fence <> ${lease.fencing})
-				RETURNING entry_id AS id, request_key AS key, queued_at AS "queuedAt", expires_at AS "expiresAt", instruction.instruction
+				RETURNING entry_id AS id, request_key AS key, queued_at AS "queuedAt", expires_at AS "expiresAt",
+					instruction.instruction, instruction.sending
 			`;
 				return row && {
 					...row,
@@ -101,6 +132,23 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 			}));
 	}
 
+	sending(lease: Lease, channelId: string, id: string, token: string, now: Date) {
+		return this.run(
+			"record that a system instruction is being sent",
+			() =>
+				this.sql.begin(async db => {
+					await this.fence(db, lease);
+					let marked = await db`
+				UPDATE planner_system_instructions SET sending = true
+				WHERE channel_id = ${channelId} AND entry_id = ${id} AND claim_token = ${token}
+					AND NOT delivered AND expires_at > ${now}
+				RETURNING 1
+			`;
+					return marked.length > 0;
+				}),
+		);
+	}
+
 	settle(lease: Lease, channelId: string, id: string, token: string, delivered: boolean) {
 		return this.run(
 			"settle a system instruction for the Planner",
@@ -109,7 +157,8 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 					await this.fence(db, lease);
 					await db`
 				UPDATE planner_system_instructions
-				SET delivered = ${delivered}, claim_token = NULL, claim_fence = NULL, claimed_until = NULL
+				SET delivered = ${delivered}, sending = sending AND ${delivered}, claim_token = NULL,
+					claim_fence = NULL, claimed_until = NULL
 				WHERE channel_id = ${channelId} AND entry_id = ${id} AND claim_token = ${token}
 			`;
 				}),

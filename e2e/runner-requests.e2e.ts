@@ -259,6 +259,73 @@ test("a stored automatic instruction waits for a separate turn after someone's r
 	}
 });
 
+test("an automatic instruction waiting before a message kept across a restart runs after that message", async ({ pool, page }) => {
+	test.setTimeout(70_000);
+	let id = crypto.randomUUID();
+	let entry = "waiting-message";
+	let personText = "Review the score";
+	let systemText = "Check the tuning notes afterwards";
+	await authenticate(page, MEMBER, pool.origin);
+	await connectAi(page, pool.origin);
+	await createChannel(pool.port, id, undefined, MEMBER);
+	let now = Date.now();
+	await seedChannel(pool.port, id, "# The score\n", {
+		transcript: [{
+			id: entry,
+			author: { kind: "member", handle: MEMBER },
+			text: personText,
+			ts: Math.floor(now / 1000),
+			queued: { rev: 1, position: 1 },
+		}],
+	});
+	let database = new SQL(databaseUrl(pool.port));
+	try {
+		await database`
+			INSERT INTO planner_system_instructions
+				(channel_id, entry_id, request_key, instruction, queued_at, expires_at)
+			VALUES (${id}, 'tuning-notes', 'tuning-notes', ${
+			JSON.stringify({ userId: `U_${MEMBER}`, handle: MEMBER, text: systemText })
+		}::jsonb, ${new Date(now - 60_000)}, ${new Date(now + 60 * 60_000)})
+		`;
+		await database`
+			INSERT INTO chat_queue (channel_id, entry_id, user_id, handle, repository, created_at)
+			VALUES (${id}, ${entry}, ${`U_${MEMBER}`}, ${MEMBER},
+				${
+			JSON.stringify({ id: "R_score", owner: "octo-org", name: "score", defaultBranch: "main" })
+		}::jsonb,
+				${new Date(now)})
+		`;
+	} finally {
+		await database.close();
+	}
+	await pool.restart();
+	await pool.leaseOne();
+	let prompts: string[] = [];
+	let client = await connectAgent({
+		url: pool.origin,
+		token: await pool.plannerCredential(id),
+		document: id,
+		handlers: {
+			ai() {},
+			turn(context) {
+				let prompt = context.message.prompt;
+				if (prompt.includes(systemText)) prompts.push("automatic");
+				else if (prompt.includes(personText) && !prompts.includes("member")) prompts.push("member");
+				context.emit({ type: "text-start", id: "answer" });
+				context.emit({ type: "text-delta", id: "answer", delta: "Done." });
+				context.emit({ type: "text-end", id: "answer" });
+				finishTurn(context);
+			},
+		},
+	});
+	try {
+		await expect.poll(() => prompts).toEqual(["member", "automatic"]);
+		expect(await pool.state()).toEqual({ queued: 0, leased: 1 });
+	} finally {
+		await client.detach();
+	}
+});
+
 test("a background plan check doesn't start a sleeping Planner", async ({ pool, page }) => {
 	test.setTimeout(60_000);
 	let id = crypto.randomUUID();

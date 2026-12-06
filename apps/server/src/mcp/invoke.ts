@@ -47,7 +47,7 @@ export type InvocationRoute = {
 	/** The account whose client holds the document's Planner, if one does. */
 	plannerAccount: (rootId: string) => string | undefined;
 	systemTurns: SystemTurns;
-	systemInstructions?: Pick<PendingSystemInstructions, "seen" | "keep">;
+	systemInstructions?: Pick<PendingSystemInstructions, "seen" | "waiting" | "keep">;
 };
 
 export const MAX_SYSTEM_TURNS_PER_HOUR = 10;
@@ -119,6 +119,12 @@ export async function invokeRouted(
 		let posted = (entryId: string) => context.chat.entries.some(entry => entry.id === entryId);
 		let pending = async (entryId: string) =>
 			!!input.system && !!await route.systemInstructions?.seen(rootId, entryId);
+		let instruction = {
+			userId: input.user.id,
+			handle: input.user.login,
+			text: input.instruction,
+			...(focus ? { focus } : {}),
+		};
 		let delivery: Chat.InvokedEntry = { entryId: ulid() };
 		let charged = false;
 		let code: InvokePlannerError | undefined;
@@ -130,6 +136,14 @@ export async function invokeRouted(
 			else if (reconciled) delivery = reconciled;
 			if (!code && input.keyed && await pending(delivery.entryId)) {
 				delivery.delivered?.("reached");
+				release();
+				return undefined;
+			}
+			// The same unkeyed instruction waiting for the Planner is this one: it runs once, then.
+			if (
+				!code && input.system && !input.keyed
+				&& await route.systemInstructions?.waiting(rootId, instruction)
+			) {
 				release();
 				return undefined;
 			}
@@ -155,12 +169,7 @@ export async function invokeRouted(
 				let kept = await route.systemInstructions.keep({
 					channelId: rootId,
 					id: delivery.entryId,
-					instruction: {
-						userId: input.user.id,
-						handle: input.user.login,
-						text: input.instruction,
-						...(focus ? { focus } : {}),
-					},
+					instruction,
 				}, !!input.keyed);
 				if (kept === "kept") {
 					delivery.delivered?.("reached");

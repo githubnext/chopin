@@ -168,7 +168,7 @@ import {
 	MCP_SESSION_IDLE_MS,
 	type PlannerInvocation,
 } from "./mcp/hosted";
-import { PendingSystemInstructions } from "./mcp/system-instructions";
+import { PendingSystemInstructions, type SystemDelivery } from "./mcp/system-instructions";
 import { CANNOT_STEER } from "./chat/steering";
 import { registerMcpRoutes } from "./mcp/routes";
 import { registerNavigationRoutes } from "./navigation/routes";
@@ -1412,6 +1412,10 @@ async function resumeLine(channelId: string, threads = false): Promise<void> {
 			&& waiting()?.entry === first.entry && room.plan === opened && !opened.chat.closed
 		) {
 			await experiments?.plannerAsked(channelId, "queued-message", first.userId);
+			// It asks for the Planner again, for its sender: what waits for one may run on it too.
+			void pendingSystemInstructions.requested(channelId, hostedAuth.clock()).catch(err =>
+				console.error("chopin: could not hand an automatic instruction to the Planner -", err)
+			);
 		}
 	}
 	Chat.resume(context);
@@ -1557,15 +1561,28 @@ function invokeDocumentPlanner(input: PlannerInvocation) {
 	);
 }
 
-async function deliverSystemInstruction(row: PendingSystemInstruction): Promise<boolean> {
+/**
+ * Starts a waiting automatic instruction's own turn, and says once its prompt went out or could
+ * not: a notice already in Chat says only that an earlier attempt began, so its turn starts again
+ * without a second notice.
+ */
+async function deliverSystemInstruction(
+	row: PendingSystemInstruction,
+	sending: () => Promise<boolean>,
+): Promise<SystemDelivery> {
 	let { channelId, id, instruction } = row;
-	let discard = (reason: "document-unavailable" | "caller-not-authorized" | "expired") => {
+	let discard = (
+		reason: "document-unavailable" | "caller-not-authorized" | "expired" | "stopped",
+	) => {
 		console.info(
 			`chopin: automatic Planner instruction dropped document=${channelId} reason=${reason}`,
 		);
-		return true;
+		return "done" as const;
 	};
-	return withDocumentTransition(channelId, async () => {
+	let sent = Promise.withResolvers<Chat.Sent>();
+	let unstarted = await withDocumentTransition(channelId, async (): Promise<
+		SystemDelivery | undefined
+	> => {
 		let channel = await storage.channels.get(channelId);
 		if (
 			!channel || channel.archivedAt || channel.parentChannelId || deletingChannels.has(channelId)
@@ -1578,7 +1595,7 @@ async function deliverSystemInstruction(row: PendingSystemInstruction): Promise<
 				return discard("document-unavailable");
 			}
 		}
-		if (!await plannerReady(channelId) || plannerAttachments?.busy(channelId)) return false;
+		if (!await plannerReady(channelId) || plannerAttachments?.busy(channelId)) return "later";
 		if (
 			!mayInvokeSystem(
 				channel.createdBy,
@@ -1589,18 +1606,17 @@ async function deliverSystemInstruction(row: PendingSystemInstruction): Promise<
 			return discard("caller-not-authorized");
 		}
 		let owner = await ownerBindings?.resolve(channelId);
-		if (!owner) return false;
+		if (!owner) return "later";
 		let repository = owner.repository;
 		owner.release();
 		let writes = await memberWrites(repository, instruction.userId, undefined, instruction.handle);
-		if (writes !== true) return writes === false && discard("caller-not-authorized");
+		if (writes !== true) return writes === false ? discard("caller-not-authorized") : "later";
 		if (row.expiresAt <= hostedAuth.clock()) return discard("expired");
 		let { context, release } = await openRootChat(channelId, undefined, repository, undefined);
 		let started = false;
 		try {
-			if (context.chat.entries.some(entry => entry.id === id)) return true;
 			if (row.expiresAt <= hostedAuth.clock()) return discard("expired");
-			if (context.chat.pendingSends || context.chat.queue.length) return false;
+			if (context.chat.pendingSends || context.chat.queue.length) return "later";
 			let refusal = await Chat.invoke(
 				context,
 				{ id: instruction.userId, login: instruction.handle },
@@ -1609,14 +1625,28 @@ async function deliverSystemInstruction(row: PendingSystemInstruction): Promise<
 				instruction.focus,
 				release,
 				`Automatic follow-up requested by @${instruction.handle}.`,
-				{ entryId: id, expiresAt: row.expiresAt.getTime() },
+				{
+					entryId: id,
+					expiresAt: row.expiresAt.getTime(),
+					sending: { begin: sending, outcome: sent.resolve },
+				},
 			);
 			started = !refusal;
-			return started || row.expiresAt <= hostedAuth.clock() && discard("expired");
+			if (started) return undefined;
+			return row.expiresAt <= hostedAuth.clock() ? discard("expired") : "later";
 		} finally {
 			if (!started) release();
 		}
 	});
+	if (unstarted) return unstarted;
+	let outcome = await sent.promise;
+	if (outcome === "stopped") return discard("stopped");
+	if (outcome === "unknown") {
+		console.info(
+			`chopin: automatic Planner instruction may have reached the Planner document=${channelId}`,
+		);
+	}
+	return outcome === "unsent" ? "unsent" : "done";
 }
 
 /**
@@ -1690,18 +1720,29 @@ async function plannerReady(channelId: string): Promise<boolean> {
 
 type RequestStarted = (channelId: string, at: Date) => void;
 
+/**
+ * Runs a person's action that may ask for the document's Planner. Such a request lets the
+ * automatic instructions waiting before it through at once, in storage, so a writer that takes
+ * over meanwhile has them; they are handed over only once the action is done, behind its own turn.
+ */
 async function afterPlannerRequest<T>(run: (started: RequestStarted) => Promise<T>): Promise<T> {
-	let action: { request?: { channelId: string; at: Date } } = {};
-	let result = await run((channelId, at) => {
-		action.request = { channelId, at };
-	});
-	if (action.request) {
-		let { channelId, at } = action.request;
-		void pendingSystemInstructions.requested(channelId, at).catch(err =>
-			console.error("chopin: could not hand an automatic instruction to the Planner -", err)
-		);
+	let allowed: Array<{ channelId: string; saved: Promise<boolean> }> = [];
+	try {
+		return await run((channelId, at) => {
+			let saved = pendingSystemInstructions.allow(channelId, at).then(() => true, err => {
+				console.error("chopin: could not let automatic instructions reach the Planner -", err);
+				return false;
+			});
+			allowed.push({ channelId, saved });
+		});
+	} finally {
+		for (let { channelId, saved } of allowed) {
+			void saved.then(ok => ok ? pendingSystemInstructions.resume(channelId) : undefined).catch(
+				err =>
+					console.error("chopin: could not hand an automatic instruction to the Planner -", err),
+			);
+		}
 	}
-	return result;
 }
 
 async function plannerStarting(
