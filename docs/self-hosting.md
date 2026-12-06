@@ -208,7 +208,7 @@ Configure your reverse proxy (Caddy/Nginx) to terminate TLS at `APP_ORIGIN` (roo
 bun install --frozen-lockfile
 bun run build
 bun run migrate
-exec bun apps/server/src/main.ts
+BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=5 exec bun apps/server/src/main.ts
 ```
 
 `bun run migrate` reads only `STORAGE_DRIVER` and `DATABASE_URL`. Run under a supervisor that restarts on all exits (including exit `0`, used on lease-loss shutdowns). For `AUTH_MODE=local` evaluation on loopback (`127.0.0.1`), run from source rather than Docker (see [Local device-flow sign-in](authentication.md#local-device-flow-sign-in)).
@@ -569,7 +569,7 @@ A managed PostgreSQL's failover or maintenance restart refuses connections for s
 
 - **Up to 15 s:** The server keeps serving. A save the database drops waits and runs again, for as long as the server holds the writer lease. An editor's change is acknowledged only after it's committed, and until then the browser keeps it and sends it again after a reconnect.
 - **Longer than 25 s:** The server can no longer renew the writer lease, so it stops. Between 15 s and 25 s, whether it stops depends on when it last renewed the lease.
-- **After the server stops:** The process that starts next, or a slot waiting with `HANDOVER=wait`, waits for the database instead of exiting, so a restart policy's backoff doesn't add to the outage. It usually takes the writer lease within about 5 s of the database answering again, then starts as usual. When connection attempts to the database hang instead of failing, allow up to about 15 s, since each attempt waits up to 10 s to connect.
+- **After the server stops:** The process that starts next, or a slot waiting with `HANDOVER=wait`, waits for the database instead of exiting, so a restart policy's backoff doesn't add to the outage. It usually takes the writer lease within about 5 s of the database answering again, then starts as usual. When connection attempts to the database hang instead of failing, allow up to about 15 s, since each attempt waits up to 10 s to connect. A failover can also move the database's name to another address: the Docker image resolves names again after 5 s (`BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=5`), where Bun's own default keeps an address for 30 s, so set the same variable when you run Chopin from source.
 
 While a process waits, the server log says where it's trying to reach and why it can't, then how long the wait took:
 

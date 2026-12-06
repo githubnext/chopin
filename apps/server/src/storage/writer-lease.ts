@@ -51,13 +51,18 @@ export class WriterLease {
 
 	/**
 	 * Whether this process holds the lease now: held, not stopped on its way to being released, and
-	 * before the deadline its safety margin sets, measured from when the last renewal was sent, by
-	 * this process's own clock, whether or not the watchdog has run yet.
+	 * before the deadline its safety margin sets by each of two clocks, whether or not the watchdog
+	 * has run yet. By the monotonic clock, measured from when the last renewal was sent, which a step
+	 * of the wall clock doesn't move; and by the wall clock against the expiry the database gave the
+	 * lease, which time this process spent suspended doesn't hide, as it hides it from the monotonic
+	 * clock. So neither clock alone keeps a lease past its deadline.
 	 */
 	holds(): boolean {
-		return this.held !== undefined
+		let held = this.held;
+		return held !== undefined
 			&& !this.#stopped
-			&& performance.now() < this.#renewedAt + this.#timing.ttlMs - this.#timing.safetyMs;
+			&& performance.now() < this.#renewedAt + this.#timing.ttlMs - this.#timing.safetyMs
+			&& Date.now() < held.expiresAt.getTime() - this.#timing.safetyMs;
 	}
 
 	/** Arms the safety deadline and starts renewing. */

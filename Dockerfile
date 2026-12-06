@@ -74,10 +74,14 @@ RUN apt-get update \
 
 # The atomic Planner's per-document directories live under $XDG_STATE_HOME/chopin;
 # mount a volume at /var/lib/chopin to keep them.
+# Bun keeps a resolved address for 30 s; a managed PostgreSQL's failover moves its name to another
+# address, and a connection to the old one waits out its timeout, so names are resolved again
+# after 5 s.
 ENV NODE_ENV=production \
 	PORT=8787 \
 	SERVER_HOST=0.0.0.0 \
-	XDG_STATE_HOME=/var/lib/chopin
+	XDG_STATE_HOME=/var/lib/chopin \
+	BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=5
 
 COPY --from=production-dependencies --chown=bun:bun /app/node_modules ./node_modules
 COPY --from=production-dependencies --chown=bun:bun /app/apps/server/node_modules ./apps/server/node_modules

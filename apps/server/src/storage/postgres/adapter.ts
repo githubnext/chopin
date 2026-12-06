@@ -1513,6 +1513,14 @@ export class PostgresStorage implements StorageAdapter {
 
 	async health(): Promise<void> {
 		await this.#run("check storage", async () => {
+			// First on a connection of its own that gives up after 3 s, not the pool's 10 s: a start that
+			// waits for the database to come back asks again sooner.
+			let probe = new SQL(this.#url, { connectionTimeout: 3, idleTimeout: 1, max: 1 });
+			try {
+				await probe`SELECT 1`;
+			} finally {
+				await probe.close(FORCE_CLOSE).catch(() => {});
+			}
 			await this.#sql`SELECT 1`;
 			await verifyMigrations(this.#sql);
 		});
