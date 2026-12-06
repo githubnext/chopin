@@ -389,10 +389,10 @@ describe("a published base's descriptor", () => {
 			COMMIT,
 			NOW,
 		);
-	let descriptor = (os: string) =>
+	let descriptor = (os: string, baseId = id) =>
 		JSON.stringify({
 			version: 1,
-			baseId: id,
+			baseId,
 			os,
 			imageFormat: "raw",
 			rawSha256: raw,
@@ -417,10 +417,11 @@ describe("a published base's descriptor", () => {
 		expect(typeof publishedBase(descriptor("win32"), reported, lease("linux"))).toBe("string");
 	});
 
-	test("takes only a content id of exactly the engine's shape", () => {
+	test("takes only a content id that is exactly the one the engine derives from its image, though its descriptor names it", () => {
 		for (let contentId of [`${id}0`, `x${id}`]) {
-			expect(typeof publishedBase(descriptor("linux"), { ...reported, contentId }, lease("linux")))
-				.toBe("string");
+			expect(
+				publishedBase(descriptor("linux", contentId), { ...reported, contentId }, lease("linux")),
+			).toBe("its descriptor's id isn't the one reported, from its image");
 		}
 	});
 });
