@@ -43,10 +43,24 @@ const SIGNALS = new Set([
 	"SIGXFSZ",
 ]);
 
-/** `how` a backend ended, where it is one Chopin shows: `exit <0–255>` or `signal <name>`. */
+/** The largest code a Windows process can exit with: its unsigned 32-bit DWORD. */
+const LARGEST_EXIT = 0xffff_ffff;
+
+/**
+ * `how` a backend ended, where it is one Chopin shows: `exit <0–255>`, `signal <name>`, or a
+ * Windows process's whole exit code with its hex beside it, `exit 3221225477 (0xC0000005)`, so a
+ * crash's NTSTATUS reads at once. Its own result is checked again unchanged, as the server checks
+ * what a connector already checked.
+ */
 export function checkedHow(how: string): string | undefined {
-	let exit = /^exit (0|[1-9]\d{0,2})$/.exec(how);
-	if (exit) return Number(exit[1]) <= 255 ? how : undefined;
+	let exit = /^exit (0|[1-9]\d{0,9})(?: \((0x[0-9A-F]{8})\))?$/.exec(how);
+	if (exit) {
+		let code = Number(exit[1]);
+		if (code <= 255) return exit[2] ? undefined : how;
+		if (code > LARGEST_EXIT) return undefined;
+		let shown = `exit ${code} (0x${code.toString(16).toUpperCase().padStart(8, "0")})`;
+		return !exit[2] || shown === how ? shown : undefined;
+	}
 	let signal = /^signal (SIG[A-Z0-9]{2,8})$/.exec(how);
 	return signal && SIGNALS.has(signal[1]!) ? how : undefined;
 }
