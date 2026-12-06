@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
+import { background, later } from "./background";
 import {
 	BadRequest,
 	CREDENTIALS_ROOT,
@@ -256,7 +257,8 @@ export function serveLauncher(
 			exited = { code, signal };
 			drained();
 			// A process it left running may hold its streams open: the launch ends anyway.
-			setTimeout(() => end(current, exited!), DRAIN_MS).unref();
+			later("end a launch whose streams stayed open", DRAIN_MS, () => end(current, exited!))
+				.unref();
 		});
 		return { id: request.id, ok: true, launch: state(current) };
 	};
@@ -394,27 +396,35 @@ export function serveLauncher(
 					return;
 				}
 				let then: (() => void) | undefined;
-				handle(connection, request, next => then = next).then(
-					reply => {
-						if (socket.destroyed) return;
-						socket.write(encode(reply));
-						then?.();
-					},
-					error => {
-						let refused = error instanceof Refused
-							? error
-							: error instanceof BadRequest
-							? new Refused("bad-request", error.message)
-							: new Refused(
-								"failed",
-								(error as NodeJS.ErrnoException).code ?? "The launcher failed.",
-							);
-						if (!socket.destroyed) {
-							socket.write(
-								encode({ id: request.id, ok: false, code: refused.code, message: refused.message }),
-							);
-						}
-					},
+				background(
+					"answer a request from the host",
+					handle(connection, request, next => then = next).then(
+						reply => {
+							if (socket.destroyed) return;
+							socket.write(encode(reply));
+							then?.();
+						},
+						error => {
+							let refused = error instanceof Refused
+								? error
+								: error instanceof BadRequest
+								? new Refused("bad-request", error.message)
+								: new Refused(
+									"failed",
+									(error as NodeJS.ErrnoException).code ?? "The launcher failed.",
+								);
+							if (!socket.destroyed) {
+								socket.write(
+									encode({
+										id: request.id,
+										ok: false,
+										code: refused.code,
+										message: refused.message,
+									}),
+								);
+							}
+						},
+					),
 				);
 			}
 		});
