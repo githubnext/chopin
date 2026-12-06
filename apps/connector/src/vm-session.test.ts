@@ -317,12 +317,11 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 		async () => {
 			let folder = recordFolder();
 			let first = helper([started]);
-			let machines = await openGuestMachines({
-				folder,
-				helper: first.path,
-				cpus: 2,
-				memoryMiB: 2048,
-			});
+			let options = { folder, helper: first.path, cpus: 2, memoryMiB: 2048 };
+			let opening = openGuestMachines(options);
+			// What the caller's options say once it asked changes nothing.
+			options.helper = "/run/another-helper.sock";
+			let machines = await opening;
 			expect(first.asked).toEqual([]);
 			let session = await machines.startVm(first.path, request, new AbortController().signal);
 			// Its connector stops here, the machine handed off and still running.
