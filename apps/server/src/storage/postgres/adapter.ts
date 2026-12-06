@@ -893,7 +893,8 @@ export class PostgresStorage implements StorageAdapter {
 				let rows = await this.#sql<SessionRow[]>`
 				SELECT ${this.#sql.unsafe(SESSION_COLUMNS)}
 				FROM web_sessions
-				WHERE user_id = ${userId} AND expires_at > ${now} AND credential_ciphertext IS NOT NULL
+				WHERE user_id = ${userId} AND expires_at > ${now}
+					AND (credential_ciphertext IS NOT NULL OR held_ciphertext IS NOT NULL)
 				ORDER BY created_at DESC, id
 				LIMIT ${limit}
 			`;
