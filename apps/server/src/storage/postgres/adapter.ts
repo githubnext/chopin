@@ -2780,10 +2780,14 @@ export class PostgresStorage implements StorageAdapter {
 				let transcript = written.kept === undefined || kept
 					? written.transcript
 					: transcriptRows(input.sidecar);
+				// Worked out before the lock, but for a kept Chat whose rows are behind.
+				let stored = written.kept === undefined || kept
+					? written.stored
+					: storedSidecar(input.sidecar, transcript);
 				await transaction`
 					UPDATE channel_state
 					SET
-						sidecar = ${kept ? written.stored : storedSidecar(input.sidecar, transcript)}::jsonb,
+						sidecar = ${stored}::jsonb,
 						unanswered_decisions = ${written.unanswered},
 						open_cards = ${written.cards}::text::jsonb,
 						open_cards_revision = ${revision},
