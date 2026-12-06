@@ -2092,6 +2092,65 @@ describe("the pool", () => {
 		expect((await refused.json()).error).toBe("credential-invalid");
 	});
 
+	/**
+	 * A snapshot store credential asked for while `change` runs during the last read of the
+	 * machine's token, after Azure answered: the read the route made last before this change.
+	 */
+	async function changedAsTokenRead(
+		change: (world: Awaited<ReturnType<typeof pooled>>, credential: string) => Promise<void>,
+	) {
+		let answered = false;
+		let azure = fakeAzure();
+		let store = new SnapshotStore({
+			url: "https://chopinsnap.blob.core.windows.net/snapshots",
+			account: "chopinsnap",
+			container: "snapshots",
+		}, {
+			fetch: async (url, init) => {
+				let response = await azure.fetch(url, init);
+				if (url.includes("comp=userdelegationkey")) answered = true;
+				return response;
+			},
+		});
+		let world = await pooled(undefined, { snapshotStore: store });
+		let { first, visit, send, machines } = world;
+		await visit();
+		await first.poll([]);
+		let credential = await first.credential();
+		let current = machines.current.bind(machines);
+		let changed = false;
+		machines.current = async id => {
+			if (answered && !changed) {
+				changed = true;
+				await change(world, credential);
+			}
+			return current(id);
+		};
+		let answer = await send("/api/connector/snapshot-store", {
+			bearer: first.token,
+			headers: CONNECTOR,
+			body: { planner: credential },
+		});
+		expect(changed).toBe(true);
+		return answer;
+	}
+
+	it("hands out no snapshot store credential for a Planner withdrawn while the machine's token was read again", async () => {
+		let refused = await changedAsTokenRead(async ({ storage }, credential) => {
+			await storage.plannerCredentials.delete(credentialDigest(credential));
+		});
+		expect(refused.status).not.toBe(200);
+		expect((await refused.json()).error).toBe("credential-invalid");
+	});
+
+	it("hands out no snapshot store credential for a Planner reset while the machine's token was read again", async () => {
+		let refused = await changedAsTokenRead(async ({ storage, channel }) => {
+			await storage.channels.markPlannerReset(channel.id, new Date(Date.now() + 1_000));
+		});
+		expect(refused.status).not.toBe(200);
+		expect((await refused.json()).error).toBe("credential-invalid");
+	});
+
 	it("refuses or stops every credential of a spent runner's launch, of each kind machineMay is asked for", async () => {
 		let databases = new FakeMachineStoreServer();
 		let world = await pooled(undefined, {

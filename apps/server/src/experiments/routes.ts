@@ -4762,7 +4762,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				message: "Chopin can't reach its snapshot store just now",
 			}, 503);
 		}
-		// Withdrawn, archived or moved while Azure answered: nothing is handed out.
+		// The machine's token is read again first, so the Planner's checks after it are the last reads
+		// before the credential goes out, with nothing awaited after them (`route`'s own check after
+		// this finds nothing more to ask): a Planner withdrawn, archived, moved or reset while Azure
+		// answered or while the machine's token was read gets nothing.
+		await stillAsked(request);
+		askedAs.delete(request);
 		let now = await held();
 		if (now.channel.id !== channel.id) {
 			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
