@@ -486,14 +486,18 @@ export async function relayStream(
 ) {
 	let until = performance.now() + retryMs;
 	for (let wait = 250;; wait = Math.min(wait * 2, 4_000)) {
-		// Each try answers within what the whole wait has left, so all of it ends in `retryMs`.
+		// Each try answers within what the whole wait has left, so all of it ends in `retryMs`: a wait
+		// that ended late leaves no time, and no try.
 		let left = until - performance.now();
+		if (left <= 0) {
+			throw new VmRefused("timeout", "The pool image helper didn't open the relay in time.");
+		}
 		try {
 			return await helperStream(
 				helper,
 				request,
 				signal,
-				Math.max(1, Math.min(STREAM_ANSWER_MS, left)),
+				Math.min(STREAM_ANSWER_MS, left),
 			);
 		} catch (error) {
 			let again = error instanceof VmRefused

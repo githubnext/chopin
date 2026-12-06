@@ -859,3 +859,66 @@ test("a plain request whose secret is its own header goes on alone: its body by 
 	expect(heard).toEndWith("\r\n\r\nhello world");
 	expect(heard).not.toContain("not-checked");
 });
+
+test("a head its destination could read another way is refused before any destination is reached", async () => {
+	let heard = "";
+	let reached = 0;
+	let upstream = createServer(socket => {
+		reached++;
+		socket.on("data", data => {
+			heard += data.toString("latin1");
+		});
+		setTimeout(() => socket.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"), 100);
+	}).listen(0, "127.0.0.1");
+	servers.push(upstream);
+	let port = (upstream.address() as { port: number }).port;
+	let launches = launchSecrets();
+	let proxy = await startProxy({
+		hosts: [`127.0.0.1:${port}`],
+		launches,
+		secretIn: "authorization",
+	});
+	proxies.push(proxy);
+	let secret = launches.issue();
+	let target = `http://host.chopin.internal:${port}/a`;
+	let heads = {
+		"a lone LF in a field": `GET ${target} HTTP/1.1\r\nx-a: 1\n${authorization("not-checked")}${
+			authorization(secret)
+		}\r\n`,
+		"a lone CR in a field": `GET ${target} HTTP/1.1\r\nx-a: 1\rcontent-length: 9\r\n${
+			authorization(secret)
+		}\r\n`,
+		"a folded line": `GET ${target} HTTP/1.1\r\nx-a: 1\r\n content-length: 9\r\n${
+			authorization(secret)
+		}\r\n`,
+		"a space before a colon": `GET ${target} HTTP/1.1\r\ncontent-length : 9\r\n${
+			authorization(secret)
+		}\r\n`,
+		"a control character in a value": `GET ${target} HTTP/1.1\r\nx-a: 1\u0000\r\n${
+			authorization(secret)
+		}\r\n`,
+		"a request line of three spaces": `GET  ${target} HTTP/1.1\r\n${authorization(secret)}\r\n`,
+		"a request line of another version": `GET ${target} HTTP/2.0\r\n${authorization(secret)}\r\n`,
+		"a lone LF in a request line": `GET ${target}\nx HTTP/1.1\r\n${authorization(secret)}\r\n`,
+		"a CONNECT with a lone LF": `CONNECT 127.0.0.1:${port} HTTP/1.1\r\nx-a: 1\n\r\n${
+			authorization(secret)
+		}\r\n`,
+	};
+	for (let [what, head] of Object.entries(heads)) {
+		let answer = await ask(proxy, head);
+		expect(answer, what).toStartWith("HTTP/1.1 400 Bad Request");
+	}
+	expect(reached).toBe(0);
+	// A head every parser reads alike goes on as its fields, each written plainly, its length as framed.
+	let answer = await ask(
+		proxy,
+		`POST ${target} HTTP/1.1\r\nhost: x\r\nX-Spaced: \t v w \t\r\n${
+			authorization(secret)
+		}Content-Length:  005 \r\n\r\nhello`,
+	);
+	expect(answer).toContain("HTTP/1.1 200 OK");
+	expect(reached).toBe(1);
+	expect(heard).toBe(
+		"POST /a HTTP/1.1\r\nhost: x\r\nX-Spaced: v w\r\ncontent-length: 5\r\nconnection: close\r\n\r\nhello",
+	);
+});
