@@ -369,6 +369,9 @@ export class PlanProvider implements Provider {
 			this.#wire.on<Plan.Ack>("plan:ack", event => {
 				this.#letIn(event.id);
 				this.#settle(event.id);
+				// What it let in makes room for more of the queue, even an update merged away since it was
+				// sent, which settles nothing here.
+				if (!this.#pumping) this.#pump();
 			}),
 			this.#wire.on<Plan.Awareness>("plan:awareness", event => this.#presence(event)),
 			this.#wire.on<Plan.Reset>("plan:reset", event => this.#reset(event)),
@@ -892,8 +895,6 @@ export class PlanProvider implements Provider {
 		// The server is accepting again, so the next resend, or try after a refusal, need not wait long.
 		this.#resendDelay = RESEND_MS;
 		this.#parkDelay = RESEND_MS;
-		// And the window has room for more of the backlog.
-		if (!this.#pumping) this.#pump();
 		if (!this.unsaved) {
 			this.#emit("unsaved", false);
 			this.#holdCache();
