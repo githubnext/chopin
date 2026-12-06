@@ -1,4 +1,5 @@
 import { X509Certificate } from "node:crypto";
+import { appendFile } from "node:fs/promises";
 import { microsoftImdsTrust } from "../apps/server/src/experiments/pool-imds";
 
 const AZURE =
@@ -56,6 +57,38 @@ export function imdsRoots(html: string): Published[] {
 		throw new Error("Microsoft PKI repository: expected both self-signed Microsoft TLS G2 roots");
 	}
 	return roots;
+}
+
+/** Microsoft's published certificates differ from the pinned ones: each difference, one line. */
+export class PinDrift extends Error {
+	constructor(readonly changes: string[]) {
+		super(changes.join("\n"));
+	}
+}
+
+const REPORTED_CHANGES = 10;
+const REPORTED_CHANGE_CHARS = 300;
+
+/**
+ * What a failed check may say in public: `drift` and the differences, in certificate names and
+ * fingerprints only, at most 10 of 300 characters each, on one line; or `unreadable`, in fixed words,
+ * where the inventory couldn't be read or parsed, which proves no pin wrong.
+ */
+export function pinCheckReport(error: unknown): { kind: "drift" | "unreadable"; summary: string } {
+	if (!(error instanceof PinDrift)) {
+		return {
+			kind: "unreadable",
+			summary: "Microsoft's published certificate inventory couldn't be read or parsed.",
+		};
+	}
+	let shown = error.changes.slice(0, REPORTED_CHANGES).map(change =>
+		change.replace(/[^A-Za-z0-9 .,:;()/_+-]/g, "").slice(0, REPORTED_CHANGE_CHARS)
+	);
+	let more = error.changes.length - shown.length;
+	return {
+		kind: "drift",
+		summary: shown.join("; ") + (more > 0 ? `; and ${more} more` : ""),
+	};
 }
 
 export function pinChanges(
@@ -132,7 +165,7 @@ async function verifyImdsPins() {
 		local.set(certName(certificate), certificate.fingerprint256);
 	}
 	let changes = pinChanges(local, remote);
-	if (changes.length) throw new Error(changes.join("\n"));
+	if (changes.length) throw new PinDrift(changes);
 	console.info(
 		`Azure IMDS certificate pins match Microsoft's published inventory (${remote.size} certificates).`,
 	);
@@ -150,6 +183,12 @@ if (import.meta.main) {
 					message.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A")
 				}`,
 			);
+		}
+		// What the reporting job may publish, through this step's outputs.
+		let output = process.env.GITHUB_OUTPUT;
+		if (output) {
+			let { kind, summary } = pinCheckReport(error);
+			await appendFile(output, `kind=${kind}\nsummary=${summary}\n`);
 		}
 		process.exitCode = 1;
 	}
