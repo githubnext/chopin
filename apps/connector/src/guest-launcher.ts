@@ -532,18 +532,29 @@ function applyIdentity(chain: string, hostname: string, log: (line: string) => v
 		flush(ssh);
 		// A running SSH server loaded the old keys: it starts again on the new ones, or the chain isn't
 		// recorded and the next identity request does every step again.
-		let active = spawnSync("/usr/bin/systemctl", ["is-active", "--quiet", "ssh.service"], {
-			stdio: "ignore",
-			timeout: 60_000,
-		});
-		// 0: running; 3: not running; 4: no such service. Anything else leaves it unknown.
-		if (active.status === 0) run("/usr/bin/systemctl", ["restart", "ssh.service"]);
-		else if (active.status !== 3 && active.status !== 4) {
+		let shown = spawnSync(
+			"/usr/bin/systemctl",
+			["show", "--property=LoadState", "--property=ActiveState", "ssh.service"],
+			{ encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 60_000 },
+		);
+		let states = new Map(
+			(shown.status === 0 ? shown.stdout : "").trim().split("\n").map(line => {
+				let at = line.indexOf("=");
+				return [line.slice(0, at), line.slice(at + 1)] as const;
+			}),
+		);
+		let load = states.get("LoadState");
+		let active = states.get("ActiveState");
+		if (!load || !active) {
 			throw new Refused(
 				"failed",
 				"Couldn't tell whether the SSH server runs while setting the guest's identity.",
 			);
 		}
+		// Only a server that is absent, stopped or failed holds no keys; any other state, running or
+		// on its way up or down, is restarted, which must succeed.
+		let stopped = load === "not-found" || active === "inactive" || active === "failed";
+		if (!stopped) run("/usr/bin/systemctl", ["restart", "ssh.service"]);
 	}
 	writeFileSync("/proc/sys/kernel/hostname", hostname);
 	replaceFile("/etc/hostname", `${hostname}\n`, 0o644);
