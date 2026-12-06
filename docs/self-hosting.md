@@ -515,7 +515,7 @@ PostgreSQL holds one `chopin:writer` lease (30 s TTL, renewed every 10 s). Stop 
 
 ### Seal stored credentials under a Key Vault key
 
-Chopin stores the credentials it holds for people and launches in PostgreSQL, encrypted: sign-ins' GitHub tokens, AI accounts' keys and sign-in tokens, and launches' repository database passwords. By default each is encrypted with a key derived from `SESSION_ENCRYPTION_KEY`, so anyone who has that key and a database copy can open every credential. With `CREDENTIAL_SEAL=key-vault`, each credential gets a random key of its own, and Azure Key Vault encrypts that key under a Key Vault key the server can't read. A database copy and `SESSION_ENCRYPTION_KEY` then open nothing without Key Vault.
+Chopin stores the credentials it holds for people and launches in PostgreSQL, encrypted: sign-ins' GitHub tokens, AI accounts' keys and sign-in tokens, and launches' repository database passwords. By default each is encrypted with a key derived from `SESSION_ENCRYPTION_KEY`, so anyone who has that key and a database copy can open every credential. With `CREDENTIAL_SEAL=key-vault`, each credential is encrypted again under a random key of its own, and Azure Key Vault encrypts that key under a Key Vault key the server can't read. A database copy and `SESSION_ENCRYPTION_KEY` then open nothing without Key Vault, and only a server holding `SESSION_ENCRYPTION_KEY` can make a credential that opens.
 
 Before you begin, you need:
 
@@ -569,9 +569,11 @@ SELECT get_byte(credential_ciphertext, 0) AS envelope FROM web_sessions ORDER BY
 
 `2` means your sign-in is sealed under the Key Vault key; `1` means it is sealed with `SESSION_ENCRYPTION_KEY`.
 
-To stop sealing new credentials under the key, set `CREDENTIAL_SEAL=local` and deploy. Credentials sealed under the key keep opening. Keep `CREDENTIAL_KEY_VAULT_KEY` set, and the key and each of its versions enabled, while any stored credential is sealed under it. A credential sealed under the key never opens without them.
+To stop sealing new credentials under the key, set `CREDENTIAL_SEAL=local` and deploy. Credentials sealed under the key keep opening. Keep `CREDENTIAL_KEY_VAULT_KEY` set, and the key and each of its versions enabled, while any stored credential is sealed under it: a process opening such a credential for the first time needs both.
 
-When Key Vault doesn't answer, refuses, or `CREDENTIAL_KEY_VAULT_KEY` isn't set for a credential sealed under the key, Chopin doesn't treat the credential as missing. It signs nobody out and deletes nothing. A request that needs that credential, or that would store a new one, fails, and sign-in and AI account requests answer `503`. The server logs what Key Vault answered and what to change, at most once a minute for each kind of credential. A credential the same process already opened keeps working meanwhile.
+A process keeps the key of each credential it opened or sealed for up to 10 minutes. Disabling a key version stops new unwraps at once, and credentials a process already opened keep working there for up to 10 minutes. To cut them off sooner, restart Chopin's processes.
+
+When Key Vault doesn't answer, refuses, or `CREDENTIAL_KEY_VAULT_KEY` isn't set for a credential sealed under the key, Chopin doesn't treat the credential as missing. It signs nobody out and deletes nothing. A request that needs that credential, or that would store a new one, fails: sign-in and AI account requests answer `503`, and so does a launch's model request (`credential-unavailable`). Chopin asks Key Vault before it asks GitHub or an AI provider to renew a token, so a sign-in due for renewal keeps its current token until Key Vault answers, and a renewed token is never lost. The server logs what Key Vault answered and what to change, at most once a minute for each kind of credential. A credential the same process already opened keeps working meanwhile, for up to 10 minutes.
 
 ### Backups and upgrades
 
