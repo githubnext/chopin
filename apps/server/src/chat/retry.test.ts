@@ -3,7 +3,7 @@
  * the transcript before anyone is told, and the agent is given the message once and nothing of
  * the attempt.
  */
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import * as Chat from "./service";
 import { retryTarget } from "./retry";
@@ -399,52 +399,37 @@ test("the account whose turn the process before handed over may retry it once th
 	expect(frames).toEqual([expect.objectContaining({ kind: "chat:retry", message: entry.id })]);
 });
 
-for (let saving of ["its row", "the transcript"] as const) {
-	test(`a Retry whose machine goes while ${saving} is saved takes nothing out, starts nothing, and says why`, async () => {
-		let h = recording();
-		let ask = await failedTurn(h, "draft it", "503");
-		let before = h.chat.entries.map(entry => entry.id);
-		let attached = true;
-		h.context.plannerNotAttached = async () =>
-			attached ? undefined : {
-				reason: "offline",
-				message: "This session's machine is offline, so this message wasn't sent.",
-			};
-		let held = Promise.withResolvers<void>();
-		let release = Promise.withResolvers<void>();
-		if (saving === "its row") {
-			let put = h.line.put.bind(h.line);
-			h.line.put = async (...args) => {
-				held.resolve();
-				await release.promise;
-				await put(...args);
-			};
-		} else {
-			let persist = h.context.persist;
-			let first = true;
-			h.context.persist = async (...args) => {
-				if (first) {
-					first = false;
-					held.resolve();
-					await release.promise;
-				}
-				await persist(...args);
-			};
-		}
-		let frames: Frame[] = [];
-		let retried = Chat.retry(h.context, speaking("ana", frames), retrying(ask.requestId));
-		await held.promise;
-		attached = false;
-		release.resolve();
-		await retried;
-		expect(frames).toEqual([
-			expect.objectContaining({ kind: "session:error", code: "planner-not-attached" }),
-		]);
-		expect(h.chat.entries.map(entry => entry.id)).toEqual(before);
-		expect(h.chat.busy).toBe(false);
-		expect(h.given).toHaveLength(1);
-	});
-}
+test("a Retry whose machine goes while its row is saved takes nothing out, starts nothing, and says why", async () => {
+	let h = recording();
+	let ask = await failedTurn(h, "draft it", "503");
+	let before = h.chat.entries.map(entry => entry.id);
+	let attached = true;
+	h.context.plannerNotAttached = async () =>
+		attached ? undefined : {
+			reason: "offline",
+			message: "This session's machine is offline, so this message wasn't sent.",
+		};
+	let held = Promise.withResolvers<void>();
+	let release = Promise.withResolvers<void>();
+	let put = h.line.put.bind(h.line);
+	h.line.put = async (...args) => {
+		held.resolve();
+		await release.promise;
+		await put(...args);
+	};
+	let frames: Frame[] = [];
+	let retried = Chat.retry(h.context, speaking("ana", frames), retrying(ask.requestId));
+	await held.promise;
+	attached = false;
+	release.resolve();
+	await retried;
+	expect(frames).toEqual([
+		expect.objectContaining({ kind: "session:error", code: "planner-not-attached" }),
+	]);
+	expect(h.chat.entries.map(entry => entry.id)).toEqual(before);
+	expect(h.chat.busy).toBe(false);
+	expect(h.given).toHaveLength(1);
+});
 
 test("a message that waited in line, its own reply failed, is retried by the account that sent it", async () => {
 	let h = recording();
@@ -468,6 +453,47 @@ test("a message that waited in line, its own reply failed, is retried by the acc
 	await Chat.retry(h.context, speaking("ana", frames), retrying(ask.requestId));
 	expect(frames).toEqual([expect.objectContaining({ kind: "chat:retry", message: ask.requestId })]);
 });
+
+for (let what of ["the Planner check fails", "this process starts to stop"] as const) {
+	test(`a Retry whose ${what} while its row is saved takes nothing out, starts nothing, and leaves Chat free`, async () => {
+		let h = recording();
+		let ask = await failedTurn(h, "draft it", "503");
+		let before = h.chat.entries.map(entry => entry.id);
+		let held = Promise.withResolvers<void>();
+		let release = Promise.withResolvers<void>();
+		let put = h.line.put.bind(h.line);
+		h.line.put = async (...args) => {
+			held.resolve();
+			await release.promise;
+			await put(...args);
+		};
+		let logged = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			let frames: Frame[] = [];
+			let retried = Chat.retry(h.context, speaking("ana", frames), retrying(ask.requestId));
+			await held.promise;
+			if (what === "the Planner check fails") {
+				h.context.plannerNotAttached = async () => {
+					throw new Error("the attachments could not be read");
+				};
+			} else Chat.holdStarts();
+			release.resolve();
+			await retried;
+			// A process that stops says nothing: the browser may ask the next one.
+			expect(frames).toEqual(
+				what === "the Planner check fails"
+					? [expect.objectContaining({ kind: "session:error" })]
+					: [],
+			);
+			expect(h.chat.entries.map(entry => entry.id)).toEqual(before);
+			expect(h.chat.busy).toBe(false);
+			expect(h.given).toHaveLength(1);
+		} finally {
+			Chat.holdStarts(false);
+			logged.mockRestore();
+		}
+	});
+}
 
 test("the failed attempt is what the agent wrote between the message and its failure; what members said stays", () => {
 	let ask: Wire.Entry = {

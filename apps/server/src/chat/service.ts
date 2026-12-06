@@ -3990,11 +3990,28 @@ async function processRetry(
 		chat.turn = undefined;
 		state(chat, server, room);
 	};
-	// Asked again once the row is saved: the machine may have gone meanwhile.
-	unattached = await context.plannerNotAttached?.();
-	if (unattached) {
+	/**
+	 * Why the Retry can't go on after what it awaited, if it can't: its Planner no longer attached,
+	 * its Chat closed, or this process stopping, which starts no turn.
+	 */
+	let stopped = async (): Promise<(() => void) | undefined> => {
+		let gone: Awaited<ReturnType<NonNullable<Room["plannerNotAttached"]>>>;
+		try {
+			gone = await context.plannerNotAttached?.();
+		} catch (err) {
+			console.error("[chat] could not tell whether the Planner is attached for a Retry:", err);
+			return () => fail(ws, rid, "could not retry the reply", PASSING);
+		}
+		if (gone) return () => fail(ws, rid, gone.message, "planner-not-attached", gone.reason);
+		if (chat.closed || startsHeld) return () => refuseClosed(ws, rid);
+		return undefined;
+	};
+	// Asked again once the row is saved, last before the failed reply is taken out: the machine may
+	// have gone meanwhile.
+	let refusal = await stopped();
+	if (refusal) {
 		undo();
-		return fail(ws, rid, unattached.message, "planner-not-attached", unattached.reason);
+		return refusal();
 	}
 	let before = chat.entries;
 	takeOut(chat, removed);
@@ -4006,15 +4023,8 @@ async function processRetry(
 		undo(before);
 		return fail(ws, rid, "could not retry the reply", PASSING);
 	}
-	// And once more after that save: a machine gone while it was written gets its failed reply back.
-	unattached = await context.plannerNotAttached?.();
-	if (unattached) {
-		undo(before);
-		await context.persist().catch(err =>
-			console.error("[chat] could not save a Retry let go as its machine went:", err)
-		);
-		return fail(ws, rid, unattached.message, "planner-not-attached", unattached.reason);
-	}
+	// From here it goes on as a message sent now does: a machine that goes while that is saved ends
+	// the turn it starts as dropped, with a Retry of its own.
 	reply(ws, rid, { kind: "chat:retry", ts: 0, message });
 	if (chat.closed) return;
 	broadcast(server, room, { kind: "chat:removed", ts: 0, ids: removed });
