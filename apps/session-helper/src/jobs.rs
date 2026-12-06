@@ -209,8 +209,9 @@ pub struct Member {
 /// reading of `cap` and what each uses. The builds (and a launch of no kind) share what the Planners'
 /// use, its margin and its floor leave, each given what it uses and the rest shared out as
 /// `memory_limits` does; an ended one gets no more than it uses. A Planner may grow into every byte
-/// the builds don't hold, and the helper hears of it a margin before, while there is a build to end
-/// (`victims`). A build is heard of at its limit, where its next allocation fails.
+/// the builds don't hold (Planners share it evenly), and the helper hears of it a margin before, while
+/// there is a build to end (`victims`). A build is heard of at its limit, where its next allocation
+/// fails.
 pub fn shared_limits(cap: u64, members: &[Member]) -> Vec<(u64, Option<u64>)> {
 	let planner = |m: &Member| m.kind == Some(Kind::Planner);
 	let endable = members.iter().any(|m| m.kind == Some(Kind::Build) && !m.ended);
@@ -224,7 +225,9 @@ pub fn shared_limits(cap: u64, members: &[Member]) -> Vec<(u64, Option<u64>)> {
 		.map(|m| (if m.ended { m.used } else { cap.max(m.used) }, m.used))
 		.collect();
 	let mut build_limits = memory_limits(room, &wanted).into_iter();
-	let free = cap.saturating_sub(planners + builds);
+	// Shared out evenly where there is more than one Planner, as while one is ending and another
+	// starts, so they never take the same room twice.
+	let free = cap.saturating_sub(planners + builds) / (members.iter().filter(|m| planner(m)).count().max(1) as u64);
 	members
 		.iter()
 		.map(|m| {
@@ -464,6 +467,10 @@ mod tests {
 		assert_eq!(limits[2], (GIB + 20 * GIB, None));
 		// No Planner yet: its floor is kept for it all the same.
 		assert_eq!(shared_limits(cap, &[build(0)]), [(24 * GIB, Some(24 * GIB - AT_LIMIT))]);
+		// Two Planners, as while one ends and the next starts, share the room the builds don't hold.
+		let limits = shared_limits(cap, &[planner(2 * GIB), planner(4 * GIB), build(6 * GIB)]);
+		// Together they may grow by the 16 GiB free, not each by all of it.
+		assert_eq!((limits[0].0, limits[1].0), (2 * GIB + 8 * GIB, 4 * GIB + 8 * GIB));
 		// No build left to end: the Planner may take the whole pool, and the helper needn't hear of it.
 		assert_eq!(shared_limits(cap, &[planner(2 * GIB), ended]), [(25 * GIB, None), (3 * GIB, None)]);
 		assert_eq!(shared_limits(cap, &[planner(2 * GIB)]), [(cap, None)]);
