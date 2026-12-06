@@ -1,3 +1,5 @@
+import { TwoClockMoment } from "../two-clocks";
+
 import type { Lease } from "./model";
 import type { LeaseStore } from "./port";
 
@@ -27,16 +29,12 @@ export class WriterLease {
 	#retry: ReturnType<typeof setTimeout> | undefined;
 	#renewing: Promise<void> | undefined;
 	/**
-	 * When the last renewal was sent, by the monotonic clock (`performance.now()`), so a step of the
-	 * wall clock neither ends the lease early nor lets this process hold it past its deadline.
+	 * When the last renewal was sent, by the wall clock and by the monotonic clock. Its deadline holds
+	 * on both: a step of the wall clock neither ends the lease early nor lets this process hold it past
+	 * its deadline, and a suspend, which the monotonic clock doesn't count, does move it. Each clock is
+	 * this machine's own, so how far it is from the database's clock doesn't matter.
 	 */
-	#renewedAt = 0;
-	/**
-	 * When the last renewal was sent, by the wall clock. The deadline it sets is measured by the same
-	 * clock, so how far this machine's clock is from the database's doesn't matter; a suspend, which
-	 * the monotonic clock doesn't count, does move it.
-	 */
-	#renewedWall = 0;
+	#renewed = new TwoClockMoment();
 	#renewalStartedAt: number | undefined;
 	#renewalError: unknown;
 	/** Set once the owner stops renewing to release the lease; a later `hold` takes it back. */
@@ -51,8 +49,7 @@ export class WriterLease {
 	/** Holds a newly acquired lease, measuring its deadline from now. */
 	hold(lease: Lease): void {
 		this.held = lease;
-		this.#renewedAt = performance.now();
-		this.#renewedWall = Date.now();
+		this.#renewed = new TwoClockMoment();
 		this.#stopped = false;
 	}
 
@@ -64,16 +61,14 @@ export class WriterLease {
 	 * monotonic clock doesn't. So neither alone keeps a lease past its deadline.
 	 */
 	holds(): boolean {
-		let deadline = this.#timing.ttlMs - this.#timing.safetyMs;
 		return this.held !== undefined
 			&& !this.#stopped
-			&& performance.now() < this.#renewedAt + deadline
-			&& Date.now() < this.#renewedWall + deadline;
+			&& this.#renewed.left(this.#timing.ttlMs - this.#timing.safetyMs) > 0;
 	}
 
 	/** Arms the safety deadline and starts renewing. */
 	start(): void {
-		this.#armWatchdog(this.#renewedAt);
+		this.#armWatchdog(this.#renewed);
 		this.#renewal = setInterval(() => this.#renew(), this.#timing.renewMs);
 	}
 
@@ -90,18 +85,14 @@ export class WriterLease {
 	#renew(): void {
 		if (!this.held || this.#renewing) return;
 		if (this.#retry) clearTimeout(this.#retry);
-		let started = performance.now();
-		let startedWall = Date.now();
-		this.#renewalStartedAt = started;
+		let sent = new TwoClockMoment();
+		this.#renewalStartedAt = sent.steady;
 		this.#renewing = this.#store.renew(this.held, this.#timing.ttlMs).then(renewed => {
 			if (renewed) {
 				this.held = renewed;
 				this.#renewalError = undefined;
 				// Once stopped, the owner is shutting down and has cleared the deadline for good.
-				if (this.#renewal) {
-					this.#renewedWall = startedWall;
-					this.#armWatchdog(started);
-				}
+				if (this.#renewal) this.#armWatchdog(sent);
 			} else {
 				console.error("chopin: lost the storage writer lease");
 				this.held = undefined;
@@ -114,7 +105,7 @@ export class WriterLease {
 			let retrying = this.held !== undefined && this.#renewal !== undefined;
 			console.warn(
 				`chopin: could not renew the storage writer lease after ${
-					Math.round(performance.now() - started)
+					Math.round(performance.now() - sent.steady)
 				} ms${retrying ? "; retrying" : ""} -`,
 				err,
 			);
@@ -126,10 +117,10 @@ export class WriterLease {
 	}
 
 	/** Arms the deadline from when the renewing statement was sent, the earliest its expiry can start. */
-	#armWatchdog(renewedAt: number): void {
+	#armWatchdog(renewed: TwoClockMoment): void {
 		if (this.#watchdog) clearTimeout(this.#watchdog);
-		this.#renewedAt = renewedAt;
-		let deadline = renewedAt + this.#timing.ttlMs - this.#timing.safetyMs;
+		this.#renewed = renewed;
+		let deadline = renewed.steady + this.#timing.ttlMs - this.#timing.safetyMs;
 		this.#watchdog = setTimeout(() => {
 			let now = performance.now();
 			let ago = (at: number) => Math.round(now - at);
@@ -138,10 +129,8 @@ export class WriterLease {
 				: `started ${ago(this.#renewalStartedAt)} ms ago`;
 			console.error(
 				"chopin: storage writer lease was not renewed before its safety deadline"
-					+ ` (last renewal sent at ${
-						new Date(Date.now() - (now - this.#renewedAt)).toISOString()
-					},`
-					+ ` ${ago(this.#renewedAt)} ms ago; watchdog ran ${ago(deadline)} ms late;`
+					+ ` (last renewal sent at ${new Date(Date.now() - (now - renewed.steady)).toISOString()},`
+					+ ` ${ago(renewed.steady)} ms ago; watchdog ran ${ago(deadline)} ms late;`
 					+ ` renewal in flight: ${inFlight}) - last renewal error:`,
 				this.#renewalError ?? "none",
 			);
