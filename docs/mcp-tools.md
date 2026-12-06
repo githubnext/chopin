@@ -83,7 +83,7 @@ For example, the following arguments hand the Planner an instruction under an id
 The following rules apply to every instruction:
 
 - **Limits and `checkout`.** Instructions must be non-empty UTF-8 up to 64 KiB. Optional `checkout` applies only under `HARNESS=atomic` (Chopin verifies its Git `origin` matches the repository); other harnesses ignore it.
-- **Idempotency.** `idempotencyKey` (up to 128 characters, kept 7 days per user and document) waits until the instruction enters a turn or Chat's queue. Retrying the exact call returns the original document and posts nothing; a retry of a waiting instruction doesn't repeat `waiting`. Changing fields returns `idempotency-conflict`. Refusals that post nothing free the key; an unconfirmed remote delivery returns `planner-unavailable` and locks the key so retries never double-send.
+- **Idempotency.** `idempotencyKey` (up to 128 characters, kept 7 days per user and document) waits until the instruction enters a turn or Chat's queue. Retrying the exact call returns the original document and posts nothing; a retry of a waiting instruction doesn't repeat `waiting`. Changing fields returns `idempotency-conflict`. Refusals that post nothing free the key; an unconfirmed remote delivery returns `planner-unavailable` and locks the key so retries never double-send. If Chopin posted the instruction but couldn't save its place in line, it returns `planner-unavailable` and Chat says the instruction wasn't read; retrying the exact call delivers it again without posting it twice.
 
 ### Send an automatic follow-up
 
