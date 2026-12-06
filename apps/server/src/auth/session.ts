@@ -1139,11 +1139,16 @@ export class Sessions {
 
 	/** Resolve an already-authorized internal owner from this process. */
 	async resolve(id: string): Promise<AuthenticatedSession | undefined> {
+		return this.#resolveId(id, false);
+	}
+
+	/** `resolve`, `forWork` naming whether it is for the work resting on a signed-out login. */
+	async #resolveId(id: string, forWork: boolean): Promise<AuthenticatedSession | undefined> {
 		let held = this.#sessions.get(id);
 		if (!held || held.session.expiresAt <= this.#clock()) return undefined;
 		// The writer's memory is the login, as it was: storage is read only by another process.
 		if (this.#writing()) return this.#resolve(held);
-		let current = await this.#servable(held);
+		let current = await this.#servable(held, false, forWork);
 		return current && this.#resolve(current);
 	}
 
@@ -1228,7 +1233,7 @@ export class Sessions {
 			let current = this.#sessions.get(id);
 			let rest = current?.session.userId === userId ? this.#rests.get(id)?.find(serves) : undefined;
 			if (!rest) continue;
-			let resolved = await this.resolve(id);
+			let resolved = await this.#resolveId(id, true);
 			// That very rest still serves once it is resolved: its turn may have ended, or let go of it,
 			// meanwhile, and then it serves nothing.
 			let still = this.#rests.get(id)?.find(other => other.restId === rest.restId);
@@ -1650,8 +1655,9 @@ export class Sessions {
 				// Another writer rotated it since: what it stored is the login now, and GitHub is asked
 				// nothing with a refresh token that writer spent.
 				// Another writer rotated it since: what it stored is the login now. One it ended is
-				// gone here too.
-				let served = await this.#servable(current, true);
+				// gone here too, and one it signed out of is kept only for its resting work: the callers
+				// refuse browsers and new work it no longer reaches (`#browsed`).
+				let served = await this.#servable(current, true, true);
 				if (served !== current) return served;
 				// This process no longer renews it: its token serves until it expires, and then the
 				// writer that renews it now does.
@@ -1765,7 +1771,11 @@ export class Sessions {
 	 * only as storage still keeps it: a login the writer deleted or signed out of is forgotten here
 	 * and served to nobody, and one it rotated since is taken as stored (`#storedSince`).
 	 */
-	async #servable(current: MemorySession, checked = false): Promise<MemorySession | undefined> {
+	async #servable(
+		current: MemorySession,
+		checked = false,
+		forWork = false,
+	): Promise<MemorySession | undefined> {
 		if (!this.#key || current.source) return current;
 		if (!checked && this.#writing()) return current;
 		let id = current.session.id;
@@ -1781,6 +1791,12 @@ export class Sessions {
 			this.#sessions.delete(id);
 			this.#options.invalidate?.(current.accessToken);
 			return undefined;
+		}
+		if (stored.signedOutAt) {
+			// Signed out, by this process or another: no browser and no new work reaches it here
+			// either (`#browsed`), and only the work resting on it is served it.
+			if (!this.#held.has(id)) this.#held.set(id, new Date(stored.signedOutAt));
+			if (!forWork) return undefined;
 		}
 		if (stored.credentials.revision > current.revision) return this.#storedSince(current);
 		return current;

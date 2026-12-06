@@ -115,6 +115,28 @@ describe("a sign-out with a Planner turn resting on the login", () => {
 		expect(await draining.authenticate(request)).toBeUndefined();
 	});
 
+	it("learns a sign-out the next writer stored: no browser and no new work, only the turn that rests on it", async () => {
+		let { storage, issued, request, clock, options } = await fixture();
+		let writing = true;
+		let leaving = new Sessions(storage, true, clock, options({ writer: () => writing }));
+		expect(await leaving.restoreSealed()).toBe(1);
+		expect(await leaving.rest(issued.id, planning, turn)).toBe(true);
+		// The process stops; the next writer signs the login out, keeping it for the resting turn.
+		writing = false;
+		leaving.stopRefreshing();
+		let taking = new Sessions(storage, true, clock, options());
+		expect(await taking.restoreSealed()).toBe(1);
+		expect(await taking.revoke(request)).toBe(issued.id);
+		expect((await storage.sessions.get(issued.id, clock()))?.signedOutAt).toEqual(clock());
+		// The leaving process learns it from storage: no browser, no grant, no other work.
+		expect(await leaving.authenticate(request)).toBeUndefined();
+		expect(await leaving.forUser("U_test")).toBeUndefined();
+		expect(await leaving.forWork("U_test", { document: "D_other" })).toBeUndefined();
+		expect(await leaving.resolve(issued.id)).toBeUndefined();
+		// The turn resting on it goes on with its token.
+		expect((await leaving.forWork("U_test", document))?.access.token).toBe(grant.accessToken);
+	});
+
 	it("deletes the login, and revokes its token at GitHub, once its turn has been seen not running for the quiet time", async () => {
 		let { storage, sessions, issued, request, clock, advance, revoked, ended } = await fixture();
 		await sessions.rest(issued.id, planning, turn);
