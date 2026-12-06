@@ -1,12 +1,11 @@
 import { followupPrompt } from "../questions/decision-followup";
 /** Fixed, bounded instructions for one background Planner job. */
 
-import { documentTitleText, MAX_TITLE_LENGTH } from "@chopin/dialect";
-import { parse } from "@chopin/dialect/parse";
-import { source as planSource } from "../plan/service";
+import { MAX_TITLE_LENGTH } from "@chopin/dialect";
 import type { Chat, ConversationPlan } from "@chopin/protocol";
 import { draftableTitle } from "../channels/document-title";
 import * as edit from "../plan/edit";
+import * as room from "../plan/room";
 import { settlePrompt } from "./prose-job";
 import type { Plan } from "../plan/service";
 
@@ -215,7 +214,7 @@ export const PROMPT_FOR: Record<
 	((plan: Plan, job: ConversationPlan.Job) => string) | undefined
 > = {
 	heading: plan => {
-		let title = documentTitleText(parse(planSource(plan)));
+		let title = room.titleText(plan.document);
 		return headingPrompt({
 			transcript: plan.chat.entries,
 			outline: outline(plan),

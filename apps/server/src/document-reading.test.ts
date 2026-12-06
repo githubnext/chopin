@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import {
+	characters,
 	documentText,
 	NOTE_BYTES,
 	type Notes,
@@ -219,4 +220,18 @@ test("a header field with a very long or multi-line value stays on one bounded l
 	expect(read.source).toBe("One\n");
 	expect(read.fields.title!.length).toBeLessThanOrEqual(300);
 	expect(read.fields.title).toStartWith("Harbour --- source lines 1-1 of 1 ---");
+});
+
+test("counts the characters of any text as iterating it does, lone surrogates included", () => {
+	// ASCII, two- and three-byte characters, astral ones, and each half of a pair on its own.
+	const PIECES = ["a", " ", "\n", "é", "中", "🤖", "\u{1F600}", "\uD83D", "\uDE00", "\uDBFF\uDFFF"];
+	let state = 7;
+	let next = () => (state = (state * 1_664_525 + 1_013_904_223) >>> 0) / 2 ** 32;
+	for (let trial = 0; trial < 2000; trial++) {
+		let text = Array.from(
+			{ length: Math.floor(next() * 12) },
+			() => PIECES[Math.floor(next() * PIECES.length)]!,
+		).join("");
+		expect({ text, count: characters(text) }).toEqual({ text, count: [...text].length });
+	}
 });

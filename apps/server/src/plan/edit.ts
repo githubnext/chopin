@@ -131,7 +131,7 @@ export function source(plan: Plan): string {
 
 /** Describe the top-level blocks an agent can address. */
 export function outline(plan: Plan, value?: string): Block[] {
-	let blocks = describeBlocks(value ?? source(plan));
+	let blocks = value === undefined ? liveBlocks(plan) : describeBlocks(value);
 	if (value === undefined) readAnchors.set(blocks, room.anchorsOfBlocks(plan.document));
 	remember(plan, plan.revision, blocks);
 	return blocks;
@@ -139,6 +139,16 @@ export function outline(plan: Plan, value?: string): Block[] {
 
 function describeBlocks(value: string): Block[] {
 	return parse(value).children.map((node, index) => describe(node, index));
+}
+
+/** The live document's blocks, from what its conversion already parsed and hashed. */
+function liveBlocks(plan: Plan): Block[] {
+	let digests = room.digests(plan.document);
+	return room.parsedBlocks(plan.document).map((node, index) => ({
+		index,
+		...excerpt(node),
+		digest: digests[index]!,
+	}));
 }
 
 /** The live blocks each remembered outline described, so a later write can tell which block was read. */

@@ -557,6 +557,11 @@ function tree(target: Document): Root {
 	return parsedOf(conversion(target)).tree;
 }
 
+/** The top-level blocks of `parse(project(target))`, without source positions: read them, never change them. */
+export function parsedBlocks(target: Document): readonly RootContent[] {
+	return tree(target).children;
+}
+
 /** `parse(project(target))` without source positions: a copy of its own, which it may change. */
 export function parsed(target: Document): Root {
 	return structuredClone(tree(target));

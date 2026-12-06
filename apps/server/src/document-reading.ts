@@ -100,10 +100,12 @@ function width(character: string): number {
 	return point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
 }
 
+/** A surrogate pair, which iterating a string reads as one character. */
+const PAIR = /[\uD800-\uDBFF][\uDC00-\uDFFF]/g;
+
+/** The characters of `text` as iterating it counts them: a surrogate pair is one, a lone surrogate one. */
 export function characters(text: string): number {
-	let count = 0;
-	for (let _ of text) count++;
-	return count;
+	return text.length - (text.match(PAIR)?.length ?? 0);
 }
 
 /** The longest start of `text` that fits `bytes`, cut between characters. */
