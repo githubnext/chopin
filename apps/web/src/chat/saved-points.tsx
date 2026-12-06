@@ -69,6 +69,17 @@ export function recheckSavedPoints(
 	return found && !found.savedPoints.length ? SAVED_POINTS_RECHECK_MS : undefined;
 }
 
+/**
+ * What the chip shows after a read that came to `found`: what it read, none where this Chopin keeps
+ * none, and what it showed before where the read failed.
+ */
+export function keptSavedPoints(
+	previous: SavedPoints | undefined,
+	found: SavedPoints | undefined | "unreadable",
+): SavedPoints | undefined {
+	return found === "unreadable" ? previous : found;
+}
+
 /** What the menu says above the saved points. */
 export const SAVED_POINTS_NOTE =
 	`Restore ${PLANNER_NAME}'s files to a saved point. It starts again from there at its next message, and later saved points are kept. Programs it had running don't carry over.`;
@@ -152,7 +163,8 @@ export function SavedPointsChip({ document, disabled }: { document: string; disa
 	let [said, setSaid] = useState<string>();
 	let refresh = useCallback(async () => {
 		let found = await savedPoints(document).catch(() => "unreadable" as const);
-		setPoints(found === "unreadable" ? undefined : found);
+		// A read that failed keeps what was last read: the chip doesn't vanish for one failed refresh.
+		setPoints(previous => keptSavedPoints(previous, found));
 		return found;
 	}, [document]);
 	useEffect(() => {
