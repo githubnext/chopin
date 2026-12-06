@@ -368,7 +368,10 @@ export class SnapshotStore {
 			keys ??= objectKeys(await documentKey(document));
 			let sealed = await read(key, cap + ENVELOPE_BYTES);
 			if (!sealed.ok) return sealed;
-			let opened = openObject(key, new Uint8Array(await sealed.arrayBuffer()), keys);
+			// Read no further than a sealed manifest can be, whatever the store sends: one longer opens to
+			// nothing, as one sealed otherwise does.
+			let { bytes, whole } = await capped(sealed, cap + ENVELOPE_BYTES);
+			let opened = whole ? openObject(key, bytes, keys) : undefined;
 			return new Response(opened ? new Uint8Array(opened) : null, { status: 200 });
 		};
 	}
@@ -665,7 +668,7 @@ export class SnapshotStore {
 				this.#unreadable.keyUnavailable.push(segments[1]!);
 				return undefined;
 			}
-			if (text === undefined) return undefined;
+			if (text === undefined || text === TOO_LARGE) return undefined;
 			if (!text.length && this.options.documentKey) {
 				this.#unreadable.unopened.push(segments[1]!);
 				return undefined;
@@ -693,9 +696,10 @@ export class SnapshotStore {
 			this.#unreadable.keyUnavailable.push(segments[1]!);
 			return undefined;
 		}
-		// A head's manifest that is there but can't be read names objects nobody can tell: kept, all.
 		if (text === undefined) return keep;
-		let names = text.length ? manifestNames(text.toString("utf8")) : undefined;
+		let names = text !== TOO_LARGE && text.length
+			? manifestNames(text.toString("utf8"))
+			: undefined;
 		if (!names) {
 			if (this.options.documentKey) this.#unreadable.unopened.push(segments[1]!);
 			return undefined;
@@ -711,15 +715,15 @@ export class SnapshotStore {
 	 * that key can't be had now, and empty for a manifest the key didn't seal for its name.
 	 */
 	#manifestReader(segments: string[]): {
-		read: (key: string) => Promise<Buffer | undefined | typeof NO_KEY>;
+		read: (key: string) => Promise<Buffer | undefined | typeof NO_KEY | typeof TOO_LARGE>;
 		stored: (name: string) => string;
 	} {
 		let documentKey = this.options.documentKey;
 		if (!documentKey) {
 			return {
 				read: async key => {
-					let text = await this.read(segments, key, MANIFEST_BYTES);
-					return text === undefined ? undefined : Buffer.from(text, "utf8");
+					let bytes = await this.#readWholeBytes(segments, key, MANIFEST_BYTES);
+					return bytes === undefined || bytes === TOO_LARGE ? bytes : Buffer.from(bytes);
 				},
 				stored: name => name,
 			};
@@ -734,8 +738,9 @@ export class SnapshotStore {
 						return NO_KEY;
 					}
 				}
-				let sealed = await this.readBytes(segments, key, MANIFEST_BYTES + ENVELOPE_BYTES);
-				return sealed === undefined ? undefined : openObject(key, sealed, keys) ?? Buffer.alloc(0);
+				let sealed = await this.#readWholeBytes(segments, key, MANIFEST_BYTES + ENVELOPE_BYTES);
+				if (sealed === undefined || sealed === TOO_LARGE) return sealed;
+				return openObject(key, sealed, keys) ?? Buffer.alloc(0);
 			},
 			// Names are mapped only after a manifest was read, so its key is there.
 			stored: name => storedName(name, keys!),
@@ -890,12 +895,16 @@ export class SnapshotStore {
 		return answer.whole ? answer.text : TOO_LARGE;
 	}
 
-	/** As `read`, the blob's bytes. */
-	async readBytes(segments: string[], key: string, cap: number): Promise<Uint8Array | undefined> {
+	/** As `#readWhole`, the blob's bytes. */
+	async #readWholeBytes(
+		segments: string[],
+		key: string,
+		cap: number,
+	): Promise<Uint8Array | undefined | typeof TOO_LARGE> {
 		let answer = await this.#blob("GET", segments, key, cap);
 		if (blobMissing(answer)) return undefined;
 		if (answer.status !== 200) throw this.#refused(`to read ${key}`, answer, DATA);
-		return answer.whole ? answer.bytes : undefined;
+		return answer.whole ? answer.bytes : TOO_LARGE;
 	}
 
 	/**

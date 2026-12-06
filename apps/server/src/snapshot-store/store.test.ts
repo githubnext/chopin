@@ -793,6 +793,21 @@ describe("what the snapshot store holds", () => {
 		expect(await read(key, ENGINE.manifestKey)).toEqual([200, ENGINE.manifest]);
 		expect(await read(key, "heads/planner-0.json")).toEqual([200, '{"generation":1}']);
 		expect(await read(new Uint8Array(32).fill(9), ENGINE.manifestKey)).toEqual([200, ""]);
+		// A store that sends a manifest past its cap, whatever the range asked, is read no further than
+		// a sealed manifest can be: it opens to nothing.
+		let endless = new SnapshotStore(config, {
+			fetch: async (url: string, init?: RequestInit) =>
+				new URL(url).pathname === `/snapshots/repo/doc/${ENGINE.manifestKey}`
+					? new Response(
+						new ReadableStream({
+							pull: controller => controller.enqueue(new Uint8Array(64 * 1024)),
+						}),
+					)
+					: await fake(url, init),
+			documentKey: async () => key,
+		});
+		let answer = await (await endless.documentReader("repo", "doc"))!(ENGINE.manifestKey, 4096);
+		expect([answer.status, await answer.text()]).toEqual([200, ""]);
 	});
 
 	test("reads a blob under a prefix, and its size, as Chopin's own identity, telling a missing blob from a missing container", async () => {
@@ -1011,6 +1026,28 @@ describe("the snapshot store's sweep", () => {
 				"chopin: the snapshot store's cleanup kept every saved file of 1 document it couldn't read: 1 document whose data key it couldn't open now (doc), 0 documents with a manifest their data key doesn't open",
 			],
 		});
+	});
+
+	test("keeps everything where a sealed head's manifest is there but longer than any sealed manifest", async () => {
+		let named = data("n");
+		let azure = container({
+			"repo/doc/heads/planner-5.json": {
+				at: now,
+				body: JSON.stringify({ manifestKey: "manifests/snap-big.json" }),
+			},
+			// Past the 1 MiB a manifest may be, and past its envelope too: it can't be read whole.
+			"repo/doc/manifests/snap-big.json": { at: now, body: "x".repeat(1024 * 1024 + 65_536) },
+			[`repo/doc/${named}`]: now,
+		});
+		let store = new SnapshotStore(config, {
+			fetch: azure.fetch,
+			now: () => now,
+			documentKey: async () => Buffer.from(ENGINE.key, "hex"),
+		});
+		await store.sweep(
+			...collections({ documents: { "repo/doc": { chain: "planner-5", generations: [] } } }).args,
+		);
+		expect(azure.deleted).toEqual([]);
 	});
 
 	test("deletes chains a reset left and saves never recorded, keeps the current chain's recorded generations and head, and deletes day-old probes", async () => {
