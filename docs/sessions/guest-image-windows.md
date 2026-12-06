@@ -1,0 +1,166 @@
+# Build a Windows guest image
+
+This guide shows how to turn a Windows installation into the disk image that a Planner's virtual machine boots under Cloud Hypervisor. It is for operators who build Windows images for pool machines that run each Planner in its own virtual machine, and for contributors who change the scripts in `apps/connector/guest/windows/`. It doesn't cover how a pool machine starts, saves, or wakes those virtual machines.
+
+You prepare a Windows machine with one PowerShell script, shut it down, and convert its disk with one shell script on a Linux machine with KVM. The result is a raw disk image, named by its SHA-256, that boots under Cloud Hypervisor with its virtio drivers bound and its guest agent answering on COM1. It holds nothing that identifies the machine it came from: no cloud agent, no SSH host key, and no password anyone knows.
+
+## What the image holds
+
+The scripts set up the following in Windows, and the conversion checks each one:
+
+| Piece                | Setting                                                                                                                                            | Why                                                                                                                                                |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Drivers              | virtio-win guest tools; viostor is a boot driver                                                                                                   | Cloud Hypervisor gives the guest a virtio disk and a virtio network adapter                                                                        |
+| Guest agent          | QEMU guest agent on COM1 (`qemu-ga.exe -m isa-serial -p COM1`), with its VSS provider, answering only the commands the host uses                   | Cloud Hypervisor has no named virtio-serial port, so the host reaches the agent through the guest's serial port                                    |
+| COM1                 | Emergency Management Services (EMS) off                                                                                                            | EMS would hold COM1                                                                                                                                |
+| Identity             | `C:\Program Files\Chopin Guest\identity.ps1`                                                                                                       | The host runs it at each wake to give a new chain its own computer name; see [Give each chain its own identity](#give-each-chain-its-own-identity) |
+| SSH                  | OpenSSH server, key sign-in only, no host keys                                                                                                     | Each guest makes its own host keys the first time sshd starts                                                                                      |
+| Administrator        | the built-in account, named as `prepare-guest.ps1 -GuestUser` says (default `Administrator`), with a random password nobody keeps                  | Planners sign in with SSH keys only                                                                                                                |
+| Page file            | `C:\pagefile.sys`, sized by Windows, encrypted (`EncryptPagingFile 1`)                                                                             | The page file is saved with the disk; Windows encrypts it with a key it makes at each boot and keeps only in memory                                |
+| Memory on disk       | no hibernation file, no crash dump, no Windows Error Reporting dump, no PowerShell script block logging                                            | No copy of memory, or of a script that holds a secret, reaches the saved disk                                                                      |
+| Changes on their own | no automatic updates or restarts, no last-access times, no scheduled Defender scan (real-time protection stays on), SysMain and Windows Search off | A saved disk changes only when the session changes it                                                                                              |
+| Clock                | the hardware clock holds UTC (`RealTimeIsUniversal 1`)                                                                                             | Cloud Hypervisor's clock holds UTC                                                                                                                 |
+
+Windows Server 2025 Datacenter and Windows 11 Enterprise 24H2 (build 26100) are tested.
+
+## Before you begin
+
+You need the following:
+
+- A Windows machine whose disk you turn into the image, booting from an NVMe disk with UEFI. On Azure, create the virtual machine with `az vm create --disk-controller-type NVMe --security-type Standard`.
+- All the files in `apps/connector/guest/windows/`, from the same commit.
+- The virtio-win guest tools installer, `virtio-win-guest-tools.exe`, of the virtio-win release you use, and its SHA-256. Host the file yourself: the preparation refuses any other bytes.
+- A Linux machine with hardware virtualization (`/dev/kvm`), with QEMU and OVMF (Ubuntu packages `qemu-system-x86` and `ovmf`), Cloud Hypervisor and its `CLOUDHV.fd` firmware, Python 3, and util-linux. On Azure, use a size that offers nested virtualization, such as `Standard_D8ads_v6`.
+- About 150 GB free on that machine, on XFS with `reflink=1` or on btrfs, so the copies share their blocks.
+
+## Prepare the Windows machine
+
+1. Copy `prepare-guest.ps1`, `identity.ps1`, and `virtio-win-guest-tools.exe` into one folder on the Windows machine, for example `C:\setup`.
+2. From an elevated PowerShell, run the preparation:
+
+   ```powershell
+   C:\setup\prepare-guest.ps1 -VirtioWinGuestTools C:\setup\virtio-win-guest-tools.exe -VirtioWinSha256 SHA256
+   ```
+
+   Replace `SHA256` with the installer's SHA-256. The script ends with `Prepared.` and exit code 0. It takes about a minute. These parameters are optional:
+
+   - `-GuestUser NAME`: the account Planners sign in as, instead of `Administrator`.
+   - `-DockerArchive PATH -DockerSha256 SHA256`: Docker's Windows release (`docker-VERSION.zip` from `download.docker.com/win/static/stable/x86_64/`) and its SHA-256. The script turns on Windows containers and installs Docker as the `docker` service.
+
+3. Shut Windows down cleanly:
+
+   ```powershell
+   Stop-Computer
+   ```
+
+   Take the disk only after a clean shutdown. A disk copied from a running machine loses the guest agent's service registration.
+
+## Take the disk
+
+Copy the machine's whole disk to the Linux machine, as a raw disk or a fixed VHD. For an Azure virtual machine, deallocate it, snapshot its OS disk, and download the snapshot:
+
+```bash
+az vm deallocate --resource-group RESOURCE_GROUP --name VM_NAME
+DISK_ID=$(az vm show --resource-group RESOURCE_GROUP --name VM_NAME --query storageProfile.osDisk.managedDisk.id --output tsv)
+az snapshot create --resource-group RESOURCE_GROUP --name VM_NAME-image --source "$DISK_ID" --incremental false
+az snapshot grant-access --resource-group RESOURCE_GROUP --name VM_NAME-image --duration-in-seconds 3600 --access-level Read --query accessSAS --output tsv > sas.txt
+azcopy copy "$(cat sas.txt)" windows.vhd
+```
+
+Replace `RESOURCE_GROUP` and `VM_NAME` with the virtual machine's resource group and name. Download a snapshot rather than the disk itself: Azure throttles a managed disk's own export to the disk's performance tier, while a snapshot downloads at about 500 MB/s.
+
+## Convert the disk
+
+- On the Linux machine, run the conversion as root:
+
+  ```bash
+  sudo ./convert-guest.sh --source windows.vhd --output windows-guest.img --firmware CLOUDHV.fd
+  ```
+
+  Keep `qga.py` in the same folder as `convert-guest.sh`. The conversion needs no network, and it boots the disk twice:
+
+  - Under QEMU, from its NVMe disk with a virtio disk and a virtio network adapter attached, so Windows binds viostor and NetKVM. A task the preparation left makes viostor a boot driver, removes the cloud's VM agent and the files the cloud left from provisioning, clears the serial ports Windows has seen, and shuts Windows down.
+  - Under Cloud Hypervisor, so Windows installs Cloud Hypervisor's devices once, here, and not at every Planner's first boot. Through the guest agent, the script checks that a VSS freeze and thaw cover the same volumes, that TRIM runs, that the agent refuses commands outside its list, and each setting in [What the image holds](#what-the-image-holds). It removes the SSH host keys this boot made, and Windows shuts down.
+
+  Then it frees the blocks that hold only zeros. On a `Standard_D8ads_v6`, the conversion of a 127 GiB disk takes about 7 minutes, and the image holds 17 to 20 GB. To size both boots, add `convert-guest.sh --cpus N --memory SIZE` (defaults 4 and `8G`). If OVMF's files aren't in `/usr/share/OVMF`, name them with `convert-guest.sh --ovmf-code FILE --ovmf-vars FILE`.
+
+## Confirm that the image is ready
+
+1. Check that the conversion ended with `convert-guest: wrote windows-guest.img` and exit code 0.
+2. Check the image against its SHA-256:
+
+   ```bash
+   sha256sum --check windows-guest.img.sha256
+   ```
+
+   The output is `windows-guest.img: OK`.
+3. Read `windows-guest.img.json`. It names the Windows version the guest reported, the image's size and allocated bytes, and its SHA-256.
+
+If the conversion exits 2, it leaves `windows-guest.img.partial` and names the step that failed. A failed check names each setting that is wrong. Exit 1 means it refused to start, and the message names the fix.
+
+## Boot the image
+
+Boot a copy of the image, never the image itself: the image is read-only, and each Planner's virtual machine boots its own copy. To start one under Cloud Hypervisor, run:
+
+```bash
+cp --reflink=always windows-guest.img planner.img
+cloud-hypervisor --firmware CLOUDHV.fd --disk path=planner.img,image_type=raw,direct=off \
+  --cpus boot=8,kvm_hyperv=on --memory size=16G --net tap=TAP_NAME --rng src=/dev/urandom \
+  --serial socket=/run/planner/agent.sock --console off
+```
+
+Replace `TAP_NAME` with the tap device of the guest's network. Keep these settings:
+
+- `kvm_hyperv=on`: Windows needs Cloud Hypervisor's Hyper-V enlightenments.
+- `direct=off`: XFS gives a file that shares blocks with a reflink copy 4 KiB direct I/O, so with `direct=on` Cloud Hypervisor gives the guest 4 KiB sectors, and the firmware doesn't find the disk's 512-byte-sector partition table.
+- `cloud-hypervisor --serial socket=PATH`: the guest agent answers there.
+
+To talk to the guest agent, use `qga.py` from the same folder. For example, to wait until the agent answers and then read the Windows version:
+
+```bash
+python3 qga.py /run/planner/agent.sock wait 300
+python3 qga.py /run/planner/agent.sock call guest-get-osinfo
+```
+
+Each connection first sends the byte 0xFF, which makes the agent drop any request a previous client left half-written, then `guest-sync-delimited` with a new random id. It ignores everything before the reply with that id, because Cloud Hypervisor hands a new client what the guest wrote while no client was connected. Each later request carries its own id, and only the reply with that id answers it.
+
+Two rules hold for anything that talks to this agent:
+
+- Keep each request under 2 KiB. The agent on a Windows serial port can lose part of a request of about 4 KiB and never answer it. `qga.py` refuses longer requests.
+- Never put a secret in a `guest-exec` argument. The agent writes each command line it runs to the Windows Application event log, which is on the saved disk. Send a secret on the program's standard input (`input-data`) instead.
+
+## Give each chain its own identity
+
+At every wake of a Planner's virtual machine, after the agent answers and before the guest's network is let out, the host runs `identity.ps1` through `guest-exec`:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Chopin Guest\identity.ps1" -Chain CHAIN -Hostname NAME
+```
+
+Replace `CHAIN` with the chain's id (1 to 64 letters, digits, `-`, or `_`) and `NAME` with the guest's host name (one lower-case DNS label of at most 15 characters). When Windows just booted, add `-ColdBoot`. The script prints one JSON line with the fingerprint of each SSH host key, which the host pins for the chain:
+
+```json
+{
+	"changed": true,
+	"restarting": false,
+	"sshHostKeys": ["ecdsa-sha2-nistp256 SHA256:FINGERPRINT", "ssh-ed25519 SHA256:FINGERPRINT"]
+}
+```
+
+- **Same chain as last time:** nothing changes, and the script prints `"changed":false` and the same fingerprints as before.
+- **Another chain** (the first wake of a chain from the image, or a fork into a new document): the guest gets new SSH host keys, a new MachineGuid and Windows Update client ID, and the DNS host name `NAME` at once. The computer name becomes `NAME` at the next boot. With `-ColdBoot`, Windows restarts once, so the new computer name applies before any network: wait for the agent again and run the script once more. A fork restored from memory keeps its running programs, so it keeps its old computer name until it next boots.
+
+The script records the chain last, so a guest stopped halfway does it all again at its next wake. It exits 2 when `CHAIN` or `NAME` has the wrong form, and changes nothing then.
+
+The machine's security identifier (SID) never changes. Windows outside a domain doesn't use the machine SID to tell machines apart, so don't join a Planner's guest to a domain.
+
+## Known limits
+
+- The guest has no display adapter, because Cloud Hypervisor has none.
+- BitLocker and Windows Hello need a TPM, which these boots don't give the guest.
+- Linux containers through WSL 2, Hyper-V, and Docker Desktop need virtualization inside the guest, which the guest doesn't have. Windows containers run with process isolation.
+- A guest that gets new hardware, such as another serial port, installs it at that boot.
+
+## What's next
+
+- Compare how pool machines isolate launches in [Isolated agent sessions](README.md).
