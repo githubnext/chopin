@@ -4,7 +4,8 @@
  * of which a writer restores. Restoring keeps every file: the Planner's runner saves what it has first,
  * and every later saved point stays. The Planner starts again from the chosen one's files at its next
  * message, which Chat says; programs it had running don't carry over. The chip shows only once the
- * Planner has a saved point.
+ * Planner has a saved point: until then it asks again every 30 seconds, so the first one shows while
+ * the composer stays open.
  */
 
 import { Menu } from "@base-ui/react/menu";
@@ -51,6 +52,21 @@ export function restoreSavedPoint(
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({ generation }),
 	});
+}
+
+/** How long the chip waits before it asks again for a list that showed nothing. */
+export const SAVED_POINTS_RECHECK_MS = 30_000;
+
+/**
+ * When the chip asks again for `found`: soon, while the Planner has no saved point yet or the list
+ * couldn't be read; never once it has one (opening the menu reads it again) or where this Chopin
+ * keeps none.
+ */
+export function recheckSavedPoints(
+	found: SavedPoints | undefined | "unreadable",
+): number | undefined {
+	if (found === "unreadable") return SAVED_POINTS_RECHECK_MS;
+	return found && !found.savedPoints.length ? SAVED_POINTS_RECHECK_MS : undefined;
 }
 
 /** What the menu says above the saved points. */
@@ -135,12 +151,22 @@ export function SavedPointsChip({ document, disabled }: { document: string; disa
 	let [points, setPoints] = useState<SavedPoints>();
 	let [said, setSaid] = useState<string>();
 	let refresh = useCallback(async () => {
-		let found = await savedPoints(document).catch(() => undefined);
-		setPoints(found);
+		let found = await savedPoints(document).catch(() => "unreadable" as const);
+		setPoints(found === "unreadable" ? undefined : found);
 		return found;
 	}, [document]);
 	useEffect(() => {
-		void refresh();
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let stopped = false;
+		let check = async () => {
+			let wait = recheckSavedPoints(await refresh());
+			if (!stopped && wait !== undefined) timer = setTimeout(() => void check(), wait);
+		};
+		void check();
+		return () => {
+			stopped = true;
+			clearTimeout(timer);
+		};
 	}, [refresh]);
 	if (!points?.savedPoints.length) return null;
 	let restore = async (generation: number) => {
