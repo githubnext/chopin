@@ -2,6 +2,11 @@
 const RETRY_MS = 5_000;
 /** The longest wait between revocations GitHub keeps not answering. */
 const RETRY_MAX_MS = 5 * 60_000;
+/**
+ * How far this process's clock may run behind GitHub's: a token past its expiry here counts as
+ * possibly live for this long more (`settled`).
+ */
+export const TOKEN_CLOCK_MARGIN_MS = 5 * 60_000;
 
 /** A GitHub App installation token handed to a paired machine, and what it was for. */
 export type IssuedToken = {
@@ -66,21 +71,46 @@ export function issuedTokens(options: {
 	retryMs?: number;
 }) {
 	let held = new Map<string, IssuedToken>();
+	/** Tokens whose revocation started and GitHub hasn't confirmed, each until it does or it expires. */
+	let revokingNow = new Set<IssuedToken>();
+	/**
+	 * Tokens past their expiry on this process's clock, neither kept nor confirmed revoked, until
+	 * `TOKEN_CLOCK_MARGIN_MS` later: GitHub's clock may not have reached their expiry yet.
+	 */
+	let lapsing = new Set<IssuedToken>();
 	/** What tokens about to be handed out are for, each noting whether it ended meanwhile (`watch`). */
 	let watched = new Set<{ item: TokenFor; ended: boolean }>();
 	let retryMs = options.retryMs ?? RETRY_MS;
 	let prune = () => {
-		for (let [token, item] of held) if (item.expiresAt <= Date.now()) held.delete(token);
+		let now = Date.now();
+		for (let [token, item] of held) {
+			if (item.expiresAt > now) continue;
+			held.delete(token);
+			lapsing.add(item);
+		}
+		for (let item of lapsing) {
+			if (item.expiresAt + TOKEN_CLOCK_MARGIN_MS <= now) lapsing.delete(item);
+		}
 	};
 	let revoking = async (item: IssuedToken) => {
 		held.delete(item.token);
-		for (let attempt = 0; Date.now() < item.expiresAt; attempt++) {
-			try {
-				return await options.revoke(item.token);
-			} catch {
-				let wait = Math.min(retryMs * 2 ** attempt, RETRY_MAX_MS, item.expiresAt - Date.now());
-				await new Promise(resolve => setTimeout(resolve, Math.max(wait, 0)).unref?.());
+		revokingNow.add(item);
+		let confirmed = false;
+		try {
+			for (let attempt = 0; Date.now() < item.expiresAt; attempt++) {
+				try {
+					await options.revoke(item.token);
+					confirmed = true;
+					return;
+				} catch {
+					let wait = Math.min(retryMs * 2 ** attempt, RETRY_MAX_MS, item.expiresAt - Date.now());
+					await new Promise(resolve => setTimeout(resolve, Math.max(wait, 0)).unref?.());
+				}
 			}
+		} finally {
+			revokingNow.delete(item);
+			// Not confirmed: it ended by its expiry, as this process's clock tells it.
+			if (!confirmed) lapsing.add(item);
 		}
 	};
 	let revokeAll = (which: (item: TokenFor) => boolean) => {
@@ -140,6 +170,19 @@ export function issuedTokens(options: {
 					watched.delete(watch);
 				},
 			};
+		},
+		/**
+		 * Whether every token this process handed `machineId` has ended as far as it knows: none kept,
+		 * none whose revocation GitHub hasn't confirmed, and none that ended only by its expiry less
+		 * than `TOKEN_CLOCK_MARGIN_MS` ago. Only what this process minted: a token another process
+		 * minted is not known here.
+		 */
+		settled(machineId: string): boolean {
+			prune();
+			for (let item of [...held.values(), ...revokingNow, ...lapsing]) {
+				if (item.machineId === machineId) return false;
+			}
+			return true;
 		},
 		/** Revokes one token now, as one minted for a run that ended meanwhile. */
 		revoke(token: string) {

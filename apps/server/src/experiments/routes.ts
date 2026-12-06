@@ -220,6 +220,7 @@ import { launchGitHubToken, refuseUnadmitted } from "./machine-github";
 import { AppSigner, SignerRefusal } from "../github/app-signer";
 import type { Admitted, GitHubIdentity, LaunchRun, PlannerHolder } from "./machine-github";
 import { issuedTokens } from "./issued-tokens";
+import { RUNNER_TOKEN_WAIT_MS, runnerFence } from "./runner-fence";
 import { EndedRuns } from "./ended-runs";
 import {
 	credentialDigest,
@@ -4714,6 +4715,34 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (at && at.getTime() !== disk.reset) reset.add(disk.id);
 		}
 		return json({ forget: [...forget], reset: [...reset] });
+	});
+	/**
+	 * A pool runner whose Planner guest woke from saved memory asks whether the guest may have the
+	 * network: its memory may still hold credentials of earlier runners of its key, so the answer is
+	 * yes only once each of those is spent and every GitHub App token it was handed is known ended
+	 * (`runnerFence`). Asked by the runner leased for `document`, and no other machine.
+	 */
+	route("POST", "/api/connector/planner/fence", async request => {
+		if (!auth.machines.durable) fail("not-found");
+		compatible(request, auth.config.origin, recommended);
+		let machine = await machineOf(request);
+		let { document } = fit(
+			z.object({ document: z.string().min(1).max(256) }).strict(),
+			await body(request),
+		);
+		let lease = machine.lease;
+		if (!lease || lease.document !== document || machine.spentAt) fail("not-found");
+		let earlier = await auth.storage.machines.earlierRunners(
+			lease.key,
+			machine.id,
+			RUNNER_TOKEN_WAIT_MS,
+			auth.clock(),
+		);
+		return json(runnerFence(earlier, {
+			fencing: options.lease().fencing,
+			// With no GitHub App, this process hands out no App token to settle.
+			settled: id => appTokens?.settled(id) ?? true,
+		}));
 	});
 	/**
 	 * A machine's connector says why its Planner backend for a document keeps exiting before it

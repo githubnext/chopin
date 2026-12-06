@@ -12,6 +12,7 @@ import type {
 	BaseRecorded,
 	BuilderLeaseRecord,
 	CreateMachine,
+	EarlierRunner,
 	Lease,
 	MachineRepository,
 	MachineTokens,
@@ -688,7 +689,7 @@ export class PostgresMachineStore implements MachineStore {
 					let updated = await transaction<{ id: string }[]>`
 						UPDATE machines
 						SET runner_key = ${runner.key}, leased_document = ${runner.document},
-							leased_to = ${runner.userId}, leased_at = ${now}
+							leased_to = ${runner.userId}, leased_at = ${now}, lease_fencing = ${lease.fencing}
 						WHERE id = ${id} AND kind = 'pool' AND revoked_at IS NULL AND runner_key IS NULL
 							AND spent_at IS NULL AND draining_at IS NULL
 						RETURNING id
@@ -901,12 +902,45 @@ export class PostgresMachineStore implements MachineStore {
 			this.sql.begin(async transaction => {
 				await this.fence(transaction, lease);
 				let updated = await transaction<{ id: string }[]>`
-					UPDATE machines SET spent_at = ${now}
+					UPDATE machines SET spent_at = ${now}, spent_clock = clock_timestamp()
 					WHERE id = ${id} AND kind = 'pool' AND spent_at IS NULL
 					RETURNING id
 				`;
 				return updated.length > 0;
 			}));
+	}
+	earlierRunners(key: string, exceptId: string, waitMs: number, _now: Date) {
+		return this.run("read the earlier runners of a runner key", async () => {
+			// A spend a release that doesn't record its time made counts from now, the first time a
+			// fence finds it: never earlier than the spend itself.
+			await this.sql`
+				UPDATE machines SET spent_clock = clock_timestamp()
+				WHERE runner_key = ${key} AND id <> ${exceptId} AND spent_at IS NOT NULL
+					AND spent_clock IS NULL
+			`;
+			let rows = await this.sql<
+				{
+					id: string;
+					spent: boolean;
+					leaseFencing: string | number | null;
+					waitLeftMs: number | null;
+				}[]
+			>`
+				SELECT id, spent_at IS NOT NULL AS spent, lease_fencing AS "leaseFencing",
+					CASE WHEN spent_at IS NULL THEN NULL ELSE GREATEST(0, CEIL(EXTRACT(EPOCH FROM (
+						spent_clock + (${waitMs} * interval '1 millisecond') - clock_timestamp()
+					)) * 1000))::float8 END AS "waitLeftMs"
+				FROM machines
+				WHERE runner_key = ${key} AND id <> ${exceptId}
+				ORDER BY id
+			`;
+			return rows.map((row): EarlierRunner => ({
+				id: row.id,
+				spent: row.spent,
+				...row.leaseFencing === null ? {} : { leaseFencing: Number(row.leaseFencing) },
+				...row.waitLeftMs === null ? {} : { waitLeftMs: Number(row.waitLeftMs) },
+			}));
+		});
 	}
 	plannerRecord(lease: Lease, id: string, record: PlannerRecord, ifTurn: number | undefined) {
 		let jobs = record.plannerJobs && Object.keys(record.plannerJobs).length

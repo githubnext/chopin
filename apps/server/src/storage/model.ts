@@ -536,6 +536,23 @@ export type BaseRecorded = "recorded" | "already" | "refused";
  * still its builder, unspent and unrevoked).
  */
 export type BaseBuild = { lease: BuilderLeaseRecord; base?: SnapshotBase; open: boolean };
+
+/** An earlier runner of a runner key, as a waking runner's fence reads it (`MachineStore.earlierRunners`). */
+export type EarlierRunner = {
+	id: string;
+	/** Whether it is spent, so every credential Chopin's issuers handed it has ended. */
+	spent: boolean;
+	/**
+	 * The writer lease's fencing token it was leased under; none when a release that doesn't record
+	 * it leased it.
+	 */
+	leaseFencing?: number;
+	/**
+	 * For a spent runner, how long until the wait asked for has passed since its spend on storage's
+	 * own clock, in ms: 0 once it has.
+	 */
+	waitLeftMs?: number;
+};
 export const POOL_IMAGE_CHALLENGE_CAP = 2_000;
 export const POOL_IMAGE_MACHINE_CHALLENGE_CAP = 4;
 export const POOL_IMAGE_NONCE_QUARANTINE_MS = (6 * 60 + 5) * 60_000;

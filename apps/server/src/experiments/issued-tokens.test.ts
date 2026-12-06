@@ -253,3 +253,38 @@ test("a watch notes an end that would revoke a token for what it watches, revoke
 	await Bun.sleep(10);
 	expect(revoked).toEqual([]);
 });
+
+test("a machine's tokens are settled only once GitHub confirmed each revocation, never while one is held or in flight", async () => {
+	let { tokens, revoked } = registry(new Set(), 2);
+	expect(tokens.settled("M_1")).toBe(true);
+	tokens.add({ token: "ghs_planner", expiresAt: hour(), machineId: "M_1", planner: "D_1" });
+	tokens.add({ token: "ghs_other", expiresAt: hour(), machineId: "M_2", planner: "D_2" });
+	expect(tokens.settled("M_1")).toBe(false);
+	tokens.machineRevoked("M_1");
+	// GitHub refuses the first two attempts: the revocation is in flight, so nothing is settled yet.
+	expect(tokens.settled("M_1")).toBe(false);
+	await Bun.sleep(60);
+	expect(revoked).toEqual(["ghs_planner"]);
+	expect(tokens.settled("M_1")).toBe(true);
+	expect(tokens.settled("M_2")).toBe(false);
+});
+
+test("a token that ended only by its expiry here stays unsettled for the clock margin, since GitHub's clock may lag", async () => {
+	let { tokens } = registry();
+	tokens.add({
+		token: "ghs_lapsed",
+		expiresAt: Date.now() - 1_000,
+		machineId: "M_1",
+		planner: "D_1",
+	});
+	expect(tokens.kept("ghs_lapsed")).toBe(true);
+	expect(tokens.settled("M_1")).toBe(false);
+	expect(tokens.kept("ghs_lapsed")).toBe(false);
+	tokens.add({
+		token: "ghs_old",
+		expiresAt: Date.now() - 6 * 60_000,
+		machineId: "M_2",
+		planner: "D_2",
+	});
+	expect(tokens.settled("M_2")).toBe(true);
+});

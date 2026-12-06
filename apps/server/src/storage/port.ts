@@ -58,6 +58,7 @@ import type {
 	DecisionSeen,
 	DocumentRefOwner,
 	DocumentVersion,
+	EarlierRunner,
 	EnqueueBackgroundJob,
 	FailBackgroundJob,
 	FixChannelOsInput,
@@ -484,6 +485,19 @@ export interface MachineStore {
 	baseBuilds(now: Date): Promise<BaseBuild[]>;
 	/** Spend a pool machine at `now`: true only for the call that spent it. Spent is final. */
 	spend(lease: Lease, id: string, now: Date): Promise<boolean>;
+	/**
+	 * Every machine but `exceptId` ever leased under runner key `key`, for a waking runner's fence:
+	 * whether it is spent, the writer lease's fencing token it was leased under, and, once spent, how
+	 * long until `waitMs` has passed since its spend, on storage's own clock (the database's; `now`
+	 * only for storage with no clock of its own). A spend whose time storage didn't record, as by a
+	 * release that doesn't, counts from the first call that finds it spent.
+	 */
+	earlierRunners(
+		key: string,
+		exceptId: string,
+		waitMs: number,
+		now: Date,
+	): Promise<EarlierRunner[]>;
 	/**
 	 * Writes what storage keeps of a pool machine's Planner (`record`), only while the number of the
 	 * turn begun there last is still `ifTurn` (none: no turn recorded yet), so a write decided from an

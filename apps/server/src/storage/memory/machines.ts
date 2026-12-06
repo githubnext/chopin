@@ -11,6 +11,7 @@ import type {
 	BaseRecorded,
 	BuilderLeaseRecord,
 	CreateMachine,
+	EarlierRunner,
 	Lease,
 	MachineTokens,
 	MachineVmProblem,
@@ -71,6 +72,10 @@ export class MemoryMachineStore implements MachineStore {
 	#builderLeases = new Map<string, BuilderLeaseRecord>();
 	/** Each base recorded, by id, in the order recorded. */
 	#bases = new Map<string, SnapshotBase>();
+	/** The writer lease's fencing token each pool machine was leased as a runner under. */
+	#leaseFencing = new Map<string, number>();
+	/** When each pool machine was spent, on this store's clock (`now`), or first found spent. */
+	#spentClock = new Map<string, Date>();
 	constructor(
 		private userExists: (id: string) => boolean,
 		/** Throws unless `lease` is held now, as a revocation must be written under it. */
@@ -371,6 +376,7 @@ export class MemoryMachineStore implements MachineStore {
 			if (other.lease?.key === runner.key && !other.spentAt && !other.revokedAt) return false;
 		}
 		found.lease = { ...runner, at: new Date(now) };
+		this.#leaseFencing.set(id, lease.fencing);
 		return true;
 	}
 	async leaseBuilder(lease: Lease, builder: BuilderLeaseRecord, now: Date, tokenHash: Uint8Array) {
@@ -498,7 +504,29 @@ export class MemoryMachineStore implements MachineStore {
 		let found = this.#machines.get(id);
 		if (!found || found.owner.kind !== "pool" || found.spentAt) return false;
 		found.spentAt = new Date(now);
+		this.#spentClock.set(id, new Date(now));
 		return true;
+	}
+	async earlierRunners(key: string, exceptId: string, waitMs: number, now: Date) {
+		let runners: EarlierRunner[] = [];
+		for (let machine of this.#machines.values()) {
+			if (machine.id === exceptId || machine.lease?.key !== key) continue;
+			let fencing = this.#leaseFencing.get(machine.id);
+			let spent = !!machine.spentAt;
+			if (spent && !this.#spentClock.has(machine.id)) {
+				this.#spentClock.set(machine.id, new Date(now));
+			}
+			let since = this.#spentClock.get(machine.id);
+			runners.push({
+				id: machine.id,
+				spent,
+				...fencing === undefined ? {} : { leaseFencing: fencing },
+				...spent && since
+					? { waitLeftMs: Math.max(0, since.getTime() + waitMs - now.getTime()) }
+					: {},
+			});
+		}
+		return runners;
 	}
 	async plannerRecord(lease: Lease, id: string, record: PlannerRecord, ifTurn: number | undefined) {
 		this.assertLease(lease);
