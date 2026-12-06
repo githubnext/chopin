@@ -100,6 +100,8 @@ type Launch = {
 	ended?: Ended;
 	/** Each connection attached to it, and the offsets it has been sent up to. */
 	readers: Map<Connection, Offsets & { exitSent: boolean }>;
+	/** Its stdin, when it was started with one: how much of it was written, and whether it closed. */
+	input?: { written: number; closed: boolean };
 };
 
 type Connection = { socket: Socket; waiting: boolean };
@@ -113,6 +115,14 @@ class Refused extends Error {
 	}
 }
 
+/** The stdin of `launch` the host may still write, or why it may not. */
+function openInput(launch: Launch) {
+	if (!launch.input) throw new Refused("no-input", `Launch ${launch.id} has no stdin.`);
+	if (launch.input.closed) throw new Refused("no-input", `Launch ${launch.id}'s stdin is closed.`);
+	if (launch.ended) throw new Refused("ended", `Launch ${launch.id} has ended.`);
+	return launch.input;
+}
+
 /** What the host is told of `launch`. */
 function state(launch: Launch): LaunchState {
 	return {
@@ -120,6 +130,7 @@ function state(launch: Launch): LaunchState {
 		pid: launch.pid!,
 		ended: launch.ended ?? null,
 		written: { stdout: launch.tails.stdout.end, stderr: launch.tails.stderr.end },
+		input: launch.input ? { ...launch.input } : null,
 	};
 }
 
@@ -225,9 +236,11 @@ export function serveLauncher(
 		let child = spawn(request.argv[0]!, request.argv.slice(1), {
 			cwd: request.cwd,
 			env: request.env,
-			stdio: ["ignore", "pipe", "pipe"],
+			stdio: [request.stdin, "pipe", "pipe"],
 			detached: true,
 		});
+		// A process that exits before reading all of its stdin makes writes fail: they are dropped.
+		child.stdin?.on("error", () => {});
 		let started = new Promise<void>((resolve, reject) => {
 			child.once("spawn", resolve);
 			child.once("error", reject);
@@ -239,6 +252,7 @@ export function serveLauncher(
 			started,
 			tails: { stdout: new Tail(), stderr: new Tail() },
 			readers: new Map(),
+			...request.stdin === "pipe" ? { input: { written: 0, closed: false } } : {},
 		};
 		launches.set(current.id, current);
 		try {
@@ -365,6 +379,34 @@ export function serveLauncher(
 					ok: true,
 					launches: [...launches.values()].filter(launch => launch.pid).map(state),
 				};
+			case "input": {
+				let launch = await known(request.launch);
+				let input = openInput(launch);
+				// Bytes are written once, at their offset: what was written already is skipped, and bytes
+				// past a gap wait for the host to send what comes first.
+				let data = Buffer.from(request.data, "base64");
+				let fresh = request.offset <= input.written
+					? data.subarray(input.written - request.offset)
+					: Buffer.alloc(0);
+				if (fresh.length) {
+					input.written += fresh.length;
+					// The answer waits until the process's pipe took the bytes: a host never has more than
+					// one request's bytes waiting here.
+					await new Promise<void>(resolve => launch.child!.stdin!.write(fresh, () => resolve()));
+				}
+				return { id: request.id, ok: true, input: { ...input } };
+			}
+			case "close-input": {
+				let launch = await known(request.launch);
+				let input = launch.input;
+				if (!input) throw new Refused("no-input", `Launch ${request.launch} has no stdin.`);
+				// Only at the offset the host names, so no byte it sent before goes missing.
+				if (!input.closed && request.at === input.written) {
+					input.closed = true;
+					launch.child!.stdin!.end();
+				}
+				return { id: request.id, ok: true, input: { ...input } };
+			}
 			case "identity": {
 				let changed = identities.then(() => applyIdentity(request.chain, request.hostname, log));
 				identities = changed.catch(() => {});
