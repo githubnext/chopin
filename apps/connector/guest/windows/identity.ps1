@@ -1,0 +1,104 @@
+# Give this Windows guest the identity of the chain it now belongs to.
+#
+# The host runs it at every wake of a Planner's virtual machine, through the guest agent (guest-exec), after the agent
+# answers and before the guest's network is let out:
+#
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Chopin Guest\identity.ps1" -Chain CHAIN -Hostname NAME [-ColdBoot]
+#
+# A guest woken for the same chain keeps everything. A guest woken for another chain (the first wake of a chain from
+# the shared image, or a fork into a new document) gets a new identity: new SSH host keys, a new MachineGuid, a new
+# Windows Update client ID, the DNS host name NAME at once, and the computer name NAME from its next boot. With
+# -ColdBoot, which the host passes when Windows just booted and runs nothing of the session yet, Windows restarts once
+# so the computer name applies before any network. A fork restored from memory keeps its running programs, so it keeps
+# its old computer name (its NetBIOS name) until it next boots. The machine SID never changes: Windows outside a domain
+# doesn't use it to tell machines apart, so don't join a Planner's guest to a domain.
+#
+# The chain is recorded last, so a guest stopped halfway does it all again at its next wake.
+#
+# Prints one JSON line, with the fingerprint of each SSH host key, for the host to pin:
+#   {"changed":true,"restarting":false,"sshHostKeys":["ssh-ed25519 SHA256:..."]}
+# Exit codes: 0 done; 2 refused (a chain or name of the wrong form; nothing changed); 1 failed.
+param(
+	[Parameter(Mandatory = $true)][string]$Chain,
+	[Parameter(Mandatory = $true)][string]$Hostname,
+	[switch]$ColdBoot
+)
+$ErrorActionPreference = 'Stop'
+
+# A chain is 1 to 64 letters, digits, '-' or '_'. A name is one lower-case DNS label of at most 15 characters, the
+# longest computer name Windows takes.
+if ($Chain -cnotmatch '^[A-Za-z0-9_-]{1,64}$') {
+	[Console]::Error.WriteLine('identity: -Chain must be 1 to 64 letters, digits, - or _.')
+	exit 2
+}
+if ($Hostname -cnotmatch '^[a-z0-9]([a-z0-9-]{0,13}[a-z0-9])?$') {
+	[Console]::Error.WriteLine('identity: -Hostname must be 1 to 15 lower-case letters, digits or -, not starting or ending with -.')
+	exit 2
+}
+
+$Ssh = Join-Path $env:ProgramData 'ssh'
+$Keygen = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh-keygen.exe'
+
+# "TYPE SHA256:FINGERPRINT" for each SSH host key, in name order.
+function Get-HostKeys {
+	@(Get-ChildItem -LiteralPath $Ssh -Filter 'ssh_host_*_key.pub' -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object {
+		$Type = (Get-Content -LiteralPath $_.FullName -TotalCount 1).Split(' ')[0]
+		$Fingerprint = (& $Keygen -lf $_.FullName).Split(' ')[1]
+		"$Type $Fingerprint"
+	})
+}
+
+function Write-Result([bool]$Changed, [bool]$Restarting) {
+	ConvertTo-Json -Compress -InputObject ([ordered]@{ changed = $Changed; restarting = $Restarting; sshHostKeys = [string[]](Get-HostKeys) })
+}
+
+$Key = 'HKLM:\SOFTWARE\Chopin\Guest'
+$Recorded = (Get-ItemProperty -LiteralPath $Key -Name Chain -ErrorAction SilentlyContinue).Chain
+if ($Recorded -ceq $Chain) {
+	Write-Result $false $false
+	exit 0
+}
+
+try {
+	# New SSH host keys, as sshd makes them when it first starts.
+	$Sshd = Get-Service -Name sshd -ErrorAction SilentlyContinue
+	if ($Sshd) { Stop-Service -Name sshd -Force }
+	Get-ChildItem -LiteralPath $Ssh -Filter 'ssh_host_*' -ErrorAction SilentlyContinue | Remove-Item -Force
+	& $Keygen -A | Out-Null
+	if ($LASTEXITCODE -ne 0) { throw "ssh-keygen -A exited $LASTEXITCODE." }
+	Get-ChildItem -LiteralPath $Ssh -Filter 'ssh_host_*' | ForEach-Object {
+		$File = [IO.File]::Open($_.FullName, 'Open', 'ReadWrite', 'ReadWrite')
+		try { $File.Flush($true) } finally { $File.Dispose() }
+	}
+	if ($Sshd) { Start-Service -Name sshd }
+
+	Set-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid -Value ([guid]::NewGuid().ToString())
+	$Update = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate'
+	foreach ($Name in 'SusClientId', 'SusClientIdValidation') {
+		Remove-ItemProperty -LiteralPath $Update -Name $Name -ErrorAction SilentlyContinue
+	}
+	# Rename-Computer stages the computer name and the DNS host name for the next boot; a run stopped after it staged
+	# them finds them staged. Then the DNS host name changes at once.
+	$Staged = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName').ComputerName
+	if ($Staged -ne $Hostname.ToUpperInvariant()) {
+		Rename-Computer -NewName $Hostname -Force -WarningAction SilentlyContinue
+	}
+	Set-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -Name 'Hostname' -Value $Hostname
+	if (-not (Test-Path -LiteralPath $Key)) { New-Item -Path $Key -Force | Out-Null }
+	# Every change above reaches the disk before the chain is recorded, so a guest stopped at any point either has the
+	# chain and everything with it, or not the chain.
+	foreach ($Hive in 'SOFTWARE', 'SYSTEM') { [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($Hive).Flush() }
+	Set-ItemProperty -LiteralPath $Key -Name Chain -Value $Chain
+	[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE').Flush()
+} catch {
+	[Console]::Error.WriteLine("identity: $($_.Exception.Message)")
+	exit 1
+}
+if ($ColdBoot) {
+	# The restart waits 5 seconds, so the host reads this answer before Windows goes down.
+	& shutdown.exe /r /t 5 /f /d p:4:1 /c 'new chain identity'
+	Write-Result $true $true
+	exit 0
+}
+Write-Result $true $false
+exit 0
