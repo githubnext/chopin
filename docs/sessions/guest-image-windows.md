@@ -111,15 +111,15 @@ Boot a copy of the image, never the image itself: the image is read-only, and ea
 ```bash
 cp --reflink=always windows-guest.img planner.img
 sudo mkdir -p /run/planner
-sudo cloud-hypervisor --firmware CLOUDHV.fd --disk path=planner.img,image_type=raw,direct=off \
-  --cpus boot=8,kvm_hyperv=on --memory size=16G --net tap=TAP_NAME --rng src=/dev/urandom \
+sudo cloud-hypervisor --firmware CLOUDHV.fd --disk path=planner.img,image_type=raw,direct=off,pci_device_id=1 \
+  --cpus boot=8,kvm_hyperv=on --memory size=16G --net tap=TAP_NAME,pci_device_id=2 --rng src=/dev/urandom,pci_device_id=3 \
   --serial socket=/run/planner/agent.sock --console off
 ```
 
 Replace `TAP_NAME` with the tap device of the guest's network; Cloud Hypervisor creates it when it doesn't exist. The command runs as root because it opens `/dev/kvm` and the tap device, and the agent's socket it makes is root's. Keep these settings:
 
 - `kvm_hyperv=on`: Windows needs Cloud Hypervisor's Hyper-V enlightenments. Without them, it doesn't finish booting.
-- The devices, in this order and no others: the disk, the network adapter, the random number generator (`cloud-hypervisor --rng`), and the serial port, as the conversion booted the image. Cloud Hypervisor numbers its PCI slots by device type, so a second disk moves the network adapter to another slot, and Windows then installs it as a new adapter.
+- `pci_device_id`: the disk, the network adapter, and the random number generator (`cloud-hypervisor --rng`) in PCI slots 1, 2, and 3, where the conversion put them. Windows identifies a device by its slot, so an adapter in another slot is a new adapter to Windows, which installs it again. Give any further device, such as a read-only tools disk, slot 4 or later.
 - `direct=off`: on XFS, a file that shares blocks with a reflink copy takes direct I/O only in 4 KiB units. With `direct=on`, Cloud Hypervisor then gives the guest 4 KiB sectors, and the firmware can't read the disk's partition table, which uses 512-byte sectors.
 - `cloud-hypervisor --serial socket=PATH`: the guest agent answers there.
 
