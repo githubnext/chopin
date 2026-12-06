@@ -738,8 +738,8 @@ pub fn launch(name: &str) -> i32 {
 	match ran {
 		Ok(status) => {
 			let code = status.code().unwrap_or(1);
-			if let Some(line) = exit_marker(code) {
-				eprintln!("{line}");
+			if let Some(marker) = exit_marker(code) {
+				eprint!("{marker}");
 			}
 			code
 		}

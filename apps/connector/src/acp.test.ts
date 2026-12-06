@@ -394,11 +394,12 @@ test.skipIf(process.platform === "win32")(
 			signal: new AbortController().signal,
 			onUpdate: () => {},
 			permission: async () => undefined,
-			// Bun keeps only the low byte, 5; the helper names 0xC0000005 last on stderr.
+			// Bun keeps only the low byte, 5; the helper names 0xC0000005 last on stderr, on a line of its
+			// own after the agent's unfinished last line, as it writes it.
 			command: [
 				"/bin/sh",
 				"-c",
-				"echo 'agent: it crashed' >&2; echo 'chopin-session-helper: exit 3221225477' >&2; exit 5",
+				"printf 'agent: it crashed' >&2; printf '\\nchopin-session-helper: exit 3221225477\\n' >&2; exit 5",
 			],
 		};
 		let windows: unknown[] = [];
