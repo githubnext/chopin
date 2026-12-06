@@ -10307,7 +10307,7 @@ test("a Planner's MCP call made as nobody is logged: a tool call as it starts, e
 	}
 });
 
-test("a Planner's write is made in the live turn its launch names, and an edit is refused once that launch ended or when none is named", async () => {
+test("a Planner's write is made in the live turn its launch names, and refused once that launch ended or when none is named", async () => {
 	let sessions = new Map<string, SessionLaunch>();
 	let credentials = {
 		sessionLaunch: async (token: string) => sessions.get(token),
@@ -10397,9 +10397,17 @@ test("a Planner's write is made in the live turn its launch names, and an edit i
 			idempotencyKey: "late-1",
 		}, "chopin_launch_bob"),
 	).toMatchObject({ code: "turn-required" });
-	// A picture the client uploads itself naming no launch, as a client may not yet: the requester's.
-	expect(await call("upload_image", image(2))).toMatchObject({ path: `/images/${sha256(2)}.png` });
-	expect((await storage.images.get(documentId, sha256(2)))?.uploadedBy).toBe("alice");
+	// Nor is a picture the client uploads itself, naming no launch, or a plan source it records.
+	expect(await call("upload_image", image(2))).toMatchObject({ code: "turn-required" });
+	expect(await storage.images.get(documentId, sha256(2))).toBeUndefined();
+	expect(
+		await call("record_plan_source", {
+			id: documentId,
+			revision: 0,
+			branch: "plans/release",
+			commit: "c".repeat(40),
+		}),
+	).toMatchObject({ code: "turn-required" });
 	// Reading still works for a call made in no turn.
 	expect(await call("read_document", { id: documentId })).toMatchObject({ id: documentId });
 });
