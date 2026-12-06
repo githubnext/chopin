@@ -193,16 +193,23 @@ test.skipIf(!windows)(
 		// One entry of its own beside those it inherits.
 		execFileSync(ICACLS, [folder, "/grant", "*S-1-5-32-551:(RX)", "/q"]);
 		let before = sddl(folder);
-		let inherited = before.search(/\([A-Z]+;[A-Z]*ID[A-Z]*;/);
-		expect(before.indexOf("(A;;0x1200a9;;;BO)")).toBeGreaterThan(0);
-		expect(inherited).toBeGreaterThan(before.indexOf("(A;;0x1200a9;;;BO)"));
+		expect(before).toContain("(A;;0x1200a9;;;BO)");
+		expect(before).toMatch(/^O:[^:]+G:[^:]+D:AI\(/);
+		expect(before).toMatch(/\(A;[A-Z]*ID[A-Z]*;/);
 		let reach = stateEntry(folder)?.reach;
 		let inside = sddl(join(folder, "guests"));
 		expect(letEveryoneSee(folder)).toBe(true);
-		// Its access as it was, flags and all, with the one entry after its own and before what it inherits
-		// (FILE_READ_ATTRIBUTES, 0x80, which SDDL names by its directory-service alias, LO).
+		// Its access as it was, flags and all, with the one entry more (FILE_READ_ATTRIBUTES, 0x80, which
+		// SDDL names by its directory-service alias, LO); PowerShell lists the entries sorted its own
+		// way, so their order is read from icacls, which lists them as the folder holds them: the new
+		// one after the folder's own and before what it inherits.
 		let after = sddl(folder);
-		expect(after).toBe(`${before.slice(0, inherited)}(A;;LO;;;BU)${before.slice(inherited)}`);
+		expect(after.replace("(A;;LO;;;BU)", "")).toBe(before);
+		expect(after.match(/\(A;;LO;;;BU\)/g)).toHaveLength(1);
+		let held = access(folder).split(/\r?\n/).filter(line => line.includes(":("));
+		let users = held.findIndex(line => line.includes("BUILTIN\\Users:(RA)"));
+		expect(users).toBeGreaterThan(held.findIndex(line => line.includes("Backup Operators:(RX)")));
+		expect(users).toBe(held.findIndex(line => line.includes("(I)")) - 1);
 		// Nothing twice, nothing in it changed, and seeing it alone reads nothing of chopin's state.
 		expect(letEveryoneSee(folder)).toBe(true);
 		expect(sddl(folder)).toBe(after);
@@ -214,7 +221,8 @@ test.skipIf(!windows)(
 		let kept = sddl(launches);
 		expect(kept).toMatch(/D:P\(/);
 		expect(letEveryoneSee(launches)).toBe(true);
-		expect(sddl(launches)).toBe(`${kept}(A;;LO;;;BU)`);
+		expect(sddl(launches).replace("(A;;LO;;;BU)", "")).toBe(kept);
+		expect(sddl(launches)).toContain("(A;;LO;;;BU)");
 		expect(stateEntry(launches)?.reach).toBe("none");
 		// Spelled as an extended-length path, as CHOPIN_HOME may be: the same folder.
 		let spelled = join(parent, "spelled");
