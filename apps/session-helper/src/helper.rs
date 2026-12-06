@@ -885,13 +885,25 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		// limit is set: each limit is min(share, used + its part of the pool's room left), so together
 		// they are at most the used plus the room, max(pool, used), for that one reading. Limits worked
 		// out from readings taken at different moments could together pass the pool.
-		let read = |members: &[Record]| -> Vec<u64> {
+		// What each job commits now, where Windows says. In a pool sharing one budget, one it won't say
+		// for is taken to commit all its limit lets it, never nothing.
+		let raw = |members: &[Record]| -> Vec<Option<u64>> {
+			members.iter().map(|r| r.job.as_ref().and_then(|job| self.platform.job_memory(&job.name))).collect()
+		};
+		let counted = |members: &[Record], raw: &[Option<u64>]| -> Vec<u64> {
+			let applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
 			members
 				.iter()
-				.map(|r| r.job.as_ref().and_then(|job| self.platform.job_memory(&job.name)).unwrap_or(0))
+				.zip(raw)
+				.map(|(r, read)| {
+					let limit =
+						|| r.job.as_ref().and_then(|job| applied.get(&job.name)).map_or(0, |limits| limits.memory);
+					read.unwrap_or_else(|| if pool.shared { limit() } else { 0 })
+				})
 				.collect()
 		};
-		let mut used = read(&members);
+		let mut read = raw(&members);
+		let mut used = counted(&members, &read);
 		let cap = u64::from(pool.memory_mib) * MIB;
 		// The pool's launches as the shared budget sees them, at one reading, the one joining last.
 		let shared_members = |members: &[Record], used: &[u64]| -> Vec<Member> {
@@ -908,26 +920,32 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			// A Planner joining is never made with less than its floor while builds ended for memory, in
 			// this pass or before, still hold what it needs.
 			let planner = joining.is_some_and(|(job, _)| job.kind == Some(Kind::Planner));
-			let short = |members: &[Record], used: &[u64]| {
+			// Short: what the joining Planner would be given is under its floor while builds hold it, live
+			// ones (as one whose end couldn't be recorded) or ended ones Windows hasn't confirmed empty.
+			let short = |members: &[Record], read: &[Option<u64>], used: &[u64]| {
 				let given = shared_limits(cap, &shared_members(members, used)).last().map_or(0, |limit| limit.0);
-				let dying = members.iter().zip(used).any(|(r, &used)| r.ended.is_some() && used > 0);
-				planner && dying && given < planner_floor(cap)
+				let holding = members.iter().zip(read).any(|(r, read)| {
+					let build = r.job.as_ref().is_some_and(|job| job.kind == Some(Kind::Build));
+					(r.ended.is_some() && *read != Some(0)) || (r.ended.is_none() && build)
+				});
+				planner && holding && given < planner_floor(cap)
 			};
-			if !ended.is_empty() || short(&members, &used) {
+			if !ended.is_empty() || short(&members, &read, &used) {
 				// Their memory goes as Windows ends their processes: read again once it has, so this pass
 				// gives it to the Planner, not the next. Every limit still comes from one reading.
 				let wait = if joining.is_some() { JOINING_WAIT } else { ENDED_WAIT };
 				let started = Instant::now();
 				loop {
-					used = read(&members);
-					let gone = ended.iter().all(|&i| used[i] == 0);
-					if (gone && !short(&members, &used)) || started.elapsed() >= wait {
+					read = raw(&members);
+					used = counted(&members, &read);
+					let gone = ended.iter().all(|&i| read[i] == Some(0));
+					if (gone && !short(&members, &read, &used)) || started.elapsed() >= wait {
 						break;
 					}
 					std::thread::sleep(Duration::from_millis(20));
 				}
-				if short(&members, &used) {
-					return Err("Builds were ended to make room for this Planner, and Windows hasn't taken their memory back yet; try again in a moment.".into());
+				if short(&members, &read, &used) {
+					return Err("This Planner's builds hold the memory it needs, and they haven't gone yet; try again in a moment.".into());
 				}
 			}
 		}
@@ -1575,6 +1593,8 @@ mod tests {
 		refuse_end: bool,
 		/// Windows takes the memory limit of the job of this name, once, and refuses the rest.
 		partly_holds: Option<String>,
+		/// Windows won't say what the job of this name commits.
+		unread: Option<String>,
 		/// What Windows says making a namespace, where it refuses.
 		refuse_namespace: Option<String>,
 		/// What Windows says deleting a namespace at once, where it refuses.
@@ -1766,7 +1786,12 @@ mod tests {
 			Ok(())
 		}
 		fn job_memory(&self, name: &str) -> Option<u64> {
-			self.lock().job_memory.get(name).copied()
+			let s = self.lock();
+			// Windows says what any job commits, but one it won't read here.
+			if s.unread.as_deref() == Some(name) {
+				return None;
+			}
+			Some(s.job_memory.get(name).copied().unwrap_or(0))
 		}
 		fn processes(&self) -> Option<Processes> {
 			let mut s = self.lock();
@@ -3048,9 +3073,13 @@ mod tests {
 		another(&fake);
 		let memory = Memory::default();
 		let helper = Helper::new(&fake, &memory, OWNER.into());
-		helper.handle(OWNER, shared_pool());
+		// A build grew to 26 GiB in a pool of 32, which is then told 28: it holds 26 still, its limit too.
+		let larger = Pool { memory_mib: 32 * 1024, cpus: None, shared: true };
+		helper.handle(OWNER, Request::Pool { app_id: APP.into(), pool: larger });
 		helper.handle(OWNER, shared_launch("E3-M6", Some(Kind::Build)));
 		fake.lock().job_memory.insert("job1".into(), 26 * 1024 * MIB);
+		helper.handle(OWNER, shared_pool());
+		assert_eq!(fake.lock().calls.last().map(String::as_str), Some("hold job1 to 26624 MiB weight 5 notice 26623"));
 		// Windows doesn't end the build's job: its memory stays.
 		fake.lock().refuse_end = true;
 		let refused = helper.handle(OWNER, shared_launch("K7-A8", Some(Kind::Planner)));
@@ -3065,16 +3094,43 @@ mod tests {
 		let again = helper.handle(OWNER, shared_launch("M2-N4", Some(Kind::Planner)));
 		assert!(matches!(&again, Response::Refused { code: "job-failed", .. }), "{again:?}");
 		assert!(!fake.lock().calls.iter().any(|c| c.starts_with("make job3")));
-		// Once Windows has taken it back, the Planner is made with the pool.
+		// Nor while Windows won't say what the ended build commits: that is no sign its memory went, and
+		// it may commit all its limit lets it.
 		fake.lock().job_memory.insert("job1".into(), 0);
+		fake.lock().unread = Some("job1".into());
+		fake.lock()
+			.markers
+			.insert("R7-S8".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1010".into()) });
+		fake.lock().sessions.insert("R7-S8".into(), vec![10]);
+		let unread = helper.handle(OWNER, shared_launch("R7-S8", Some(Kind::Planner)));
+		assert!(matches!(&unread, Response::Refused { code: "job-failed", .. }), "{unread:?}");
+		// Once Windows has taken it back, the Planner is made with the pool.
+		fake.lock().unread = None;
 		fake.lock().sessions.insert("M2-N4".into(), vec![8]);
 		fake.lock()
 			.markers
 			.insert("P5-Q6".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1009".into()) });
 		fake.lock().sessions.insert("P5-Q6".into(), vec![9]);
 		helper.handle(OWNER, shared_launch("P5-Q6", Some(Kind::Planner)));
-		let made = fake.lock().calls.iter().find(|c| c.starts_with("make job4")).cloned();
-		assert_eq!(made.as_deref(), Some("make job4 for S-1-5-21-1-2-3-1009 at 28671 MiB weight 9"));
+		let made = fake.lock().calls.iter().find(|c| c.starts_with("make job5")).cloned();
+		assert_eq!(made.as_deref(), Some("make job5 for S-1-5-21-1-2-3-1009 at 28671 MiB weight 9"));
+	}
+
+	#[test]
+	fn a_planner_isnt_made_below_its_floor_while_a_build_whose_end_couldnt_be_recorded_runs() {
+		let fake = fake();
+		another(&fake);
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, shared_pool());
+		helper.handle(OWNER, shared_launch("E3-M6", Some(Kind::Build)));
+		fake.lock().job_memory.insert("job1".into(), 26 * 1024 * MIB);
+		// Its end can't be recorded, so it isn't ended, and holds the Planner's floor still.
+		memory.1.store(true, std::sync::atomic::Ordering::SeqCst);
+		let refused = helper.handle(OWNER, shared_launch("K7-A8", Some(Kind::Planner)));
+		assert!(matches!(&refused, Response::Refused { code: "job-failed", .. }), "{refused:?}");
+		assert!(ended_calls(&fake).is_empty());
+		assert!(!fake.lock().calls.iter().any(|c| c.starts_with("make job2")));
 	}
 
 	#[test]
