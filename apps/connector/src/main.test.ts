@@ -18,7 +18,8 @@ import {
 import { installService, type ServiceHost } from "./service";
 import { collectStatus, formatStatus } from "./status";
 import { CONNECTOR_PROTOCOL, VERSION } from "./version";
-import { refusalWords, runCli } from "./main";
+import { COMMANDS, refusalWords, runCli } from "./main";
+import { UsageError } from "./args";
 import { SELF } from "./machine";
 
 /** What every mistake in how a command was called ends with. */
@@ -290,7 +291,9 @@ test("connect takes no checkout or --sandbox-write, which a person's machine too
 		},
 	);
 	expect(none.code).toBe(1);
-	expect(none.stderr).toContain("pool pairing key in CHOPIN_POOL_KEY, which isn't set");
+	expect(none.stderr).toBe(
+		"This machine pairs into Chopin's pool with a one-time pool pairing key in CHOPIN_POOL_KEY, which isn't set. Have an operator of this Chopin make one for this machine's label, then run this command again with it there; on an Azure VM, pair with --attest AUDIENCE instead.\n",
+	);
 	let wrong = await connect("pairing", ["--", "agent"], undefined, {
 		CHOPIN_POOL_KEY: `chopin_k_${"K".repeat(43)}`,
 	});
@@ -428,6 +431,11 @@ test("words wrong on their own are refused before the state folder is made or to
 				["connect", "--", ""],
 				["connect", "--agent", "atomic", "--", ""],
 				["connect", "--attest-client-id", "client-1", "--agent", "atomic"],
+				// A size beside other labels is still a size, which init takes none of.
+				["init", "--agent", "atomic", "--capability", "tool:cuda", "--capability", "size:8"],
+				// A Planner command with an empty word is no command.
+				["init", "--agent", "atomic", "--planner-command", "''"],
+				["connect", "--agent", "atomic", "--planner-command", "planner ''"],
 				["status", "extra"],
 			]
 		) {
@@ -462,6 +470,25 @@ test("words wrong on their own are refused before the state folder is made or to
 		expect(process.exitCode).toBe(1);
 		expect(said).not.toContain(HINT);
 		expect(existsSync(unsaved)).toBe(false);
+		// What some of them say, word for word.
+		for (
+			let [argv, words] of [
+				[["status", "extra"], `${SELF} status takes only --json.`],
+				[
+					["init"],
+					`${SELF} init needs an agent. Name a built-in agent with --agent copilot or --agent atomic, or put an Agent Client Protocol (ACP) agent's command after --.`,
+				],
+				[
+					["init", "--agent", "atomic", "--planner-command", "''"],
+					`${SELF} init --planner-command has an empty word.`,
+				],
+			] as const
+		) {
+			process.env.CHOPIN_HOME = join(scratch, "never-made-words");
+			said = "";
+			await runCli([...argv], { host });
+			expect(said, argv.join(" ")).toBe(`${words}\n${HINT}\n`);
+		}
 		expect(calls).toEqual([]);
 	} finally {
 		process.stderr.write = write;
@@ -470,6 +497,122 @@ test("words wrong on their own are refused before the state folder is made or to
 		if (before === undefined) delete process.env.CHOPIN_HOME;
 		else process.env.CHOPIN_HOME = before;
 	}
+});
+
+test("every way to ask for the whole help prints it, its commands word for word", async () => {
+	let shown = "";
+	let { host } = recordingHost(await mkdtemp(join(scratch, "home-")));
+	let help = async (...argv: string[]) => {
+		shown = "";
+		process.exitCode = 0;
+		await runCli(argv, { host });
+		expect(process.exitCode, argv.join(" ")).toBe(0);
+		return shown;
+	};
+	let log = console.log;
+	console.log = (text: string) => {
+		shown += `${text}\n`;
+	};
+	try {
+		let whole = await help("help");
+		// version and help have no help of their own: asked for it, they print the whole.
+		for (
+			let argv of [["--help"], ["-h"], ["help", "--help"], ["version", "--help"], ["-v", "-h"]]
+		) {
+			expect(await help(...argv), argv.join(" ")).toBe(whole);
+		}
+		let commands = whole.slice(whole.indexOf("Commands:\n"), whole.indexOf("\n\nOptions for init"));
+		expect(commands).toBe(
+			[
+				"Commands:",
+				"  init [OPTIONS] [--agent AGENT_ID [-- ARG...] | -- ACP_COMMAND...]",
+				"      Stages this pool machine's image: installs MXC, checks that launches run",
+				"      isolated, builds the agents' tools, and saves the settings connect runs",
+				"      at boot. Pairs nothing, installs no service, and contacts no server.",
+				"  connect [OPTIONS] [--agent AGENT_ID [-- ARG...] | -- ACP_COMMAND...]",
+				"      Pairs this machine into Chopin's pool if needed and runs Agent Client",
+				"      Protocol (ACP) launches placed on it. On a machine init staged, pass",
+				"      only the connect-only options and --capability size:CORES.",
+				"  status [--json]",
+				"      Shows chopin version, server URL, pairing state, sandbox support, active",
+				"      connector, recent startup failures, service status, and log path. If",
+				"      --json is set, prints JSON.",
+				"  windows setup --for LOCAL_USER",
+				"      Runs one-time elevated Windows setup (administrator shell or SYSTEM) for",
+				"      LOCAL_USER (a non-administrator local user): installs the session helper",
+				"      and checkout projection, turns on Host Networking Service",
+				"      (Containers-HNS) and Projected File System (Client-ProjFS), and refuses",
+				"      NT LAN Manager (NTLM) sign-ins to file shares. Re-running repairs or",
+				"      finishes setup.",
+				"  version, -v, --version",
+				"      Prints the chopin version.",
+				"  help, -h, --help",
+				"      Prints this help text. --help or -h after a command prints that",
+				"      command's own help.",
+			].join("\n"),
+		);
+	} finally {
+		console.log = log;
+		process.exitCode = 0;
+	}
+});
+
+test("init's --install-from is taken beside either kind of install, and refused alone", () => {
+	let check = COMMANDS.init!.check!;
+	expect(() => check(["--agent", "atomic", "--install-from", scratch, "--install", "npm i -g a"]))
+		.not
+		.toThrow();
+	expect(() =>
+		check(["--agent", "atomic", "--install-from", scratch, "--planner-install", "npm i -g p"])
+	).not.toThrow();
+	expect(() => check(["--agent", "atomic", "--install-from", scratch])).toThrow(UsageError);
+});
+
+test("saved settings that can't run say where they are and what saves them again, as no usage mistake", async () => {
+	// The service's, edited by hand to an empty agent command.
+	let directory = await mkdtemp(join(scratch, "state-"));
+	await writeFile(
+		join(directory, "config.json"),
+		JSON.stringify({
+			service: {
+				executable: "/opt/chopin",
+				directory,
+				version: VERSION,
+				installedAt: 1,
+				settings: { server: "https://x.example", command: [], plannerCommand: [], pool: true },
+			},
+		}),
+	);
+	let service = await connect("pairing", ["--service"], directory);
+	expect(service.code).toBe(1);
+	expect(service.stderr).toBe(
+		`The agent command saved in ${
+			join(directory, "config.json")
+		} can't run: it has no words, or an empty one. Run ${SELF} connect --install-service again, which saves it.\n`,
+	);
+	// A prepared image's, with a Planner command of one empty word.
+	let image = await mkdtemp(join(scratch, "state-"));
+	await writeFile(
+		join(image, "config.json"),
+		JSON.stringify({
+			connect: {
+				server: "https://x.example",
+				command: ["agent"],
+				planners: [],
+				plannerCommand: [""],
+				pool: true,
+				prepared: { version: VERSION, mxc: { version: "1.1.0", sha256: "" }, tools: [] },
+			},
+		}),
+	);
+	let boot = await connect("pairing", ["--capability", "size:8"], image);
+	expect(boot.code).toBe(1);
+	expect(boot.stderr).toBe(
+		`The Planner command saved in ${
+			join(image, "config.json")
+		} can't run: it has no words, or an empty one. Make the image again with ${SELF} init, which saves it.\n`,
+	);
+	expect(boot.requests).toEqual([]);
 });
 
 test("a prepared image's machine boots on the settings saved, takes none of its own, and starts nothing when another chopin or install folder is there", async () => {
