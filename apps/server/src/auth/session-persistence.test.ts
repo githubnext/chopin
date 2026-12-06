@@ -2085,6 +2085,30 @@ describe("encrypted hosted sessions", () => {
 		expect(await unlisted.authenticate(request)).toBeUndefined();
 	});
 
+	it("holds no browser login a refusal recorded while it moved to the new origin covers, though a newer sign-in lifted that refusal", async () => {
+		let { storage, sessions, issued, request, clock, advance } = await fixture();
+		let moved = {
+			...persistence,
+			origin: "https://chopin.example.com",
+			previousOrigins: ["https://chopin.test"],
+		};
+		advance(1_000);
+		// As the login is stored again under the new origin, GitHub's refusal of mona is recorded, and
+		// her newer sign-in lifts it.
+		let rotate = storage.sessions.rotate.bind(storage.sessions);
+		storage.sessions.rotate = async (...args) => {
+			let rotated = await rotate(...args);
+			expect(await storage.githubRefusals.refuse("U_test", clock(), clock())).toBe(true);
+			advance(1_000);
+			await sessions.issue("U_test", { ...grant, accessToken: "ghu_newer" });
+			return rotated;
+		};
+		expect(await new Sessions(storage, true, clock, { persistence: moved }).authenticate(request))
+			.toBeUndefined();
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
+	});
+
 	it("refuses a session saved under an origin that is not listed as previous", async () => {
 		let { storage, issued, request, clock } = await fixture();
 		let restarted = new Sessions(storage, true, clock, {
