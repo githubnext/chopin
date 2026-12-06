@@ -305,6 +305,25 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 		}
 	});
 
+	test("a launch's own loopback port is reachable from guests only while that launch holds it", async () => {
+		let base = mkdtempSync(join(scratch, "port-"));
+		let { made } = await sandbox(base, []);
+		try {
+			let reached = (port: number) => made.reached!(`http://127.0.0.1:${port}/key/`);
+			expect(reached(41_234)).toBe("http://127.0.0.1:41234/key/");
+			let close = made.allowLaunchPort!(41_234);
+			expect(reached(41_234)).toBe("http://host.chopin.internal:41234/key/");
+			close();
+			expect(reached(41_234)).toBe("http://127.0.0.1:41234/key/");
+			// A port allowed before the launch stays allowed after it.
+			made.allow!("127.0.0.1:41235");
+			made.allowLaunchPort!(41_235)();
+			expect(reached(41_235)).toBe("http://host.chopin.internal:41235/key/");
+		} finally {
+			await made.close();
+		}
+	});
+
 	test("a Planner's folder lasts between its launches, as its disk", async () => {
 		let base = mkdtempSync(join(scratch, "planner-"));
 		let slot = join(base, "guests", "planners", "doc");

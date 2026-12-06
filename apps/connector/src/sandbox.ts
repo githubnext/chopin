@@ -92,6 +92,11 @@ export type Sandbox = {
 	forgetDisk?(path: string): Promise<void>;
 	allow?(entry: string): void;
 	/**
+	 * Lets guests reach this machine's loopback `port` until the returned function runs: a launch's own
+	 * service, such as a Planner's snapshot service. A port allowed before stays allowed after.
+	 */
+	allowLaunchPort?(port: number): () => void;
+	/**
 	 * What an MXC sandbox staged on this machine: the MXC release and the SHA-256 of its program, and
 	 * the tools its launches run their programs from, by key (see `mxcTools`, and `windowsToolsStore`
 	 * on Windows), for `init` to record.
