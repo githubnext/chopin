@@ -143,7 +143,7 @@ When you open a document, the browser verifies permissions over HTTP and opens a
 
 Edits the server hasn't saved yet stay in the tab, which sends them again until the server saves them. They exist only in that tab, so keep it open until they're saved: closing or reloading it loses them. If more than 64 MiB of them are waiting, for example while the database is unavailable, the document stops taking input and shows **Editing paused**. Editing resumes on its own when less than 48 MiB is waiting. Pausing discards nothing.
 
-Chopin saves a paste or drop as one edit, and the server takes at most 512 KiB in one edit. Chopin refuses a larger paste or drop before it reaches the document and shows **Can't paste**. The content stays on your clipboard, so you can paste it in smaller parts.
+Chopin saves a paste or drop as one edit, and the server takes at most 512 KiB in one edit. Chopin refuses a larger paste or drop before it reaches the document and shows **Can't paste**. Anything you pasted stays on your clipboard, so you can add it in smaller parts.
 
 On direct loads of a top-level document URL, `apps/web/src/early-room.ts` starts the lookup and `/ws` handshake immediately in parallel with session and sidebar fetches, sending the cached IndexedDB epoch and state vector if present (see [Documents kept in the browser](storage.md#documents-kept-in-the-browser)). The document view adopts that socket and buffered frames on mount; if anything fails or 30 seconds pass unadopted, it closes quietly and reconnects normally.
 
