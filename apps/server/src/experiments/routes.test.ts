@@ -2817,6 +2817,93 @@ test("a push while a builder reads the head it builds is built by one more build
 		expect([next.status, next.status === 200 ? "" : await next.text()]).toEqual([200, ""]);
 	}));
 
+test("a first push while a builder reads the head for a Planner's build is still built after the writer changes", () =>
+	withImds(async fixture => {
+		let { context, written, builder } = await builderPool(fixture);
+		let { machine, helper, ask } = await builder("vm-builder", crypto.randomUUID());
+		await context.runtime.requestBase(machine.id, context.documentId);
+		let asks = async () => await context.storage.machines.baseAsks(new Date(0), "repo");
+		for (let tries = 0; (await asks()).length === 0 && tries < 100; tries++) await Bun.sleep(5);
+		// The repository's first push lands between the builder's read of the head and its lease.
+		let read = context.auth.github.branchHead!;
+		let pushed = false;
+		context.auth.github.branchHead = async (...args) => {
+			let head = await read(...args);
+			if (!pushed) {
+				pushed = true;
+				await context.runtime.recordBasePush({ id: "repo", owner: "org", name: "repo" }, PUSH);
+			}
+			return head;
+		};
+		let job = await (await ask("/api/connector/base-build")).json();
+		expect(pushed).toBe(true);
+		publish(written, job);
+		let answer = await ask("/api/connector/base-build/result", {
+			lease: job.leaseId,
+			attestation: attestation(helper, job),
+			setup: { ok: true },
+			...PUBLISHED,
+		});
+		expect(answer.status).toBe(200);
+		await Bun.sleep(1);
+		// The writer stops before the build that follows: the next one builds the push.
+		let next = await builderPool(fixture, {
+			shared: { storage: context.storage, lease: context.lease },
+		});
+		let other = await next.builder("vm-builder-2", crypto.randomUUID());
+		next.context.clock.offset += 15 * 60_000;
+		await next.context.runtime.sweep();
+		expect((await other.ask("/api/connector/base-build")).status).toBe(200);
+	}));
+
+test("a sweep while storage is told a push's build ended asks for no second build", () =>
+	withImds(async fixture => {
+		let { context, written, builder } = await builderPool(fixture);
+		await context.storage.machines.baseAsked(context.lease, {
+			repositoryId: "repo",
+			os: "linux",
+			image: IMAGE,
+			repositoryOwner: "org",
+			repositoryName: "repo",
+			askedAt: new Date(),
+		});
+		expect(
+			await context.runtime.recordBasePush({ id: "repo", owner: "org", name: "repo" }, PUSH),
+		).toBe(1);
+		let { helper, ask } = await builder("vm-builder", crypto.randomUUID());
+		let job = await (await ask("/api/connector/base-build")).json();
+		// Storage stops wanting the base at the push's revision only once this write commits.
+		let fulfil = context.storage.machines.fulfilBase.bind(context.storage.machines);
+		let writing = Promise.withResolvers<void>();
+		let release = Promise.withResolvers<void>();
+		let told = Promise.withResolvers<void>();
+		context.storage.machines.fulfilBase = async (...args) => {
+			writing.resolve();
+			await release.promise;
+			try {
+				return await fulfil(...args);
+			} finally {
+				told.resolve();
+			}
+		};
+		publish(written, job);
+		let answer = await ask("/api/connector/base-build/result", {
+			lease: job.leaseId,
+			attestation: attestation(helper, job),
+			setup: { ok: true },
+			...PUBLISHED,
+		});
+		expect(answer.status).toBe(200);
+		await writing.promise;
+		let other = await builder("vm-builder-2", crypto.randomUUID());
+		context.clock.offset += 15 * 60_000;
+		await context.runtime.sweep();
+		release.resolve();
+		await told.promise;
+		await Bun.sleep(1);
+		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
+	}));
+
 test("the daily pass builds a base a Planner asked for this week, and none asked for only before then", () =>
 	withImds(async fixture => {
 		let { context, builder } = await builderPool(fixture);
