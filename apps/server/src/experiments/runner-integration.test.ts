@@ -3127,6 +3127,66 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 		}
 	});
 
+	it("a VM whose waiting is never decided, as the line never comes to it, counts as lost once the recovery time is up", async () => {
+		let env = await poolServer();
+		try {
+			let { m1, link } = await idleUnsaved(env);
+			let other = await env.connectPool("pool-other");
+			// The line never comes to the decision of whether it is waited for.
+			let connections = env.runtime.connections;
+			let locked = connections.locked.bind(connections);
+			let stuck = true;
+			connections.locked = ((id: string, action: () => Promise<unknown>) => {
+				if (id !== "pool" || !stuck) return locked(id, action);
+				stuck = false;
+				return new Promise(() => {});
+			}) as typeof connections.locked;
+			void m1.disconnect();
+			await Bun.sleep(30);
+			link.socket.close();
+			await Bun.sleep(30);
+			// Within the recovery time nothing of it moves, whatever else the line does.
+			await other.pollWork(1000);
+			expect(env.notices.map(([, text]) => text)).not.toContain(DROPPED);
+			env.advance(POOL_RUNNER_RECOVERY_MS + 1_000);
+			await other.pollWork(1000);
+			expect(env.notices.map(([, text]) => text)).toContain(DROPPED);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("a VM whose waiting can't be decided, as the line fails, is lost, and nothing waits for it", async () => {
+		let env = await poolServer();
+		try {
+			let { m1, link } = await idleUnsaved(env);
+			let connections = env.runtime.connections;
+			let locked = connections.locked.bind(connections);
+			let failing = true;
+			connections.locked = ((id: string, action: () => Promise<unknown>) => {
+				if (id !== "pool" || !failing) return locked(id, action);
+				failing = false;
+				return Promise.reject(new Error("the line failed"));
+			}) as typeof connections.locked;
+			let logged = spyOn(console, "error").mockImplementation(() => {});
+			try {
+				await m1.disconnect();
+				link.socket.close();
+				await Bun.sleep(30);
+				expect(logged).toHaveBeenCalledWith(
+					"chopin: could not tell whether a pool machine that left is waited for -",
+					expect.any(Error),
+				);
+			} finally {
+				logged.mockRestore();
+			}
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ closeWhy: "gone", gone: "lost" });
+			expect(env.notices.map(([, text]) => text)).toContain(DROPPED);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("a VM that doesn't connect again within the recovery time is lost: what its Planner hadn't saved is dropped, saying so, and the Planner goes to another VM", async () => {
 		let env = await poolServer();
 		try {
