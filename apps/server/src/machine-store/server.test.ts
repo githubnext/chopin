@@ -719,10 +719,9 @@ if (!database) {
 				"ending",
 			);
 			await server.collectRetiredLogin(login);
-			expect((await server.repositoryLogins()).find(role => role.login === login)).toMatchObject({
-				state: "retired",
-				until: deadline,
-			});
+			expect((await server.repositoryLogins()).find(role => role.login === login)).toEqual(
+				expect.objectContaining({ state: "retired", until: deadline }),
+			);
 			let expired = new Date(Date.now() - 60_000);
 			await sql.unsafe(`ALTER ROLE "${login}" VALID UNTIL '${expired.toISOString()}'`);
 			await server.collectRetiredLogin(login);
