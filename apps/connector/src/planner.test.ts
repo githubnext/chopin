@@ -14,6 +14,7 @@ import {
 	baseMoved,
 	commandWords,
 	dispatchedPlanners,
+	restoredLaunch,
 	startFailureReason,
 	stopBackend,
 } from "./planner";
@@ -2594,3 +2595,23 @@ test.skipIf(process.platform === "win32")(
 		}
 	},
 );
+
+test("a restored Planner's every launch clears the folder its image named, and only a moved one moves", () => {
+	/** An image that names its folder only once a launch is to move, as `PlannerImage` does. */
+	let image = () => {
+		let named: string | undefined;
+		return {
+			fastForwardFolder: (move: boolean) =>
+				named ??= move ? ".chopin-fast-forward.0123456789abcdef" : undefined,
+		};
+	};
+	let moved = { source: "/home/mona/src/app/.git", head: "c".repeat(40) };
+	let fresh = image();
+	expect(restoredLaunch(fresh)).toBeUndefined();
+	expect(restoredLaunch(fresh, moved)).toEqual({
+		folder: ".chopin-fast-forward.0123456789abcdef",
+		...moved,
+	});
+	// Its branch back where the base was: nothing to move to, but its folder is still cleared.
+	expect(restoredLaunch(fresh)).toEqual({ folder: ".chopin-fast-forward.0123456789abcdef" });
+});

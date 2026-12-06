@@ -259,17 +259,22 @@ test.skipIf(process.platform !== "linux")(
 			let signal = new AbortController().signal;
 			let first = new PlannerImage(f.paths, DOCUMENT);
 			await first.wake(grant, signal, alias);
-			let folder = first.fastForwardFolder();
+			// None until a launch is to move.
+			expect(first.fastForwardFolder(false)).toBeUndefined();
+			let folder = first.fastForwardFolder(true)!;
 			expect(folder).toMatch(/^\.chopin-fast-forward\.[A-Za-z0-9_-]{16}$/);
 			let restarted = new PlannerImage(f.paths, DOCUMENT);
 			await restarted.wake(grant, signal, alias);
-			expect(restarted.fastForwardFolder()).toBe(folder);
+			// The same one for every later launch, moving or not, so each removes what an earlier one left.
+			expect(restarted.fastForwardFolder(false)).toBe(folder);
+			expect(restarted.fastForwardFolder(true)).toBe(folder);
 			// Only in the image's own private folder, never in what its guest shares.
 			expect((await stat(join(restarted.cwd, "fast-forward"))).mode & 0o077).toBe(0);
 			await restarted.detach();
 			let next = new PlannerImage(f.paths, DOCUMENT);
 			await next.wake(grant, signal, alias);
-			expect(next.fastForwardFolder()).not.toBe(folder);
+			expect(next.fastForwardFolder(false)).toBeUndefined();
+			expect(next.fastForwardFolder(true)).not.toBe(folder);
 		} finally {
 			await f.close();
 		}

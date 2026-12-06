@@ -807,6 +807,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 						{ baseCommit: fastForward.baseCommit, head: fastForward.head },
 					).catch(() => {});
 				}
+				let restored = snapshot && restoredLaunch(snapshot.image, fastForward);
 				let snapshotService = snapshot && startSnapshotService({
 					wake: snapshot.wake,
 					async save(input, captured, saveSignal, serviceSecrets) {
@@ -855,15 +856,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 								? {
 									image: snapshot.image,
 									service: snapshotService.url,
-									...(fastForward
-										? {
-											fastForward: {
-												source: fastForward.source,
-												head: fastForward.head,
-												folder: snapshot.image.fastForwardFolder(),
-											},
-										}
-										: {}),
+									...(restored ? { fastForward: restored } : {}),
 								}
 								: undefined,
 						},
@@ -1252,6 +1245,20 @@ async function launch(
  * checkout; its tokens and its agents' state, in its launch's own folder, `launch` (see
  * `guests.ts`). Its disk, `<folder>.disk`, is where its repository lasts between its starts.
  */
+/**
+ * What a restored Planner's launch runs before its agent (`FastForward`): a move to `moved`'s head,
+ * through the folder its image names for it, and, moving or not, the removal of whatever an earlier
+ * launch from the image left in that folder. Nothing for an image no launch was ever to move.
+ */
+export function restoredLaunch(
+	image: Pick<PlannerImage, "fastForwardFolder">,
+	moved?: { source: string; head: string },
+): FastForward | undefined {
+	let folder = image.fastForwardFolder(!!moved);
+	if (!folder) return undefined;
+	return { folder, ...moved ? { source: moved.source, head: moved.head } : {} };
+}
+
 /**
  * How far a Planner woken from its repository's base is behind its branch: the commit the base was
  * built from, the head of `checkout`, the host's own checkout of the branch, and its git directory,
