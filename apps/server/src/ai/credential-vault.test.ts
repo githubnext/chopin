@@ -247,13 +247,16 @@ test("a warm-up asks Key Vault a few at a time, pausing after each, and asks not
 	let next = process();
 	let over = false;
 	let unwraps = 0;
+	let after = 0;
 	let under = 0;
 	let most = 0;
 	let unwrap = key.unwrap;
 	key.unwrap = async (algorithm, wrapped, keyId) => {
+		// One asked once the process has taken over.
+		if (over) after++;
 		unwraps++;
 		most = Math.max(most, ++under);
-		// The process takes the writer lease as Key Vault answers the sixth.
+		// The process takes the writer lease as the sixth is asked.
 		if (unwraps === 6) over = true;
 		try {
 			await new Promise(resolve => setTimeout(resolve, 1));
@@ -271,10 +274,10 @@ test("a warm-up asks Key Vault a few at a time, pausing after each, and asks not
 	} finally {
 		pausing.mockRestore();
 	}
-	// Four at a time: those under way as it took over finish, and none starts after.
+	// Four at a time: those under way as it took over finish, and none is asked after.
 	expect(most).toBe(4);
-	expect(unwraps).toBeGreaterThanOrEqual(6);
-	expect(unwraps).toBeLessThanOrEqual(9);
+	expect(after).toBe(0);
+	expect(unwraps).toBe(6);
 	// Each pausing after it asked.
 	expect(paused).toHaveLength(unwraps);
 	expect(new Set(paused)).toEqual(new Set([50]));
