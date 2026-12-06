@@ -95,6 +95,77 @@ test("when loss settlement is pending, the connector gets a wait, not permission
 	}
 });
 
+/** A grant request Chopin refused, with its HTTP status. */
+function refused(status: number) {
+	return { refused: "snapshot-grant-refused", status };
+}
+
+test("each answer Chopin gives a grant request means one thing to the connector", async () => {
+	for (
+		let [status, body, headers, means] of [
+			[404, { error: "not-found" }, {}, { kind: "legacy" }],
+			[404, { error: "snapshot-unsupported-os" }, {}, { kind: "legacy" }],
+			[409, { error: "snapshot-launch-legacy" }, {}, { kind: "legacy" }],
+			[503, { error: "snapshot-settlement-pending" }, {}, {
+				kind: "pending",
+				reason: "settlement-pending",
+			}],
+			[503, { error: "snapshot-base-unavailable" }, { "Retry-After": "300" }, {
+				kind: "pending",
+				reason: "base-unavailable",
+				retryAfterMs: 300_000,
+			}],
+			[503, { error: "snapshot-store-unavailable" }, { "Retry-After": "0" }, {
+				kind: "pending",
+				reason: "store-unavailable",
+				retryAfterMs: 0,
+			}],
+			// A wait it can't read is no wait at all: it asks again on its own schedule.
+			[503, { error: "snapshot-store-unavailable" }, { "Retry-After": "soon" }, {
+				kind: "pending",
+				reason: "store-unavailable",
+			}],
+			[503, { error: "snapshot-store-unavailable" }, { "Retry-After": "123456" }, {
+				kind: "pending",
+				reason: "store-unavailable",
+			}],
+			// Anything else is a refusal, never a fresh start.
+			[404, { error: "run-unknown" }, {}, refused(404)],
+			[409, { error: "snapshot-alias-unavailable" }, {}, refused(409)],
+			[409, { error: "not-found" }, {}, refused(409)],
+			[503, { error: "snapshot-launch-legacy" }, {}, refused(503)],
+			[503, {}, {}, refused(503)],
+			[403, { error: "machine-revoked" }, {}, refused(403)],
+			[500, { error: "snapshot-settlement-pending" }, {}, refused(500)],
+		] as Array<[number, Record<string, unknown>, Record<string, string>, object]>
+	) {
+		let server = origin(() => Response.json(body, { status, headers }));
+		try {
+			let what = `${status} ${JSON.stringify(body)} ${JSON.stringify(headers)}`;
+			let answer: object = await ask(server.url).catch((
+				error: { code?: unknown; status?: unknown },
+			) => ({
+				refused: error.code,
+				status: error.status,
+			}));
+			expect(answer, what).toEqual(means);
+		} finally {
+			await server.stop(true);
+		}
+	}
+	// A grant it can't read, or no answer at all, is an error of its own.
+	let invalid = origin(() => Response.json({ chain: "planner-0" }));
+	try {
+		await expect(ask(invalid.url)).rejects.toMatchObject({ code: "snapshot-grant-invalid" });
+	} finally {
+		await invalid.stop(true);
+	}
+	let gone = origin(() => new Response(null));
+	let url = gone.url;
+	await gone.stop(true);
+	await expect(ask(url)).rejects.toMatchObject({ code: "snapshot-grant-unreachable" });
+});
+
 test("a redirected grant request never sends the machine or Planner credential to the target", async () => {
 	let redirected = 0;
 	let target = origin(() => {

@@ -125,6 +125,11 @@ init)
   s=$(basename "$PWD")
   printf '{"attached":true,"document":"${DOCUMENT}","slot":"%s","generation":0,"chain":"planner-0","root":true,"work":true,"home":true}' "$s" > fake-attached
   printf '{"chain":"planner-0"}\n' ;;
+restore)
+  g=$(printf '%s\n' "$@" | sed -n '/^--generation$/{n;p;}')
+  s=$(basename "$PWD")
+  printf '{"attached":true,"document":"${DOCUMENT}","slot":"%s","generation":%s,"chain":"planner-0","root":true,"work":true,"home":true}' "$s" "$g" > fake-attached
+  printf '{"chain":"planner-0","generation":%s}\n' "$g" ;;
 save)
   if [ -e refuse ]; then
     printf '{"type":"result","saved":false,"error":{"code":"unreachable"}}\n'
@@ -183,6 +188,76 @@ test.skipIf(process.platform !== "linux")(
 			expect(save![2]).toBe("save");
 			expect(after(save!, "--head-must-be")).toBe("0");
 			expect(after(save!, "--helper-base-id")).toBe("pool-base");
+			// Word for word, as the host snapshot CLI's host commands take them.
+			let slot = "planner-e1fa26257c8853cda735ab942ab46ad0be00c4aa786d4524";
+			expect(image.slot).toBe(slot);
+			let { images, slotsDirectory, staging } = f.paths;
+			let base = ["--expect-raw-sha256", DIGEST, "--expect-compact-sha256", DIGEST];
+			expect(lines).toEqual([
+				["snapshots host fetch", CONTENT, ...base, "--output", `${images}/pool-base.img`, "--json"],
+				[
+					"snapshots host init --base",
+					CONTENT,
+					"--worktree",
+					`${slotsDirectory}/${slot}.root`,
+					"--image",
+					`${images}/${slot}.img`,
+					"--expect",
+					`${staging}/${slot}/record.json`,
+					"--expect-generation 0 --expect-base",
+					CONTENT,
+					...base,
+					"--head-must-be 0 --json",
+				],
+				[
+					"snapshots host save --worktree",
+					`${slotsDirectory}/${slot}.root`,
+					"--image",
+					`${images}/${slot}.img`,
+					"--base",
+					CONTENT,
+					"--helper-base-id pool-base --head-must-be 0 --turn first-turn --scan-secrets-file",
+					`${staging}/${slot}/scan.json`,
+					"--json --json-events",
+				],
+			].map(words => words.join(" ")));
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"the host engine restores a saved generation only over the head and base Chopin granted, word for word",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			let image = new PlannerImage(f.paths, DOCUMENT);
+			expect(await image.wake({ ...grant, generation: 2, turn: "turn-2" }, signal, alias)).toEqual({
+				restored: "generation",
+				generation: 2,
+				turn: "turn-2",
+			});
+			let slot = "planner-e1fa26257c8853cda735ab942ab46ad0be00c4aa786d4524";
+			let { images, slotsDirectory, staging } = f.paths;
+			let base = ["--expect-raw-sha256", DIGEST, "--expect-compact-sha256", DIGEST];
+			let lines = (await readFile(join(image.cwd, "arguments"), "utf8")).trim().split("\n");
+			expect(lines).toEqual([
+				["snapshots host fetch", CONTENT, ...base, "--output", `${images}/pool-base.img`, "--json"],
+				[
+					"snapshots host restore --into",
+					`${slotsDirectory}/${slot}.root`,
+					"--generation 2 --image",
+					`${images}/${slot}.img`,
+					"--expect",
+					`${staging}/${slot}/record.json`,
+					"--expect-generation 2 --expect-base",
+					CONTENT,
+					...base,
+					"--head-must-be 2 --json",
+				],
+			].map(words => words.join(" ")));
 		} finally {
 			await f.close();
 		}
