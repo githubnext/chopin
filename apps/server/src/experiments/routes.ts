@@ -3992,8 +3992,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			requester === undefined
 			|| !await machineMay(machine, "planner-credential", channel.id, requester)
 		) fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
-		// The credential counts as handed out when their sign-in was found: signing them out
-		// everywhere while the rest of this is checked leaves it handed out before, and refused.
+		// The credential counts as handed out when their sign-in was found, and is stored only while
+		// that sign-in still has its cookie: a browser's sign-out of it, or signing them out
+		// everywhere, while the rest of this is checked leaves nothing stored.
 		let authorizedAt = auth.clock();
 		let session = await auth.sessions.forUser(requester);
 		if (!session) {
@@ -4007,7 +4008,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await auth.machines.seen(machine);
 		let url = new URL(await documentUrl(channel, auth.storage.channels), auth.config.origin).href;
 		let issued = await machineRefusal(() =>
-			planners.issue(machine, channel.id, requester, authorizedAt)
+			planners.issue(machine, channel.id, requester, {
+				at: authorizedAt,
+				login: session.session.id,
+			})
 		).catch((error: unknown) => {
 			if (error instanceof GitHubTokenError && error.terminal) {
 				fail("requester-sign-in-required", error.message);
@@ -7481,12 +7485,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					fail("invalid-state", error.message);
 				}
 				// A build begun before its person was signed out everywhere goes no further: a claim ends
-				// it, and only its report is still told.
+				// it, and only a report that it stopped or failed is still told.
 				let buildId = grant.run?.id ?? (typeof args.id === "string" ? args.id : undefined);
-				if (
-					documentId && buildId && name !== "report_implementation_build"
-					&& await buildSignedOut(documentId, buildId)
-				) {
+				let ending = name === "report_implementation_build"
+					&& (args.state === "stopped" || args.state === "failed");
+				if (documentId && buildId && !ending && await buildSignedOut(documentId, buildId)) {
 					let build = await implementation.build(documentId, buildId);
 					let why = await signedOutRun(build?.starter ?? "");
 					if (name === "claim_implementation_build") {

@@ -904,10 +904,11 @@ export interface PlannerCredentialStore {
 	/**
 	 * Throws a conflict for a digest already stored. With `machineTokenHash`, stores it only while
 	 * that is still the live machine's token, and never one whose requester was signed out everywhere
-	 * at or after its `createdAt` (`SessionStore.deleteForUser`), each checked in the same write;
-	 * false when it stored nothing.
+	 * at or after its `createdAt` (`SessionStore.deleteForUser`); with `authorizedBy`, only while that
+	 * login of the requester is unexpired and its browser hasn't signed out of it, read under the lock
+	 * a sign-out of it takes. Each is checked in the same write; false when it stored nothing.
 	 */
-	put(credential: PlannerCredential): Promise<boolean>;
+	put(credential: PlannerCredential, authorizedBy?: string): Promise<boolean>;
 	/**
 	 * The credential for this digest while it has not expired at `now`. Each read here leaves out a
 	 * credential whose requester was signed out everywhere at or after it was handed out

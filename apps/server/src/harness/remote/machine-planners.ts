@@ -111,16 +111,17 @@ export class MachinePlanners {
 	 * A credential for `machine` to attach as `channelId`'s Planner, while the machine may hold it
 	 * (`machineMay`). Only its digest is kept, in storage and written before the credential is handed
 	 * out, so a process that starts after a restart accepts it while it lasts, and only while the
-	 * machine token `machine` was read with is still its token. It counts as handed out when its
-	 * requester's live sign-in was found (`authorizedAt`, by default now): where they were signed out
-	 * everywhere since, it is never stored, and their sign-in is asked for again (a terminal
+	 * machine token `machine` was read with is still its token. Where it was `authorized` with a
+	 * live sign-in of its requester, it counts as handed out when that sign-in was found, and is
+	 * stored only while that sign-in still has its cookie and they weren't signed out everywhere
+	 * since; otherwise nothing is stored, and their sign-in is asked for again (a terminal
 	 * `GitHubTokenError`).
 	 */
 	async issue(
 		machine: StoredMachine,
 		channelId: string,
 		requester: string,
-		authorizedAt?: Date,
+		authorized?: { at: Date; login: string },
 	): Promise<{ token: string; expiresAt: number }> {
 		if (!await this.#machineMay(machine, "planner-credential", channelId, requester)) {
 			throw new MachineError("machine-revoked");
@@ -131,6 +132,7 @@ export class MachinePlanners {
 		);
 		let token = PREFIX + randomBytes(32).toString("base64url");
 		let expiresAt = now + PLANNER_CREDENTIAL_MS;
+		let createdAt = authorized?.at ?? new Date(now);
 		let stored = await this.#auth.storage.plannerCredentials.put({
 			digest: digest(token),
 			machineId: machine.id,
@@ -138,9 +140,16 @@ export class MachinePlanners {
 			expiresAt: new Date(expiresAt),
 			requester,
 			machineTokenHash: machine.tokenHash,
-			createdAt: authorizedAt ?? new Date(now),
-		});
-		if (!stored && await signedOutSince(this.#auth.storage, requester, authorizedAt ?? now)) {
+			createdAt,
+		}, authorized?.login);
+		let login = !stored && authorized
+			? await this.#auth.storage.sessions.get(authorized.login, new Date(now))
+			: undefined;
+		if (
+			!stored
+			&& (await signedOutSince(this.#auth.storage, requester, createdAt)
+				|| authorized && (!login || login.signedOutAt))
+		) {
 			let user = await this.#auth.storage.users.get(requester);
 			throw new GitHubTokenError(
 				signedOut(user?.login ?? requester, this.#auth.config.origin),

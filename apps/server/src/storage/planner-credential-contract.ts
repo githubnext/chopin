@@ -19,7 +19,7 @@ function digest(): Uint8Array {
 }
 
 async function paired(storage: StorageAdapter) {
-	let { channelId, userId } = await userAndChannel(storage);
+	let { channelId, userId, sessionId } = await userAndChannel(storage);
 	let input = machine(await owner(storage));
 	await storage.machines.create(input);
 	let credential = (expiresAt: Date, overrides: Partial<PlannerCredential> = {}) => ({
@@ -34,6 +34,7 @@ async function paired(storage: StorageAdapter) {
 		machineId: input.id,
 		credential,
 		userId,
+		sessionId,
 		tokenHash: input.tokenHash,
 		replace: () => replacedToken(storage, input.id),
 	};
@@ -273,6 +274,31 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 				expect(await storage.plannerCredentials.find(late.digest, AT)).toBeUndefined();
 				let fresh = credential(later(900), { requester: userId, createdAt: later(2) });
 				expect(await storage.plannerCredentials.put(fresh)).toBe(true);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("stores a credential authorized with a login only while that login still has its cookie", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { credential, userId, sessionId } = await paired(storage);
+				let lease = await testLease(storage);
+				let authorized = () => credential(later(900), { requester: userId, createdAt: AT });
+				expect(await storage.plannerCredentials.put(authorized(), sessionId)).toBe(true);
+				expect(await storage.plannerCredentials.put(authorized(), id("another-login"))).toBe(false);
+				// Its browser signs out of it, with a turn resting on it or not: nothing more is stored.
+				await storage.sessions.rest(
+					sessionId,
+					id("planner"),
+					{ session: id("s"), turn: "t" },
+					AT,
+					lease,
+				);
+				expect((await storage.sessions.signOut(sessionId, AT, lease)).outcome).toBe("held");
+				let held = authorized();
+				expect(await storage.plannerCredentials.put(held, sessionId)).toBe(false);
+				expect(await storage.plannerCredentials.find(held.digest, AT)).toBeUndefined();
 			} finally {
 				await storage.close();
 			}
