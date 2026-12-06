@@ -324,8 +324,8 @@ describe("the agent link as a protected resource", () => {
 		let refusedLines = () =>
 			lines.filter(line => line.includes("Planner link(s) whose credential"));
 		let refuse = () => upgradeRequest(server.url, { authorization: `Bearer ${credential}` });
-		// Elapsed time, well past any line an earlier test logged.
-		let elapsed = 1e12;
+		// The run's own Planner credentials, which have logged nothing yet, whatever other tests did.
+		let elapsed = performance.now();
 		let monotonic = spyOn(performance, "now").mockImplementation(() => elapsed);
 		let wall = Date.now();
 		try {
