@@ -103,6 +103,11 @@ export type BuildHoldDeps = {
 	 * it for good, and a later sign-in is another login, so nothing compares any clock.
 	 */
 	sessionLive: (sessionId: string) => Promise<boolean>;
+	/**
+	 * Whether `userId` was ever signed out everywhere: a Build plan press kept with no time of its
+	 * own, as one an earlier release kept, counts as made before any such sign-out.
+	 */
+	signedOutEverywhere?: (userId: string) => Promise<boolean>;
 	/** Runs `action` after `ms`; the function it returns stops it. */
 	after?: (ms: number, action: () => void) => () => void;
 	/** A clock that only moves forward, in milliseconds, that a draft's silence is timed on. */
@@ -344,6 +349,13 @@ export function buildHolds(deps: BuildHoldDeps) {
 			await deps.ask(channelId, hold.userId);
 			return;
 		}
+		// A Build plan press kept with no time of its own counts as made before any sign-out
+		// everywhere of its presser: its build is never given a time after one. An agent's request is
+		// held to the very login it was asked under instead (`stillSignedIn`).
+		if (
+			hold.options?.asked === undefined && !hold.options?.signIn
+			&& await deps.signedOutEverywhere?.(hold.userId)
+		) return void await end(hold, signedOut(hold));
 		if (left() <= 0) return void await end(hold, HOLD_TIMED_OUT);
 		drafting.set(channelId, hold.id);
 		deps.changed(channelId);
