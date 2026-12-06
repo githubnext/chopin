@@ -99,16 +99,19 @@ export class PostgresBuildHoldStore implements BuildHoldStore {
 	}
 
 	drafting(lease: Lease, channelId: string, id: string, at: Date) {
-		return this.run("record that a held Build press's draft started", () =>
-			this.sql.begin(async sql => {
-				await this.fence(sql, lease);
-				let rows = await sql`
+		return this.run(
+			"record that a held Build press's draft started",
+			() =>
+				this.sql.begin(async sql => {
+					await this.fence(sql, lease);
+					let rows = await sql`
 					UPDATE build_holds SET drafted_at = ${at}
 					WHERE channel_id = ${channelId} AND id = ${id} AND ended_at IS NULL
 					RETURNING channel_id
 				`;
-				return rows.length > 0;
-			}));
+					return rows.length > 0;
+				}),
+		);
 	}
 
 	end(lease: Lease, channelId: string, id: string, at: Date, ended?: string) {
