@@ -22,10 +22,13 @@ function signIn(accessToken: string): GitHubTokenGrant {
  * Mona's two sign-ins and Hubot's one, each having approved an app; GitHub's admission check, as a
  * restored or a browser's sign-in asks it, refuses only the token `refused` holds.
  */
-async function world() {
+async function world(extra: { onRevoked?: (id: string) => Promise<void> } = {}) {
 	let storage = new MemoryStorage();
 	let now = new Date("2026-08-13T12:00:00.000Z");
 	let clock = () => now;
+	let advance = (ms: number) => {
+		now = new Date(now.getTime() + ms);
+	};
 	for (let [id, login] of [["U_mona", "mona"], ["U_hubot", "hubot"]] as const) {
 		await storage.users.put({ id, login, avatarUrl: "", now });
 	}
@@ -33,6 +36,9 @@ async function world() {
 	let options = {
 		persistence,
 		authorize: async (_user: unknown, token: string) => token !== refused.token,
+		// GitHub renews a sign-in's tokens under the same name.
+		refresh: async (refreshToken: string) => signIn(refreshToken.replace(/_refresh$/, "")),
+		...extra,
 	};
 	let sessions = new Sessions(storage, true, clock, options);
 	let login = async (userId: string, token: string) => {
@@ -47,7 +53,19 @@ async function world() {
 	let ended = async (value: { approved: OAuthGrantRecord }) =>
 		(await storage.oauth.grant(value.approved.id))?.endedAt !== undefined;
 	let restart = () => new Sessions(storage, true, clock, options);
-	return { storage, sessions, first, second, other, refused, ended, restart, options, clock };
+	return {
+		storage,
+		sessions,
+		first,
+		second,
+		other,
+		refused,
+		ended,
+		restart,
+		options,
+		clock,
+		advance,
+	};
 }
 
 /** An app the login approved, its code redeemed. */
@@ -110,6 +128,37 @@ describe("the apps a sign-in approved", () => {
 		expect(await ended(first)).toBe(true);
 		expect(await ended(second)).toBe(true);
 		expect(await ended(other)).toBe(false);
+	});
+
+	it("end with it when it ends just before its expiry, however late its delete comes", async () => {
+		// What the end tells waits past the sign-in's expiry; then storage refuses the delete once.
+		let gate = Promise.withResolvers<void>();
+		let entered = Promise.withResolvers<void>();
+		let { storage, sessions, first, second, refused, ended, advance, clock } = await world({
+			onRevoked: async () => {
+				entered.resolve();
+				await gate.promise;
+			},
+		});
+		advance(30 * 24 * 60 * 60_000 - 1_000);
+		refused.token = "ghu_first";
+		let ending = sessions.resolve(first.id);
+		await entered.promise;
+		advance(2_000);
+		expect(first.expiresAt <= clock()).toBe(true);
+		let remove = storage.sessions.delete.bind(storage.sessions);
+		let refusals = 0;
+		storage.sessions.delete = async (...args) => {
+			if (refusals++ === 0) throw new Error("database unavailable");
+			return remove(...args);
+		};
+		gate.resolve();
+		await ending.catch(() => undefined);
+		expect(await ended(first)).toBe(false);
+		// The clean-up makes the delete owed, as decided before the expiry.
+		await sessions.cleanupExpired();
+		expect(await ended(first)).toBe(true);
+		expect(await ended(second)).toBe(false);
 	});
 
 	it("outlive its own expiry, which isn't its person's doing", async () => {

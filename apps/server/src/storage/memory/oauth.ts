@@ -161,6 +161,13 @@ export class MemoryOAuthStore implements OAuthStore {
 		return true;
 	}
 	async signOut(sessionId: string, at: Date) {
+		return this.signedOut(sessionId, at);
+	}
+	/**
+	 * `signOut` in the caller's own step, with nothing awaited, so a login's end ends what it approved
+	 * together with whatever else that step changes.
+	 */
+	signedOut(sessionId: string, at: Date): number {
 		if (!this.#signOuts.has(sessionId)) this.#signOuts.set(sessionId, new Date(at));
 		let ended = 0;
 		for (let found of this.#grants.values()) {
