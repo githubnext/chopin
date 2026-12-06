@@ -3,7 +3,7 @@
 # The host runs it at every wake of a Planner's virtual machine, through the guest agent (guest-exec), after the agent
 # answers and before the guest's network is let out:
 #
-#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Chopin Guest\identity.ps1" -Chain CHAIN -Hostname NAME [-ColdBoot]
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Chopin Guest\identity.ps1" -Chain CHAIN -Hostname NAME [-ColdBoot] [-Address ADDRESS]
 #
 # A guest woken for the same chain keeps everything. A guest woken for another chain gets a new identity: new SSH host
 # keys, a new MachineGuid, a new Windows Update client ID, the DNS host name NAME at once, and the computer name NAME
@@ -18,15 +18,22 @@
 # The old chain's record is removed first and the new one is recorded last, so a guest stopped or failing halfway does it
 # all again at its next wake.
 #
-# Prints one JSON line, with the fingerprint of each SSH host key and the Ed25519 host key itself, for the host to pin:
-#   {"changed":true,"restarting":false,"sshHostKeys":["ssh-ed25519 SHA256:..."],"sshHostKey":"ssh-ed25519 AAAA..."}
+# With -Address, the guest's IPv4 address on its slot's /30 link (the .2 of its /30), every run puts it on the virtio
+# network adapter, with the link's .1 as gateway and DHCP off, and removes any other IPv4 address and default route
+# there; an adapter that already has exactly that is left alone. The host passes it at every wake, so a guest restored
+# from memory into another slot takes that slot's address.
+#
+# Prints one JSON line, with the fingerprint of each SSH host key and the Ed25519 host key itself, for the host to pin,
+# and the adapter's IPv4 address:
+#   {"changed":true,"restarting":false,"sshHostKeys":["ssh-ed25519 SHA256:..."],"sshHostKey":"ssh-ed25519 AAAA...","address":"172.29.0.2"}
 # "restarting":true means Windows restarts within 5 seconds: wait for the agent to answer after the restart and run the
 # script again, until it answers "restarting":false. Only then is the new computer name in use.
-# Exit codes: 0 done; 2 refused (a chain or name of the wrong form; nothing changed); 1 failed.
+# Exit codes: 0 done; 2 refused (a chain, name or address of the wrong form; nothing changed); 1 failed.
 param(
 	[Parameter(Mandatory = $true)][string]$Chain,
 	[Parameter(Mandatory = $true)][string]$Hostname,
-	[switch]$ColdBoot
+	[switch]$ColdBoot,
+	[string]$Address
 )
 $ErrorActionPreference = 'Stop'
 
@@ -41,6 +48,16 @@ if ($Hostname -cnotmatch '^[a-z0-9]([a-z0-9-]{0,13}[a-z0-9])?$') {
 	exit 2
 }
 
+$Gateway = $null
+if ($Address) {
+	$Octets = @(if ($Address -cmatch '^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$') { $Matches[1..4] | ForEach-Object { [int]$_ } })
+	if ($Octets.Count -ne 4 -or @($Octets | Where-Object { $_ -gt 255 }).Count -gt 0 -or $Octets[3] % 4 -ne 2) {
+		[Console]::Error.WriteLine('identity: -Address must be an IPv4 address that is the .2 of its /30, such as 172.29.0.2.')
+		exit 2
+	}
+	$Gateway = '{0}.{1}.{2}.{3}' -f $Octets[0], $Octets[1], $Octets[2], ($Octets[3] - 1)
+}
+
 $Ssh = Join-Path $env:ProgramData 'ssh'
 $Keygen = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh-keygen.exe'
 
@@ -53,8 +70,11 @@ function Get-HostKeys {
 	})
 }
 
-# Asks Windows to restart in 5 seconds, so the host reads the answer first. A restart already asked for counts.
+# Asks Windows to restart in 5 seconds, so the host reads the answer first. A restart already asked for counts: a second
+# call inside those 5 seconds gets 1190, which shutdown.exe also prints on stderr, and Windows PowerShell 5.1 would make
+# that line a terminating error under 'Stop', so this one call runs under 'Continue' and its exit code decides.
 function Request-Restart {
+	$ErrorActionPreference = 'Continue'
 	& shutdown.exe /r /t 5 /f /d p:4:1 /c 'new chain identity' 2>&1 | Out-Null
 	# 1190: a shutdown is already scheduled.
 	if ($LASTEXITCODE -notin 0, 1190) {
@@ -71,12 +91,38 @@ function Get-HostKey {
 	"$($Parts[0]) $($Parts[1])"
 }
 
+# The guest's one network adapter, the virtio one.
+function Get-Adapter { Get-NetAdapter -Physical | Sort-Object ifIndex | Select-Object -First 1 }
+
+# Puts -Address on the adapter (see the top), unless it is already all there is.
+function Set-Address {
+	if (-not $Address) { return }
+	$Adapter = Get-Adapter
+	if (-not $Adapter) { throw 'the guest has no network adapter.' }
+	$Index = $Adapter.ifIndex
+	$Current = @(Get-NetIPAddress -InterfaceIndex $Index -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+	$Routes = @(Get-NetRoute -InterfaceIndex $Index -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
+	$Dhcp = (Get-NetIPInterface -InterfaceIndex $Index -AddressFamily IPv4).Dhcp
+	if ($Dhcp -eq 'Disabled' -and $Current.Count -eq 1 -and $Current[0].IPAddress -eq $Address -and $Current[0].PrefixLength -eq 30 -and
+		$Routes.Count -eq 1 -and $Routes[0].NextHop -eq $Gateway) { return }
+	Set-NetIPInterface -InterfaceIndex $Index -AddressFamily IPv4 -Dhcp Disabled
+	$Routes | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+	Get-NetIPAddress -InterfaceIndex $Index -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+	New-NetIPAddress -InterfaceIndex $Index -AddressFamily IPv4 -IPAddress $Address -PrefixLength 30 -DefaultGateway $Gateway | Out-Null
+}
+
 function Write-Result([bool]$Changed, [bool]$Restarting) {
-	ConvertTo-Json -Compress -InputObject ([ordered]@{ changed = $Changed; restarting = $Restarting; sshHostKeys = [string[]](Get-HostKeys); sshHostKey = (Get-HostKey) })
+	$Adapter = Get-Adapter
+	$Ip = if ($Adapter) { (Get-NetIPAddress -InterfaceIndex $Adapter.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress }
+	ConvertTo-Json -Compress -InputObject ([ordered]@{ changed = $Changed; restarting = $Restarting; sshHostKeys = [string[]](Get-HostKeys); sshHostKey = (Get-HostKey); address = $Ip })
 }
 
 $Key = 'HKLM:\SOFTWARE\Chopin\Guest'
 $Recorded = (Get-ItemProperty -LiteralPath $Key -Name Chain -ErrorAction SilentlyContinue).Chain
+try { Set-Address } catch {
+	[Console]::Error.WriteLine("identity: couldn't set the address $Address`: $($_.Exception.Message)")
+	exit 1
+}
 if ($Recorded -ceq $Chain) {
 	# After a cold boot, the chain's computer name applies only after the restart; until then the answer says the
 	# restart is still to come, so the host waits for it instead of letting the network out.

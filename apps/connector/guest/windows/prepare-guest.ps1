@@ -275,7 +275,8 @@ if (-not (Test-Path -LiteralPath $Stage1)) {
 try {
 	Start-Agent
 	# The system disk's write cache counts as power-protected, so Windows sends the host no flush with each write. The
-	# host's checkpoint is the durability point: it captures what the guest wrote, flushed or not.
+	# disk image lives on the pool VM's scratch disk, which doesn't outlive it, so a flush would protect nothing: a save
+	# is durable only once the host has uploaded the image's clone and Chopin has recorded it.
 	$Disks = @(Get-PnpDevice -Class DiskDrive -PresentOnly | Where-Object InstanceId -like 'SCSI\DISK&VEN_RED_HAT&PROD_VIRTIO*')
 	if ($Disks.Count -eq 0) { throw 'Windows has no virtio disk.' }
 	foreach ($Disk in $Disks) {
