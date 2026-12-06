@@ -48,6 +48,11 @@ type ManagedThread = {
 };
 
 type ChannelThreads = {
+	/**
+	 * The ids of messages being sent now, each with the transcript it is sent to (Chat's is ""), until
+	 * its send ends: what `takenElsewhere` also finds, before the message is in its transcript.
+	 */
+	sending: Map<string, { thread: string; sends: number }>;
 	loaded: boolean;
 	loading?: Promise<void>;
 	threads: Map<string, ManagedThread>;
@@ -82,6 +87,7 @@ function channelState(topChat: Chat.Chat): ChannelThreads {
 			staged: [],
 			notedQuestions: new Set(),
 			sessionQueue: Promise.resolve(),
+			sending: new Map(),
 		};
 		channels.set(topChat, found);
 	}
@@ -1071,6 +1077,8 @@ function takenElsewhere(
 	requestId: unknown,
 ): boolean {
 	if (typeof requestId !== "string") return false;
+	let sent = state.sending.get(requestId);
+	if (sent !== undefined && sent.thread !== thread) return true;
 	if (thread && top.entries.some(entry => entry.id === requestId && entry.fromThread !== thread)) {
 		return true;
 	}
@@ -1078,6 +1086,28 @@ function takenElsewhere(
 		if (root !== thread && managed.chat.entries.some(entry => entry.id === requestId)) return true;
 	}
 	return false;
+}
+
+/**
+ * Sends to `thread`'s transcript (Chat's is "") under `requestId`, which no other transcript's send
+ * can take until the sends to this one under it end: by then its message is in its transcript, or
+ * was refused. Called right after `takenElsewhere`, with nothing awaited between them.
+ */
+async function sendClaimed(
+	state: ChannelThreads,
+	thread: string,
+	requestId: unknown,
+	send: () => Promise<void>,
+): Promise<void> {
+	if (typeof requestId !== "string") return await send();
+	let claim = state.sending.get(requestId) ?? { thread, sends: 0 };
+	claim.sends++;
+	state.sending.set(requestId, claim);
+	try {
+		await send();
+	} finally {
+		if (--claim.sends === 0) state.sending.delete(requestId);
+	}
 }
 
 export async function sendMessage(
@@ -1094,7 +1124,7 @@ export async function sendMessage(
 			fail(ws, msg.rid, "chat request id conflicts with existing state");
 			return;
 		}
-		await Chat.send(boundTop, ws, msg);
+		await sendClaimed(state, "", requestId, () => Chat.send(boundTop, ws, msg));
 		return;
 	}
 	if (typeof msg.thread !== "string" || !msg.thread || msg.thread.length > 128) {
@@ -1126,11 +1156,13 @@ export async function sendMessage(
 		&& !managed.copied.has(requestId);
 	if (also) managed.copyNext.add(requestId as string);
 	let tRoom = buildThreadRoom(boundTop, managed, override);
-	try {
-		await Chat.send(tRoom, ws, msg);
-	} finally {
-		if (also) managed.copyNext.delete(requestId as string);
-	}
+	await sendClaimed(state, msg.thread, requestId, async () => {
+		try {
+			await Chat.send(tRoom, ws, msg);
+		} finally {
+			if (also) managed.copyNext.delete(requestId as string);
+		}
+	});
 	let copy = also
 		? boundTop.chat.entries.find(entry => entry.id === requestId && entry.fromThread === msg.thread)
 		: undefined;
