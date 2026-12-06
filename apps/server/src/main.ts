@@ -5417,7 +5417,7 @@ try {
 console.log(describe(config));
 // Once, off the readiness path: whether Azure hands Chopin a key and a credential it signs works.
 if (snapshotStore) {
-	void snapshotStore.check().then(({ ready, line }) =>
-		(ready ? console.info : console.error)(line)
-	);
+	void snapshotStore.check().then(({ ready, line }) => {
+		if (line) (ready ? console.info : console.error)(line);
+	});
 }
