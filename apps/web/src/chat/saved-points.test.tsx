@@ -3,6 +3,7 @@ import { Menu } from "@base-ui/react/menu";
 import { renderToStaticMarkup as render } from "react-dom/server";
 import { INTERNAL } from "@chopin/protocol/plain-words";
 
+import { offersSavedPoints } from "./chat";
 import { restoreSaid, SAVED_POINTS_NOTE, SavedPointsList, savedPointTime } from "./saved-points";
 
 import type { ReactElement } from "react";
@@ -82,4 +83,14 @@ test("each refusal says what happened and what to do, in plain words", () => {
 	) {
 		expect([said, INTERNAL.test(said)]).toEqual([said, false]);
 	}
+});
+
+test("the composer offers saved points to a writer once the Planner has started on Linux, in a document not archived", () => {
+	let linux = { os: "linux" as const, fixed: true };
+	expect(offersSavedPoints(linux, false, false)).toBe(true);
+	expect(offersSavedPoints({ os: "windows", fixed: true }, false, false)).toBe(false);
+	expect(offersSavedPoints({ os: "linux", fixed: false }, false, false)).toBe(false);
+	expect(offersSavedPoints(undefined, false, false)).toBe(false);
+	expect(offersSavedPoints(linux, true, false)).toBe(false);
+	expect(offersSavedPoints(linux, false, true)).toBe(false);
 });
