@@ -9,6 +9,7 @@ import type {
 	UnfinishedCollection,
 } from "../storage/model";
 
+import { objectKeys, storedName } from "./encrypted-objects";
 import { ENGINE } from "./encrypted-objects.test-fixtures";
 import { fakeAzure as azure } from "./fake-azure.test-fixtures";
 import {
@@ -1275,6 +1276,110 @@ describe("the snapshot store's sweep", () => {
 			expect([...storage.plans.keys()]).toEqual([]);
 			expect(storage.ended).toEqual(["repo/doc"]);
 		}
+	});
+
+	test("keeps everything of a document whose kept saves name a data object the store doesn't hold, and says so", async () => {
+		let kept = manifest("snap-1", [data("a"), data("b")]);
+		let held = (b: boolean) => ({
+			"repo/doc/heads/planner-5.json": {
+				at: now,
+				body: JSON.stringify({ manifestKey: "manifests/snap-1.json" }),
+			},
+			"repo/doc/manifests/snap-1.json": { at: now, body: kept.body },
+			[`repo/doc/${data("a")}`]: now,
+			...b ? { [`repo/doc/${data("b")}`]: now } : {},
+			// A chain a reset left, which a collection deletes once it knows what the kept save holds.
+			"repo/doc/manifests/snap-0.json": { at: now, body: manifest("snap-0", [data("z")]).body },
+			[`repo/doc/${data("z")}`]: now,
+		});
+		let sweep = async (b: boolean) => {
+			let azure = container(held(b));
+			let storage = collections({
+				documents: {
+					"repo/doc": {
+						chain: "planner-5",
+						generations: [{
+							chain: "planner-5",
+							generation: 1,
+							snapshotId: "snap-1",
+							manifestSha256: kept.sha256,
+						}],
+					},
+				},
+			});
+			let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+			let warned: string[] = [];
+			let warn = spyOn(console, "warn").mockImplementation((line: unknown) => {
+				warned.push(String(line));
+			});
+			try {
+				await store.sweep(...storage.args);
+			} finally {
+				warn.mockRestore();
+			}
+			return { deleted: azure.deleted.sort(), ended: storage.ended, warned };
+		};
+		// The save names b, and the store doesn't hold it: what the store holds and what the save says
+		// disagree, so nothing is deleted.
+		expect(await sweep(false)).toEqual({
+			deleted: [],
+			ended: ["repo/doc"],
+			warned: [
+				"chopin: the snapshot store's cleanup kept every saved file of 1 document whose kept saves name files the store doesn't hold (doc)",
+			],
+		});
+		// With b there, the same collection goes ahead.
+		expect(await sweep(true)).toEqual({
+			deleted: [`repo/doc/${data("z")}`, "repo/doc/manifests/snap-0.json"].sort(),
+			ended: ["repo/doc"],
+			warned: [],
+		});
+	});
+
+	test("deletes nothing of a sealed document whose data objects are stored under names its data key doesn't give them", async () => {
+		// The engine stored the objects the manifest names under names another names key gives them, as it
+		// would if its naming and Chopin's ever came apart. Chopin's names for them aren't listed, so the
+		// objects the save needs would look unneeded.
+		let drifted = objectKeys(new Uint8Array(32).fill(7));
+		let stored = Object.keys(ENGINE.keyed).map(address => storedName(address, drifted));
+		let azure = container({
+			"repo/doc/heads/planner-5.json": {
+				at: now,
+				body: JSON.stringify({ manifestKey: ENGINE.manifestKey }),
+			},
+			[`repo/doc/${ENGINE.manifestKey}`]: {
+				at: now,
+				body: new Uint8Array(Buffer.from(ENGINE.envelope, "base64")),
+			},
+			...Object.fromEntries(stored.map(name => [`repo/doc/${name}`, now])),
+		});
+		let store = new SnapshotStore(config, {
+			fetch: azure.fetch,
+			now: () => now,
+			documentKey: async () => Buffer.from(ENGINE.key, "hex"),
+		});
+		let warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			await store.sweep(
+				...collections({
+					documents: {
+						"repo/doc": {
+							chain: "planner-5",
+							generations: [{
+								chain: "planner-5",
+								generation: 1,
+								snapshotId: ENGINE.manifestKey.slice("manifests/".length, -".json".length),
+								manifestSha256: ENGINE.manifestSha256,
+							}],
+						},
+					},
+				}).args,
+			);
+		} finally {
+			warn.mockRestore();
+		}
+		expect(stored.every(name => name.startsWith("data/keyed/"))).toBe(true);
+		expect(azure.deleted).toEqual([]);
 	});
 
 	test("keeps a blob written again after it was listed, and still ends its collection", async () => {
