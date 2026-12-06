@@ -698,6 +698,24 @@ describe("what the snapshot store holds", () => {
 		expect(await store.read(["repo", "_bases", "b1"], "bases/base-2.json", 64)).toBeUndefined();
 		expect(await store.size(["repo", "_bases", "b1"], "data/sha256/13/d")).toBeUndefined();
 		expect(await store.read(["repo", "_bases", "b1"], "big.json", 64)).toBeUndefined();
+		// A blob longer than asked is read no further than that.
+		let pulled = 0;
+		answers["repo/_bases/b1/endless.json"] = () =>
+			new Response(
+				new ReadableStream({
+					pull(controller) {
+						pulled++;
+						controller.enqueue(new Uint8Array(16 * 1024));
+					},
+				}),
+			);
+		expect(await store.read(["repo", "_bases", "b1"], "endless.json", 64 * 1024)).toBeUndefined();
+		expect(pulled).toBeLessThan(10);
+		// A size Azure doesn't give is the store's fault, never zero.
+		answers["repo/_bases/b1/data/sha256/13/e"] = () => new Response(null);
+		await expect(store.size(["repo", "_bases", "b1"], "data/sha256/13/e")).rejects.toThrow(
+			"gave no size",
+		);
 		// A container that isn't there is the store's fault, not a missing blob.
 		await expect(store.read(["repo", "_bases", "b2"], "bases/base-1.json", 64)).rejects.toThrow(
 			"ContainerNotFound",
