@@ -4,6 +4,7 @@ import {
 	REACTION_TOOL_NAMES,
 	THREAD_NOTE_TOOL_NAME,
 } from "./tool-names";
+import { OwnerRecheckFailed } from "./turn-errors";
 import { createJustBashNetworkSandboxSession } from "@ai-sdk/sandbox-just-bash";
 import {
 	decisionFollowupPlannerAgent,
@@ -239,11 +240,14 @@ export async function openPlannerSession(
 		};
 	}
 	try {
-		if (owner.signal.aborted || !await owner.revalidate()) {
+		if (owner.signal.aborted) {
 			return {
 				ok: false,
 				error: { kind: "Unavailable", cause: new Error("Planner owner unavailable") },
 			};
+		}
+		if (!await owner.revalidate()) {
+			return { ok: false, error: { kind: "Unavailable", cause: new OwnerRecheckFailed() } };
 		}
 	} catch (cause) {
 		return { ok: false, error: { kind: "Unavailable", cause } };

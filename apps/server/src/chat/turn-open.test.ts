@@ -7,6 +7,7 @@
 import { afterEach, expect, test } from "bun:test";
 
 import * as Chat from "./service";
+import { OwnerRecheckFailed } from "../harness/turn-errors";
 import { harness, installJobCleanup, member, socket, until } from "./job.test-fixtures";
 
 installJobCleanup();
@@ -78,4 +79,33 @@ test("a turn whose Chat was reset while it opened opens nothing more", async () 
 	await until(() => !h.chat.busy);
 	expect(asked).toBe(1);
 	expect(h.prompts).toEqual([]);
+});
+
+test("a turn whose session open found its owner changed on the harness's own check opens once more and runs", async () => {
+	let h = harness();
+	let open = h.context.openPlannerSession!;
+	let opens = 0;
+	h.context.openPlannerSession = async (...args) =>
+		++opens === 1
+			? { ok: false, error: { kind: "Unavailable", cause: new OwnerRecheckFailed() } } as never
+			: open(...args);
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => h.prompts.length === 1);
+	expect(opens).toBe(2);
+	expect(h.chat.entries.some(entry => entry.turnFailure)).toBe(false);
+	h.emit("session.idle");
+	await until(() => !h.chat.busy);
+});
+
+test("a turn whose session open found its owner changed because its process began stopping waits in line again, sent nothing", async () => {
+	let h = harness();
+	h.context.openPlannerSession = async () => {
+		Chat.holdStarts();
+		return { ok: false, error: { kind: "Unavailable", cause: new OwnerRecheckFailed() } } as never;
+	};
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => !h.chat.busy);
+	expect(h.prompts).toEqual([]);
+	expect(h.chat.entries.at(-1)?.turnFailure?.request).toBeUndefined();
+	expect(h.chat.queue.map(item => item.text)).toEqual(["write the plan"]);
 });

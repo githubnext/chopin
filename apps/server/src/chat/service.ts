@@ -28,7 +28,7 @@ import type { ToolImage } from "./images";
 
 import { ulid } from "@chopin/dialect";
 import { chopinWords, type ClassifiedReason } from "@chopin/protocol/agent-failure";
-import { ChopinTurnError } from "../harness/turn-errors";
+import { ChopinTurnError, OwnerRecheckFailed } from "../harness/turn-errors";
 
 import { PLANNER_TOOL_NAMES } from "../harness/tool-names";
 import type {
@@ -5145,8 +5145,14 @@ async function repositorySession(
 			if (binding.signal.aborted) {
 				throw new PlannerOwnerUnavailableError("Chopin's owner is unavailable");
 			}
-			// A session refused for whoever caused the turn says why, in their name.
 			let cause = (result.error as { cause?: unknown }).cause;
+			// The binding failed its recheck as the session began to open: as the check below.
+			if (cause instanceof OwnerRecheckFailed) {
+				throw new OwnerChangedWhileOpening(
+					`${PLANNER_NAME}'s session changed while opening. Try again.`,
+				);
+			}
+			// A session refused for whoever caused the turn says why, in their name.
 			let code = (cause as { code?: unknown } | undefined)?.code;
 			if (
 				cause instanceof Error
@@ -5639,11 +5645,12 @@ async function run(
 		try {
 			sessionOpened = await openSession();
 		} catch (err) {
-			// An owner or session that changed while the session opened is a race, not a refusal: it
-			// opens once more, every check made again. Not once the Chat was reset or closed, the turn
-			// was stopped or given up on, or the process began stopping, which opens nothing new.
+			// An owner or session that changed while the session opened is a race, not a refusal: the
+			// turn opens once more, every check made again. Not once the Chat was reset or closed, the
+			// turn was stopped or given up on, or the process began stopping, which opens nothing new;
+			// and not for a background job, which waits for its owner to be available again instead.
 			if (
-				!(err instanceof OwnerChangedWhileOpening) || startsHeld || chat.closed
+				!(err instanceof OwnerChangedWhileOpening) || jobTurn || startsHeld || chat.closed
 				|| chat.lifecycle !== lifecycle || turnController.signal.aborted || giveUp.done
 			) throw err;
 			sessionOpened = await openSession();
