@@ -97,8 +97,24 @@ test("a timed-out, unreachable or tool-failed reply can be asked again; a refuse
 	expect(failureView({ kind: "refused" })).toMatchObject({ retry: false });
 });
 
-test("a machine whose connection dropped under the reply is the connection's to tell, never a failure", () => {
-	expect(failureView({ kind: "dropped" })).toBeUndefined();
+test("a reply cut off as its machine's connection dropped is the connection's to tell while the machine is away, and asked again once it is back", () => {
+	let now = Date.UTC(2026, 0, 1);
+	expect(failureView({ kind: "dropped" }, now)).toBeUndefined();
+	expect(failureView({ kind: "dropped" }, now, true)).toEqual({
+		kind: "dropped",
+		title: "The reply stopped: this session's machine disconnected while it replied.",
+		retry: true,
+	});
+	expect(INTERNAL_IN_STATUS.test(failureView({ kind: "dropped" }, now, true)!.title)).toBe(false);
+	let entries = [ASK, failed("f", { kind: "dropped", request: "ask" })];
+	expect(failureBanner(entries, undefined, "mona", now)).toBeUndefined();
+	expect(failureBanner(entries, undefined, "mona", now, true)).toMatchObject({
+		entry: "f",
+		retry: true,
+		request: "ask",
+	});
+	// Only the one who asked runs it again.
+	expect(failureBanner(entries, undefined, "ada", now, true)).toMatchObject({ retry: false });
 });
 
 test("the banner is the latest failed reply, until anyone moves on or a reply is running", () => {

@@ -371,8 +371,9 @@ export declare namespace Chat {
 	 * `@chopin/protocol/agent-failure`); `refused` a tool the turn was not allowed to run, `tool`
 	 * one it needed that is not offered, `timed-out` a turn that took too long, `unreachable` an
 	 * agent that could not be reached, and `dropped` the machine's connection going while it
-	 * replied (the connection's to tell, not a failure to retry). `request` is the member message that began the turn, and
-	 * `focus` the child document that was open when it was sent, so a retry is the same turn.
+	 * replied (the connection's to tell while the machine is away; its sender may ask again once
+	 * it is back). `request` is the member message that began the turn, and `focus` the child
+	 * document that was open when it was sent, so a retry is the same turn.
 	 * `code` is `no-ai-account` where the session was not started because the account its AI
 	 * launch is for has no AI account Chopin can use, as a message is refused with that code.
 	 */
