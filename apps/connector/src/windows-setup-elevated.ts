@@ -293,7 +293,8 @@ function Locks {
 		$acl = Microsoft.PowerShell.Security\Get-Acl -LiteralPath $mine
 		$rules = @($acl.GetAccessRules($true, $true, $sid))
 		$others = @($rules | Microsoft.PowerShell.Core\Where-Object { $_.AccessControlType -ne 'Allow' -or @('S-1-5-18', 'S-1-5-32-544', $owner) -notcontains $_.IdentityReference.Value })
-		$theirs = @($rules | Microsoft.PowerShell.Core\Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -ceq $owner -and (($_.FileSystemRights -band 'FullControl') -eq 'FullControl' -or ([int64]$_.FileSystemRights -band 0x10000000)) })
+		# Full control (0x1F01FF) or generic all (0x10000000), on this folder itself: not only inherited by what is in it.
+		$theirs = @($rules | Microsoft.PowerShell.Core\Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -ceq $owner -and -not ([int]$_.PropagationFlags -band 2) -and ((([int64]$_.FileSystemRights -band 0x1F01FF) -eq 0x1F01FF) -or ([int64]$_.FileSystemRights -band 0x10000000)) })
 		if ((Link $mine) -or -not (Item $mine).PSIsContainer -or $acl.GetOwner($sid).Value -cne $owner -or -not $acl.AreAccessRulesProtected -or $others.Count -or -not $theirs.Count) {
 			throw "$mine isn't the folder of the person chopin runs as, as agent-desktop keeps one: it is a link, a file, someone else's, or its access isn't theirs alone. Have an administrator remove it, then run the same command again."
 		}
