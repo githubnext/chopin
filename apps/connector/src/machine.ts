@@ -986,9 +986,15 @@ async function retryImagePost(
 	url: string,
 	endpoint: ImageRetryEndpoint,
 	signal: AbortSignal,
-	options: { body: string; token?: string; liveFor: () => number },
+	options: {
+		body: string;
+		token?: string;
+		liveFor: () => number;
+		/** Told the code of each refusal it waits out to try again. */
+		refused?: (error: unknown) => void;
+	},
 ) {
-	let { liveFor, ...request } = options;
+	let { liveFor, refused, ...request } = options;
 	let failure: ConnectorError | undefined;
 	let lostAnswer = false;
 	for (let backoff = 1000; liveFor() >= 1; backoff = Math.min(backoff * 2, 60_000)) {
@@ -1000,6 +1006,7 @@ async function retryImagePost(
 				throw new PoolImageReplacement("pairing-conflict");
 			}
 			if (!retryImageReply(endpoint, response.status, response.value?.error)) return response;
+			refused?.(response.value?.error);
 			// A gateway's error or timeout, or any 503 but Chopin's refusals before pairing, can follow a
 			// pairing Chopin made.
 			if (
@@ -1036,14 +1043,20 @@ async function pairPoolImage(
 	signal: AbortSignal,
 ) {
 	let issueDeadline = performance.now() + IMAGE_CHALLENGE_WAIT_MS;
+	let lastRefusal: unknown;
 	let issued = await retryImagePost(url, "pair-challenges", signal, {
 		body: JSON.stringify({ resourceId }),
 		liveFor: () => issueDeadline - performance.now(),
+		refused: error => {
+			lastRefusal = error;
+		},
 	});
 	if (!issued) {
 		throw new ConnectorError(
 			"pool-image-challenge-wait",
-			"Chopin didn't issue a pairing challenge in time. Check the scaler registration and server availability.",
+			lastRefusal === "attestation-not-registered"
+				? "Chopin hasn't registered this VM for pairing. The scaler registers each VM as it creates it, and a VM that already paired once, even one that never got its token, can't pair again: if this VM paired before, the scaler replaces it. Otherwise check the scaler's log for this VM."
+				: "Chopin didn't issue a pairing challenge in time. Check the scaler registration and server availability.",
 		);
 	}
 	if (!issued.ok) {

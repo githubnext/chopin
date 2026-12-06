@@ -483,19 +483,25 @@ test.skipIf(process.platform !== "linux")(
 	15_000,
 );
 
-test.skipIf(process.platform !== "linux")(
-	"a challenge wait beyond the first-boot budget stops without contacting the helper",
-	async () => {
+test.skipIf(process.platform !== "linux").each(
+	[
+		[
+			"not registered",
+			503,
+			"attestation-not-registered",
+			"Chopin hasn't registered this VM for pairing. The scaler registers each VM as it creates it, and a VM that already paired once, even one that never got its token, can't pair again: if this VM paired before, the scaler replaces it.",
+		],
+		["busy", 429, "attestation-busy", "Chopin didn't issue a pairing challenge in time."],
+	] as const,
+)(
+	"a challenge wait beyond the first-boot budget stops without contacting the helper, saying why (%s)",
+	async (_label, status, error, said) => {
 		let image = await poolImage({
-			challenge: () =>
-				Response.json({ error: "attestation-not-registered" }, {
-					status: 503,
-					headers: { "Retry-After": "180" },
-				}),
+			challenge: () => Response.json({ error }, { status, headers: { "Retry-After": "180" } }),
 		});
 		let result = await image.connect();
 		expect(result.code).toBe(1);
-		expect(result.stderr).toContain("didn't issue a pairing challenge in time");
+		expect(result.stderr).toContain(said);
 		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH, CHALLENGE_PATH]);
 		expect(image.helperRequests).toEqual([]);
 	},
