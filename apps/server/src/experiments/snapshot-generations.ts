@@ -187,10 +187,9 @@ type Wake =
 		 * For a runner that asked to resume memory: the image it resumes, consumed by this wake's own
 		 * write, or why it boots the saved disk.
 		 */
-		memory?: { resume: "memory"; image: SnapshotMemory } | {
-			resume: "disk";
-			reason: DiskBootReason;
-		};
+		memory?:
+			| { resume: "memory"; image: SnapshotMemory; signer: string }
+			| { resume: "disk"; reason: DiskBootReason };
 	}
 	| { kind: "pending" | "revoked" | "changed" | "legacy" | "reset" };
 
@@ -261,7 +260,7 @@ export function prepareSnapshotWake(
 					consumed: (made: boolean): Wake => ({
 						...ready,
 						memory: made
-							? { resume: "memory", image }
+							? { resume: "memory", image, signer: state!.head!.signerMachineId }
 							: { resume: "disk", reason: { code: "consumed" } },
 					}),
 				},
