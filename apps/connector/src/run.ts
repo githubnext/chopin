@@ -152,7 +152,7 @@ class AiLaunchFailed extends Error {
 
 /**
  * How long an investigation's agent may work before it is stopped. A build's or
- * rebuild's has no limit: nobody can tell beforehand how long its proofs take, so it works until it
+ * rebuild's has no limit: nobody can tell beforehand how long its checks take, so it works until it
  * ends its turn, a person stops it, or it can no longer reach Chopin.
  */
 export const INVESTIGATION_LIMIT_MS = 60 * 60 * 1000;

@@ -1597,13 +1597,13 @@ test("a build whose agent blocked a task keeps which task and why in Chopin, out
 			name === "report_implementation_build"
 				? {
 					accepted: true,
-					ending: { kind: "blocked", task: "Prove it", reason: "Missing source: the files" },
+					ending: { kind: "blocked", task: "Build it", reason: "Missing source: the files" },
 				}
 				: {},
 		undefined,
 		{ output: terminal.output },
 	);
-	expect(terminal.out()).not.toContain("Prove it");
+	expect(terminal.out()).not.toContain("Build it");
 	expect(terminal.out()).not.toContain("Missing source");
 });
 

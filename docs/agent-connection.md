@@ -223,4 +223,4 @@ A move doesn't carry the following local state:
 
 ### Plan sources
 
-Backends that commit specification or proof files in `CHOPIN_WORKTREE` push the branch and call Model Context Protocol (MCP) `record_plan_source` (`id`, `revision`, `branch`, and 40-character `commit` SHA) using `CHOPIN_MCP_TOKEN_FILE`. Chopin verifies the commit on GitHub, keeps the newest 20 revisions, and starts builds at or after `revision` from that commit. Mark readiness with `set_plan_state` (see [Marking the plan draft or ready](local-agent-mcp.md#marking-the-plan-draft-or-ready-with-set_plan_state)).
+Backends that commit plan source files in `CHOPIN_WORKTREE` push the branch and call Model Context Protocol (MCP) `record_plan_source` (`id`, `revision`, `branch`, and 40-character `commit` SHA) using `CHOPIN_MCP_TOKEN_FILE`. Chopin verifies the commit on GitHub, keeps the newest 20 revisions, and starts builds at or after `revision` from that commit. Mark readiness with `set_plan_state` (see [Marking the plan draft or ready](local-agent-mcp.md#marking-the-plan-draft-or-ready-with-set_plan_state)).

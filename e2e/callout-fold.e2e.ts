@@ -1,5 +1,5 @@
 /**
- * A callout folded to its title, as a plan writes each invariant it proves: closed it shows its
+ * A callout folded to its title, as a plan writes each rule it states: closed it shows its
  * title and Show more, opened every block, a disclosure and a figure among them; a caret in its
  * body opens it and Show less closes it; and the block menu chooses how much stays in view.
  */

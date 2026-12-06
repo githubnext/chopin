@@ -20,7 +20,7 @@ test("a running build's card is unfolded with its task, activity and pull reques
 		state: "building" as const,
 		done: 1,
 		total: 2,
-		task: "Prove the contract",
+		task: "Check the contract",
 		activity: "Running a command",
 		started: new Date(Date.now() - 90_000).toISOString(),
 		pullRequests: ["https://github.com/o/r/pull/12"],
@@ -32,7 +32,7 @@ test("a running build's card is unfolded with its task, activity and pull reques
 	);
 	expect(toggles).toHaveLength(1);
 	expect(toggles[0]).toMatch(/^Build, 1 of 2 tasks, 1m$/);
-	expect(markup).toContain("Prove the contract");
+	expect(markup).toContain("Check the contract");
 	expect(markup).toContain("Running a command");
 	expect(markup).toContain('aria-label="Pull request #12"');
 	expect(markup).toContain(">Open Build</button>");

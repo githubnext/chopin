@@ -45,7 +45,7 @@ function messages(source: string): string[] {
 	return result.ok ? [] : result.issues.map(issue => issue.message);
 }
 
-/** An invariant as a plan writes it: its statement the title, its specification and model inside. */
+/** A rule as a plan writes it: its statement the title, its scenario and diagram inside. */
 const CARD =
 	`<Callout id="${ID}" type="note" title="Invariant: only an editor can publish a page" fold="0">
   <Details summary="Scenario: a viewer who publishes a page gets 403 and nothing changes">

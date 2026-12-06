@@ -17,7 +17,7 @@ const REVISION = 14;
 
 const DRAFT: PlanStateView = {
 	state: "draft",
-	reason: "Planning is writing the formal files",
+	reason: "Planning is writing the plan files",
 	revision: REVISION,
 	by: { kind: "planner" },
 	at: at(3),
@@ -25,7 +25,7 @@ const DRAFT: PlanStateView = {
 };
 const READY: PlanStateView = {
 	state: "ready",
-	reason: "Spec and SPOTs are in and published",
+	reason: "Spec and tests are in and published",
 	revision: REVISION,
 	by: { kind: "planner" },
 	at: at(6),
@@ -80,8 +80,8 @@ let index = [
 	"",
 	"| Document | Planner | Open decisions | Build | Plan |",
 	"| --- | --- | --- | --- | --- |",
-	"| [Verify session tokens](https://example.com) | idle | 0 | building | ready: Spec and SPOTs are in and published |",
-	"| [Verify the checkout route](https://example.com) | working | 2 | not built | draft: Planning is writing the formal files |",
+	"| [Verify session tokens](https://example.com) | idle | 0 | building | ready: Spec and tests are in and published |",
+	"| [Verify the checkout route](https://example.com) | working | 2 | not built | draft: Planning is writing the plan files |",
 	"| [Verify the cart screen](https://example.com) | idle | 1 | built | draft: changed since ready at revision 9 |",
 ].join("\n") + "\n";
 

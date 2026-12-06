@@ -7,7 +7,7 @@ import type { PlanStateView } from "@chopin/protocol/implementation";
 let now = Date.parse("2026-12-01T10:10:00.000Z");
 let draft: PlanStateView = {
 	state: "draft",
-	reason: "Planning is writing the formal files",
+	reason: "Planning is writing the plan files",
 	revision: 14,
 	by: { kind: "planner" },
 	at: "2026-12-01T10:07:00.000Z",
@@ -15,7 +15,7 @@ let draft: PlanStateView = {
 };
 let ready: PlanStateView = {
 	state: "ready",
-	reason: "Spec and SPOTs are in and published",
+	reason: "Spec and tests are in and published",
 	revision: 14,
 	by: { kind: "planner" },
 	at: "2026-12-01T10:04:00.000Z",
@@ -28,7 +28,7 @@ describe("the plan's state in Build", () => {
 			state: "draft",
 			label: "Draft",
 			changed: false,
-			reason: "Planning is writing the formal files",
+			reason: "Planning is writing the plan files",
 			byline: "Marked as draft by chopin at revision 14, 3m ago",
 			checking: false,
 			action: { state: "ready", label: "Mark ready…" },
@@ -140,7 +140,7 @@ describe("confirming a change of the plan's state", () => {
 	it("quotes the draft's reason before a member marks it ready, and says Chat records it", () => {
 		expect(planStatePrompt(draft, "ready", 14)).toEqual({
 			title: "Mark the plan ready to build?",
-			body: "chopin left it a draft: “Planning is writing the formal files”. Marking it ready "
+			body: "chopin left it a draft: “Planning is writing the plan files”. Marking it ready "
 				+ "lets anyone build revision 14 now. Chat records that you marked it.",
 			confirm: "Mark ready",
 		});

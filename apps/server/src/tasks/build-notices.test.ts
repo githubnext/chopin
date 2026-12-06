@@ -8,9 +8,9 @@ import type { BuildRequest } from "@chopin/protocol/implementation";
 import type { Graph, Run } from "./graphs";
 import type { Lifecycle, LifecycleState } from "./lifecycle";
 
-let tasks = ["scaffold", "proof"].map((id, index) => ({
+let tasks = ["scaffold", "check"].map((id, index) => ({
 	id,
-	title: index === 0 ? "Scaffold the crate" : "Prove the contract",
+	title: index === 0 ? "Scaffold the crate" : "Check the contract",
 	context: "The document.",
 	goal: "Do it.",
 	acceptance: ["It is done.", "It is checked."],
@@ -83,10 +83,10 @@ test("a running build's pull request is one line, named for its first task, unti
 		summary: "Done.",
 		idempotencyKey: "c",
 	});
-	state = step(state, { kind: "start", taskId: "proof", idempotencyKey: "d" });
+	state = step(state, { kind: "start", taskId: "check", idempotencyKey: "d" });
 	state = step(state, {
 		kind: "report_pr",
-		taskId: "proof",
+		taskId: "check",
 		url: PR,
 		state: "open",
 		idempotencyKey: "e",
@@ -102,16 +102,16 @@ test("a finished build says how many tasks and links its pull requests; a stoppe
 		summary: "Done.",
 		idempotencyKey: "c",
 	});
-	state = step(state, { kind: "start", taskId: "proof", idempotencyKey: "d" });
+	state = step(state, { kind: "start", taskId: "check", idempotencyKey: "d" });
 	let second = "https://github.com/octo/score/pull/13";
 	state = step(state, {
 		kind: "report_pr",
-		taskId: "proof",
+		taskId: "check",
 		url: second,
 		state: "open",
 		idempotencyKey: "e",
 	});
-	state = step(state, { kind: "complete", taskId: "proof", summary: "Done.", idempotencyKey: "f" });
+	state = step(state, { kind: "complete", taskId: "check", summary: "Done.", idempotencyKey: "f" });
 	state = step(state, {
 		kind: "report_verification",
 		passed: true,
@@ -185,11 +185,11 @@ test("a finished build says how many tasks and links its pull requests; a stoppe
 		}]);
 });
 
-/** A reason longer than a Chat line keeps, as a proof run's report often is. */
-const LONG = "Proof run 7 ended blocked after both reviews: the return-value contract verified "
-	+ "(2 verified, 0 errors), but a panic before the return is not ruled out, so the banner can "
+/** A reason longer than a Chat line keeps, as a check run's report often is. */
+const LONG = "Check run 7 ended blocked after both reviews: the return-value contract passed "
+	+ "(2 passed, 0 failed), but a panic before the return is not ruled out, so the banner can "
 	+ "still crash the page when the clock is unreadable; the contract has to say what happens then "
-	+ "before the proof can close.";
+	+ "before the checks can close.";
 
 test("a build that stopped before it finished hands its Planner the whole story, a finished or stopped one nothing", () => {
 	expect(LONG.length).toBeGreaterThan(200);
@@ -254,7 +254,7 @@ test("a build whose agent ended with tasks left, or returned it for changes, han
 			buildId: "build-1",
 			kind: "unfinished",
 			reason: "The build stopped before it finished.",
-			tasksLeft: ["Scaffold the crate", "Prove the contract"],
+			tasksLeft: ["Scaffold the crate", "Check the contract"],
 			pullRequests: [PR],
 		},
 	});

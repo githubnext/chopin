@@ -322,7 +322,7 @@ Refusal codes: `invalid-needs`, `os-fixed`, `document-archived`, `repository-for
 
 ### `record_plan_source`
 
-Records a pushed GitHub branch and 40-character commit SHA holding specification or proof files for a document revision (`revision` at most the current revision). Builds at or after that revision start from that commit. Push the commit first: Chopin verifies it exists on GitHub and keeps the newest 20 recorded revisions.
+Records a pushed GitHub branch and 40-character commit SHA holding plan source files for a document revision (`revision` at most the current revision). Builds at or after that revision start from that commit. Push the commit first: Chopin verifies it exists on GitHub and keeps the newest 20 recorded revisions.
 
 For example, to record a pushed commit for revision 12, send:
 

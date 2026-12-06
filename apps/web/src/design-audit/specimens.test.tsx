@@ -301,7 +301,7 @@ describe("design audit specimens", () => {
 		);
 		for (
 			let words of [
-				"The plan is a draft: Planning is writing the formal files",
+				"The plan is a draft: Planning is writing the plan files",
 				">Mark ready…</button>",
 				">Convert to draft…</button>",
 				"It stays a draft until chopin checks revision 14.",

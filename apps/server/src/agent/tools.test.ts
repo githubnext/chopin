@@ -966,7 +966,7 @@ test("the Planner marks its plan draft or ready, naming its call and the mark it
 	let call = async (name: string, input: unknown) => JSON.parse(await raw(name, input));
 	expect((await call("read_plan", {})).plan_state).toBeUndefined();
 
-	let draft = { state: "draft", reason: "Writing the formal files" };
+	let draft = { state: "draft", reason: "Writing the plan files" };
 	expect(await call("set_plan_state", draft)).toEqual({
 		ok: false,
 		reason: "idempotency-key-required",
@@ -1103,7 +1103,7 @@ test("the Planner's draft waits for a running build to end, and says why", async
 		repositoryId: "R_test",
 		checkout: { repository: "owner/repository", branch: "main", commit: "a".repeat(40) },
 	});
-	expect(await call({ state: "draft", reason: "Writing the formal files", idempotencyKey: "d" }))
+	expect(await call({ state: "draft", reason: "Writing the plan files", idempotencyKey: "d" }))
 		.toEqual({
 			ok: false,
 			reason: "building",

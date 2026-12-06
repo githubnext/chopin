@@ -631,7 +631,7 @@ test("indentation keeps nested lists and code blocks intact", () => {
 test("a numbered list that continues after a lead-in line still renders as a list", () => {
 	let source = [
 		"Can start right away:",
-		"1. `prove-core`: prove it.",
+		"1. `build-core`: build it.",
 		"2. `add-tests`: add the tests.",
 		"",
 		"Needs task 1 first:",

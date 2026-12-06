@@ -29,7 +29,7 @@ test("a plan never marked builds as before marks existed", () => {
 test("a draft holds Build with the Planner's reason", () => {
 	let outcome = markPlanState(
 		undefined,
-		{ state: "draft", revision: 3, reason: "  Writing the formal files  ", by: planner, key: "k1" },
+		{ state: "draft", revision: 3, reason: "  Writing the plan files  ", by: planner, key: "k1" },
 		3,
 		at,
 	);
@@ -39,7 +39,7 @@ test("a draft holds Build with the Planner's reason", () => {
 		state: {
 			state: "draft",
 			revision: 3,
-			reason: "Writing the formal files",
+			reason: "Writing the plan files",
 			by: planner,
 			at: "2026-12-01T10:00:00.000Z",
 			seq: 1,
@@ -48,7 +48,7 @@ test("a draft holds Build with the Planner's reason", () => {
 	});
 	let state = outcome.kind === "recorded" ? outcome.state : undefined;
 	expect(planStateReady(state, 3)).toBe(false);
-	expect(planStateBlocker(state, 3)).toBe("The plan is a draft: Writing the formal files");
+	expect(planStateBlocker(state, 3)).toBe("The plan is a draft: Writing the plan files");
 });
 
 test("ready belongs to the revision it was marked on: any later edit makes it a draft again", () => {
@@ -275,7 +275,7 @@ test("a member's mark says what they did, their reason only when they gave one, 
 	let drafted = held(undefined, {
 		state: "draft",
 		revision: 13,
-		reason: "Writing the formal files",
+		reason: "Writing the plan files",
 		by: planner,
 		key: "a",
 	}, 14);
@@ -289,7 +289,7 @@ test("a member's mark says what they did, their reason only when they gave one, 
 	expect(planStateNotice("d", ready, { previous: drafted, typed: false })).toEqual({
 		id: "plan-state:d:2",
 		text: "@ana marked the plan ready at revision 14 (the Planner had it as a draft: Writing the "
-			+ "formal files).",
+			+ "plan files).",
 	});
 	expect(planStateNotice("d", ready, { typed: false }).text)
 		.toBe("@ana marked the plan ready at revision 14.");
