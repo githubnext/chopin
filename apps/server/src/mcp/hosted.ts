@@ -39,7 +39,12 @@ import { imagePath } from "../images/format";
 import { deterministicChannelId as deterministicId } from "../channels/id";
 import { prepare as prepareCreate } from "./create";
 import { answerDecisionFingerprint, IdempotentDecisionAnswers } from "./decisions";
-import { IdempotentInvocations, invocationFingerprint } from "./invoke";
+import {
+	IdempotentInvocations,
+	invocationFingerprint,
+	SYSTEM_TURN_FORBIDDEN,
+	SYSTEM_TURNS_LIMITED,
+} from "./invoke";
 import { readDecisions } from "../questions/read-decisions";
 import { buildState, orchestrate as runOrchestrate } from "../agent/orchestrate";
 import { writeIndex } from "../agent/orchestrate-index";
@@ -808,6 +813,12 @@ export function hosted(
 						if (code === "queue-full") {
 							return { kind: "refused", code, message: QUEUE_FULL } as const;
 						}
+						if (code === "system-turn-forbidden") {
+							return { kind: "refused", code, message: SYSTEM_TURN_FORBIDDEN } as const;
+						}
+						if (code === "system-turn-limited") {
+							return { kind: "refused", code, message: SYSTEM_TURNS_LIMITED } as const;
+						}
 						if (code) return { kind: "refused", code } as const;
 						return { kind: "invoked", document } as const;
 					};
@@ -1539,6 +1550,8 @@ export function hosted(
 								refusal: async (code, channel, url) => {
 									if (code === "planner-busy") return CANNOT_STEER;
 									if (code === "queue-full") return QUEUE_FULL;
+									if (code === "system-turn-forbidden") return SYSTEM_TURN_FORBIDDEN;
+									if (code === "system-turn-limited") return SYSTEM_TURNS_LIMITED;
 									if (code !== "planner-not-attached") return undefined;
 									let fullName = `${channel.repositoryOwner}/${channel.repositoryName}`;
 									return (await callbacks.plannerNotAttached?.(channel.id, url, fullName)

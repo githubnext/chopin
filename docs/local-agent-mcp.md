@@ -79,11 +79,11 @@ Chopin's consent page names the app, the GitHub account it acts as, the address 
 
 The following rules apply to every app you connect:
 
-- **Starting work needs its own approval.** A client that names no scope gets `documents:read` and `documents:write`; one that names scopes gets those it names that Chopin knows, plus `documents:read`. The first call that starts work is refused with `insufficient_scope`, and a client that supports it asks you to approve `work:start` with a new sign-in. The scope alone is not enough: a call that starts work also needs your admission and an AI account to pay for it, as in the browser.
+- **Starting work needs its own approval.** A client that names no scope gets `documents:read` and `documents:write`; one that names scopes gets those it names that Chopin knows, plus `documents:read`. The first call that starts work is refused with `insufficient_scope`, and a client that supports it asks you to approve `work:start` with a new sign-in. The scope alone isn't enough: a call that starts work also needs your admission and an AI account to pay for it, as in the browser.
 - **Approving needs a recent GitHub sign-in.** If your Chopin sign-in is older than 10 minutes, Chopin sends you through GitHub first, and the GitHub account must be the one you're signed in to Chopin with. A stolen Chopin cookie alone can't connect an app.
 - **What an app holds.** An app gets a Chopin token for `/mcp` alone, never your GitHub token. It lasts an hour and the app renews it. Chopin's own reads of GitHub for you use your Chopin sign-in.
 - **How long a connection lasts.** It ends after 30 days unused, or 90 days after you approved it, and then you approve again.
-- **Disconnecting an app.** Signing out of the browser session you approved it from disconnects every app approved there. An app can also revoke its own connection. A connection works only while you have a Chopin sign-in; if your sign-ins have all ended, the app's calls are refused with the address to sign in again, and work again once you do.
+- **Disconnecting an app.** Signing out of the browser session you approved it from disconnects every app approved there. An app can also revoke its own connection. A connection works only while you have a Chopin sign-in; if your sign-ins have all ended, the app's calls are refused with the address to sign in again, and work again after you do.
 - **Access rules.** Your GitHub account must pass the server's allowlist. Chopin asks GitHub for your repository permissions with your own sign-in.
 - **`Origin` header.** CLI clients normally omit `Origin`, which Chopin allows. Any sent `Origin` must match the server's configured origin.
 
@@ -124,7 +124,7 @@ Document writes validate strictly against Chopin's MDX dialect (no server-side v
 
 Tools accept either a document UUID or canonical URL (`/documents/:owner/:repository/:slug`) in `id`, except `rename_document`, `start_implementation`, and task lifecycle tools, which require the permanent UUID returned by reads. Renaming updates the slug without changing the UUID or revision, and old slugs redirect.
 
-- **Reading large documents.** `read_document` caps text output at 16,000 UTF-8 bytes so agents do not truncate it (`structuredContent` holds the full document). Larger documents return a heading outline, the first slice, and a `next:` call with 1-based `offset`, optional `limit`, and `column` for long lines.
+- **Reading large documents.** `read_document` caps text output at 16,000 UTF-8 bytes so agents don't truncate it (`structuredContent` holds the full document). Larger documents return a heading outline, the first slice, and a `next:` call with 1-based `offset`, optional `limit`, and `column` for long lines.
 - **Updating safely (`update_document`).** Pass the latest `revision` (conflicts return `revision-conflict` with the current revision) and a fresh `idempotencyKey` (up to 128 characters; retries return the original result, while changing the payload under the same key returns `idempotency-conflict`). Preserve existing Decision, Questionnaire, and Research tags verbatim (`protected-projection` otherwise). Active builds return `document-locked`; archived documents return `document-archived`.
 - **Sessions and deletion.** `Mcp-Session-Id` persists across server restarts and expires after 30 days idle (`session-required` afterward). `list_documents` hides archived documents unless `includeArchived: true`. Permanent deletion is browser-only so a human always confirms it.
 - **Generated descriptions.** `list_documents` and `read_document` include an optional model-generated one-line `description` refreshed lazily in the background; treat it as catalogue metadata, not specification text.
@@ -153,9 +153,7 @@ The instruction appears under your GitHub handle and runs under normal Planner o
 
 Under `HARNESS=remote`, an instruction attributed to you can request a pool runner. If no Planner can take it, Chopin returns `planner-not-attached`.
 
-An automatic follow-up (`"as": "system"`) doesn't request a runner. If the remote Planner is asleep, Chopin keeps up to ten follow-ups per document for one hour each. A successful reply confirms acceptance, not delivery. While a follow-up sent without an `idempotencyKey` waits, the same follow-up sent again without one is accepted and starts nothing. A follow-up kept under a key is matched only by that key. After a later work request makes the Planner available, Chopin delivers the follow-ups that were already waiting when you made that request, even if the server restarts before the Planner arrives. A message still waiting in Chat across a restart counts as such a request. The next work request can make any later arrivals eligible. Each follow-up runs as its own turn and never interrupts the work you requested. Before delivery, Chopin checks that the caller is still the document creator or the current Planner holder and still has write access.
-
-Chopin counts a follow-up as delivered once its prompt reaches the Planner, not when its notice appears in Chat. If its turn ends before the prompt goes out, such as when the machine disconnects while the turn starts, the follow-up waits for the next chance, under the same notice; after three such tries, Chopin drops it. If the prompt might have reached the Planner when a restart or a dropped connection cut the turn off, Chopin doesn't send it again. A follow-up whose turn someone stops before its prompt goes out is dropped. Archiving or deleting the document removes its pending follow-ups, and archiving a child document removes those about that child.
+For example, the following arguments hand the Planner an instruction under an idempotency key:
 
 ```json
 {
@@ -165,21 +163,56 @@ Chopin counts a follow-up as delivered once its prompt reaches the Planner, not 
 }
 ```
 
-- **Limits and `checkout`.** Instructions must be non-empty UTF-8 up to 64 KiB. Optional `checkout` applies only under `HARNESS=atomic` (Chopin verifies its Git `origin` matches the repository); other harnesses ignore it.
-- **Idempotency.** `idempotencyKey` (up to 128 chars, kept 7 days per user and document) waits until the instruction enters a turn or Chat's queue. Retrying the exact call returns the original result; changing fields returns `idempotency-conflict`. Refusals that post nothing free the key; an unconfirmed remote delivery returns `planner-unavailable` and locks the key so retries never double-send.
-- **System follow-ups (`"as": "system"`).** Posts a quiet system notice instead of a human Chat message. Requires a free turn (`planner-busy` otherwise), is limited to the document creator or remote Planner owner, and caps at 10 per hour per document.
+The following rules apply to every instruction:
 
-| Refusal code                                                          | Meaning                                                                           |
-| --------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `planner-not-attached`                                                | No Planner is attached to this document.                                          |
-| `planner-owner-unavailable`                                           | No Planner owner and no active browser sign-in for your account.                  |
-| `checkout-unverified`                                                 | Under `HARNESS=atomic`, `checkout` is missing or its Git `origin` does not match. |
-| `planner-unavailable`                                                 | Planner disabled, room closing, or unconfirmed keyed delivery.                    |
-| `planner-busy`                                                        | `as: "system"` needs a free turn while one is running.                            |
-| `queue-full`                                                          | 50 messages already wait in line for this document's Planner.                     |
-| `system-turn-forbidden` / `system-turn-limited`                       | Caller cannot send `as: "system"` or hit the 10/hour cap.                         |
-| `idempotency-conflict`                                                | `idempotencyKey` was already used with a different request.                       |
-| `document-archived` / `document-unavailable` / `repository-forbidden` | Archived, missing, or caller lacks write access.                                  |
+- **Limits and `checkout`.** Instructions must be non-empty UTF-8 up to 64 KiB. Optional `checkout` applies only under `HARNESS=atomic` (Chopin verifies its Git `origin` matches the repository); other harnesses ignore it.
+- **Idempotency.** `idempotencyKey` (up to 128 characters, kept 7 days per user and document) waits until the instruction enters a turn or Chat's queue. Retrying the exact call returns the original result; changing fields returns `idempotency-conflict`. Refusals that post nothing free the key; an unconfirmed remote delivery returns `planner-unavailable` and locks the key so retries never double-send.
+
+### Send an automatic follow-up
+
+An automatic follow-up is an instruction nobody typed, such as one your client sends when its own work ends. Chat shows a short system notice that names you instead of your message, and the instruction goes to the Planner alone. Only the document's creator, or the account whose client holds its Planner, can send one, and each document takes at most 10 an hour.
+
+To send an automatic follow-up, add `"as": "system"` to the arguments:
+
+```json
+{
+	"id": "/documents/octo-org/score/release-readiness",
+	"instruction": "Run the planning workflow and open blocking questions in Decisions.",
+	"idempotencyKey": "release-readiness-handoff-1",
+	"as": "system"
+}
+```
+
+A successful reply confirms that Chopin accepted the follow-up, not that it ran. What happens next depends on the Planner:
+
+- **The Planner is attached and idle.** The follow-up runs at once as its own turn. While another turn runs, the call returns `planner-busy`.
+- **The remote Planner is asleep.** Chopin keeps the follow-up, without requesting a runner, for up to an hour; up to 10 follow-ups can wait for each document. After the next work request on the document, such as someone's Chat message or Build press, makes the Planner available, Chopin delivers the follow-ups that were already waiting when that request came, each as its own turn after the work that request asked for. A server restart before the Planner arrives changes nothing, and a Chat message still waiting across a restart counts as a work request. A follow-up that arrives after the request waits for the next one.
+- **The same follow-up again.** A follow-up sent again without an `idempotencyKey` while the same one, also sent without a key, still waits is accepted and starts nothing. A follow-up kept under a key matches only that key.
+
+Chopin counts a follow-up as delivered when its prompt reaches the Planner, not when its notice appears in Chat:
+
+- If its turn ends before the prompt goes out, for example because the machine disconnects while the turn starts, the follow-up waits for the next chance under the same notice. After three such tries, Chopin drops it.
+- If a restart or a dropped connection cuts the turn off after the prompt might have reached the Planner, Chopin doesn't send it again.
+- If someone stops its turn before the prompt goes out, Chopin drops it.
+- Before delivery, Chopin checks again that you're still the document's creator or the Planner's holder and still have write access.
+- Archiving or deleting the document removes its waiting follow-ups, and archiving a child document removes those about that child.
+
+### Refusal codes
+
+Instead of a result, `invoke_planner` can return one of the following refusal codes:
+
+| Refusal code                                                          | Meaning                                                                                                                                                                             |
+| --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `planner-not-attached`                                                | No Planner is attached to this document.                                                                                                                                            |
+| `planner-owner-unavailable`                                           | No Planner owner and no active browser sign-in for your account.                                                                                                                    |
+| `checkout-unverified`                                                 | Under `HARNESS=atomic`, `checkout` is missing or its Git `origin` doesn't match.                                                                                                    |
+| `planner-unavailable`                                                 | Planner disabled, room closing, or unconfirmed keyed delivery.                                                                                                                      |
+| `planner-busy`                                                        | An automatic follow-up needs a free turn, and a turn is running.                                                                                                                    |
+| `queue-full`                                                          | 50 messages already wait in line for this document's Planner.                                                                                                                       |
+| `system-turn-forbidden`                                               | You aren't the document's creator or the account that holds its Planner, so you can't send an automatic follow-up. Send it without `"as": "system"` to post it as your own message. |
+| `system-turn-limited`                                                 | The document has taken 10 automatic follow-ups in the last hour, or 10 already wait for its sleeping Planner. The `message` says when to try again.                                 |
+| `idempotency-conflict`                                                | `idempotencyKey` was already used with a different request.                                                                                                                         |
+| `document-archived` / `document-unavailable` / `repository-forbidden` | Archived, missing, or caller lacks write access.                                                                                                                                    |
 
 (`create_document` also returns `title-taken` if another document in the repository uses that title case-insensitively.)
 
@@ -202,14 +235,14 @@ Each returned decision includes `id`, `status`, `origin`, `revision`, `paused`, 
 ```json
 {
 	"id": "/documents/octo-org/score/release-readiness",
-	"decisionId": "01J...card-or-question-id...",
+	"decisionId": "DECISION_ID",
 	"revision": 0,
 	"idempotencyKey": "settle-db-choice-1",
-	"optionIds": ["01J...option-id..."]
+	"optionIds": ["OPTION_ID"]
 }
 ```
 
-Pass `optionIds` or `text` for single-question cards, or `answers: { "<questionId>": { "optionIds": [...], "text": "..." } }` for multi-question cards. Repeating `(idempotencyKey, payload)` returns `replayed: true` with no duplicate Planner turn.
+Replace `DECISION_ID` with the decision's `id` from `read_document`, and `OPTION_ID` with the `id` of one of its options. Pass `optionIds` or `text` for single-question cards, or `answers: { "QUESTION_ID": { "optionIds": [...], "text": "..." } }` for multi-question cards, where `QUESTION_ID` is a question's `id`. Repeating `(idempotencyKey, payload)` returns `replayed: true` with no duplicate Planner turn.
 
 Refusal codes: `idempotency-conflict`, `unknown-decision`, `implementation-active`, `paused`, `already-settled`, `state-diverged`, `stale` (includes `currentRevision`), `draft-in-progress` (protects unsaved human edits), `invalid-answer`, `document-archived`, `repository-forbidden`, `document-unavailable`.
 
@@ -251,7 +284,7 @@ Marks a document's plan `draft` or `ready` to build (see [Draft or ready to buil
 }
 ```
 
-- `reason` (1–500 chars) explains the state.
+- `reason` (1–500 characters) explains the state.
 - `revision` is required for `ready` (must match current revision).
 - `basedOn` (`planState.seq`, or `0` if unmarked) and `idempotencyKey` (last 256 kept) are required when calling `ready` from a launch token.
 
@@ -263,7 +296,7 @@ Refusal codes: `conflict`, `member-draft` (a human's draft hold cannot be lifted
 
 Sets up to 16 capability labels a pool runner must provide (such as `tool:verus`), replacing previous needs (`[]` clears them). Pool launches add the server's default OS label unless `needs` names one.
 
-A document's OS is fixed once its Planner starts (its first message or turn) or, for a document an agent creates, from creation. After that, a list with no `os:` label keeps the document's OS, a list naming the same OS changes nothing of it, and a list naming another OS returns `os-fixed` with a message such as `This Planner runs on Linux. To use Windows, start a new Planner.`
+A document's OS is fixed when its Planner starts (its first message or turn) or, for a document an agent creates, from creation. After that, a list with no `os:` label keeps the document's OS, a list naming the same OS changes nothing of it, and a list naming another OS returns `os-fixed` with a message such as `This Planner runs on Linux. To use Windows, start a new Planner.`
 
 For example, to require `tool:verus` and keep the document's OS, send:
 
@@ -276,6 +309,8 @@ Refusal codes: `invalid-needs`, `os-fixed`, `document-archived`, `repository-for
 ### `record_plan_source`
 
 Records a pushed GitHub branch and 40-character commit SHA holding specification or proof files for a document revision (`revision` at most the current revision). Builds at or after that revision start from that commit. Push the commit first: Chopin verifies it exists on GitHub and keeps the newest 20 recorded revisions.
+
+For example, to record a pushed commit for revision 12, send:
 
 ```json
 {
@@ -309,7 +344,9 @@ Scoped launch tokens on pool runners: a **Planner** launch token reaches its own
 
 ## Upload an image
 
-`upload_image` stores PNG, JPEG, WebP, or GIF images (never SVG) up to 16 MiB, verifying file bytes against `mimeType` and resizing images over 1 MiB (JPEG stays JPEG; others convert to WebP). Uploading the same bytes to the same document reuses the path (`/images/<sha256>.<ext>`).
+`upload_image` stores PNG, JPEG, WebP, or GIF images (never SVG) up to 16 MiB, verifying file bytes against `mimeType` and resizing images over 1 MiB (JPEG stays JPEG; others convert to WebP). Uploading the same bytes to the same document reuses the path (`/images/HASH.EXTENSION`, where `HASH` is the bytes' SHA-256).
+
+For example, to upload a one-pixel PNG, send:
 
 ```json
 {
@@ -319,7 +356,7 @@ Scoped launch tokens on pool runners: a **Planner** launch token reaches its own
 }
 ```
 
-Viewing uploaded images requires a browser session with read access to that document (`404` otherwise), so copied Markdown will not render hosted images outside Chopin.
+Viewing uploaded images requires a browser session with read access to that document (`404` otherwise), so copied Markdown doesn't render hosted images outside Chopin.
 
 ## Troubleshooting
 

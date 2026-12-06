@@ -147,7 +147,13 @@ import { JobRunner } from "./jobs/runner";
 import { researchAnswerDefinition, researchEvidenceDefinition } from "./jobs/research-workspace";
 import { JobService } from "./jobs/service";
 import { DocumentSummaryCoordinator } from "./jobs/summary-coordinator";
-import { invokeRouted, mayInvokeSystem, SystemTurns } from "./mcp/invoke";
+import {
+	invokeRouted,
+	mayInvokeSystem,
+	SYSTEM_TURN_FORBIDDEN,
+	SYSTEM_TURNS_LIMITED,
+	SystemTurns,
+} from "./mcp/invoke";
 import { answerDecisionFingerprint, IdempotentDecisionAnswers } from "./mcp/decisions";
 import { createNewDocument } from "./agent/new-documents";
 import { senderWrites } from "./chat/sender-access";
@@ -3508,6 +3514,8 @@ function plannerDocuments(): NewDocumentDeps {
 		refusal: async (code, channel, url) => {
 			if (code === "planner-busy") return CANNOT_STEER;
 			if (code === "queue-full") return Chat.QUEUE_FULL;
+			if (code === "system-turn-forbidden") return SYSTEM_TURN_FORBIDDEN;
+			if (code === "system-turn-limited") return SYSTEM_TURNS_LIMITED;
 			if (code !== "planner-not-attached") return undefined;
 			return (await plannerNotAttached(
 				channel.id,
