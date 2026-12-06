@@ -843,6 +843,8 @@ export async function requestSnapshotGrant(
 			? "base-unavailable" as const
 			: code === "snapshot-store-unavailable"
 			? "store-unavailable" as const
+			: code === "snapshot-keys-unavailable"
+			? "keys-unavailable" as const
 			: undefined;
 		if (reason) {
 			let retryAfter = response.headers.get("retry-after");
@@ -851,6 +853,13 @@ export async function requestSnapshotGrant(
 				: undefined;
 			return { kind: "pending", reason, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
 		}
+	}
+	if (response.status === 409 && code === "snapshot-keys-unfit") {
+		throw new ConnectorError(
+			"snapshot-keys-unfit",
+			"Chopin hands this machine no encryption key: it keeps keys in memory alone only with swap off, its private key folder in memory, and a snapshot engine that reads key files.",
+			response.status,
+		);
 	}
 	throw new ConnectorError(
 		"snapshot-grant-refused",

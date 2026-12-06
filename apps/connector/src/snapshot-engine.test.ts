@@ -1,8 +1,15 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { hostSnapshotPaths, type PathFacts, runHostSnapshots } from "./snapshot-engine";
+import {
+	engineReadsKeyFiles,
+	hostSnapshotPaths,
+	keysInMemory,
+	type PathFacts,
+	runHostSnapshots,
+	snapshotKeyFolder,
+} from "./snapshot-engine";
 
 test.skipIf(process.platform !== "linux")(
 	"the host snapshot process uses only explicit snapshot settings",
@@ -83,6 +90,7 @@ function machine(
 		realpath: path => links[path] ?? path,
 		// ext4 unless said.
 		statfs: path => ({ type: filesystems[path] ?? 0xef53 }),
+		swaps: () => "Filename\tType\tSize\tUsed\tPriority\n",
 	};
 }
 
@@ -135,6 +143,119 @@ test.skipIf(process.platform !== "linux")(
 			expect(() => hostSnapshotPaths(POOL_ENV, HELPER, facts), layout).toThrow(
 				"The pool snapshot tools aren't set up",
 			);
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"the keys folder is a private one in memory in the runtime folder, emptied of what a stopped connector left, and none on a disk",
+	async () => {
+		let runtime = await mkdtemp("/dev/shm/runtime-");
+		let disk = await mkdtemp(join(import.meta.dir, ".runtime-on-disk-"));
+		try {
+			let env = { XDG_RUNTIME_DIR: runtime };
+			let folder = snapshotKeyFolder(env, "/home/pool/.chopin")!;
+			expect(folder).toMatch(new RegExp(`^${runtime}/chopin-snapshot-keys-[0-9a-f]{12}$`));
+			expect((await stat(folder)).mode & 0o777).toBe(0o700);
+			// Another connector of the same user, with its own state folder, has a folder of its own.
+			let other = snapshotKeyFolder(env, "/home/pool/.chopin-second")!;
+			expect(other).not.toBe(folder);
+			await mkdir(join(other, "key-in-flight"), { mode: 0o700 });
+			// What a connector stopped part way through a command left: gone at its next start, and only
+			// its own.
+			await mkdir(join(folder, "key-stale"), { mode: 0o700 });
+			await writeFile(join(folder, "key-stale", "disk.key"), "key", { mode: 0o600 });
+			expect(snapshotKeyFolder(env, "/home/pool/.chopin")).toBe(folder);
+			expect(await readdir(folder)).toEqual([]);
+			expect(await readdir(other)).toEqual(["key-in-flight"]);
+			// Another user's mode on it: no folder, never a key there.
+			await chmod(folder, 0o755);
+			expect(snapshotKeyFolder(env, "/home/pool/.chopin")).toBeUndefined();
+			expect(snapshotKeyFolder({ XDG_RUNTIME_DIR: disk }, "/home/pool/.chopin")).toBeUndefined();
+			expect(snapshotKeyFolder({}, "/home/pool/.chopin")).toBeUndefined();
+			expect(snapshotKeyFolder({ XDG_RUNTIME_DIR: "run/user/1000" }, "/home/pool/.chopin"))
+				.toBeUndefined();
+		} finally {
+			await rm(runtime, { recursive: true, force: true });
+			await rm(disk, { recursive: true, force: true });
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"an engine's answer on key files is kept only once its help ran to its end",
+	async () => {
+		let root = await mkdtemp(join(tmpdir(), "key-files-"));
+		try {
+			let engine = join(root, "engine");
+			await writeFile(
+				engine,
+				"#!/bin/sh\nprintf '  [--encryption-key-file <path>] [--base-encryption-key-file <path>]\\n'\n",
+				{ mode: 0o600 },
+			);
+			// It couldn't start: every caller asking meanwhile is told no alike, and it's asked again next
+			// time, never kept as "can't".
+			expect(await Promise.all([engineReadsKeyFiles(engine), engineReadsKeyFiles(engine)]))
+				.toEqual([false, false]);
+			await chmod(engine, 0o700);
+			expect(await engineReadsKeyFiles(engine)).toBe(true);
+			// Once its help ran to its end, the answer stands.
+			await writeFile(engine, "#!/bin/sh\nprintf '  [--json]\\n'\n", { mode: 0o700 });
+			expect(await engineReadsKeyFiles(engine)).toBe(true);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"each request says the machine keeps keys in memory alone only while swap is off, the key folder is private in memory, and the engine reads key files",
+	async () => {
+		let root = await mkdtemp(join(tmpdir(), "keys-in-memory-"));
+		try {
+			let engine = join(root, "engine");
+			await writeFile(
+				engine,
+				"#!/bin/sh\nprintf '  [--encryption-key-file <path>] [--base-encryption-key-file <path>]\\n'\n",
+				{ mode: 0o700 },
+			);
+			let keys = "/run/user/1000/chopin-snapshot-keys";
+			let swaps = "Filename\tType\tSize\tUsed\tPriority\n";
+			let folders = (runtime: { uid: number; mode: number } = { uid: 1000, mode: 0o700 }) =>
+				machine(
+					{
+						"/run/user": { kind: "folder", uid: 0, mode: 0o755 },
+						"/run/user/1000": { kind: "folder", ...runtime },
+						[keys]: { kind: "folder", uid: 1000, mode: 0o700 },
+					},
+					{},
+					{ [keys]: 0x01021994 },
+				);
+			let facts = { ...folders(), swaps: () => swaps };
+			let paths = { engine, keys } as Parameters<typeof keysInMemory>[0];
+			// Its engine not asked yet: not yet, and it is asked meanwhile.
+			expect(keysInMemory(paths, facts)).toBe(false);
+			await engineReadsKeyFiles(engine);
+			expect(keysInMemory(paths, facts)).toBe(true);
+			// Swap turned on between two requests: the next says nothing of keys.
+			swaps += "/swapfile\tfile\t4194300\t0\t-2\n";
+			expect(keysInMemory(paths, facts)).toBe(false);
+			swaps = "Filename\tType\tSize\tUsed\tPriority\n";
+			expect(keysInMemory(paths, facts)).toBe(true);
+			// A private folder under one another user could replace it in says nothing either; under a
+			// sticky one, it can't be replaced, so it does.
+			expect(keysInMemory(paths, { ...folders({ uid: 1000, mode: 0o777 }), swaps: () => swaps }))
+				.toBe(false);
+			expect(keysInMemory(paths, { ...folders({ uid: 1001, mode: 0o700 }), swaps: () => swaps }))
+				.toBe(false);
+			expect(keysInMemory(paths, { ...folders({ uid: 0, mode: 0o1777 }), swaps: () => swaps }))
+				.toBe(true);
+			// A key folder on a disk, or none, says nothing either.
+			expect(keysInMemory(paths, { ...facts, statfs: () => ({ type: 0xef53 }) })).toBe(false);
+			expect(keysInMemory({ ...paths!, keys: undefined }, facts)).toBe(false);
+			expect(keysInMemory(undefined, facts)).toBe(false);
+		} finally {
+			await rm(root, { recursive: true, force: true });
 		}
 	},
 );

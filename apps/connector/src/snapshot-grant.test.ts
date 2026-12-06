@@ -120,6 +120,12 @@ test("each answer Chopin gives a grant request means one thing to the connector"
 				reason: "store-unavailable",
 				retryAfterMs: 0,
 			}],
+			// Chopin couldn't open the document's key now: it asks again after the wait, never starts fresh.
+			[503, { error: "snapshot-keys-unavailable" }, { "Retry-After": "30" }, {
+				kind: "pending",
+				reason: "keys-unavailable",
+				retryAfterMs: 30_000,
+			}],
 			// A wait it can't read is no wait at all: it asks again on its own schedule.
 			[503, { error: "snapshot-store-unavailable" }, { "Retry-After": "soon" }, {
 				kind: "pending",
@@ -132,6 +138,8 @@ test("each answer Chopin gives a grant request means one thing to the connector"
 			// Anything else is a refusal, never a fresh start.
 			[404, { error: "run-unknown" }, {}, refused(404)],
 			[409, { error: "snapshot-alias-unavailable" }, {}, refused(409)],
+			// This machine said it can't keep keys in memory alone now: refused, saying so.
+			[409, { error: "snapshot-keys-unfit" }, {}, { refused: "snapshot-keys-unfit", status: 409 }],
 			[409, { error: "not-found" }, {}, refused(409)],
 			[503, { error: "snapshot-launch-legacy" }, {}, refused(503)],
 			[503, {}, {}, refused(503)],
@@ -211,6 +219,44 @@ test("a grant restores a saved point only after a newer head it names, and an od
 				? "invalid"
 				: answer.grant.rollback;
 			expect([rollback, outcome]).toEqual([rollback, read]);
+		} finally {
+			await server.stop(true);
+		}
+	}
+});
+
+test("a grant carries the document's key and its repository's base key only as 32 bytes with a version each, and a key it can't read is no grant", async () => {
+	let key = Buffer.alloc(32, 7).toString("base64url");
+	let other = Buffer.alloc(32, 9).toString("base64url");
+	let base = { version: 1, key: other };
+	for (
+		let [encryption, read] of [
+			[undefined, undefined],
+			[{ disk: { version: 2, key }, base }, {
+				disk: { version: 2, key: new Uint8Array(32).fill(7) },
+				base: { version: 1, key: new Uint8Array(32).fill(9) },
+			}],
+			// Sealed bases can't be read without their own key: no grant, never one with the disk key alone.
+			[{ disk: { version: 1, key } }, "invalid"],
+			[{ disk: { version: 1, key: Buffer.alloc(31, 7).toString("base64url") }, base }, "invalid"],
+			[{ disk: { version: 0, key }, base }, "invalid"],
+			[{ disk: { version: 1, key, extra: true }, base }, "invalid"],
+			[{ disk: { version: 1, key: `${key}=` }, base }, "invalid"],
+			[{ disk: { version: 1, key }, base: { version: 1, key: `${other}=` } }, "invalid"],
+			[{ disk: { version: 1, key }, base, memory: base }, "invalid"],
+			[{}, "invalid"],
+			["key", "invalid"],
+		] as const
+	) {
+		let server = origin(() =>
+			Response.json({ ...grant(), ...(encryption === undefined ? {} : { encryption }) })
+		);
+		try {
+			let answer = await ask(server.url).catch(() => "invalid" as const);
+			let outcome = answer === "invalid" || answer.kind !== "image"
+				? "invalid"
+				: answer.grant.encryption;
+			expect([encryption, outcome]).toEqual([encryption, read]);
 		} finally {
 			await server.stop(true);
 		}

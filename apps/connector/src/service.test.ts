@@ -34,6 +34,8 @@ test("the systemd unit runs connect --service with every word quoted and no secr
 		"KillMode=mixed",
 		"Delegate=yes",
 		"TimeoutStopSec=90",
+		// No core dump of the connector, its snapshot engine or anything it starts: one could hold a key.
+		"LimitCORE=0",
 		'StandardOutput=append:/home/ada/My "state"/it\'s 100%%/chopin.log',
 		'StandardError=append:/home/ada/My "state"/it\'s 100%%/chopin.log',
 		"",

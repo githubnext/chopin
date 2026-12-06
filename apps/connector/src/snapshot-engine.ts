@@ -1,4 +1,14 @@
-import { constants, lstatSync, realpathSync, statfsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+	constants,
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statfsSync,
+} from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { background, later } from "./background";
 import { readSnapshotJson, snapshotObject } from "./snapshot-json";
@@ -14,6 +24,11 @@ export type HostSnapshotPaths = {
 	staging: string;
 	slotsDirectory: string;
 	exportsDirectory: string;
+	/**
+	 * The private folder in memory the connector hands the engine Chopin's keys in
+	 * (`snapshotKeyFolder`), if this machine has one: sealed saved files are refused without it.
+	 */
+	keys?: string;
 };
 
 /** What the connector reads of this machine's files to decide who could have placed them. */
@@ -28,14 +43,17 @@ export type PathFacts = {
 	realpath(path: string): string;
 	/** The type of the filesystem `path` is on (`statfs`'s magic number). */
 	statfs(path: string): { type: number };
+	/** The machine's swap areas, as `/proc/swaps` lists them under its heading. */
+	swaps(): string;
 	/** The connector's own user. */
 	uid: number;
 };
 
-const HOST_FACTS: PathFacts = {
+export const HOST_FACTS: PathFacts = {
 	lstat: path => lstatSync(path),
 	realpath: path => realpathSync(path),
 	statfs: path => statfsSync(path),
+	swaps: () => readFileSync("/proc/swaps", "utf8"),
 	get uid() {
 		return process.getuid!();
 	},
@@ -50,6 +68,95 @@ const POSIX_FILESYSTEMS = new Set([0xef53, 0x58465342, 0x9123683e, 0x01021994]);
 
 function posixFilesystem(path: string, facts: PathFacts) {
 	return POSIX_FILESYSTEMS.has(facts.statfs(path).type);
+}
+
+/** tmpfs and ramfs, whose files live in memory and never reach a disk. */
+const MEMORY_FILESYSTEMS = new Set([0x01021994, 0x858458f6]);
+
+/**
+ * Whether `folder` is a private folder in memory: a real folder, not reached through a link, that only
+ * the connector's own user may enter (its own, 0700), on tmpfs or ramfs, so a key written there never
+ * reaches a disk; and every folder above it is root's or the connector's own, writable by no one else
+ * unless sticky, so nobody else can put another folder in its place between the check and a key's
+ * use.
+ */
+export function privateMemoryFolder(folder: string | undefined, facts = HOST_FACTS) {
+	if (!folder || !isAbsolute(folder)) return false;
+	try {
+		let entry = facts.lstat(folder);
+		if (
+			!entry.isDirectory() || facts.realpath(folder) !== resolve(folder)
+			|| entry.uid !== facts.uid || (entry.mode & 0o777) !== 0o700
+			|| !MEMORY_FILESYSTEMS.has(facts.statfs(folder).type >>> 0)
+		) return false;
+		for (let above = dirname(resolve(folder));; above = dirname(above)) {
+			let parent = facts.lstat(above);
+			if (
+				!parent.isDirectory() || (parent.uid !== 0 && parent.uid !== facts.uid)
+				|| ((parent.mode & 0o022) !== 0 && (parent.mode & 0o1000) === 0)
+			) return false;
+			if (dirname(above) === above) return true;
+		}
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Whether this machine has no swap on, as `/proc/swaps` lists none under its heading: then nothing in
+ * memory, a key file on tmpfs or a key in a process, is ever written to a disk. Not where it can't
+ * be read.
+ */
+export function swapOff(facts = HOST_FACTS) {
+	try {
+		return facts.swaps().split("\n").slice(1).every(line => !line.trim());
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Whether this machine passes the preflight for Chopin's keys now, as each request says it
+ * (`CONNECTOR_SNAPSHOT_KEYS_HEADER`): read anew each time from swap and the key folder, and from the
+ * engine's own help, once that ran to its end (`engineReadsKeyFiles`, asked in the background where
+ * it wasn't yet). A preflight at that moment, not a promise for later: the pool image keeps swap off
+ * and core dumps off for the connector's service (`LimitCORE=0`), and each command checks again.
+ */
+export function keysInMemory(paths: HostSnapshotPaths | undefined, facts = HOST_FACTS) {
+	if (!paths?.keys) return false;
+	if (!keyFileAnswers.has(paths.engine)) {
+		background(
+			"ask the snapshot engine whether it reads key files",
+			engineReadsKeyFiles(paths.engine),
+		);
+	}
+	return keyFileAnswers.get(paths.engine) === true && swapOff(facts)
+		&& privateMemoryFolder(paths.keys, facts);
+}
+
+/**
+ * The folder the connector whose state is in `stateFolder` hands the snapshot engine Chopin's keys in:
+ * `chopin-snapshot-keys-ID` in its user's runtime folder (`XDG_RUNTIME_DIR`, in memory for a user's
+ * systemd service, as a pool machine's connector runs), ID from `stateFolder`, so each connector of a
+ * user has its own. Made 0700 where it isn't there, and emptied of the key folders this connector,
+ * stopped part way, left behind. None where it isn't a private folder in memory, and then sealed saved
+ * files are refused, never keyed on a disk.
+ */
+export function snapshotKeyFolder(env: NodeJS.ProcessEnv, stateFolder: string): string | undefined {
+	let runtime = env.XDG_RUNTIME_DIR;
+	if (!runtime || !isAbsolute(runtime)) return undefined;
+	let id = createHash("sha256").update(resolve(stateFolder)).digest("hex").slice(0, 12);
+	let folder = join(runtime, `chopin-snapshot-keys-${id}`);
+	try {
+		mkdirSync(folder, { mode: 0o700 });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") return undefined;
+	}
+	if (!privateMemoryFolder(folder)) return undefined;
+	for (let name of readdirSync(folder)) {
+		if (name.startsWith("key-")) rmSync(join(folder, name), { recursive: true, force: true });
+	}
+	return folder;
 }
 
 /** Only root can change `path` and every folder above it, each on a POSIX filesystem. */
@@ -177,6 +284,59 @@ async function engineEvents(
 		reader.releaseLock();
 	}
 	return undefined;
+}
+
+/** What each engine said of key files, by its path: kept once its help ran to its end. */
+const keyFileEngines = new Map<string, Promise<boolean>>();
+/** The answer each engine's help gave, by its path, once it ran to its end. */
+const keyFileAnswers = new Map<string, boolean>();
+
+/** Whether `help` lists `flag` as a flag of its own. */
+function lists(help: string, flag: string) {
+	return new RegExp(`(?<![\\w-])${flag}(?![\\w-])`).test(help);
+}
+
+/**
+ * Whether the snapshot engine at `engine` reads both of Chopin's keys from files of their own, the
+ * document's (`--encryption-key-file`) and its base's (`--base-encryption-key-file`), as its own help
+ * for `host save` lists them: with no store, no key and nothing of this machine's in its environment.
+ * An answer is kept once the help ran to its end; a help that couldn't start or didn't end in time
+ * is asked again next time.
+ */
+export function engineReadsKeyFiles(engine: string): Promise<boolean> {
+	let known = keyFileEngines.get(engine);
+	if (known) return known;
+	let asking: Promise<boolean> = (async () => {
+		if (!isAbsolute(engine)) return false;
+		let child = Bun.spawn([engine, "snapshots", "host", "save", "--help"], {
+			env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "ignore",
+		});
+		let stopped = false;
+		let timer = later("stop a snapshot engine's help that didn't end", EXIT_GRACE_MS, () => {
+			stopped = true;
+			child.kill("SIGKILL");
+		});
+		try {
+			let help = await new Response(child.stdout).text();
+			let code = await child.exited;
+			if (stopped) throw new Error("The snapshot engine's help didn't end in time.");
+			let reads = code === 0 && lists(help, "--encryption-key-file")
+				&& lists(help, "--base-encryption-key-file");
+			keyFileAnswers.set(engine, reads);
+			return reads;
+		} finally {
+			clearTimeout(timer);
+		}
+	})().catch(() => {
+		// Every caller asking meanwhile is told no alike, and the next is asked again.
+		if (keyFileEngines.get(engine) === asking) keyFileEngines.delete(engine);
+		return false;
+	});
+	keyFileEngines.set(engine, asking);
+	return asking;
 }
 
 export async function runHostSnapshots(options: {
