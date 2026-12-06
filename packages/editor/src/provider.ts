@@ -264,6 +264,11 @@ export class PlanProvider implements Provider {
 	 * settled by its own.
 	 */
 	#merge(ids: string[]): string[] {
+		return this.#group(ids).map(group => this.#combine(group));
+	}
+
+	/** Split `ids` into runs that stay under `MERGE_BYTES` together, changing nothing yet. */
+	#group(ids: string[]): string[][] {
 		let groups: string[][] = [];
 		let size = 0;
 		for (let id of ids) {
@@ -278,27 +283,29 @@ export class PlanProvider implements Provider {
 				size += bytes;
 			}
 		}
+		return groups;
+	}
 
-		return groups.map(group => {
-			if (group.length === 1) return group[0]!;
-			let merged = Y.mergeUpdates(group.map(id => this.#outbox.get(id)!));
-			let id = `merged-${this.#counter++}`;
-			let unsent = false;
-			let sends = 0;
-			for (let part of group) {
-				this.#outboxBytes -= this.#outbox.get(part)!.byteLength;
-				this.#outbox.delete(part);
-				if (this.#unsent.delete(part)) unsent = true;
-				this.#overdue.delete(part);
-				sends = Math.max(sends, this.#sends.get(part) ?? 0);
-				this.#sends.delete(part);
-			}
-			this.#outbox.set(id, merged);
-			this.#outboxBytes += merged.byteLength;
-			if (unsent) this.#unsent.add(id);
-			if (sends > 0) this.#sends.set(id, sends);
-			return id;
-		});
+	/** Replace the outbox entries `group` with one merged entry, and return the id that holds it. */
+	#combine(group: string[]): string {
+		if (group.length === 1) return group[0]!;
+		let merged = Y.mergeUpdates(group.map(id => this.#outbox.get(id)!));
+		let id = `merged-${this.#counter++}`;
+		let unsent = false;
+		let sends = 0;
+		for (let part of group) {
+			this.#outboxBytes -= this.#outbox.get(part)!.byteLength;
+			this.#outbox.delete(part);
+			if (this.#unsent.delete(part)) unsent = true;
+			this.#overdue.delete(part);
+			sends = Math.max(sends, this.#sends.get(part) ?? 0);
+			this.#sends.delete(part);
+		}
+		this.#outbox.set(id, merged);
+		this.#outboxBytes += merged.byteLength;
+		if (unsent) this.#unsent.add(id);
+		if (sends > 0) this.#sends.set(id, sends);
+		return id;
 	}
 
 	// -- provider surface ----------------------------------------------------
@@ -751,10 +758,12 @@ export class PlanProvider implements Provider {
 			&& (this.#sends.get(id) ?? 0) < MAX_SENDS
 		);
 		let sent = false;
-		for (let id of this.#merge(overdue)) {
-			// Not while the intake may be full of what it copies: the next interval asks again.
-			if (!this.#room(this.#outbox.get(id)!.byteLength)) continue;
-			this.#send(id);
+		for (let group of this.#group(overdue)) {
+			// Not while the intake may be full of what it copies: the next interval asks again. Checked
+			// before merging, so what isn't sent keeps its ids and is settled by their acknowledgements.
+			let bytes = group.reduce((sum, id) => sum + this.#outbox.get(id)!.byteLength, 0);
+			if (!this.#room(bytes)) continue;
+			this.#send(this.#combine(group));
 			sent = true;
 		}
 		if (sent) {
