@@ -238,7 +238,7 @@ The live metadata is in [References](#references). GitHub's authorization server
 - Chopin learning of a refusal;
 - its lifetimes running out;
 - the deployment moving to another origin, at the grant's next refresh, since its resource is the old `/mcp`;
-- the sign-out of the browser session that approved it (decision [D8](#decisions)), or any other end of that session but its expiry: Chopin no longer admitting the person through it, or GitHub refusing its token while it still takes another of theirs. That session's own 30-day expiry does not end the grant: an expiry is not the person's act, and the grant's own lifetimes bound it.
+- the sign-out of the browser session that approved it (decision [D8](#decisions)), or any other end of that session but its expiry: Chopin no longer admitting the person through it, or GitHub refusing its token but still accepting another of the person's sign-ins. That session's own 30-day expiry does not end the grant: an expiry is not the person's act, and the grant's own lifetimes bound it.
 
 **Storage.**
 
