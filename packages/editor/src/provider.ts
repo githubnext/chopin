@@ -191,15 +191,20 @@ export class PlanProvider implements Provider {
 	 * intake lets a socket's frames in in the order they came, so an acknowledgement says that update
 	 * was let in, and so was every one sent before it.
 	 */
-	#waiting: Array<{ id: string; bytes: number }> = [];
+	#waiting: Array<{ id: string; bytes: number; rid: string }> = [];
 	/**
 	 * The connection (`Transport.generation`) the outbox was last sent again on (`#replay`). On a newer
 	 * one nothing goes until its open sends the outbox again, first, so the server never gets an edit
 	 * before the ones it builds on.
 	 */
 	#replayedOn: number | undefined;
-	/** The server refused an update outright (`#park`): nothing more goes until the next open. */
+	/**
+	 * The server refused an update outright (`#park`): nothing more goes until the next open, or until
+	 * `#unpark` tries again on this connection, after `#parkDelay`.
+	 */
 	#parked = false;
+	#unparking: ReturnType<typeof setTimeout> | undefined;
+	#parkDelay = RESEND_MS;
 
 	#epoch: string | undefined;
 	/** The copy kept from an earlier visit, taken but not yet applied. */
@@ -366,8 +371,10 @@ export class PlanProvider implements Provider {
 			this.#wire.on<Plan.Awareness>("plan:awareness", event => this.#presence(event)),
 			this.#wire.on<Plan.Reset>("plan:reset", event => this.#reset(event)),
 			// Refused outright rather than dropped: repeating it changes nothing.
-			this.#wire.on<{ message?: string }>("session:error", event => {
-				if (event.message === "implementation is active") this.#park();
+			// A build refusing one of the updates that may still wait in the intake, not another request.
+			this.#wire.on<{ message?: string; rid?: string }>("session:error", event => {
+				if (event.message !== "implementation is active") return;
+				if (this.#waiting.some(sent => sent.rid === event.rid)) this.#park(true);
 			}),
 			this.#wire.on<Plan.Changes>("plan:changes", event => {
 				if (event.epoch === this.#epoch) this.#options.onChanges?.(event.changes);
@@ -797,8 +804,22 @@ export class PlanProvider implements Provider {
 	 * the queue, and not what is typed meanwhile, which would build on what the server refused. The
 	 * queue keeps its place, and what is typed waits behind it.
 	 */
-	#park(): void {
+	#park(retry: boolean): void {
 		this.#parked = true;
+		if (!retry) return;
+		clearTimeout(this.#unparking);
+		this.#unparking = setTimeout(() => this.#unpark(), this.#parkDelay);
+		this.#parkDelay = Math.min(this.#parkDelay * 2, MAX_RESEND_MS);
+	}
+
+	/**
+	 * Try again after a build's refusal: the build ends on its own, and nothing opens a connection
+	 * that outlived it again. The outbox goes again in order, as after an open; refused again, it
+	 * waits twice as long.
+	 */
+	#unpark(): void {
+		this.#unparking = undefined;
+		if (this.#parked) this.#replay();
 	}
 
 	#stopTimers(): void {
@@ -806,10 +827,13 @@ export class PlanProvider implements Provider {
 		clearTimeout(this.#resending);
 		clearTimeout(this.#caching);
 		clearTimeout(this.#pumping);
+		clearTimeout(this.#unparking);
 		this.#pacing = undefined;
 		this.#resending = undefined;
 		this.#caching = undefined;
 		this.#pumping = undefined;
+		this.#unparking = undefined;
+		this.#parkDelay = RESEND_MS;
 		this.#queue = [];
 		this.#waiting = [];
 		this.#unsent.clear();
@@ -829,10 +853,13 @@ export class PlanProvider implements Provider {
 	#send(id: string): void {
 		let update = this.#outbox.get(id);
 		if (!this.#epoch || !update) return;
+		let sends = (this.#sends.get(id) ?? 0) + 1;
+		// Named, so a refusal of this frame can be told from one of another request.
+		let rid = `${id}.${sends}`;
 		// Before sending, as its acknowledgement may come back before `send` does.
-		this.#waiting.push({ id, bytes: update.byteLength });
-		this.#wire.send("plan:update", { epoch: this.#epoch, id, update: encode(update) });
-		this.#sends.set(id, (this.#sends.get(id) ?? 0) + 1);
+		this.#waiting.push({ id, bytes: update.byteLength, rid });
+		this.#wire.send("plan:update", { epoch: this.#epoch, id, update: encode(update), rid });
+		this.#sends.set(id, sends);
 		this.#armResend();
 	}
 
@@ -845,8 +872,9 @@ export class PlanProvider implements Provider {
 		// Sent before an open queued it again, and acknowledged since.
 		let queued = this.#queue.indexOf(id);
 		if (queued >= 0) this.#queue.splice(queued, 1);
-		// The server is accepting again, so the next resend need not wait long.
+		// The server is accepting again, so the next resend, or try after a refusal, need not wait long.
 		this.#resendDelay = RESEND_MS;
+		this.#parkDelay = RESEND_MS;
 		// And the window has room for more of the backlog.
 		if (!this.#pumping) this.#pump();
 		if (!this.unsaved) {
@@ -931,7 +959,7 @@ export class PlanProvider implements Provider {
 	#reset(event: Plan.Reset): void {
 		// The same epoch is the server refusing an oversized update while
 		// keeping the document. Sending it again would be refused again.
-		if (event.epoch === this.#epoch) return this.#park();
+		if (event.epoch === this.#epoch) return this.#park(false);
 		this.#discard(event.reason);
 	}
 

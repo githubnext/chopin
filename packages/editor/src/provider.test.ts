@@ -431,7 +431,7 @@ describe("opening the plan", () => {
 function server(drop: (index: number) => boolean) {
 	let doc = new Y.Doc();
 	let transport = wire();
-	let received: Array<{ id: string; bytes: number }> = [];
+	let received: Array<{ id: string; bytes: number; rid: string }> = [];
 	let delivered = 0;
 	let send = transport.send;
 	let room = {
@@ -448,7 +448,11 @@ function server(drop: (index: number) => boolean) {
 		if (kind !== "plan:update") return;
 		let binary = atob(payload.update as string);
 		let update = Uint8Array.from(binary, char => char.charCodeAt(0));
-		received.push({ id: payload.id as string, bytes: update.byteLength });
+		received.push({
+			id: payload.id as string,
+			bytes: update.byteLength,
+			rid: payload.rid as string,
+		});
 		if (room.drop(received.length - 1)) return;
 		delivered++;
 		Y.applyUpdate(doc, update);
@@ -611,16 +615,74 @@ describe("delivering local edits", () => {
 		jest.advanceTimersByTime(10 * 60_000);
 		expect(room.received).toHaveLength(1);
 
-		// Refused again while a build runs; what is typed after waits for the next open, which sends it
-		// after what was refused.
-		room.transport.emit("session:error", {
-			kind: "session:error",
-			message: "implementation is active",
-		});
+		// What is typed after it waits for the next open, which sends it after what was refused.
 		typing(doc, 1);
 		jest.advanceTimersByTime(10 * 60_000);
 
 		expect(room.received).toHaveLength(1);
+	});
+
+	it("tries again on the same connection, in order and less often each time, after a build refuses an edit", async () => {
+		jest.useFakeTimers();
+		let building = true;
+		let room = server(() => building);
+		let doc = new Y.Doc();
+		let provider = new PlanProvider({ wire: room.transport, doc });
+		await provider.connect();
+		let text = doc.getText("typed");
+		// The server refuses each update it gets while the build runs.
+		let refuse = () => {
+			for (let frame of room.received.slice(refused)) {
+				room.transport.emit("session:error", {
+					kind: "session:error",
+					message: "implementation is active",
+					rid: frame.rid,
+				});
+			}
+			refused = room.received.length;
+		};
+		let refused = 0;
+
+		text.insert(0, "a");
+		refuse();
+		text.insert(1, "b");
+		jest.advanceTimersByTime(1_900);
+		expect(room.received).toHaveLength(1);
+		jest.advanceTimersByTime(200);
+		expect(room.received).toHaveLength(2);
+		refuse();
+		jest.advanceTimersByTime(3_900);
+		expect(room.received).toHaveLength(2);
+		jest.advanceTimersByTime(200);
+		expect(room.received).toHaveLength(3);
+		refuse();
+
+		// The build ends: the next try is let in and saves both, in the order they were made.
+		building = false;
+		jest.advanceTimersByTime(8_000);
+		expect(provider.unsaved).toBe(false);
+		expect(room.doc.getText("typed").toString()).toBe("ab");
+	});
+
+	it("goes on sending when another request is refused because a build runs", async () => {
+		jest.useFakeTimers();
+		let room = server(() => true);
+		let doc = new Y.Doc();
+		let provider = new PlanProvider({ wire: room.transport, doc });
+		await provider.connect();
+		let text = doc.getText("typed");
+		text.insert(0, "a");
+		jest.advanceTimersByTime(20);
+
+		room.transport.emit("session:error", {
+			kind: "session:error",
+			message: "implementation is active",
+			rid: "a1b2c3d4",
+		});
+		text.insert(1, "b");
+		jest.advanceTimersByTime(20);
+
+		expect(room.received).toHaveLength(2);
 	});
 
 	it("stops resending once the epoch is replaced", async () => {
@@ -774,6 +836,7 @@ describe("delivering local edits", () => {
 		room.transport.emit("session:error", {
 			kind: "session:error",
 			message: "implementation is active",
+			rid: room.received[1]!.rid,
 		});
 		room.transport.emit("plan:ack", { kind: "plan:ack", id: room.received[0]!.id });
 		text.insert(text.length, "!");
@@ -800,6 +863,7 @@ describe("delivering local edits", () => {
 		room.transport.emit("session:error", {
 			kind: "session:error",
 			message: "implementation is active",
+			rid: room.received[1]!.rid,
 		});
 		room.transport.emit("plan:ack", { kind: "plan:ack", id: room.received[0]!.id });
 		text.insert(2, "c");

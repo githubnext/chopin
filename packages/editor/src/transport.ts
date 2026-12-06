@@ -11,6 +11,11 @@ export type Unsubscribe = () => void;
 
 export type Transport = {
 	on<T>(kind: string, handler: (frame: T) => void): Unsubscribe;
+	/**
+	 * Send a frame and expect no answer. A string `rid` in `payload` names the frame, so a refusal of
+	 * it (`session:error`, which carries the frame's `rid`) can be told from one of another request;
+	 * without it the connection names the frame itself.
+	 */
 	send(kind: string, payload?: Record<string, unknown>): void;
 	ask<T>(kind: string, payload?: Record<string, unknown>): Promise<T>;
 	/**
