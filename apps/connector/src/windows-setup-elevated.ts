@@ -365,8 +365,11 @@ function Install {
 	}
 	Did 'network'
 	$script:step = 'projfs'
-	$f = Dism\Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart -WarningAction SilentlyContinue
-	Say 'projfs' @{ restart = [bool]$f.RestartNeeded }
+	# One already on is left as it is, and said to be: only one off is turned on.
+	if ((Dism\Get-WindowsOptionalFeature -Online -FeatureName Client-ProjFS).State -eq 'Enabled') { Say 'projfs-on' } else {
+		$f = Dism\Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart -WarningAction SilentlyContinue
+		Say 'projfs' @{ restart = [bool]$f.RestartNeeded }
+	}
 	Did 'projfs'
 	Block
 }
@@ -374,8 +377,10 @@ function Block {
 	$script:step = 'ntlm'
 	$c = Smb
 	if (-not $c) { Say 'ntlm-unsupported'; Did 'ntlm'; return }
-	SmbShare\Set-SmbClientConfiguration -BlockNTLM $true -Force
-	Say 'ntlm-blocked'
+	if ($c.BlockNTLM) { Say 'ntlm-was-blocked' } else {
+		SmbShare\Set-SmbClientConfiguration -BlockNTLM $true -Force
+		Say 'ntlm-blocked'
+	}
 	Did 'ntlm'
 }
 try {

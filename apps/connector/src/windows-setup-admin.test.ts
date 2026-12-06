@@ -279,11 +279,14 @@ test.skipIf(!run || (installed && !ci))(
 		let expected = [
 			"helper-installed",
 			...hns ? ["network"] : ["hns", "network-restart"],
-			"projfs",
 		];
 		expect(said.slice(0, expected.length)).toEqual(expected);
-		expect(["ntlm-blocked", "ntlm-unsupported"]).toContain(said[expected.length]!);
-		expect(said).toHaveLength(expected.length + 1);
+		// The Projected File System turned on, or said to be on already, as an earlier step may have left it.
+		expect(["projfs", "projfs-on"]).toContain(said[expected.length]!);
+		expect(["ntlm-blocked", "ntlm-was-blocked", "ntlm-unsupported"]).toContain(
+			said[expected.length + 1]!,
+		);
+		expect(said).toHaveLength(expected.length + 2);
 		if (!hns) {
 			expect(result.said.find(item => item.c === "hns")).toEqual({ c: "hns", restart: true });
 		}
@@ -934,16 +937,21 @@ test.skipIf(!run)(
 			expect(said).toContain("ntlm-unsupported");
 			return;
 		}
-		expect(said).toContain("ntlm-blocked");
+		expect(said.some(c => c === "ntlm-blocked" || c === "ntlm-was-blocked")).toBe(true);
 		expect(setting().blockNtlm).toBe(true);
 		for (let name of ["ntlm-before.json", "ntlm-wrote.json"]) {
 			expect(existsSync(join(DIR, name))).toBe(false);
 		}
-		// Run again over a setting changed by hand since, it refuses them again.
+		// Run again over a setting changed by hand since, it refuses them again, saying so.
 		powershell("Set-SmbClientConfiguration -BlockNTLM $false -Force");
 		expect(elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).said).toContain(
 			"ntlm-blocked",
 		);
+		expect(setting().blockNtlm).toBe(true);
+		// And again with nothing changed, it says they were refused already, and leaves the setting as it is.
+		let again = elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).said;
+		expect(again).toContain("ntlm-was-blocked");
+		expect(again).not.toContain("ntlm-blocked");
 		expect(setting().blockNtlm).toBe(true);
 	},
 	600_000,

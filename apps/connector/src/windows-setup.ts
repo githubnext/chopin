@@ -384,8 +384,12 @@ export function saidWords(
 				line:
 					"This Windows can't refuse NTLM sign-ins to file shares (it needs Windows 11 24H2 or later), so nothing changed: a launch could still write files to a share somewhere.",
 			};
+		case "projfs-on":
+			return { line: "The Projected File System was already on." };
 		case "ntlm-blocked":
 			return { line: "NTLM sign-ins to file shares are refused now." };
+		case "ntlm-was-blocked":
+			return { line: "NTLM sign-ins to file shares were already refused." };
 		default:
 			return { line: `(${said.c})` };
 	}
