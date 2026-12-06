@@ -164,6 +164,9 @@ async function dispatchServer(
 	/** What was said in documents' Chats about their Planners, by document. */
 	let notices: Array<[string, string]> = [];
 	let noticeIds = new Set<string>();
+	/** Automatic instructions queued for a document's Planner, once per id, as the server keeps them. */
+	let instructions: Array<[string, string]> = [];
+	let instructionIds = new Set<string>();
 	let skew = { ms: 0 };
 	let clock = () => new Date(Date.now() + skew.ms);
 	let machines!: Machines;
@@ -259,6 +262,11 @@ async function dispatchServer(
 				documentFocused: id => open.has(id),
 				plannerStatus: id => announced.push(id),
 				plannerNotice: (id, text) => notices.push([id, text]),
+				plannerInstruction: async (id, instruction) => {
+					if (instructionIds.has(instruction.id)) return;
+					instructionIds.add(instruction.id);
+					instructions.push([id, instruction.text]);
+				},
 				snapshotNotice: async (id, { id: noticeId, text }) => {
 					if (!snapshotNoticeWritable()) return false;
 					if (noticeIds.has(noticeId)) return true;
@@ -581,6 +589,7 @@ async function dispatchServer(
 		open,
 		announced,
 		notices,
+		instructions,
 		builds,
 		skew,
 		send,
@@ -2275,6 +2284,50 @@ describe("the pool", () => {
 		});
 	}
 
+	it("tells a Planner woken from its repository's base, once, that setup didn't run for newer commits", async () => {
+		let world = await dispatchServer({
+			app: teamApp().app,
+			operators: ["member"],
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: fakeSnapshotStore(),
+			snapshotBase: false,
+		});
+		let { machine, channel, visit, send, instructions } = world;
+		await visit();
+		let runner = await machine("pool-base-wake", { headers: CONNECTOR });
+		expect(await runner.poll([])).toMatchObject({ planners: [{ id: channel.id }] });
+		let planner = await runner.credential();
+		let status = (body: object) =>
+			send("/api/connector/snapshot-store/status", {
+				bearer: runner.token,
+				headers: CONNECTOR,
+				body: { planner, ...body },
+			});
+		let base = "a".repeat(40);
+		let head = "b".repeat(40);
+		// A wake from a saved generation says nothing of a base.
+		expect((await status({ state: "ready" })).status).toBe(204);
+		expect(instructions).toEqual([]);
+		expect((await status({ state: "ready", baseCommit: base, head })).status).toBe(204);
+		expect((await status({ state: "ready", baseCommit: base, head })).status).toBe(204);
+		expect(instructions).toEqual([[channel.id, expect.stringContaining(`built at ${base}`)]]);
+		expect(instructions[0]![1]).toContain(`now points at ${head}`);
+		// Only with both commits, only once ready, and only when they differ.
+		for (
+			let body of [
+				{ state: "ready", baseCommit: base },
+				{ state: "restoring", baseCommit: base, head },
+				{ state: "ready", baseCommit: base, head: base },
+				{ state: "ready", baseCommit: "not-a-commit", head },
+			]
+		) {
+			let refused = await status(body);
+			expect(refused.status, JSON.stringify(body)).toBe(409);
+			expect((await refused.json()).error).toBe("invalid-request");
+		}
+		expect(instructions).toHaveLength(1);
+	});
+
 	it("a configured store hands out no document credential while snapshot images are off", async () => {
 		let { first, visit, send } = await pooled(undefined, { snapshotStore: fakeSnapshotStore() });
 		await visit();
@@ -2546,6 +2599,8 @@ describe("the pool", () => {
 		});
 		expect(new URLSearchParams(body.base.credential.sas).get("sp")).toBe("r");
 		expect(body.base).toMatchObject(BASE_CONTENT);
+		// The commit its builder built it from, so the connector can tell how far the branch moved.
+		expect(body.base.commit).toBe("b".repeat(40));
 		await ranOneTurn(server, first, channel.id, true);
 		expect((await storage.machines.get(first.id))?.plannerSaved).toBe(false);
 	});

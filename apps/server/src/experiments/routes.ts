@@ -348,6 +348,14 @@ type Options = {
 	 */
 	operatorNotice?: (documentId: string, notice: { id: string; text: string }) => Promise<void>;
 	snapshotNotice?: (documentId: string, notice: { id: string; text: string }) => Promise<boolean>;
+	/**
+	 * Queue an automatic instruction for the document's Planner's next turn, once per `id`: the
+	 * person `userId` (`handle`) asked for the work it follows from.
+	 */
+	plannerInstruction?: (
+		documentId: string,
+		instruction: { id: string; userId: string; handle: string; text: string },
+	) => Promise<void>;
 	/** Who may start a document's Planner changed, so what Chat says about it may have. */
 	plannerStatus?: (documentId: string) => void;
 	/** What a document's runner runs or how far it has come changed (`runnerStatus`). */
@@ -6249,6 +6257,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			unavailable.headers.set("retry-after", building ? "30" : "300");
 			return unavailable;
 		}
+		// The commit the base was built from, which the connector compares with the branch's head.
+		let built = (await auth.storage.machines.builderLease(base.builderLease))?.commit;
 		let correlation = snapshotCorrelation(machine.id, channel.id);
 		let grants = await Promise.all([
 			snapshots.grant([channel.repositoryId, channel.id], issued.expiresAt.getTime(), correlation),
@@ -6367,6 +6377,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				contentId: base.contentId,
 				rawSha256: base.rawSha256,
 				compactSha256: base.compactSha256,
+				...(built === undefined ? {} : { commit: built }),
 				record: signBaseRecord(
 					images.signing,
 					{ baseId: base.id, digest: base.digest },
@@ -6396,12 +6407,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			fail("machine-revoked");
 		}
 		if (!auth.config.snapshotImages || !options.snapshotStore) fail("not-found");
-		let { planner, state } = z.object({
+		let commit = z.string().regex(/^[0-9a-f]{40}$/);
+		let { planner, state, baseCommit, head } = z.object({
 			planner: z.string().min(1).max(1024),
 			state: z.enum(["restoring", "store-unavailable", "base-unavailable", "ready"]),
-		}).strict().parse(await body(request));
+			// A Planner woken from its repository's base, whose branch moved on since the base was built.
+			baseCommit: commit.optional(),
+			head: commit.optional(),
+		}).strict().refine(
+			({ state, baseCommit, head }) =>
+				(baseCommit === undefined) === (head === undefined)
+				&& (baseCommit === undefined || state === "ready" && baseCommit !== head),
+		).parse(await body(request));
 		if (machine.owner.kind !== "pool" || !machine.helperPublicKey) fail("run-unknown");
-		let { channel } = await snapshotPlanner(machine, planner);
+		let { channel, issued } = await snapshotPlanner(machine, planner);
 		let document = channel.id;
 		return await connections.locked("pool", async () => {
 			await readPoolRunners();
@@ -6417,6 +6436,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 			if (state === "ready") {
 				if (snapshotRestoreStages.delete(machine.id)) options.runnerChanged?.(document);
+				if (baseCommit && head) await baseMoved(document, issued.requester!, baseCommit, head);
 			} else if (startingDispatched(runner)) {
 				if (!snapshotRestoreStages.has(machine.id)) {
 					snapshotRestoreStages.set(machine.id, document);
@@ -6429,6 +6449,26 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return new Response(null, { status: 204 });
 		});
 	});
+
+	/**
+	 * A Planner woke from its repository's base, built at `baseCommit`, and its branch is at `head`
+	 * now: its next turn hears, once, that the repository's setup didn't run for the commits between.
+	 */
+	async function baseMoved(document: string, requester: string, baseCommit: string, head: string) {
+		let user = await auth.storage.users.get(requester);
+		if (!user) return;
+		await options.plannerInstruction?.(document, {
+			id: `base-moved:${document}:${baseCommit}:${head}`,
+			userId: user.id,
+			handle: user.login,
+			text: `This Planner started from the repository's base, built at ${baseCommit}. The branch `
+				+ `now points at ${head}. The repository's setup steps didn't run again for the commits `
+				+ `after ${baseCommit}; run the ones you need. If \`git status\` shows local changes, the `
+				+ "branch wasn't moved to the new commits; bring them in when your changes allow.",
+		}).catch(error =>
+			console.error("chopin: could not queue a Planner's note about its base -", error)
+		);
+	}
 
 	async function snapshotPlanner(machine: StoredMachine, planner: string) {
 		let issued = await mcpSources.plannerCredential(credentialDigest(planner));

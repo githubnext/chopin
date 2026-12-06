@@ -4644,6 +4644,13 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 		await announceBuildNotice(id, notice);
 		return !cutting;
 	},
+	plannerInstruction: async (channelId, { id, userId, handle, text }) => {
+		await pendingSystemInstructions.keep(
+			{ channelId, id, instruction: { userId, handle, text } },
+			true,
+		);
+		await pendingSystemInstructions.resume(channelId);
+	},
 	plannerNotice: (id, text) =>
 		void announceBuildNotice(id, { id: `planner-lost:${id}:${crypto.randomUUID()}`, text }).catch(
 			error =>
