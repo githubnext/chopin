@@ -54,4 +54,34 @@ describe("a settle of the pool", () => {
 			await env.cleanup();
 		}
 	});
+	it("closes no runner on needs it read before they changed: a runner the settle's read wouldn't cover is checked against storage first", async () => {
+		let env = await poolServer();
+		try {
+			let machine = await env.connectPool("pool-1", "os:linux,arch:x64,size:8");
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			expect((await machine.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([env.channel.id]);
+			expect(env.runtime.runnerState(machine.id).lease?.document).toBe(env.channel.id);
+			// The settle's pass over its line reads the document as needing Windows, which this machine
+			// doesn't have; by the time its runner hears the time, the document's needs have changed
+			// back, as a save of its needs lands outside the line's lock.
+			let get = env.storage.channels.get.bind(env.storage.channels);
+			env.storage.channels.get = (async (id: string) => {
+				let channel = await get(id);
+				let stack = new Error().stack ?? "";
+				return id === env.channel.id && channel && stack.includes("settlePool")
+						&& !stack.includes("runnerCovers")
+					? { ...channel, needs: ["os:windows"] }
+					: channel;
+			}) as typeof env.storage.channels.get;
+
+			expect((await env.req("GET", "/api/pool/demand", { login: "member" })).status).toBe(200);
+
+			let state = env.runtime.runnerState(machine.id);
+			expect(state.vm).toBe("open");
+			expect(state.lease?.document).toBe(env.channel.id);
+		} finally {
+			await env.cleanup();
+		}
+	});
 });

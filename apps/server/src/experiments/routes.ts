@@ -3817,7 +3817,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * What one settle reads in several places, read once for that settle: a document's channel (its
 	 * line's Planners, then each runner's facts) and the active investigations (each runner's room).
-	 * Nothing outlives the settle, so what it decides on is as fresh as the settle itself.
+	 * Nothing outlives the settle. A runner that read would close is checked against storage again
+	 * first (`runnerCovers`), as a document's needs are saved before the line's lock is taken.
 	 */
 	function settleReads(): SettleReads {
 		let channels = new Map<string, Promise<ChannelRecord | undefined>>();
@@ -9185,10 +9186,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * said (or storage, while it is away); not for a document gone.
 	 */
 	async function runnerCovers(machineId: string, documentId: string, reads?: SettleReads) {
-		let channel = await (reads ? reads.channel(documentId) : auth.storage.channels.get(documentId));
 		let capabilities = connections.newest(machineId)?.about?.capabilities
 			?? (await auth.storage.machines.get(machineId))?.capabilities;
-		return !!channel && !(capabilities && lacking(capabilities, needsOnPool(channel.needs)).length);
+		let covers = (channel: ChannelRecord | undefined) =>
+			!!channel && !(capabilities && lacking(capabilities, needsOnPool(channel.needs)).length);
+		// The settle's read says yes for most runners. A no closes the runner, which can't be undone,
+		// and the document's needs may have changed since the settle read them: storage says so first.
+		if (reads && covers(await reads.channel(documentId))) return true;
+		return covers(await auth.storage.channels.get(documentId));
 	}
 	/** A pool machine's runner as this process holds it now, for the credential gate. */
 	function runnerState(machineId: string): RunnerState {
