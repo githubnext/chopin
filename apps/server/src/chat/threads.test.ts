@@ -810,6 +810,110 @@ describe("Chat threads server", () => {
 		}
 	});
 
+	test("a message takes no id another of the document's transcripts has, so who may retry each failed reply stays its own", async () => {
+		let w = await buildWorld();
+		let ana = w.makeSocket("ana", "U_ana");
+		let bo = w.makeSocket("bo", "U_bo");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		// ana's message in Chat fails.
+		w.setEmitExtra(() => {
+			throw new Error("503 Service Unavailable");
+		});
+		let asked = crypto.randomUUID();
+		await Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: asked,
+			to: "planner",
+			text: "@chopin draft it",
+			ts: 0,
+		});
+		await w.plan.chat.running;
+		expect(w.plan.chat.entries.at(-1)?.turnFailure?.request).toBe(asked);
+		w.setEmitExtra(undefined);
+		// bo sends a thread message with that id, which every member can read.
+		let refused = (frames: Array<Record<string, unknown>>) =>
+			frames.findLast(frame => frame.kind === "session:error")?.message;
+		await Threads.sendMessage(w.context, bo.ws, {
+			kind: "chat:send",
+			rid: "taken",
+			requestId: asked,
+			to: "planner",
+			thread: rootId,
+			text: "@chopin draft it",
+			ts: 0,
+		});
+		expect(refused(bo.frames)).toBe("chat request id conflicts with existing state");
+		expect(w.plan.chat.childChats?.get(rootId)?.entries.some(entry => entry.id === asked) ?? false)
+			.toBe(false);
+		expect(Chat.yoursOf(w.plan.chat, ana.ws)).toEqual([asked]);
+		expect(Chat.yoursOf(w.plan.chat, bo.ws)).toEqual([]);
+		// Nor does a message in Chat take a thread message's id.
+		let inThread = crypto.randomUUID();
+		await Threads.sendMessage(w.context, bo.ws, {
+			kind: "chat:send",
+			rid: "thread",
+			requestId: inThread,
+			to: "room",
+			thread: rootId,
+			text: "In the thread.",
+			ts: 0,
+		});
+		await Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "taken-back",
+			requestId: inThread,
+			to: "room",
+			text: "In the thread.",
+			ts: 0,
+		});
+		expect(refused(ana.frames)).toBe("chat request id conflicts with existing state");
+		expect(w.plan.chat.entries.some(entry => entry.id === inThread)).toBe(false);
+	});
+
+	test("a thread message also sent to Chat is acknowledged when its browser sends it again, its copy in Chat being the same message", async () => {
+		let w = await buildWorld();
+		let ana = w.makeSocket("ana", "U_ana");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let asked = crypto.randomUUID();
+		let send = (rid: string) =>
+			Threads.sendMessage(w.context, ana.ws, {
+				kind: "chat:send",
+				rid,
+				requestId: asked,
+				to: "planner",
+				thread: rootId,
+				alsoToChat: true,
+				text: "@chopin which one is faster?",
+				ts: 0,
+			});
+		await send("first");
+		await w.plan.chat.childChats!.get(rootId)!.running;
+		expect(w.plan.chat.entries.some(entry => entry.id === asked && entry.fromThread === rootId))
+			.toBe(true);
+		await send("again");
+		expect(ana.frames.findLast(frame => frame.rid === "again")).toMatchObject({
+			kind: "chat:send",
+			id: asked,
+		});
+	});
+
 	test("who sent a thread message whose reply failed is kept as this process opens its document again, as after an idle room closed", async () => {
 		let w = await buildWorld();
 		let alice = w.makeSocket("alice", "U_alice");

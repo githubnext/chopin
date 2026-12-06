@@ -680,6 +680,90 @@ test("a sender already watching a turn the process before handed over is told it
 	]]);
 });
 
+test("after a restart, who may retry is the sender of the failed reply's own message, read from that message's row, never another's waiting in line", () => {
+	let row = (entryId: string, userId: string, handle: string, at: number) => ({
+		channelId: "room",
+		thread: "",
+		entryId,
+		userId,
+		handle,
+		createdAt: new Date(at),
+	});
+	let chat = Chat.restore(
+		[
+			{
+				id: "waiting",
+				author: { kind: "member", handle: "bo" },
+				text: "@chopin and this",
+				ts: 1,
+				to: "planner",
+				queued: { rev: 1, position: 1 },
+			},
+			{
+				id: "asked",
+				author: { kind: "member", handle: "ana" },
+				text: "@chopin draft it",
+				ts: 2,
+				to: "planner",
+			},
+			{
+				id: "notice",
+				author: { kind: "system" },
+				text: Chat.RESTART_INTERRUPTED,
+				ts: 3,
+				turnFailure: { kind: "error", request: "asked" },
+			},
+		],
+		false,
+		// bo's row was written first, as his message waited in line before ana's Retry kept hers.
+		[row("waiting", "U_bo", "bo", 1_000), row("asked", "U_ana", "ana", 2_000)],
+	);
+	expect(Chat.yoursOf(chat, speaking("ana"))).toEqual(["asked"]);
+	expect(Chat.yoursOf(chat, speaking("bo"))).toEqual([]);
+});
+
+test("a Retry whose transcript can't be saved puts the failed reply back as it was, and starts nothing", async () => {
+	let h = recording();
+	let ask = await failedTurn(h, "draft it", "503");
+	let before = h.chat.entries.map(entry => entry.id);
+	h.context.persist = async () => {
+		throw new Error("the transcript can't be written");
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		let frames: Frame[] = [];
+		await Chat.retry(h.context, speaking("ana", frames), retrying(ask.requestId));
+		expect(frames).toEqual([
+			expect.objectContaining({ kind: "session:error", message: "could not retry the reply" }),
+		]);
+		expect(h.chat.entries.map(entry => entry.id)).toEqual(before);
+		expect(h.chat.busy).toBe(false);
+		expect(h.given).toHaveLength(1);
+	} finally {
+		logged.mockRestore();
+	}
+});
+
+test("a reply that fails on its own as the process starts to stop keeps no row, so the next process offers no Retry for it", async () => {
+	let h = recording();
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	await until(() => h.prompts.length > 0);
+	// Not a cut: the model fails while the process holds starts, as it begins to stop.
+	Chat.holdStarts();
+	try {
+		h.emit("session.error", { message: "503 Service Unavailable" });
+		await until(() => !h.chat.busy);
+		await h.chat.running;
+	} finally {
+		Chat.holdStarts(false);
+	}
+	expect(h.chat.entries.at(-1)?.turnFailure?.request).toBe(ask.requestId);
+	expect((await h.line.list("room")).map(row => row.entryId)).toEqual([]);
+	let next = await reopened(h);
+	expect(Chat.yoursOf(next.chat, speaking("ana"))).toEqual([]);
+});
+
 test("the failed attempt is what the agent wrote between the message and its failure; what members said stays", () => {
 	let ask: Wire.Entry = {
 		id: "ask",
