@@ -2918,6 +2918,31 @@ mod tests {
 	}
 
 	#[test]
+	fn a_smaller_budget_that_leaves_a_build_holding_its_planners_floor_ends_the_build() {
+		let fake = fake();
+		another(&fake);
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, shared_pool());
+		helper.handle(OWNER, shared_launch("E3-M6", Some(Kind::Planner)));
+		helper.handle(OWNER, shared_launch("K7-A8", Some(Kind::Build)));
+		// In 28 GiB, a build of 20 GiB beside a Planner of 1 GiB leaves the Planner its 4 GiB floor.
+		fake.lock().job_memory.insert("job1".into(), 1024 * MIB);
+		fake.lock().job_memory.insert("job2".into(), 20 * 1024 * MIB);
+		helper.pool_tick();
+		assert!(ended_calls(&fake).is_empty());
+		// Told 22 GiB, the build holds 2 GiB of the Planner's floor (a quarter of it, 4 GiB): it goes.
+		let smaller = Pool { memory_mib: 22 * 1024, cpus: None, shared: true };
+		helper.handle(OWNER, Request::Pool { app_id: APP.into(), pool: smaller });
+		assert_eq!(ended_calls(&fake), ["end job2"]);
+		// Once its memory has gone, the Planner may grow into the whole pool.
+		fake.lock().job_memory.insert("job2".into(), 0);
+		fake.lock().calls.clear();
+		helper.pool_tick();
+		assert!(fake.lock().calls.contains(&"hold job1 to 22528 MiB weight 9".to_string()), "{:?}", fake.lock().calls);
+	}
+
+	#[test]
 	fn what_windows_says_of_a_jobs_memory_changes_nothing_in_a_pool_that_doesnt_share_its_budget() {
 		let fake = fake();
 		let memory = Memory::default();
