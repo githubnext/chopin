@@ -83,17 +83,12 @@ test("every one-click reason names only Build plan, the button its readers see",
 	}
 });
 
-test("every reason a build ended with names only a button both of its views show", () => {
+test("no reason a build ended with names a button, as its button differs by view", () => {
 	// A first build that ended reads as stopped, beside Build plan; a rebuild that failed, beside Retry.
-	let first = buttons({ kind: "stopped", tip: "", retry: true });
-	let rebuild = buttons({ kind: "failed", tip: "", retry: true });
-	expect(first).toContain("Build plan");
-	expect(rebuild).toContain("Retry");
+	expect(buttons({ kind: "stopped", tip: "", retry: true })).toContain("Build plan");
+	expect(buttons({ kind: "failed", tip: "", retry: true })).toContain("Retry");
 	for (let reason of FAILED_BUILD) {
-		for (let label of named(reason)) {
-			expect({ reason, label, first: first.includes(label), rebuild: rebuild.includes(label) })
-				.toEqual({ reason, label, first: true, rebuild: true });
-		}
+		expect({ reason, named: named(reason) }).toEqual({ reason, named: [] });
 	}
 });
 
