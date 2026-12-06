@@ -1422,3 +1422,53 @@ describe("a pool builder", () => {
 			.toMatchObject({ vm: "spent", builder: { id: "b1" } });
 	});
 });
+
+describe("a pool runner's two clocks", () => {
+	const HOUR = 60 * 60_000;
+	/** Feed events in turn, each at its time on the server's clock and on the monotonic clock. */
+	function timed(events: Array<[number, number, RunnerEvent]>, from = spareRunner(true)) {
+		let state = from;
+		for (let [now, mono, event] of events) {
+			state = step(state, event, now, POOL_RUNNER_RELEASE_MS, mono).state;
+		}
+		return state;
+	}
+
+	test("times an idle Planner's bound on files it hasn't saved by the monotonic clock, however the server's clock steps", () => {
+		let unsaved = timed([
+			[0, 0, { ...LEASE, kind: "planner" }],
+			[0, 0, { type: "planner-attached", saved: true }],
+			[0, 0, { type: "turn-started" }],
+			[0, 0, { type: "turn-ended" }],
+		]);
+		// The server's clock jumps 5 hours ahead while a minute passes: the bound is 4 hours of time.
+		expect(timed([[5 * HOUR, 60_000, { type: "tick" }]], unsaved)).toMatchObject({
+			vm: "open",
+			planner: "idle",
+		});
+		expect(timed([[5 * HOUR, POOL_RUNNER_UNSAVED_MS, { type: "tick" }]], unsaved)).toMatchObject({
+			vm: "closing",
+			closeWhy: "idle",
+		});
+		// Stepped back, it still lets the Planner go once 4 hours have passed.
+		expect(timed([[-HOUR, POOL_RUNNER_UNSAVED_MS, { type: "tick" }]], unsaved)).toMatchObject({
+			vm: "closing",
+			closeWhy: "idle",
+		});
+	});
+
+	test("releases a quiet runner after its release time by the monotonic clock, and ends its life by the server's", () => {
+		let quiet = timed([
+			[0, 0, { ...LEASE, kind: "planner" }],
+			[0, 0, { type: "planner-attached", saved: true }],
+		]);
+		expect(timed([[-2 * HOUR, POOL_RUNNER_RELEASE_MS, { type: "tick" }]], quiet)).toMatchObject({
+			closeWhy: "idle",
+		});
+		expect(timed([[2 * HOUR, 60_000, { type: "tick" }]], quiet)).toMatchObject({ vm: "open" });
+		// Its lease's start is an instant storage keeps: its life runs on the server's clock.
+		expect(timed([[POOL_RUNNER_MAX_LIFE_MS, 60_000, { type: "tick" }]], quiet)).toMatchObject({
+			closeWhy: "max-life",
+		});
+	});
+});

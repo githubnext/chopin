@@ -18,6 +18,13 @@
  * and a runner never becomes a builder, since nothing returns to spare. It is the one timer that
  * cuts work under way: at `POOL_BUILDER_LIFE_MS` a builder whose build still goes is let go, as
  * nothing it builds can be recorded after its lease ends. Its document-less build is nobody's turn.
+ *
+ * Two clocks time it. A lease's and a builder's start (`lease.at`, `builder.at`) are instants the
+ * server's clock gave, as storage keeps them, and its life (`POOL_RUNNER_MAX_LIFE_MS`,
+ * `POOL_BUILDER_LIFE_MS`) runs on that clock (`now`). Every wait that lives only in this process
+ * (away, starting, idle, quiet, signed out, read back) is timed on its monotonic clock (`mono`), so
+ * a step of the wall clock neither cuts one short nor stretches it: none of them is kept in storage,
+ * and a restart starts each again (`restore`).
  */
 
 /**
@@ -481,10 +488,10 @@ export type PersistedRunner = {
  * no Planner, its build taken as still running there until its machine says it ended or is gone, or
  * its lease ends; one storage's clock says already ended (`ended`) closes at its first tick.
  */
-export function restore(persisted: PersistedRunner, now: number): RunnerState {
+export function restore(persisted: PersistedRunner, mono: number): RunnerState {
 	let state = spareRunner(persisted.connected);
 	state.draining = persisted.draining;
-	if (!persisted.connected) state.awaySince = now;
+	if (!persisted.connected) state.awaySince = mono;
 	if (persisted.builder) {
 		state.builder = { ...persisted.builder };
 		if (persisted.spent) {
@@ -494,7 +501,7 @@ export function restore(persisted: PersistedRunner, now: number): RunnerState {
 		state.vm = "open";
 		state.runs = 1;
 		state.started = true;
-		state.loadedAt = now;
+		state.loadedAt = mono;
 		return state;
 	}
 	if (persisted.lease) state.lease = { ...persisted.lease };
@@ -512,8 +519,8 @@ export function restore(persisted: PersistedRunner, now: number): RunnerState {
 		if (persisted.plannerKnown !== false && persisted.plannerSaved === undefined) {
 			state.savedUnknown = true;
 		}
-		state.restoredAt = now;
-		state.loadedAt = now;
+		state.restoredAt = mono;
+		state.loadedAt = mono;
 	}
 	return state;
 }
@@ -743,11 +750,12 @@ function observe(
 	facts: RunnerFacts,
 	now: number,
 	releaseMs: number,
+	mono: number,
 ): { state: RunnerState; effects: RunnerEffect[] } {
 	let state = from;
 	let effects: RunnerEffect[] = [];
 	let hear = (event: RunnerEvent) => {
-		let next = step(state, event, now, releaseMs);
+		let next = step(state, event, now, releaseMs, mono);
 		state = next.state;
 		effects.push(...next.effects);
 	};
@@ -828,11 +836,17 @@ function observe(
 /** Events of its document being used: one used again is no longer `unused`. */
 const USED = new Set<RunnerEvent["type"]>(["admit", "turn-asked", "turn-begin", "turn-started"]);
 
+/**
+ * What `event` makes of a VM at `now` on the server's clock, which leases and life are timed on,
+ * and `mono` on this process's monotonic clock, which its waits are timed on (`mono` is `now` where
+ * a caller has one clock, as a test may).
+ */
 export function step(
 	from: RunnerState,
 	event: RunnerEvent,
 	now: number,
 	releaseMs = POOL_RUNNER_RELEASE_MS,
+	mono = now,
 ): { state: RunnerState; effects: RunnerEffect[] } {
 	let state: RunnerState = {
 		...from,
@@ -878,7 +892,7 @@ export function step(
 		if (state.vm === "spent" || !state.lease && !state.builder || spending(state)) return;
 		// Read back after a restart: what still runs there may not be adopted yet, unless it is gone.
 		if (
-			!state.gone && state.loadedAt !== undefined && now - state.loadedAt < POOL_RUNNER_RECOVERY_MS
+			!state.gone && state.loadedAt !== undefined && mono - state.loadedAt < POOL_RUNNER_RECOVERY_MS
 		) return;
 		if (state.vm !== "closing" && !state.gone) return;
 		if (state.planner !== "none" || state.pending.some(endsCopy)) return;
@@ -938,7 +952,7 @@ export function step(
 			break;
 		case "disconnected":
 			state.connected = false;
-			state.awaySince ??= now;
+			state.awaySince ??= mono;
 			effects.push({ type: "announce" });
 			break;
 		case "lease":
@@ -957,7 +971,7 @@ export function step(
 				state.planner = "starting";
 				state.saved = true;
 				effects.push({ type: "persist-placed" });
-				state.startingSince = now;
+				state.startingSince = mono;
 				delete state.startFault;
 			} else state.runs++;
 			effects.push({ type: "announce" });
@@ -970,7 +984,7 @@ export function step(
 				state.planner = "starting";
 				state.saved = true;
 				effects.push({ type: "persist-placed" });
-				state.startingSince = now;
+				state.startingSince = mono;
 				delete state.startFault;
 			} else state.runs++;
 			effects.push({ type: "announce" });
@@ -994,13 +1008,13 @@ export function step(
 			state.planner = event.turn === "running" ? "running-turn" : "idle";
 			delete state.unsentTurn;
 			state.saved = event.turn === "running" ? false : event.saved;
-			state.attachedAt = now;
+			state.attachedAt = mono;
 			if (state.saved) delete state.savedUnknown;
 			// One that attaches idle and saved to a runner that closes, or is gone, stops now.
 			if ((state.vm === "closing" || state.gone) && state.planner === "idle" && state.saved) {
 				stop(false);
 			}
-			state.idleSince = now;
+			state.idleSince = mono;
 			state.started = true;
 			effects.push({ type: "planner-started" }, { type: "announce" });
 			break;
@@ -1062,8 +1076,8 @@ export function step(
 			state.saved = false;
 			delete state.unsentTurn;
 			delete state.savedUnknown;
-			state.turnEndedAt = now;
-			state.idleSince = now;
+			state.turnEndedAt = mono;
+			state.idleSince = mono;
 			break;
 		case "saved":
 			if (state.planner !== "idle") break;
@@ -1088,9 +1102,9 @@ export function step(
 			// Away past the recovery time: gone.
 			if (
 				(state.lease || state.builder) && !state.gone && !state.connected
-				&& state.awaySince !== undefined && now - state.awaySince >= POOL_RUNNER_RECOVERY_MS
+				&& state.awaySince !== undefined && mono - state.awaySince >= POOL_RUNNER_RECOVERY_MS
 			) {
-				return step(state, { type: "gone", why: "away" }, now, releaseMs);
+				return step(state, { type: "gone", why: "away" }, now, releaseMs, mono);
 			}
 			if (lifeUp()) break;
 			// A builder whose lease storage's clock says has ended: built, its base recorded, as its
@@ -1114,7 +1128,7 @@ export function step(
 			if (
 				startingHere() && state.connected
 				&& (state.signedOutSince === undefined || state.startFault)
-				&& now - state.startingSince! >= POOL_RUNNER_START_DEADLINE_MS
+				&& mono - state.startingSince! >= POOL_RUNNER_START_DEADLINE_MS
 			) {
 				startMissed("start-deadline");
 				break;
@@ -1123,7 +1137,7 @@ export function step(
 			// so its document's next turn may start here.
 			if (
 				state.planner === "starting" && state.restoredAt !== undefined
-				&& now - state.restoredAt
+				&& mono - state.restoredAt
 					>= (state.reported ? POOL_RUNNER_START_DEADLINE_MS : POOL_RUNNER_RECOVERY_MS)
 			) {
 				delete state.restoredAt;
@@ -1132,14 +1146,14 @@ export function step(
 			}
 			if (state.vm === "open" && state.runs === 0 && !state.queued) {
 				let unsaved = state.planner === "idle" && !state.saved && state.idleSince !== undefined
-					&& now - state.idleSince >= POOL_RUNNER_UNSAVED_MS;
+					&& mono - state.idleSince >= POOL_RUNNER_UNSAVED_MS;
 				// Its release time runs from when it went quiet, or from when its person signed out if
 				// that was sooner: a Planner waiting for them waits out one release time in all.
 				let quietFrom = state.quietSince === undefined
 					? undefined
 					: Math.min(state.quietSince, state.signedOutSince ?? state.quietSince);
 				let released = quietFrom !== undefined
-					&& (state.unused || now - quietFrom >= releaseMs);
+					&& (state.unused || mono - quietFrom >= releaseMs);
 				if (unsaved || released) {
 					state.vm = "closing";
 					state.closeWhy = "idle";
@@ -1161,7 +1175,7 @@ export function step(
 			// The save bound on a closing runner: what it hadn't saved goes.
 			if (
 				state.vm === "closing" && state.planner === "idle" && !state.saved
-				&& now - (state.turnEndedAt ?? state.idleSince ?? now) >= POOL_RUNNER_CLOSING_SAVE_MS
+				&& mono - (state.turnEndedAt ?? state.idleSince ?? mono) >= POOL_RUNNER_CLOSING_SAVE_MS
 			) {
 				stop(true);
 			}
@@ -1198,7 +1212,7 @@ export function step(
 		case "focused":
 			if (!awake(state)) break;
 			delete state.unused;
-			if (state.quietSince !== undefined) state.quietSince = Math.max(state.quietSince, now);
+			if (state.quietSince !== undefined) state.quietSince = Math.max(state.quietSince, mono);
 			break;
 		case "planner-left":
 			if (state.planner === "none" || stopping()) break;
@@ -1270,7 +1284,7 @@ export function step(
 			);
 			break;
 		case "observed":
-			return observe(state, event.facts, now, releaseMs);
+			return observe(state, event.facts, now, releaseMs, mono);
 		case "start-failed":
 			if (startingHere()) startMissed("start-failed");
 			break;
@@ -1286,7 +1300,7 @@ export function step(
 				break;
 			}
 			state.builder = { ...state.builder, ended: event.ended };
-			return step(state, { type: "tick" }, now, releaseMs);
+			return step(state, { type: "tick" }, now, releaseMs, mono);
 		case "start-fault":
 			if (startingHere()) state.startFault = true;
 			break;
@@ -1295,11 +1309,11 @@ export function step(
 				if (state.signedOutSince === undefined) break;
 				delete state.signedOutSince;
 				// It can start only once its person is back: its deadline runs from now.
-				if (startingHere()) state.startingSince = now;
+				if (startingHere()) state.startingSince = mono;
 			} else if (state.vm === "open" && state.planner !== "none") {
 				// Only a Planner runs on its person's sign-in here: a build's runner waits for nobody's.
 				// Once set it stays, so a Planner whose copy ends here meanwhile still waits it out.
-				state.signedOutSince ??= now;
+				state.signedOutSince ??= mono;
 			}
 			break;
 		case "planner-reported": {
@@ -1315,10 +1329,10 @@ export function step(
 	// does.
 	let working = (value: RunnerState) => value.planner === "running-turn" || value.runs > 0;
 	if (state.signedOutSince !== undefined && (working(state) || working(from))) {
-		state.signedOutSince = now;
+		state.signedOutSince = mono;
 	}
 	if (state.planner !== "running-turn") delete state.unsentTurn;
-	if (quiet(state)) state.quietSince ??= now;
+	if (quiet(state)) state.quietSince ??= mono;
 	else delete state.quietSince;
 	state.stopping = stopping();
 	state.copies = state.pending.filter(endsCopy).length;
@@ -1329,7 +1343,7 @@ export function step(
 				why: state.closeWhy,
 				document: state.lease.document,
 				leasedMs: now - state.lease.at,
-				...state.attachedAt === undefined ? {} : { attachedMs: now - state.attachedAt },
+				...state.attachedAt === undefined ? {} : { attachedMs: mono - state.attachedAt },
 			});
 		} else if (state.builder) {
 			effects.push({

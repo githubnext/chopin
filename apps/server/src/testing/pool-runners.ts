@@ -124,6 +124,10 @@ export async function poolServer(opts: {
 	}
 	let nowMs = Date.now();
 	let clock = () => new Date(nowMs);
+	// The time `advance` let pass, which moves the process's monotonic clock as well as its wall
+	// clock; a step of the wall clock alone (`stepWall`, or `advance` back) lets no time pass.
+	let passedMs = 0;
+	let monotonic = () => globalThis.performance.now() + passedMs;
 	let notices: Array<[string, string]> = [];
 	let runnerEvents: string[] = [];
 	let builds = new Map<string, { state: string; connectionId: string }>();
@@ -183,6 +187,7 @@ export async function poolServer(opts: {
 			} as never,
 			{
 				lease: () => ownLease,
+				monotonic,
 				context: async () => ({ source: "# Context", revision: 0 }),
 				changed: () => {},
 				app,
@@ -541,8 +546,15 @@ export async function poolServer(opts: {
 		logins: linked.clock,
 		advance: (ms: number) => {
 			nowMs += ms;
+			if (ms > 0) passedMs += ms;
+		},
+		/** Steps the server's wall clock by `ms`, back or forward, with no time passing. */
+		stepWall: (ms: number) => {
+			nowMs += ms;
 		},
 		now: () => nowMs,
+		/** The process's monotonic clock as the routes read it: what times each runner's waits. */
+		monotonic,
 		cleanup: async () => {
 			for (let fn of cleanups.splice(0).toReversed()) await fn();
 		},
