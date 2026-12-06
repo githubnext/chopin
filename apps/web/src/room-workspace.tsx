@@ -145,6 +145,8 @@ import {
 import { DocumentRename } from "./document-rename";
 import {
 	LostEditsNotice,
+	PASTE_TOO_LARGE,
+	PasteTooLargeNotice,
 	SavingPausedNotice,
 	UNDO_REFUSALS,
 	UndoRefusedNotice,
@@ -2010,8 +2012,10 @@ export function RoomWorkspace(
 			{planState.paused && <SavingPausedNotice />}
 			{/* Apart from PlanStatus, which would announce its end as "Reconnected". */}
 			{planState.refused && <UndoRefusedNotice reason={planState.refused.reason} />}
+			{planState.tooLarge && <PasteTooLargeNotice />}
 			<span aria-atomic="true" aria-live="polite" className="sr-only" role="status">
 				{planState.refused && `Can't undo. ${UNDO_REFUSALS[planState.refused.reason]}`}
+				{planState.tooLarge && `Can't paste. ${PASTE_TOO_LARGE}`}
 			</span>
 			<PlanStatus
 				connection={status === "deleted" ? "closed" : treatAsConnected ? undefined : status}
