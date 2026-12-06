@@ -5,7 +5,7 @@ This guide is for developers who want a coding agent to work with Chopin documen
 > [!IMPORTANT]
 > `/mcp` stays active even when `AGENT=off`. An app you connect can edit documents, answer decisions, and, with your approval, start builds. Connect only apps you trust, and always use HTTPS.
 
-## Quick setup
+## Set up a client
 
 Each client signs in to Chopin with OAuth, so no token goes in a file or an environment variable. Your MCP endpoint is your Chopin's address followed by `/mcp`, for example `https://chopin.example.com/mcp`.
 
@@ -67,6 +67,16 @@ Then follow the steps for your client. When a client first connects, Chopin open
    atomic mcp login chopin
    ```
 
+### Verify the connection
+
+To confirm the connection, start your coding agent inside a repository checkout and ask:
+
+```text
+Use the Chopin list_documents tool with repository set to this checkout's owner/name. Return each document's id, title, and optional description.
+```
+
+An empty list (`{"documents":[]}`) confirms the connection works on a repository with no documents yet.
+
 ### Approval and scopes
 
 Chopin's consent page names the app, the GitHub account it acts as, the address it sends you back to, and what it can do. The following table lists what each scope lets an app do:
@@ -110,16 +120,6 @@ codex mcp add chopin --url "${CHOPIN_URL%/}/mcp" --bearer-token-env-var GITHUB_T
 ```
 
 With a token, an organization allowlist needs `read:org` (classic token or `gh auth login`) or **Members: Read-only** (fine-grained), plus SAML SSO approval where the organization uses SSO.
-
-### Verify the connection
-
-To confirm the connection, start your coding agent inside a repository checkout and ask:
-
-```text
-Use the Chopin list_documents tool to list documents for this repository. Return each document's id, title, and optional description.
-```
-
-An empty list (`{"documents":[]}`) confirms the connection works on a repository with no documents yet.
 
 ## What a connected agent can do
 
