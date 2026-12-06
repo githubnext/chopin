@@ -26,13 +26,14 @@ Internal APIs retain **Plan** (`plan:*`, `read_plan`, `planRevision`) from Chopi
 
 ## System context
 
-The following diagram shows how browsers, external MCP clients, and hosted pool runners connect to the Bun server and its external dependencies:
+The following diagram shows how browsers, external MCP clients, hosted pool runners, and GitHub's App webhook connect to the Bun server and its external dependencies:
 
 ```mermaid
 flowchart LR
 	B[Browser] -->|HTTP & WebSocket| S[Bun server]
 	C[External coding agent] -->|OAuth MCP /mcp| S
 	R[Hosted runner pool] -->|Connector HTTP & /api/v1/agent| S
+	H[GitHub App webhook] -->|Signed POST /api/github/webhook| S
 	S --> P[(PostgreSQL)]
 	S --> G[GitHub API]
 	S --> A[AI providers & proxy]
@@ -44,6 +45,7 @@ Each boundary enforces a distinct authentication and writer model:
 - **Browser traffic:** Uses an encrypted GitHub App session cookie and requires both a GitHub repository role and an App installation.
 - **External MCP (`/mcp`):** Signs in with OAuth, with Chopin as the authorization server, and presents a Chopin token issued for `/mcp` alone; Chopin reads GitHub for the person with the GitHub App user access token of their own sign-in, which reaches only repositories that both they and the App can access. Older clients may still send a GitHub bearer token, which Chopin reads GitHub with, unless `MCP_GITHUB_BEARER=deny` (see [MCP clients and OAuth](authentication.md#mcp-clients-and-oauth)).
 - **Hosted runner pool:** Authenticates VMs through Azure managed-identity attestation or operator pairing keys, minting per-launch 1-hour GitHub App tokens and proxied AI stand-ins so raw keys never leave the server.
+- **GitHub App webhook (`/api/github/webhook`):** Exists only when `GITHUB_APP_WEBHOOK_SECRET` is set, on a hosted deployment. Chopin checks each delivery's signature before reading it, acts only on a person's revocation of the App (`github_app_authorization`), which ends their sign-ins and their connected apps' grants, and ignores every other event (see [End sign-ins when someone revokes the App](authentication.md#end-sign-ins-when-someone-revokes-the-app)).
 - **Single-writer lease:** One server process writes to PostgreSQL at a time; `HANDOVER=wait` overlaps deploys cleanly (see [Deploys nobody can see](zero-downtime-deploys.md)).
 
 ## Workspace packages and apps
@@ -76,7 +78,7 @@ Each subsystem enforces its own access and isolation boundary:
 - **Browser and WebSocket:** Checks session, instance admission, GitHub App installation, and repository role (`pull` to read, `push` or `admin` to edit), rechecked periodically on open sockets.
 - **Local MCP (`/mcp`):** Checks the OAuth access token Chopin issued for `/mcp` (or, deprecated, a GitHub bearer token unless `MCP_GITHUB_BEARER=deny`), admission, and repository role.
 - **Hosted agent (`HARNESS`):** `copilot-sdk` exposes only bounded repository-read and document tools. `atomic` runs unsandboxed as the server user (see [Full Atomic Planner](hosted-agent.md#full-atomic-planner)). `remote` runs models on pool VMs while Chopin enforces document tools, Decisions, and proxied AI credentials (see [Remote Planner](hosted-agent.md#remote-planner)).
-- **Pool runners:** Every launch clones from GitHub with a 1-hour, single-repository App token inside an isolated Linux MXC sandbox or Windows isolation session, with outbound traffic restricted by an allow-list proxy (see [Isolated agent sessions](sessions/README.md)).
+- **Pool runners:** For every launch, the VM fetches the repository from GitHub with a 1-hour, single-repository App token, and the launch clones its working copy from that fetch inside an isolated Linux MXC sandbox or Windows isolation session, with outbound traffic restricted by an allow-list proxy (see [Isolated agent sessions](sessions/README.md)).
 
 ## State ownership
 
