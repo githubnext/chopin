@@ -693,7 +693,7 @@ describe("the MCP read protocol", () => {
 	});
 });
 
-describe("how a call was answered, for the host's log", () => {
+describe("what a request came to, for the host's log", () => {
 	it("names the method, a tool this server has, and the refusal's or error's code, never the arguments", async () => {
 		let answered: unknown[] = [];
 		let mcp = handler({
@@ -733,6 +733,98 @@ describe("how a call was answered, for the host's log", () => {
 			{ method: "tools/call", tool: "other", outcome: "error", code: "-32601" },
 			{ method: "other", outcome: "error", code: "-32601" },
 			{ method: "tools/call", tool: "list_documents", outcome: "error", code: "thrown" },
+		]);
+	});
+
+	it("tells a notification what it came to, though it gets no reply", async () => {
+		let answered: unknown[] = [];
+		let mcp = handler({
+			caller: () => "octocat",
+			unpaid: () => true,
+			answered: (_caller, call) => answered.push(call),
+			documents: reader(),
+		});
+		let notify = (name: string, arguments_: unknown) =>
+			mcp(
+				request({ jsonrpc: "2.0", method: "tools/call", params: { name, arguments: arguments_ } }),
+			);
+		expect((await notify("build_plan", { id: document.id })).status).toBe(202);
+		expect((await notify("list_documents", {})).status).toBe(202);
+		expect((await notify("read_document", { id: document.id })).status).toBe(202);
+		expect(answered).toEqual([
+			{ method: "tools/call", tool: "build_plan", outcome: "refused", code: "turn-required" },
+			{ method: "tools/call", tool: "list_documents", outcome: "error", code: "-32602" },
+			{ method: "tools/call", tool: "read_document", outcome: "done" },
+		]);
+	});
+
+	it("tells each request a resolved caller made that is refused before dispatch, with a fixed code", async () => {
+		let answered: unknown[] = [];
+		let mcp = handler({
+			caller: request =>
+				request.headers.get("authorization") === "Bearer allowed" ? "octocat" : undefined,
+			answered: (_caller, call) => answered.push(call),
+			scopes: () => ["documents:read"],
+			sessions: {
+				create: async () => {},
+				find: async (session: string) => {
+					if (session === "broken") throw new Error("sessions are down");
+					return undefined;
+				},
+			} as never,
+			documents: reader(),
+		});
+		let post = (body: string, headers: Record<string, string> = {}) =>
+			mcp(
+				new Request("https://chopin.test/mcp", {
+					method: "POST",
+					headers: {
+						authorization: "Bearer allowed",
+						"content-type": "application/json",
+						...headers,
+					},
+					body,
+				}),
+			);
+		await mcp(
+			new Request("https://chopin.test/mcp", {
+				headers: { authorization: "Bearer allowed", accept: "text/event-stream" },
+			}),
+		);
+		await mcp(
+			new Request("https://chopin.test/mcp", {
+				headers: { authorization: "Bearer allowed", accept: "application/json" },
+			}),
+		);
+		await mcp(
+			new Request("https://chopin.test/mcp", {
+				method: "DELETE",
+				headers: { authorization: "Bearer allowed" },
+			}),
+		);
+		await post("{ not json");
+		await post("x".repeat(64), { "content-length": String(1024 ** 3) });
+		await post(JSON.stringify({
+			jsonrpc: "2.0",
+			id: 1,
+			method: "tools/call",
+			params: { name: "build_plan", arguments: { id: document.id } },
+		}));
+		await expect(
+			post(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }), {
+				"mcp-session-id": "broken",
+			}),
+		).rejects.toThrow("sessions are down");
+		// A caller that isn't resolved is the host's to answer, and isn't told here.
+		await mcp(new Request("https://chopin.test/mcp", { method: "POST", body: "{}" }));
+		expect(answered).toEqual([
+			{ method: "events", outcome: "done" },
+			{ method: "events", outcome: "refused", code: "not-acceptable" },
+			{ method: "other", outcome: "refused", code: "method-not-allowed" },
+			{ method: "other", outcome: "error", code: "-32700" },
+			{ method: "other", outcome: "refused", code: "too-large" },
+			{ method: "tools/call", tool: "build_plan", outcome: "refused", code: "insufficient-scope" },
+			{ method: "other", outcome: "error", code: "thrown" },
 		]);
 	});
 });
