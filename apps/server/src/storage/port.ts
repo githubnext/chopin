@@ -1807,4 +1807,10 @@ export interface StorageAdapter {
 	migrate(): Promise<void>;
 	health(): Promise<void>;
 	close(): Promise<void>;
+	/**
+	 * Closes at once the connections calls are made on, failing what is under way on them, and
+	 * makes later calls on new ones, as for connections that stay stuck while the database answers
+	 * others. The writer lease's own connection is kept. Storage kept in one process has none.
+	 */
+	recycle?(): Promise<void>;
 }

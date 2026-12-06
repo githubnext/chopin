@@ -17,6 +17,12 @@ import { StorageError } from "./errors";
 export const OUTSTANDING_CALLS = 64;
 
 /**
+ * How long a hang lasts before the connections a store's calls are made on are reopened
+ * (`recycle`), and again after each reopening while it lasts.
+ */
+export const RECYCLE_AFTER_MS = 60_000;
+
+/**
  * What makes a store answer within `ms`: each of its calls, its sub-stores' included, settles by
  * then, and one still waiting fails as `StorageError` "unavailable". Each of a store's methods it
  * makes answers a promise, its own answer or its failure. Every store it makes shares one hang, which
@@ -25,21 +31,51 @@ export const OUTSTANDING_CALLS = 64;
  * PostgreSQL answers again, until it answers or its deadline passes; any other fails as unavailable
  * at once, without being made. At most `outstanding` calls are under way at once, each until it
  * answers, late ones included: no more than that can wait behind a hang to land once PostgreSQL
- * answers. While that many are stuck, every call fails as unavailable until some answer: a hang of
- * PostgreSQL ends the writer lease, and the process, anyway, but connections stuck while the lease's
- * own answers stay so until the process is restarted.
+ * answers. While that many are stuck, every call fails as unavailable until some answer. With
+ * `recycle`, which reopens the connections the calls are made on, failing those stuck on them, a
+ * hang that has lasted `recycleAfterMs` reopens them, logged once with how long it has lasted, and
+ * again each `recycleAfterMs` while it lasts: connections that stay stuck while the database answers
+ * new ones, as the writer lease's own connection may, recover without a restart.
  */
 export function answeringWithin(
 	ms: number,
 	what: string,
 	outstanding = OUTSTANDING_CALLS,
+	recycling?: { recycle: () => Promise<void>; recycleAfterMs?: number },
 ): <T extends object>(store: T) => Answering<T> {
 	let hanging = false;
 	let probing = false;
 	let underWay = 0;
+	// When this hang began, and when it last reopened the connections (or began), by the monotonic
+	// clock; and the reopening under way.
+	let began = 0;
+	let since = 0;
+	let reopening: Promise<void> | undefined;
 	let late = () => new StorageError("unavailable", `${what} within ${ms / 1_000} s`);
+	let reopen = () => {
+		let now = performance.now();
+		if (!recycling || !hanging || reopening) return;
+		if (now - since < (recycling.recycleAfterMs ?? RECYCLE_AFTER_MS)) return;
+		since = now;
+		console.error(
+			`chopin: ${what} for ${
+				Math.round((now - began) / 100) / 10
+			} s; reopening the connections its calls are made on`,
+		);
+		reopening = recycling.recycle().catch((err: unknown) => {
+			console.error(
+				`chopin: could not reopen the connections after ${what} -`,
+				err instanceof Error ? err.message : String(err),
+			);
+		}).finally(() => {
+			reopening = undefined;
+		});
+	};
 	let within = <V>(call: () => unknown): Promise<V> => {
-		if (underWay >= outstanding || (hanging && probing)) return Promise.reject(late());
+		if (underWay >= outstanding || (hanging && probing)) {
+			reopen();
+			return Promise.reject(late());
+		}
 		let probe = hanging;
 		if (probe) probing = true;
 		underWay++;
@@ -55,10 +91,11 @@ export function answeringWithin(
 				timedOut = true;
 				if (!hanging) {
 					hanging = true;
+					began = since = performance.now();
 					console.error(
 						`chopin: ${what} within ${ms / 1_000} s; answering 503 with Retry-After until it does`,
 					);
-				}
+				} else reopen();
 				reject(late());
 			}, ms);
 		});

@@ -4201,6 +4201,51 @@ describe("Chopin's OAuth endpoints while PostgreSQL stops answering", () => {
 		}
 	});
 
+	it("reopens storage's connections once PostgreSQL has hung for a minute, still answering 503 meanwhile, and serves again", async () => {
+		let tools = { jsonrpc: "2.0", id: 3, method: "tools/list" };
+		let storage = new MemoryStorage();
+		let reopened = 0;
+		let hung: ReturnType<typeof hang> | undefined;
+		// Connections that stay stuck while the database answers new ones: reopening them is what
+		// makes storage answer again.
+		(storage as { recycle?: () => Promise<void> }).recycle = async () => {
+			reopened++;
+			await hung?.answer();
+		};
+		let harness = setup(CONFIG, undefined, storage, undefined, DEADLINE_MS);
+		let tokens = await harness.connect(await harness.register());
+		hung = hang(storage, 1);
+		let told = spyOn(console, "error").mockImplementation(() => {});
+		let now = performance.now.bind(performance);
+		let skipped = 0;
+		let clock = spyOn(performance, "now").mockImplementation(() => now() + skipped);
+		try {
+			expect(held(await harness.mcp(tokens.access_token, tools))).toEqual({
+				status: 503,
+				retryAfter: "5",
+			});
+			expect(reopened).toBe(0);
+			// A minute on, still hung: answered 503 as before, and the connections are reopened.
+			skipped = 60_000;
+			expect(held(await harness.mcp(tokens.access_token, tools))).toEqual({
+				status: 503,
+				retryAfter: "5",
+			});
+			expect(reopened).toBe(1);
+			expect(told.mock.calls.map(call => String(call[0]))).toContainEqual(
+				expect.stringMatching(
+					/^chopin: PostgreSQL didn't answer an OAuth request for 60(\.\d)? s; reopening the connections its calls are made on$/,
+				),
+			);
+			// Reopened, storage answers again.
+			await Bun.sleep(1);
+			expect((await harness.mcp(tokens.access_token, tools)).status).toBe(200);
+		} finally {
+			clock.mockRestore();
+			told.mockRestore();
+		}
+	});
+
 	it("answers a code's redemption 503 wherever PostgreSQL hangs; asked again, it redeems, or says the code was used if the first landed late, and a new sign-in works", async () => {
 		let started = async () => {
 			let harness = setup(CONFIG, undefined, new MemoryStorage(), undefined, DEADLINE_MS);
