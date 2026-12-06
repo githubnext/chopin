@@ -597,6 +597,30 @@ describe("MCP build_plan and shared build starter", () => {
 		});
 	});
 
+	it("leaves a running build to its machine when build_plan is asked again after that machine's connection ended", async () => {
+		// The server started longer ago than a build may wait for its machine after a restart.
+		let ctx = await setupBuildFixture({ resumeMs: 0 });
+		await ctx.draftGraph();
+		await ctx.call({ id: ctx.channel.id, idempotencyKey: "build-once" });
+		let buildId = ctx.opened.plan.builds.at(-1)!.id;
+		let machine = ctx.connections.open(
+			{ id: "pool-vm", owner: POOL_OWNER, login: "Chopin pool", autoRun: true },
+			"pool-vm",
+			[],
+		).connection;
+		expect(await ctx.connector.placePool(ctx.channel.id, buildId, machine)).toBe(true);
+		// Its machine claimed it and it runs; then the machine's connection ends.
+		ctx.opened.plan.builds = [{ ...ctx.opened.plan.builds.at(-1)!, state: "running" }];
+		ctx.connections.revoke(machine.id);
+
+		let repeat = await ctx.call({ id: ctx.channel.id, idempotencyKey: "build-once" });
+		expect(repeat.result?.structuredContent).toMatchObject({
+			status: "already-building",
+			build: { id: buildId, state: "running", connectionId: machine.id },
+		});
+		expect(ctx.opened.plan.builds.at(-1)).toMatchObject({ id: buildId, state: "running" });
+	});
+
 	it("enforces revision-conflict, optional requireSettledDecisions gate, and readiness blockers", async () => {
 		let ctx = await setupBuildFixture();
 		await ctx.draftGraph();
