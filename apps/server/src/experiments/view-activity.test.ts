@@ -18,6 +18,8 @@ describe("a page's focus and typing, as they bear on a runner", () => {
 		expect(focusTaken(1_000, 1_000 + 19_999)).toBe(false);
 		expect(focusTaken(1_000, 1_000 + 20_000)).toBe(true);
 		expect(focusTaken(100_000, 50_000)).toBe(true);
+		// A report at the same instant as the last one taken isn't taken again.
+		expect(focusTaken(1_000, 1_000)).toBe(false);
 	});
 
 	test("reports every ten seconds keep the runner awake every twenty, paced from the last one taken", () => {
@@ -65,5 +67,9 @@ describe("a page's focus and typing, as they bear on a runner", () => {
 		expect(wakes.take("a", 15_000)).toBe(true);
 		// A clock that stepped back asks again rather than never.
 		expect(wakes.take("b", 1_000)).toBe(true);
+		// Paced from when it was last asked, whenever that was.
+		expect(wakes.take("c", 100_000)).toBe(true);
+		expect(wakes.take("c", 100_000 + 14_999)).toBe(false);
+		expect(wakes.take("c", 100_000 + 15_000)).toBe(true);
 	});
 });
