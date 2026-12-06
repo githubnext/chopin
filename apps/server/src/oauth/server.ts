@@ -480,6 +480,13 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 	 * used gets a page, never an answer at a redirect URI it lists.
 	 */
 	async function named(clientId: string | undefined): Promise<Client | Response> {
+		if (clientId !== undefined && /^http:\/\//i.test(clientId)) {
+			return problem(
+				"This app's client ID isn't an HTTPS address",
+				"A client ID that is a web address must use HTTPS. Ask the app's developer to publish its "
+					+ "description at an https:// address.",
+			);
+		}
 		if (clientId === undefined || !namesDocument(clientId)) {
 			return registered(clientId) ?? problem(
 				"This app isn't registered with Chopin",
