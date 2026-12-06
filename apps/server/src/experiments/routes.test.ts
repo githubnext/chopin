@@ -6764,7 +6764,7 @@ test("a pending token revokes its machine only while it could still become its t
 
 test("expired connections cannot be revived by replay", () => {
 	let now = 0;
-	let connections = new Connections(() => now);
+	let connections = new Connections(() => now, undefined, undefined, () => now);
 	let result = connections.open(
 		{ id: "machine", owner: "alice", login: "alice", autoRun: false },
 		"Laptop",

@@ -2229,12 +2229,12 @@ test("a step of the wall clock as a machine reconnects never ends a build its co
 		expect(await sweep()).toMatchObject({ state: "running" });
 		// The wall clock alone steps 80 seconds on: by it, the build's own connection has gone
 		// unheard for 90 seconds, and the machine's new one has been open 85, past a heartbeat's
-		// allowance.
+		// allowance. Neither is so on the clock that only moves forward, which both count on.
 		await clocks.step(80_000);
 		expect(await sweep()).toMatchObject({ state: "running" });
-		// The allowance is counted on the clock that only moves forward: 50 seconds more is still
-		// inside it, and the next 10 are past it.
-		await clocks.advance(50_000);
+		// On that clock, the build's own connection, last heard as it was claimed, has gone unheard
+		// 85 seconds 75 seconds on, and 95, past its life, 10 seconds later.
+		await clocks.advance(75_000);
 		expect(await sweep()).toMatchObject({ state: "running" });
 		await clocks.advance(10_000);
 		expect(await sweep()).toMatchObject({ state: "failed", error: MACHINE_LOST });
@@ -2305,11 +2305,11 @@ test("a running build its connector renews on the machine's new connection carri
 
 test("a running build whose machine never comes back from a blip ends as disconnected once the window has passed", async () => {
 	let context = await setup({ resumeMs: 120_000 });
-	let clock = clockFor(context);
+	let clocks = clocksFor(context);
 	try {
 		await running(context);
 		let after = async (ms: number) => {
-			await clock.advance(ms);
+			await clocks.advance(ms);
 			await context.implementations.sweep();
 			return context.plan.builds.at(-1)!;
 		};
@@ -2320,6 +2320,7 @@ test("a running build whose machine never comes back from a blip ends as disconn
 			error: "Your local agent disconnected.",
 		});
 	} finally {
+		clocks.restore();
 		setSystemTime();
 		await Plan.close(context.plan);
 	}
