@@ -12,10 +12,11 @@ part of a longer one and never answer it.
 
   qga.py SOCKET wait SECONDS                 wait until the agent answers
   qga.py SOCKET call COMMAND [ARGUMENTS]     run an agent command; print its "return" as JSON
-  qga.py SOCKET exec PROGRAM [ARG...]        run a program in the guest; print its output; exit with its code
+  qga.py SOCKET exec PROGRAM [ARG...]        run a program in the guest and print its output
   qga.py SOCKET shutdown                     ask Windows to shut down, and stay until the VM closes the socket
 
-Exit codes: 0 done; 1 the agent answered with an error, or the program it ran failed; 2 no answer in time.
+Exit codes: 0 done; 1 the agent answered with an error, or the program exited with another code than 0 (qga.py
+prints that code); 2 no answer in time.
 """
 import base64
 import json
@@ -156,7 +157,10 @@ def run(path, argv, timeout):
         if status.get(name):
             stream.write(base64.b64decode(status[name]))
             stream.flush()
-    return status.get("exitcode", 1)
+    code = status.get("exitcode", 1)
+    if code != 0:
+        print(f"qga: {argv[0]} exited {code}", file=sys.stderr)
+    return code
 
 
 def main(argv):

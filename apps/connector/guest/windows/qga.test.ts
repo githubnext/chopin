@@ -164,6 +164,22 @@ describe.skipIf(process.platform === "win32" || !python)("qga.py", () => {
 		expect(result.exitedAt).toBeGreaterThanOrEqual(fake.closedAt());
 	});
 
+	test("a program the agent runs that exits other than 0 makes exec exit 1 and name the code", async () => {
+		let fake = agent({
+			answer: (request) => {
+				if (request.execute === "guest-sync-delimited") return synced(request);
+				if (request.execute === "guest-exec") return `${JSON.stringify({ return: { pid: 42 }, id: request.id })}\n`;
+				let status = { exited: true, exitcode: 2, "out-data": Buffer.from("refused\n").toString("base64") };
+				return `${JSON.stringify({ return: status, id: request.id })}\n`;
+			},
+		});
+		let result = await qga(fake.path, "exec", "powershell.exe", "-File", "identity.ps1");
+		fake.stop();
+		expect(result.code).toBe(1);
+		expect(result.stdout).toBe("refused\n");
+		expect(result.stderr).toContain("powershell.exe exited 2");
+	});
+
 	test("waiting for an agent that never answers exits 2", async () => {
 		let fake = agent({ answer: () => null });
 		let result = await qga(fake.path, "wait", "3");
