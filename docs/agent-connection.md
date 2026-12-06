@@ -30,7 +30,7 @@ The server ignores unknown feature names and lists negotiated features in `attac
 | Feature                    | Enables                                                                                                                                 |
 | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | `decision-option-previews` | Option `preview` Markdown and the `upload_plan_image` host tool.                                                                        |
-| `resumable-sessions`       | [Resuming](#resuming-after-a-dropped-link) sessions and open Decisions after unexpected drops.                                          |
+| `resumable-sessions`       | [Resumes](#resume-after-a-dropped-link) of sessions and open Decisions after unexpected drops.                                          |
 | `restart-notice`           | [`restarting`](#when-the-server-is-restarting) frame before `1012` restart close.                                                       |
 | `capability-catalog`       | [`capabilities`](#capability-catalog) report (models, levels, commands) and per-turn choices.                                           |
 | `attachments`              | Structured [`attachments`](#images-and-files-in-a-turn) on `turn`.                                                                      |
@@ -46,7 +46,7 @@ The server ignores unknown feature names and lists negotiated features in `attac
 | `turn-handover`            | With `resumable-sessions`: `seq`-numbered frames and [live turn handover](#a-turn-across-a-restart).                                    |
 | `turn-reattach`            | With `turn-handover`: [armed turns](#a-turn-when-the-server-stops-without-warning) that outlive a server that stops without warning.    |
 | `turn-launches`            | With `ai-credentials`: per-turn `payer` launches for each turn's own person (required on pool runners).                                 |
-| `portable-idle`            | [`flushed`](#moving-an-idle-planner) after each turn so saved idle Planners can move between pool VMs.                                  |
+| `portable-idle`            | [`flushed`](#idle-planners-and-saved-turns) after each turn so saved idle Planners can move between pool VMs.                           |
 
 ## Frames and handshake
 
@@ -118,7 +118,9 @@ Each frame group enforces these timing and protocol constraints:
 - **`seq` (`turn-handover`):** Strictly increasing integers starting at `1` per turn on `tools`, `part`, `host-tool-call`, and `turn-end`.
 - **Legacy workflow fields:** `runs`, `run-stage-deltas`, `workflowRunId`, `workflowStageId`, and `rootRunId` are rejected as `malformed-message`.
 
-### Moving an idle Planner
+<a id="moving-an-idle-planner"></a>
+
+### Idle Planners and saved turns
 
 With `portable-idle`, the client sends `flushed` after each turn's `turn-end`, including `isolated` background job turns (a later `flushed` for the same turn replaces an earlier one):
 
@@ -191,7 +193,9 @@ The following table lists the WebSocket close codes Chopin sends:
 | `1011` / `1012`                            | `refused` (`unavailable`) / `restarting` | Transient error / server restarting                                                     |
 | `4401` / `4403` / `4404` / `4409` / `4426` | `refused`                                | Auth / forbidden or revoked / missing or archived / already attached / version mismatch |
 
-### Resuming after a dropped link
+<a id="resuming-after-a-dropped-link"></a>
+
+### Resume after a dropped link
 
 With `resumable-sessions`, reconnect with the same account, send `attach`, and send `resume` as the **first message** after `attached`, listing held `sessions` and pending `requests`. The server replies `resumed` and replays unacknowledged `input-result` frames; destroy any local sessions absent from `resumed`.
 
@@ -239,7 +243,7 @@ The backend connects to `/api/v1/agent` (advertising `ai-credentials` and `turn-
 
 ### When a Planner moves to another machine
 
-When an idle Planner yields (see [Moving an idle Planner](#moving-an-idle-planner)), Chopin closes its link (`access-revoked`) and gives the backend up to 30 seconds to close sessions. The connector removes that workspace, its tokens, and its local state. On the next pool VM, the backend reopens its session. With [snapshot images](self-hosting.md#planner-snapshot-store-snapshot_store_url), the connector restores the saved files from the snapshot store using the generation in Chopin's signed record.
+When an idle Planner yields (see [Idle Planners and saved turns](#idle-planners-and-saved-turns)), Chopin closes its link (`access-revoked`) and gives the backend up to 30 seconds to close sessions. The connector removes that workspace, its tokens, and its local state. On the next pool VM, the backend reopens its session. With [snapshot images](self-hosting.md#planner-snapshot-store-snapshot_store_url), the connector restores the saved files from the snapshot store using the generation in Chopin's signed record.
 
 A move doesn't carry the following local state:
 
