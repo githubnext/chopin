@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 
 import { runnerKey } from "../experiments/runner-key";
 import { contractId as id, openedStorage, testLease, userAndChannel } from "./contract-support";
-import { StorageError } from "./errors";
+import { PoolVmMappingMissing, StorageError } from "./errors";
 
 import type { StorageFactory } from "./contract-support";
 import type { BaseAsk, BuilderLeaseRecord, CreateMachine } from "./model";
@@ -675,6 +675,19 @@ export function machineContract(name: string, factory: StorageFactory) {
 				expect(await register(standalone)).toBe(true);
 				expect(await storage.machines.poolVmScaleSet(await paired(standalone))).toBeUndefined();
 				expect(await storage.machines.poolVmScaleSet(copier)).toBeUndefined();
+				// A copier's VM deleted with its mapping left behind: a standalone VM of its name can't be
+				// mapped at that resource, so it can't pair as one there, and it is no copier.
+				let left = await mapped(copiers);
+				let leftCopier = await paired(left);
+				expect(await storage.machines.revokePool(lease, leftCopier, new Date())).toBe(true);
+				let reused = { resourceId: left.resourceId, vmId: crypto.randomUUID() };
+				expect(await register(reused, copiers)).toBe(false);
+				expect(await register(reused)).toBe(false);
+				let pairing = await paired(reused).catch((caught: unknown) => caught);
+				expect(pairing).toBeInstanceOf(PoolVmMappingMissing);
+				expect((await storage.machines.pool()).some(machine => machine.vmId === reused.vmId)).toBe(
+					false,
+				);
 				// A machine of no mapped VM has none.
 				expect(await storage.machines.poolVmScaleSet(id("machine"))).toBeUndefined();
 			} finally {
