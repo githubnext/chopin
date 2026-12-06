@@ -360,8 +360,9 @@ export declare namespace Chat {
 		queued?: Queued;
 		/**
 		 * On a member's message to the Planner given to the turn running, whose machine did not
-		 * confirm taking it: it may not have been read, and it is never given or started again, so
-		 * nothing is read twice. Its sender can send it again.
+		 * confirm taking it, or which a server that stopped without warning had not seen that turn
+		 * end with: it may not have been read, and it is never given or started again, so nothing is
+		 * read twice. Its sender can send it again.
 		 */
 		unconfirmed?: true;
 	};

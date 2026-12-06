@@ -15,6 +15,7 @@ import { queueRows } from "./job-harness.test-fixtures";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { testLease } from "../storage/contract-support";
 import { senderSignedIn } from "./sender-access";
+import { SteerUnsent } from "../harness/turn-errors";
 
 import type { Chat as Wire } from "@chopin/protocol";
 import type { Socket } from "../wire";
@@ -933,4 +934,86 @@ test("a message to a machine's Planner whose turn finds no owner because its pro
 	Chat.resume(next.context);
 	await until(() => next.prompts.length === 1);
 	expect(next.prompts[0]).toContain("write the plan");
+});
+
+/**
+ * ana's turn runs; her second message is given to it and acknowledged, and the process is killed
+ * before the turn takes it (its machine hasn't read it yet).
+ */
+async function steeredThenKilled(
+	made: Array<"read_plan" | "refine_decision"> = ["read_plan"],
+	refused = false,
+) {
+	let h = recorded();
+	let taking = Promise.withResolvers<void>();
+	let open = h.context.openPlannerSession!;
+	h.context.openPlannerSession = async (...args) => {
+		let opened = await open(...args);
+		if (opened.ok && opened.value.steer) {
+			let steer = opened.value.steer.bind(opened.value);
+			opened.value.steer = async text => {
+				await taking.promise;
+				// The turn's machine refuses it, having read none of it: it goes in line instead.
+				if (refused) throw new SteerUnsent("the turn ended");
+				return steer(text);
+			};
+		}
+		return opened;
+	};
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => h.prompts.length === 1);
+	await calls(h, made);
+	let given = member("@chopin and add a timeline");
+	let acked: Record<string, unknown>[] = [];
+	await Chat.send(
+		h.context,
+		{ ...socket(), send: (raw: string) => acked.push(JSON.parse(raw)) } as Socket,
+		given,
+	);
+	expect(acked).toContainEqual(expect.objectContaining({ kind: "chat:send", id: given.requestId }));
+	return { h, given: given.requestId, release: () => taking.resolve() };
+}
+
+test("a message given to the running turn, acknowledged, and cut off with that turn before the turn took it is never silently lost: Chat says it may not have been read", async () => {
+	let { h, given, release } = await steeredThenKilled();
+	try {
+		let next = await killed(h);
+		let entry = next.chat.entries.find(value => value.id === given);
+		expect(entry?.unconfirmed).toBe(true);
+		expect(entry).not.toHaveProperty("turnGiven");
+		Chat.resume(next.context);
+		await until(() => next.prompts.length >= 1);
+		await Bun.sleep(20);
+		// Never run again by itself: the reply it was given to may have read it.
+		expect(next.prompts.some(prompt => prompt.includes("add a timeline"))).toBe(false);
+	} finally {
+		release();
+	}
+});
+
+test("a message the running turn took ends with that turn: nothing saved says it was given, and no client is sent the mark", async () => {
+	let { h, given, release } = await steeredThenKilled();
+	expect(h.saved().find(entry => entry.id === given)).toHaveProperty("turnGiven", true);
+	expect(JSON.stringify(h.frames)).not.toContain("turnGiven");
+	release();
+	await until(() => h.steered.length === 1);
+	h.emit("session.idle");
+	await until(() => !h.chat.busy);
+	let saved = h.saved().find(entry => entry.id === given)!;
+	expect(saved).not.toHaveProperty("turnGiven");
+	expect(saved.unconfirmed).toBeUndefined();
+	let next = await killed(h);
+	expect(next.chat.entries.find(entry => entry.id === given)?.unconfirmed).toBeUndefined();
+});
+
+test("a message given to the running turn that the turn's machine refused waits in line instead, saved so, and isn't said to be unread", async () => {
+	let { h, given, release } = await steeredThenKilled(["read_plan"], true);
+	release();
+	await until(() => h.chat.queue.some(item => item.entry === given));
+	await until(() => h.saved().find(entry => entry.id === given)?.queued?.position !== undefined);
+	let saved = h.saved().find(entry => entry.id === given)!;
+	expect(saved).not.toHaveProperty("turnGiven");
+	let next = await killed(h);
+	expect(next.chat.entries.find(entry => entry.id === given)?.unconfirmed).toBeUndefined();
+	expect(next.chat.queue.map(item => item.entry)).toContain(given);
 });
