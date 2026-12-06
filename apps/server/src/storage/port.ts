@@ -1108,7 +1108,7 @@ export interface DocumentRefStore {
 	take(lease: Lease, hold: RefHold & { now: Date; until: Date }): Promise<boolean>;
 	/**
 	 * Moves `until` later for `hold`'s holder while it still holds `ref` unbroken: the same document,
-	 * operation and epoch, unexpired at `now` and unsettled. Otherwise false, and never takes the
+	 * operation and epoch, unexpired at `now` and by the store's own clock, and unsettled. Otherwise false, and never takes the
 	 * branch anew, as `take` would once the hold was gone, so a hold that lapsed, even for a moment,
 	 * is never renewed as if it hadn't.
 	 */

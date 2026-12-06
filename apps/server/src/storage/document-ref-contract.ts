@@ -268,8 +268,13 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 			try {
 				let { first, second, repositoryId, ref, lease } = await twoDocuments(storage);
 				let refs = storage.documentRefs;
+				// Times from now on the clock, which the store also judges a renewal by.
+				let base = Date.now();
+				let T0 = new Date(base);
+				let T1 = new Date(base + 10 * 60_000);
+				let T2 = new Date(base + 20 * 60_000);
 				let at = { repositoryId, ref };
-				let holder = await held(storage, lease, at, first, "pull-request", 1);
+				let holder = await held(storage, lease, at, first, "pull-request", 1, T0, T1);
 				let mine = {
 					...at,
 					holder,
@@ -283,9 +288,9 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 					documentId: second,
 					operation: "create" as const,
 				};
-				expect(await refs.renew(lease, { ...mine, now: NOW, until: LATER })).toBe(true);
-				// Held until LATER now: past its first time, nobody else takes it.
-				expect(await refs.take(lease, { ...theirs, now: SOON, until: LATER })).toBe(false);
+				expect(await refs.renew(lease, { ...mine, now: T0, until: T2 })).toBe(true);
+				// Held until T2 now: past its first time, nobody else takes it.
+				expect(await refs.take(lease, { ...theirs, now: T1, until: T2 })).toBe(false);
 				// Not for another document, operation or epoch.
 				for (
 					let changed of [
@@ -294,31 +299,47 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 						{ epoch: 2 },
 					]
 				) {
-					expect(await refs.renew(lease, { ...mine, ...changed, now: NOW, until: LATER })).toBe(
+					expect(await refs.renew(lease, { ...mine, ...changed, now: T0, until: T2 })).toBe(
 						false,
 					);
 				}
 				// Not once its time passed.
-				expect(await refs.renew(lease, { ...mine, now: LATER, until: LATER })).toBe(false);
+				expect(await refs.renew(lease, { ...mine, now: T2, until: T2 })).toBe(false);
 				// Not once it was let go, though nobody holds the branch: that is taking it anew.
 				await refs.release(lease, { ...at, holder });
-				expect(await refs.renew(lease, { ...mine, now: NOW, until: LATER })).toBe(false);
-				expect(await refs.take(lease, { ...theirs, now: NOW, until: SOON })).toBe(true);
+				expect(await refs.renew(lease, { ...mine, now: T0, until: T2 })).toBe(false);
+				expect(await refs.take(lease, { ...theirs, now: T0, until: T1 })).toBe(true);
 				// Not once another holder took it over after its time.
 				let late = { ...at, ref: `${ref}-late` };
-				let lapsed = await held(storage, lease, late, first, "pull-request", 1);
+				let lapsed = await held(storage, lease, late, first, "pull-request", 1, T0, T1);
 				expect(
-					await refs.take(lease, { ...theirs, ...late, now: LATER, until: LATER }),
+					await refs.take(lease, { ...theirs, ...late, now: T2, until: T2 }),
 				).toBe(true);
 				expect(
-					await refs.renew(lease, { ...mine, ...late, holder: lapsed, now: NOW, until: LATER }),
+					await refs.renew(lease, { ...mine, ...late, holder: lapsed, now: T0, until: T2 }),
+				).toBe(false);
+				// Not once its time passed by the store's own clock, though the caller's time says not.
+				let stale = { ...at, ref: `${ref}-stale` };
+				let brief = await held(
+					storage,
+					lease,
+					stale,
+					first,
+					"pull-request",
+					1,
+					T0,
+					new Date(base + 50),
+				);
+				await Bun.sleep(100);
+				expect(
+					await refs.renew(lease, { ...mine, ...stale, holder: brief, now: T0, until: T2 }),
 				).toBe(false);
 				// Not once its outcome was settled.
 				let lost = { ...at, ref: `${ref}-lost` };
-				let settled = await held(storage, lease, lost, first, "pull-request", 1);
+				let settled = await held(storage, lease, lost, first, "pull-request", 1, T0, T1);
 				await refs.unknown(lease, { ...lost, holder: settled });
 				expect(
-					await refs.renew(lease, { ...mine, ...lost, holder: settled, now: NOW, until: LATER }),
+					await refs.renew(lease, { ...mine, ...lost, holder: settled, now: T0, until: T2 }),
 				).toBe(false);
 			} finally {
 				await storage.close();
