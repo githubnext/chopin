@@ -254,6 +254,17 @@ test("status says how many builds the running connector runs at once, and whethe
 	expect(formatStatus(shared)).toContain(
 		"              Each launch has its own share of the machine's memory: a Planner's is reclaimed last, and a build is stopped first if it runs out, unless the build lowers its own out-of-memory score",
 	);
+	// Where the pool image's helper pins each build's score, no build can lower it.
+	await writeFile(
+		join(directory, `${lock}.builds.json`),
+		JSON.stringify({ count: 1, saved: false, shares: { own: true, pinned: true } }),
+	);
+	let pinned = await collectStatus({ directory, server: "https://x", source: "config", host });
+	expect(pinned.connectors[0]?.builds?.shares).toEqual({ own: true, pinned: true });
+	expect(formatStatus(pinned)).toContain(
+		"              Each launch has its own share of the machine's memory: a Planner's is reclaimed last, and a build is stopped first if it runs out",
+	);
+	expect(formatStatus(pinned)).not.toContain("unless the build lowers its own out-of-memory score");
 	await writeFile(
 		join(directory, `${lock}.builds.json`),
 		JSON.stringify({ count: 1, saved: false, shares: { own: false, why: "its cgroup is busy" } }),

@@ -50,6 +50,11 @@ export type ConnectSettings = {
 	 */
 	attest?: string;
 	/**
+	 * `--image-helper`, or CHOPIN_IMAGE_HELPER where it was set: the pool image's privileged helper's
+	 * socket, which the service asks too, as it pins each build's out-of-memory score.
+	 */
+	imageHelper?: string;
+	/**
 	 * What `chopin init` staged for these settings, as a machine image is made: a
 	 * connect at the image's boot runs on them, given no settings of its own, and refuses to start
 	 * when what is staged differs from what was recorded.

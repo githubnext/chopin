@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { createConnection, type Socket } from "node:net";
 import { ConnectorError } from "./mcp";
+import { type PathFacts, privilegedSocket } from "./snapshot-engine";
 
 const MAX_REQUEST_BYTES = 4 * 1024;
 const MAX_REPLY_BYTES = 64 * 1024;
@@ -96,6 +97,21 @@ export function imageDocument(value: unknown) {
 		throw malformed();
 	}
 	return document;
+}
+
+/**
+ * Asks the pool image's helper at `path` to pin a build's shell's out-of-memory score (`pin-oom`):
+ * the process `pid` that started at `startTime`, in clock ticks since boot (field 22 of
+ * `/proc/PID/stat`). Only a helper whose socket nobody but root could have placed is asked, so
+ * nothing else can say it pinned one.
+ */
+export async function pinOom(path: string, pid: number, startTime: number, facts?: PathFacts) {
+	if (!privilegedSocket(path, facts)) {
+		throw helperError(
+			"The pool image helper's socket isn't one only root could have placed, so chopin won't ask it to pin a build's out-of-memory score. Check --image-helper or CHOPIN_IMAGE_HELPER in the pool image.",
+		);
+	}
+	await askImageHelper(path, { op: "pin-oom", pid, startTime }, new AbortController().signal);
 }
 
 export async function askImageHelper(

@@ -811,6 +811,23 @@ describe("each launch's own share of the pool, on Linux", () => {
 		expect(files.get(`${child(build.procs)}/cpu.weight`)).toBe("100");
 		expect(build.oomScoreAdj).toBe(1000);
 		expect(files.has(`${child(build.procs)}/memory.low`)).toBe(false);
+		expect(build.pin).toBeUndefined();
+	});
+
+	test("where the pool image's helper pins a build's score, a build's share asks it, and a Planner's never does", async () => {
+		let { fs } = cgroupTree(tree);
+		let pinned: Array<[number, number]> = [];
+		let cap = cgroupCap({
+			service: true,
+			files: fs,
+			root: ROOT,
+			delegated: () => true,
+			pin: async (pid, startTime) => void pinned.push([pid, startTime]),
+		});
+		if ("reason" in cap) throw new Error(cap.reason);
+		expect(cap.share!("planner")!.pin).toBeUndefined();
+		await cap.share!("build")!.pin!(5150, 123456);
+		expect(pinned).toEqual([[5150, 123456]]);
 	});
 
 	test("a build the kernel ended for memory says so once its processes are gone, and its cgroup goes", () => {
@@ -909,6 +926,10 @@ describe("each launch's own share of the pool, on Linux", () => {
 		// On a smaller machine the floor is a quarter of the limit.
 		expect(sharesWords({ own: true }, 6144)).toBe(
 			" Each launch has its own share of it: a Planner's first 1.5 GiB are reclaimed last, and a build is stopped first if memory runs out, unless it lowers its own out-of-memory score.",
+		);
+		// Where the pool image's helper pins each build's score, no build can lower it.
+		expect(sharesWords({ own: true, pinned: true }, 6144)).toBe(
+			" Each launch has its own share of it: a Planner's first 1.5 GiB are reclaimed last, and a build is stopped first if memory runs out.",
 		);
 	});
 
