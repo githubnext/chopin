@@ -349,13 +349,34 @@ export interface SessionStore {
 	signOut(id: string, now: Date, lease?: Lease): Promise<SignedOut>;
 	/**
 	 * Signs `userId` out everywhere at `now`, in one write: deletes every login of theirs, held or
-	 * not, ends every OAuth grant of theirs, and keeps `now` as the time every launch of theirs that
-	 * started at or before it is refused (`signedOutEverywhereAt`). Returns the deleted logins' ids.
-	 * With `lease`, only while it is held.
+	 * not, ends every OAuth grant of theirs, and keeps their sign-out pending as `operation`, in place
+	 * of any pending before it: until that operation finishes it (`finishSignOutEverywhere`), every
+	 * launch of theirs is refused (`signedOutEverywhereAt` says `"pending"`). Returns the deleted
+	 * logins' ids. With `lease`, only while it is held.
 	 */
-	deleteForUser(userId: string, now: Date, lease?: Lease): Promise<string[]>;
-	/** When `userId` was last signed out everywhere (`deleteForUser`), if ever. */
-	signedOutEverywhereAt(userId: string): Promise<Date | undefined>;
+	deleteForUser(userId: string, now: Date, lease?: Lease, operation?: string): Promise<string[]>;
+	/**
+	 * Finishes `userId`'s sign-out everywhere pending as `operation`, at `at` or at their last finished
+	 * one's time where that is later: from then on, every launch of theirs that started at or before
+	 * it is refused, and none after it. False, and nothing changes, where `operation` isn't the one
+	 * pending. With `lease`, only while it is held.
+	 */
+	finishSignOutEverywhere(
+		userId: string,
+		operation: string,
+		at: Date,
+		lease?: Lease,
+	): Promise<boolean>;
+	/**
+	 * Every sign-out everywhere pending, by person and the operation that may finish it, as a writer
+	 * that stopped before finishing one left it.
+	 */
+	pendingSignOutsEverywhere(): Promise<Array<{ userId: string; operation: string }>>;
+	/**
+	 * When `userId` was last signed out everywhere (`deleteForUser`): `"pending"` while that is
+	 * being finished, nothing if never.
+	 */
+	signedOutEverywhereAt(userId: string): Promise<Date | "pending" | undefined>;
 	/**
 	 * Release all Planner owners; retain only unexpired sessions with encrypted credentials, and of
 	 * the held ones only those some work still rests on. A document whose persisted Planner hold
@@ -1937,6 +1958,11 @@ export interface StorageAdapter {
 	 * its own clock says. Storage kept in one process has none: its clock is that process's.
 	 */
 	now?(): Promise<Date>;
+	/**
+	 * The latest time `now` has answered in this process, by any storage of this kind: no later
+	 * reading of a database clock that stepped back is earlier than a launch's start read before it.
+	 */
+	latestNow?(): Date | undefined;
 	migrate(): Promise<void>;
 	health(): Promise<void>;
 	close(): Promise<void>;

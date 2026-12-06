@@ -41,6 +41,7 @@ import {
 	ResearchProjectionConflict,
 } from "../model";
 
+import { SIGN_OUT_PENDING } from "../sign-out-pending";
 import type {
 	AddUserProject,
 	AddUserProjectResult,
@@ -747,16 +748,36 @@ export class MemoryStorage implements StorageAdapter {
 			this.#sessions.set(id, session({ ...login, signedOutAt }));
 			return { outcome: "held", rests, signedOutAt: new Date(signedOutAt) };
 		},
-		deleteForUser: async (userId, now, lease) => {
+		deleteForUser: async (userId, now, lease, operation = crypto.randomUUID()) => {
 			this.#signOutLease(lease);
-			let latest = this.#everywhere.get(userId);
-			if (!latest || latest < now) this.#everywhere.set(userId, new Date(now));
+			let at = this.#everywhere.get(userId);
+			let pending = this.#everywherePending.get(userId);
+			this.#everywherePending.set(userId, {
+				operation,
+				...(pending ? pending.finished && { finished: pending.finished } : at && { finished: at }),
+			});
+			this.#everywhere.set(userId, SIGN_OUT_PENDING);
 			this.#oauth.endFor(userId, now);
 			let ids = [...this.#sessions].filter(([, value]) => value.userId === userId)
 				.map(([id]) => id);
 			return this.#deleteSessions(ids, now);
 		},
+		finishSignOutEverywhere: async (userId, operation, at, lease) => {
+			this.#signOutLease(lease);
+			let pending = this.#everywherePending.get(userId);
+			if (pending?.operation !== operation) return false;
+			this.#everywherePending.delete(userId);
+			this.#everywhere.set(
+				userId,
+				new Date(Math.max(at.getTime(), pending.finished?.getTime() ?? 0)),
+			);
+			return true;
+		},
+		pendingSignOutsEverywhere: async () =>
+			[...this.#everywherePending].map(([userId, { operation }]) => ({ userId, operation }))
+				.toSorted((a, b) => a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0),
 		signedOutEverywhereAt: async userId => {
+			if (this.#everywherePending.has(userId)) return "pending";
 			let at = this.#everywhere.get(userId);
 			return at && new Date(at);
 		},
@@ -790,6 +811,11 @@ export class MemoryStorage implements StorageAdapter {
 	#rests = new Map<string, Map<string, LoginRest>>();
 	/** When each person was last signed out everywhere. */
 	#everywhere = new Map<string, Date>();
+	/**
+	 * Each sign-out everywhere still pending (`#everywhere` holds `SIGN_OUT_PENDING` for it): the
+	 * operation that may finish it, and the time the person's last finished one was given.
+	 */
+	#everywherePending = new Map<string, { operation: string; finished?: Date }>();
 
 	#restsOf(id: string): LoginRest[] {
 		return [...this.#rests.get(id)?.values() ?? []]

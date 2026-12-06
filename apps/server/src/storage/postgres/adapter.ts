@@ -62,6 +62,7 @@ import {
 	ResearchProjectionConflict,
 } from "../model";
 
+import { SIGN_OUT_PENDING } from "../sign-out-pending";
 import type { TransactionSQL } from "bun";
 import type { OpenCard } from "../../questions/open-cards";
 import type { TranscriptRows } from "./chat-entries";
@@ -773,6 +774,9 @@ function leaseConnection(url: string): LeaseConnection {
 	return { sql, name };
 }
 
+/** The latest time any `PostgresStorage.now` has answered in this process (`latestNow`). */
+let latestNow = 0;
+
 /** PostgreSQL is the reference implementation, not part of the storage contract. */
 export class PostgresStorage implements StorageAdapter {
 	readonly driver = "postgres";
@@ -1321,17 +1325,23 @@ export class PostgresStorage implements StorageAdapter {
 						signedOutAt: new Date(now),
 					};
 				})),
-		deleteForUser: (userId, now, lease) =>
+		deleteForUser: (userId, now, lease, operation = crypto.randomUUID()) =>
 			this.#run("sign a person out everywhere", () =>
 				this.#sql.begin(async transaction => {
 					await this.#signOutLease(transaction, lease);
 					// The person's row orders this with an approval of an app for them (OAuthStore.approve).
 					await transaction`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
+					// Pending until `operation` finishes it: every launch of theirs is refused meanwhile,
+					// whatever stops this process before then. The time their last sign-out was finished at
+					// is kept, so the next is never given an earlier one.
 					await transaction`
-					INSERT INTO signed_out_everywhere (user_id, signed_out_at)
-					SELECT id, ${now} FROM users WHERE id = ${userId}
-					ON CONFLICT (user_id) DO UPDATE
-					SET signed_out_at = GREATEST(signed_out_everywhere.signed_out_at, EXCLUDED.signed_out_at)
+					INSERT INTO signed_out_everywhere (user_id, signed_out_at, pending_id)
+					SELECT id, ${SIGN_OUT_PENDING}, ${operation}::uuid FROM users WHERE id = ${userId}
+					ON CONFLICT (user_id) DO UPDATE SET
+						finished_at = CASE WHEN signed_out_everywhere.pending_id IS NULL
+							THEN signed_out_everywhere.signed_out_at ELSE signed_out_everywhere.finished_at END,
+						signed_out_at = EXCLUDED.signed_out_at,
+						pending_id = EXCLUDED.pending_id
 				`;
 					await transaction`
 					UPDATE oauth_grants SET ended_at = ${now} WHERE user_id = ${userId} AND ended_at IS NULL
@@ -1348,12 +1358,36 @@ export class PostgresStorage implements StorageAdapter {
 					}
 					return this.#deleteSessions(transaction, ids.map(row => row.id));
 				})),
+		finishSignOutEverywhere: (userId, operation, at, lease) =>
+			this.#run(
+				"finish signing a person out everywhere",
+				() =>
+					this.#sql.begin(async transaction => {
+						await this.#signOutLease(transaction, lease);
+						let finished = await transaction`
+					UPDATE signed_out_everywhere
+					SET signed_out_at = GREATEST(${at}::timestamptz, finished_at), pending_id = NULL,
+						finished_at = NULL
+					WHERE user_id = ${userId} AND pending_id = ${operation}::uuid
+					RETURNING user_id
+				`;
+						return finished.length > 0;
+					}),
+			),
+		pendingSignOutsEverywhere: () =>
+			this.#run("read whose sign-out everywhere is pending", async () => {
+				return await this.#sql<{ userId: string; operation: string }[]>`
+				SELECT user_id AS "userId", pending_id::text AS operation FROM signed_out_everywhere
+				WHERE pending_id IS NOT NULL ORDER BY user_id
+			`;
+			}),
 		signedOutEverywhereAt: userId =>
 			this.#run("read when a person was signed out everywhere", async () => {
-				let [row] = await this.#sql<{ at: Timestamp }[]>`
-				SELECT signed_out_at AS at FROM signed_out_everywhere WHERE user_id = ${userId}
+				let [row] = await this.#sql<{ at: Timestamp; pending: boolean }[]>`
+				SELECT signed_out_at AS at, pending_id IS NOT NULL AS pending
+				FROM signed_out_everywhere WHERE user_id = ${userId}
 			`;
-				return row ? new Date(row.at) : undefined;
+				return !row ? undefined : row.pending ? "pending" : new Date(row.at);
 			}),
 		deleteExpired: now =>
 			this.#run("delete expired login sessions", () =>
@@ -1674,8 +1708,14 @@ export class PostgresStorage implements StorageAdapter {
 	async now(): Promise<Date> {
 		return this.#run("read the database's clock", async () => {
 			let [row] = await this.#sql<{ now: Date }[]>`SELECT clock_timestamp() AS now`;
-			return new Date(row!.now);
+			let now = new Date(row!.now);
+			latestNow = Math.max(latestNow, now.getTime());
+			return now;
 		});
+	}
+
+	latestNow(): Date | undefined {
+		return latestNow ? new Date(latestNow) : undefined;
 	}
 
 	async health(): Promise<void> {

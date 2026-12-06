@@ -154,7 +154,8 @@ function copyRest(rest: LoginRest): LoginRest {
  * Whether `userId` was signed out everywhere at or after `startedAt`, when a launch of theirs began
  * (`SessionStore.deleteForUser`): that launch is refused for good, after a restart and after they
  * sign in again. One begun at the very time of the sign-out is refused too, and one whose start
- * isn't known counts as begun before any.
+ * isn't known counts as begun before any. While their sign-out everywhere is still being finished,
+ * every launch of theirs is refused.
  */
 export async function signedOutSince(
 	storage: Pick<StorageAdapter, "sessions">,
@@ -163,6 +164,7 @@ export async function signedOutSince(
 ): Promise<boolean> {
 	let at = await storage.sessions.signedOutEverywhereAt(userId);
 	if (!at) return false;
+	if (at === "pending") return true;
 	return startedAt === undefined || new Date(startedAt).getTime() <= at.getTime();
 }
 
@@ -643,10 +645,13 @@ export class Sessions {
 	/** How many times this process has finished signing someone out everywhere. */
 	#everywhereCount = 0;
 	/**
-	 * Each person signed out everywhere here: which of those times was their last, and how many of
-	 * their sign-outs everywhere are under way.
+	 * Each person signed out everywhere here: which of those times was their last, how many of
+	 * their sign-outs everywhere are under way, and how many this process is still finishing.
 	 */
-	readonly #everywhere = new Map<string, { last: number; underWay: number }>();
+	readonly #everywhere = new Map<
+		string,
+		{ last: number; underWay: number; finishing: number }
+	>();
 	/**
 	 * Sign-outs whose write failed while this process held the writer lease: its clean-up makes them
 	 * (`cleanupExpired`), as the browser's own retry would.
@@ -1610,6 +1615,13 @@ export class Sessions {
 		running: (rest: LoginRest) => boolean = this.#options.workRunning ?? (() => true),
 	): Promise<void> {
 		if (this.#options.writer?.() === false) return;
+		// A sign-out everywhere a writer that stopped left pending is finished, apart from the rests.
+		await this.finishSignOutsEverywhere().catch(error =>
+			console.warn(
+				"[sessions] could not read whose sign-out everywhere is pending -",
+				error instanceof Error ? error.message : String(error),
+			)
+		);
 		let now = this.#clock().getTime();
 		// Logins Key Vault couldn't open as this writer started are tried again, one try at a time,
 		// while this sweep goes on: until one opens, its rests aren't known here, and nothing ends it.
@@ -1677,24 +1689,41 @@ export class Sessions {
 
 	/**
 	 * Signs `userId` out everywhere, in one write (`SessionStore.deleteForUser`): every login of
-	 * theirs ends at once, held or not, their apps' grants end, and every launch of theirs that started
-	 * by now is refused from then on (`signedOutSince`). Every login of theirs is out of this process
+	 * theirs ends at once, held or not, their apps' grants end, and their sign-out is pending, every
+	 * launch of theirs refused (`signedOutSince`). Every login of theirs is out of this process
 	 * before anything is told: then what was minted on their word hears it once
 	 * (`onSignedOutEverywhere`), whether or not they had a login, and what rests on each login hears
-	 * it ended (`SessionEnd` `everywhere`), each on its own. Past the writer lease, unavailable.
-	 * Returns how many logins ended.
+	 * it ended (`SessionEnd` `everywhere`), each on its own. Then it is finished as of now on the
+	 * database's clock: every launch of theirs that started by then stays refused, a launch whose
+	 * start was read before a check of their sign-in that still answered meanwhile included, and
+	 * later ones run. Where that can't be written, the writer's sweep finishes it. Past the writer
+	 * lease, unavailable. Returns how many logins ended.
 	 */
 	async signOutEverywhere(userId: string): Promise<number> {
 		// From here, no read of their logins under way keeps what it found.
-		let everywhere = this.#everywhere.get(userId) ?? { last: 0, underWay: 0 };
+		let everywhere = this.#everywhere.get(userId) ?? { last: 0, underWay: 0, finishing: 0 };
 		this.#everywhere.set(userId, everywhere);
 		everywhere.underWay++;
-		let stored;
+		everywhere.finishing++;
 		try {
-			// On the database's clock, which every launch start it is compared with is taken on too
-			// (`signedOutSince`): no process's clock running ahead lets one begun before it survive it.
+			return await this.#signOutEverywhere(userId, everywhere);
+		} finally {
+			everywhere.finishing--;
+		}
+	}
+
+	async #signOutEverywhere(
+		userId: string,
+		everywhere: { last: number; underWay: number },
+	): Promise<number> {
+		let stored;
+		// This sign-out alone finishes what it keeps pending: another one after it keeps its own.
+		let operation = crypto.randomUUID();
+		try {
+			// Its grants end as of now on the database's clock. Until it is finished below, storage
+			// keeps it pending: every launch of theirs is refused, whatever stops this before then.
 			let now = this.#storage.now ? await this.#storage.now() : this.#clock();
-			stored = await this.#storage.sessions.deleteForUser(userId, now, this.#fence());
+			stored = await this.#storage.sessions.deleteForUser(userId, now, this.#fence(), operation);
 		} finally {
 			everywhere.underWay--;
 			everywhere.last = ++this.#everywhereCount;
@@ -1730,7 +1759,56 @@ export class Sessions {
 				)
 			),
 		);
+		// A check of their sign-in that read it before it was out of storage and of this process, and
+		// a launch whose start was read before that check, both came before now: the sign-out is
+		// finished as of now on the database's clock, which no such start is later than.
+		await this.#finishEverywhere(userId, operation);
 		return ids.size;
+	}
+
+	/**
+	 * Finishes `userId`'s sign-out everywhere pending as `operation`, as of now on the database's
+	 * clock: launches of theirs started from now on run. One pending as another operation, as a later
+	 * sign-out of theirs keeps, stays as it is. Where that can't be written, it stays pending, every
+	 * launch of theirs refused, until the writer's sweep finishes it (`finishSignOutsEverywhere`).
+	 */
+	async #finishEverywhere(userId: string, operation: string): Promise<void> {
+		try {
+			let at = this.#storage.now ? await this.#storage.now() : this.#clock();
+			// A database clock that stepped back since a launch's start was read here isn't earlier than it.
+			let latest = this.#storage.latestNow?.();
+			if (latest && latest > at) at = latest;
+			await this.#storage.sessions.finishSignOutEverywhere(userId, operation, at, this.#fence());
+		} catch (error) {
+			console.error(
+				"[sessions] a sign-out everywhere could not be finished yet; every launch of its person "
+					+ "is refused until the writer finishes it -",
+				error instanceof Error ? error.message : String(error),
+			);
+		}
+	}
+
+	/**
+	 * Finishes every sign-out everywhere storage keeps pending that this process isn't finishing
+	 * itself, as a writer that stopped first leaves one: what was minted on the person's word hears it
+	 * again (`onSignedOutEverywhere`), then it is finished on the database's clock, only as the very
+	 * operation read here, so a sign-out of theirs begun meanwhile keeps its own. Their logins left
+	 * storage with its write, and no other process serves one from memory, so no check of theirs can
+	 * still pass. Only the writer.
+	 */
+	async finishSignOutsEverywhere(): Promise<void> {
+		if (this.#options.writer?.() === false) return;
+		for (let { userId, operation } of await this.#storage.sessions.pendingSignOutsEverywhere()) {
+			if (this.#everywhere.get(userId)?.finishing) continue;
+			await Promise.resolve().then(() => this.#options.onSignedOutEverywhere?.(userId)).catch(
+				error =>
+					console.error(
+						"[sessions] a person signed out everywhere could not be told -",
+						error instanceof Error ? error.message : String(error),
+					),
+			);
+			await this.#finishEverywhere(userId, operation);
+		}
 	}
 
 	/**

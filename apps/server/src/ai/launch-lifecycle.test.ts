@@ -340,7 +340,18 @@ test("a launch handed out before its person was signed out everywhere sends noth
 	let launched = await launch({ owner: "session:session-1" });
 	sessions.add(launched.launchId);
 	expect((await ask(proxy, launched, "openai")).status).toBe(200);
-	await storage.sessions.deleteForUser("U_mona", new Date(), lease);
+	await storage.sessions.deleteForUser(
+		"U_mona",
+		new Date(),
+		lease,
+		"11111111-1111-4111-8111-111111111111",
+	);
+	await storage.sessions.finishSignOutEverywhere(
+		"U_mona",
+		"11111111-1111-4111-8111-111111111111",
+		new Date(),
+		lease,
+	);
 	await Bun.sleep(2);
 	let answer = await ask(proxy, launched, "openai");
 	expect(answer.status).toBe(401);

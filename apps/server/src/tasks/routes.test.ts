@@ -220,6 +220,88 @@ test("a Build plan press made after its presser signed in again builds, though t
 	}
 });
 
+test("a browser's Build counts from before its sign-in was read: signing its person out everywhere after that refuses it", async () => {
+	let context = await setup();
+	try {
+		await paired(context);
+		// The database's clock, an hour behind this server's, moves on with each read.
+		let at = Date.now() - 60 * 60_000;
+		let adapter: StorageAdapter = context.storage;
+		adapter.now = async () => new Date(at += 1_000);
+		// Their sign-in answers the Build, then they are signed out everywhere before it is queued.
+		let access = context.auth.github.repositoryAccess.bind(context.auth.github);
+		let signedOut = false;
+		context.auth.github.repositoryAccess = async (...args) => {
+			let repository = await access(...args);
+			if (!signedOut) {
+				signedOut = true;
+				await context.auth.sessions.signOutEverywhere("U_test");
+			}
+			return repository;
+		};
+		let response = await context.call(context.path, {
+			planRevision: 0,
+			graphVersion: 1,
+			graphRevision: 1,
+		});
+		expect(response.status).toBe(200);
+		let build = await response.json();
+		expect(await signedOutSince(context.storage, "U_test", Date.parse(build.createdAt))).toBe(true);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+test("a Build or rebuild asked without a sign-in is refused before the database's clock is read", async () => {
+	let context = await setup();
+	try {
+		let reads = 0;
+		let adapter: StorageAdapter = context.storage;
+		adapter.now = async () => {
+			reads++;
+			return new Date();
+		};
+		let build = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
+		for (let path of [context.path, `${context.path}/rebuild`]) {
+			let response = await context.call(path, build, undefined, undefined, "");
+			expect(response.status).toBe(401);
+		}
+		expect(reads).toBe(0);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a browser's rebuild counts from before its sign-in was read, as a Build does", async () => {
+	let { context } = await deliveredLive();
+	try {
+		expect((await edit(context.plan, "A rebuilt paragraph.")).ok).toBe(true);
+		let at = Date.now() - 60 * 60_000;
+		let adapter: StorageAdapter = context.storage;
+		adapter.now = async () => new Date(at += 1_000);
+		let access = context.auth.github.repositoryAccess.bind(context.auth.github);
+		let signedOut = false;
+		context.auth.github.repositoryAccess = async (...args) => {
+			let repository = await access(...args);
+			if (!signedOut) {
+				signedOut = true;
+				await context.auth.sessions.signOutEverywhere("U_test");
+			}
+			return repository;
+		};
+		let response = await context.call(
+			`/api/channels/${context.plan.id}/implementation/rebuild`,
+			{},
+		);
+		expect(response.status).toBe(200);
+		let rebuild = await response.json();
+		expect(rebuild.kind).toBe("rebuild");
+		expect(await signedOutSince(context.storage, "U_test", Date.parse(rebuild.createdAt))).toBe(
+			true,
+		);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
 test("a member marks the plan a draft or ready, and Build waits while it is a draft", async () => {
 	let marked: string[] = [];
 	let context = await setup({
