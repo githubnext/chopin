@@ -22,6 +22,7 @@ import type {
 	BaseBuild,
 	BasePush,
 	BaseRecorded,
+	BasesCollection,
 	BuilderLeaseRecord,
 	BuildHold,
 	CancelBackgroundJob,
@@ -42,6 +43,7 @@ import type {
 	ChatSessionState,
 	ChatThreadRecord,
 	ClaimBackgroundJobs,
+	CollectionItem,
 	CommitChannel,
 	CommitResult,
 	CompareNavigationResult,
@@ -59,6 +61,7 @@ import type {
 	DecisionInboxQuery,
 	DecisionInboxRow,
 	DecisionSeen,
+	DocumentCollection,
 	DocumentRefOwner,
 	DocumentVersion,
 	EnqueueBackgroundJob,
@@ -130,6 +133,7 @@ import type {
 	SnapshotAccess,
 	SnapshotBase,
 	SnapshotChange,
+	SnapshotUsage,
 	SnapshotView,
 	StagedChatAttachments,
 	StartResearchWorkspace,
@@ -145,6 +149,7 @@ import type {
 	StoredWebSession,
 	SummarizeDocumentVersion,
 	SupersedeBackgroundJob,
+	UnfinishedCollection,
 	UpdateAgentContext,
 	UserNavigation,
 	UserNavigationSnapshot,
@@ -566,6 +571,40 @@ export interface MachineStore {
 	snapshotPlacement(): Promise<
 		{ helpers: string[]; documents: { document: string; chain: string }[] }
 	>;
+	/**
+	 * Begin a collection of a document's prefix in the snapshot store, written under `lease`: none
+	 * (`busy`) while a runner lease of the document lives (leased to it, unspent and unrevoked), a lost
+	 * runner's last save of it waits to settle, or a collection of it is under way. Begun, it holds back every wake, generation and base pin of the
+	 * document (`SnapshotView.collecting`) until `endCollection`. It keeps the generations of the
+	 * document's current chain (an archived document's included; none of a deleted one).
+	 */
+	beginDocumentCollection(
+		lease: Lease,
+		repositoryId: string,
+		document: string,
+	): Promise<DocumentCollection | "busy">;
+	/**
+	 * Begin a collection of a repository's bases, written under `lease`: none (`busy`) while a builder
+	 * of the repository is open (its machine still its builder, unspent and unrevoked, with no base
+	 * recorded) or a collection of its bases is under way. Begun, no builder of the repository is
+	 * leased or records its base, and no chain is pinned to a base of it, until `endCollection`. It
+	 * keeps each OS and image's current base, and every base a chain is pinned to or a recorded
+	 * generation of a current chain names.
+	 */
+	beginBasesCollection(lease: Lease, repositoryId: string): Promise<BasesCollection | "busy">;
+	/**
+	 * Write what collection `epoch` deletes, under `lease`, once, before it deletes anything: false
+	 * where the collection has ended or its plan was written.
+	 */
+	planCollection(lease: Lease, epoch: number, plan: CollectionItem[]): Promise<boolean>;
+	/** End collection `epoch`, under `lease`: its scope may be written again. */
+	endCollection(lease: Lease, epoch: number): Promise<void>;
+	/** Every collection under way, with its plan once written, for a sweep to finish first. */
+	unfinishedCollections(): Promise<UnfinishedCollection[]>;
+	/** Keep what collection `epoch` found a document's prefix holds, under `lease`. */
+	recordSnapshotUsage(lease: Lease, epoch: number, usage: SnapshotUsage): Promise<void>;
+	/** What each document's prefix held at its last collection, the largest first. */
+	snapshotUsage(): Promise<SnapshotUsage[]>;
 }
 
 /** What operators keep for the pool: pairing keys, status tokens and per-person caps. */

@@ -38,7 +38,7 @@ function record(
 }
 
 export function acknowledgeSnapshot(
-	{ chain, state, machine }: SnapshotView,
+	{ chain, state, machine, collecting }: SnapshotView,
 	document: string,
 	report: CheckpointReport & {
 		turn: string;
@@ -113,6 +113,8 @@ export function acknowledgeSnapshot(
 	) {
 		return unsaved();
 	}
+	// No generation is recorded while the document's saved files are being collected.
+	if (next && collecting) return { result: false };
 	let checkpoint = verifyCheckpoint(report.attestation, machine.helperPublicKey, {
 		document,
 		chain,
@@ -175,7 +177,8 @@ type Wake =
 	| { kind: "pending" | "revoked" | "changed" | "legacy" | "reset" };
 
 export function prepareSnapshotWake(
-	{ chain, state, machine, priorLeaseActive, signerRevoked }: SnapshotView,
+	{ chain, state, machine, priorLeaseActive, signerRevoked, collecting, basePinnable }:
+		SnapshotView,
 	document: string,
 	base: SnapshotWakeBase,
 ): SnapshotChange<Wake> {
@@ -188,6 +191,9 @@ export function prepareSnapshotWake(
 	}
 	let notices = state?.notices;
 	if (state?.chain !== chain) state = undefined;
+	// Nothing is handed out while the document's saved files are being collected, and a new chain is
+	// pinned only to its repository's current base while its bases aren't being collected.
+	if (collecting || (!state && basePinnable === false)) return { result: { kind: "pending" } };
 	if (state?.machineId === machine.id && state.loss) return { result: { kind: "changed" } };
 	if (state?.loss && !state.loss.settled) return { result: { kind: "pending" } };
 	if (state && state.baseId !== base.id) return { result: { kind: "changed" } };
@@ -247,7 +253,7 @@ export function markSnapshotLoss(
 }
 
 export function resolveSnapshotLoss(
-	{ chain, state, machine }: SnapshotView,
+	{ chain, state, machine, collecting }: SnapshotView,
 	document: string,
 	expected: SnapshotState,
 	read: StoreCheckpointHead,
@@ -259,7 +265,7 @@ export function resolveSnapshotLoss(
 		|| state.machineId !== expected.machineId || lost.at !== expected.loss?.at
 		|| state.head?.generation !== expected.head?.generation
 	) return { result: "changed" };
-	if (read.kind === "unreachable" && !machine?.snapshotSignerRevokedAt) {
+	if ((read.kind === "unreachable" && !machine?.snapshotSignerRevokedAt) || collecting) {
 		return { result: "pending" };
 	}
 	let head = state.head;

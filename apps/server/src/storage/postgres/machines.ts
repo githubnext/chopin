@@ -12,8 +12,12 @@ import type {
 	BaseAsk,
 	BasePush,
 	BaseRecorded,
+	BasesCollection,
 	BuilderLeaseRecord,
+	CollectionItem,
 	CreateMachine,
+	DocumentCollection,
+	KeptGeneration,
 	Lease,
 	MachineRepository,
 	MachineTokens,
@@ -29,8 +33,10 @@ import type {
 	SnapshotBase,
 	SnapshotChange,
 	SnapshotState,
+	SnapshotUsage,
 	SnapshotView,
 	StoredMachine,
+	UnfinishedCollection,
 } from "../model";
 import type { MachineStore } from "../port";
 
@@ -169,6 +175,12 @@ function machine(row: MachineRow): StoredMachine {
 
 /** What a builder's `runner_key` starts with, before its builder lease's id. */
 const BUILDER_KEY = "builder:";
+/** What a bases collection of a repository takes alone, and a base pin or a builder shares. */
+const BASES_LOCK = "chopin:snapshot-bases:";
+/** The scope of a collection of a repository's bases in `snapshot_collections`. */
+function basesScope(repositoryId: string) {
+	return `bases:${repositoryId}`;
+}
 
 type BuilderLeaseRow = {
 	id: string;
@@ -802,6 +814,8 @@ export class PostgresMachineStore implements MachineStore {
 						`;
 						if (recent.length) return false;
 					}
+					// No builder is leased while the repository's bases are being collected.
+					if (await this.#collectingBases(transaction, builder.repositoryId)) return false;
 					// The lease runs from the database's clock, which alone judges it, for its length.
 					let [clock] = await transaction<{ at: Date }[]>`SELECT clock_timestamp() AS at`;
 					let leasedAt = new Date(clock!.at);
@@ -835,6 +849,19 @@ export class PostgresMachineStore implements MachineStore {
 				throw error;
 			}
 		});
+	}
+	/**
+	 * Whether a collection of `repositoryId`'s bases is under way, read with the lock such a collection
+	 * takes alone held, shared, to the end of `transaction`.
+	 */
+	async #collectingBases(transaction: TransactionSQL, repositoryId: string) {
+		await transaction`
+			SELECT pg_advisory_xact_lock_shared(hashtextextended(${BASES_LOCK + repositoryId}, 0))
+		`;
+		let [found] = await transaction<{ scope: string }[]>`
+			SELECT scope FROM snapshot_collections WHERE scope = ${basesScope(repositoryId)}
+		`;
+		return !!found;
 	}
 	builderLease(id: string) {
 		return this.run("read a builder lease", async () => {
@@ -898,6 +925,8 @@ export class PostgresMachineStore implements MachineStore {
 			() =>
 				this.sql.begin(async (transaction): Promise<BaseRecorded> => {
 					await this.fence(transaction, lease);
+					// No base is recorded while the repository's bases are being collected.
+					if (await this.#collectingBases(transaction, recorded.repositoryId)) return "refused";
 					// The machine's row is held to the end, so a token replaced at the same time waits, and
 					// the insert below reads the token as it then stands.
 					await transaction`
@@ -1167,11 +1196,37 @@ export class PostgresMachineStore implements MachineStore {
 		return this.run("edit snapshot records", () =>
 			this.sql.begin(async transaction => {
 				await this.fence(transaction, lease);
-				let [channel] = await transaction<{ reset: Date | null }[]>`
-				SELECT planner_reset_at AS reset FROM channels
+				let [channel] = await transaction<{ reset: Date | null; repositoryId: string }[]>`
+				SELECT planner_reset_at AS reset, repository_id AS "repositoryId" FROM channels
 				WHERE id = ${document} AND archived_at IS NULL FOR UPDATE
 			`;
 				if (!channel) return undefined;
+				// A base is pinned only where its repository's bases aren't being collected: the lock a bases
+				// collection takes alone is held, shared, before its marker is read.
+				let pin = access?.pinBase;
+				if (pin) {
+					await transaction`
+					SELECT pg_advisory_xact_lock_shared(hashtextextended(${
+						BASES_LOCK + channel.repositoryId
+					}, 0))
+				`;
+				}
+				let collections = await transaction<{ scope: string }[]>`
+				SELECT scope FROM snapshot_collections
+				WHERE scope IN (${document}, ${basesScope(channel.repositoryId)})
+			`;
+				let collecting = collections.some(found => found.scope === document);
+				let basePinnable: boolean | undefined;
+				if (pin) {
+					let [current] = await transaction<{ id: string }[]>`
+					SELECT id::text AS id FROM snapshot_bases
+					WHERE repository_id = ${channel.repositoryId} AND os = ${pin.os} AND image = ${pin.image}
+					ORDER BY kind = 'blueprint' DESC, seq DESC
+					LIMIT 1
+				`;
+					basePinnable = current?.id === pin.id
+						&& !collections.some(found => found.scope !== document);
+				}
 				let [row] = await transaction<{ state: SnapshotState | string }[]>`
 				SELECT state FROM snapshot_state WHERE document = ${document}
 			`;
@@ -1245,6 +1300,8 @@ export class PostgresMachineStore implements MachineStore {
 					priorLeaseActive,
 					signerRevoked,
 					...(credentialEnds === undefined ? {} : { credentialEnds }),
+					...(collecting ? { collecting } : {}),
+					...(basePinnable === undefined ? {} : { basePinnable }),
 				});
 				if (next.state) {
 					let head = next.state.head;
@@ -1317,6 +1374,182 @@ export class PostgresMachineStore implements MachineStore {
 				WHERE snapshot_state.state ? 'notices' AND channels.archived_at IS NULL
 			`;
 			return rows.map(row => row.document);
+		});
+	}
+	beginDocumentCollection(lease: Lease, repositoryId: string, document: string) {
+		return this.run(
+			"begin collecting a document's saved files",
+			() =>
+				this.sql.begin(async (transaction): Promise<DocumentCollection | "busy"> => {
+					await this.fence(transaction, lease);
+					// Held to the end, as every wake and generation of the document holds it.
+					let [channel] = await transaction<{ reset: Date | null; repositoryId: string }[]>`
+					SELECT planner_reset_at AS reset, repository_id AS "repositoryId" FROM channels
+					WHERE id = ${document} FOR UPDATE
+				`;
+					// Another repository's document by this id isn't this prefix's to judge.
+					if (channel && channel.repositoryId !== repositoryId) return "busy";
+					let [held] = await transaction<{ busy: boolean }[]>`
+					SELECT EXISTS (
+						SELECT 1 FROM machines WHERE leased_document = ${document} AND kind = 'pool'
+							AND spent_at IS NULL AND revoked_at IS NULL
+					) OR EXISTS (
+						SELECT 1 FROM snapshot_collections WHERE scope = ${document}
+					) OR EXISTS (
+						SELECT 1 FROM snapshot_state WHERE document = ${document}
+							AND state ? 'loss' AND NOT (state->'loss' ? 'settled')
+					) AS busy
+				`;
+					if (held!.busy) return "busy";
+					let chain = channel ? `planner-${channel.reset?.getTime() ?? 0}` : undefined;
+					let generations = chain
+						? await transaction<Array<Omit<KeptGeneration, "generation"> & { generation: string }>>`
+						SELECT chain, generation::text AS generation, snapshot_id AS "snapshotId",
+							manifest_sha256 AS "manifestSha256"
+						FROM snapshot_generations WHERE document = ${document} AND chain = ${chain}
+						ORDER BY generation
+					`
+						: [];
+					let [begun] = await transaction<{ epoch: string }[]>`
+					INSERT INTO snapshot_collections (scope, repository_id, epoch)
+					VALUES (${document}, ${repositoryId}, nextval('snapshot_collection_epochs'))
+					RETURNING epoch::text AS epoch
+				`;
+					return {
+						epoch: Number(begun!.epoch),
+						...(chain ? { chain } : {}),
+						generations: generations.map(row => ({ ...row, generation: Number(row.generation) })),
+					};
+				}),
+		);
+	}
+	beginBasesCollection(lease: Lease, repositoryId: string) {
+		return this.run(
+			"begin collecting a repository's bases",
+			() =>
+				this.sql.begin(async (transaction): Promise<BasesCollection | "busy"> => {
+					await this.fence(transaction, lease);
+					// Alone: every base pin and builder of the repository waits, or has committed.
+					await transaction`
+					SELECT pg_advisory_xact_lock(hashtextextended(${BASES_LOCK + repositoryId}, 0))
+				`;
+					let [held] = await transaction<{ busy: boolean }[]>`
+					SELECT EXISTS (
+						SELECT 1 FROM builder_leases b JOIN machines m ON m.id = b.machine_id
+						WHERE b.repository_id = ${repositoryId}
+							AND m.runner_key = ${BUILDER_KEY} || b.id::text
+							AND m.spent_at IS NULL AND m.revoked_at IS NULL
+							AND NOT EXISTS (SELECT 1 FROM snapshot_bases s WHERE s.builder_lease_id = b.id)
+					) OR EXISTS (
+						SELECT 1 FROM snapshot_collections WHERE scope = ${basesScope(repositoryId)}
+					) AS busy
+				`;
+					if (held!.busy) return "busy";
+					// Each OS and image's current base; each base a chain of the repository's documents is
+					// pinned to (an archived document's included); each a recorded generation of a current chain
+					// names.
+					let kept = await transaction<{ id: string }[]>`
+					SELECT id FROM (
+						SELECT DISTINCT ON (os, image) id::text AS id FROM snapshot_bases
+						WHERE repository_id = ${repositoryId}
+						ORDER BY os, image, kind = 'blueprint' DESC, seq DESC
+					) current
+					UNION
+					SELECT s.state->>'baseId' FROM snapshot_state s
+					JOIN channels c ON c.id = s.document
+					WHERE c.repository_id = ${repositoryId} AND s.state ? 'baseId'
+					UNION
+					SELECT g.base_id FROM snapshot_generations g
+					JOIN channels c ON c.id = g.document
+					WHERE c.repository_id = ${repositoryId}
+						AND g.chain = 'planner-' || COALESCE(floor(EXTRACT(EPOCH FROM c.planner_reset_at) * 1000)::bigint, 0)
+				`;
+					let [begun] = await transaction<{ epoch: string }[]>`
+					INSERT INTO snapshot_collections (scope, repository_id, epoch)
+					VALUES (${
+						basesScope(repositoryId)
+					}, ${repositoryId}, nextval('snapshot_collection_epochs'))
+					RETURNING epoch::text AS epoch
+				`;
+					return { epoch: Number(begun!.epoch), bases: kept.map(row => row.id) };
+				}),
+		);
+	}
+	planCollection(lease: Lease, epoch: number, plan: CollectionItem[]) {
+		return this.run(
+			"write a snapshot collection's plan",
+			() =>
+				this.sql.begin(async transaction => {
+					await this.fence(transaction, lease);
+					let written = await transaction<{ epoch: string }[]>`
+					UPDATE snapshot_collections SET plan = ${JSON.stringify(plan)}::text::jsonb
+					WHERE epoch = ${epoch} AND plan IS NULL
+					RETURNING epoch::text AS epoch
+				`;
+					return written.length > 0;
+				}),
+		);
+	}
+	endCollection(lease: Lease, epoch: number) {
+		return this.run("end a snapshot collection", () =>
+			this.sql.begin(async transaction => {
+				await this.fence(transaction, lease);
+				await transaction`DELETE FROM snapshot_collections WHERE epoch = ${epoch}`;
+			}));
+	}
+	unfinishedCollections() {
+		return this.run("read the snapshot collections under way", async () => {
+			let rows = await this.sql<
+				{
+					scope: string;
+					repositoryId: string;
+					epoch: string;
+					plan: CollectionItem[] | string | null;
+				}[]
+			>`
+				SELECT scope, repository_id AS "repositoryId", epoch::text AS epoch, plan
+				FROM snapshot_collections ORDER BY epoch
+			`;
+			return rows.map((row): UnfinishedCollection => {
+				let plan = typeof row.plan === "string"
+					? JSON.parse(row.plan) as CollectionItem[]
+					: row.plan;
+				return {
+					epoch: Number(row.epoch),
+					scope: row.scope === basesScope(row.repositoryId)
+						? { kind: "bases", repositoryId: row.repositoryId }
+						: { kind: "document", repositoryId: row.repositoryId, document: row.scope },
+					...(plan ? { plan } : {}),
+				};
+			});
+		});
+	}
+	recordSnapshotUsage(lease: Lease, epoch: number, usage: SnapshotUsage) {
+		return this.run(
+			"record a document's snapshot storage",
+			() =>
+				this.sql.begin(async transaction => {
+					await this.fence(transaction, lease);
+					await transaction`
+					INSERT INTO snapshot_storage (document, repository_id, bytes, objects, epoch)
+					VALUES (${usage.document}, ${usage.repositoryId}, ${usage.bytes}, ${usage.objects}, ${epoch})
+					ON CONFLICT (document) DO UPDATE SET repository_id = EXCLUDED.repository_id,
+						bytes = EXCLUDED.bytes, objects = EXCLUDED.objects, epoch = EXCLUDED.epoch
+					WHERE snapshot_storage.epoch < EXCLUDED.epoch
+				`;
+				}),
+		);
+	}
+	snapshotUsage() {
+		return this.run("read the snapshot storage of documents", async () => {
+			let rows = await this.sql<
+				{ document: string; repositoryId: string; bytes: string; objects: number }[]
+			>`
+				SELECT s.document, s.repository_id AS "repositoryId", s.bytes::text AS bytes, s.objects
+				FROM snapshot_storage s JOIN channels c ON c.id = s.document
+				ORDER BY s.bytes DESC, s.document
+			`;
+			return rows.map(row => ({ ...row, bytes: Number(row.bytes) }));
 		});
 	}
 	revokeSnapshotSigner(lease: Lease, id: string, now: Date) {
