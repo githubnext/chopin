@@ -377,7 +377,8 @@ function Block {
 	$script:step = 'ntlm'
 	$c = Smb
 	if (-not $c) { Say 'ntlm-unsupported'; Did 'ntlm'; return }
-	if ($c.BlockNTLM) { Say 'ntlm-was-blocked' } else {
+	# Left as it is only where Windows says, as a boolean, that it refuses them already: anything else is set.
+	if ($c.BlockNTLM -is [bool] -and $c.BlockNTLM) { Say 'ntlm-was-blocked' } else {
 		SmbShare\Set-SmbClientConfiguration -BlockNTLM $true -Force
 		Say 'ntlm-blocked'
 	}
