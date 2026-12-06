@@ -831,6 +831,15 @@ async function endAdopting(context: Room, adopting: Adopting, why: HandedTurnEnd
 	chat.tooling = undefined;
 	let notice = handedEnd(why, handed.login, handed.origin);
 	let request = half.request;
+	// Its message is no longer running: saved so with the notice, then its place in line goes, as any
+	// turn's end lets go of them, so no later restart finds the message cut again.
+	let marked = request
+		? chat.entries.find(entry => entry.id === request.entryId) as MemberEntry | undefined
+		: undefined;
+	if (marked) {
+		delete marked.turnRunning;
+		delete marked.turnWrote;
+	}
 	// Its sender's own browsers hear it is theirs to retry, before the notice reaches them.
 	if (request) {
 		context.tellAccount?.(request.userId, {
@@ -855,10 +864,17 @@ async function endAdopting(context: Room, adopting: Adopting, why: HandedTurnEnd
 			now(),
 		),
 	);
+	let saved = false;
 	try {
 		await context.persist();
+		saved = true;
 	} catch (err) {
 		console.error("[chat] could not save a handed-over turn nobody took back:", err);
+	}
+	if (marked && saved && !waitsInLine(marked, lineThread(context))) {
+		await forgetRow(context, marked.id).catch(err =>
+			console.error("[chat] could not let go of a message a handed-over turn answered:", err)
+		);
 	}
 	adopting.done.resolve();
 	// As any turn's end does: the line starts, or the Chat says nothing runs.
@@ -6224,8 +6240,10 @@ async function run(
 		}
 		sendStarted = true;
 		chat.sent = confirm;
-		// A remote client's link arms the turn with what Chat needs to take it back after a crash.
-		if (!jobTurn) {
+		// A remote client's link arms the turn with what Chat needs to take it back after a crash. Only
+		// the document's own Chat takes a turn back (`adopt`): a thread's turn is not armed, and a crash
+		// ends it with its notice and Retry, as a link that drops does.
+		if (!jobTurn && chat === context.plan.chat) {
 			opened.session.arming?.(turn => armedChat(chat, turn) as unknown as JsonValue | undefined);
 		}
 		if (!jobTurn) {

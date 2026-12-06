@@ -22,6 +22,7 @@ import {
 } from "../testing/agent-link";
 import { connectAgent } from "@chopin/agent-link/client";
 import * as Chat from "./service";
+import * as Threads from "./threads";
 import { holdsMachineMay } from "../testing/machine-may";
 
 import type { Server } from "bun";
@@ -1388,6 +1389,73 @@ describe("a remote turn armed as it started, whose process is killed", () => {
 		await until(() => !next.context.chat.busy);
 		expect(said(next.context).at(-1)).toContain("came back without it");
 		expect(next.context.chat.entries.at(-1)?.turnFailure).toMatchObject({ kind: "error" });
+	});
+
+	it("lets go of its message's place in line with the notice, when nobody takes it back", async () => {
+		let a = await armed();
+		await write(a.raw, a.client, a.first.plan.revision);
+		let asked = a.first.context.chat.entries.find(entry => entry.text === "write it")!.id;
+		await a.first.kill();
+		a.raw.socket.close();
+		await until(() => !a.first.context.chat.busy);
+		let next = await takeOver(a);
+		await next.browserReturns();
+		let back = await resume(a, next, []);
+		expect(await back.next("resumed")).toMatchObject({ turns: [] });
+		await next.adopted;
+		await until(() => !next.context.chat.busy);
+		let notices = said(next.context).filter(text => text.includes("came back without it"));
+		expect(notices).toHaveLength(1);
+		await until(async () =>
+			!(await a.linked.storage.chatQueue.list(a.linked.channel.id)).some(row =>
+				row.entryId === asked
+			)
+		);
+		// A later restart finds the message answered: it says nothing more of it, and runs nothing again.
+		await next.kill();
+		back.socket.close();
+		await until(() => !next.context.chat.busy);
+		let third = await takeOver(a, { name: "third" });
+		await until(() => !third.context.chat.busy);
+		expect(said(third.context)).toEqual(said(next.context));
+	});
+
+	it("is not armed in a thread, whose turn only the thread could take back", async () => {
+		let a = await armed();
+		a.client.tools();
+		a.client.text("t1", "Done.");
+		a.client.finish();
+		a.client.end();
+		await until(() => !a.first.context.chat.busy);
+		let context = Threads.bindTopLevel(a.first.context);
+		let socket = {
+			data: { handle: "member", principalId: "U_member" },
+			send() {},
+		} as unknown as Socket;
+		let root = crypto.randomUUID();
+		await Threads.sendMessage(context, socket, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: root,
+			text: "The rollout.",
+			to: "room",
+			ts: 0,
+		});
+		await Threads.sendMessage(context, socket, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: crypto.randomUUID(),
+			text: "@chopin tighten it",
+			to: "planner",
+			thread: root,
+			ts: 0,
+		});
+		let start = await a.raw.next("start");
+		a.raw.send({ type: "started", session: start.session });
+		let turn = await a.raw.next("turn");
+		expect(turn.reattachWithinMs).toBeUndefined();
+		let row = await a.linked.storage.plannerHolds.get(a.linked.channel.id);
+		expect(row?.sessions.some(session => session.turn?.id === turn.turn)).not.toBe(true);
 	});
 
 	it("is not taken back once Chat saved the end of a turn no message asked for that wrote nothing", async () => {
