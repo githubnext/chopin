@@ -717,6 +717,16 @@ describe("the GitHub App's webhook", () => {
 			.toEqual({ result: "pending" });
 		github.down = false;
 		advance(1_000);
+		// Storage can't end the pending refusal just then: nothing is kept, and the redelivery ends it.
+		let settle = storage.githubRefusals.settle.bind(storage.githubRefusals);
+		storage.githubRefusals.settle = async () => {
+			throw new StorageError("unavailable", "storage is unavailable");
+		};
+		let failed = await deliver("github_app_authorization", revocation("alice"));
+		expect(failed.status).toBe(503);
+		expect(await storage.githubRefusals.revocation(DELIVERY)).toBeUndefined();
+		expect(await storage.githubRefusals.pending("U_alice")).toBeDefined();
+		storage.githubRefusals.settle = settle;
 		expect(await (await deliver("github_app_authorization", revocation("alice"))).json())
 			.toEqual({ result: "stale" });
 		expect(await storage.githubRefusals.status("U_alice")).toEqual({});

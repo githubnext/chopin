@@ -181,6 +181,14 @@ export function registerGitHubWebhook(router: Router, dependencies: Dependencies
 					if (!unavailable(err)) throw err;
 					return await unconfirmed(person, now);
 				}
+				// GitHub took a token of theirs as asked from `now`: what an earlier, unconfirmed try held
+				// pending before then ends here, without waiting for the pending sweep, before the stale
+				// delivery is kept, so one that couldn't end it is taken again when redelivered.
+				if (checked.stands && !await sessions.revocationStale(person, now)) {
+					return json({ error: "this process no longer holds the writer lease" }, 503, {
+						"retry-after": "1",
+					});
+				}
 				let revoked = await storage.githubRefusals.revoked(
 					person,
 					delivery,
@@ -192,9 +200,6 @@ export function registerGitHubWebhook(router: Router, dependencies: Dependencies
 				// A sign-in of theirs was refreshed, or begun, after GitHub was asked: its no says
 				// nothing of that.
 				if (revoked === "changed") return await unconfirmed(person, now);
-				// GitHub took a token of theirs as asked from `now`: what an earlier, unconfirmed try held
-				// pending before then ends here, without waiting for the pending sweep.
-				if (checked.stands) await sessions.revocationStale(person, now);
 				first = revoked.first;
 				taken = revoked;
 			}
