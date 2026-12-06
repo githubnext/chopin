@@ -143,6 +143,7 @@ export type TurnAdmission = string | TurnReservation | undefined;
  * whose files aren't known saved, by session, each with its turn begun last.
  */
 export type PlannerSaving = {
+	snapshotChain?: string;
 	lastTurn?: { turn: PlannerTurnId; flushed?: boolean };
 	jobs?: Record<string, string>;
 };
@@ -307,6 +308,7 @@ export type LinkOptions = {
 	 * ran last, left are saved (`flushed`).
 	 */
 	jobFlushed?(session: string, turn: string, flushed: boolean): void;
+	snapshotFlushed?(report: ClientMessageOf<"flushed">, job: boolean, late?: true): Promise<boolean>;
 	/** Records the attached link and returns how to forget it. */
 	register?(channelId: string, link: AgentLink): () => void;
 	timeoutMs?: number;
@@ -4029,12 +4031,32 @@ export class AgentLink {
 					last?.turn === message.turn
 					&& (last.session === undefined || last.session === message.session)
 				) {
-					this.#lastTurn = { ...last, session: message.session, flushed: message.flushed };
-					this.#options.flushed?.(last.turn, message.flushed, message.omitted);
+					if (this.#options.snapshotFlushed) {
+						let pending = { session: message.session, turn: last.turn, flushed: false };
+						this.#lastTurn = pending;
+						void this.#options.snapshotFlushed(message, false).then(saved => {
+							if (this.#lastTurn === pending) pending.flushed = saved;
+						}).catch(error => console.error("[agent] checkpoint could not be recorded", error));
+					} else {
+						this.#lastTurn = { ...last, session: message.session, flushed: message.flushed };
+						this.#options.flushed?.(last.turn, message.flushed, message.omitted);
+					}
 				} else if (this.#jobsUnsaved.get(message.session) === message.turn) {
-					// Only a job's own word makes its files saved.
-					if (message.flushed) this.#jobsUnsaved.delete(message.session);
-					this.#options.jobFlushed?.(message.session, message.turn, message.flushed);
+					if (this.#options.snapshotFlushed) {
+						void this.#options.snapshotFlushed(message, true).then(saved => {
+							if (saved && this.#jobsUnsaved.get(message.session) === message.turn) {
+								this.#jobsUnsaved.delete(message.session);
+							}
+						}).catch(error => console.error("[agent] job checkpoint could not be recorded", error));
+					} else {
+						if (message.flushed) this.#jobsUnsaved.delete(message.session);
+						this.#options.jobFlushed?.(message.session, message.turn, message.flushed);
+					}
+				} else if (
+					this.#options.snapshotFlushed && message.flushed && message.generation !== undefined
+				) {
+					void this.#options.snapshotFlushed(message, false, true)
+						.catch(error => console.error("[agent] late checkpoint could not be recorded", error));
 				} else return;
 				if (!message.flushed) {
 					console.info(

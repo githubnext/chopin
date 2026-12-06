@@ -294,8 +294,22 @@ export class MemoryStorage implements StorageAdapter {
 		id => this.#users.has(id),
 		held => this.#assertLease(held),
 		() => this.#aiCutoffs.cut(),
+		id => {
+			let channel = this.#channels.get(id);
+			return channel && !channel.archivedAt
+				? `planner-${this.#plannerResets.get(id)?.getTime() ?? 0}`
+				: undefined;
+		},
 		digest => this.#pool.scalerLive(digest),
 		userId => this.#githubRefusals.refusalNow(userId),
+		(credential, machine, document) =>
+			this.#plannerCredentials.holds(
+				credential.digest,
+				machine.id,
+				document,
+				machine.tokenHash,
+				!!machine.tokenIssuedAt,
+			),
 	);
 	readonly machines: MachineStore = this.#machines;
 	readonly #pool = new MemoryPoolStore(
@@ -1137,6 +1151,7 @@ export class MemoryStorage implements StorageAdapter {
 			let id = item.id;
 			this.#channels.delete(id);
 			this.#plannerResets.delete(id);
+			this.#machines.forgetSnapshotState(id);
 			this.#jobs.deleteChannel(id);
 			this.#images.deleteChannel(id);
 			this.#chatAttachments.deleteChannel(id);

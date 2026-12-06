@@ -72,6 +72,22 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 		this.#credentials.set(key, copy(credential));
 		return true;
 	}
+	/**
+	 * Whether the credential with this digest is live now for `machineId` and `document`, under the
+	 * machine's current token (`tokenHash`), or unbound for a machine whose token was never replaced.
+	 */
+	holds(
+		digest: Uint8Array,
+		machineId: string,
+		document: string,
+		tokenHash: Uint8Array,
+		rotated: boolean,
+	) {
+		let found = this.#credentials.get(hex(digest));
+		return !!found && found.machineId === machineId && found.channelId === document
+			&& found.expiresAt.getTime() > Date.now()
+			&& (found.machineTokenHash ? hex(found.machineTokenHash) === hex(tokenHash) : !rotated);
+	}
 	async find(digest: Uint8Array, now: Date) {
 		let found = this.#credentials.get(hex(digest));
 		return found && found.expiresAt > now && this.#stands(found) ? copy(found) : undefined;

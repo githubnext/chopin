@@ -124,7 +124,10 @@ import type {
 	SessionCredentials,
 	SettleBackgroundJob,
 	SignedOut,
+	SnapshotAccess,
 	SnapshotBase,
+	SnapshotChange,
+	SnapshotView,
 	StagedChatAttachments,
 	StartResearchWorkspace,
 	StartResearchWorkspaceResult,
@@ -492,6 +495,19 @@ export interface MachineStore {
 		record: PlannerRecord,
 		ifTurn: number | undefined,
 	): Promise<boolean>;
+	editSnapshots<T>(
+		lease: Lease,
+		document: string,
+		machineId: string | undefined,
+		change: (view: SnapshotView) => SnapshotChange<T>,
+		/** With `credential`, undefined unless it is still live for this machine and document. */
+		access?: SnapshotAccess,
+	): Promise<T | undefined>;
+	revokeSnapshotSigner(lease: Lease, id: string, now: Date): Promise<void>;
+	snapshotNoticeDocuments(): Promise<string[]>;
+	snapshotPlacement(): Promise<
+		{ helpers: string[]; documents: { document: string; chain: string }[] }
+	>;
 }
 
 /** What operators keep for the pool: pairing keys, status tokens and per-person caps. */

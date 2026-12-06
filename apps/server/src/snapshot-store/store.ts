@@ -1,5 +1,12 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
+import {
+	type AcceptedManifest,
+	readAcceptedManifest,
+	readCheckpointHead,
+	type SnapshotObjectReader,
+	type StoreCheckpointHead,
+} from "./checkpoint-head";
 import { type DelegationKey, prefixSas, SAS_VERSION, sasTime } from "./sas";
 
 /** Where Chopin keeps its Planners' saved files: an Azure Blob Storage container. */
@@ -251,6 +258,47 @@ export class SnapshotStore {
 			host: this.host,
 			credential: { type: "azure-sas", sas, expiresAt: sasTime(new Date(expiry)) },
 		};
+	}
+
+	async checkpointHead(
+		repository: string,
+		document: string,
+		chain: string,
+		expected: Parameters<typeof readCheckpointHead>[1],
+	): Promise<StoreCheckpointHead> {
+		if (!SEGMENT.test(chain)) return { kind: "skipped" };
+		let get = await this.documentReader(repository, document);
+		return get ? await readCheckpointHead(chain, expected, get) : { kind: "unreachable" };
+	}
+
+	async acceptedManifest(
+		repository: string,
+		document: string,
+		chain: string,
+		expected: Parameters<typeof readAcceptedManifest>[1],
+	): Promise<AcceptedManifest> {
+		if (!SEGMENT.test(chain)) return { kind: "skipped" };
+		let get = await this.documentReader(repository, document);
+		return get ? await readAcceptedManifest(chain, expected, get) : { kind: "unreachable" };
+	}
+
+	async documentReader(
+		repository: string,
+		document: string,
+	): Promise<SnapshotObjectReader | undefined> {
+		let grant: SnapshotGrant;
+		try {
+			grant = await this.grant([repository, document], this.#now() + 60_000, undefined, "r");
+		} catch {
+			return undefined;
+		}
+		let fetch = this.options.fetch ?? globalThis.fetch;
+		return (key, cap) =>
+			fetch(`${grant.url}/${key}?${grant.credential.sas}`, {
+				headers: { range: `bytes=0-${cap}`, "x-ms-version": SAS_VERSION },
+				redirect: "error",
+				signal: AbortSignal.timeout(3_000),
+			});
 	}
 
 	/**

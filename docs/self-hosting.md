@@ -286,6 +286,8 @@ This section is for operators who run Chopin and its pool machines on Azure VMs.
 
 Snapshots are off until you set `SNAPSHOT_STORE_URL`. A value Chopin can't use also leaves them off: Chopin logs one line that names the part to change, and starts as usual.
 
+Snapshot images are off by default, including after an upgrade. To enable them on Linux pool machines, set `SNAPSHOT_IMAGES=on` and configure `SNAPSHOT_STORE_URL`. See [Pair Azure pool machines](pool-image-pairing.md) for the signing key and pool settings. If the store is missing, invalid, unreachable, or unauthorized, Chopin doesn't take a snapshot. It doesn't save files to a local fallback. Windows pool machines don't use snapshot images.
+
 #### Before you begin
 
 You need the following:
@@ -523,7 +525,15 @@ The following table lists what the snapshot store's routes answer, and the serve
   - Lasts no longer than that Planner credential, at most 15 minutes.
   - Names the machine and document in storage's logs.
 
-  The answer also names the chain the Planner saves to. Resetting a Planner starts a new chain, so its files start afresh. If Chopin can't get a credential from Azure, the route answers `503 snapshot-store-unavailable`, and the Planner runs without saving there.
+  The answer names the chain the Planner saves to and includes a signed record of the files to restore. The record names the receiving machine's helper key and expires after five minutes. The `base` field gives the machine a read-only SAS and a separate signed record for its prepared starting image. Its `id` names the image for the helper. The snapshot store uses `contentId`, `rawSha256`, and `compactSha256` to identify the stored base and check its files. Resetting a Planner starts a new chain. A Planner that starts without an image grant doesn't switch to snapshot images during that launch.
+
+  If a Planner already has saved files, it waits until a Linux pool machine can restore them. The Planner stays queued if no such machine is available. Chopin posts one line in Chat instead of starting without those files. If you turn snapshot images off, Chopin tells Chat before the Planner starts without restoring files from its earlier runs.
+
+  If the store has one newer generation that Chopin didn't accept, the restored files can become a new generation. The connector calls `POST /api/connector/snapshot-store/alias` with `action: "begin"` before publishing and `action: "finish"` after. Chopin checks the saved files' references and signature against the original record before accepting the result. It keeps the original signer.
+
+  If a machine disappears before confirming its last save, Chopin checks for that save with a separate read-only credential. If it can't reach the store, the next wake retries. While that check is pending, the route returns `503 snapshot-settlement-pending` and doesn't authorize a restore. If Azure refuses a storage credential, the route returns `503 snapshot-store-unavailable`.
+
+  If you revoke a machine with `POST /api/pool/machines/MACHINE_ID/revoke`, where `MACHINE_ID` is the machine's ID, while snapshot images are on, Chopin blocks fresh grants for files it signed. Retiring a drained machine doesn't block its saved files. If Chopin can't find the pinned starting image, or if its signer is revoked, the Planner doesn't start. Chat explains how to reset it. A live chain keeps the starting image it was created with, even when the repository has a newer base.
 - **Cleanup:** once an hour at most, Chopin deletes the prefixes of documents that no longer exist, and probe prefixes older than a day. If a cleanup fails, Chopin logs one line, `chopin: could not sweep the snapshot store:` and the reason, and tries again an hour later. Chopin logs each misconfiguration once: whichever of the startup check and a cleanup meets it first logs it, and neither logs it again until a cleanup works again. These rules keep it from deleting what could still be written, or what isn't a document's:
   - A gone document's files go only after 20 minutes have passed since a sweep first found it gone, longer than any SAS handed out before then lasts. A restart starts the wait again.
   - A prefix written in the last 20 minutes stays; a later sweep catches anything written after.

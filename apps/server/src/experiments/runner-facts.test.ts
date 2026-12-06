@@ -314,12 +314,13 @@ test(
 		let routes = sources(ROOT).filter(({ file }) => file === "experiments/routes.ts");
 		let sites = mirrorWriteSites(routes, new Set(["plannerTurns"]));
 		let early = sites.filter(site =>
-			!(site.scope === "readPoolRunners()" || site.scope === "plannerRecord()" && site.afterAwait)
+			!(site.scope === "readPoolRunners()"
+				|| (site.scope === "plannerRecord()" || site.scope === "runnerSnapshotFlushed()")
+					&& site.afterAwait)
 		).map(site => `${site.file}:${site.line}: ${site.written} (in ${site.scope})`);
 		expect(early).toEqual([]);
-		// The scan still sees both places.
 		expect(new Set(sites.map(site => site.scope))).toEqual(
-			new Set(["readPoolRunners()", "plannerRecord()"]),
+			new Set(["readPoolRunners()", "plannerRecord()", "runnerSnapshotFlushed()"]),
 		);
 	},
 	60_000,

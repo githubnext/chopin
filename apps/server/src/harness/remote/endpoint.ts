@@ -51,7 +51,7 @@ import { forbiddenMessage } from "./attachments";
 import { AgentLink } from "./link";
 import { MachinePlanners } from "./machine-planners";
 
-import type { CapabilityCatalog } from "@chopin/agent-link";
+import type { CapabilityCatalog, ClientMessageOf } from "@chopin/agent-link";
 import type { UnsavedThing } from "@chopin/protocol/reasons";
 import type { ServerWebSocket } from "bun";
 import type { HostedAuth } from "../../auth/routes";
@@ -163,6 +163,15 @@ export type AgentHooks = {
 	 * saved (`LinkOptions.jobFlushed`).
 	 */
 	jobFlushed?: (channelId: string, session: string, turn: string, flushed: boolean) => void;
+	snapshotStart?: (channelId: string, machineId: string) => Promise<string | undefined>;
+	snapshotFlushed?: (
+		channelId: string,
+		machineId: string,
+		chain: string,
+		report: ClientMessageOf<"flushed">,
+		job: boolean,
+		late?: true,
+	) => Promise<boolean>;
 	/**
 	 * What the server recorded of what a document's Planner ran on `machineId`, which a link
 	 * attaching from that machine takes as what it ran (`AttachOutcome.saving`).
@@ -474,6 +483,7 @@ export function agentLink(
 	grant?: LinkGrant,
 ): AgentLink {
 	let channelId: string | undefined;
+	let snapshotChain: string | undefined;
 	let link: AgentLink;
 	// A machine's credential names its document: one the link names by its id or its address is read
 	// without asking GitHub for the repository again (see `MachinePlanners.granted`).
@@ -560,6 +570,8 @@ export function agentLink(
 				message: GUEST_PLANNER_OUTDATED,
 			};
 		}
+		let blocked = machine ? await hooks.snapshotStart?.(channel.id, machine.machine.id) : undefined;
+		if (blocked) return { ok: false, code: "unavailable", message: blocked };
 		let login = machine ? await machine.planners.login(machine) : undefined;
 		// Read again just before the document's Planner changes, after the reads above waited.
 		let lapsed = await ended();
@@ -577,6 +589,7 @@ export function agentLink(
 		if (!granted.ok) return granted;
 		let document = { id: channel.id, title: channel.title, repository: fullName, url };
 		let recorded = machine ? await hooks.saving?.(channel.id, machine.machine.id) : undefined;
+		snapshotChain = recorded?.snapshotChain;
 		let saving = recorded ? { saving: recorded } : {};
 		if (granted.takeover) {
 			let { takeover } = granted;
@@ -659,6 +672,15 @@ export function agentLink(
 		jobFlushed: (session, turn, flushed) => {
 			if (channelId !== undefined) hooks.jobFlushed?.(channelId, session, turn, flushed);
 		},
+		...(auth.config.snapshotImages && machine?.machine.owner.kind === "pool"
+				&& machineId !== undefined
+			? {
+				snapshotFlushed: async (report: ClientMessageOf<"flushed">, job: boolean, late?: true) =>
+					channelId !== undefined && snapshotChain !== undefined
+					&& (await hooks.snapshotFlushed?.(channelId, machineId, snapshotChain, report, job, late)
+						?? false),
+			}
+			: {}),
 		...(ai
 			? {
 				ai: {

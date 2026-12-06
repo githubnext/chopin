@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { createHash, generateKeyPairSync, randomInt } from "node:crypto";
 import { MICROVMS, WINDOWS_SESSIONS } from "../../testing/microvms";
 import { testLease } from "../../storage/contract-support";
 import { replacedToken } from "../../storage/machine-contract";
@@ -33,6 +34,8 @@ import {
 	registerExperimentRoutes,
 } from "../../experiments/routes";
 import { runnerKey } from "../../experiments/runner-key";
+import { signer, trustedKeys, verifySigned } from "../../experiments/pool-signed";
+import type { AuthConfig } from "../../auth/config";
 import { POOL_RUNNER_RECOVERY_MS } from "../../experiments/runner-machine";
 import { Router } from "../../http/router";
 import { linkAuth, linkServer, rawLink, upgradeRequest } from "../../testing/agent-link";
@@ -71,6 +74,19 @@ const CONNECTOR = {
 	...MICROVMS,
 };
 
+function snapshotTestKey() {
+	return signer(
+		generateKeyPairSync("ed25519").privateKey.export({ format: "pem", type: "pkcs8" }).toString(),
+	);
+}
+
+const BASE_DIGEST = "b".repeat(64);
+const BASE_CONTENT = {
+	contentId: "base-" + "a".repeat(32),
+	rawSha256: "1".repeat(64),
+	compactSha256: "2".repeat(64),
+};
+
 let cleanups: Array<() => unknown> = [];
 afterEach(async () => {
 	for (let cleanup of cleanups.splice(0).toReversed()) await cleanup();
@@ -101,6 +117,10 @@ async function dispatchServer(
 		revalidateMs,
 		encryptionKey,
 		snapshotStore,
+		snapshotImages,
+		snapshotHelper = true,
+		snapshotBase = true,
+		snapshotNoticeWritable = () => true,
 	}: {
 		planners?: boolean;
 		ai?: boolean;
@@ -124,10 +144,18 @@ async function dispatchServer(
 		encryptionKey?: Uint8Array;
 		/** Where pool Planners keep their saved files (SNAPSHOT_STORE_URL). */
 		snapshotStore?: SnapshotStore;
+		snapshotImages?: AuthConfig["snapshotImages"];
+		snapshotHelper?: boolean;
+		snapshotBase?: boolean;
+		snapshotNoticeWritable?: () => boolean;
 	} = {},
 ) {
 	let linked = await linkAuth();
-	let { auth, storage, sessions, cookies, channel } = linked;
+	let { auth: testAuth, storage, sessions, cookies, channel } = linked;
+	let auth = {
+		...testAuth,
+		config: { ...testAuth.config, ...(snapshotImages ? { snapshotImages } : {}) },
+	};
 	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
 	/** Documents open in Chopin now, as `main.ts` says from its rooms; and how far the clock moved. */
 	let open = new Set<string>();
@@ -135,6 +163,7 @@ async function dispatchServer(
 	let announced: string[] = [];
 	/** What was said in documents' Chats about their Planners, by document. */
 	let notices: Array<[string, string]> = [];
+	let noticeIds = new Set<string>();
 	let skew = { ms: 0 };
 	let clock = () => new Date(Date.now() + skew.ms);
 	let machines!: Machines;
@@ -184,8 +213,21 @@ async function dispatchServer(
 			{
 				...sharedSetup === false ? { sharedSetup } : {},
 				// As main.ts wires it: a Planner on a pool runner that closes takes no new turn.
-				turnHeld: async channelId =>
-					await runtime?.runnerTurnHeld(channelId) ? RUNNER_HELD : undefined,
+				turnHeld: async (channelId, start) => {
+					if (!snapshotImages) {
+						return await runtime?.runnerTurnHeld(channelId)
+							? RUNNER_HELD
+							: undefined;
+					}
+					let admitted = await runtime?.runnerTurnStart(channelId, start);
+					return typeof admitted === "string" ? RUNNER_HELD : admitted;
+				},
+				snapshotStart: (id, machineId) => runtime.runnerSnapshotStart(id, machineId),
+				snapshotFlushed: (id, machineId, chain, report, job, late) =>
+					runtime.runnerSnapshotFlushed(id, machineId, chain, report, job, late),
+				...(snapshotImages
+					? { saving: (id: string, machineId: string) => runtime.runnerSaving(id, machineId) }
+					: {}),
 			},
 		);
 		cleanups.push(server.stop);
@@ -217,6 +259,13 @@ async function dispatchServer(
 				documentFocused: id => open.has(id),
 				plannerStatus: id => announced.push(id),
 				plannerNotice: (id, text) => notices.push([id, text]),
+				snapshotNotice: async (id, { id: noticeId, text }) => {
+					if (!snapshotNoticeWritable()) return false;
+					if (noticeIds.has(noticeId)) return true;
+					noticeIds.add(noticeId);
+					notices.push([id, text]);
+					return true;
+				},
 				// No builds run anywhere; only the Planner poll is exercised, and a build a test puts in
 				// the line waits there (`builds`), as no machine is given it.
 				implementations: () =>
@@ -274,6 +323,86 @@ async function dispatchServer(
 		);
 		return response!;
 	}
+	async function pairedSnapshotMachine(label: string, publicKey: string) {
+		let vmId = crypto.randomUUID();
+		let resource = `/test/machines/${vmId}`;
+		let now = new Date();
+		let expiry = new Date(+now + 60_000);
+		let pairNonce = String(randomInt(1_000_000_000, 5_000_000_000));
+		let keyNonce = String(randomInt(5_000_000_000, 10_000_000_000));
+		// The pool's scaler maps the VM for pairing, with its own live token.
+		let scaler = crypto.getRandomValues(new Uint8Array(32));
+		await storage.pool.createScalerToken({
+			id: crypto.randomUUID(),
+			digest: scaler,
+			name: "scaler",
+			createdBy: channel.createdBy,
+			createdAt: now,
+		});
+		expect(await storage.machines.registerPoolVm(scaler, resource, vmId, now)).toBe(true);
+		let paired = await machines.pairPool(label, resource, {
+			vmId,
+			challenge: {
+				nonce: pairNonce,
+				purpose: "pair",
+				payload: "test",
+				expiresAt: expiry,
+				documentExpiresAt: expiry,
+			},
+		});
+		let challenge = {
+			nonce: keyNonce,
+			purpose: "register-key" as const,
+			payload: "test",
+			machineId: paired.machine.id,
+			issuedAt: now,
+			expiresAt: expiry,
+		};
+		expect(await storage.machines.reservePoolImageChallenge(challenge, now)).toBe("reserved");
+		expect(
+			await storage.machines.bindPoolImageKey(paired.machine, vmId, publicKey, {
+				...challenge,
+				documentExpiresAt: expiry,
+			}, now),
+		).toBe(true);
+		return paired;
+	}
+	async function seedSnapshotBase() {
+		let key = snapshotTestKey();
+		let { machine } = await pairedSnapshotMachine("test-builder", key.publicKey);
+		let now = new Date();
+		let builder = {
+			id: crypto.randomUUID(),
+			baseId: crypto.randomUUID(),
+			machineId: machine.id,
+			repositoryId: channel.repositoryId,
+			repositoryOwner: channel.repositoryOwner,
+			repositoryName: channel.repositoryName,
+			commit: "b".repeat(40),
+			os: "linux" as const,
+			image: "test-image",
+			keyId: key.keyId,
+			leasedAt: now,
+			expiresAt: new Date(+now + 60_000),
+		};
+		expect(await storage.machines.leaseBuilder(lease, builder, now, machine.tokenHash)).toBe(true);
+		expect(
+			await storage.machines.recordBase(
+				lease,
+				{
+					...builder,
+					id: builder.baseId,
+					builderLease: builder.id,
+					kind: "blueprint",
+					digest: BASE_DIGEST,
+					...BASE_CONTENT,
+					recordedAt: now,
+				},
+				now,
+				machine.tokenHash,
+			),
+		).toBe("recorded");
+	}
 	/**
 	 * A pool machine an operator paired, owned by nobody, connected as a pool VM's connector does:
 	 * with no checkout, saying its OS and size.
@@ -284,11 +413,18 @@ async function dispatchServer(
 			plannerCommand?: boolean;
 			/** The chopin release it says it runs. */
 			version?: string;
+			noSnapshotHelper?: true;
 			/** What else it says on every request, such as its host's size. */
 			headers?: Record<string, string>;
 		} = {},
 	) {
-		let { machine, token } = await machines.pairPool(label);
+		let helper = snapshotImages && snapshotHelper && !connector.noSnapshotHelper
+			? snapshotTestKey()
+			: undefined;
+		let identity = helper
+			? await pairedSnapshotMachine(label, helper.publicKey)
+			: await machines.pairPool(label);
+		let { machine, token } = identity;
 		/** `chopin connect` on the machine: a connection of its own, as after a restart. */
 		async function connect() {
 			let opened = await send("/api/connector/connections", {
@@ -296,7 +432,9 @@ async function dispatchServer(
 				body: { label: "score", checkouts: [] },
 				headers: {
 					...CONNECTOR,
-					[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8",
+					[CONNECTOR_CAPABILITIES_HEADER]: snapshotImages
+						? "os:linux,arch:x64,size:8,image:test-image"
+						: "os:linux,arch:x64,size:8",
 					[CONNECTOR_VERSION_HEADER]: connector.version ?? "dev",
 					...(connector.plannerCommand ?? true ? { [CONNECTOR_PLANNER_COMMAND_HEADER]: "1" } : {}),
 					...connector.headers,
@@ -397,6 +535,7 @@ async function dispatchServer(
 		return {
 			id: machine.id,
 			token,
+			helper,
 			connectionId,
 			poll,
 			told: () => told,
@@ -418,8 +557,10 @@ async function dispatchServer(
 		await runtime.plannerAsked(id, "chat-send");
 	};
 	let url = expect.stringContaining(`https://chopin.test/`);
+	if (snapshotImages && snapshotStore && snapshotBase) await seedSnapshotBase();
 	return {
 		...linked,
+		auth,
 		// The current process's: another after `restart()`.
 		get machines() {
 			return machines;
@@ -1984,7 +2125,11 @@ describe("the pool", () => {
 			...caps ? { caps } : {},
 			...more,
 		});
-		let headers = { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" };
+		let headers = {
+			[CONNECTOR_CAPABILITIES_HEADER]: more.snapshotImages
+				? "os:linux,arch:x64,size:8,image:test-image"
+				: "os:linux,arch:x64,size:8",
+		};
 		let first = await dispatch.machine("pool-1", {
 			headers,
 		});
@@ -2049,6 +2194,767 @@ describe("the pool", () => {
 		await expect(rawLink(server.url, credential)).rejects.toThrow("raw link failed");
 	});
 
+	it("a configured store hands out no document credential while snapshot images are off", async () => {
+		let { first, visit, send } = await pooled(undefined, { snapshotStore: fakeSnapshotStore() });
+		await visit();
+		await first.poll([]);
+		let refused = await send("/api/connector/snapshot-store", {
+			bearer: first.token,
+			headers: CONNECTOR,
+			body: { planner: await first.credential() },
+		});
+		expect(refused.status).toBe(404);
+	});
+
+	for (
+		let cause of ["no store", "unreachable store", "no helper key", "no base", "Windows"] as const
+	) {
+		it(`keeps legacy saves when a Planner launches with ${cause}`, async () => {
+			let unreachable = cause === "unreachable store";
+			let available = !unreachable;
+			let azure = fakeAzure();
+			let store = new SnapshotStore({
+				url: "https://chopinsnap.blob.core.windows.net/snapshots",
+				account: "chopinsnap",
+				container: "snapshots",
+			}, {
+				fetch: (url, init) =>
+					available ? azure.fetch(url, init) : Promise.resolve(new Response(null, { status: 503 })),
+			});
+			let world = await dispatchServer({
+				app: teamApp().app,
+				operators: ["member"],
+				snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+				...(cause === "no store" ? {} : { snapshotStore: store }),
+				snapshotHelper: cause !== "no helper key",
+				snapshotBase: cause !== "no base",
+			});
+			let { machine, visit, channel, send, notices, storage, server, skew } = world;
+			if (cause === "Windows") {
+				await storage.channels.setNeeds({ id: channel.id, needs: ["os:windows"] });
+			}
+			let headers = cause === "Windows"
+				? {
+					...WINDOWS_SESSIONS,
+					[CONNECTOR_CAPABILITIES_HEADER]: "os:windows,arch:x64,size:8,image:test-image",
+				}
+				: CONNECTOR;
+			let first = await machine("pool-legacy", { headers });
+			await visit();
+			expect(await first.poll([])).toMatchObject({ kind: "planners" });
+			let grant = () =>
+				first.credential().then(planner =>
+					send("/api/connector/snapshot-store", {
+						bearer: first.token,
+						headers,
+						body: { planner },
+					})
+				);
+			expect((await grant()).ok).toBe(false);
+			await ranOneTurn(server, first, channel.id, true);
+			expect((await storage.machines.get(first.id))?.plannerSaved).toBe(true);
+			if (unreachable) {
+				available = true;
+				let refused = await grant();
+				expect(refused.status).toBe(409);
+				expect((await refused.json()).error).toBe("snapshot-launch-legacy");
+			}
+			await first.poll([channel.id], 50);
+			skew.ms += POOL_RUNNER_RELEASE_MS + 1_000;
+			expect(await first.poll([channel.id], 300)).toMatchObject({ yielded: [channel.id] });
+			expect(notices).toEqual([]);
+		});
+	}
+
+	it("keeps a legacy unsaved turn unsaved and gives the existing notice on loss", async () => {
+		let { first, visit, channel, server, storage, notices, skew } = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+		});
+		await visit();
+		await first.poll([]);
+		let link = await ranOneTurn(server, first, channel.id, false);
+		expect((await storage.machines.get(first.id))?.plannerSaved).toBe(false);
+		await first.poll([channel.id], 50);
+		skew.ms += POOL_RUNNER_RELEASE_MS + 1_000;
+		expect(await first.poll([channel.id], 50)).toEqual({ waiting: true });
+		link.socket.close();
+		await link.closed;
+		await first.disconnect();
+		expect(notices).toEqual([[
+			channel.id,
+			"This session's machine stopped before the last reply's file changes were saved. Its conversation is kept.",
+		]]);
+	});
+
+	it("grants the leased helper a signed wake record and a read-only base credential", async () => {
+		let signing = snapshotTestKey();
+		let { first, visit, send, channel, server, storage } = await pooled(undefined, {
+			snapshotImages: { signing, openssl: "openssl" },
+			snapshotStore: fakeSnapshotStore(),
+		});
+		await visit();
+		await first.poll([]);
+		let granted = await send("/api/connector/snapshot-store", {
+			bearer: first.token,
+			headers: CONNECTOR,
+			body: { planner: await first.credential() },
+		});
+		expect(granted.status).toBe(200);
+		let body = await granted.json();
+		let keys = trustedKeys([signing.publicKey]);
+		let at = Date.now();
+		let wake = verifySigned(body.record, keys, "record", at);
+		expect(wake.expiresAt - at).toBeLessThanOrEqual(300_000);
+		expect(wake.fields).toEqual({
+			document: channel.id,
+			generation: 0,
+			digest: BASE_DIGEST,
+			helperKeyId: first.helper!.keyId,
+		});
+		expect(verifySigned(body.base.record, keys, "record", at).fields).toEqual({
+			baseId: body.base.id,
+			digest: BASE_DIGEST,
+			helperKeyId: first.helper!.keyId,
+		});
+		expect(new URLSearchParams(body.base.credential.sas).get("sp")).toBe("r");
+		expect(body.base).toMatchObject(BASE_CONTENT);
+		await ranOneTurn(server, first, channel.id, true);
+		expect((await storage.machines.get(first.id))?.plannerSaved).toBe(false);
+	});
+
+	for (let firstSave of ["late", "failed", "read slowly"] as const) {
+		it(`records the next checkpoint when the earlier upload is ${firstSave}`, async () => {
+			let signing = snapshotTestKey();
+			let store = fakeSnapshotStore();
+			let { first, channel, server, visit, send, storage } = await pooled(undefined, {
+				snapshotImages: { signing, openssl: "openssl" },
+				snapshotStore: store,
+			});
+			let grant = () =>
+				first.credential().then(planner =>
+					send("/api/connector/snapshot-store", {
+						bearer: first.token,
+						headers: CONNECTOR,
+						body: { planner },
+					})
+				);
+			let fetchRecord = async () => {
+				let response = await grant();
+				expect(response.status).toBe(200);
+				let body = await response.json();
+				return verifySigned(body.record, trustedKeys([signing.publicKey]), "record", Date.now())
+					.fields;
+			};
+			await visit();
+			await first.poll([]);
+			let initial = await grant();
+			expect(initial.status).toBe(200);
+			let { chain, base } = await initial.json();
+			let link = await first.backend(AGENT_FEATURES.portableIdle);
+			await link.next("attached");
+			let opening = link.next("start").then(start =>
+				link.send({ type: "started", session: start.session })
+			);
+			let session = await server.links.at(-1)!.startSession("planner-session", {
+				channelId: channel.id,
+				isolated: false,
+			});
+			await opening;
+			let firstTurn = session.doPromptTurn({
+				prompt: "before",
+				skills: [],
+				tools: [],
+				emit: () => {},
+			});
+			let { turn: before } = await link.next("turn");
+			link.send({ type: "turn-end", session: "planner-session", turn: before, status: "finished" });
+			await firstTurn;
+			await session.doDestroy?.();
+			let nextOpening = link.next("start").then(start =>
+				link.send({ type: "started", session: start.session })
+			);
+			let nextSession = await server.links.at(-1)!.startSession("planner-next", {
+				channelId: channel.id,
+				isolated: false,
+			});
+			await nextOpening;
+			let secondTurn = nextSession.doPromptTurn({
+				prompt: "after",
+				skills: [],
+				tools: [],
+				emit: () => {},
+			});
+			let { turn: after } = await link.next("turn");
+			let saved = (turn: string, generation: number, digest: string) => {
+				let snapshotId = "snap-" + String(generation).repeat(32);
+				let attestation = first.helper!.sign("checkpoint", Date.now() + 60_000, {
+					document: channel.id,
+					chain,
+					baseId: base.id,
+					generation,
+					digest,
+					turn,
+				});
+				store.objects.set(
+					`manifests/${snapshotId}.json`,
+					JSON.stringify(savedManifest({ chain, generation, snapshotId, attestation }, base)),
+				);
+				link.send({
+					type: "flushed",
+					session: turn === after ? "planner-next" : "planner-session",
+					turn,
+					generation,
+					flushed: true,
+					snapshot: snapshotId,
+					attestation,
+				});
+			};
+			saved("turn-not-issued-here", 1, "f".repeat(64));
+			await Bun.sleep(25);
+			expect(await fetchRecord()).toMatchObject({ generation: 0 });
+			// The first generation's manifest answers only after the second's report came in.
+			let slow = Promise.withResolvers<void>();
+			if (firstSave === "read slowly") {
+				store.waits.set(`manifests/snap-${"1".repeat(32)}.json`, slow.promise);
+			}
+			if (firstSave === "late") {
+				saved(before, 1, "b".repeat(64));
+				await Bun.sleep(25);
+				expect(await fetchRecord()).toMatchObject({ generation: 1, digest: "b".repeat(64) });
+			} else if (firstSave === "read slowly") {
+				saved(before, 1, "b".repeat(64));
+			} else {
+				link.send({ type: "flushed", session: "planner-session", turn: before, flushed: false });
+			}
+			expect((await storage.machines.get(first.id))?.plannerSaved).not.toBe(true);
+			link.send({ type: "turn-end", session: "planner-next", turn: after, status: "finished" });
+			await secondTurn;
+			let next = firstSave === "failed" ? 1 : 2;
+			saved(after, next, "c".repeat(64));
+			await Bun.sleep(25);
+			slow.resolve();
+			for (let i = 0; i < 20 && !(await storage.machines.get(first.id))?.plannerSaved; i++) {
+				await Bun.sleep(5);
+			}
+			expect((await storage.machines.get(first.id))?.plannerSaved).toBe(true);
+			expect(await fetchRecord()).toMatchObject({ generation: next, digest: "c".repeat(64) });
+		});
+	}
+
+	/** A saved generation's manifest, as an image save writes it to the store. */
+	function savedManifest(
+		fields: { chain: string; generation: number; snapshotId: string; attestation: unknown },
+		base: { contentId: string; rawSha256: string; compactSha256: string },
+	) {
+		return {
+			version: 3,
+			chain: fields.chain,
+			baseId: base.contentId,
+			generation: fields.generation,
+			snapshotId: fields.snapshotId,
+			attestation: fields.attestation,
+			os: "linux",
+			arch: "x64",
+			imageFormat: "xfs-raw",
+			imageBytes: 4_096,
+			base: {
+				baseId: base.contentId,
+				rawSha256: base.rawSha256,
+				compactSha256: base.compactSha256,
+			},
+			engine: "metadata-only",
+			diff: { chunks: [{ dataKey: "original" }] },
+			blobs: ["original"],
+		};
+	}
+
+	async function savePoolImage(
+		world: Awaited<ReturnType<typeof pooled>>,
+		objects: Map<string, string>,
+	) {
+		let { first, visit, send, channel, server, storage } = world;
+		let grant = async (machine: typeof first) =>
+			send("/api/connector/snapshot-store", {
+				bearer: machine.token,
+				headers: CONNECTOR,
+				body: { planner: await machine.credential() },
+			});
+		await visit();
+		await first.poll([]);
+		let initial = await grant(first);
+		expect(initial.status).toBe(200);
+		let { chain, base } = await initial.json();
+		let link = await ranOneTurn(server, first, channel.id, false);
+		let turn = (await storage.machines.get(first.id))?.plannerTurnId;
+		expect(turn).toBeDefined();
+		let digest = "e".repeat(64);
+		let snapshot = "snap-" + "a".repeat(32);
+		let attestation = first.helper!.sign("checkpoint", Date.now() + 60_000, {
+			document: channel.id,
+			chain,
+			generation: 1,
+			baseId: base.id,
+			digest,
+			turn: turn!,
+		});
+		// The save wrote its manifest before it reported, and Chopin reads it to accept the report.
+		let source = savedManifest({ chain, generation: 1, snapshotId: snapshot, attestation }, base);
+		objects.set(`manifests/${snapshot}.json`, JSON.stringify(source));
+		link.send({
+			type: "flushed",
+			session: "planner-session",
+			turn,
+			flushed: true,
+			generation: 1,
+			snapshot,
+			attestation,
+		});
+		for (let i = 0; i < 20 && !(await storage.machines.get(first.id))?.plannerSaved; i++) {
+			await Bun.sleep(5);
+		}
+		expect((await storage.machines.get(first.id))?.plannerSaved).toBe(true);
+		link.socket.close();
+		await link.closed;
+		await first.disconnect();
+		// Its machine is gone: the document's next message asks for its Planner again, elsewhere.
+		await visit();
+		return { grant, digest, snapshot, attestation, base, chain, turn: turn!, source };
+	}
+
+	for (
+		let result of [
+			"same files",
+			"different files",
+			"different digest",
+			"interrupted before acknowledgement",
+			"replaced source manifest",
+		] as const
+	) {
+		it(`checks a restore alias with ${result}`, async () => {
+			let signing = snapshotTestKey();
+			let azure = fakeAzure();
+			let objects = new Map<string, string>();
+			let store = new SnapshotStore({
+				url: "https://chopinsnap.blob.core.windows.net/snapshots",
+				account: "chopinsnap",
+				container: "snapshots",
+			}, {
+				fetch: async (url, init) => {
+					if (url.startsWith("http://") || url.includes("comp=userdelegationkey")) {
+						return azure.fetch(url, init);
+					}
+					let target = new URL(url);
+					expect(target.searchParams.get("sp")).toBe("r");
+					expect(init?.redirect).toBe("error");
+					let name = target.pathname.split("/").slice(-2).join("/");
+					let value = objects.get(name);
+					return new Response(value, { status: value === undefined ? 404 : 200 });
+				},
+			});
+			let world = await pooled(undefined, {
+				snapshotImages: { signing, openssl: "openssl" },
+				snapshotStore: store,
+			});
+			let { first, second, send, machine, notices } = world;
+			let { grant, digest, base, chain, turn, source } = await savePoolImage(world, objects);
+			let save = (manifest: typeof source & { rolledBackFromGeneration?: number }) => {
+				let text = JSON.stringify(manifest);
+				let key = `manifests/${manifest.snapshotId}.json`;
+				objects.set(key, text);
+				objects.set(
+					`heads/${chain}.json`,
+					JSON.stringify({
+						version: 1,
+						generation: manifest.generation,
+						snapshotId: manifest.snapshotId,
+						manifestKey: key,
+						manifestSha256: createHash("sha256").update(text).digest("hex"),
+					}),
+				);
+			};
+			// Another writer swaps the accepted generation's manifest for one naming other blobs, under
+			// the same signed attestation: Chopin reads it against the hash it accepted, and refuses.
+			save(
+				result === "replaced source manifest"
+					? { ...source, diff: { chunks: [{ dataKey: "swapped" }] }, blobs: ["swapped"] }
+					: source,
+			);
+			save({ ...source, generation: 2, snapshotId: "snap-" + "b".repeat(32) });
+			await second.poll([]);
+			expect((await grant(second)).status).toBe(200);
+			let post = (body: object) =>
+				second.credential().then(planner =>
+					send("/api/connector/snapshot-store/alias", {
+						bearer: second.token,
+						headers: CONNECTOR,
+						body: { planner, ...body },
+					})
+				);
+			let begin = await post({ action: "begin" });
+			if (result === "replaced source manifest") {
+				expect(begin.status).toBe(409);
+				expect((await begin.json()).error).toBe("snapshot-alias-unavailable");
+				let held = await post({ action: "begin" });
+				expect(held.status).toBe(409);
+				return;
+			}
+			expect(begin.status).toBe(200);
+			expect(await begin.json()).toMatchObject({ fromGeneration: 1, generation: 3 });
+			save({
+				...source,
+				generation: 3,
+				snapshotId: "snap-" + "c".repeat(32),
+				rolledBackFromGeneration: 1,
+				...(result === "different files" ? { diff: { chunks: [{ dataKey: "changed" }] } } : {}),
+				...(result === "different digest"
+					? {
+						attestation: first.helper!.sign("checkpoint", Date.now() + 60_000, {
+							document: world.channel.id,
+							chain,
+							generation: 1,
+							baseId: base.id,
+							digest: "a".repeat(64),
+							turn,
+						}),
+					}
+					: {}),
+			});
+			if (result === "different files" || result === "different digest") {
+				let refused = await post({ action: "finish", generation: 3 });
+				expect(refused.status).toBe(409);
+				expect((await refused.json()).error).toBe("snapshot-alias-unavailable");
+				expect((await grant(second)).status).toBe(409);
+				expect(notices).toHaveLength(1);
+				return;
+			}
+			let receiver = second;
+			if (result === "interrupted before acknowledgement") {
+				await second.disconnect();
+				world.skew.ms += POOL_RUNNER_RECOVERY_MS + 1000;
+				receiver = await machine("next-wake");
+				await world.visit();
+				await receiver.poll([]);
+			} else {
+				expect((await post({ action: "finish", generation: 3 })).status).toBe(200);
+				expect((await post({ action: "finish", generation: 3 })).status).toBe(200);
+			}
+			let wake = await grant(receiver);
+			expect(wake.status).toBe(200);
+			expect(
+				verifySigned(
+					(await wake.json()).record,
+					trustedKeys([signing.publicKey]),
+					"record",
+					Date.now(),
+				).fields,
+			)
+				.toMatchObject({ generation: 3, digest });
+			expect(
+				(await send(`/api/pool/machines/${first.id}/revoke`, { login: "member", body: {} })).status,
+			).toBe(200);
+			expect((await grant(receiver)).status).toBe(409);
+		});
+	}
+
+	it("blocks a wake after the operator revokes the helper that signed its saved files", async () => {
+		let signing = snapshotTestKey();
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing, openssl: "openssl" },
+			snapshotStore: store,
+		});
+		let { first, second, send } = world;
+		let { grant, digest } = await savePoolImage(world, store.objects);
+		await second.poll([]);
+		let wake = await grant(second);
+		expect(wake.status).toBe(200);
+		expect(
+			verifySigned(
+				(await wake.json()).record,
+				trustedKeys([signing.publicKey]),
+				"record",
+				Date.now(),
+			).fields,
+		)
+			.toMatchObject({ generation: 1, digest, helperKeyId: second.helper!.keyId });
+		expect(
+			(await send(`/api/pool/machines/${first.id}/revoke`, { login: "member", body: {} })).status,
+		).toBe(200);
+		let blocked = await grant(second);
+		expect(blocked.status).toBe(409);
+		expect((await blocked.json()).error).toBe("snapshot-signer-revoked");
+	});
+
+	it("keeps saved files waiting for a capable runner and refuses a legacy attach without a start miss", async () => {
+		let signing = snapshotTestKey();
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing, openssl: "openssl" },
+			snapshotStore: store,
+		});
+		let { second, channel, notices, storage, send, skew, runtime, machine } = world;
+		let { grant, digest } = await savePoolImage(world, store.objects);
+		let legacy = await machine("legacy", { noSnapshotHelper: true });
+		expect(await legacy.poll([], 50)).toEqual({ waiting: true });
+		expect((await storage.machines.get(legacy.id))?.lease).toBeUndefined();
+		expect(await second.poll([])).toMatchObject({ planners: [{ id: channel.id }] });
+		let refused = await second.backend();
+		expect(await refused.next("refused")).toMatchObject({
+			code: "unavailable",
+			message: expect.stringContaining("waiting"),
+		});
+		await refused.closed;
+		let report = await send("/api/connector/planner/failure", {
+			bearer: second.token,
+			headers: CONNECTOR,
+			body: { document: channel.id, failure: { attempts: 4, at: Date.now(), how: "exit 1" } },
+		});
+		expect(await report.json()).toEqual({ recorded: false });
+		skew.ms += 60_000;
+		await runtime.sweep();
+		expect(notices).toEqual([[
+			channel.id,
+			"This Planner is waiting for a pool machine that can restore its saved files. It starts when one is ready.",
+		]]);
+		let replacement = await machine("replacement");
+		expect(await replacement.poll([])).toMatchObject({ planners: [{ id: channel.id }] });
+		let wake = await grant(replacement);
+		expect(wake.status).toBe(200);
+		expect(
+			verifySigned(
+				(await wake.json()).record,
+				trustedKeys([signing.publicKey]),
+				"record",
+				Date.now(),
+			).fields,
+		)
+			.toMatchObject({ generation: 1, digest });
+	});
+
+	for (
+		let [asker, cleanup] of [
+			["its person", "ends at once"],
+			["its person", "can't end at first"],
+			["another person", "ends at once"],
+			["another person", "can't end at first"],
+		] as const
+	) {
+		it(`keeps a Planner sent back for a machine that can restore its saved files ahead of a later ask by ${asker} when its copy ${cleanup}`, async () => {
+			let unreachable = false;
+			let store = fakeSnapshotStore();
+			let world = await pooled({ planners: 1 }, {
+				snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+				snapshotStore: store,
+				repositoryStores: {
+					withdrawn: async () => {
+						if (unreachable) throw new Error("the database server is out of reach");
+					},
+					endSlot: async () => {},
+				},
+			});
+			let { second, channel, storage, skew, runtime } = world;
+			await savePoolImage(world, store.objects);
+			// Someone asks for another document's Planner after this one's.
+			let notes = await storage.channels.create({
+				id: crypto.randomUUID(),
+				repositoryId: channel.repositoryId,
+				repositoryOwner: channel.repositoryOwner,
+				repositoryName: channel.repositoryName,
+				title: "Notes document",
+				createdBy: "U_member",
+				now: new Date(),
+			});
+			skew.ms += 1_000;
+			await runtime.plannerAsked(
+				notes.id,
+				"chat-send",
+				asker === "its person" ? "U_member" : "U_rival",
+			);
+			expect(await second.poll([])).toMatchObject({ planners: [{ id: channel.id }] });
+			expect(await runtime.plannerStarting(notes.id)).toMatchObject({ waiting: 1 });
+			// That machine can't restore the saved files: the Planner leaves it and waits for one that can,
+			// still ahead of the document asked for after it, once its copy there has ended.
+			unreachable = cleanup === "can't end at first";
+			let refused = await second.backend();
+			expect(await refused.next("refused")).toMatchObject({
+				code: "unavailable",
+				message: expect.stringContaining("waiting"),
+			});
+			await refused.closed;
+			if (unreachable) {
+				// Its copy can't end yet: it stays that runner's until it does, and isn't in line.
+				await second.poll([], 50);
+				expect((await runtime.plannerStarting(channel.id))?.waiting).toBeUndefined();
+				unreachable = false;
+			}
+			for (let i = 0; i < 20 && !(await runtime.plannerStarting(channel.id))?.waiting; i++) {
+				await second.poll([], 50);
+			}
+			expect(await runtime.plannerStarting(channel.id)).toMatchObject({ waiting: 1 });
+			expect(await runtime.plannerStarting(notes.id)).toMatchObject({ waiting: 2 });
+		});
+	}
+
+	it("starts without previously saved files after warning once when snapshot images are turned off", async () => {
+		let canWarn = false;
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotNoticeWritable: () => canWarn,
+		});
+		await savePoolImage(world, store.objects);
+		delete world.auth.config.snapshotImages;
+		await world.restart();
+		let legacy = await world.machine("legacy", { noSnapshotHelper: true });
+		await world.visit();
+		expect(await legacy.poll([])).toMatchObject({ planners: [{ id: world.channel.id }] });
+		let early = await legacy.backend();
+		expect(await early.next("refused")).toMatchObject({ code: "unavailable" });
+		await early.closed;
+		expect(world.notices).toEqual([]);
+		canWarn = true;
+		let link = await legacy.backend();
+		await link.next("attached");
+		expect(world.notices).toEqual([[
+			world.channel.id,
+			"Snapshot images are off on this server. The Planner starts without restoring files from its earlier runs. Changes it makes now won't be kept in the snapshot store. When snapshot images are back on, the next start restores the files from the last save.",
+		]]);
+	});
+
+	for (let loss of ["adopted", "skipped", "pending", "notice-retry"] as const) {
+		it(`settles a snapshot loss as ${loss} and grants only the settled generation`, async () => {
+			let signing = snapshotTestKey();
+			let noticeWritable = loss !== "notice-retry";
+			let skipped = loss === "skipped" || loss === "notice-retry";
+			let azure = fakeAzure();
+			let mode: "ready" | "missing" | "unreachable" = loss === "adopted"
+				? "ready"
+				: loss === "pending"
+				? "unreachable"
+				: "missing";
+			let head: string;
+			let manifest: string;
+			let path = "";
+			let reads: string[] = [];
+			let store = new SnapshotStore({
+				url: "https://chopinsnap.blob.core.windows.net/snapshots",
+				account: "chopinsnap",
+				container: "snapshots",
+			}, {
+				fetch: async (url, init) => {
+					if (url.startsWith("http://") || url.includes("comp=userdelegationkey")) {
+						return azure.fetch(url, init);
+					}
+					let target = new URL(url);
+					expect(target.pathname.startsWith(path)).toBe(true);
+					expect(target.searchParams.get("sp")).toBe("r");
+					expect(init?.method).toBeUndefined();
+					expect(init?.redirect).toBe("error");
+					expect(new Headers(init?.headers).get("range")).toMatch(/^bytes=0-\d+$/);
+					reads.push(target.pathname.slice(path.length));
+					if (mode === "unreachable") return new Response(null, { status: 503 });
+					if (mode === "missing") return new Response(null, { status: 404 });
+					return new Response(target.pathname.includes("/heads/") ? head : manifest);
+				},
+			});
+			let world = await pooled(undefined, {
+				snapshotImages: { signing, openssl: "openssl" },
+				snapshotStore: store,
+				snapshotNoticeWritable: () => noticeWritable,
+			});
+			let { first, second, visit, send, channel, server, storage, notices } = world;
+			path = `/snapshots/${channel.repositoryId}/${channel.id}/`;
+			let grant = async (machine: typeof first) =>
+				send("/api/connector/snapshot-store", {
+					bearer: machine.token,
+					headers: CONNECTOR,
+					body: { planner: await machine.credential() },
+				});
+			await visit();
+			await first.poll([]);
+			let firstGrant = await grant(first);
+			expect(firstGrant.status).toBe(200);
+			let { chain, base } = await firstGrant.json();
+			let link = await ranOneTurn(server, first, channel.id, false);
+			let latest = await storage.machines.get(first.id);
+			expect(latest?.plannerTurnId).toBeDefined();
+			let snapshotId = "snap-" + "1".repeat(32);
+			let digest = "c".repeat(64);
+			let attestation = first.helper!.sign("checkpoint", Date.now() + 60_000, {
+				document: channel.id,
+				chain,
+				generation: 1,
+				baseId: base.id,
+				digest,
+				turn: latest!.plannerTurnId!,
+			});
+			let time = new Date().toISOString();
+			manifest = JSON.stringify({
+				version: 3,
+				chain,
+				snapshotId,
+				generation: 1,
+				baseId: base.contentId,
+				createdAt: time,
+				os: "linux",
+				arch: "x64",
+				imageFormat: "xfs",
+				imageBytes: 1024,
+				attestation,
+				base: {
+					baseId: base.contentId,
+					rawSha256: base.rawSha256,
+					compactSha256: base.compactSha256,
+				},
+				diff: {},
+				engine: "metadata-only",
+				blobs: [],
+			});
+			head = JSON.stringify({
+				version: 1,
+				generation: 1,
+				writerId: "connector",
+				snapshotId,
+				manifestKey: `manifests/${snapshotId}.json`,
+				manifestSha256: createHash("sha256").update(manifest).digest("hex"),
+				baseFingerprint: digest,
+				updatedAt: time,
+			});
+			link.socket.close();
+			await link.closed;
+			await first.disconnect();
+			expect(reads[0]).toBe(`heads/${chain}.json`);
+			expect(notices).toHaveLength(loss === "skipped" ? 1 : 0);
+			await visit();
+			await second.poll([]);
+			if (loss === "pending") {
+				let reply = await grant(second);
+				expect(reply.status).toBe(503);
+				expect((await reply.json()).error).toBe("snapshot-settlement-pending");
+			}
+			mode = "ready";
+			let wake = await grant(second);
+			expect(wake.status).toBe(200);
+			let record = (await wake.json()).record;
+			expect(verifySigned(record, trustedKeys([signing.publicKey]), "record", Date.now()).fields)
+				.toEqual({
+					document: channel.id,
+					generation: skipped ? 0 : 1,
+					digest: skipped ? BASE_DIGEST : digest,
+					helperKeyId: second.helper!.keyId,
+				});
+			if (loss === "notice-retry") {
+				expect(notices).toEqual([]);
+				await world.restart();
+				noticeWritable = true;
+				await world.runtime.sweep();
+				await world.runtime.sweep();
+			}
+			expect(notices).toHaveLength(skipped ? 1 : 0);
+		});
+	}
+
 	it("hands out no snapshot store credential for a Planner withdrawn while Azure was asked for its key", async () => {
 		let release!: () => void;
 		let gate = new Promise<void>(resolve => {
@@ -2072,7 +2978,10 @@ describe("the pool", () => {
 				return azure.fetch(url, init);
 			},
 		});
-		let world = await pooled(undefined, { snapshotStore: store });
+		let world = await pooled(undefined, {
+			snapshotStore: store,
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+		});
 		let { first, visit, storage, send } = world;
 		await visit();
 		await first.poll([]);
@@ -2114,7 +3023,10 @@ describe("the pool", () => {
 				return azure.fetch(url, init);
 			},
 		});
-		let world = await pooled(undefined, { snapshotStore: store });
+		let world = await pooled(undefined, {
+			snapshotStore: store,
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+		});
 		let { first, visit, channel, storage, send } = world;
 		await visit();
 		await first.poll([]);
@@ -2153,7 +3065,10 @@ describe("the pool", () => {
 				return response;
 			},
 		});
-		let world = await pooled(undefined, { snapshotStore: store });
+		let world = await pooled(undefined, {
+			snapshotStore: store,
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+		});
 		let { first, visit, send, storage } = world;
 		await visit();
 		await first.poll([]);
@@ -2202,7 +3117,10 @@ describe("the pool", () => {
 	});
 
 	it("hands out no snapshot store credential for a runner this server finds gone while its last read runs", async () => {
-		let world = await pooled(undefined, { snapshotStore: fakeSnapshotStore() });
+		let world = await pooled(undefined, {
+			snapshotStore: fakeSnapshotStore(),
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+		});
 		let { first, second, visit, send, storage, runtime, skew } = world;
 		await visit();
 		await first.poll([]);
@@ -2239,6 +3157,7 @@ describe("the pool", () => {
 			revalidateMs: 30,
 			encryptionKey: new Uint8Array(32).fill(3),
 			snapshotStore: fakeSnapshotStore(),
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
 		});
 		let { first, visit, channel, url, storage, send, server, runtime, auth } = world;
 		await visit();
@@ -2248,6 +3167,7 @@ describe("the pool", () => {
 			send(path, { bearer: first.token, headers: CONNECTOR, body });
 		// Everything the runner's Planner is handed, each working as it is handed.
 		let credential = await first.credential();
+		expect((await ask("/api/connector/snapshot-store", { planner: credential })).status).toBe(200);
 		let link = await rawLink(server.url, credential);
 		cleanups.push(() => link.socket.close());
 		link.send({ type: "attach", version: AGENT_VERSION, document: channel.id });
@@ -2261,7 +3181,6 @@ describe("the pool", () => {
 		expect(opened.status).toBe(200);
 		let role = (await opened.json()).login as string;
 		expect(databases.logins.has(role)).toBe(true);
-		expect((await ask("/api/connector/snapshot-store", { planner: credential })).status).toBe(200);
 		let lease = await testLease(storage);
 		let ai = new AiCredentials({
 			storage,

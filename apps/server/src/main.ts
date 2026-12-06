@@ -3164,6 +3164,18 @@ function listen(): Server<SocketData> {
 							void experiments?.runnerFlushed(channelId, turn, flushed, omitted),
 						jobFlushed: (channelId, session, turn, flushed) =>
 							void experiments?.runnerJobFlushed(channelId, session, turn, flushed),
+						snapshotStart: async (channelId, machineId) =>
+							await experiments?.runnerSnapshotStart(channelId, machineId),
+						snapshotFlushed: async (channelId, machineId, chain, report, job, late) =>
+							await experiments?.runnerSnapshotFlushed(
+								channelId,
+								machineId,
+								chain,
+								report,
+								job,
+								late,
+							)
+								?? false,
 						// What its client says of what its runner ran is heard on its next link.
 						saving: async (channelId, machineId) =>
 							await experiments?.runnerSaving(channelId, machineId),
@@ -4538,6 +4550,11 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 	plannerStatus: announcePlanner,
 	runnerChanged: announceRunner,
 	operatorNotice: (id, notice) => announceBuildNotice(id, notice),
+	snapshotNotice: async (id, notice) => {
+		if (cutting) return false;
+		await announceBuildNotice(id, notice);
+		return !cutting;
+	},
 	plannerNotice: (id, text) =>
 		void announceBuildNotice(id, { id: `planner-lost:${id}:${crypto.randomUUID()}`, text }).catch(
 			error =>
