@@ -682,7 +682,11 @@ async function send(
 	id: string,
 	note: Wire.Note,
 	reservation?: Chat.Reservation,
-	options: { waits?: boolean } = {},
+	options: {
+		waits?: boolean;
+		/** Asked as its turn starts, and again just before its prompt goes out: `false` sends nothing. */
+		allowed?: () => Promise<boolean>;
+	} = {},
 ): Promise<void> {
 	let { plan, root } = context;
 	if (!context.config.agent) {
@@ -695,6 +699,10 @@ async function send(
 	let { text, said, about } = turn(context, record, note.text);
 	// A note kept to send again waits behind a turn that runs; one a person sends now is refused.
 	if (!options.waits) about.asked = true;
+	if (options.allowed) {
+		about.authorize = options.allowed;
+		about.sending = options.allowed;
+	}
 	// Held for it since it was admitted (`admit`): its turn starts in that hold.
 	if (reservation) about.reservation = reservation;
 	// The turn runs on the AI accounts of whoever sent the note to the Planner.
@@ -887,6 +895,17 @@ async function resendOne(
 		: "live";
 	if (writes === undefined || signedIn === undefined || signedIn === "pending") return;
 	if (writes === false || signedIn !== "live") return failNow();
+	// Asked again as its turn starts, which may be after a turn that runs now, and just before its
+	// prompt goes out: not for a sender who can't by then, as for a Chat message a restart sent back.
+	let allowed = async () => {
+		let may = context.writes
+			? await context.writes(mark.userId, mark.sessionId, mark.handle).catch(() => undefined)
+			: true;
+		let live = context.signedIn
+			? await context.signedIn(mark.userId, mark.sessionId).catch(() => undefined)
+			: "live";
+		return may === true && live === "live";
+	};
 	if (await context.plannerNotAttached?.()) return;
 	let record = current();
 	if (!record || !still() || record.status !== "open" || lastSent()?.id !== note.id) return;
@@ -905,7 +924,7 @@ async function resendOne(
 		console.error("[comments] could not take a comment to send again:", err);
 		return;
 	}
-	await send(context, id, note, reservation, { waits: !reservation });
+	await send(context, id, note, reservation, { waits: !reservation, allowed });
 }
 
 /**
