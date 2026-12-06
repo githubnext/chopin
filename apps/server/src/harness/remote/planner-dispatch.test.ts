@@ -4177,6 +4177,16 @@ describe("the pool", () => {
 				headers,
 				body: { planner: await first.credential() },
 			});
+		// A Planner credential that isn't one is refused for that first, unfit or not.
+		let unknown = await send("/api/connector/snapshot-store", {
+			bearer: first.token,
+			headers: { ...CONNECTOR, [CONNECTOR_SNAPSHOT_KEYS_HEADER]: "" },
+			body: { planner: "not-a-planner-credential" },
+		});
+		expect([unknown.status >= 400, (await unknown.json()).error]).toEqual([
+			true,
+			"credential-invalid",
+		]);
 		let unfit = await wake({ ...CONNECTOR, [CONNECTOR_SNAPSHOT_KEYS_HEADER]: "" });
 		expect([unfit.status, await unfit.json()]).toEqual([409, {
 			error: "snapshot-keys-unfit",
