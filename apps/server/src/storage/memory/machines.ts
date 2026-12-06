@@ -715,6 +715,14 @@ export class MemoryMachineStore implements MachineStore {
 		this.#tokensEnded.add(id);
 		return true;
 	}
+	async markMachineDeleted(lease: Lease, id: string, now: Date) {
+		this.assertLease(lease);
+		let found = this.#machines.get(id);
+		if (!found || found.owner.kind !== "pool") return undefined;
+		if (!found.revokedAt && !found.spentAt) return "not-retired" as const;
+		found.deletedAt ??= new Date(now);
+		return "recorded" as const;
+	}
 	async plannerRecord(lease: Lease, id: string, record: PlannerRecord, ifTurn: number | undefined) {
 		this.assertLease(lease);
 		let found = this.#machines.get(id);
