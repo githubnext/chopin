@@ -35,8 +35,8 @@ function rawNullFiles(text: string): string[] {
 	if (/\[\s*["'][a-z]+\.[A-Za-z.]+["']\s*,\s*["']\/dev\/null["']\s*\]/.test(text)) {
 		found.push("[key, /dev/null]");
 	}
-	if (/\bGIT_[A-Z_]+\s*:\s*["']\/dev\/null["']/.test(text)) found.push("GIT_*: /dev/null");
-	if (/\s--[a-z-]+=\/dev\/null\b/.test(text)) found.push("--option=/dev/null");
+	if (/\bGIT_[A-Z_]+["']?\s*:\s*["']\/dev\/null["']/.test(text)) found.push("GIT_*: /dev/null");
+	if (/(?:^|[\s"'`])--[a-z-]+=\/dev\/null\b/m.test(text)) found.push("--option=/dev/null");
 	if (/["']NUL["']/.test(text)) found.push("NUL written out");
 	return found;
 }
@@ -56,6 +56,9 @@ test("the scan finds a raw null file however it reaches git or a program, and le
 		['let settings = [["core.attributesFile", "/dev/null"]];', ["[key, /dev/null]"]],
 		['let env = { GIT_CONFIG_GLOBAL: "/dev/null" };', ["GIT_*: /dev/null"]],
 		['let self = "bun --no-env-file --config=/dev/null connector.js";', ["--option=/dev/null"]],
+		['spawn("bun", ["--config=/dev/null", "connector.js"]);', ["--option=/dev/null"]],
+		['let env = { "GIT_CONFIG_GLOBAL": "/dev/null" };', ["GIT_*: /dev/null"]],
+		["let env = { 'GIT_CONFIG_SYSTEM': '/dev/null' };", ["GIT_*: /dev/null"]],
 		['let file = process.platform === "win32" ? "NUL" : "/dev/null";', ["NUL written out"]],
 		["let line = 'env -i GIT_CONFIG_GLOBAL=/dev/null git status';", []],
 		["let line = `bwrap ... 2>/dev/null </dev/null`;", []],
