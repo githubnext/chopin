@@ -798,6 +798,33 @@ test("a pool machine pairs once with an operator's key for its label, owned by n
 	expect((await disabled.json()).error).toBe("pool-disabled");
 });
 
+test("a pool machine is stored with the labels it paired with: no read of the pool ever finds it saying no OS", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let key = (await (await send(context, "POST", "/api/pool/pairing-keys", {
+		body: { label: "pool-linux-1" },
+		cookie: context.alice.cookie,
+	})).json()).key as string;
+	// What a read of the pool finds the moment the machine is stored, as a demand or settle racing
+	// the pairing would.
+	let machines = context.storage.machines;
+	let create = machines.create.bind(machines);
+	let seen: (string[] | undefined)[] = [];
+	machines.create = async (...args: Parameters<typeof create>) => {
+		let made = await create(...args);
+		seen.push((await machines.get(args[0].id))?.capabilities);
+		return made;
+	};
+	let paired = await context.request(
+		"/api/connector/pairings",
+		{ label: "pool-linux-1", pool: true, key },
+		undefined,
+		undefined,
+		{ ...CURRENT, [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
+	);
+	expect(paired.status).toBe(200);
+	expect(seen).toEqual([["os:linux", "arch:x64", "size:8"]]);
+});
+
 test("a pool machine that doesn't say its OS once and its size on that OS's ladder is refused as it pairs and as it connects", async () => {
 	let context = await setup(undefined, { operators: ["alice"] });
 	let mint = async (label: string) =>
