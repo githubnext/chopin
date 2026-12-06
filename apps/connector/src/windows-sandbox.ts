@@ -96,8 +96,8 @@ export type FolderAccess = {
 	take(folder: string, sid: string): Promise<void>;
 	/**
 	 * Lets every account see `folder` itself, its own attributes alone, nothing in it, and changes
-	 * nothing in it. Answers false, changing nothing, for a folder that isn't the connector's user's
-	 * own: another's, or a link.
+	 * nothing in it. Answers false, changing nothing, for a folder that isn't the connector's (its
+	 * user's, SYSTEM's or the Administrators') or whose access it may not change, or a link.
 	 */
 	show(folder: string): Promise<boolean>;
 };
@@ -732,10 +732,11 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 	/**
 	 * Lets every account see the folders that `path`, a folder of a launch's own in chopin's state
 	 * (`directory`), is in: each one's own attributes alone, nothing in it, up from `path` while each
-	 * is the connector's user's own, the state folder and the profile's folders it is in among them.
+	 * is the connector's own (`FolderAccess.show`), the state folder and the profile's folders it is in
+	 * among them.
 	 * Node finds where a folder really is by reading the attributes of every folder it is in, which in
 	 * a profile no other account may: a launch's Atomic couldn't read its AI accounts' model lists in
-	 * its state otherwise. From the first folder that isn't the user's own up, nothing changes; one in
+	 * its state otherwise. From the first folder that isn't the connector's up, nothing changes; one in
 	 * chopin's state that isn't (a link, or another's) refuses the launch, which couldn't run there.
 	 */
 	let showWay = async (path: string) => {
