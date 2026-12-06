@@ -70,6 +70,12 @@ export type Record = {
 	resolver?: string;
 	/** Unix seconds. */
 	at?: number;
+	/**
+	 * The Planner's turn for the last note sent to it here ended without finishing, after the note
+	 * was accepted: kept, so whoever opens the thread later sees it and can send the note again
+	 * (`retry`). Cleared once a turn for the thread is accepted again.
+	 */
+	failed?: true;
 };
 
 /** A record as it was stored before notes named their author. */
@@ -87,6 +93,7 @@ function wire(record: Record, plan?: Plan, root?: Root): Wire.Thread {
 		...(record.resolver ? { resolver: record.resolver } : {}),
 		...(record.at !== undefined ? { at: record.at } : {}),
 		...(plan && working(plan, record.id, root) ? { working: true } : {}),
+		...(record.failed ? { failed: true as const } : {}),
 	};
 }
 
@@ -435,7 +442,7 @@ function said(text: string): string | undefined {
 export type Addressed = Chat.Room;
 
 type Admitted =
-	| { planner?: Wire.Planner }
+	| { planner?: Wire.Planner; reservation?: Chat.Reservation }
 	| { refused: string; code?: "planner-not-attached" };
 
 /**
@@ -459,7 +466,10 @@ async function admit(
 	let admitted: Wire.Planner | "busy";
 	if (context.root) {
 		try {
-			admitted = await context.root.admission();
+			// Held from here until its turn starts on the root's Chat, as for a note in a root (below).
+			let reserved = await context.root.reserve();
+			if (reserved.reservation) return { planner: "running", reservation: reserved.reservation };
+			admitted = reserved.admitted;
 		} catch (err) {
 			console.error("[comments] could not reach the root document's Chat:", err);
 			return { refused: `${PLANNER_NAME} can't be reached from this document right now.` };
@@ -470,6 +480,13 @@ async function admit(
 		let unattached = context.config.agent ? await context.plannerNotAttached?.() : undefined;
 		if (unattached) return { refused: unattached.message, code: "planner-not-attached" };
 		admitted = Chat.admission(context);
+		// Held from here until its turn starts: a turn Chopin starts while the note is saved, such as
+		// a background job's, never takes its place once the person is told it runs.
+		if (admitted === "running") {
+			let reservation = Chat.reserveTurn(context);
+			if (reservation) return { planner: admitted, reservation };
+			admitted = "busy";
+		}
 	}
 	if (admitted === "busy") {
 		return {
@@ -519,6 +536,7 @@ export async function start(
 	if ("refused" in admitted) {
 		return refuse(msg.to === "planner" ? "busy" : "invalid", admitted.refused, admitted.code);
 	}
+	let { reservation } = admitted;
 
 	let first = Store.note(ws.data.handle, text, admitted.planner ? "planner" : undefined);
 	let record: Record = { id: ulid(), status: "open", passage, notes: [first] };
@@ -535,9 +553,13 @@ export async function start(
 		// The passage travels separately, and a card with nothing to highlight is
 		// what the room sees until it arrives — so it goes now, not on the next edit.
 		Service.anchors(plan, server, roomId);
-		if (context && admitted.planner) await send(context, record.id, first);
+		if (context && admitted.planner) await send(context, record.id, first, reservation);
+		else reservation?.release();
 	};
-	return Service.persist(plan).then(finish);
+	return Service.persist(plan).then(finish, error => {
+		reservation?.release();
+		throw error;
+	});
 }
 
 /** Add to an open thread. */
@@ -565,6 +587,7 @@ export async function respond(
 	if ("refused" in admitted) {
 		return refuse(msg.to === "planner" ? "busy" : "invalid", admitted.refused, admitted.code);
 	}
+	let { reservation } = admitted;
 
 	let outcome = Store.reply(
 		plan.comments,
@@ -575,10 +598,13 @@ export async function respond(
 		admitted.planner ? "planner" : undefined,
 	);
 	if (!outcome.ok) {
+		reservation?.release();
 		return reply(ws, msg.rid, { kind: "comment:reply", ts: 0, id: msg.id, ...outcome });
 	}
 
 	Store.typing(plan.comments, msg.id, ws.data.client, ws.data.handle, false);
+	// A turn for the thread is accepted again: it is no longer the one that failed.
+	if (admitted.planner === "running") delete plan.threads.get(msg.id)?.failed;
 	let finish = async () => {
 		reply(ws, msg.rid, {
 			kind: "comment:reply",
@@ -589,9 +615,13 @@ export async function respond(
 			...(admitted.planner ? { planner: admitted.planner } : {}),
 		});
 		relay(ws, { kind: "comment:said", ts: 0, id: msg.id, note: outcome.note });
-		if (context && admitted.planner) await send(context, msg.id, outcome.note);
+		if (context && admitted.planner) await send(context, msg.id, outcome.note, reservation);
+		else reservation?.release();
 	};
-	return Service.persist(plan).then(finish);
+	return Service.persist(plan).then(finish, error => {
+		reservation?.release();
+		throw error;
+	});
 }
 
 /** Tell everyone whether the Planner is on a thread, and why it stopped if it did not finish. */
@@ -625,14 +655,20 @@ async function send(
 	context: Addressed,
 	id: string,
 	note: Wire.Note,
+	reservation?: Chat.Reservation,
 ): Promise<void> {
 	let { plan, root } = context;
-	if (!context.config.agent) return announce(context, id, false, "off");
+	if (!context.config.agent) {
+		reservation?.release();
+		return announce(context, id, false, "off");
+	}
 
 	let record = plan.threads.get(id);
-	if (!record || record.status !== "open") return;
+	if (!record || record.status !== "open") return reservation?.release();
 	let { text, said, about } = turn(context, record, note.text);
 	about.asked = true;
+	// Held for it since it was admitted (`admit`): its turn starts in that hold.
+	if (reservation) about.reservation = reservation;
 	// The turn runs on the AI accounts of whoever sent the note to the Planner.
 	if (context.person) about.payer = context.person;
 	try {
@@ -640,7 +676,9 @@ async function send(
 			? root.instruct(Store.speaker(note), text, said, about)
 			: Chat.instruct(context, Store.speaker(note), text, said, about));
 	} catch (err) {
+		reservation?.release();
 		console.error("[comments] could not send a comment to the Planner:", err);
+		await keepFailed(context, id);
 		return announce(context, id, working(plan, id, root), "failed");
 	}
 	// Only when a turn is now running; a refusal already said why it is not.
@@ -700,12 +738,98 @@ async function ended(
 		}
 	}
 
+	// A turn that never ran while its thread is still open, as when its Chat closed first, left the
+	// note it was accepted for unanswered: that is a failure, as one that ran and failed is.
+	let failed = outcome.status === "failed"
+		|| (outcome.status === "skipped" && record?.status === "open");
 	let reason = outcome.status === "stopped"
 		? "stopped" as const
-		: outcome.status === "failed"
+		: failed
 		? "failed" as const
 		: undefined;
+	if (failed) await keepFailed(context, id);
 	announce(context, id, false, reason);
+}
+
+/**
+ * A turn for an open thread failed after its note was accepted: the thread keeps that, durably,
+ * so it is never only told to whoever was there, and anyone can send the note again (`retry`).
+ */
+async function keepFailed(context: Addressed, id: string): Promise<void> {
+	let record = context.plan.threads.get(id);
+	if (!record || record.status !== "open" || record.failed) return;
+	record.failed = true;
+	await Service.persist(context.plan).catch(err =>
+		console.error("[comments] could not save that a comment's turn failed:", err)
+	);
+}
+
+/**
+ * Send the last note sent to the Planner on a thread whose turn failed to the Planner again, as
+ * that note was: admitted and held for as a new note to the Planner is, and refused as one is,
+ * while a turn runs or no Planner is attached. Unlike a new note, it is refused where no Planner
+ * runs at all, since it would add nothing. Adds no note. The thread stays failed when it is
+ * refused, is no longer failed once the retry is accepted, and fails again, kept so, if its turn
+ * does.
+ */
+export async function retry(
+	plan: Plan,
+	ws: Socket,
+	msg: Request<Wire.Retry.Ask>,
+	context?: Addressed,
+): Promise<void> {
+	let refuse = (
+		reason: "invalid" | "busy",
+		message: string,
+		code?: "planner-not-attached",
+	) =>
+		reply(ws, msg.rid, {
+			kind: "comment:retry",
+			ts: 0,
+			id: msg.id,
+			ok: false,
+			reason,
+			message,
+			...(code ? { code } : {}),
+		});
+	let nothing = `There is nothing on this thread to send to ${PLANNER_NAME} again.`;
+	let failedNote = () => {
+		let record = plan.threads.get(msg.id);
+		if (!record || record.status !== "open" || !record.failed) return undefined;
+		let note = record.notes.findLast(value => value.to === "planner");
+		return note ? { record, note } : undefined;
+	};
+	if (!context || !failedNote()) return refuse("invalid", nothing);
+
+	let admitted = await admit({ to: "planner" }, context);
+	if ("refused" in admitted) return refuse("busy", admitted.refused, admitted.code);
+	let { reservation } = admitted;
+	// A new note is still kept when no Planner runs here; a retry adds no note, so it would do
+	// nothing at all, and the thread stays failed.
+	if (admitted.planner !== "running") {
+		reservation?.release();
+		return refuse(
+			"invalid",
+			`${PLANNER_NAME} isn't running here, so nothing can be sent to it again.`,
+		);
+	}
+	// Read again: the thread may have been resolved, retried or answered meanwhile.
+	let found = failedNote();
+	if (!found) {
+		reservation?.release();
+		return refuse("invalid", nothing);
+	}
+	let { record, note } = found;
+	delete record.failed;
+	let finish = async () => {
+		reply(ws, msg.rid, { kind: "comment:retry", ts: 0, id: msg.id, ok: true, planner: "running" });
+		await send(context, msg.id, note, reservation);
+	};
+	return Service.persist(plan).then(finish, error => {
+		record.failed = true;
+		reservation?.release();
+		throw error;
+	});
 }
 
 /** Add the Planner's note to an open thread, durably, then tell the room. */
