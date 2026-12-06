@@ -1582,6 +1582,13 @@ export class PostgresMachineStore implements MachineStore {
 						ORDER BY generation
 					`
 						: [];
+					// The head's memory image, of the current chain alone: a reset's old head resumes nowhere.
+					let [head] = chain
+						? await transaction<{ keyVersion: string | null }[]>`
+						SELECT state->'head'->'memory'->>'keyVersion' AS "keyVersion" FROM snapshot_state
+						WHERE document = ${document} AND state->>'chain' = ${chain}
+					`
+						: [];
 					let [begun] = await transaction<{ epoch: string }[]>`
 					INSERT INTO snapshot_collections (scope, repository_id, epoch)
 					VALUES (${document}, ${repositoryId}, nextval('snapshot_collection_epochs'))
@@ -1591,6 +1598,7 @@ export class PostgresMachineStore implements MachineStore {
 						epoch: Number(begun!.epoch),
 						...(chain ? { chain } : {}),
 						generations: generations.map(row => ({ ...row, generation: Number(row.generation) })),
+						...(head?.keyVersion ? { memoryKeyVersion: Number(head.keyVersion) } : {}),
 					};
 				}),
 		);

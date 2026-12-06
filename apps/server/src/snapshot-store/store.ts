@@ -123,6 +123,11 @@ const BASE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  */
 const ENGINE_NAME =
 	/^(?:heads\/[A-Za-z0-9._-]{1,128}\.json|manifests\/[A-Za-z0-9._-]{1,128}\.json|data\/(?:sha256|keyed)\/([0-9a-f]{2})\/\1[0-9a-f]{62})$/;
+/**
+ * A memory image's object as the engine writes it, with the image's id: its manifest, written last, or
+ * one of its chunks. A collection judges only these under `memory/`, by the id Chopin issued.
+ */
+const MEMORY_NAME = /^memory\/(mem-[0-9a-f]{32})\/(?:manifest\.json|chunks\/[0-9]{6})$/;
 /** The longest head and manifest a collection reads, as Chopin reads them elsewhere. */
 const HEAD_BYTES = 4 * 1024;
 const MANIFEST_BYTES = 1024 * 1024;
@@ -147,6 +152,7 @@ export type SnapshotCollections = Pick<
 	| "endCollection"
 	| "unfinishedCollections"
 	| "recordSnapshotUsage"
+	| "memoryImages"
 >;
 
 /**
@@ -537,15 +543,21 @@ export class SnapshotStore {
 		try {
 			let prefix = `${repository}/${document}/`;
 			let keep = await this.#kept([repository, document], begun);
+			// The memory images it can't resume, once no lease holds the document and the collection
+			// fences its writer: none is recorded, resumed or issued meanwhile.
+			let unresumable = await this.#unresumable(collections, document, begun);
 			let listed = await this.#list(token, prefix);
 			if (!keep || !listed.sound) return 0;
 			let files = listed.blobs.filter(blob => !blob.directory);
-			// A live document keeps what it holds that the engine doesn't write; a deleted one keeps nothing
-			// no fork waits on.
+			// A live document keeps what it holds that the engine doesn't write, and every memory image it
+			// can still resume or that Chopin never issued; a deleted one keeps nothing no fork waits on.
 			let gone = begun.chain === undefined;
 			let doomed: Listed["blobs"] = files.filter(blob => {
 				let name = blob.name.slice(prefix.length);
-				return (gone || ENGINE_NAME.test(name)) && !keep.has(name);
+				if (gone) return !keep.has(name);
+				let image = MEMORY_NAME.exec(name)?.[1];
+				if (image !== undefined) return unresumable.has(image);
+				return ENGINE_NAME.test(name) && !keep.has(name);
 			});
 			let deleted = 0;
 			doomed = doomed.slice(0, COLLECTION_PLAN_CAP);
@@ -579,6 +591,26 @@ export class SnapshotStore {
 		} finally {
 			if (ended) await collections.endCollection(lease(), begun.epoch);
 		}
+	}
+
+	/**
+	 * The ids of a live document's memory images no wake can resume: every one Chopin issued but its
+	 * current chain's head image, while that image's key is kept and no wake consumed it. Consumed, its
+	 * key erased, or issued with no image recorded, all at once: the collection holds the document.
+	 */
+	async #unresumable(
+		collections: SnapshotCollections,
+		document: string,
+		begun: DocumentCollection,
+	) {
+		if (begun.chain === undefined) return new Set<string>();
+		return new Set(
+			(await collections.memoryImages(document))
+				.filter(image =>
+					image.keyVersion !== begun.memoryKeyVersion || image.erased || image.consumed
+				)
+				.map(image => image.snapshotId),
+		);
 	}
 
 	/**

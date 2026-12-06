@@ -542,7 +542,7 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 		it("lists every memory key version issued for a document with its place, its image, and whether its key is gone or its image consumed", async () => {
 			let storage = await openedStorage(factory);
 			try {
-				let { channelId, lease, base, runner } = await wokenDocument(storage);
+				let { channelId, repositoryId, lease, base, runner } = await wokenDocument(storage);
 				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
 				let key = (version: number) => ({
 					document: channelId,
@@ -644,6 +644,12 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 					...listed({ erased: true, consumed: true }),
 					{ ...second, erased: true },
 				]);
+				// A collection, once no runner holds the document, reads the version the head's image is under.
+				expect(await storage.machines.spend(lease, runner.machine.id, new Date())).toBe(true);
+				let begun = await storage.machines.beginDocumentCollection(lease, repositoryId, channelId);
+				if (begun === "busy") throw new Error("the collection didn't begin");
+				expect(begun.memoryKeyVersion).toBe(1);
+				await storage.machines.endCollection(lease, begun.epoch);
 				// Another document's versions aren't its own.
 				expect(await storage.machines.memoryImages(`${channelId}-other`)).toEqual([]);
 			} finally {
