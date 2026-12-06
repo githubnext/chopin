@@ -136,7 +136,14 @@ test(
 				[url("/archive/git.deb"), url("/launchpad/git.deb"), url("/snapshot/git.deb")],
 				path,
 				sha256("git"),
-				{ limits: { answerMs: 200, idleMs: 200 } },
+				{
+					limits: { answerMs: 200, idleMs: 200 },
+					// The stalling sources are cut off at those 0.2 s deadlines. The one with the file keeps
+					// chopin's own: a pause of a loaded runner during its answer would otherwise fail it
+					// too, and send every source round again.
+					fetchOne: (source, to, options) =>
+						fetchTo(source, to, source === url("/snapshot/git.deb") ? {} : options),
+				},
 			);
 			expect(readFileSync(path, "utf8")).toBe("git");
 			expect(asked).toEqual(["/archive/git.deb", "/launchpad/git.deb", "/snapshot/git.deb"]);
