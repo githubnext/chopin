@@ -628,7 +628,17 @@ export type SnapshotChange<T> = {
 	 * this change made the consumption, and `consumed(false)` where the image was consumed before, in
 	 * place of `result`. An image is consumed once, ever, whichever generation names it.
 	 */
-	consume?: { digest: string; machineId: string; consumed: (made: boolean) => T };
+	consume?: {
+		digest: string;
+		machineId: string;
+		/**
+		 * The version of the document's memory key the image was written with. Where this change makes the
+		 * consumption, that version's key is deleted in the same write (crypto-erasure) and handed to
+		 * `consumed` as it was kept, to be opened once; none where no key of that version is kept.
+		 */
+		keyVersion: number;
+		consumed: (made: boolean, key?: StoredSnapshotKey) => T;
+	};
 };
 
 /** A change to a document's snapshot records that consumes no memory image. */

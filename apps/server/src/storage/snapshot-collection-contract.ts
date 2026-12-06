@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { generateKeyPairSync, randomInt } from "node:crypto";
+import { createHash, generateKeyPairSync, randomInt } from "node:crypto";
 
 import { signer } from "../experiments/pool-signed";
 import { runnerKey } from "../experiments/runner-key";
@@ -512,7 +512,12 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 				let consume = (on: Lease, document: string, digest: string, machineId: string) =>
 					storage.machines.editSnapshots(on, document, machineId, () => ({
 						result: "no write" as string,
-						consume: { digest, machineId, consumed: made => made ? "consumed" : "consumed before" },
+						consume: {
+							digest,
+							machineId,
+							keyVersion: 1,
+							consumed: made => made ? "consumed" : "consumed before",
+						},
 					}));
 				let digest = "6".repeat(64);
 				expect(await consume(lease, channelId, digest, runner.machine.id)).toBe("consumed");
@@ -525,6 +530,61 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 				await expect(consume(stale, channelId, "a".repeat(64), runner.machine.id)).rejects
 					.toThrow();
 				expect(await consume(lease, channelId, "a".repeat(64), runner.machine.id)).toBe("consumed");
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("issues each memory key version once, to one runner, and deletes it with the image it wrote when that is consumed", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				let key = (version: number, fill: number) => ({
+					document: channelId,
+					purpose: "memory" as const,
+					version,
+					wrapperId: "local:test",
+					wrapped: new Uint8Array(48).fill(fill),
+				});
+				expect(await storage.machines.nextMemoryKeyVersion(channelId)).toBe(1);
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(1, 1), "M_a")).toBe(true);
+				// The same version again, to anyone: refused, so one version is one lease's.
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(1, 2), "M_b")).toBe(false);
+				expect(await storage.machines.memoryWriteKeyIssuedTo(channelId, 1)).toBe("M_a");
+				expect(await storage.machines.nextMemoryKeyVersion(channelId)).toBe(2);
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(2, 3), "M_b")).toBe(true);
+				expect(await storage.machines.memoryWriteKeyIssuedTo(channelId, 3)).toBeUndefined();
+				// Unique to this run: consumption is kept for good, across documents.
+				let digest = createHash("sha256").update(channelId).digest("hex");
+				let consume = (digest: string, keyVersion: number) =>
+					storage.machines.editSnapshots(lease, channelId, runner.machine.id, () => ({
+						result: undefined as undefined | { made: boolean; wrapped?: number[] },
+						consume: {
+							digest,
+							machineId: runner.machine.id,
+							keyVersion,
+							consumed: (made, kept) => ({
+								made,
+								...(kept ? { wrapped: [...kept.wrapped] } : {}),
+							}),
+						},
+					}));
+				// The consuming write hands over the image's key as kept, and keeps it no more.
+				expect(await consume(digest, 2)).toEqual({
+					made: true,
+					wrapped: [...key(2, 3).wrapped],
+				});
+				expect((await storage.machines.snapshotKey(channelId, "memory"))?.version).toBe(1);
+				expect(await consume(digest, 2)).toEqual({ made: false });
+				// Its version is never issued again, though its key is gone.
+				expect(await storage.machines.nextMemoryKeyVersion(channelId)).toBe(3);
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(2, 4), "M_c")).toBe(false);
+				// A stale writer issues nothing.
+				let stale = { ...lease, fencing: lease.fencing - 1 };
+				await expect(storage.machines.issueMemoryWriteKey(stale, key(3, 5), "M_c")).rejects
+					.toThrow();
+				expect(await storage.machines.memoryWriteKeyIssuedTo(channelId, 3)).toBeUndefined();
 			} finally {
 				await storage.close();
 			}

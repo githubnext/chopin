@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
-import { signer } from "./pool-signed";
+import { type CanonicalValue, signer } from "./pool-signed";
 import { verifyCheckpoint } from "./snapshot-checkpoint";
 
 let key = () =>
@@ -116,15 +116,14 @@ test("a memory checkpoint is accepted with its whole memory set, and refused wit
 		let attestation = holder.sign("checkpoint", now + 10_000, { ...checkpoint, ...partial });
 		expect(verifyCheckpoint(attestation, holder.publicKey, expected, now), field).toBeUndefined();
 	}
-	for (
-		let wrong of [
-			{ extra: 1 },
-			{ memory: { ...memory.memory, extra: 1 } },
-			{ compat: { ...memory.compat, baseImage: "d".repeat(64) } },
-			{ terminal: "yes" },
-			{ parent: 0 },
-		]
-	) {
+	let wrongs: Record<string, CanonicalValue>[] = [
+		{ extra: 1 },
+		{ memory: { ...memory.memory, extra: 1 } },
+		{ compat: { ...memory.compat, baseImage: "d".repeat(64) } },
+		{ terminal: "yes" },
+		{ parent: 0 },
+	];
+	for (let wrong of wrongs) {
 		let attestation = holder.sign("checkpoint", now + 10_000, {
 			...checkpoint,
 			...memory,

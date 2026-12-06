@@ -626,6 +626,15 @@ export interface MachineStore {
 	 * that doesn't exist.
 	 */
 	addSnapshotKey(lease: Lease, key: StoredSnapshotKey): Promise<StoredSnapshotKey | undefined>;
+	/** The next version of `document`'s memory key to issue: one past every version ever issued. */
+	nextMemoryKeyVersion(document: string): Promise<number>;
+	/**
+	 * Keep the memory key `key` and record, under `lease`, that its version was issued to `machineId` as a
+	 * wake's write key: true only where neither was kept before, so no version is issued twice.
+	 */
+	issueMemoryWriteKey(lease: Lease, key: StoredSnapshotKey, machineId: string): Promise<boolean>;
+	/** The runner `document`'s memory key `version` was issued to, if it was. */
+	memoryWriteKeyIssuedTo(document: string, version: number): Promise<string | undefined>;
 	/** Up to `limit` data keys wrapped under any wrapping key but `wrapperId`. */
 	snapshotKeysToRewrap(wrapperId: string, limit: number): Promise<StoredSnapshotKey[]>;
 	/**

@@ -3165,6 +3165,9 @@ describe("the pool", () => {
 		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
 		let requester = (await storage.machines.get(second.id))?.lease?.userId
 			?? (await storage.machines.get(world.first.id))?.lease?.userId;
+		// The key the image was written with: the saving lease's own version, as its wake handed it out.
+		let written = await new SnapshotKeys(localWrapper(new Uint8Array(32).fill(7)), storage.machines)
+			.memoryWriteKey(lease, channel.id, world.first.id);
 		let memory: SnapshotMemory = {
 			memory: { digest: "6".repeat(64), bytes: 24 * 2 ** 30 },
 			state: { digest: "7".repeat(64), bytes: 2_000_000 },
@@ -3178,14 +3181,14 @@ describe("the pool", () => {
 				repositoryId: channel.repositoryId,
 				credentialSet: "planner-v1",
 			},
-			keyVersion: 1,
+			keyVersion: written.version,
 			...change,
 		};
 		await storage.machines.editSnapshots(lease, channel.id, undefined, view => ({
 			result: undefined,
 			state: { ...view.state!, head: { ...view.state!.head!, memory } },
 		}));
-		return memory;
+		return { ...memory, written };
 	}
 
 	const MEMORY_RUNNER = {
@@ -3218,12 +3221,23 @@ describe("the pool", () => {
 				body: { planner: await second.credential(), ...(runner ? { runner } : {}) },
 			})).json();
 		let first = await wake();
+		// Exactly the key the image was written with, and the waking lease's own new key to write its next one.
 		expect(first.memory).toEqual({
 			resume: "memory",
-			key: { version: 1, key: expect.any(String) },
+			key: {
+				version: memory.written.version,
+				key: Buffer.from(memory.written.key).toString("base64url"),
+			},
+			writeKey: { version: memory.written.version + 1, key: expect.any(String) },
 		});
-		expect(Buffer.from(first.memory.key.key, "base64url")).toHaveLength(32);
+		expect(Buffer.from(first.memory.writeKey.key, "base64url")).toHaveLength(32);
+		expect(first.memory.writeKey.key).not.toBe(first.memory.key.key);
 		expect(first.memory.key.key).not.toBe(first.encryption.disk.key);
+		// The image's key is kept nowhere any more.
+		let kept = await world.storage.machines.snapshotKeysToRewrap("none", 1_000);
+		expect(kept.filter(key => key.purpose === "memory").map(key => key.version)).not.toContain(
+			memory.written.version,
+		);
 		let record = verifySigned(first.record, trustedKeys([signing.publicKey]), "record", Date.now())
 			.fields;
 		expect(record).toMatchObject({
@@ -3239,8 +3253,13 @@ describe("the pool", () => {
 			},
 		});
 		// A retry of the same wake, or any later one: the image is consumed, so the disk boots.
+		let versions = new Set([first.memory.writeKey.version]);
 		for (let again of [await wake(), await wake()]) {
-			expect(again.memory).toEqual({ resume: "disk", reason: { code: "consumed" } });
+			expect(again.memory).toMatchObject({ resume: "disk", reason: { code: "consumed" } });
+			expect(again.memory).not.toHaveProperty("key");
+			// Each lease writes under a version no other lease has.
+			expect(versions.has(again.memory.writeKey.version)).toBe(false);
+			versions.add(again.memory.writeKey.version);
 			expect(again).toHaveProperty("encryption.disk");
 			let fields = verifySigned(
 				again.record,
@@ -3272,11 +3291,17 @@ describe("the pool", () => {
 				body: { planner: await second.credential(), runner },
 			})).json();
 		await withMemory(world, { terminal: false });
-		expect((await wake()).memory).toEqual({ resume: "disk", reason: { code: "not-terminal" } });
+		expect((await wake()).memory).toMatchObject({
+			resume: "disk",
+			reason: { code: "not-terminal" },
+		});
 		await withMemory(world, { document: "D_another" });
-		expect((await wake()).memory).toEqual({ resume: "disk", reason: { code: "other-document" } });
+		expect((await wake()).memory).toMatchObject({
+			resume: "disk",
+			reason: { code: "other-document" },
+		});
 		await withMemory(world);
-		expect((await wake({ ...MEMORY_RUNNER, cpuModel: "intel-v6" })).memory).toEqual({
+		expect((await wake({ ...MEMORY_RUNNER, cpuModel: "intel-v6" })).memory).toMatchObject({
 			resume: "disk",
 			reason: { code: "different-runner", field: "cpuModel" },
 		});
@@ -3325,6 +3350,7 @@ describe("the pool", () => {
 				consume: {
 					digest: "6".repeat(64),
 					machineId: "M_x",
+					keyVersion: 1,
 					consumed: made => made ? "consumed" : "consumed before",
 				},
 			})),
@@ -3364,7 +3390,7 @@ describe("the pool", () => {
 			headers: CONNECTOR,
 			body: { planner: await second.credential(), runner: MEMORY_RUNNER },
 		})).json();
-		expect(answer.memory).toEqual({ resume: "disk", reason: { code: "quarantined" } });
+		expect(answer.memory).toMatchObject({ resume: "disk", reason: { code: "quarantined" } });
 		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
 		expect(
 			await storage.machines.editSnapshots(lease, channel.id, undefined, () => ({
@@ -3372,6 +3398,7 @@ describe("the pool", () => {
 				consume: {
 					digest: "6".repeat(64),
 					machineId: "M_x",
+					keyVersion: 1,
 					consumed: made => made ? "consumed" : "consumed before",
 				},
 			})),
@@ -3400,7 +3427,7 @@ describe("the pool", () => {
 			headers: CONNECTOR,
 			body: { planner: await second.credential(), runner: MEMORY_RUNNER },
 		})).json();
-		expect(answer.memory).toEqual({ resume: "disk", reason: { code: "rollback" } });
+		expect(answer.memory).toMatchObject({ resume: "disk", reason: { code: "rollback" } });
 		expect(answer.rollback).toBeDefined();
 		expect(
 			await storage.machines.editSnapshots(lease, channel.id, undefined, () => ({
@@ -3408,6 +3435,7 @@ describe("the pool", () => {
 				consume: {
 					digest: "6".repeat(64),
 					machineId: "M_x",
+					keyVersion: 1,
 					consumed: made => made ? "consumed" : "consumed before",
 				},
 			})),

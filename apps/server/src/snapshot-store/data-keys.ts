@@ -239,7 +239,12 @@ export class SnapshotKeys {
 		readonly wrapper: SnapshotKeyWrapper,
 		private readonly store: Pick<
 			MachineStore,
-			"snapshotKey" | "addSnapshotKey" | "snapshotKeysToRewrap" | "rewrapSnapshotKey"
+			| "snapshotKey"
+			| "addSnapshotKey"
+			| "snapshotKeysToRewrap"
+			| "rewrapSnapshotKey"
+			| "nextMemoryKeyVersion"
+			| "issueMemoryWriteKey"
 		>,
 	) {}
 
@@ -271,6 +276,44 @@ export class SnapshotKeys {
 				stored.wrapped,
 				stored.wrapperId,
 				snapshotKeyContext(document, purpose, stored.version),
+			),
+		};
+	}
+
+	/**
+	 * A fresh version of `document`'s memory key, issued to the runner `machineId` as its lease's write key:
+	 * the key its one sleep checkpoint is encrypted with. No version is issued twice, nor ever again once
+	 * its image was resumed and its key deleted.
+	 */
+	async memoryWriteKey(
+		lease: Lease,
+		document: string,
+		machineId: string,
+	): Promise<SnapshotDataKey> {
+		for (let attempt = 0; attempt < 5; attempt++) {
+			let version = await this.store.nextMemoryKeyVersion(document);
+			let fresh = new Uint8Array(randomBytes(DATA_KEY_BYTES));
+			let { wrapperId, wrapped } = await this.wrapper.wrap(
+				fresh,
+				snapshotKeyContext(document, "memory", version),
+			);
+			let key = { document, purpose: "memory" as const, version, wrapperId, wrapped };
+			if (await this.store.issueMemoryWriteKey(lease, key, machineId)) {
+				return { purpose: "memory", version, key: fresh };
+			}
+		}
+		throw new SnapshotKeyRefused("Another server kept issuing the same memory key version.");
+	}
+
+	/** A data key as storage kept it, opened. */
+	async open(stored: StoredSnapshotKey): Promise<SnapshotDataKey> {
+		return {
+			purpose: stored.purpose,
+			version: stored.version,
+			key: await this.wrapper.unwrap(
+				stored.wrapped,
+				stored.wrapperId,
+				snapshotKeyContext(stored.document, stored.purpose, stored.version),
 			),
 		};
 	}

@@ -180,6 +180,8 @@ function machine(row: MachineRow): StoredMachine {
 /** What a builder's `runner_key` starts with, before its builder lease's id. */
 const BUILDER_KEY = "builder:";
 type KeyRow = Omit<StoredSnapshotKey, "wrapped"> & { wrapped: Uint8Array | Buffer };
+/** A memory key version kept already, which rolls back its issue. */
+class IssueConflict extends Error {}
 const KEY_COLUMNS = `document, purpose, version, wrapper_id AS "wrapperId", wrapped`;
 function snapshotKey(row: KeyRow): StoredSnapshotKey {
 	return { ...row, wrapped: new Uint8Array(row.wrapped) };
@@ -1378,7 +1380,14 @@ export class PostgresMachineStore implements MachineStore {
 					ON CONFLICT (memory_digest) DO NOTHING
 					RETURNING memory_digest
 				`;
-					return consume.consumed(made.length > 0);
+					if (made.length === 0) return consume.consumed(false);
+					// The image's key goes with its consumption: kept nowhere once this write commits.
+					let [key] = await transaction<KeyRow[]>`
+					DELETE FROM snapshot_keys
+					WHERE document = ${document} AND purpose = 'memory' AND version = ${consume.keyVersion}
+					RETURNING ${transaction.unsafe(KEY_COLUMNS)}
+				`;
+					return consume.consumed(true, key && snapshotKey(key));
 				}
 				return next.result;
 			}));
@@ -1723,6 +1732,49 @@ export class PostgresMachineStore implements MachineStore {
 				`;
 				return row && snapshotKey(row);
 			}));
+	}
+	nextMemoryKeyVersion(document: string) {
+		return this.run("read the next memory key version", async () => {
+			let [row] = await this.sql<{ version: number | null }[]>`
+				SELECT max(version) AS version FROM snapshot_memory_write_keys WHERE document = ${document}
+			`;
+			return (row?.version ?? 0) + 1;
+		});
+	}
+	issueMemoryWriteKey(lease: Lease, key: StoredSnapshotKey, machineId: string) {
+		return this.run("issue a memory write key", () =>
+			this.sql.begin(async transaction => {
+				await this.fence(transaction, lease);
+				let issued = await transaction<{ version: number }[]>`
+					INSERT INTO snapshot_memory_write_keys (document, version, machine_id)
+					SELECT ${key.document}, ${key.version}, ${machineId}
+					WHERE EXISTS (SELECT 1 FROM channels WHERE id = ${key.document})
+					ON CONFLICT (document, version) DO NOTHING
+					RETURNING version
+				`;
+				if (issued.length === 0) return false;
+				let kept = await transaction<{ version: number }[]>`
+					INSERT INTO snapshot_keys (document, purpose, version, wrapper_id, wrapped)
+					VALUES (${key.document}, 'memory', ${key.version}, ${key.wrapperId}, ${key.wrapped})
+					ON CONFLICT (document, purpose, version) DO NOTHING
+					RETURNING version
+				`;
+				// A key of that version kept already wasn't issued here: issue none.
+				if (kept.length === 0) throw new IssueConflict();
+				return true;
+			}).catch((error: unknown) => {
+				if (error instanceof IssueConflict) return false;
+				throw error;
+			}));
+	}
+	memoryWriteKeyIssuedTo(document: string, version: number) {
+		return this.run("read whom a memory write key was issued to", async () => {
+			let [row] = await this.sql<{ machineId: string }[]>`
+				SELECT machine_id AS "machineId" FROM snapshot_memory_write_keys
+				WHERE document = ${document} AND version = ${version}
+			`;
+			return row?.machineId;
+		});
 	}
 	snapshotKeysToRewrap(wrapperId: string, limit: number) {
 		return this.run("read snapshot keys to rewrap", async () => {

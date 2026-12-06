@@ -99,6 +99,8 @@ export class MemoryMachineStore implements MachineStore {
 	#keys = new Map<string, StoredSnapshotKey[]>();
 	/** Memory images consumed, by their memory file's digest: kept whatever generations are deleted. */
 	#consumedMemory = new Map<string, { document: string; machineId: string }>();
+	/** Which runner each memory key version was issued to, by `document\u0000version`: kept for good. */
+	#memoryWriteKeys = new Map<string, string>();
 	#builderLeases = new Map<string, BuilderLeaseRecord>();
 	/** Each base recorded, by id, in the order recorded. */
 	#bases = new Map<string, SnapshotBase>();
@@ -722,11 +724,15 @@ export class MemoryMachineStore implements MachineStore {
 		}
 		let consume = next.consume;
 		if (consume) {
-			let made = !this.#consumedMemory.has(consume.digest);
-			if (made) {
-				this.#consumedMemory.set(consume.digest, { document, machineId: consume.machineId });
-			}
-			return consume.consumed(made);
+			if (this.#consumedMemory.has(consume.digest)) return consume.consumed(false);
+			this.#consumedMemory.set(consume.digest, { document, machineId: consume.machineId });
+			// The image's key goes with its consumption.
+			let kept = this.#keys.get(document) ?? [];
+			let at = kept.findIndex(key =>
+				key.purpose === "memory" && key.version === consume.keyVersion
+			);
+			let [key] = at === -1 ? [] : kept.splice(at, 1);
+			return consume.consumed(true, key && structuredClone(key));
 		}
 		return next.result;
 	}
@@ -877,6 +883,29 @@ export class MemoryMachineStore implements MachineStore {
 		}
 		this.#keys.set(key.document, kept);
 		return this.snapshotKey(key.document, key.purpose);
+	}
+	async nextMemoryKeyVersion(document: string) {
+		let issued = [...this.#memoryWriteKeys.keys()]
+			.filter(key => key.startsWith(`${document}\u0000`))
+			.map(key => Number(key.slice(document.length + 1)));
+		return Math.max(0, ...issued) + 1;
+	}
+	async issueMemoryWriteKey(lease: Lease, key: StoredSnapshotKey, machineId: string) {
+		this.assertLease(lease);
+		if (!this.documentOf(key.document)) return false;
+		let issue = `${key.document}\u0000${key.version}`;
+		let kept = this.#keys.get(key.document) ?? [];
+		if (
+			this.#memoryWriteKeys.has(issue)
+			|| kept.some(found => found.purpose === "memory" && found.version === key.version)
+		) return false;
+		this.#memoryWriteKeys.set(issue, machineId);
+		kept.push(structuredClone({ ...key, purpose: "memory" as const }));
+		this.#keys.set(key.document, kept);
+		return true;
+	}
+	async memoryWriteKeyIssuedTo(document: string, version: number) {
+		return this.#memoryWriteKeys.get(`${document}\u0000${version}`);
 	}
 	async snapshotKeysToRewrap(wrapperId: string, limit: number) {
 		return [...this.#keys.values()].flat().filter(key => key.wrapperId !== wrapperId)

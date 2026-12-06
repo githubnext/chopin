@@ -11,6 +11,7 @@ import type {
 	SnapshotRecordChange,
 	SnapshotState,
 	SnapshotView,
+	StoredSnapshotKey,
 } from "../storage/model";
 import { machineMayOf } from "./machine-may";
 import { type DiskBootReason, memoryResume } from "./memory-resume";
@@ -190,7 +191,7 @@ type Wake =
 		 * write, or why it boots the saved disk.
 		 */
 		memory?:
-			| { resume: "memory"; image: SnapshotMemory; signer: string }
+			| { resume: "memory"; image: SnapshotMemory; signer: string; key: StoredSnapshotKey }
 			| { resume: "disk"; reason: DiskBootReason };
 	}
 	| { kind: "pending" | "revoked" | "changed" | "legacy" | "reset" };
@@ -259,11 +260,14 @@ export function prepareSnapshotWake(
 				consume: {
 					digest: image.memory.digest,
 					machineId: machine.id,
-					consumed: (made: boolean): Wake => ({
+					keyVersion: image.keyVersion,
+					consumed: (made: boolean, key?: StoredSnapshotKey): Wake => ({
 						...ready,
-						memory: made
-							? { resume: "memory", image, signer: state!.head!.signerMachineId }
-							: { resume: "disk", reason: { code: "consumed" } },
+						memory: !made
+							? { resume: "disk", reason: { code: "consumed" } }
+							: key
+							? { resume: "memory", image, signer: state!.head!.signerMachineId, key }
+							: { resume: "disk", reason: { code: "keys-unavailable" } },
 					}),
 				},
 			}

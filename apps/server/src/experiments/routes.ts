@@ -18,6 +18,7 @@ import type {
 	SnapshotMemory,
 	SnapshotState,
 	StoredMachine,
+	StoredSnapshotKey,
 } from "../storage/model";
 import { signedOutSince } from "../auth/session";
 import type { AuthenticatedSession } from "../auth/session";
@@ -6381,6 +6382,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// consumed whose key can't be handed out, or that a later check refuses, stays consumed: the next
 		// wake boots the disk, never the image again.
 		let memory = await memoryKey(channel.id, wake.memory);
+		// A runner that can save memory gets its lease's own memory key version, for its one sleep checkpoint.
+		let writeKey: SnapshotDataKey | undefined;
+		if (runner && options.snapshotKeys) {
+			writeKey = await options.snapshotKeys.memoryWriteKey(options.lease(), channel.id, machine.id)
+				.catch((error: unknown) => {
+					console.error(
+						`chopin: could not issue a memory key of document ${channel.id}: ${
+							error instanceof Error ? error.message : String(error)
+						}`,
+					);
+					return undefined;
+				});
+		}
 		// A runner this server found gone or let go of meanwhile gives nothing more: its state here is
 		// read again, with no wait, as `machineMay` reads it.
 		if (
@@ -6421,17 +6435,28 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// consumed it, and otherwise why the saved disk boots instead.
 			...(memory === undefined
 				? {}
-				: memory.resume === "memory"
-				? {
+				: {
 					memory: {
-						resume: "memory",
-						key: {
-							version: memory.key.version,
-							key: Buffer.from(memory.key.key).toString("base64url"),
-						},
+						...(memory.resume === "memory"
+							? {
+								resume: "memory",
+								key: {
+									version: memory.key.version,
+									key: Buffer.from(memory.key.key).toString("base64url"),
+								},
+							}
+							: { resume: "disk", reason: memory.reason }),
+						// Without it the runner saves its disk only.
+						...(writeKey
+							? {
+								writeKey: {
+									version: writeKey.version,
+									key: Buffer.from(writeKey.key).toString("base64url"),
+								},
+							}
+							: {}),
 					},
-				}
-				: { memory: { resume: "disk", reason: memory.reason } }),
+				}),
 			record: signWakeRecord(
 				images.signing,
 				{ document: channel.id, ...wake },
@@ -6461,7 +6486,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function memoryKey(
 		documentId: string,
 		decided:
-			| { resume: "memory"; image: SnapshotMemory; signer: string }
+			| { resume: "memory"; image: SnapshotMemory; signer: string; key: StoredSnapshotKey }
 			| { resume: "disk"; reason: DiskBootReason }
 			| undefined,
 	): Promise<
@@ -6471,9 +6496,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	> {
 		if (decided?.resume !== "memory") return decided;
 		let { image } = decided;
+		// The image's own key version, which the consuming write deleted and handed over: opened here once.
 		let key: SnapshotDataKey | undefined;
 		try {
-			key = await options.snapshotKeys?.key(options.lease(), documentId, "memory");
+			key = await options.snapshotKeys?.open(decided.key);
 		} catch (error) {
 			console.error(
 				`chopin: could not open the memory key of document ${documentId}: ${
@@ -6482,9 +6508,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			);
 		}
 		if (!key) return { resume: "disk", reason: { code: "keys-unavailable" } };
-		if (key.version !== image.keyVersion) {
-			return { resume: "disk", reason: { code: "key-retired" } };
-		}
 		// The machine whose helper signed the image, read again now that its key is open: an operator who revoked
 		// it since the wake's write keeps its image from being resumed, which stays consumed.
 		let signer = await auth.storage.machines.get(decided.signer).catch(() => undefined);
