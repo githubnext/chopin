@@ -161,6 +161,7 @@ import {
 	admits,
 	awaitsConnection,
 	awake,
+	builderDue,
 	builderOf,
 	builds,
 	canTransmitTurn,
@@ -3217,10 +3218,33 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	async function settleRunners() {
 		for (let [machineId, state] of Array.from(runners())) {
-			if (runnerDocument(state) !== undefined || builderOf(state) !== undefined) {
+			let building = builderOf(state);
+			if (building !== undefined && builderDue(state, auth.clock().getTime())) {
+				await builderLeaseNow(machineId, building);
+			}
+			if (runnerDocument(state) !== undefined || building !== undefined) {
 				await runnerEvent(machineId, { type: "tick" });
 			} else await carryOut(machineId);
 		}
+	}
+	/**
+	 * Tells a builder whose time is up by this process's clock what storage's clock says of its lease
+	 * (`builder-lease`): the time it still has, counted from before storage was asked, or how it
+	 * ended. Nothing where storage can't be read: the next settle asks again.
+	 */
+	async function builderLeaseNow(machineId: string, lease: string) {
+		let asked = auth.clock().getTime();
+		let found = await auth.storage.machines.builderLeaseState(lease, auth.clock()).catch(error => {
+			console.error("chopin: could not read a builder's lease -", error);
+			return null;
+		});
+		if (found === null) return;
+		await runnerEvent(
+			machineId,
+			found && "leftMs" in found
+				? { type: "builder-lease", endsAt: asked + found.leftMs }
+				: { type: "builder-lease", ended: found ? "built" : "over" },
+		);
 	}
 	/**
 	 * Whether a build or investigation of a runner's document has started there: running, its claim

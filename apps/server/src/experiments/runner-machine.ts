@@ -199,6 +199,14 @@ export type RunnerEvent =
 	 * failed does, so the pool's scaler holds off as for any VM where work can't start.
 	 */
 	| { type: "build-failed" }
+	/**
+	 * What storage's clock says of a builder's lease, asked once this process's clock says its time is
+	 * up (`builderDue`): that it still runs, to `endsAt` on this process's clock (the time storage
+	 * gave it left, counted from before storage was asked); or that it ended, `built` with its base
+	 * recorded, or `over`.
+	 */
+	| { type: "builder-lease"; endsAt: number }
+	| { type: "builder-lease"; ended: "built" | "over" }
 	| { type: "turn-asked" }
 	/**
 	 * A turn of its Planner is about to be sent: held (`hold-turn`) where the runner starts nothing
@@ -570,6 +578,15 @@ export function builderOf(state: RunnerState): string | undefined {
  * Whether a VM holds builder lease `id` now: leased as its builder, open or closing, its spend not
  * owed, and not gone. What a builder's report is checked against.
  */
+/**
+ * Whether a builder's lease time is up by this process's clock, so storage's clock is asked whether it
+ * is (`builder-lease`): this process's clock alone never ends it.
+ */
+export function builderDue(state: RunnerState, now: number): boolean {
+	return !!state.builder && state.vm === "open" && !state.builder.ended
+		&& now - state.builder.at >= POOL_BUILDER_LIFE_MS;
+}
+
 export function builds(state: RunnerState, id: string): boolean {
 	return state.builder?.id === id && (state.vm === "open" || state.vm === "closing")
 		&& !spending(state) && !state.gone;
@@ -1067,17 +1084,15 @@ export function step(
 				return step(state, { type: "gone", why: "away" }, now, releaseMs);
 			}
 			if (lifeUp()) break;
-			// A builder read back with its base recorded: built, as its report would have closed it.
+			// A builder whose lease storage's clock says has ended: built, its base recorded, as its
+			// report would have closed it; or over, as what it still builds can't be recorded. One whose
+			// time is up by this process's clock alone waits for storage's word (`builderDue`).
 			if (state.builder?.ended === "built" && state.vm === "open") {
 				state.runs = 0;
 				close("built");
 				break;
 			}
-			// A builder whose lease has ended: what it still builds can't be recorded.
-			if (
-				state.builder && state.vm === "open"
-				&& (state.builder.ended === "over" || now - state.builder.at >= POOL_BUILDER_LIFE_MS)
-			) {
+			if (state.builder?.ended === "over" && state.vm === "open") {
 				state.runs = 0;
 				close("max-life");
 				break;
@@ -1255,6 +1270,14 @@ export function step(
 			state.runs = 0;
 			close("start-deadline");
 			break;
+		case "builder-lease":
+			if (!state.builder || state.vm !== "open" || state.builder.ended) break;
+			if ("endsAt" in event) {
+				state.builder = { ...state.builder, at: event.endsAt - POOL_BUILDER_LIFE_MS };
+				break;
+			}
+			state.builder = { ...state.builder, ended: event.ended };
+			return step(state, { type: "tick" }, now, releaseMs);
 		case "start-fault":
 			if (startingHere()) state.startFault = true;
 			break;

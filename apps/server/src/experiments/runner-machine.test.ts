@@ -3,6 +3,7 @@ import {
 	admits,
 	adoptable,
 	awaitsConnection,
+	builderDue,
 	builderOf,
 	builds,
 	closingAt,
@@ -1282,21 +1283,47 @@ describe("a pool builder", () => {
 		expect(late).toMatchObject({ vm: "open", runs: 1, pending: [] });
 	});
 
-	test("is let go when its lease ends, its build still going, as nothing it builds can be recorded then", () => {
+	test("is let go when storage's clock says its lease ended, its build still going, as nothing it builds can be recorded then", () => {
 		let leased = run([[0, BUILDER], [1, { type: "run-started" }]]).state;
-		let ended = run([[POOL_BUILDER_LIFE_MS, { type: "tick" }]], leased);
+		// Its hour up by this process's clock alone: it asks storage's, and stays meanwhile.
+		expect(builderDue(leased, POOL_BUILDER_LIFE_MS - 1)).toBe(false);
+		expect(builderDue(leased, POOL_BUILDER_LIFE_MS)).toBe(true);
+		let due = run([[POOL_BUILDER_LIFE_MS, { type: "tick" }]], leased);
+		expect(due.state).toMatchObject({ vm: "open", runs: 1 });
+		expect(due.effects).toEqual([]);
+		// Storage's clock says it still has 10 minutes: it runs to then, and isn't due till then.
+		let later = step(
+			due.state,
+			{ type: "builder-lease", endsAt: POOL_BUILDER_LIFE_MS + 600_000 },
+			POOL_BUILDER_LIFE_MS,
+		)
+			.state;
+		expect(later).toMatchObject({ vm: "open", runs: 1 });
+		expect(builderDue(later, POOL_BUILDER_LIFE_MS + 599_999)).toBe(false);
+		expect(builderDue(later, POOL_BUILDER_LIFE_MS + 600_000)).toBe(true);
+		// Storage's clock says it ended: let go.
+		let ended = step(
+			later,
+			{ type: "builder-lease", ended: "over" },
+			POOL_BUILDER_LIFE_MS + 600_000,
+		);
 		expect(ended.state).toMatchObject({ vm: "closing", closeWhy: "max-life", runs: 0 });
 		expect(owed(ended.state)).toEqual(["revoke-credentials", "persist-spend"]);
-		// Read back after a restart, the same: its lease ran from when it was leased.
+		// Or that its base was recorded: built.
+		expect(
+			step(later, { type: "builder-lease", ended: "built" }, POOL_BUILDER_LIFE_MS + 600_000).state,
+		)
+			.toMatchObject({ vm: "closing", closeWhy: "built", runs: 0 });
+		// Read back after a restart, the same: due an hour after the time it was read back with.
 		let restored = restore({
 			builder: { id: "b1", at: 0 },
 			spent: false,
 			draining: false,
 			connected: true,
 		}, 10);
+		expect(builderDue(restored, POOL_BUILDER_LIFE_MS)).toBe(true);
 		expect(step(restored, { type: "tick" }, POOL_BUILDER_LIFE_MS).state).toMatchObject({
-			vm: "closing",
-			closeWhy: "max-life",
+			vm: "open",
 		});
 		// Read back as storage's clock says its lease already ended, the same at its first tick,
 		// however early this process's clock is.
