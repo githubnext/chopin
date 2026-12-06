@@ -2245,6 +2245,16 @@ function advance(context: Room): void {
 }
 
 /**
+ * Keeps the Chat's room open until the turn under way ends, as the line keeps it for what waits in
+ * it (`hold` takes the room, and the end of that turn lets it go): a turn kept at its person's
+ * browser sign-out runs on with nobody left in the room to keep it.
+ */
+export function holdRunningTurn(chat: Chat, hold: () => () => void): void {
+	if (chat.closed || (!chat.busy && !chat.starting)) return;
+	chat.queueHold ??= hold();
+}
+
+/**
  * Starts the line of a Chat that was opened again, or whose machine came back, if nothing holds
  * it: what waited before a restart, or while no machine could take it, starts now.
  */

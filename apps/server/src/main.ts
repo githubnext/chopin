@@ -4393,10 +4393,24 @@ async function sessionRevoked(sessionId: string, ended?: SessionEnd): Promise<vo
  * resting on it ends now, as a sign-out ends it.
  */
 async function sessionSignedOut(sessionId: string, works: readonly string[]): Promise<void> {
+	let resting = new Set(works.map(workDocument).filter(channelId => channelId !== undefined));
+	// A turn kept for the work resting here runs on, though its person's browser leaves its room
+	// now: the room stays open until that turn ends, rather than close as no one's.
+	for (let channelId of resting) {
+		let room = Rooms.get(channelId);
+		let chat = room?.plan?.chat;
+		if (!room || !chat) continue;
+		Chat.holdRunningTurn(chat, () => {
+			let held = Rooms.hold(room.id);
+			return () => {
+				held.release();
+				evict(held.room);
+			};
+		});
+	}
 	sessionSockets.revoke(sessionId);
 	// The sign-out's write ended the apps this login approved: a link on one reads its grant again.
 	grantedLinks.ended(sessionId);
-	let resting = new Set(works.map(workDocument).filter(channelId => channelId !== undefined));
 	let jobs = jobRunner?.ownerRevoked(sessionId, resting);
 	ownerBindings?.revokeSession(sessionId, resting);
 	await Promise.all([
