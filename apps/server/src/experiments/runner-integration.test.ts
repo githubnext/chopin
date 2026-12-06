@@ -1786,6 +1786,36 @@ describe("a background job's files on a runner", () => {
 		return { env, m1, link, own, flushed, jobTurn, close };
 	}
 
+	it("leaves nothing of a job pending for a client that never says its files are saved, so the job stops counting as running once it ends", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			expect((await m1.poll([])).planners).toHaveLength(1);
+			// A client without `portable-idle`: it never says whether a turn's files are saved.
+			let link = await m1.backend();
+			await link.next("attached");
+			await m1.poll([env.channel.id]);
+			let started = link.next("start").then(start =>
+				link.send({ type: "started", session: start.session })
+			);
+			let job = await env.server.links.at(-1)!.startSession("job-1", {
+				channelId: env.channel.id,
+				isolated: true,
+			});
+			await started;
+			let running = job.doPromptTurn({ prompt: "job", skills: [], tools: [], emit: () => {} });
+			let { turn } = await link.next("turn");
+			link.send({ type: "turn-end", session: "job-1", turn, status: "finished" });
+			await running;
+			await Bun.sleep(20);
+			expect((await env.storage.machines.get(m1.id))?.plannerJobs).toBeUndefined();
+			expect(env.runtime.runnerUnsaved(env.channel.id, { session: "job-1", turn })).toBe(false);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("leaves the Planner's own turn as stored, and only the job's own word makes its files saved", async () => {
 		let { env, m1, own, flushed, jobTurn } = await plannerWithJob(true);
 		try {

@@ -126,9 +126,27 @@ export type PlannerTurnId = string & { readonly [plannerTurnBrand]: true };
  * with the person who caused it (`payer`), whose accounts it runs on, and the AI launch the session
  * holds for it (`launch`), where it names them.
  */
+/**
+ * A turn as it starts. `reportsSaved`: its client says when the files a turn left are saved
+ * (`portable-idle`, `flushed`); without it, nothing ever will.
+ */
 export type TurnStart =
-	| { kind: "planner"; session: string; turn: PlannerTurnId; payer?: string; launch?: string }
-	| { kind: "job"; session: string; turn: string; payer?: string; launch?: string };
+	| {
+		kind: "planner";
+		session: string;
+		turn: PlannerTurnId;
+		payer?: string;
+		launch?: string;
+		reportsSaved?: true;
+	}
+	| {
+		kind: "job";
+		session: string;
+		turn: string;
+		payer?: string;
+		launch?: string;
+		reportsSaved?: true;
+	};
 
 export type TurnReservation = {
 	transmit: (send: (committed: () => void) => boolean) => Promise<boolean>;
@@ -2127,6 +2145,9 @@ class RemoteSession {
 			let causedBy = {
 				...(payer === undefined ? {} : { payer: payer.userId }),
 				...(this.#launchId === undefined ? {} : { launch: this.#launchId }),
+				...(this.#port.features?.includes(AGENT_FEATURES.portableIdle)
+					? { reportsSaved: true as const }
+					: {}),
 			};
 			let admission = await this.#port.turnHeld(
 				plannerTurn

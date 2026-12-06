@@ -8854,9 +8854,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			});
 		let recorded = await plannerRecord(machineId, from => {
 			before = from;
-			return start.kind === "planner"
-				? { n: (from?.n ?? 0) + 1, turn: start.turn, jobs: from?.jobs ?? {} }
-				: { ...from ?? { n: 0 }, jobs: { ...from?.jobs, [start.session]: start.turn } };
+			if (start.kind === "planner") {
+				return { n: (from?.n ?? 0) + 1, turn: start.turn, jobs: from?.jobs ?? {} };
+			}
+			// A job's files wait for its client's word that they are saved, from a client that gives it
+			// (`reportsSaved`). One that never will leaves nothing pending: its job would count as running
+			// for good, and keep the login it rested on (`plannerWorkRunning`).
+			return start.reportsSaved
+				? { ...from ?? { n: 0 }, jobs: { ...from?.jobs, [start.session]: start.turn } }
+				: from ?? { n: 0, jobs: {} };
 		}).catch(error => {
 			console.error("chopin: could not record a pool runner's turn starting -", error);
 			return false;

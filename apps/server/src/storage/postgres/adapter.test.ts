@@ -1437,6 +1437,42 @@ if (url) {
 		}
 	});
 
+	it("reads a login with tens of thousands of turns resting on it in time linear in them", async () => {
+		let storage = new PostgresStorage(url);
+		let sql = new SQL(url);
+		try {
+			await storage.migrate();
+			let { userId, sessionId } = await userAndChannel(storage);
+			let now = new Date("2026-01-02T03:04:05.000Z");
+			let read = async (count: number) => {
+				await sql`DELETE FROM login_rests WHERE session_id = ${sessionId}`;
+				await sql`
+					INSERT INTO login_rests (session_id, work, turn_session, turn, rest_id, rested_at)
+					SELECT ${sessionId}, ${"planner:document"}, 'session-' || n, 'turn-' || n,
+						${crypto.randomUUID()} || '-' || n, ${now}
+					FROM generate_series(1, ${count}) AS n
+				`;
+				let started = performance.now();
+				let login = await storage.sessions.get(sessionId, now);
+				let took = performance.now() - started;
+				expect(login?.rests).toHaveLength(count);
+				return took;
+			};
+			await read(1_000);
+			let small = await read(5_000);
+			let large = await read(40_000);
+			// Eight times the rests take about eight times as long, never the sixty-four times a copy of
+			// the list per row gives; well under a second either way.
+			expect({ userId, linear: large < Math.max(750, small * 14) }).toEqual({
+				userId,
+				linear: true,
+			});
+		} finally {
+			await storage.close();
+			await sql.close();
+		}
+	});
+
 	it("stamps a base and a builder's lease, and judges their age and the lease's time left, on the database's clock, whatever a server's clock says", async () => {
 		let storage = new PostgresStorage(url);
 		let sql = new SQL(url);

@@ -3002,9 +3002,12 @@ export class PostgresStorage implements StorageAdapter {
 			WHERE session_id IN ${sql(sessions.map(value => value.id))}
 			ORDER BY session_id, work, turn_session
 		`;
+		// Each login's list grows in place: a copy per row would make reading n rests take n² steps.
 		let rests = new Map<string, LoginRest[]>();
 		for (let row of rows) {
-			rests.set(row.sessionId, [...rests.get(row.sessionId) ?? [], loginRest(row)]);
+			let found = rests.get(row.sessionId);
+			if (found) found.push(loginRest(row));
+			else rests.set(row.sessionId, [loginRest(row)]);
 		}
 		return sessions.map(value => {
 			let found = rests.get(value.id);
