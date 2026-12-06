@@ -273,8 +273,11 @@ export type TaskDraft = {
 	by?: Payer;
 	/** The running turn, once it has begun. */
 	turn?: string;
-	/** In-memory listeners called once after the draft turn finishes and persists. */
-	ended?: Array<() => void>;
+	/**
+	 * In-memory listeners called once after the draft turn finishes and persists, with the words
+	 * Chat said when it failed.
+	 */
+	ended?: Array<(failure?: string) => void>;
 };
 
 export type ActiveMemberRequest = {
@@ -4240,7 +4243,7 @@ export async function draftTasks(
 	planRevision: number,
 	text: string,
 	said: string,
-	onEnded?: () => void,
+	onEnded?: (failure?: string) => void,
 	userId?: string,
 ): Promise<TaskDraftResult> {
 	let { chat } = context;
@@ -4262,7 +4265,7 @@ async function postDraft(
 	planRevision: number,
 	text: string,
 	said: string,
-	onEnded?: () => void,
+	onEnded?: (failure?: string) => void,
 	by?: Payer,
 ): Promise<TaskDraftResult> {
 	let { chat, config, server, room } = context;
@@ -5369,6 +5372,8 @@ async function run(
 		)
 		: chat.entries.length;
 	let failed = false;
+	// What Chat said when the turn failed, which a draft's listeners hear.
+	let failedWords: string | undefined;
 	// The turn a failure notice names, kept past `finally`, which clears the live fields.
 	let began: { request?: string; focus?: string } = {};
 	let skipped = false;
@@ -5812,6 +5817,7 @@ async function run(
 				: err instanceof Error
 				? failureText(failure, err, chat.interruption)
 				: chopinWords("The agent could not be reached.");
+			failedWords = text;
 			say(chat, server, room, failureEntry(text, failure, now(), notice));
 		}
 		chat.interruption = undefined;
@@ -6007,7 +6013,7 @@ async function run(
 			let listeners = draft.ended?.splice(0) ?? [];
 			for (let notify of listeners) {
 				try {
-					notify();
+					notify(failedWords);
 				} catch (error) {
 					console.error("[chat] draft completion hook failed:", error);
 				}

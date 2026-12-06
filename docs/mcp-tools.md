@@ -168,7 +168,28 @@ Refusal codes: `idempotency-conflict`, `unknown-decision`, `implementation-activ
 - `draftIfNeeded` (default `true`): drafts tasks with the Planner if missing or stale, then queues the build automatically (returns `graph-required` / `graph-stale` if called mid-Planner-turn or when `false`).
 - `retry` / `rebuild` (default `false`): retry a stopped/failed build at the same revision, or queue a rebuild of newer edits onto a delivered build.
 
-Success statuses: `started`, `queued` (with `position` and `machine: "Chopin pool"`), `already-building`, `drafting`, or `rebuilding`. Plans marked draft return `not-ready` with `blockers`; missing pushed plan commits return `plan-source-unavailable`.
+Success statuses: `started`, `queued` (with `position` and `machine: "Chopin pool"`), `already-building`, `drafting`, `rebuilding`, or `held`. Plans marked draft return `not-ready` with `blockers`; missing pushed plan commits return `plan-source-unavailable`.
+
+When the document's Planner isn't running, `build_plan` doesn't fail: Chopin asks for a runner and keeps the request, as it keeps a **Build plan** click (see [Build plan while the session sleeps](implementation-lifecycle.md#build-plan-while-the-session-sleeps)). The answer is `held`:
+
+```json
+{
+	"status": "held",
+	"held": {
+		"id": "release-build-1",
+		"seq": 1,
+		"by": "U_kgDOB",
+		"until": "2026-03-01T11:00:00.000Z",
+		"state": "waiting"
+	}
+}
+```
+
+- `held.id` is your `idempotencyKey`, or a new id without one. Calling `build_plan` again while the request is kept answers the same `held` and starts nothing.
+- After the Planner attaches, Chopin drafts the tasks and queues the build as your request. To follow it, call `read_implementation`: until the tasks are approved it answers `implementation-unavailable` with `buildHeld`, whose `state` is `waiting`, `drafting`, `built`, or `ended`; `ended` carries the reason in `ended`, such as **Build didn’t start: it waited an hour without starting. Build again once this session is running.** Once the build is queued, `read_implementation` answers the task graph, with `buildHeld` in state `built`.
+- A kept request gives up an hour after the call if its tasks haven't started drafting.
+
+`build_plan` still refuses `planner-not-attached` when nothing would ever start the session: the pool has no runner for it, or, on a server without a pool, no agent client is connected.
 
 Refusal codes: `child-document`, `implementation-active`, `revision-conflict`, `open-decisions`, `not-ready`, `graph-required`, `graph-stale`, `retry-required`, `already-built`, `nothing-to-build`, `no-workspace`, `no-capable-machine`, `plan-source-unavailable`, `planner-not-attached`, `planner-unavailable`, `document-archived`, `repository-forbidden`, `document-unavailable`, `sign-in-required` (a launch, such as a Planner turn still finishing after its person signed out of the browser, asked for a build; the person signs in again to start new work).
 
@@ -232,16 +253,16 @@ Refusal codes: `revision-conflict`, `invalid-plan-source`, `plan-source-unavaila
 
 Manages direct, unarchived, same-repository top-level documents created from an umbrella document (`createdFrom`, up to 200 documents; never grandchildren, nested research children, or archived docs). Pass `id`, `operation`, and that operation's arguments:
 
-| Operation   | Access                   | What it does                                                                                                                                              |
-| ----------- | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `open`      | Write (not launch token) | Create up to 20 linked top-level documents (`idempotencyKey`, `title`, `brief`, `document`, optional `instruction` and `os`) and refresh the index table. |
-| `list`      | Read                     | List created documents with `os`, `planner`, `openDecisions`, `build`, and `planState`.                                                                   |
-| `read`      | Read                     | Read one `target` document with paginated text (`offset`, `limit`, `column`) and structured `blocks`, `questions`, `comments`, `source`.                  |
-| `decisions` | Read                     | Read decisions across all or selected `targets` with optional `status` and `origin` filters.                                                              |
-| `answer`    | Write                    | Settle one decision on a `target` document using `answer_decision` rules.                                                                                 |
-| `instruct`  | Write                    | Send an instruction (≤64 KiB) to all or selected `targets`; interrupts non-human turns and queues behind human turns.                                     |
-| `build`     | Write                    | Start builds for all or selected `targets` (`draftIfNeeded`, `requireSettledDecisions`, `retry`, `rebuild`) on the runner pool.                           |
-| `index`     | Write                    | Create or refresh `## Documents created from this one` inside the umbrella document.                                                                      |
+| Operation   | Access                   | What it does                                                                                                                                                                                        |
+| ----------- | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `open`      | Write (not launch token) | Create up to 20 linked top-level documents (`idempotencyKey`, `title`, `brief`, `document`, optional `instruction` and `os`) and refresh the index table.                                           |
+| `list`      | Read                     | List created documents with `os`, `planner`, `openDecisions`, `build`, and `planState`.                                                                                                             |
+| `read`      | Read                     | Read one `target` document with paginated text (`offset`, `limit`, `column`) and structured `blocks`, `questions`, `comments`, `source`.                                                            |
+| `decisions` | Read                     | Read decisions across all or selected `targets` with optional `status` and `origin` filters.                                                                                                        |
+| `answer`    | Write                    | Settle one decision on a `target` document using `answer_decision` rules.                                                                                                                           |
+| `instruct`  | Write                    | Send an instruction (≤64 KiB) to all or selected `targets`; interrupts non-human turns and queues behind human turns.                                                                               |
+| `build`     | Write                    | Start builds for all or selected `targets` (`draftIfNeeded`, `requireSettledDecisions`, `retry`, `rebuild`) on the runner pool; a target whose Planner sleeps answers `held`, as `build_plan` does. |
+| `index`     | Write                    | Create or refresh `## Documents created from this one` inside the umbrella document.                                                                                                                |
 
 Targets not directly created from `id` return in `unknown` (or refuse with `target-not-created` on `read` and `answer`).
 

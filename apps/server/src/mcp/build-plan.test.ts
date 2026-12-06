@@ -16,6 +16,7 @@ import { reportBuild } from "../tasks/builds";
 import { implementationConnector } from "../tasks/connector";
 import { restore as restoreGraph } from "../tasks/graphs";
 import { implementationGraphs } from "../tasks/plan-graphs";
+import { buildHolds, builtAfter } from "../tasks/build-holds";
 import { createBuildStarter, NO_TASKS } from "../tasks/start-build";
 import { openPlan } from "../testing/plan";
 import { hosted } from "./hosted";
@@ -129,6 +130,11 @@ async function setupBuildFixture(options: {
 	resumeMs?: number;
 	/** Holds every checkout lookup until it settles. */
 	lookup?: Promise<void>;
+	/**
+	 * Keeps a request whose session isn't running until it runs, as the server does; `attached`
+	 * says whether the document's Planner is attached.
+	 */
+	sleeping?: { attached: () => boolean };
 } = {}) {
 	/** What Chat was told: a refused one-click Build, and members' plan marks. */
 	let notices: string[] = [];
@@ -228,9 +234,46 @@ async function setupBuildFixture(options: {
 			notices.push(text);
 		},
 	});
+	let sleeping = options.sleeping;
+	let holds = sleeping
+		? buildHolds({
+			store: storage.buildHolds,
+			lease: () => opened.lease,
+			now: clock,
+			attached: async () => sleeping.attached(),
+			ask: async () => {},
+			writes: async () => true,
+			channel: id => storage.channels.get(id),
+			start: input => starter.startPlanBuild(input),
+			built: async hold => builtAfter(opened.plan.builds, hold.afterBuild),
+			forget: async hold => {
+				if (builtAfter(opened.plan.builds, hold.afterBuild)) return "built";
+				if (opened.plan.buildRequested?.by === hold.userId) opened.plan.buildRequested = undefined;
+				return "forgotten";
+			},
+			busy: () => undefined,
+			withdraw: async () => {},
+			notice: async (_id, text) => void notices.push(text),
+			changed: () => {},
+			after: () => () => {},
+		})
+		: undefined;
 	let mcp = handler(
 		hosted(auth, { lease: () => opened.lease }, {
-			startBuild: input => starter.startPlanBuild(input),
+			startBuild: input =>
+				holds
+					? holds.startOrKeep(input, {
+						read: async () => ({
+							revision: opened.plan.revision,
+							...(opened.plan.builds.length ? { lastBuild: opened.plan.builds.at(-1)!.id } : {}),
+						}),
+						refusal: async () => ({
+							reason: "still-starting",
+							message: "This session is still starting, so this message wasn't sent.",
+						}),
+					})
+					: starter.startPlanBuild(input),
+			...(holds ? { heldBuild: (id: string) => holds!.view(id) } : {}),
 			// A launch's MCP token: the Planner's own agent, for alice's machine, or one of another
 			// document's launches, which reaches none of this one.
 			launchCaller: async token =>
@@ -319,6 +362,7 @@ async function setupBuildFixture(options: {
 		plans,
 		connector,
 		starter,
+		holds,
 		call,
 		tool,
 		notices,
@@ -969,6 +1013,71 @@ describe("MCP build_plan and shared build starter", () => {
 		expect(await started).toMatchObject({ status: "refused", code: "build-not-allowed" });
 		expect(asked).toBe(1);
 		expect(ctx.opened.plan.builds).toHaveLength(0);
+	});
+
+	it("keeps a build_plan whose session is still starting, and read_implementation says how it ends", async () => {
+		let attached = false;
+		let draftEnded = Promise.withResolvers<string | void>();
+		let ctx = await setupBuildFixture({
+			sleeping: { attached: () => attached },
+			draftBuild: async ({ planRevision }) => {
+				if (!attached) {
+					return {
+						kind: "planner-not-attached",
+						message: "This session is still starting, so this message wasn't sent.",
+					};
+				}
+				draftEnded = Promise.withResolvers<string | void>();
+				return { kind: "drafting", planRevision, ended: draftEnded.promise };
+			},
+		});
+		let held = await ctx.call({ id: ctx.channel.id, idempotencyKey: "release-build-1" });
+		expect(held.result?.isError).toBeFalsy();
+		expect(held.result?.structuredContent).toMatchObject({
+			status: "held",
+			held: { id: "release-build-1", state: "waiting" },
+		});
+		// Asked again, the kept request answers without starting anything.
+		expect(
+			(await ctx.call({ id: ctx.channel.id, idempotencyKey: "release-build-1" })).result
+				?.structuredContent,
+		).toMatchObject({ status: "held", held: { id: "release-build-1" } });
+		let read = await ctx.tool("read_implementation", { id: ctx.channel.id });
+		expect(read.result?.isError).toBe(true);
+		expect(read.result?.structuredContent).toMatchObject({
+			code: "implementation-unavailable",
+			buildHeld: { id: "release-build-1", state: "waiting" },
+		});
+
+		// The session runs: the kept request drafts, and its draft turn fails for its payer.
+		attached = true;
+		await ctx.holds!.run(ctx.channel.id);
+		expect((await ctx.holds!.view(ctx.channel.id))?.state).toBe("drafting");
+		draftEnded.resolve(
+			"chopin answers on the GitHub Copilot of whoever asked, and @alice isn't signed in to "
+				+ "Chopin now, so it didn't start.",
+		);
+		for (let i = 0; i < 40 && (await ctx.holds!.view(ctx.channel.id))?.state === "drafting"; i++) {
+			await Bun.sleep(5);
+		}
+		let ended = await ctx.tool("read_implementation", { id: ctx.channel.id });
+		expect(ended.result?.structuredContent).toMatchObject({
+			code: "implementation-unavailable",
+			buildHeld: {
+				state: "ended",
+				ended: "Build didn’t start: chopin couldn’t draft the tasks: chopin answers on the GitHub "
+					+ "Copilot of whoever asked, and @alice isn't signed in to Chopin now, so it didn't start.",
+			},
+		});
+		expect(ctx.opened.plan.builds).toHaveLength(0);
+
+		// Asked again once the session runs: it drafts and builds, and read_implementation says so.
+		let again = await ctx.call({ id: ctx.channel.id, idempotencyKey: "release-build-2" });
+		expect(again.result?.structuredContent).toMatchObject({ status: "drafting" });
+		await ctx.draftGraph(ctx.opened.plan.revision);
+		draftEnded.resolve();
+		for (let i = 0; i < 40 && ctx.opened.plan.builds.length === 0; i++) await Bun.sleep(5);
+		expect(ctx.opened.plan.builds).toHaveLength(1);
 	});
 
 	it("never queues two active builds if a manual build races post-draft auto-queue", async () => {

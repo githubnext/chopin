@@ -41,7 +41,7 @@ A kept click follows these rules:
 - **A reason for every end without a build:** Chat and the badge say why, for example **Build didn’t start: it waited an hour without starting. Build again once this session is running.** A cancel names who cancelled. Other reasons include a document that changed after the click, losing write access to the repository, an archived document, a blocker such as accepted comments, and a draft that saved no tasks.
 - **Refused at once:** Chopin refuses the click only when nothing would ever start the session: the pool has no runner for it, or, on a server without a pool, no agent client is connected. The badge then reads **Build stopped** and says who can add one.
 
-To confirm that a kept click is waiting, open the **Build** tab: its card reads **Queued** with where the session stands. An MCP `build_plan` call doesn't wait this way: it returns `planner-not-attached` while the Planner sleeps.
+To confirm that a kept click is waiting, open the **Build** tab: its card reads **Queued** with where the session stands. An MCP `build_plan` call is kept the same way and answers `held`; `read_implementation` then reports how it stands (see [Start a build with `build_plan`](mcp-tools.md#start-a-build-with-build_plan)).
 
 ### Running builds on the pool
 

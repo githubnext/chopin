@@ -5055,7 +5055,7 @@ implementations = registerImplementationRoutes(router, hostedAuth, {
 			release();
 			return { kind: "planner-unavailable", message: refusal };
 		}
-		let done = Promise.withResolvers<void>();
+		let done = Promise.withResolvers<string | undefined>();
 		let result = await afterPlannerRequest(async requested => {
 			await plannerStarting(channel.id, "build", user.id, requested);
 			let { text, said } = draftInstruction(opened, user.login, true);
@@ -5065,7 +5065,7 @@ implementations = registerImplementationRoutes(router, hostedAuth, {
 				planRevision,
 				text,
 				said,
-				() => done.resolve(),
+				failure => done.resolve(failure),
 				user.id,
 			);
 		});
@@ -5080,7 +5080,7 @@ implementations = registerImplementationRoutes(router, hostedAuth, {
 			return { kind: "planner-unavailable", message: result.reason };
 		}
 		requestBuild(opened, user.id);
-		if (result.state === "ended") done.resolve();
+		if (result.state === "ended") done.resolve(undefined);
 		return {
 			kind: "drafting",
 			planRevision: result.draft.planRevision,
@@ -5109,7 +5109,25 @@ registerMcpRoutes(router, hostedAuth, {
 	onPlannerAnswer: (channelId, id, generation, userId) =>
 		handOffAnswer(channelId, id, generation, undefined, userId),
 	decisionAnswers: mcpDecisionAnswers,
-	startBuild: input => implementations!.startPlanBuild(input),
+	...(buildHoldService ? { heldBuild: (id: string) => buildHoldService!.view(id) } : {}),
+	// A request whose session sleeps is kept until it runs, as a Build plan click is.
+	startBuild: input =>
+		buildHoldService
+			? buildHoldService.startOrKeep(input, {
+				read: () =>
+					withImplementationPlan(input.channel.id, async plan => ({
+						revision: plan.revision,
+						...(plan.builds.length ? { lastBuild: plan.builds.at(-1)!.id } : {}),
+					})),
+				refusal: async () =>
+					plannerNotAttached(
+						input.channel.id,
+						new URL(await documentUrl(input.channel, storage.channels), hostedAuth.config.origin)
+							.href,
+						`${input.repository.owner}/${input.repository.name}`,
+					),
+			})
+			: implementations!.startPlanBuild(input),
 	plannerState: plannerStateOf,
 	planStateMarked: announcePlanStateMark,
 	modelChoice: (from, userId) => plannerDocuments().modelChoice(from, userId),

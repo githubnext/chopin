@@ -26,7 +26,7 @@ import { PLANNER_NAME } from "@chopin/protocol/planner-name";
 
 import type { Source } from "@chopin/experiment";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
-import type { BuildRequest, PlanSource } from "@chopin/protocol/implementation";
+import type { BuildRequest, HeldBuild, PlanSource } from "@chopin/protocol/implementation";
 import type { HostedRepository } from "../agent/repository";
 import type { AuthenticatedSession } from "../auth/session";
 import type { Connection, Connections } from "../experiments/connections";
@@ -154,6 +154,8 @@ export type StartPlanBuildResult =
 	| ({ status: "already-building"; build: BuildRequest } & Partial<BuildWaiting>)
 	| ({ status: "rebuilding"; build: BuildRequest } & Partial<BuildWaiting>)
 	| { status: "drafting"; planRevision: number }
+	/** Its session isn't running: the request is kept until it runs (`BuildHolds.startOrKeep`). */
+	| { status: "held"; held: HeldBuild }
 	| {
 		status: "refused";
 		code: BuildPlanRefusalCode;
@@ -169,8 +171,11 @@ export type DraftBuildOutcome =
 	| {
 		kind: "drafting";
 		planRevision: number;
-		/** Resolves once the draft turn ends and has persisted any saved graph. */
-		ended: Promise<void>;
+		/**
+		 * Resolves once the draft turn ends and has persisted any saved graph, with the words Chat
+		 * said when the turn failed.
+		 */
+		ended: Promise<string | void>;
 		/** Releases any room hold once post-draft auto-queue completes. */
 		release?: () => void;
 	}
@@ -534,6 +539,8 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 	async function autoQueueAfterDraft(
 		input: StartPlanBuildInput,
 		expectedRevision: number,
+		/** What Chat said when the draft turn failed. */
+		failure?: string | void,
 	): Promise<void> {
 		let { channel, user } = input;
 		let outcome: DraftedBuild = { kind: "ended", reason: BUILD_DIDNT_START };
@@ -557,7 +564,10 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 						return ended(DOCUMENT_CHANGED);
 					}
 					let version = plan.graph?.versions.at(-1);
-					if (!version || version.planRevision !== plan.revision) return ended(NO_TASKS);
+					if (!version || version.planRevision !== plan.revision) {
+						// A draft turn that failed says why, in Chat's own words.
+						return ended(failure ? `${PLANNER_NAME} couldn’t draft the tasks: ${lowered(failure)}` : NO_TASKS);
+					}
 					if (
 						input.requireSettledDecisions
 						&& unapprovedDecisions(plan.records.values()).length > 0
@@ -867,6 +877,10 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 				return {
 					status: "refused",
 					code: drafted.kind,
+					// The revision this call was for, which a request kept until the session runs builds.
+					...(drafted.kind === "planner-not-attached"
+						? { planRevision: inspection.planRevision }
+						: {}),
 					...(drafted.message ? { message: drafted.message } : {}),
 				};
 			}
@@ -877,7 +891,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 				}));
 			void drafted.ended
 				.then(
-					() => autoQueueAfterDraft(input, drafted.planRevision),
+					failure => autoQueueAfterDraft(input, drafted.planRevision, failure),
 					async () => {
 						await clearBuildRequested(channel.id, user.id);
 						input.settled?.({ kind: "ended", reason: NO_TASKS });

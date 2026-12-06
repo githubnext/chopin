@@ -589,6 +589,62 @@ describe("admitting a Build plan press while the Planner sleeps", () => {
 	});
 });
 
+/** What an agent's request reads of the document (its revision) and of its session. */
+function around(revision: () => number, reason = "still-starting" as const) {
+	return {
+		read: async () => ({ revision: revision() }),
+		refusal: async () => ({ reason, message: "Not yet." }),
+	};
+}
+
+/** The starter's answer while the session isn't running, for revision 4. */
+function notAttached(): StartPlanBuildResult {
+	return { status: "refused", code: "planner-not-attached", planRevision: 4 };
+}
+
+describe("an agent's build request while the Planner sleeps", () => {
+	let request = (w: Awaited<ReturnType<typeof world>>, key?: string) => ({
+		channel: { id: w.channelId } as unknown as ChannelRecord,
+		repository: REPOSITORY,
+		user: { id: "U_ana", login: "ana" },
+		...(key ? { idempotencyKey: key } : {}),
+	});
+
+	test("is kept and answered held, like a click, and asking again starts nothing", async () => {
+		let w = await world();
+		w.state.answer = notAttached;
+		let first = await w.holds.startOrKeep(request(w, "key-1"), around(() => 4));
+		expect(first).toMatchObject({ status: "held", held: { id: "key-1", state: "waiting" } });
+		let again = await w.holds.startOrKeep(request(w, "key-2"), around(() => 4));
+		expect(again).toMatchObject({ status: "held", held: { id: "key-1" } });
+		expect(w.starts).toHaveLength(1);
+	});
+
+	test("passes anything else on, and refuses one nothing would start with its own words", async () => {
+		let w = await world();
+		w.state.answer = () => ({ status: "drafting", planRevision: 4 });
+		expect(await w.holds.startOrKeep(request(w), around(() => 4))).toEqual({
+			status: "drafting",
+			planRevision: 4,
+		});
+		w.state.answer = notAttached;
+		expect(await w.holds.startOrKeep(request(w), around(() => 4, "no-machine" as never)))
+			.toEqual(notAttached());
+		expect(await w.holds.view(w.channelId)).toBeUndefined();
+	});
+
+	test("says the document changed when it did while the request waited to start", async () => {
+		let w = await world();
+		w.state.answer = notAttached;
+		expect(await w.holds.startOrKeep(request(w), around(() => 5))).toEqual({
+			status: "refused",
+			code: "revision-conflict",
+			revision: 5,
+		});
+		expect(await w.holds.view(w.channelId)).toBeUndefined();
+	});
+});
+
 describe("a build after the press", () => {
 	test("is any build after the document's last one when it was pressed, by order alone", () => {
 		let builds = [{ id: "a" }, { id: "b" }];

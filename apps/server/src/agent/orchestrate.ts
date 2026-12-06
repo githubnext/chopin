@@ -36,7 +36,7 @@ import {
 	writes,
 } from "./new-documents";
 
-import type { BuildRequest } from "@chopin/protocol/implementation";
+import type { BuildRequest, HeldBuild } from "@chopin/protocol/implementation";
 import type { RunnerOs } from "@chopin/protocol/pool-size";
 import type { AuthenticatedSession } from "../auth/session";
 import type { ReadRange } from "../document-reading";
@@ -514,6 +514,8 @@ export type OrchestratedBuildOutcome =
 		| ({ status: "queued"; build: BuildRequest } & BuildWaiting)
 		| ({ status: "already-building" | "rebuilding"; build: BuildRequest } & Partial<BuildWaiting>)
 		| { status: "drafting"; planRevision: number }
+		/** Its session isn't running: kept until it runs, then drafted and built. */
+		| { status: "held"; held: HeldBuild }
 		| {
 			status: "refused";
 			reason: string;
