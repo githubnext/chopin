@@ -87,6 +87,11 @@ export type ThreadPanelProps = {
 	alone?: boolean;
 	offline: boolean;
 	connected: boolean;
+	/**
+	 * The document's Planner is attached to its machine again, so a reply its dropped connection cut
+	 * off may be asked again.
+	 */
+	plannerBack?: boolean;
 	readonly: boolean;
 	archived: boolean;
 	handle: string;
@@ -118,6 +123,7 @@ export function ThreadPanel(
 		alone,
 		offline,
 		connected,
+		plannerBack = false,
 		readonly,
 		archived,
 		handle,
@@ -456,7 +462,13 @@ export function ThreadPanel(
 	// A failed reply in the thread is told, and run again, as in Chat: by its sender's Retry, held
 	// while the wait its model's provider asked for lasts and free as that wait ends.
 	let now = useNowUntil(failureWait(view.transcript.entries));
-	let failed = failureBanner(view.transcript.entries, view.transcript.turn, handle, now);
+	let failed = failureBanner(
+		view.transcript.entries,
+		view.transcript.turn,
+		handle,
+		now,
+		plannerBack,
+	);
 	// One's own message waiting in this thread's line: changed or taken out in the thread, and one
 	// that may not have been read sent again as a new reply to Chopin.
 	let queue = useMemo(() =>
