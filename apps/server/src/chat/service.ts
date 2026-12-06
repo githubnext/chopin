@@ -5157,7 +5157,8 @@ async function repositorySession(
 	} catch (err) {
 		await opened?.destroy();
 		binding?.release();
-		if (err instanceof TurnStoppedWhileOpening) throw err;
+		// An opening whose turn has stopped, however it failed, leaves Chat's state to the next turn.
+		if (err instanceof TurnStoppedWhileOpening || stop?.aborted) throw err;
 		chat.bootstrapEntries = undefined;
 		await auth.storage.channels.updateAgentContext({
 			channelId: context.room,
