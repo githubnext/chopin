@@ -220,19 +220,31 @@ function seed(target: Document, source: string, validated = false): void {
 }
 
 /**
- * What `project` and `parsed` found for each state of an editor, which no longer changes once
- * committed. One batch reads its document several times (validation before and after, block
- * digests, the revision check, what is saved and its title), and converting the whole document is
- * most of what a batch costs, so each state is converted and parsed once.
+ * What converting an editor's current state found, which no longer changes once committed. One
+ * batch reads its document several times (validation before and after, block digests, the revision
+ * check, what is saved and its title), and converting the whole document is most of what a batch
+ * costs, so each state is converted and parsed once. Only the latest state of each editor is kept:
+ * a state something else holds on to never keeps its document's conversion alive.
  */
-const projections = new WeakMap<object, string>();
-const trees = new WeakMap<object, Root>();
+type Found = { state: object; source?: string; tree?: Root; digests?: string[] };
+
+const found = new WeakMap<LexicalEditor, Found>();
+
+/** What has been found for the editor's current state, empty when it is not converted yet. */
+function current(target: Document): Found {
+	let state = target.editor.getEditorState();
+	let known = found.get(target.editor);
+	if (known?.state === state) return known;
+	let fresh: Found = { state };
+	found.set(target.editor, fresh);
+	return fresh;
+}
 
 /** Canonical MDX for the current shared state. Throws if it is not valid. */
 export function project(target: Document): string {
+	let known = current(target);
+	if (known.source !== undefined) return known.source;
 	let state = target.editor.getEditorState();
-	let known = projections.get(state);
-	if (known !== undefined) return known;
 	let source = "";
 	let failure: unknown;
 	state.read(() => {
@@ -249,19 +261,15 @@ export function project(target: Document): string {
 		}
 	});
 	if (failure) throw failure;
-	projections.set(state, source);
+	known.source = source;
 	return source;
 }
 
 /** `parse(project(target))`: a copy of its own for each caller, which it may change. */
 export function parsed(target: Document): Root {
-	let state = target.editor.getEditorState();
-	let tree = trees.get(state);
-	if (!tree) {
-		tree = parse(project(target));
-		trees.set(state, tree);
-	}
-	return structuredClone(tree);
+	let known = current(target);
+	known.tree ??= parse(project(target));
+	return structuredClone(known.tree);
 }
 
 /**
@@ -973,26 +981,19 @@ export function digest(source: string): string {
 	return `sha256:${createHash("sha256").update(source).digest("hex")}`;
 }
 
-/** What `digests` found for each state of an editor, which no longer changes once committed. */
-const digested = new WeakMap<object, string[]>();
-
 /**
  * Canonical hash of each top-level block, in order.
  *
  * Every thread's passage and every decision's anchors are brought forward by hashing the whole
  * document, and a commit does that for each of them, so the cost of a commit grew with the number
- * of open threads. A committed editor state never changes, so what was found for it is kept for
- * as long as it is the current one.
+ * of open threads. What was found for the current state is kept with its conversion.
  */
 export function digests(target: Document): string[] {
-	let state = target.editor.getEditorState();
-	let known = digested.get(state);
-	if (known) return [...known];
-	let found = parsed(target).children.map(node =>
+	let known = current(target);
+	known.digests ??= parsed(target).children.map(node =>
 		digest(serialize({ type: "root", children: [node] }))
 	);
-	digested.set(state, found);
-	return [...found];
+	return [...known.digests];
 }
 
 function bodyBlocks(target: Document) {
