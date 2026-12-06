@@ -929,7 +929,7 @@ test("a turn the Planner's dropped link ended keeps the session whose client may
 	await tick();
 	let said = () => context.chat.entries.map(entry => entry.text);
 	expect(said()).toContain(
-		"The machine's connection dropped during this reply. Its open questions are kept; ask again once it has reconnected.",
+		"This session's machine disconnected during this reply. Its open questions are kept, and whoever sent the message can retry it once the machine is back.",
 	);
 	expect(planner.calls).not.toContain("destroy");
 	expect(context.chat.retained).toBeDefined();
@@ -1201,7 +1201,7 @@ test("a turn the Planner's link dropped under says dropped, which a client leave
 	await Chat.invoke(context, user, "Run the workflow");
 	await context.chat.running;
 	let notice = context.chat.entries.at(-1)!;
-	expect(notice.text).toContain("connection dropped during this reply");
+	expect(notice.text).toContain("Its open questions are kept");
 	expect(notice.turnFailure?.kind).toBe("dropped");
 });
 

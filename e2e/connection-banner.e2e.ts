@@ -400,7 +400,7 @@ test("a machine whose link dropped under a reply with no work to keep is held fo
 		await expect(phaseVoice(page)).toHaveText(PLANNER_HELD);
 		await expect(connectionBanner(page)).toHaveCount(0);
 		let failedLine = chat(page).locator("[data-chat-system]").getByText(
-			"The machine's connection closed during this reply. You can retry once it's back.",
+			"This session's machine disconnected during this reply. Whoever sent the message can retry it once the machine is back.",
 			{ exact: true },
 		);
 		let failure = failureBanner(page);
@@ -412,7 +412,7 @@ test("a machine whose link dropped under a reply with no work to keep is held fo
 		await expect(connectionBanner(page)).toHaveCount(0);
 		await expect(failure).toHaveAttribute("data-kind", "dropped");
 		await expect(failure).toContainText(
-			"The reply stopped: this session's machine disconnected while it replied.",
+			"The reply stopped because this session's machine disconnected.",
 		);
 		await expect(failedLine).toHaveCount(0);
 		await expect(allBanners(page)).toHaveCount(1);
@@ -469,7 +469,7 @@ test("a machine whose link dropped under a reply with a question open is disconn
 		await expect(allBanners(page)).toHaveCount(0);
 		await expect(
 			chat(page).getByText(
-				"The machine's connection dropped during this reply. Its open questions are kept; ask again once it has reconnected.",
+				"This session's machine disconnected during this reply. Its open questions are kept, and whoever sent the message can retry it once the machine is back.",
 				{ exact: true },
 			),
 		).toHaveCount(1);
