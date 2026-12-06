@@ -155,6 +155,8 @@ checks=(
   '(fsutil behavior query EncryptPagingFile) -match "= 1" ~~ the page file isn'"'"'t encrypted'
   '[bool](Get-CimInstance Win32_PageFileUsage | Where-Object Name -eq "C:\pagefile.sys") ~~ there is no page file C:\pagefile.sys'
   '-not (Get-Service WindowsAzureGuestAgent,RdAgent -ErrorAction SilentlyContinue) ~~ the cloud VM agent is still installed'
+  '(Test-Path C:\WindowsAzure,C:\Packages,C:\AzureData,C:\Unattend.xml,C:\Windows\Panther\Unattend.xml,C:\Windows\Panther\unattend,C:\Windows\System32\Sysprep\unattend.xml) -notcontains $true ~~ files the cloud left from provisioning are still there'
+  '(Get-LocalUser | Where-Object { $_.SID.Value -like "S-1-5-21-*-500" }).PasswordLastSet -gt [DateTime]::Parse((Get-Content C:\ProgramData\chopin-guest\prepared)) ~~ the administrator password wasn'"'"'t replaced after the preparation'
   '(Get-Service sshd).Status -eq "Running" ~~ sshd isn'"'"'t running'
   '(Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\viostor).Start -eq 0 ~~ viostor isn'"'"'t a boot driver'
   '[bool](Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation).TimeZoneKeyName ~~ Windows has no time zone'
@@ -166,12 +168,14 @@ checks=(
   'Test-Path "C:\Program Files\Chopin Guest\identity.ps1" ~~ identity.ps1 isn'"'"'t installed'
   '-not (Get-ItemProperty HKLM:\SOFTWARE\Chopin\Guest -ErrorAction SilentlyContinue).Chain ~~ the image already belongs to a chain'
 )
+failed="$(guest_ps "$work/agent.sock" 'Get-Content -LiteralPath C:\ProgramData\chopin-guest\first-boot-failed -ErrorAction SilentlyContinue' 2>/dev/null)" || true
+[[ -z "$failed" ]] || fail "the first-boot task failed under QEMU: $failed (its log is C:\\ProgramData\\chopin-guest\\first-boot.log in the image)."
 bad=()
 for check in "${checks[@]}"; do
   guest_ps "$work/agent.sock" "if (${check% ~~ *}) { exit 0 } else { exit 1 }" > /dev/null || bad+=("${check#* ~~ }")
 done
 (( ${#bad[@]} == 0 )) || fail "the guest failed its checks: $(IFS=';'; echo "${bad[*]}")."
-say "checks passed: agent allow list, TRIM, page file on C: encrypted, no hibernation file, crash dump, error-report dump or script block log, no automatic updates, time zone, viostor boot driver, no cloud agent, sshd, identity.ps1, no chain"
+say "checks passed: agent allow list, TRIM, no cloud agent or provisioning files, administrator password replaced, page file on C: encrypted, no hibernation file, crash dump, error-report dump or script block log, no automatic updates, time zone, viostor boot driver, sshd, identity.ps1, no chain"
 guest_ps "$work/agent.sock" 'Stop-Service sshd; Get-ChildItem C:\ProgramData\ssh -Filter "ssh_host_*" | Remove-Item -Force' ||
   fail "couldn't remove the SSH host keys sshd made at this boot."
 python3 "$qga" "$work/agent.sock" shutdown

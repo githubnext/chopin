@@ -200,67 +200,93 @@ foreach ($Name in 'SysMain', 'WSearch') {
 # before its COM port existed waits for a virtio-serial port to arrive, never for a COM port.
 $FirstBoot = Join-Path $State 'first-boot.ps1'
 @'
-$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Stop'
 $State = Join-Path $env:ProgramData 'chopin-guest'
 $Stage1 = Join-Path $State 'first-boot-stage1'
+$Failed = Join-Path $State 'first-boot-failed'
 Start-Transcript -LiteralPath (Join-Path $State 'first-boot.log') -Append | Out-Null
-if (-not (Test-Path -LiteralPath $Stage1)) {
-	$Uninstall = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
-	$Agents = Get-ItemProperty -Path $Uninstall -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'Windows Azure VM Agent*' -and $_.PSChildName -match '^\{[0-9A-Fa-f-]+\}$' }
-	foreach ($Product in $Agents) {
-		"Removing $($Product.DisplayName)"
-		Start-Process -FilePath msiexec.exe -ArgumentList '/x', $Product.PSChildName, '/quiet', '/norestart' -Wait
-	}
-	foreach ($Name in 'WindowsAzureGuestAgent', 'RdAgent', 'WindowsAzureTelemetryService') {
-		if (Get-Service -Name $Name -ErrorAction SilentlyContinue) {
-			"Removing service $Name"
-			Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
-			& sc.exe delete $Name | Out-Null
-		}
-	}
-	foreach ($Path in 'C:\WindowsAzure', 'C:\Packages', 'C:\AzureData', 'C:\Unattend.xml', 'C:\Windows\Panther\Unattend.xml', 'C:\Windows\Panther\unattend', 'C:\Windows\System32\Sysprep\unattend.xml') {
-		Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
-	}
-	$Builtin = Get-LocalUser | Where-Object { $_.SID.Value -like 'S-1-5-21-*-500' }
-	$Bytes = New-Object byte[] 48
-	[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($Bytes)
-	Set-LocalUser -InputObject $Builtin -Password (ConvertTo-SecureString ([Convert]::ToBase64String($Bytes) + 'Aa1!') -AsPlainText -Force)
-	Enable-LocalUser -InputObject $Builtin
-	if ($Builtin.Name -ne '__GUEST_USER__') { Rename-LocalUser -InputObject $Builtin -NewName '__GUEST_USER__' }
-	$Viostor = 'HKLM:\SYSTEM\CurrentControlSet\Services\viostor'
+# Starts the guest agent on COM1 once Windows has the port, for the host to read what happened.
+function Start-Agent {
 	$Deadline = (Get-Date).AddMinutes(10)
-	while (-not (Test-Path -LiteralPath $Viostor) -and (Get-Date) -lt $Deadline) { Start-Sleep -Seconds 5 }
-	if (-not (Test-Path -LiteralPath $Viostor)) {
-		'Windows installed no viostor in 10 minutes: boot this disk with a virtio disk attached.'
-		Stop-Transcript | Out-Null
-		exit 1
+	while (-not (Get-PnpDevice -Class Ports -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'OK' -and $_.FriendlyName -match '\(COM1\)' }) -and (Get-Date) -lt $Deadline) {
+		Start-Sleep -Seconds 2
 	}
-	Set-ItemProperty -LiteralPath $Viostor -Name Start -Value 0
-	Get-PnpDevice | Where-Object InstanceId -like 'ACPI\PNP0501\*' | ForEach-Object {
-		"Removing serial port $($_.InstanceId) ($($_.FriendlyName))"
-		& pnputil.exe /remove-device $_.InstanceId | Out-Null
+	Get-PnpDevice -Class Ports -PresentOnly -ErrorAction SilentlyContinue | ForEach-Object { "Serial port $($_.InstanceId): $($_.FriendlyName), $($_.Status)" }
+	Restart-Service -Name 'QEMU-GA' -Force
+}
+if (Test-Path -LiteralPath $Failed) {
+	# A failed first boot stays failed: the next boot only starts the agent, so the conversion reads the failure.
+	Start-Agent
+	Stop-Transcript | Out-Null
+	exit 1
+}
+if (-not (Test-Path -LiteralPath $Stage1)) {
+	# Every step must succeed. On any failure the task writes first-boot-failed and records no stage, so no image is
+	# made from a disk that may still hold the cloud's secrets: the conversion's next boot reads the failure and stops.
+	try {
+		Remove-Item -LiteralPath $Failed -Force -ErrorAction SilentlyContinue
+		# First what lets the next boot, under Cloud Hypervisor, start and report: viostor and COM1.
+		$Viostor = 'HKLM:\SYSTEM\CurrentControlSet\Services\viostor'
+		$Deadline = (Get-Date).AddMinutes(10)
+		while (-not (Test-Path -LiteralPath $Viostor) -and (Get-Date) -lt $Deadline) { Start-Sleep -Seconds 5 }
+		if (-not (Test-Path -LiteralPath $Viostor)) { throw 'Windows installed no viostor in 10 minutes: boot this disk with a virtio disk attached.' }
+		Set-ItemProperty -LiteralPath $Viostor -Name Start -Value 0
+		Get-PnpDevice | Where-Object InstanceId -like 'ACPI\PNP0501\*' | ForEach-Object {
+			"Removing serial port $($_.InstanceId) ($($_.FriendlyName))"
+			& pnputil.exe /remove-device $_.InstanceId | Out-Null
+			if ($LASTEXITCODE -ne 0) { throw "pnputil /remove-device $($_.InstanceId) exited $LASTEXITCODE." }
+		}
+		Set-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\COM Name Arbiter' -Name ComDB -Type Binary -Value (New-Object byte[] 32)
+		$Uninstall = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+		$Agents = Get-ItemProperty -Path $Uninstall -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'Windows Azure VM Agent*' -and $_.PSChildName -match '^\{[0-9A-Fa-f-]+\}$' }
+		foreach ($Product in $Agents) {
+			"Removing $($Product.DisplayName)"
+			$Removal = Start-Process -FilePath msiexec.exe -ArgumentList '/x', $Product.PSChildName, '/quiet', '/norestart' -Wait -PassThru
+			if ($Removal.ExitCode -notin 0, 1605, 3010) { throw "msiexec /x $($Product.PSChildName) exited $($Removal.ExitCode)." }
+		}
+		foreach ($Name in 'WindowsAzureGuestAgent', 'RdAgent', 'WindowsAzureTelemetryService') {
+			if (Get-Service -Name $Name -ErrorAction SilentlyContinue) {
+				"Removing service $Name"
+				Stop-Service -Name $Name -Force
+				& sc.exe delete $Name | Out-Null
+				if ($LASTEXITCODE -notin 0, 1072) { throw "sc.exe delete $Name exited $LASTEXITCODE." }
+			}
+		}
+		foreach ($Path in 'C:\WindowsAzure', 'C:\Packages', 'C:\AzureData', 'C:\Unattend.xml', 'C:\Windows\Panther\Unattend.xml', 'C:\Windows\Panther\unattend', 'C:\Windows\System32\Sysprep\unattend.xml') {
+			if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Recurse -Force }
+			if (Test-Path -LiteralPath $Path) { throw "$Path is still there." }
+		}
+		$Builtin = Get-LocalUser | Where-Object { $_.SID.Value -like 'S-1-5-21-*-500' }
+		$Bytes = New-Object byte[] 48
+		[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($Bytes)
+		Set-LocalUser -InputObject $Builtin -Password (ConvertTo-SecureString ([Convert]::ToBase64String($Bytes) + 'Aa1!') -AsPlainText -Force)
+		Enable-LocalUser -InputObject $Builtin
+		if ($Builtin.Name -ne '__GUEST_USER__') { Rename-LocalUser -InputObject $Builtin -NewName '__GUEST_USER__' }
+		Set-Content -LiteralPath $Stage1 -Value (Get-Date -Format o)
+	} catch {
+		"Failed: $($_.Exception.Message)"
+		Set-Content -LiteralPath $Failed -Value $_.Exception.Message
 	}
-	Set-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\COM Name Arbiter' -Name ComDB -Type Binary -Value (New-Object byte[] 32)
-	Set-Content -LiteralPath $Stage1 -Value (Get-Date -Format o)
 	Stop-Transcript | Out-Null
 	& shutdown.exe /s /t 0 /f
 	exit 0
 }
-$Deadline = (Get-Date).AddMinutes(10)
-while (-not (Get-PnpDevice -Class Ports -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'OK' -and $_.FriendlyName -match '\(COM1\)' }) -and (Get-Date) -lt $Deadline) {
-	Start-Sleep -Seconds 2
+try {
+	Start-Agent
+	& schtasks.exe /Delete /TN 'chopin-guest-first-boot' /F | Out-Null
+	Remove-Item -LiteralPath $Stage1 -Force
+	Set-Content -LiteralPath (Join-Path $State 'finished') -Value (Get-Date -Format o)
+	Remove-Item -LiteralPath $PSCommandPath -Force
+} catch {
+	"Failed: $($_.Exception.Message)"
+	Set-Content -LiteralPath $Failed -Value $_.Exception.Message
 }
-Get-PnpDevice -Class Ports -PresentOnly -ErrorAction SilentlyContinue | ForEach-Object { "Serial port $($_.InstanceId): $($_.FriendlyName), $($_.Status)" }
-Restart-Service -Name 'QEMU-GA' -Force
-& schtasks.exe /Delete /TN 'chopin-guest-first-boot' /F | Out-Null
-Remove-Item -LiteralPath $Stage1 -Force
-Set-Content -LiteralPath (Join-Path $State 'finished') -Value (Get-Date -Format o)
-Remove-Item -LiteralPath $PSCommandPath -Force
 Stop-Transcript | Out-Null
 '@.Replace('__GUEST_USER__', $GuestUser) | Set-Content -LiteralPath $FirstBoot -Encoding utf8
 $Action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$FirstBoot`""
 Register-ScheduledTask -TaskName 'chopin-guest-first-boot' -Action $Action -Trigger (New-ScheduledTaskTrigger -AtStartup) -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
-foreach ($Name in 'finished', 'first-boot-stage1') { Remove-Item -LiteralPath (Join-Path $State $Name) -Force -ErrorAction SilentlyContinue }
+foreach ($Name in 'finished', 'first-boot-stage1', 'first-boot-failed') { Remove-Item -LiteralPath (Join-Path $State $Name) -Force -ErrorAction SilentlyContinue }
+Set-Content -LiteralPath (Join-Path $State 'prepared') -Value ([DateTime]::UtcNow.ToString('o'))
 
 'Prepared. Shut this machine down cleanly (Stop-Computer), then convert its disk with convert-guest.sh.'
 exit 0
