@@ -1,22 +1,35 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type BaseCheckpoint, runBaseBuild } from "./base-build";
 import { engineCheckpoint } from "./base-engine";
 import {
 	GUEST_CLONE,
-	GUEST_PATH,
 	guestBaseRuntime,
 	type GuestBaseSteps,
 	guestEnv,
+	revokeUntilEnded,
+	runGuestBase,
 	runInGuest,
 } from "./guest-base-build";
 import { revokeGitHubToken } from "./github-token";
+import { ConnectorError } from "./mcp";
+import { createOutput } from "./output";
 import { GUEST_NO_PROXY } from "./launch-spec";
 import { redirectedRevocation, withGitHubApi } from "./testing/github-api";
-import type { GuestLaunches, GuestOutput, VmSession } from "./vm-session";
+import { type GuestLaunches, type GuestOutput, VmRefused, type VmSession } from "./vm-session";
 
 const LEASE = "11111111-2222-4333-8444-555555555555";
 const BASE = "66666666-7777-4888-8999-aaaaaaaaaaaa";
@@ -429,7 +442,7 @@ test("a guest step's output is counted in bytes, read whole, and not read at all
 
 test("a guest step's environment reaches the network only through the proxy", () => {
 	expect(guestEnv({ proxy: "http://172.29.0.5:3128" })).toEqual({
-		PATH: GUEST_PATH,
+		PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		HOME: "/root",
 		LANG: "C.UTF-8",
 		HTTPS_PROXY: "http://172.29.0.5:3128",
@@ -471,6 +484,9 @@ test("the guest's clone fetches the commit into a repository with nothing checke
 				stdio: ["ignore", "pipe", "pipe"],
 			});
 
+		// A copy an earlier try left half made is replaced, not cloned into.
+		mkdirSync(`${target}.part`, { recursive: true });
+		writeFileSync(join(`${target}.part`, "left"), "from an earlier try");
 		run();
 
 		expect(readdirSync(target)).toEqual([".git"]);
@@ -519,4 +535,433 @@ test("a publish with values to scan lists them in a private file it removes afte
 	} finally {
 		rmSync(folder, { recursive: true, force: true });
 	}
+});
+
+test("each guest step runs as it's written: the clone with the token's helper and no redirects or prompts, the checkout, the setup in the repository, and the trim", async () => {
+	let log: string[] = [];
+	let guest = launcher(log, { setup: SETUP_OK });
+	let { built } = steps(log, { launches: guest.fake });
+
+	expect(await build(built)).toBe("reported");
+
+	let env = guestEnv({ proxy: "http://172.29.0.1:3128" });
+	let clone = guest.started.get(id("clone"))!;
+	expect(clone.argv).toEqual([
+		"sh",
+		"-c",
+		GUEST_CLONE,
+		"sh",
+		"https://github.com/octocat/Hello-World.git",
+		"/work/Hello-World",
+		COMMIT,
+	]);
+	expect(clone.cwd).toBe("/");
+	expect(clone.env).toMatchObject({ ...env, GIT_TERMINAL_PROMPT: "0" });
+	let configs = Object.fromEntries(
+		Object.keys(clone.env).filter(key => /^GIT_CONFIG_KEY_\d+$/.test(key)).map(key => [
+			clone.env[key],
+			clone.env[key.replace("KEY", "VALUE")],
+		]),
+	);
+	expect(configs["http.followRedirects"]).toBe("false");
+	expect(guest.started.get(id("checkout"))).toEqual({
+		argv: ["git", "-C", "/work/Hello-World", "checkout", "-q", "--detach", COMMIT],
+		env,
+		cwd: "/",
+	});
+	let setup = guest.started.get(id("setup"))!;
+	expect(setup.argv.slice(0, 3)).toEqual([
+		"/opt/chopin/node/bin/node",
+		"--input-type=module",
+		"--eval",
+	]);
+	expect(setup.argv.slice(4)).toEqual(["/opt/chopin/atomic/index.js", "octocat/Hello-World"]);
+	expect(setup).toMatchObject({ env, cwd: "/work/Hello-World" });
+	expect(guest.started.get(id("trim"))).toEqual({
+		argv: ["sh", "-c", "fstrim -a >&2 || true; sync"],
+		env,
+		cwd: "/",
+	});
+});
+
+test("a step the guest can't finish fails the build saying which", async () => {
+	let signal = new AbortController().signal;
+	for (
+		let [failing, step, message] of [
+			[{ clone: { code: 128 } }, "clone", "Couldn't clone octocat/Hello-World in the guest."],
+			[{ checkout: { code: 1 } }, "clone", "The repository wasn't checked out in the guest."],
+			[{ setup: { code: 1 } }, "setup", "The guest couldn't run the repository's setup."],
+			[{ setup: SETUP_OK, trim: { code: 1 } }, "setup", "The guest couldn't flush its disk."],
+		] as Array<[Record<string, Step>, "clone" | "setup", string]>
+	) {
+		let log: string[] = [];
+		let runtime = guestBaseRuntime(steps(log, { launches: launcher(log, failing).fake }).built);
+		await runtime.mount(signal);
+		if (step === "setup") await runtime.clone(signal);
+		await expect(runtime[step](signal), message).rejects.toThrow(message);
+	}
+	let log: string[] = [];
+	let runtime = guestBaseRuntime(steps(log).built);
+	await expect(runtime.clone(signal)).rejects.toThrow(
+		"The base build's guest machine isn't running.",
+	);
+	await expect(runtime.setup(signal)).rejects.toThrow(
+		"The base build's guest machine isn't running.",
+	);
+	let other = guestBaseRuntime(steps([], { disk: "another-base" }).built);
+	await expect(other.mount(signal)).rejects.toThrow(
+		"The image helper returned the wrong base disk.",
+	);
+	let expired = guestBaseRuntime(steps([], { cloneLeft: -1 }).built);
+	await expired.mount(signal);
+	await expect(expired.clone(signal)).rejects.toThrow("Chopin's checkout credential expired.");
+});
+
+test("a guest step's stdout is read up to its last allowed byte, and its stderr, kept or lost, never counts", async () => {
+	let run = async (handle: (handlers: GuestOutput) => void) => {
+		let fake: GuestLaunches = {
+			start: async () => {},
+			async attach(_launch, from, handlers) {
+				expect(from).toEqual({ stdout: 0, stderr: 0 });
+				queueMicrotask(() => {
+					handle(handlers);
+					handlers.exit({ code: 0, signal: null });
+				});
+			},
+			signal: async () => {},
+			put: async () => {},
+			forget: async () => {},
+		};
+		return runInGuest(
+			fake,
+			id("setup"),
+			{ argv: ["true"], env: {}, cwd: "/" },
+			new AbortController().signal,
+		);
+	};
+	let full = "x".repeat(4095) + "\n";
+	expect(await run(handlers => handlers.output("stdout", Buffer.from(full), 0))).toEqual({
+		code: 0,
+		stdout: full,
+		truncated: false,
+	});
+	expect(
+		await run(handlers => {
+			handlers.output("stderr", Buffer.alloc(8192, 0x41), 0);
+			handlers.skipped?.("stderr", 0, 100);
+			handlers.output("stdout", Buffer.from('{"ok":true}\n'), 0);
+		}),
+	).toEqual({ code: 0, stdout: '{"ok":true}\n', truncated: false });
+});
+
+test("a guest step whose build is already stopped never starts, and is forgotten all the same", async () => {
+	let log: string[] = [];
+	let { fake } = launcher(log);
+	await expect(
+		runInGuest(
+			fake,
+			id("setup"),
+			{ argv: ["true"], env: {}, cwd: "/" },
+			AbortSignal.abort(new Error("Stopped.")),
+		),
+	).rejects.toThrow("Stopped.");
+	expect(log).toEqual([`forget ${id("setup")}`]);
+});
+
+test("a build's end stops the guest and has the helper let go only of a disk this build made, and an already detached disk isn't an error", async () => {
+	let signal = new AbortController().signal;
+	// Nothing made: no disk to let go.
+	let log: string[] = [];
+	await guestBaseRuntime(steps(log).built).detach();
+	expect(log).toEqual(["scratch removed"]);
+	for (
+		let [answer, outcome] of [
+			[
+				new ConnectorError("pool-image-not-attached", "The pool image is already detached."),
+				"resolves",
+			],
+			[new ConnectorError("pool-image-helper", "The helper isn't running."), "rejects"],
+		] as const
+	) {
+		let log: string[] = [];
+		let { built } = steps(log);
+		built.askHelper = async request => {
+			log.push(`helper ${request.op}`);
+			if (request.op === "detach") throw answer;
+			return { imageId: BASE };
+		};
+		let runtime = guestBaseRuntime(built);
+		await runtime.mount(signal);
+		let detached = runtime.detach();
+		if (outcome === "resolves") await detached;
+		else await expect(detached).rejects.toThrow("The helper isn't running.");
+		expect(log.slice(-3), answer.code).toEqual(["stop", "helper detach", "scratch removed"]);
+	}
+});
+
+test(
+	"a revocation GitHub doesn't confirm is tried three times, a second and then two apart, and then fails saying the setup didn't run",
+	async () => {
+		let answers: number[] = [];
+		let asked = 0;
+		let answer = () => {
+			asked++;
+			return new Response(null, { status: answers.shift() ?? 503 });
+		};
+		await withGitHubApi(answer, async () => {
+			answers = [503, 502, 204];
+			let started = performance.now();
+			await revokeUntilEnded(TOKEN, new AbortController().signal);
+			expect(asked).toBe(3);
+			expect(performance.now() - started).toBeGreaterThanOrEqual(2_900);
+
+			asked = 0;
+			answers = [];
+			let failed = revokeUntilEnded(TOKEN, new AbortController().signal);
+			await expect(failed).rejects.toThrow(
+				"GitHub didn't confirm the checkout credential ended, so the repository's setup didn't run.",
+			);
+			let cause = await failed.catch((error: Error) => error.cause);
+			expect(String(cause)).toContain("503");
+			expect(asked).toBe(3);
+
+			asked = 0;
+			let stop = new AbortController();
+			let stopped = revokeUntilEnded(TOKEN, stop.signal);
+			await Bun.sleep(100);
+			stop.abort(new Error("The lease ended."));
+			await expect(stopped).rejects.toThrow("GitHub didn't confirm the checkout credential ended");
+			expect(asked).toBe(1);
+		});
+	},
+	20_000,
+);
+
+test("a machine the helper refuses to start is refused by name, with its code", () => {
+	let refused = new VmRefused("boot-timeout", "The guest didn't boot.");
+	expect(refused).toBeInstanceOf(Error);
+	expect(refused.name).toBe("VmRefused");
+	expect(refused.code).toBe("boot-timeout");
+});
+
+/**
+ * A whole guest base build on this host's stand-ins: Atomic's engine as a script, the image helper on a socket,
+ * Chopin and GitHub on loopback, and a guest machine whose launcher runs nothing. `publish` is the engine's exit
+ * code for its publish, and `result` how Chopin answers the report.
+ */
+async function wholeBuild(options: { publish: number; result: "confirm" | "taken" | "refuse" }) {
+	let dir = mkdtempSync(join(tmpdir(), "chopin-guest-base-"));
+	let staging = join(dir, "staging");
+	mkdirSync(staging, { mode: 0o700 });
+	let engine = join(dir, "atomic");
+	writeFileSync(
+		engine,
+		[
+			"#!/bin/sh",
+			`printf '%s\\n' "$*" >> '${join(dir, "engine.log")}'`,
+			'case "$3" in',
+			`  checkpoint) n=$(($(cat '${join(dir, "n")}' 2>/dev/null || echo 0) + 1)); echo $n > '${
+				join(dir, "n")
+			}'`,
+			'    printf \'{"handle":"h-%s","attestation":{"n":%s},"position":%s}\\n\' $n $n $n ;;',
+			`  publish) [ ${options.publish} = 0 ] || exit ${options.publish}`,
+			`    printf '{"base":{"baseId":"base-${
+				"c".repeat(32)
+			}","rawSha256":"${SHA}","compactSha256":"${SHA}"}}\\n' ;;`,
+			"  *) echo '{}' ;;",
+			"esac",
+			"",
+		].join("\n"),
+	);
+	chmodSync(engine, 0o755);
+	let asked: Array<Record<string, unknown>> = [];
+	let helper = join(dir, "helper.sock");
+	let server = createServer(socket => {
+		socket.once("data", data => {
+			let request = JSON.parse(data.toString()) as Record<string, unknown>;
+			asked.push(request);
+			let extra = request.op === "create-disk" ? { imageId: BASE } : {};
+			socket.end(`${JSON.stringify({ ok: true, op: request.op, ...extra })}\n`);
+		});
+	});
+	await new Promise<void>(done => server.listen(helper, done));
+	let reports: unknown[] = [];
+	let chopin = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			let report = await request.json() as Record<string, unknown>;
+			reports.push(report);
+			if (options.result === "refuse") return new Response(null, { status: 409 });
+			if ("failed" in report || options.result === "taken") {
+				return new Response(null, { status: 204 });
+			}
+			return Response.json({
+				base: {
+					id: BASE,
+					contentId: report.contentId,
+					rawSha256: SHA,
+					compactSha256: SHA,
+					kind: "blueprint",
+				},
+			});
+		},
+	});
+	let text = "";
+	let stream = { isTTY: false, write: (value: string) => text += value };
+	let log: string[] = [];
+	let guest = launcher(log, { setup: SETUP_OK });
+	try {
+		await withGitHubApi(() => new Response(null, { status: 204 }), () =>
+			runGuestBase(
+				{
+					url: chopin.url.origin,
+					machine: "machine-credential",
+					output: createOutput(stream, stream, {}),
+					guests: { cpus: 2, memoryMiB: 2048, startVm: async () => session(log, guest.fake) },
+				} as never,
+				{ engine, helper, images: join(dir, "images"), staging } as never,
+				{
+					leaseId: LEASE,
+					baseId: BASE,
+					lease: { signed: "lease" },
+					repository: "octocat/Hello-World",
+					commit: COMMIT,
+					clone: { token: TOKEN, deadline: performance.now() + 60_000 },
+					deadline: performance.now() + 60 * 60_000,
+				} as never,
+				new AbortController().signal,
+				async () => ({
+					url: "https://acct.blob.core.windows.net/c/r/_bases/b",
+					credential: { type: "azure-sas", sas: "sv=1", expiresAt: "2026-12-06T13:00:00.000Z" },
+					deadline: performance.now() + 60_000,
+				}),
+			));
+		let engineCalls = readFileSync(join(dir, "engine.log"), "utf8").trim().split("\n");
+		return { dir, text, asked, reports, engineCalls, log, staging: readdirSync(staging) };
+	} finally {
+		await chopin.stop(true);
+		server.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+test.skipIf(process.platform !== "linux")(
+	"a guest base build runs whole: the helper's disk, the engine's checkpoints, a publish that scans for the token, Chopin's confirmation, and nothing left behind",
+	async () => {
+		let built = await wholeBuild({ publish: 0, result: "confirm" });
+
+		expect(built.text).toBe("");
+		expect(built.asked).toEqual([
+			{ op: "create-disk", lease: { signed: "lease" } },
+			{ op: "detach", imageId: BASE },
+		]);
+		expect(built.engineCalls.map(call => call.split(" ").slice(0, 3).join(" "))).toEqual([
+			"snapshots host checkpoint",
+			"snapshots host release",
+			"snapshots host checkpoint",
+			"snapshots host publish",
+			"snapshots host release",
+		]);
+		let publish = built.engineCalls.find(call => call.includes(" publish "))!;
+		expect(publish).toContain(" --scan-secrets-file ");
+		expect(publish).toContain(
+			" --repo-url https://github.com/octocat/Hello-World.git --head " + COMMIT,
+		);
+		expect(built.engineCalls[0]).toBe(
+			`snapshots host checkpoint --mount-helper-image-dir ${built.dir}/images --image ${built.dir}/images/${BASE}.img --mount-helper ${built.dir}/helper.sock --json`,
+		);
+		expect(built.reports).toHaveLength(1);
+		expect(built.reports[0]).toMatchObject({
+			lease: LEASE,
+			contentId: `base-${"c".repeat(32)}`,
+			setup: { ok: true },
+		});
+		expect(built.staging, "the build's private folder goes").toEqual([]);
+		expect(built.log).toContain("stop");
+	},
+	20_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a guest base build that fails, or whose result Chopin doesn't confirm, says so in the machine's log",
+	async () => {
+		let failed = await wholeBuild({ publish: 1, result: "taken" });
+		expect(failed.reports).toEqual([{ lease: LEASE, failed: true }]);
+		expect(failed.text).toContain(
+			"This machine didn't make a repository base in a guest machine. Check the pool image helper, the guest machine's console, the repository, and the snapshot store.",
+		);
+
+		let unconfirmed = await wholeBuild({ publish: 0, result: "refuse" });
+		expect(unconfirmed.text).toContain(
+			"This machine couldn't confirm its base build result with Chopin. Check the server's pool logs.",
+		);
+		expect(unconfirmed.text).not.toContain("didn't make a repository base");
+		for (let build of [failed, unconfirmed]) expect(build.staging).toEqual([]);
+	},
+	30_000,
+);
+
+test("a guest step stopped while it starts, or whose output can't be followed, ends at once and is forgotten", async () => {
+	let log: string[] = [];
+	let attached: GuestOutput | undefined;
+	let fake: GuestLaunches = {
+		async start(launch) {
+			log.push(`start ${launch}`);
+			await Bun.sleep(30);
+		},
+		async attach(launch, _from, handlers) {
+			log.push(`attach ${launch}`);
+			if (launch.endsWith("lost")) throw new Error("The launcher's connection ended.");
+			attached = handlers;
+		},
+		async signal(launch, signal) {
+			log.push(`signal ${launch} ${signal}`);
+			queueMicrotask(() => attached?.exit({ code: null, signal }));
+		},
+		put: async () => {},
+		async forget(launch) {
+			log.push(`forget ${launch}`);
+		},
+	};
+	let abort = new AbortController();
+	let starting = runInGuest(fake, id("setup"), { argv: ["true"], env: {}, cwd: "/" }, abort.signal);
+	await Bun.sleep(5);
+	abort.abort(new Error("The lease ended."));
+	await expect(starting).rejects.toThrow("The lease ended.");
+	expect(log).toEqual([
+		`start ${id("setup")}`,
+		`attach ${id("setup")}`,
+		`signal ${id("setup")} SIGKILL`,
+		`forget ${id("setup")}`,
+	]);
+
+	log = [];
+	let started = performance.now();
+	await expect(
+		runInGuest(
+			fake,
+			id("lost"),
+			{ argv: ["true"], env: {}, cwd: "/" },
+			new AbortController().signal,
+		),
+	)
+		.rejects.toThrow("The launcher's connection ended.");
+	expect(log).toEqual([`start ${id("lost")}`, `attach ${id("lost")}`, `forget ${id("lost")}`]);
+	expect(performance.now() - started).toBeLessThan(1_000);
+});
+
+test("a clone still running when Chopin's checkout credential runs out is stopped there", async () => {
+	let log: string[] = [];
+	let runtime = guestBaseRuntime(
+		steps(log, {
+			launches: launcher(log, { clone: { code: null, exit: "never" } }).fake,
+			cloneLeft: 200,
+		}).built,
+	);
+	let signal = new AbortController().signal;
+	await runtime.mount(signal);
+	await expect(runtime.clone(signal)).rejects.toThrow();
+	expect(log).toContain(`signal ${id("clone")} SIGKILL`);
+	expect(log).not.toContain("revoke clone token");
 });

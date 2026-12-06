@@ -90,10 +90,12 @@ export async function runInGuest(
 	// Past STDOUT_BYTES, or with any of it lost, stdout isn't whole, so nothing of it is read.
 	let truncated = false;
 	let aborted = () => stopped.reject(signal.reason);
+	let started = false;
 	try {
 		signal.throwIfAborted();
 		signal.addEventListener("abort", aborted, { once: true });
 		await launcher.start(launch, step);
+		started = true;
 		await launcher.attach(launch, { stdout: 0, stderr: 0 }, {
 			output(stream, data) {
 				if (stream !== "stdout" || truncated) return;
@@ -113,7 +115,8 @@ export async function runInGuest(
 			truncated,
 		};
 	} catch (error) {
-		if (signal.aborted) {
+		// A step that never started has nothing to kill, and no end to wait for.
+		if (signal.aborted && started) {
 			await launcher.signal(launch, "SIGKILL").catch(() => {});
 			await atMost(exited.promise, STOP_MS);
 		}
@@ -269,7 +272,7 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
  * Revokes GitHub's token at GitHub, trying three times; a token GitHub doesn't confirm ended fails the
  * build before anything else runs in the guest.
  */
-async function revokeUntilEnded(token: string, signal: AbortSignal) {
+export async function revokeUntilEnded(token: string, signal: AbortSignal) {
 	for (let attempt = 0;; attempt++) {
 		try {
 			return await revokeGitHubToken(
