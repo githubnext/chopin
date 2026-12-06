@@ -16,7 +16,7 @@ import { reportBuild } from "../tasks/builds";
 import { implementationConnector } from "../tasks/connector";
 import { restore as restoreGraph } from "../tasks/graphs";
 import { implementationGraphs } from "../tasks/plan-graphs";
-import { createBuildStarter } from "../tasks/start-build";
+import { createBuildStarter, NO_TASKS } from "../tasks/start-build";
 import { openPlan } from "../testing/plan";
 import { hosted } from "./hosted";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
@@ -31,7 +31,7 @@ import type {
 	Repository,
 	RepositoryPage,
 } from "../github/client";
-import type { DraftBuildStarter } from "../tasks/start-build";
+import type { DraftBuildStarter, DraftedBuild } from "../tasks/start-build";
 
 const NOW = new Date("2026-11-20T12:00:00.000Z");
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
@@ -127,6 +127,8 @@ async function setupBuildFixture(options: {
 	connectAgent?: boolean;
 	/** How long a build may wait for its machine after the server started (`CHOPIN_BUILD_RESUME_MS`). */
 	resumeMs?: number;
+	/** Holds every checkout lookup until it settles. */
+	lookup?: Promise<void>;
 } = {}) {
 	/** What Chat was told: a refused one-click Build, and members' plan marks. */
 	let notices: string[] = [];
@@ -204,12 +206,15 @@ async function setupBuildFixture(options: {
 		connector,
 		takers: async () => options.connectAgent === false ? [] : [pool],
 		// The App reads the repository's head, or the plan's pushed files.
-		sourceFor: async (_connection, _documentId, plan) => ({
-			repositoryId: channel.repositoryId,
-			repository: `${channel.repositoryOwner}/${channel.repositoryName}`,
-			branch: plan?.branch ?? "main",
-			commit: plan?.commit ?? HEAD,
-		}),
+		sourceFor: async (_connection, _documentId, plan) => {
+			await options.lookup;
+			return {
+				repositoryId: channel.repositoryId,
+				repository: `${channel.repositoryOwner}/${channel.repositoryName}`,
+				branch: plan?.branch ?? "main",
+				commit: plan?.commit ?? HEAD,
+			};
+		},
 		pool: {
 			asked: async build => {
 				if (!line.ahead) return undefined;
@@ -737,6 +742,209 @@ describe("MCP build_plan and shared build starter", () => {
 		});
 		expect(ctx.opened.plan.buildRequested).toBeUndefined();
 		expect(released).toBe(2);
+	});
+
+	it("tells a caller that takes it how a drafted one-click Build ended, leaving Chat's words to it", async () => {
+		let fixture = async () => {
+			let draftEnded = Promise.withResolvers<void>();
+			let ctx = await setupBuildFixture({
+				draftBuild: async ({ planRevision }) => {
+					draftEnded = Promise.withResolvers<void>();
+					return { kind: "drafting", planRevision, ended: draftEnded.promise };
+				},
+			});
+			let start = async () => {
+				let outcome = Promise.withResolvers<DraftedBuild>();
+				let result = await ctx.starter.startPlanBuild({
+					channel: ctx.channel,
+					repository: {
+						id: ctx.channel.repositoryId,
+						owner: ctx.channel.repositoryOwner,
+						name: ctx.channel.repositoryName,
+						defaultBranch: "main",
+					},
+					user: { id: "U_alice", login: "alice" },
+					settled: outcome.resolve,
+				});
+				expect(result).toMatchObject({ status: "drafting" });
+				return { outcome: outcome.promise, end: () => draftEnded.resolve() };
+			};
+			return { ctx, start };
+		};
+
+		// The draft saved no tasks: nothing is queued, and the caller hears why.
+		let { ctx, start } = await fixture();
+		let empty = await start();
+		empty.end();
+		expect(await empty.outcome).toEqual({ kind: "ended", reason: NO_TASKS });
+		expect(ctx.opened.plan.buildRequested).toBeUndefined();
+
+		// The draft saved tasks: the caller hears of the one build it queued.
+		let saved = await start();
+		await ctx.draftGraph(ctx.opened.plan.revision);
+		saved.end();
+		let outcome = await saved.outcome;
+		expect(outcome.kind).toBe("queued");
+		expect(ctx.opened.plan.builds.map(build => build.id)).toEqual([
+			(outcome as Extract<DraftedBuild, { kind: "queued" }>).build.id,
+		]);
+		expect(ctx.notices).toEqual([]);
+
+		// The plan became a draft meanwhile: the caller says so, and Chat isn't told twice.
+		let other = await fixture();
+		let held = await other.start();
+		await other.ctx.draftGraph(other.ctx.opened.plan.revision);
+		await other.ctx.tool("set_plan_state", {
+			id: other.ctx.channel.id,
+			state: "draft",
+			reason: "Hold on",
+		});
+		held.end();
+		expect(await held.outcome).toEqual({ kind: "ended", reason: "The plan is a draft: Hold on" });
+		expect(other.ctx.notices).toEqual(["member draft"]);
+		expect(other.ctx.opened.plan.builds).toHaveLength(0);
+	});
+
+	it("asks a caller that takes it whether the person may still start the build, just before it queues", async () => {
+		/** A document whose tasks are drafted for a one-click Build that `mayQueue` answers `allowed`. */
+		let drafted = async (allowed: boolean | undefined) => {
+			let draftEnded = Promise.withResolvers<void>();
+			let ctx = await setupBuildFixture({
+				draftBuild: async ({ planRevision }) => ({
+					kind: "drafting",
+					planRevision,
+					ended: draftEnded.promise,
+				}),
+			});
+			let outcome = Promise.withResolvers<DraftedBuild>();
+			let asked = 0;
+			await ctx.starter.startPlanBuild({
+				channel: ctx.channel,
+				repository: {
+					id: ctx.channel.repositoryId,
+					owner: ctx.channel.repositoryOwner,
+					name: ctx.channel.repositoryName,
+					defaultBranch: "main",
+				},
+				user: { id: "U_alice", login: "alice" },
+				settled: outcome.resolve,
+				mayQueue: async () => {
+					asked++;
+					return allowed;
+				},
+			});
+			await ctx.draftGraph(ctx.opened.plan.revision);
+			expect(asked).toBe(0);
+			draftEnded.resolve();
+			let settled = await outcome.promise;
+			expect(asked).toBe(1);
+			return { settled, plan: ctx.opened.plan };
+		};
+		for (let [allowed, kind] of [[false, "not-allowed"], [undefined, "unchecked"]] as const) {
+			let { settled, plan } = await drafted(allowed);
+			expect(settled).toEqual({ kind });
+			expect(plan.builds).toHaveLength(0);
+			expect(plan.buildRequested).toBeUndefined();
+		}
+		let { settled, plan } = await drafted(true);
+		expect(settled.kind).toBe("queued");
+		expect(plan.builds).toHaveLength(1);
+	});
+
+	it("asks a caller's mayQueue before a build whose tasks are ready, too", async () => {
+		let ctx = await setupBuildFixture();
+		await ctx.draftGraph(ctx.opened.plan.revision);
+		let start = async (allowed: boolean | undefined) => {
+			let asked = 0;
+			let result = await ctx.starter.startPlanBuild({
+				channel: ctx.channel,
+				repository: {
+					id: ctx.channel.repositoryId,
+					owner: ctx.channel.repositoryOwner,
+					name: ctx.channel.repositoryName,
+					defaultBranch: "main",
+				},
+				user: { id: "U_alice", login: "alice" },
+				mayQueue: async () => {
+					asked++;
+					return allowed;
+				},
+			});
+			expect(asked).toBe(1);
+			return result;
+		};
+		expect(await start(false)).toMatchObject({ status: "refused", code: "build-not-allowed" });
+		expect(await start(undefined)).toMatchObject({
+			status: "refused",
+			code: "build-access-unchecked",
+		});
+		expect(ctx.opened.plan.builds).toHaveLength(0);
+		expect((await start(true)).status).toMatch(/^(started|queued)$/);
+		expect(ctx.opened.plan.builds).toHaveLength(1);
+	});
+
+	it("reads a caller's mayQueue after the checkout lookup, so access lost during it is seen", async () => {
+		let lookup = Promise.withResolvers<void>();
+		let ctx = await setupBuildFixture({ lookup: lookup.promise });
+		await ctx.draftGraph(ctx.opened.plan.revision);
+		let allowed = true;
+		let started = ctx.starter.startPlanBuild({
+			channel: ctx.channel,
+			repository: {
+				id: ctx.channel.repositoryId,
+				owner: ctx.channel.repositoryOwner,
+				name: ctx.channel.repositoryName,
+				defaultBranch: "main",
+			},
+			user: { id: "U_alice", login: "alice" },
+			mayQueue: async () => allowed,
+		});
+		await Bun.sleep(5);
+		// Access ends while the checkout is looked up.
+		allowed = false;
+		lookup.resolve();
+		expect(await started).toMatchObject({ status: "refused", code: "build-not-allowed" });
+		expect(ctx.opened.plan.builds).toHaveLength(0);
+	});
+
+	it("reads a caller's mayQueue inside the plan's lock, so access lost while the record waits is seen", async () => {
+		let lookup = Promise.withResolvers<void>();
+		let ctx = await setupBuildFixture({ lookup: lookup.promise });
+		await ctx.draftGraph(ctx.opened.plan.revision);
+		let allowed = true;
+		let asked = 0;
+		let started = ctx.starter.startPlanBuild({
+			channel: ctx.channel,
+			repository: {
+				id: ctx.channel.repositoryId,
+				owner: ctx.channel.repositoryOwner,
+				name: ctx.channel.repositoryName,
+				defaultBranch: "main",
+			},
+			user: { id: "U_alice", login: "alice" },
+			mayQueue: async () => {
+				asked++;
+				return allowed;
+			},
+		});
+		await Bun.sleep(5);
+		// Something else of the plan holds its lock as the build comes to be recorded.
+		let entered = Promise.withResolvers<void>();
+		let release = Promise.withResolvers<void>();
+		let holding = Plan.exclusive(ctx.opened.plan, async () => {
+			entered.resolve();
+			await release.promise;
+		});
+		await entered.promise;
+		lookup.resolve();
+		await Bun.sleep(5);
+		// Access ends while the record waits for the lock.
+		allowed = false;
+		release.resolve();
+		await holding;
+		expect(await started).toMatchObject({ status: "refused", code: "build-not-allowed" });
+		expect(asked).toBe(1);
+		expect(ctx.opened.plan.builds).toHaveLength(0);
 	});
 
 	it("never queues two active builds if a manual build races post-draft auto-queue", async () => {

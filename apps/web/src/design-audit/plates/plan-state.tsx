@@ -54,6 +54,7 @@ function build(view: PlanStateView): BuildPlan {
 		tabReady: false,
 		busy: false,
 		press: noop,
+		cancel: async () => {},
 		rebuild: noop,
 		rebuilding: false,
 		reload: noop,

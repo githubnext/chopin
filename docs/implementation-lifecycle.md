@@ -13,15 +13,35 @@ Four roles participate in a build lifecycle:
 
 ## Drafting tasks and starting a build
 
-Clicking **Build plan** in a top-level document's header drafts tasks whenever no tasks exist for the active revision (or the last build returned for changes), then queues the build automatically. If the Planner is asleep, clicking **Build plan** requests a runner. While a runner is on its way, Chopin waits up to 30 seconds for the Planner to attach and drafts the tasks if it does. If it doesn't attach in that time, or no runner is on its way, nothing is drafted: **Build plan** reads **Build stopped**, says where the session stands, and offers **Retry** for once the session runs. Opening the **Build** tab alone never requests a runner, drafts tasks, or starts a build. Child documents don't support builds.
+Clicking **Build plan** in a top-level document's header drafts tasks whenever no tasks exist for the active revision (or the last build returned for changes), then queues the build automatically. If the document's session is asleep, one click is still enough: Chopin keeps the click until the session runs (see [Build plan while the session sleeps](#build-plan-while-the-session-sleeps)). Opening the **Build** tab alone never requests a runner, drafts tasks, or starts a build. Child documents don't support builds.
 
 Task drafting and build queueing behave as follows:
 
 - **What blocks Build plan:** An empty document, unresolved accepted comments, unfinished required investigations, or a plan marked **Draft** (see [Draft or ready to build](#draft-or-ready-to-build)). Clicking a blocked button jumps to the blocker.
 - **What doesn't block Build plan:** Open or reopened Decisions never block a build (see [Open decisions never block a build](#open-decisions-never-block-a-build)).
-- **Status badge:** The badge shows the current stage, such as **Preparing tasks**, **Building 3 of 8**, **Built**, or **Building changes…**. **Build stopped** and **Build failed** offer **Retry**. When a blocker prevents a rebuild, the badge shows **Comments pending** or **Waiting to build**.
+- **Status badge:** The badge shows the current stage, such as **Queued**, **Preparing tasks**, **Building 3 of 8**, **Built**, or **Building changes…**. **Build stopped** and **Build failed** offer **Retry**. When a blocker prevents a rebuild, the badge shows **Comments pending** or **Waiting to build**.
 - **Incremental rebuilds:** After a build completes, the badge counts unbuilt edits, such as **1 change ready** or **3 changes ready**. Click **Build** to queue a rebuild on the existing pull requests (PRs) without drafting tasks again.
 - **Deduplication:** Concurrent **Build plan** clicks start one drafting turn or return the active build rather than duplicating it.
+
+### Build plan while the session sleeps
+
+When you click **Build plan** and the document's session (its Planner) isn't running, you don't need to click again. Chopin asks the pool for one runner, keeps your click in storage, and builds once the session runs:
+
+1. The badge reads **Queued**. The **Build** tab says where the session stands, such as **Waiting for a machine, 2nd in line**.
+2. After the session starts, Chopin drafts the tasks and queues the build as your request, on your AI accounts. Your page doesn't need to stay open.
+3. The badge moves on to **Preparing tasks**, then **Building**.
+
+A kept click follows these rules:
+
+- **One build per click:** Clicking **Build plan** again while a click is kept, from another tab or by another writer, joins the kept click instead of starting a second build. If anyone starts a build after your click, that build is the one your click asked for, and Chopin doesn't start a second one.
+- **The revision you clicked:** A kept click builds the document as it was when you clicked. If the document changes before its tasks are drafted, the click ends and says so. A click on the changed document replaces the kept one.
+- **Restarts and deploys:** The click survives a server restart or a zero-downtime deploy. The server that takes over asks for the runner again and carries on.
+- **Time limit:** A kept click whose tasks haven't started drafting an hour after the click ends.
+- **Cancel:** Click **Cancel** beside the **Queued** badge, or **Cancel build** in the **Build** tab. Any writer can cancel a kept click. Cancelling also gives up the runner request, unless a Chat message or a saved answer still waits for the Planner. If the build has already started, **Cancel build** says so; stop the build instead.
+- **A reason for every end without a build:** Chat and the badge say why, for example **Build didn’t start: it waited an hour without starting. Build again once this session is running.** A cancel names who cancelled. Other reasons include a document that changed after the click, losing write access to the repository, an archived document, a blocker such as accepted comments, and a draft that saved no tasks.
+- **Refused at once:** Chopin refuses the click only when nothing would ever start the session: the pool has no runner for it, or, on a server without a pool, no agent client is connected. The badge then reads **Build stopped** and says who can add one.
+
+To confirm that a kept click is waiting, open the **Build** tab: its card reads **Queued** with where the session stands. An MCP `build_plan` call doesn't wait this way: it returns `planner-not-attached` while the Planner sleeps.
 
 ### Running builds on the pool
 

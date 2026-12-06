@@ -13,12 +13,16 @@ const REPOSITORY = { id: "R_score", owner: "octo-org", name: "score" };
 
 type Login = { user: { id: string } };
 
-/** GitHub as the App sees it: `pushers` may push, every login named in `accounts` is that node id. */
+/**
+ * GitHub as the App sees it: `pushers` may push, every login named in `accounts` is that node id,
+ * and the repository at its owner and name is `repositoryId`.
+ */
 function app(options: {
 	installed?: boolean;
 	accounts?: Record<string, string>;
 	pushers?: string[];
 	failing?: boolean;
+	repositoryId?: string;
 }) {
 	let revoked: string[] = [];
 	return {
@@ -31,12 +35,26 @@ function app(options: {
 					: { id: "1", suspended: false, permissions: {} };
 			},
 			token: async () => ({ token: "ghs_minted", expiresAt: Date.now() + 60_000, permissions: {} }),
-			account: async (_token: string, login: string) => {
-				let nodeId = options.accounts?.[login];
-				return nodeId ? { login, id: 1, nodeId } : undefined;
+			repositoryFor: async (
+				_token: string,
+				owner: string,
+				name: string,
+				person: { login: string; nodeId: string },
+			) => {
+				// Only the person's own account's role is read: another account's login reads as none.
+				let theirs = options.accounts?.[person.login] === person.nodeId;
+				let push = theirs && !!options.pushers?.includes(person.login);
+				return {
+					id: options.repositoryId ?? REPOSITORY.id,
+					owner,
+					name,
+					fullName: `${owner}/${name}`,
+					private: true,
+					url: `https://github.com/${owner}/${name}`,
+					defaultBranch: "main",
+					permissions: { pull: push, push, admin: false },
+				};
 			},
-			canPush: async (_token: string, _owner: string, _name: string, login: string) =>
-				!!options.pushers?.includes(login),
 			revoke: async (token: string) => void revoked.push(token),
 		} satisfies NonNullable<SenderAccessDeps<Login>["app"]>,
 	};
@@ -69,6 +87,13 @@ test("with no login of the sender's in this process, the App says whether they m
 
 test("a login that now names another account is not the sender's", async () => {
 	let gitHub = app({ accounts: { bo: "U_someone_else" }, pushers: ["bo"] });
+	expect(await senderWrites(deps(undefined, gitHub), REPOSITORY, "U_bo", undefined, "bo")).toBe(
+		false,
+	);
+});
+
+test("a repository made at the same owner and name since is not the one it was sent for", async () => {
+	let gitHub = app({ accounts: { bo: "U_bo" }, pushers: ["bo"], repositoryId: "R_another" });
 	expect(await senderWrites(deps(undefined, gitHub), REPOSITORY, "U_bo", undefined, "bo")).toBe(
 		false,
 	);

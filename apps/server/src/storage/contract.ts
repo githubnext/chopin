@@ -28,6 +28,7 @@ import { aiCredentialContract } from "./ai-credential-contract";
 import { aiUsageContract } from "./ai-usage-contract";
 import { deferredTurnContract } from "./deferred-turn-contract";
 import { waitingChatContract } from "./waiting-chat-contract";
+import { buildHoldContract } from "./build-hold-contract";
 import { mcpInvocationContract } from "./mcp-invocation-contract";
 import { mcpSessionContract } from "./mcp-session-contract";
 import { leasePeekContract } from "./lease-peek-contract";
@@ -93,6 +94,7 @@ export function storageContract(name: string, factory: Factory): void {
 	aiUsageContract(name, factory);
 	deferredTurnContract(name, factory);
 	waitingChatContract(name, factory);
+	buildHoldContract(name, factory);
 	mcpSessionContract(name, factory);
 	mcpInvocationContract(name, factory);
 	oauthContract(name, factory);

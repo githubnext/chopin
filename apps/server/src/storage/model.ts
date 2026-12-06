@@ -83,6 +83,40 @@ export type ChatQueueRow = {
 	createdAt: Date;
 };
 
+/**
+ * A Build plan press kept until the document's Planner runs, as `BuildHoldStore` keeps it: one per
+ * document. Live until it ends (`endedAt`): built once its build is queued, or without a build
+ * (`ended` says why). The ended one stays until the next press replaces it.
+ */
+export type BuildHold = {
+	channelId: string;
+	/** The press's own request id: pressing again with it answers this hold. */
+	id: string;
+	/**
+	 * Its place among the document's holds, from 1, one more than the hold it replaced: what tells
+	 * an earlier hold from a later one, as no clock does.
+	 */
+	seq: number;
+	/** Who pressed it, whose request its draft and build are. */
+	userId: string;
+	handle: string;
+	repository: { id: string; owner: string; name: string; defaultBranch: string };
+	/** The document's revision when it was pressed: the one revision it may build. */
+	planRevision: number;
+	/**
+	 * The document's last build when it was pressed, by id: any build after it in the document's
+	 * history, by anyone, is its build. None when the document had none.
+	 */
+	afterBuild?: string;
+	createdAt: Date;
+	/** When it gives up waiting for the Planner. */
+	expiresAt: Date;
+	/** When it ended. */
+	endedAt?: Date;
+	/** Why it ended without a build, in the words people read; none when its build was queued. */
+	ended?: string;
+};
+
 export type PutChatAttachment =
 	& Omit<StoredChatAttachment, "size" | "createdAt" | "entryId" | "position">
 	& {

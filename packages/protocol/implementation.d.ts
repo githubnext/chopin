@@ -211,8 +211,34 @@ export type ImplementationSnapshot = {
 	 * It survives a reload, and any blocker that remains, until the build starts or is cancelled.
 	 */
 	buildRequested?: { by: string; revision: number };
+	/**
+	 * A Build plan press kept until the document's session runs: the server drafts the tasks and
+	 * starts the build then, with or without the page open. The last one stays here after it ended,
+	 * built or saying why it didn't, until the next press replaces it.
+	 */
+	buildHeld?: HeldBuild;
 	lifecycle: Pick<Plan.Lifecycle, "execution" | "activity" | "history">;
 	live?: LiveSnapshot;
+};
+
+/**
+ * A Build plan press kept until the document's session runs (`ImplementationSnapshot.buildHeld`).
+ * One per document: a press while it waits joins it. It gives up an hour after it was pressed if
+ * its draft hasn't started by then.
+ */
+export type HeldBuild = {
+	/** The `requestId` of the press that started it. */
+	id: string;
+	/** Its place among the document's kept presses, from 1: a later one has a greater `seq`. */
+	seq: number;
+	/** Who pressed it (a user id), whose request its draft and build are. */
+	by: string;
+	/** When it gives up if its draft hasn't started, as an ISO time. */
+	until: string;
+	/** `waiting` for the session, `drafting` its tasks, `built` (its build queued), or `ended` without one. */
+	state: "waiting" | "drafting" | "built" | "ended";
+	/** Why it ended without a build, as people read it in Chat. */
+	ended?: string;
 };
 
 /**
@@ -226,7 +252,7 @@ export type ImplementationSnapshot = {
  */
 export declare namespace Implementation {
 	export type Incoming = Request<Draft>;
-	export type Outgoing = Drafted | Drafting | Readiness;
+	export type Outgoing = Drafted | Held | Drafting | Readiness;
 
 	/** Draft or revise the tasks for the document as it now stands. */
 	export type Draft = KIND<"implementation:draft"> & {
@@ -245,6 +271,12 @@ export declare namespace Implementation {
 		state: "running" | "ended";
 		existing: boolean;
 	};
+
+	/**
+	 * The answer to a Build plan press (`build: true`) while the document's session isn't running:
+	 * the press is kept, or joined the one kept, until it runs.
+	 */
+	export type Held = KIND<"implementation:draft"> & { held: HeldBuild };
 
 	/** Broadcast as a request's turn starts and ends; `ended` says nothing of whether tasks arrived. */
 	export type Drafting = KIND<"implementation:drafting"> & {

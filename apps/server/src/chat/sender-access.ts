@@ -4,7 +4,9 @@
  *
  * With a login of theirs in this process, their own token is asked, as `chat:send` asks it. With
  * none, which is usual right after a restart (before their tab is back) and for an MCP caller,
- * GitHub is asked with the Chopin App's own installation token whether the same account may push.
+ * GitHub is asked with the Chopin App's own installation token whether the same account may push to
+ * the same repository: a repository made at the same owner and name since is not the one it was
+ * sent for.
  * `undefined` means neither could answer: the message keeps waiting and is asked about again later;
  * it is never let go for want of an answer.
  */
@@ -23,7 +25,7 @@ export type SenderAccessDeps<Login extends { user: { id: string } }> = {
 		name: string,
 	) => Promise<{ id: string; permissions: { push?: boolean; admin?: boolean } } | undefined>;
 	/** The Chopin GitHub App, where the deployment has one. */
-	app?: Pick<GitHubApp, "installation" | "token" | "account" | "canPush" | "revoke">;
+	app?: Pick<GitHubApp, "installation" | "token" | "repositoryFor" | "revoke">;
 	log?: (message: string, err: unknown) => void;
 };
 
@@ -52,10 +54,14 @@ export async function senderWrites<Login extends { user: { id: string } }>(
 		if (!installation || installation.suspended) return undefined;
 		let minted = await app.token(installation.id, repository.name, { metadata: "read" });
 		try {
-			let account = await app.account(minted.token, handle);
-			// A login can change hands: the account must still be the one that sent it.
-			if (!account || account.nodeId !== userId) return false;
-			return await app.canPush(minted.token, repository.owner, repository.name, handle);
+			// A login can change hands, and an owner and name too: the role read is the sender's own
+			// account's (`nodeId`), in the repository it was sent for (`id`).
+			let found = await app.repositoryFor(minted.token, repository.owner, repository.name, {
+				login: handle,
+				nodeId: userId,
+			});
+			if (!found || found.id !== repository.id) return false;
+			return found.permissions.push || found.permissions.admin;
 		} finally {
 			void app.revoke(minted.token).catch(() => {});
 		}

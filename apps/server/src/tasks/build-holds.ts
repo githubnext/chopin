@@ -1,0 +1,435 @@
+/**
+ * Build plan presses kept until their document's Planner runs.
+ *
+ * A press on a document whose Planner sleeps asks for a runner and is kept in storage (a hold),
+ * one per document, which another press joins. Once the Planner attaches, the server drafts the
+ * tasks and queues the build as the presser's request, through the same `startPlanBuild` that MCP
+ * `build_plan` uses, whether or not anyone still has the document open, and after a restart or a
+ * hand-over too. A hold ends exactly once: built once its build is queued, or without one, with
+ * why: cancelled, refused, or not started within `BUILD_HOLD_MS`. Chat says why a hold ended
+ * without a build.
+ *
+ * Every step for one document runs in turn in this process, the only one serving (the writer
+ * lease). Before a hold ends without a build, the plan's one-click request is forgotten under the
+ * plan's lock, where `queueBuild` checks it, so a draft already under way never queues a build for
+ * it afterwards; and a hold whose build is already queued counts as built instead.
+ */
+
+import type { HostedRepository } from "../agent/repository";
+import type { BuildHold, ChannelRecord, Lease } from "../storage/model";
+import type { BuildHoldStore } from "../storage/port";
+import type { DraftedBuild, StartPlanBuildInput, StartPlanBuildResult } from "./start-build";
+import type { HeldBuild } from "@chopin/protocol/implementation";
+import type { Refusal } from "@chopin/protocol/reasons";
+
+/** How long a held press waits for its document's Planner to run before it gives up. */
+export const BUILD_HOLD_MS = 60 * 60_000;
+/** How soon a hold whose presser's access couldn't be read is looked at again. */
+export const BUILD_HOLD_RETRY_MS = 60_000;
+
+/** Why a hold ended without a build, each a clause that follows "Build didn’t start: ". */
+export const HOLD_TIMED_OUT =
+	"it waited an hour without starting. Build again once this session is running";
+export const HOLD_ARCHIVED = "the document was archived";
+
+/** Why a Build plan press was refused when the document changed between its read and the press. */
+export const DOCUMENT_CHANGED_AS_PRESSED = "The document changed as you pressed Build plan. "
+	+ "Build again to build it as it is now.";
+
+export type BuildHoldDeps = {
+	store: BuildHoldStore;
+	lease: () => Lease;
+	now: () => Date;
+	/** Whether the document's Planner is attached and may take a turn now. */
+	attached: (channelId: string) => Promise<boolean>;
+	/** Asks for a runner for the document's Planner, as the press does (cause `build`). */
+	ask: (channelId: string, userId: string) => Promise<void>;
+	/** Whether the presser may still edit the document; undefined while that can't be read. */
+	writes: (hold: BuildHold) => Promise<boolean | undefined>;
+	channel: (channelId: string) => Promise<ChannelRecord | undefined>;
+	/** `startPlanBuild`, run as a person's request for the Planner. */
+	start: (input: StartPlanBuildInput) => Promise<StartPlanBuildResult>;
+	/**
+	 * Whether the document's build history holds a build after the hold's `afterBuild`, by anyone:
+	 * its order there, never a clock, says so.
+	 */
+	built: (hold: BuildHold) => Promise<boolean>;
+	/**
+	 * Under the plan's lock: `built` as `built` says; otherwise forgets the presser's one-click
+	 * request, so nothing queues one for it.
+	 */
+	forget: (hold: BuildHold) => Promise<"built" | "forgotten">;
+	/** Settles once the document's running Planner turn ends; undefined while none runs. */
+	busy: (channelId: string) => Promise<unknown> | undefined;
+	/**
+	 * Gives up the runner request a press made for the document's Planner, unless other work, such
+	 * as a message waiting in line, still asks for it.
+	 */
+	withdraw: (channelId: string) => Promise<void>;
+	/** Says in the document's Chat why its Build didn't start. */
+	notice: (channelId: string, text: string) => Promise<void>;
+	/** The document's hold changed: its people read its build again. */
+	changed: (channelId: string) => void;
+	/** Runs `action` after `ms`; the function it returns stops it. */
+	after?: (ms: number, action: () => void) => () => void;
+};
+
+export type BuildPress = {
+	channelId: string;
+	/** The press's request id. */
+	id: string;
+	userId: string;
+	handle: string;
+	repository: HostedRepository;
+	planRevision: number;
+};
+
+/** How a Build plan press on a document whose Planner isn't attached was admitted (`admit`). */
+export type Admission =
+	| { kind: "held"; held: HeldBuild }
+	/** The page read the document before an edit: nothing was asked or kept. */
+	| { kind: "stale" }
+	/** Nothing would ever start its session: the session's own reason, and nothing kept. */
+	| { kind: "refused"; refusal: Refusal };
+
+export type BuildHolds = ReturnType<typeof buildHolds>;
+
+export function buildHolds(deps: BuildHoldDeps) {
+	let after = deps.after ?? ((ms: number, action: () => void) => {
+		let timer = setTimeout(action, ms);
+		timer.unref?.();
+		return () => clearTimeout(timer);
+	});
+	/** Each document's steps, run in turn. */
+	let chains = new Map<string, Promise<void>>();
+	/** The hold whose draft this process runs now, by document: its outcome ends the hold. */
+	let drafting = new Map<string, string>();
+	/** Each live hold's expiry, or its next look after an unread access, by document. */
+	let timers = new Map<string, () => void>();
+
+	/**
+	 * Runs `action` after every step for the document before it, answering its own outcome; a step
+	 * that fails doesn't stop the ones after it.
+	 */
+	function serial<T>(channelId: string, action: () => Promise<T>): Promise<T> {
+		let previous = chains.get(channelId) ?? Promise.resolve();
+		let result = previous.then(action);
+		let next = result.then(() => {}, () => {});
+		chains.set(channelId, next);
+		void next.then(() => {
+			if (chains.get(channelId) === next) chains.delete(channelId);
+		});
+		return result;
+	}
+
+	/** Looks at the document's hold again after `ms`. */
+	function arm(channelId: string, ms: number): void {
+		timers.get(channelId)?.();
+		timers.set(
+			channelId,
+			after(Math.max(0, ms), () => {
+				timers.delete(channelId);
+				void run(channelId);
+			}),
+		);
+	}
+
+	function disarm(channelId: string): void {
+		timers.get(channelId)?.();
+		timers.delete(channelId);
+	}
+
+	/**
+	 * Ends the live hold: built (no reason), or with `reason`, which Chat then says. Its runner
+	 * request goes too unless `keepRunner`. A hold whose build is already on record ends as
+	 * built whatever the reason. Answers how it ended, or `gone` when it had ended already; a
+	 * failure to save the end is thrown, the hold staying live.
+	 */
+	async function end(
+		hold: BuildHold,
+		reason?: string,
+		keepRunner = false,
+	): Promise<"built" | "ended" | "gone"> {
+		let { channelId } = hold;
+		if (reason !== undefined && await deps.forget(hold) === "built") reason = undefined;
+		if (!await deps.store.end(deps.lease(), channelId, hold.id, deps.now(), reason)) return "gone";
+		disarm(channelId);
+		deps.changed(channelId);
+		if (!keepRunner) {
+			await deps.withdraw(channelId).catch(err =>
+				console.error("chopin: could not give up a held Build's runner request -", err)
+			);
+		}
+		if (reason === undefined) return "built";
+		await deps.notice(channelId, `Build didn’t start: ${reason}.`).catch(err =>
+			console.error("chopin: could not say why a held Build didn't start -", err)
+		);
+		return "ended";
+	}
+
+	/** The draft a hold started ended: its hold ends as its build did. */
+	function settle(hold: BuildHold, outcome: DraftedBuild): Promise<void> {
+		return serial(hold.channelId, async () => {
+			if (drafting.get(hold.channelId) === hold.id) drafting.delete(hold.channelId);
+			let kept = await deps.store.get(hold.channelId);
+			if (!kept || kept.endedAt) return;
+			// Another press replaced it meanwhile: that one may draft now.
+			if (kept.id !== hold.id) return void run(hold.channelId);
+			if (outcome.kind === "queued") return void await end(kept);
+			if (outcome.kind === "not-allowed") return void await end(kept, lostAccess(kept));
+			if (outcome.kind === "unchecked") {
+				// Its tasks are drafted: once its presser's access can be read, its build starts.
+				arm(kept.channelId, BUILD_HOLD_RETRY_MS);
+				deps.changed(kept.channelId);
+				return;
+			}
+			await end(kept, outcome.reason);
+		}).catch(err => {
+			console.error(`chopin: a held Build of ${hold.channelId} could not end -`, err);
+			arm(hold.channelId, BUILD_HOLD_RETRY_MS);
+		});
+	}
+
+	/**
+	 * One look at the document's hold: end it, leave it waiting, or start its draft. While its
+	 * Planner isn't attached it asks for its runner, as its press did, once its presser's access is
+	 * read, so a Planner that left or a restart doesn't leave it waiting for nothing.
+	 */
+	async function step(channelId: string): Promise<void> {
+		let hold = await deps.store.get(channelId);
+		if (!hold || hold.endedAt || drafting.has(channelId)) return;
+		// A build of the document since the press, by anyone, is the build it asked for.
+		if (await deps.built(hold)) return void await end(hold);
+		let channel = await deps.channel(channelId);
+		if (!channel) return;
+		if (channel.archivedAt) return void await end(hold, HOLD_ARCHIVED);
+		let left = () => hold.expiresAt.getTime() - deps.now().getTime();
+		if (left() <= 0) return void await end(hold, HOLD_TIMED_OUT);
+		let writes = await deps.writes(hold);
+		// The read can take a while: the hour is looked at again just before acting on it.
+		if (left() <= 0) return void await end(hold, HOLD_TIMED_OUT);
+		if (writes === false) return void await end(hold, lostAccess(hold));
+		if (writes === undefined) {
+			arm(channelId, Math.min(BUILD_HOLD_RETRY_MS, left()));
+			return;
+		}
+		if (!await deps.attached(channelId)) {
+			// The hour stays armed whatever the ask does; a failed ask is tried again within it.
+			arm(channelId, left());
+			await deps.ask(channelId, hold.userId);
+			return;
+		}
+		if (left() <= 0) return void await end(hold, HOLD_TIMED_OUT);
+		drafting.set(channelId, hold.id);
+		deps.changed(channelId);
+		let result: StartPlanBuildResult;
+		try {
+			result = await deps.start({
+				channel,
+				repository: hold.repository,
+				user: { id: hold.userId, login: hold.handle },
+				// What was pressed is that revision of the document: a later one isn't built for it.
+				planRevision: hold.planRevision,
+				// As Build plan does, a build of these tasks that stopped is built again.
+				retry: true,
+				settled: outcome => void settle(hold, outcome),
+				mayQueue: () => deps.writes(hold),
+			});
+		} catch (err) {
+			drafting.delete(channelId);
+			console.error("chopin: a held Build could not start -", err);
+			return void await end(hold, "the build couldn’t start. Build again to try once more");
+		}
+		if (result.status === "drafting") return;
+		drafting.delete(channelId);
+		deps.changed(channelId);
+		if (result.status !== "refused") return void await end(hold);
+		switch (result.code) {
+			case "planner-not-attached":
+				// It left again: the hold waits for it to come back.
+				arm(channelId, left());
+				return;
+			case "build-not-allowed":
+				await end(hold, lostAccess(hold));
+				return;
+			case "build-access-unchecked":
+				// Its tasks are ready: once its presser's access can be read, its build starts.
+				arm(channelId, Math.min(BUILD_HOLD_RETRY_MS, left()));
+				return;
+			case "graph-required":
+			case "graph-stale": {
+				// Its Planner is busy with another turn: the hold drafts once that ends.
+				let busy = deps.busy(channelId) ?? new Promise(done => after(1_000, () => done(undefined)));
+				void busy.catch(() => {}).then(() => run(channelId));
+				return;
+			}
+			default:
+				await end(hold, refusalReason(result));
+		}
+	}
+
+	/**
+	 * Looks at the document's hold, after every step for it before has run. A look that fails, as
+	 * storage or a runner request can, is tried again in a while; that look ends a hold past its hour.
+	 */
+	function run(channelId: string): Promise<void> {
+		return serial(channelId, () => step(channelId)).catch(err => {
+			console.error(`chopin: a held Build of ${channelId} could not move on -`, err);
+			arm(channelId, BUILD_HOLD_RETRY_MS);
+		});
+	}
+
+	/**
+	 * Keeps a press on a document whose Planner isn't attached, or joins the live hold of the same
+	 * or a newer revision (it adds no consent of its own to that one), and answers the hold kept.
+	 * A live hold of an older revision ends for it, as the document it was pressed for is no
+	 * longer the one people see. `planRevision` is the revision the presser saw, kept as it is.
+	 * The press has already asked for a runner. An attach that came before the hold was kept found
+	 * nothing to run, so the hold is looked at once it is kept.
+	 */
+	async function pressHold(input: BuildPress): Promise<BuildHold> {
+		let hold = await serial(input.channelId, async () => {
+			let kept = await deps.store.get(input.channelId);
+			if (kept && !kept.endedAt && kept.planRevision < input.planRevision) {
+				await end(
+					kept,
+					`the document changed after it was pressed. @${input.handle} pressed Build plan `
+						+ "again for it as it is now",
+					true,
+				);
+			}
+			let now = deps.now();
+			return deps.store.hold(deps.lease(), {
+				...input,
+				createdAt: now,
+				expiresAt: new Date(now.getTime() + BUILD_HOLD_MS),
+			});
+		});
+		deps.changed(input.channelId);
+		void run(input.channelId);
+		return hold;
+	}
+
+	/** The document's hold as its people read it, or nothing. */
+	async function view(channelId: string): Promise<HeldBuild | undefined> {
+		let hold = await deps.store.get(channelId);
+		if (!hold) return undefined;
+		return {
+			id: hold.id,
+			seq: hold.seq,
+			by: hold.userId,
+			until: hold.expiresAt.toISOString(),
+			...(hold.ended
+				? { state: "ended" as const, ended: `Build didn’t start: ${hold.ended}.` }
+				: hold.endedAt
+				? { state: "built" as const }
+				: {
+					state: drafting.get(channelId) === hold.id ? "drafting" as const : "waiting" as const,
+				}),
+		};
+	}
+
+	return {
+		press: pressHold,
+
+		/**
+		 * Admits a press on a document whose Planner isn't attached: what is kept is consent to build
+		 * the revision the presser saw (`press.planRevision`), checked against the document's
+		 * (`current`) before anything waits, and kept as it is, however the document moves on while
+		 * the press asks for its runner (`ask`) and reads its session's reason (`refusal`); the build's
+		 * own revision check ends the hold once the document has. A press nothing would ever start (no
+		 * machine for the session, or no agent client on a server without machines) is refused with
+		 * the session's reason.
+		 */
+		async admit(input: {
+			press: BuildPress;
+			current: () => number;
+			ask: () => Promise<void>;
+			refusal: () => Promise<Refusal | undefined>;
+		}): Promise<Admission> {
+			let { press } = input;
+			if (press.planRevision !== input.current()) return { kind: "stale" };
+			await input.ask();
+			let refused = await input.refusal();
+			if (refused?.reason === "no-machine" || refused?.reason === "no-client") {
+				return { kind: "refused", refusal: refused };
+			}
+			let hold = await pressHold(press);
+			return {
+				kind: "held",
+				held: await view(press.channelId) ?? {
+					id: hold.id,
+					seq: hold.seq,
+					by: hold.userId,
+					until: hold.expiresAt.toISOString(),
+					state: "waiting",
+				},
+			};
+		},
+
+		run,
+
+		/**
+		 * Cancels the document's live hold, as `login` asked: `cancelled` once that is saved, `built`
+		 * when its build was already queued, or `none` when no hold was live. A failure to save the
+		 * cancel is thrown, and the hold stays.
+		 */
+		cancel(channelId: string, login: string): Promise<"cancelled" | "built" | "none"> {
+			return serial(channelId, async () => {
+				let hold = await deps.store.get(channelId);
+				if (!hold || hold.endedAt) return "none" as const;
+				let ended = await end(hold, `@${login} cancelled it`);
+				return ended === "ended" ? "cancelled" as const : ended === "built" ? "built" : "none";
+			});
+		},
+
+		/**
+		 * At start-up, after a restart or hand-over: looks at each live hold, which asks for its
+		 * runner again once its presser's access is read, unless it has run out of time.
+		 */
+		async resume(): Promise<void> {
+			for (let hold of await deps.store.live()) void run(hold.channelId);
+		},
+
+		view,
+	};
+}
+
+/** Its presser can no longer edit the document. */
+function lostAccess(hold: BuildHold): string {
+	return `@${hold.handle} can no longer edit this document`;
+}
+
+/**
+ * Whether a document's build history holds a build after the one named `after` (any build, with
+ * none), by anyone: its order, never a clock. History keeps builds in the order they were asked for;
+ * one leaves it only as an ended rebuild making room, and then any build counts as after it.
+ */
+export function builtAfter(builds: readonly { id: string }[], after: string | undefined): boolean {
+	let index = after === undefined ? -1 : builds.findIndex(build => build.id === after);
+	return index < builds.length - 1;
+}
+
+/** Why `startPlanBuild` refused a held press, as a clause that follows "Build didn’t start: ". */
+function refusalReason(result: Extract<StartPlanBuildResult, { status: "refused" }>): string {
+	switch (result.code) {
+		case "document-archived":
+			return HOLD_ARCHIVED;
+		case "revision-conflict":
+			return "the document changed after Build plan was pressed. "
+				+ "Build again to build it as it is now";
+		case "implementation-active":
+			return "another build of this document is running";
+		case "not-ready":
+			return `resolve ${(result.blockers ?? []).join(" and ")} first`;
+		case "already-built":
+			return "this revision of the document is already built";
+		case "no-workspace":
+			return "no machine can take this document’s build. "
+				+ "Ask whoever runs this Chopin server to add runners";
+		default:
+			return result.message
+				? result.message.charAt(0).toLowerCase() + result.message.slice(1).replace(/\.$/, "")
+				: "the build couldn’t start. Build again to try once more";
+	}
+}

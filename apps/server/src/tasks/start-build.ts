@@ -22,6 +22,7 @@ import { unapprovedDecisions } from "./open-decisions";
 import { planningReadiness } from "./plan-graphs";
 import { planSourceFor } from "./plan-source";
 import { exclusive } from "../plan/service";
+import { PLANNER_NAME } from "@chopin/protocol/planner-name";
 
 import type { Source } from "@chopin/experiment";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
@@ -63,7 +64,59 @@ export type BuildPlanRefusalCode =
 	| "plan-source-unavailable"
 	| "planner-not-attached"
 	| "planner-unavailable"
-	| "sign-in-required";
+	| "sign-in-required"
+	/** The caller's `mayQueue` said the person may not start it. */
+	| "build-not-allowed"
+	/** The caller's `mayQueue` couldn't read whether the person may start it just then. */
+	| "build-access-unchecked";
+
+/**
+ * How the build a one-click Build's draft was for ended up, once its draft turn ended: queued, or
+ * why it didn't start, as a clause that follows "Build didn’t start: "; or, where the caller's
+ * `mayQueue` said so, not queued because the person it is for may not (`not-allowed`) or that
+ * couldn't be read just then (`unchecked`).
+ */
+export type DraftedBuild =
+	| { kind: "queued"; build: BuildRequest }
+	| { kind: "ended"; reason: string }
+	| { kind: "not-allowed" }
+	| { kind: "unchecked" };
+
+/** Why a one-click Build's build didn't start, each a clause that follows "Build didn’t start: ". */
+export const BUILD_CANCELLED = "it was cancelled";
+export const BUILD_ACTIVE = "another build of this document is running";
+export const DOCUMENT_CHANGED = `the document changed while ${PLANNER_NAME} broke it into tasks. `
+	+ "Build again to build it as it is now";
+export const NO_TASKS = `${PLANNER_NAME} couldn’t break the plan into tasks. `
+	+ "Build again to try once more";
+export const BUILD_DIDNT_START = "the build couldn’t start. Build again to try once more";
+
+/** Why the line refused a one-click Build's build, as a clause that follows "Build didn’t start: ". */
+function queueRefusal(
+	queued: { code: BuildPlanRefusalCode; message: string; machineRefused?: boolean },
+): string {
+	if (queued.machineRefused) return lowered(queued.message);
+	switch (queued.code) {
+		case "no-workspace":
+			return "no machine can take this document’s build. "
+				+ "Ask whoever runs this Chopin server to add runners";
+		case "implementation-active":
+			return BUILD_ACTIVE;
+		case "revision-conflict":
+			return DOCUMENT_CHANGED;
+		case "not-ready":
+			return queued.message === "build request was cancelled"
+				? BUILD_CANCELLED
+				: `resolve ${queued.message} first`;
+		default:
+			return BUILD_DIDNT_START;
+	}
+}
+
+/** A sentence's first letter lowered, so it reads on after "Build didn’t start: ". */
+function lowered(sentence: string): string {
+	return sentence.charAt(0).toLowerCase() + sentence.slice(1).replace(/\.$/, "");
+}
 
 export type StartPlanBuildInput = {
 	channel: ChannelRecord;
@@ -76,6 +129,17 @@ export type StartPlanBuildInput = {
 	draftIfNeeded?: boolean;
 	retry?: boolean;
 	rebuild?: boolean;
+	/**
+	 * Told once how the build ended up when this call answers `drafting`: the build its draft led
+	 * to, or why none started. A caller that takes it says in Chat why a build didn't start.
+	 */
+	settled?: (outcome: DraftedBuild) => void;
+	/**
+	 * Asked just before any build this call leads to is queued, by every path (at once, or once a
+	 * draft ends, which may be long after this call): whether the person it is for may still start
+	 * it (`true`), may not (`false`), or that can't be read now.
+	 */
+	mayQueue?: () => Promise<boolean | undefined>;
 };
 
 /**
@@ -168,13 +232,44 @@ export type ExplicitBuildInput = {
 	approvedBy?: string;
 	operationKey?: string;
 	requireBuildRequestedBy?: string;
+	/** Asked last, after every lookup, just before the build is committed (`StartPlanBuildInput`). */
+	mayQueue?: () => Promise<boolean | undefined>;
 };
 
 export type ExplicitRebuildInput = {
 	documentId: string;
 	repositoryId: string;
 	userId: string;
+	/** Asked last, after every lookup, just before the rebuild is committed. */
+	mayQueue?: () => Promise<boolean | undefined>;
 };
+
+/**
+ * A caller's `mayQueue`, asked at the last step before a build is committed: nothing when the
+ * person may start it, else the refusal that says they may not or that it couldn't be read now.
+ */
+async function notAllowed(
+	mayQueue: (() => Promise<boolean | undefined>) | undefined,
+): Promise<
+	| {
+		ok: false;
+		code: "build-not-allowed" | "build-access-unchecked";
+		message: string;
+		httpStatus: number;
+	}
+	| undefined
+> {
+	let allowed = mayQueue ? await mayQueue() : true;
+	if (allowed === true) return undefined;
+	return allowed === false
+		? { ok: false, code: "build-not-allowed", message: "build-not-allowed", httpStatus: 403 }
+		: {
+			ok: false,
+			code: "build-access-unchecked",
+			message: "build-access-unchecked",
+			httpStatus: 409,
+		};
+}
 
 export type BuildStarter = {
 	unavailable(owner: string, repositoryId: string, id: string): Promise<void>;
@@ -339,11 +434,16 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 					...(input.requireBuildRequestedBy !== undefined
 						? { requireBuildRequestedBy: input.requireBuildRequestedBy }
 						: {}),
+					// The person's access is read last, inside the plan's lock, just before the record.
+					...(input.mayQueue ? { mayCommit: input.mayQueue } : {}),
 				});
 				return { ok: true as const, build, ...await waits(build, id) };
 			} catch (error) {
 				let message = error instanceof Error ? error.message : "build refused";
-				let code: BuildPlanRefusalCode = message === "implementation is already active"
+				let code: BuildPlanRefusalCode = message === "build-not-allowed"
+						|| message === "build-access-unchecked"
+					? message
+					: message === "implementation is already active"
 					? "implementation-active"
 					: message === "plan source has changed"
 					? "plan-source-unavailable"
@@ -372,6 +472,8 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		if (!await line(userId, repositoryId, id)) {
 			return { ok: false, code: "no-workspace", message: "no-workspace", httpStatus: 409 };
 		}
+		let denied = await notAllowed(input.mayQueue);
+		if (denied) return denied;
 		let result = await deps.withPlan(id, plan => queueRebuild(plan, { by: userId }));
 		if (result.kind === "busy") {
 			return {
@@ -424,48 +526,51 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		}
 	}
 
+	/**
+	 * Queue the build a one-click Build's draft was for, once its turn has ended. Its outcome goes to
+	 * `input.settled` when the caller asked for it, which then says in Chat why a build didn't start;
+	 * otherwise this says it where it always has.
+	 */
 	async function autoQueueAfterDraft(
 		input: StartPlanBuildInput,
 		expectedRevision: number,
 	): Promise<void> {
 		let { channel, user } = input;
+		let outcome: DraftedBuild = { kind: "ended", reason: BUILD_DIDNT_START };
+		/** Said in Chat for a caller that doesn't take the outcome itself. */
 		let refusal: string | undefined;
 		try {
 			let candidate = await deps.withPlan(channel.id, plan =>
 				exclusive(plan, async () => {
-					let req = plan.buildRequested;
-					if (!req || req.by !== user.id) return undefined;
-					if (buildActive(plan)) {
+					let ended = (reason: string) => {
 						requestBuild(plan, undefined);
+						outcome = { kind: "ended", reason };
+						return undefined;
+					};
+					let req = plan.buildRequested;
+					if (!req || req.by !== user.id) {
+						outcome = { kind: "ended", reason: BUILD_CANCELLED };
 						return undefined;
 					}
+					if (buildActive(plan)) return ended(BUILD_ACTIVE);
 					if (req.revision !== plan.revision || plan.revision !== expectedRevision) {
-						requestBuild(plan, undefined);
-						return undefined;
+						return ended(DOCUMENT_CHANGED);
 					}
 					let version = plan.graph?.versions.at(-1);
-					if (!version || version.planRevision !== plan.revision) {
-						requestBuild(plan, undefined);
-						return undefined;
-					}
+					if (!version || version.planRevision !== plan.revision) return ended(NO_TASKS);
 					if (
 						input.requireSettledDecisions
 						&& unapprovedDecisions(plan.records.values()).length > 0
 					) {
-						requestBuild(plan, undefined);
-						return undefined;
+						return ended("answer the open decisions first");
 					}
 					let ready = await planningReadiness(plan, plan.revision);
 					if (!ready.ok) {
-						requestBuild(plan, undefined);
 						if (ready.draft) refusal = ready.draft;
-						return undefined;
+						return ended(ready.draft ?? `resolve ${ready.blockers.join(" and ")} first`);
 					}
 					let eligibility = claimEligibility(plan.lifecycle, version, "probe");
-					if (!eligibility.ok) {
-						requestBuild(plan, undefined);
-						return undefined;
-					}
+					if (!eligibility.ok) return ended("this revision of the document is already built");
 					let latestBuild = plan.builds.at(-1);
 					let retryOf = latestBuild
 							&& latestBuild.graphVersion === version.number
@@ -482,7 +587,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 					};
 				}));
 			if (!candidate) {
-				if (refusal) await refused(channel.id, refusal);
+				if (refusal && !input.settled) await refused(channel.id, refusal);
 				return;
 			}
 			let queued = await queueExplicitBuild({
@@ -496,20 +601,32 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 				approvedBy: user.login,
 				...(input.idempotencyKey ? { operationKey: input.idempotencyKey } : {}),
 				requireBuildRequestedBy: user.id,
+				...(input.mayQueue ? { mayQueue: input.mayQueue } : {}),
 			});
-			if (!queued.ok) {
-				// Only when nothing can take it: a machine that runs as many builds as it can queues it.
-				console.warn(
-					`chopin: the build of document ${channel.id} its tasks were drafted for did not start - `
-						+ queued.code,
-				);
-				await clearBuildRequested(channel.id, user.id);
-				// The plan went back to a draft between the draft and the queue: say so in Chat.
-				if (queued.code === "not-ready") await refused(channel.id, queued.message);
+			if (queued.ok) {
+				outcome = { kind: "queued", build: queued.build };
+				return;
 			}
+			if (queued.code === "build-not-allowed" || queued.code === "build-access-unchecked") {
+				outcome = { kind: queued.code === "build-not-allowed" ? "not-allowed" : "unchecked" };
+				await clearBuildRequested(channel.id, user.id);
+				return;
+			}
+			// Only when nothing can take it: a machine that runs as many builds as it can queues it.
+			console.warn(
+				`chopin: the build of document ${channel.id} its tasks were drafted for did not start - `
+					+ queued.code,
+			);
+			outcome = { kind: "ended", reason: queueRefusal(queued) };
+			await clearBuildRequested(channel.id, user.id);
+			// The plan went back to a draft between the draft and the queue: say so in Chat.
+			if (queued.code === "not-ready" && !input.settled) await refused(channel.id, queued.message);
 		} catch (error) {
 			console.error("chopin: could not auto-queue build after draft -", error);
+			outcome = { kind: "ended", reason: BUILD_DIDNT_START };
 			await clearBuildRequested(channel.id, user.id);
+		} finally {
+			input.settled?.(outcome);
 		}
 	}
 
@@ -707,6 +824,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 				documentId: channel.id,
 				repositoryId: channel.repositoryId,
 				userId: user.id,
+				...(input.mayQueue ? { mayQueue: input.mayQueue } : {}),
 			});
 			if (rebuilt.ok) return { status: "rebuilding", build: rebuilt.build, ...rebuilt.waiting };
 			return {
@@ -760,7 +878,10 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 			void drafted.ended
 				.then(
 					() => autoQueueAfterDraft(input, drafted.planRevision),
-					() => clearBuildRequested(channel.id, user.id),
+					async () => {
+						await clearBuildRequested(channel.id, user.id);
+						input.settled?.({ kind: "ended", reason: NO_TASKS });
+					},
 				)
 				.finally(() => drafted.release?.());
 			return { status: "drafting", planRevision: drafted.planRevision };
@@ -776,6 +897,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 			...(inspection.retryOf ? { retryOf: inspection.retryOf } : {}),
 			approvedBy: user.login,
 			...(input.idempotencyKey ? { operationKey: input.idempotencyKey } : {}),
+			...(input.mayQueue ? { mayQueue: input.mayQueue } : {}),
 		});
 		if (queued.ok) {
 			return queued.waiting

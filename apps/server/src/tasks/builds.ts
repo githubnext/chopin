@@ -262,10 +262,16 @@ type BuildInput = {
 	operationKey?: string;
 	/** When set, requires `plan.buildRequested?.by === requireBuildRequestedBy` atomically. */
 	requireBuildRequestedBy?: string;
+	/**
+	 * Whether the person it is for may still start it, asked inside the plan's lock just before
+	 * the build is recorded: false refuses `build-not-allowed`, unread `build-access-unchecked`.
+	 * Only a build kept for a sleeping Planner passes it, as it holds the lock while it reads.
+	 */
+	mayCommit?: () => Promise<boolean | undefined>;
 };
 
 export async function queueBuild(plan: Plan, input: BuildInput): Promise<BuildRequest> {
-	let { approvedBy, operationKey, requireBuildRequestedBy, ...buildFields } = input;
+	let { approvedBy, operationKey, requireBuildRequestedBy, mayCommit, ...buildFields } = input;
 	let claiming = plan.claiming;
 	plan.claiming = true;
 	try {
@@ -343,6 +349,12 @@ export async function queueBuild(plan: Plan, input: BuildInput): Promise<BuildRe
 				state: "queued",
 			});
 			if (plan.builds.length >= 100) throw new Error("build history is full");
+			// The last read before the record: nothing else of this plan commits while it waits.
+			if (mayCommit) {
+				let allowed = await mayCommit();
+				if (allowed === false) throw new Error("build-not-allowed");
+				if (allowed !== true) throw new Error("build-access-unchecked");
+			}
 			let previous = { graph: plan.graph, builds: plan.builds };
 			plan.graph = result.value;
 			plan.builds = [...plan.builds, build];

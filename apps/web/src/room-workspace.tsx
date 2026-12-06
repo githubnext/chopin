@@ -998,6 +998,11 @@ export function RoomWorkspace(
 			askMachine("build");
 			planBuild.rebuild();
 		},
+		// Giving up a Build kept until the session runs ends the ask it made.
+		cancel: () => {
+			endAsk("build");
+			return planBuild.cancel();
+		},
 	};
 	let namedBuildBlockers = useMemo(() => buildBlockers(build.snapshot), [build.snapshot]);
 	let planChange = usePlanStateChange(room, build.snapshot, build.reload);

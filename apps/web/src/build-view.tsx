@@ -3,6 +3,7 @@ import { Face } from "@chopin/editor/face";
 import { sentenceCase } from "./sentence-case";
 import {
 	CheckIcon,
+	ClockIcon,
 	LoaderIcon,
 	MachineIcon,
 	ProgressRingIcon,
@@ -363,6 +364,19 @@ export function BuildView(
 					: {}),
 			};
 		}
+		// Kept until the session runs: where the session stands, when the page knows it.
+		if (look.kind === "queued") {
+			return {
+				title: "Queued",
+				glyph: (
+					<span aria-hidden="true" className="build-glyph">
+						<ClockIcon aria-hidden="true" className="build-glyph-quiet" />
+					</span>
+				),
+				...(placement ? { placement } : {}),
+				detail: look.tip,
+			};
+		}
 		if (look.kind === "tasks") {
 			return {
 				title: "Preparing tasks",
@@ -476,14 +490,17 @@ export function BuildView(
 			</button>
 		);
 	}
-	// A one-click Build plan waiting on a blocker can be given up here.
-	if (phase.kind === "blocked" && canEdit && userId && snapshot?.buildRequested?.by === userId) {
+	// A one-click Build plan waiting on a blocker, or kept until the session runs, can be given up here.
+	if (
+		phase.kind === "blocked" && canEdit && userId && snapshot?.buildRequested?.by === userId
+		|| look.kind === "queued" && look.cancel && canEdit
+	) {
 		action = (
 			<button
 				className="btn btn-sm btn-outline shrink-0"
 				onClick={() => {
 					setActionError(undefined);
-					cancelBuildRequest(room).then(
+					(look.kind === "queued" ? build.cancel() : cancelBuildRequest(room)).then(
 						() => build.reload(),
 						error =>
 							setActionError(
