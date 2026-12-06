@@ -722,6 +722,19 @@
 		scale: 1;
 	}
 }
+/*
+ * A saved point in the saved points menu: its time, then what it is beside it, quieter: the saved
+ * point it restored, `Latest`, or `Next message` for the one the Planner continues from next.
+ */
+.composer-os-menu .composer-saved-point {
+	justify-content: flex-start;
+}
+.composer-saved-point-detail {
+	margin-inline-start: auto;
+	padding-inline-start: var(--menu-item-padding-inline-normal);
+	color: var(--color-text-tertiary);
+}
+
 .composer-os-check {
 	display: inline-flex;
 	margin-inline-start: auto;
