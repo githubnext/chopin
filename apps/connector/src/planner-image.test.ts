@@ -550,14 +550,19 @@ test.skipIf(process.platform !== "linux")(
 
 			// Without Chopin's agreement the wake fails, and no save runs over the image.
 			await image.detach();
+			asked = [];
 			let refusing = {
 				begin: agreeing.begin,
-				finish: async () => {
+				finish: async (generation: number) => {
+					asked.push(`finish ${generation}`);
 					throw new Error("Chopin didn't confirm the restored generation.");
 				},
 			};
 			let refused = new PlannerImage(f.paths, DOCUMENT);
-			await expect(refused.wake({ ...grant, generation: 2 }, signal, refusing)).rejects.toThrow();
+			await expect(refused.wake({ ...grant, generation: 2 }, signal, refusing)).rejects.toThrow(
+				"Chopin didn't confirm the restored generation.",
+			);
+			expect(asked).toEqual(["begin", "finish 4"]);
 			expect(await refused.save({ ...grant, generation: 4 }, input, () => {}, [], signal)).toEqual({
 				saved: false,
 				reason: "snapshot-conflict",

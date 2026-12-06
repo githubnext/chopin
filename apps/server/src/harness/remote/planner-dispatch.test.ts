@@ -2296,6 +2296,11 @@ describe("the pool", () => {
 			snapshotStore: fakeSnapshotStore(),
 		});
 		let { first, channel, visit, send, notices, noticeIds, skew } = world;
+		// The server's clock at noon, UTC, three days before this host's day: its day is its own, and
+		// the test doesn't run into the next one.
+		let noon = (Math.floor(Date.now() / 86_400_000) - 3) * 86_400_000 + 43_200_000;
+		skew.ms = noon - Date.now();
+		let day = new Date(noon).toISOString().slice(0, 10);
 		await visit();
 		await first.poll([]);
 		let planner = await first.credential();
@@ -2316,7 +2321,6 @@ describe("the pool", () => {
 			"Chopin can't reach this session's saved files right now. It keeps unsaved files on the current machine while it retries.",
 		]]);
 		// Said once per document and day, by the server's clock: the next day's is another line.
-		let day = new Date(Date.now() + skew.ms).toISOString().slice(0, 10);
 		expect([...noticeIds].filter(id => id.startsWith("snapshot-store-unavailable:"))).toEqual([
 			`snapshot-store-unavailable:${channel.id}:${day}`,
 		]);
