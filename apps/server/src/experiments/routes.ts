@@ -3293,9 +3293,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		for (let method of ["PUT", "DELETE"] as const) {
 			route(method, "/api/pool/attestations/mappings", async request => {
 				let token = bearer(request);
+				let scaler = sha256(token);
 				if (
 					!token.startsWith(POOL_SCALER_PREFIX) || !auth.config.operators?.size
-					|| !await auth.storage.pool.scalerToken(sha256(token))
+					|| !await auth.storage.pool.scalerToken(scaler)
 				) fail("authentication-required");
 				let asked;
 				try {
@@ -3332,9 +3333,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				if (method === "PUT" && (!config || !allowedPoolVm(config, vm))) {
 					fail("attestation-invalid");
 				}
+				// The token is checked again in the write itself, so a revocation that lands meanwhile
+				// leaves no mapping or fence behind.
 				let changed = method === "PUT"
-					? await store.registerPoolVm(vm.resourceId, vmId, createdAt)
-					: await store.removePoolVm(vm.resourceId, vmId);
+					? await store.registerPoolVm(scaler, vm.resourceId, vmId, createdAt)
+					: await store.removePoolVm(scaler, vm.resourceId, vmId);
+				if (changed === "unauthorized") fail("authentication-required");
 				if (!changed) fail("attestation-in-use");
 				return new Response(null, { status: 204 });
 			});

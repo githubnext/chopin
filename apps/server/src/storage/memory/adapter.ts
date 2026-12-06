@@ -283,13 +283,15 @@ export class MemoryStorage implements StorageAdapter {
 		id => this.#users.has(id),
 		held => this.#assertLease(held),
 		() => this.#aiCutoffs.cut(),
+		digest => this.#pool.scalerLive(digest),
 	);
 	readonly machines: MachineStore = this.#machines;
-	readonly pool: PoolStore = new MemoryPoolStore(
+	readonly #pool = new MemoryPoolStore(
 		id => this.#users.has(id),
 		id => this.#machines.has(id),
 		held => this.#assertLease(held),
 	);
+	readonly pool: PoolStore = this.#pool;
 	readonly #plannerHolds = new MemoryPlannerLinkHoldStore({
 		channelExists: id => this.#channels.has(id),
 		userExists: id => this.#users.has(id),

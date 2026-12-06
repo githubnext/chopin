@@ -191,6 +191,12 @@ export class PostgresMachineStore implements MachineStore {
 						RETURNING resource_id
 					`;
 					if (!mapped.length) throw new PoolVmMappingMissing();
+					// A revoked machine that had this VM's resource ID gives it up to the VM now
+					// there, keeping it beside, so each resource ID stays on one machine row.
+					await transaction`
+						UPDATE machines SET superseded_resource_id = resource_id, resource_id = NULL
+						WHERE resource_id = ${input.resourceId} AND revoked_at IS NOT NULL
+					`;
 				}
 				await transaction`
 				INSERT INTO machines (
@@ -249,13 +255,16 @@ export class PostgresMachineStore implements MachineStore {
 		return used.length > 0;
 	}
 	poolVmCanPair(resourceId: string) {
-		return this.run("find an Azure VM ready to pair", async () => {
-			let ready = await this.sql`
-				SELECT 1 FROM pool_vm_mappings WHERE resource_id = ${resourceId} AND NOT consumed
-				AND NOT EXISTS (SELECT 1 FROM machines WHERE resource_id = ${resourceId} AND revoked_at IS NULL)
-			`;
-			return ready.length > 0;
-		});
+		// Asked for anyone who can reach the server: its connection is given back within 2 seconds.
+		return this.run("find an Azure VM ready to pair", () =>
+			this.sql.begin(async transaction => {
+				await transaction`SET LOCAL statement_timeout = 2000`;
+				let ready = await transaction`
+					SELECT 1 FROM pool_vm_mappings WHERE resource_id = ${resourceId} AND NOT consumed
+					AND NOT EXISTS (SELECT 1 FROM machines WHERE resource_id = ${resourceId} AND revoked_at IS NULL)
+				`;
+				return ready.length > 0;
+			}));
 	}
 	async #consumePoolImageChallenge(
 		transaction: TransactionSQL,
@@ -336,9 +345,20 @@ export class PostgresMachineStore implements MachineStore {
 		await transaction`SELECT pg_advisory_xact_lock(2043237436, hashtext(${vmId}))`;
 		await this.#lockPoolResource(transaction, resourceId);
 	}
-	registerPoolVm(resourceId: string, vmId: string, createdAt?: Date) {
+	/**
+	 * Whether the scaler token with this digest is live, holding its row against a revocation until
+	 * the transaction ends: a revocation stored first is seen here, and one that comes later waits.
+	 */
+	async #scalerLive(transaction: TransactionSQL, scaler: Uint8Array) {
+		let rows = await transaction`
+			SELECT 1 FROM pool_scaler_tokens WHERE digest = ${scaler} AND revoked_at IS NULL FOR SHARE
+		`;
+		return rows.length > 0;
+	}
+	registerPoolVm(scaler: Uint8Array, resourceId: string, vmId: string, createdAt?: Date) {
 		return this.run("register an Azure VM for pairing", () =>
 			this.sql.begin(async transaction => {
+				if (!await this.#scalerLive(transaction, scaler)) return "unauthorized" as const;
 				await this.#lockPoolVm(transaction, vmId, resourceId);
 				let prohibited = await transaction`
 					SELECT 1 FROM pool_vm_tombstones WHERE vm_id = ${vmId}::uuid
@@ -370,9 +390,10 @@ export class PostgresMachineStore implements MachineStore {
 				return true;
 			}));
 	}
-	removePoolVm(resourceId: string, vmId: string) {
+	removePoolVm(scaler: Uint8Array, resourceId: string, vmId: string) {
 		return this.run("remove an Azure VM from pairing", () =>
 			this.sql.begin(async transaction => {
+				if (!await this.#scalerLive(transaction, scaler)) return "unauthorized" as const;
 				await this.#lockPoolVm(transaction, vmId, resourceId);
 				let elsewhere = await transaction`
 					SELECT 1 FROM pool_vm_mappings WHERE vm_id = ${vmId}::uuid AND resource_id <> ${resourceId}

@@ -87,6 +87,12 @@ export class MemoryPoolStore implements PoolStore {
 	async scaled() {
 		return [...this.#scalerTokens.values()].some(value => !value.revokedAt);
 	}
+	/** Whether the scaler token with this digest is live, read with no await before the caller's write. */
+	scalerLive(digest: Uint8Array): boolean {
+		return [...this.#scalerTokens.values()].some(value =>
+			!value.revokedAt && hex(value.digest) === hex(digest)
+		);
+	}
 	async scalerToken(digest: Uint8Array) {
 		let found = [...this.#scalerTokens.values()].find(value =>
 			!value.revokedAt && hex(value.digest) === hex(digest)
