@@ -3500,8 +3500,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let machineId = connection.machineId;
 		let others = connections.machine(machineId).filter(runsPlanners);
 		let last = !connections.machine(machineId).length;
-		// Gone, it is no longer back: a later connection is a return of its own (`poolReturned`).
-		if (last) poolReturned.delete(machineId);
+		// With no accepted connection left, it is no longer back: a later one is a return of its own
+		// (`poolReturned`), whatever of it is still opening.
+		poolAccepted.delete(connection.id);
+		if (!acceptedOn(machineId)) poolReturned.delete(machineId);
 		let pooled = isPool(connection);
 		let farewell = farewells.delete(connection.id);
 		// Whether a pool machine with no connection left is waited for is decided first, however its
@@ -4138,6 +4140,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * pool next looks (`claimPool`). Kept only until every such Planner is settled.
 	 */
 	let poolReturned = new Map<string, number>();
+	/**
+	 * The connections accepted once their machine's token was checked again, while they last: only
+	 * they make their machine back (`poolReturned`), never one still opening.
+	 */
+	let poolAccepted = new Set<string>();
 	/** Every Planner found at start is settled: nothing needs `poolReturned` any more. */
 	let poolClaimed = false;
 	let poolRecovery: Promise<void> | undefined;
@@ -4390,14 +4397,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!poolUnclaimed.size) {
 			poolClaimed = true;
 			poolReturned.clear();
+			poolAccepted.clear();
 		}
 	}
+	/** Whether a machine has a live connection that was accepted (`poolAccepted`). */
+	function acceptedOn(machineId: string, except?: string): boolean {
+		return connections.machine(machineId).some(value =>
+			value.id !== except && poolAccepted.has(value.id)
+		);
+	}
 	/**
-	 * Since when a machine has been back on an accepted connection that is still live, on this
-	 * process's clock (`poolReturned`); none while it has none.
+	 * Since when a machine has been back on accepted connections without a break, one of them still
+	 * live, on this process's clock (`poolReturned`); none while it has none.
 	 */
 	function back(machineId: string): number | undefined {
-		return connections.machine(machineId).length ? poolReturned.get(machineId) : undefined;
+		return acceptedOn(machineId) ? poolReturned.get(machineId) : undefined;
 	}
 	/**
 	 * End the copy a launch the pool took from a machine left there, should it run on unheard, so it
@@ -5099,13 +5113,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			fail("machine-revoked");
 		}
 		// Back since now, for a Planner it held before this process started (`claimPool`), unless
-		// another of its connections was open all along. Only an accepted connection counts.
-		if (
-			!poolClaimed
-			&& (!poolReturned.has(machine.id)
-				|| !connections.machine(machine.id).some(value => value.id !== connection.id))
-		) {
-			poolReturned.set(machine.id, auth.clock().getTime());
+		// another of its accepted connections was open all along. Only an accepted connection counts.
+		if (!poolClaimed) {
+			if (!acceptedOn(machine.id, connection.id) || !poolReturned.has(machine.id)) {
+				poolReturned.set(machine.id, auth.clock().getTime());
+			}
+			poolAccepted.add(connection.id);
 		}
 		await auth.machines.seen(machine);
 		// Builds waiting on its machine's earlier connections wait on this one now; the connection
