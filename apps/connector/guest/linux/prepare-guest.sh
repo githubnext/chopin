@@ -69,6 +69,11 @@ EOF
 cat > "$units/opt-chopin.mount" <<'EOF'
 [Unit]
 Description=Chopin tools disk, read-only
+# Out of the boot's file system targets: a guest booted without the tools disk boots as fast, and
+# only the launcher waits for it.
+DefaultDependencies=no
+Conflicts=umount.target
+Before=umount.target
 
 [Mount]
 What=/dev/disk/by-id/virtio-chopin-tools

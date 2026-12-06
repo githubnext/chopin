@@ -495,14 +495,19 @@ function run(program: string, args: string[]) {
 /**
  * Makes the guest the machine of `chain`: when its disk was recorded for another chain (a new
  * document's first launch from a shared base, or a fork of another document), it gets a fresh random
- * machine ID, new SSH host keys and `hostname`, so no two documents' guests share them. Every file is
- * on the disk before the chain is recorded, and the chain is on the disk before the answer, so a
- * guest stopped at any point, even by losing power, does every step again the next time or keeps
- * what it answered. The same chain changes nothing. Answers whether anything changed.
+ * machine ID, new SSH host keys and `hostname`, so no two documents' guests share them. The old
+ * chain's record goes first, every file is on the disk before the new chain is recorded, and the
+ * chain is on the disk before the answer: a guest stopped at any point, even by losing power,
+ * records no chain and does every step again on the next request, or keeps what it answered. The same chain changes nothing. Answers whether anything changed.
  */
 function applyIdentity(chain: string, hostname: string, log: (line: string) => void): boolean {
 	let recorded = existsSync(CHAIN_FILE) ? readFileSync(CHAIN_FILE, "utf8").trim() : undefined;
 	if (recorded === chain) return false;
+	// A guest stopped from here on must not name a chain whose identity it holds only in part.
+	if (recorded !== undefined) {
+		rmSync(CHAIN_FILE);
+		flush(dirname(CHAIN_FILE));
+	}
 	let id = randomBytes(16);
 	id[6] = (id[6]! & 0x0f) | 0x40;
 	id[8] = (id[8]! & 0x3f) | 0x80;
@@ -531,7 +536,14 @@ function applyIdentity(chain: string, hostname: string, log: (line: string) => v
 			stdio: "ignore",
 			timeout: 60_000,
 		});
+		// 0: running; 3: not running; 4: no such service. Anything else leaves it unknown.
 		if (active.status === 0) run("/usr/bin/systemctl", ["restart", "ssh.service"]);
+		else if (active.status !== 3 && active.status !== 4) {
+			throw new Refused(
+				"failed",
+				"Couldn't tell whether the SSH server runs while setting the guest's identity.",
+			);
+		}
 	}
 	writeFileSync("/proc/sys/kernel/hostname", hostname);
 	replaceFile("/etc/hostname", `${hostname}\n`, 0o644);
