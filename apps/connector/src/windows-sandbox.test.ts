@@ -1069,6 +1069,17 @@ test("a launch's kind goes with its share, and a helper that refuses it is asked
 	]);
 });
 
+/** Waits for `line` in `log`, failing if it isn't there within `ms`. */
+async function logged(log: Log, line: string, ms: number) {
+	let deadline = Date.now() + ms;
+	while (!log.includes(line)) {
+		if (Date.now() > deadline) {
+			throw new Error(`"${line}" wasn't logged within ${ms} ms: ${log.join("; ")}`);
+		}
+		await Bun.sleep(5);
+	}
+}
+
 describe("a build the helper ended because its pool's memory was full", () => {
 	let build = {
 		kind: "build" as const,
@@ -1135,7 +1146,7 @@ describe("a build the helper ended because its pool's memory was full", () => {
 		spawned.once("out-of-memory", () => heard.push("out of memory"));
 		spawned.once("exit", () => heard.push("exit"));
 		let closed = new Promise<void>(resolve => spawned.once("close", () => resolve()));
-		while (!log.includes("asked what ended")) await Bun.sleep(5);
+		await logged(log, "asked what ended", 2_000);
 		// Its run lets go of it at once, as one that read its agent's end does.
 		spawned.kill("SIGKILL");
 		await Bun.sleep(50);
@@ -1161,8 +1172,8 @@ describe("a build the helper ended because its pool's memory was full", () => {
 			await new Promise(resolve => spawned.once("workload", resolve));
 			let started = Date.now();
 			spawned.kill("SIGKILL");
-			while (!log.includes("stop A1-B1")) await Bun.sleep(5);
-			expect(Date.now() - started).toBeLessThan(1_000);
+			// Its session's stop begins within a second.
+			await logged(log, "stop A1-B1", 1_000);
 			// Its record goes once the helper had its chance to say, within the bound.
 			await closed;
 			expect(Date.now() - started).toBeLessThan(ENDED_ASK_MS + 2_000);
