@@ -47,6 +47,8 @@ type Dependencies = {
 	workRunning?: (rest: LoginRest) => boolean;
 	/** A person was signed out everywhere (`Sessions`' `onSignedOutEverywhere`). */
 	onSignedOutEverywhere?: (userId: string) => Promise<void>;
+	/** Storage no longer keeps a login this process ended (`Sessions`' `onDeleted`). */
+	onDeleted?: (sessionId: string, ended?: SessionEnd) => void;
 	/** Whether an AI launch is the one a rest's session holds now (`Sessions`' `launchCurrent`). */
 	launchCurrent?: (rest: LoginRest, launchId: string) => boolean;
 	onCredentialsWillRotate?: (sessionId: string, revision: number) => Promise<void>;
@@ -270,6 +272,7 @@ export function registerAuthRoutes(
 			? { onSignedOutEverywhere: dependencies.onSignedOutEverywhere }
 			: {}),
 		...(dependencies.launchCurrent ? { launchCurrent: dependencies.launchCurrent } : {}),
+		...(dependencies.onDeleted ? { onDeleted: dependencies.onDeleted } : {}),
 		persist: config.local
 			? (id, grant, revision) => local!.persist(id, grant, revision)
 			: undefined,

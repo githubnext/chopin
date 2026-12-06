@@ -4432,6 +4432,10 @@ let hostedAuth = registerAuthRoutes(router, {
 	workRunning,
 	// What was minted on their word ends at once, whether or not a login of theirs was left.
 	onSignedOutEverywhere: async userId => experiments?.userEnded(userId),
+	// Its delete also ended the apps it approved: a link on one of them reads its grant again now,
+	// and finds it ended.
+	onDeleted: (sessionId, ended) =>
+		grantedLinks.ended(sessionId, ended?.because ? ended.userId : undefined),
 	// The AI launch a rest's session holds now on its document's link: its turn's, renewed or not.
 	launchCurrent: (rest, launchId) => {
 		let channelId = workDocument(rest.work);
