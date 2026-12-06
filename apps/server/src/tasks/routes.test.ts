@@ -2104,10 +2104,11 @@ test("a step of the wall clock after a restart neither ends the window a build's
 		await clocks.advance(120_000);
 		await clocks.step(20 * 60_000);
 		expect(await sweep()).toMatchObject({ state: "running" });
-		// It comes back, and the wall clock steps again before its connector has had its allowance.
+		// It comes back, and the wall clock steps a minute on five seconds later: by the wall clock its
+		// connector has had its allowance, and by the clock that only moves forward it hasn't.
 		await reconnect(context, connection.machineToken);
 		await clocks.advance(5_000);
-		await clocks.step(2 * 60_000);
+		await clocks.step(60_000);
 		expect(await sweep()).toMatchObject({ state: "running" });
 	} finally {
 		clocks.restore();
