@@ -203,6 +203,8 @@ export class PlanProvider implements Provider {
 	 * `#unpark` tries again on this connection, after `#parkDelay`.
 	 */
 	#parked = false;
+	/** An update was refused for good (`#park(false)`): only the next open tries again. */
+	#parkedForGood = false;
 	#unparking: ReturnType<typeof setTimeout> | undefined;
 	#parkDelay = RESEND_MS;
 
@@ -648,6 +650,7 @@ export class PlanProvider implements Provider {
 	 */
 	#replay(): void {
 		this.#replayedOn = this.#wire.generation;
+		this.#parkedForGood = false;
 		this.#waiting = [];
 		this.#requeue();
 	}
@@ -815,10 +818,12 @@ export class PlanProvider implements Provider {
 	 */
 	#park(retry: boolean): void {
 		this.#parked = true;
-		// A refusal for good supersedes a try already planned.
+		// A refusal for good supersedes a try already planned, and any a later refusal would plan, until
+		// the next open.
+		if (!retry) this.#parkedForGood = true;
 		clearTimeout(this.#unparking);
 		this.#unparking = undefined;
-		if (!retry) return;
+		if (this.#parkedForGood) return;
 		this.#unparking = setTimeout(() => this.#unpark(), this.#parkDelay);
 		this.#parkDelay = Math.min(this.#parkDelay * 2, MAX_RESEND_MS);
 	}
