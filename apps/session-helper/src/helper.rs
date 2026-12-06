@@ -434,7 +434,11 @@ impl<P: Platform, S: Store> Helper<P, S> {
 					.iter()
 					.filter_map(|r| r.job.as_ref().and_then(|job| self.platform.job_memory(&job.name)))
 					.sum();
-				Response::Pooled { ok: true, memory_used, launches: members.len(), shared_budget: pool.shared }
+				// Shared only while every launch is known for what it is: one of no kind may be the
+				// Planner, which the helper can't keep priority for.
+				let shared_budget =
+					pool.shared && members.iter().all(|r| r.job.as_ref().is_some_and(|job| job.kind.is_some()));
+				Response::Pooled { ok: true, memory_used, launches: members.len(), shared_budget }
 			}
 			Request::Detach { agent } => {
 				let record = {
@@ -2863,6 +2867,8 @@ mod tests {
 		helper.handle(OWNER, shared_pool());
 		helper.handle(OWNER, shared_launch("E3-M6", None));
 		helper.handle(OWNER, shared_launch("K7-A8", Some(Kind::Build)));
+		// While one launch is of no kind, the pool isn't said to share its budget.
+		assert!(matches!(helper.handle(OWNER, shared_pool()), Response::Pooled { shared_budget: false, .. }));
 		fake.lock().job_memory.insert("job2".into(), 4096 * MIB);
 		// Its allocation failed: it ends, room left or not.
 		helper.memory_event("job2", MemoryEvent::Limit);
