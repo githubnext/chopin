@@ -1373,6 +1373,13 @@ export class PostgresStorage implements StorageAdapter {
 		});
 	}
 
+	async now(): Promise<Date> {
+		return this.#run("read the database's clock", async () => {
+			let [row] = await this.#sql<{ now: Date }[]>`SELECT clock_timestamp() AS now`;
+			return new Date(row!.now);
+		});
+	}
+
 	async health(): Promise<void> {
 		await this.#run("check storage", async () => {
 			await this.#sql`SELECT 1`;

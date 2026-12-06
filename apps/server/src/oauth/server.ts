@@ -377,6 +377,15 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 	/** Every resource this Chopin issues tokens for, `/mcp` first, as the default. */
 	let resources = [resource, agentResource];
 	let tokens = new OAuthTokens(config.encryptionKey);
+	/**
+	 * Now on the clock OAuth's stored windows are kept on: the database's, which every process
+	 * sharing it reads alike, so a code's minute, a refresh token's grace and a device code's ten
+	 * minutes last as long whichever process writes or judges them; this process's clock when
+	 * storage is kept in it. Tokens and DPoP proofs are made and read on this process's clock.
+	 */
+	let storedNow: () => Promise<Date> = storage.now
+		? storage.now.bind(storage)
+		: async () => clock();
 	let userCodeKey = Buffer.from(
 		hkdfSync("sha256", config.encryptionKey, "", "chopin:oauth-user-code:v1", 32),
 	);
@@ -973,7 +982,7 @@ ${
 				state: authorization.state,
 			});
 		}
-		let now = clock();
+		let now = await storedNow();
 		let { code, hash } = newCode();
 		let stored = await storage.oauth.approve({
 			id: crypto.randomUUID(),
@@ -1079,7 +1088,7 @@ ${
 		if (!code || !isCode(code) || !verifier) {
 			return oauthError("invalid_request", "code and code_verifier are required");
 		}
-		let now = clock();
+		let now = await storedNow();
 		let grant = await storage.oauth.byCode(codeHash(code));
 		if (!grant || grant.clientId !== clientId) {
 			return oauthError("invalid_grant", "The code is not one this app was given");
@@ -1122,7 +1131,7 @@ ${
 			await storage.oauth.revoke(grant.id, now);
 			return oauthError("invalid_grant", "The code was already used");
 		}
-		return issued(grant, 1, now);
+		return issued(grant, 1, clock());
 	}
 
 	async function refresh(
@@ -1136,7 +1145,7 @@ ${
 		let requested = single(form, "resource");
 		let scope = single(form, "scope");
 		for (let attempt = 0; attempt < 3; attempt++) {
-			let now = clock();
+			let now = await storedNow();
 			let grant = await storage.oauth.grant(claims.grantId);
 			if (!grant || grant.clientId !== clientId || grant.generation === 0 || grant.endedAt) {
 				return oauthError("invalid_grant", "The grant has ended");
@@ -1200,13 +1209,13 @@ ${
 				let stands = await storage.oauth.standsAt(grant.id, grant.generation);
 				if (stands === "pending") return pendingAnswer();
 				if (!stands) continue;
-				return issued(grant, grant.generation, now, scopes);
+				return issued(grant, grant.generation, clock(), scopes);
 			}
 			let rotated = await storage.oauth.rotate(grant.id, grant.generation, now);
 			if (rotated === "pending") return pendingAnswer();
 			if (rotated) {
 				await storage.oauth.useClient(clientId, now);
-				return issued(grant, grant.generation + 1, now, scopes);
+				return issued(grant, grant.generation + 1, clock(), scopes);
 			}
 		}
 		return oauthError("temporarily_unavailable", "The grant is changing; try again", 503);
@@ -1242,8 +1251,8 @@ ${
 		let scope = single(form, "scope");
 		if (scope === "") return oauthError("invalid_request", "scope is repeated");
 		let target = requested ?? resource;
-		let now = clock();
 		try {
+			let now = await storedNow();
 			// A new user code may collide with one still kept: a fresh pair then, a few times at most.
 			for (let attempt = 0; attempt < 3; attempt++) {
 				let device = newDeviceCode();
@@ -1525,7 +1534,9 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 	): Promise<{ code: string; waiting: OAuthDeviceRecord } | undefined> {
 		let code = typed === undefined ? undefined : normalUserCode(typed);
 		let waiting = code ? await storage.oauth.deviceByUserCode(userCodeDigest(code)) : undefined;
-		if (!code || !waiting || waiting.decision || waiting.expiresAt <= clock()) return undefined;
+		if (!code || !waiting || waiting.decision || waiting.expiresAt <= await storedNow()) {
+			return undefined;
+		}
 		return { code, waiting };
 	}
 
@@ -1585,7 +1596,7 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 			if (!tokenMatches(deviceRequestToken(sessionId, waiting), single(form, "request"))) {
 				return notShown();
 			}
-			let now = clock();
+			let now = await storedNow();
 			if (single(form, "decision") !== "approve") {
 				// A cancel that came after another decision, or after the expiry, changed nothing.
 				if (!await storage.oauth.denyDevice(waiting.deviceHash, now)) return stale();
@@ -1663,7 +1674,7 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 		if (requested !== undefined && requested !== waiting.resource) {
 			return oauthError("invalid_target", "resource differs from the device authorization's");
 		}
-		let now = clock();
+		let now = await storedNow();
 		if (waiting.decision === "denied") return oauthError("access_denied", "The person declined");
 		if (waiting.decision === "approved") {
 			let grant = waiting.grantId ? await storage.oauth.grant(waiting.grantId) : undefined;
@@ -1691,7 +1702,7 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 				await storage.oauth.revoke(grant.id, now);
 				return oauthError("invalid_grant", "The device code was already used");
 			}
-			return issued(grant, 1, now);
+			return issued(grant, 1, clock());
 		}
 		if (waiting.expiresAt <= now) {
 			return oauthError("expired_token", "The device code has expired; start again");
@@ -1980,7 +1991,13 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 		async signingOut(sessionId) {
 			await storage.oauth.signOut(sessionId, clock());
 		},
-		sweep: () => storage.oauth.sweep(clock()),
+		// As of the earlier clock: forgetting a row late is always safe, so neither a process's clock
+		// nor the database's running ahead forgets a code or a DPoP proof early.
+		async sweep() {
+			let now = clock();
+			let stored = await storedNow();
+			return storage.oauth.sweep(stored < now ? stored : now);
+		},
 		serveExchange(mint, audiences) {
 			exchange = {
 				mint,

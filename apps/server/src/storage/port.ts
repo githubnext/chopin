@@ -1600,6 +1600,11 @@ export interface StorageAdapter {
 	readonly systemInstructions: SystemInstructionStore;
 	readonly deferredTurns: DeferredTurnStore;
 
+	/**
+	 * The database's clock, which every Chopin process sharing this storage reads alike, whatever
+	 * its own clock says. Storage kept in one process has none: its clock is that process's.
+	 */
+	now?(): Promise<Date>;
 	migrate(): Promise<void>;
 	health(): Promise<void>;
 	close(): Promise<void>;

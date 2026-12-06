@@ -1,11 +1,13 @@
 import { describe, expect, it } from "bun:test";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
+import { SQL } from "bun";
 import { calculateJwkThumbprint, exportJWK, generateKeyPair, SignJWT } from "jose";
 
 import { registerAuthRoutes } from "../auth/routes";
 import { Router } from "../http/router";
 import { registerMcpRoutes } from "../mcp/routes";
 import { MemoryStorage } from "../storage/memory/adapter";
+import { PostgresStorage } from "../storage/postgres/adapter";
 import { GitHubError } from "../github/client";
 import { StorageError } from "../storage/errors";
 import { OAUTH_GRANT_IDLE_MS, OAUTH_GRANT_MAX_MS } from "../storage/model";
@@ -157,12 +159,13 @@ function form(values: Record<string, string>, headers: Record<string, string> = 
 	};
 }
 
-function setup(
+function setup<Storage extends MemoryStorage | PostgresStorage = MemoryStorage>(
 	config: AuthConfig = CONFIG,
 	documents?: DocumentFetching,
-	storage = new MemoryStorage(),
+	storage: Storage = new MemoryStorage() as Storage,
+	start = new Date("2026-09-01T09:00:00.000Z"),
 ) {
-	let now = new Date("2026-09-01T09:00:00.000Z");
+	let now = start;
 	let github = new FakeGitHub();
 	let router = new Router();
 	let lease = { writing: true };
@@ -3964,3 +3967,232 @@ describe("Chopin's OAuth endpoints while PostgreSQL can't be reached", () => {
 		}
 	});
 });
+
+describe.skipIf(!process.env.TEST_DATABASE_URL)(
+	"OAuth's windows on PostgreSQL, whatever the server processes' clocks say",
+	() => {
+		const SKEW = 120_000;
+
+		/** Two server processes on one database: one whose clock is `skew` off the database's, one right. */
+		async function processes(skew: number) {
+			let url = process.env.TEST_DATABASE_URL!;
+			let storage = new PostgresStorage(url);
+			await storage.migrate();
+			let sql = new SQL(url);
+			let skewed = setup(CONFIG, undefined, storage, new Date(Date.now() + skew));
+			let right = setup(CONFIG, undefined, storage, new Date());
+			return {
+				skewed,
+				right,
+				/** The database's clock moves `ms` on for `clientId`'s rows: their times move back that much. */
+				async elapse(clientId: string, ms: number) {
+					let by = `${ms} milliseconds`;
+					// Rows are stored under a digest of the client's ID.
+					let key = createHash("sha256").update(clientId).digest("base64url");
+					await sql`
+						UPDATE oauth_grants SET created_at = created_at - ${by}::interval,
+							code_expires_at = code_expires_at - ${by}::interval,
+							rotated_at = rotated_at - ${by}::interval, used_at = used_at - ${by}::interval
+						WHERE client_id = ${key}
+					`;
+					await sql`
+						UPDATE oauth_device_requests SET created_at = created_at - ${by}::interval,
+							expires_at = expires_at - ${by}::interval, polled_at = polled_at - ${by}::interval,
+							decided_at = decided_at - ${by}::interval
+						WHERE client_id = ${key}
+					`;
+				},
+				async close() {
+					await sql.close();
+					await storage.close();
+				},
+			};
+		}
+
+		it("ends the grant on a previous refresh token 65 seconds after a process ahead rotated it", async () => {
+			let world = await processes(SKEW);
+			try {
+				let clientId = await world.skewed.register();
+				let tokens = await world.skewed.connect(clientId);
+				let rotated = await world.skewed.refresh(clientId, tokens.refresh_token);
+				expect(rotated.status).toBe(200);
+				await world.elapse(clientId, 65_000);
+				let again = await world.right.refresh(clientId, tokens.refresh_token);
+				expect([again.status, await again.json()]).toMatchObject([400, {
+					error: "invalid_grant",
+					error_description: "The refresh token was already used",
+				}]);
+			} finally {
+				await world.close();
+			}
+		});
+
+		it("gives the same successor for a previous refresh token 2 seconds after a process behind rotated it", async () => {
+			let world = await processes(-SKEW);
+			try {
+				let clientId = await world.skewed.register();
+				let tokens = await world.skewed.connect(clientId);
+				let rotated = await world.skewed.refresh(clientId, tokens.refresh_token);
+				let successor = ((await rotated.json()) as { refresh_token: string }).refresh_token;
+				await world.elapse(clientId, 2_000);
+				let again = await world.right.refresh(clientId, tokens.refresh_token);
+				expect([again.status, ((await again.json()) as { refresh_token: string }).refresh_token])
+					.toEqual([200, successor]);
+			} finally {
+				await world.close();
+			}
+		});
+
+		/** A code `approving` gave `clientId`, and its redemption at `redeeming`. */
+		async function approval(
+			approving: ReturnType<typeof setup>,
+			redeeming: ReturnType<typeof setup>,
+			clientId: string,
+		) {
+			let path = approving.authorizePath(clientId, {}, await challengeOf(VERIFIER));
+			let { cookie, resume, response } = await approving.signIn(path);
+			let fields = await approving.consent(
+				response.headers.get("location")!,
+				`${cookie}; ${resume}`,
+			);
+			let approved = await approving.handle(
+				"/oauth/authorize",
+				form({ ...fields, decision: "approve" }, { cookie, origin: ORIGIN }),
+			);
+			let code = new URL(approved.headers.get("location")!).searchParams.get("code")!;
+			return () =>
+				redeeming.handle(
+					"/oauth/token",
+					form({
+						grant_type: "authorization_code",
+						client_id: clientId,
+						code,
+						code_verifier: VERIFIER,
+						redirect_uri: "http://127.0.0.1:43123/callback",
+						resource: RESOURCE,
+					}),
+				);
+		}
+
+		it("redeems a code 2 seconds after a process behind approved it", async () => {
+			let world = await processes(-SKEW);
+			try {
+				let clientId = await world.skewed.register();
+				let redeem = await approval(world.skewed, world.right, clientId);
+				await world.elapse(clientId, 2_000);
+				expect((await redeem()).status).toBe(200);
+			} finally {
+				await world.close();
+			}
+		});
+
+		it("refuses a code 65 seconds after a process ahead approved it", async () => {
+			let world = await processes(SKEW);
+			try {
+				let clientId = await world.skewed.register();
+				let redeem = await approval(world.skewed, world.right, clientId);
+				await world.elapse(clientId, 65_000);
+				let answer = await redeem();
+				expect([answer.status, await answer.json()]).toMatchObject([400, {
+					error: "invalid_grant",
+					error_description: "The code has expired",
+				}]);
+			} finally {
+				await world.close();
+			}
+		});
+
+		it("keeps a code approved a moment ago through a sweep by a process ahead", async () => {
+			let world = await processes(SKEW);
+			try {
+				let clientId = await world.right.register();
+				let redeem = await approval(world.right, world.right, clientId);
+				await world.skewed.auth.oauth!.sweep();
+				expect((await redeem()).status).toBe(200);
+			} finally {
+				await world.close();
+			}
+		});
+
+		it("refuses a DPoP proof used again after a sweep by a process whose clock is behind the database's", async () => {
+			// A proof used 250 seconds ago by a process 2 minutes behind: its five minutes haven't passed
+			// on that process's clock, but the minute it is remembered after them has on the database's.
+			let world = await processes(-SKEW - 250_000);
+			try {
+				let { skewed } = world;
+				let key = await proofKey();
+				let clientId = await skewed.register();
+				let tokens = await skewed.connect(clientId, undefined, {
+					dpop: await proof(key, skewed.clock.now),
+				});
+				let used = await proof(key, skewed.clock.now);
+				let first = await skewed.refresh(clientId, tokens.refresh_token, { dpop: used });
+				let rotated = ((await first.json()) as { refresh_token: string }).refresh_token;
+				skewed.clock.advance(250_000);
+				await world.elapse(clientId, 250_000);
+				await skewed.auth.oauth!.sweep();
+				let again = await skewed.refresh(clientId, rotated, { dpop: used });
+				expect(await again.json()).toMatchObject({ error: "invalid_dpop_proof" });
+			} finally {
+				await world.close();
+			}
+		});
+
+		it("keeps a device code a process behind started waiting nine minutes later, and has it expire after ten", async () => {
+			let world = await processes(-SKEW);
+			try {
+				let device = deviceFlow(world.skewed);
+				let clientId = await device.registerDevice();
+				let started = await device.start(clientId);
+				let { cookie } = await deviceFlow(world.right).signInAt(started.verification_uri_complete);
+				await world.elapse(clientId, 9 * 60_000);
+				let waiting = await deviceFlow(world.right).poll(clientId, started.device_code);
+				expect(await waiting.json()).toMatchObject({ error: "authorization_pending" });
+				let fields = await deviceFlow(world.right).lookUp(cookie, started.user_code);
+				await world.elapse(clientId, 60_000);
+				let late = await deviceFlow(world.right).decide(cookie, fields, "approve");
+				expect(late.status).toBe(400);
+				let expired = await deviceFlow(world.right).poll(clientId, started.device_code);
+				expect(await expired.json()).toMatchObject({ error: "expired_token" });
+			} finally {
+				await world.close();
+			}
+		});
+
+		it("has a device code a process ahead started expire ten minutes later", async () => {
+			let world = await processes(SKEW);
+			try {
+				let device = deviceFlow(world.skewed);
+				let clientId = await device.registerDevice();
+				let started = await device.start(clientId);
+				let { cookie } = await deviceFlow(world.right).signInAt(started.verification_uri_complete);
+				await world.elapse(clientId, 10 * 60_000);
+				let page = await world.right.handle(
+					"/oauth/device",
+					form({ user_code: started.user_code }, { cookie, origin: ORIGIN }),
+				);
+				expect(page.status).toBe(400);
+				let expired = await deviceFlow(world.right).poll(clientId, started.device_code);
+				expect(await expired.json()).toMatchObject({ error: "expired_token" });
+			} finally {
+				await world.close();
+			}
+		});
+
+		it("doesn't slow down a device poll 6 seconds after one by a process ahead", async () => {
+			let world = await processes(SKEW);
+			try {
+				let device = deviceFlow(world.skewed);
+				let clientId = await device.registerDevice();
+				let started = await device.start(clientId);
+				let first = await device.poll(clientId, started.device_code);
+				expect(await first.json()).toMatchObject({ error: "authorization_pending" });
+				await world.elapse(clientId, 6_000);
+				let next = await deviceFlow(world.right).poll(clientId, started.device_code);
+				expect(await next.json()).toMatchObject({ error: "authorization_pending" });
+			} finally {
+				await world.close();
+			}
+		});
+	},
+);
