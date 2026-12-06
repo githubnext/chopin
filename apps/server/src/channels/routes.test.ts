@@ -437,8 +437,35 @@ describe("channel routes", () => {
 			refused('`os` takes one of "linux", "windows"'),
 		);
 		expect(await refusal({ title: 7 })).toEqual(refused("`title` needs a string"));
-		expect(await refusal({ title: "Bell\u0007" })).toEqual(refused("`title` isn't accepted"));
+		expect(await refusal({ title: "Bell\u0007" })).toEqual(
+			refused("`title` can't hold control characters"),
+		);
+		expect(await refusal({ title: "Desktop app", parent: "doc-1" })).toEqual(
+			refused("it has a field this route doesn't take"),
+		);
 		expect(await refusal(["Desktop app"])).toEqual(refused("the body needs an object"));
+		// A body that isn't there, isn't JSON or is too large says that, not what an object needs.
+		let sent = async (body: string | undefined) => {
+			let answer = await router.handle(
+				request("/api/repositories/octo-org/score/channels", cookie, {
+					method: "POST",
+					headers: { "content-type": "application/json", origin: "https://chopin.test" },
+					...(body === undefined ? {} : { body }),
+				}),
+			);
+			return [answer!.status, await answer!.json()];
+		};
+		let unread = (message: string) => [400, { error: "invalid-request", message }];
+		expect(await sent(undefined)).toEqual(
+			unread("The request has no body: send its fields as JSON."),
+		);
+		expect(await sent("{title")).toEqual(unread("The request body isn't JSON."));
+		expect(await sent(JSON.stringify({ title: "x".repeat(5_000) }))).toEqual(
+			unread("The request body is larger than 4096 bytes."),
+		);
+		// Both fields may be left out: Chopin names it, on the pool's default OS.
+		let defaults = await sent("{}");
+		expect(defaults![0]).toBe(201);
 	});
 
 	it("exposes child parents without accepting them on top-level creation", async () => {
@@ -479,10 +506,17 @@ describe("channel routes", () => {
 				}),
 			},
 		));
-		expect(forged!.status).toBe(201);
-		let forgedChannel = (await forged!.json()).channel;
-		expect(forgedChannel.parentChannelId).toBeUndefined();
-		expect((await storage.channels.get(forgedChannel.id))?.parentChannelId).toBeUndefined();
+		// A parent is a field top-level creation doesn't take: it is refused, and nothing is made.
+		expect([forged!.status, await forged!.json()]).toEqual([400, {
+			error: "invalid-request",
+			message: "The request doesn't fit this route: it has a field this route doesn't take.",
+		}]);
+		let after = await router.handle(request("/api/repositories/octo-org/score/channels", cookie));
+		expect(
+			(await after!.json()).channels.some((channel: { title: string }) =>
+				channel.title === "Forged nested child"
+			),
+		).toBe(false);
 	});
 
 	it("resolves canonical and historical document paths within the authorized repository", async () => {
