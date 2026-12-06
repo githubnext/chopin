@@ -1,7 +1,8 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
 	chmodSync,
+	existsSync,
 	lstatSync,
 	mkdirSync,
 	readdirSync,
@@ -278,6 +279,9 @@ export function serveLauncher(
 	 * Answers `request`; `after` runs once the reply is written, so an attach's reply comes before the
 	 * output it starts.
 	 */
+	/** Identity requests run one at a time. */
+	let identities = Promise.resolve<unknown>(undefined);
+
 	let handle = async (
 		connection: Connection,
 		request: Request,
@@ -345,6 +349,11 @@ export function serveLauncher(
 					ok: true,
 					launches: [...launches.values()].filter(launch => launch.pid).map(state),
 				};
+			case "identity": {
+				let changed = identities.then(() => applyIdentity(request.chain, request.hostname, log));
+				identities = changed.catch(() => {});
+				return { id: request.id, ok: true, changed: await changed };
+			}
 		}
 	};
 
@@ -416,6 +425,78 @@ export function serveLauncher(
 		/** Stops listening; launches keep running until the process ends. */
 		close: () => new Promise<void>(resolve => server.close(() => resolve())),
 	};
+}
+
+/** Where the guest records the chain its disk belongs to. */
+const CHAIN_FILE = "/var/lib/chopin/chain";
+
+/** Writes `text` to `path` whole: a new file beside it, then renamed over it. */
+function replaceFile(path: string, text: string, mode: number) {
+	let fresh = `${path}.chopin-${randomBytes(6).toString("hex")}`;
+	writeFileSync(fresh, text, { mode, flag: "wx" });
+	try {
+		chmodSync(fresh, mode);
+		renameSync(fresh, path);
+	} catch (error) {
+		rmSync(fresh, { force: true });
+		throw error;
+	}
+}
+
+/** Runs `program` with `args`; a program that fails or is missing fails the identity request. */
+function run(program: string, args: string[]) {
+	let result = spawnSync(program, args, { stdio: "ignore", timeout: 60_000 });
+	if (result.error || result.status !== 0) {
+		throw new Refused(
+			"failed",
+			`${program} ${args.join(" ")} failed while setting the guest's identity.`,
+		);
+	}
+}
+
+/**
+ * Makes the guest the machine of `chain`: when its disk was recorded for another chain (a new
+ * document's first launch from a shared base, or a fork of another document), it gets a fresh random
+ * machine ID, new SSH host keys and `hostname`, so no two documents' guests share them; the chain is
+ * recorded last, so a guest stopped halfway does every step again the next time. The same chain
+ * changes nothing. Answers whether anything changed.
+ */
+function applyIdentity(chain: string, hostname: string, log: (line: string) => void): boolean {
+	let recorded = existsSync(CHAIN_FILE) ? readFileSync(CHAIN_FILE, "utf8").trim() : undefined;
+	if (recorded === chain) return false;
+	let id = randomBytes(16);
+	id[6] = (id[6]! & 0x0f) | 0x40;
+	id[8] = (id[8]! & 0x3f) | 0x80;
+	replaceFile("/etc/machine-id", `${id.toString("hex")}\n`, 0o444);
+	let dbus = "/var/lib/dbus/machine-id";
+	if (existsSync(dbus) && lstatSync(dbus).isFile()) {
+		replaceFile(dbus, `${id.toString("hex")}\n`, 0o444);
+	}
+	spawnSync("/usr/bin/systemctl", ["restart", "systemd-journald.service"], {
+		stdio: "ignore",
+		timeout: 60_000,
+	});
+	if (existsSync("/usr/bin/ssh-keygen")) {
+		let ssh = "/etc/ssh";
+		for (let name of existsSync(ssh) ? readdirSync(ssh) : []) {
+			if (/^ssh_host_.*_key(?:\.pub)?$/.test(name)) rmSync(join(ssh, name), { force: true });
+		}
+		run("/usr/bin/ssh-keygen", ["-A"]);
+		spawnSync("/usr/bin/systemctl", ["try-restart", "ssh.service"], {
+			stdio: "ignore",
+			timeout: 60_000,
+		});
+	}
+	writeFileSync("/proc/sys/kernel/hostname", hostname);
+	replaceFile("/etc/hostname", `${hostname}\n`, 0o644);
+	let hosts = existsSync("/etc/hosts") ? readFileSync("/etc/hosts", "utf8").split("\n") : [];
+	let named = hosts.filter(line => !/^127\.0\.1\.1\s/.test(line));
+	if (named.at(-1) === "") named.pop();
+	replaceFile("/etc/hosts", `${[...named, `127.0.1.1\t${hostname}`].join("\n")}\n`, 0o644);
+	mkdirSync("/var/lib/chopin", { recursive: true, mode: 0o755 });
+	replaceFile(CHAIN_FILE, `${chain}\n`, 0o644);
+	log(`identity set for chain ${chain}`);
+	return true;
 }
 
 /**

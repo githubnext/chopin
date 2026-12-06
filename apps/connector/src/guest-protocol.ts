@@ -71,7 +71,8 @@ export type Request =
 	| { id: number; op: "signal"; launch: string; signal: Signal }
 	| { id: number; op: "put"; launch: string; name: string; data: string }
 	| { id: number; op: "forget"; launch: string }
-	| { id: number; op: "list" };
+	| { id: number; op: "list" }
+	| { id: number; op: "identity"; chain: string; hostname: string };
 
 /** One launch as `list` and `start` describe it. */
 export type LaunchState = { launch: string; pid: number; ended: Ended | null; written: Offsets };
@@ -91,6 +92,7 @@ export type Reply =
 	| { id: number; ok: true; version: number; boot: string; reseeds: boolean }
 	| { id: number; ok: true; launch: LaunchState }
 	| { id: number; ok: true; launches: LaunchState[] }
+	| { id: number; ok: true; changed: boolean }
 	| { id: number; ok: true }
 	| { id: number; ok: false; code: RefusalCode; message: string };
 
@@ -169,6 +171,11 @@ function offset(value: unknown): value is number {
 /** Whether `value` names a launch or a credential file: no path, no dot or dot-dot. */
 export function isName(value: unknown): value is string {
 	return typeof value === "string" && NAME.test(value) && value !== "." && value !== "..";
+}
+
+/** Whether `value` is a hostname of one RFC 1123 label: lowercase letters, digits and inner hyphens. */
+export function isHostname(value: unknown): value is string {
+	return typeof value === "string" && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(value);
 }
 
 function strings(value: unknown): value is string[] {
@@ -272,6 +279,15 @@ export function parseRequest(line: Buffer): Request {
 			return { id: id as number, op: "forget", launch: launch() };
 		case "list":
 			return { id: id as number, op: "list" };
+		case "identity":
+			if (!isName(message.chain)) refuse("Its chain isn't a chain id.");
+			if (!isHostname(message.hostname)) refuse("Its hostname isn't one RFC 1123 label.");
+			return {
+				id: id as number,
+				op: "identity",
+				chain: message.chain as string,
+				hostname: message.hostname as string,
+			};
 		default:
 			return refuse("It names no operation the launcher knows.");
 	}
@@ -385,6 +401,12 @@ export function parseFromGuest(line: Buffer): Reply | GuestEvent {
 	}
 	if ("launch" in message) {
 		return { id: id as number, ok: true, launch: launchState(message.launch) };
+	}
+	if ("changed" in message) {
+		if (typeof message.changed !== "boolean") {
+			bad("An identity reply doesn't say whether it changed.");
+		}
+		return { id: id as number, ok: true, changed: message.changed };
 	}
 	if ("launches" in message) {
 		if (!Array.isArray(message.launches) || message.launches.length > 1000) {
