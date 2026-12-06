@@ -6016,6 +6016,43 @@ test("a build's GitHub tokens are revoked at GitHub once it ends, and kept while
 	expect(await revokedSoon(revoked, [token])).toEqual([token]);
 });
 
+test("a build's end, named with the build, revokes its tokens at once, before its record is read again", async () => {
+	let { app, revoked } = fakeApp();
+	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let { request, pairRunner, runtime } = await setup(undefined, {
+		app,
+		implementations: () =>
+			({
+				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: async () => {},
+				connected: async () => {},
+			}) as unknown as ImplementationConnector,
+	});
+	let connection = await pairRunner("D");
+	for (let id of ["build-1", "build-2"]) {
+		builds.set(`D ${id}`, {
+			repository: "org/repo",
+			starter: "alice",
+			machineId: connection.machine,
+		});
+	}
+	let token = async (run: string) =>
+		(await (await request(
+			"/api/connector/github-token",
+			{ repository: "org/repo", purpose: "run", run, document: "D" },
+			undefined,
+			connection.machineToken,
+		)).json()).token as string;
+	let first = await token("build-1");
+	let second = await token("build-2");
+	// Its record still reads as live: only the build named ends, and the other is kept.
+	runtime.buildEnded("D", "build-1");
+	expect(await revokedSoon(revoked, [first])).toEqual([first]);
+	await Bun.sleep(20);
+	expect(revoked).not.toContain(second);
+});
+
 test("an ask for a GitHub token that doesn't say what it is for gets none; without the App's key, no-grant", async () => {
 	let { request, pairPool } = await setup();
 	let connection = await pairPool();

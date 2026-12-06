@@ -7623,9 +7623,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		/** Storage's runners read, as before anything is admitted: `runnerState` holds them after. */
 		runnersRead: () => readPoolRunners(),
 		machineMay,
-		/** A build of a document ended: the GitHub tokens of each of its runs that is over are revoked. */
+		/**
+		 * A build of a document ended: that build's (`buildId`) run logins and GitHub tokens end at
+		 * once, and a token being minted for it is refused, before anything is read again; then the
+		 * tokens of each of the document's runs that is over.
+		 */
 		buildEnded: (documentId: string, buildId: string) => {
 			endedRuns.ended(buildId);
+			appTokens?.ended(buildId);
 			void appTokens?.check(documentId);
 		},
 		route,
