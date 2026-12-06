@@ -6,6 +6,7 @@ import { Router } from "../http/router";
 import { StorageError } from "../storage/errors";
 import { MemoryStorage } from "../storage/memory/adapter";
 import {
+	basePush,
 	registerGitHubWebhook,
 	signedBy,
 	WEBHOOK_MAX_BYTES,
@@ -833,6 +834,74 @@ function push(
 		...overrides,
 	};
 }
+
+describe("reading a push delivery", () => {
+	/** `basePush` of `payload`, as JSON, or as written where it is a string. */
+	let read = (payload: unknown) =>
+		basePush(
+			new TextEncoder().encode(typeof payload === "string" ? payload : JSON.stringify(payload)),
+		);
+	const FOUND = {
+		repository: { id: "R_score", owner: "octo-org", name: "score" },
+		push: `${"a".repeat(40)}..${"b".repeat(40)}@1765000000`,
+	};
+	/** A push whose repository has `changes` made to it. */
+	let pushOf = (changes: Record<string, unknown>) =>
+		push({ repository: { ...push().repository, ...changes } });
+
+	it("reads the repository, the push, and whether it changes the bases, from a push GitHub sends", () => {
+		expect(read(push())).toEqual({ ...FOUND, changesBase: true });
+		expect(read(push({ deleted: true }))).toEqual({ ...FOUND, changesBase: false });
+		expect(read(push({ ref: "refs/heads/feature" }))).toEqual({ ...FOUND, changesBase: false });
+		// GitHub's time of the push may be the epoch itself.
+		expect(read(pushOf({ pushed_at: 0 }))?.push).toBe(`${"a".repeat(40)}..${"b".repeat(40)}@0`);
+	});
+
+	it("reads nothing from a body that isn't a push GitHub sends", () => {
+		for (
+			let body of [
+				"not json",
+				"null",
+				"0",
+				'"push"',
+				push({ ref: 1 }),
+				push({ before: 1 }),
+				push({ before: "abc" }),
+				push({ after: 1 }),
+				push({ after: "abc" }),
+				push({ repository: undefined }),
+				push({ repository: "R_score" }),
+				pushOf({ node_id: undefined }),
+				pushOf({ node_id: 1 }),
+				pushOf({ node_id: "" }),
+				pushOf({ name: undefined }),
+				pushOf({ name: 1 }),
+				pushOf({ name: "" }),
+				pushOf({ owner: undefined }),
+				pushOf({ owner: null }),
+				pushOf({ owner: "octo-org" }),
+				pushOf({ owner: { login: 1 } }),
+				pushOf({ owner: { login: "" } }),
+				pushOf({ default_branch: undefined }),
+				pushOf({ default_branch: 1 }),
+				pushOf({ default_branch: "" }),
+				pushOf({ pushed_at: "1765000000" }),
+				pushOf({ pushed_at: 1.5 }),
+				pushOf({ pushed_at: -1 }),
+				pushOf({ pushed_at: 2 ** 60 }),
+			]
+		) {
+			expect(read(body), JSON.stringify(body)).toBeUndefined();
+		}
+	});
+
+	it("reads a push's listed changes whatever else its commits hold", () => {
+		expect(
+			read(push({}, [null, "a commit", { added: [1, null], removed: "Cargo.lock", modified: [] }])),
+		).toEqual({ ...FOUND, changesBase: false });
+		expect(read(push({}, [null, { added: [1, "go.sum"] }]))?.changesBase).toBe(true);
+	});
+});
 
 describe("a push to the GitHub App's webhook", () => {
 	/** The webhook, its bases built again for each push it takes, on a process that is the writer while `writer.is`. */
