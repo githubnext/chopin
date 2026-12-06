@@ -4698,6 +4698,7 @@ function causedRoom(context: Room, cause: () => string | null): DocumentRoom {
 		...(context.children ? { children: causedBy(context.children, cause) } : {}),
 		turnSignal: () => chat.turnController?.signal,
 		beforeWrite: async () => await chat.beforeWrite?.(),
+		toolFinished: (id, output, success) => chat.toolFinished?.(id, output, success),
 		...(context.threadAsked && { decisionsAsked: context.threadAsked }),
 		...(context.unsentDecisions && { unsentDecisions: context.unsentDecisions }),
 		...(!chat.job && {

@@ -66,8 +66,8 @@ type PlannerCallOptions = {
 };
 
 /**
- * Tells the chat when a host tool's own execution ends; the harness reports its result
- * only at step end. A `toolSignal` stops the tool as the caller's signal does.
+ * Tells the Chat or thread whose turn this is when a host tool's own execution ends; the harness
+ * reports its result only at step end. A `toolSignal` stops the tool as the caller's signal does.
  */
 function reporting(tools: ToolSet, room: DocumentRoom, toolSignal?: AbortSignal): ToolSet {
 	return Object.fromEntries(
@@ -87,11 +87,11 @@ function reporting(tools: ToolSet, room: DocumentRoom, toolSignal?: AbortSignal)
 							toolSignal ? { ...options, abortSignal: AbortSignal.any(stops) } : options,
 						);
 					} catch (error) {
-						room.plan.chat?.toolFinished?.(options.toolCallId, error, false);
+						room.toolFinished?.(options.toolCallId, error, false);
 						throw error;
 					}
 					if (typeof output !== "object" || output === null || !(Symbol.asyncIterator in output)) {
-						room.plan.chat?.toolFinished?.(options.toolCallId, output, true);
+						room.toolFinished?.(options.toolCallId, output, true);
 					}
 					return output;
 				},
