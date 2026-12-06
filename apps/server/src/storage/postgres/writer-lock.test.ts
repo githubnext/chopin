@@ -95,6 +95,30 @@ if (url) {
 			}
 		});
 
+		it("commits another document that carries its unchanged title while one document's commit waits", async () => {
+			let { storage, first, second, commit } = await twoDocuments();
+			let sql = new SQL(url);
+			let release: (() => Promise<void>) | undefined;
+			try {
+				release = await holdChannel(sql, first);
+				let waiting = commit(first);
+				await lockWaiters(sql, 1);
+				// A document's commit carries its title on every change; one that doesn't change it runs
+				// beside the others.
+				expect(await within(commit(second, "Another plan"), 2_000)).toMatchObject({
+					revision: 1,
+					repeated: false,
+				});
+				await release();
+				release = undefined;
+				await waiting;
+			} finally {
+				await release?.();
+				await storage.close();
+				await sql.close();
+			}
+		});
+
 		it("leases a pool machine while a document's commit waits for its channel", async () => {
 			let { storage, lease, userId, first, commit } = await twoDocuments();
 			let sql = new SQL(url);
@@ -135,6 +159,7 @@ if (url) {
 				release = undefined;
 				expect(await inFlight).toMatchObject({ revision: 1, repeated: false });
 				expect(await alone).toMatchObject({ revision: 1, repeated: false });
+				expect((await storage.channels.get(second))?.title).toBe("A new title");
 			} finally {
 				await release?.();
 				await storage.close();
