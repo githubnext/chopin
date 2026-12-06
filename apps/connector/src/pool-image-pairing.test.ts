@@ -12,7 +12,7 @@ import {
 	CONNECTOR_VERSION_HEADER,
 } from "@chopin/protocol/connector";
 import { CONNECTOR_PROTOCOL, VERSION } from "./version";
-import { pair } from "./machine";
+import { pair, vmIdentity } from "./machine";
 import { createOutput } from "./output";
 
 const RESOURCE_ID = "/subscriptions/479660e3-f962-4d06-8206-a5854ef0d862/resourceGroups/pool"
@@ -158,6 +158,7 @@ async function poolImage(options: {
 	cleanup.push(() => chopin.stop(true));
 	let url = `http://127.0.0.1:${chopin.port}`;
 	return {
+		url,
 		helperRequests,
 		calls,
 		keyChallenges,
@@ -240,6 +241,57 @@ test.skipIf(process.platform !== "win32").each(
 				? [[VERSION_PATH, ""], [PAIR_PATH, `{"pool":true,"attestation":"${AZURE_TOKEN}"}`]]
 				: [[VERSION_PATH, ""]],
 		);
+	},
+);
+
+test.skipIf(process.platform !== "linux").each(
+	[
+		["snapshot pairing on", { snapshotImages: true, snapshotImagesOs: ["linux"] }, true],
+		["snapshot pairing off", { snapshotImages: false }, false],
+	] as const,
+)(
+	"with the VM's metadata service closed to the connector's account, --attest pairs only through the image helper (%s)",
+	async (_label, version, pairs) => {
+		// The metadata service as a pool image that allows it to root alone shows it to the
+		// connector's account: every connection is refused.
+		let metadataRequests = 0;
+		let metadata = createServer(socket => {
+			metadataRequests++;
+			socket.destroy();
+		});
+		await new Promise<void>(resolve => metadata.listen(0, "127.0.0.1", resolve));
+		cleanup.push(() => new Promise<void>(resolve => metadata.close(() => resolve())));
+		let port = (metadata.address() as { port: number }).port;
+		let image = await poolImage({ version: () => Response.json(version) });
+		let paired = pair({
+			url: image.url,
+			label: "linux-01",
+			directory: await mkdtemp(join(tmpdir(), "chopin-pair-")),
+			output: createOutput(),
+			signal: new AbortController().signal,
+			attestation: {
+				legacy: () =>
+					vmIdentity("https://management.azure.com/", {
+						endpoint: `http://127.0.0.1:${port}`,
+						timeoutMs: 2_000,
+					}),
+				helperPath: image.socketPath,
+				resourceId: RESOURCE_ID,
+			},
+		});
+		if (pairs) {
+			expect(await paired).toBe(MACHINE_TOKEN);
+			expect(metadataRequests).toBe(0);
+			expect(image.helperRequests.map(request => request.op)).toEqual(["identity-token"]);
+			expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH, CHALLENGE_PATH, PAIR_PATH]);
+		} else {
+			// Without snapshot pairing the connector asks the metadata service itself, which a
+			// root-only rule refuses: it says so, and pairs nothing.
+			await expect(paired).rejects.toThrow("couldn't get this VM's identity");
+			expect(metadataRequests).toBe(1);
+			expect(image.helperRequests).toEqual([]);
+			expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH]);
+		}
 	},
 );
 
