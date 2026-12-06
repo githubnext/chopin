@@ -37,6 +37,8 @@ const RECONNECT_MS = 60_000;
 const RETRY_MS = 1_000;
 /** How often it asks again whether a launch it stopped has ended. */
 const STOPPED_POLL_MS = 100;
+/** How often a launch whose output waits unread asks whether its process ended. */
+const WATCH_MS = 1_000;
 
 /**
  * Whether `error` is the connection to the launcher breaking, which another connection may mend. A
@@ -67,10 +69,10 @@ function wait(ms: number) {
  * then. A launch the guest couldn't start ends with exit code 125 and why on its stderr, once the
  * guest confirmed it holds nothing of it: a process started after all, its start's answer lost, is
  * stopped, and the launch is forgotten with its files. A guest that can't confirm that ends it as a
- * lost guest does. `exit` and `close` come after every byte the launcher held of its output, and the
- * launch is forgotten then. Output nobody reads waits in the guest, once a stream holds its
- * high-water mark here, as a process's pipe would; bytes the launcher no longer held by then are
- * reported with `skipped` (stream, from, to), never made up. A guest that stops answering for good,
+ * lost guest does. `exit` comes once the process ended, and `close` after every byte the launcher
+ * held of its output; the launch is forgotten then. Output nobody reads waits in the guest, once a
+ * stream holds its high-water mark here, as a process's pipe would, and its `exit` still comes; bytes
+ * the launcher no longer held by then are reported with `skipped` (stream, from, to), never made up. A guest that stops answering for good,
  * whose launcher no longer knows the launch, or whose launcher answers what no launcher keeping the
  * protocol does, ends it with one `error` and then `exit` and `close` with no code and no signal.
  * `kill` sends SIGKILL for SIGKILL and SIGTERM for any other signal. Its `pid` is unset: the guest's
@@ -88,6 +90,8 @@ export function spawnInGuest(
 	let sent = false;
 	let forgotten = false;
 	let ended = false;
+	/** How the launch's process ended, once `exit` said so. */
+	let exited: Ended | undefined;
 	let pendingSignal: "SIGTERM" | "SIGKILL" | undefined;
 	let next: Offsets = { stdout: 0, stderr: 0 };
 	let written = 0;
@@ -104,7 +108,7 @@ export function spawnInGuest(
 		signalCode: null as NodeJS.Signals | null,
 		kill(sent?: NodeJS.Signals | number) {
 			let mapped: "SIGTERM" | "SIGKILL" = sent === "SIGKILL" || sent === 9 ? "SIGKILL" : "SIGTERM";
-			if (ended) return false;
+			if (ended || exited) return false;
 			if (!started) {
 				pendingSignal = mapped;
 				return true;
@@ -219,15 +223,23 @@ export function spawnInGuest(
 		return stopped;
 	};
 
+	/** Says how the launch's process ended, once, whether or not its output was read. */
+	let exit = (how: Ended) => {
+		if (exited) return;
+		exited = how;
+		child.exitCode = how.code;
+		child.signalCode = how.signal as NodeJS.Signals | null;
+		child.emit("exit", how.code, how.signal);
+	};
+
 	let end = (how: Ended, error?: unknown) => {
 		if (ended) return;
 		ended = true;
 		// An 'error' nobody listens for would throw here, and the launch must still end.
 		if (error !== undefined && child.listenerCount("error") > 0) child.emit("error", error);
-		child.exitCode = how.code;
-		child.signalCode = how.signal as NodeJS.Signals | null;
 		child.stdin?.destroy();
-		child.emit("exit", how.code, how.signal);
+		exit(how);
+		let { code, signal } = exited!;
 		let flushed = Promise.all(
 			[child.stdout, child.stderr].map(stream =>
 				new Promise(resolve => stream.once("finish", resolve))
@@ -237,7 +249,7 @@ export function spawnInGuest(
 		child.stderr.end();
 		background(
 			"close a launch in a guest",
-			flushed.then(() => child.emit("close", how.code, how.signal)),
+			flushed.then(() => child.emit("close", code, signal)),
 		);
 		// Its output and credentials go from the guest at once, whether or not its output is read.
 		background("forget a launch in a guest", forget());
@@ -307,12 +319,43 @@ export function spawnInGuest(
 			full.delete(stream);
 			if (!full.size) hearing?.resume();
 		});
+		background("watch a launch whose output waits", watch());
+	};
+
+	let watching = false;
+	/**
+	 * While its output waits, asks the launcher whether the launch's process ended, so `exit` comes
+	 * when it did rather than once the output is read. A guest that stops answering meanwhile ends
+	 * the launch as a lost guest, as does a launcher that no longer knows it.
+	 */
+	let watch = async () => {
+		if (watching) return;
+		watching = true;
+		try {
+			while (full.size && !exited && !ended) {
+				let states = await control.run(guest => guest.list());
+				let state = states.find(found => found.launch === launchId);
+				if (!state) {
+					throw new GuestChannelError(
+						"refused",
+						`The guest's launcher no longer knows launch ${launchId}.`,
+						"unknown-launch",
+					);
+				}
+				if (state.ended) exit(state.ended);
+				else await wait(WATCH_MS);
+			}
+		} catch (error) {
+			end({ code: null, signal: null }, error);
+		} finally {
+			watching = false;
+		}
 	};
 
 	/** Hears the launch's output and end from `next` on, attaching again whenever a connection breaks. */
 	let attend = async () => {
 		let how = await output.run(async (guest, progressed) => {
-			let exited = Promise.withResolvers<Ended>();
+			let finished = Promise.withResolvers<Ended>();
 			let lost = guest.closed.then(error => {
 				throw error;
 			});
@@ -324,11 +367,11 @@ export function spawnInGuest(
 					next[stream] = to;
 					child.emit("skipped", stream, from, to);
 				},
-				exit: ended => exited.resolve(ended),
+				exit: how => finished.resolve(how),
 			});
 			if (full.size) guest.pause();
 			progressed();
-			return Promise.race([exited.promise, lost]);
+			return Promise.race([finished.promise, lost]);
 		});
 		end(how);
 	};
