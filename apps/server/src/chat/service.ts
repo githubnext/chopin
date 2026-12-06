@@ -2918,6 +2918,8 @@ async function deliver(
 	uncount: () => boolean,
 ): Promise<Reached> {
 	let { chat } = context;
+	// Refused by the turn's machine, which had not taken it (`SteerUnsent`).
+	let unsent = false;
 	let session = await way?.ready;
 	// An instruction is not given to a turn that is being stopped, which would never read it.
 	let stopping = message.invoked && !!chat.turnController?.signal.aborted;
@@ -2973,10 +2975,13 @@ async function deliver(
 				return "unknown";
 			}
 			if (message.waiter) message.waiter.sent = false;
+			unsent = err instanceof SteerUnsent;
 		}
 	}
 	uncount();
-	if (!chat.closed && !occupied(chat) && !behindOwn(chat, message.userId)) {
+	// One the turn never took waited on its machine's answer: it goes in line, where its sender's
+	// access is asked again before it starts, as for any message that waited.
+	if (!unsent && !chat.closed && !occupied(chat) && !behindOwn(chat, message.userId)) {
 		startRun(
 			{ ...context, ...(message.invoked ? { invokedBy: message.userId } : {}) },
 			message.handle,
@@ -3008,6 +3013,7 @@ async function deliver(
 		...(message.invoked ? { invoked: true as const } : {}),
 	};
 	await lineUpSaved(context, entry, item);
+	if (unsent) resume(context);
 	return "reached";
 }
 
