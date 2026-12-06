@@ -8,18 +8,18 @@ You prepare a Windows machine with one PowerShell script, shut it down, and conv
 
 The scripts set up the following in Windows, and the conversion checks each one:
 
-| Piece                | Setting                                                                                                                                            | Why                                                                                                                                                |
-| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Drivers              | virtio-win guest tools; viostor is a boot driver                                                                                                   | Cloud Hypervisor gives the guest a virtio disk and a virtio network adapter                                                                        |
-| Guest agent          | QEMU guest agent on COM1 (`qemu-ga.exe -m isa-serial -p COM1`), with its VSS provider, answering only the commands the host uses                   | Cloud Hypervisor has no named virtio-serial port, so the host reaches the agent through the guest's serial port                                    |
-| COM1                 | Emergency Management Services (EMS) off                                                                                                            | EMS would hold COM1                                                                                                                                |
-| Identity             | `C:\Program Files\Chopin Guest\identity.ps1`                                                                                                       | The host runs it at each wake to give a new chain its own computer name; see [Give each chain its own identity](#give-each-chain-its-own-identity) |
-| SSH                  | OpenSSH server, key sign-in only, no host keys                                                                                                     | Each guest makes its own host keys the first time sshd starts                                                                                      |
-| Administrator        | the built-in account, named as `prepare-guest.ps1 -GuestUser` says (default `Administrator`), with a random password nobody keeps                  | Planners sign in with SSH keys only                                                                                                                |
-| Page file            | `C:\pagefile.sys`, sized by Windows, encrypted (`EncryptPagingFile 1`)                                                                             | The page file is saved with the disk; Windows encrypts it with a key it makes at each boot and keeps only in memory                                |
-| Memory on disk       | no hibernation file, no crash dump, no Windows Error Reporting dump, no PowerShell script block logging                                            | No copy of memory, or of a script that holds a secret, reaches the saved disk                                                                      |
-| Changes on their own | no automatic updates or restarts, no last-access times, no scheduled Defender scan (real-time protection stays on), SysMain and Windows Search off | A saved disk changes only when the session changes it                                                                                              |
-| Clock                | the hardware clock holds UTC (`RealTimeIsUniversal 1`)                                                                                             | Cloud Hypervisor's clock holds UTC                                                                                                                 |
+| Piece                | Setting                                                                                                                                                       | Why                                                                                                                                                |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Drivers              | virtio-win guest tools; viostor is a boot driver                                                                                                              | Cloud Hypervisor gives the guest a virtio disk and a virtio network adapter                                                                        |
+| Guest agent          | QEMU guest agent on COM1 (`qemu-ga.exe -m isa-serial -p COM1`), with its Volume Shadow Copy Service (VSS) provider, answering only the commands the host uses | Cloud Hypervisor has no named virtio-serial port, so the host reaches the agent through the guest's serial port                                    |
+| COM1                 | Emergency Management Services (EMS) off                                                                                                                       | EMS would hold COM1                                                                                                                                |
+| Identity             | `C:\Program Files\Chopin Guest\identity.ps1`                                                                                                                  | The host runs it at each wake to give a new chain its own computer name; see [Give each chain its own identity](#give-each-chain-its-own-identity) |
+| SSH                  | OpenSSH server, key sign-in only, no host keys                                                                                                                | Each guest makes its own host keys the first time sshd starts                                                                                      |
+| Administrator        | the built-in account, named as `prepare-guest.ps1 -GuestUser` says (default `Administrator`), with a random password nobody keeps                             | Planners sign in with SSH keys only                                                                                                                |
+| Page file            | `C:\pagefile.sys`, sized by Windows, encrypted (`EncryptPagingFile 1`)                                                                                        | The page file is saved with the disk; Windows encrypts it with a key it makes at each boot and keeps only in memory                                |
+| Memory on disk       | no hibernation file, no crash dump, no Windows Error Reporting dump, no PowerShell script block logging                                                       | No copy of memory, or of a script that holds a secret, reaches the saved disk                                                                      |
+| Changes on their own | no automatic updates or restarts, no last-access times, no scheduled Defender scan (real-time protection stays on), SysMain and Windows Search off            | A saved disk changes only when the session changes it                                                                                              |
+| Clock                | the hardware clock holds UTC (`RealTimeIsUniversal 1`)                                                                                                        | Cloud Hypervisor's clock holds UTC                                                                                                                 |
 
 Windows Server 2025 Datacenter and Windows 11 Enterprise 24H2 (build 26100) are tested.
 
@@ -65,9 +65,12 @@ DISK_ID=$(az vm show --resource-group RESOURCE_GROUP --name VM_NAME --query stor
 az snapshot create --resource-group RESOURCE_GROUP --name VM_NAME-image --source "$DISK_ID" --incremental false
 az snapshot grant-access --resource-group RESOURCE_GROUP --name VM_NAME-image --duration-in-seconds 3600 --access-level Read --query accessSAS --output tsv > sas.txt
 azcopy copy "$(cat sas.txt)" windows.vhd
+rm sas.txt
+az snapshot revoke-access --resource-group RESOURCE_GROUP --name VM_NAME-image
+az snapshot delete --resource-group RESOURCE_GROUP --name VM_NAME-image
 ```
 
-Replace `RESOURCE_GROUP` and `VM_NAME` with the virtual machine's resource group and name. Download a snapshot rather than the disk itself: Azure throttles a managed disk's own export to the disk's performance tier, while a snapshot downloads at about 500 MB/s.
+Replace `RESOURCE_GROUP` and `VM_NAME` with the virtual machine's resource group and name. The last three commands end the download link and delete the snapshot once the copy is done. Download a snapshot rather than the disk itself: Azure throttles a managed disk's own export to the disk's performance tier, while a snapshot downloads at about 500 MB/s.
 
 ## Convert the disk
 
@@ -86,8 +89,8 @@ Replace `RESOURCE_GROUP` and `VM_NAME` with the virtual machine's resource group
 
 ## Confirm that the image is ready
 
-1. Check that the conversion ended with `convert-guest: wrote windows-guest.img` and exit code 0.
-2. Check the image against its SHA-256:
+1. Check that the conversion ended with exit code 0 and a line that starts with `convert-guest: wrote windows-guest.img`.
+2. In the image's folder, check the image against its SHA-256:
 
    ```bash
    sha256sum --check windows-guest.img.sha256
@@ -112,7 +115,7 @@ cloud-hypervisor --firmware CLOUDHV.fd --disk path=planner.img,image_type=raw,di
 Replace `TAP_NAME` with the tap device of the guest's network. Keep these settings:
 
 - `kvm_hyperv=on`: Windows needs Cloud Hypervisor's Hyper-V enlightenments.
-- `direct=off`: XFS gives a file that shares blocks with a reflink copy 4 KiB direct I/O, so with `direct=on` Cloud Hypervisor gives the guest 4 KiB sectors, and the firmware doesn't find the disk's 512-byte-sector partition table.
+- `direct=off`: on XFS, a file that shares blocks with a reflink copy takes direct I/O only in 4 KiB units. With `direct=on`, Cloud Hypervisor then gives the guest 4 KiB sectors, and the firmware can't read the disk's partition table, which uses 512-byte sectors.
 - `cloud-hypervisor --serial socket=PATH`: the guest agent answers there.
 
 To talk to the guest agent, use `qga.py` from the same folder. For example, to wait until the agent answers and then read the Windows version:
@@ -139,16 +142,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Chopin
 
 Replace `CHAIN` with the chain's id (1 to 64 letters, digits, `-`, or `_`) and `NAME` with the guest's host name (one lower-case DNS label of at most 15 characters). When Windows just booted, add `-ColdBoot`. The script prints one JSON line with the fingerprint of each SSH host key, which the host pins for the chain:
 
-```json
-{
-	"changed": true,
-	"restarting": false,
-	"sshHostKeys": ["ecdsa-sha2-nistp256 SHA256:FINGERPRINT", "ssh-ed25519 SHA256:FINGERPRINT"]
-}
+```text
+{"changed":true,"restarting":false,"sshHostKeys":["ecdsa-sha2-nistp256 SHA256:FINGERPRINT","ssh-ed25519 SHA256:FINGERPRINT","ssh-rsa SHA256:FINGERPRINT"]}
 ```
 
 - **Same chain as last time:** nothing changes, and the script prints `"changed":false` and the same fingerprints as before.
-- **Another chain** (the first wake of a chain from the image, or a fork into a new document): the guest gets new SSH host keys, a new MachineGuid and Windows Update client ID, and the DNS host name `NAME` at once. The computer name becomes `NAME` at the next boot. With `-ColdBoot`, Windows restarts once, so the new computer name applies before any network: wait for the agent again and run the script once more. A fork restored from memory keeps its running programs, so it keeps its old computer name until it next boots.
+- **Another chain, cold boot:** the first wake of a chain from the image, and a fork into another document, which always starts from its copied disk and carries no running programs. Pass `-ColdBoot`. The guest gets new SSH host keys, a new MachineGuid and Windows Update client ID, and the host name `NAME`, then restarts once, so the new computer name applies before any network. Wait for the agent again and run the script once more: it answers `"changed":false`.
+- **Another chain, restored from memory:** a document starts a new chain from its own memory checkpoint. The host does that only from a sleep checkpoint that was never restored before. The guest gets the same new identity without a restart, and its running programs keep going. Its DNS host name is `NAME` at once, and its computer name becomes `NAME` at its next boot.
 
 The script records the chain last, so a guest stopped halfway does it all again at its next wake. It exits 2 when `CHAIN` or `NAME` has the wrong form, and changes nothing then.
 
