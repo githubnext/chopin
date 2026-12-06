@@ -18,6 +18,8 @@ import {
 	forgottenMessage,
 	githubRefusal,
 	MACHINE_SESSIONS_UNAVAILABLE,
+	MACHINE_STOPPED,
+	MACHINE_STOPPED_INVESTIGATION,
 	NO_AI_ACCOUNT,
 	NO_RESULT,
 	NO_ROOM,
@@ -162,6 +164,13 @@ class AiLaunchFailed extends Error {
  * ends its turn, a person stops it, or it can no longer reach Chopin.
  */
 export const INVESTIGATION_LIMIT_MS = 60 * 60 * 1000;
+/**
+ * Why chopin stops, given as its runs' signal's reason, where it stops other than by a person's
+ * Ctrl-C at its terminal: its service stopping or restarting (SIGTERM, or a stop asked through a
+ * file), or chopin ending on a failure. A run it cuts says its machine stopped, not that someone
+ * stopped it.
+ */
+export const CONNECTOR_STOPPING = "connector-stopping";
 /** Which failure an agent's turn that ended without finishing is, by its ACP stop reason. */
 const STOPPED_BY: Record<string, FailureKind> = {
 	refusal: "refused",
@@ -743,8 +752,11 @@ export async function runWork(
 			: { state: "finished" };
 	} catch (error) {
 		// Ctrl-C reports why before the connector disconnects, so Chopin knows at once. An agent
-		// that cancelled its own turn was interrupted too, unless the connector cancelled it.
-		let stopped = options.signal.aborted || agentStop === "cancelled" && !ended;
+		// that cancelled its own turn was interrupted too, unless the connector cancelled it. A
+		// connector that stops otherwise, as its service does to restart, says its machine stopped.
+		let machineStopped = options.signal.aborted && options.signal.reason === CONNECTOR_STOPPING;
+		let stopped = !machineStopped
+			&& (options.signal.aborted || agentStop === "cancelled" && !ended);
 		let missing = !implementation && errorCode(error) === "missing-result";
 		// An agent stopped at its time limit says so wherever the run's end shows: here, in its
 		// journal and in Chopin, never as an unexplained failure.
@@ -762,7 +774,10 @@ export async function runWork(
 		// they stay on this machine, in its terminal and the run's journal.
 		let turnReason = failedTurn
 			&& failureReason({ ...failedTurn.facts, ...given() }, failedTurn.message);
-		let message = stopped
+		let lost = implementation ? MACHINE_STOPPED : MACHINE_STOPPED_INVESTIGATION;
+		let message = machineStopped
+			? lost
+			: stopped
 			? STOPPED
 			: ended
 			? ended
@@ -773,13 +788,15 @@ export async function runWork(
 			: error instanceof Error
 			? error.message
 			: "Local work failed";
-		if (ended || stopped) retryAt = undefined;
+		if (ended || stopped || machineStopped) retryAt = undefined;
 		/** When to try again, on this machine's clock. */
 		let again = () => retryAt === undefined ? "" : ` Try again at ${clockTime(retryAt, now())}.`;
 		// Chopin is told only sentences it keeps as they are, its fixed set's or `told-chopin.ts`'s:
 		// any other words, such as an error's or an agent's, stay on this machine. Where Chopin gave
 		// no GitHub token or AI account, or couldn't give AI models, its reason says what fixes it.
-		let told: Told | ClassifiedReason = stopped
+		let told: Told | ClassifiedReason = machineStopped
+			? lost
+			: stopped
 			? STOPPED
 			: ended
 			? ended
@@ -823,8 +840,9 @@ export async function runWork(
 			output.failed(shownText(said, { masked: text => redacted(text, secrets()) }));
 		}
 		background("let go of what a run held", release());
-		// After Ctrl-C, or out of reach for the whole grace period, the failure gets one bounded attempt.
-		let send = stopped || reports.expired() ? reports.final : reports.deliver;
+		// After Ctrl-C, as chopin stops, or out of reach for the whole grace period, the failure gets
+		// one bounded attempt.
+		let send = stopped || machineStopped || reports.expired() ? reports.final : reports.deliver;
 		if (chopinStop === undefined) {
 			// Chopin shows a build's `retryAt` on each reader's own clock; any other failure, or a
 			// Chopin that takes none, gets the time in its words.
@@ -840,7 +858,7 @@ export async function runWork(
 			}).catch(() => {});
 		}
 		// Retrying cannot reach a server that forgot this connection, so the connector stops too.
-		if (forgotten && !stopped) throw new ConnectorStopped("forgotten", message);
+		if (forgotten && !stopped && !machineStopped) throw new ConnectorStopped("forgotten", message);
 	} finally {
 		await release();
 		if (prepared) await endWorkspace(prepared, outcome).catch(() => {});

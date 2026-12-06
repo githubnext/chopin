@@ -36,7 +36,7 @@ import { createOutput } from "./output";
 import { commandWords, dispatchedPlanners } from "./planner";
 import { hostSnapshotPaths } from "./snapshot-engine";
 import { launchGate } from "./launch-gate";
-import { runWork } from "./run";
+import { CONNECTOR_STOPPING, runWork } from "./run";
 import {
 	configFile,
 	type ConnectSettings,
@@ -880,25 +880,28 @@ export async function connect(
 	let uncaught = (error: unknown) => {
 		if (failed) console.error(errorLine(error));
 		failed ??= { error };
-		abort.abort();
+		abort.abort(CONNECTOR_STOPPING);
 	};
 	/** Why it stopped, when another chopin found that others could change its state folder. */
 	let untrusted: string | undefined;
 	let unwatchState = watchState(directory, why => {
 		untrusted = why;
-		abort.abort();
+		abort.abort(CONNECTOR_STOPPING);
 	}, injected.state);
-	// The first Ctrl-C reports running work as stopped, then disconnects; a second forces exit.
-	let stop = () => {
+	// The first Ctrl-C reports running work as stopped, then disconnects; a second forces exit. A
+	// stop otherwise, as its service stops or restarts, reports that the machine running it stopped.
+	let stopAs = (why?: typeof CONNECTOR_STOPPING) => {
 		if (abort.signal.aborted) process.exit(130);
-		abort.abort();
+		abort.abort(why);
 		process.once("SIGINT", () => process.exit(130));
 	};
+	let stop = () => stopAs();
+	let stopping = () => stopAs(CONNECTOR_STOPPING);
 	process.once("SIGINT", stop);
-	process.once("SIGTERM", stop);
+	process.once("SIGTERM", stopping);
 	// Task Scheduler ends a task without a signal, so installing the service again asks through a
 	// file.
-	let unwatch = service ? onStopRequest(directory, stop) : () => {};
+	let unwatch = service ? onStopRequest(directory, stopping) : () => {};
 	let report = sandbox.report;
 	/**
 	 * Applies the limits and sizes Chopin answered with, saying so when what agents get changes, and
@@ -1128,7 +1131,7 @@ export async function connect(
 		runAgentsIn(undefined);
 		reportOnRequests();
 		process.removeListener("SIGINT", stop);
-		process.removeListener("SIGTERM", stop);
+		process.removeListener("SIGTERM", stopping);
 		unwatch();
 		unwatchState();
 		closeCap?.();

@@ -259,6 +259,9 @@ const PROVIDERS = `(?:${AI_PROVIDERS.join("|")})(?: and (?:${AI_PROVIDERS.join("
  */
 const CONNECTOR = [
 	"Stopped from the connector terminal.",
+	// Its connector stopped other than by a Ctrl-C there, as when its service restarts.
+	RUN_REASONS["machine-lost"](),
+	RUN_REASONS["machine-lost-investigation"](),
 	RUN_REASONS["stopped-in-chopin"](),
 	"Chopin restarted, so it ended this run.",
 	"Chopin ended this run's access to its AI models.",
