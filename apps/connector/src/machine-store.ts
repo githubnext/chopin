@@ -94,6 +94,11 @@ export function npmCommand(
 	let beside = win32.join(win32.dirname(npm), "node.exe");
 	let node = exists(beside) ? beside : which("node");
 	if (!node) throw new Error(`npm here is the shim ${npm}, and node isn't on this machine's PATH`);
+	if (/\.(cmd|bat)$/i.test(node)) {
+		throw new Error(
+			`npm here is the shim ${npm}, and node on this machine's PATH is a shim too (${node})`,
+		);
+	}
 	return [node, cli];
 }
 
