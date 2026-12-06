@@ -13,6 +13,7 @@ import { AI_ACCOUNTS_PATH } from "@chopin/protocol/ai-credentials";
 import { clockTime } from "@chopin/protocol/provider-wait";
 
 import type { Chat } from "@chopin/protocol";
+import type { PlannerPlace } from "./model-picker-state";
 import type { SendFailure } from "./references";
 
 export type FailureKind = Chat.TurnFailure["kind"] | "send";
@@ -123,15 +124,17 @@ export type FailureBanner = FailureView & {
  * asked for the reply that failed, in a message that was sent to the Planner: nobody runs
  * another's message again. Retry runs that message's turn again (`chat:retry`); it sends nothing new.
  * While the wait its model's provider asked for lasts (`retryAt`), Retry is there but held. A reply
- * cut off as its machine's connection dropped is told only once the machine is back (`machineBack`).
+ * cut off as its machine's connection dropped is told only once the document's Planner is attached
+ * again (`place`, where the room last said it is).
  */
 export function failureBanner(
 	entries: readonly Chat.Entry[],
 	turn: Chat.Turn | undefined,
 	handle: string,
 	now = Date.now(),
-	machineBack = false,
+	place?: PlannerPlace,
 ): FailureBanner | undefined {
+	let machineBack = place === "attached";
 	if (turn) return undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		let entry = entries[index]!;

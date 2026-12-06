@@ -107,14 +107,20 @@ test("a reply cut off as its machine's connection dropped is the connection's to
 	});
 	expect(INTERNAL_IN_STATUS.test(failureView({ kind: "dropped" }, now, true)!.title)).toBe(false);
 	let entries = [ASK, failed("f", { kind: "dropped", request: "ask" })];
-	expect(failureBanner(entries, undefined, "mona", now)).toBeUndefined();
-	expect(failureBanner(entries, undefined, "mona", now, true)).toMatchObject({
+	// While the Planner starts, is held, is away, failed to start, or has no machine, nothing is told.
+	for (let place of [undefined, "starting", "held", "away", "failed", "none"] as const) {
+		expect({ place, banner: failureBanner(entries, undefined, "mona", now, place) }).toEqual({
+			place,
+			banner: undefined,
+		});
+	}
+	expect(failureBanner(entries, undefined, "mona", now, "attached")).toMatchObject({
 		entry: "f",
 		retry: true,
 		request: "ask",
 	});
 	// Only the one who asked runs it again.
-	expect(failureBanner(entries, undefined, "ada", now, true)).toMatchObject({ retry: false });
+	expect(failureBanner(entries, undefined, "ada", now, "attached")).toMatchObject({ retry: false });
 });
 
 test("the banner is the latest failed reply, until anyone moves on or a reply is running", () => {
