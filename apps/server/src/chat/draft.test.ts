@@ -217,16 +217,17 @@ test("a task draft is refused without a Planner or when the notice cannot be sav
 	expect(prompts).toEqual([]);
 });
 
-test("a task draft is refused while no remote Planner is attached, and runs once one is", async () => {
+test("a task draft is refused with the session's reason while no remote Planner is attached, and runs once one is", async () => {
 	let { context, events, prompts, releases, saves, turnOpened } = await setup();
 	context.plannerNotAttached = async () => ({
-		reason: "no-machine",
+		reason: "waiting",
 		message: "No Planner is attached.",
 	});
 	expect(await Chat.draftTasks(context, "ana", 1, "Prepare.", "@ana asked.")).toEqual({
 		ok: false,
 		reason: "No Planner is attached.",
 		code: "planner-not-attached",
+		refusal: "waiting",
 	});
 	expect(context.chat.draft).toBeUndefined();
 	expect(context.chat.waiting).toEqual([]);

@@ -134,7 +134,7 @@ test("a message kept across a server restart gets a runner without anyone openin
 	await pool.leaseOne();
 });
 
-test("Build plan can request a runner without a running Planner", async ({ pool, page }) => {
+test("Build plan on a sleeping Planner requests one runner and says to build again once it runs", async ({ pool, page }) => {
 	let id = crypto.randomUUID();
 	await createChannel(pool.port, id, undefined, MEMBER);
 	await seedChannel(pool.port, id, "# The score\n\nAdd tuning notes for the harp.\n");
@@ -143,6 +143,11 @@ test("Build plan can request a runner without a running Planner", async ({ pool,
 	await expect(build).toBeEnabled();
 	expect(await pool.state()).toEqual({ queued: 0, leased: 0 });
 	await build.click();
+	// No machine has started the session, so nothing is drafted: the press doesn't end silently.
+	await expect(page.getByRole("button", { name: "Build stopped", exact: true }))
+		.toHaveAccessibleDescription(
+			"This session is waiting for a machine. Build again once it's running.",
+		);
 	await pool.leaseOne();
 });
 

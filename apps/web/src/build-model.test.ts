@@ -452,6 +452,28 @@ describe("first build", () => {
 		expect(buildLook(fresh, context)).toEqual({ kind: "plan" });
 	});
 
+	it("ends a press whose session isn't running yet as stopped, saying to build again, with Retry", () => {
+		let pressed = advanceFirstBuild(advanceFirstBuild(idle, { type: "press" }), {
+			type: "draft-sent",
+		});
+		let message = draftRefusalCopy("not attached", "planner-not-attached", "waiting");
+		let state = advanceFirstBuild(pressed, { type: "draft-refused", message });
+		let look = buildLook(fresh, {
+			state,
+			canEdit: true,
+			connected: true,
+			planner: true,
+			hasContent: true,
+		});
+		expect(look).toEqual({
+			kind: "stopped",
+			tip: "This session is waiting for a machine. Build again once it's running.",
+			retry: true,
+		});
+		expect(buildLabel(look)).toBe("Build stopped");
+		expect(advanceFirstBuild(state, { type: "press" }).stage).toBe("drafting");
+	});
+
 	it("maps refused starts and rebuilds to plain copy", () => {
 		expect(buildRefusalCopy("no-workspace")).toBe(NO_MACHINE);
 		expect(buildRefusalCopy("reviewed graph has changed")).toBe("The tasks changed. Try again");

@@ -2223,7 +2223,7 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 					ws.data.principalId,
 				);
 				if (!result.ok) {
-					fail(ws, frame.rid, result.reason, result.code);
+					fail(ws, frame.rid, result.reason, result.code, result.refusal);
 					return;
 				}
 				if (frame.build) requestBuild(opened, ws.data.principalId);
