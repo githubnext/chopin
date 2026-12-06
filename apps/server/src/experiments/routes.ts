@@ -4212,6 +4212,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				"That AI launch credential isn't one Chopin gave this machine, or its launch ended.",
 			);
 		}
+		// No new relay token on the word of a person GitHub refused, or whose refusal waits for
+		// GitHub's answer, as for their other launch tokens; one minted before goes on to its deadline.
+		let refusal = await auth.storage.githubRefusals.status(held.userId);
+		if (refusal.refusedAt || refusal.pending) {
+			let person = await auth.storage.users.get(held.userId);
+			refuseUnadmitted(
+				refusal.refusedAt ? "refused" : "pending",
+				person?.login ?? "this launch's person",
+				"a model relay token",
+			);
+		}
 		let expiresAt = Math.min(held.expiresAt, mcpSources.now() + LAUNCH_TOKEN_MS);
 		let token = mcpSources.tokens.mintAiLaunch({
 			...held,

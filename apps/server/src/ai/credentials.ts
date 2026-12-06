@@ -1019,6 +1019,21 @@ export class AiCredentials {
 	 * nothing is stored, and the caller starts no runner.
 	 */
 	async launch(input: AiLaunch, steps?: LaunchSteps): Promise<AiLaunchGrants> {
+		// Nothing new is launched on the word of a person GitHub refused, or whose refusal waits for
+		// GitHub's answer (`GitHubRefusalStore.pend`); launches handed out before go on.
+		let refusal = await this.#storage.githubRefusals.status(input.userId);
+		if (refusal.refusedAt) {
+			throw new AiCredentialError(
+				"GitHub refused this person's authorization of Chopin. They sign in to Chopin again to go on.",
+				403,
+			);
+		}
+		if (refusal.pending) {
+			throw new AiCredentialError(
+				"GitHub hasn't confirmed this person's sign-in yet, and Chopin asks it again within minutes. Try again then, or sign in to Chopin again.",
+				503,
+			);
+		}
 		let mark = performance.now();
 		/** Adds the time since the last mark to `step`, when the launch's steps are timed. */
 		let took = (step: "document" | "stored" | "checked") => {

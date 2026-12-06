@@ -7414,4 +7414,22 @@ test("an AI launch's credential is exchanged for a model relay token on the mach
 	expect(refused).toMatchObject({ error: "invalid_grant", chopin_error: "credential-invalid" });
 	let mcp = await (await exchange({ ...asked, resource: "https://chopin.test/mcp" })).json();
 	expect(mcp).toMatchObject({ error: "invalid_target" });
+
+	// While GitHub's refusal of the launch's person is pending, no new relay token; the one handed
+	// out before is still read as it was.
+	let at = new Date();
+	await auth.storage.githubRefusals.pend("bob", at, "check-failed");
+	let waiting = await exchange(asked);
+	expect([waiting.status, await waiting.json()]).toEqual([
+		503,
+		expect.objectContaining({ error: "temporarily_unavailable", chopin_error: "unavailable" }),
+	]);
+	expect(tokens.readAiLaunch(body.access_token, Date.now())).toBeDefined();
+	await auth.storage.githubRefusals.settle("bob", new Date(at.getTime() + 1));
+	expect((await exchange(asked)).status).toBe(200);
+	expect(await auth.storage.githubRefusals.refuse("bob", new Date(), new Date())).toBe(true);
+	expect(await (await exchange(asked)).json()).toMatchObject({
+		error: "invalid_grant",
+		chopin_error: "starter-cannot-push",
+	});
 });
