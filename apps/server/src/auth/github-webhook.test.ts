@@ -707,6 +707,22 @@ describe("the GitHub App's webhook", () => {
 		expect(auth.sessions.signedIn("U_alice")).toBe(false);
 	});
 
+	it("ends a pending revocation at once when a redelivery finds GitHub still takes a token of theirs", async () => {
+		let { storage, github, signIn, deliver, advance, auth } = setup();
+		await signIn("alice");
+		// A delivery replayed, or sent before they authorized again: GitHub still takes their token, but
+		// can't say so just now.
+		github.down = true;
+		expect(await (await deliver("github_app_authorization", revocation("alice"))).json())
+			.toEqual({ result: "pending" });
+		github.down = false;
+		advance(1_000);
+		expect(await (await deliver("github_app_authorization", revocation("alice"))).json())
+			.toEqual({ result: "stale" });
+		expect(await storage.githubRefusals.status("U_alice")).toEqual({});
+		expect(auth.sessions.signedIn("U_alice")).toBe(true);
+	});
+
 	it("leaves a pending revocation GitHub never redelivers to the writer's pending sweep, which refuses the person once GitHub says", async () => {
 		let { storage, github, signIn, deliver, auth, ended } = setup();
 		await signIn("alice");
