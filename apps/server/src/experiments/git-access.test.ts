@@ -1,10 +1,14 @@
 import { beforeEach, describe, expect, it } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
 
 import { MachineError } from "../auth/machines";
 import { AppInstallationTokens, gitAccess, type GitAccessSources, MintRefusal } from "./git-access";
 import { type IssuedTokens, issuedTokens } from "./issued-tokens";
 import { credentialDigest, McpTokens } from "./mcp-token";
 import type { AccessDecision } from "../git-proxy/access";
+import { GitHubAppClient } from "../github/app";
+import { fileAppKey } from "../github/app-key";
+import { AppSigner } from "../github/app-signer";
 import type { GitHubApp } from "../github/app";
 import type { StoredMachine } from "../storage/model";
 import type { Admitted } from "./machine-github";
@@ -233,9 +237,14 @@ describe("an installation token for the git proxy", () => {
 				suspended: false,
 				permissions: { contents: "write", metadata: "read" },
 			}),
-			repositoryByNodeId: async (_token: string, nodeId: string) =>
-				nodeId === "R_kgDOscore" ? { databaseId: 101, fullName: "octo-org/score" } : undefined,
-			tokenForRepositoryId: async (installation: string, id: number, permissions: unknown) => {
+			// GitHub's number for the repository while its node ID is the one asked about.
+			repositoryNumber: async (
+				_installation: string,
+				_owner: string,
+				_name: string,
+				node: string,
+			) => node === "R_kgDOscore" ? 101 : undefined,
+			writeToken: async (installation: string, id: number, permissions: unknown) => {
 				calls.push(`token ${installation} ${id} ${JSON.stringify(permissions)}`);
 				return { token: "ghs_minted", expiresAt: NOW + 3_600_000, permissions: {} };
 			},
@@ -247,12 +256,16 @@ describe("an installation token for the git proxy", () => {
 		return { value, calls };
 	}
 
+	/** The signer as the server has it, over `github`: a token it shares, it shares between asks. */
+	function signer(github: GitHubApp) {
+		return new AppSigner({ app: github, workflowEdits: () => false, clock: () => NOW });
+	}
+
 	function minter(github: GitHubApp | undefined) {
 		return new AppInstallationTokens({
 			access: token => gitAccess(sources, token),
 			machineMay: async () => state.may,
-			...(github ? { app: github } : {}),
-			read: async (_owner, _name, operation) => operation("ghs_reader"),
+			...(github ? { app: github, signer: signer(github) } : {}),
 			log: () => {},
 			now: () => NOW,
 		});
@@ -299,7 +312,7 @@ describe("an installation token for the git proxy", () => {
 			),
 		).toBe("launch-ended");
 		state.planner = true;
-		let hidden = app({ repositoryByNodeId: async () => undefined } as Partial<GitHubApp>);
+		let hidden = app({ repositoryNumber: async () => undefined } as Partial<GitHubApp>);
 		expect(
 			await refusedWith(
 				minter(hidden.value).mint({
@@ -318,14 +331,17 @@ describe("an installation token for the git proxy", () => {
 				}),
 			),
 		).toBe("no-grant");
-		let byNameOnly = app({ tokenForRepositoryId: undefined } as Partial<GitHubApp>);
+		// An App without the signer mints nothing.
+		let unsigned = new AppInstallationTokens({
+			access: token => gitAccess(sources, token),
+			machineMay: async () => state.may,
+			app: value,
+			log: () => {},
+			now: () => NOW,
+		});
 		expect(
 			await refusedWith(
-				minter(byNameOnly.value).mint({
-					gitToken: plannerToken(),
-					repositoryId: "R_kgDOscore",
-					permissions: read,
-				}),
+				unsigned.mint({ gitToken: plannerToken(), repositoryId: "R_kgDOscore", permissions: read }),
 			),
 		).toBe("no-grant");
 		expect(calls).toEqual([]);
@@ -338,7 +354,7 @@ describe("an installation token for the git proxy", () => {
 			access: token => gitAccess(sources, token),
 			machineMay: async () => false,
 			app: value,
-			read: async (_owner, _name, operation) => operation("ghs_reader"),
+			signer: signer(value),
 			log: () => {},
 			now: () => NOW,
 		});
@@ -367,7 +383,7 @@ describe("an installation token for the git proxy", () => {
 			]
 		) {
 			let { value, calls } = app({
-				tokenForRepositoryId: async () => {
+				writeToken: async () => {
 					calls.push("token");
 					end();
 					return { token: "ghs_minted", expiresAt: NOW + 3_600_000, permissions: {} };
@@ -400,8 +416,8 @@ describe("an installation token for the git proxy", () => {
 				return true;
 			},
 			app: github,
+			signer: signer(github),
 			ends,
-			read: async (_owner, _name, operation) => operation("ghs_reader"),
 			log: () => {},
 			now: () => NOW,
 		});
@@ -470,6 +486,110 @@ describe("an installation token for the git proxy", () => {
 				await mints.mint({ gitToken: gitToken(), repositoryId: "R_kgDOscore", permissions: read }),
 			).toEqual({ token: "ghs_minted", expiresAt: NOW + 3_600_000 });
 			expect(calls).toEqual(['token I_1 101 {"contents":"read","metadata":"read"}']);
+		}
+	});
+});
+
+/** GitHub's answer with `value` as its JSON body. */
+function json(value: unknown, status = 200) {
+	return Response.json(value, { status });
+}
+
+describe("an installation token for the git proxy, as GitHub answers", () => {
+	let { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+
+	/**
+	 * The proxy's minter over the real App client, with GitHub answering the token asked for by the
+	 * repository's number with `answer`; every token given back is recorded.
+	 */
+	function minter(answer: Record<string, unknown>) {
+		let revoked: string[] = [];
+		let fetch = async (input: string | URL | Request, init?: RequestInit) => {
+			let url = new URL(String(input));
+			let method = init?.method ?? "GET";
+			let bearer = new Headers(init?.headers).get("authorization")?.replace("Bearer ", "");
+			let body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+			let route = `${method} ${url.pathname}`;
+			if (route === "GET /repos/octo-org/score/installation") {
+				return json({
+					id: 77,
+					suspended_at: null,
+					permissions: { contents: "write", metadata: "read" },
+				});
+			}
+			if (route === "POST /app/installations/77/access_tokens" && body.repository_ids) {
+				return json({ token: "ghs_git", ...answer }, 201);
+			}
+			if (route === "POST /app/installations/77/access_tokens") {
+				return json({
+					token: "ghs_reader",
+					expires_at: new Date(NOW + 3_600_000).toISOString(),
+					permissions: { metadata: "read", ...body.permissions as object },
+					repositories: [{ id: 101, name: "score" }],
+				}, 201);
+			}
+			if (route === "GET /repos/octo-org/score") return json({ id: 101, node_id: "R_kgDOscore" });
+			if (route === "POST /graphql") {
+				return json({
+					data: { node: { id: "R_kgDOscore", databaseId: 101, nameWithOwner: "octo-org/score" } },
+				});
+			}
+			if (route === "DELETE /installation/token") {
+				revoked.push(bearer ?? "");
+				return new Response(null, { status: 204 });
+			}
+			return json({ message: "Not Found" }, 404);
+		};
+		let app = new GitHubAppClient(
+			{ id: "4242", key: fileAppKey(privateKey) },
+			{ fetch, api: "https://api.github.test", clock: () => NOW },
+		);
+		let mints = new AppInstallationTokens({
+			access: token => gitAccess(sources, token),
+			machineMay: async () => state.may,
+			app,
+			signer: new AppSigner({ app, workflowEdits: () => false, clock: () => NOW }),
+			log: () => {},
+			now: () => NOW,
+		});
+		return { mints, revoked };
+	}
+
+	const read = { contents: "read", metadata: "read" } as const;
+	const exact = {
+		expires_at: new Date(NOW + 3_600_000).toISOString(),
+		permissions: { contents: "read", metadata: "read" },
+		repositories: [{ id: 101 }],
+	};
+
+	it("is handed out when GitHub's answer is exactly the token asked for", async () => {
+		let { mints, revoked } = minter(exact);
+		expect(
+			await mints.mint({
+				gitToken: plannerToken(),
+				repositoryId: "R_kgDOscore",
+				permissions: read,
+			}),
+		).toEqual({ token: "ghs_git", expiresAt: NOW + 3_600_000 });
+		expect(revoked).not.toContain("ghs_git");
+	});
+
+	it("is given back, and handed to no one, when GitHub grants less than asked, nothing, or no usable expiry", async () => {
+		for (
+			let [what, change] of [
+				["a narrower grant", { permissions: { metadata: "read" } }],
+				["an empty grant", { permissions: {} }],
+				["no usable expiry", { expires_at: "soon" }],
+			] as const
+		) {
+			let { mints, revoked } = minter({ ...exact, ...change });
+			let error = await mints.mint({
+				gitToken: plannerToken(),
+				repositoryId: "R_kgDOscore",
+				permissions: read,
+			}).then(() => undefined, (caught: unknown) => caught);
+			expect(error, what).toBeInstanceOf(Error);
+			expect(revoked, what).toContain("ghs_git");
 		}
 	});
 });

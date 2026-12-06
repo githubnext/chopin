@@ -94,24 +94,6 @@ export interface GitHubApp {
 	 * that never bind a team.
 	 */
 	team?(organization: string, slug: string): Promise<GitHubTeamIds | null | undefined>;
-	/**
-	 * The repository whose node ID is `nodeId`, read with `token`: its numeric ID and its
-	 * `owner/name` now. Undefined when `token` can't see it. Optional for Apps that never mint by ID.
-	 */
-	repositoryByNodeId?(
-		token: string,
-		nodeId: string,
-	): Promise<{ databaseId: number; fullName: string } | undefined>;
-	/**
-	 * A token of `installation` for exactly the repository whose numeric ID is `repositoryId`, with
-	 * exactly `permissions`. Throws, having revoked the token, unless GitHub's answer names that one
-	 * repository alone and grants nothing past `permissions`. Optional for Apps that never mint by ID.
-	 */
-	tokenForRepositoryId?(
-		installation: string,
-		repositoryId: number,
-		permissions: AppPermissions,
-	): Promise<InstallationToken>;
 }
 
 type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -407,58 +389,6 @@ export class GitHubAppClient implements GitHubApp {
 			|| Object.keys(wanted).some(name => name !== optional && !Object.hasOwn(granted, name))
 		) return await refuse("GitHub returned a token with other permissions than asked");
 		return { token, expiresAt, permissions: levels(granted) };
-	}
-
-	async repositoryByNodeId(
-		token: string,
-		nodeId: string,
-	): Promise<{ databaseId: number; fullName: string } | undefined> {
-		let response = await this.#request("/graphql", token, {
-			body: {
-				query:
-					"query($id: ID!) { node(id: $id) { ... on Repository { id databaseId nameWithOwner } } }",
-				variables: { id: nodeId },
-			},
-		});
-		let node = record(record(record(await response!.json().catch(() => undefined))?.data)?.node);
-		if (!node || node.id === undefined) return undefined;
-		if (
-			node.id !== nodeId || !isId(node.databaseId) || typeof node.nameWithOwner !== "string"
-		) throw new GitHubError("GitHub returned another repository");
-		return { databaseId: node.databaseId, fullName: node.nameWithOwner };
-	}
-
-	async tokenForRepositoryId(
-		installation: string,
-		repositoryId: number,
-		permissions: AppPermissions,
-	): Promise<InstallationToken> {
-		let response = await this.#request(
-			`/app/installations/${encodeURIComponent(installation)}/access_tokens`,
-			await this.jwt(),
-			{ body: { repository_ids: [repositoryId], permissions } },
-		);
-		let item = record(await response!.json().catch(() => undefined));
-		let expiresAt = typeof item?.expires_at === "string" ? Date.parse(item.expires_at) : NaN;
-		let repositories = Array.isArray(item?.repositories) ? item.repositories : [];
-		let only = repositories.length === 1 && record(repositories[0])?.id === repositoryId;
-		if (!item || typeof item.token !== "string" || !item.token || Number.isNaN(expiresAt)) {
-			throw new GitHubError("GitHub returned an invalid installation token");
-		}
-		let granted = levels(item.permissions);
-		// Nothing GitHub grants may go past what was asked for: no other permission, no write for a read.
-		let within = Object.entries(granted).every(([name, level]) =>
-			permissions[name] === level || (permissions[name] === "write" && level === "read")
-		);
-		if (!only || !within) {
-			await this.revoke(item.token);
-			throw new GitHubError(
-				only
-					? "GitHub minted a token with more than the permissions asked for"
-					: "GitHub minted a token for other repositories than the one asked for",
-			);
-		}
-		return { token: item.token, expiresAt, permissions: granted };
 	}
 
 	/**

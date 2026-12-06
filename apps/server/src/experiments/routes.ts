@@ -4356,11 +4356,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				access,
 				machineMay,
 				...(options.app ? { app: options.app } : {}),
+				...(signer ? { signer } : {}),
 				...(appTokens ? { ends: appTokens } : {}),
-				read: (owner, name, operation) =>
-					options.app
-						? withRepositoryReader(options.app, owner, name, operation)
-						: Promise.resolve(undefined),
 				now: mcpSources.now,
 			}),
 		});
