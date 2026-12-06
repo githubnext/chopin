@@ -1,4 +1,12 @@
-import { constants, lstatSync, realpathSync, statfsSync } from "node:fs";
+import {
+	constants,
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	realpathSync,
+	rmSync,
+	statfsSync,
+} from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { background, later } from "./background";
 import type { PoolImage } from "./config";
@@ -15,6 +23,11 @@ export type HostSnapshotPaths = {
 	staging: string;
 	slotsDirectory: string;
 	exportsDirectory: string;
+	/**
+	 * The private folder in memory the connector hands the engine Chopin's keys in
+	 * (`snapshotKeyFolder`), if this machine has one: sealed saved files are refused without it.
+	 */
+	keys?: string;
 };
 
 /** What the connector reads of this machine's files to decide who could have placed them. */
@@ -51,6 +64,48 @@ const POSIX_FILESYSTEMS = new Set([0xef53, 0x58465342, 0x9123683e, 0x01021994]);
 
 function posixFilesystem(path: string, facts: PathFacts) {
 	return POSIX_FILESYSTEMS.has(facts.statfs(path).type);
+}
+
+/** tmpfs and ramfs, whose files live in memory and never reach a disk. */
+const MEMORY_FILESYSTEMS = new Set([0x01021994, 0x858458f6]);
+
+/**
+ * Whether `folder` is a private folder in memory: a real folder, not a link, that only the
+ * connector's own user may enter (its own, 0700), on tmpfs or ramfs, so a key written there never
+ * reaches a disk.
+ */
+export function privateMemoryFolder(folder: string | undefined, facts = HOST_FACTS) {
+	if (!folder || !isAbsolute(folder)) return false;
+	try {
+		let entry = facts.lstat(folder);
+		return entry.isDirectory() && facts.realpath(folder) === resolve(folder)
+			&& entry.uid === facts.uid && (entry.mode & 0o777) === 0o700
+			&& MEMORY_FILESYSTEMS.has(facts.statfs(folder).type >>> 0);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The folder the connector hands the snapshot engine Chopin's keys in: `chopin-snapshot-keys` in its
+ * user's runtime folder (`XDG_RUNTIME_DIR`, in memory for a user's systemd service), made 0700 where
+ * it isn't there, and emptied of the key folders a connector stopped part way left behind. None where
+ * it isn't a private folder in memory, and then sealed saved files are refused, never keyed on a disk.
+ */
+export function snapshotKeyFolder(env: NodeJS.ProcessEnv): string | undefined {
+	let runtime = env.XDG_RUNTIME_DIR;
+	if (!runtime || !isAbsolute(runtime)) return undefined;
+	let folder = join(runtime, "chopin-snapshot-keys");
+	try {
+		mkdirSync(folder, { mode: 0o700 });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") return undefined;
+	}
+	if (!privateMemoryFolder(folder)) return undefined;
+	for (let name of readdirSync(folder)) {
+		if (name.startsWith("key-")) rmSync(join(folder, name), { recursive: true, force: true });
+	}
+	return folder;
 }
 
 /** Only root can change `path` and every folder above it, each on a POSIX filesystem. */
@@ -202,13 +257,20 @@ async function engineEvents(
 	return undefined;
 }
 
-/** What each engine said of key files, by its path: asked once. */
+/** What each engine said of key files, by its path: kept once its help ran to its end. */
 const keyFileEngines = new Map<string, Promise<boolean>>();
 
+/** Whether `help` lists `flag` as a flag of its own. */
+function lists(help: string, flag: string) {
+	return new RegExp(`(?<![\\w-])${flag}(?![\\w-])`).test(help);
+}
+
 /**
- * Whether the snapshot engine at `engine` reads a snapshot key from a file of its own
- * (`--encryption-key-file`), as its own help for `host save` lists it: asked once per engine, with
- * no store, no key and nothing of this machine's in its environment.
+ * Whether the snapshot engine at `engine` reads both of Chopin's keys from files of their own, the
+ * document's (`--encryption-key-file`) and its base's (`--base-encryption-key-file`), as its own help
+ * for `host save` lists them: with no store, no key and nothing of this machine's in its environment.
+ * An answer is kept once the help ran to its end; a help that couldn't start or didn't end in time
+ * is asked again next time.
  */
 export function engineReadsKeyFiles(engine: string): Promise<boolean> {
 	let known = keyFileEngines.get(engine);
@@ -221,20 +283,26 @@ export function engineReadsKeyFiles(engine: string): Promise<boolean> {
 			stdout: "pipe",
 			stderr: "ignore",
 		});
-		let timer = later(
-			"stop a snapshot engine's help that didn't end",
-			EXIT_GRACE_MS,
-			() => child.kill("SIGKILL"),
-		);
+		let stopped = false;
+		let timer = later("stop a snapshot engine's help that didn't end", EXIT_GRACE_MS, () => {
+			stopped = true;
+			child.kill("SIGKILL");
+		});
 		try {
 			let help = await new Response(child.stdout).text();
-			return (await child.exited) === 0 && /(?<![\w-])--encryption-key-file(?![\w-])/.test(help);
+			let code = await child.exited;
+			if (stopped) throw new Error("The snapshot engine's help didn't end in time.");
+			return code === 0 && lists(help, "--encryption-key-file")
+				&& lists(help, "--base-encryption-key-file");
 		} finally {
 			clearTimeout(timer);
 		}
-	})().catch(() => false);
+	})();
 	keyFileEngines.set(engine, asking);
-	return asking;
+	return asking.catch(() => {
+		if (keyFileEngines.get(engine) === asking) keyFileEngines.delete(engine);
+		return false;
+	});
 }
 
 export async function runHostSnapshots(options: {
