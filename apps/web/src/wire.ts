@@ -10,7 +10,7 @@
  * same build work on localhost, over a LAN address, and through a tunnel.
  */
 
-import { BUILD_PARAM, REFUSAL_HEADER } from "@chopin/protocol/restart";
+import { BUILD_PARAM, PAGE_PARAM, REFUSAL_HEADER } from "@chopin/protocol/restart";
 
 import { activeActor } from "./active-actor";
 import {
@@ -155,8 +155,12 @@ function endpoint(options: WireOptions): string {
 	}
 	let build = runningBuild(globalThis.document);
 	if (build) url.searchParams.set(BUILD_PARAM, build);
+	url.searchParams.set(PAGE_PARAM, PAGE);
 	return url.href;
 }
+
+/** This page load, the same on each of its connections (`PAGE_PARAM`). */
+const PAGE = crypto.randomUUID().replaceAll("-", "").slice(0, 16);
 
 function rid(): string {
 	return crypto.randomUUID().slice(0, 8);

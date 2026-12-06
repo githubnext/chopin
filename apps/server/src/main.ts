@@ -248,7 +248,7 @@ import {
 import { placeResearchReference as placeResearch } from "./research/placement";
 import * as Rooms from "./rooms";
 import { admit, admitSidebar, refused } from "./socket/admission";
-import { buildOf, cooling, Overflowed } from "./socket/overflowed";
+import { buildOf, cooling, Overflowed, pageOf } from "./socket/overflowed";
 import { refreshAuthorization } from "./socket/authorization";
 import {
 	recheckDecisionWatch,
@@ -280,7 +280,7 @@ import {
 } from "./wire";
 
 import { AGENT_PATH, LINK_CLOSE } from "@chopin/agent-link";
-import { BUILD_PARAM, SERVICE_RESTART } from "@chopin/protocol/restart";
+import { BUILD_PARAM, PAGE_PARAM, SERVICE_RESTART } from "@chopin/protocol/restart";
 import { PLANNER_NAME } from "@chopin/protocol/address";
 
 import type { Server, ServerWebSocket } from "bun";
@@ -3336,7 +3336,12 @@ async function route(
 		});
 		if ("status" in outcome) return refused(outcome);
 		let build = buildOf(url.searchParams.get(BUILD_PARAM));
-		let data: SocketData = { ...outcome.data, ...(build ? { build } : {}) };
+		let page = pageOf(url.searchParams.get(PAGE_PARAM));
+		let data: SocketData = {
+			...outcome.data,
+			...(build ? { build } : {}),
+			...(page ? { page } : {}),
+		};
 		// A tab whose socket sent more than the intake holds tries again later, not at once with the same.
 		let cool = cooling(overflowed, data);
 		if (cool) return cool;

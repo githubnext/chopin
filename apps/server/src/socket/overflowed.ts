@@ -1,15 +1,18 @@
 import { REFUSAL_HEADER } from "@chopin/protocol/restart";
 
 /**
- * A tab, as the server can tell one across its reconnects: the person and the sign-in it connects as, the document, and
- * the build of its page (the socket's `build`, `buildOf`). A page names no tab of its own, and every socket gets a new
- * id.
+ * A tab, as the server can tell one across its reconnects: the person and the sign-in it connects as, the document, the
+ * build of its page (the socket's `build`, `buildOf`), and, from a page that names it, the page load (`page`,
+ * `pageOf`). Every socket gets a new id, so a page reloaded is told apart by its page load, or, from a page older than
+ * that, by a newer build.
  */
 export type Tab = {
 	principalId: string;
 	sessionId: string;
 	room: string;
 	build?: string | undefined;
+	/** The page load (`pageOf`), which a page sends from its build on, so its reload is another tab. */
+	page?: string | undefined;
 };
 
 /** How long a tab whose socket sent more than the intake holds is turned away, after its last such socket. */
@@ -30,8 +33,19 @@ export function buildOf(raw: string | null | undefined): string | undefined {
 		: undefined;
 }
 
+/** A page load as the server keeps it: the 16 hex characters a page names it by; anything else is none. */
+export function pageOf(raw: string | null | undefined): string | undefined {
+	return raw && /^[0-9a-f]{16}$/.test(raw) ? raw : undefined;
+}
+
 function keyOf(tab: Tab): string {
-	return JSON.stringify([tab.principalId, tab.sessionId, tab.room, tab.build ?? null]);
+	return JSON.stringify([
+		tab.principalId,
+		tab.sessionId,
+		tab.room,
+		tab.build ?? null,
+		tab.page ?? null,
+	]);
 }
 
 /**

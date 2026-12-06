@@ -58,6 +58,8 @@ export type SocketData = Identity & {
 	chatPages?: true;
 	/** The build of the page that opened this socket (`build`), which tells one tab from it reloaded. */
 	build?: string;
+	/** The page load that opened this socket (`page`), which tells one tab from it reloaded. */
+	page?: string;
 	/**
 	 * When this socket's page last said its document was in view with focus (`session:focus`), on the
 	 * monotonic clock (`viewNow`).
