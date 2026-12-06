@@ -4596,13 +4596,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					lastRead: async (machineId, userId, since) => {
 						// One read: the machine's token, and a refusal with the sign-in that lifts it, can't
 						// change between two.
-						let { machine, refusedAt, lastRefusedAt } = await auth.machines.currentWithRefusal(
-							machineId,
-							userId,
-						);
+						let { machine, refusedAt, lastRefusedAt, pending } = await auth.machines
+							.currentWithRefusal(machineId, userId);
 						return {
 							machine,
 							refused: !!refusedAt || (!!lastRefusedAt && lastRefusedAt.getTime() >= since),
+							pending: !!pending,
 						};
 					},
 					machineMay,

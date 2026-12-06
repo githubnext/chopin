@@ -257,14 +257,11 @@ export interface MachineStore {
 	): Promise<{ machineId?: string; uuidRequired?: true }>;
 	get(id: string): Promise<StoredMachine | undefined>;
 	/**
-	 * The machine, and GitHub's refusal of `userId` as `GitHubRefusalStore.refusal` reads it, read
-	 * together in one step: for a check that needs both as they were at one moment. Nothing for a
-	 * machine there is no record of.
+	 * The machine, and GitHub's refusal of `userId` as `GitHubRefusalStore.refusal` and `pending`
+	 * read it, read together in one step: for a check that needs both as they were at one moment.
+	 * Nothing for a machine there is no record of.
 	 */
-	getWithRefusal(
-		id: string,
-		userId: string,
-	): Promise<{ machine?: StoredMachine; refusedAt?: Date; lastRefusedAt?: Date }>;
+	getWithRefusal(id: string, userId: string): Promise<MachineWithRefusal>;
 	/**
 	 * The machine whose token, or pending token, has this hash. Revoked machines are returned too, so
 	 * callers can tell revocation apart.
@@ -1143,6 +1140,14 @@ export interface DocumentRefStore {
 
 /** A refusal Chopin couldn't confirm or rule out with GitHub (`GitHubRefusalStore.pend`). */
 export type PendingGitHubRefusal = { since: Date; cause: string };
+
+/** A machine with GitHub's refusal of a person, as they were at one moment (`getWithRefusal`). */
+export type MachineWithRefusal = {
+	machine?: StoredMachine;
+	refusedAt?: Date;
+	lastRefusedAt?: Date;
+	pending?: PendingGitHubRefusal;
+};
 
 /** The team each GITHUB_ALLOWED_TEAMS entry is bound to. Writes are fenced by the writer lease. */
 export interface AllowedTeamStore {
