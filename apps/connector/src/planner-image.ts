@@ -6,9 +6,12 @@ import { FAST_FORWARD_FOLDER } from "./launch-spec";
 import { askImageHelper, imageTooLarge, plainCode } from "./pool-image-helper";
 import {
 	engineReadsKeyFiles,
+	HOST_FACTS,
 	type HostSnapshotPaths,
+	type PathFacts,
 	privateMemoryFolder,
 	runHostSnapshots,
+	swapOff,
 } from "./snapshot-engine";
 import type { SnapshotGrant, SnapshotKey } from "./snapshot-grant";
 import { snapshotObject } from "./snapshot-json";
@@ -133,7 +136,11 @@ export class PlannerImage {
 	#ledger?: Ledger;
 	#wake?: SnapshotWakeReport;
 
-	constructor(readonly paths: HostSnapshotPaths, readonly document: string) {
+	constructor(
+		readonly paths: HostSnapshotPaths,
+		readonly document: string,
+		private readonly facts: PathFacts = HOST_FACTS,
+	) {
 		this.slot = `planner-${createHash("sha256").update(document).digest("hex").slice(0, 48)}`;
 		this.cwd = join(paths.staging, this.slot);
 		this.image = join(paths.images, `${this.slot}.img`);
@@ -192,8 +199,15 @@ export class PlannerImage {
 		use: (keys: string[]) => Promise<T>,
 	): Promise<T> {
 		if (!grant.encryption) return await use([]);
+		// With swap on, a key in a file in memory or in a process could be written to a disk.
+		if (!swapOff(this.facts)) {
+			throw new PlannerSnapshotBlocked(
+				"snapshot-refused",
+				"This pool machine has swap on, so Chopin's encryption keys could reach its disk, and it can't restore or save this Planner's files. Turn swap off in the pool image.",
+			);
+		}
 		let keys = this.paths.keys;
-		if (!keys || !privateMemoryFolder(keys)) {
+		if (!keys || !privateMemoryFolder(keys, this.facts)) {
 			throw new PlannerSnapshotBlocked(
 				"snapshot-refused",
 				"This pool machine has no private folder in memory to hand Chopin's encryption keys to its snapshot engine in, so it can't restore or save this Planner's files. Run its connector as its user's systemd service, whose runtime folder ($XDG_RUNTIME_DIR) is in memory.",

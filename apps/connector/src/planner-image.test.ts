@@ -16,6 +16,7 @@ import { existsSync, statfsSync } from "node:fs";
 import { join } from "node:path";
 import { ConnectorError } from "./mcp";
 import { PlannerImage } from "./planner-image";
+import { HOST_FACTS } from "./snapshot-engine";
 import type { SnapshotGrant } from "./snapshot-grant";
 
 const DOCUMENT = "planner-document";
@@ -255,6 +256,9 @@ const sealed: SnapshotGrant = {
 	encryption: { disk: { version: 1, key: KEY }, base: { version: 1, key: BASE_KEY } },
 };
 const input = { session: "session", turn: "first-turn", kind: "turn" } as const;
+const SWAP_HEADING = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n";
+/** This machine as it is, but with no swap on, as a pool machine that takes sealed files has. */
+const NO_SWAP = { ...HOST_FACTS, swaps: () => SWAP_HEADING };
 
 /** Every text form a file could hold `key` in. */
 function keyForms(key: Uint8Array) {
@@ -273,7 +277,7 @@ test.skipIf(process.platform !== "linux")(
 		let f = await fixture();
 		try {
 			let signal = new AbortController().signal;
-			let image = new PlannerImage(f.paths, DOCUMENT);
+			let image = new PlannerImage(f.paths, DOCUMENT, NO_SWAP);
 			await image.wake(sealed, signal, alias);
 			expect(await image.save(sealed, input, () => {}, [], signal)).toMatchObject({ saved: true });
 			let [disk, base] = [Buffer.from(KEY).toString("hex"), Buffer.from(BASE_KEY).toString("hex")];
@@ -316,7 +320,7 @@ test.skipIf(process.platform !== "linux")(
 			let f = await fixture();
 			try {
 				await writeFile(join(f.paths.engine, "..", marker), "");
-				let image = new PlannerImage(f.paths, DOCUMENT);
+				let image = new PlannerImage(f.paths, DOCUMENT, NO_SWAP);
 				await expect(image.wake(sealed, new AbortController().signal, alias)).rejects.toThrow(
 					"This pool machine's snapshot engine can't read Chopin's encryption keys, so it can't restore or save this Planner's files. Update the pool image.",
 				);
@@ -341,7 +345,7 @@ test.skipIf(process.platform !== "linux")(
 			for (let keys of [disk, undefined]) {
 				let f = await fixture();
 				try {
-					let image = new PlannerImage({ ...f.paths, keys }, DOCUMENT);
+					let image = new PlannerImage({ ...f.paths, keys }, DOCUMENT, NO_SWAP);
 					await expect(image.wake(sealed, new AbortController().signal, alias)).rejects.toThrow(
 						said,
 					);
@@ -354,7 +358,7 @@ test.skipIf(process.platform !== "linux")(
 			let f = await fixture();
 			try {
 				let signal = new AbortController().signal;
-				let image = new PlannerImage(f.paths, DOCUMENT);
+				let image = new PlannerImage(f.paths, DOCUMENT, NO_SWAP);
 				await image.wake(sealed, signal, alias);
 				await rm(f.paths.keys, { recursive: true, force: true });
 				expect(await image.save(sealed, input, () => {}, [], signal)).toEqual({
@@ -368,6 +372,40 @@ test.skipIf(process.platform !== "linux")(
 			}
 		} finally {
 			await rm(disk, { recursive: true, force: true });
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"with swap on, sealed files are refused and nothing runs, as a key in memory could reach the disk",
+	async () => {
+		let f = await fixture();
+		try {
+			let swapping = {
+				...HOST_FACTS,
+				swaps: () => `${SWAP_HEADING}/swapfile\tfile\t4194300\t0\t-2\n`,
+			};
+			let image = new PlannerImage(f.paths, DOCUMENT, swapping);
+			await expect(image.wake(sealed, new AbortController().signal, alias)).rejects.toThrow(
+				"This pool machine has swap on, so Chopin's encryption keys could reach its disk, and it can't restore or save this Planner's files. Turn swap off in the pool image.",
+			);
+			expect(await readFile(join(image.cwd, "commands"), "utf8").catch(() => "")).toBe("");
+			// Where the swap areas can't be read, swap may be on.
+			let unread = {
+				...HOST_FACTS,
+				swaps: () => {
+					throw new Error("EACCES: /proc/swaps");
+				},
+			};
+			await expect(
+				new PlannerImage(f.paths, DOCUMENT, unread).wake(
+					sealed,
+					new AbortController().signal,
+					alias,
+				),
+			).rejects.toThrow("This pool machine has swap on");
+		} finally {
+			await f.close();
 		}
 	},
 );
