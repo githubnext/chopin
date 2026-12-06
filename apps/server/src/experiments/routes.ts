@@ -4343,6 +4343,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						? 400
 						: code === "authentication-required"
 								|| code.startsWith("machine-") && code !== "machine-leased"
+									&& code !== "machine-not-retired"
 						? 401
 						: code.includes("forbidden") || code === "pool-key-invalid"
 								|| code === "operator-required" || code === "scaler-required"
@@ -8077,6 +8078,31 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * an operator's revocation does. Otherwise `machine-busy`, saying what it runs. An unknown or
 	 * retired machine answers as retired, so the scaler may ask again.
 	 */
+	/**
+	 * The pool scaler says a pool machine's VM is gone, once Azure confirmed it: kept once, on storage's
+	 * clock, for a machine already retired or spent, and answered alike when said again. What the VM
+	 * held is known erased only from then. A machine neither retired nor spent is refused
+	 * (`409 machine-not-retired`): its scaler retires it first.
+	 */
+	route("POST", "/api/pool/machines/:id/deleted", async (request, params) => {
+		if ((await scalerOrOperator(request)).kind !== "scaler") {
+			fail("scaler-required", "Only the pool scaler says that a pool machine's VM is gone.");
+		}
+		fit(z.object({}).strict(), await body(request));
+		let said = await auth.storage.machines.markMachineDeleted(
+			options.lease(),
+			params.id,
+			auth.clock(),
+		);
+		if (!said) fail("not-found");
+		if (said === "not-retired") {
+			fail(
+				"machine-not-retired",
+				"This pool machine is neither retired nor spent, so its VM can't be gone. Retire it first.",
+			);
+		}
+		return new Response(null, { status: 204 });
+	});
 	route("POST", "/api/pool/machines/:id/retire", async (request, params) => {
 		await scalerOrOperator(request);
 		let machine = await auth.storage.machines.get(params.id);

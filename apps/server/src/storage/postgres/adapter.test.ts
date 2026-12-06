@@ -2295,6 +2295,7 @@ if (url) {
 				"099_snapshot_collections",
 				"102_snapshot_keys",
 				"104_snapshot_base_keys",
+				"105_machine_deleted",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

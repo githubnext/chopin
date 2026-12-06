@@ -367,6 +367,36 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 			}
 		});
 
+		it("keeps when a retired or spent pool machine's VM is gone, once, and never of one in service", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { userId, lease } = await userAndChannel(storage);
+				let { machine } = await helper(storage, userId);
+				expect(await storage.machines.markMachineDeleted(lease, machine.id, new Date())).toBe(
+					"not-retired",
+				);
+				expect(await storage.machines.spend(lease, machine.id, new Date())).toBe(true);
+				expect(await storage.machines.markMachineDeleted(lease, machine.id, new Date())).toBe(
+					"recorded",
+				);
+				let at = (await storage.machines.get(machine.id))?.deletedAt;
+				expect(at).toBeInstanceOf(Date);
+				expect(
+					await storage.machines.markMachineDeleted(
+						lease,
+						machine.id,
+						new Date(Date.now() + 60_000),
+					),
+				).toBe("recorded");
+				expect((await storage.machines.get(machine.id))?.deletedAt).toEqual(at);
+				expect(await storage.machines.markMachineDeleted(lease, id("gone"), new Date())).toBe(
+					undefined,
+				);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("keeps an archived document's chain, and nothing of a deleted one", async () => {
 			let storage = await openedStorage(factory);
 			try {
