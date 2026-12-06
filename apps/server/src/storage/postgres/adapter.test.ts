@@ -289,12 +289,46 @@ if (url) {
 				"held_revision",
 				"held_secret_hash",
 				"id",
+				"presented",
 				"secret_hash",
 				"signed_out_at",
 				"user_id",
 			]);
 		} finally {
 			await sql.close();
+		}
+	});
+
+	it("keeps a revocation owed whatever an earlier release deletes: the login, and its person", async () => {
+		let storage = new PostgresStorage(url);
+		await storage.migrate();
+		let sql = new SQL(url);
+		try {
+			let now = new Date("2026-01-03T03:00:00.000Z");
+			let userId = contractId("user");
+			await storage.users.put({ id: userId, login: userId, avatarUrl: "", now });
+			let id = contractId("session");
+			await storage.sessions.create({
+				id,
+				userId,
+				createdAt: now,
+				expiresAt: new Date(now.getTime() + 60 * 60_000),
+				credentials: {
+					secretHash: new Uint8Array(32).fill(1),
+					ciphertext: new Uint8Array(64).fill(2),
+					revision: 1,
+				},
+			});
+			// As an earlier release deletes them, which never reads the table it is owed in.
+			await sql`DELETE FROM web_sessions WHERE id = ${id}`;
+			await sql`DELETE FROM users WHERE id = ${userId}`;
+			let owed = (await storage.revocationsOwed.due(new Date("2999-01-01T00:00:00.000Z"), 1_000))
+				.find(found => found.session.id === id);
+			expect(owed?.session.userId).toBe(userId);
+			expect(owed?.credentials.ciphertext).toEqual(new Uint8Array(64).fill(2));
+		} finally {
+			await sql.close();
+			await storage.close();
 		}
 	});
 
@@ -2462,6 +2496,7 @@ if (url) {
 				"094_snapshot_base_asks",
 				"095_build_holds",
 				"096_build_hold_options",
+				"097_revocations_owed",
 				"103_document_version_authors",
 			]);
 			expect([
