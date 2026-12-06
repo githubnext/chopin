@@ -16,7 +16,6 @@ import { ImagePlace } from "@chopin/editor/image-place";
 import { rememberAvatars } from "@chopin/editor/people";
 import { mayDeleteDocument } from "@chopin/protocol/document-delete";
 import { documentPath } from "@chopin/protocol/document-url";
-import { RELOAD_REQUIRED } from "@chopin/protocol/restart";
 import {
 	ArchiveIcon,
 	CheckIcon,
@@ -601,8 +600,6 @@ export function RoomWorkspace(
 		if (!archivedAt) rememberOpened(safeLocalStorage, userId, repository.id, room);
 	}, [archivedAt, repository.id, room, userId]);
 	let [status, setStatus] = useState<Status>("connecting");
-	/** What the server said when it refused this connection, which the status shows when it isn't about access. */
-	let [refusal, setRefusal] = useState<string>();
 	// The room refused this reader before the server's answer arrived.
 	let [refusedRoom, setRefusedRoom] = useState<string>();
 	let [outage, setOutage] = useState<Outage>();
@@ -1547,16 +1544,14 @@ export function RoomWorkspace(
 				setDeleted(true);
 				onDocumentDeleted(room, by);
 			},
-			onStatus: (next, reason) => {
-				setRefusal(next === "denied" ? reason : undefined);
+			onStatus: next => {
 				if (next === "connected") {
 					conversationStore.reset();
 					cardMeta.listen(undefined);
 				}
 				if (next === "reconnecting") plannerView = plannerConnectionLost(plannerView);
-				// Refused: this reader may no longer read the document, so its copy goes. Not when the page is only out of
-				// date: the copy is still the document, and a reload opens it.
-				if (next === "denied" && reason !== RELOAD_REQUIRED) {
+				// Refused: this reader may no longer read the document, so its copy goes.
+				if (next === "denied") {
 					cache.refuse();
 					setRefusedRoom(room);
 				}
@@ -2014,7 +2009,6 @@ export function RoomWorkspace(
 			</span>
 			<PlanStatus
 				connection={status === "deleted" ? "closed" : treatAsConnected ? undefined : status}
-				refusal={refusal}
 				failed={planState.failed}
 				synced={planState.synced}
 			/>

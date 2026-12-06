@@ -31,12 +31,6 @@ export const REFUSAL_HEADER = "x-chopin-refusal";
  */
 export const RESTART_QUIET_MS = 5000;
 
-/**
- * Why Chopin refuses a socket from a page that sent more than the server takes at once, as a page from before the
- * editor paced its backlog does after an outage: the refusal's text, which the page shows, with what to do.
- */
-export const RELOAD_REQUIRED = "This page is out of date. Reload it to keep editing.";
-
 /** The query parameter of a socket's URL that names the build of the page that opens it. */
 export const BUILD_PARAM = "build";
 
