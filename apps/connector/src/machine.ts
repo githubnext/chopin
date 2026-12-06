@@ -932,7 +932,9 @@ async function exchanges(url: string, signal?: AbortSignal) {
 	if (!pending) {
 		let since = learnings.get(url) ?? 0;
 		let read = metadataTakesExchange(url).then(takes => {
-			if (takes !== undefined && (learnings.get(url) ?? 0) === since) learn(url, takes);
+			// Something newer was learned while this read was under way: that, not this, holds.
+			if ((learnings.get(url) ?? 0) !== since) return exchanging.get(url);
+			if (takes !== undefined) learn(url, takes);
 			return takes;
 		}).finally(() => {
 			if (reading.get(url) === read) reading.delete(url);
@@ -958,8 +960,11 @@ async function metadataTakesExchange(url: string): Promise<boolean | undefined> 
 		if (!response.ok) return undefined;
 		let metadata: unknown = await response.json().catch(() => undefined);
 		if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return undefined;
+		// RFC 8414 lets metadata leave the list out; a list that isn't one says nothing readable.
 		let grants = (metadata as Record<string, unknown>).grant_types_supported;
-		return Array.isArray(grants) && grants.includes(TOKEN_EXCHANGE);
+		if (grants === undefined) return false;
+		if (!Array.isArray(grants) || grants.some(grant => typeof grant !== "string")) return undefined;
+		return grants.includes(TOKEN_EXCHANGE);
 	} catch {
 		return undefined;
 	}
