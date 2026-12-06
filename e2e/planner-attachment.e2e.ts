@@ -372,6 +372,63 @@ test("signing out closes that login's sockets at once, and the Planner is never 
 	await leaving.close();
 });
 
+test("a Planner turn under way when its person signs out of the browser runs to its end, with nobody left in the document", async ({ page }) => {
+	// Longer than the half minute after which a document nobody has open closes.
+	test.setTimeout(150_000);
+	let database = await freshDatabase();
+	await migrate(database);
+	await remoteServer(database);
+	registerTestDatabase(PORT, database);
+	let room = crypto.randomUUID();
+	await createChannel(PORT, room);
+	await authenticate(page, HANDLE, ORIGIN);
+	await page.goto(`${ORIGIN}${roomPath(room)}`);
+	await ready(page);
+
+	let started = Promise.withResolvers<void>();
+	let release = Promise.withResolvers<void>();
+	let ended = Promise.withResolvers<"finished" | "aborted">();
+	let client = await connectAgent({
+		url: ORIGIN,
+		token: `ghu_e2e_${HANDLE}_1`,
+		document: room,
+		handlers: {
+			async turn(context) {
+				started.resolve();
+				let aborted = new Promise<void>(resolve =>
+					context.signal.addEventListener("abort", () => resolve(), { once: true })
+				);
+				await Promise.race([release.promise, aborted]);
+				ended.resolve(context.signal.aborted ? "aborted" : "finished");
+			},
+		},
+	});
+	try {
+		await expectPlannerAttached(page);
+		let input = chatInput(page);
+		await fillChat(input, "@chopin take your time");
+		await input.press("Enter");
+		await started.promise;
+
+		let signedOut = await page.evaluate(async () =>
+			(await fetch("/auth/logout", { method: "POST" })).status
+		);
+		expect(signedOut).toBe(204);
+		// Nobody has the document open now; the turn's reply is still to come.
+		await page.goto("about:blank");
+		let early = await Promise.race([
+			ended.promise,
+			new Promise<"running">(resolve => setTimeout(() => resolve("running"), 45_000)),
+		]);
+		expect(early).toBe("running");
+		release.resolve();
+		expect(await ended.promise).toBe("finished");
+	} finally {
+		release.resolve();
+		await client.detach();
+	}
+});
+
 test("an attached Planner's Markdown question reads as a heading over a list, and its answer returns", async ({ page }) => {
 	test.setTimeout(90_000);
 	let database = await freshDatabase();
