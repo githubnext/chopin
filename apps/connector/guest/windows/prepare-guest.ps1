@@ -196,7 +196,8 @@ foreach ($Name in 'SysMain', 'WSearch') {
 # account becomes $GuestUser with a password nobody keeps, viostor becomes a boot driver once Windows binds it to the
 # extra virtio disk, and every serial port Windows has seen is removed with its COM name, so Cloud Hypervisor's port
 # becomes COM1. Then Windows shuts down. The second boot (the Cloud Hypervisor boot): once COM1 is there, the guest
-# agent restarts and opens it, and the task deletes itself. The restart is needed because an agent that started
+# agent restarts and opens it, the virtio system disk's write cache is marked power-protected, and the task deletes
+# itself. The restart is needed because an agent that started
 # before its COM port existed waits for a virtio-serial port to arrive, never for a COM port.
 $FirstBoot = Join-Path $State 'first-boot.ps1'
 @'
@@ -273,6 +274,17 @@ if (-not (Test-Path -LiteralPath $Stage1)) {
 }
 try {
 	Start-Agent
+	# The system disk's write cache counts as power-protected, so Windows sends the host no flush with each write. The
+	# host's checkpoint is the durability point: it captures what the guest wrote, flushed or not.
+	$Disks = @(Get-PnpDevice -Class DiskDrive -PresentOnly | Where-Object InstanceId -like 'SCSI\DISK&VEN_RED_HAT&PROD_VIRTIO*')
+	if ($Disks.Count -eq 0) { throw 'Windows has no virtio disk.' }
+	foreach ($Disk in $Disks) {
+		$Policy = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($Disk.InstanceId)\Device Parameters\Disk"
+		if (-not (Test-Path -LiteralPath $Policy)) { New-Item -Path $Policy -Force | Out-Null }
+		New-ItemProperty -LiteralPath $Policy -Name UserWriteCacheSetting -PropertyType DWord -Value 1 -Force | Out-Null
+		New-ItemProperty -LiteralPath $Policy -Name CacheIsPowerProtected -PropertyType DWord -Value 1 -Force | Out-Null
+		"Write cache of $($Disk.InstanceId): on, power-protected"
+	}
 	& schtasks.exe /Delete /TN 'chopin-guest-first-boot' /F | Out-Null
 	Remove-Item -LiteralPath $Stage1 -Force
 	Set-Content -LiteralPath (Join-Path $State 'finished') -Value (Get-Date -Format o)
