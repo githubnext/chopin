@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, statfsSync } from "node:fs";
+import {
+	existsSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statfsSync,
+	writeFileSync,
+} from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,6 +53,7 @@ function guestAgent(socket: Socket, said: string[]) {
 function helper(
 	answers: Array<Record<string, unknown> | "lost">,
 	stops: Array<Record<string, unknown>> = [],
+	onStart?: () => void,
 ) {
 	let root = mkdtempSync("/dev/shm/chopin-vm-session-");
 	let launcherSocket = join(root, "launcher.sock");
@@ -60,6 +69,7 @@ function helper(
 			let request = JSON.parse(chunk.toString().split("\n")[0]!);
 			asked.push(request);
 			if (request.op === "start-vm") {
+				onStart?.();
 				let answer = answers.shift();
 				// The machine started, but its answer never reached the connector.
 				if (answer === "lost") socket.end();
@@ -221,8 +231,11 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 		let folder = mkdtempSync(join(tmpdir(), "chopin-vm-cleanups-"));
 		cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
 		let owed = vmCleanups(folder);
-		owed.record("planner-1", "launch-1");
-		owed.record("builder-2", "launch-9");
+		owed.record("planner-1", "launch-1", "starting");
+		// A stop that didn't see its machine down owes the same cleanup.
+		owed.record("builder-2", "launch-9", "stopping");
+		// A machine whose session answered is its engine's: settle leaves it alone.
+		owed.record("planner-3", "launch-3", "running");
 		let { path, asked } = helper([], [{ ok: true, op: "stop-vm" }, {
 			ok: false,
 			op: "stop-vm",
@@ -235,6 +248,59 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 		]);
 		// One confirmed, one still owed (which one depends on the folder's order).
 		expect([owed.owed("planner-1"), owed.owed("builder-2")].filter(Boolean)).toHaveLength(1);
+		expect(asked.some(item => item.imageId === "planner-3")).toBe(false);
+	});
+
+	test("a start is written down before the helper is asked, and forgotten only once its machine is down", async () => {
+		let folder = mkdtempSync(join(tmpdir(), "chopin-vm-cleanups-"));
+		cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
+		let owed = vmCleanups(folder);
+		let file = join(folder, "planner-1.launch");
+		let seen: unknown;
+		let { path } = helper([started], [], () => {
+			seen = JSON.parse(readFileSync(file, "utf8"));
+		});
+		let session = await createStartVm(owed)(path, request, new AbortController().signal);
+		// As the helper was asked, the launch was already on disk.
+		expect(seen).toEqual({ launchId: "launch-1", state: "starting" });
+		expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+			launchId: "launch-1",
+			state: "running",
+		});
+		await session.stop(new AbortController().signal);
+		expect(existsSync(file)).toBe(false);
+	});
+
+	test("a start with an id that isn't plain, or that can't be written down, asks the helper nothing", async () => {
+		let folder = mkdtempSync(join(tmpdir(), "chopin-vm-cleanups-"));
+		cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
+		for (
+			let [what, given] of [["image", { imageId: "../planner-1" }], ["launch", {
+				launchId: "a/b",
+			}]] as const
+		) {
+			let { path, asked } = helper([started]);
+			let error = await createStartVm(vmCleanups(folder))(
+				path,
+				{ ...request, ...given },
+				new AbortController().signal,
+			)
+				.catch(e => e);
+			expect((error as VmRefused).code, what).toBe("malformed");
+			expect(asked, what).toEqual([]);
+		}
+		expect(readdirSync(folder)).toEqual([]);
+		// A journal folder that is a file can't be written: nothing starts.
+		let blocked = join(folder, "blocked");
+		writeFileSync(blocked, "");
+		let { path, asked } = helper([started]);
+		let error = await createStartVm(vmCleanups(blocked))(
+			path,
+			request,
+			new AbortController().signal,
+		).catch(e => e);
+		expect((error as VmRefused).code).toBe("launch-unrecorded");
+		expect(asked).toEqual([]);
 	});
 
 	test("a start whose answer was lost takes down the machine it may have started, and only it", async () => {
@@ -252,7 +318,14 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 		await session.stop(new AbortController().signal);
 
 		for (
-			let code of ["boot-timeout", "kvm-unavailable", "disk-unverified", "busy", "not-configured"]
+			let code of [
+				"boot-timeout",
+				"kvm-unavailable",
+				"disk-unverified",
+				"busy",
+				"not-configured",
+				"cancelled",
+			]
 		) {
 			let refused = helper([
 				{ ok: false, op: "start-vm", code },
@@ -266,6 +339,71 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 		}
 	});
 
+	test(
+		"only a start the helper couldn't roll back is taken down; any other refusal leaves nothing owed",
+		async () => {
+			let folder = mkdtempSync(join(tmpdir(), "chopin-vm-cleanups-"));
+			cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
+			let owed = vmCleanups(folder);
+			let unclean = helper([{ ok: false, op: "start-vm", code: "start-unclean" }]);
+			let error = await createStartVm(owed)(unclean.path, request, new AbortController().signal)
+				.catch(e => e);
+			expect((error as VmRefused).code).toBe("start-unclean");
+			expect(unclean.asked.map(item => item.op)).toEqual(["start-vm", "stop-vm"]);
+			expect(unclean.asked[1]).toEqual({
+				op: "stop-vm",
+				imageId: "planner-1",
+				launchId: "launch-1",
+			});
+			expect(readdirSync(folder)).toEqual([]);
+			for (let code of ["cancelled", "busy", "kvm-unavailable"]) {
+				let refused = helper([{ ok: false, op: "start-vm", code }]);
+				let error = await createStartVm(owed)(
+					refused.path,
+					request,
+					new AbortController().signal,
+				).catch(e => e);
+				expect((error as VmRefused).code, code).toBe(code);
+				expect(refused.asked.map(item => item.op), code).toEqual(["start-vm"]);
+				expect(readdirSync(folder), code).toEqual([]);
+			}
+		},
+	);
+
+	test(
+		"no other machine starts on a running one's disk, and one whose stop failed still owes its cleanup",
+		async () => {
+			let folder = mkdtempSync(join(tmpdir(), "chopin-vm-cleanups-"));
+			cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
+			let owed = vmCleanups(folder);
+			let first = helper([started], [{ ok: false, op: "stop-vm", code: "busy" }]);
+			let session = await createStartVm(owed)(first.path, request, new AbortController().signal);
+			let second = helper([started]);
+			let error = await createStartVm(owed)(
+				second.path,
+				{ ...request, launchId: "launch-2" },
+				new AbortController().signal,
+			).catch(e => e);
+			expect((error as VmRefused).code).toBe("vm-running");
+			expect(second.asked).toEqual([]);
+			expect(owed.find("planner-1")).toEqual({ launchId: "launch-1", state: "running" });
+			// Its stop isn't confirmed: the machine owes its cleanup, which the connector's start runs.
+			expect(await session.stop(new AbortController().signal).catch(e => e)).toBeInstanceOf(
+				VmRefused,
+			);
+			expect(owed.owed("planner-1")).toBe("launch-1");
+			let settled = helper([]);
+			await owed.settle(settled.path);
+			expect(settled.asked).toEqual([{
+				op: "stop-vm",
+				imageId: "planner-1",
+				launchId: "launch-1",
+			}]);
+			expect(readdirSync(folder)).toEqual([]);
+		},
+		15_000,
+	);
+
 	test("an answer it can't use takes the machine down and starts nothing", async () => {
 		for (
 			let answer of [
@@ -277,6 +415,8 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 				{ ...started, proxy: "http://172.29.0.1:0" },
 				{ ...started, proxy: "http://172.29.0.1:70000" },
 				{ ok: true, op: "stop-vm" },
+				// A refusal without its code may come from a start that left its machine running.
+				{ ok: false, op: "start-vm" },
 			]
 		) {
 			let { path, asked } = helper([answer]);
