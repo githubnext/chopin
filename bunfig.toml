@@ -3,7 +3,7 @@
 # Every test process gets folders of its own for a user's services and chopin's state, and no user
 # service manager (see the file). A file that leaves the process's standard globals changed, for
 # the files after it there, fails (scripts/test-globals.ts). A toMatchObject that would pass any Date
-# for a Date fails (scripts/test-matchers.ts).
+# for a Date, or a Map or Set whatever its entries, fails (scripts/test-matchers.ts).
 preload = [
 	"./apps/connector/src/testing/test-environment.ts",
 	"./scripts/test-globals.ts",
