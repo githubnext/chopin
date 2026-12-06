@@ -176,6 +176,7 @@ export function aiUsageContract(name: string, factory: StorageFactory) {
 				).toBe("conflict");
 				expect(await storage.aiUsage.retire(second, later(5))).toBe(1);
 				expect(await storage.aiUsage.retire(second, later(6))).toBe(0);
+				// The refused completion's counts were never written.
 				expect(await storage.aiUsage.get(sent.id)).toEqual(expect.objectContaining({
 					outcome: "unknown",
 					tokens: {},

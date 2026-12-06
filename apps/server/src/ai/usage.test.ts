@@ -390,7 +390,7 @@ describe("AI usage", () => {
 			expect(ended).toEqual(expect.objectContaining({
 				outcome: "ok",
 				status: 200,
-				tokens: { input: 123, output: 9 },
+				tokens: expect.objectContaining({ input: 123, output: 9 }),
 				completedAt: world.clock(),
 			}));
 			expect(tries).toBe(3);

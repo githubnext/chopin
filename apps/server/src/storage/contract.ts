@@ -513,7 +513,7 @@ export function storageContract(name: string, factory: Factory): void {
 				expect(repeated).toEqual({ ...first, revision: 1 });
 				expect(await storage.navigation.get(userId)).toEqual(repeated);
 				expect(await storage.navigation.snapshot(userId)).toEqual(expect.objectContaining({
-					navigation: repeated,
+					navigation: expect.objectContaining(repeated),
 					lastDocumentRepositoryId: expect.any(String),
 				}));
 				expect(

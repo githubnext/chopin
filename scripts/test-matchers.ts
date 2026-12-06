@@ -1,18 +1,37 @@
 import { expect } from "bun:test";
+import { types } from "node:util";
 
 /**
- * Preloaded into every `bun test` process (bunfig.toml). Bun's `toMatchObject` accepts any `Date`
- * where the expected object has a `Date` (`expect({ at: new Date(0) }).toMatchObject({ at: new
- * Date(5) })` passes), so a time checked that way is never checked. This makes such a call fail,
- * naming the fix, instead of passing whatever the time is.
+ * Preloaded into every `bun test` process (bunfig.toml). Bun's `toMatchObject` never compares two
+ * kinds of value in the expected object: a `Date` passes for any `Date`, from any realm
+ * (`expect({ at: new Date(0) }).toMatchObject({ at: new Date(5) })` passes), and a `Map` or a `Set`
+ * passes whatever its entries. A call whose expected value holds one fails here, naming the fix,
+ * instead of checking nothing.
+ *
+ * It looks where Bun's matcher looks, and changes nothing there: own enumerable properties that
+ * hold data, through arrays and plain objects (not typed arrays' bytes). It never calls a getter or
+ * a proxy's trap, so a value behind either isn't seen. Asymmetric matchers such as
+ * `expect.objectContaining` hold no own properties, and compare dates themselves.
  */
-function hasDate(value: unknown, seen = new Set<unknown>()): boolean {
-	if (value instanceof Date) return true;
-	if (!value || typeof value !== "object" || seen.has(value)) return false;
+function uncompared(
+	value: unknown,
+	seen = new Set<object>(),
+): "a Date" | "a Map" | "a Set" | undefined {
+	if (types.isDate(value)) return "a Date";
+	if (types.isMap(value)) return "a Map";
+	if (types.isSet(value)) return "a Set";
+	if (!value || typeof value !== "object" || types.isProxy(value) || ArrayBuffer.isView(value)) {
+		return undefined;
+	}
+	if (seen.has(value)) return undefined;
 	seen.add(value);
-	return Reflect.ownKeys(value).some(key =>
-		hasDate((value as Record<PropertyKey, unknown>)[key], seen)
-	);
+	for (let key of Reflect.ownKeys(value)) {
+		let property = Object.getOwnPropertyDescriptor(value, key);
+		if (!property?.enumerable || !("value" in property)) continue;
+		let found = uncompared(property.value, seen);
+		if (found) return found;
+	}
+	return undefined;
 }
 
 const matchers = Object.getPrototypeOf(expect(undefined)) as {
@@ -21,10 +40,17 @@ const matchers = Object.getPrototypeOf(expect(undefined)) as {
 const toMatchObject = matchers.toMatchObject;
 
 matchers.toMatchObject = function(this: unknown, expected: unknown) {
-	if (hasDate(expected)) {
+	let found = uncompared(expected);
+	if (found === "a Date") {
 		throw new Error(
 			"toMatchObject passes any Date for a Date, so this time is never compared. Compare it with "
 				+ "toEqual: the whole object, the field itself, or expect.objectContaining({ ... }).",
+		);
+	}
+	if (found) {
+		throw new Error(
+			`toMatchObject passes ${found} whatever its entries, so they are never compared. Compare it `
+				+ "with toEqual: the whole object, the field itself, or expect.objectContaining({ ... }).",
 		);
 	}
 	return toMatchObject.call(this, expected);
