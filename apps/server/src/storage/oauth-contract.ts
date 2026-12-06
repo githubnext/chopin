@@ -316,29 +316,38 @@ export function oauthContract(name: string, factory: StorageFactory) {
 			try {
 				let alice = await person(storage);
 				let bob = await person(storage);
+				let carol = await person(storage);
 				let client = app();
 				await storage.oauth.signOut(alice.sessionId, later(MINUTE));
 				await storage.oauth.signOut(alice.sessionId, later(DAY / 2));
+				// Recorded again by a process whose clock is behind: that doesn't shorten it either.
+				await storage.oauth.signOut(carol.sessionId, later(DAY / 2));
+				await storage.oauth.signOut(carol.sessionId, later(MINUTE));
 				// A GitHub refusal of Bob after he signed out of his login records it for his logins again;
 				// his sign-in afterwards lifts the refusal.
 				await storage.oauth.signOut(bob.sessionId, later(MINUTE));
 				expect(await storage.githubRefusals.refuse(bob.userId, later(DAY / 2), AT)).toBe(true);
 				await storage.githubRefusals.signedIn(bob.userId, later(DAY / 2 + MINUTE));
-				for (let who of [alice, bob]) await storage.sessions.delete(who.sessionId);
-
-				// A shared database may hold other tests' rows, which go too.
-				expect(await storage.oauth.sweep(later(MINUTE + OAUTH_SIGN_OUT_KEPT_MS)))
-					.toBeGreaterThanOrEqual(2);
-				for (let who of [alice, bob]) {
+				for (let who of [alice, bob, carol]) await storage.sessions.delete(who.sessionId);
+				let relogin = async (who: { userId: string; sessionId: string }) => {
 					await storage.sessions.create({
 						id: who.sessionId,
 						userId: who.userId,
 						createdAt: later(2 * DAY),
 						expiresAt: later(32 * DAY),
 					});
-					expect(await storage.oauth.approve(approval(who, client.id, later(2 * DAY)), client))
-						.toBe(true);
-				}
+					return await storage.oauth.approve(approval(who, client.id, later(2 * DAY)), client);
+				};
+
+				// A shared database may hold other tests' rows, which go too.
+				expect(await storage.oauth.sweep(later(MINUTE + OAUTH_SIGN_OUT_KEPT_MS)))
+					.toBeGreaterThanOrEqual(2);
+				for (let who of [alice, bob]) expect(await relogin(who)).toBe(true);
+				expect(await relogin(carol)).toBe(false);
+				await storage.sessions.delete(carol.sessionId);
+				expect(await storage.oauth.sweep(later(DAY / 2 + OAUTH_SIGN_OUT_KEPT_MS)))
+					.toBeGreaterThanOrEqual(1);
+				expect(await relogin(carol)).toBe(true);
 			} finally {
 				await storage.close();
 			}
