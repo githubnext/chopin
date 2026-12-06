@@ -306,6 +306,12 @@ type SessionOptions = {
 	 */
 	onSignedOutEverywhere?: (userId: string) => Promise<void>;
 	/**
+	 * Storage no longer keeps a login this process ended: told after its delete committed, which
+	 * also ended the apps it approved (`SessionStore.delete`), so what rests on those apps can read
+	 * them ended. Not told for a delete owed past the writer lease, which the next writer makes.
+	 */
+	onDeleted?: (sessionId: string, ended?: SessionEnd) => void;
+	/**
 	 * Whether the turn a rest was written for still runs, or its files aren't saved: what keeps a login
 	 * signed out of serving it (`forWork`), and its rest from going (`sweep`). Without it, every
 	 * rest's turn counts as running.
@@ -2400,6 +2406,7 @@ export class Sessions {
 						this.#pendingDeletes.get(id) ?? at,
 					);
 				this.#pendingDeletes.delete(id);
+				this.#options.onDeleted?.(id, ended);
 			} catch (err) {
 				this.#owe(id, at);
 				throw err;
@@ -2525,6 +2532,7 @@ export class Sessions {
 			for (let [id, at] of this.#pendingDeletes) {
 				await this.#storage.sessions.delete(id, this.#fence(), at);
 				this.#pendingDeletes.delete(id);
+				this.#options.onDeleted?.(id);
 			}
 			for (let current of this.#sessions.values()) {
 				if (current.session.expiresAt > now) continue;

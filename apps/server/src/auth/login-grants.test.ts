@@ -22,7 +22,9 @@ function signIn(accessToken: string): GitHubTokenGrant {
  * Mona's two sign-ins and Hubot's one, each having approved an app; GitHub's admission check, as a
  * restored or a browser's sign-in asks it, refuses only the token `refused` holds.
  */
-async function world(extra: { onRevoked?: (id: string) => Promise<void> } = {}) {
+async function world(
+	extra: { onRevoked?: (id: string) => Promise<void>; onDeleted?: (id: string) => void } = {},
+) {
 	let storage = new MemoryStorage();
 	let now = new Date("2026-08-13T12:00:00.000Z");
 	let clock = () => now;
@@ -192,6 +194,29 @@ describe("the apps a sign-in approved", () => {
 		expect(await ended(first)).toBe(true);
 		expect(await ended(second)).toBe(false);
 		expect(first.expiresAt <= clock()).toBe(true);
+	});
+
+	it("are ended by the time a link resting on one is told the sign-in is gone, so it reads its grant ended at once", async () => {
+		let seen: string[] = [];
+		let readAtGone: Promise<boolean> | undefined;
+		let grants = { ended: async (_value: unknown) => false };
+		let { sessions, first, refused, ended } = await world({
+			onRevoked: async () => {
+				seen.push(`told ended: app ended ${await grants.ended(first)}`);
+			},
+			onDeleted: () => {
+				seen.push("told gone");
+				// What a live agent link's recheck reads, as it is told.
+				readAtGone = grants.ended(first);
+			},
+		});
+		grants.ended = ended as typeof grants.ended;
+		refused.token = "ghu_first";
+		expect(await sessions.resolve(first.id)).toBeUndefined();
+		// What rests on the sign-in hears it ended before its delete; what rests on its apps hears
+		// once the delete, which ended them, committed.
+		expect(seen).toEqual(["told ended: app ended false", "told gone"]);
+		expect(await readAtGone).toBe(true);
 	});
 
 	it("outlive its own expiry, which isn't its person's doing", async () => {
