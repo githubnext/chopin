@@ -1339,6 +1339,38 @@ describe("a remote turn armed as it started, whose process is killed", () => {
 		expect(next.context.chat.busy).toBe(false);
 	});
 
+	it("ends saying why, with Retry, when it is not taken back though nothing of its reply was saved", async () => {
+		let a: Armed | undefined;
+		let recorded = Promise.withResolvers<void>();
+		a = await armed({
+			// The row records that the write began, and the process is killed before anything else.
+			holdWrite: async hold => {
+				if (!hold.sessions.some(session => session.turn?.pending?.includes("call-edit"))) return;
+				await a!.linked.storage.plannerHolds.put(a!.first.lease, hold);
+				recorded.resolve();
+				await new Promise(() => {});
+			},
+		});
+		a.client.tools();
+		a.client.call("call-edit", "edit_plan", {
+			revision: a.first.plan.revision,
+			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
+		});
+		await recorded.promise;
+		await a.first.kill();
+		a.raw.socket.close();
+		let next = await takeOver(a);
+		expect(said(next.context)).toEqual(["write it"]);
+		await next.browserReturns();
+		// Its client comes back without the turn.
+		let back = await resume(a, next, []);
+		expect(await back.next("resumed")).toMatchObject({ turns: [] });
+		await next.adopted;
+		await until(() => !next.context.chat.busy);
+		expect(said(next.context).at(-1)).toContain("came back without it");
+		expect(next.context.chat.entries.at(-1)?.turnFailure).toMatchObject({ kind: "error" });
+	});
+
 	it("fails as before when its link drops while its process runs on, kept for no client", async () => {
 		let a = await armed();
 		await write(a.raw, a.client, a.first.plan.revision);

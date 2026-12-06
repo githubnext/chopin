@@ -782,14 +782,8 @@ async function endAdopting(context: Room, adopting: Adopting, why: HandedTurnEnd
 	let { handed, chat: half } = adopting;
 	forgetHandedTurn(handed);
 	if (chat.closed) return adopting.done.resolve();
-	// A turn kept as it ran that left nothing mid-way had ended before its process was killed: its
-	// reply is whole, and nothing is said.
-	let rebuild = half.rebuild;
-	if (rebuild && !leftMidway(chat.entries, rebuild.afterSeq)) {
-		adopting.done.resolve();
-		await drain(context, { job: false, outcome: undefined });
-		return;
-	}
+	// A turn kept as it ran whose end was saved is never waited on (`endedTurn`): this one's end
+	// wasn't, so it is ended and said why, however little of its reply was saved.
 	for (let call of handed.held.decided) {
 		let activity = tool(chat, call.call);
 		if (activity?.status === "running") publish(context, decidedRow(activity, call));
@@ -1411,15 +1405,6 @@ function rebuiltEntries(entries: readonly Wire.Entry[], afterSeq: number): strin
 			entry.author.kind === "agent" && entry.seq !== undefined && entry.seq > afterSeq
 		)
 		.map(entry => entry.id);
-}
-
-/** Whether a turn kept as it ran left any of its entries mid-way: still being written, or a call still running. */
-function leftMidway(entries: readonly Wire.Entry[], afterSeq: number): boolean {
-	let left = new Set(rebuiltEntries(entries, afterSeq));
-	return entries.some(entry =>
-		left.has(entry.id)
-		&& (entry.streaming === true || !!entry.tools?.some(tool => tool.status === "running"))
-	);
 }
 
 /**
