@@ -302,6 +302,31 @@ describe("a document's Planner and its builds share its pool runner", () => {
 		}
 	});
 
+	it("a request that reports no resources, waiting behind one that reports some, keeps what that one reported", async () => {
+		let env = await poolServer();
+		try {
+			let { vm } = await plannerAfterTurn(env, false, true, ONE_AT_A_TIME);
+			let release!: () => void;
+			let held = env.runtime.connections.admitting(
+				vm.id,
+				() => new Promise<void>(resolve => release = resolve),
+			);
+			vm.setResources(SHARED);
+			let first = vm.pollWork();
+			await Bun.sleep(20);
+			// A request of the same connection that carries no report, as some of a connector's do.
+			vm.setResources(undefined);
+			let second = vm.pollWork();
+			await Bun.sleep(20);
+			release();
+			await Promise.all([held, first, second]);
+			expect(env.runtime.connections.newest(vm.id)?.about?.resources).toEqual(SHARED);
+			expect((await env.storage.machines.get(vm.id))?.resourceReport).toEqual(SHARED);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("build slots still bound runs on a pool runner", async () => {
 		let env = await poolServer();
 		try {
