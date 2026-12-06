@@ -383,11 +383,20 @@ export function serveLauncher(
 				);
 				return { id: request.id, ok: true };
 			case "remove":
-				return {
-					id: request.id,
-					ok: true,
-					removed: removeCredential(folder(request.launch), request.name),
-				};
+				try {
+					return {
+						id: request.id,
+						ok: true,
+						removed: removeCredential(folder(request.launch), request.name),
+					};
+				} catch (error) {
+					throw new Refused(
+						"failed",
+						`Couldn't remove launch ${request.launch}'s credential file ${request.name}: ${
+							(error as NodeJS.ErrnoException).code
+						}; a remove sent again finishes it.`,
+					);
+				}
 			case "forget": {
 				// No start under this id begins from now on, not even one retried after a start that
 				// failed, and a start still under way settles first, so no process goes untracked.
@@ -544,25 +553,39 @@ export function serveLauncher(
 }
 
 /**
- * Removes the credential file `name` from the folder `into`: it leaves its name at once, so a process
- * opens the whole file or none, then it is overwritten with zeros and unlinked. Answers whether there
- * was one.
+ * Removes the credential file `name` from the folder `into`: it leaves its name at once for the hidden
+ * name `.NAME.removed`, so a process opens the whole file or none, then it is overwritten with zeros
+ * and unlinked. A file a remove left there because it couldn't finish is finished first. Throws when
+ * the file can't be overwritten or unlinked, leaving it there for the next remove. Answers whether
+ * there was one.
  */
 function removeCredential(into: string, name: string) {
-	let gone = join(into, `.${name}.${randomBytes(6).toString("hex")}`);
+	let pending = join(into, `.${name}.removed`);
+	let removed = scrub(pending);
 	try {
-		renameSync(join(into, name), gone);
+		renameSync(join(into, name), pending);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return removed;
+		throw error;
+	}
+	scrub(pending);
+	return true;
+}
+
+/**
+ * Overwrites the file at `path` with zeros, if it is a file, then unlinks it; answers whether there
+ * was one.
+ */
+function scrub(path: string) {
+	let found;
+	try {
+		found = lstatSync(path);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
 		throw error;
 	}
-	try {
-		let found = lstatSync(gone);
-		if (found.isFile()) writeFileSync(gone, Buffer.alloc(found.size), { flag: "r+" });
-	} catch {
-		// Not a file of ours: removed below all the same.
-	}
-	unlinkSync(gone);
+	if (found.isFile()) writeFileSync(path, Buffer.alloc(found.size), { flag: "r+" });
+	unlinkSync(path);
 	return true;
 }
 
