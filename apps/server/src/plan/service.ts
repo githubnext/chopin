@@ -1383,6 +1383,9 @@ async function commitHosted(
 			durable.committed = { base: captured.document, since: [], vector: captured.vector };
 		} else {
 			if (captured.changed) durable.committed.since.push(captured.changed);
+			// As it was sent, too: what of it waits in the document for an earlier change it builds on
+			// is in no change the document reports until that change comes.
+			if (update) durable.committed.since.push(update);
 			durable.committed.vector = captured.vector;
 		}
 		dropTaken(durable, captured.taken);
