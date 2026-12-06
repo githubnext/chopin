@@ -22,8 +22,8 @@ const RESEND_MS = 2_000;
  */
 const MERGE_BYTES = 64 * 1024;
 /**
- * How much of a backlog is unacknowledged at once after a reconnect, and how fast it goes, as the
- * provider sends it (`WINDOW_FRAMES`, `WINDOW_BYTES` and `REPLAY_MS` in
+ * How much is unacknowledged at once, typed or a backlog sent again after a reconnect, and how fast
+ * a backlog goes, as the provider sends it (`WINDOW_FRAMES`, `WINDOW_BYTES` and `REPLAY_MS` in
  * packages/editor/src/provider.ts): the server holds a socket's frames until the document has
  * opened, and closes a socket with more than 256 frames or 16 MiB of them waiting.
  */
@@ -108,7 +108,10 @@ export class EditorClient {
 	readonly #carries = new Map<string, string[]>();
 	readonly #sentAt = new Map<string, number>();
 	readonly #firstSentAt = new Map<string, number>();
-	/** Outbox entries not sent since the last open, in order, waiting for room in the window. */
+	/**
+	 * Outbox entries not sent since the last open, in the order they were made, waiting for room in
+	 * the window: the backlog the open queued, and what was typed behind it.
+	 */
 	#queue: string[] = [];
 	#pumping: ReturnType<typeof setTimeout> | undefined;
 	/** Updates sent since the last open, in order, that may still wait in the server's intake. */
@@ -132,7 +135,7 @@ export class EditorClient {
 			let id = `${this.marker}-${this.#counter++}`;
 			this.#outbox.set(id, update);
 			this.maxOutbox = Math.max(this.maxOutbox, this.#outbox.size);
-			if (this.#synced) this.#send(id);
+			this.#release(id);
 		});
 	}
 
@@ -456,6 +459,24 @@ export class EditorClient {
 		}
 	}
 
+	/**
+	 * Sends a new update when nothing waits before it and the window has room, and otherwise holds it
+	 * at the end of the queue, merged into the last one held while they stay under `MERGE_BYTES`, as
+	 * the provider's `#release` does. Until the document is open again, every update is held: the
+	 * open sends the outbox in the order it was made.
+	 */
+	#release(id: string): void {
+		let bytes = this.#outbox.get(id)!.byteLength;
+		if (this.#synced && this.#queue.length === 0 && this.#fits(bytes, id)) return this.#send(id);
+		let last = this.#queue.at(-1);
+		if (last !== undefined && this.#outbox.get(last)!.byteLength + bytes <= MERGE_BYTES) {
+			this.#queue[this.#queue.length - 1] = this.#combine([last, id]);
+		} else {
+			this.#queue.push(id);
+		}
+		if (!this.#pumping) this.#pump();
+	}
+
 	#resend(): void {
 		if (!this.#synced) return;
 		let queued = new Set(this.#queue);
@@ -471,8 +492,8 @@ export class EditorClient {
 	}
 
 	/**
-	 * Sends the backlog's next entry if the window has room, and comes back for the one after it,
-	 * at most one per `REPLAY_MS`, as the provider's `#pump` does.
+	 * Sends the queue's next entry if the window has room, and comes back for the one after it, at
+	 * most one per `REPLAY_MS`, as the provider's `#pump` does.
 	 */
 	#pump(): void {
 		clearTimeout(this.#pumping);
@@ -485,13 +506,16 @@ export class EditorClient {
 		this.#send(next);
 	}
 
-	/** Whether what is sent and not yet acknowledged stays within the window with `bytes` more. */
-	#fits(bytes: number): boolean {
+	/**
+	 * Whether what is sent and not yet acknowledged stays within the window with `bytes` more; `added`
+	 * is the entry asking, not sent yet.
+	 */
+	#fits(bytes: number, added?: string): boolean {
 		let queued = new Set(this.#queue);
 		let frames = 0;
 		let held = 0;
 		for (let [id, update] of this.#outbox) {
-			if (queued.has(id)) continue;
+			if (queued.has(id) || id === added) continue;
 			frames++;
 			held += update.byteLength;
 		}
@@ -534,16 +558,26 @@ export class EditorClient {
 		return groups;
 	}
 
-	/** Replaces the outbox entries `group` with one merged entry, and returns the id that holds it. */
+	/**
+	 * Replaces the outbox entries `group` with one merged entry in its first part's place, so the
+	 * outbox stays in the order the edits were made, as the provider does, and returns the id that
+	 * holds it.
+	 */
 	#combine(group: string[]): string {
 		if (group.length === 1) return group[0]!;
 		let id = `${this.marker}-merged-${this.#counter++}`;
-		this.#outbox.set(id, Y.mergeUpdates(group.map(part => this.#outbox.get(part)!)));
+		let merged = Y.mergeUpdates(group.map(part => this.#outbox.get(part)!));
 		this.#carries.set(id, group.flatMap(part => this.#carries.get(part) ?? [part]));
 		for (let part of group) {
-			this.#outbox.delete(part);
 			this.#carries.delete(part);
 			this.#sentAt.delete(part);
+		}
+		let parts = new Set(group);
+		let entries = [...this.#outbox];
+		this.#outbox.clear();
+		for (let [key, update] of entries) {
+			if (key === group[0]) this.#outbox.set(id, merged);
+			else if (!parts.has(key)) this.#outbox.set(key, update);
 		}
 		return id;
 	}

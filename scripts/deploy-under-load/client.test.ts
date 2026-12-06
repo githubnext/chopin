@@ -107,8 +107,9 @@ describe("the load run's editor", () => {
 			while (client.tokens.length < 400) await Bun.sleep(5);
 			client.stopTyping();
 			await Bun.sleep(20);
+			// A window of them is sent, and the rest wait for room.
 			let sentBefore = server.updates.length;
-			expect(sentBefore).toBeGreaterThanOrEqual(400);
+			expect(sentBefore).toBe(64);
 
 			server.at.acking = true;
 			server.drop();
@@ -207,16 +208,53 @@ describe("the load run's editor", () => {
 			client.typeContinuously();
 			while (client.tokens.length < 70) await Bun.sleep(5);
 			client.stopTyping();
-			// Past several resend checks, with what the server holds over the window.
+			// Past several resend checks, with what the server holds filling the window.
 			await Bun.sleep(3_000);
-			let sent = server.updates.length;
 
+			server.at.acking = true;
 			server.release();
 			await Bun.sleep(200);
 			expect(client.unacknowledged).toBe(0);
 			expect(client.acknowledged).toBe(client.tokens.length);
 			await Bun.sleep(2_500);
-			expect(server.updates.length).toBe(sent);
+			// Each went once: what the window held went once there was room, and none went again.
+			let ids = server.updates.map(frame => frame.id);
+			expect(new Set(ids).size).toBe(ids.length);
+		},
+		30_000,
+	);
+
+	it(
+		"never has more than 4 MiB unacknowledged from pastes the server holds, as a tab does",
+		async () => {
+			let server = await stand();
+			let client = new EditorClient({
+				origin: server.origin,
+				cookie: "",
+				document: "doc",
+				marker: "ed1",
+				typeMs: 1,
+				jitterMs: 0,
+			});
+			clients.push(client);
+			await client.start();
+			// 40 blocks of 200 KiB pasted and deleted again while the server holds what it is sent.
+			server.at.holding = true;
+			for (let i = 0; i < 40; i++) {
+				client.pasteAndDelete(200 * 1024);
+				await Bun.sleep(5);
+			}
+			await Bun.sleep(500);
+			let bytes = server.updates.reduce(
+				(sum, frame) => sum + Buffer.from(String(frame.update), "base64").length,
+				0,
+			);
+			expect(bytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+
+			server.at.acking = true;
+			server.release();
+			expect(await client.drain(20_000)).toBe(true);
+			expect(client.unacknowledged).toBe(0);
 		},
 		30_000,
 	);

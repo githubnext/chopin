@@ -735,7 +735,7 @@ describe("delivering local edits", () => {
 		}
 	});
 
-	it("sends what is typed at once while a backlog is still going out", async () => {
+	it("holds what is typed while a backlog fills the window, rather than sending it ahead of the backlog", async () => {
 		jest.useFakeTimers();
 		let room = server(() => true);
 		let doc = new Y.Doc();
@@ -747,8 +747,39 @@ describe("delivering local edits", () => {
 
 		let before = room.received.length;
 		doc.getText("typed").insert(0, "!");
-		let typed = room.received.slice(before);
-		expect(typed).toHaveLength(1);
-		expect(typed[0]!.bytes).toBeLessThan(100);
+		jest.advanceTimersByTime(100);
+		expect(room.received.slice(before)).toHaveLength(0);
+	});
+
+	it("sends each keystroke within one send interval while acknowledgements flow, as before", async () => {
+		jest.useFakeTimers();
+		// Each acknowledged 80 ms after it was sent.
+		let room = server(() => true);
+		let receive = room.transport.send;
+		room.transport.send = (kind: string, payload: Record<string, unknown> = {}) => {
+			receive.call(room.transport, kind, payload);
+			if (kind !== "plan:update") return;
+			setTimeout(() => room.transport.emit("plan:ack", { kind: "plan:ack", id: payload.id }), 80);
+		};
+		let doc = new Y.Doc();
+		let provider = new PlanProvider({ wire: room.transport, doc });
+		await provider.connect();
+		let text = doc.getText("typed");
+		let waits: number[] = [];
+		for (let i = 0; i < 400; i++) {
+			let before = room.received.length;
+			text.insert(text.length, "x");
+			let waited = 0;
+			while (room.received.length === before) {
+				jest.advanceTimersByTime(1);
+				waited++;
+			}
+			waits.push(waited);
+			jest.advanceTimersByTime(23 + (i % 37));
+		}
+		waits.sort((a, b) => a - b);
+		// Sent with the keystroke, or at the end of the send interval it fell in.
+		expect(waits[Math.floor(waits.length * 0.95)]).toBeLessThanOrEqual(10);
+		expect(waits.at(-1)).toBeLessThanOrEqual(10);
 	});
 });

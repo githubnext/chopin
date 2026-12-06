@@ -141,9 +141,11 @@ const MERGE_BYTES = 64 * 1024;
  * The server lets a socket's frames in only once the document has finished opening, and closes a
  * socket with more than 256 frames or 16 MiB of them waiting (4429, frames too fast). A backlog
  * from a long outage can be larger than that, and sent all at once it was refused, sent again on
- * the next connection and refused again. A quarter of the server's limit, as a frame is a third
- * larger than its update, leaves room for what is typed meanwhile; the rest of the backlog goes
- * out as acknowledgements come back.
+ * the next connection and refused again. What is typed counts too: a person pasting while the
+ * document is slow to save, on a connection that stays up, filled the intake the same way. A
+ * quarter of the server's limit, as a frame is a third larger than its update, leaves room for the
+ * copies `#resend` may add, which stay within the same again (`#room`); the rest goes out as
+ * acknowledgements come back.
  */
 const WINDOW_FRAMES = 64;
 const WINDOW_BYTES = 4 * 1024 * 1024;
@@ -185,7 +187,10 @@ export class PlanProvider implements Provider {
 	#resendDelay = RESEND_MS;
 	#pacing: ReturnType<typeof setTimeout> | undefined;
 	#resending: ReturnType<typeof setTimeout> | undefined;
-	/** Backlog entries not sent since the last open, in order, waiting for room in the window. */
+	/**
+	 * Entries not sent since the last open, in the order they were made, waiting for room in the
+	 * window: the backlog the open queued, and what was typed behind it.
+	 */
 	#queue: string[] = [];
 	#pumping: ReturnType<typeof setTimeout> | undefined;
 	/**
@@ -194,6 +199,12 @@ export class PlanProvider implements Provider {
 	 * was let in, and so was every one sent before it.
 	 */
 	#waiting: Array<{ id: string; bytes: number }> = [];
+	/**
+	 * The connection (`Transport.generation`) the outbox was last sent again on (`#replay`). On a newer
+	 * one nothing goes until its open sends the outbox again, first, so the server never gets an edit
+	 * before the ones it builds on.
+	 */
+	#replayedOn: number | undefined;
 
 	#epoch: string | undefined;
 	/** The copy kept from an earlier visit, taken but not yet applied. */
@@ -248,11 +259,13 @@ export class PlanProvider implements Provider {
 	 * next open sends it all again. The merged update carries a fresh id: the
 	 * ones it replaces will never be acknowledged, because they were never
 	 * received. What waits to be sent again after an open is merged already
-	 * and keeps its place.
+	 * and keeps its place, and what this interval made is left to `#flush`:
+	 * it comes after what waits, so merged with anything before that it
+	 * would go ahead of it.
 	 */
 	#coalesce(): void {
 		let queued = new Set(this.#queue);
-		this.#merge([...this.#outbox.keys()].filter(id => !queued.has(id)));
+		this.#merge([...this.#outbox.keys()].filter(id => !queued.has(id) && !this.#unsent.has(id)));
 	}
 
 	/**
@@ -286,7 +299,13 @@ export class PlanProvider implements Provider {
 		return groups;
 	}
 
-	/** Replace the outbox entries `group` with one merged entry, and return the id that holds it. */
+	/**
+	 * Replace the outbox entries `group` with one merged entry, and return the id that holds it.
+	 *
+	 * The merged entry takes its first part's place, so the outbox stays in the order the edits
+	 * were made, which is the order an open sends it in (`#replay`): an edit sent before the one it
+	 * builds on waits at the server, unseen by anyone, until that one comes.
+	 */
 	#combine(group: string[]): string {
 		if (group.length === 1) return group[0]!;
 		let merged = Y.mergeUpdates(group.map(id => this.#outbox.get(id)!));
@@ -295,13 +314,18 @@ export class PlanProvider implements Provider {
 		let sends = 0;
 		for (let part of group) {
 			this.#outboxBytes -= this.#outbox.get(part)!.byteLength;
-			this.#outbox.delete(part);
 			if (this.#unsent.delete(part)) unsent = true;
 			this.#overdue.delete(part);
 			sends = Math.max(sends, this.#sends.get(part) ?? 0);
 			this.#sends.delete(part);
 		}
-		this.#outbox.set(id, merged);
+		let parts = new Set(group);
+		let entries = [...this.#outbox];
+		this.#outbox.clear();
+		for (let [key, update] of entries) {
+			if (key === group[0]) this.#outbox.set(id, merged);
+			else if (!parts.has(key)) this.#outbox.set(key, update);
+		}
 		this.#outboxBytes += merged.byteLength;
 		if (unsent) this.#unsent.add(id);
 		if (sends > 0) this.#sends.set(id, sends);
@@ -641,9 +665,10 @@ export class PlanProvider implements Provider {
 	 * not, which is why the outbox survives a reconnect on the same epoch.
 	 * Merged first, then sent a window at a time (`#pump`), so a long backlog
 	 * does not arrive faster than the server accepts it. Only what is still
-	 * unacknowledged goes again.
+	 * unacknowledged goes again, in the order it was made (`#combine`).
 	 */
 	#replay(): void {
+		this.#replayedOn = this.#wire.generation;
 		this.#unsent.clear();
 		this.#sends.clear();
 		this.#resendDelay = RESEND_MS;
@@ -653,23 +678,29 @@ export class PlanProvider implements Provider {
 	}
 
 	/**
-	 * Send the backlog's next entry if the window has room, and come back for the one after it.
+	 * Send the queue's next entry if the window has room, and come back for the one after it.
 	 *
-	 * Called by `#replay`, by its own timer and by each acknowledgement, which makes room. At most one
-	 * entry goes per `REPLAY_MS`: each send sets the timer, and an acknowledgement sends only while no
-	 * timer is waiting. A connection that is down stops it, and the next open replays.
+	 * Called by `#replay`, by `#release`, by its own timer and by each acknowledgement, which makes
+	 * room. At most one entry goes per `REPLAY_MS`: each send sets the timer, and an acknowledgement
+	 * sends only while no timer is waiting. A connection that is down, or new and not yet opened on
+	 * (`#behind`), stops it, and the next open replays.
 	 */
 	#pump(): void {
 		clearTimeout(this.#pumping);
 		this.#pumping = undefined;
 		let next = this.#queue[0];
-		if (next === undefined || !this.#epoch || this.#wire.connected === false) return;
+		if (next === undefined || !this.#epoch || this.#behind()) return;
 		if (!this.#fits(this.#outbox.get(next)!.byteLength)) return;
 		this.#queue.shift();
 		this.#overdue.delete(next);
 		// Set before sending, so an acknowledgement that comes back at once doesn't send the next one.
 		if (this.#queue.length > 0) this.#pumping = setTimeout(() => this.#pump(), REPLAY_MS);
 		this.#send(next);
+	}
+
+	/** Whether the connection is down, or the outbox has yet to be sent again on it (`#replayedOn`). */
+	#behind(): boolean {
+		return this.#wire.connected === false || this.#wire.generation !== this.#replayedOn;
 	}
 
 	/**
@@ -730,13 +761,39 @@ export class PlanProvider implements Provider {
 	/** Send what this interval produced, and hold anything newer until it ends. */
 	#flush(): void {
 		if (!this.#epoch || this.#unsent.size === 0) return;
-		let ids = this.#merge([...this.#unsent]);
+		for (let id of this.#merge([...this.#unsent])) this.#release(id);
 		this.#unsent.clear();
-		for (let id of ids) this.#send(id);
 		this.#pacing = setTimeout(() => {
 			this.#pacing = undefined;
 			this.#flush();
 		}, SEND_MS);
+	}
+
+	/**
+	 * Send what this interval produced, or hold it in the queue behind what waits there.
+	 *
+	 * The window holds every update, typed or sent again after an open: what has been sent and is
+	 * not acknowledged stays within `WINDOW_FRAMES` and `WINDOW_BYTES`, so a person pasting through
+	 * an outage, which the connection outlives, fills the server's intake no more than a backlog
+	 * does. While acknowledgements come back the window has room and the update goes at once, as it
+	 * always has. A held one waits behind what is queued already, in the order it was made, and goes
+	 * as acknowledgements make room (`#pump`); held ones are merged as they come, so a long stall
+	 * holds few. While the outbox has yet to be sent again on this connection (`#behind`), every
+	 * update is held: the open sends the outbox in the order it was made, this one last.
+	 */
+	#release(id: string): void {
+		let bytes = this.#outbox.get(id)!.byteLength;
+		// Asked while it is still unsent, so it isn't counted as one of the window's.
+		let room = !this.#behind() && this.#queue.length === 0 && this.#fits(bytes);
+		this.#unsent.delete(id);
+		if (room) return this.#send(id);
+		let last = this.#queue.at(-1);
+		if (last !== undefined && this.#outbox.get(last)!.byteLength + bytes <= MERGE_BYTES) {
+			this.#queue[this.#queue.length - 1] = this.#combine([last, id]);
+		} else {
+			this.#queue.push(id);
+		}
+		if (!this.#pumping) this.#pump();
 	}
 
 	/**
@@ -747,7 +804,7 @@ export class PlanProvider implements Provider {
 	 */
 	#resend(): void {
 		this.#resending = undefined;
-		if (!this.#connected || !this.#synced || !this.#epoch) {
+		if (!this.#connected || !this.#synced || !this.#epoch || this.#behind()) {
 			// The next open replays the whole outbox.
 			this.#overdue.clear();
 			return;
