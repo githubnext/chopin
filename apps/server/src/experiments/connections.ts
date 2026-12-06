@@ -243,10 +243,13 @@ export class Connections {
 	#runs = new Map<string, string>();
 	/** When each connection that ended in the last hour ended, by id. */
 	#ended = new Map<string, number>();
-	/** When each live connection opened, by id. */
-	#opened = new Map<string, number>();
 	/** When each live connection opened on the clock that only moves forward (`elapsed`). */
 	#openedElapsed = new Map<string, number>();
+	/**
+	 * When each live connection was last heard from, on that clock: it lives `CONNECTION_MS` from
+	 * then, so a step of the wall clock neither ends it nor keeps it.
+	 */
+	#heard = new Map<string, number>();
 	/** The order this process opened each connection it knows (`known`) in, from 1. */
 	#openOrder = new Map<string, number>();
 	#opens = 0;
@@ -388,7 +391,7 @@ export class Connections {
 	) {
 		this.#expire();
 		let anyRepository = (machine.protocol ?? 1) >= ANY_REPOSITORY_PROTOCOL;
-		let live = [...this.#connections.values()].filter(value => value.expiresAt > this.now());
+		let live = [...this.#connections.values()].filter(value => this.#live(value));
 		if (machine.owner === POOL_OWNER) this.#admitPool(machine.id, live);
 		else {
 			let owned = live.filter(value => value.owner === machine.owner);
@@ -418,8 +421,8 @@ export class Connections {
 		if (about.draining) this.#ownDraining.add(connection.id);
 		let token = randomBytes(32).toString("base64url");
 		this.#connections.set(connection.id, connection);
-		this.#opened.set(connection.id, this.now());
 		this.#openedElapsed.set(connection.id, this.elapsed());
+		this.#heard.set(connection.id, this.elapsed());
 		this.#openOrder.set(connection.id, ++this.#opens);
 		if (machine.owner === POOL_OWNER) {
 			this.#poolOpens.set(machine.id, [...this.#poolOpens.get(machine.id) ?? [], this.elapsed()]);
@@ -437,14 +440,13 @@ export class Connections {
 	 * Each refusal says when to try again. A refused connection is not counted as opened.
 	 */
 	#admitPool(machineId: string, live: Connection[]) {
-		let now = this.now();
 		let own = live.filter(value => value.machineId === machineId);
 		if (own.length >= POOL_MACHINE_CONNECTIONS) {
 			throw new ConnectLater(
 				"connection-limit",
 				`This pool machine already has ${POOL_MACHINE_CONNECTIONS} live connections. Chopin takes another as one ends: connect again after the time in Retry-After.`,
 				429,
-				secondsUntil(Math.min(...own.map(value => value.expiresAt)), now),
+				Math.max(1, Math.ceil(Math.min(...own.map(value => this.#left(value))) / 1000)),
 			);
 		}
 		let elapsed = this.elapsed();
@@ -487,24 +489,28 @@ export class Connections {
 	}
 	/** Every live connection, in the order they opened. */
 	all() {
-		return [...this.#connections.values()].filter(value => value.expiresAt > this.now());
+		return [...this.#connections.values()].filter(value => this.#live(value));
 	}
 	/** Live connections of pool machines. */
 	pooled() {
-		return [...this.#connections.values()].filter(value =>
-			isPool(value) && value.expiresAt > this.now()
-		);
+		return [...this.#connections.values()].filter(value => isPool(value) && this.#live(value));
 	}
 	/** Live connections of one paired machine. */
 	machine(machineId: string) {
 		return [...this.#connections.values()].filter(value =>
-			value.machineId === machineId && value.expiresAt > this.now()
+			value.machineId === machineId && this.#live(value)
 		);
 	}
-	/** Since when a paired machine has been connected: its oldest live connection's opening. */
-	connectedSince(machineId: string) {
-		let opened = this.machine(machineId).map(value => this.#opened.get(value.id) ?? this.now());
-		return opened.length ? Math.min(...opened) : undefined;
+	/**
+	 * How long a paired machine has been connected: since its oldest live connection opened, on the
+	 * clock that only moves forward, so a step of the wall clock neither ages it nor makes it
+	 * younger. None while it has no live connection.
+	 */
+	connectedFor(machineId: string) {
+		let ages = this.machine(machineId).map(value =>
+			this.elapsed() - (this.#openedElapsed.get(value.id) ?? this.elapsed())
+		);
+		return ages.length ? Math.max(...ages) : undefined;
 	}
 	/**
 	 * How long a machine has been back on a live connection it opened after `since`, one of its
@@ -538,24 +544,34 @@ export class Connections {
 	}
 	get(id: string) {
 		let value = this.#connections.get(id);
-		return value && value.expiresAt > this.now() ? value : undefined;
+		return value && this.#live(value) ? value : undefined;
 	}
 	touch(connection: Connection) {
 		connection.expiresAt = this.now() + CONNECTION_MS;
+		this.#heard.set(connection.id, this.elapsed());
+	}
+	/** How long a connection has left to live unless it is heard from: none once it has ended. */
+	#left(connection: Connection) {
+		let heard = this.#heard.get(connection.id);
+		return heard === undefined ? 0 : heard + CONNECTION_MS - this.elapsed();
+	}
+	/** Whether a connection is live: heard from within `CONNECTION_MS`, on the clock that only moves forward. */
+	#live(connection: Connection) {
+		return this.#left(connection) > 0;
 	}
 	/**
 	 * Heard from within about two of its long-poll or heartbeat intervals. A silent connection
 	 * stays usable until it expires, but new work should not be queued on it.
 	 */
 	fresh(connection: Connection) {
-		return connection.expiresAt - CONNECTION_MS > this.now() - FRESH_MS;
+		return this.#left(connection) > CONNECTION_MS - FRESH_MS;
 	}
 	/** Live connections that serve a repository, most recently heard from first. */
 	list(repositoryId: string, owner?: string) {
 		return [...this.#connections.values()].filter(value =>
-			serves(value, repositoryId) && value.expiresAt > this.now()
+			serves(value, repositoryId) && this.#live(value)
 			&& (owner === undefined || value.owner === owner)
-		).sort((a, b) => b.expiresAt - a.expiresAt);
+		).sort((a, b) => this.#left(b) - this.#left(a));
 	}
 	/**
 	 * How many builds a connection's machine runs at once, as its connector last reported; one for a
@@ -878,8 +894,8 @@ export class Connections {
 		let connection = this.#connections.get(id);
 		this.#connections.delete(id);
 		this.#ownDraining.delete(id);
-		this.#opened.delete(id);
 		this.#openedElapsed.delete(id);
+		this.#heard.delete(id);
 		if (connection) this.#ended.set(id, this.now());
 		for (let key of this.#runTokens.keys()) {
 			if (key.startsWith(`${id}:`)) this.#runTokens.delete(key);
@@ -894,11 +910,14 @@ export class Connections {
 	endedAt(id: string) {
 		return this.#ended.get(id);
 	}
-	/** The live connection of a machine that opened last, which its connector polls on now. */
+	/**
+	 * The live connection of a machine that opened last, in the order this process opened them,
+	 * which its connector polls on now.
+	 */
 	newest(machineId: string) {
 		return this.machine(machineId).reduce<Connection | undefined>(
 			(found, value) =>
-				!found || (this.#opened.get(value.id) ?? 0) >= (this.#opened.get(found.id) ?? 0)
+				!found || (this.#openOrder.get(value.id) ?? 0) >= (this.#openOrder.get(found.id) ?? 0)
 					? value
 					: found,
 			undefined,
@@ -924,7 +943,7 @@ export class Connections {
 	#expire() {
 		if (this.#expiryStopped) return;
 		for (let [id, connection] of this.#connections) {
-			if (connection.expiresAt > this.now()) continue;
+			if (this.#live(connection)) continue;
 			let ended = this.revoke(id);
 			if (!ended) continue;
 			this.#expiring.add(ended);
