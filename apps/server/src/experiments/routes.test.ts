@@ -69,7 +69,7 @@ import { MachinePlanners } from "../harness/remote/machine-planners";
 import { launchIssuers, registerIssuers } from "../machine-issuers";
 import { repositoryStoreName } from "../machine-store/names";
 import { RepositoryStores } from "../machine-store/repositories";
-import { fakeSnapshotStore } from "../snapshot-store/fake-azure.test-fixtures";
+import { fakeAzure, fakeSnapshotStore } from "../snapshot-store/fake-azure.test-fixtures";
 import type { SnapshotStore } from "../snapshot-store/store";
 import { storedMachineMay } from "../testing/machine-may";
 
@@ -2497,6 +2497,109 @@ test("a pool machine's probe credential reaches only its own scratch prefix, and
 		(await without.request("/api/connector/snapshot-probe", {}, undefined, pool.machineToken))
 			.status,
 	).toBe(404);
+});
+
+test("an operator's probe takes no body or {}, names the protocol header it lacks, and says why snapshots are off", async () => {
+	let context = await setup(undefined, { snapshotStore: fakeSnapshotStore() });
+	let paired = await context.pairPool();
+	/** The probe as an operator sends it with curl: `headers`, and `body` if any. */
+	let probe = (on: typeof context, token: string, headers: Record<string, string>, body?: string) =>
+		on.router.handle(
+			new Request("https://chopin.test/api/connector/snapshot-probe", {
+				method: "POST",
+				headers: { authorization: `Bearer ${token}`, ...headers },
+				...body === undefined ? {} : { body },
+			}),
+		) as Promise<Response>;
+	let protocol = { [CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOLS.max) };
+	for (let body of [undefined, "", "{}"]) {
+		expect((await probe(context, paired.machineToken, protocol, body)).status, body).toBe(200);
+	}
+	let fields = await probe(context, paired.machineToken, protocol, '{"machine":"other"}');
+	expect([fields.status, await fields.json()]).toEqual([409, {
+		error: "invalid-request",
+		message: "This route takes no fields: send no body, or {}.",
+	}]);
+	let headerless = await probe(context, paired.machineToken, {}, "{}");
+	expect(headerless.status).toBe(409);
+	let refused = await headerless.json() as { error: string; message: string };
+	expect(refused.error).toBe(CONNECTOR_UPDATE_REQUIRED);
+	expect(refused.message).toStartWith(
+		`This connector sent no chopin-connector-protocol header, so it speaks connector protocol 1, but https://chopin.test needs protocol ${CONNECTOR_PROTOCOLS.min} to ${CONNECTOR_PROTOCOLS.max}.`,
+	);
+	let off = await setup();
+	let pool = await off.pairPool();
+	let answer = await probe(off, pool.machineToken, protocol);
+	expect([answer.status, await answer.json()]).toEqual([404, {
+		error: "not-found",
+		message:
+			"This Chopin has no snapshot store: SNAPSHOT_STORE_URL is unset, or its server's log says why it couldn't use it.",
+	}]);
+	let laptop = await context.personal();
+	let personal = await probe(context, laptop.machineToken, protocol);
+	expect([personal.status, await personal.json()]).toEqual([404, {
+		error: "not-found",
+		message: "Only a pool machine has a probe prefix in the snapshot store.",
+	}]);
+});
+
+test("a probe whose store Chopin can't reach, or can't write to, answers snapshot-store-unavailable and logs one line naming the host and no credential", async () => {
+	let azure = fakeAzure();
+	let failure: "unresolved" | "no data role" = "unresolved";
+	let context = await setup(undefined, {
+		snapshotStore: fakeSnapshotStore(async (url, init) => {
+			if (failure === "unresolved" && url.startsWith("https://")) {
+				throw Object.assign(new TypeError("getaddrinfo ENOTFOUND"), {
+					code: "ENOTFOUND",
+					path: url,
+				});
+			}
+			if (failure === "no data role" && init?.method === "PUT") {
+				return new Response("<Error><Code>AuthorizationPermissionMismatch</Code></Error>", {
+					status: 403,
+				});
+			}
+			return azure.fetch(url, init);
+		}),
+	});
+	let paired = await context.pairPool();
+	for (
+		let [kind, reason] of [
+			[
+				"unresolved",
+				"Chopin couldn't reach chopinsnap.blob.core.windows.net (its name doesn't resolve: ENOTFOUND).",
+			],
+			[
+				"no data role",
+				"Give this VM's managed identity the Storage Blob Data Contributor role on the container snapshots.",
+			],
+		] as const
+	) {
+		failure = kind;
+		let logged = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			let answer = await context.request(
+				"/api/connector/snapshot-probe",
+				{},
+				undefined,
+				paired.machineToken,
+				POOL_LINUX,
+			);
+			expect([answer.status, await answer.json()], kind).toEqual([503, {
+				error: "snapshot-store-unavailable",
+				message: "Chopin can't reach its snapshot store just now. Its server's log says why.",
+			}]);
+			expect(logged.mock.calls, kind).toHaveLength(1);
+			expect(logged.mock.calls[0], kind).toHaveLength(1);
+			let line = String(logged.mock.calls[0]![0]);
+			expect(line, kind).toStartWith("chopin: could not hand out a snapshot probe credential: ");
+			expect(line, kind).toContain(reason);
+			expect(line, kind).not.toContain("sig=");
+			expect(line, kind).not.toContain("\n");
+		} finally {
+			logged.mockRestore();
+		}
+	}
 });
 
 test("an operator's notice is posted once in each listed document that is still there, and nobody else may post one", async () => {

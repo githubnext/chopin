@@ -20,13 +20,52 @@ describe("SNAPSHOT_STORE_URL", () => {
 	test("names an account's container, and Chopin's identity signs in", () => {
 		expect(snapshotStoreConfig({
 			SNAPSHOT_STORE_URL: "https://chopinsnap.blob.core.windows.net/snapshots/",
-			SNAPSHOT_STORE_CLIENT_ID: "client",
+			SNAPSHOT_STORE_CLIENT_ID: "7A1D2C3E-0000-4000-8000-000000000001",
 		})).toEqual({
 			url: "https://chopinsnap.blob.core.windows.net/snapshots",
 			account: "chopinsnap",
 			container: "snapshots",
-			clientId: "client",
+			clientId: "7A1D2C3E-0000-4000-8000-000000000001",
 		});
+	});
+
+	test("takes only a GUID as the client ID, as Chopin's log names it", () => {
+		expect(() =>
+			snapshotStoreConfig({
+				SNAPSHOT_STORE_URL: "https://chopinsnap.blob.core.windows.net/snapshots",
+				SNAPSHOT_STORE_CLIENT_ID: "SECRET~value",
+			})
+		).toThrow(
+			"SNAPSHOT_STORE_CLIENT_ID must be a managed identity's client ID, a GUID such as 00000000-0000-0000-0000-000000000000",
+		);
+	});
+
+	test("names the part of the URL to change, and never repeats the value", () => {
+		for (
+			let [url, part] of [
+				["https://chopinsnap.blob.core.windows.net/snapshots?sv=2025-01-05&sig=SECRET", "query"],
+				["https://SECRET:pass@chopinsnap.blob.core.windows.net/snapshots", "credential"],
+				["http://chopinsnap.blob.core.windows.net/snapshots", "https://"],
+				["https://chopinsnap.blob.core.windows.net:8443/snapshots", "port"],
+				["https://chopinsnap.dfs.core.windows.net/snapshots", ".blob.core.windows.net"],
+				["https://chopin-snap.blob.core.windows.net/snapshots", "3 to 24 lowercase letters"],
+				["https://chopinsnap.blob.core.windows.net/", "add the container's name"],
+				["https://chopinsnap.blob.core.windows.net/snapshots/repo", "no path after it"],
+				["https://chopinsnap.blob.core.windows.net/Planner-Snapshots", "3 to 63 lowercase"],
+				["SECRET", "isn't a URL"],
+			]
+		) {
+			let refused = (() => {
+				try {
+					snapshotStoreConfig({ SNAPSHOT_STORE_URL: url });
+				} catch (error) {
+					return (error as Error).message;
+				}
+			})();
+			expect(refused, url).toContain(part!);
+			expect(refused, url).not.toContain("SECRET");
+			expect(refused, url).not.toContain("Planner-Snapshots");
+		}
 	});
 
 	test("never carries a credential, and never names a prefix of Chopin's", () => {
@@ -181,6 +220,178 @@ describe("a document's snapshot credential", () => {
 				`has no ${missing}`,
 			);
 		}
+	});
+});
+
+describe("a probe", () => {
+	test("hands out its credential only after Chopin wrote under the machine's probe prefix with it and read the same bytes back, then deletes what it wrote", async () => {
+		let { asked, blobs, fetch } = azure();
+		let store = new SnapshotStore(config, { fetch });
+		let grant = await store.probe("machine-1");
+		expect(grant.url).toBe("https://chopinsnap.blob.core.windows.net/snapshots/_probe/machine-1");
+		let written = asked.filter(url => url.startsWith("PUT "));
+		expect(written).toHaveLength(1);
+		let [, blob, sas] = /^PUT (https:\/\/[^?]+)\?(.*)$/.exec(written[0]!)!;
+		expect(blob).toStartWith(`${grant.url}/chopin-check-`);
+		expect(sas).toBe(grant.credential.sas);
+		expect(asked).toContain(`${blob}?${sas}`);
+		expect(asked.at(-1)).toBe(`DELETE ${blob}`);
+		expect(blobs.size).toBe(0);
+	});
+
+	/** Azure, failing at one of the probe's steps in one way. */
+	function failing(step: string, how: string) {
+		let { fetch } = azure();
+		return async (url: string, init?: RequestInit) => {
+			let method = init?.method ?? "GET";
+			let at = url.startsWith("http://169.254.169.254/")
+				? "token"
+				: url.includes("comp=userdelegationkey")
+				? "key"
+				: method === "PUT"
+				? "write"
+				: method === "GET"
+				? "read"
+				: "delete";
+			if (at !== step) return fetch(url, init);
+			if (how === "unresolved") {
+				throw Object.assign(new TypeError(`getaddrinfo ENOTFOUND, ${url}`), {
+					code: "ENOTFOUND",
+					path: url,
+				});
+			}
+			if (how === "timeout") throw new DOMException(`timed out: ${url}`, "TimeoutError");
+			if (how === "reset") {
+				return new Response(
+					new ReadableStream({
+						pull(controller) {
+							controller.error(new Error(`reset: ${url}`));
+						},
+					}),
+				);
+			}
+			if (how === "other bytes") return new Response("not what was written");
+			return new Response(
+				`<Error><Code>AuthorizationPermissionMismatch</Code><Message>${url}</Message></Error>`,
+				{ status: 403 },
+			);
+		};
+	}
+
+	test("refuses, naming where and never the credential, when any step before the read-back fails in any way", async () => {
+		for (let step of ["token", "key", "write", "read"]) {
+			for (let how of ["unresolved", "timeout", "reset", "refused", "other bytes"]) {
+				if (how === "other bytes" && step !== "read") continue;
+				let store = new SnapshotStore(config, { fetch: failing(step, how) });
+				let error = await store.probe("machine-1").then(() => undefined, (error: unknown) => error);
+				expect(error, `${step} ${how}`).toBeInstanceOf(SnapshotStoreError);
+				let message = (error as Error).message;
+				expect(message, `${step} ${how}`).toContain(
+					step !== "token"
+						? "chopinsnap.blob.core.windows.net"
+						: how === "refused"
+						? "managed identity"
+						: "169.254.169.254",
+				);
+				for (let secret of ["sig=", "Bearer", "?", "AAAA", "reset:", "timed out:"]) {
+					expect(message, `${step} ${how}`).not.toContain(secret);
+				}
+			}
+		}
+	});
+
+	test("still hands out its credential when deleting what it wrote fails, as the sweep deletes it a day later", async () => {
+		for (let how of ["unresolved", "timeout", "refused"]) {
+			let store = new SnapshotStore(config, { fetch: failing("delete", how) });
+			expect((await store.probe("machine-1")).url, how).toEndWith("/_probe/machine-1");
+		}
+	});
+
+	test("names the role, the network rule or the container to fix when Azure refuses", async () => {
+		let refusing = (on: string, code: string) => async (url: string, init?: RequestInit) =>
+			url.includes(on) && (init?.method ?? "GET") !== "DELETE"
+				? new Response(`<Error><Code>${code}</Code></Error>`, {
+					status: code === "ContainerNotFound" ? 404 : 403,
+				})
+				: azure().fetch(url, init);
+		let probe = (
+			fetch: (url: string, init?: RequestInit) => Promise<Response>,
+			clientId?: string,
+		) => new SnapshotStore({ ...config, ...clientId ? { clientId } : {} }, { fetch }).probe("m");
+		await expect(probe(refusing("userdelegationkey", "AuthorizationPermissionMismatch"))).rejects
+			.toThrow(
+				"Azure refused Chopin a user delegation key on chopinsnap.blob.core.windows.net (403 AuthorizationPermissionMismatch). Give this VM's managed identity the Storage Blob Delegator role on the storage account chopinsnap.",
+			);
+		await expect(
+			probe(refusing("chopin-check-", "AuthorizationPermissionMismatch"), "client-1"),
+		).rejects.toThrow(
+			"Azure refused a write with a credential Chopin signed on chopinsnap.blob.core.windows.net (403 AuthorizationPermissionMismatch). Give the managed identity client-1 the Storage Blob Data Contributor role on the container snapshots.",
+		);
+		await expect(probe(refusing("userdelegationkey", "AuthorizationFailure"))).rejects.toThrow(
+			"Allow Chopin's subnet in the networking of the storage account chopinsnap: public network access enabled from selected virtual networks, not Disabled, and a virtual network rule for the subnet.",
+		);
+		await expect(probe(refusing("chopin-check-", "ContainerNotFound"))).rejects.toThrow(
+			"(404 ContainerNotFound). Create the container snapshots in the storage account chopinsnap, or correct SNAPSHOT_STORE_URL.",
+		);
+	});
+
+	test("says which client ID to fix when this VM has no such managed identity", async () => {
+		let noIdentity = async (url: string, init?: RequestInit) =>
+			url.startsWith("http://169.254.169.254/")
+				? Response.json({ error: "invalid_request", error_description: "Identity not found" }, {
+					status: 400,
+				})
+				: azure().fetch(url, init);
+		let store = (clientId?: string) =>
+			new SnapshotStore({ ...config, ...clientId ? { clientId } : {} }, { fetch: noIdentity });
+		await expect(store("client-1").probe("m")).rejects.toThrow(
+			"This VM's managed identity gave no token for Azure Storage (400). Set SNAPSHOT_STORE_CLIENT_ID to the client ID of a user-assigned managed identity attached to this VM: client-1 isn't one.",
+		);
+		await expect(store().probe("m")).rejects.toThrow(
+			"Attach a managed identity to this VM. If it has more than one, set SNAPSHOT_STORE_CLIENT_ID to the client ID of the one to use.",
+		);
+	});
+
+	test("a store whose name doesn't resolve, or that doesn't answer, is named with why and what to check", async () => {
+		let unresolved = new SnapshotStore(config, { fetch: failing("key", "unresolved") });
+		await expect(unresolved.grant(["repo", "doc"], Date.now() + 60_000)).rejects.toThrow(
+			"Chopin couldn't reach chopinsnap.blob.core.windows.net (its name doesn't resolve: ENOTFOUND). Check the storage account's name in SNAPSHOT_STORE_URL, and that this VM can reach chopinsnap.blob.core.windows.net.",
+		);
+		let silent = new SnapshotStore(config, { fetch: failing("key", "timeout") });
+		await expect(silent.grant(["repo", "doc"], Date.now() + 60_000)).rejects.toThrow(
+			"Chopin couldn't reach chopinsnap.blob.core.windows.net (no answer within 15 s).",
+		);
+		let sweeping = new SnapshotStore(config, { fetch: failing("read", "unresolved") });
+		await expect(sweeping.sweep(async () => true)).rejects.toThrow(SnapshotStoreError);
+	});
+});
+
+describe("Chopin's check of its snapshot store at startup", () => {
+	test("says it is ready once it wrote and read a blob with a credential it signed, in its own probe folder", async () => {
+		let { asked, fetch } = azure();
+		expect(await new SnapshotStore(config, { fetch }).check()).toEqual({
+			ready: true,
+			line:
+				"chopin: snapshot store ready: Chopin signed a credential for https://chopinsnap.blob.core.windows.net/snapshots and wrote and read a blob with it",
+		});
+		expect(asked.find(url => url.startsWith("PUT "))).toStartWith(
+			"PUT https://chopinsnap.blob.core.windows.net/snapshots/_probe/_chopin/chopin-check-",
+		);
+	});
+
+	test("says why it isn't ready, and what to change, in one line", async () => {
+		let refusing = async (url: string, init?: RequestInit) =>
+			url.includes("userdelegationkey")
+				? new Response("<Error><Code>AuthorizationPermissionMismatch</Code></Error>", {
+					status: 403,
+				})
+				: azure().fetch(url, init);
+		let { ready, line } = await new SnapshotStore(config, { fetch: refusing }).check();
+		expect(ready).toBe(false);
+		expect(line).toBe(
+			"chopin: snapshot store can't hand out credentials: Azure refused Chopin a user delegation key on chopinsnap.blob.core.windows.net (403 AuthorizationPermissionMismatch). Give this VM's managed identity the Storage Blob Delegator role on the storage account chopinsnap.",
+		);
+		expect(line).not.toContain("\n");
 	});
 });
 

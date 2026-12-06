@@ -3226,7 +3226,13 @@ function cleanSessions(): void {
 		await snapshotStore?.sweep(async (_repository, document) =>
 			!await storage.channels.get(document)
 		)
-			.catch(err => console.error("chopin: could not sweep the snapshot store -", err));
+			.catch(err =>
+				console.error(
+					`chopin: could not sweep the snapshot store: ${
+						err instanceof Error ? err.message : String(err)
+					}`,
+				)
+			);
 	}).catch(err => {
 		console.error(
 			"chopin: could not delete idle MCP sessions, expired idempotency keys or credentials -",
@@ -5148,3 +5154,9 @@ try {
 }
 
 console.log(describe(config));
+// Once, off the readiness path: whether Azure hands Chopin a key and a credential it signs works.
+if (snapshotStore) {
+	void snapshotStore.check().then(({ ready, line }) =>
+		(ready ? console.info : console.error)(line)
+	);
+}

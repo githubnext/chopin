@@ -574,7 +574,11 @@ export function describe(config: Config): string {
 			? `machine store: ${new URL(config.machineStore.url).host}`
 			: "machine store: off",
 		config.snapshotStore
-			? `snapshot store: ${new URL(config.snapshotStore.url).host}`
+			? `snapshot store: ${config.snapshotStore.url} (${
+				config.snapshotStore.clientId
+					? `managed identity ${config.snapshotStore.clientId}`
+					: "this VM's managed identity"
+			})`
 			: "snapshot store: off",
 	];
 	// One setting per line, so the log never needs a separator glyph.

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 import { type DelegationKey, prefixSas, SAS_VERSION, sasTime } from "./sas";
 
@@ -17,6 +17,16 @@ const ACCOUNT = /^[a-z0-9]{3,24}$/;
 const BLOB_SUFFIX = ".blob.core.windows.net";
 const CONTAINER = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){2,62}$/;
 
+/**
+ * Why `SNAPSHOT_STORE_URL` can't be used: the part to change, never the value, which may hold a
+ * secret.
+ */
+function refuse(fix: string): Error {
+	return new Error(
+		`SNAPSHOT_STORE_URL must be https://ACCOUNT.blob.core.windows.net/CONTAINER: ${fix}`,
+	);
+}
+
 export function snapshotStoreConfig(
 	env: Record<string, string | undefined>,
 ): SnapshotStoreConfig | undefined {
@@ -26,28 +36,42 @@ export function snapshotStoreConfig(
 		if (clientId) throw new Error("SNAPSHOT_STORE_CLIENT_ID needs SNAPSHOT_STORE_URL");
 		return undefined;
 	}
-	let shape = "SNAPSHOT_STORE_URL must be https://<account>.blob.core.windows.net/<container>";
 	let url: URL;
 	try {
 		url = new URL(raw);
 	} catch {
-		throw new Error(shape);
+		throw refuse("the value isn't a URL");
 	}
 	if (url.username || url.password || url.search || url.hash) {
-		throw new Error(
-			`${shape}, with no credential, query or fragment: Chopin signs in with its managed identity`,
+		throw refuse(
+			"remove the credential, query or fragment, as Chopin signs in with its managed identity",
 		);
 	}
+	if (url.protocol !== "https:") throw refuse("start it with https://");
 	// Chopin sends its identity's token there, so only Azure's own Blob endpoint, on its usual port.
-	let account = url.hostname.endsWith(BLOB_SUFFIX)
-		? url.hostname.slice(0, -BLOB_SUFFIX.length)
-		: "";
+	if (url.port !== "") throw refuse("remove the port");
+	if (!url.hostname.endsWith(BLOB_SUFFIX)) {
+		throw refuse(
+			"the host must be the storage account's Blob endpoint, ending in .blob.core.windows.net",
+		);
+	}
+	let account = url.hostname.slice(0, -BLOB_SUFFIX.length);
+	if (!ACCOUNT.test(account)) {
+		throw refuse("the storage account's name is 3 to 24 lowercase letters and digits");
+	}
 	let container = url.pathname.replace(/^\/|\/$/g, "");
-	if (
-		url.protocol !== "https:" || url.port !== "" || !ACCOUNT.test(account)
-		|| !CONTAINER.test(container)
-	) {
-		throw new Error(shape);
+	if (!container) throw refuse("add the container's name after the host");
+	if (container.includes("/")) throw refuse("name the container only, with no path after it");
+	if (!CONTAINER.test(container)) {
+		throw refuse(
+			"the container's name is 3 to 63 lowercase letters, digits and hyphens, starting and ending with a letter or digit, with no two hyphens in a row",
+		);
+	}
+	// Chopin's log names the client ID, so it must be one: a GUID, never a pasted secret.
+	if (clientId && !GUID.test(clientId.toLowerCase())) {
+		throw new Error(
+			"SNAPSHOT_STORE_CLIENT_ID must be a managed identity's client ID, a GUID such as 00000000-0000-0000-0000-000000000000",
+		);
 	}
 	return {
 		url: `https://${url.hostname}/${container}`,
@@ -100,6 +124,23 @@ type Listed = {
 
 type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
 
+/** An answer from Azure, read whole. */
+type Answer = { status: number; statusText: string; headers: Headers; text: string };
+
+/** The scratch prefix probes write under, one folder per pool machine. */
+const PROBE = "_probe";
+/** The folder under `PROBE` that Chopin's own check at startup writes in; a machine's ID is a UUID. */
+const SERVER_PROBE = "_chopin";
+/** Azure's Instance Metadata Service, which gives this VM's managed identity's tokens. */
+const IMDS = "169.254.169.254";
+/** The role Chopin's identity needs on the account to sign credentials, and on the container to use them. */
+const DELEGATOR = "Storage Blob Delegator";
+const DATA = "Storage Blob Data Contributor";
+
+/**
+ * Why Chopin can't hand out a snapshot credential, saying what to change. Its message never holds a
+ * URL, a SAS or a token.
+ */
 export class SnapshotStoreError extends Error {
 	override name = "SnapshotStoreError";
 }
@@ -164,6 +205,71 @@ export class SnapshotStore {
 	}
 
 	/**
+	 * A 15-minute credential for the scratch prefix `_probe/<name>/`, where `name` is a pool machine's
+	 * ID. Chopin hands it out only after it wrote a blob there with that credential and read the same
+	 * bytes back with it, from its own network. It then deletes that blob with its own identity; one
+	 * it couldn't delete goes with the sweep a day later. Rejects with a `SnapshotStoreError` naming
+	 * what to change.
+	 */
+	async probe(name: string, correlationId?: string): Promise<SnapshotGrant> {
+		let grant = await this.grant([PROBE, name], this.#now() + SNAPSHOT_SAS_MS, correlationId);
+		let blob = `chopin-check-${randomUUID()}`;
+		let signed = `${grant.url}/${blob}?${grant.credential.sas}`;
+		let written = randomBytes(16).toString("hex");
+		let put = await this.#ask(signed, {
+			method: "PUT",
+			headers: {
+				"x-ms-version": SAS_VERSION,
+				"x-ms-blob-type": "BlockBlob",
+				"content-type": "text/plain",
+			},
+			body: written,
+		});
+		if (put.status !== 201) {
+			throw this.#refused("a write with a credential Chopin signed", put, DATA);
+		}
+		let read = await this.#ask(signed, { headers: { "x-ms-version": SAS_VERSION } });
+		if (read.status !== 200) {
+			throw this.#refused("a read with a credential Chopin signed", read, DATA);
+		}
+		if (read.text !== written) {
+			throw new SnapshotStoreError(
+				`${this.host} answered a read under ${PROBE}/${name}/ with other bytes than Chopin wrote there.`,
+			);
+		}
+		let etag = put.headers.get("etag");
+		if (etag) {
+			await managedIdentityToken(this.#fetch(), this.config.clientId)
+				.then(token => this.#delete(token, { name: `${PROBE}/${name}/${blob}`, etag }))
+				.catch(() => 0);
+		}
+		return grant;
+	}
+
+	/**
+	 * Checks once that Chopin can hand out credentials, as a probe does, in its own folder
+	 * `_probe/_chopin/`. Resolves with whether it can and the one line to log: ready, or why not and
+	 * what to change.
+	 */
+	async check(): Promise<{ ready: boolean; line: string }> {
+		try {
+			await this.probe(SERVER_PROBE);
+			return {
+				ready: true,
+				line:
+					`chopin: snapshot store ready: Chopin signed a credential for ${this.config.url} and wrote and read a blob with it`,
+			};
+		} catch (error) {
+			return {
+				ready: false,
+				line: `chopin: snapshot store can't hand out credentials: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+			};
+		}
+	}
+
+	/**
 	 * Deletes, once an hour at most, the saved files of documents that are gone (`gone`, by
 	 * repository and document id), and machines' probes older than a day. A document's files go only
 	 * once 20 minutes have passed since a sweep first found it gone, longer than any SAS handed out
@@ -175,14 +281,11 @@ export class SnapshotStore {
 		let now = this.#now();
 		if (now < this.#nextSweep) return 0;
 		this.#nextSweep = now + SNAPSHOT_SWEEP_MS;
-		let token = await managedIdentityToken(
-			this.options.fetch ?? globalThis.fetch,
-			this.config.clientId,
-		);
+		let token = await managedIdentityToken(this.#fetch(), this.config.clientId);
 		let deleted = 0;
 		let seen = new Set<string>();
 		for (let top of (await this.#list(token, "", "/")).prefixes) {
-			if (top === "_probe/") {
+			if (top === `${PROBE}/`) {
 				let { blobs, sound } = await this.#list(token, top);
 				if (!sound) continue;
 				deleted += await this.#deleteAll(
@@ -224,7 +327,6 @@ export class SnapshotStore {
 
 	/** Every blob under `prefix`, or with `delimiter` the next level's prefixes, page by page. */
 	async #list(token: string, prefix: string, delimiter?: string): Promise<Listed> {
-		let fetch = this.options.fetch ?? globalThis.fetch;
 		let listed: Listed = { prefixes: [], blobs: [], sound: true, hierarchical: false };
 		let marker = "";
 		do {
@@ -235,15 +337,12 @@ export class SnapshotStore {
 				...delimiter ? { delimiter } : {},
 				...marker ? { marker } : {},
 			});
-			let response = await fetch(`${this.config.url}?${query}`, {
+			let answer = await this.#ask(`${this.config.url}?${query}`, {
 				headers: { authorization: `Bearer ${token}`, "x-ms-version": SAS_VERSION },
-				signal: AbortSignal.timeout(30_000),
 			});
-			let text = await response.text();
-			if (!response.ok) {
-				throw new SnapshotStoreError(
-					`Azure refused to list ${this.host} (${response.status} ${errorCode(text) ?? ""})`,
-				);
+			let text = answer.text;
+			if (answer.status !== 200) {
+				throw this.#refused(`to list the container ${this.config.container}`, answer, DATA);
 			}
 			// An account with a hierarchical namespace gives each prefix its directory's properties.
 			for (
@@ -294,35 +393,69 @@ export class SnapshotStore {
 
 	/** Deletes an empty folder of a hierarchical account; one that holds anything stays (409). */
 	async #deleteFolder(token: string, name: string): Promise<void> {
-		let fetch = this.options.fetch ?? globalThis.fetch;
 		let path = name.split("/").map(encodeURIComponent).join("/");
-		let response = await fetch(`${this.config.url}/${path}`, {
+		await this.#ask(`${this.config.url}/${path}`, {
 			method: "DELETE",
 			headers: { authorization: `Bearer ${token}`, "x-ms-version": SAS_VERSION },
-			signal: AbortSignal.timeout(30_000),
 		});
-		await response.body?.cancel();
 	}
 
 	/** Deletes `blob` only as it was listed: one written since keeps (412). */
 	async #delete(token: string, blob: { name: string; etag: string }): Promise<number> {
-		let fetch = this.options.fetch ?? globalThis.fetch;
 		let path = blob.name.split("/").map(encodeURIComponent).join("/");
-		let response = await fetch(`${this.config.url}/${path}`, {
+		let answer = await this.#ask(`${this.config.url}/${path}`, {
 			method: "DELETE",
 			headers: {
 				authorization: `Bearer ${token}`,
 				"x-ms-version": SAS_VERSION,
 				"if-match": blob.etag,
 			},
-			signal: AbortSignal.timeout(30_000),
 		});
-		await response.body?.cancel();
-		return response.ok ? 1 : 0;
+		return answer.status >= 200 && answer.status < 300 ? 1 : 0;
 	}
 
 	#now() {
 		return (this.options.now ?? Date.now)();
+	}
+
+	#fetch(): Fetch {
+		return this.options.fetch ?? globalThis.fetch;
+	}
+
+	/** Asks the store's host, which answers or is a `SnapshotStoreError` saying it couldn't be reached. */
+	#ask(url: string, init: RequestInit, ms = 30_000): Promise<Answer> {
+		return ask(
+			this.#fetch(),
+			url,
+			init,
+			{ host: this.host, ms },
+			`Check the storage account's name in SNAPSHOT_STORE_URL, and that this VM can reach ${this.host}.`,
+		);
+	}
+
+	/**
+	 * Azure refusing `what`, with what to change for the refusals a setup gets wrong: a role the
+	 * identity lacks, a network rule that leaves Chopin out, or a container that isn't there.
+	 */
+	#refused(what: string, answer: Answer, role: typeof DELEGATOR | typeof DATA): SnapshotStoreError {
+		let code = errorCode(answer.text);
+		let { account, container, clientId } = this.config;
+		let identity = clientId ? `the managed identity ${clientId}` : "this VM's managed identity";
+		let fix = code === "AuthorizationPermissionMismatch"
+			? `Give ${identity} the ${role} role on ${
+				role === DELEGATOR ? `the storage account ${account}` : `the container ${container}`
+			}.`
+			: code === "AuthorizationFailure"
+			? `Allow Chopin's subnet in the networking of the storage account ${account}: public network access enabled from selected virtual networks, not Disabled, and a virtual network rule for the subnet.`
+			: code === "ContainerNotFound"
+			? `Create the container ${container} in the storage account ${account}, or correct SNAPSHOT_STORE_URL.`
+			: "";
+		let why = code ?? (/^[A-Za-z ]{1,64}$/.test(answer.statusText) ? answer.statusText : "");
+		return new SnapshotStoreError(
+			`Azure refused ${what} on ${this.host} (${answer.status}${why ? ` ${why}` : ""}).${
+				fix ? ` ${fix}` : ""
+			}`,
+		);
 	}
 
 	async #delegationKey(until: number): Promise<DelegationKey> {
@@ -334,11 +467,10 @@ export class SnapshotStore {
 	}
 
 	async #askKey(): Promise<DelegationKey> {
-		let fetch = this.options.fetch ?? globalThis.fetch;
 		let now = this.#now();
 		let ends = now + KEY_MS;
-		let token = await managedIdentityToken(fetch, this.config.clientId);
-		let response = await fetch(
+		let token = await managedIdentityToken(this.#fetch(), this.config.clientId);
+		let answer = await this.#ask(
 			`https://${this.host}/?restype=service&comp=userdelegationkey`,
 			{
 				method: "POST",
@@ -350,16 +482,12 @@ export class SnapshotStore {
 				body: `<?xml version="1.0" encoding="utf-8"?><KeyInfo><Start>${
 					sasTime(new Date(now - SKEW_MS))
 				}</Start><Expiry>${sasTime(new Date(ends))}</Expiry></KeyInfo>`,
-				signal: AbortSignal.timeout(15_000),
 			},
+			15_000,
 		);
-		let text = await response.text();
-		if (!response.ok) {
-			throw new SnapshotStoreError(
-				`Azure refused Chopin a user delegation key for ${this.host} (${response.status} ${
-					errorCode(text) ?? response.statusText
-				})`,
-			);
+		let text = answer.text;
+		if (answer.status !== 200) {
+			throw this.#refused("Chopin a user delegation key", answer, DELEGATOR);
 		}
 		let field = (name: string) => {
 			let found = new RegExp(`<${name}>([^<]*)</${name}>`).exec(text)?.[1];
@@ -389,7 +517,43 @@ function unescapeXml(text: string): string {
 }
 
 function errorCode(text: string): string | undefined {
-	return /<Code>([^<]*)<\/Code>/.exec(text)?.[1];
+	return /<Code>([A-Za-z]{1,64})<\/Code>/.exec(text)?.[1];
+}
+
+/**
+ * Asks `host` and reads its whole answer. One that doesn't come, such as a name that doesn't
+ * resolve, a refused connection or no answer within `ms`, is a `SnapshotStoreError` naming the host,
+ * why, and `fix`. It never repeats the URL or the error's own message, as a SAS's URL holds its
+ * signature.
+ */
+async function ask(
+	fetch: Fetch,
+	url: string,
+	init: RequestInit,
+	to: { host: string; ms: number },
+	fix: string,
+): Promise<Answer> {
+	try {
+		let response = await fetch(url, { ...init, signal: AbortSignal.timeout(to.ms) });
+		let { status, statusText, headers } = response;
+		return { status, statusText, headers, text: await response.text() };
+	} catch (error) {
+		throw new SnapshotStoreError(
+			`Chopin couldn't reach ${to.host} (${unreached(error, to.ms)}). ${fix}`,
+		);
+	}
+}
+
+/** Why a request got no answer, from its error's code or name alone. */
+function unreached(error: unknown, ms: number): string {
+	if (error instanceof Error && error.name === "TimeoutError") {
+		return `no answer within ${ms / 1000} s`;
+	}
+	let code = (error as { code?: unknown } | null | undefined)?.code;
+	if (code === "ENOTFOUND" || code === "EAI_AGAIN") return `its name doesn't resolve: ${code}`;
+	if (typeof code === "string" && /^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(code)) return code;
+	let name = error instanceof Error ? error.name : "";
+	return /^[A-Za-z]{1,32}$/.test(name) ? name : "no answer";
 }
 
 /** A token for Azure Storage from the VM's managed identity (IMDS), as `clientId` picks it. */
@@ -399,20 +563,36 @@ async function managedIdentityToken(fetch: Fetch, clientId?: string): Promise<st
 		resource: "https://storage.azure.com/",
 		...clientId ? { client_id: clientId } : {},
 	});
-	let response = await fetch(`http://169.254.169.254/metadata/identity/oauth2/token?${query}`, {
-		headers: { metadata: "true" },
-		signal: AbortSignal.timeout(10_000),
-	});
-	if (!response.ok) {
+	let answer = await ask(
+		fetch,
+		`http://${IMDS}/metadata/identity/oauth2/token?${query}`,
+		{ headers: { metadata: "true" } },
+		{ host: `Azure's instance metadata service at ${IMDS}`, ms: 10_000 },
+		"Chopin signs in to Azure Storage as the managed identity of the Azure VM it runs on.",
+	);
+	if (answer.status !== 200) {
+		// IMDS answers 400 when the VM has no such identity, or has several and none was named.
+		let fix = answer.status !== 400
+			? "Try again in a moment."
+			: clientId
+			? `Set SNAPSHOT_STORE_CLIENT_ID to the client ID of a user-assigned managed identity attached to this VM: ${clientId} isn't one.`
+			: "Attach a managed identity to this VM. If it has more than one, set SNAPSHOT_STORE_CLIENT_ID to the client ID of the one to use.";
 		throw new SnapshotStoreError(
-			`This server's managed identity gave no token for Azure Storage (${response.status})`,
+			`This VM's managed identity gave no token for Azure Storage (${answer.status}). ${fix}`,
 		);
 	}
-	let body = await response.json() as { access_token?: unknown };
-	if (typeof body.access_token !== "string") {
-		throw new SnapshotStoreError("This server's managed identity answered without a token");
+	let token: unknown;
+	try {
+		token = (JSON.parse(answer.text) as { access_token?: unknown } | null)?.access_token;
+	} catch {
+		token = undefined;
 	}
-	return body.access_token;
+	if (typeof token !== "string") {
+		throw new SnapshotStoreError(
+			"This VM's managed identity answered without a token for Azure Storage. Try again in a moment.",
+		);
+	}
+	return token;
 }
 
 /**

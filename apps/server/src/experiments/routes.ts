@@ -205,7 +205,7 @@ import { GitHubError } from "../github/client";
 import { imagePath } from "../images/format";
 import { MAX_IMAGE_REQUEST_BYTES, prepareImage } from "../mcp/image";
 import { spikeReport, spikeSubmissionSchema } from "./spikes";
-import { SNAPSHOT_SAS_MS, snapshotCorrelation, SnapshotStoreError } from "../snapshot-store/store";
+import { snapshotCorrelation, SnapshotStoreError } from "../snapshot-store/store";
 import type { SnapshotStore } from "../snapshot-store/store";
 
 export type ExperimentRuntime = ReturnType<typeof registerExperimentRoutes>;
@@ -682,6 +682,7 @@ function compatible(
 	// A coding agent reaches its run over HTTP MCP with only the run token, which a connector
 	// speaking a supported protocol claimed for it.
 	if (header === null && agent) return;
+	let sent = header !== null;
 	header ??= "1";
 	if (!/^\d{1,9}$/.test(header)) fail("invalid-request");
 	let protocol = Number(header);
@@ -698,7 +699,9 @@ function compatible(
 			+ "Chopin server to update it.";
 	fail(
 		CONNECTOR_UPDATE_REQUIRED,
-		`${release ? `chopin ${release}` : "This connector"} speaks connector protocol ${protocol}, `
+		`${release ? `chopin ${release}` : "This connector"} ${
+			sent ? "speaks" : `sent no ${CONNECTOR_PROTOCOL_HEADER} header, so it speaks`
+		} connector protocol ${protocol}, `
 			+ `but ${origin} needs protocol ${min === max ? min : `${min} to ${max}`}. ${fix}`,
 	);
 }
@@ -743,6 +746,30 @@ async function raw(request: Request, max: number) {
 }
 async function body(request: Request, max = MAX_BODY_BYTES) {
 	return JSON.parse((await raw(request, max)).toString("utf8"));
+}
+/** The body of a request that takes no fields: none, an empty one, or `{}`. */
+async function noFields(request: Request) {
+	let text = request.body ? (await raw(request, MAX_BODY_BYTES)).toString("utf8").trim() : "";
+	if (text === "" || text === "{}") return;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		parsed = undefined;
+	}
+	if (!z.object({}).strict().safeParse(parsed).success) {
+		fail("invalid-request", "This route takes no fields: send no body, or {}.");
+	}
+}
+/** What a route that needs the snapshot store says while snapshots are off. */
+const SNAPSHOTS_OFF = "This Chopin has no snapshot store: SNAPSHOT_STORE_URL is unset, "
+	+ "or its server's log says why it couldn't use it.";
+/** Azure didn't hand out a snapshot credential; the server's log says why, and what to change. */
+function snapshotStoreUnavailable() {
+	return json({
+		error: "snapshot-store-unavailable",
+		message: "Chopin can't reach its snapshot store just now. Its server's log says why.",
+	}, 503);
 }
 function json(value: unknown, status = 200) {
 	return Response.json(value, {
@@ -4715,7 +4742,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	route("POST", "/api/connector/snapshot-store", async request => {
 		let snapshots = options.snapshotStore;
-		if (!snapshots) fail("not-found");
+		if (!snapshots) fail("not-found", SNAPSHOTS_OFF);
 		compatible(request, auth.config.origin, recommended);
 		microvmsOnly(request, auth.config.origin, recommended);
 		let machine = await machineOf(request);
@@ -4753,15 +4780,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			snapshotCorrelation(machine.id, channel.id),
 		).catch((error: unknown) => {
 			if (!(error instanceof SnapshotStoreError)) throw error;
-			console.error("chopin: could not mint a snapshot store credential -", error.message);
+			console.error(`chopin: could not hand out a snapshot store credential: ${error.message}`);
 			return undefined;
 		});
-		if (!grant) {
-			return json({
-				error: "snapshot-store-unavailable",
-				message: "Chopin can't reach its snapshot store just now",
-			}, 503);
-		}
+		if (!grant) return snapshotStoreUnavailable();
 		// Withdrawn, archived, moved or no longer this runner's while Azure answered: nothing is handed
 		// out. Then, in one read, the machine's token, the Planner's credential and its document's
 		// archive and reset, with nothing awaited after it before the credential, which can't be taken
@@ -4803,31 +4825,26 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * A pool machine's credential for its own scratch prefix in the snapshot store,
 	 * `_probe/<machine id>/`, read, create and write for 15 minutes: an operator's health check
 	 * (`atomic snapshots status --check`) proves from the machine that it reaches the store with a
-	 * prefix credential, and no document's saved files is within its reach. Asked with the
-	 * machine's own token, so its credential never leaves the machine.
+	 * prefix credential, and no document's saved files is within its reach. Chopin answers only once
+	 * it wrote and read a blob there with that credential itself (`SnapshotStore.probe`). Asked with
+	 * the machine's own token, so its credential never leaves the machine, and with no fields.
 	 */
 	route("POST", "/api/connector/snapshot-probe", async request => {
 		let snapshots = options.snapshotStore;
-		if (!snapshots) fail("not-found");
+		if (!snapshots) fail("not-found", SNAPSHOTS_OFF);
 		compatible(request, auth.config.origin, recommended);
 		let machine = await machineOf(request);
-		z.object({}).strict().parse(await body(request));
-		if (machine.owner.kind !== "pool") fail("not-found");
-		let grant = await snapshots.grant(
-			["_probe", machine.id],
-			Date.now() + SNAPSHOT_SAS_MS,
-			snapshotCorrelation(machine.id, "_probe"),
-		).catch((error: unknown) => {
-			if (!(error instanceof SnapshotStoreError)) throw error;
-			console.error("chopin: could not mint a snapshot probe credential -", error.message);
-			return undefined;
-		});
-		if (!grant) {
-			return json({
-				error: "snapshot-store-unavailable",
-				message: "Chopin can't reach its snapshot store just now",
-			}, 503);
+		await noFields(request);
+		if (machine.owner.kind !== "pool") {
+			fail("not-found", "Only a pool machine has a probe prefix in the snapshot store.");
 		}
+		let grant = await snapshots.probe(machine.id, snapshotCorrelation(machine.id, "_probe"))
+			.catch((error: unknown) => {
+				if (!(error instanceof SnapshotStoreError)) throw error;
+				console.error(`chopin: could not hand out a snapshot probe credential: ${error.message}`);
+				return undefined;
+			});
+		if (!grant) return snapshotStoreUnavailable();
 		return json(grant);
 	});
 	/**
