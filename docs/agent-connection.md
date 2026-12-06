@@ -17,7 +17,7 @@ Every connection follows these transport rules:
 
 - **Upgrade headers:** Send `Sec-WebSocket-Protocol: chopin.agent.v1`, `Authorization: Bearer TOKEN`, and optional `Chopin-Agent-Features`. Omit `Origin` or match the server's exact origin. `TOKEN` is one of these:
   - a token Chopin issued for `ORIGIN/api/v1/agent` (`chopin_at_…`), from a browser sign-in or the device grant (see [The agent link and the device grant](authentication.md#the-agent-link-and-the-device-grant));
-  - a pool runner's 15-minute `chopin_p_` credential;
+  - a pool runner's 15-minute `chopin_p_` credential. One that has expired or isn't valid any more gets `401` with `error="invalid_token"` and the description "This Planner credential has expired or isn't valid any more. Read CHOPIN_PLANNER_TOKEN_FILE again and connect with the credential in it.", so read the file again before the next attempt;
   - a person's GitHub token, until the server sets `AGENT_GITHUB_BEARER=deny`.
 - **Pre-upgrade HTTP statuses:** `404` (`HARNESS` isn't `remote`, or `AGENT` isn't `on`), `426` (missing `chopin.agent.v1`), `403` (foreign `Origin`, or denied admission), `401` (no token, or an invalid, expired, revoked or refused one, or one issued for another resource, such as `/mcp`; its `WWW-Authenticate` names the agent link's resource metadata), or `503` (a transient GitHub error, or, with `Retry-After`, PostgreSQL not answering while Chopin checked a `chopin_at_` token; keep the token and connect again).
 - **Versions:** Wire version is `chopin.agent.v1` (`version: 1` in `attach`). Breaking changes use `chopin.agent.v2`.

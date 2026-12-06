@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 
 import { AGENT_VERSION } from "@chopin/agent-link";
 
@@ -14,6 +14,7 @@ import {
 
 import { AuthorizationPending, TokenCheckUnavailable } from "../../oauth/server";
 import type { OAuthPerson, OAuthServer } from "../../oauth/server";
+import type { MachinePlanners } from "./machine-planners";
 
 const ORIGIN = "https://chopin.test";
 const MCP = `${ORIGIN}/mcp`;
@@ -86,6 +87,7 @@ afterEach(async () => {
 
 async function setup(
 	options: {
+		planners?: MachinePlanners;
 		revalidateEveryMs?: number;
 		deny?: boolean;
 		checkMs?: number;
@@ -102,17 +104,25 @@ async function setup(
 		config: { ...base.auth.config, ...(options.deny ? { refuseAgentGitHubBearer: true } : {}) },
 	});
 	let granted = new GrantedLinks();
-	let server = linkServer(auth, 2_000, options.revalidateEveryMs, 2_000, undefined, undefined, {
-		granted,
-		...(options.catalogChanged ? { catalogChanged: options.catalogChanged } : {}),
-		...(options.gateTimeoutMs === undefined ? {} : { gateTimeoutMs: options.gateTimeoutMs }),
-		...(options.pendingTimeoutMs === undefined
-			? {}
-			: { pendingTimeoutMs: options.pendingTimeoutMs }),
-		...(options.authorityTimeoutMs === undefined
-			? {}
-			: { options: { authorityTimeoutMs: options.authorityTimeoutMs } }),
-	});
+	let server = linkServer(
+		auth,
+		2_000,
+		options.revalidateEveryMs,
+		2_000,
+		undefined,
+		options.planners,
+		{
+			granted,
+			...(options.catalogChanged ? { catalogChanged: options.catalogChanged } : {}),
+			...(options.gateTimeoutMs === undefined ? {} : { gateTimeoutMs: options.gateTimeoutMs }),
+			...(options.pendingTimeoutMs === undefined
+				? {}
+				: { pendingTimeoutMs: options.pendingTimeoutMs }),
+			...(options.authorityTimeoutMs === undefined
+				? {}
+				: { options: { authorityTimeoutMs: options.authorityTimeoutMs } }),
+		},
+	);
 	stops.push(() => server.stop());
 	return { ...base, ...issued, server, granted };
 }
@@ -281,6 +291,58 @@ describe("the agent link as a protected resource", () => {
 			`error="insufficient_scope", scope="planner:attach"`,
 		);
 		expect(server.links).toEqual([]);
+	});
+
+	it("refuses a Planner credential that has expired or isn't valid, saying to read the renewed one", async () => {
+		// Storage holds no live credential for it: one past its 15 minutes, withdrawn, or never issued.
+		let planners = { redeem: async () => undefined } as unknown as MachinePlanners;
+		let { server } = await setup({ planners });
+		let credential = `chopin_p_${"x".repeat(43)}`;
+		let refused = await upgradeRequest(server.url, { authorization: `Bearer ${credential}` });
+		expect(refused.status).toBe(401);
+		let header = refused.headers.get("www-authenticate")!;
+		expect(header).toStartWith(
+			`Bearer realm="${ORIGIN}", resource_metadata="${AGENT_METADATA}", error="invalid_token"`,
+		);
+		expect(header).toContain("CHOPIN_PLANNER_TOKEN_FILE");
+		expect(header).not.toContain(credential);
+		expect(await refused.text()).toBe(
+			"This Planner credential has expired or isn't valid any more. Read CHOPIN_PLANNER_TOKEN_FILE "
+				+ "again and connect with the credential in it.",
+		);
+		expect(server.links).toEqual([]);
+	});
+
+	it("logs refused Planner credentials at most once a minute, with how many, and never the credential", async () => {
+		let planners = { redeem: async () => undefined } as unknown as MachinePlanners;
+		let { server } = await setup({ planners });
+		let credential = `chopin_p_${"y".repeat(43)}`;
+		let lines: string[] = [];
+		let warn = spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+			lines.push(args.join(" "));
+		});
+		let refusedLines = () =>
+			lines.filter(line => line.includes("Planner link(s) whose credential"));
+		// Well past any line an earlier test logged.
+		let start = Date.now() + 60 * 60_000;
+		setSystemTime(new Date(start));
+		try {
+			// A backend retrying a dead credential: three attempts within the minute, one line.
+			for (let attempt = 0; attempt < 3; attempt++) {
+				await upgradeRequest(server.url, { authorization: `Bearer ${credential}` });
+			}
+			expect(refusedLines()).toHaveLength(1);
+			expect(refusedLines()[0]).toContain("refused 1 Planner link(s)");
+			// A minute on, the next refusal says how many came since.
+			setSystemTime(new Date(start + 61_000));
+			await upgradeRequest(server.url, { authorization: `Bearer ${credential}` });
+			expect(refusedLines()).toHaveLength(2);
+			expect(refusedLines()[1]).toContain("refused 3 Planner link(s)");
+			expect(lines.join("\n")).not.toContain(credential);
+		} finally {
+			setSystemTime();
+			warn.mockRestore();
+		}
 	});
 
 	it("closes a link whose grant ended at its next five-minute check, reading the grant each time", async () => {

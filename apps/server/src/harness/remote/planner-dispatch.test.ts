@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import { createHash, generateKeyPairSync, randomInt } from "node:crypto";
 import { MICROVMS, WINDOWS_SESSIONS } from "../../testing/microvms";
 import { testLease } from "../../storage/contract-support";
@@ -42,7 +42,8 @@ import { linkAuth, linkServer, rawLink, upgradeRequest } from "../../testing/age
 import { createHumanInput } from "../atomic/human-input";
 import { hostInputRoom } from "../../testing/decisions";
 import { notAttachedRefusal, startingRefusal } from "./attachments";
-import { MachinePlanners } from "./machine-planners";
+import { PLANNER_CREDENTIAL_REFUSED } from "./endpoint";
+import { MachinePlanners, PLANNER_CREDENTIAL_MS } from "./machine-planners";
 import { RepositoryStores } from "../../machine-store/repositories";
 import { fakeAzure, fakeSnapshotStore } from "../../snapshot-store/fake-azure.test-fixtures";
 import { SnapshotStore } from "../../snapshot-store/store";
@@ -1350,6 +1351,29 @@ describe("a document's Planner on the machine the line placed it on", () => {
 				[channel.id]: "ana deleted this document, so laptop stopped running its Planner.",
 			},
 		});
+	});
+
+	it("refuses a credential past its 15 minutes, and one never issued, saying to read the renewed one", async () => {
+		let { machine, visit, server, channel, url } = await dispatchServer();
+		let laptop = await machine("laptop");
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		let credential = await laptop.credential();
+		// Storage judges a credential on its own clock, past the credential's 15 minutes now.
+		setSystemTime(new Date(Date.now() + PLANNER_CREDENTIAL_MS + 1_000));
+		try {
+			for (let token of [credential, `chopin_p_${"z".repeat(43)}`]) {
+				let refused = await upgradeRequest(server.url, { authorization: `Bearer ${token}` });
+				expect(refused.status).toBe(401);
+				expect(await refused.text()).toBe(PLANNER_CREDENTIAL_REFUSED);
+			}
+		} finally {
+			setSystemTime();
+		}
+		expect(server.attachments.attached(channel.id)).toBe(false);
 	});
 
 	it("withdraws a machine's credential once it is no longer asked, so it never attaches later", async () => {
