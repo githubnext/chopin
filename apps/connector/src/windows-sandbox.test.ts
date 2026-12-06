@@ -169,10 +169,17 @@ type Ended = Map<string, { reason: string; outOfMemory: boolean }>;
  * A stand-in helper that logs. `old`: it refuses a launch's kind, as one older than a pool that
  * shares one budget does.
  */
-function fakeHelper(log: Log, ended: Ended = new Map(), old = false): SessionHelper {
+function fakeHelper(
+	log: Log,
+	ended: Ended = new Map(),
+	old = false,
+	answering?: () => Promise<void>,
+): SessionHelper {
 	return {
 		async ended() {
 			log.push("asked what ended");
+			await answering?.();
+			log.push("answered what ended");
 			return ended;
 		},
 		async attach(request) {
@@ -237,6 +244,8 @@ async function sandboxFor(
 		ended?: Ended;
 		/** The helper refuses a launch's kind, as an older one does. */
 		oldHelper?: boolean;
+		/** What the helper waits for before it says what ended. */
+		answering?: () => Promise<void>;
 		unended?: (what: string, why: string) => void;
 		base?: string;
 		/** Folders whose next lend fails, as one cut short would. */
@@ -297,7 +306,7 @@ async function sandboxFor(
 		wxcExec: "wxc-exec.exe",
 		...options.mxc ? { mxc: options.mxc } : {},
 		download: (() => {}) as unknown as Downloader,
-		helper: fakeHelper(log, options.ended, options.oldHelper),
+		helper: fakeHelper(log, options.ended, options.oldHelper, options.answering),
 		sessions: fakeSessions(log, options),
 		tools,
 		folders: {
@@ -1113,6 +1122,29 @@ describe("a build the helper ended because its pool's memory was full", () => {
 		expect(heard).toEqual(["out of memory", "exit"]);
 		// Asked before its session is let go of, while the helper still holds its record.
 		expect(log.indexOf("asked what ended")).toBeLessThan(log.indexOf("detach A1-B1"));
+	});
+
+	test("says so when its session is let go of while the helper is still being asked, which it is first", async () => {
+		let log: Log = [];
+		let ended: Ended = new Map([["A1-B1", memory]]);
+		let answer!: () => void;
+		let answered = new Promise<void>(resolve => answer = resolve);
+		let { sandbox } = await sandboxFor(log, { ended, answering: () => answered });
+		let spawned = sandbox.spawn(build);
+		let heard: string[] = [];
+		spawned.once("out-of-memory", () => heard.push("out of memory"));
+		spawned.once("exit", () => heard.push("exit"));
+		let closed = new Promise<void>(resolve => spawned.once("close", () => resolve()));
+		while (!log.includes("asked what ended")) await Bun.sleep(5);
+		// Its run lets go of it at once, as one that read its agent's end does.
+		spawned.kill("SIGKILL");
+		await Bun.sleep(50);
+		expect(log).not.toContain("detach A1-B1");
+		answer();
+		await closed;
+		expect(heard).toEqual(["out of memory", "exit"]);
+		expect(log.indexOf("answered what ended")).toBeLessThan(log.indexOf("detach A1-B1"));
+		expect(log.filter(line => line === "asked what ended")).toHaveLength(1);
 	});
 
 	test("a launch that ended otherwise exits as before", async () => {

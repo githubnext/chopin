@@ -904,6 +904,23 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			}),
 			stdin: launch.stdin,
 		});
+		let agent = held.session.agentUserName;
+		/**
+		 * Why the helper ended it, where it did because its pool's memory was full: said as it exits
+		 * (`out-of-memory`), so its run tells Chopin it ran out of memory, never the helper's words.
+		 */
+		let outOfMemory: string | undefined;
+		/**
+		 * Whether the helper ended it for memory, asked once, unless `watching` heard it already: as it
+		 * exits, or as its session is let go of, whichever comes first, and always before, while the
+		 * helper still holds its record. The helper may end it between two of `watching`'s asks.
+		 */
+		let observed: Promise<void> | undefined;
+		let observe = () =>
+			observed ??= outOfMemory !== undefined ? Promise.resolve() : helper.ended().then(ended => {
+				let end = ended.get(agent);
+				if (end?.outOfMemory) outOfMemory ??= end.reason;
+			}, () => {});
 		let stopping: Promise<void> | undefined;
 		let stop = (graceMs: number) =>
 			stopping ??= (async () => {
@@ -921,17 +938,12 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 						});
 					});
 				}
+				await observe();
 				await release(held, launch.what ?? "an agent").catch(() => {});
 			})();
 		// Its stderr, and what chopin says there of why it ended it.
 		let errors = new PassThrough();
 		child.stderr!.pipe(errors);
-		let agent = held.session.agentUserName;
-		/**
-		 * Why the helper ended it, where it did because its pool's memory was full: said as it exits
-		 * (`out-of-memory`), so its run tells Chopin it ran out of memory, never the helper's words.
-		 */
-		let outOfMemory: string | undefined;
 		running.set(agent, end => {
 			if (end.outOfMemory) outOfMemory ??= end.reason;
 			else if (!errors.writableEnded) errors.write(`${end.reason}\n`);
@@ -961,17 +973,11 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			launched.emit("workload");
 		});
 		child.once("error", error => launched.emit("error", error));
-		/**
-		 * Its exit, heard once the helper was asked whether it ended it for memory, which is said first:
-		 * the helper may end it between two of `watching`'s asks.
-		 */
+		/** Its exit, heard once the helper was asked whether it ended it for memory, which is said first. */
 		let exiting: Promise<void> | undefined;
 		child.once("exit", (code, signal) => {
 			exiting = (async () => {
-				if (outOfMemory === undefined) {
-					let end = await helper.ended().then(ended => ended.get(agent), () => undefined);
-					if (end?.outOfMemory) outOfMemory = end.reason;
-				}
+				await observe();
 				if (outOfMemory !== undefined) launched.emit("out-of-memory", new OutOfMemory(outOfMemory));
 				launched.emit("exit", code, signal);
 			})();
