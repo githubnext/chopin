@@ -551,6 +551,29 @@ test("a Retry whose process starts to stop as the transcript is saved starts no 
 	).toContain(ask.requestId);
 });
 
+test("a failed reply is told to be its sender's to retry on that account's own browsers alone, as it fails and as a browser arrives, never naming the account", async () => {
+	let h = recording();
+	let told: Array<[string, Wire.Yours]> = [];
+	h.context.tellAccount = (principalId, frame) => told.push([principalId, frame]);
+	let ask = await failedTurn(h, "draft it", "503");
+	expect(told).toEqual([[
+		"U_ana",
+		expect.objectContaining({ kind: "chat:yours", requests: [ask.requestId] }),
+	]]);
+	let arrived = (principalId: string) => {
+		let frames: Frame[] = [];
+		Chat.greet(h.chat, {
+			data: { handle: "ana", principalId },
+			send: (raw: string) => frames.push(JSON.parse(raw) as Frame),
+		} as unknown as Socket);
+		return frames.find(frame => frame.kind === "chat:history")!;
+	};
+	expect(arrived("U_ana")).toMatchObject({ yours: [ask.requestId] });
+	// Another account, under the same login, is told none, and no browser is told an account.
+	expect(arrived("U_someone_else")).toMatchObject({ yours: [] });
+	expect(JSON.stringify(arrived("U_someone_else"))).not.toContain("U_ana");
+});
+
 test("the failed attempt is what the agent wrote between the message and its failure; what members said stays", () => {
 	let ask: Wire.Entry = {
 		id: "ask",
