@@ -2,7 +2,7 @@
 
 If you operate an Azure pool with snapshot images, use this guide to set up repository bases and confirm that Chopin builds them. A base is a clone of a repository with its setup done. A Planner's files on a pool machine start from it.
 
-This guide covers setting up bases, when Chopin builds one, the builders that build it, a setup that fails, and the storage bases take. If you implement a pool connector, see [Connector reference](#connector-reference) for the requests and what Chopin records. This guide doesn't cover how a connector runs a repository's setup, or how a Planner restores its files from a base.
+This guide covers setting up bases, when Chopin builds one, including after a push that changes the repository's setup, the builders that build it, a setup that fails, and the storage bases take. If you implement a pool connector, see [Connector reference](#connector-reference) for the requests and what Chopin records. This guide doesn't cover how a connector runs a repository's setup, or how a Planner restores its files from a base.
 
 ## Before you begin
 
@@ -57,18 +57,21 @@ Chopin builds and uses bases per OS and pool image, so each pool VM must report 
 
    While the base builds, one machine shows `"leased": true` and `"builder": true`. After Chopin records the base, the same machine shows `"closeWhy": "built"`. The next Planner of that repository on that image starts from the base.
 
+To have a push that changes the repository's setup build its bases again, also subscribe the GitHub App's webhook to **Push**, as [Build bases again after a push](authentication.md#build-bases-again-after-a-push) describes.
+
 If no machine becomes a builder, check the conditions in [Builders](#builders). If the builder closes with another `closeWhy`, see [Builders in the pool's demand](#builders-in-the-pools-demand).
 
 ## When Chopin builds a base
 
-Chopin keeps one current base per repository, OS, and pool image. It asks for a build when a Planner on a pool machine asks for its repository's base and either of these holds:
+Chopin keeps one current base per repository, OS, and pool image. It asks for a build in three cases:
 
-- No base is recorded for that repository and the machine's OS and image.
-- The current base was recorded 24 hours ago or more. The current base keeps serving while the new one builds.
+- **A Planner asks for its base.** A Planner on a pool machine asks for its repository's base, and no base is recorded for that repository and the machine's OS and image, or the current base was recorded 24 hours ago or more. A new pool image needs a new base, so the first Planner of a repository on a new image asks for one.
+- **A push changes the repository's setup.** A push to the repository's default branch adds, changes, or removes `.atomic/blueprint.yaml` in any folder, or a lockfile (see the list that follows). Chopin then builds every base of that repository that a Planner asked for in the last 7 days, however recent. Chopin learns of the push from the GitHub App's webhook, so it needs the webhook set up with the **Push** event, as [Build bases again after a push](authentication.md#build-bases-again-after-a-push) describes. When the delivery doesn't list all the push's changes, as for a forced push or one of 2,048 commits or more, Chopin builds the bases too.
+- **The daily pass.** Once an hour, Chopin asks for a build of each base a Planner asked for in the last 7 days whose current base was recorded 24 hours ago or more, so the first Planner of the day doesn't start from yesterday's base. A repository no Planner asks for in 7 days stops being built. Chopin counts these 7 days by the database's clock, whichever server process recorded the ask or took the push, so processes whose clocks differ agree on them.
 
-A new pool image needs a new base, so the first Planner of a repository on a new image asks for one.
+Chopin treats these files as lockfiles, in any folder: `bun.lock`, `bun.lockb`, `Cargo.lock`, `composer.lock`, `flake.lock`, `Gemfile.lock`, `go.sum`, `npm-shrinkwrap.json`, `package-lock.json`, `packages.lock.json`, `Pipfile.lock`, `pnpm-lock.yaml`, `poetry.lock`, `uv.lock`, and `yarn.lock`.
 
-Chopin builds one base at a time for each repository, OS, and image. A build that leaves no base isn't asked for again for one hour, and neither is one whose repository the App can't read.
+The current base keeps serving while a new one builds. Chopin builds one base at a time for each repository, OS, and image, from the default branch's head as the builder takes the build. A push while a build waits changes nothing, since the build takes the latest head; a push while a build runs, or while its builder reads the head, asks for one more build after it. A build that a push asks for starts no sooner than 15 minutes after the last build of that repository, OS, and image started, by the database's clock, on any server process, and the pushes in between are built together, so one repository's pushes don't take every spare machine. Chopin keeps each push in its database once, by the commits it moved the branch from and to and GitHub's time of the push, whichever server process GitHub delivered it to: the same push delivered again builds nothing, while a push back to an earlier commit, or the same change pushed again later, builds again. The process holding the writer lease takes each push, and the base stays wanted in the database until a build that read the repository after the push ends, recorded or not. A writer that stops first, or a builder machine that is lost, leaves it to the next. If the repository can't be read, the build is tried again after the hour's wait. Chopin forgets a push it took after 7 days; delivered again after that, it builds once more. A build that leaves no base isn't asked for again for one hour, unless a new push changes the setup, and neither is one whose repository the App can't read.
 
 ## Builders
 
@@ -103,7 +106,7 @@ When the setup didn't finish in time, the line says so instead:
 
 > Chopin couldn't prepare this repository: its setup didn't finish in time. New sessions start from a plain clone of the repository until its setup is fixed.
 
-The setup's fix belongs in the repository. Chopin builds the base again when a Planner asks for it 24 hours or more after the plain clone was recorded.
+The setup's fix belongs in the repository. Chopin builds the base again as soon as a push to the default branch changes `.atomic/blueprint.yaml` or a lockfile, with the webhook set up, or once the plain clone is 24 hours old.
 
 Whether the setup did its work is still the setup's own report: a setup that reports success without doing its work produces a base without setup, for that repository only, until the next successful build replaces it.
 
