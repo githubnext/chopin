@@ -785,9 +785,11 @@ async function ended(
 		: failed
 		? "failed" as const
 		: undefined;
+	// Read again: posting its reply awaited, and a rebase meanwhile replaces the record.
+	let now = plan.threads.get(id);
 	if (failed) await keepFailed(context, id);
-	else if (record?.resend) {
-		delete record.resend;
+	else if (now?.resend) {
+		delete now.resend;
 		await Service.persist(plan).catch(err =>
 			console.error("[comments] could not save that a comment was sent again:", err)
 		);
@@ -851,13 +853,16 @@ async function resendOne(
 	id: string,
 	open: (mark: Resend) => Addressed,
 ): Promise<void> {
-	let record = plan.threads.get(id);
-	let mark = record?.resend;
-	if (!record || !mark) return;
+	// Rebasing replaces a thread's record with a moved copy that keeps the same mark, at any await:
+	// every step reads, and writes, the record as it is now.
+	let current = () => plan.threads.get(id);
+	let mark = current()?.resend;
+	if (!mark) return;
 	let context = open(mark);
-	let still = () => record.resend === mark && !takenHere(plan).has(id);
+	let still = () => current()?.resend === mark && !takenHere(plan).has(id);
 	let forget = async () => {
-		if (!still()) return;
+		let record = current();
+		if (!record || !still()) return;
 		delete record.resend;
 		await Service.persist(plan).catch(err =>
 			console.error("[comments] could not forget a comment kept to send again:", err)
@@ -868,10 +873,11 @@ async function resendOne(
 		await keepFailed(context, id);
 		announce(context, id, false, "failed");
 	};
-	if (record.status !== "open") return forget();
+	let lastSent = () => current()?.notes.findLast(value => value.to === "planner");
+	if (current()?.status !== "open") return forget();
 	if (mark.state === "picked") return failNow();
-	let note = record.notes.find(value => value.id === mark.note);
-	if (!note || record.notes.findLast(value => value.to === "planner") !== note) return forget();
+	let note = current()?.notes.find(value => value.id === mark.note);
+	if (!note || lastSent()?.id !== note.id) return forget();
 	if (!context.config.agent) return;
 	let writes = context.writes
 		? await context.writes(mark.userId, mark.sessionId, mark.handle).catch(() => undefined)
@@ -882,16 +888,19 @@ async function resendOne(
 	if (writes === undefined || signedIn === undefined || signedIn === "pending") return;
 	if (writes === false || signedIn !== "live") return failNow();
 	if (await context.plannerNotAttached?.()) return;
-	if (!still() || record.status !== "open") return;
+	let record = current();
+	if (!record || !still() || record.status !== "open" || lastSent()?.id !== note.id) return;
 	// Held for it from here when nothing runs; otherwise it waits behind the turn that does.
 	let reservation = Chat.admission(context) === "running" ? Chat.reserveTurn(context) : undefined;
 	takenHere(plan).add(id);
-	record.resend = { ...mark, state: "picked" };
+	let picked: Resend = { ...mark, state: "picked" };
+	record.resend = picked;
 	try {
 		await Service.persist(plan);
 	} catch (err) {
 		takenHere(plan).delete(id);
-		if (record.resend?.state === "picked") record.resend = mark;
+		let now = current();
+		if (now?.resend === picked) now.resend = mark;
 		reservation?.release();
 		console.error("[comments] could not take a comment to send again:", err);
 		return;
