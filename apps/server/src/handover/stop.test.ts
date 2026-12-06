@@ -74,6 +74,50 @@ describe("stopping the process", () => {
 		expect(r.exits).toEqual([0]);
 	});
 
+	it("exits a hand-over under way within the deadline once the process loses the writer lease, draining only once", async () => {
+		let r = recorder();
+		let drains: boolean[] = [];
+		let stops = stopper(
+			graceful => {
+				drains.push(graceful);
+				return new Promise<void>(() => {});
+			},
+			r.exit,
+			{ abandonExitMs: 30 },
+			r.log,
+		);
+
+		stops.signal();
+		await Bun.sleep(40);
+		expect(r.exits).toEqual([]);
+		stops.leaseLost();
+		await Bun.sleep(60);
+
+		expect(drains).toEqual([true]);
+		expect(r.exits).toEqual([1]);
+	});
+
+	it("stops fast, with the deadline, when losing the writer lease is what starts the stop", async () => {
+		let r = recorder();
+		let drains: boolean[] = [];
+		let stops = stopper(
+			graceful => {
+				drains.push(graceful);
+				return new Promise<void>(() => {});
+			},
+			r.exit,
+			{ abandonExitMs: 30 },
+			r.log,
+		);
+
+		stops.leaseLost();
+		stops.abandon();
+		await Bun.sleep(60);
+
+		expect(drains).toEqual([false]);
+		expect(r.exits).toEqual([1]);
+	});
+
 	it("exits with a failure when the last steps fail, and only once", async () => {
 		let r = recorder();
 		let stops = stopper(
