@@ -42,7 +42,7 @@ import { rememberCheckout } from "../harness/atomic/workspace";
 import { plannerInstructions } from "../agent/planner";
 import { AI_ACCOUNT_UNCHECKED } from "../ai/account-check";
 import type { AiAccountRefusal } from "../ai/account-check";
-import { REFUSALS } from "@chopin/protocol/reasons";
+import { refusalWhy } from "@chopin/protocol/reasons";
 import type { Refusal, RefusalCode } from "@chopin/protocol/reasons";
 import {
 	aiAccountUncheckedFor,
@@ -147,7 +147,7 @@ import type { InitiativeSchedule } from "./initiative-schedule";
 
 import type { Server } from "bun";
 import type { TextStreamPart, ToolSet } from "ai";
-import type { Chat as Wire, ConversationPlan, Request, Session } from "@chopin/protocol";
+import type { Chat as Wire, ConversationPlan, Request } from "@chopin/protocol";
 import type { Config } from "../config";
 import type { Decide } from "../conversation-plan/decisions";
 import type { HostedAuth } from "../auth/routes";
@@ -1178,6 +1178,12 @@ export type Chat = {
 	 * its sender, from the process before or the row its turn kept.
 	 */
 	senders?: Map<string, string>;
+	/**
+	 * Messages that waited for their machine and ended (`endWaitingForMachine`), by entry id, until
+	 * that end is saved and their rows are gone: a Retry of one waits for it, so its own running row
+	 * is never the one let go.
+	 */
+	machineEnding?: Map<string, Promise<void>>;
 	/**
 	 * Senders whose access could not be read, whose waiting messages are held until `next` (`hold`):
 	 * since when, the current wait between asks, and the timer that asks again.
@@ -2905,18 +2911,27 @@ export async function endWaitingForMachine(
 		);
 	}
 	reline(context);
+	let ending = (async () => {
+		try {
+			await context.persist();
+		} catch (err) {
+			// As last saved, each still waits with its row: the Chat that opens it next ends it.
+			console.error("[chat] could not save that messages waiting for their machine ended:", err);
+			stopAfterPersistenceFailure(chat, server, room);
+			return;
+		}
+		// Only the latest failure may be retried: its sender's browsers hear it is theirs.
+		let last = gone.at(-1)!;
+		context.tellAccount?.(last.userId, { kind: "chat:yours", ts: 0, requests: [last.entry] });
+		for (let item of gone) await forgetRow(context, item.entry);
+	})();
+	let pending = chat.machineEnding ??= new Map();
+	for (let item of gone) pending.set(item.entry, ending);
 	try {
-		await context.persist();
-	} catch (err) {
-		// As last saved, each still waits with its row: the Chat that opens it next ends it.
-		console.error("[chat] could not save that messages waiting for their machine ended:", err);
-		stopAfterPersistenceFailure(chat, server, room);
-		return gone.length;
+		await ending;
+	} finally {
+		for (let item of gone) if (pending.get(item.entry) === ending) pending.delete(item.entry);
 	}
-	// Only the latest failure may be retried: its sender's browsers hear it is theirs.
-	let last = gone.at(-1)!;
-	context.tellAccount?.(last.userId, { kind: "chat:yours", ts: 0, requests: [last.entry] });
-	for (let item of gone) await forgetRow(context, item.entry);
 	return gone.length;
 }
 
@@ -3258,20 +3273,24 @@ export function machineWaitOver(entry: Wire.Entry, at: number): boolean {
 
 /**
  * What Chat says of a message that waited for its session's machine (`Queued.machine`) and ended
- * unanswered: why, in the start's own words where it failed (`failure`), else that it waited an
- * hour, then whose message wasn't answered.
+ * unanswered: why, in the refusal's own words where its start failed (`refused`), else that it
+ * waited an hour, then whose message wasn't answered.
  */
-export function machineDidntStart(
-	failure?: Session.PlannerStartFailure,
-): (handle: string) => ClassifiedReason {
-	let why = failure === undefined
+export function machineDidntStart(refused?: Refusal): (handle: string) => ClassifiedReason {
+	let why = refused === undefined
 		? "This session's machine didn't start within an hour"
-		: failure.code === "pool-start-paused"
-		? REFUSALS["pool-start-paused"]().why
-		: failure.code === "start-stalled"
-		? REFUSALS["start-stalled"]().why
-		: REFUSALS["cant-start"](failure.reason).why;
+		: refusalWhy(refused);
 	return handle => chopinWords(`${why}, so @${handle}'s message wasn't answered.`);
+}
+
+/**
+ * Whether `refused` says nothing is starting the document's Planner now: its start failed, or no
+ * machine or client will take it. What waits for its machine (`Queued.machine`) then ends.
+ */
+function endsMachineWait(refused: Refusal): boolean {
+	return refused.reason === "cant-start" || refused.reason === "start-stalled"
+		|| refused.reason === "pool-start-paused" || refused.reason === "no-machine"
+		|| refused.reason === "no-client";
 }
 
 /**
@@ -4142,6 +4161,9 @@ async function processRetry(
 	let { chat, room, server } = context;
 	if (chat.closed) return refuseClosed(ws, rid);
 	if (!context.config.agent) return fail(ws, rid, `${PLANNER_NAME} is not running here`);
+	// A message whose wait for its machine is still ending is retried once its row has gone.
+	await chat.machineEnding?.get(message);
+	if (chat.closed) return refuseClosed(ws, rid);
 	let found = retryTarget(ownEntries(context), message);
 	if ("refusal" in found) return fail(ws, rid, found.refusal);
 	// Its sender by account, never by login alone: another account may hold that login now.
@@ -6677,7 +6699,19 @@ async function startQueued(
 		}
 		// A person's message still being saved goes ahead of an orchestrated instruction.
 		if (item.orchestrated && chat.lining) return "held";
-		if (await context.plannerNotAttached?.()) return "held";
+		let refused = await context.plannerNotAttached?.();
+		if (refused) {
+			// What waits for its machine ends once nothing is starting it, or once its hour is up, as
+			// the start stands now.
+			let at = Date.now();
+			let ends = endsMachineWait(refused);
+			await endWaitingForMachine(
+				context,
+				machineDidntStart(ends ? refused : undefined),
+				entry => ends || machineWaitOver(entry, at),
+			);
+			return "held";
+		}
 		let writes = context.writes
 			? await context.writes(item.userId, item.sessionId, item.handle).catch(() => undefined)
 			: true;
@@ -6692,6 +6726,11 @@ async function startQueued(
 		if (startsHeld) return "held";
 		// Edited, taken out or started by another call meanwhile: the line is read again.
 		if (chat.queue.find(waiting => !held(chat, waiting)) !== item) continue;
+		// One that waited its hour for its machine never starts, however soon the Planner attached.
+		if (machineWaitOver(entry, Date.now())) {
+			await endWaitingForMachine(context, machineDidntStart(), value => value.id === entry.id);
+			continue;
+		}
 		if (writes === undefined || signedIn === undefined || signedIn === "pending") {
 			// Who may edit, or whether GitHub refused them, could not be read yet: this sender's
 			// messages wait, and the others go on.

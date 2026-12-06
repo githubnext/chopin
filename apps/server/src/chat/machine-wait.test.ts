@@ -241,19 +241,116 @@ test("an end that can't be saved leaves the message waiting with its row, so the
 });
 
 test("Chat says why a message that waited for its machine wasn't answered, in the start's own words", () => {
-	let at = new Date(0).toISOString();
-	let said = (failure?: Parameters<typeof Chat.machineDidntStart>[0]) =>
-		String(Chat.machineDidntStart(failure)("ana"));
+	let said = (refused?: Parameters<typeof Chat.machineDidntStart>[0]) =>
+		String(Chat.machineDidntStart(refused)("ana"));
 	expect(said()).toBe(
 		"This session's machine didn't start within an hour, so @ana's message wasn't answered.",
 	);
-	expect(said({ attempts: 2, reason: "Its machine's sandbox couldn't start it", at })).toBe(
+	expect(said(refusal("cant-start", "Its machine's sandbox couldn't start it"))).toBe(
 		"This session can't start: its machine's sandbox couldn't start it, so @ana's message wasn't answered.",
 	);
-	expect(said({ attempts: 2, reason: "", at, code: "start-stalled" })).toBe(
+	expect(said(refusal("start-stalled"))).toBe(
 		"This session didn't start on 2 machines in a row, so @ana's message wasn't answered.",
 	);
-	expect(said({ attempts: 3, reason: "", at, code: "pool-start-paused" })).toBe(
+	expect(said(refusal("pool-start-paused"))).toBe(
 		"Chopin paused new sessions after several in a row failed to start, so @ana's message wasn't answered.",
 	);
+	expect(said(refusal("no-machine"))).toBe(
+		"No machine for this session yet, so @ana's message wasn't answered.",
+	);
+});
+
+test("the line ends what waits for its machine only as the start stands when it reads it: still starting, it waits; failed, it ends", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	// A failure seen earlier, read again once a new start is under way, ends nothing.
+	Chat.resume(h.context);
+	await Bun.sleep(10);
+	expect(h.chat.queue.map(item => item.entry)).toEqual([ask.requestId]);
+	h.context.plannerNotAttached = async () =>
+		refusal("cant-start", "Its machine's sandbox couldn't start it");
+	Chat.resume(h.context);
+	await until(() => h.chat.queue.length === 0);
+	expect(h.chat.entries.at(-1)).toMatchObject({
+		text:
+			"This session can't start: its machine's sandbox couldn't start it, so @ana's message wasn't answered.",
+		turnFailure: { code: "machine-didnt-start", request: ask.requestId },
+	});
+});
+
+test("a start that fails while the message is still being kept ends it once it is in line, not later", async () => {
+	let h = harness();
+	starting(h);
+	let checking = Promise.withResolvers<void>();
+	let checked = Promise.withResolvers<undefined>();
+	h.context.aiAccount = async () => {
+		checking.resolve();
+		return await checked.promise;
+	};
+	let frames: Frame[] = [];
+	let ask = member("@chopin draft it");
+	let sending = Chat.send(h.context, speaking("ana", frames), ask);
+	await checking.promise;
+	// The start fails while the sender's AI account is read.
+	h.context.plannerNotAttached = async () => refusal("start-stalled");
+	checked.resolve(undefined);
+	await sending;
+	expect(frames).toEqual([expect.objectContaining({ kind: "chat:send", id: ask.requestId })]);
+	await until(() => h.chat.queue.length === 0);
+	expect(h.chat.entries.at(-1)?.turnFailure).toMatchObject({
+		code: "machine-didnt-start",
+		request: ask.requestId,
+	});
+	expect([...h.line.rows.values()]).toEqual([]);
+});
+
+test("a message past its hour never starts, though the Planner attaches before anything looks at it", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	// Restored an hour on, as after a restart: nothing has ended it yet.
+	entryOf(h, ask.requestId).ts -= Chat.MACHINE_WAIT_MS / 1000;
+	let next = await reopened(h);
+	attach(next);
+	await until(() => next.chat.queue.length === 0);
+	await Bun.sleep(10);
+	expect(next.prompts).toEqual([]);
+	expect(next.chat.entries.at(-1)).toMatchObject({
+		text: "This session's machine didn't start within an hour, so @ana's message wasn't answered.",
+		turnFailure: { code: "machine-didnt-start", request: ask.requestId },
+	});
+});
+
+test("a Retry sent while its message's end is still being saved waits for it, and keeps its own running row", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	let saving = Promise.withResolvers<void>();
+	let saved = Promise.withResolvers<void>();
+	let persist = h.context.persist;
+	h.context.persist = async (...args) => {
+		saving.resolve();
+		await saved.promise;
+		h.context.persist = persist;
+		await persist(...args);
+	};
+	let ending = Chat.endWaitingForMachine(h.context, DIDNT_START);
+	await saving.promise;
+	// The machine is back, and its sender asks again before the end is saved.
+	h.context.plannerNotAttached = undefined;
+	let frames: Frame[] = [];
+	let retried = Chat.retry(h.context, speaking("ana", frames), retrying(ask.requestId));
+	await Bun.sleep(10);
+	expect(frames).toEqual([]);
+	saved.resolve();
+	await ending;
+	await retried;
+	await until(() => h.prompts.length === 1);
+	expect(frames).toEqual([expect.objectContaining({ kind: "chat:retry", message: ask.requestId })]);
+	// Its turn runs with its own row kept, for a process that stops under it to send it back.
+	expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([ask.requestId]);
 });
