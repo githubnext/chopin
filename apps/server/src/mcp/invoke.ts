@@ -103,6 +103,16 @@ export function mayInvokeSystem(
 	return requester === creator || requester === holder;
 }
 
+/**
+ * What a caller is told for `Chat.invoke`'s refusal: a stopping server's `planner-restarting`, which
+ * nothing kept, is `planner-unavailable`, for the caller to send it again.
+ */
+export function refusalOf(
+	answer: NonNullable<Awaited<ReturnType<typeof Chat.invoke>>>,
+): InvokePlannerError {
+	return answer === "planner-restarting" ? "planner-unavailable" : answer;
+}
+
 export async function invokeRouted(
 	route: InvocationRoute,
 	input: PlannerInvocation,
@@ -167,7 +177,7 @@ export async function invokeRouted(
 				}
 			}
 			// Released once the invoked turn itself ends, even when it waits behind others.
-			code ??= await Chat.invoke(
+			let answer = code ? undefined : await Chat.invoke(
 				context,
 				input.user,
 				input.instruction,
@@ -177,11 +187,12 @@ export async function invokeRouted(
 				input.system ? `Automatic follow-up requested by @${input.user.login}.` : undefined,
 				input.orchestrated ? { ...delivery, orchestrated: input.orchestrated } : delivery,
 			);
-			// A server on its way out starts no turn. An automatic follow-up it would have started now, for
-			// a remote Planner, is kept let through, so the server that takes over delivers it as soon as
-			// that Planner can take it: an MCP caller does not ask again.
-			let handedOver = code === "planner-unavailable" && Chat.startsAreHeld()
-				&& !!context.plannerNotAttached;
+			// A server on its way out starts no turn. An automatic follow-up that any other server would
+			// have started now, for a remote Planner, is kept let through, so the server that takes over
+			// delivers it as soon as that Planner can take it: an MCP caller does not ask again. Without
+			// a remote Planner nothing could deliver it later, so it is refused as before.
+			let handedOver = answer === "planner-restarting" && !!context.plannerNotAttached;
+			if (answer && !handedOver) code = refusalOf(answer);
 			if (
 				(code === "planner-not-attached" || handedOver) && input.system && route.systemInstructions
 			) {

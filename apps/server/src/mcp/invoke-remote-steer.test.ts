@@ -11,7 +11,7 @@ import { harness, installJobCleanup, member, socket, until } from "../chat/job.t
 import { createRemoteAdapter } from "../harness/remote/adapter";
 import { MemoryMcpInvocationStore } from "../storage/memory/mcp-invocations";
 import { attach, finishTurn, linkAuth, linkServer } from "../testing/agent-link";
-import { IdempotentInvocations, invocationFingerprint, UNCONFIRMED } from "./invoke";
+import { IdempotentInvocations, invocationFingerprint, refusalOf, UNCONFIRMED } from "./invoke";
 
 import type { AgentHandlers } from "@chopin/agent-link/client";
 import type { Lease } from "../storage/model";
@@ -96,7 +96,9 @@ async function remote(handlers: AgentHandlers) {
 					undefined,
 					delivery,
 				);
-				return code ? { kind: "refused", code } : { kind: "invoked", document: DOCUMENT };
+				return code
+					? { kind: "refused", code: refusalOf(code) }
+					: { kind: "invoked", document: DOCUMENT };
 			}),
 		/** A new process over the same storage and Chat. */
 		restart: () => {

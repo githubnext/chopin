@@ -476,6 +476,56 @@ test("an automatic follow-up that reaches a server on its way out while a turn r
 	await root.plan.chat.running;
 });
 
+test("an automatic follow-up that reaches a server on its way out with a message waiting in line is refused as busy, as it is anywhere, and nothing is kept", async () => {
+	let kept: string[] = [];
+	let { invoke, root, turns, user } = await routed({
+		systemInstructions: () => ({
+			seen: async () => false,
+			waiting: async () => false,
+			keep: async value => {
+				kept.push(value.instruction.text);
+				return "kept";
+			},
+		}),
+	});
+	await attachRemotePlanner(root.context);
+	expect(await Chat.invoke(root.context, user, "First")).toBeUndefined();
+	await turns.started(1);
+	expect(await invoke(root.channel.id)).toBeUndefined();
+	Chat.holdStarts();
+	cleanups.push(async () => Chat.holdStarts(false));
+	await turns.finish();
+	await root.plan.chat.running;
+	// No turn runs, but a member's message waits in line, which no process starts a follow-up ahead of.
+	expect(root.plan.chat.busy).toBe(false);
+	expect(root.plan.chat.queue.map(item => item.text)).toEqual(["Summarize the open findings."]);
+	expect(await invoke(root.channel.id, undefined, { system: true, instruction: FOLLOW_UP }))
+		.toBe("planner-busy");
+	expect(kept).toEqual([]);
+});
+
+test("an automatic follow-up that reaches a server on its way out whose Chat has closed is refused, and nothing is kept", async () => {
+	let kept: string[] = [];
+	let { invoke, root, turns } = await routed({
+		systemInstructions: () => ({
+			seen: async () => false,
+			waiting: async () => false,
+			keep: async value => {
+				kept.push(value.instruction.text);
+				return "kept";
+			},
+		}),
+	});
+	await attachRemotePlanner(root.context);
+	Chat.holdStarts();
+	cleanups.push(async () => Chat.holdStarts(false));
+	await Chat.close(root.plan.chat);
+	expect(await invoke(root.channel.id, undefined, { system: true, instruction: FOLLOW_UP }))
+		.toBe("planner-unavailable");
+	expect(kept).toEqual([]);
+	expect(turns.prompts).toEqual([]);
+});
+
 test("an automatic follow-up that reaches a server on its way out is kept only when a remote Planner would take it", async () => {
 	let kept: string[] = [];
 	let { invoke, root, turns } = await routed({

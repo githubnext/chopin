@@ -485,7 +485,7 @@ test("an idle Chat starts a turn for the message, as it always did, and nothing 
 	await until(() => !h.chat.busy);
 });
 
-test("an invoke_planner call while the process is stopping and idle waits in line for the next process, and an automatic follow-up is answered planner-unavailable", async () => {
+test("an invoke_planner call while the process is stopping and idle waits in line for the next process, and an automatic follow-up behind it is refused as busy, as on any process", async () => {
 	let h = harness();
 	Chat.holdStarts();
 	try {
@@ -502,11 +502,34 @@ test("an invoke_planner call while the process is stopping and idle waits in lin
 				undefined,
 				"Automatic follow-up requested by @ana.",
 			),
-		).toBe("planner-unavailable");
+		).toBe("planner-busy");
 	} finally {
 		Chat.holdStarts(false);
 	}
 	expect(h.chat.entries.map(entry => entry.text)).toEqual(["Review the plan"]);
 	expect(h.chat.queue.map(item => item.text)).toEqual(["Review the plan"]);
 	expect(h.prompts).toEqual([]);
+});
+
+test("an automatic follow-up that any process would start now is answered planner-restarting by a stopping one, which starts and posts nothing", async () => {
+	let h = harness();
+	Chat.holdStarts();
+	try {
+		expect(
+			await Chat.invoke(
+				h.context,
+				{ id: "U_ana", login: "ana" },
+				"follow up",
+				undefined,
+				undefined,
+				undefined,
+				"Automatic follow-up requested by @ana.",
+			),
+		).toBe("planner-restarting");
+	} finally {
+		Chat.holdStarts(false);
+	}
+	expect(h.chat.entries).toEqual([]);
+	expect(h.prompts).toEqual([]);
+	expect(h.chat.busy).toBe(false);
 });
