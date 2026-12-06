@@ -383,6 +383,12 @@ async function dispatchServer(
 					params: { name: "disconnect_workspace", arguments: {} },
 				},
 			});
+		/** Its VM is lost: its connection ends without its connector's goodbye, as one that expires. */
+		let lose = async () => {
+			for (let value of runtime.connections.machine(machine.id)) {
+				await runtime.connections.revoke(value.id);
+			}
+		};
 		let connectionId = runtime.connections.lookup(connection).connection.id;
 		let reconnect = async () => {
 			connection = await connect();
@@ -398,6 +404,7 @@ async function dispatchServer(
 			backend,
 			report,
 			disconnect,
+			lose,
 			reconnect,
 		};
 	}
@@ -1291,7 +1298,7 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		expect(issue).toHaveBeenCalledTimes(2);
 	});
 
-	it("stops the Planner when its machine disconnects or an operator revokes it", async () => {
+	it("stops the Planner when its machine is lost or an operator revokes it", async () => {
 		let { machine, visit, channel, server, send, runtime } = await dispatchServer({
 			operators: ["member"],
 		});
@@ -1300,7 +1307,7 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		expect((await laptop.poll([])).planners).toHaveLength(1);
 		let link = await laptop.backend();
 		await link.next("attached");
-		expect((await laptop.disconnect()).status).toBe(200);
+		await laptop.lose();
 		expect(await link.next("refused")).toMatchObject({ code: "access-revoked" });
 		expect(server.attachments.attached(channel.id)).toBe(false);
 
@@ -1416,7 +1423,7 @@ describe("a document's Planner, placed by the line", () => {
 		expect(await laptop.poll([channel.id])).toEqual({ waiting: true });
 		expect(server.attachments.holding(channel.id)?.machineId).toBe(laptop.id);
 
-		expect((await laptop.disconnect()).status).toBe(200);
+		await laptop.lose();
 		expect(await first.next("refused")).toMatchObject({ code: "access-revoked" });
 		await runtime.plannerSeen(channel.id);
 		expect(await desk.poll([])).toEqual({ waiting: true });
@@ -2567,7 +2574,7 @@ describe("the pool", () => {
 		await first.reconnect();
 		expect(await first.poll([channel.id], 300)).toEqual({ waiting: true });
 		// Once that runner is lost, its copy there ends, and only then may another machine start it.
-		await first.disconnect();
+		await first.lose();
 		let copies = () =>
 			storage.plannerCredentials.forDocument(first.id, channel.id, new Date(Date.now() + skew.ms));
 		for (let tries = 0; tries < 50 && (await copies()).length; tries++) await Bun.sleep(10);
@@ -2719,7 +2726,7 @@ describe("the pool", () => {
 		skew.ms += POOL_PLANNER_YIELD_MS + 1_000;
 		await first.poll([channel.id], 50);
 		reachable = true;
-		await first.disconnect();
+		await first.lose();
 		let second = await machine("pool-2", sized);
 		expect(await second.poll([])).toMatchObject({ planners: [{ id: notes.id }] });
 		expect(await runtime.plannerStarting(channel.id)).toBeUndefined();
@@ -3251,7 +3258,7 @@ describe("the pool", () => {
 			// The machine stops abruptly: its backend's link drops, then its connection.
 			link.socket.close();
 			await link.closed;
-			await first.disconnect();
+			await first.lose();
 			await second.poll([], 300);
 			let told: Array<[string, string]> = saved
 				? []
@@ -3261,7 +3268,7 @@ describe("the pool", () => {
 				]];
 			expect(notices, String(saved)).toEqual(told);
 			// The machine it then went to stops too before it attached: that is told once already.
-			await second.disconnect();
+			await second.lose();
 			await visit();
 			await first.reconnect();
 			await first.poll([], 300);
@@ -3283,7 +3290,7 @@ describe("the pool", () => {
 			// The machine stops abruptly: its backend's link drops, then its connection.
 			link.socket.close();
 			await link.closed;
-			await laptop.disconnect();
+			await laptop.lose();
 			expect(await desk.poll([], 300), String(saved)).toEqual({ waiting: true });
 			expect(notices, String(saved)).toEqual(
 				saved
