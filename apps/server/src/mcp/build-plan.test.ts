@@ -243,7 +243,7 @@ async function setupBuildFixture(options: {
 			attached: async () => sleeping.attached(),
 			ask: async () => {},
 			writes: async () => true,
-			signedIn: async () => true,
+			signIn: async () => ({ live: true }),
 			channel: id => storage.channels.get(id),
 			start: input => starter.startPlanBuild(input),
 			built: async hold => builtAfter(opened.plan.builds, hold.afterBuild),
