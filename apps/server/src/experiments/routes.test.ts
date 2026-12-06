@@ -5703,7 +5703,7 @@ async function bobsRetriedRunOnPool(
 	expect(text(await tool(connection.token, "wait_for_experiment", {}))).toEqual({ id });
 	let second = text(await tool(connection.token, "claim_experiment", { id }));
 	expect(second.generation).toBe(first.generation + 1);
-	return { id, first, second, early, machine };
+	return { id, first, second, early, machine, machineId: connection.machine };
 }
 
 test("a retried investigation's earlier attempt's run credential gets no MCP token, and the next attempt's does", async () => {
@@ -5767,14 +5767,53 @@ test("a retried investigation's earlier attempt gets no AI launch, and the launc
 	expect(await runtime.ownerRunLive(`run:${id}#0`, documentId)).toBe(false);
 });
 
-test("a run's database login of an earlier attempt, or of one before attempts were named, is no live run's to the sweep once the run is retried", async () => {
-	let world = await setup(undefined, { app: fakeApp(new Set(["bob"])).app });
-	let { id, first, second } = await bobsRetriedRunOnPool(world);
-	let { documentId, runtime } = world;
-	// What the sweep asks of each login it keeps: its slot, with the attempt it was asked for in.
-	expect(await runtime.runLive(id, documentId, { attempt: second.generation })).toBe(true);
-	expect(await runtime.runLive(id, documentId, { attempt: first.generation })).toBe(false);
-	expect(await runtime.runLive(id, documentId, {})).toBe(false);
+test("the logins' sweep ends a retried run's database login of an earlier attempt, or of one from before attempts were named, and keeps the next attempt's", async () => {
+	let storage = new MemoryStorage();
+	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+	let server = new FakeMachineStoreServer();
+	let runtime: Awaited<ReturnType<typeof setup>>["runtime"] | undefined;
+	// Whether a login is still its run's, asked of the server as `main.ts` asks it.
+	let repositoryStores = new RepositoryStores({
+		storage,
+		lease: () => lease,
+		machineMay: storedMachineMay(storage.machines),
+		server,
+		key: new Uint8Array(32).fill(6),
+		clock: () => new Date(),
+		live: async record =>
+			record.slot.kind === "run" ? await runtime?.runLoginLive(record.slot) : undefined,
+	});
+	let world = await setup({ storage, lease }, {
+		repositoryStores,
+		app: fakeApp(new Set(["bob"])).app,
+	});
+	runtime = world.runtime;
+	let { id, first, second, machineId } = await bobsRetriedRunOnPool(world);
+	let { documentId } = world;
+	let { repositoryId } = (await storage.channels.get(documentId))!;
+	let database = repositoryStoreName(repositoryId);
+	/** A login of the run on its machine, kept for `attempt`, or for none as one made before. */
+	let kept = (attempt?: number) =>
+		repositoryStores.open({
+			machineId,
+			repositoryId,
+			slot: {
+				kind: "run",
+				documentId,
+				runId: id,
+				...(attempt === undefined ? {} : { attempt }),
+			},
+			current: async () => true,
+		});
+	for (let attempt of [undefined, first.generation]) {
+		let login = await kept(attempt);
+		await repositoryStores.sweep();
+		expect(server.admits(login.login, login.password, database, new Date())).toBe(false);
+		expect(await storage.repositoryLogins.bySlot(`run:${id}`)).toBeUndefined();
+	}
+	let next = await kept(second.generation);
+	await repositoryStores.sweep();
+	expect(server.admits(next.login, next.password, database, new Date())).toBe(true);
 });
 
 test("a run named with its attempt, as a token now names it, is no run to a lookup that reads the whole name, as a server from before does", async () => {
