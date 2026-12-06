@@ -5,8 +5,9 @@ import { WriterLease } from "./writer-lease";
 import type { Lease } from "./model";
 import type { LeaseStore } from "./port";
 
-function lease(): Lease {
-	return { name: "chopin:writer", owner: "writer", fencing: 1, expiresAt: new Date() };
+/** A lease as the database gives it: its expiry by the database's clock, a minute from now. */
+function lease(expiresAt = new Date(Date.now() + 60_000)): Lease {
+	return { name: "chopin:writer", owner: "writer", fencing: 1, expiresAt };
 }
 
 function leases(renew: LeaseStore["renew"]): LeaseStore {
@@ -64,6 +65,35 @@ describe("WriterLease", () => {
 		} finally {
 			setSystemTime();
 		}
+	});
+
+	it("ends its hold at the expiry the database gave, though the monotonic clock says there's time left, as after a suspend", async () => {
+		let writer = new WriterLease(
+			leases(async () => undefined),
+			{ ttlMs: 60_000, renewMs: 60_000, safetyMs: 5_000, retryMs: 60_000 },
+			() => {},
+		);
+		writer.hold(lease(new Date(Date.now() + 60_000)));
+		expect(writer.holds()).toBe(true);
+		// The process's machine was suspended for two minutes: the wall clock moved on, the monotonic didn't.
+		setSystemTime(new Date(Date.now() + 120_000));
+		try {
+			expect(writer.holds()).toBe(false);
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	it("ends its hold the safety margin before the database's expiry, by the wall clock", () => {
+		let writer = new WriterLease(
+			leases(async () => undefined),
+			{ ttlMs: 60_000, renewMs: 60_000, safetyMs: 5_000, retryMs: 60_000 },
+			() => {},
+		);
+		writer.hold(lease(new Date(Date.now() + 4_000)));
+		expect(writer.holds()).toBe(false);
+		writer.hold(lease(new Date(Date.now() + 6_000)));
+		expect(writer.holds()).toBe(true);
 	});
 
 	it("does not arm a new safety deadline when a renewal succeeds after stopping", async () => {
