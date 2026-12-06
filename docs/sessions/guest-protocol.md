@@ -85,24 +85,28 @@ The launcher refuses a request with a malformed field with `bad-request`. A line
 
 The host sends the following requests:
 
-| `op`       | Fields                                                                                            | Reply                                                                                                                                                      | Refused with                    |
-| ---------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| `hello`    | `version`: `1`                                                                                    | `version`, `boot` (the guest's boot ID, which a reboot changes and a restored checkpoint keeps), and `reseeds` (`true` when the `vmgenid` driver is bound) | `version`                       |
-| `start`    | `launch`, `argv`, `env`, `cwd`                                                                    | `launch`: the launch's state                                                                                                                               | `spawn-failed`, `ended`         |
-| `attach`   | `launch`, `from` (the next byte offset of each stream, for example `{"stdout": 69, "stderr": 0}`) | `launch`: the launch's state; then events                                                                                                                  | `unknown-launch`, `bad-request` |
-| `signal`   | `launch`, `signal`: `SIGTERM`, `SIGKILL`, `SIGINT`, or `SIGHUP`                                   | `{}`                                                                                                                                                       | `unknown-launch`                |
-| `put`      | `launch`, `name`, `data` (base64)                                                                 | `{}`                                                                                                                                                       | `ended`, `not-tmpfs`, `failed`  |
-| `forget`   | `launch`                                                                                          | `{}`                                                                                                                                                       | `running`                       |
-| `list`     | none                                                                                              | `launches`: every launch's state                                                                                                                           | none                            |
-| `identity` | `chain`, `hostname`                                                                               | `changed`: whether the guest got a new identity                                                                                                            | `bad-request`, `failed`         |
+| `op`          | Fields                                                                                            | Reply                                                                                                                                                      | Refused with                          |
+| ------------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| `hello`       | `version`: `1`                                                                                    | `version`, `boot` (the guest's boot ID, which a reboot changes and a restored checkpoint keeps), and `reseeds` (`true` when the `vmgenid` driver is bound) | `version`                             |
+| `start`       | `launch`, `argv`, `env`, `cwd`, and optionally `stdin`: `pipe` or `ignore` (the default)          | `launch`: the launch's state                                                                                                                               | `spawn-failed`, `ended`               |
+| `attach`      | `launch`, `from` (the next byte offset of each stream, for example `{"stdout": 69, "stderr": 0}`) | `launch`: the launch's state; then events                                                                                                                  | `unknown-launch`, `bad-request`       |
+| `signal`      | `launch`, `signal`: `SIGTERM`, `SIGKILL`, `SIGINT`, or `SIGHUP`                                   | `{}`                                                                                                                                                       | `unknown-launch`                      |
+| `put`         | `launch`, `name`, `data` (base64)                                                                 | `{}`                                                                                                                                                       | `ended`, `not-tmpfs`, `failed`        |
+| `input`       | `launch`, `offset`, `data` (base64, at most 64 KiB)                                               | `input`: `{"written", "closed"}`                                                                                                                           | `no-input`, `ended`, `unknown-launch` |
+| `close-input` | `launch`, `at`                                                                                    | `input`: `{"written", "closed"}`                                                                                                                           | `no-input`, `unknown-launch`          |
+| `forget`      | `launch`                                                                                          | `{}`                                                                                                                                                       | `running`                             |
+| `list`        | none                                                                                              | `launches`: every launch's state                                                                                                                           | none                                  |
+| `identity`    | `chain`, `hostname`                                                                               | `changed`: whether the guest got a new identity                                                                                                            | `bad-request`, `failed`               |
 
-A launch's state is `{"launch", "pid", "ended", "written"}`: `ended` is `null` while it runs and `{"code", "signal"}` after it ends, and `written` holds the number of bytes each stream has written so far.
+A launch's state is `{"launch", "pid", "ended", "written", "input"}`: `ended` is `null` while it runs and `{"code", "signal"}` after it ends, and `written` holds the number of bytes each stream has written so far. `input` is `null` for a launch started without stdin, and otherwise `{"written", "closed"}`: how many bytes of its stdin the launcher wrote to the process, and whether it closed the stdin.
 
 The launcher handles requests as follows:
 
-- **`start`** runs `argv` as root in its own process group, with exactly `env`, in `cwd`, with stdin closed. A launch ID that the launcher already holds answers that launch instead of starting another process, so a host can retry a start after its connection dropped.
+- **`start`** runs `argv` as root in its own process group, with exactly `env`, in `cwd`, with a stdin the host writes through `input` when `stdin` is `pipe`, and none otherwise. A launch ID that the launcher already holds answers that launch instead of starting another process, so a host can retry a start after its connection dropped.
 - **`attach`** answers, then sends the launch's output from `from` on, then its end. Attaching again on the same connection replaces the earlier offsets; `GuestLauncher` hands output to the new handlers from that attach's answer on.
 - **`signal`** sends the signal to the launch's whole process group. A launch that has ended is left as it is.
+- **`input`** writes `data` to the launch's stdin at byte `offset`. The launcher writes each offset once: bytes it already wrote are skipped, and nothing is written past a gap, so a host that lost its connection sends again from `input.written` in the launch's state. It answers once the process's pipe took the bytes. It refuses a launch without stdin, or whose stdin is closed, with `no-input`, and an ended launch with `ended`.
+- **`close-input`** closes the launch's stdin only when exactly `at` bytes of it are written, so no byte the host sent goes missing; otherwise it changes nothing, and a second `close-input` answers the same state. Both answer `input`.
 - **`put`** writes the file `/run/chopin/launches/LAUNCH/NAME`, where `LAUNCH` is the launch ID and `NAME` is the file name. See [Credentials](#credentials).
 - **`forget`** drops an ended launch with its output and its credential folder, each file overwritten with zeros first. The host signals a running launch first.
 - **`identity`** makes the guest the machine of `chain`. See [Guest identity](#guest-identity).
@@ -146,13 +150,13 @@ Processes that already ran in a restored guest keep the old values they read bef
 
 The following limits bound what each side holds:
 
-| Limit                                | Value                                                           | Where                                                                |
-| ------------------------------------ | --------------------------------------------------------------- | -------------------------------------------------------------------- |
-| Longest line either side reads       | 1 MiB (`MAX_LINE`); 64 KiB from the guest agent                 | A longer line ends the connection with a `protocol` error            |
-| Output per `output` event            | 64 KiB (`MAX_CHUNK`)                                            | Launcher                                                             |
-| Output the launcher keeps per stream | 256 KiB (`TAIL_BYTES`)                                          | Launcher; older bytes are reported with `skipped`                    |
-| Credential file                      | 64 KiB (`MAX_FILE`)                                             | Launcher                                                             |
-| Request deadline                     | 10 seconds by default (`REQUEST_MS`); 60 seconds for `identity` | Host; a request past its deadline ends the connection with `timeout` |
+| Limit                                | Value                                                                       | Where                                                                |
+| ------------------------------------ | --------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Longest line either side reads       | 1 MiB (`MAX_LINE`); 64 KiB from the guest agent                             | A longer line ends the connection with a `protocol` error            |
+| Output per `output` event            | 64 KiB (`MAX_CHUNK`)                                                        | Launcher                                                             |
+| Output the launcher keeps per stream | 256 KiB (`TAIL_BYTES`)                                                      | Launcher; older bytes are reported with `skipped`                    |
+| Credential file                      | 64 KiB (`MAX_FILE`)                                                         | Launcher                                                             |
+| Request deadline                     | 10 seconds by default (`REQUEST_MS`); 60 seconds for `identity` and `input` | Host; a request past its deadline ends the connection with `timeout` |
 
 The host doesn't buffer a launch's output: it hands each event's bytes to the handlers as they arrive.
 
@@ -173,10 +177,11 @@ The host's calls reject with a `GuestChannelError` whose `code` is one of the fo
 
 The protocol lives in the following files:
 
-| File                                          | Responsibility                                                                          |
-| --------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `apps/connector/src/guest-protocol.ts`        | Messages, limits, and the checks both sides run on every line                           |
-| `apps/connector/src/guest-launcher.ts`        | The launcher that runs inside the guest                                                 |
-| `apps/connector/src/guest-channel.ts`         | The host's side: `openVsock`, `GuestLauncher`, and `GuestAgent`                         |
-| `apps/connector/guest/linux/prepare-guest.sh` | The guest image setup                                                                   |
-| `apps/connector/src/guest-launcher.test.ts`   | Tests of both sides; run them with `bun test apps/connector/src/guest-launcher.test.ts` |
+| File                                          | Responsibility                                                                                                     |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `apps/connector/src/guest-protocol.ts`        | Messages, limits, and the checks both sides run on every line                                                      |
+| `apps/connector/src/guest-launcher.ts`        | The launcher that runs inside the guest                                                                            |
+| `apps/connector/src/guest-channel.ts`         | The host's side: `openVsock`, `GuestLauncher`, and `GuestAgent`                                                    |
+| `apps/connector/guest/linux/prepare-guest.sh` | The guest image setup                                                                                              |
+| `apps/connector/src/vm-launch.ts`             | `spawnInGuest`: a process in a guest as a sandbox launch, attached again from its offsets when a connection breaks |
+| `apps/connector/src/guest-launcher.test.ts`   | Tests of both sides; run them with `bun test apps/connector/src/guest-launcher.test.ts`                            |

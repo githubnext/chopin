@@ -6,6 +6,7 @@ import {
 	GUEST_PROTOCOL_VERSION,
 	type GuestEvent,
 	GuestProtocolError,
+	type InputState,
 	type LaunchState,
 	LineSplitter,
 	type Offsets,
@@ -41,6 +42,9 @@ export class GuestChannelError extends Error {
 
 /** How long a request to a guest may take before its channel gives up on it. */
 export const REQUEST_MS = 10_000;
+
+/** How long a launch's process may leave a write to its stdin unread. */
+const INPUT_MS = 60_000;
 
 /** How long setting a guest's identity may take: it makes new SSH host keys. */
 const IDENTITY_MS = 60_000;
@@ -172,6 +176,9 @@ function fits(request: Pending["request"], reply: Reply) {
 			return "launches" in reply;
 		case "identity":
 			return "changed" in reply;
+		case "input":
+		case "close-input":
+			return "input" in reply;
 		default:
 			return !("version" in reply || "launch" in reply || "launches" in reply
 				|| "changed" in reply);
@@ -352,10 +359,39 @@ export class GuestLauncher {
 	 */
 	async start(
 		launch: string,
-		process: { argv: string[]; env: Record<string, string>; cwd: string },
+		process: {
+			argv: string[];
+			env: Record<string, string>;
+			cwd: string;
+			stdin?: "pipe" | "ignore";
+		},
 	) {
-		let reply = await this.#ask({ op: "start", launch, ...process });
+		let reply = await this.#ask({ op: "start", launch, stdin: "ignore", ...process });
 		return (reply as { launch: LaunchState }).launch;
+	}
+
+	/**
+	 * Writes `data` to `launch`'s stdin at byte `offset`, at most `MAX_CHUNK` bytes. The launcher
+	 * writes each offset once: bytes it already wrote are skipped, and bytes past what it wrote wait
+	 * for the host to send what comes first. Answers how many bytes of the stdin are written now; it
+	 * answers once the process's pipe took them, so a process that doesn't read its stdin holds the
+	 * request back until `INPUT_MS`.
+	 */
+	async input(launch: string, offset: number, data: Uint8Array) {
+		let reply = await this.#ask(
+			{ op: "input", launch, offset, data: Buffer.from(data).toString("base64") },
+			{ timeoutMs: INPUT_MS },
+		);
+		return (reply as { input: InputState }).input;
+	}
+
+	/**
+	 * Closes `launch`'s stdin once exactly `at` bytes of it are written; otherwise leaves it open.
+	 * Answers what the launcher holds: whether it closed, and how much was written.
+	 */
+	async closeInput(launch: string, at: number) {
+		let reply = await this.#ask({ op: "close-input", launch, at });
+		return (reply as { input: InputState }).input;
 	}
 
 	/**
