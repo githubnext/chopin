@@ -106,7 +106,7 @@ The launcher handles requests as follows:
 - **`attach`** answers, then sends the launch's output from `from` on, then its end. Attaching again on the same connection replaces the earlier offsets; `GuestLauncher` hands output to the new handlers from that attach's answer on.
 - **`signal`** sends the signal to the launch's whole process group. A launch that has ended is left as it is.
 - **`input`** writes `data` to the launch's stdin at byte `offset`. The launcher writes each offset once: bytes it already wrote are skipped, and nothing is written past a gap, so a host that lost its connection sends again from `input.written` in the launch's state. It answers once the process's pipe took the bytes. It refuses a launch without stdin, or whose stdin is closed, with `no-input`, and an ended launch with `ended`.
-- **`close-input`** closes the launch's stdin only when exactly `at` bytes of it are written, so no byte the host sent goes missing; otherwise it leaves the stdin open. Both answer `input`.
+- **`close-input`** closes the launch's stdin only when exactly `at` bytes of it are written, so no byte the host sent goes missing; otherwise it changes nothing, and a second `close-input` answers the same state. Both answer `input`.
 - **`put`** writes the file `/run/chopin/launches/LAUNCH/NAME`, where `LAUNCH` is the launch ID and `NAME` is the file name. See [Credentials](#credentials).
 - **`forget`** drops an ended launch with its output and its credential folder, each file overwritten with zeros first. The host signals a running launch first.
 - **`identity`** makes the guest the machine of `chain`. See [Guest identity](#guest-identity).
