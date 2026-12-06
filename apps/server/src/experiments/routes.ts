@@ -6645,11 +6645,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	function fulfilWanted(key: BaseKey, wanted: number) {
 		void (async () => {
+			let told = false;
 			try {
 				await auth.storage.machines.fulfilBase(options.lease(), key, wanted);
+				told = true;
 			} finally {
-				// Told or not: a row left wanted is asked for again, at least once.
-				baseBuilds?.fulfilled(key, wanted);
+				// Told, a read from before isn't asked for again; not told, a row left wanted is, at least once.
+				baseBuilds?.fulfilled(key, wanted, told);
 			}
 		})().catch(error => console.error("chopin: could not record a wanted base as built -", error));
 	}

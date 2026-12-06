@@ -408,6 +408,30 @@ describe("the base builds Chopin wants", () => {
 		expect(wanted.waiting().map(value => value.wanted)).toEqual([9]);
 	});
 
+	test("reads the current base again when a build of it ends during the read, so a Planner's ask doesn't build it twice", async () => {
+		let bases: SnapshotBase[] = [];
+		let late: PromiseWithResolvers<void> | undefined;
+		let wanted = new BaseBuilds(async () => {
+			// What storage held when the read began.
+			let found = bases.at(-1);
+			await late?.promise;
+			return found;
+		}, () => NOW);
+		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ building: true });
+		wanted.take(wanted.waiting()[0]!, "lease-1");
+		late = Promise.withResolvers<void>();
+		let asked = wanted.request(KEY, REPOSITORY, "doc-2");
+		// The build records its base and ends while that read is under way.
+		let base = recorded(NOW);
+		bases.push(base);
+		wanted.ended("lease-1", "recorded");
+		let read = late;
+		late = undefined;
+		read.resolve();
+		expect(await asked).toEqual({ base, building: false });
+		expect(wanted.waiting()).toEqual([]);
+	});
+
 	test("waits again with no revision when the machine of a Planner's build is lost after a build here ended at the latest", async () => {
 		let { wanted } = builds();
 		wanted.rebuild(KEY, REPOSITORY, undefined, 6);
@@ -441,13 +465,24 @@ describe("the base builds Chopin wants", () => {
 		expect(wanted.carries(KEY, 4)).toBe(true);
 	});
 
-	test("keeps an ended build's revision until storage stops wanting it, so it isn't asked for again meanwhile", async () => {
+	test("keeps an ended build's revision until storage stops wanting it, and after, so a read from before isn't asked for again", async () => {
 		let { wanted } = builds();
 		wanted.rebuild(KEY, REPOSITORY, undefined, 7);
 		wanted.take(wanted.waiting()[0]!, "lease-1");
 		wanted.ended("lease-1", "recorded");
 		expect(wanted.carries(KEY, 7)).toBe(true);
-		wanted.fulfilled(KEY, 7);
+		wanted.fulfilled(KEY, 7, true);
+		expect(wanted.carries(KEY, 7)).toBe(true);
+		// A later revision is asked for.
+		expect(wanted.carries(KEY, 8)).toBe(false);
+	});
+
+	test("asks again for an ended build's revision when storage couldn't be told it is built", async () => {
+		let { wanted } = builds();
+		wanted.rebuild(KEY, REPOSITORY, undefined, 7);
+		wanted.take(wanted.waiting()[0]!, "lease-1");
+		wanted.ended("lease-1", "recorded");
+		wanted.fulfilled(KEY, 7, false);
 		expect(wanted.carries(KEY, 7)).toBe(false);
 	});
 
