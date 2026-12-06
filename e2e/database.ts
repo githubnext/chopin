@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { SQL } from "bun";
 import { e2ePort } from "./ports";
 import { ulid, withDocumentTitle } from "../packages/dialect/src/index";
+import { restoreProjected } from "../apps/server/src/plan/room";
 import { storedDocument, storedLegacyCallout } from "../apps/server/src/testing/plan";
 
 import type { SeedState } from "../apps/server/src/testing/plan";
@@ -330,13 +331,44 @@ export async function readPlannerOwner(port: number, id: string): Promise<string
 	});
 }
 
+/**
+ * The document as storage holds it: its checkpoint and every update after it, as an opening
+ * restores it. A document being edited is checkpointed only once edits pause, so the checkpoint
+ * alone can be behind what was acknowledged.
+ */
 export async function readSource(port: number, id: string): Promise<string> {
-	return sql(port, async database => {
-		let [row] = await database<{ source: string }[]>`
-			SELECT source FROM channel_snapshots WHERE channel_id = ${id}
+	// One statement, so a checkpoint written meanwhile can't take updates out from under it.
+	let row = await sql(port, async database => {
+		let [row] = await database<
+			{ epoch: string; source: string; document: Uint8Array; updates: string }[]
+		>`
+			SELECT s.epoch, s.source, s.document, (
+				SELECT coalesce(
+					json_agg(json_build_object('epoch', u.epoch, 'update', encode(u.update, 'base64'))
+						ORDER BY u.sequence),
+					'[]'
+				)::text
+				FROM channel_updates u
+				WHERE u.channel_id = s.channel_id AND u.sequence > s.through_sequence
+			) AS updates
+			FROM channel_snapshots s WHERE s.channel_id = ${id}
 		`;
-		return row?.source ?? "";
+		return row;
 	});
+	if (!row) return "";
+	let updates = JSON.parse(row.updates) as Array<{ epoch: string; update: string }>;
+	if (updates.length === 0) return row.source;
+	let restored = await restoreProjected(
+		row.epoch,
+		new Uint8Array(row.document),
+		row.source,
+		updates.map(item => ({
+			epoch: item.epoch,
+			update: new Uint8Array(Buffer.from(item.update, "base64")),
+		})),
+	);
+	restored.document.doc.destroy();
+	return restored.source;
 }
 
 function researchAnswerFixture(question: string) {
