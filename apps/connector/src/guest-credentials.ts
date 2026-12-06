@@ -74,37 +74,57 @@ export function readCredentials(folder: string): Map<string, Buffer> {
 		if (!NAME.test(name)) refuse(`${join(folder, name)} isn't named as a credential file is`);
 		if (files.size >= MAX_CREDENTIALS) refuse(`${folder} holds more than ${MAX_CREDENTIALS} files`);
 		let path = join(folder, name);
-		let fd: number;
-		try {
-			fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-		} catch (error) {
-			// Gone since the folder was read: the next copy leaves it out.
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-			return refuse(`${path} isn't a file of its own`);
+		let data: Buffer | undefined;
+		for (let attempt = 0; data === undefined; attempt++) {
+			let fd: number;
+			try {
+				fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+			} catch (error) {
+				// Gone since the folder was read: the next copy leaves it out.
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
+				return refuse(`${path} isn't a file of its own`);
+			}
+			try {
+				let stat = fstatSync(fd);
+				let verdict = credentialFile(stat);
+				if (verdict === "replaced") {
+					if (attempt >= 4) refuse(`${path} kept changing as it was read`);
+					continue;
+				}
+				if (verdict !== "copy") refuse(`${path} ${verdict}`);
+				let read = Buffer.alloc(stat.size);
+				let got = 0;
+				while (got < read.length) {
+					let more = readSync(fd, read, got, read.length - got, got);
+					if (more === 0) break;
+					got += more;
+				}
+				data = read.subarray(0, got);
+			} finally {
+				closeSync(fd);
+			}
 		}
-		try {
-			let stat = fstatSync(fd);
-			if (!stat.isFile()) refuse(`${path} isn't a regular file`);
-			// The connector's own, under this one name only: no file another user made or linked here.
-			if ((process.getuid && stat.uid !== process.getuid()) || stat.nlink !== 1) {
-				refuse(`${path} isn't a file of the connector's own under this name only`);
-			}
-			if (stat.size > MAX_CREDENTIAL_BYTES) {
-				refuse(`${path} is larger than ${MAX_CREDENTIAL_BYTES} bytes`);
-			}
-			let data = Buffer.alloc(stat.size);
-			let read = 0;
-			while (read < data.length) {
-				let got = readSync(fd, data, read, data.length - read, read);
-				if (got === 0) break;
-				read += got;
-			}
-			files.set(name, data.subarray(0, read));
-		} finally {
-			closeSync(fd);
-		}
+		if (data !== undefined) files.set(name, data);
 	}
 	return files;
+}
+
+/**
+ * What to do with a credential file as opened (`stat`): copy it; open its name again, where a renewal
+ * replaced it as it was opened (no name holds it any more); or why it isn't one.
+ */
+export function credentialFile(
+	stat: { isFile(): boolean; uid: number; nlink: number; size: number },
+	uid = process.getuid?.(),
+): "copy" | "replaced" | string {
+	if (!stat.isFile()) return "isn't a regular file";
+	if (uid !== undefined && stat.uid !== uid) {
+		return "isn't a file of the connector's own under this name only";
+	}
+	if (stat.nlink === 0) return "replaced";
+	if (stat.nlink !== 1) return "isn't a file of the connector's own under this name only";
+	if (stat.size > MAX_CREDENTIAL_BYTES) return `is larger than ${MAX_CREDENTIAL_BYTES} bytes`;
+	return "copy";
 }
 
 /** What a mirror asks of the guest's launcher, on one connection, each answered before the next. */
@@ -114,6 +134,9 @@ export type CredentialLauncher = {
 	remove(launch: string, name: string): Promise<boolean>;
 };
 
+/** How many times the first copy is made before a folder that keeps changing refuses the launch. */
+const MAX_START_PASSES = 8;
+
 /** How often the token folder is compared with what the guest has, besides each change it hears of. */
 const MIRROR_EVERY_MS = 5_000;
 
@@ -122,8 +145,8 @@ const MIRROR_EVERY_MS = 5_000;
  * folder `folder`: a file written there (a renewal) is put again, and one removed there (a revoke) is
  * removed there, one request at a time, at each change the folder reports and every few seconds.
  * Changes close together may reach the guest as one: what it copies is the folder as it is then, not
- * each step on the way. The first copy is made, and made again for any change heard meanwhile, before
- * it returns, so the launch starts with its credentials as they are. A copy that fails, or a folder
+ * each step on the way. Before it returns, the first copy is made and the folder read again until
+ * the guest has what it holds, so the launch starts with its credentials as they are. A copy that fails, or a folder
  * that turns into something it can't read, ends the mirror and says so through `failed`, once: the
  * launch must end, as when its credentials lapse.
  */
@@ -143,19 +166,24 @@ export async function mirrorCredentials(options: {
 	let ended = false;
 	let syncing: Promise<void> | undefined;
 	let again = false;
+	/** Makes the guest's credentials the folder's as it is now; whether anything had to change. */
 	let sync = async () => {
+		let changed = false;
 		let now = readCredentials(folder);
 		for (let [name, data] of now) {
 			let digest = createHash("sha256").update(data).digest("hex");
 			if (sent.get(name) === digest) continue;
 			await launcher.put(launch, name, data);
 			sent.set(name, digest);
+			changed = true;
 		}
 		for (let name of sent.keys()) {
 			if (now.has(name)) continue;
 			await launcher.remove(launch, name);
 			sent.delete(name);
+			changed = true;
 		}
+		return changed;
 	};
 	let fail = (error: unknown) => {
 		if (ended) return;
@@ -188,22 +216,22 @@ export async function mirrorCredentials(options: {
 		syncing = current;
 		return current;
 	};
-	// Heard from before the first copy, so a change made while it is under way is copied too.
-	let heard = false;
+	// Watched from before the first copy; what it hears meanwhile, the copy below settles.
 	let first = true;
 	let watcher = (options.watchFolder ?? watchFolder)(folder, () => {
-		if (first) {
-			heard = true;
-			return;
-		}
+		if (first) return;
 		background("copy a launch's renewed credentials to its guest", request());
 	});
-	// The launch starts with what the folder holds then, or doesn't start.
+	// The launch starts with what the folder holds: copied, then read again and compared with what
+	// the guest has, until they agree, whether or not a change made meanwhile was heard yet.
 	try {
-		do {
-			heard = false;
-			await sync();
-		} while (heard);
+		for (let passes = 1; await sync(); passes++) {
+			if (passes >= MAX_START_PASSES) {
+				throw new SandboxRefused(
+					"Not run: its credentials kept changing as they were copied to its guest machine.",
+				);
+			}
+		}
 	} catch (error) {
 		watcher.close();
 		throw error;

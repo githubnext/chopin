@@ -12,7 +12,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeOwn } from "./ai-agent";
-import { MAX_CREDENTIAL_BYTES, mirrorCredentials, readCredentials } from "./guest-credentials";
+import {
+	credentialFile,
+	MAX_CREDENTIAL_BYTES,
+	mirrorCredentials,
+	readCredentials,
+} from "./guest-credentials";
 import { MAX_FILE } from "./guest-protocol";
 import { SandboxRefused } from "./sandbox";
 
@@ -238,7 +243,7 @@ test("a copy that fails, or a token folder that turns into something it can't re
 	}
 });
 
-test("a renewal made while the first copy is under way is copied before the launch starts", async () => {
+test("a renewal made while the first copy is under way is copied before the launch starts, heard of or not", async () => {
 	let { root, folder } = tokenFolder({ planner: "p1" });
 	let began = Promise.withResolvers<void>();
 	let release = Promise.withResolvers<void>();
@@ -271,9 +276,8 @@ test("a renewal made while the first copy is under way is copied before the laun
 			...ears,
 		});
 		await began.promise;
-		// Renewed as github-token writes it, and heard, while the first copy waits.
+		// Renewed as github-token writes it while the first copy waits, and not heard of yet.
 		writeOwn(join(folder, "planner"), "p2");
-		ears.change();
 		release.resolve();
 		let mirror = await starting;
 		expect(guest.get("planner")).toBe("p2");
@@ -284,4 +288,29 @@ test("a renewal made while the first copy is under way is copied before the laun
 		release.resolve();
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+/** A file as fstat says it is, by what a test gives. */
+function file(given: { nlink?: number; uid?: number; size?: number; file?: boolean }) {
+	return {
+		isFile: () => given.file ?? true,
+		uid: given.uid ?? 1000,
+		nlink: given.nlink ?? 1,
+		size: given.size ?? 10,
+	};
+}
+
+test("a file a renewal replaced as it was opened is opened again; one with a second name, or another user's, isn't copied", () => {
+	expect(credentialFile(file({}), 1000)).toBe("copy");
+	expect(credentialFile(file({ nlink: 0 }), 1000)).toBe("replaced");
+	expect(credentialFile(file({ nlink: 2 }), 1000)).toBe(
+		"isn't a file of the connector's own under this name only",
+	);
+	expect(credentialFile(file({ uid: 0 }), 1000)).toBe(
+		"isn't a file of the connector's own under this name only",
+	);
+	expect(credentialFile(file({ file: false }), 1000)).toBe("isn't a regular file");
+	expect(credentialFile(file({ size: MAX_FILE + 1 }), 1000)).toBe(
+		`is larger than ${MAX_FILE} bytes`,
+	);
 });

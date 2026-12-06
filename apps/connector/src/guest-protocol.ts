@@ -223,9 +223,15 @@ function offsets(value: unknown): value is Offsets {
 	return offset(given.stdout) && offset(given.stderr);
 }
 
+/** Base64 of at most `most` bytes, counted as decoded, padding and all. */
 function base64(value: unknown, most: number): value is string {
-	return typeof value === "string" && value.length <= Math.ceil(most / 3) * 4
-		&& /^[A-Za-z0-9+/]*={0,2}$/.test(value) && value.length % 4 === 0;
+	if (
+		typeof value !== "string" || value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)
+	) {
+		return false;
+	}
+	let padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;
+	return (value.length / 4) * 3 - padding <= most;
 }
 
 function bad(message: string): never {
