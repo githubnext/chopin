@@ -435,6 +435,13 @@ type OwedGrant = {
 	authorizedAt: Date | undefined;
 };
 
+/**
+ * A grant an attempt here holds alone (`#endOrphan`), and the one of its grants whose refresh token
+ * went to GitHub, marked before it went: that token is never presented again. Where GitHub's answer
+ * to it was lost, it stays so, unresolved.
+ */
+type Orphan = { owed: OwedGrant; ending?: Promise<boolean>; presented?: GitHubTokenGrant };
+
 /** When `owed.grant`'s access token runs out. */
 function expiryOf(owed: OwedGrant): Date {
 	return new Date(owed.askedAt.getTime() + owed.grant.accessExpiresIn * 1_000);
@@ -590,9 +597,10 @@ export class Sessions {
 	/**
 	 * Grants GitHub gave an attempt here whose claim another writer took over, or whose login storage
 	 * owes nothing for any more, by access token: ended from here, as nothing else holds them, and
-	 * tried again until they are (`#endOrphan`).
+	 * tried again until they are, or GitHub's answer to the refresh token one presented was lost
+	 * (`#endOrphan`).
 	 */
-	readonly #orphans = new Map<string, { owed: OwedGrant; ending?: Promise<boolean> }>();
+	readonly #orphans = new Map<string, Orphan>();
 	/**
 	 * Revocations by refresh under way here, each until what GitHub answered is kept in what storage
 	 * owes, or held here: what a drain waits for before the lease goes (`settled`).
@@ -3258,7 +3266,10 @@ export class Sessions {
 				throw err;
 			}
 			if (grant === SUPERSEDED) {
-				await this.#storage.revocationsOwed.unpresent(id, claim);
+				// Asked nothing: its claim is cleared, but one taken over stays, as it stands for the
+				// attempt before, whose outcome nothing recorded. A writer takes it over once it has had
+				// its time again, and presents the token.
+				if (!takeover) await this.#storage.revocationsOwed.unpresent(id, claim);
 				return false;
 			}
 			if (takeover) this.#tookOver(id, "GitHub gave a grant, which is revoked");
@@ -3307,18 +3318,20 @@ export class Sessions {
 	/**
 	 * Ends `owed.grant` from here, which no other process holds: its claim was taken over, or nothing
 	 * is owed for its login any more. Revoked by its access token while that serves; once that has run
-	 * out, by its refresh token, which only this process holds, presented once. Where GitHub fails, it
-	 * stays held, and is tried again later, waiting longer each time, and at each pass of `revokeOwed`.
+	 * out, by its refresh token, which only this process holds, presented once. Where GitHub fails
+	 * before that token goes, it stays held, and is tried again later, waiting longer each time, and at
+	 * each pass of `revokeOwed`. Where GitHub's answer to that token was lost, it stays unresolved.
 	 */
 	#endOrphan(
 		owed: OwedGrant,
 		wait = OWED_FIRST_WAIT_MS,
 		key = owed.grant.accessToken,
 	): Promise<boolean> {
-		let orphan = this.#orphans.get(key) ?? { owed };
+		let orphan: Orphan = this.#orphans.get(key) ?? { owed };
 		this.#orphans.set(key, orphan);
 		if (orphan.ending) return orphan.ending;
-		let ending = this.#endGrant(orphan.owed).catch((error: unknown) => {
+		if (orphan.presented === orphan.owed.grant) return Promise.resolve(false);
+		let ending = this.#endGrant(orphan).catch((error: unknown) => {
 			console.warn(
 				`[sessions] could not revoke at GitHub a grant of an ended sign-in ${
 					owed.session.id.slice(0, 8)
@@ -3330,7 +3343,7 @@ export class Sessions {
 			orphan.ending = undefined;
 			if (ended) {
 				this.#orphans.delete(key);
-			} else {
+			} else if (orphan.presented !== orphan.owed.grant) {
 				let next = Math.min(OWED_MAX_WAIT_MS, wait * 2);
 				let retry = setTimeout(() => {
 					if (this.#orphans.get(key) === orphan) void this.#endOrphan(orphan.owed, next, key);
@@ -3344,17 +3357,21 @@ export class Sessions {
 	}
 
 	/**
-	 * Ends `owed.grant` at GitHub: its access token revoked while it serves; once that has run out, its
-	 * refresh token, which only this process holds, presented once, and what that gives revoked in its
-	 * place. True once ended, or nothing is left that GitHub would take; throws where GitHub failed.
+	 * Ends `orphan.owed.grant` at GitHub: its access token revoked while it serves; once that has run
+	 * out, its refresh token, which only this process holds, presented once, marked as it goes, and
+	 * what that gives revoked in its place. True once ended, or nothing is left that GitHub would take;
+	 * false where GitHub's answer to that refresh token was lost, which is told. Throws where GitHub
+	 * failed before that token went.
 	 */
-	async #endGrant(owed: OwedGrant): Promise<boolean> {
+	async #endGrant(orphan: Orphan): Promise<boolean> {
+		let { owed } = orphan;
 		if (await this.#revoked(owed.grant.accessToken, expiryOf(owed))) return true;
 		let refresh = this.#options.refresh;
 		let refreshExpiresAt = owed.askedAt.getTime() + owed.grant.refreshExpiresIn * 1_000;
 		if (!refresh || refreshExpiresAt <= this.#clock().getTime()) return true;
 		let askedAt = this.#clock();
 		let grant: GitHubTokenGrant | typeof SUPERSEDED;
+		orphan.presented = owed.grant;
 		try {
 			// Held by this process alone: no other presents it, whatever holds the writer lease.
 			grant = await whileStill("github-refresh-to-revoke", {
@@ -3363,9 +3380,20 @@ export class Sessions {
 			}, () => refresh(owed.grant.refreshToken));
 		} catch (err) {
 			if (err instanceof GitHubTokenError && err.terminal && err.status === 401) return true;
-			throw err;
+			// Nothing tells that GitHub didn't spend it, and give a grant this process never got: it
+			// isn't presented again, so that grant, if GitHub gave one, runs out unrevoked.
+			console.warn(
+				`[sessions] GitHub's answer to the refresh that ends a grant of an ended sign-in ${
+					owed.session.id.slice(0, 8)
+				}… was lost; its refresh token isn't presented again, and what GitHub gave for it, if anything, runs out unrevoked -`,
+				err instanceof Error ? err.message : String(err),
+			);
+			return false;
 		}
-		if (grant === SUPERSEDED) return false;
+		if (grant === SUPERSEDED) {
+			orphan.presented = undefined;
+			return false;
+		}
 		// Held from here in its place, until it is revoked.
 		owed.grant = grant;
 		owed.askedAt = askedAt;
