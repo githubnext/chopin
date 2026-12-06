@@ -63,7 +63,8 @@ function spawn(
 	return child;
 }
 
-async function started(child: Subprocess): Promise<void> {
+/** Resolves with what the server printed once it has started serving. */
+async function started(child: Subprocess): Promise<string> {
 	let output = child.stdout as ReadableStream<Uint8Array>;
 	let reader = output.getReader();
 	let content = "";
@@ -76,6 +77,7 @@ async function started(child: Subprocess): Promise<void> {
 	} finally {
 		reader.releaseLock();
 	}
+	return content;
 }
 
 async function ready(port: number): Promise<void> {
@@ -151,10 +153,19 @@ if (database) {
 				now,
 			});
 
-			let refused = spawn(9072, "pipe");
+			// A running server renews its lease: one started beside it waits out the time the lease
+			// had left, finds it renewed, and is refused, saying until when it's held and what to do.
+			let refused = spawn(9072, "pipe", {}, "pipe");
 			expect(await refused.exited).toBe(1);
+			let said = await new Response(refused.stdout as ReadableStream).text();
+			expect(said).toMatch(/waiting up to \d+s for the previous server's writer lease to expire/);
 			let reason = await new Response(refused.stderr as ReadableStream).text();
-			expect(reason).toContain("another Chopin instance owns the database");
+			expect(reason).toContain(
+				"another Chopin instance is running and still renews the database's writer lease, held until",
+			);
+			expect(reason).toContain(
+				"stop it, or start this one with HANDOVER=wait to take over once it stops",
+			);
 			expect(await storage.sessions.get(sessionId, now)).toBeDefined();
 			expect(await storage.sessions.get(persistentId, now)).toBeDefined();
 			expect((await storage.collaboration.load(channelId, now))!.agent!.ownerSessionId)
@@ -177,7 +188,48 @@ if (database) {
 			replacement.kill("SIGTERM");
 			expect(await replacement.exited).toBe(0);
 			await storage.close();
-		}, 20_000);
+		}, 60_000);
+
+		it(
+			"started while a stopped server's lease has a few seconds left, waits them out and starts",
+			async () => {
+				let setup = new PostgresStorage(database);
+				await setup.migrate();
+				// Taken by a server that stopped without warning, with three seconds left.
+				let held = (await setup.leases.acquire("chopin:writer", "stopped-instance", 3_000))!;
+				await setup.close();
+				let child = spawn(9079, "ignore", {}, "pipe");
+				let said = await started(child);
+				expect(said).toContain(
+					"chopin: waiting up to 3s for the previous server's writer lease to expire (held until "
+						+ `${held.expiresAt.toISOString()}); if a running server still renews it, this one exits 5 seconds after that`,
+				);
+				await ready(9079);
+			},
+			20_000,
+		);
+
+		it(
+			"started by hand 5 seconds after the server before was killed, starts once its lease expires",
+			async () => {
+				let setup = new PostgresStorage(database);
+				await setup.migrate();
+				await setup.close();
+				let first = spawn(9078, "ignore", {}, "pipe");
+				await started(first);
+				await ready(9078);
+				first.kill("SIGKILL");
+				await first.exited;
+				await Bun.sleep(5_000);
+				let next = spawn(9078, "ignore", {}, "pipe");
+				let said = await started(next);
+				expect(said).toMatch(
+					/chopin: waiting up to \d+s for the previous server's writer lease to expire/,
+				);
+				await ready(9078);
+			},
+			60_000,
+		);
 
 		it("releases the writer lease when stopped while it is still starting", async () => {
 			let storage = new PostgresStorage(database);

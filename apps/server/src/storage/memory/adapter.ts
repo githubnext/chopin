@@ -1709,8 +1709,9 @@ export class MemoryStorage implements StorageAdapter {
 
 	#peek(name: string): Promise<LeasePeek | undefined> {
 		let existing = this.#leases.get(name);
+		let left = existing ? existing.expiresAt.getTime() - Date.now() : 0;
 		return Promise.resolve(
-			existing && { lease: lease(existing), free: existing.expiresAt <= new Date() },
+			existing && { lease: lease(existing), free: left <= 0, leftMs: Math.max(0, left) },
 		);
 	}
 

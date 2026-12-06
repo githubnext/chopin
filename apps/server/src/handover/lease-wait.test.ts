@@ -1,6 +1,12 @@
 import { expect, test } from "bun:test";
 
-import { acquireWhenFree } from "./lease-wait";
+import {
+	acquireWhenFree,
+	leaseReadFailure,
+	outlastStoppedHolder,
+	writerRefusal,
+} from "./lease-wait";
+import { unavailable } from "../storage/errors";
 
 import type { Lease, LeasePeek } from "../storage/model";
 import type { LeaseStore } from "../storage/port";
@@ -18,7 +24,7 @@ function store() {
 		async peek(): Promise<LeasePeek | undefined> {
 			calls.peek++;
 			if (state.missing) return undefined;
-			return { lease: lease("old"), free: !state.held };
+			return { lease: lease("old"), free: !state.held, leftMs: state.held ? 30_000 : 0 };
 		},
 		async acquire(_name, owner) {
 			calls.acquire++;
@@ -128,4 +134,145 @@ test("aborting ends the wait without a lease and without ever locking", async ()
 	controller.abort();
 	expect(await acquiring).toBeUndefined();
 	expect(leases.calls.acquire).toBe(0);
+});
+
+/**
+ * A lease held by "old" until `expiresAt` on storage's clock, which runs `behindMs` behind this
+ * process's; `renew` moves it on, and a holder that stopped lets it lapse.
+ */
+function heldUntil(leftMs: number, behindMs = 0) {
+	let storageNow = () => Date.now() - behindMs;
+	let held = { expiresAt: new Date(storageNow() + leftMs) };
+	let calls = { acquire: 0 };
+	let value: LeaseStore = {
+		async peek() {
+			let left = Math.max(0, held.expiresAt.getTime() - storageNow());
+			return {
+				lease: { ...lease("old"), expiresAt: held.expiresAt },
+				free: left === 0,
+				leftMs: left,
+			};
+		},
+		async acquire(_name, owner) {
+			calls.acquire++;
+			return held.expiresAt.getTime() <= storageNow() ? lease(owner, 2) : undefined;
+		},
+		async renew() {
+			throw new Error("unused");
+		},
+		async release() {
+			throw new Error("unused");
+		},
+	};
+	return { value, calls, renew: (ms: number) => (held.expiresAt = new Date(storageNow() + ms)) };
+}
+
+const OUTLAST = { name: "chopin:writer", owner: "new", ttlMs: 30_000, pollMs: 10, graceMs: 50 };
+
+test("a lease a stopped holder left is waited out, saying how long at most, and then taken", async () => {
+	let leases = heldUntil(200);
+	let waited: number[] = [];
+	let started = performance.now();
+	let holders: Lease[] = [];
+	let taken = await outlastStoppedHolder(leases.value, {
+		...OUTLAST,
+		waiting: (left, holder) => {
+			waited.push(left);
+			holders.push(holder);
+		},
+	});
+	expect(taken).toMatchObject({ owner: "new", fencing: 2 });
+	expect(waited).toHaveLength(1);
+	expect(holders.map(holder => holder.owner)).toEqual(["old"]);
+	expect(waited[0]).toBeGreaterThan(100);
+	expect(waited[0]).toBeLessThanOrEqual(200);
+	expect(performance.now() - started).toBeGreaterThanOrEqual(150);
+});
+
+test("a lease its holder keeps renewing is still held after the wait, and isn't taken", async () => {
+	let leases = heldUntil(100);
+	let renewing = setInterval(() => leases.renew(100), 40);
+	try {
+		expect(await outlastStoppedHolder(leases.value, OUTLAST)).toBeUndefined();
+	} finally {
+		clearInterval(renewing);
+	}
+});
+
+test("a lease that is free is taken at once, with no wait", async () => {
+	let leases = heldUntil(0);
+	let waited: number[] = [];
+	expect(
+		await outlastStoppedHolder(leases.value, { ...OUTLAST, waiting: left => waited.push(left) }),
+	)
+		.toMatchObject({ owner: "new" });
+	expect(waited).toEqual([]);
+});
+
+test("the wait is never longer than the lease lives, whatever the clocks say", async () => {
+	let leases = heldUntil(10 * 60_000);
+	let waited: number[] = [];
+	let controller = { ...OUTLAST, ttlMs: 100, waiting: (left: number) => waited.push(left) };
+	expect(await outlastStoppedHolder(leases.value, controller)).toBeUndefined();
+	expect(waited).toEqual([100]);
+});
+
+test("the wait goes by storage's clock: a process whose own runs ahead still waits a stopped holder out", async () => {
+	// Storage's clock is 10 seconds behind this process's: by this one's, the lease ran out long ago.
+	let leases = heldUntil(200, 10_000);
+	let waited: number[] = [];
+	expect(
+		await outlastStoppedHolder(leases.value, { ...OUTLAST, waiting: left => waited.push(left) }),
+	)
+		.toMatchObject({ owner: "new" });
+	expect(waited[0]).toBeGreaterThan(100);
+});
+
+test("a process refused the writer lease is told until when it's held, or that it's free now, and what to do", () => {
+	let expiresAt = new Date("2026-12-06T10:45:31.204Z");
+	let held = {
+		lease: { name: "chopin:writer", owner: "old", fencing: 1, expiresAt },
+		free: false,
+		leftMs: 20_000,
+	};
+	expect(writerRefusal(held, 30_000)).toBe(
+		"another Chopin instance is running and still renews the database's writer lease, held until 2026-12-06T10:45:31.204Z: stop it, or start this one with HANDOVER=wait to take over once it stops.",
+	);
+	// Let go of between the refusal and the read: whatever time storage keeps is not a holding.
+	let released = {
+		...held,
+		lease: { ...held.lease, expiresAt: new Date(0) },
+		free: true,
+		leftMs: 0,
+	};
+	expect(writerRefusal(released, 30_000)).toBe(
+		"another Chopin instance held the database's writer lease, and has let it go since: start this one again now.",
+	);
+	expect(writerRefusal(undefined, 30_000)).toBe(
+		"another Chopin instance owns the database, and its writer lease couldn't be read: start this one again in 30 seconds, or start it with HANDOVER=wait to wait for the lease.",
+	);
+});
+
+test("a read still in flight when the wait ends takes nothing, though it finds the lease free", async () => {
+	let leases = store();
+	leases.free();
+	let peek = leases.value.peek.bind(leases.value);
+	leases.value.peek = async name => {
+		await Bun.sleep(40);
+		return peek(name);
+	};
+	let controller = new AbortController();
+	let acquiring = acquireWhenFree(leases.value, { ...WAIT, signal: controller.signal });
+	await Bun.sleep(10);
+	controller.abort();
+	expect(await acquiring).toBeUndefined();
+	expect(leases.calls.acquire).toBe(0);
+});
+
+test("a failed read of the lease is told in storage's own words, never the driver's", () => {
+	let driver = new Error("connect ECONNREFUSED postgres://chopin:s3cret@db.internal:5432/chopin");
+	expect(leaseReadFailure(unavailable("read storage lease", driver))).toBe(
+		"unavailable: read storage lease",
+	);
+	expect(leaseReadFailure(driver)).toBe("Error");
 });
