@@ -466,10 +466,12 @@ export class Sessions {
 	readonly #sealer: CredentialSealer | undefined;
 	/**
 	 * Stored logins `restoreSealed` couldn't open because Key Vault couldn't open them, by person:
-	 * `forUser` tries them again, at most every `REOPEN_EVERY_MS`, rather than saying there is none.
+	 * `forUser` tries them again, at most every `REOPEN_EVERY_MS`, rather than saying there is none,
+	 * and so does `sweep`, for every person, so that a login kept for a turn ends once its turn has.
 	 */
 	readonly #unopenedByUser = new Map<string, Set<string>>();
 	readonly #reopenedAt = new Map<string, number>();
+	#sweptOpenAt = -Infinity;
 	readonly #reopening = new Map<string, Promise<number>>();
 	readonly #sessions = new Map<string, MemorySession>();
 	readonly #restores = new Map<string, Promise<MemorySession | undefined>>();
@@ -1320,6 +1322,14 @@ export class Sessions {
 	): Promise<void> {
 		if (this.#options.writer?.() === false) return;
 		let now = this.#clock().getTime();
+		// Logins Key Vault couldn't open as this writer started are opened once it can: until then
+		// their rests aren't known here, and nothing ends them.
+		if (this.#unopenedByUser.size && now - this.#sweptOpenAt >= REOPEN_EVERY_MS) {
+			this.#sweptOpenAt = now;
+			await this.restoreSealed(
+				new Set([...this.#unopenedByUser.values()].flatMap(ids => [...ids])),
+			);
+		}
 		let seen = new Set<string>();
 		for (let [id, rests] of this.#rests) {
 			for (let rest of rests) {
