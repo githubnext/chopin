@@ -600,12 +600,18 @@ describe("a transcript with messages that waited in line, on the server it would
 			let result = await read(older, file);
 			expect(result.ok, JSON.stringify(result)).toBe(true);
 			let entries = (result as Extract<Read, { ok: true }>).entries;
-			expect(entries.map(entry => entry.text)).toEqual([
+			// The people's messages, as written. A reader that knows a turn was running when the
+			// transcript was saved ("first in line"'s) may also say the restart cut it off.
+			let byMember = (entry: Record<string, unknown>) =>
+				(entry.author as Wire.Entry["author"]).kind === "member";
+			expect(entries.filter(byMember).map(entry => entry.text)).toEqual([
 				"plan the rollout",
 				"first in line",
 				"edited words",
 				"still waiting",
 			]);
+			let others = entries.filter(entry => !byMember(entry)).map(entry => entry.text);
+			expect(others).toEqual(others.length ? [Chat.RESTART_INTERRUPTED] : []);
 			expect(entries.find(entry => entry.id === edited)?.text).toBe("edited words");
 			// What a waiting message's turn needs is kept apart: no sender id, session or repository.
 			let keys = keysOf(entries);
