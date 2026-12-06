@@ -171,6 +171,14 @@ function text(editor: LexicalEditor): string {
 	return editor.getEditorState().read(() => lexical.$getRoot().getTextContent());
 }
 
+/** Deletes everything in `editor`, in one edit. */
+function clear(editor: LexicalEditor) {
+	editor.update(() => {
+		lexical.$getRoot().select(0, lexical.$getRoot().getChildrenSize());
+		(lexical.$getSelection() as import("lexical").RangeSelection).removeText();
+	}, { discrete: true });
+}
+
 /** Paste or drop `forms` into `editor` as the browser does. */
 function paste(
 	editor: LexicalEditor,
@@ -242,8 +250,7 @@ it(
 
 			let { editor, updates, refused } = room();
 			paste(editor, form(editor, count));
-			// The editor goes back in the microtask after the edit.
-			await Promise.resolve();
+			// The editor has gone back by the time the edit returns.
 			expect({ name, refused: refused.count, updates }).toEqual({ name, refused: 1, updates: [] });
 			expect(text(editor)).toBe("kept");
 		}
@@ -389,13 +396,7 @@ it(
 			let scattered = room(checked);
 			await fragmented(scattered, 300_000);
 			let sent = scattered.updates.length;
-			editor: {
-				let { editor } = scattered;
-				editor.update(() => {
-					lexical.$getRoot().select(0, lexical.$getRoot().getChildrenSize());
-					(lexical.$getSelection() as import("lexical").RangeSelection).removeText();
-				}, { discrete: true });
-			}
+			clear(scattered.editor);
 			await Promise.resolve();
 			if (checked) {
 				expect(scattered.refused.count).toBe(1);
@@ -410,17 +411,139 @@ it(
 		paste(whole.editor, { "text/plain": "x".repeat(300_000) });
 		await Promise.resolve();
 		let sent = whole.updates.length;
-		whole.editor.update(() => {
-			lexical.$getRoot().select(0, lexical.$getRoot().getChildrenSize());
-			(lexical.$getSelection() as import("lexical").RangeSelection).removeText();
-		}, { discrete: true });
+		clear(whole.editor);
 		await Promise.resolve();
 		expect(whole.refused.count).toBe(0);
 		expect(whole.updates.length).toBeGreaterThan(sent);
 		expect(whole.updates.slice(sent).reduce((sum, bytes) => sum + bytes, 0)).toBeLessThan(1024);
+
+		// 40,000 separate items: more than the server takes at 20 bytes each, but not as Yjs writes them.
+		let fewer = room();
+		await fragmented(fewer, 80_000);
+		sent = fewer.updates.length;
+		clear(fewer.editor);
+		await Promise.resolve();
+		expect(fewer.refused.count).toBe(0);
+		expect(fewer.updates.length).toBeGreaterThan(sent);
+		expect(text(fewer.editor)).toBe("");
 	},
 	60_000,
 );
+
+it(
+	"undoes a deletion of separate items too many to share, whether it takes letters from a text node or the node itself",
+	async () => {
+		let ways = {
+			letters(editor: LexicalEditor) {
+				editor.update(() => {
+					let node = lexical.$getRoot().getFirstDescendant<import("lexical").TextNode>()!;
+					node.select(4, node.getTextContentSize());
+					(lexical.$getSelection() as import("lexical").RangeSelection).removeText();
+				}, { discrete: true });
+			},
+			// Beside a letter of its own format, which keeps the paragraph.
+			node(editor: LexicalEditor) {
+				editor.update(
+					() => lexical.$getRoot().getFirstDescendant()!.remove(),
+					{ discrete: true },
+				);
+			},
+		};
+		for (let [way, edit] of Object.entries(ways)) {
+			for (let checked of [false, true]) {
+				let scattered = room(checked);
+				await fragmented(scattered, 300_000);
+				scattered.editor.update(() => {
+					lexical.$getRoot().getFirstChild<import("lexical").ElementNode>()!.append(
+						lexical.$createTextNode("z").toggleFormat("bold"),
+					);
+				}, { discrete: true });
+				let kept = text(scattered.editor);
+				let sent = scattered.updates.length;
+				edit(scattered.editor);
+				await Promise.resolve();
+				if (checked) {
+					expect({ way, refused: scattered.refused.count }).toEqual({ way, refused: 1 });
+					expect(text(scattered.editor)).toBe(kept);
+				} else {
+					expect({
+						way,
+						largest: Math.max(...scattered.updates.slice(sent)) > limits.MAX_UPDATE_BYTES,
+					})
+						.toEqual({ way, largest: true });
+				}
+			}
+		}
+	},
+	120_000,
+);
+
+it(
+	"shares a deletion that the edit records as few ranges, however many other ranges the document holds",
+	async () => {
+		// Beside a paragraph left as 150,000 separate items, one of 185,000 letters in one run, taken out.
+		let beside = room();
+		await fragmented(beside, 300_000);
+		beside.editor.update(() => {
+			lexical.$getRoot().append(
+				lexical.$createParagraphNode().append(lexical.$createTextNode("y".repeat(185_000))),
+			);
+		}, { discrete: true });
+		await Promise.resolve();
+		let sent = beside.updates.length;
+		beside.editor.update(() => lexical.$getRoot().getLastChild()!.remove(), { discrete: true });
+		await Promise.resolve();
+		expect(beside.refused.count).toBe(0);
+		expect(beside.updates.slice(sent).reduce((sum, bytes) => sum + bytes, 0)).toBeLessThan(1024);
+
+		// The same run, after those items in the same text, deleted from it.
+		let after = room();
+		await fragmented(after, 300_000);
+		let start = 4 + 150_000;
+		after.editor.update(() => {
+			lexical.$getRoot().getFirstDescendant<import("lexical").TextNode>()!.select(start, start);
+		}, { discrete: true });
+		paste(after.editor, { "text/plain": "y".repeat(185_000) });
+		await Promise.resolve();
+		expect(text(after.editor)).toHaveLength(start + 185_000);
+		sent = after.updates.length;
+		after.editor.update(() => {
+			lexical.$getRoot().getFirstDescendant<import("lexical").TextNode>()!.select(
+				start,
+				start + 185_000,
+			);
+			(lexical.$getSelection() as import("lexical").RangeSelection).removeText();
+		}, { discrete: true });
+		await Promise.resolve();
+		expect(after.refused.count).toBe(0);
+		expect(text(after.editor)).toHaveLength(start);
+		expect(after.updates.slice(sent).reduce((sum, bytes) => sum + bytes, 0)).toBeLessThan(1024);
+	},
+	60_000,
+);
+
+it("shares deleting all of a long document, whose items Yjs records as a few runs", async () => {
+	for (let checked of [false, true]) {
+		let { editor, updates, refused } = room(checked);
+		// 12,000 paragraphs, 600 in each edit: some 170,000 items, each edit's in a row.
+		for (let i = 0; i < 20; i++) {
+			editor.update(() => {
+				for (let j = 0; j < 600; j++) {
+					lexical.$getRoot().append(
+						lexical.$createParagraphNode().append(lexical.$createTextNode("a")),
+					);
+				}
+			}, { discrete: true });
+		}
+		expect(refused.count).toBe(0);
+		let sent = updates.length;
+		clear(editor);
+		await Promise.resolve();
+		expect(refused.count).toBe(0);
+		expect(text(editor)).toBe("");
+		expect(Math.max(...updates.slice(sent))).toBeLessThan(64 * 1024);
+	}
+}, 60_000);
 
 it("undoes a move of more than the server takes in one update, which the shared document gets anew", async () => {
 	for (let checked of [false, true]) {
