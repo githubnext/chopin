@@ -261,4 +261,132 @@ describe("converting a document after an edit", () => {
 			document.doc.destroy();
 		}
 	}, 20_000);
+
+	/** How many characters `edit`'s batch parsed: a paragraph's length, or the whole document's. */
+	async function parsedBy(edit: () => Promise<room.Applied>): Promise<number> {
+		let real = dialect.parse;
+		let total = 0;
+		let parse = spyOn(dialect, "parse").mockImplementation((value, options) => {
+			total += value.length;
+			return real(value, options);
+		});
+		try {
+			expect((await edit()).ok).toBe(true);
+		} finally {
+			parse.mockRestore();
+		}
+		return total;
+	}
+
+	const MIXED = [
+		"# Title",
+		"Words with **strength**, ~~struck~~, `code` and a [link](https://example.com/a).",
+		"- One\n- Two",
+		"| a | b |\n| - | - |\n| c | d |",
+		"```\ncode\n```",
+		"A second paragraph of plain words.",
+	].join("\n\n") + "\n";
+
+	it(
+		"converts a paragraph of plain prose on its own, beside every other kind of block",
+		async () => {
+			let { document, client, edit } = await editing(MIXED);
+			try {
+				let paragraph = () => $getRoot().getChildren().find($isParagraphNode)!;
+				let type = (word: string) =>
+					edit(() => {
+						let text = paragraph().getLastChild();
+						if (!$isTextNode(text)) throw new Error("expected text");
+						text.setTextContent(`${text.getTextContent()} ${word}`);
+					});
+				await type("one");
+				room.digests(document);
+				let parsed = await parsedBy(() => type("two"));
+				expect(parsed).toBeGreaterThan(0);
+				expect(parsed).toBeLessThan(room.project(document).length / 2);
+			} finally {
+				client.doc.destroy();
+				document.doc.destroy();
+			}
+		},
+		20_000,
+	);
+
+	it(
+		"converts the whole document for a new block, a changed heading, or a footnote in it",
+		async () => {
+			let cases: Array<{ source: string; change: () => void }> = [
+				{
+					source: MIXED,
+					change: () => {
+						let paragraph = $createParagraphNode();
+						paragraph.append($createTextNode("A new block."));
+						$getRoot().getLastChild()!.insertAfter(paragraph);
+					},
+				},
+				{
+					source: MIXED,
+					change: () => {
+						let heading = $getRoot().getFirstChild();
+						let text = $isElementNode(heading) ? heading.getFirstChild() : undefined;
+						if (!$isTextNode(text)) throw new Error("expected the title's text");
+						text.setTextContent("Retitled");
+					},
+				},
+				{
+					source: `${MIXED}\nA claim[^${NOTE}].\n\n[^${NOTE}]: The note.\n`,
+					change: () => {
+						let text = $getRoot().getChildren().filter($isParagraphNode)[1]!.getFirstChild();
+						if (!$isTextNode(text)) throw new Error("expected text");
+						text.setTextContent(`${text.getTextContent()} more`);
+					},
+				},
+			];
+			for (let { source, change } of cases) {
+				let { document, client, edit } = await editing(source);
+				try {
+					room.digests(document);
+					let parsed = await parsedBy(() => edit(change));
+					expect(parsed).toBeGreaterThanOrEqual(room.project(document).length);
+				} finally {
+					client.doc.destroy();
+					document.doc.destroy();
+				}
+			}
+		},
+		20_000,
+	);
+
+	it("forgets a link once no paragraph holds it, so putting it back is checked again", async () => {
+		let source = "First [a](//evil.example/x) and [b](//evil.example/x).\n\nSecond.\n";
+		let document = await room.create(source, true);
+		let client = peer();
+		Y.applyUpdate(client.doc, room.sync(document), "remote");
+		await room.settle();
+		let edit = async (change: () => void) => {
+			let before = Y.encodeStateVector(client.doc);
+			client.editor.update(change, { discrete: true });
+			return room.apply(document, [Y.encodeStateAsUpdate(client.doc, before)]);
+		};
+		try {
+			room.digests(document);
+			expect(
+				(await edit(() => {
+					let first = $getRoot().getChildren()[0];
+					if (!$isElementNode(first)) throw new Error("expected a paragraph");
+					first.clear();
+					first.append($createTextNode("First, without links."));
+				})).ok,
+			).toBe(true);
+			let outcome = await edit(() => {
+				let second = $getRoot().getChildren()[1];
+				if (!$isElementNode(second)) throw new Error("expected a paragraph");
+				second.append($createLinkNode("//evil.example/x").append($createTextNode("here")));
+			});
+			expect(outcome).toEqual({ ok: false, issues: ["bad-link"] });
+		} finally {
+			client.doc.destroy();
+			document.doc.destroy();
+		}
+	}, 20_000);
 });
