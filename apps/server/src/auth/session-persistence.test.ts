@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 
 import { keyVaultKeyId } from "../azure/key-vault";
 import { GitHubError, GitHubTokenError } from "../github/client";
@@ -2409,43 +2409,110 @@ describe("a login sealed under Key Vault", () => {
 		);
 	});
 
-	it("ends a signed-out login kept for a turn, once its turn is over, though Key Vault was down when this writer started", async () => {
-		let { key, state } = heldKeys();
-		let storage = new MemoryStorage();
-		let now = new Date("2026-08-13T12:00:00.000Z");
-		let clock = () => now;
-		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
-		let revoked: string[] = [];
-		let running = true;
-		let process = () =>
-			new Sessions(storage, true, clock, {
-				persistence: { ...persistence, vault: { key, seal: "key-vault" } },
-				revokeToken: async token => {
-					revoked.push(token);
-				},
-				workRunning: () => running,
-			});
-		let first = process();
-		let issued = await first.issue("U_test", grant);
-		let cookie = issued.cookie.split(";", 1)[0]!;
-		let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
-		let turn = { session: "S_planner", turn: "T_1" };
-		expect(await first.rest(issued.id, plannerWork("D_planning"), turn)).toBe(true);
-		expect(await first.revoke(request)).toBe(issued.id);
-		// The next writer starts while Key Vault is down, so it can't open the login kept for the turn.
-		state.up = false;
-		let next = process();
-		expect(await next.restoreSealed()).toBe(0);
-		state.up = true;
-		// The turn ends; the writer sweeps as it does every few seconds.
-		running = false;
-		for (let step = 0; step < 6; step++) {
-			await next.sweep();
-			now = new Date(now.getTime() + REST_QUIET_MS / 2);
+	describe("signed out of while a turn rests on it, as the next writer starts with Key Vault down", () => {
+		async function world() {
+			let { key, state } = heldKeys();
+			let storage = new MemoryStorage();
+			let now = new Date("2026-08-13T12:00:00.000Z");
+			let clock = () => now;
+			await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+			let revoked: string[] = [];
+			let running = new Set<string>();
+			let process = (seal: "local" | "key-vault" = "key-vault") =>
+				new Sessions(storage, true, clock, {
+					persistence: { ...persistence, vault: { key, seal } },
+					revokeToken: async token => {
+						revoked.push(token);
+					},
+					workRunning: rest => running.has(rest.work),
+				});
+			/** A login signed out of while its turn on `document` rests on it, sealed as `seal` says. */
+			let held = async (document: string, seal: "local" | "key-vault", token: string) => {
+				let first = process(seal);
+				let issued = await first.issue("U_test", { ...grant, accessToken: token });
+				let cookie = issued.cookie.split(";", 1)[0]!;
+				let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+				let work = plannerWork(document);
+				running.add(work);
+				expect(await first.rest(issued.id, work, { session: `S_${document}`, turn: "T_1" })).toBe(
+					true,
+				);
+				expect(await first.revoke(request)).toBe(issued.id);
+				return { id: issued.id, end: () => running.delete(work) };
+			};
+			/** The writer's rest sweeps, a while apart, as it runs them. */
+			let sweeps = async (next: Sessions, count: number) => {
+				for (let step = 0; step < count; step++) {
+					await next.sweep();
+					await Bun.sleep(1);
+					now = new Date(now.getTime() + REST_QUIET_MS / 2);
+				}
+				await next.revocations();
+			};
+			let stored = async (id: string) => !!await storage.sessions.get(id, clock());
+			return { key, state, storage, revoked, process, held, sweeps, stored };
 		}
-		await next.revocations();
-		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
-		expect(revoked).toEqual([grant.accessToken]);
+
+		it("ends once Key Vault answers and its turn is over", async () => {
+			let { state, revoked, process, held, sweeps, stored } = await world();
+			let login = await held("D_planning", "key-vault", "ghu_vault");
+			state.up = false;
+			let next = process();
+			expect(await next.restoreSealed()).toBe(0);
+			state.up = true;
+			login.end();
+			await sweeps(next, 6);
+			expect(await stored(login.id)).toBe(false);
+			expect(revoked).toEqual(["ghu_vault"]);
+		});
+
+		it("is still tried again after a failed read of GitHub's refusals as it opened", async () => {
+			let { state, storage, revoked, process, held, sweeps, stored } = await world();
+			let login = await held("D_planning", "key-vault", "ghu_vault");
+			state.up = false;
+			let next = process();
+			expect(await next.restoreSealed()).toBe(0);
+			state.up = true;
+			let among = storage.githubRefusals.lastRefusedAmong.bind(storage.githubRefusals);
+			let failures = 1;
+			storage.githubRefusals.lastRefusedAmong = async people => {
+				if (failures-- > 0) throw new Error("PostgreSQL didn't answer");
+				return among(people);
+			};
+			login.end();
+			let warn = spyOn(console, "warn").mockImplementation(() => {});
+			await sweeps(next, 8);
+			warn.mockRestore();
+			expect(await stored(login.id)).toBe(false);
+			expect(revoked).toEqual(["ghu_vault"]);
+		});
+
+		it("doesn't hold up ending the logins this writer opened while Key Vault doesn't answer", async () => {
+			let { key, state, revoked, process, held, sweeps, stored } = await world();
+			let vaulted = await held("D_planning", "key-vault", "ghu_vault");
+			let local = await held("D_other", "local", "ghu_local");
+			state.up = false;
+			let next = process();
+			expect(await next.restoreSealed()).toBe(1);
+			// Key Vault takes each try at the login it couldn't open, and doesn't answer.
+			state.up = true;
+			let unwrap = key.unwrap;
+			let answer = Promise.withResolvers<void>();
+			key.unwrap = async (algorithm, wrapped, keyId) => {
+				await answer.promise;
+				return unwrap(algorithm, wrapped, keyId);
+			};
+			vaulted.end();
+			local.end();
+			await sweeps(next, 6);
+			expect([await stored(local.id), await stored(vaulted.id)]).toEqual([false, true]);
+			expect(revoked).toEqual(["ghu_local"]);
+			// Once Key Vault answers, the other ends too.
+			answer.resolve();
+			await sweeps(next, 6);
+			expect(await stored(vaulted.id)).toBe(false);
+			expect(revoked).toEqual(["ghu_local", "ghu_vault"]);
+		});
 	});
 
 	it("keeps the token GitHub rotated when Key Vault fails around the refresh, and ends nothing", async () => {
