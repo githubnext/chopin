@@ -4151,6 +4151,45 @@ describe("the pool", () => {
 		}
 	});
 
+	it("hands out no key where storage withdraws the Planner's credential while the key opens", async () => {
+		let store = fakeSnapshotStore();
+		let local = localWrapper(new Uint8Array(32).fill(5));
+		let opened: (() => Promise<void>) | undefined;
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: {
+				...local,
+				unwrap: async (wrapped, wrapperId, context) => {
+					let key = await local.unwrap(wrapped, wrapperId, context);
+					await opened?.();
+					return key;
+				},
+			},
+		});
+		let { first, send, storage } = world;
+		await world.visit();
+		await first.poll([]);
+		let planner = await first.credential();
+		// Withdrawn in storage alone while Key Vault answers: this server's runner still holds the Planner.
+		opened = async () => {
+			opened = undefined;
+			expect(await storage.plannerCredentials.delete(credentialDigest(planner))).toBe(true);
+		};
+		let wake = await send("/api/connector/snapshot-store", {
+			bearer: first.token,
+			headers: CONNECTOR,
+			body: { planner },
+		});
+		let said = await wake.json();
+		expect(opened).toBeUndefined();
+		expect([wake.status >= 400, said.error, said.encryption]).toEqual([
+			true,
+			"credential-invalid",
+			undefined,
+		]);
+	});
+
 	it("hands out no wake whose Planner credential storage's clock says is ending, whatever this server's clock says", async () => {
 		let store = fakeSnapshotStore();
 		let world = await pooled(undefined, {
