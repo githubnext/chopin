@@ -904,9 +904,10 @@ describe("Chopin's OAuth authorization server for /mcp", () => {
 		let moved = Buffer.from(JSON.stringify({ ...claims, aud: `${ORIGIN}/git` })).toString(
 			"base64url",
 		);
-		for (
-			let forged of [`chopin_at_${moved}_${signature}`, `${tokens.access_token.slice(0, -2)}AA`]
-		) {
+		// One character of the MAC changed, always to another canonical spelling: changing its last two
+		// to "AA" left it as it was whenever the MAC already ended so.
+		let altered = `${signature[0] === "A" ? "B" : "A"}${signature.slice(1)}`;
+		for (let forged of [`chopin_at_${moved}_${signature}`, `chopin_at_${payload}_${altered}`]) {
 			let response = await mcp(forged, LIST);
 			expect(response.status).toBe(401);
 			expect(response.headers.get("www-authenticate")).toContain('error="invalid_token"');
