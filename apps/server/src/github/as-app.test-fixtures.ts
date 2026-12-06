@@ -1,6 +1,7 @@
 import { GitHubError } from "./client";
 import { GitHubRefusal } from "./pull-requests";
-import { AppTokens, githubAsApp } from "./as-app";
+import { githubAsApp } from "./as-app";
+import { AppSigner } from "./app-signer";
 
 import type { GitHubApp } from "./app";
 import type { AppActor, GitHubAsAppDeps, PullRequestRefs } from "./as-app";
@@ -88,10 +89,14 @@ export function world(options: { permissions?: Record<string, string>; installed
 			minted.push({ token, permissions: wanted, by: "name" });
 			return { token, expiresAt: NOW + 3_600_000, permissions: wanted };
 		},
-		async repositoryToken(installation, id, wanted) {
+		async writeToken(installation, id, wanted) {
 			let token = `ghs_${installation}_${id}_${minted.length + 1}`;
 			minted.push({ token, permissions: wanted, by: "id" });
 			return { token, expiresAt: NOW + 3_600_000, permissions: wanted };
+		},
+		// GitHub's number for the repository at that name, while its node ID is the one asked about.
+		async repositoryNumber(_installation, _owner, _name, nodeId) {
+			return named.nodeId === nodeId ? named.id : undefined;
 		},
 		async revoke(token) {
 			revoked.push(token);
@@ -315,7 +320,8 @@ export function world(options: { permissions?: Record<string, string>; installed
 	commit("base");
 	branches.set("main", "base");
 
-	let tokens = new AppTokens(() => NOW);
+	/** The one signer, as the server has: it shares an `mcp` launch's token across calls. */
+	let signer = new AppSigner({ app, workflowEdits: () => false, clock: () => NOW });
 	let logs: string[] = [];
 	let tools = (actor: Partial<AppActor> = {}, extra: Partial<GitHubAsAppDeps> = {}) =>
 		githubAsApp(
@@ -324,7 +330,7 @@ export function world(options: { permissions?: Record<string, string>; installed
 				api,
 				refs,
 				bot: "chopin-test[bot]",
-				tokens,
+				signer,
 				clock: () => clock.now,
 				holder: () => "holder-1",
 				log: line => logs.push(line),

@@ -221,6 +221,17 @@ describe("a launch's installation token", () => {
 		expect(given.calls.filter(call => call.startsWith("number"))).toHaveLength(1);
 	});
 
+	it("for git and mcp launches is minted anew once GitHub stopped accepting the one shared, for that repository only", async () => {
+		let given = github();
+		let signs = signer(given);
+		let asked = { pull_requests: "write" } as const;
+		expect((await signs.mint({ kind: "mcp", repository: SCORE }, asked)).token).toBe("ghs_1");
+		signs.forget("R_elsewhere");
+		expect((await signs.mint({ kind: "mcp", repository: SCORE }, asked)).token).toBe("ghs_1");
+		signs.forget(SCORE.id);
+		expect((await signs.mint({ kind: "mcp", repository: SCORE }, asked)).token).toBe("ghs_2");
+	});
+
 	it("for a machine is minted anew each time: its launch's end revokes it", async () => {
 		let given = github();
 		let signs = signer(given);
