@@ -80,7 +80,9 @@ describe("GITHUB_TOOLS", () => {
 	test("on without the App's key refuses startup and says what's missing", () => {
 		base({ GITHUB_TOOLS: "on" });
 		expect(() => loadAuth(8787, "127.0.0.1")).toThrow(
-			"GITHUB_TOOLS=on needs GITHUB_APP_ID and the App's private key",
+			"GITHUB_TOOLS=on needs GITHUB_APP_ID and the App's key (GITHUB_APP_KEY_VAULT_KEY, "
+				+ "GITHUB_APP_PRIVATE_KEY_FILE or GITHUB_APP_PRIVATE_KEY): the pull request tools act as the "
+				+ "App. Set them, or set GITHUB_TOOLS=off",
 		);
 	});
 
