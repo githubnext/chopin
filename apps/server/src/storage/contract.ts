@@ -11,6 +11,7 @@ import { versionContract } from "./version-contract";
 import { threadRowsContract } from "./thread-rows-contract";
 import { machineContract } from "./machine-contract";
 import { poolWorkContract } from "./pool-work-contract";
+import { snapshotCollectionContract } from "./snapshot-collection-contract";
 import { plannerAttachmentContract } from "./planner-attachment-contract";
 import { plannerHoldContract } from "./planner-hold-contract";
 import { plannerModelChoiceContract } from "./planner-model-choice-contract";
@@ -79,6 +80,7 @@ export function storageContract(name: string, factory: Factory): void {
 	threadRowsContract(name, factory);
 	machineContract(name, factory);
 	poolWorkContract(name, factory);
+	snapshotCollectionContract(name, factory);
 	childChannelContract(name, factory);
 	createdFromContract(name, factory);
 	plannerAttachmentContract(name, factory);

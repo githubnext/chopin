@@ -128,7 +128,15 @@ Chopin builds the base again once the repository's default branch moves to anoth
 
 ## Storage that bases take
 
-Chopin keeps every base it records. It never changes or deletes one, and the snapshot store's sweep doesn't remove bases that a newer base replaced. Each rebuild adds one base, at most one a day for each repository, OS, and pool image that Planners use, so the store grows as bases are rebuilt and as you deploy new pool images. Each base adds about the size of its compact image, which the base's descriptor in the store gives as `compactBytes`.
+Chopin never changes a base it records. Each rebuild adds one base, at most one a day for each repository, OS, and pool image that Planners use. Each base adds about the size of its compact image, which the base's descriptor in the store gives as `compactBytes`.
+
+The snapshot store's hourly cleanup deletes a base's folder, `REPOSITORY/_bases/BASE_ID/`, once no Planner needs it. A cleanup keeps every base that is one of these:
+
+- The current base of an OS and a pool image: the newest base with its setup done, else the newest plain clone.
+- The base that a document's Planner chain starts from, even when a newer base replaced it.
+- The base that a recorded save of a current chain names.
+
+A cleanup also deletes the folder of a build that recorded no base, once its builder has ended. It cleans a repository's bases only while none of its builds is under way. See the cleanup rules in [Self-hosting](self-hosting.md#how-the-snapshot-store-works).
 
 Don't delete bases from the store yourself: a Planner's saved files may still start from one that a newer base replaced.
 

@@ -552,15 +552,30 @@ The following table lists what the snapshot store's routes answer, and the serve
   If a machine disappears before confirming its last save, Chopin checks for that save with a separate read-only credential. If it can't reach the store, the next wake retries. While that check is pending, the route returns `503 snapshot-settlement-pending` and doesn't authorize a restore. If Azure refuses a storage credential, the route returns `503 snapshot-store-unavailable`.
 
   If you revoke a machine with `POST /api/pool/machines/MACHINE_ID/revoke`, where `MACHINE_ID` is the machine's ID, while snapshot images are on, Chopin blocks fresh grants for files it signed. Retiring a drained machine doesn't block its saved files. If Chopin can't find the pinned starting image, or if its signer is revoked, the Planner doesn't start. Chat explains how to reset it. A live chain keeps the starting image it was created with, even when the repository has a newer base.
-- **Cleanup:** once an hour at most, Chopin deletes the prefixes of documents that no longer exist, and probe prefixes older than a day. If a cleanup fails, Chopin logs one line, `chopin: could not sweep the snapshot store:` and the reason, and tries again an hour later. Chopin logs each misconfiguration once: whichever of the startup check and a cleanup meets it first logs it, and neither logs it again until a cleanup works again. These rules keep it from deleting what could still be written, or what isn't a document's:
-  - A gone document's files go only after 20 minutes have passed since a sweep first found it gone, longer than any SAS handed out before then lasts. A restart starts the wait again.
-  - A prefix written in the last 20 minutes stays; a later sweep catches anything written after.
+- **Cleanup:** once an hour at most, the Chopin process that holds the writer lease deletes the saved files nothing needs, and probe prefixes older than a day. A document keeps every recorded generation of its current chain, so every saved point of its Planner stays restorable. An archived document keeps its chain. Chopin deletes these:
+  - Chains that a Planner reset left behind.
+  - Saves that Chopin never recorded, such as a save that its runner made before it lost its lease.
+  - Everything in a deleted document's prefix.
+  - Bases that no Planner needs, and the folders of builds that recorded no base. See [Storage that bases take](pool-image-bases.md#storage-that-bases-take).
+
+  If a cleanup fails, Chopin logs one line, `chopin: could not sweep the snapshot store:` and the reason, and tries again an hour later, or a minute later when it left a cleanup unfinished. Chopin logs each misconfiguration once: whichever of the startup check and a cleanup meets it first logs it, and neither logs it again until a cleanup works again. These rules keep a cleanup from deleting what a Planner still needs:
+  - Chopin cleans one document's prefix at a time, and only while no runner lease of the document lives and no lost runner's last save waits to be checked. While it cleans, a wake of that document waits with `503 snapshot-settlement-pending` and nothing records a save of it.
+  - Chopin cleans a repository's bases only while none of its builds is under way. While it cleans, no builder of the repository starts, and no new chain starts from a base.
+  - In a document that still exists, Chopin deletes only the names the snapshot engine writes: chain heads (`heads/`), manifests (`manifests/`), and data objects (`data/`). Anything else stays.
+  - Before its first delete, Chopin writes in PostgreSQL what it deletes, each blob with the ETag it was listed with. If a server process stops partway, the next cleanup, in any server process, finishes that list before it does anything else.
   - Each blob goes only with the ETag it was listed with, so one written since stays.
-  - A prefix whose listing Chopin can't fully read keeps everything.
-  - A name starting with `_`, such as a repository's bases, is never a document's.
-  - On an account with a hierarchical namespace, it deletes the files first, then the empty folders, deepest first, and the document's own folder last. A folder that something was written to since stays.
-  - An archived document's files stay. Nothing is deleted for age.
-- **Repository bases:** with `SNAPSHOT_IMAGES=on`, each repository's bases go under `REPOSITORY/_bases/BASE_ID/`, where `REPOSITORY` is the repository's ID and `BASE_ID` the base's. The pool machine that builds a base writes it, and the sweep never deletes it, so the store grows with each rebuild. See [Storage that bases take](pool-image-bases.md#storage-that-bases-take).
+  - A prefix whose listing Chopin can't fully read keeps everything, and so does a document whose recorded manifest Chopin can't read, or that differs from the one it recorded.
+  - A top-level name starting with `_` is never a repository's.
+  - On an account with a hierarchical namespace, Chopin deletes the files first, then the empty folders, deepest first, and a deleted document's own folder last. A folder that something was written to since stays.
+  - Nothing is deleted for its age, and no clock decides what is deleted.
+- **Storage per document:** each cleanup records what each document's prefix holds afterwards. An operator, or a pool status token, reads it with `GET /api/pool/snapshot-storage`, which answers the total bytes and each document's `document`, `repository`, `bytes`, and `objects`, the largest first:
+
+  ```bash
+  curl -fsS -H "Authorization: Bearer $POOL_STATUS_TOKEN" https://CHOPIN_HOST/api/pool/snapshot-storage
+  ```
+
+  Replace `CHOPIN_HOST` with your server's host name. `POOL_STATUS_TOKEN` holds a pool status token.
+- **Repository bases:** with `SNAPSHOT_IMAGES=on`, each repository's bases go under `REPOSITORY/_bases/BASE_ID/`, where `REPOSITORY` is the repository's ID and `BASE_ID` the base's. The pool machine that builds a base writes it. A cleanup deletes a base's folder once no Planner needs it. See [Storage that bases take](pool-image-bases.md#storage-that-bases-take).
 
 #### What's next
 

@@ -8,6 +8,8 @@ import {
 	type StoreCheckpointHead,
 } from "./checkpoint-head";
 import { type DelegationKey, prefixSas, SAS_VERSION, sasTime } from "./sas";
+import type { CollectionItem, DocumentCollection, Lease } from "../storage/model";
+import type { MachineStore } from "../storage/port";
 
 /** Where Chopin keeps its Planners' saved files: an Azure Blob Storage container. */
 export type SnapshotStoreConfig = {
@@ -105,15 +107,40 @@ export const SNAPSHOT_SAS_MS = 15 * 60_000;
 const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
 /** What Azure takes as a SAS's correlation ID (`scid`). */
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-/** How often the store is swept for what deleted documents and old probes left. */
+/** How often the store is swept for saved files nothing needs, and old probes. */
 export const SNAPSHOT_SWEEP_MS = 60 * 60_000;
-/**
- * How recently a prefix may have been written and still be swept: longer than any SAS lives, so no
- * credential handed out for it can still write there.
- */
-const QUIET_MS = SNAPSHOT_SAS_MS + SKEW_MS;
+/** How soon a sweep that left a collection unfinished is tried again. */
+const UNFINISHED_RETRY_MS = 60_000;
 /** How old a machine's probe is before it goes. */
 const PROBE_KEPT_MS = 24 * 60 * 60_000;
+/** The folder under a repository's prefix that holds its bases, one folder per base id. */
+const BASES = "_bases";
+/** A base's id, the name of its folder. */
+const BASE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/**
+ * The names the snapshot engine writes in a document's prefix, which a collection may delete: chain
+ * heads, manifests, and data objects named by their SHA-256 or by a keyed name. Anything else stays.
+ */
+const ENGINE_NAME =
+	/^(?:heads\/[A-Za-z0-9._-]{1,128}\.json|manifests\/[A-Za-z0-9._-]{1,128}\.json|data\/(?:sha256|keyed)\/([0-9a-f]{2})\/\1[0-9a-f]{62})$/;
+/** The longest head and manifest a collection reads, as Chopin reads them elsewhere. */
+const HEAD_BYTES = 4 * 1024;
+const MANIFEST_BYTES = 1024 * 1024;
+/** How many times a planned delete is asked before a sweep leaves its collection for the next. */
+const DELETE_TRIES = 3;
+/** How many deletes a collection has in flight at once. */
+const DELETES_AT_ONCE = 8;
+
+/** What a sweep asks storage: to begin, plan and end collections, and keep what each found. */
+export type SnapshotCollections = Pick<
+	MachineStore,
+	| "beginDocumentCollection"
+	| "beginBasesCollection"
+	| "planCollection"
+	| "endCollection"
+	| "unfinishedCollections"
+	| "recordSnapshotUsage"
+>;
 
 /**
  * A listing: the next level's prefixes, or the blobs with what each was when listed. `sound` is false
@@ -123,7 +150,7 @@ const PROBE_KEPT_MS = 24 * 60 * 60_000;
 type Listed = {
 	prefixes: string[];
 	/** Each blob, and on an account with a hierarchical namespace each directory under the prefix. */
-	blobs: Array<{ name: string; modified: number; etag: string; directory: boolean }>;
+	blobs: Array<{ name: string; modified: number; etag: string; directory: boolean; size: number }>;
 	/** A listed entry said the account has a hierarchical namespace: its folders are real. */
 	hierarchical: boolean;
 	sound: boolean;
@@ -201,11 +228,6 @@ export class SnapshotStore {
 	#nextSweep = 0;
 	/** The misconfiguration last logged, until the store works again: each is logged once. */
 	#logged: string | undefined;
-	/**
-	 * When each sweep in this process first found a document gone, by its prefix: its files go only
-	 * once no SAS handed out for it before then can still write there. A restart starts the wait again.
-	 */
-	#goneSince = new Map<string, number>();
 	#keyEnds = 0;
 	#asking: Promise<DelegationKey> | undefined;
 	/** When each name was last probed, for `SNAPSHOT_PROBE_EVERY_MS`, and the names being probed. */
@@ -400,20 +422,34 @@ export class SnapshotStore {
 	}
 
 	/**
-	 * Deletes, once an hour at most, the saved files of documents that are gone (`gone`, by
-	 * repository and document id), and machines' probes older than a day. A document's files go only
-	 * once 20 minutes have passed since a sweep first found it gone, longer than any SAS handed out
-	 * before then lasts, and none was written in the last 20 minutes. Each blob goes only as it was
-	 * listed (its ETag), and a prefix whose listing Chopin can't fully read keeps everything. An
-	 * archived document isn't gone, as archiving can be undone. Resolves with how many blobs went.
+	 * Deletes, once an hour at most, the saved files nothing needs, and machines' probes older than a
+	 * day. First it finishes every collection a server process began and left unfinished. Then, for
+	 * each document's prefix, a collection (`beginDocumentCollection`) that keeps what the document's
+	 * current chain recorded and the head file that chain names; and, for each repository, a
+	 * collection of its bases (`beginBasesCollection`) that keeps every base still current or needed.
+	 * A collection deletes only names the snapshot engine writes, writes its plan (each blob with the
+	 * ETag it was listed with) before it deletes anything, and deletes each blob only as it was listed.
+	 * A prefix whose listing Chopin can't fully read, or a kept manifest it can't read, keeps
+	 * everything. Resolves with how many blobs went.
 	 */
-	async sweep(gone: (repository: string, document: string) => Promise<boolean>): Promise<number> {
+	async sweep(collections: SnapshotCollections, lease: () => Lease): Promise<number> {
 		let now = this.#now();
 		if (now < this.#nextSweep) return 0;
 		this.#nextSweep = now + SNAPSHOT_SWEEP_MS;
 		let token = await managedIdentityToken(this.#fetch(), this.config.clientId);
 		let deleted = 0;
-		let seen = new Set<string>();
+		// A collection left unfinished holds back its scope's writes, so it is finished first: its plan to
+		// the last blob, whichever process wrote it.
+		for (let unfinished of await collections.unfinishedCollections()) {
+			try {
+				if (unfinished.plan) deleted += await this.#carryOut(token, unfinished.plan);
+				await collections.endCollection(lease(), unfinished.epoch);
+			} catch (error) {
+				this.#nextSweep = now + UNFINISHED_RETRY_MS;
+				throw error;
+			}
+		}
+		let failed: unknown;
 		for (let top of (await this.#list(token, "", "/")).prefixes) {
 			if (top === `${PROBE}/`) {
 				let { blobs, sound } = await this.#list(token, top);
@@ -425,34 +461,213 @@ export class SnapshotStore {
 				);
 				continue;
 			}
-			// A hierarchical account says so in this listing too, for a document folder that's already empty.
-			let documents = await this.#list(token, top, "/");
-			for (let prefix of documents.prefixes) {
-				let [repository, document, rest] = prefix.split("/");
-				// A name starting with `_` is the store's own, such as a repository's bases, never a document's.
-				if (
-					!repository || !document || rest !== "" || !SEGMENT.test(repository)
-					|| !SEGMENT.test(document) || document.startsWith("_") || repository.startsWith("_")
-					|| !await gone(repository, document)
-				) continue;
-				seen.add(prefix);
-				let since = this.#goneSince.get(prefix);
-				if (since === undefined) this.#goneSince.set(prefix, since = now);
-				if (now - since < QUIET_MS) continue;
-				let { blobs, sound, hierarchical } = await this.#list(token, prefix);
-				if (!sound || blobs.some(blob => blob.modified >= now - QUIET_MS)) continue;
-				deleted += await this.#deleteAll(token, blobs);
-				// A hierarchical account keeps the document's folder itself; it goes once empty.
-				if (hierarchical || documents.hierarchical) {
-					await this.#deleteFolder(token, prefix.slice(0, -1));
+			let repository = top.slice(0, -1);
+			// A name starting with `_` is the store's own, never a repository's.
+			if (!SEGMENT.test(repository) || repository.startsWith("_")) continue;
+			let children = await this.#list(token, top, "/");
+			for (let prefix of children.prefixes) {
+				let [, name, rest] = prefix.split("/");
+				if (!name || rest !== "" || !SEGMENT.test(name)) continue;
+				try {
+					if (name === BASES) {
+						deleted += await this.#collectBases(token, collections, lease, repository);
+					} else if (!name.startsWith("_")) {
+						deleted += await this.#collectDocument(
+							token,
+							collections,
+							lease,
+							repository,
+							name,
+							children.hierarchical,
+						);
+					}
+				} catch (error) {
+					failed ??= error;
 				}
 			}
 		}
-		// A prefix no longer listed has gone, so its wait is forgotten.
-		for (let prefix of this.#goneSince.keys()) {
-			if (!seen.has(prefix)) this.#goneSince.delete(prefix);
+		if (failed !== undefined) {
+			this.#nextSweep = now + UNFINISHED_RETRY_MS;
+			throw failed;
 		}
 		this.#logged = undefined;
+		return deleted;
+	}
+
+	/**
+	 * Collects a document's prefix: deletes what the engine wrote there that its current chain's
+	 * recorded generations, and the head file that chain names, don't need. A collection it couldn't
+	 * carry out to the end after writing its plan stays unfinished, for the next sweep.
+	 */
+	async #collectDocument(
+		token: string,
+		collections: SnapshotCollections,
+		lease: () => Lease,
+		repository: string,
+		document: string,
+		hierarchical: boolean,
+	): Promise<number> {
+		let begun = await collections.beginDocumentCollection(lease(), repository, document);
+		if (begun === "busy") return 0;
+		let ended = true;
+		try {
+			let prefix = `${repository}/${document}/`;
+			let keep = await this.#kept([repository, document], begun);
+			let listed = await this.#list(token, prefix);
+			if (!keep || !listed.sound) return 0;
+			let files = listed.blobs.filter(blob => !blob.directory);
+			// A live document keeps what it holds that the engine doesn't write; a deleted one keeps nothing
+			// no fork waits on.
+			let gone = begun.chain === undefined;
+			let doomed = files.filter(blob => {
+				let name = blob.name.slice(prefix.length);
+				return (gone || ENGINE_NAME.test(name)) && !keep.has(name);
+			});
+			let deleted = 0;
+			if (doomed.length) {
+				let plan = doomed.map(({ name, etag }) => ({ name, etag }));
+				if (!await collections.planCollection(lease(), begun.epoch, plan)) return 0;
+				ended = false;
+				deleted = await this.#carryOut(token, plan);
+				ended = true;
+			}
+			let left = files.filter(blob => !doomed.includes(blob));
+			// A hierarchical account keeps folders: they go once empty, deepest first, and a deleted
+			// document's own folder last.
+			if (listed.hierarchical && (doomed.length || gone)) {
+				let folders = listed.blobs.filter(blob => blob.directory)
+					.sort((a, b) => b.name.split("/").length - a.name.split("/").length);
+				for (let folder of folders) await this.#deleteFolder(token, folder.name);
+			}
+			if (gone && !left.length && (listed.hierarchical || hierarchical)) {
+				await this.#deleteFolder(token, prefix.slice(0, -1));
+			}
+			if (!gone) {
+				await collections.recordSnapshotUsage(lease(), begun.epoch, {
+					document,
+					repositoryId: repository,
+					bytes: left.reduce((sum, blob) => sum + blob.size, 0),
+					objects: left.length,
+				});
+			}
+			return deleted;
+		} finally {
+			if (ended) await collections.endCollection(lease(), begun.epoch);
+		}
+	}
+
+	/**
+	 * What a document collection keeps, by name under the document's prefix: each kept generation's
+	 * manifest and every object it names, and the current chain's head file, the manifest it names and
+	 * that manifest's objects. None where a kept generation's manifest is missing or isn't the one
+	 * recorded: then the collection keeps everything.
+	 */
+	async #kept(segments: string[], begun: DocumentCollection): Promise<Set<string> | undefined> {
+		let keep = new Set<string>();
+		for (let generation of begun.generations) {
+			let key = `manifests/${generation.snapshotId}.json`;
+			let text = await this.read(segments, key, MANIFEST_BYTES);
+			if (text === undefined) return undefined;
+			let sha = createHash("sha256").update(text).digest("hex");
+			let names = text && sha === generation.manifestSha256 ? manifestNames(text) : undefined;
+			if (!names) return undefined;
+			keep.add(key);
+			for (let name of names) keep.add(name);
+		}
+		if (begun.chain === undefined) return keep;
+		let headKey = `heads/${begun.chain}.json`;
+		keep.add(headKey);
+		let head = await this.read(segments, headKey, HEAD_BYTES);
+		let manifestKey = head === undefined ? undefined : headManifest(head);
+		if (manifestKey === undefined) return keep;
+		keep.add(manifestKey);
+		let text = await this.read(segments, manifestKey, MANIFEST_BYTES);
+		for (let name of (text === undefined ? undefined : manifestNames(text)) ?? []) keep.add(name);
+		return keep;
+	}
+
+	/**
+	 * Collects a repository's bases: deletes each base folder that is no current base, that no chain
+	 * is pinned to and no recorded generation of a current chain names, and no open builder writes.
+	 */
+	async #collectBases(
+		token: string,
+		collections: SnapshotCollections,
+		lease: () => Lease,
+		repository: string,
+	): Promise<number> {
+		let begun = await collections.beginBasesCollection(lease(), repository);
+		if (begun === "busy") return 0;
+		let ended = true;
+		try {
+			let keep = new Set(begun.bases);
+			let listed = await this.#list(token, `${repository}/${BASES}/`, "/");
+			if (!listed.sound) return 0;
+			let doomed: Listed["blobs"] = [];
+			let folders: Listed["blobs"] = [];
+			for (let prefix of listed.prefixes) {
+				let id = prefix.split("/")[2];
+				if (!id || !BASE_ID.test(id) || keep.has(id)) continue;
+				let base = await this.#list(token, prefix);
+				if (!base.sound) return 0;
+				doomed.push(...base.blobs.filter(blob => !blob.directory));
+				folders.push(...base.blobs.filter(blob => blob.directory), {
+					name: prefix.slice(0, -1),
+					modified: 0,
+					etag: "",
+					directory: true,
+					size: 0,
+				});
+			}
+			if (!doomed.length && !folders.length) return 0;
+			let plan = doomed.map(({ name, etag }) => ({ name, etag }));
+			if (plan.length) {
+				if (!await collections.planCollection(lease(), begun.epoch, plan)) return 0;
+				ended = false;
+			}
+			let deleted = await this.#carryOut(token, plan);
+			ended = true;
+			// Deepest first: a hierarchical account refuses a folder that still holds anything.
+			folders.sort((a, b) => b.name.split("/").length - a.name.split("/").length);
+			if (listed.hierarchical) {
+				for (let folder of folders) await this.#deleteFolder(token, folder.name);
+			}
+			return deleted;
+		} finally {
+			if (ended) await collections.endCollection(lease(), begun.epoch);
+		}
+	}
+
+	/**
+	 * Deletes every blob of a written plan, each only as it was listed (its ETag), until Azure has
+	 * answered for each: deleted, gone already, or written since (412, so it stays). A blob Azure
+	 * doesn't answer for after `DELETE_TRIES` asks is a `SnapshotStoreError`, and its plan stays for the
+	 * next sweep. Resolves with how many blobs went.
+	 */
+	async #carryOut(token: string, plan: CollectionItem[]): Promise<number> {
+		let deleted = 0;
+		let next = 0;
+		let failed: unknown;
+		let worker = async () => {
+			while (next < plan.length && failed === undefined) {
+				let item = plan[next++]!;
+				for (let tries = 1;; tries++) {
+					let answer = await this.#deleteAs(token, item).catch((error: unknown) => error);
+					if (answer === "deleted" || answer === "gone" || answer === "changed") {
+						if (answer === "deleted") deleted++;
+						break;
+					}
+					if (tries >= DELETE_TRIES) {
+						failed ??= answer instanceof Error
+							? answer
+							: new SnapshotStoreError(`Azure didn't answer a delete on ${this.host} (${answer}).`);
+						return;
+					}
+				}
+			}
+		};
+		await Promise.all(Array.from({ length: Math.min(DELETES_AT_ONCE, plan.length) }, worker));
+		if (failed !== undefined) throw failed;
 		return deleted;
 	}
 
@@ -562,7 +777,14 @@ export class SnapshotStore {
 				}
 				let directory = blob!.includes("<ResourceType>directory</ResourceType>");
 				if (directory) listed.hierarchical = true;
-				listed.blobs.push({ name: plain, modified, etag: unescapeXml(etag), directory });
+				let length = /<Content-Length>(\d{1,15})<\/Content-Length>/.exec(blob!)?.[1];
+				listed.blobs.push({
+					name: plain,
+					modified,
+					etag: unescapeXml(etag),
+					directory,
+					size: length === undefined ? 0 : Number(length),
+				});
 			}
 			marker = /<NextMarker>([^<]*)<\/NextMarker>/.exec(text)?.[1] ?? "";
 		} while (marker);
@@ -605,6 +827,29 @@ export class SnapshotStore {
 			},
 		});
 		return answer.status >= 200 && answer.status < 300 ? 1 : 0;
+	}
+
+	/**
+	 * Asks Azure to delete `blob` only as it was listed: `deleted`, `gone` (404, it already went), or
+	 * `changed` (412, written since, so it stays); any other answer is its status, to ask again.
+	 */
+	async #deleteAs(
+		token: string,
+		blob: CollectionItem,
+	): Promise<"deleted" | "gone" | "changed" | number> {
+		let path = blob.name.split("/").map(encodeURIComponent).join("/");
+		let answer = await this.#ask(`${this.config.url}/${path}`, {
+			method: "DELETE",
+			headers: {
+				authorization: `Bearer ${token}`,
+				"x-ms-version": SAS_VERSION,
+				"if-match": blob.etag,
+			},
+		});
+		if (answer.status >= 200 && answer.status < 300) return "deleted";
+		if (answer.status === 404) return "gone";
+		if (answer.status === 412) return "changed";
+		return answer.status;
 	}
 
 	#now() {
@@ -834,6 +1079,48 @@ async function managedIdentityToken(fetch: Fetch, clientId?: string): Promise<st
 		);
 	}
 	return token;
+}
+
+/**
+ * Every object a manifest names, by name under its document's prefix (`blobs`, and each diff chunk's
+ * `dataKey`), or none for a manifest that isn't JSON naming them as strings.
+ */
+function manifestNames(text: string): string[] | undefined {
+	let manifest: unknown;
+	try {
+		manifest = JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+	if (typeof manifest !== "object" || manifest === null) return undefined;
+	let { blobs, diff } = manifest as { blobs?: unknown; diff?: { chunks?: unknown } };
+	let names: string[] = [];
+	if (blobs !== undefined) {
+		if (!Array.isArray(blobs) || !blobs.every(name => typeof name === "string")) return undefined;
+		names.push(...blobs);
+	}
+	let chunks = diff?.chunks;
+	if (chunks !== undefined) {
+		if (!Array.isArray(chunks)) return undefined;
+		for (let chunk of chunks as unknown[]) {
+			let dataKey = (chunk as { dataKey?: unknown } | null)?.dataKey;
+			if (typeof dataKey !== "string") return undefined;
+			names.push(dataKey);
+		}
+	}
+	return names;
+}
+
+/** The manifest a chain's head file names (`manifests/ID.json`), or none for a head that names none. */
+function headManifest(text: string): string | undefined {
+	try {
+		let key = (JSON.parse(text) as { manifestKey?: unknown } | null)?.manifestKey;
+		return typeof key === "string" && /^manifests\/[A-Za-z0-9._-]{1,128}\.json$/.test(key)
+			? key
+			: undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 /**
