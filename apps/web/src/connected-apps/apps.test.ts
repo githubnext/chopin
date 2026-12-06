@@ -1,14 +1,15 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 
 import { approvedLine, noticeTitle, scopeLines, unseen, usedLine } from "./apps";
 import { safeSessionStorage } from "@chopin/editor/browser-storage";
 
 import {
+	beforeSignOut,
 	forgetSignedOutApps,
+	settleSignOutEverywhere,
 	signedOutApps,
 	signedOutEverywhere,
 	signedOutLine,
-	signedOutUnconfirmed,
 } from "./sign-out";
 
 import type { ConnectedApp } from "@chopin/protocol/connected-apps";
@@ -106,22 +107,72 @@ describe("the sign-in page after a sign-out", () => {
 });
 
 describe("the sign-in page after signing out everywhere", () => {
-	test("says every browser is signed out, with every app the person approved", () => {
+	test("says every sign-in ended, with every app the person approved", () => {
 		expect(signedOutLine([], "confirmed")).toBe(
-			"You're signed out of Chopin in every browser.",
+			"You're signed out of Chopin everywhere.",
 		);
 		expect(signedOutLine(["atomic"], "confirmed")).toBe(
-			"You're signed out of Chopin in every browser, and atomic, which you approved, is disconnected. To use it again, connect it again from the app.",
+			"You're signed out of Chopin everywhere, and atomic, which you approved, is disconnected. To use it again, connect it again from the app.",
 		);
 		expect(signedOutLine(["atomic", "VS Code"], "confirmed")).toBe(
-			"You're signed out of Chopin in every browser, and the 2 apps you approved are disconnected: atomic and VS Code. To use one again, connect it again from the app.",
+			"You're signed out of Chopin everywhere, and the 2 apps you approved are disconnected: atomic and VS Code. To use one again, connect it again from the app.",
 		);
 	});
 
-	test("says Chopin couldn't confirm the other browsers, and how to be sure, when it couldn't", () => {
+	test("says Chopin couldn't confirm it, and how to be sure, when it couldn't", () => {
 		expect(signedOutLine(["atomic"], "unconfirmed")).toBe(
-			"You're signed out of Chopin in this browser, but Chopin couldn't confirm that your other browsers are signed out too. To be sure, sign in, then choose Sign out everywhere again.",
+			"You're signed out of Chopin in this browser, but Chopin couldn't confirm that you're signed out everywhere. To be sure, sign in, then choose Sign out everywhere again.",
 		);
+	});
+});
+
+describe("signing out everywhere, as the sign-in page reads it", () => {
+	let originalFetch = globalThis.fetch;
+	afterEach(() => {
+		globalThis.fetch = originalFetch;
+		forgetSignedOutApps();
+	});
+	/** Chopin listing Atomic, approved in another browser, and VS Code, approved in this one. */
+	function listing() {
+		globalThis.fetch = Object.assign(async (input: string | URL | Request) => {
+			expect(String(input)).toBe("/api/oauth/grants");
+			return Response.json({
+				grants: [ATOMIC, { ...ATOMIC, id: "grant-2", name: "VS Code", thisSession: true }],
+			});
+		}, { preconnect: originalFetch.preconnect }) as typeof fetch;
+	}
+	let unconfirmed =
+		"You're signed out of Chopin in this browser, but Chopin couldn't confirm that you're signed out everywhere. To be sure, sign in, then choose Sign out everywhere again.";
+
+	test("says nothing ended everywhere for a reload that comes before a server answered", async () => {
+		listing();
+		await beforeSignOut(true);
+		expect(signedOutEverywhere()).toBe("asked");
+		expect(signedOutLine(signedOutApps(), signedOutEverywhere())).toBe(unconfirmed);
+	});
+
+	test("says every sign-in ended, naming every app, only once a server signed out", async () => {
+		listing();
+		await beforeSignOut(true);
+		settleSignOutEverywhere("signed-out");
+		expect(signedOutLine(signedOutApps(), signedOutEverywhere())).toBe(
+			"You're signed out of Chopin everywhere, and the 2 apps you approved are disconnected: Atomic and VS Code. To use one again, connect it again from the app.",
+		);
+	});
+
+	test("says it couldn't confirm when the sign-out ended unconfirmed, and names no app", async () => {
+		listing();
+		await beforeSignOut(true);
+		settleSignOutEverywhere("unconfirmed");
+		expect(signedOutLine(signedOutApps(), signedOutEverywhere())).toBe(unconfirmed);
+	});
+
+	test("a later sign-out of one browser keeps nothing of an earlier sign-out everywhere", async () => {
+		listing();
+		await beforeSignOut(true);
+		await beforeSignOut();
+		expect(signedOutEverywhere()).toBeUndefined();
+		expect(signedOutApps()).toEqual(["VS Code"]);
 	});
 });
 
@@ -138,14 +189,14 @@ describe("what a sign-out kept for the sign-in page", () => {
 		expect(signedOutApps(AT)).toEqual([]);
 	});
 
-	test("keeps whether it was everywhere, and an unconfirmed one replaces it", () => {
+	test("keeps whether it was everywhere, and how a server answered", () => {
 		safeSessionStorage.setItem(
 			KEY,
 			JSON.stringify({ names: ["atomic"], at: AT, everywhere: "confirmed" }),
 		);
 		expect(signedOutEverywhere(AT + 60_000)).toBe("confirmed");
 		expect(signedOutEverywhere(AT + 3 * 60_000)).toBeUndefined();
-		signedOutUnconfirmed();
+		settleSignOutEverywhere("unconfirmed");
 		expect(signedOutEverywhere()).toBe("unconfirmed");
 		expect(signedOutApps()).toEqual([]);
 		safeSessionStorage.setItem(KEY, JSON.stringify({ names: [], at: AT, everywhere: "maybe" }));

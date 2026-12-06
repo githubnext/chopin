@@ -126,6 +126,9 @@ describe("signing out", () => {
 		await expect(settle(Api.logout({ everywhere: true, retried: true }))).resolves.toBe(
 			"unconfirmed",
 		);
+		// Only the server's own answer that it signed out (204) is done: another success isn't.
+		answering(() => new Response("{}", { status: 200 }), "/auth/logout?everywhere=1");
+		await expect(settle(Api.logout({ everywhere: true }))).rejects.toMatchObject({ status: 200 });
 		// Signing out of this browser alone is never unconfirmed: a 401 there is a failure.
 		answering(asked => asked === 1 ? unavailable("1") : new Response(null, { status: 401 }));
 		await expect(settle(Api.logout())).rejects.toMatchObject({ status: 401 });

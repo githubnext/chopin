@@ -31,7 +31,7 @@ export type AccountMenuState = {
 	onConnectedApps?: () => void;
 	onShortcuts: () => void;
 	onSignOut: () => void;
-	/** Set where people sign in with GitHub: asks first, then signs out of every browser. */
+	/** Set where people sign in with GitHub: asks first, then ends every sign-in of the person. */
 	onSignOutEverywhere?: () => void;
 };
 

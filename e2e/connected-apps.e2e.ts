@@ -258,7 +258,7 @@ test("signing out everywhere from one browser ends the person's other browsers a
 	await page.getByRole("menuitem", { name: "Sign out everywhere…" }).click();
 	let dialog = page.getByRole("dialog", { name: "Sign out everywhere?" });
 	await expect(dialog).toContainText(
-		`@${handle} is signed out of Chopin in every browser, this one included, and every app you approved is disconnected.`,
+		`Every Chopin sign-in of @${handle} ends: in every browser, this one included, and any kept for work still running. Every app you approved is disconnected.`,
 	);
 	await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
 	// The first answer comes from a server past its writer lease, as during a takeover: the dialog
@@ -277,16 +277,17 @@ test("signing out everywhere from one browser ends the person's other browsers a
 	await expect(dialog.getByRole("status")).toHaveText(
 		"Chopin is restarting. Trying again in 1 second…",
 	);
-	await expect(page.getByRole("status").filter({ hasText: "every browser" })).toHaveText(
-		"You're signed out of Chopin in every browser, and Atomic, which you approved, is disconnected. To use it again, connect it again from the app.",
-	);
+	await expect(page.getByRole("status").filter({ hasText: "signed out of Chopin everywhere" }))
+		.toHaveText(
+			"You're signed out of Chopin everywhere, and Atomic, which you approved, is disconnected. To use it again, connect it again from the app.",
+		);
 	expect(refused).toBe(2);
 	expect(await listDocuments(baseURL!, token)).toBe(401);
 
 	// The other browser's sign-in ended with it: opened again, it shows the sign-in page.
 	await elsewhere.reload();
 	await expect(elsewhere.getByRole("link", { name: "Continue with GitHub" })).toBeVisible();
-	await expect(elsewhere.getByText("every browser")).toHaveCount(0);
+	await expect(elsewhere.getByText("signed out of Chopin everywhere")).toHaveCount(0);
 });
 
 test("Connected apps shows an app connected while it's open, within a minute", async ({ baseURL, browser, page }) => {

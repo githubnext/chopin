@@ -331,7 +331,7 @@ const LOGOUT_TRIES = 40;
 export type LogoutOutcome = "signed-out" | "unconfirmed";
 
 /**
- * Signs out of this browser, or with `everywhere` out of every browser of the person, with every app
+ * Signs out of this browser, or with `everywhere` ends every sign-in of the person, with every app
  * they approved and the work resting on their sign-in. A 503 is a server that can't make the sign-out
  * last yet, as one handing over to the next: `onWait` hears how long until it is asked again, after
  * the wait it names (Retry-After) or a growing one, until `LOGOUT_WINDOW_MS` is up, the last wait cut
@@ -353,7 +353,8 @@ export async function logout(
 		let result = await fetch(everywhere ? "/auth/logout?everywhere=1" : "/auth/logout", {
 			method: "POST",
 		});
-		if (result.ok) return "signed-out";
+		// Signing out everywhere is done only on a server's own answer that it did (204).
+		if (everywhere ? result.status === 204 : result.ok) return "signed-out";
 		if (everywhere && result.status === 401 && (attempt > 1 || retried)) return "unconfirmed";
 		let named = Number(result.headers.get("retry-after") || Number.NaN);
 		let wait = Math.max(

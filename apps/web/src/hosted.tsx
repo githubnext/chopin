@@ -158,7 +158,7 @@ export function HostedApp(
 		agent: boolean;
 		/** This Chopin lets apps connect to it with OAuth, so a person has Connected apps. */
 		connectedApps?: boolean;
-		/** People sign in with GitHub, so they can sign out of every browser at once. */
+		/** People sign in with GitHub, so they can end every sign-in of theirs at once. */
 		signOutEverywhere?: boolean;
 		user: Api.User;
 	},
