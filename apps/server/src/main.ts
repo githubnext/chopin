@@ -53,6 +53,7 @@ import {
 } from "./harness/remote/endpoint";
 import {
 	answerBy,
+	askOnce,
 	notAttachedRefusal,
 	PlannerAsks,
 	PlannerAttachments,
@@ -1931,7 +1932,7 @@ async function plannerStarting(
 	return await untilAnswer(
 		plannerAttachments,
 		channelId,
-		(left, signal) => askPlanner(channelId, cause, by, requested, left, signal),
+		signal => askPlanner(channelId, cause, by, requested, signal),
 		answerBy(requested?.since ?? performance.now()),
 	);
 }
@@ -1945,7 +1946,6 @@ async function askPlanner(
 	cause: LeaseCause,
 	by?: string,
 	requested?: RequestStarted,
-	left: () => number = answerBy(requested?.since ?? performance.now()),
 	signal?: AbortSignal,
 ): Promise<boolean | undefined> {
 	if (!plannerAttachments || !mayLease(cause)) return false;
@@ -1955,17 +1955,16 @@ async function askPlanner(
 	// different cause or person, such as an explicit Retry, asks on its own (`PlannerAsks`).
 	return await plannerAsks.ask(
 		`${channelId}\n${cause}\n${by ?? ""}`,
-		() => askOnce(channelId, cause, by, left),
+		() => askPlannerOnce(channelId, cause, by),
 		signal,
 	);
 }
 
 /** `askPlanner`'s asking itself, once at a time per document. */
-async function askOnce(
+async function askPlannerOnce(
 	channelId: string,
 	cause: LeaseCause,
 	by: string | undefined,
-	left: () => number,
 ): Promise<boolean> {
 	if (!plannerAttachments) return false;
 	// A message to its Planner fixes its document's OS from now on, whether or not it runs yet; its
@@ -1973,32 +1972,27 @@ async function askOnce(
 	await experiments?.fixOs(channelId).catch(err =>
 		console.error("chopin: could not fix a document's OS as its Planner was asked -", err)
 	);
-	if (plannerAttachments.attached(channelId)) {
-		await experiments?.plannerAsked(channelId, cause, by);
-		return false;
-	}
-	// A Planner a cut closed is shown as attached through its window and is on its way back: the
-	// request waits for it there, never refused for arriving first.
-	if (
-		plannerAttachments.reconnecting(channelId)
-		&& await plannerAttachments.resumed(channelId, left())
-	) {
-		await experiments?.plannerAsked(channelId, cause, by);
-		return false;
-	}
-	if (!experiments) return false;
-	await experiments.plannerAsked(channelId, cause, by);
-	let starting = await experiments.plannerStarting(channelId);
-	let phase = starting?.waiting === undefined
-		? undefined
-		: (await experiments.runnerStatus(channelId))?.phase;
-	if (
-		!starting || (starting.waiting !== undefined && phase !== "starting" && phase !== "connecting")
-	) {
-		return false;
-	}
-	void plannerAiReady(channelId);
-	return true;
+	return await askOnce(
+		plannerAttachments,
+		channelId,
+		async () => await experiments?.plannerAsked(channelId, cause, by),
+		async () => {
+			if (!experiments) return false;
+			await experiments.plannerAsked(channelId, cause, by);
+			let starting = await experiments.plannerStarting(channelId);
+			let phase = starting?.waiting === undefined
+				? undefined
+				: (await experiments.runnerStatus(channelId))?.phase;
+			if (
+				!starting
+				|| (starting.waiting !== undefined && phase !== "starting" && phase !== "connecting")
+			) {
+				return false;
+			}
+			void plannerAiReady(channelId);
+			return true;
+		},
+	);
 }
 
 /**
