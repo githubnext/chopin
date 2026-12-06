@@ -1411,9 +1411,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		let missed = (starts.get(documentId)?.missed ?? 0) + 1;
 		let why = said ? { why: said.reason } : {};
+		// A wake typing started takes one machine: missed there, it moves to no other, and the next
+		// message asks again.
+		let typed = typingWakes.delete(documentId);
 		if (missed < POOL_START_MISSES) {
 			let again: AgainReason = how === "start-deadline" ? "start-moved" : "start-failed";
 			starts.set(documentId, { missed, ...why, again });
+			if (typed) {
+				forgetPlannerRequest(documentId);
+				return;
+			}
 			options.plannerNotice?.(
 				documentId,
 				NOTICES[how === "start-deadline" ? "start-moved" : how](said?.reason),
@@ -1545,6 +1552,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	function plannerCanLease(item: PoolItem) {
 		return plannerRequests.has(item.documentId) && plannerLeasable(item.documentId)
+			&& !typingWakeExpired(item.documentId, auth.clock().getTime())
 			&& auth.sessions.signedIn(item.userId);
 	}
 
@@ -2262,14 +2270,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return documents.map(({ id, url }) => ({ id, url }));
 	}
 
-	async function useDocument(documentId: string) {
+	/** The top document of `documentId` (itself, or its parent), unless it is gone or archived. */
+	async function documentOf(documentId: string) {
 		if (!options.planners || !auth.machines.durable) return;
 		let channel = await auth.storage.channels.get(documentId);
 		if (channel?.parentChannelId) {
 			channel = await auth.storage.channels.get(channel.parentChannelId);
 		}
-		if (!channel || channel.archivedAt) return;
-		inUse.set(channel.id, auth.clock().getTime());
+		return channel && !channel.archivedAt ? channel : undefined;
+	}
+	async function useDocument(documentId: string) {
+		let channel = await documentOf(documentId);
+		if (channel) inUse.set(channel.id, auth.clock().getTime());
 		return channel;
 	}
 
@@ -2285,11 +2297,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * this never reaches `plannerAsked`.
 	 */
 	async function plannerFocused(documentId: string): Promise<void> {
-		let channel = await auth.storage.channels.get(documentId);
-		if (channel?.parentChannelId) {
-			channel = await auth.storage.channels.get(channel.parentChannelId);
-		}
-		if (!channel || channel.archivedAt) return;
+		let channel = await documentOf(documentId);
+		if (!channel) return;
 		let id = channel.id;
 		if (!focusKeepsAwake(id, auth.clock().getTime())) return;
 		inUse.set(id, auth.clock().getTime());
@@ -2319,12 +2328,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			);
 	}
 	/**
+	 * Whether `documentId`'s request is a wake typing started that no message followed within
+	 * `TYPING_WAKE_EXPIRY_MS`: such a one leases no runner, even before the sweep lets it go.
+	 */
+	function typingWakeExpired(documentId: string, now: number): boolean {
+		let at = typingWakes.get(documentId);
+		return at !== undefined && (now - at >= TYPING_WAKE_EXPIRY_MS || now < at);
+	}
+	/**
 	 * Typing's wakes that no message followed within `TYPING_WAKE_EXPIRY_MS` let go: a request still
 	 * waiting for a machine is withdrawn; a runner it took sleeps on its usual idle time.
 	 */
 	function typingWakesExpired(now: number) {
-		for (let [documentId, at] of Array.from(typingWakes)) {
-			if (now - at < TYPING_WAKE_EXPIRY_MS && now >= at) continue;
+		for (let documentId of Array.from(typingWakes.keys())) {
+			if (!typingWakeExpired(documentId, now)) continue;
 			typingWakes.delete(documentId);
 			if (!options.attachments?.()?.attached(documentId)) forgetPlannerRequest(documentId);
 		}
@@ -2332,17 +2349,23 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 
 	async function plannerAsked(documentId: string, cause: LeaseCause, by?: string) {
 		if (!mayLease(cause)) return;
-		let channel = await useDocument(documentId);
+		// Typing marks the document in use only once its wake is taken (below): one turned down keeps
+		// no earlier request alive.
+		let typing = cause === "composer-typing";
+		let channel = typing ? await documentOf(documentId) : await useDocument(documentId);
 		if (!channel) return;
 		let now = auth.clock().getTime();
-		if (cause === "composer-typing") {
-			// Typing never retries a failed start, adds nothing to a request already made, and wakes
-			// a document one time until a message follows or the wake lets go.
+		if (typing) {
+			// Typing never retries a failed start, adds nothing to a request already made, wakes a
+			// document one time until a message follows or the wake lets go, and asks nothing of a
+			// Planner attached or kept for its machine meanwhile, which a message reaches as it is.
+			let held = options.attachments?.()?.holding(channel.id);
 			if (
 				stalledSince(channel.id) !== undefined || plannerRequests.has(channel.id)
-				|| typingWakes.has(channel.id)
+				|| typingWakes.has(channel.id) || held?.attached || held?.disconnected
 			) return;
 			typingWakes.set(channel.id, now);
+			inUse.set(channel.id, now);
 		} else {
 			typingWakes.delete(channel.id);
 			lastWork.set(channel.id, now);
@@ -2354,9 +2377,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (!moving && holder?.attached) return;
 		}
 		if (holder?.disconnected) return;
-		if (cause !== "queued-message" && stalledSince(channel.id) !== undefined) {
-			forgetStart(channel.id);
-		}
+		if (
+			cause !== "queued-message" && cause !== "composer-typing"
+			&& stalledSince(channel.id) !== undefined
+		) forgetStart(channel.id);
 		let placed = plannerRequests.get(channel.id);
 		plannerRequests.set(channel.id, placed ?? by);
 		if (by !== undefined && !holder && placed !== undefined) {

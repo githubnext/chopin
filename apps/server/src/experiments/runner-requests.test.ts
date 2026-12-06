@@ -174,6 +174,61 @@ test("a wake typing started lets go five minutes later if no message follows, an
 	}
 });
 
+test("a wake typing started takes one machine: one it missed moves to no other, and a message asks again", async () => {
+	let env = await poolServer();
+	try {
+		let doc = env.channel.id;
+		let first = await env.connectPool("pool-1", LINUX);
+		await env.runtime.plannerAsked(doc, "composer-typing", "U_member");
+		expect((await first.poll([])).planners).toHaveLength(1);
+		// Its backend never attaches.
+		env.advance(POOL_RUNNER_START_DEADLINE_MS);
+		await env.req("GET", "/api/pool/demand", { login: "member" });
+		expect(env.runtime.runnerState(first.id).closeWhy).toBe("start-deadline");
+		let second = await env.connectPool("pool-2", LINUX);
+		expect(await second.poll([])).toEqual({ waiting: true });
+		expect(env.runtime.runnerState(second.id).lease).toBeUndefined();
+		await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+		expect((await second.poll([])).planners).toHaveLength(1);
+	} finally {
+		await env.cleanup();
+	}
+});
+
+test("typing turned down keeps no earlier request alive past its idle time", async () => {
+	let env = await poolServer();
+	try {
+		let doc = env.channel.id;
+		await env.connectPool("pool-windows", "os:windows,arch:x64,size:8");
+		await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+		expect(await env.runtime.plannerStarting(doc)).toMatchObject({ waiting: expect.any(Number) });
+		// Just before its idle time, someone types: the request is already made, so typing adds nothing.
+		env.advance(PLANNER_IDLE_MS - 1_000);
+		await env.runtime.plannerAsked(doc, "composer-typing", "U_member");
+		env.advance(2_000);
+		await env.runtime.sweep();
+		expect(await env.runtime.plannerStarting(doc)).toBeUndefined();
+	} finally {
+		await env.cleanup();
+	}
+});
+
+test("a typing wake past its five minutes leases no runner, even before the sweep lets it go", async () => {
+	let env = await poolServer();
+	try {
+		let doc = env.channel.id;
+		await env.connectPool("pool-windows", "os:windows,arch:x64,size:8");
+		await env.runtime.plannerAsked(doc, "composer-typing", "U_member");
+		env.advance(TYPING_WAKE_EXPIRY_MS + 1_000);
+		// No sweep yet: a machine that can take it connects and asks.
+		let spare = await env.connectPool("pool-1", LINUX);
+		expect(await spare.poll([])).toEqual({ waiting: true });
+		expect(env.runtime.runnerState(spare.id).lease).toBeUndefined();
+	} finally {
+		await env.cleanup();
+	}
+});
+
 test("focus keeps no request waiting for a machine alive", async () => {
 	let env = await poolServer();
 	try {
