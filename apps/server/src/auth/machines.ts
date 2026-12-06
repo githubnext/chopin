@@ -258,6 +258,18 @@ export class Machines {
 		return this.#live(await this.#storage.machines.get(id));
 	}
 
+	/**
+	 * `current`, with GitHub's refusal of `userId` read in the same step (`getWithRefusal`), as both
+	 * were at one moment.
+	 */
+	async currentWithRefusal(
+		id: string,
+		userId: string,
+	): Promise<{ machine: StoredMachine; refusedAt?: Date; lastRefusedAt?: Date }> {
+		let { machine, ...refusal } = await this.#storage.machines.getWithRefusal(id, userId);
+		return { machine: this.#live(machine), ...refusal };
+	}
+
 	#live(machine: StoredMachine | undefined): StoredMachine {
 		if (!machine || machine.revokedAt) throw new MachineError("machine-revoked");
 		return machine;

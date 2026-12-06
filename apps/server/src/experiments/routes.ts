@@ -4596,9 +4596,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					lastRead: async (machineId, userId, since) => {
 						// One read: the machine's token, and a refusal with the sign-in that lifts it, can't
 						// change between two.
-						let { machine, refusedAt, lastRefusedAt } = await auth.storage.machines
-							.getWithRefusal(machineId, userId);
-						if (!machine || machine.revokedAt) throw new MachineError("machine-revoked");
+						let { machine, refusedAt, lastRefusedAt } = await auth.machines.currentWithRefusal(
+							machineId,
+							userId,
+						);
 						return {
 							machine,
 							refused: !!refusedAt || (!!lastRefusedAt && lastRefusedAt.getTime() >= since),
