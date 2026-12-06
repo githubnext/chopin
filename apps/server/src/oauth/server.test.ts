@@ -4221,6 +4221,57 @@ describe("Chopin's OAuth endpoints while PostgreSQL stops answering", () => {
 		}
 	});
 
+	it("answers every request racing a hang's end, or answers it 503 with Retry-After, never without", async () => {
+		let tools = { jsonrpc: "2.0", id: 3, method: "tools/list" };
+		let harness = setup(CONFIG, undefined, new MemoryStorage(), undefined, DEADLINE_MS);
+		let clientId = await harness.register();
+		let tokens = await harness.connect(clientId);
+		let told = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			for (let round = 0; round < 5; round++) {
+				let hung = hang(harness.storage, 1);
+				// Requests keep coming, a millisecond or so apart, while PostgreSQL hangs and as it
+				// answers again.
+				let answers: Promise<Response>[] = [];
+				let began = performance.now();
+				let answered = false;
+				for (let index = 0; index < 120 && performance.now() - began < 400; index++) {
+					// Past its deadline, PostgreSQL answers again, a few milliseconds later each round.
+					if (!answered && performance.now() - began >= DEADLINE_MS * 2 + round * 7) {
+						answered = true;
+						void hung.answer();
+					}
+					answers.push(
+						index % 2
+							? harness.mcp(tokens.access_token, tools)
+							: harness.handle(
+								"/oauth/token",
+								form({
+									grant_type: "refresh_token",
+									client_id: clientId,
+									refresh_token: "unknown",
+								}),
+							),
+					);
+					await Bun.sleep(1);
+				}
+				let statuses = new Set<number>();
+				for (let answer of await Promise.all(answers)) {
+					let { status, retryAfter } = held(answer);
+					statuses.add(status);
+					if (status === 503) expect(retryAfter).not.toBeNull();
+					else expect([200, 400]).toContain(status);
+				}
+				// Some were answered 503 as it hung, and some answered once it no longer did.
+				expect(statuses.has(503)).toBe(true);
+				expect([...statuses].some(status => status !== 503)).toBe(true);
+				await hung.answer();
+			}
+		} finally {
+			told.mockRestore();
+		}
+	});
+
 	it("answers a code's redemption 503 wherever PostgreSQL hangs; asked again, it redeems, or says the code was used if the first landed late, and a new sign-in works", async () => {
 		let started = async () => {
 			let harness = setup(CONFIG, undefined, new MemoryStorage(), undefined, DEADLINE_MS);
