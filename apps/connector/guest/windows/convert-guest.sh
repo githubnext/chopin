@@ -163,7 +163,9 @@ vmm="$(cat "$work/qemu.pid")"
 wait_exit "$vmm" 1200 "the first-boot task didn't shut Windows down (did prepare-guest.ps1 finish, and did Windows shut down cleanly before the disk was taken? The task's log is C:\\ProgramData\\chopin-guest\\first-boot.log in the image)"
 vmm=""
 
-# 3. The Cloud Hypervisor boot that installs the guest's devices once, and the checks.
+# 3. The Cloud Hypervisor boot that installs the guest's devices once, and the checks. Each device has the PCI slot a
+# Planner's VM gives it (disk 1, network adapter 2, random number generator 3), so Windows keeps the adapters it installs
+# here: one in another slot is a new device to Windows.
 say "booting under Cloud Hypervisor"
 ip tuntap add "$tap" mode tap
 forwarding="$(sysctl -n net.ipv4.ip_forward)"
@@ -174,8 +176,8 @@ done
 # shellcheck disable=SC2086
 iptables -w -t nat -I $kms_nat
 ip link set "$tap" up
-cloud-hypervisor --firmware "$firmware" --disk path="$partial",image_type=raw,direct=off \
-  --cpus boot="$cpus",kvm_hyperv=on --memory size="$memory" --net tap="$tap" --rng src=/dev/urandom \
+cloud-hypervisor --firmware "$firmware" --disk path="$partial",image_type=raw,direct=off,pci_device_id=1 \
+  --cpus boot="$cpus",kvm_hyperv=on --memory size="$memory" --net tap="$tap",pci_device_id=2 --rng src=/dev/urandom,pci_device_id=3 \
   --serial socket="$work/agent.sock" --console off > "$work/ch.log" 2>&1 &
 vmm=$!
 python3 "$qga" "$work/agent.sock" wait 900 || { cat "$work/ch.log" >&2; fail "the guest agent didn't answer on COM1 within 900 s under Cloud Hypervisor."; }
