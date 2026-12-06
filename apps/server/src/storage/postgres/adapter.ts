@@ -452,31 +452,49 @@ function postgresCode(err: unknown): string | undefined {
 	return undefined;
 }
 
-/** Bun's codes for a connection it could not open, or that closed under a query. */
-const LOST_CONNECTION = new Set([
-	"ERR_POSTGRES_CONNECTION_CLOSED",
-	"ERR_POSTGRES_CONNECTION_FAILED",
-	"ERR_POSTGRES_CONNECTION_REFUSED",
-	"ERR_POSTGRES_CONNECTION_TIMEOUT",
+/** Bun's codes for a connection it could not open, or that closed under a query, each in a log's words. */
+const LOST_CONNECTION = new Map([
+	["ERR_POSTGRES_CONNECTION_CLOSED", "connection closed"],
+	["ERR_POSTGRES_CONNECTION_FAILED", "connection failed"],
+	["ERR_POSTGRES_CONNECTION_REFUSED", "failed to connect"],
+	["ERR_POSTGRES_CONNECTION_TIMEOUT", "connection timed out"],
 ]);
 
 /**
- * What the server sends as it goes away or comes back: the connection-exception class (08), and
- * shutting down, crashed, or still starting (57P01, 57P02, 57P03). A failover shows these.
+ * What the server sends as it goes away or comes back, which a failover shows: shutting down,
+ * crashed, or still starting, and the connection-exception class (08).
  */
-function serverGoingAway(state: string): boolean {
-	return state.startsWith("08") || state === "57P01" || state === "57P02" || state === "57P03";
-}
+const SERVER_GOING_AWAY = new Map([
+	["57P01", "server shutting down"],
+	["57P02", "server crashed"],
+	["57P03", "server starting up"],
+]);
 
 /**
- * Whether `err` says the database could not be reached or dropped the connection, rather than
- * refusing the request itself: no answer about the data, so the request may be tried again.
+ * How the database could not be reached or dropped the connection, in a fixed phrase, when `err`
+ * says it did rather than refusing the request itself: no answer about the data, so the request may
+ * be tried again. Undefined for any other failure.
  */
-function connectionLost(err: unknown): boolean {
-	if (!err || typeof err !== "object") return false;
-	if ("code" in err && typeof err.code === "string" && LOST_CONNECTION.has(err.code)) return true;
-	return "errno" in err && typeof err.errno === "string" && serverGoingAway(err.errno);
+function connectionLost(err: unknown): string | undefined {
+	if (!err || typeof err !== "object") return undefined;
+	if ("code" in err && typeof err.code === "string") {
+		let lost = LOST_CONNECTION.get(err.code);
+		if (lost) return lost;
+	}
+	if (!("errno" in err) || typeof err.errno !== "string" || !/^[0-9A-Z]{5}$/.test(err.errno)) {
+		return undefined;
+	}
+	let going = SERVER_GOING_AWAY.get(err.errno);
+	if (going) return `${going} (${err.errno})`;
+	return err.errno.startsWith("08") ? `connection error (${err.errno})` : undefined;
 }
+
+/** A sign-in the database refused, in a log's words: what an operator fixes in DATABASE_URL. */
+const SIGN_IN_REFUSED = new Map([
+	["28000", "the database refused the sign-in"],
+	["28P01", "the database refused the password"],
+	["3D000", "the database named in DATABASE_URL doesn't exist"],
+]);
 
 function titlePattern(query: string): string {
 	return `%${query.replace(/[\\%_]/g, "\\$&")}%`;
@@ -1517,7 +1535,10 @@ export class PostgresStorage implements StorageAdapter {
 			let code = postgresCode(err);
 			if (code === "23505") throw conflict(`${action} conflicts with an existing record`);
 			if (code === "23503") throw missing(`${action} refers to a missing record`);
-			if (connectionLost(err)) throw new StorageUnreachable(`cannot ${action}`, err);
+			let lost = connectionLost(err);
+			if (lost) throw new StorageUnreachable(`cannot ${action}`, lost, err);
+			let refused = code === undefined ? undefined : SIGN_IN_REFUSED.get(code);
+			if (refused) throw unavailable(`cannot ${action}: ${refused} (${code})`, err);
 			throw unavailable(`cannot ${action}`, err);
 		}
 	}

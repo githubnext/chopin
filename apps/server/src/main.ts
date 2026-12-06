@@ -141,6 +141,7 @@ import {
 	writerRefusal,
 } from "./handover/lease-wait";
 import { abandonable, Requests } from "./handover/requests";
+import { type Stopper, stopper } from "./handover/stop";
 import { finishTurns } from "./handover/turns";
 import { handedTurn, handedTurnChannels } from "./harness/remote/handed-turns";
 import { Readiness, registerHealthRoutes } from "./http/health";
@@ -832,7 +833,9 @@ function recoverResearch(): void {
 		await researchService!.recoverTerminalPlannerInline();
 	})().catch(err => {
 		if (unreachableWhileWriter(err)) {
-			console.warn("chopin: research recovery couldn't reach the database; trying again -", err);
+			console.warn(
+				`chopin: research recovery couldn't reach the database (${err.reason}); trying again`,
+			);
 			// Over the schedule's pending-only recovery, which this one does too.
 			if (researchRecoveryTimer) clearTimeout(researchRecoveryTimer);
 			researchRecoveryTimer = setTimeout(() => {
@@ -861,8 +864,7 @@ function scheduleResearchRecovery(deferred: number): void {
 			err => {
 				if (unreachableWhileWriter(err)) {
 					console.warn(
-						"chopin: research reference recovery couldn't reach the database; trying again -",
-						err,
+						`chopin: research reference recovery couldn't reach the database (${err.reason}); trying again`,
 					);
 					scheduleResearchRecovery(1);
 					return;
@@ -3582,9 +3584,18 @@ function drain(graceful: boolean): Promise<void> {
 	})();
 }
 
+/**
+ * How the process stops: once, as the first of a signal and a failure it can't go on from says. A
+ * process that can't go on exits within 10 s however its last steps go (`handover/stop.ts`).
+ */
+let stopping: Stopper | undefined;
+function stops(): Stopper {
+	return stopping ??= stopper(drain, code => process.exit(code), { abandonExitMs: 10_000 });
+}
+
 /** The process was asked to stop: it hands over, which lets running turns finish first. */
 function signal(): void {
-	stop(true);
+	stops().signal();
 }
 
 /**
@@ -3592,39 +3603,12 @@ function signal(): void {
  * turn waited for and no window kept, because what it would serve meanwhile could not be saved.
  */
 function abandon(): void {
-	stop(false);
+	stops().abandon();
 }
-
-/**
- * How long a process that cannot go on gives its last steps. A database that stopped answering
- * without closing the connection holds a query for minutes, and the next process, or this one
- * restarted, would wait for it.
- */
-const ABANDON_EXIT_MS = 10_000;
 
 /** Whether `err` is a database that can't be reached, met while this process is still the writer. */
-function unreachableWhileWriter(err: unknown): boolean {
+function unreachableWhileWriter(err: unknown): err is StorageUnreachable {
 	return err instanceof StorageUnreachable && writerLease.holds() && !draining;
-}
-
-function stop(graceful: boolean): void {
-	if (!graceful) {
-		setTimeout(() => {
-			console.error(
-				`chopin: stopping took over ${
-					ABANDON_EXIT_MS / 1_000
-				} s, so the process exits without the steps left`,
-			);
-			process.exit(1);
-		}, ABANDON_EXIT_MS).unref();
-	}
-	void drain(graceful).then(
-		() => process.exit(0),
-		err => {
-			console.error("chopin: shutdown failed -", err);
-			process.exit(1);
-		},
-	);
 }
 
 function cleanSessions(): void {
@@ -5502,11 +5486,7 @@ try {
 } catch (err) {
 	await storage.close().catch(() => {});
 	let reason = err instanceof Error ? err.message : String(err);
-	// The database's own words: a password it refused, or a database it doesn't have.
-	let cause = err instanceof Error && err.cause instanceof Error
-		? ` (${err.cause.message.replace(/\/\/[^@\s/]*@/g, "//")})`
-		: "";
-	console.error(`chopin: storage could not start - ${reason}${cause}`);
+	console.error(`chopin: storage could not start - ${reason}`);
 	process.exit(1);
 }
 

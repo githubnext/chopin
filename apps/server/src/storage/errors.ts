@@ -35,8 +35,15 @@ export class WriteGivenUp extends StorageError {
  * when it is tried again.
  */
 export class StorageUnreachable extends StorageError {
-	constructor(message: string, cause: unknown) {
+	/**
+	 * What happened to the connection, in a fixed phrase such as "connection refused" or "server
+	 * shutting down (57P01)": what a log may say of it, where the driver's own message may not.
+	 */
+	readonly reason: string;
+
+	constructor(message: string, reason: string, cause: unknown) {
 		super("unavailable", message, { cause });
+		this.reason = reason;
 	}
 }
 

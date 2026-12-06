@@ -165,6 +165,22 @@ if (database) {
 			}
 		});
 
+		it("says a refused password as such, and doesn't wait for a database that refused it", async () => {
+			await migrate();
+			let wrong = new URL(database!);
+			wrong.password = "not-the-password";
+			let storage = new PostgresStorage(wrong.href);
+			try {
+				let failure = await storage.health().then(() => undefined, (err: unknown) => err);
+				expect(failure).not.toBeInstanceOf(StorageUnreachable);
+				expect((failure as Error).message).toBe(
+					"cannot check storage: the database refused the password (28P01)",
+				);
+			} finally {
+				await storage.close().catch(() => {});
+			}
+		});
+
 		it(
 			"a server that starts while the database can't be reached waits for it, then serves",
 			async () => {
