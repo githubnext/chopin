@@ -54,6 +54,7 @@ import {
 	type SnapshotKeyWrapper,
 } from "../../snapshot-store/data-keys";
 import { FakeMachineStoreServer } from "../../machine-store/fake-server.test-fixtures";
+import type { SnapshotMemory } from "../../storage/model";
 import { AiCredentials } from "../../ai/credentials";
 import { CATALOG_OWNER } from "../../ai/launches";
 import { aiProxy } from "../../ai/proxy";
@@ -4088,6 +4089,217 @@ describe("the pool", () => {
 				snapshotKeyContext("other-document", "disk", 1),
 			),
 		).rejects.toThrow("isn't this document's");
+	});
+
+	/** A memory image recorded with the head, as Chopin would from the helper's signed sleep checkpoint. */
+	async function withMemory(
+		world: Awaited<ReturnType<typeof pooled>>,
+		change: Partial<SnapshotMemory> = {},
+	) {
+		let { storage, channel, second } = world;
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		let requester = (await storage.machines.get(second.id))?.lease?.userId
+			?? (await storage.machines.get(world.first.id))?.lease?.userId;
+		let memory: SnapshotMemory = {
+			memory: { digest: "6".repeat(64), bytes: 24 * 2 ** 30 },
+			state: { digest: "7".repeat(64), bytes: 2_000_000 },
+			config: { digest: "8".repeat(64) },
+			document: channel.id,
+			terminal: true,
+			compatibility: MEMORY_RUNNER,
+			reseeds: true,
+			authority: {
+				requester: requester!,
+				repositoryId: channel.repositoryId,
+				credentialSet: "planner-v1",
+			},
+			keyVersion: 1,
+			...change,
+		};
+		await storage.machines.editSnapshots(lease, channel.id, undefined, view => ({
+			result: undefined,
+			state: { ...view.state!, head: { ...view.state!.head!, memory } },
+		}));
+		return memory;
+	}
+
+	const MEMORY_RUNNER = {
+		cpuModel: "genoa-turin-1",
+		cpuFeatures: "a".repeat(64),
+		vmm: "b".repeat(64),
+		snapshotFormat: 1,
+		firmware: "c".repeat(64),
+		toolsDisk: null,
+		devices: "f".repeat(64),
+		memoryBytes: 24 * 2 ** 30,
+	};
+
+	it("resumes a terminal memory image once: the wake that consumes it gets its key and a record of what the helper attested, and every later wake boots the disk", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(7)),
+		});
+		let { second, send, channel } = world;
+		let signing = world.auth.config.snapshotImages!.signing;
+		await savePoolImage(world, store.objects);
+		await second.poll([]);
+		let memory = await withMemory(world);
+		let wake = async (runner: unknown = MEMORY_RUNNER) =>
+			(await send("/api/connector/snapshot-store", {
+				bearer: second.token,
+				headers: CONNECTOR,
+				body: { planner: await second.credential(), ...(runner ? { runner } : {}) },
+			})).json();
+		let first = await wake();
+		expect(first.memory).toEqual({
+			resume: "memory",
+			key: { version: 1, key: expect.any(String) },
+		});
+		expect(Buffer.from(first.memory.key.key, "base64url")).toHaveLength(32);
+		expect(first.memory.key.key).not.toBe(first.encryption.disk.key);
+		let record = verifySigned(first.record, trustedKeys([signing.publicKey]), "record", Date.now())
+			.fields;
+		expect(record).toMatchObject({
+			document: channel.id,
+			attested: {
+				document: channel.id,
+				terminal: true,
+				parent: null,
+				memory: memory.memory,
+				state: memory.state,
+				config: memory.config,
+				compat: MEMORY_RUNNER,
+			},
+		});
+		// A retry of the same wake, or any later one: the image is consumed, so the disk boots.
+		for (let again of [await wake(), await wake()]) {
+			expect(again.memory).toEqual({ resume: "disk", reason: { code: "consumed" } });
+			expect(again).toHaveProperty("encryption.disk");
+			let fields = verifySigned(
+				again.record,
+				trustedKeys([signing.publicKey]),
+				"record",
+				Date.now(),
+			)
+				.fields as Record<string, unknown>;
+			expect(fields).not.toHaveProperty("attested");
+		}
+		// A connector that doesn't say how its runner is built hears nothing of memory.
+		expect(await wake(null)).not.toHaveProperty("memory");
+	});
+
+	it("boots the disk without consuming the image when it isn't terminal, names another document, or the runner differs", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(7)),
+		});
+		let { second, send } = world;
+		await savePoolImage(world, store.objects);
+		await second.poll([]);
+		let wake = async (runner = MEMORY_RUNNER) =>
+			(await send("/api/connector/snapshot-store", {
+				bearer: second.token,
+				headers: CONNECTOR,
+				body: { planner: await second.credential(), runner },
+			})).json();
+		await withMemory(world, { terminal: false });
+		expect((await wake()).memory).toEqual({ resume: "disk", reason: { code: "not-terminal" } });
+		await withMemory(world, { document: "D_another" });
+		expect((await wake()).memory).toEqual({ resume: "disk", reason: { code: "other-document" } });
+		await withMemory(world);
+		expect((await wake({ ...MEMORY_RUNNER, cpuModel: "intel-v6" })).memory).toEqual({
+			resume: "disk",
+			reason: { code: "different-runner", field: "cpuModel" },
+		});
+		// None of those consumed it.
+		expect((await wake()).memory).toMatchObject({ resume: "memory" });
+	});
+
+	it("keeps an image consumed, and hands out no key, when a check after the consumption refuses the wake", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(7)),
+		});
+		let { second, send, storage, channel } = world;
+		await savePoolImage(world, store.objects);
+		await second.poll([]);
+		await withMemory(world);
+		let edit = storage.machines.editSnapshots.bind(storage.machines);
+		let revoke = true;
+		storage.machines.editSnapshots = async (lease, document, machineId, change, access) => {
+			let done = await edit(lease, document, machineId, change, access);
+			if (revoke && access?.credential) {
+				revoke = false;
+				// An operator revokes the runner just after its wake's write consumed the image.
+				expect(
+					(await send(`/api/pool/machines/${second.id}/revoke`, { login: "member", body: {} }))
+						.status,
+				).toBe(200);
+			}
+			return done;
+		};
+		let refused = await send("/api/connector/snapshot-store", {
+			bearer: second.token,
+			headers: CONNECTOR,
+			body: { planner: await second.credential(), runner: MEMORY_RUNNER },
+		});
+		expect(refused.status).toBeGreaterThanOrEqual(400);
+		let said = await refused.text();
+		expect(said).not.toContain("memory");
+		expect(said).not.toContain("attested");
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		expect(
+			await edit(lease, channel.id, undefined, () => ({
+				result: "no write",
+				consume: {
+					digest: "6".repeat(64),
+					machineId: "M_x",
+					consumed: made => made ? "consumed" : "consumed before",
+				},
+			})),
+		).toBe("consumed before");
+	});
+
+	it("boots the disk for a rollback, whose saved point starts from its files, and consumes nothing", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(7)),
+		});
+		let { second, send, storage, channel } = world;
+		await savePoolImage(world, store.objects);
+		await second.poll([]);
+		await withMemory(world);
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		// A person asked to restore the saved point the head is: the rollback carries its memory record.
+		await storage.machines.editSnapshots(lease, channel.id, undefined, view => ({
+			result: undefined,
+			state: { ...view.state!, rollback: { record: view.state!.head! } },
+		}));
+		let answer = await (await send("/api/connector/snapshot-store", {
+			bearer: second.token,
+			headers: CONNECTOR,
+			body: { planner: await second.credential(), runner: MEMORY_RUNNER },
+		})).json();
+		expect(answer.memory).toEqual({ resume: "disk", reason: { code: "rollback" } });
+		expect(answer.rollback).toBeDefined();
+		expect(
+			await storage.machines.editSnapshots(lease, channel.id, undefined, () => ({
+				result: "no write",
+				consume: {
+					digest: "6".repeat(64),
+					machineId: "M_x",
+					consumed: made => made ? "consumed" : "consumed before",
+				},
+			})),
+		).toBe("consumed");
 	});
 
 	it("never logs a document's disk key, and answers none where Key Vault fails or a later check refuses the wake", async () => {

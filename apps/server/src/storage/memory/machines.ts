@@ -99,6 +99,8 @@ export class MemoryMachineStore implements MachineStore {
 	#usage = new Map<string, SnapshotUsage & { epoch: number }>();
 	/** Each document's snapshot data keys, wrapped. */
 	#keys = new Map<string, StoredSnapshotKey[]>();
+	/** Memory images consumed, by their memory file's digest: kept whatever generations are deleted. */
+	#consumedMemory = new Map<string, { document: string; machineId: string }>();
 	#builderLeases = new Map<string, BuilderLeaseRecord>();
 	/** The builder leases whose build ended as the base was too large to check (`endBuilder`). */
 	#tooLarge = new Set<string>();
@@ -778,6 +780,14 @@ export class MemoryMachineStore implements MachineStore {
 		}
 		if (current && next.planner) {
 			await this.plannerRecord(lease, current.id, next.planner, current.plannerTurn);
+		}
+		let consume = next.consume;
+		if (consume) {
+			let made = !this.#consumedMemory.has(consume.digest);
+			if (made) {
+				this.#consumedMemory.set(consume.digest, { document, machineId: consume.machineId });
+			}
+			return consume.consumed(made);
 		}
 		return next.result;
 	}
