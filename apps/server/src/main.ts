@@ -5249,8 +5249,9 @@ let warming: ReturnType<typeof setTimeout> | undefined;
  */
 function warmCredentials(): void {
 	let started = performance.now();
-	void hostedAuth.sessions.warm()
-		.then(people => aiCredentials?.warm(people))
+	let over = () => !!writerLease.held || !!leaseWait?.signal.aborted;
+	void hostedAuth.sessions.warm(over)
+		.then(people => aiCredentials?.warm(people, over))
 		.then(() =>
 			console.info(
 				`chopin: unwrapped the keys of stored credentials in standby (${

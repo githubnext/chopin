@@ -9,7 +9,7 @@ import {
 	decrypted,
 	encrypted,
 	imported,
-	UNWRAPPED_KEPT,
+	warmAll,
 } from "./sealing";
 import { REVOCATION_LOGINS } from "../storage/port";
 import { SUPERSEDED, whileStill } from "../external-calls";
@@ -924,9 +924,14 @@ export class Sessions {
 		};
 		let opened: (MemorySession | undefined)[] = [];
 		let kept = new Map(sealed.map(stored => [stored.id, stored]));
+		// Those whose keys this process keeps (`warm`) are opened first, before unwrapping others can
+		// push their keys out; each is still held in storage's order.
+		let order = sealed.map((stored, index) => ({ stored, index }));
+		let warm = (stored: StoredWebSession) => this.#sealer!.kept(stored.credentials!.ciphertext);
+		order.sort((left, right) => Number(warm(right.stored)) - Number(warm(left.stored)));
 		// Each login is opened whole or not at all: one that can't be opened is left to its browser,
 		// and every other is still restored, checked again and told.
-		await atMost(RESTORE_AT_ONCE, sealed, async (stored, index) => {
+		await atMost(RESTORE_AT_ONCE, order, async ({ stored, index }) => {
 			try {
 				opened[index] = await this.#unseal(
 					stored,
@@ -1006,24 +1011,15 @@ export class Sessions {
 	}
 
 	/**
-	 * Has Key Vault unwrap the data keys of the logins storage keeps sealed, newest first and as many
-	 * as are kept unwrapped, `RESTORE_AT_ONCE` at a time, without opening any: a process waiting to
-	 * take over runs it, so that its restore, as it does, waits on no Key Vault. Answers the people
-	 * whose logins it read. Asks Key Vault nothing for a login sealed with SESSION_ENCRYPTION_KEY; a
-	 * login Key Vault can't unwrap now is left to the restore.
+	 * Has Key Vault unwrap the data keys of the logins storage keeps sealed, newest first, without
+	 * opening any (`warmAll`): a process waiting to take over runs it, so that its restore asks Key
+	 * Vault less. Starts nothing more once `stop` says so. Answers the people whose logins it read.
 	 */
-	async warm(): Promise<string[]> {
+	async warm(stop?: () => boolean): Promise<string[]> {
 		if (!this.#key || !this.#sealer) return [];
-		let sealed = (await this.#storage.sessions.sealed(this.#clock())).slice(0, UNWRAPPED_KEPT);
-		let people = new Set(sealed.map(stored => stored.userId));
-		await atMost(RESTORE_AT_ONCE, sealed, async stored => {
-			try {
-				await this.#sealer!.warm(stored.credentials!.ciphertext);
-			} catch {
-				// The restore opens it, or says why it can't.
-			}
-		});
-		return [...people];
+		let sealed = await this.#storage.sessions.sealed(this.#clock());
+		await warmAll(this.#sealer, sealed.map(stored => stored.credentials!.ciphertext), stop);
+		return [...new Set(sealed.map(stored => stored.userId))];
 	}
 
 	/** Resolves once every login `restoreSealed` restored has had its admission checked once. */

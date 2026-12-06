@@ -276,13 +276,30 @@ export class CredentialSealer {
 	/**
 	 * Has Key Vault unwrap the data key of `envelope`, where it is in Key Vault's format, and keeps
 	 * it as `open` does, without opening the credential: a process about to take over then opens it
-	 * without waiting on Key Vault. Nothing for one sealed with SESSION_ENCRYPTION_KEY. Throws as
-	 * `open` does.
+	 * without waiting on Key Vault. Nothing for one sealed with SESSION_ENCRYPTION_KEY, or whose key
+	 * was unwrapped less than half `UNWRAPPED_FOR_MS` ago. Answers whether it asked Key Vault.
+	 * Throws as `open` does.
 	 */
-	async warm(envelope: Uint8Array): Promise<void> {
-		if (envelope[0] !== VAULT_VERSION) return;
+	async warm(envelope: Uint8Array): Promise<boolean> {
+		if (envelope[0] !== VAULT_VERSION) return false;
 		let parts = this.#verified(envelope);
-		await this.#unwrap(parts.keyId, parts.wrapped);
+		let kept = this.#unwrapped.get(
+			`${parts.keyId}\n${Buffer.from(parts.wrapped).toString("base64")}`,
+		);
+		// One kept for more than half its time is unwrapped again, so a warm-up repeated as often keeps
+		// it, and a key version disabled since drops it.
+		if (kept && kept.until - this.#clock() > UNWRAPPED_FOR_MS / 2) return false;
+		await this.#unwrap(parts.keyId, parts.wrapped, true);
+		return true;
+	}
+
+	/** Whether this process keeps the key of `envelope`, in Key Vault's format, unwrapped now. */
+	kept(envelope: Uint8Array): boolean {
+		if (envelope[0] !== VAULT_VERSION || envelope.length <= MAC_BYTES) return false;
+		let parts = parsed(envelope.subarray(0, envelope.length - MAC_BYTES));
+		let kept = parts
+			&& this.#unwrapped.get(`${parts.keyId}\n${Buffer.from(parts.wrapped).toString("base64")}`);
+		return !!kept && kept.until > this.#clock();
 	}
 
 	/** An envelope in Key Vault's format, if this deployment sealed it, else `StorageError` "corrupt". */
@@ -319,7 +336,7 @@ export class CredentialSealer {
 		);
 	}
 
-	#unwrap(keyId: string, wrapped: Uint8Array): Promise<CryptoKey> {
+	#unwrap(keyId: string, wrapped: Uint8Array, again = false): Promise<CryptoKey> {
 		let vault = this.#vault;
 		let named = keyNamed(keyId);
 		if (!vault) {
@@ -333,8 +350,12 @@ export class CredentialSealer {
 		}
 		let name = `${keyId}\n${Buffer.from(wrapped).toString("base64")}`;
 		let now = this.#clock();
+		// A key past its time is dropped as soon as this asks Key Vault for any, read again or not.
+		for (let [other, { until }] of this.#unwrapped) {
+			if (until <= now) this.#unwrapped.delete(other);
+		}
 		let kept = this.#unwrapped.get(name);
-		if (kept && kept.until > now) {
+		if (kept && kept.until > now && !again) {
 			this.#unwrapped.delete(name);
 			this.#unwrapped.set(name, kept);
 			return kept.key;
@@ -418,6 +439,32 @@ function keyNamed(keyId: string): string {
 /** Key Vault's own words for what failed, which name the vault, the key and the fix: no secret. */
 function why(err: unknown): string {
 	return err instanceof KeyVaultError ? ` ${err.message}` : "";
+}
+
+/** How many credentials' keys `warmAll` asks Key Vault for at a time. */
+const WARM_AT_ONCE = 4;
+/** How long each of those waits after asking Key Vault, so a warm-up leaves Key Vault room for serving. */
+const WARM_PACE_MS = 50;
+
+/**
+ * Has Key Vault unwrap the keys of `envelopes` into `sealer`'s, as many as it keeps, newest first,
+ * `WARM_AT_ONCE` at a time, each pausing `WARM_PACE_MS` after asking: a process waiting to take
+ * over runs it. Starts nothing more once `stop` says so. One Key Vault can't unwrap now is opened,
+ * or refused, when it is used.
+ */
+export async function warmAll(
+	sealer: CredentialSealer,
+	envelopes: readonly Uint8Array[],
+	stop: () => boolean = () => false,
+): Promise<void> {
+	let queue = envelopes.slice(0, UNWRAPPED_KEPT);
+	let worker = async (): Promise<void> => {
+		for (let envelope = queue.shift(); envelope && !stop(); envelope = queue.shift()) {
+			let asked = await sealer.warm(envelope).catch(() => true);
+			if (asked) await Bun.sleep(WARM_PACE_MS);
+		}
+	};
+	await Promise.all(Array.from({ length: WARM_AT_ONCE }, worker));
 }
 
 /** A version-2 envelope's parts, or undefined when its lengths don't add up. */
