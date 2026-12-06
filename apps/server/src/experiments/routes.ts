@@ -2187,6 +2187,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * each for whom it is held, while its connector runs launches apart (the guests header). Never
 	 * one whose Planner another machine holds.
 	 */
+	/**
+	 * Whether a document's Planner may be offered to `machineId` now: not while its idle stop withdraws
+	 * its copy (`idleStopping`), nor once its yield or its runner's stop began there (`yielding`,
+	 * `runnerStops`), whose link is closed and whose copy ends next.
+	 */
+	function offerable(machineId: string, documentId: string) {
+		let item = plannerItem(documentId);
+		return !idleStopping.has(documentId) && yielding.get(item)?.machineId !== machineId
+			&& runnerStops.get(item) !== machineId;
+	}
 	async function plannerDocuments(connection: Connection): Promise<PlannerAssignment[]> {
 		if (!isPool(connection) || !runsPlanners(connection) || !connection.about?.guests) return [];
 		let documents: Array<PlannerAssignment & { repositoryId: string; requester: string }> = [];
@@ -2194,9 +2204,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		/** Ask for a document's Planner, placed here for `requester`. */
 		let add = async (channel: ChannelRecord, requester: string) => {
 			// Never one whose yield began here: its link is closed and its copy ends next.
-			if (seen.has(channel.id) || idleStopping.has(channel.id)) return;
-			if (yielding.get(plannerItem(channel.id))?.machineId === connection.machineId) return;
-			if (runnerStops.get(plannerItem(channel.id)) === connection.machineId) return;
+			if (seen.has(channel.id) || !offerable(connection.machineId, channel.id)) return;
 			seen.add(channel.id);
 			documents.push({
 				id: channel.id,
@@ -7369,9 +7377,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					// Checked again just before it answers, and before anything is taken as told: a token
 					// replaced meanwhile gets no answer, and what it would have been told waits for the next.
 					({ machine } = await connector(token));
-					// Nor one whose idle stop began while this answer was read: nothing is awaited from here
-					// to the answer, so none is offered while its old copy is withdrawn.
-					planners = planners.filter(value => !idleStopping.has(value.id));
+					// Nor one whose stop began while this answer was read: nothing is awaited from here to the
+					// answer, so none is offered while its old copy ends.
+					planners = planners.filter(value => offerable(connection.machineId, value.id));
 					let told = toldUrls.get(connection.id) ?? new Map<string, string>();
 					toldUrls.set(connection.id, told);
 					// A document renamed since this connection was told about it is a change too.
