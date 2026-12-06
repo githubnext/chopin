@@ -333,7 +333,7 @@ export function formatStatus(
 								item.builds.shares.own
 									? platform === "win32"
 										// The session helper's job limits keep the Planner's floor, out of any launch's reach.
-										? "  Each launch has its own share of the machine's memory: a Planner keeps a floor, and a build is stopped first if it runs out"
+										? "  Each launch has its own share of the machine's memory: builds leave room for a Planner's floor, and a build is stopped first if it runs out"
 										: "  Each launch has its own share of the machine's memory: a Planner's is reclaimed last, and a build is stopped first if it runs out, unless the build lowers its own out-of-memory score"
 									: `  Launches have no share of their own in the machine's memory now, so a build isn't stopped before its Planner if it runs out: ${
 										item.builds.shares.why ?? "chopin couldn't give them one"
