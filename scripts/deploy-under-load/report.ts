@@ -50,6 +50,14 @@ export type Report = {
 		retriedRequests: number;
 		mcp: { sessions: number; calls: number; failures: unknown[] };
 		api: { calls: number; failures: unknown[] };
+		/** How the backends' Planner credentials were renewed, and the renewal calls apart from `api`. */
+		credentials?: {
+			renewed: number;
+			retried: number;
+			lapses: number;
+			renewalCalls: number;
+			renewalFailures: unknown[];
+		};
 		connector: { reopened: number; withdrawn: string[] };
 		build?: { state: string; error?: string };
 	};

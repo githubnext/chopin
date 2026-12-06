@@ -471,6 +471,7 @@ export async function run(options: Options): Promise<{ report: Report; passed: b
 			},
 			connector: { withdrawn: planners.connector.withdrawn.length },
 			api: { calls: planners.calls.calls, failures: planners.calls.failures.length },
+			credentials: planners.credentials(),
 			...(built ? { build: built } : {}),
 		};
 		let list = gates(measures);
@@ -510,6 +511,11 @@ export async function run(options: Options): Promise<{ report: Report; passed: b
 					failures: mcpClients.flatMap(client => client.failures).slice(0, 10),
 				},
 				api: { calls: planners.calls.calls, failures: planners.calls.failures.slice(0, 10) },
+				credentials: {
+					...planners.credentials(),
+					renewalCalls: planners.renewals.calls,
+					renewalFailures: planners.renewals.failures.slice(0, 10),
+				},
 				connector: {
 					reopened: planners.connector.reopened,
 					withdrawn: planners.connector.withdrawn,

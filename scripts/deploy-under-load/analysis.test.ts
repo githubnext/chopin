@@ -332,6 +332,14 @@ describe("the gates", () => {
 		]);
 	});
 
+	it("passes Planner credentials renewed in time, even ones asked for again, and fails one that ran out first", () => {
+		let measures = clean();
+		measures.credentials = { renewed: 12, retried: 3, lapses: 0 };
+		expect(failing(measures)).toEqual([]);
+		measures.credentials = { renewed: 12, retried: 3, lapses: 1 };
+		expect(failing(measures)).toEqual(["every Planner credential was renewed before it ran out"]);
+	});
+
 	it("does not gate a reconnect past the design's grace that a tab would still say nothing about", () => {
 		let measures = clean();
 		measures.handOvers[0]!.pastGrace = 4;

@@ -314,6 +314,8 @@ export type Measures = {
 	connector: { withdrawn: number };
 	build?: BuildOutcome;
 	api: { calls: number; failures: number };
+	/** How the backends' Planner credentials were renewed (`renewedCredential`), where it was. */
+	credentials?: { renewed: number; retried: number; lapses: number };
 };
 
 /** The release gates of the design's deploy-under-load test, and the budget. */
@@ -402,6 +404,16 @@ export function gates(measures: Measures): Gate[] {
 		measures.api.failures === 0,
 		`${measures.api.calls} calls, ${measures.api.failures} failed`,
 	);
+	// A renewal asked again, as one asked during a hand-over, is fine while the credential it would
+	// replace still opens links; one that ran out first would keep its backend from coming back.
+	if (measures.credentials) {
+		let { renewed, retried, lapses } = measures.credentials;
+		gate(
+			"every Planner credential was renewed before it ran out",
+			lapses === 0,
+			`${renewed} renewed, ${retried} asked again, ${lapses} ran out first`,
+		);
+	}
 	gate(
 		"the machine's Planners were never withdrawn, and no remote Planner missed its window",
 		measures.connector.withdrawn === 0 && handOvers.every(item => item.plannerMisses === 0),

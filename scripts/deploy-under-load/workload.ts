@@ -11,7 +11,7 @@ import { EditorClient } from "./client";
 import { OPERATOR, pairMachine, pollPlanners, renewedCredential, startBackend } from "./planner";
 
 import type { Prompt, Request } from "./analysis";
-import type { Backend, Machine } from "./planner";
+import type { Backend, CredentialReport, Machine } from "./planner";
 import type { Environment } from "./environment";
 
 export const OWNER = "mona";
@@ -84,6 +84,10 @@ export type Planners = {
 	/** The machines' Planner polls together: how often they opened a connection again, and what was withdrawn. */
 	connector: { readonly reopened: number; readonly withdrawn: string[] };
 	calls: Calls;
+	/** The backends' credential renewals, tallied apart from `calls`. */
+	renewals: Calls;
+	/** How the backends' Planner credentials were kept, summed. */
+	credentials(): CredentialReport;
 	stop(): Promise<void>;
 };
 
@@ -97,10 +101,13 @@ export async function startPlanners(
 	turnMs: number,
 ): Promise<Planners> {
 	let calls = new Calls();
+	let renewals = new Calls();
 	let cookie = await signIn(env.origin, OPERATOR);
 	let machines: Machine[] = [];
 	for (let index = 0; index < documents.length; index++) {
-		machines.push(await pairMachine(env.origin, cookie, `pool-load-${index + 1}`, calls));
+		machines.push(
+			await pairMachine(env.origin, cookie, `pool-load-${index + 1}`, calls, renewals),
+		);
 	}
 	/** The documents each machine is asked to run Planners for. */
 	let placed = new Map<Machine, string[]>();
@@ -124,7 +131,7 @@ export async function startPlanners(
 			let token = await machine.credential(id);
 			if (!token) throw new Error(`no credential for ${id}`);
 			// Renewed while the run lasts, so a hand-over long after the start still finds it current.
-			let credential = renewedCredential(machine, id, token);
+			let credential = renewedCredential(() => machine.renewCredential(id), token);
 			credentials.push(credential);
 			backends.push(await startBackend(env.origin, credential.current, id, { turnMs }));
 		}
@@ -142,6 +149,17 @@ export async function startPlanners(
 			},
 		},
 		calls,
+		renewals,
+		/** How the backends' credentials were kept, summed. */
+		credentials: (): CredentialReport =>
+			credentials.map(credential => credential.report()).reduce(
+				(sum, one) => ({
+					renewed: sum.renewed + one.renewed,
+					retried: sum.retried + one.retried,
+					lapses: sum.lapses + one.lapses,
+				}),
+				{ renewed: 0, retried: 0, lapses: 0 },
+			),
 		stop: async () => {
 			for (let connector of connectors) await connector.stop();
 			for (let backend of backends) await backend.detach();
