@@ -162,6 +162,23 @@ pub fn start(helper: Arc<Running>, stop: Arc<AtomicBool>) -> Watchers {
 		Err(err) => eprintln!("Couldn't start periodic endpoint watcher: {err}"),
 	}
 
+	// What Windows says of launches' jobs' memory, acted on as it comes: a Planner that presses into
+	// what its builds hold has a build ended at once, never waiting for the pass a second apart.
+	if helper.platform.hears_memory() {
+		let memory_helper = helper.clone();
+		let memory_stop = stop.clone();
+		match std::thread::Builder::new().name("memory-watch".into()).spawn(move || {
+			while !memory_stop.load(Ordering::Acquire) {
+				if let Some((job, event)) = memory_helper.platform.memory_event(250) {
+					memory_helper.memory_event(&job, event);
+				}
+			}
+		}) {
+			Ok(handle) => handles.push(handle),
+			Err(err) => eprintln!("Couldn't start the memory watcher: {err}"),
+		}
+	}
+
 	// What ended launches' accounts left, on a thread of its own: a sweep can take seconds, which
 	// the job sweep above never waits for.
 	let leftovers_helper = helper.clone();

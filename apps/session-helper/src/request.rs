@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::jobs::{Pool, Share};
+use crate::jobs::{Kind, Pool, Share};
 
 /// The longest request line the helper reads.
 pub const REQUEST_LIMIT: usize = 64 * 1024;
@@ -15,8 +15,9 @@ pub const REQUEST_LIMIT: usize = 64 * 1024;
 pub enum Request {
 	/// Give the session of `agent` a network compartment of its own, whose only way out is a relay
 	/// to the owner's proxy on `proxy_port`, which opens each connection with `secret`; and, given
-	/// its `share`, a job that holds every process of the session to it.
-	Attach { agent: String, app_id: String, proxy_port: u16, secret: String, share: Option<Share> },
+	/// its `share`, a job that holds every process of the session to it; `kind` says what the launch
+	/// is, for a pool that shares one budget.
+	Attach { agent: String, app_id: String, proxy_port: u16, secret: String, share: Option<Share>, kind: Option<Kind> },
 	/// Take the compartment back from the session of `agent`, and delete it.
 	Detach { agent: String },
 	/// Before the session of `agent` signs in, make it a member of `group`, the local group of one
@@ -50,6 +51,9 @@ struct Wire {
 	#[serde(rename = "memoryMib")]
 	memory_mib: Option<u32>,
 	cpus: Option<u32>,
+	kind: Option<String>,
+	#[serde(rename = "sharedBudget")]
+	shared_budget: Option<bool>,
 }
 
 /// The helper's answer: `ok`, with what was asked for, or a refusal with a code and words.
@@ -65,12 +69,15 @@ pub enum Response {
 		#[serde(skip_serializing_if = "Option::is_none")]
 		launcher: Option<String>,
 	},
-	/// What the pool's launches commit together now, in bytes, and how many there are.
+	/// What the pool's launches commit together now, in bytes, and how many there are; and whether
+	/// the helper holds them to one shared budget, as asked.
 	Pooled {
 		ok: bool,
 		#[serde(rename = "memoryUsed")]
 		memory_used: u64,
 		launches: usize,
+		#[serde(rename = "sharedBudget", skip_serializing_if = "std::ops::Not::not")]
+		shared_budget: bool,
 	},
 	Joined {
 		ok: bool,
@@ -98,12 +105,14 @@ pub enum Response {
 }
 
 /// A launch the helper found must end, and why, as `status` lists them: the connector ends it and
-/// says why.
+/// says why. `code` is `out-of-memory` for a build the helper ended because its pool's memory was full.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Ended {
 	#[serde(rename = "agentUserName")]
 	pub agent: String,
 	pub reason: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub code: Option<&'static str>,
 }
 
 /// A member of a Planner's group Windows wouldn't take out yet, which the helper keeps trying to.
@@ -178,6 +187,8 @@ pub fn parse(line: &str) -> Result<Request, Response> {
 			("group", wire.group.is_some()),
 			("memoryMib", wire.memory_mib.is_some()),
 			("cpus", wire.cpus.is_some()),
+			("kind", wire.kind.is_some()),
+			("sharedBudget", wire.shared_budget.is_some()),
 		];
 		match given.iter().find(|(name, set)| *set && !allowed.contains(name)) {
 			Some((name, _)) => Err(malformed(&format!("{name} doesn't belong in this request."))),
@@ -199,7 +210,7 @@ pub fn parse(line: &str) -> Result<Request, Response> {
 	};
 	match wire.op.as_str() {
 		"attach" => {
-			none_but(&["agentUserName", "appId", "proxyPort", "secret", "memoryMib", "cpus"])?;
+			none_but(&["agentUserName", "appId", "proxyPort", "secret", "memoryMib", "cpus", "kind"])?;
 			let agent = agent()?;
 			let app_id = match &wire.app_id {
 				Some(id) if chopin_app_id(id) => id.clone(),
@@ -218,7 +229,16 @@ pub fn parse(line: &str) -> Result<Request, Response> {
 				(None, None) => None,
 				_ => Some(Share { memory_mib: memory()?, cpus: cpus()? }),
 			};
-			Ok(Request::Attach { agent, app_id, proxy_port, secret, share })
+			// What the launch is: only a launch given a share has a job for it to matter to.
+			let kind = match &wire.kind {
+				None => None,
+				Some(_) if share.is_none() => return Err(malformed("kind belongs only with a share.")),
+				Some(name) => match Kind::parse(name) {
+					Some(kind) => Some(kind),
+					None => return Err(malformed("kind isn't planner or build.")),
+				},
+			};
+			Ok(Request::Attach { agent, app_id, proxy_port, secret, share, kind })
 		}
 		"join" => {
 			none_but(&["agentUserName", "appId", "group"])?;
@@ -258,9 +278,10 @@ pub fn parse(line: &str) -> Result<Request, Response> {
 			Ok(Request::Probe)
 		}
 		"pool" => {
-			none_but(&["appId", "memoryMib", "cpus"])?;
+			none_but(&["appId", "memoryMib", "cpus", "sharedBudget"])?;
 			let cpus = if wire.cpus.is_some() { Some(cpus()?) } else { None };
-			Ok(Request::Pool { app_id: app_id()?, pool: Pool { memory_mib: memory()?, cpus } })
+			let shared = wire.shared_budget.unwrap_or(false);
+			Ok(Request::Pool { app_id: app_id()?, pool: Pool { memory_mib: memory()?, cpus, shared } })
 		}
 		_ => Err(malformed("op isn't attach, detach, join, drop, sweep, status, pool or probe.")),
 	}
@@ -285,6 +306,7 @@ mod tests {
 				proxy_port: 53129,
 				secret: SECRET.into(),
 				share: None,
+				kind: None,
 			})
 		);
 		for bad in [
@@ -342,19 +364,56 @@ mod tests {
 	}
 
 	#[test]
+	fn an_attach_with_a_share_may_say_whether_it_is_a_planner_or_a_build() {
+		let line = |more: &str| {
+			format!(
+				r#"{{"op":"attach","agentUserName":"E3-M6","appId":"chopin-0a1b2c3d","proxyPort":53129,"secret":"{SECRET}"{more}}}"#
+			)
+		};
+		for (name, kind) in [("planner", Kind::Planner), ("build", Kind::Build)] {
+			let request = parse(&line(&format!(r#","memoryMib":4096,"cpus":2,"kind":"{name}""#)));
+			assert!(matches!(request, Ok(Request::Attach { kind: Some(k), .. }) if k == kind), "{name}");
+		}
+		// Without a share there is no job for it to matter to; and only the two kinds.
+		for bad in [
+			r#","kind":"build""#,
+			r#","memoryMib":4096,"cpus":2,"kind":"Planner""#,
+			r#","memoryMib":4096,"cpus":2,"kind":"""#,
+		] {
+			assert!(matches!(parse(&line(bad)), Err(Response::Refused { code: "malformed", .. })), "{bad}");
+		}
+	}
+
+	#[test]
 	fn a_pool_names_its_chopin_and_its_limits() {
 		assert_eq!(
 			parse(r#"{"op":"pool","appId":"chopin-0a1b2c3d","memoryMib":59392,"cpus":8}"#),
-			Ok(Request::Pool { app_id: "chopin-0a1b2c3d".into(), pool: Pool { memory_mib: 59392, cpus: Some(8) } })
+			Ok(Request::Pool {
+				app_id: "chopin-0a1b2c3d".into(),
+				pool: Pool { memory_mib: 59392, cpus: Some(8), shared: false }
+			})
 		);
 		assert_eq!(
 			parse(r#"{"op":"pool","appId":"chopin-0a1b2c3d","memoryMib":59392}"#),
-			Ok(Request::Pool { app_id: "chopin-0a1b2c3d".into(), pool: Pool { memory_mib: 59392, cpus: None } })
+			Ok(Request::Pool {
+				app_id: "chopin-0a1b2c3d".into(),
+				pool: Pool { memory_mib: 59392, cpus: None, shared: false }
+			})
+		);
+		// A pool runner's launches share its whole budget, where the connector asks.
+		assert_eq!(
+			parse(r#"{"op":"pool","appId":"chopin-0a1b2c3d","memoryMib":28672,"sharedBudget":true}"#),
+			Ok(Request::Pool {
+				app_id: "chopin-0a1b2c3d".into(),
+				pool: Pool { memory_mib: 28672, cpus: None, shared: true }
+			})
 		);
 		for bad in [
 			r#"{"op":"pool","memoryMib":59392}"#,
 			r#"{"op":"pool","appId":"chopin-0a1b2c3d"}"#,
 			r#"{"op":"pool","appId":"chopin-0a1b2c3d","memoryMib":59392,"agentUserName":"E3-M6"}"#,
+			r#"{"op":"pool","appId":"chopin-0a1b2c3d","memoryMib":59392,"sharedBudget":1}"#,
+			r#"{"op":"pool","appId":"chopin-0a1b2c3d","memoryMib":59392,"kind":"build"}"#,
 		] {
 			assert!(matches!(parse(bad), Err(Response::Refused { code: "malformed", .. })), "{bad}");
 		}
@@ -422,9 +481,29 @@ mod tests {
 			}),
 			r#"{"ok":true,"compartment":7,"job":"Global\\chopin-launch-0","launcher":"C:\\h.exe"}"#
 		);
+		// A pool held as before answers as before; one sharing its budget says so.
 		assert_eq!(
-			said(Response::Pooled { ok: true, memory_used: 5, launches: 1 }),
+			said(Response::Pooled { ok: true, memory_used: 5, launches: 1, shared_budget: false }),
 			r#"{"ok":true,"memoryUsed":5,"launches":1}"#
+		);
+		assert_eq!(
+			said(Response::Pooled { ok: true, memory_used: 5, launches: 1, shared_budget: true }),
+			r#"{"ok":true,"memoryUsed":5,"launches":1,"sharedBudget":true}"#
+		);
+		let ended = |code| Ended { agent: "E3-M6".into(), reason: "Stopped.".into(), code };
+		assert_eq!(
+			said(Response::Status {
+				ok: true,
+				version: "1",
+				records: 1,
+				leaving: Vec::new(),
+				ended: vec![ended(None), ended(Some("out-of-memory"))]
+			}),
+			concat!(
+				r#"{"ok":true,"version":"1","records":1,"leaving":[],"ended":["#,
+				r#"{"agentUserName":"E3-M6","reason":"Stopped."},"#,
+				r#"{"agentUserName":"E3-M6","reason":"Stopped.","code":"out-of-memory"}]}"#
+			)
 		);
 		assert_eq!(said(Response::refused("not-yours", "No.")), r#"{"ok":false,"code":"not-yours","message":"No."}"#);
 	}
