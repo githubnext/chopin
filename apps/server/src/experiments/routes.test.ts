@@ -1687,6 +1687,10 @@ test("the scaler says which scale set a VM belongs to, by its resource ID, kept 
 			"The request doesn't fit this route: `scaleSet` needs a scale set's resource ID: /subscriptions/SUBSCRIPTION/resourceGroups/GROUP/providers/Microsoft.Compute/virtualMachineScaleSets/NAME.",
 		]);
 		expect((await map(scaleSet)).status).toBe(204);
+		// A scaler sends it only where the version answer says this Chopin takes it.
+		expect(await (await context.request("/api/connector/version")).json()).toMatchObject({
+			poolVmScaleSet: true,
+		});
 		let { challenge } = await (await pairChallenge(context, resourceId)).json();
 		let { fields: { nonce } } = verifySigned(
 			challenge,
@@ -8056,6 +8060,7 @@ test("the connector versions this server wants are public", async () => {
 		version: "0.1.3",
 		gitRelay: true,
 		poolMachineDeleted: true,
+		poolVmScaleSet: true,
 	});
 });
 
