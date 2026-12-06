@@ -869,13 +869,16 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 			}
 			case "turn-applied": {
 				// Storage has the armed turn through `after`: a process that takes it over needs only
-				// what follows. A cursor past the last frame sent, or for a turn not armed, counts for
-				// nothing.
+				// what follows, and one that ended needs nothing more once storage has its last frame. A
+				// cursor past the last frame sent, or for a turn not armed, counts for nothing.
 				let state = turns.get(`${message.session}/${message.turn}`);
 				if (
 					state?.armed !== undefined && state.frames?.kept && !state.handover
 					&& Number.isSafeInteger(message.after) && message.after <= state.frames.seq
-				) keepAfter(state.frames, message.after);
+				) {
+					keepAfter(state.frames, message.after);
+					if (state.ended && message.after === state.frames.seq) forget(state);
+				}
 				return;
 			}
 			case "steer": {

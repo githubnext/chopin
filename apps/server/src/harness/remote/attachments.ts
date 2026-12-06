@@ -1367,6 +1367,9 @@ export class PlannerAttachments {
 			write = () => store.delete(hold.channelId);
 		} else return true;
 		let armed = sessions.length > 0;
+		// Armed from the moment its write is queued: one that finds no armed turn later removes the
+		// row after it, in order, even while it is still being written.
+		if (armed) hold.armedRow = true;
 		let written = (this.#rows.get(hold.channelId) ?? Promise.resolve()).then(write);
 		let settled = written.then(() => {}, () => {});
 		this.#rows.set(hold.channelId, settled);

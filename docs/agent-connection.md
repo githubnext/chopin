@@ -204,15 +204,17 @@ With `turn-handover` and `resumable-sessions`, the outgoing server finishes in-f
 
 ### A turn when the server stops without warning
 
-A server that is killed sends no `turn-handover`, so without `turn-reattach` its running turn ends with the link. With `turn-reattach`, Chopin arms each Planner turn it can take back: the `turn` frame carries `reattachWithinMs` (120000, which is 2 minutes). Before Chopin sends an armed turn, it saves what the next server process needs to take the turn back.
+A server that is killed sends no `turn-handover`, so without `turn-reattach` its running turn ends with the link. With `turn-reattach`, Chopin arms each Planner turn it can take back: the `turn` frame carries `reattachWithinMs` (120000, which is 2 minutes). Before Chopin sends an armed turn, it saves what the next server process needs to take the turn back. It also saves each write host call's start before it runs the call, and the call's result before it answers. When a save fails, Chopin sends `abort` for the turn and leaves that call unanswered.
 
 To keep an armed turn alive across a server that stops without warning, follow these rules:
 
-- **Keep its frames:** Keep every numbered frame of the armed turn, and still send each one as it comes. A `turn-applied` frame says the server saved the turn through frame `after`, so you can drop the frames up to it. Chopin takes an armed turn back from its first frame and sends no `turn-applied`, so keep every frame.
+- **Keep its frames:** Keep every numbered frame of the armed turn, its `turn-end` too, and still send each one as it comes. A `turn-applied` frame says the server saved the turn through frame `after`, so you can drop the frames up to it. Chopin takes an armed turn back from its first frame, so it sends `turn-applied` only once the turn has ended and Chopin keeps nothing more of it: `after` is the turn's last frame, and you can forget the turn.
 - **Keep it running:** When the link closes with no `turn-handover`, keep the turn running, keep its host calls open, and hold back the frames it makes after the close.
 - **Resume it:** Reconnect, and list the turn in `resume.turns`. Retry `resume` every 250 ms until `reattachWithinMs` passes. The server replies `resumed` with `{ session, turn, after }`. Send every kept frame after `after` again, in order, then go on sending live frames.
 - **End it:** Abort the turn when no `resumed` lists it within `reattachWithinMs`.
 - **Cap it:** Stop keeping frames when they pass your memory limit (32 MiB in the reference client). The turn is then no longer armed, and it ends with its link as it would without the feature.
+
+Arming covers a server that stops, not a link that drops while the server runs on. Then the server ends the turn as it would without `turn-reattach`: its `resumed` doesn't list the turn, so you abort it.
 
 The next server process writes the reply again from the frames you send. It answers each write host call the turn made before as that call came out, and never runs it again. If the old process was killed before it saved how a write came out, the call's result is an error that says it isn't known whether the write applied. Read host calls run again. If no client takes the turn back in time and the reply was left mid-way, Chopin ends it in Chat and says why it stopped.
 

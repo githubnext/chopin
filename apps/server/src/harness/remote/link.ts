@@ -75,6 +75,9 @@ const REVALIDATE_EVERY_MS = 5 * 60_000;
  * the client reconnects to it, well inside this.
  */
 export const TURN_REATTACH_MS = 120_000;
+/** Why an armed turn stops when the row that keeps it couldn't record one of its writes in time. */
+const JOURNAL_FAILED =
+	"Chopin couldn't save how far this reply got, so it stopped the reply. Ask again to go on.";
 /** What a write a process that was killed began, and never recorded the end of, is answered as. */
 const WRITE_UNKNOWN =
 	"Chopin stopped while this call ran, so whether it applied isn't known, and it was not run again. "
@@ -913,10 +916,17 @@ class RemoteSession {
 	 * before handed over that nobody has taken back or ended yet. Its hold keeps it.
 	 */
 	get heldTurn(): PlannerHeldTurn | undefined {
-		if (this.#handedOver) return this.#handedOver.held;
-		if (this.#pending?.state === "waiting") return this.#pending.held;
 		let armed = this.#armed;
-		return armed ? this.#record(armed) : undefined;
+		return this.handedTurn ?? (armed ? this.#record(armed) : undefined);
+	}
+
+	/**
+	 * The turn handed over by a hand-over: one this process handed over, or one the process before
+	 * handed over that nobody has taken back or ended yet. Its client's link keeps it across a drop.
+	 */
+	get handedTurn(): PlannerHeldTurn | undefined {
+		if (this.#handedOver) return this.#handedOver.held;
+		return this.#pending?.state === "waiting" ? this.#pending.held : undefined;
 	}
 
 	/**
@@ -950,16 +960,13 @@ class RemoteSession {
 	}
 
 	/**
-	 * Writes the hold row as the armed turn stands now. Says whether it was: one that could not be
-	 * written is kept no more, and its row is rewritten without it where it still can be, so a
-	 * process that takes over after a crash does not take it back from what it no longer says.
+	 * Writes the hold row as the armed turn stands now, and says whether it was written in time. One
+	 * that wasn't leaves the row as it was, which says no more than happened: a write it records as
+	 * begun is answered as not known after a crash, and one it doesn't record never ran.
 	 */
-	async #keep(turn: Turn): Promise<boolean> {
+	async #keep(): Promise<boolean> {
 		let keep = this.#port.keep;
-		if (keep && await bounded(keep(), this.#port.timeoutMs)) return true;
-		if (turn.journal) turn.journal.dropped = true;
-		if (keep) void keep().catch(() => false);
-		return false;
+		return keep ? await bounded(keep(), this.#port.timeoutMs) : false;
 	}
 
 	/**
@@ -978,7 +985,8 @@ class RemoteSession {
 		if (chat === undefined) return false;
 		turn.journal = { chat, pending: new Set() };
 		this.#armed = turn;
-		if (this.#port.kept(this.id) && await this.#keep(turn)) return true;
+		if (this.#port.kept(this.id) && await this.#keep()) return true;
+		// Sent unarmed, so its client won't keep it for a process that could take it back.
 		this.#disarm(turn);
 		return false;
 	}
@@ -1008,7 +1016,7 @@ class RemoteSession {
 		) return;
 		turn.journal = { chat: replay.chat, pending: new Set(replay.pending) };
 		this.#armed = turn;
-		void this.#keep(turn);
+		void this.#keep();
 	}
 
 	/** The turn the process before handed over with the session, while it waits to be taken back. */
@@ -1650,7 +1658,7 @@ class RemoteSession {
 							? "The machine stopped the turn."
 							: "The machine's turn failed."),
 				);
-			return this.#finish(turn, failure);
+			return this.#finish(turn, failure, true);
 		}
 		if (turn.stopped) {
 			if (message.type === "host-tool-call") this.#refuseHostCall(turn, message, "aborted");
@@ -1716,8 +1724,8 @@ class RemoteSession {
 				journal.pending.delete(message.toolCallId);
 				return this.#hold(
 					turn,
-					() => this.#keep(turn),
-					() => this.#answerKept(turn, id, message, output, true),
+					() => this.#keep(),
+					kept => kept ? this.#answerKept(turn, id, message, output, true) : this.#unkept(turn),
 				);
 			}
 			// An armed turn's write runs only once its row says it began, so a process that takes the
@@ -1725,10 +1733,26 @@ class RemoteSession {
 			let journal = this.#journal(turn);
 			if (journal) {
 				journal.pending.add(message.toolCallId);
-				return this.#hold(turn, () => this.#keep(turn), () => this.#callHost(turn, id, message));
+				return this.#hold(turn, () => this.#keep(), kept => {
+					if (kept) return this.#callHost(turn, id, message);
+					// Not run, nor answered: a process that takes the turn back before its client hears the
+					// turn stopped runs it once, as its first run.
+					journal.pending.delete(message.toolCallId);
+					this.#unkept(turn);
+				});
 			}
 		}
 		this.#callHost(turn, id, message);
+	}
+
+	/**
+	 * The row couldn't record what an armed turn's write needs it to, so the turn stops here, its
+	 * client told to abort it, and nothing it would answer is sent: the row says no more than happened,
+	 * so a process that takes the turn back answers each call as the row says.
+	 */
+	#unkept(turn: Turn): void {
+		if (turn.ended) return;
+		this.#fail(turn, new Error(JOURNAL_FAILED));
 	}
 
 	#callHost(turn: Turn, id: string, message: ClientMessageOf<"host-tool-call">): void {
@@ -1745,12 +1769,12 @@ class RemoteSession {
 	 * Holds the turn's later frames while `keep` writes what the next step needs kept, then takes
 	 * the step and applies what arrived meanwhile, in order.
 	 */
-	#hold(turn: Turn, keep: () => Promise<boolean>, then: () => void): void {
+	#hold(turn: Turn, keep: () => Promise<boolean>, then: (kept: boolean) => void): void {
 		turn.holding = [];
-		void keep().then(() => {
+		void keep().then(kept => {
 			let held = turn.holding ?? [];
 			turn.holding = undefined;
-			then();
+			then(kept);
 			for (let later of held) this.receive(later);
 		});
 	}
@@ -1923,7 +1947,8 @@ class RemoteSession {
 		this.#finish(turn, error);
 	}
 
-	#finish(turn: Turn, error?: Error): void {
+	/** Ends the turn, `ended` by its client's `turn-end`, or by `error` or the server otherwise. */
+	#finish(turn: Turn, error?: Error, ended = false): void {
 		if (turn.ended) return;
 		turn.ended = true;
 		clearTimeout(turn.grace);
@@ -1932,8 +1957,20 @@ class RemoteSession {
 		if (this.#armed === turn) {
 			this.#armed = undefined;
 			// Its row no longer holds it, unless it went to the next process by hand-over, whose row it
-			// is, or the server is going down, whose cut writes the row.
-			if (!this.#handedOver && !this.planner.stopping) void this.#port.keep?.().catch(() => false);
+			// is, or the server is going down, whose cut writes the row. Once the row no longer holds a
+			// turn its client ended, no process takes it back, so its client may let it go.
+			if (!this.#handedOver && !this.planner.stopping) {
+				void this.#keep().then(kept => {
+					if (kept && ended) {
+						this.#port.send({
+							type: "turn-applied",
+							session: this.id,
+							turn: turn.id,
+							after: turn.cursor,
+						});
+					}
+				});
+			}
 		}
 		turn.hostTools?.abort(error ?? new Error("The turn has ended."));
 		if (error) turn.settle.reject(error);
@@ -2011,8 +2048,9 @@ class RemoteSession {
 					isError: carried.isError ?? isError,
 				});
 				// An armed turn's write is told to its client only once its row says what it came to: a
-				// process that takes the turn back then answers its call the same way.
-				if (journal) await this.#keep(turn);
+				// process that takes the turn back then answers its call the same way. One whose row says
+				// no more than that it began is not told at all.
+				if (journal && !await this.#keep()) return this.#unkept(turn);
 				// What a write came to while its turn is handed over goes with the turn, and reaches the
 				// client from the process that takes it back.
 				if (!turn.stopped && !turn.suspended) this.#port.send(carried);
@@ -2664,11 +2702,15 @@ export class AgentLink {
 		}
 	}
 
-	/** Whether the client's work in `session` is kept when this link drops without being ended. */
-	#keeps(session: RemoteSession): boolean {
+	/**
+	 * Whether the client's work in `session` is kept: in the hold row, for the process that takes
+	 * over, and, but for an armed turn (`dropped`), when this link drops without being ended. An
+	 * armed turn outlives its process being killed, not its link dropping: that turn fails as before.
+	 */
+	#keeps(session: RemoteSession, dropped = false): boolean {
 		return this.resumable && session.resumable
 			&& (this.#waitingOn(session.id) > 0 || this.#owedOn(session.id) > 0
-				|| session.heldTurn !== undefined);
+				|| (dropped ? session.handedTurn : session.heldTurn) !== undefined);
 	}
 
 	get attached(): boolean {
@@ -3230,7 +3272,7 @@ export class AgentLink {
 		this.#endCatalog();
 		let kept = !this.#planned && this.#state === "attached"
 				&& this.#options.features?.includes(AGENT_FEATURES.resumableSessions)
-			? [...this.#sessions.values()].filter(session => this.#keeps(session))
+			? [...this.#sessions.values()].filter(session => this.#keeps(session, true))
 			: [];
 		if (kept.length) return this.#suspend(kept);
 		let withdraw = this.#withdrawOnClose;
