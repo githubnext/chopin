@@ -548,6 +548,8 @@ for (
 		.flatMap(([name, command]) =>
 			command.subcommands ? command.subcommands.map(sub => [name, sub]) : [[name]]
 		)
+		// Each with the words it needs to get past what its words alone are checked for.
+		.map(command => command[0] === "init" ? [...command, "--agent", "atomic"] : command)
 ) {
 	test(`${command.join(" ")} makes the state folder private and checks it before it reads or writes anything there`, async () => {
 		let home = await scratch();
