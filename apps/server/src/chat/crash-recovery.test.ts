@@ -1058,8 +1058,11 @@ test("a message going into line from the turn it was given to as the Chat closes
 	);
 });
 
-/** A turn handed to this process with ana's message, and her second message given to it. */
-function handedWithAGivenMessage() {
+/**
+ * A turn handed to this process with ana's message, and her second message given to it: one the
+ * turn took (`took`), or one the process before saved as given and never knew reached the turn.
+ */
+function handedWithAGivenMessage(took = true) {
 	let h = recorded();
 	let request: Wire.Entry = {
 		id: "message",
@@ -1098,6 +1101,7 @@ function handedWithAGivenMessage() {
 				messageIds: [],
 				toolEntries: [],
 				captured: [],
+				...(took ? { given: [given.id] } : {}),
 				entries: [],
 				guard: guard(entries, []),
 				request: { entryId: request.id, userId: "U_ana", claimantSessionId: "session" },
@@ -1169,4 +1173,149 @@ test("a message the running turn took, which that turn then fails, is said to be
 			entry: expect.objectContaining({ id: given, unconfirmed: true }),
 		}),
 	);
+});
+
+test("a message saved as given to a turn handed to this process that the turn never took is said to be one that may not have been read, though that turn finishes", async () => {
+	let { h, handed, given } = handedWithAGivenMessage(false);
+	let done = Chat.adopt(h.context);
+	expect(handed.adopt()).toBe(true);
+	await until(() => h.prompts.length === 1);
+	h.emit("session.idle");
+	await done;
+	await until(() => !h.chat.busy);
+	let saved = h.saved().find(entry => entry.id === given)!;
+	expect(saved.unconfirmed).toBe(true);
+	expect(saved).not.toHaveProperty("turnGiven");
+});
+
+test("what Chat keeps of a turn as it runs, for the next process, names a message given to it once the turn took it, and not before", async () => {
+	let { h, given, release } = await steeredThenKilled();
+	let turn = h.chat.turn!.id;
+	expect(Chat.armedChat(h.chat, turn)?.given).toBeUndefined();
+	release();
+	await until(() => h.steered.length === 1);
+	await until(() => Chat.armedChat(h.chat, turn)?.given !== undefined);
+	expect(Chat.armedChat(h.chat, turn)?.given).toEqual([given]);
+	h.emit("session.idle");
+	await until(() => !h.chat.busy);
+});
+
+test("a message given to the running turn that went into line, its row saved, waits there after a kill, and isn't also said to be unread", async () => {
+	let { h, given, release } = await steeredThenKilled(["read_plan"], true);
+	let put = h.line.put;
+	let putting = Promise.withResolvers<void>();
+	let held = Promise.withResolvers<void>();
+	h.line.put = async (...args) => {
+		putting.resolve();
+		await held.promise;
+		return put(...args);
+	};
+	release();
+	await putting.promise;
+	// Another save of the transcript lands while its row is being saved: it has its place in line,
+	// and is still marked given. Its row is saved; the process dies before anything else is.
+	await h.context.persist();
+	h.context.persist = async () => {};
+	held.resolve();
+	await until(() => [...h.line.rows.values()].some(row => row.entryId === given));
+	let next = await killed(h);
+	expect(next.chat.queue.map(item => item.entry)).toContain(given);
+	expect(next.chat.entries.find(entry => entry.id === given)?.unconfirmed).toBeUndefined();
+});
+
+test("a turn handed to the next process names a message given to it that it took, and only that", async () => {
+	let { h, given, release } = await steeredThenKilled();
+	release();
+	await until(() => h.steered.length === 1);
+	let session = h.chat.agent!;
+	session.handOver = async (_withinMs, before) => {
+		before();
+		return {} as Awaited<ReturnType<NonNullable<typeof session.handOver>>>;
+	};
+	let half = await Chat.handOver(h.chat, 30_000);
+	expect(half?.given).toEqual([given]);
+	// It goes on in the next process, and so does the mark: nothing here ends it.
+	expect(h.saved().find(entry => entry.id === given)).toHaveProperty("turnGiven", true);
+	expect(h.saved().find(entry => entry.id === given)?.unconfirmed).toBeUndefined();
+});
+
+test("an instruction its sender gives her running turn, killed before the turn takes it, is said to be one that may not have been read, and isn't run again", async () => {
+	let { h, release } = await steeredThenKilled();
+	let given = "instruction";
+	try {
+		expect(
+			await Chat.invoke(
+				h.context,
+				{ id: "U_ana", login: "ana" },
+				"and add a summary",
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				{ entryId: given },
+			),
+		).toBeUndefined();
+		await until(() => h.saved().some(entry => entry.id === given));
+		expect(h.saved().find(entry => entry.id === given)).toHaveProperty("turnGiven", true);
+		let next = await killed(h);
+		expect(next.chat.entries.find(entry => entry.id === given)?.unconfirmed).toBe(true);
+		expect(next.chat.queue.map(item => item.entry)).not.toContain(given);
+	} finally {
+		release();
+	}
+});
+
+test("a message or instruction that waits in line while a turn runs, not given to it, isn't saved as given", async () => {
+	let h = await running(["read_plan"]);
+	// Bob's messages aren't given to ana's turn: they wait in line.
+	h.context.perPerson = () => true;
+	let message = member("@chopin and a budget");
+	await Chat.send(h.context, speaking("bob"), message);
+	expect(
+		await Chat.invoke(
+			h.context,
+			{ id: "U_bob", login: "bob" },
+			"and a summary",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{ entryId: "instruction" },
+		),
+	).toBeUndefined();
+	await until(() => h.chat.queue.length === 2);
+	await until(() => h.saved().filter(entry => entry.queued?.position !== undefined).length === 2);
+	for (let id of [message.requestId, "instruction"]) {
+		expect(h.saved().find(entry => entry.id === id)).not.toHaveProperty("turnGiven");
+	}
+	expect(h.steered).toEqual([]);
+});
+
+test("a thread's message given to its running turn keeps that mark through the thread's save, and only that message", () => {
+	let given = {
+		id: "given",
+		author: { kind: "member" as const, handle: "ana" },
+		text: "and a timeline",
+		ts: 1,
+		turnGiven: true as const,
+	};
+	expect(Chat.storedThreadEntry(given as Wire.Entry)).toHaveProperty("turnGiven", true);
+	let { turnGiven: _, ...plain } = given;
+	expect(Chat.storedThreadEntry(plain)).not.toHaveProperty("turnGiven");
+});
+
+test("a message given to a thread's running turn that was also sent to Chat is said to be one that may not have been read by the thread after a kill, and not by Chat, whose copy it is", () => {
+	let entry = {
+		id: "given",
+		author: { kind: "member" as const, handle: "ana" },
+		text: "and a timeline",
+		ts: 1,
+		fromThread: "root",
+		turnGiven: true,
+	} as Wire.Entry;
+	let thread = Chat.restore([structuredClone(entry)], false, [], "root");
+	expect(thread.entries[0]?.unconfirmed).toBe(true);
+	let top = Chat.restore([structuredClone(entry)], false, [], "");
+	expect(top.entries[0]?.unconfirmed).toBeUndefined();
+	expect(top.entries[0]).not.toHaveProperty("turnGiven");
 });
