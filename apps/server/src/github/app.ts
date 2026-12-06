@@ -253,6 +253,11 @@ export class GitHubAppClient implements GitHubApp {
 		};
 	}
 
+	/**
+	 * A token of `installation` for the one repository `name`, with exactly `permissions`, which only
+	 * read and are never none: GitHub gives a token asked for no permissions every permission the
+	 * installation has. Its answer is checked as `writeToken`'s is.
+	 */
 	async token(
 		installation: string,
 		name: string,
@@ -261,41 +266,31 @@ export class GitHubAppClient implements GitHubApp {
 		if (Object.values(permissions).some(level => level !== "read")) {
 			throw new TypeError("A token that can write is minted by the signer alone");
 		}
-		return (await this.#mint(installation, { repositories: [name], permissions })).minted;
+		if (Object.keys(permissions).length === 0) {
+			throw new TypeError("A token that only reads asks for what it reads");
+		}
+		return await this.#mint(installation, { repositories: [name], permissions }, {
+			repository: found =>
+				typeof found.name === "string"
+				&& found.name.toLowerCase() === name.toLowerCase(),
+			permissions,
+		});
 	}
 
 	/**
 	 * A token of `installation` for the one repository GitHub numbers `repository`, with exactly
 	 * `permissions`: what `AppSigner` alone asks for. GitHub's answer must name that repository and
-	 * no other; a token that names any other is given back and refused.
+	 * no other, and grant exactly `permissions`; any other is given back and refused.
 	 */
 	async writeToken(
 		installation: string,
 		repository: number,
 		permissions: AppPermissions,
 	): Promise<InstallationToken> {
-		let { minted, answer } = await this.#mint(installation, {
-			repository_ids: [repository],
+		return await this.#mint(installation, { repository_ids: [repository], permissions }, {
+			repository: found => found.id === repository,
 			permissions,
 		});
-		// Only an answer that names exactly this repository, and grants exactly what was asked, is
-		// evidence of the token asked for: anything else, malformed included, is given back.
-		let named = Array.isArray(answer.repositories) ? answer.repositories : undefined;
-		if (named?.length !== 1 || record(named[0])?.id !== repository) {
-			await this.revoke(minted.token).catch(() => {});
-			throw new GitHubError("GitHub returned a token for another repository");
-		}
-		// GitHub adds `metadata: read` to every installation token, asked for or not.
-		let granted = record(answer.permissions);
-		let expected: Record<string, unknown> = { metadata: "read", ...permissions };
-		if (
-			!granted || Object.keys(granted).length !== Object.keys(expected).length
-			|| Object.entries(expected).some(([name, level]) => granted[name] !== level)
-		) {
-			await this.revoke(minted.token).catch(() => {});
-			throw new GitHubError("GitHub returned a token with other permissions than asked");
-		}
-		return minted;
 	}
 
 	/**
@@ -327,10 +322,22 @@ export class GitHubAppClient implements GitHubApp {
 		}
 	}
 
+	/**
+	 * An installation token GitHub mints for `body`, returned only when its answer is evidence of the
+	 * token asked for: a token and its expiry; exactly one repository, the one `expected.repository`
+	 * accepts, unless it names none; and exactly `expected.permissions`, plus the `metadata: read`
+	 * GitHub adds to every installation token (or, for one that names no repository, may add).
+	 * Anything else, malformed included, is given back, whenever GitHub's answer has a token to give
+	 * back, and refused.
+	 */
 	async #mint(
 		installation: string,
 		body: Record<string, unknown>,
-	): Promise<{ minted: InstallationToken; answer: Record<string, unknown> }> {
+		expected: {
+			repository?: (found: Record<string, unknown>) => boolean;
+			permissions: Record<string, string>;
+		},
+	): Promise<InstallationToken> {
 		let response;
 		try {
 			response = await this.#request(
@@ -352,14 +359,36 @@ export class GitHubAppClient implements GitHubApp {
 			throw error;
 		}
 		let item = record(await response!.json().catch(() => undefined));
-		let expiresAt = typeof item?.expires_at === "string" ? Date.parse(item.expires_at) : NaN;
-		if (!item || typeof item.token !== "string" || !item.token || Number.isNaN(expiresAt)) {
-			throw new GitHubError("GitHub returned an invalid installation token");
-		}
-		return {
-			minted: { token: item.token, expiresAt, permissions: levels(item.permissions) },
-			answer: item,
+		let token = typeof item?.token === "string" && item.token ? item.token : undefined;
+		if (!item || !token) throw new GitHubError("GitHub returned an invalid installation token");
+		let refuse = async (message: string): Promise<never> => {
+			await this.revoke(token).catch(() => {});
+			throw new GitHubError(message);
 		};
+		let expiresAt = typeof item.expires_at === "string" ? Date.parse(item.expires_at) : NaN;
+		if (Number.isNaN(expiresAt)) {
+			return await refuse("GitHub returned an invalid installation token");
+		}
+		if (expected.repository) {
+			let named = Array.isArray(item.repositories) ? item.repositories : undefined;
+			let only = named?.length === 1 ? record(named[0]) : undefined;
+			if (!only || !expected.repository(only)) {
+				return await refuse("GitHub returned a token for another repository");
+			}
+		}
+		let granted = record(item.permissions);
+		let wanted: Record<string, unknown> = { metadata: "read", ...expected.permissions };
+		let optional = expected.repository || Object.hasOwn(expected.permissions, "metadata")
+			? undefined
+			: "metadata";
+		if (
+			!granted
+			|| Object.entries(granted).some(([name, level]) =>
+				!Object.hasOwn(wanted, name) || level !== wanted[name]
+			)
+			|| Object.keys(wanted).some(name => name !== optional && !Object.hasOwn(granted, name))
+		) return await refuse("GitHub returned a token with other permissions than asked");
+		return { token, expiresAt, permissions: levels(granted) };
 	}
 
 	/**
@@ -511,15 +540,10 @@ export class GitHubAppClient implements GitHubApp {
 			|| (installation.suspended_at !== null && installation.suspended_at !== undefined)
 			|| (members !== "read" && members !== "write")
 		) return undefined;
-		let minted = await this.#request(
-			`/app/installations/${installation.id as number}/access_tokens`,
-			await this.jwt(),
-			{ body: { permissions: { members: "read" } } },
-		);
-		let token = record(await minted!.json().catch(() => undefined))?.token;
-		if (typeof token !== "string" || !token) {
-			throw new GitHubError("GitHub returned an invalid installation token");
-		}
+		let reads = { members: "read" };
+		let { token } = await this.#mint(String(installation.id), { permissions: reads }, {
+			permissions: reads,
+		});
 		try {
 			return await ask(token);
 		} finally {
