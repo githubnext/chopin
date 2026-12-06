@@ -197,3 +197,47 @@ test("a lost lease's checkpoint for a turn Chopin never gave it is not adopted, 
 	expect(resolveSnapshotLoss({ ...view, state: none }, "doc", none, candidate, now).result)
 		.toBe("skipped");
 });
+
+test("what a Planner said it couldn't save is replaced by its latest turn's word, cleared by its save, and kept through a job's or a late report", () => {
+	let aFile = [{ reason: "uncommitted", path: "a.ts", bytes: 12 }];
+	let bFile = [{ reason: "uncommitted", path: "b.ts", bytes: 3 }];
+	let said = {
+		...issued,
+		machine: { ...vm, plannerUnsaved: aFile, plannerJobs: { job: "job-turn" } },
+	};
+	// Its latest turn, not saved: its own word replaces the earlier one, or clears it if it names none.
+	let unsaved = acknowledgeSnapshot(said, "doc", {
+		turn: "first-turn",
+		flushed: false,
+		omitted: bFile,
+	}, now);
+	expect(unsaved.planner).toMatchObject({ plannerSaved: false, plannerUnsaved: bFile });
+	expect(acknowledgeSnapshot(said, "doc", { turn: "first-turn", flushed: false }, now).planner)
+		.not.toHaveProperty("plannerUnsaved");
+	// Its latest turn saved: nothing is left unsaved.
+	let saved = acknowledgeSnapshot(said, "doc", {
+		turn: "first-turn",
+		generation: 1,
+		attestation,
+		snapshot: snapshotId,
+		manifestSha256,
+	}, now);
+	expect(saved.result).toBe(true);
+	expect(saved.planner).not.toHaveProperty("plannerUnsaved");
+	// A job's word on its own turn keeps the Planner's list, whatever it names.
+	let job = acknowledgeSnapshot(said, "doc", {
+		turn: "job-turn",
+		session: "job",
+		flushed: false,
+		omitted: bFile,
+	}, now);
+	expect(job.planner?.plannerUnsaved ?? aFile).toEqual(aFile);
+	// A late report of an older turn changes none of it.
+	let late = acknowledgeSnapshot(said, "doc", {
+		turn: "older-turn",
+		flushed: false,
+		omitted: bFile,
+		late: true,
+	}, now);
+	expect(late.planner?.plannerUnsaved ?? aFile).toEqual(aFile);
+});
