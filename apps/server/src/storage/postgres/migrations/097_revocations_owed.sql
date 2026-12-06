@@ -3,9 +3,12 @@
 -- the same statement as any delete of a login that holds credentials, whatever ends it: a sign-out,
 -- a sign-out everywhere, a refusal, its expiry, or the reset a writer makes as it starts.
 --
--- `presented` is the SHA-256 of the refresh token a renewal of the login presented to GitHub,
--- written before GitHub is asked and cleared as the next revision is stored: a refresh token GitHub
--- may have spent is never presented again, to renew the login or to revoke it.
+-- `presented` is one attempt's claim that it presents the login's refresh token to GitHub, to renew
+-- the login or to revoke it: the token's SHA-256, then bytes unique to that attempt. It is written
+-- before GitHub is asked, and cleared as the next revision is stored, or by that attempt alone where
+-- it asked GitHub nothing or GitHub refused the token: a refresh token GitHub may have spent is never
+-- presented again. A revocation that gets a grant from GitHub keeps it here, sealed, in place of
+-- what was owed, before revoking it.
 --
 -- An earlier release never reads or deletes these rows, and nothing it deletes removes them: no
 -- foreign key ties them to a login or a person. They wait for a release that revokes them.
