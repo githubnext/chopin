@@ -354,3 +354,31 @@ test("a Retry sent while its message's end is still being saved waits for it, an
 	// Its turn runs with its own row kept, for a process that stops under it to send it back.
 	expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([ask.requestId]);
 });
+
+test("a Retry's own running row stays though its message's old row couldn't be let go when it ended", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	let remove = h.line.delete;
+	h.line.delete = async () => {
+		throw new Error("the row can't be deleted now");
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await Chat.endWaitingForMachine(h.context, DIDNT_START);
+	} finally {
+		logged.mockRestore();
+		h.line.delete = remove;
+	}
+	// The machine is back; its sender asks again, and its turn runs with a row of its own.
+	h.context.plannerNotAttached = undefined;
+	h.context.steers = () => false;
+	await Chat.retry(h.context, speaking("ana"), retrying(ask.requestId));
+	await until(() => h.prompts.length === 1);
+	// The line is resumed, as a reconnect or the next send resumes it: the old row isn't let go now,
+	// as that would be the Retry's.
+	Chat.resume(h.context);
+	await Bun.sleep(10);
+	expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([ask.requestId]);
+});

@@ -2601,7 +2601,16 @@ function lineStore(
 /** Saves what an item's turn needs, before its entry says it waits. */
 async function saveRow(context: Room, item: Queued): Promise<void> {
 	let line = lineStore(context);
-	await line?.store.put(line.lease(), rowOf(context.room, lineThread(context), item, new Date()));
+	let thread = lineThread(context);
+	await line?.store.put(line.lease(), rowOf(context.room, thread, item, new Date()));
+	// Its message's row written again is the one to keep: an earlier one that could not be let go is
+	// no longer to be (`forgetRow`), as that would let this one go.
+	let stale = context.chat.staleRows;
+	if (stale?.some(row => row.entryId === item.entry && row.thread === thread)) {
+		context.chat.staleRows = stale.filter(row =>
+			row.entryId !== item.entry || row.thread !== thread
+		);
+	}
 }
 
 /** What a row is found by: its Chat's document and thread. */
