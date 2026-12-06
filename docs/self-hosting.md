@@ -143,7 +143,7 @@ Store secrets in a secret manager or a mode-`0600` env file outside Git. Generat
 | `CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES`                                                                   | unset                                                | Trusted Windows Flexible scale-set ARM IDs within the allowed scope. See [Pool image pairing](pool-image-pairing.md).                                                                                               |
 | `SNAPSHOT_IMAGES` / `POOL_SIGNING_KEY_FILE` / `POOL_SIGNING_KEY`                                              | `off` / unset / unset                                | Opt-in Azure pairing for snapshot images. Ed25519 key, server only: a `0600` `.pem` path or inline PEM, not both. See [Pair Azure pool machines](pool-image-pairing.md).                                            |
 | `SNAPSHOT_ENCRYPTION`                                                                                         | `off`                                                | `on` gives each document a data key for its snapshot images, kept only wrapped. Needs `SNAPSHOT_IMAGES=on` and one wrapping key. See [Encrypt Planners' saved files](#encrypt-planners-saved-files).                |
-| `SNAPSHOT_KEY_VAULT_KEY` / `SNAPSHOT_KEY_FILE`                                                                | unset / unset                                        | The key that wraps documents' data keys: a Key Vault RSA key's identifier, or a `0600` file holding a 32-byte secret. Exactly one with `SNAPSHOT_ENCRYPTION=on`; never `SESSION_ENCRYPTION_KEY`.                    |
+| `SNAPSHOT_KEY_VAULT_KEY` / `SNAPSHOT_KEY_FILE`                                                                | unset / unset                                        | The key that wraps documents' data keys: a Key Vault RSA key's identifier without a version, or a file holding a 32-byte secret (64 hex digits, base64 or raw bytes). Exactly one with `SNAPSHOT_ENCRYPTION=on`.    |
 | `SNAPSHOT_PREVIOUS_KEY_FILE`                                                                                  | unset                                                | While you rotate `SNAPSHOT_KEY_FILE`: the file of the secret it replaces, so keys wrapped under it still open and move under the new one.                                                                           |
 | `SNAPSHOT_STORE_URL` / `SNAPSHOT_STORE_CLIENT_ID`                                                             | unset                                                | Azure Blob container where pool Planners save their files (see [Planner snapshot store](#planner-snapshot-store-snapshot_store_url)).                                                                               |
 | `MACHINE_STORE_URL` / `_PASSWORD_FILE` / `_PASSWORD` / `_RETENTION_DAYS` / `_OPEN_DATABASES`                  | unset                                                | PostgreSQL 16+ server for per-repository Atomic session databases (below).                                                                                                                                          |
@@ -648,21 +648,27 @@ PostgreSQL holds one `chopin:writer` lease (30 s TTL, renewed every 10 s). Stop 
 
 With `SNAPSHOT_ENCRYPTION=on`, Chopin gives each document a random 32-byte data key for its snapshot images, which the snapshot engine encrypts the document's saved files under. Chopin keeps each data key only wrapped, under one wrapping key of its own, and bound to its document, so a wrapped key copied to another document doesn't open. A wake hands the document's key to the pool machine that runs its Planner, only after every check of the machine, its lease and its Planner's credential, and Chopin never logs it. Deleting a document deletes its keys, so nothing it saved can be read again.
 
+> [!CAUTION]
+> If you lose the wrapping key, the Key Vault key or the secret's file, no Planner's saved files can be read again. Back it up where you back up `SESSION_ENCRYPTION_KEY`.
+
 Before you begin, set up the snapshot store and `SNAPSHOT_IMAGES=on`. Then choose one wrapping key:
 
 - **A Key Vault key**, for a deployment on Azure. Create an RSA key, such as `chopin-snapshot-keys`, and give Chopin's managed identity only `wrapKey` and `unwrapKey` on it, as for [stored credentials](#seal-stored-credentials-under-a-key-vault-key). Use a key of its own, not the one that seals stored credentials.
-- **A local secret**, for self-hosting. Make one in a file only Chopin's user can read:
+- **A local secret**, for self-hosting. Make one in a folder of its own, in a file only Chopin's user can read:
 
   ```bash
-  openssl rand -hex 32 > /etc/chopin/snapshot-key && chmod 600 /etc/chopin/snapshot-key
+  mkdir -p /etc/chopin/snapshot-keys
+  openssl rand -hex 32 > /etc/chopin/snapshot-keys/key && chmod 600 /etc/chopin/snapshot-keys/key
   ```
+
+  Chopin takes the secret as 64 hex digits, as here, as base64, or as 32 raw bytes. If Chopin runs in Docker, give the file to the container's user, UID `1000` (`chown 1000 /etc/chopin/snapshot-keys/key`), and mount the folder read-only: add `--volume /etc/chopin/snapshot-keys:/etc/chopin/snapshot-keys:ro` to `docker run`.
 
 To turn encryption on:
 
-1. Set `SNAPSHOT_KEY_VAULT_KEY` to the Key Vault key's identifier without its version, such as `https://VAULT.vault.azure.net/keys/chopin-snapshot-keys`, or set `SNAPSHOT_KEY_FILE` to the secret's file, such as `/etc/chopin/snapshot-key`.
+1. Set `SNAPSHOT_KEY_VAULT_KEY` to the Key Vault key's identifier without its version, such as `https://VAULT.vault.azure.net/keys/chopin-snapshot-keys`, or set `SNAPSHOT_KEY_FILE` to the secret's file, such as `/etc/chopin/snapshot-keys/key`. Chopin wraps under the key's newest version, so it refuses an identifier that names a version.
 2. Set `SNAPSHOT_ENCRYPTION=on`, and deploy. Chopin refuses to start if the setting names no wrapping key, both kinds, or a secret that isn't 32 bytes, and says what to fix.
 
-Confirm that Chopin keeps documents' keys: once a Planner wakes on a pool machine, run this query against Chopin's database:
+Confirm that Chopin keeps documents' keys: once a Planner wakes on a pool machine, run this query against Chopin's database, such as with `psql "$DATABASE_URL"`:
 
 ```sql
 SELECT purpose, version, wrapper_id FROM snapshot_keys ORDER BY document LIMIT 5;
@@ -674,9 +680,16 @@ To rotate the wrapping key:
 
 1. Give Chopin the new key:
    - **A Key Vault key:** create a new version of it. Keep the older versions enabled.
-   - **A local secret:** set `SNAPSHOT_PREVIOUS_KEY_FILE` to the current secret's file, put a new secret in the file `SNAPSHOT_KEY_FILE` names, and deploy.
-2. Wait for the hourly cleanups to rewrap every key under the new one: each cleanup rewraps up to 500 keys. No data key changes, so no saved file is lost.
-3. Confirm that no key is left under the old one. Run this query against Chopin's database:
+   - **A local secret:** move the current secret aside first, then make a new one in its place:
+
+     ```bash
+     mv /etc/chopin/snapshot-keys/key /etc/chopin/snapshot-keys/key.previous
+     openssl rand -hex 32 > /etc/chopin/snapshot-keys/key && chmod 600 /etc/chopin/snapshot-keys/key
+     ```
+
+     In Docker, give the new file to UID `1000` again. Set `SNAPSHOT_PREVIOUS_KEY_FILE=/etc/chopin/snapshot-keys/key.previous`, keep `SNAPSHOT_KEY_FILE` as it is, and deploy. Chopin refuses to start if the two files hold the same secret, as they would if the new secret overwrote the old one.
+2. Wait while Chopin rewraps every key under the new one: up to 500 keys every 5 minutes, in the server that holds the writer lease, so 10,000 keys take about 100 minutes. No data key changes, so no saved file is lost.
+3. Confirm that no key is left under the old one. Run this query against Chopin's database, such as with `psql "$DATABASE_URL"`:
 
    ```sql
    SELECT wrapper_id, count(*) FROM snapshot_keys GROUP BY wrapper_id;
@@ -685,7 +698,7 @@ To rotate the wrapping key:
    It shows exactly one row, carrying the new `wrapper_id`: the newest Key Vault key version, or the new secret's `local:` ID.
 4. Retire the old key:
    - **A Key Vault key:** disable its older versions.
-   - **A local secret:** unset `SNAPSHOT_PREVIOUS_KEY_FILE`, deploy, and destroy the old secret.
+   - **A local secret:** unset `SNAPSHOT_PREVIOUS_KEY_FILE`, deploy, and then delete the old secret: `rm /etc/chopin/snapshot-keys/key.previous`.
 
 When Key Vault doesn't answer or refuses, a wake answers `503 snapshot-keys-unavailable` with `Retry-After: 30`, and the server logs why.
 
