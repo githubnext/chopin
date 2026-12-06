@@ -14,6 +14,11 @@ export type SnapshotGrant = StorageGrant & {
 	chain: string;
 	generation: number;
 	turn?: string;
+	/**
+	 * A person asked to restore the saved point `generation` names: the wake restores it and publishes
+	 * it as the generation after `head`, Chopin's newest.
+	 */
+	rollback?: { head: number };
 	record: SignedImageRecord;
 	recordExpiresAt: number;
 	base: StorageGrant & {
@@ -106,6 +111,14 @@ export function snapshotGrant(value: unknown, document: string): SnapshotGrant |
 	let wake = readRecord(data.record);
 	let adopted = readRecord(base.record);
 	let generation = wake?.fields.generation;
+	let rollback = data.rollback === undefined ? undefined : snapshotObject(data.rollback);
+	let head = rollback?.head;
+	if (
+		data.rollback !== undefined
+		&& (!rollback || Object.keys(rollback).length !== 1 || typeof head !== "number"
+			|| !Number.isSafeInteger(head) || typeof generation !== "number" || generation < 1
+			|| head <= generation)
+	) return undefined;
 	if (
 		!main || !baseStore || !wake || !adopted || wake.fields.document !== document
 		|| typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0
@@ -122,6 +135,7 @@ export function snapshotGrant(value: unknown, document: string): SnapshotGrant |
 		...(generation > 0 && typeof data.turn === "string" && STORAGE_ID.test(data.turn)
 			? { turn: data.turn }
 			: {}),
+		...(typeof head === "number" ? { rollback: { head } } : {}),
 		record: wake.envelope,
 		recordExpiresAt: Math.min(wake.expiresAt, adopted.expiresAt),
 		base: {
