@@ -1005,8 +1005,11 @@ describe("MCP build_plan and shared build starter", () => {
 			],
 			[
 				"the draft failed",
-				await drafted(() => {}, draft => draft.resolve("The model provider refused it.")),
-				"chopin couldn’t draft the tasks: the model provider refused it",
+				await drafted(
+					() => {},
+					draft => draft.resolve("The model provider refused it. Try later."),
+				),
+				"chopin couldn’t draft the tasks: the model provider refused it. Try later",
 			],
 			[
 				"the draft broke",
@@ -1023,6 +1026,75 @@ describe("MCP build_plan and shared build starter", () => {
 			expect({ why, outcome, builds: plan.builds.filter(build => build.id !== "running").length })
 				.toEqual({ why, outcome: { kind: "ended", reason }, builds: 0 });
 		}
+	});
+
+	it("asks a caller's mayQueue last before a rebuild: refused when it says no or can't read it", async () => {
+		let rebuildFor = async (allowed: boolean | undefined) => {
+			let ctx = await setupBuildFixture();
+			await ctx.draftGraph();
+			let started = await ctx.call({ id: ctx.channel.id });
+			let build = (started.result!.structuredContent as { build: { id: string } }).build;
+			ctx.opened.plan.live = {
+				buildId: build.id,
+				user: "U_alice",
+				repositoryId: ctx.channel.repositoryId,
+				checkout: {
+					repository: `${ctx.channel.repositoryOwner}/${ctx.channel.repositoryName}`,
+					branch: "main",
+					commit: HEAD,
+				},
+				baseRevision: ctx.opened.plan.revision,
+				baseSource: Plan.source(ctx.opened.plan),
+				pullRequests: ["https://github.com/octo-org/score/pull/1"],
+			};
+			ctx.opened.plan.builds = ctx.opened.plan.builds.map(value => ({ ...value, state: "failed" }));
+			await Plan.rewrite(
+				ctx.opened.plan,
+				"# Shipping plan\n\nBuild the updated feature.\n",
+				undefined,
+			);
+			let asked = 0;
+			let result = await ctx.starter.startPlanBuild({
+				channel: ctx.channel,
+				repository: {
+					id: ctx.channel.repositoryId,
+					owner: ctx.channel.repositoryOwner,
+					name: ctx.channel.repositoryName,
+					defaultBranch: "main",
+				},
+				user: { id: "U_alice", login: "alice" },
+				rebuild: true,
+				mayQueue: async () => {
+					asked++;
+					return allowed;
+				},
+			});
+			return { result, asked };
+		};
+		expect(await rebuildFor(false)).toMatchObject({
+			result: { status: "refused", code: "build-not-allowed" },
+			asked: 1,
+		});
+		expect(await rebuildFor(undefined)).toMatchObject({
+			result: { status: "refused", code: "build-access-unchecked" },
+			asked: 1,
+		});
+		expect(await rebuildFor(true)).toMatchObject({ result: { status: "rebuilding" }, asked: 1 });
+	});
+
+	it("refuses a build whose reviewed tasks changed since they were read as a revision conflict", async () => {
+		let ctx = await setupBuildFixture();
+		await ctx.draftGraph();
+		let version = ctx.opened.plan.graph!.versions.at(-1)!;
+		let queued = await ctx.starter.queueExplicitBuild({
+			documentId: ctx.channel.id,
+			repositoryId: ctx.channel.repositoryId,
+			userId: "U_alice",
+			planRevision: ctx.opened.plan.revision,
+			graphVersion: version.number,
+			graphRevision: version.revision + 1,
+		});
+		expect(queued).toMatchObject({ ok: false, code: "revision-conflict" });
 	});
 
 	it("asks a caller that takes it whether the person may still start the build, just before it queues", async () => {
