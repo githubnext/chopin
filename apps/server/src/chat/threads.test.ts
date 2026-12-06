@@ -1941,7 +1941,17 @@ describe("a thread's messages waiting in line", () => {
 	) {
 		let rows = await w.storage.chatQueue.list(w.channel.id);
 		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
-		if (greeted !== undefined) fresh.lastSeq = greeted;
+		if (greeted !== undefined) {
+			// Chat's last message, as saved, half a minute ahead of this process's clock.
+			fresh.entries.push({
+				id: "later",
+				author: { kind: "member", handle: "bo" },
+				text: "Later.",
+				ts: Math.floor(Date.now() / 1000) + 30,
+				seq: greeted,
+			});
+			fresh.lastSeq = greeted;
+		}
 		w.setMidAnswer(undefined);
 		await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: fresh }));
 		return { fresh, thread: fresh.childChats!.get(rootId)! };
@@ -1998,6 +2008,10 @@ describe("a thread's messages waiting in line", () => {
 				frame.kind === "chat:message" && (frame as Wire.Message).entry.id === notice.id
 			) as Wire.Message | undefined;
 			expect(sent?.entry.seq).toBeGreaterThan(greeted);
+			expect(sent?.entry.ts).toBeGreaterThanOrEqual(
+				fresh.entries.find(entry => entry.id === "later")!.ts,
+			);
+			expect(fresh.entries.at(-1)?.id).toBe(notice.id);
 			expect(notice.text).toBe(Chat.RESTART_INTERRUPTED);
 			expect(notice.turnFailure?.request).toBe(askedId);
 			// Chat says it once, as the thread does: its own restore doesn't say it again.

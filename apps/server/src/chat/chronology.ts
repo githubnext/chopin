@@ -100,6 +100,27 @@ export function appendEntries(transcript: Transcript, ...added: Wire.Entry[]): b
 }
 
 /**
+ * Moves an entry one transcript holds past the end of every transcript named, in time and
+ * sequence, as an entry added now is placed: before it is copied into another whose reader may
+ * hold a copy ahead of the first. It stays last where it was last.
+ */
+export function restamp(entry: Wire.Entry, ...transcripts: Transcript[]): void {
+	let ts = entry.ts;
+	let seq = entry.seq ?? 0;
+	for (let transcript of transcripts) {
+		ts = Math.max(ts, lastTsOf(transcript) ?? ts);
+		seq = Math.max(seq, lastSeqOf(transcript) + 1);
+	}
+	entry.ts = ts;
+	entry.seq = seq;
+	for (let transcript of transcripts) {
+		if (!transcript.entries.includes(entry)) continue;
+		transcript.lastSeq = Math.max(lastSeqOf(transcript), seq);
+		lastTs.set(transcript, Math.max(lastTsOf(transcript) ?? ts, ts));
+	}
+}
+
+/**
  * Take entries out of a transcript for good, as a Retry does, and move its sequence past them, so
  * a copy of the transcript taken after it says it is newer than one that still had them. Save the
  * transcript before anyone is told.
