@@ -2618,6 +2618,7 @@ describe("the pool", () => {
 	async function savePoolImage(
 		world: Awaited<ReturnType<typeof pooled>>,
 		objects: Map<string, string>,
+		end: "lost" | "goodbye" = "lost",
 	) {
 		let { first, visit, send, channel, server, storage } = world;
 		let grant = async (machine: typeof first) =>
@@ -2662,8 +2663,9 @@ describe("the pool", () => {
 		expect((await storage.machines.get(first.id))?.plannerSaved).toBe(true);
 		link.socket.close();
 		await link.closed;
-		await first.lose();
-		// Its machine is gone: the document's next message asks for its Planner again, elsewhere.
+		if (end === "lost") await first.lose();
+		else await first.disconnect();
+		// Its machine is gone, or away: the document's next message asks for its Planner again.
 		await visit();
 		return { grant, digest, snapshot, attestation, base, chain, turn: turn!, source };
 	}
@@ -2802,6 +2804,38 @@ describe("the pool", () => {
 			expect((await grant(receiver)).status).toBe(409);
 		});
 	}
+
+	it("wakes a Planner on another machine from its saved files once a machine that said goodbye stays away past the recovery time", async () => {
+		let signing = snapshotTestKey();
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing, openssl: "openssl" },
+			snapshotStore: store,
+		});
+		let { first, second, runtime, skew } = world;
+		let { grant, digest } = await savePoolImage(world, store.objects, "goodbye");
+		// A goodbye may be its connector restarting: its runner is held, and no other machine takes
+		// its Planner meanwhile.
+		expect(runtime.runnerState(first.id)).toMatchObject({ vm: "open", connected: false });
+		expect(await second.poll([], 50)).toEqual({ waiting: true });
+		// It never comes back: once the recovery time ends its runner is lost, not held for ever, and
+		// the Planner wakes on another machine from the files it saved.
+		skew.ms += POOL_RUNNER_RECOVERY_MS + 1_000;
+		await second.poll([], 50);
+		expect(runtime.runnerState(first.id)).toMatchObject({ closeWhy: "gone", gone: "away" });
+		await second.poll([]);
+		let wake = await grant(second);
+		expect(wake.status).toBe(200);
+		expect(
+			verifySigned(
+				(await wake.json()).record,
+				trustedKeys([signing.publicKey]),
+				"record",
+				Date.now(),
+			).fields,
+		)
+			.toMatchObject({ generation: 1, digest, helperKeyId: second.helper!.keyId });
+	});
 
 	it("blocks a wake after the operator revokes the helper that signed its saved files", async () => {
 		let signing = snapshotTestKey();
