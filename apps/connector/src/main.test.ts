@@ -1416,12 +1416,15 @@ test("--help or -h with any command, or chopin windows alone, shows the help and
 		// init's help shows what init takes, and nothing only a boot's connect does.
 		shown = "";
 		await runCli(["init", "--help"], { host });
-		expect(shown).toContain("Options for init and connect:");
-		expect(shown).not.toContain("Options for connect only:");
+		expect(shown).toContain("\nOptions:\n  --agent AGENT_ID");
+		expect(shown).not.toContain("Options for pairing at boot:");
+		expect(shown).not.toContain("size:CORES");
 		expect(shown).not.toContain("CHOPIN_POOL_KEY");
 		shown = "";
 		await runCli(["connect", "--help"], { host });
-		expect(shown).toContain("Options for connect only:");
+		expect(shown).toContain("\nOptions:\n  --agent AGENT_ID");
+		expect(shown).toContain("--capability size:CORES");
+		expect(shown).toContain("\nOptions for pairing at boot:\n  --name MACHINE_NAME");
 		// The whole help is `chopin help`'s.
 		shown = "";
 		await runCli(["help"], { host });
