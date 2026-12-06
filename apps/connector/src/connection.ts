@@ -358,7 +358,10 @@ export async function serveWork(options: {
 		} catch (error) {
 			// Chopin said when to connect again: no way of connecting tries sooner.
 			if (error instanceof ConnectorError && error.retryAfterMs !== undefined) {
-				void held.hold(Math.min(error.retryAfterMs, RETRY_AFTER_MOST_MS));
+				background(
+					"hold connecting for the time Chopin asked",
+					held.hold(Math.min(error.retryAfterMs, RETRY_AFTER_MOST_MS)),
+				);
 			}
 			throw error;
 		} finally {
