@@ -245,6 +245,8 @@ export class Connections {
 	#ended = new Map<string, number>();
 	/** When each live connection opened, by id. */
 	#opened = new Map<string, number>();
+	/** When each live connection opened on the clock that only moves forward (`elapsed`). */
+	#openedElapsed = new Map<string, number>();
 	/**
 	 * When each pool machine opened its connections in the last `POOL_OPEN_WINDOW_MS`, oldest first,
 	 * on the clock that only moves forward (`elapsed`).
@@ -414,6 +416,7 @@ export class Connections {
 		let token = randomBytes(32).toString("base64url");
 		this.#connections.set(connection.id, connection);
 		this.#opened.set(connection.id, this.now());
+		this.#openedElapsed.set(connection.id, this.elapsed());
 		if (machine.owner === POOL_OWNER) {
 			this.#poolOpens.set(machine.id, [...this.#poolOpens.get(machine.id) ?? [], this.elapsed()]);
 		}
@@ -499,9 +502,16 @@ export class Connections {
 		let opened = this.machine(machineId).map(value => this.#opened.get(value.id) ?? this.now());
 		return opened.length ? Math.min(...opened) : undefined;
 	}
-	/** When a live connection opened, as this process heard it. */
-	openedAt(id: string): number | undefined {
-		return this.#opened.get(id);
+	/**
+	 * How long the newest of a machine's live connections has been open, on the clock that only
+	 * moves forward: a step of the wall clock neither ages it nor makes it younger. None while it
+	 * has no live connection.
+	 */
+	newestOpenFor(machineId: string): number | undefined {
+		let ages = this.machine(machineId).map(value =>
+			this.elapsed() - (this.#openedElapsed.get(value.id) ?? this.elapsed())
+		);
+		return ages.length ? Math.min(...ages) : undefined;
 	}
 	/** What a machine last said about itself while this server ran, connected or not. */
 	about(machineId: string): About | undefined {
@@ -863,6 +873,7 @@ export class Connections {
 		this.#connections.delete(id);
 		this.#ownDraining.delete(id);
 		this.#opened.delete(id);
+		this.#openedElapsed.delete(id);
 		if (connection) this.#ended.set(id, this.now());
 		for (let key of this.#runTokens.keys()) {
 			if (key.startsWith(`${id}:`)) this.#runTokens.delete(key);
