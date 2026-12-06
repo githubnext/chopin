@@ -189,6 +189,7 @@ import {
 	owes,
 	plannerUnsaved,
 	POOL_BUILDER_LIFE_MS,
+	POOL_RUNNER_MAX_LIFE_MS,
 	POOL_RUNNER_RECOVERY_MS,
 	POOL_RUNNER_RELEASE_MS,
 	restore,
@@ -251,7 +252,7 @@ import type { GitHubTools } from "../github/as-app";
 import type { PullRequestApi } from "../github/pull-requests";
 import type { About, Connection } from "./connections";
 import type { Source } from "@chopin/experiment";
-import type { BuildRequest, PlanSource } from "@chopin/protocol/implementation";
+import type { BuildRequest, PlanSource, WaitingForPlanner } from "@chopin/protocol/implementation";
 import { REPOSITORY_LOGIN } from "../machine-store/names";
 import { MachineStoreRefusal } from "../machine-store/server";
 import { PoolImageProofRequired, PoolVmMappingMissing, StorageError } from "../storage/errors";
@@ -7909,17 +7910,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * Whether a build or investigation waiting in the pool's line waits only for the room its own
 	 * document's Planner holds on the document's runner, which would take it were the Planner not
-	 * there: that Planner gives its room at once when it is idle with its last turn saved
-	 * (`yieldIdlePlanner`). `unsaved` while the Planner, between turns, keeps files its last turn
-	 * didn't save on that machine: it keeps its room until it saves them. None for one the runner
-	 * could take now, or that something else keeps out, or before storage's runners are read.
+	 * there next. That Planner gives its room once it stops, at once when it is idle with its last turn
+	 * saved (`yieldIdlePlanner`): `replying` while its turn runs or waits on a question. `unsaved`
+	 * while, between turns, it keeps files its last turn didn't save on that machine: it keeps its
+	 * room until a turn saves them, or until the runner closes at `closesAt`, when they are dropped.
+	 * None for one the runner could take now, or that something else keeps out, or before storage's
+	 * runners are read.
 	 */
-	function waitingForPlanner(id: string): { unsaved?: true } | undefined {
+	function waitingForPlanner(id: string): WaitingForPlanner | undefined {
 		let item = poolQueue.waiting().find(value => value.id === id);
 		if (item?.kind !== "run" || !runnerStates) return undefined;
-		let machineId = [...runners()].find(([, state]) => runnerDocument(state) === item.documentId)
-			?.[0];
-		if (machineId === undefined || !poolQueue.considers(machineId, item)) return undefined;
+		let [machineId, state] =
+			[...runners()].find(([, value]) => runnerDocument(value) === item.documentId) ?? [];
+		// Only the one the runner would take next: another waits behind that one first.
+		if (machineId === undefined || poolQueue.nextFor(machineId)?.id !== id) return undefined;
 		let here = poolQueue.admittedTo(machineId);
 		let planner = here.find(value =>
 			value.kind === "planner" && value.documentId === item.documentId
@@ -7929,8 +7933,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			|| !poolRoom(machineId, item, here.filter(value => value !== planner))
 		) return undefined;
 		let attachments = options.attachments?.();
-		let between = !attachments?.busy(item.documentId) && !attachments?.waiting(item.documentId);
-		return between && attachments?.unsaved(item.documentId) ? { unsaved: true } : {};
+		if (attachments?.busy(item.documentId) || attachments?.waiting(item.documentId)) {
+			return { replying: true };
+		}
+		if (!attachments?.unsaved(item.documentId) || !state?.lease) return {};
+		return {
+			unsaved: true,
+			closesAt: new Date(state.lease.at + POOL_RUNNER_MAX_LIFE_MS).toISOString(),
+		};
 	}
 	/**
 	 * Where this server runs a pool (it has operators), a document's runner as its people see it: the

@@ -26,7 +26,12 @@ import { PLANNER_NAME } from "@chopin/protocol/planner-name";
 
 import type { Source } from "@chopin/experiment";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
-import type { BuildRequest, HeldBuild, PlanSource } from "@chopin/protocol/implementation";
+import type {
+	BuildRequest,
+	HeldBuild,
+	PlanSource,
+	WaitingForPlanner,
+} from "@chopin/protocol/implementation";
 import type { HostedRepository } from "../agent/repository";
 import type { AuthenticatedSession } from "../auth/session";
 import type { Connection, Connections } from "../experiments/connections";
@@ -149,14 +154,13 @@ export type StartPlanBuildInput = {
 
 /**
  * Where a build waits for a slot on its machine, which runs as many builds at once as it can: its
- * place in line (1 is next) and the machine's name. `waitingForPlanner` while it waits only for the
- * room its document's Planner holds on the document's machine, which the Planner gives up once it
- * is idle with its work saved (`unsaved` while it keeps files it hasn't saved there).
+ * place in line (1 is next) and the machine's name, and `waitingForPlanner` while it waits only for
+ * the room its document's Planner holds there.
  */
 export type BuildWaiting = {
 	position: number;
 	machine: string;
-	waitingForPlanner?: { unsaved?: true };
+	waitingForPlanner?: WaitingForPlanner;
 };
 
 export type StartPlanBuildResult =
@@ -236,7 +240,7 @@ export type BuildStarterDeps = {
 		/** Where a waiting launch stands in the line, from 1. */
 		position?(id: string): number | undefined;
 		/** Whether a launch waiting in the line waits only for its document's Planner's room. */
-		waitingForPlanner?(id: string): { unsaved?: true } | undefined;
+		waitingForPlanner?(id: string): WaitingForPlanner | undefined;
 	};
 };
 

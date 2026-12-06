@@ -104,13 +104,18 @@ describe("a build of a document whose runner has room for its Planner or the bui
 	it("waits while its Planner keeps files it hadn't saved, which are never dropped for it", async () => {
 		let env = await poolServer();
 		try {
+			let leased = env.now();
 			let vm = await plannerAfterTurn(env, false);
 			await askBuild(env);
 			await vm.pollWork();
 			env.advance(60 * 60_000);
 			await vm.pollWork();
 			expect(env.builds.get("b1")).toEqual({ state: "queued", connectionId: POOL_CHOICE });
-			expect(env.runtime.pool.waitingForPlanner("b1")).toEqual({ unsaved: true });
+			// Its runner closes 12 hours after its lease, when those files are dropped.
+			expect(env.runtime.pool.waitingForPlanner("b1")).toEqual({
+				unsaved: true,
+				closesAt: new Date(leased + 12 * 60 * 60_000).toISOString(),
+			});
 			expect(env.runtime.runnerState(vm.id)).toMatchObject({ vm: "open", planner: "idle" });
 			expect(env.notices).toEqual([]);
 		} finally {
@@ -187,7 +192,7 @@ describe("a build of a document whose runner has room for its Planner or the bui
 			await askBuild(env);
 			await vm.pollWork();
 			expect(env.builds.get("b1")).toEqual({ state: "queued", connectionId: POOL_CHOICE });
-			expect(env.runtime.pool.waitingForPlanner("b1")).toEqual({});
+			expect(env.runtime.pool.waitingForPlanner("b1")).toEqual({ replying: true });
 			link.send({ type: "turn-end", session: "s1", turn: id, status: "finished" });
 			await turn;
 			link.send({
@@ -213,6 +218,25 @@ describe("a build of a document whose runner has room for its Planner or the bui
 			await askBuild(env);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.builds.get("b1")).toEqual({ state: "queued", connectionId: POOL_CHOICE });
+			expect(env.runtime.pool.waitingForPlanner("b1")).toBeUndefined();
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("names the Planner only for the work the runner takes next, not for what waits behind it", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let vm = await plannerAfterTurn(env, false);
+			let id = crypto.randomUUID();
+			let path = `/api/documents/${doc}/experiments`;
+			await env.req("POST", path, { login: "member", body: { id, brief: "Measure startup" } });
+			await env.req("POST", `${path}/${id}/run`, { login: "member", body: {} });
+			env.advance(1_000);
+			await askBuild(env);
+			await vm.pollWork();
+			expect(env.runtime.pool.waitingForPlanner(id)).toMatchObject({ unsaved: true });
 			expect(env.runtime.pool.waitingForPlanner("b1")).toBeUndefined();
 		} finally {
 			await env.cleanup();
