@@ -2679,15 +2679,37 @@ test("a builder's base is recorded once, as its own helper key signed it for wha
 				...PUBLISHED,
 			})).status,
 		).toBe(403);
-		// A content id that isn't the engine's.
-		expect(
-			(await report({
-				lease: job.leaseId,
-				attestation: attestation(helper, job),
-				...ok,
-				contentId: "base-1",
-			})).status,
-		).toBe(400);
+		// A content id that isn't the engine's, or more than it, before or after.
+		for (
+			let contentId of ["base-1", `${PUBLISHED.contentId}0`, `x${PUBLISHED.contentId}`]
+		) {
+			expect(
+				(await report({
+					lease: job.leaseId,
+					attestation: attestation(helper, job),
+					...ok,
+					contentId,
+				})).status,
+				contentId,
+			).toBe(400);
+		}
+		// Nor raw or compact SHA-256 with anything more than its 64 hex characters.
+		for (
+			let wrong of [
+				{ rawSha256: `${PUBLISHED.rawSha256}0` },
+				{ compactSha256: `0${PUBLISHED.compactSha256}` },
+			]
+		) {
+			expect(
+				(await report({
+					lease: job.leaseId,
+					attestation: attestation(helper, job),
+					...ok,
+					...wrong,
+				})).status,
+				JSON.stringify(wrong),
+			).toBe(400);
+		}
 		// Not before its files are in the store.
 		let signed = attestation(helper, job);
 		expect((await report({ lease: job.leaseId, attestation: signed, ...ok })).status).toBe(409);
@@ -3129,6 +3151,50 @@ test("a pool machine that names no pool image while bases are built is logged on
 		}
 	}));
 
+test("a base build waiting for a builder asks the scaler for one only while a machine of its image is in the pool", () =>
+	withImds(async fixture => {
+		let { context, builder } = await builderPool(fixture);
+		// A machine of the image, but made at another size: it can't build, though it asks for a base.
+		let odd = await builder("vm-odd", crypto.randomUUID(), IMAGE, 4);
+		expect(await context.runtime.requestBase(odd.machine.id, context.documentId)).toEqual({
+			building: true,
+		});
+		let demand = async () =>
+			(await (await send(context, "GET", "/api/pool/demand", { cookie: context.alice.cookie }))
+				.json()).unplaceable;
+		expect(await demand()).toEqual([
+			expect.objectContaining({ count: 1, needs: expect.arrayContaining(["os:linux"]) }),
+		]);
+		// Once no machine of that image is left in the pool, it asks the scaler for none.
+		expect(
+			(await send(context, "POST", `/api/pool/machines/${odd.machine.id}/revoke`, {
+				cookie: context.alice.cookie,
+				body: {},
+			})).status,
+		).toBe(200);
+		expect(await demand()).toEqual([]);
+	}));
+
+test("a builder whose machine is lost leaves its build to the next builder at once", () =>
+	withImds(async fixture => {
+		let { context, builder } = await builderPool(fixture);
+		let first = await builder("vm-builder", crypto.randomUUID());
+		await context.runtime.requestBase(first.machine.id, context.documentId);
+		let job = await (await first.ask("/api/connector/base-build")).json();
+		let revoked = await send(context, "POST", `/api/pool/machines/${first.machine.id}/revoke`, {
+			cookie: context.alice.cookie,
+			body: {},
+		});
+		expect(revoked.status).toBe(200);
+		await send(context, "GET", "/api/pool/demand", { cookie: context.alice.cookie });
+		expect(context.runtime.runnerState(first.machine.id)).toMatchObject({ closeWhy: "gone" });
+		// Lost, not failed: the build isn't held back an hour, and the next spare takes it.
+		let second = await builder("vm-builder-2", crypto.randomUUID());
+		let again = await second.ask("/api/connector/base-build");
+		expect(again.status).toBe(200);
+		expect((await again.json()).leaseId).not.toBe(job.leaseId);
+	}));
+
 test("a builder read back after a restart is still a builder, holding its lease", () =>
 	withImds(async fixture => {
 		let storage = new MemoryStorage();
@@ -3145,10 +3211,13 @@ test("a builder read back after a restart is still a builder, holding its lease"
 			builder: { id: job.leaseId },
 			planner: "none",
 		});
-		// It isn't a spare, so nothing else is built there, and the build it holds isn't asked again.
+		// It isn't a spare, so nothing else is built there, and the build it holds isn't asked again:
+		// another spare of the same image finds nothing to build.
 		expect(await restarted.context.runtime.requestBase(machine.id, context.documentId)).toEqual({
 			building: true,
 		});
+		let spare = await restarted.builder("vm-spare", crypto.randomUUID());
+		expect((await spare.ask("/api/connector/base-build")).status).toBe(204);
 		expect(
 			await restarted.context.runtime.machineMay(
 				machine.id,
