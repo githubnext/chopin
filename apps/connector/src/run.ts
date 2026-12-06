@@ -17,6 +17,7 @@ import {
 	endedBy,
 	forgottenMessage,
 	githubRefusal,
+	MACHINE_SESSIONS_UNAVAILABLE,
 	NO_AI_ACCOUNT,
 	NO_RESULT,
 	NO_ROOM,
@@ -64,6 +65,9 @@ import {
 	GuestStoreUnavailable,
 	keepSessionsIn,
 	launchStore,
+	launchStores,
+	type MachineStores,
+	MachineStoreUnavailable,
 	type SessionStore,
 	stopLaunchStore,
 } from "./machine-store";
@@ -134,6 +138,8 @@ type Options = {
 	/** Where the agent starts: a sandbox of its own. */
 	sandbox: Sandbox;
 	agentStore?: AgentStore;
+	/** The machine's store as each run finds it as it starts, in place of `agentStore`. */
+	machineStore?: MachineStores;
 	/**
 	 * Asks Chopin for the run's AI launch with the run's credential, and ends it with the launch's own;
 	 * by default with `machine`. A run with neither, or against a Chopin that hands out no launch
@@ -462,6 +468,17 @@ export async function runWork(
 			]);
 		})();
 	try {
+		// A machine that couldn't set up the store Chopin keeps starts no run, and says so before it
+		// clones anything or asks for models; why stays here, in `chopin status`.
+		let stores = launchStores(options);
+		if (stores.storeProblem) {
+			let refused = new MachineStoreUnavailable(stores.storeProblem);
+			await options.failures?.failed(
+				{ kind: "agent", how: refused.message, run: input.id, at: Date.now() },
+				secrets(),
+			);
+			throw refused;
+		}
 		let checkout = await options.checkouts.guest(repository, token, guest.repo);
 		// Its clone is its own: fetching the run's commit into it takes the run's own token, in this
 		// command's environment and no one else's.
@@ -552,9 +569,9 @@ export async function runWork(
 				relayed,
 				unattended: true,
 			});
-			if (options.agentStore) {
+			if (stores.agentStore) {
 				let atomic = agentAi.ATOMIC_CODING_AGENT_DIR!;
-				sessions = await launchStore(options.agentStore, { run: claim.runToken }, atomic, {
+				sessions = await launchStore(stores.agentStore, { run: claim.runToken }, atomic, {
 					signal: abort.signal,
 				});
 				if (sessions) keepSessionsIn(sessions, atomic, output);
@@ -780,6 +797,8 @@ export async function runWork(
 			? error.message === AI_UNAVAILABLE ? AI_UNAVAILABLE : AI_REFUSED
 			: error instanceof GuestStoreUnavailable
 			? SESSIONS_UNAVAILABLE
+			: error instanceof MachineStoreUnavailable
+			? MACHINE_SESSIONS_UNAVAILABLE
 			: error instanceof NoRoom
 			? NO_ROOM
 			: implementation

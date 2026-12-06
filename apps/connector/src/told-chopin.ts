@@ -52,6 +52,14 @@ export const AI_REFUSED = sentence(
 export const SESSIONS_UNAVAILABLE = sentence(
 	"Chopin couldn't give this run a login to its repository's session database now, so it didn't start. Start it again in a moment.",
 );
+/**
+ * A run on a machine that couldn't set up the database for agent sessions Chopin keeps (its adapter
+ * didn't install, say): it never keeps its sessions where no later launch finds them, so it didn't
+ * start. Why stays on the machine, in its log and `chopin status`.
+ */
+export const MACHINE_SESSIONS_UNAVAILABLE = sentence(
+	"This machine couldn't set up its database for agent sessions, so the run didn't start here. Its owner finds why in chopin status.",
+);
 /** A Chopin back from a restart that forgot the run. */
 export const RESTARTED = sentence("Chopin restarted, so it ended this run.");
 /** Chopin ended the run's AI launch before the run was done. */

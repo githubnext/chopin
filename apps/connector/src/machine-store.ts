@@ -31,9 +31,14 @@ import { loopbackUrlInGuest } from "./launch-spec";
 import { background, later } from "./background";
 import { redacted, shownText } from "./terminal-text";
 
-/** The adapter releases agents here are given, as the Atomic they run. */
+/** The adapter releases agents here may use, as the Atomic they run: one already installed in it is kept. */
 export const STORE_ADAPTER_RANGE = "^0.10.31";
-export const STORE_ADAPTER_SPEC = `${MACHINE_STORE_ADAPTER}@${STORE_ADAPTER_RANGE}`;
+/**
+ * The adapter release an install asks npm for, exactly: a version in `STORE_ADAPTER_RANGE` with no
+ * range character in it, so whatever runs npm, cmd.exe included, takes the argument as written.
+ */
+export const STORE_ADAPTER_VERSION = "0.10.31";
+export const STORE_ADAPTER_SPEC = `${MACHINE_STORE_ADAPTER}@${STORE_ADAPTER_VERSION}`;
 export const STORE_MAX_CONNECTIONS = 4;
 export const UNUSABLE_STORE_URL =
 	"Chopin named a database for agent sessions whose URL holds a password, so it wasn't used.";
@@ -78,8 +83,8 @@ export type AdapterInstaller = (root: string, signal?: AbortSignal) => Promise<v
 
 /**
  * What runs npm: npm itself, or, where npm is a Windows .cmd shim, Node on npm's own entry point
- * beside it. Bun hands a .cmd file no argument holding a cmd.exe special character, and the
- * adapter's range in `STORE_ADAPTER_SPEC` holds one (`^`); Node takes the argument as given.
+ * beside it. Bun hands a .cmd file no argument holding a cmd.exe special character, as an adapter
+ * range's `^` was, and cmd.exe would read one; Node takes every argument as given.
  */
 export function npmCommand(
 	platform: NodeJS.Platform = process.platform,
@@ -468,13 +473,26 @@ export class GuestStoreUnavailable extends Error {
 }
 
 /**
+ * A launch on a machine that couldn't set up the database for agent sessions Chopin keeps, `why`
+ * (`provideMachineStore`'s failed reason, such as an adapter that didn't install): it doesn't start,
+ * rather than keep its sessions where no later launch finds them, and says why at once.
+ */
+export class MachineStoreUnavailable extends Error {
+	override name = "MachineStoreUnavailable";
+	constructor(readonly why: string) {
+		super(`This machine couldn't set up the database for agent sessions (${why}).`);
+	}
+}
+
+/**
  * Where a launch keeps its Atomic sessions, for `keepSessionsIn` to write into its own Atomic
  * directory, `atomicDirectory`: a login of its own to its repository's database, asked for with its
  * credential, when Chopin keeps those; undefined, its sessions staying in its own agent state, which
  * goes when it ends, where there is no store or Chopin keeps no repository databases. Where Chopin
  * keeps them but couldn't give it a login of its own, it doesn't start (`GuestStoreUnavailable`),
- * rather than keep its sessions where no later launch finds them. Its login ends with
- * `stopLaunchStore`.
+ * rather than keep its sessions where no later launch finds them; one on a machine that couldn't set
+ * its store up doesn't start either (`MachineStoreUnavailable`, see `launchStores`). Its login ends
+ * with `stopLaunchStore`.
  */
 export async function launchStore(
 	store: AgentStore | undefined,
@@ -572,7 +590,14 @@ export function keepSessionsIn(store: SessionStore, atomicDirectory: string, out
 export type MachineStoreOutcome =
 	| { state: "off" }
 	| { state: "ready"; store: AgentStore }
-	| { state: "failed"; reason: string };
+	/**
+	 * `reason` stays on the machine; `told` is what Chopin may hear of it: fixed words where the
+	 * reason can quote an installer's output.
+	 */
+	| { state: "failed"; reason: string; told: string };
+
+/** What Chopin hears of an adapter that couldn't be set up: npm's own words stay on the machine. */
+export const ADAPTER_FAILED_TOLD = "its storage adapter couldn't be set up";
 
 /**
  * Where this machine's launches keep their sessions: the database server Chopin names for them, and
@@ -592,15 +617,17 @@ export async function provideMachineStore(options: {
 		server = await ask(options.url, options.token, options.signal);
 	} catch (error) {
 		if (error instanceof ConnectorError && error.code === "machine-store-unavailable") {
-			return { state: "failed", reason: error.said ?? "Chopin couldn't make it" };
+			let reason = error.said ?? "Chopin couldn't make it";
+			return { state: "failed", reason, told: reason };
+		}
+		if (classifyConnectorError(error) === "retry") {
+			let reason = `Chopin couldn't be asked (${failureCause(error)})`;
+			return { state: "failed", reason, told: reason };
 		}
 		return {
 			state: "failed",
-			reason: classifyConnectorError(error) === "retry"
-				? `Chopin couldn't be asked (${failureCause(error)})`
-				: error instanceof Error
-				? redacted(error.message)
-				: "Chopin refused",
+			reason: error instanceof Error ? redacted(error.message) : "Chopin refused",
+			told: "Chopin refused",
 		};
 	}
 	if (!server) return { state: "off" };
@@ -613,11 +640,90 @@ export async function provideMachineStore(options: {
 	} catch (error) {
 		return {
 			state: "failed",
-			reason: `its storage adapter couldn't be set up: ${
+			reason: `${ADAPTER_FAILED_TOLD}: ${
 				error instanceof Error ? redacted(error.message) : "unknown error"
 			}`,
+			told: ADAPTER_FAILED_TOLD,
 		};
 	}
+}
+
+/**
+ * What a launch refused for `MachineStoreUnavailable` tells Chopin it printed: fixed words, since the
+ * reason can quote an installer's output. The reason itself stays on the machine, in its terminal,
+ * its log and `chopin status`.
+ */
+export const MACHINE_STORE_UNAVAILABLE_LINE =
+	"This machine couldn't set up its database for agent sessions, so the Planner didn't start here. Its owner finds why in chopin status.";
+
+/** How soon, at most, a store this machine couldn't set up is asked for again, as a launch starts. */
+export const STORE_SETUP_RETRY_MS = 60_000;
+
+/**
+ * The machine's store as its launches take it, from `first`, what connect found. While that failed,
+ * a launch that starts has it asked for again (`ask`) once `retryMs` has passed since the last ask,
+ * without waiting on it, so a failure that passes (Chopin out of reach, an install a network fault
+ * cut) holds launches off only until it does, never until a restart. `ready` hears a store once it
+ * is set up, so launches may reach it. `current` is the latest answer, as it stands.
+ */
+export function machineStores(
+	first: MachineStoreOutcome,
+	ask: () => Promise<MachineStoreOutcome>,
+	options: { ready?: (store: AgentStore) => void; retryMs?: number; now?: () => number } = {},
+) {
+	let now = options.now ?? Date.now;
+	let latest = first;
+	let asked = now();
+	let asking: Promise<void> | undefined;
+	return {
+		current: () => latest,
+		/** What Chopin may hear of why the latest answer is no store, where it failed. */
+		told: () => latest.state === "failed" ? latest.told : undefined,
+		/**
+		 * The latest answer, at once: a launch never waits on an ask, which an install can make last
+		 * minutes. Where it failed and `retryMs` has passed, it asks again meanwhile, for the next.
+		 */
+		get(): MachineStoreOutcome {
+			if (
+				latest.state === "failed" && !asking
+				&& now() - asked >= (options.retryMs ?? STORE_SETUP_RETRY_MS)
+			) {
+				asked = now();
+				asking = ask().then(
+					outcome => {
+						latest = outcome;
+						if (outcome.state === "ready") options.ready?.(outcome.store);
+					},
+					() => {},
+				).finally(() => {
+					asking = undefined;
+				});
+			}
+			return latest;
+		},
+		/** The ask under way, if any: for tests and a stopping connector. */
+		settled: () => asking ?? Promise.resolve(),
+	};
+}
+
+export type MachineStores = ReturnType<typeof machineStores>;
+
+/**
+ * What a launch takes of the machine's store as it starts: the one set up (`agentStore`), or why
+ * this machine has none of the one Chopin keeps (`storeProblem`), from `machineStore` where there is
+ * one; else `agentStore` as given.
+ */
+export function launchStores(options: {
+	agentStore?: AgentStore;
+	machineStore?: MachineStores;
+}): { agentStore?: AgentStore; storeProblem?: string } {
+	if (!options.machineStore) return options.agentStore ? { agentStore: options.agentStore } : {};
+	let outcome = options.machineStore.get();
+	return outcome.state === "ready"
+		? { agentStore: outcome.store }
+		: outcome.state === "failed"
+		? { storeProblem: outcome.reason }
+		: {};
 }
 
 export function storeReport(
@@ -635,7 +741,7 @@ export function storeReport(
 		failed: true,
 		line:
 			`Chopin couldn't set up the database for agent sessions here: ${shownText(outcome.reason)}. `
-			+ "Pairing still worked. Agents here keep their sessions in their own folders until a "
-			+ "later connect sets it up.",
+			+ "Pairing still worked, but launches here don't start, rather than keep their sessions "
+			+ "where no other machine finds them; each launch asks for it again, once a minute at most.",
 	};
 }
