@@ -842,6 +842,10 @@ function compatible(
 	);
 }
 
+/** Why a connector that runs each agent in a virtual machine of its own takes no work yet. */
+const VM_NOT_YET =
+	"It runs each agent in a virtual machine of its own, which this Chopin doesn't send work to yet.";
+
 /**
  * Refuse a connection, a launch's credential or a machine's login to a connector that would start
  * agents outside a sandbox of their own. One speaking a protocol before `NVX_PROTOCOL` ran them in
@@ -856,7 +860,11 @@ function microvmsOnly(request: Request, origin: string, recommended: string | un
 		fail(
 			"microvm-required",
 			`This machine can't run Chopin's work: Chopin runs each agent apart, in a sandbox of its own. ${
-				sandbox?.engine === "none" ? sandbox.reason : "Its connector didn't say it runs them."
+				sandbox?.engine === "none"
+					? sandbox.reason
+					: sandbox?.engine === "vm"
+					? VM_NOT_YET
+					: "Its connector didn't say it runs them."
 			}`,
 		);
 	}
@@ -4826,6 +4834,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				}
 				: about.sandbox?.engine === "none"
 				? { reason: about.sandbox.reason, ...about.sandbox.fix ? { fix: about.sandbox.fix } : {} }
+				: about.sandbox?.engine === "vm"
+				? { reason: VM_NOT_YET }
 				: undefined;
 			if (problem) await auth.storage.machines.vmProblem(machine.id, problem, machine.tokenHash);
 			microvmsOnly(request, auth.config.origin, recommended);

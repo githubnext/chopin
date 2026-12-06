@@ -5820,6 +5820,19 @@ test("only a connector whose agents run in microVMs connects, and why one can't 
 		reason: "Your user can't read and write /dev/kvm.",
 		fix: "sudo usermod -aG kvm $USER",
 	});
+	// One that says it runs each in a virtual machine of its own takes no work yet: it is refused,
+	// and why is kept on the machine to be shown.
+	let virtual = await connect({ ...current, [CONNECTOR_SANDBOX_HEADER]: "vm" });
+	expect(virtual.status).toBe(409);
+	let refusal = await virtual.json();
+	expect(refusal.error).toBe("microvm-required");
+	expect(refusal.message).toContain(
+		"It runs each agent in a virtual machine of its own, which this Chopin doesn't send work to yet.",
+	);
+	expect(await kept()).toEqual({
+		reason:
+			"It runs each agent in a virtual machine of its own, which this Chopin doesn't send work to yet.",
+	});
 	// One that runs them connects, and clears what was kept.
 	expect((await connect({ ...current, ...MICROVMS })).status).toBe(200);
 	expect(await kept()).toBeUndefined();
