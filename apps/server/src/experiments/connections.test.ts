@@ -266,3 +266,61 @@ test("an older connector serves one repository at a time, at most 8 of a person'
 	expect(open("old-9", "other", 4)).toMatchObject({ owner: "alice" });
 	expect(open("new-0", "repo", 5)).toMatchObject({ owner: "alice" });
 });
+
+test("each refusal of a pool machine's connection says what happened and when to connect again", () => {
+	let now = 0;
+	let refusal = (connections: Connections, machineId: string) => {
+		try {
+			connections.open(
+				{ id: machineId, owner: POOL_OWNER, login: POOL_LOGIN, autoRun: false },
+				machineId,
+				[],
+			);
+		} catch (error) {
+			return { name: (error as Error).name, message: (error as Error).message };
+		}
+	};
+	let live = new Connections(() => now, undefined, undefined, () => now);
+	for (let index = 0; index < POOL_MACHINE_CONNECTIONS; index++) refusal(live, "pool-0");
+	expect(refusal(live, "pool-0")).toEqual({
+		name: "ConnectLater",
+		message:
+			"This pool machine already has 4 live connections. Chopin takes another as one ends: connect again after the time in Retry-After.",
+	});
+	let churn = new Connections(() => now, undefined, undefined, () => now);
+	for (let index = 0; index < POOL_MACHINE_OPENS; index++) {
+		refusal(churn, "pool-0");
+		void churn.revoke(churn.all().at(-1)!.id);
+	}
+	expect(refusal(churn, "pool-0")).toEqual({
+		name: "ConnectLater",
+		message:
+			"This pool machine opened 6 connections in the last minute. Connect again after the time in Retry-After.",
+	});
+	let full = new Connections(() => now, undefined, 32, () => now);
+	for (let index = 0; index < 32; index++) refusal(full, `pool-${index}`);
+	expect(refusal(full, "pool-32")).toEqual({
+		name: "ConnectLater",
+		message:
+			"This server already has its most live pool connections (POOL_CONNECTIONS_MAX, 32). Connect again after the time in Retry-After.",
+	});
+});
+
+test("a pool machine's opens are timed by default on a clock that runs on its own", () => {
+	let connections = new Connections();
+	for (let index = 0; index < POOL_MACHINE_OPENS; index++) {
+		expect(poolRefusal(connections, "pool-0"), `open ${index}`).toBeUndefined();
+		void connections.revoke(connections.all().at(-1)!.id);
+	}
+	expect(poolRefusal(connections, "pool-0")).toMatchObject({ code: "connection-rate-limited" });
+});
+
+test("a person's machine that connects again and again is never slowed for it", () => {
+	let connections = new Connections(() => 0, undefined, undefined, () => 0);
+	for (let index = 0; index < 3 * POOL_MACHINE_OPENS; index++) {
+		expect(personConnect(connections, "alice-0"), `open ${index}`).toMatchObject({
+			owner: "alice",
+		});
+		void connections.revoke(connections.all().at(-1)!.id);
+	}
+});

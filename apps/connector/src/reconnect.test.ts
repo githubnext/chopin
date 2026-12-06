@@ -30,6 +30,10 @@ test("transient failures retry, a forgotten connection retries for a while, and 
 		[http(404, "unknown-route"), "fatal"],
 		[http(409, "connection-unavailable"), "forgotten"],
 		[http(409, "owner-sign-in-required"), "retry"],
+		// A connection limit frees up as connections end, whatever status a proxy gives it.
+		[http(409, "connection-limit"), "retry"],
+		[http(409, "connection-rate-limited"), "retry"],
+		[http(409, "pool-connections-full"), "retry"],
 		[new ConnectorError("connection-unavailable", "connection-unavailable: gone"), "forgotten"],
 		[http(401), "forgotten"],
 		[http(401, "machine-revoked"), "revoked"],

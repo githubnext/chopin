@@ -1569,13 +1569,13 @@ test("a connection whose first call after registering fails each time climbs the
 
 test.each(
 	[
-		["whole seconds", "30", 30_000],
-		["past the longest wait", "3600", 600_000],
-		["unreadable", "soon", 500],
+		["whole seconds", "30", 30_000, "Connecting again in 30s."],
+		["past the longest wait", "3600", 600_000, "Connecting again in 600s."],
+		["unreadable", "soon", 500, "Connecting again in 1s."],
 	] as const,
 )(
 	"a pool machine told to connect later waits as Chopin says, and keeps going (Retry-After %s)",
-	async (_label, retryAfter, wait) => {
+	async (_label, retryAfter, wait, said) => {
 		let asked = 0;
 		let server = Bun.serve({
 			hostname: "127.0.0.1",
@@ -1591,7 +1591,7 @@ test.each(
 		servers.push(server);
 		let abort = new AbortController();
 		let waits: number[] = [];
-		let { output } = terminal();
+		let { output, text } = terminal();
 		await serveWork({
 			connect: async signal => {
 				await register(
@@ -1607,62 +1607,73 @@ test.each(
 			random: () => 0.5,
 			sleep: async ms => {
 				waits.push(ms);
-				abort.abort();
+				// Stop once the loop has said how long it waits.
+				if (text().includes("Connecting again")) abort.abort();
 			},
 			run: async () => {},
 		});
 		expect(asked).toBe(1);
-		expect(waits).toEqual([wait]);
+		expect(waits.at(-1)).toBe(wait);
+		expect(text()).toContain(
+			"… Chopin refused the connection for now (This pool machine already has 4 live connections.).",
+		);
+		expect(text()).toContain(said);
 	},
 );
 
-test("a connection refused at a connection limit is tried again in this process, the waits growing to a minute", async () => {
-	let asked = 0;
-	let server = Bun.serve({
-		hostname: "127.0.0.1",
-		port: 0,
-		fetch() {
-			asked++;
-			if (asked <= 8) {
-				return Response.json({
-					error: "connection-limit",
-					message: "This machine's owner already has 32 live connections.",
-				}, { status: 409 });
-			}
-			return Response.json({ token: "connection" });
-		},
-	});
-	servers.push(server);
-	let abort = new AbortController();
-	let waits: number[] = [];
-	let { output, text } = terminal();
-	await serveWork({
-		connect: async signal => {
-			await register(
-				`http://127.0.0.1:${server.port}`,
-				"token",
-				{ label: "laptop", checkouts: [] },
-				signal,
-			);
-			// Registered: the test ends here, as Ctrl-C would.
-			abort.abort();
-			throw new DOMException("stopped", "AbortError");
-		},
-		signal: abort.signal,
-		output,
-		random: () => 0.5,
-		sleep: async ms => {
-			waits.push(ms);
-		},
-		run: async () => {},
-	});
-	expect(asked).toBe(9);
-	// Each wait doubles, with full jitter at its middle here, and none passes a minute.
-	expect(waits).toEqual([500, 1000, 2000, 4000, 8000, 16_000, 32_000, 60_000]);
-	// Chopin's reason, at every attempt.
-	expect(text().split("This machine's owner already has 32 live connections.").length - 1).toBe(8);
-	expect(text()).toContain("Connecting again in 60s.");
-});
+test.each(
+	[
+		["connection-limit", 409, "This machine's owner already has 32 live connections."],
+		["connection-rate-limited", 429, "This pool machine opened 6 connections in the last minute."],
+		["pool-connections-full", 503, "This server already has its most live pool connections."],
+	] as const,
+)(
+	"a connection refused at a connection limit (%s) is tried again in this process, the waits growing to a minute",
+	async (code, status, reason) => {
+		let asked = 0;
+		let server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch() {
+				asked++;
+				if (asked <= 8) {
+					return Response.json({ error: code, message: reason }, { status });
+				}
+				return Response.json({ token: "connection" });
+			},
+		});
+		servers.push(server);
+		let abort = new AbortController();
+		let waits: number[] = [];
+		let { output, text } = terminal();
+		await serveWork({
+			connect: async signal => {
+				await register(
+					`http://127.0.0.1:${server.port}`,
+					"token",
+					{ label: "laptop", checkouts: [] },
+					signal,
+				);
+				// Registered: the test ends here, as Ctrl-C would.
+				abort.abort();
+				throw new DOMException("stopped", "AbortError");
+			},
+			signal: abort.signal,
+			output,
+			random: () => 0.5,
+			sleep: async ms => {
+				waits.push(ms);
+			},
+			run: async () => {},
+		});
+		expect(asked).toBe(9);
+		// Each wait doubles, with full jitter at its middle here, and none passes a minute.
+		expect(waits).toEqual([500, 1000, 2000, 4000, 8000, 16_000, 32_000, 60_000]);
+		// Chopin's reason, at every attempt.
+		expect(text().split(`… Chopin refused the connection for now (${reason}).`).length - 1).toBe(8);
+		expect(text()).toContain("Connecting again in 60s.");
+	},
+);
 
 test("a run's call that connects again waits as long as Chopin's refusal said, like the connector's own loop", async () => {
 	let flaky = true;
