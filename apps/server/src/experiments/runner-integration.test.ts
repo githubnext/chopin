@@ -3473,8 +3473,9 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 
 	it("a VM whose waiting is never decided, as the line never comes to it, counts as lost once the recovery time is up on this process's own clock, whatever the wall clock does", async () => {
 		let env = await poolServer();
-		// This process's monotonic clock, which only the test moves here.
-		let base = performance.now();
+		// This process's monotonic clock, which only the test moves here, far from zero as a process's
+		// that has run for days, so the time since the connection ended is the difference of two reads.
+		let base = 9 * 24 * 60 * 60_000;
 		let elapsed = 0;
 		let monotonic = spyOn(performance, "now").mockImplementation(() => base + elapsed);
 		try {
@@ -3493,15 +3494,17 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 			await Bun.sleep(30);
 			link.socket.close();
 			await Bun.sleep(30);
-			// Within the recovery time nothing of it moves, whatever else the line does.
+			// Within the recovery time nothing of it moves, whatever else the line does, up to its last
+			// millisecond. The other machine is heard from meanwhile, as its connector polls.
 			await other.pollWork(1000);
-			expect(env.notices.map(([, text]) => text)).not.toContain(DROPPED);
-			// The wall clock steps two hours back, as the recovery time passes; the other machine is
-			// heard from meanwhile, as its connector polls.
-			env.advance(-2 * 60 * 60_000);
 			elapsed = POOL_RUNNER_RECOVERY_MS / 2;
 			await other.pollWork(1000);
-			elapsed = POOL_RUNNER_RECOVERY_MS + 1_000;
+			elapsed = POOL_RUNNER_RECOVERY_MS - 1;
+			await other.pollWork(1000);
+			expect(env.notices.map(([, text]) => text)).not.toContain(DROPPED);
+			// The wall clock steps two hours back, as the recovery time is up, to the millisecond.
+			env.advance(-2 * 60 * 60_000);
+			elapsed = POOL_RUNNER_RECOVERY_MS;
 			await other.pollWork(1000);
 			expect(env.notices.map(([, text]) => text)).toContain(DROPPED);
 		} finally {
