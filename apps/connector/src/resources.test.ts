@@ -663,8 +663,11 @@ function cgroupTree(
 }
 
 describe("a pool machine's service that can't hold its agents to the machine's limits, on Linux", () => {
+	let refusal = (uncapped: UncappedReason | undefined, detail?: string) =>
+		capRefusal({ platform: "linux", service: true, uncapped, detail });
+
 	test("takes no work, saying why and how to fix it, where its agents' cgroup or its first limits couldn't be set", () => {
-		let refused = capRefusal("linux", "cgroup-failed", "EACCES: permission denied");
+		let refused = refusal("cgroup-failed", "EACCES: permission denied");
 		expect(refused && unsupportedWords(refused)).toEqual([
 			"This pool machine can't take Chopin's work: its service runs every agent within the machine's limits, and can't set them here. chopin couldn't make its agents' cgroup (EACCES: permission denied).",
 			"Fix: Check that chopin's service owns its cgroup (Delegate=yes) and can write to it, then start the service again.",
@@ -672,18 +675,33 @@ describe("a pool machine's service that can't hold its agents to the machine's l
 		for (
 			let reason of ["old-service", "no-cgroup-v2", "no-memory-controller", "cap-failed"] as const
 		) {
-			expect({ reason, refused: capRefusal("linux", reason)?.supported }).toEqual({
-				reason,
-				refused: false,
-			});
+			expect({ reason, refused: refusal(reason)?.supported }).toEqual({ reason, refused: false });
 		}
 	});
 
-	test("a terminal's connect, a missing CPU controller, a capped pool and Windows take work as before", () => {
-		expect(capRefusal("linux", "not-service")).toBeUndefined();
-		expect(capRefusal("linux", "no-cpu-controller")).toBeUndefined();
-		expect(capRefusal("linux", undefined)).toBeUndefined();
-		expect(capRefusal("win32", "cap-failed")).toBeUndefined();
+	test("chopin asked to run as its service from another systemd service takes no work; from a terminal, or as a terminal's connect, it runs its agents as they come", () => {
+		let started = (cgroup: string, service: boolean) => {
+			let { fs } = cgroupTree({ "/proc/self/cgroup": `0::${cgroup}\n` });
+			let cap = cgroupCap({ service, files: fs, root: ROOT, delegated: () => true });
+			if (!("reason" in cap)) throw new Error("capped");
+			return capRefusal({ platform: "linux", service, uncapped: cap.reason, ...cap });
+		};
+		let user = "/user.slice/user-1000.slice/user@1000.service/app.slice";
+		let refused = started(`${user}/pool-boot.service`, true);
+		expect(refused && unsupportedWords(refused)).toEqual([
+			"This pool machine can't take Chopin's work: its service runs every agent within the machine's limits, and can't set them here. chopin doesn't run as its background service (it runs in pool-boot.service, not in its own unit chopin.service).",
+			"Fix: Run chopin as its own service: chopin connect --install-service installs and starts it.",
+		]);
+		expect(started("/user.slice/user-1000.slice/session-4.scope", true)).toBeUndefined();
+		expect(started("/system.slice/runner.service", true)).toBeUndefined();
+		expect(started(`${user}/pool-boot.service`, false)).toBeUndefined();
+	});
+
+	test("a missing CPU controller, a capped pool and Windows take work as before", () => {
+		expect(refusal("no-cpu-controller")).toBeUndefined();
+		expect(refusal(undefined)).toBeUndefined();
+		expect(capRefusal({ platform: "win32", service: true, uncapped: "cap-failed" }))
+			.toBeUndefined();
 	});
 });
 
@@ -791,9 +809,10 @@ describe("one cgroup for the pool, on Linux", () => {
 		];
 		for (let [name, files, options, reason] of cases) {
 			let each = cgroupTree(files);
-			expect([name, cgroupCap({ ...options, files: each.fs, root: ROOT })]).toEqual([name, {
-				reason,
-			}]);
+			expect([name, cgroupCap({ ...options, files: each.fs, root: ROOT })]).toEqual([
+				name,
+				expect.objectContaining({ reason }),
+			]);
 			expect(each.writes).toEqual([]);
 		}
 	});

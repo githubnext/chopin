@@ -114,7 +114,15 @@ export type PoolCap = {
 };
 
 /** Why nothing holds the machine's agents together, and, for a person, what went wrong. */
-export type NoCap = { reason: UncappedReason; detail?: string };
+export type NoCap = {
+	reason: UncappedReason;
+	detail?: string;
+	/**
+	 * The systemd service chopin runs in, where it was asked to run as its own service from another
+	 * one (`not-service`), which can't hold its agents to the machine's limits.
+	 */
+	unit?: string;
+};
 
 /** A launch waiting for room in the pool: what it is, and since when. */
 export type WaitingLaunch = { what: string; since: number };
@@ -634,6 +642,8 @@ const CPU_PERIOD = 100_000;
  * can't: what to change on the machine.
  */
 const CAP_FIXES: Partial<Record<UncappedReason, string>> = {
+	"not-service":
+		"Run chopin as its own service: chopin connect --install-service installs and starts it.",
 	"old-service":
 		"Install chopin's service again with this chopin: chopin connect --install-service.",
 	"no-cgroup-v2":
@@ -647,21 +657,26 @@ const CAP_FIXES: Partial<Record<UncappedReason, string>> = {
 };
 
 /**
- * Why a pool machine's service on Linux takes no work, where it can't hold its agents to the
- * machine's limits (`uncapped`, with `detail` where there is more to say): its agents' cgroup
- * couldn't be made, or its first limits couldn't be set on it. Chopin's pool counts on every launch
- * there being held to them. Undefined where it can take work: its pool is held to them, chopin runs
- * in a terminal (`not-service`), whose agents run as they come, or only the CPU controller is
- * missing, which leaves the memory limit in force. Windows holds its agents with the session
- * helper's jobs instead, which this leaves as they are.
+ * Why a pool machine's chopin, run as its service (`connect --service`) on Linux, takes no work,
+ * where it can't hold its agents to the machine's limits (`uncapped`, with `detail` where there is
+ * more to say): it runs in another systemd service than its own (`unit`), its agents' cgroup
+ * couldn't be made, or its first limits couldn't be set on it. Chopin's pool counts on every
+ * launch there being held to them. Undefined where it can take work: its pool is held to them,
+ * chopin runs in a terminal, whose agents run as they come, or only the CPU controller is missing,
+ * which leaves the memory limit in force. Windows holds its agents with the session helper's jobs
+ * instead, which this leaves as they are.
  */
-export function capRefusal(
-	platform: NodeJS.Platform,
-	uncapped: UncappedReason | undefined,
-	detail?: string,
-): Unsupported | undefined {
+export function capRefusal(options: {
+	platform: NodeJS.Platform;
+	service: boolean;
+	uncapped: UncappedReason | undefined;
+	detail?: string | undefined;
+	unit?: string | undefined;
+}): Unsupported | undefined {
+	let { platform, service, uncapped, detail } = options;
 	let fix = uncapped && CAP_FIXES[uncapped];
-	if (platform !== "linux" || !uncapped || !fix) return undefined;
+	if (platform !== "linux" || !service || !uncapped || !fix) return undefined;
+	if (uncapped === "not-service" && !options.unit) return undefined;
 	return {
 		supported: false,
 		lead:
@@ -712,7 +727,19 @@ export function cgroupCap(
 	if (!own) return { reason: "no-cgroup-v2" };
 	// systemd 254 and later start the service in its leaf already (`DelegateSubgroup=connector`).
 	let unitPath = posix.basename(own) === CONNECTOR_CGROUP ? posix.dirname(own) : own;
-	if (!options.service || posix.basename(unitPath) !== unit) return { reason: "not-service" };
+	let runsIn = posix.basename(unitPath);
+	if (!options.service || runsIn !== unit) {
+		// Asked to run as its service from another of the user's systemd services, where its own one
+		// runs: not from a terminal's session, nor from a system service such as a CI runner's.
+		let userService = /\/user@\d+\.service\//.test(`${unitPath}/`) && runsIn.endsWith(".service");
+		return options.service && userService
+			? {
+				reason: "not-service",
+				detail: `it runs in ${runsIn}, not in its own unit ${unit}`,
+				unit: runsIn,
+			}
+			: { reason: "not-service" };
+	}
 	if (!(options.delegated ?? systemdDelegates)(unit)) return { reason: "old-service" };
 	let unitDir = posix.join(root, unitPath);
 	let leaf = posix.join(unitDir, CONNECTOR_CGROUP);
