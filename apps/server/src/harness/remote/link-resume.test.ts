@@ -579,6 +579,23 @@ describe("a resumable link that drops", () => {
 		await raw.next("attached");
 		expect(server.attachments.unavailable(channel.id)).toBeUndefined();
 		expect(await server.attachments.confirmed(channel.id)).toBe(true);
+		// Its client resumes nothing, as every resumable client's first message does: it never
+		// settles, as nothing was kept for it, so what woke as it attached finds it ready throughout.
+		let link = server.links.at(-1)!;
+		let seen: boolean[] = [link.settling];
+		raw.send({ type: "resume", sessions: [] });
+		let resumed = raw.next("resumed");
+		let watching = true;
+		void (async () => {
+			while (watching) {
+				seen.push(link.settling);
+				await Bun.sleep(0);
+			}
+		})();
+		await resumed;
+		watching = false;
+		expect(seen.every(settling => !settling)).toBe(true);
+		expect(await server.attachments.confirmed(channel.id)).toBe(true);
 	});
 
 	it("says a returning client attached once its first message says it takes nothing back", async () => {

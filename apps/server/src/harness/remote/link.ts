@@ -2465,7 +2465,10 @@ export class AgentLink {
 	#successor: AgentLink | undefined;
 	/** Takes the sessions an earlier link kept; present until the client's first message. */
 	#claim: (() => AgentLink | undefined) | undefined;
-	/** Told once it no longer settles (`settling`), where its grant asks. */
+	/**
+	 * Told once it no longer settles, where its grant asks, which it does only where an earlier link
+	 * kept work for it: until then, it settles (`settling`).
+	 */
 	#settled: (() => void) | undefined;
 	/** Whether the client's first message, where `resume` belongs, has come. */
 	#resumed = false;
@@ -2899,10 +2902,11 @@ export class AgentLink {
 	/**
 	 * Whether what an earlier link of its account kept may still come to it: from attaching until its
 	 * client's first message says what it takes back, and while that `resume` is answered. A turn
-	 * started meanwhile would run on a session about to move to it or end.
+	 * started meanwhile would run on a session about to move to it or end. A link nothing was kept
+	 * for never settles, its first `resume`, an empty one, included.
 	 */
 	get settling(): boolean {
-		return this.#claim !== undefined || this.#resuming !== undefined;
+		return this.#settled !== undefined;
 	}
 
 	/** Whether this link offered `turn-handover`: its turns' frames are numbered. */
