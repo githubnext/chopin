@@ -321,7 +321,7 @@ The connector doesn't start when another user could have placed or changed these
 
 - The engine, `DIRECTORY/engine/bin/atomic`, is a regular file that root owns and can run, and only root can write.
 - `DIRECTORY/engine/node_modules/@bastani/atomic` and every folder above it are owned by root, and no group or other user can write them.
-- The helper socket is owned by root, and only root and the socket's group can open it.
+- The helper socket is owned by root, and only root and the socket's group can open it. The connector checks this, and the folders above the socket, at every start where `chopin init` was given `--image-helper`, even without `--snapshot-root`, because pairing and guest machines trust the helper's answers.
 - The snapshot disk, every folder above it, and every folder above the engine and the helper socket are owned by root, and no group or other user can write them.
 - `staging` on the snapshot disk belongs to the connector's user and has mode `0700`. The connector writes credential files there.
 - Each path is a real path, not a link.

@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { runCli } from "../main";
 import { machineCap } from "../resources";
@@ -43,4 +43,13 @@ await runCli(process.argv.slice(2), {
 	// the host, where no cgroup of its own holds them. A terminal's connect reads the machine.
 	cap: (service, appId, options) =>
 		service ? { cpu: true, set() {}, used: () => undefined } : machineCap(service, appId, options),
+	// The image helper a test starts listens on a socket of the test's own user: any socket there is
+	// taken as one root placed, and anything else isn't.
+	trustHelper: socket => {
+		try {
+			return lstatSync(socket).isSocket();
+		} catch {
+			return false;
+		}
+	},
 });

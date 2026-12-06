@@ -2,7 +2,12 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { hostSnapshotPaths, type PathFacts, runHostSnapshots } from "./snapshot-engine";
+import {
+	hostSnapshotPaths,
+	type PathFacts,
+	runHostSnapshots,
+	trustedHelper,
+} from "./snapshot-engine";
 
 test.skipIf(process.platform !== "linux")(
 	"the host snapshot process uses only explicit snapshot settings",
@@ -159,6 +164,25 @@ test.skipIf(process.platform !== "linux")(
 			expect(() => hostSnapshotPaths(image, machine()), JSON.stringify(image)).toThrow(
 				"Make the image again with chopin init --snapshot-root DIRECTORY --image-helper SOCKET.",
 			);
+		}
+		// The helper alone, as pairing, key registration and guest machines' stops ask it: the same
+		// rules for its socket, and a socket that isn't there or is named by a relative path isn't one.
+		expect(trustedHelper(HELPER, machine())).toBe(true);
+		for (
+			let [layout, facts, socket] of [
+				["no socket", machine({ [HELPER]: { kind: "file" } }), HELPER],
+				["a socket the pool user owns", machine({ [HELPER]: { uid: 1000 } }), HELPER],
+				["a socket anyone can reach", machine({ [HELPER]: { mode: 0o666 } }), HELPER],
+				["a socket reached through a link", machine({}, { [HELPER]: "/tmp/images.sock" }), HELPER],
+				["a folder others can change", machine({ "/run/pool": { mode: 0o777 } }), HELPER],
+				["a folder the pool user owns", machine({ "/run/pool": { uid: 1000 } }), HELPER],
+				["an overlay folder", machine({}, {}, { "/run/pool": 0x794c7630 }), HELPER],
+				["a socket on NFS", machine({}, {}, { [HELPER]: 0x6969 }), HELPER],
+				["no file there", machine(), "/run/pool/other.sock"],
+				["a relative path", machine(), "run/pool/images.sock"],
+			] as const
+		) {
+			expect(trustedHelper(socket, facts), layout).toBe(false);
 		}
 		// An image with no snapshot root has no snapshot tools, whatever else it was given.
 		expect(hostSnapshotPaths(undefined, machine())).toBeUndefined();

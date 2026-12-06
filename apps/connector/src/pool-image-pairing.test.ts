@@ -380,7 +380,8 @@ test.skipIf(process.platform !== "linux")(
 test.skipIf(process.platform !== "linux").each(
 	[
 		["", "Make the image again with chopin init --image-helper SOCKET", [VERSION_PATH]],
-		["missing", "Can't reach the pool image helper", [VERSION_PATH, CHALLENGE_PATH]],
+		// A socket that isn't there is no helper only root could have placed: nothing is asked.
+		["missing", "isn't there, or isn't one only root could have placed", []],
 	] as const,
 )(
 	"advertised snapshot pairing fails closed without a usable helper (%s)",
