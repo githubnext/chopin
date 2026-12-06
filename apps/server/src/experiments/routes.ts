@@ -5955,10 +5955,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let unavailable = json({
 				error: "snapshot-base-unavailable",
 				message: building
-					? "Chopin has no base of this repository for this machine's pool image yet. A pool "
-						+ "builder is preparing one; ask again shortly."
-					: "Chopin has no base of this repository for this machine's pool image, and none is "
-						+ "being built now. Its server's log says why a build left none.",
+					? "Chopin has no base of this repository for this machine's pool image yet. A build "
+						+ "of one is queued or running; ask again shortly."
+					: "Chopin has no base of this repository for this machine's pool image, and no build "
+						+ "of one is queued or running now.",
 			}, 503);
 			unavailable.headers.set("retry-after", building ? "30" : "300");
 			return unavailable;
