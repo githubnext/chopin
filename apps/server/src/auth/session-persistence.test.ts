@@ -2591,7 +2591,11 @@ describe("a login sealed under Key Vault", () => {
 		expect(await taking.restoreSealed()).toBe(1);
 		await taking.end(issued.id);
 		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
-		// The leaving process still has it in memory, and serves it to nobody.
+		// The leaving process still has it in memory, and serves it to nobody: not what hands its
+		// token over without yielding, nor what reads it by its ID, nor a browser, nor a grant.
+		expect(leaving.token(issued.id, 1)).toBeUndefined();
+		expect(await leaving.inspect(issued.id)).toBeUndefined();
+		expect(await leaving.resolve(issued.id)).toBeUndefined();
 		expect(await leaving.authenticate(request)).toBeUndefined();
 		expect(await leaving.forUser("U_test")).toBeUndefined();
 	});
