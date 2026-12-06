@@ -222,6 +222,9 @@ export function systemdUnit(program: ServiceProgram, path: string, version?: num
 			? [`DelegateSubgroup=${CONNECTOR_CGROUP}`]
 			: [],
 		`TimeoutStopSec=${STOP_SECONDS}`,
+		// No core dump of the connector, its snapshot engine or anything it starts: one could hold a
+		// snapshot key Chopin handed it, which is to stay in memory alone.
+		"LimitCORE=0",
 		`StandardOutput=append:${log}`,
 		`StandardError=append:${log}`,
 		"",

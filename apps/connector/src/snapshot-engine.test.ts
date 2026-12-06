@@ -268,12 +268,17 @@ test.skipIf(process.platform !== "linux")(
 			);
 			let keys = "/run/user/1000/chopin-snapshot-keys";
 			let swaps = "Filename\tType\tSize\tUsed\tPriority\n";
-			let facts = {
-				...machine({ [keys]: { kind: "folder", uid: 1000, mode: 0o700 } }, {}, {
-					[keys]: 0x01021994,
-				}),
-				swaps: () => swaps,
-			};
+			let folders = (runtime: { uid: number; mode: number } = { uid: 1000, mode: 0o700 }) =>
+				machine(
+					{
+						"/run/user": { kind: "folder", uid: 0, mode: 0o755 },
+						"/run/user/1000": { kind: "folder", ...runtime },
+						[keys]: { kind: "folder", uid: 1000, mode: 0o700 },
+					},
+					{},
+					{ [keys]: 0x01021994 },
+				);
+			let facts = { ...folders(), swaps: () => swaps };
 			let paths = { engine, keys } as Parameters<typeof keysInMemory>[0];
 			// Its engine not asked yet: not yet, and it is asked meanwhile.
 			expect(keysInMemory(paths, facts)).toBe(false);
@@ -284,6 +289,14 @@ test.skipIf(process.platform !== "linux")(
 			expect(keysInMemory(paths, facts)).toBe(false);
 			swaps = "Filename\tType\tSize\tUsed\tPriority\n";
 			expect(keysInMemory(paths, facts)).toBe(true);
+			// A private folder under one another user could replace it in says nothing either; under a
+			// sticky one, it can't be replaced, so it does.
+			expect(keysInMemory(paths, { ...folders({ uid: 1000, mode: 0o777 }), swaps: () => swaps }))
+				.toBe(false);
+			expect(keysInMemory(paths, { ...folders({ uid: 1001, mode: 0o700 }), swaps: () => swaps }))
+				.toBe(false);
+			expect(keysInMemory(paths, { ...folders({ uid: 0, mode: 0o1777 }), swaps: () => swaps }))
+				.toBe(true);
 			// A key folder on a disk, or none, says nothing either.
 			expect(keysInMemory(paths, { ...facts, statfs: () => ({ type: 0xef53 }) })).toBe(false);
 			expect(keysInMemory({ ...paths!, keys: undefined }, facts)).toBe(false);
