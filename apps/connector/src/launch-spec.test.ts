@@ -776,6 +776,65 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 		expect(git(linked.work, "rev-parse", "HEAD")).toBe(linked.base);
 	});
 
+	test("whose branch or git paths are links, or whose objects borrow from elsewhere, is left as it is", () => {
+		let ref = (repo: { work: string }) => join(repo.work, ".git", "refs", "heads", "main");
+		let unchanged = (repo: ReturnType<typeof restored>, why: string) => {
+			expect(start(repo).status, why).toBe(0);
+			expect(readFileSync(join(repo.work, "file.txt"), "utf8"), why).toBe("base\n");
+		};
+		// The branch is a link to a file of the guest's elsewhere.
+		let linkedRef = restored();
+		let outside = join(linkedRef.work, "..", "outside");
+		writeFileSync(outside, `${linkedRef.base}\n`);
+		rmSync(ref(linkedRef));
+		symlinkSync(outside, ref(linkedRef));
+		unchanged(linkedRef, "a linked branch");
+		expect(readFileSync(outside, "utf8")).toBe(`${linkedRef.base}\n`);
+		// A folder on the branch's path is a link.
+		let linkedFolder = restored();
+		let heads = join(linkedFolder.work, ".git", "refs", "heads");
+		let away = join(linkedFolder.work, "..", "heads");
+		spawnSync("mv", [heads, away]);
+		symlinkSync(away, heads);
+		unchanged(linkedFolder, "a linked folder");
+		expect(readFileSync(join(away, "main"), "utf8").trim()).toBe(linkedFolder.base);
+		// Objects borrowed from another repository, or an index kept elsewhere.
+		let borrowed = restored();
+		writeFileSync(
+			join(borrowed.work, ".git", "objects", "info", "alternates"),
+			`${borrowed.host}/.git/objects\n`,
+		);
+		unchanged(borrowed, "borrowed objects");
+		let index = restored();
+		let elsewhere = join(index.work, "..", "index");
+		spawnSync("mv", [join(index.work, ".git", "index"), elsewhere]);
+		symlinkSync(elsewhere, join(index.work, ".git", "index"));
+		unchanged(index, "a linked index");
+	});
+
+	test("moves its branch and its files together, or neither", () => {
+		// A branch file it may not write is still replaced, by renaming.
+		let readOnly = restored();
+		let main = join(readOnly.work, ".git", "refs", "heads", "main");
+		spawnSync("chmod", ["0444", main]);
+		expect(start(readOnly).status).toBe(0);
+		expect(git(readOnly.work, "rev-parse", "HEAD")).toBe(readOnly.head);
+		expect(readFileSync(join(readOnly.work, "file.txt"), "utf8")).toBe("head\n");
+		expect(git(readOnly.work, "status", "--porcelain")).toBe("");
+		// A branch folder it may not write: nothing moves.
+		let locked = restored();
+		let heads = join(locked.work, ".git", "refs", "heads");
+		spawnSync("chmod", ["0555", heads]);
+		try {
+			expect(start(locked).status).toBe(0);
+			expect(git(locked.work, "rev-parse", "HEAD")).toBe(locked.base);
+			expect(readFileSync(join(locked.work, "file.txt"), "utf8")).toBe("base\n");
+			expect(git(locked.work, "status", "--porcelain")).toBe("");
+		} finally {
+			spawnSync("chmod", ["0755", heads]);
+		}
+	});
+
 	test("with a hook in its own folder moves, and the hook doesn't run", () => {
 		let repo = restored();
 		writeFileSync(
