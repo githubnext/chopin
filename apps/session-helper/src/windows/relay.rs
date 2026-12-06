@@ -853,9 +853,8 @@ mod tests {
 
 		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
 		client.write_all(b"go").unwrap();
+		// It reads only once the upstream has reset.
 		server.join().unwrap();
-		// It reads only once the upstream has reset, as a client slow to read does.
-		std::thread::sleep(Duration::from_millis(100));
 		client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
 		let mut got = Vec::new();
 		let read = client.read_to_end(&mut got);
@@ -874,12 +873,16 @@ mod tests {
 	fn relay_passes_a_client_reset_on_as_a_reset_never_as_a_clean_end() {
 		let upstream = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
 		let upstream_port = upstream.local_addr().unwrap().port();
+		let (part_read, part_seen) = mpsc::channel();
 		let server = std::thread::spawn(move || {
 			let (mut conn, _) = upstream.accept().unwrap();
 			conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-			let mut got = Vec::new();
-			let read = conn.read_to_end(&mut got).map_err(|e| e.kind());
-			(read, got.len())
+			let mut part = [0u8; LAUNCH_LINE.len() + "cut\nthe first part of a request".len()];
+			conn.read_exact(&mut part).unwrap();
+			part_read.send(()).unwrap();
+			let mut rest = Vec::new();
+			let read = conn.read_to_end(&mut rest).map_err(|e| e.kind());
+			(read, rest.len())
 		});
 
 		let total = Arc::new(AtomicUsize::new(0));
@@ -897,15 +900,15 @@ mod tests {
 
 		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
 		client.write_all(b"the first part of a request").unwrap();
-		// Once the relay has passed that on, the request breaks off.
-		std::thread::sleep(Duration::from_millis(100));
+		// Once the upstream has that part, the request breaks off.
+		part_seen.recv_timeout(Duration::from_secs(5)).unwrap();
 		reset_on_close(&client);
 		drop(client);
 
 		let (read, length) = server.join().unwrap();
 		assert!(
 			matches!(read, Err(kind) if was_reset(kind)),
-			"a request the client broke off reached the upstream as {read:?} after {length} bytes"
+			"a request the client broke off reached the upstream as {read:?}, {length} bytes after its first part"
 		);
 		stop_relay(relay);
 		assert_eq!(total.load(Ordering::SeqCst), 0);
