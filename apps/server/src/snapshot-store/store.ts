@@ -125,7 +125,14 @@ type Listed = {
 type Fetch = (input: string, init?: BunFetchRequestInit) => Promise<Response>;
 
 /** An answer from Azure, read whole. */
-type Answer = { status: number; statusText: string; headers: Headers; text: string };
+/** An answer, its body read whole, or only its first `cap` bytes and more (`whole: false`) when asked. */
+type Answer = {
+	status: number;
+	statusText: string;
+	headers: Headers;
+	text: string;
+	whole: boolean;
+};
 
 /** The scratch prefix probes write under, one folder per pool machine. */
 const PROBE = "_probe";
@@ -421,10 +428,10 @@ export class SnapshotStore {
 	 * the store can't be read.
 	 */
 	async read(segments: string[], key: string, cap: number): Promise<string | undefined> {
-		let answer = await this.#blob("GET", segments, key);
+		let answer = await this.#blob("GET", segments, key, cap);
 		if (blobMissing(answer)) return undefined;
 		if (answer.status !== 200) throw this.#refused(`to read ${key}`, answer, DATA);
-		return Buffer.byteLength(answer.text) > cap ? undefined : answer.text;
+		return answer.whole ? answer.text : undefined;
 	}
 
 	/**
@@ -436,11 +443,16 @@ export class SnapshotStore {
 		let answer = await this.#blob("HEAD", segments, key);
 		if (blobMissing(answer)) return undefined;
 		if (answer.status !== 200) throw this.#refused(`to read ${key}`, answer, DATA);
-		let size = Number(answer.headers.get("content-length"));
-		return Number.isSafeInteger(size) && size >= 0 ? size : undefined;
+		let length = answer.headers.get("content-length");
+		let size = length !== null && /^\d{1,15}$/.test(length) ? Number(length) : undefined;
+		if (size === undefined) {
+			throw new SnapshotStoreError(`${this.host} gave no size for ${key}.`);
+		}
+		return size;
 	}
 
-	async #blob(method: "GET" | "HEAD", segments: string[], key: string): Promise<Answer> {
+	/** Asks for the blob `key` under `segments`, reading at most `cap` bytes of it. */
+	async #blob(method: "GET" | "HEAD", segments: string[], key: string, cap = 0): Promise<Answer> {
 		if (
 			!segments.length || !segments.every(segment => SEGMENT.test(segment))
 			|| !key.split("/").every(part => /^[A-Za-z0-9._-]{1,128}$/.test(part) && !/^\.+$/.test(part))
@@ -448,10 +460,15 @@ export class SnapshotStore {
 			throw new SnapshotStoreError("A snapshot blob is named by plain ids only.");
 		}
 		let token = await managedIdentityToken(this.#fetch(), this.config.clientId);
-		return await this.#ask(`${this.config.url}/${segments.join("/")}/${key}`, {
-			method,
-			headers: { authorization: `Bearer ${token}`, "x-ms-version": SAS_VERSION },
-		});
+		return await this.#ask(
+			`${this.config.url}/${segments.join("/")}/${key}`,
+			{
+				method,
+				headers: { authorization: `Bearer ${token}`, "x-ms-version": SAS_VERSION },
+			},
+			30_000,
+			cap,
+		);
 	}
 
 	/** Every blob under `prefix`, or with `delimiter` the next level's prefixes, page by page. */
@@ -552,13 +569,14 @@ export class SnapshotStore {
 	}
 
 	/** Asks the store's host, which answers or is a `SnapshotStoreError` saying it couldn't be reached. */
-	#ask(url: string, init: BunFetchRequestInit, ms = 30_000): Promise<Answer> {
+	#ask(url: string, init: BunFetchRequestInit, ms = 30_000, cap?: number): Promise<Answer> {
 		return ask(
 			this.#fetch(),
 			url,
 			init,
 			{ host: this.host, ms },
 			`Check the storage account's name in SNAPSHOT_STORE_URL, and that this VM can reach ${this.host}.`,
+			cap,
 		);
 	}
 
@@ -664,6 +682,7 @@ async function ask(
 	init: BunFetchRequestInit,
 	to: { host: string; ms: number },
 	fix: string,
+	cap?: number,
 ): Promise<Answer> {
 	let answer: Answer;
 	try {
@@ -673,7 +692,10 @@ async function ask(
 			signal: AbortSignal.timeout(to.ms),
 		});
 		let { status, statusText, headers } = response;
-		answer = { status, statusText, headers, text: await response.text() };
+		let { text, whole } = cap === undefined
+			? { text: await response.text(), whole: true }
+			: await capped(response, cap);
+		answer = { status, statusText, headers, text, whole };
 	} catch (error) {
 		throw new SnapshotStoreError(
 			`Chopin couldn't reach ${to.host} (${unreached(error, to.ms)}). ${fix}`,
@@ -693,6 +715,26 @@ async function ask(
 function blobMissing(answer: Answer): boolean {
 	let code = answer.headers.get("x-ms-error-code") ?? errorCode(answer.text);
 	return answer.status === 404 && (code === undefined || code === "BlobNotFound");
+}
+
+/** At most the first `cap` bytes of `response`'s body: read no further, and said to be whole or not. */
+async function capped(response: Response, cap: number): Promise<{ text: string; whole: boolean }> {
+	if (!response.body) return { text: "", whole: true };
+	let reader = response.body.getReader();
+	let chunks: Uint8Array[] = [];
+	let size = 0;
+	try {
+		for (;;) {
+			let { value, done } = await reader.read();
+			if (done || !value) break;
+			size += value.byteLength;
+			if (size > cap) return { text: "", whole: false };
+			chunks.push(value);
+		}
+	} finally {
+		await reader.cancel().catch(() => {});
+	}
+	return { text: Buffer.concat(chunks).toString("utf8"), whole: true };
 }
 
 /** Why a request got no answer, from its error's code or name alone. */
