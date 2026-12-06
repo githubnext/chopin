@@ -472,6 +472,11 @@ function unchanged(read: AiCredentialRecord, current: AiCredentialRecord | undef
 			: !current.ciphertext && !read.ciphertext);
 }
 
+/** Whether two stored ciphertexts are the same, or both absent. */
+function sameBytes(left?: Uint8Array, right?: Uint8Array): boolean {
+	return left && right ? Buffer.from(left).equals(right) : !left && !right;
+}
+
 /** Whether a Copilot token's deadline has come at `now`; a key has none. */
 function expired(authorized: AiAuthorized, now: Date): boolean {
 	return authorized.expiresAt !== undefined && now.getTime() >= authorized.expiresAt;
@@ -2099,6 +2104,15 @@ export class AiCredentials {
 		} catch {
 			return "unavailable";
 		}
+		// What was checked before Key Vault was asked, checked again right before the provider is:
+		// the writer, and the same connection with the same pair, neither refused nor renewed since.
+		if (!this.#writer()) return "unavailable";
+		let again = await this.#record(record.userId, record.provider);
+		if (!again || connection(again) !== identity || again.rejectedAt) return undefined;
+		if (
+			!this.#unsaved.has(identity)
+			&& (!unchanged(current, again) || !sameBytes(current.tokens, again.tokens))
+		) return undefined;
 		let renewed: SubscriptionTokens;
 		try {
 			renewed = await refreshSignIn(record.provider as SubscriptionProvider, tokens, {

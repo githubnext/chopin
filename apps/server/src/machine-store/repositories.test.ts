@@ -397,7 +397,7 @@ describe("repository database logins", () => {
 		let key: CredentialVault["key"] = {
 			wrap: async (_algorithm, dataKey) => {
 				if (!state.up) throw new Error("Key Vault refused");
-				let handle = crypto.getRandomValues(new Uint8Array(16));
+				let handle = crypto.getRandomValues(new Uint8Array(256));
 				state.kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());
 				return {
 					keyId: "https://chopin.vault.azure.net/keys/credentials/0123456789abcdef0123456789abcdef",

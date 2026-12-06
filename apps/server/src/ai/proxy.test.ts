@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { CredentialKeyUnavailable } from "../auth/sealing";
 import { createHash } from "node:crypto";
 import { brotliCompressSync, brotliDecompressSync, gunzipSync, gzipSync } from "node:zlib";
 
@@ -3437,6 +3438,44 @@ function pausedBody() {
 }
 
 describe("the proxy's final handoff", () => {
+	it("answers 503 and sends nothing when the credentials can't be read again at the handoff", async () => {
+		let world = await setup();
+		await world.connect(world.mona, "openai", { kind: "api-key", secret: OPENAI_KEY });
+		let openai = (await launch(world)).grants.find(isOpenai)!;
+		let sent = 0;
+		// Key Vault stops answering between the first read and the handoff's.
+		let credentials = new Proxy(world.credentials, {
+			get(target, property) {
+				if (property === "handoff") {
+					return async () => {
+						throw new CredentialKeyUnavailable("Key Vault didn't unwrap a stored credential's key");
+					};
+				}
+				let value = Reflect.get(target, property, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		let proxied = aiProxy({
+			credentials,
+			fetch: (async () => {
+				sent++;
+				return Response.json({ ok: true });
+			}) as unknown as typeof fetch,
+		});
+		let url = new URL(`${openai.baseUrl}/models`);
+		let answer = await proxied(
+			new Request(url, {
+				headers: { authorization: `Bearer ${openai.placeholder}`, ...runner(openai) },
+			}),
+			url,
+		);
+		expect(answer.status).toBe(503);
+		expect(((await answer.json()) as { error: { code: string } }).error.code).toBe(
+			"credential-unavailable",
+		);
+		expect(sent).toBe(0);
+	});
+
 	it("takes a key the provider echoes out of its headers and its body, even split across chunks", async () => {
 		let world = await setup();
 		await world.connect(world.mona, "openai", { kind: "api-key", secret: OPENAI_KEY });

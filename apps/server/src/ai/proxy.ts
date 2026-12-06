@@ -1,6 +1,6 @@
 import { AI_LAUNCH_HEADER, AI_PROXY_PATH, isAiProvider } from "@chopin/protocol/ai-credentials";
 
-import { StorageError } from "../storage/errors";
+import { CredentialKeyUnavailable } from "../auth/sealing";
 import { COPILOT_MODEL_API, copilotRefusal } from "./copilot";
 import { modelCatalog } from "./model-catalog";
 
@@ -318,6 +318,20 @@ export type AiProxyOptions = {
 	 */
 	usage?: AiUsage;
 };
+
+/**
+ * The answer when an account's credentials can't be read now, because Key Vault isn't answering:
+ * they may well be good, so the request is to be sent again, not taken as refused. Rethrows anything
+ * else.
+ */
+function unreadable(err: unknown): Response {
+	if (!(err instanceof CredentialKeyUnavailable)) throw err;
+	return failure(
+		503,
+		"Chopin can't read this account's credentials now, so the request wasn't sent. Send it again in a moment.",
+		"credential-unavailable",
+	);
+}
 
 function failure(status: number, message: string, code: string): Response {
 	return Response.json({ error: { message, type: "chopin_proxy", code } }, {
@@ -714,14 +728,7 @@ export function aiProxy(options: AiProxyOptions) {
 		try {
 			checked = await options.credentials.authorize(key, provider, launchToken, listing);
 		} catch (err) {
-			// The account's credential can't be read now, as when Key Vault isn't answering: it may well
-			// be good, so the request is to be sent again, not taken as refused.
-			if (!(err instanceof StorageError) || err.failure !== "unavailable") throw err;
-			return failure(
-				503,
-				"Chopin can't read this account's credentials now, so the request wasn't sent. Send it again in a moment.",
-				"credential-unavailable",
-			);
+			return unreadable(err);
 		}
 		if ("refused" in checked) return refused(checked.refused);
 		let body = request.method === "GET" ? undefined : await boundedBody(request);
@@ -775,8 +782,10 @@ export function aiProxy(options: AiProxyOptions) {
 		}, request.signal).catch((err: unknown) => {
 			// A final check that failed before the transport took the request sent nothing.
 			if (!taken) attempt?.unsent("unchecked");
+			if (!taken) return unreadable(err);
 			throw err;
 		});
+		if (handed instanceof Response) return handed;
 		if ("refused" in handed) {
 			attempt?.unsent(handed.refused);
 			return refused(handed.refused);

@@ -1610,16 +1610,17 @@ export class Sessions {
 			throw new GitHubTokenError("GitHub token refresh is not configured");
 		}
 		try {
+			// Ready to seal before GitHub is asked: once GitHub has rotated the refresh token, only
+			// local work is left, so no Key Vault outage can lose the new one. Where Key Vault fails
+			// here, GitHub was asked nothing, and the login stays as it is. Every check below is made
+			// after it, right before GitHub is asked.
+			let sealing = this.#key ? await this.#sealer!.prepare() : undefined;
 			await this.#options.beforeRefresh?.(id, current.revision);
 			if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
 			// GitHub isn't asked while this person's pending refusal is being recorded (`settlePending`).
 			if (this.#agingOut.has(current.session.userId)) {
 				throw new GitHubTokenError("GitHub's answer about this person is being recorded", 503);
 			}
-			// Ready to seal before GitHub is asked: once GitHub has rotated the refresh token, only
-			// local work is left, so no Key Vault outage can lose the new one. Where Key Vault fails
-			// here, GitHub was asked nothing, and the login stays as it is.
-			let sealing = this.#key ? await this.#sealer!.prepare() : undefined;
 			// What GitHub answers is evidence from when it was asked, however late the answer arrives.
 			let askedAt = this.#clock();
 			let grant = await refresh(current.refreshToken);
