@@ -477,10 +477,12 @@ describe("channel routes", () => {
 		expect(defaults![0]).toBe(201);
 	});
 
-	it("has the web app's API client as its only caller in Chopin's own code", async () => {
-		// Making a document over HTTP is the web app's: Chopin's MCP create_document and orchestrate's
-		// open make documents in storage, and the chopin CLI makes none. A new caller of the route shows
-		// here, to be added to the test below with the bodies it sends.
+	it("is written, as a path on one line, in one file of Chopin's own code: the web app's API client", async () => {
+		// A guard on where the route's path is written, not proof of every request to it: a GET of the
+		// documents list in the same file matches too, and a path built across lines would not. Making
+		// a document over HTTP is the web app's (MCP create_document and orchestrate's open make
+		// documents in storage, and the chopin CLI makes none); a new file that writes the path shows
+		// here, for its requests to be added to the test below.
 		let root = join(import.meta.dir, "..", "..", "..", "..");
 		let route = /\/api\/repositories\/[^\n]*?\/channels(?![\w/])/;
 		let callers: string[] = [];
