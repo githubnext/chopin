@@ -264,5 +264,79 @@ export function versionContract(name: string, factory: StorageFactory) {
 				await storage.close();
 			}
 		});
+
+		test("refuses a version credited to someone who isn't a user", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId } = await userAndChannel(storage);
+				await expect(storage.versions.record({
+					channelId,
+					authorIds: [id("user")],
+					revision: 1,
+					source: "# Plan\n",
+					sourceHash: "hash-1",
+					now: new Date(Date.UTC(2026, 0, 2, 3)),
+					idleMs: 10 * MINUTE,
+				})).rejects.toThrow();
+				expect(await storage.versions.list(channelId, 10)).toEqual([]);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("extends a session after a pause of exactly the idle time, and finds no session before an unknown one", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, userId } = await userAndChannel(storage);
+				let record = (revision: number, at: Date) =>
+					storage.versions.record({
+						channelId,
+						authorId: userId,
+						revision,
+						source: `# Plan ${revision}\n`,
+						sourceHash: `hash-${revision}`,
+						now: at,
+						idleMs: 10 * MINUTE,
+					});
+				let first = await record(1, new Date(Date.UTC(2026, 0, 2, 3, 0)));
+				let later = await record(2, new Date(Date.UTC(2026, 0, 2, 3, 10)));
+				expect(later?.id).toBe(first!.id);
+				expect(await storage.versions.previous(channelId, id("version"))).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("lists sessions of one revision and moment by id, newest first", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, userId } = await userAndChannel(storage);
+				let at = new Date(Date.UTC(2026, 0, 2, 3));
+				let people = await storage.versions.record({
+					channelId,
+					authorId: userId,
+					revision: 3,
+					source: "# People\n",
+					sourceHash: "hash-people",
+					now: at,
+					idleMs: 10 * MINUTE,
+				});
+				// Chopin's own edit at the same revision and moment starts a session of its own.
+				let chopin = await storage.versions.record({
+					channelId,
+					revision: 3,
+					source: "# Chopin\n",
+					sourceHash: "hash-chopin",
+					now: at,
+					idleMs: 10 * MINUTE,
+				});
+				let expected = [people!.id, chopin!.id].toSorted().toReversed();
+				expect((await storage.versions.list(channelId, 10)).map(version => version.id))
+					.toEqual(expected);
+				expect((await storage.versions.previous(channelId, expected[0]!))?.id).toBe(expected[1]);
+			} finally {
+				await storage.close();
+			}
+		});
 	});
 }
