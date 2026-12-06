@@ -295,6 +295,80 @@ test("only the sender may retry, only the latest failure, and nothing changes wh
 	expect(h.given).toHaveLength(1);
 });
 
+test("a Retry that will be refused asks for no machine, so it neither ends a stalled document's stall nor starts a runner; the sender's does", async () => {
+	let h = recording();
+	let ask = await failedTurn(h, "draft it", "503");
+	let before = [...h.chat.entries];
+	let asked: Array<string | undefined> = [];
+	h.context.plannerStarting = async by => void asked.push(by);
+
+	let theirs: Frame[] = [];
+	await Chat.retry(h.context, speaking("bo", theirs), retrying(ask.requestId));
+	expect(theirs).toEqual([
+		expect.objectContaining({
+			kind: "session:error",
+			message: "only the person who sent the message can retry its reply",
+		}),
+	]);
+	let unknown: Frame[] = [];
+	await Chat.retry(h.context, speaking("ana", unknown), retrying("nothing"));
+	expect(unknown).toEqual([expect.objectContaining({ kind: "session:error" })]);
+	expect(asked).toEqual([]);
+	expect(h.chat.entries).toEqual(before);
+
+	let own: Frame[] = [];
+	await Chat.retry(h.context, speaking("ana", own), retrying(ask.requestId));
+	expect(asked).toEqual(["U_ana"]);
+	expect(own).toEqual([expect.objectContaining({ kind: "chat:retry", message: ask.requestId })]);
+});
+
+test("a Retry of a reply that failed before a restart asks for no machine, as it is refused", async () => {
+	let h = recording();
+	let ask = await failedTurn(h, "draft it", "503");
+	let next = await reopened(h);
+	let asked: Array<string | undefined> = [];
+	next.context.plannerStarting = async by => void asked.push(by);
+	let frames: Frame[] = [];
+	await Chat.retry(next.context, speaking("ana", frames), retrying(ask.requestId));
+	expect(frames).toEqual([
+		expect.objectContaining({
+			kind: "session:error",
+			message:
+				"Chopin restarted since this reply failed, so it can't be retried. Send the message again.",
+		}),
+	]);
+	expect(asked).toEqual([]);
+});
+
+test("a sender's Retry is checked again once its machine was asked for: a reply that ran meanwhile leaves it nothing to run", async () => {
+	let h = recording();
+	let ask = await failedTurn(h, "draft it", "503");
+	let held = Promise.withResolvers<void>();
+	let asks = 0;
+	h.context.plannerStarting = async () => {
+		if (asks++ === 0) await held.promise;
+	};
+	let frames: Frame[] = [];
+	let retried = Chat.retry(h.context, speaking("ana", frames), retrying(ask.requestId));
+	await until(() => asks === 1);
+	// Another message to the Planner is answered while the Retry's machine is still being asked for.
+	await Chat.send(h.context, speaking("ana"), member("@chopin start over"));
+	await until(() => h.given.length === 2);
+	h.emit("assistant.message_delta", { messageId: "m9", deltaContent: "Starting over." });
+	h.emit("assistant.message", { messageId: "m9" });
+	h.emit("session.idle");
+	await until(() => !h.chat.busy);
+	held.resolve();
+	await retried;
+	expect(frames).toEqual([
+		expect.objectContaining({
+			kind: "session:error",
+			message: "that reply did not fail, or another has run since",
+		}),
+	]);
+	expect(h.given).toHaveLength(2);
+});
+
 test("only the account that sent the message may retry it, whatever login another account has now", async () => {
 	let h = recording();
 	let ask = await failedTurn(h, "draft it", "503");
