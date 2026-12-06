@@ -1,0 +1,154 @@
+import { coveredBy, credentialForm } from "../credential-forms";
+import { conflict, CredentialFormFenced } from "../errors";
+
+import type {
+	CensusCount,
+	CredentialCensus,
+	CredentialForm,
+	CredentialFormStore,
+	CustodyIntent,
+	CustodyRecord,
+	SealedColumn,
+} from "../port";
+
+/** How many row keys a census names for each column, as PostgreSQL's does. */
+const NAMED_ROWS = 20;
+
+/** How many of `values` are sealed under each form, the most used first. */
+function inUse(values: readonly SealedValue[]): { form: CredentialForm; count: number }[] {
+	let counts = new Map<CredentialForm, number>();
+	for (let value of values) {
+		let form = credentialForm(value.bytes);
+		counts.set(form, (counts.get(form) ?? 0) + 1);
+	}
+	return [...counts].map(([form, count]) => ({ form, count }))
+		.toSorted((a, b) => b.count - a.count || (a.form < b.form ? -1 : 1));
+}
+
+/** A sealed value storage keeps, where it keeps it. */
+export type SealedValue = { column: SealedColumn; key: string; bytes: Uint8Array };
+
+/**
+ * Retirements, fences and custody records for storage kept in one process: every write happens
+ * one at a time, so a fence orders against each write without a lock, and only this release's
+ * sessions write, so no claim of an earlier release is ever open.
+ */
+export class MemoryCredentialFormStore implements CredentialFormStore {
+	readonly #fences = new Map<CredentialForm, Date>();
+	readonly #retirements = new Map<CredentialForm, Date>();
+	readonly #custody = new Map<string, CustodyRecord>();
+
+	constructor(private sealed: () => Promise<Iterable<SealedValue>>) {}
+
+	/**
+	 * Throws `CredentialFormFenced` where `bytes`, a value about to be written, is sealed under a
+	 * fenced form, unless it is among `kept`, the values its row already holds: a value moved
+	 * within its row, or copied, is already stored.
+	 */
+	admit(bytes: Uint8Array | undefined, kept: readonly (Uint8Array | undefined)[] = []): void {
+		if (!bytes || kept.some(value => value && Buffer.from(value).equals(bytes))) return;
+		this.#refuse(credentialForm(bytes));
+	}
+
+	/** Removes `attempt`'s record, where there is one: as the write that settles it lands. */
+	settled(attempt: string | undefined): void {
+		if (attempt) this.#custody.delete(attempt);
+	}
+
+	#refuse(form: CredentialForm): void {
+		for (let fenced of this.#fences.keys()) {
+			if (coveredBy(form, fenced)) {
+				throw new CredentialFormFenced(`credentials sealed as ${form} are being retired`);
+			}
+		}
+	}
+
+	/** Records `intent`, as `intend` does, at once: for a write that records it with another. */
+	recorded(intent: CustodyIntent | undefined): void {
+		if (!intent) return;
+		this.#refuse(intent.form);
+		if (this.#custody.has(intent.attempt)) throw conflict(`attempt ${intent.attempt} is recorded`);
+		this.#custody.set(intent.attempt, { ...intent, createdAt: new Date() });
+	}
+
+	async intend(intent: CustodyIntent) {
+		this.recorded(intent);
+	}
+
+	async settle(attempt: string) {
+		return this.#custody.delete(attempt);
+	}
+
+	async unknown(attempt: string) {
+		let record = this.#custody.get(attempt);
+		if (record && !record.unknownAt) record.unknownAt = new Date();
+	}
+
+	async custody() {
+		return [...this.#custody.values()]
+			.toSorted((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+			.map(record => ({ ...record }));
+	}
+
+	async retire(form: CredentialForm) {
+		if (!this.#retirements.has(form)) this.#retirements.set(form, new Date());
+		return new Date(this.#retirements.get(form)!);
+	}
+
+	async fence(form: CredentialForm) {
+		let fenced = this.#fences.get(form);
+		if (fenced) return { fencedAt: new Date(fenced) };
+		if (!this.#retirements.has(form)) {
+			throw conflict(`${form} is fenced only once its retirement has begun`);
+		}
+		this.#fences.set(form, new Date());
+		return { fencedAt: new Date(this.#fences.get(form)!) };
+	}
+
+	async census(form: CredentialForm) {
+		let values = [...await this.sealed()];
+		let counts = (matches: (value: CredentialForm) => boolean) => {
+			let found = new Map<SealedColumn, string[]>();
+			for (let value of values) {
+				if (!matches(credentialForm(value.bytes))) continue;
+				found.set(value.column, [...found.get(value.column) ?? [], value.key]);
+			}
+			return [...found].map(([column, keys]): CensusCount => ({
+				column,
+				count: keys.length,
+				rows: keys.toSorted().slice(0, NAMED_ROWS),
+			}));
+		};
+		let retiring = this.#retirements.get(form);
+		let fenced = this.#fences.get(form);
+		let census: CredentialCensus = {
+			form,
+			...(retiring ? { retiringSince: new Date(retiring) } : {}),
+			...(fenced ? { fencedAt: new Date(fenced) } : {}),
+			sealed: counts(value => coveredBy(value, form)),
+			unknown: counts(value => value === "unknown"),
+			inUse: inUse(values),
+			custody: (await this.custody()).filter(record => coveredBy(record.form, form)),
+			legacyClaims: [],
+			untagged: [],
+		};
+		return census;
+	}
+
+	async acknowledge(attempt: string) {
+		return this.settle(attempt);
+	}
+
+	async acknowledgeLegacy(_sessionId: string) {
+		return 0;
+	}
+
+	async quiesced() {
+		return { resolved: 0 };
+	}
+
+	async unretire(form: CredentialForm) {
+		this.#fences.delete(form);
+		this.#retirements.delete(form);
+	}
+}

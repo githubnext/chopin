@@ -8,6 +8,7 @@ import {
 } from "node:crypto";
 
 import { KeyVaultError, KeyVaultKey, keyVaultKeyId } from "../azure/key-vault";
+import { credentialForm } from "../storage/credential-forms";
 import { StorageError } from "../storage/errors";
 import {
 	CredentialKeyUnavailable,
@@ -385,6 +386,22 @@ describe("stored credentials sealed under Key Vault", () => {
 			[32, true],
 			[32, true],
 		]);
+	});
+
+	it("name the form a prepared seal seals under, as storage reads it from the sealed bytes", async () => {
+		let { key, state } = vault();
+		let local = await new CredentialSealer(SECRET, CONTEXT, { key, seal: "local" }).prepare();
+		expect(local.form).toBe("local");
+		expect(credentialForm(await local.seal("row-1", { secret: "one" }))).toBe("local");
+		let sealer = new CredentialSealer(SECRET, CONTEXT, { key, seal: "key-vault" });
+		let first = await sealer.prepare();
+		expect(first.form).toBe(`kv:${KEY}/${V1}`);
+		expect(credentialForm(await first.seal("row-1", { secret: "one" }))).toBe(first.form);
+		// Prepared again once Key Vault's key has a newer version: sealed under that one.
+		state.current = V2;
+		let again = await sealer.prepare();
+		expect(again.form).toBe(`kv:${KEY}/${V2}`);
+		expect(credentialForm(await again.seal("row-1", { secret: "one" }))).toBe(again.form);
 	});
 
 	it("make the Key Vault call before sealing, so a prepared seal finishes with Key Vault down", async () => {

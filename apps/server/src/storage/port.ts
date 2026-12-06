@@ -184,6 +184,161 @@ export type OwedRevocation = {
 	attempts: number;
 };
 
+/**
+ * How a stored credential is sealed, read from its own bytes (`credentialForm`): `local` under
+ * SESSION_ENCRYPTION_KEY alone, `kv:<key ID with its version>` under that Key Vault key version, or
+ * `unknown` for bytes that name neither. `kv:*` names every Key Vault form at once, to fence and
+ * count them all when the key is unset.
+ */
+export type CredentialForm = string;
+
+/** What an attempt asks a provider for that can't be asked for again (`CustodyIntent`). */
+export type CustodyKind =
+	| "login-renewal"
+	| "login-revocation"
+	| "login-sign-in"
+	| "ai-renewal"
+	| "ai-sign-in";
+
+/**
+ * An attempt that asks a provider for something that can't be asked for again (a renewed or
+ * revoked token, a one-use code's grant), recorded before it asks, under the form it prepared to
+ * seal what it gets under. While it stands, that form's retirement isn't certified. Only the same
+ * attempt removes it: as it stores what it got, as it learns for certain that nothing was given
+ * (it asked nothing, or the provider refused outright), or as the provider confirms it revoked
+ * what it got; else an operator who acknowledges its unknown outcome.
+ */
+export type CustodyIntent = {
+	/** The attempt's own id, a UUID. */
+	attempt: string;
+	kind: CustodyKind;
+	/** What the attempt stores into: a login by its id, or an AI credential by `userId\nprovider`. */
+	table: "web_sessions" | "ai_credentials";
+	row: string;
+	form: CredentialForm;
+};
+
+/** A custody record as storage keeps it. */
+export type CustodyRecord = CustodyIntent & {
+	createdAt: Date;
+	/** Since when its attempt can't tell what the provider did: its answer was lost. */
+	unknownAt?: Date;
+};
+
+/**
+ * A claim of a login's refresh token that a session of an earlier release made (one not tagged as
+ * this release's), kept until that very claim's attempt clears it, or an operator resolves it.
+ */
+export type LegacyClaim = {
+	sessionId: string;
+	claim: Uint8Array;
+	recordedAt: Date;
+	/** The `application_name` of the session that made it. */
+	applicationName: string;
+};
+
+/** A database connection, other than this one, that isn't tagged as this release's. */
+export type UntaggedConnection = {
+	pid: number;
+	applicationName: string;
+	client?: string;
+	connectedAt?: Date;
+	lastQueryAt?: Date;
+};
+
+/** Every column that holds a sealed credential. */
+export type SealedColumn =
+	| "web_sessions.credential_ciphertext"
+	| "web_sessions.held_ciphertext"
+	| "revocations_owed.ciphertext"
+	| "repository_logins.ciphertext"
+	| "ai_credentials.ciphertext"
+	| "ai_credentials.tokens"
+	| "machines.credential_ciphertext"
+	| "machine_databases.ciphertext"
+	| "machine_databases.candidate_ciphertext";
+
+/** How many of a column's values the census found, with the keys of the first of their rows. */
+export type CensusCount = { column: SealedColumn; count: number; rows: string[] };
+
+/**
+ * What still keeps a form from being retired, read in one snapshot (`CredentialFormStore.census`).
+ * It certifies the form only with `fencedAt` set and every list empty.
+ */
+export type CredentialCensus = {
+	form: CredentialForm;
+	/** When its retirement began (step 1), if it has. */
+	retiringSince?: Date;
+	/** When it was fenced (step 2), if it was: a census before then certifies nothing. */
+	fencedAt?: Date;
+	/** Values sealed under it (for `kv:*`, under any Key Vault form), by column. */
+	sealed: CensusCount[];
+	/** Values whose bytes name no form, by column. */
+	unknown: CensusCount[];
+	/**
+	 * Every form stored values are sealed under now, in every column, `unknown` included, the most
+	 * used first: so a form mistyped for the one in use is seen.
+	 */
+	inUse: { form: CredentialForm; count: number }[];
+	/** Custody records under it, the oldest first. */
+	custody: CustodyRecord[];
+	/** Claims of earlier releases' sessions still open, the oldest first. */
+	legacyClaims: LegacyClaim[];
+	/** Connections of earlier releases, or other processes, open now. */
+	untagged: UntaggedConnection[];
+};
+
+/**
+ * Retiring a credential form, and the custody records that keep a retirement from losing what an
+ * attempt got from a provider. Storage orders every sealed write, every custody record and every
+ * claim of a refresh token against each step, whichever release makes them.
+ */
+export interface CredentialFormStore {
+	/**
+	 * Records `intent` before its attempt asks the provider anything. Throws `CredentialFormFenced`,
+	 * recording nothing, where its form is fenced: the attempt then asks nothing.
+	 */
+	intend(intent: CustodyIntent): Promise<void>;
+	/** Removes `attempt`'s record, by that attempt alone. True where there was one. */
+	settle(attempt: string): Promise<boolean>;
+	/** Marks `attempt`'s record as one whose outcome isn't known: it stays until acknowledged. */
+	unknown(attempt: string): Promise<void>;
+	/** Every custody record standing, the oldest first. */
+	custody(): Promise<CustodyRecord[]>;
+	/**
+	 * Step 1 of retiring `form`: once every claim of a refresh token under way has committed or
+	 * failed, records the retirement. From then on a session that isn't this release's claims none.
+	 */
+	retire(form: CredentialForm): Promise<Date>;
+	/**
+	 * Step 2: once every write of a value sealed under `form` under way has committed or failed,
+	 * fences it, so storage refuses every later one (`CredentialFormFenced`). Only after step 1, and
+	 * only while no claim of an earlier release's session is open: else nothing is fenced and those
+	 * claims are returned.
+	 */
+	fence(form: CredentialForm): Promise<{ fencedAt: Date } | { legacyClaims: LegacyClaim[] }>;
+	/** Step 3: what still keeps `form` from being retired, read in one snapshot. */
+	census(form: CredentialForm): Promise<CredentialCensus>;
+	/**
+	 * An operator's acknowledgement that `attempt`'s outcome is unknown and what it got, if anything,
+	 * is lost: its record goes. True where there was one.
+	 */
+	acknowledge(attempt: string): Promise<boolean>;
+	/**
+	 * An operator's acknowledgement that the earlier release's claims on login `sessionId` are
+	 * resolved, as its process is gone: they go. How many went.
+	 */
+	acknowledgeLegacy(sessionId: string): Promise<number>;
+	/**
+	 * Resolves every claim of earlier releases' sessions, where no such session is connected now: an
+	 * operator calls it once no earlier release runs or can start again. Where one is connected,
+	 * nothing is resolved and those connections are returned.
+	 */
+	quiesced(): Promise<{ resolved: number } | { untagged: UntaggedConnection[] }>;
+	/** Ends `form`'s retirement, and lifts its fence: as an operator gives it up. */
+	unretire(form: CredentialForm): Promise<void>;
+}
+
 /** The revocations owed for ended logins (`OwedRevocation`), worked through by the writer. */
 export interface RevocationOwedStore {
 	/** Up to `limit` owed revocations due by `now`, the oldest first. */
@@ -193,6 +348,8 @@ export interface RevocationOwedStore {
 	 * its refresh token to GitHub: only while storage owes the `revision` of its credentials the
 	 * attempt read, and records no claim. Under the writer lease; true where it recorded it. When it
 	 * was recorded is storage's clock: `now` for storage kept in one process, the database's own.
+	 * With `intent`, the attempt's custody record is written in the same write, and only with the
+	 * claim; where its form is fenced, nothing is and it throws `CredentialFormFenced`.
 	 */
 	present(
 		sessionId: string,
@@ -200,22 +357,33 @@ export interface RevocationOwedStore {
 		claim: Uint8Array,
 		lease: Lease,
 		now: Date,
+		intent?: CustodyIntent,
 	): Promise<boolean>;
-	/** Clears `claim` where it is still exactly what `sessionId` records. */
-	unpresent(sessionId: string, claim: Uint8Array): Promise<void>;
+	/**
+	 * Clears `claim` where it is still exactly what `sessionId` records, with the custody record of
+	 * `attempt`, its attempt, in the same write.
+	 */
+	unpresent(sessionId: string, claim: Uint8Array, attempt?: string): Promise<void>;
 	/**
 	 * Keeps `credentials`, the grant GitHub gave the attempt that recorded `claim`, sealed in place of
 	 * what was owed, with no claim, before that grant is revoked: a revocation that fails then is tried
 	 * again with it. Only while `claim` is still exactly what is recorded, which only its attempt
 	 * made: so with or without the writer lease, as an attempt keeps what it learned though its
-	 * process has let the lease go meanwhile.
+	 * process has let the lease go meanwhile. Where it keeps it, the custody record of `attempt`, the
+	 * attempt that got it, goes in the same write.
 	 */
-	restage(sessionId: string, claim: Uint8Array, credentials: SessionCredentials): Promise<boolean>;
+	restage(
+		sessionId: string,
+		claim: Uint8Array,
+		credentials: SessionCredentials,
+		attempt?: string,
+	): Promise<boolean>;
 	/**
 	 * Takes over `from`, a claim on `sessionId`'s refresh token at `revision` that an attempt made and
 	 * recorded no outcome of, for `to`, a new attempt's: only while `from` is still exactly what is
 	 * recorded, and was recorded at least `olderThanMs` before, both by storage's clock alone, so no
-	 * process's clock decides it. Under the writer lease; true where it took it over.
+	 * process's clock decides it. Under the writer lease; true where it took it over. With `intent`,
+	 * as `present`.
 	 */
 	reclaim(
 		sessionId: string,
@@ -225,6 +393,7 @@ export interface RevocationOwedStore {
 		olderThanMs: number,
 		lease: Lease,
 		now: Date,
+		intent?: CustodyIntent,
 	): Promise<boolean>;
 	/** Puts `sessionId` off until `nextAt`, counting the attempt that failed. Under the writer lease. */
 	failed(sessionId: string, nextAt: Date, lease: Lease): Promise<void>;
@@ -232,25 +401,33 @@ export interface RevocationOwedStore {
 	 * What was owed for `sessionId` as `covered` describes it, the `revision` of its credentials with
 	 * `claim` (none where undefined), is revoked, or nothing is left of it to revoke: removed only
 	 * while storage still owes exactly that, so a grant kept in its place since (`restage`), or a
-	 * claim made since, stays owed. Under the writer lease; true where it removed it.
+	 * claim made since, stays owed. Under the writer lease; true where it removed it. The custody
+	 * record of `attempt`, an attempt whose outcome this settles, goes in the same write.
 	 */
 	done(
 		sessionId: string,
 		covered: { revision: number; claim?: Uint8Array },
 		lease: Lease,
+		attempt?: string,
 	): Promise<boolean>;
 	/** How many are owed, and since when the oldest. */
 	count(): Promise<{ count: number; oldest?: Date }>;
 }
 
 export interface SessionStore {
-	create(session: CreateWebSession): Promise<void>;
+	/** Creates `session`; the custody record of `attempt`, the sign-in that got it, goes with it. */
+	create(session: CreateWebSession, attempt?: string): Promise<void>;
 	/**
 	 * Creates the login `session`, whose authorization GitHub gave by `authorizedAt`, unless GitHub
 	 * refused its person at or after then (`GitHubRefusalStore.lastRefusedAt`): checked and created in
-	 * one step ordered with a refusal of theirs, so neither misses the other. True where it created it.
+	 * one step ordered with a refusal of theirs, so neither misses the other. True where it created it,
+	 * and then the custody record of `attempt` goes in the same write.
 	 */
-	createAuthorized(session: CreateWebSession, authorizedAt: Date): Promise<boolean>;
+	createAuthorized(
+		session: CreateWebSession,
+		authorizedAt: Date,
+		attempt?: string,
+	): Promise<boolean>;
 	get(id: string, now: Date): Promise<StoredWebSession | undefined>;
 	/**
 	 * Every login unexpired at `now` whose credentials storage keeps sealed, newest first, but none
@@ -273,6 +450,8 @@ export interface SessionStore {
 	 * does so only while that lease is held, checked in the same transaction; once the lease has passed,
 	 * it rotates nothing and throws unavailable. With `createdAt`, the login is taken as made then too,
 	 * in the same write: an earlier time than it had, for one a process whose clock ran ahead made.
+	 * Where it replaces them, the custody record of `attempt`, the renewal that got them, goes in the
+	 * same write.
 	 */
 	rotate(
 		id: string,
@@ -280,6 +459,7 @@ export interface SessionStore {
 		credentials: SessionCredentials,
 		lease?: Lease,
 		createdAt?: Date,
+		attempt?: string,
 	): Promise<boolean>;
 	/**
 	 * Deletes a login as it ends. Unless it has expired by `now` (when given), which isn't its
@@ -296,7 +476,9 @@ export interface SessionStore {
 	 * asked, only while storage keeps that revision and records no claim for it, so a token GitHub may
 	 * have spent is never presented again. Cleared as the next revision is stored (`rotate`). True
 	 * where it recorded it. When it was recorded is storage's clock: `now` for storage kept in one
-	 * process, the database's own; a delete carries it into what is owed.
+	 * process, the database's own; a delete carries it into what is owed. With `intent`, the
+	 * renewal's custody record is written in the same write, and only with the claim; where its form
+	 * is fenced, nothing is and it throws `CredentialFormFenced`.
 	 */
 	present(
 		id: string,
@@ -304,12 +486,14 @@ export interface SessionStore {
 		claim: Uint8Array,
 		lease: Lease | undefined,
 		now: Date,
+		intent?: CustodyIntent,
 	): Promise<boolean>;
 	/**
 	 * Clears `claim` where it is still exactly what login `id` records, for an attempt that asked
-	 * GitHub nothing after all, or that GitHub refused outright.
+	 * GitHub nothing after all, or that GitHub refused outright; with the custody record of
+	 * `attempt`, that attempt, in the same write.
 	 */
-	unpresent(id: string, claim: Uint8Array): Promise<void>;
+	unpresent(id: string, claim: Uint8Array, attempt?: string): Promise<void>;
 	/**
 	 * Deletes every login of `userId`'s that GitHub's refusal of them covers, begun no later than it
 	 * was recorded, only while that refusal still stands, checked in the same transaction, so a
@@ -1320,7 +1504,12 @@ export interface AiCredentialStore {
 	 * a refresh that lost a race never replaces newer tokens. Returns whether it saved them. It is no
 	 * cutoff: the connection is the same.
 	 */
-	refreshed(lease: Lease, record: AiCredentialRecord, tokens: Uint8Array): Promise<boolean>;
+	refreshed(
+		lease: Lease,
+		record: AiCredentialRecord,
+		tokens: Uint8Array,
+		attempt?: string,
+	): Promise<boolean>;
 	/**
 	 * Connects a sign-in, `record`, in place of `replaced`, the connection stored for its person and
 	 * provider when the sign-in began exchanging its code (undefined when none was), only while that is
@@ -1332,6 +1521,7 @@ export interface AiCredentialStore {
 		lease: Lease,
 		record: AiCredentialRecord,
 		replaced: AiCredentialRecord | undefined,
+		attempt?: string,
 	): Promise<boolean>;
 	/**
 	 * How many times this process has connected, replaced or removed one of `userId`'s credentials,
@@ -1934,6 +2124,7 @@ export interface StorageAdapter {
 	readonly users: UserStore;
 	readonly sessions: SessionStore;
 	readonly revocationsOwed: RevocationOwedStore;
+	readonly credentialForms: CredentialFormStore;
 	readonly navigation: NavigationStore;
 	readonly channels: ChannelStore;
 	readonly collaboration: CollaborationStore;

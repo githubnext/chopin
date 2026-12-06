@@ -47,6 +47,18 @@ export class StorageUnreachable extends StorageError {
 	}
 }
 
+/**
+ * A sealed credential's form is fenced as an operator retires it (`CredentialFormStore.fence`):
+ * nothing was written. Its writer seals the value again under the form it seals new ones under,
+ * and writes again; an attempt refused before it asked a provider anything asks nothing.
+ */
+export class CredentialFormFenced extends StorageError {
+	constructor(message: string, options?: ErrorOptions) {
+		super("conflict", message, options);
+		this.name = "CredentialFormFenced";
+	}
+}
+
 export class PoolVmMappingMissing extends StorageError {
 	constructor() {
 		super("conflict", "The Azure VM is not registered for pairing");
