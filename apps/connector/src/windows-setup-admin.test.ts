@@ -48,6 +48,31 @@ function powershell(script: string) {
 	}).trim();
 }
 
+/**
+ * Whether this Windows has the Host Networking Service, as CI's runners do. Where it has none, setup
+ * turns its feature on and leaves the network check until Windows restarts, so the test of a failing
+ * network check can't run before then.
+ */
+const hns = run
+	&& powershell("[bool](Get-Service -Name hns -ErrorAction SilentlyContinue)") === "True";
+/**
+ * Whether the session helper was installed before these tests ran, as an earlier run of them leaves
+ * it. The first test sees setup install it, so it needs a Windows without one, as CI's runners are.
+ */
+const installed = run
+	&& powershell("[bool](Get-Service -Name ChopinSessionHelper -ErrorAction SilentlyContinue)")
+		=== "True";
+if (run && !hns) {
+	console.warn(
+		"Skipped: setup stopping where the network check fails. This Windows has no Host Networking Service yet: run these tests (or `chopin windows setup`) once, restart Windows, and run them again.",
+	);
+}
+if (run && installed) {
+	console.warn(
+		"Skipped: setup installing the session helper. It is installed here already, from an earlier run: run these tests on a Windows without it.",
+	);
+}
+
 const me = run ? powershell("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value") : "";
 
 function programs(from = PROGRAMS!) {
@@ -222,7 +247,7 @@ ConvertTo-Json -Compress -Depth 5 -InputObject @{ scripts = @($found); aliases =
 	120_000,
 );
 
-test.skipIf(!run)(
+test.skipIf(!run || installed)(
 	"setup installs the helper from bytes it checked in Program Files, and it serves its owner",
 	async () => {
 		let { code, result, said } = elevated({
@@ -232,11 +257,21 @@ test.skipIf(!run)(
 		});
 		expect(result.failed).toBeNull();
 		expect(code).toBe(0);
-		// Windows here has the Host Networking Service already: setup turns nothing on for it, and asks
-		// for no restart. It refuses NTLM sign-ins to file shares, where this Windows can.
-		expect(said.slice(0, 3)).toEqual(["helper-installed", "network", "projfs"]);
-		expect(["ntlm-blocked", "ntlm-unsupported"]).toContain(said[3]!);
-		expect(said).toHaveLength(4);
+		// Where Windows has the Host Networking Service already, setup turns nothing on for it and checks
+		// that a launch gets a network of its own. Where it has none, setup turns its feature on and
+		// leaves that check until Windows restarts. Either way it refuses NTLM sign-ins to file shares,
+		// where this Windows can.
+		let expected = [
+			"helper-installed",
+			...hns ? ["network"] : ["hns", "network-restart"],
+			"projfs",
+		];
+		expect(said.slice(0, expected.length)).toEqual(expected);
+		expect(["ntlm-blocked", "ntlm-unsupported"]).toContain(said[expected.length]!);
+		expect(said).toHaveLength(expected.length + 1);
+		if (!hns) {
+			expect(result.said.find(item => item.c === "hns")).toEqual({ c: "hns", restart: true });
+		}
 		expect(await sessionHelper().status()).toBeString();
 		let acl = access(DIR);
 		expect(acl).not.toMatch(/BUILTIN\\Users:\(OI\)\(CI\)\((F|M)\)/);
@@ -727,7 +762,7 @@ test.skipIf(!run)(
 	600_000,
 );
 
-test.skipIf(!run)(
+test.skipIf(!run || !hns)(
 	"a machine where Windows makes a launch no network of its own stops setup there, in Windows' words",
 	() => {
 		// A helper whose probe fails as one does where the Host Networking Service can't make a namespace.
@@ -765,6 +800,9 @@ test.skipIf(!run)(
 test.skipIf(!run)(
 	"a program that isn't the one chopin carries is installed by no one, and nothing changes",
 	async () => {
+		// The helper chopin carries in place first, whatever an earlier test left there.
+		expect(elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result.failed)
+			.toBeNull();
 		let from = join(work, "tampered");
 		mkdirSync(from);
 		for (let name of NAMES) copyFileSync(join(PROGRAMS!, name), join(from, name));
