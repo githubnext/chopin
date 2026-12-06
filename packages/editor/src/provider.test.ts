@@ -675,10 +675,80 @@ describe("delivering local edits", () => {
 		room.drop = () => false;
 		let before = room.received.length;
 		await provider.resume();
+		jest.advanceTimersByTime(1_000);
 		let replayed = room.received.slice(before);
 
 		expect(replayed.length).toBeGreaterThan(1);
 		for (let entry of replayed) expect(entry.bytes).toBeLessThanOrEqual(64 * 1024);
 		expect(room.doc.getText("typed").length).toBe(64 * 4_096);
+	});
+
+	/** Type `count` blocks of `size` characters while nothing is acknowledged, each sent on its own. */
+	function backlog(doc: Y.Doc, count: number, size: number) {
+		let text = doc.getText("typed");
+		for (let i = 0; i < count; i++) {
+			text.insert(text.length, "z".repeat(size));
+			jest.advanceTimersByTime(20);
+		}
+	}
+
+	it("sends a backlog no faster than the server takes updates, even when each is acknowledged at once", async () => {
+		jest.useFakeTimers();
+		let room = server(() => true);
+		let doc = new Y.Doc();
+		let provider = new PlanProvider({ wire: room.transport, doc });
+		await provider.connect();
+		backlog(doc, 300, 33 * 1024);
+
+		room.drop = () => false;
+		let before = room.received.length;
+		await provider.resume();
+		jest.advanceTimersByTime(1_000);
+		// The server takes at most 200 updates a second from one socket.
+		expect(room.received.length - before).toBeLessThan(200);
+
+		jest.advanceTimersByTime(10_000);
+		expect(room.doc.getText("typed").length).toBe(300 * 33 * 1024);
+		expect(provider.unsaved).toBe(false);
+	});
+
+	it("has at most 64 frames or 4 MiB of a backlog unacknowledged at a time", async () => {
+		for (let [count, size] of [[300, 33 * 1024], [40, 200 * 1024]] as const) {
+			jest.useFakeTimers();
+			let room = server(() => true);
+			let doc = new Y.Doc();
+			let provider = new PlanProvider({ wire: room.transport, doc });
+			await provider.connect();
+			backlog(doc, count, size);
+
+			let before = room.received.length;
+			await provider.resume();
+			// Nothing is acknowledged, and nothing is overdue yet.
+			jest.advanceTimersByTime(1_900);
+			let replayed = room.received.slice(before);
+			expect(replayed.length).toBeLessThanOrEqual(64);
+			expect(replayed.reduce((sum, entry) => sum + entry.bytes, 0)).toBeLessThanOrEqual(
+				4 * 1024 * 1024,
+			);
+			provider.disconnect();
+			jest.useRealTimers();
+		}
+	});
+
+	it("sends what is typed at once while a backlog is still going out", async () => {
+		jest.useFakeTimers();
+		let room = server(() => true);
+		let doc = new Y.Doc();
+		let provider = new PlanProvider({ wire: room.transport, doc });
+		await provider.connect();
+		backlog(doc, 300, 33 * 1024);
+		await provider.resume();
+		jest.advanceTimersByTime(1_900);
+
+		let before = room.received.length;
+		doc.getText("typed").insert(0, "!");
+		let typed = room.received.slice(before);
+		expect(typed).toHaveLength(1);
+		expect(typed[0]!.bytes).toBeLessThan(100);
 	});
 });
