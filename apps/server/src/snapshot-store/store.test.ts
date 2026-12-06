@@ -417,7 +417,7 @@ describe("a probe", () => {
 		await expect(
 			probe(refusing("chopin-check-", "AuthorizationPermissionMismatch"), "client-1"),
 		).rejects.toThrow(
-			"Azure refused a write with a credential Chopin signed on chopinsnap.blob.core.windows.net (403 AuthorizationPermissionMismatch). Give the managed identity client-1 the Storage Blob Data Contributor role on the container snapshots.",
+			"Azure refused a write with a credential Chopin signed on chopinsnap.blob.core.windows.net (403 AuthorizationPermissionMismatch). Give the managed identity client-1 the Storage Blob Data Contributor role on the container snapshots, and check that the container exists in the storage account chopinsnap.",
 		);
 		await expect(probe(refusing("userdelegationkey", "AuthorizationFailure"))).rejects.toThrow(
 			"Allow Chopin's subnet in the networking of the storage account chopinsnap: public network access enabled from selected virtual networks, not Disabled, and a virtual network rule for the subnet.",

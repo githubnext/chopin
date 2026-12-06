@@ -484,10 +484,12 @@ export class SnapshotStore {
 		let code = errorCode(answer.text);
 		let { account, container, clientId } = this.config;
 		let identity = clientId ? `the managed identity ${clientId}` : "this VM's managed identity";
+		// Azure checks a container-scoped role before the container itself, so a missing container
+		// reads as a missing role.
 		let fix = code === "AuthorizationPermissionMismatch"
-			? `Give ${identity} the ${role} role on ${
-				role === DELEGATOR ? `the storage account ${account}` : `the container ${container}`
-			}.`
+			? role === DELEGATOR
+				? `Give ${identity} the ${role} role on the storage account ${account}.`
+				: `Give ${identity} the ${role} role on the container ${container}, and check that the container exists in the storage account ${account}.`
 			: code === "AuthorizationFailure"
 			? `Allow Chopin's subnet in the networking of the storage account ${account}: public network access enabled from selected virtual networks, not Disabled, and a virtual network rule for the subnet.`
 			: code === "ContainerNotFound"
