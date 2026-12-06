@@ -692,6 +692,7 @@ export class PostgresMachineStore implements MachineStore {
 			try {
 				return await this.sql.begin(async transaction => {
 					await this.fence(transaction, lease);
+					if (builder.expiresAt <= builder.leasedAt) return false;
 					// The lease runs from the database's clock, which alone judges it, for its length.
 					let [clock] = await transaction<{ at: Date }[]>`SELECT clock_timestamp() AS at`;
 					let leasedAt = new Date(clock!.at);

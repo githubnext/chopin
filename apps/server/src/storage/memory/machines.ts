@@ -370,9 +370,16 @@ export class MemoryMachineStore implements MachineStore {
 			|| hex(found.tokenHash) !== hex(tokenHash)
 			|| this.#builderLeases.has(builder.id)
 			|| [...this.#builderLeases.values()].some(value => value.baseId === builder.baseId)
+			|| builder.expiresAt <= builder.leasedAt
 		) return false;
+		// Its lease runs from this storage's clock, the caller's, for as long as it was asked for.
+		let length = builder.expiresAt.getTime() - builder.leasedAt.getTime();
 		found.builder = { id: builder.id, at: new Date(now) };
-		this.#builderLeases.set(builder.id, { ...structuredClone(builder), leasedAt: new Date(now) });
+		this.#builderLeases.set(builder.id, {
+			...structuredClone(builder),
+			leasedAt: new Date(now),
+			expiresAt: new Date(now.getTime() + length),
+		});
 		return true;
 	}
 	async builderLease(id: string) {
