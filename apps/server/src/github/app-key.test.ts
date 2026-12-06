@@ -131,8 +131,11 @@ describe("the GitHub App's key in Azure Key Vault", () => {
 		await first.catch(() => {});
 		signs[1]!.resolve(new Uint8Array(256));
 		let jwt = await second;
-		expect(await client.jwt()).toBe(jwt);
+		// Asked again, it takes the newer JWT, and starts no signature of its own.
+		let third = client.jwt();
 		expect(signs).toHaveLength(2);
+		signs[2]?.resolve(new Uint8Array(256));
+		expect(await third).toBe(jwt);
 	});
 
 	it("signs one JWT however many ask at once, and reuses it for minutes", async () => {
@@ -222,12 +225,30 @@ describe("the key check as the server starts", () => {
 				: new Response(null, { status, headers });
 		};
 
-	it("checks nothing when there is no App, or its key is a file", async () => {
-		await checkAppKey(undefined);
+	it("checks nothing when there is no App, or its key is a file: no signature, no request, no log", async () => {
+		let requests = 0;
+		let signed = 0;
+		let lines: string[] = [];
+		let watched = {
+			fetch: async () => {
+				requests++;
+				return Response.json({ id: 4242 });
+			},
+			api: "https://api.github.test",
+			log: (line: string) => lines.push(line),
+		};
+		await checkAppKey(undefined, watched);
 		await checkAppKey({
 			id: "4242",
-			key: { where: "file", signRs256: async () => new Uint8Array() },
-		});
+			key: {
+				where: "file",
+				signRs256: async () => {
+					signed++;
+					return new Uint8Array(256);
+				},
+			},
+		}, watched);
+		expect([requests, signed, lines]).toEqual([0, 0, []]);
 	});
 
 	it("says in the server's log, where it is given none of its own, why the key can't be checked now", async () => {
