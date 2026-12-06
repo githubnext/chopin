@@ -6,6 +6,7 @@ import {
 	type BaseSetup,
 	runBaseBuild,
 } from "./base-build";
+import { atMost } from "./background";
 import type { BuilderJob, PoolBuilderOptions } from "./base-builder";
 import {
 	baseEngine,
@@ -100,12 +101,7 @@ export async function runInGuest(
 	} catch (error) {
 		if (signal.aborted) {
 			await launcher.signal(launch, "SIGKILL").catch(() => {});
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			await Promise.race([
-				exited.promise,
-				new Promise<void>(resolve => timer = setTimeout(resolve, STOP_MS)),
-			]);
-			clearTimeout(timer);
+			await atMost(exited.promise, STOP_MS);
 		}
 		throw error;
 	} finally {
