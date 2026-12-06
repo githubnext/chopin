@@ -274,7 +274,15 @@ export function serveLauncher(
 		throw new Refused("unknown-launch", `No launch ${id} runs in this guest.`);
 	};
 
-	let handle = async (connection: Connection, request: Request): Promise<Reply> => {
+	/**
+	 * Answers `request`; `after` runs once the reply is written, so an attach's reply comes before the
+	 * output it starts.
+	 */
+	let handle = async (
+		connection: Connection,
+		request: Request,
+		after: (then: () => void) => void,
+	): Promise<Reply> => {
 		switch (request.op) {
 			case "hello":
 				if (request.version !== GUEST_PROTOCOL_VERSION) {
@@ -299,7 +307,7 @@ export function serveLauncher(
 					throw new BadRequest(request.id, "It asks for output past what the launch wrote.");
 				}
 				launch.readers.set(connection, { ...request.from, exitSent: false });
-				queueMicrotask(() => pump(launch));
+				after(() => pump(launch));
 				return { id: request.id, ok: true, launch: state(launch) };
 			}
 			case "signal": {
@@ -376,8 +384,13 @@ export function serveLauncher(
 					socket.destroy();
 					return;
 				}
-				handle(connection, request).then(
-					reply => socket.destroyed || socket.write(encode(reply)),
+				let then: (() => void) | undefined;
+				handle(connection, request, next => then = next).then(
+					reply => {
+						if (socket.destroyed) return;
+						socket.write(encode(reply));
+						then?.();
+					},
 					error => {
 						let refused = error instanceof Refused
 							? error

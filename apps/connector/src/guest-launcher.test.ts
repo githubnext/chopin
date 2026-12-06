@@ -236,6 +236,32 @@ function fakeGuest(serve: (socket: Socket) => void) {
 	return path;
 }
 
+describe.skipIf(!linux)("the guest launcher's attach", () => {
+	test("answers the attach before the output it starts", async () => {
+		let { socket } = launcher();
+		let client = await channel(socket);
+		await client.start("said", sh("echo hello"));
+		await hear(client, "said").ended;
+		let raw = connect(socket);
+		cleanups.push(() => raw.destroy());
+		let lines: string[] = [];
+		raw.on("data", chunk => lines.push(...chunk.toString().split("\n").filter(Boolean)));
+		raw.write(
+			`${
+				JSON.stringify({ id: 1, op: "attach", launch: "said", from: { stdout: 0, stderr: 0 } })
+			}\n`,
+		);
+		await Bun.sleep(100);
+		expect(
+			lines.map(line => JSON.parse(line)).map(message => message.event ?? `reply ${message.id}`),
+		).toEqual([
+			"reply 1",
+			"output",
+			"exit",
+		]);
+	});
+});
+
 describe.skipIf(process.platform === "win32")("the host's channel to a guest", () => {
 	test("a vsock CONNECT answered OK gives a stream that starts with the guest's first byte", async () => {
 		let path = fakeGuest(socket => {
@@ -311,6 +337,80 @@ describe.skipIf(process.platform === "win32")("the host's channel to a guest", (
 		});
 		expect((await client.closed).code).toBe("protocol");
 		expect(heard).toEqual(["abc", "d"]);
+	});
+
+	test("a reply that doesn't answer the request it carries the id of ends the channel", async () => {
+		let path = fakeGuest(socket => {
+			socket.once("data", chunk => {
+				let { id } = JSON.parse(chunk.toString());
+				socket.write(`${JSON.stringify({ id, ok: true })}\n`);
+			});
+		});
+		let socket = connect(path);
+		await new Promise(resolve => socket.once("connect", resolve));
+		let client = new GuestLauncher(socket);
+		cleanups.push(() => client.close());
+		let error = await client.start("x", sh("true")).catch(error => error);
+		expect([error.code, (await client.closed).code]).toEqual(["protocol", "protocol"]);
+	});
+
+	test("a refused attach leaves a later attach to the same launch hearing its output", async () => {
+		let path = fakeGuest(socket => {
+			let held = "";
+			let ids: number[] = [];
+			socket.on("data", chunk => {
+				held += chunk.toString();
+				let lines = held.split("\n");
+				held = lines.pop()!;
+				for (let line of lines) ids.push(JSON.parse(line).id);
+				if (ids.length < 2) return;
+				let send = (message: object) => socket.write(`${JSON.stringify(message)}\n`);
+				let [first, second] = ids;
+				send({
+					id: second,
+					ok: true,
+					launch: { launch: "x", pid: 7, ended: null, written: { stdout: 2, stderr: 0 } },
+				});
+				send({ event: "output", launch: "x", stream: "stdout", offset: 0, data: base64("ab") });
+				send({ id: first, ok: false, code: "unknown-launch", message: "gone" });
+				setTimeout(
+					() =>
+						send({ event: "output", launch: "x", stream: "stdout", offset: 2, data: base64("cd") }),
+					20,
+				);
+			});
+		});
+		let socket = connect(path);
+		await new Promise(resolve => socket.once("connect", resolve));
+		let client = new GuestLauncher(socket);
+		cleanups.push(() => client.close());
+		let first: string[] = [];
+		let second: string[] = [];
+		let older = client.attach("x", { stdout: 0, stderr: 0 }, {
+			output: (_s, data) => first.push(data.toString()),
+			exit() {},
+		});
+		await client.attach("x", { stdout: 0, stderr: 0 }, {
+			output: (_s, data) => second.push(data.toString()),
+			exit() {},
+		});
+		expect((await older.catch(error => error)).refusal).toBe("unknown-launch");
+		await Bun.sleep(50);
+		expect([first, second]).toEqual([[], ["ab", "cd"]]);
+	});
+
+	test("an answer to the resync longer than any agent line is not taken", async () => {
+		let path = fakeGuest(socket => {
+			socket.once("data", chunk => {
+				let { arguments: { id } } = JSON.parse(chunk.toString("latin1").replace(/^\xff/, ""));
+				let padded = JSON.stringify({ return: id, pad: "x".repeat(70 * 1024) });
+				socket.write(Buffer.concat([Buffer.from([0xff]), Buffer.from(`${padded}\n`)]));
+			});
+		});
+		let error = await GuestAgent.open(await openRaw(path), { timeoutMs: 200 }).catch(error =>
+			error
+		);
+		expect(error.code).toBe("timeout");
 	});
 
 	test("the guest agent is resynchronised past what an earlier client left, then runs commands in order", async () => {
