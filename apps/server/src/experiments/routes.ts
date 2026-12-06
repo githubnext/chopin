@@ -7117,10 +7117,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 
 	/**
-	 * A waking machine says it restored the saved point a person asked for and published it as
-	 * `generation`, the next generation of the Planner's chain. Chopin reads the store's head and
-	 * records it only where it holds exactly that saved point's content and signed record, and answers
-	 * `{ generation }`; the same report again, once recorded, gets the same answer.
+	 * A waking machine says it restored saved point `from`, the one its wake named, and published it
+	 * as `generation`, the next generation of the Planner's chain. Chopin reads the store's head and
+	 * records it only while `from` is still the saved point asked for, and only where the head holds
+	 * exactly its content and signed record, and answers `{ generation }`; the same report again, once
+	 * recorded, gets the same answer. A report of a restore a person has since replaced changes
+	 * nothing (`snapshot-rollback-changed`).
 	 */
 	route("POST", "/api/connector/snapshot-store/rollback", async request => {
 		let store = options.snapshotStore;
@@ -7134,6 +7136,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!auth.config.snapshotImages) fail("not-found", SNAPSHOT_IMAGES_OFF);
 		let input = z.strictObject({
 			planner: z.string().min(1).max(1024),
+			from: z.number().int().positive(),
 			generation: z.number().int().positive(),
 		}).parse(await body(request));
 		let { channel } = await snapshotPlanner(machine, input.planner);
@@ -7143,10 +7146,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return snapshotRollbackChanged();
 		}
 		if (!state.rollback) {
-			return state.head.generation === input.generation && state.head.aliasedFrom !== undefined
+			return state.head.generation === input.generation && state.head.aliasedFrom === input.from
 				? json({ generation: input.generation })
 				: snapshotRollbackChanged();
 		}
+		// The restore this machine was given, not one a person asked for since.
+		if (state.rollback.record.generation !== input.from) return snapshotRollbackChanged();
 		let read = await store.documentReader(channel.repositoryId, channel.id);
 		if (!read) return snapshotPending();
 		let candidate = await readRollbackCandidate(state.chain, {
