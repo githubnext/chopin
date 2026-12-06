@@ -4593,10 +4593,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						endedSince: (userId, mark) => (endings.get(userId) ?? 0) !== mark,
 					},
 					now: () => auth.clock().getTime(),
-					refusedSince: async (userId, since) => {
-						// Both read in one step: a refusal and the sign-in that lifts it can't fall between.
-						let { refusedAt, lastRefusedAt } = await auth.storage.githubRefusals.refusal(userId);
-						return !!refusedAt || (!!lastRefusedAt && lastRefusedAt.getTime() >= since);
+					lastRead: async (machineId, userId, since) => {
+						// One read: the machine's token, and a refusal with the sign-in that lifts it, can't
+						// change between two.
+						let { machine, refusedAt, lastRefusedAt } = await auth.storage.machines
+							.getWithRefusal(machineId, userId);
+						if (!machine || machine.revokedAt) throw new MachineError("machine-revoked");
+						return {
+							machine,
+							refused: !!refusedAt || (!!lastRefusedAt && lastRefusedAt.getTime() >= since),
+						};
 					},
 					machineMay,
 					workflowEdits: repository =>

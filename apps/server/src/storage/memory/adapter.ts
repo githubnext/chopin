@@ -287,6 +287,7 @@ export class MemoryStorage implements StorageAdapter {
 		held => this.#assertLease(held),
 		() => this.#aiCutoffs.cut(),
 		digest => this.#pool.scalerLive(digest),
+		userId => this.#githubRefusals.refusalNow(userId),
 	);
 	readonly machines: MachineStore = this.#machines;
 	readonly #pool = new MemoryPoolStore(

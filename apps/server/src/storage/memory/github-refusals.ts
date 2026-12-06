@@ -73,13 +73,17 @@ export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 		let at = this.#lastRefused.get(userId);
 		return at && new Date(at);
 	}
-	async refusal(userId: string) {
+	/** `refusal`, read at once, for a read made in one step with another store's. */
+	refusalNow(userId: string): { refusedAt?: Date; lastRefusedAt?: Date } {
 		let refusedAt = this.#people.get(userId)?.refusedAt;
 		let lastRefusedAt = this.#lastRefused.get(userId);
 		return {
 			...(refusedAt ? { refusedAt: new Date(refusedAt) } : {}),
 			...(lastRefusedAt ? { lastRefusedAt: new Date(lastRefusedAt) } : {}),
 		};
+	}
+	async refusal(userId: string) {
+		return this.refusalNow(userId);
 	}
 	async refusedAmong(userIds: readonly string[]) {
 		let refused = new Map<string, Date>();

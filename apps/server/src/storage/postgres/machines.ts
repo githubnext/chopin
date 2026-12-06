@@ -488,6 +488,28 @@ export class PostgresMachineStore implements MachineStore {
 			return row && machine(row);
 		});
 	}
+	getWithRefusal(id: string, userId: string) {
+		return this.run("read a machine and GitHub's refusal of a person", async () => {
+			// One statement, one snapshot: the refusal as of the same moment as the machine. A row
+			// refused before last_refused_at existed keeps that time in refused_at alone.
+			let [row] = await this.sql<
+				(MachineRow & { refusedAt: Date | string | null; lastRefusedAt: Date | string | null })[]
+			>`
+				SELECT ${this.sql.unsafe(COLUMNS)},
+					(SELECT refused_at FROM github_refusals WHERE user_id = ${userId}) AS "refusedAt",
+					(SELECT COALESCE(last_refused_at, refused_at) FROM github_refusals
+						WHERE user_id = ${userId}) AS "lastRefusedAt"
+				FROM machines WHERE id = ${id}
+			`;
+			if (!row) return {};
+			let { refusedAt, lastRefusedAt, ...stored } = row;
+			return {
+				machine: machine(stored),
+				...(refusedAt ? { refusedAt: new Date(refusedAt) } : {}),
+				...(lastRefusedAt ? { lastRefusedAt: new Date(lastRefusedAt) } : {}),
+			};
+		});
+	}
 	byToken(tokenHash: Uint8Array) {
 		return this.run("read machine", async () => {
 			let [row] = await this.sql<MachineRow[]>`

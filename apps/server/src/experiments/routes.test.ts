@@ -5121,12 +5121,15 @@ test("a machine whose token is replaced while its build's placement is read gets
 	});
 	let connection = await pairRunner("D", "bob");
 	builds.set("D build", { repository: "org/repo", starter: "bob", machineId: connection.machine });
-	let read = storage.machines.get.bind(storage.machines);
-	storage.machines.get = async id => {
-		let machine = await read(id);
-		return machine && replaced
-			? { ...machine, tokenIssuedAt: new Date(), tokenHash: new Uint8Array(32) }
-			: machine;
+	let readWithRefusal = storage.machines.getWithRefusal.bind(storage.machines);
+	storage.machines.getWithRefusal = async (id, userId) => {
+		let found = await readWithRefusal(id, userId);
+		return found.machine && replaced
+			? {
+				...found,
+				machine: { ...found.machine, tokenIssuedAt: new Date(), tokenHash: new Uint8Array(32) },
+			}
+			: found;
 	};
 	let issued = await request(
 		"/api/connector/github-token",
@@ -5167,14 +5170,13 @@ test("a build that stops as usual during the last read of its machine's token ge
 	builds.set("D build", { repository: "org/repo", starter: "bob", machineId: connection.machine });
 	// The machine's token is read twice once the token is minted, around the build's record; the
 	// build stops as usual during the second read, after its record was found on the machine.
-	let read = storage.machines.get.bind(storage.machines);
+	let read = storage.machines.getWithRefusal.bind(storage.machines);
 	let reads = 0;
-	storage.machines.get = async id => {
-		if (minted.length && ++reads === 2) {
-			builds.delete("D build");
-			runtime.buildEnded("D", "build");
-		}
-		return await read(id);
+	storage.machines.getWithRefusal = async (id, userId) => {
+		reads++;
+		builds.delete("D build");
+		runtime.buildEnded("D", "build");
+		return await read(id, userId);
 	};
 	let issued = await request(
 		"/api/connector/github-token",
@@ -5182,7 +5184,7 @@ test("a build that stops as usual during the last read of its machine's token ge
 		undefined,
 		connection.machineToken,
 	);
-	expect(reads).toBe(2);
+	expect(reads).toBe(1);
 	expect(await issued.json()).toMatchObject({ error: "run-unknown" });
 	for (let tries = 0; !revoked.length && tries < 100; tries++) await Bun.sleep(5);
 	expect(revoked).toEqual([`ghs_${minted.length}`]);

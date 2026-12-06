@@ -86,6 +86,37 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		it("reads a machine with GitHub's refusal of a person in one step", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await owner(storage);
+				let input = machine(userId);
+				await storage.machines.create(input);
+				expect(await storage.machines.getWithRefusal(input.id, userId)).toEqual({
+					machine: structuredClone(input),
+				});
+				let refused = new Date("2026-01-03T03:04:05.000Z");
+				expect(await storage.githubRefusals.refuse(userId, refused, refused)).toBe(true);
+				expect(await storage.machines.getWithRefusal(input.id, userId)).toEqual({
+					machine: structuredClone(input),
+					refusedAt: refused,
+					lastRefusedAt: refused,
+				});
+				// A sign-in lifts the refusal; when GitHub last refused them stays.
+				await storage.githubRefusals.signedIn(userId, new Date(refused.getTime() + 60_000));
+				expect(await storage.machines.getWithRefusal(input.id, userId)).toEqual({
+					machine: structuredClone(input),
+					lastRefusedAt: refused,
+				});
+				let replaced = await replacedToken(storage, input.id);
+				expect((await storage.machines.getWithRefusal(input.id, userId)).machine?.tokenHash)
+					.toEqual(replaced);
+				expect(await storage.machines.getWithRefusal(id("gone"), userId)).toEqual({});
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("refuses a duplicate token or a missing owner", async () => {
 			let storage = await openedStorage(factory);
 			try {
