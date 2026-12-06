@@ -590,9 +590,11 @@ export function startLxcExec(
  * out-of-memory score (`LaunchShare.pin`). Its shell runs with no_new_privs and no capabilities, as
  * the helper requires, joins its share, says so on its fourth file descriptor, and waits there. The
  * shell's start time is read while the shell waits, so its pid can't have been reused, and the
- * helper pins it: then the shell goes on, its score 1000 for good, and the child emits `pinned`. A
- * pin refused, or a shell that ended meanwhile, closes that descriptor, so the shell starts nothing
- * (exit 125), and the launch hears why as an `error`.
+ * helper pins it: then the shell is told to go on, its score 1000 for good, says on that descriptor
+ * that it goes, and only then does the child emit `pinned`. A shell stopped meanwhile, however it
+ * was signalled, says nothing, so a launch stopped while its helper answered never counts as
+ * started. A pin refused, or a shell that ended meanwhile, closes that descriptor, so the shell
+ * starts nothing (exit 125), and the launch hears why as an `error`.
  */
 function startPinned(
 	program: string,
@@ -602,7 +604,7 @@ function startPinned(
 	pin: (pid: number, startTime: number) => Promise<void>,
 ) {
 	let launcher = `${JOIN_POOL}printf r >&3 || exit 125; read -r _ <&3 || exit 125; `
-		+ 'exec 3<&- setpriv --pdeathsig KILL -- "$0" "$@"';
+		+ 'printf g >&3 || exit 125; exec 3<&- setpriv --pdeathsig KILL -- "$0" "$@"';
 	let child = spawn(
 		"setpriv",
 		["--no-new-privs", "--", "/bin/sh", "-c", launcher, program, procs, ...args],
@@ -610,9 +612,17 @@ function startPinned(
 	);
 	let gate = child.stdio[3] as Duplex;
 	let asked = false;
+	let going = false;
 	gate.on("error", () => {});
-	gate.on("data", () => {
-		if (asked) return;
+	gate.on("data", (chunk: Buffer) => {
+		// The shell, told to go on, says it goes: its workload starts now.
+		if (asked) {
+			if (!going && chunk.includes("g")) {
+				going = true;
+				child.emit("pinned");
+			}
+			return;
+		}
 		asked = true;
 		let pid = child.pid;
 		let startTime: number | undefined;
@@ -632,10 +642,7 @@ function startPinned(
 			"pin a build's out-of-memory score",
 			pin(pid, startTime).then(
 				() => {
-					// A launch stopped while its helper answered starts nothing.
-					if (child.killed || child.exitCode !== null || child.signalCode !== null) return;
 					gate.end("go\n");
-					child.emit("pinned");
 				},
 				error => {
 					gate.destroy();

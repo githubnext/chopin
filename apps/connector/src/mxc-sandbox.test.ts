@@ -272,9 +272,11 @@ test.skipIf(process.platform === "win32" || !existsSync("/usr/bin/setpriv"))(
 			let closed = new Promise(resolve => child.once("close", resolve));
 			if (stopped) {
 				while (!asked.length) await Bun.sleep(5);
-				child.kill("SIGKILL");
-				await closed;
+				// Stopped as a run's agent is, by signalling its process group, and the helper's answer
+				// comes before its exit is heard.
+				process.kill(-child.pid!, "SIGTERM");
 				stopped();
+				await closed;
 				await Bun.sleep(20);
 			}
 			let code = await closed;
