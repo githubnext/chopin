@@ -50,7 +50,7 @@ import {
 import { atMost, background, later } from "./background";
 import { errorLine, redacted, shownText } from "./terminal-text";
 import { type LaunchLines, launchLines } from "./launch-lines";
-import { PlannerImage, PlannerSnapshotBlocked, scannedSecrets } from "./planner-image";
+import { PlannerImage, PlannerSnapshotBlocked } from "./planner-image";
 import type { HostSnapshotPaths } from "./snapshot-engine";
 import { startSnapshotService } from "./snapshot-service";
 
@@ -771,7 +771,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				let store = await sessions;
 				let snapshotService = snapshot && startSnapshotService({
 					wake: snapshot.wake,
-					async save(input, captured, saveSignal) {
+					async save(input, captured, saveSignal, serviceSecrets) {
 						let planner = tokens ? (await readFile(tokens.file, "utf8")).trim() : credential.token;
 						let answer = await requestSnapshotGrant(
 							options.url,
@@ -785,14 +785,15 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 							answer.grant,
 							input,
 							captured,
-							scannedSecrets([
+							[
 								credential.token,
 								planner,
 								...tokens?.secrets() ?? [],
 								...mcp?.secrets() ?? [],
 								...github?.secrets() ?? [],
 								...store?.secrets() ?? [],
-							], options.env ?? {}),
+								...serviceSecrets,
+							],
 							saveSignal,
 						);
 					},
