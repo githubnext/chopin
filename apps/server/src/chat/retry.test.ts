@@ -211,6 +211,18 @@ for (
 	});
 }
 
+test("a reply nobody's message asked for, cut off as its machine disconnected, says so without offering anyone a Retry", async () => {
+	let h = recording();
+	void Chat.instruct(h.context, "ana", "Apply the comment.", "Comment accepted.");
+	await until(() => h.prompts.length > 0);
+	h.emitPart({ type: "error", error: new PlannerLinkClosedError() });
+	h.emit("session.idle");
+	await until(() => !h.chat.busy);
+	let notice = h.chat.entries.at(-1)!;
+	expect(notice.turnFailure).toEqual({ kind: "dropped" });
+	expect(notice.text).toBe("This session's machine disconnected during this reply.");
+});
+
 test("a Retry whose machine goes again while its account is checked starts nothing, and the cut-off reply stays", async () => {
 	let h = recording();
 	let ask = member("@chopin draft it");
