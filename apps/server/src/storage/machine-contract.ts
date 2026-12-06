@@ -907,6 +907,58 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		it("reads a runner key's earlier runners for a waking runner, and records a spent one's tokens ended only under the writer lease that leased it", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await owner(storage);
+				let poolMachine = () => {
+					let input = machine(userId, {
+						owner: { kind: "pool" },
+						repositories: [],
+						autoRun: false,
+					});
+					delete input.credentials;
+					return input;
+				};
+				let first = poolMachine();
+				let second = poolMachine();
+				let elsewhere = poolMachine();
+				for (let input of [first, second, elsewhere]) await storage.machines.create(input);
+				let key = `document:${id("fence")}`;
+				let runner = { key, document: id("fence-document"), userId };
+				let lease = await testLease(storage);
+				expect(await storage.machines.lease(lease, first.id, runner, new Date())).toBe(true);
+				expect(
+					await storage.machines.lease(
+						lease,
+						elsewhere.id,
+						{ ...runner, key: `${key}:other` },
+						new Date(),
+					),
+				).toBe(true);
+				expect(await storage.machines.earlierRunners(key, second.id)).toEqual([
+					{ id: first.id, spent: false, leaseFencing: lease.fencing, tokensEnded: false },
+				]);
+				// Not before it is spent.
+				expect(await storage.machines.markTokensEnded(lease, first.id)).toBe(false);
+				expect(await storage.machines.spend(lease, first.id, new Date())).toBe(true);
+				expect(await storage.machines.lease(lease, second.id, runner, new Date())).toBe(true);
+				expect(await storage.machines.earlierRunners(key, second.id)).toEqual([
+					{ id: first.id, spent: true, leaseFencing: lease.fencing, tokensEnded: false },
+				]);
+				expect(await storage.machines.markTokensEnded(lease, first.id)).toBe(true);
+				expect(await storage.machines.markTokensEnded(lease, first.id)).toBe(false);
+				expect(await storage.machines.earlierRunners(key, second.id)).toEqual([
+					{ id: first.id, spent: true, leaseFencing: lease.fencing, tokensEnded: true },
+				]);
+				// The runner itself is never its own earlier runner.
+				expect((await storage.machines.earlierRunners(key, first.id)).map(found => found.id))
+					.toEqual([second.id]);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("leases a pool machine with a helper key as a builder once, and records one base per builder lease while it holds", async () => {
 			let storage = await openedStorage(factory);
 			try {

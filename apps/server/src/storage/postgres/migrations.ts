@@ -319,6 +319,9 @@ const MIGRATIONS = [{
 	id: "097_revocations_owed",
 	path: join(import.meta.dir, "migrations/097_revocations_owed.sql"),
 }, {
+	id: "100_runner_lease_fencing",
+	path: join(import.meta.dir, "migrations/100_runner_lease_fencing.sql"),
+}, {
 	id: "103_document_version_authors",
 	path: join(import.meta.dir, "migrations/103_document_version_authors.sql"),
 }] satisfies Migration[];

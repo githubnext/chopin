@@ -1641,6 +1641,54 @@ if (url) {
 		}
 	});
 
+	it("records a runner's App tokens ended only under the writer lease that leased it, never for one a release that doesn't record its writer leased", async () => {
+		let storage = new PostgresStorage(url);
+		let sql = new SQL(url);
+		try {
+			await storage.migrate();
+			let suffix = crypto.randomUUID();
+			let userId = `fence-user-${suffix}`;
+			await storage.users.put({ id: userId, login: "fence", avatarUrl: "", now: new Date() });
+			let lease = await testLease(storage);
+			let pool = () => {
+				let input = machine(userId, { owner: { kind: "pool" }, repositories: [], autoRun: false });
+				delete input.credentials;
+				return input;
+			};
+			let ours = pool();
+			let unrecorded = pool();
+			let waking = pool();
+			for (let input of [ours, unrecorded, waking]) await storage.machines.create(input);
+			let key = `document:fence-${suffix}`;
+			let runner = { key, document: `fence-document-${suffix}`, userId };
+			expect(await storage.machines.lease(lease, ours.id, runner, new Date())).toBe(true);
+			expect(await storage.machines.spend(lease, ours.id, new Date())).toBe(true);
+			// One a release that doesn't record which writer leased it leased and spent.
+			expect(await storage.machines.lease(lease, unrecorded.id, runner, new Date())).toBe(true);
+			expect(await storage.machines.spend(lease, unrecorded.id, new Date())).toBe(true);
+			await sql`UPDATE machines SET lease_fencing = NULL WHERE id = ${unrecorded.id}`;
+			expect(await storage.machines.markTokensEnded(lease, ours.id)).toBe(true);
+			expect(await storage.machines.markTokensEnded(lease, unrecorded.id)).toBe(false);
+			let found = new Map(
+				(await storage.machines.earlierRunners(key, waking.id)).map(item => [item.id, item]),
+			);
+			expect(found.get(ours.id)).toEqual({
+				id: ours.id,
+				spent: true,
+				leaseFencing: lease.fencing,
+				tokensEnded: true,
+			});
+			expect(found.get(unrecorded.id)).toEqual({
+				id: unrecorded.id,
+				spent: true,
+				tokensEnded: false,
+			});
+		} finally {
+			await storage.close();
+			await sql.close();
+		}
+	});
+
 	it("stamps a base and a builder's lease, and judges their age and the lease's time left, on the database's clock, whatever a server's clock says", async () => {
 		let storage = new PostgresStorage(url);
 		let sql = new SQL(url);
@@ -2631,6 +2679,7 @@ if (url) {
 				"095_build_holds",
 				"096_build_hold_options",
 				"097_revocations_owed",
+				"100_runner_lease_fencing",
 				"103_document_version_authors",
 			]);
 			expect([

@@ -13,6 +13,13 @@ const WALL_STEP_MS = 1_000;
 export function wallOffset(): number {
 	return Date.now() - performance.now();
 }
+/** How long GitHub honours an installation token from its mint: an hour. */
+const TOKEN_LIFE_MS = 60 * 60_000;
+/**
+ * How long past an hour from its receipt here a token that was never confirmed revoked still counts as
+ * possibly live (`settled`). Counted on this process's monotonic clock, which no clock step moves.
+ */
+export const TOKEN_ELAPSED_MARGIN_MS = 5 * 60_000;
 
 /** A GitHub App installation token handed to a paired machine, and what it was for. */
 export type IssuedToken = {
@@ -82,17 +89,33 @@ export function issuedTokens(options: {
 	retryMs?: number;
 }) {
 	let held = new Map<string, IssuedToken>();
+	/**
+	 * Every token handed out and not confirmed revoked, and every mint whose outcome is unknown, with
+	 * when it surely ended on the monotonic clock (`performance.now`): what `settled` counts, whatever
+	 * the wall clock says.
+	 */
+	let unconfirmed = new Map<{ machineId: string }, number>();
+	/** How many mints for each machine are in flight: dispatched, or about to be, with no token kept yet. */
+	let minting = new Map<string, number>();
 	/** What tokens about to be handed out are for, each noting whether it ended meanwhile (`watch`). */
 	let watched = new Set<{ item: TokenFor; ended: boolean }>();
 	let retryMs = options.retryMs ?? RETRY_MS;
+	/** Forgets the unconfirmed tokens whose lifetime and the margin have elapsed, by the monotonic clock. */
+	let reap = () => {
+		let now = performance.now();
+		for (let [item, ended] of unconfirmed) if (now >= ended) unconfirmed.delete(item);
+	};
 	let prune = () => {
 		for (let [token, item] of held) if (item.expiresAt <= Date.now()) held.delete(token);
+		reap();
 	};
 	let revoking = async (item: IssuedToken) => {
 		held.delete(item.token);
 		for (let attempt = 0; Date.now() < item.expiresAt; attempt++) {
 			try {
-				return await options.revoke(item.token);
+				await options.revoke(item.token);
+				unconfirmed.delete(item);
+				return;
 			} catch {
 				let wait = Math.min(retryMs * 2 ** attempt, RETRY_MAX_MS, item.expiresAt - Date.now());
 				await new Promise(resolve => setTimeout(resolve, Math.max(wait, 0)).unref?.());
@@ -137,11 +160,59 @@ export function issuedTokens(options: {
 					&& other.requester !== item.requester
 				);
 			}
-			held.set(item.token, {
+			let kept = {
 				...item,
 				issuedAt: item.issuedAt ?? Date.now(),
 				wallOffset: item.wallOffset ?? wallOffset(),
-			});
+			};
+			held.set(item.token, kept);
+			// An hour from its receipt here, or longer where GitHub says it lives longer: never shorter.
+			let life = Math.max(TOKEN_LIFE_MS, item.expiresAt - Date.now());
+			unconfirmed.set(kept, performance.now() + life + TOKEN_ELAPSED_MARGIN_MS);
+		},
+		/**
+		 * Counts a mint for `machineId` as in flight, from before the gate a spent machine fails until
+		 * `done`: its token was kept (`add`), or none came of it. `unknown` first where the mint failed
+		 * in a way that may have left a token at GitHub: that counts as a token received now and never
+		 * revoked. `settled(machineId)` is false meanwhile.
+		 */
+		minting(machineId: string): { done(): void; unknown(): void } {
+			minting.set(machineId, (minting.get(machineId) ?? 0) + 1);
+			let open = true;
+			return {
+				done() {
+					if (!open) return;
+					open = false;
+					let left = (minting.get(machineId) ?? 1) - 1;
+					if (left > 0) minting.set(machineId, left);
+					else minting.delete(machineId);
+				},
+				unknown() {
+					if (!open) return;
+					unconfirmed.set(
+						{ machineId },
+						performance.now() + TOKEN_LIFE_MS + TOKEN_ELAPSED_MARGIN_MS,
+					);
+				},
+			};
+		},
+		/**
+		 * Whether every token this process handed `machineId` has surely ended: no mint for it in flight
+		 * (`minting`), and each token confirmed revoked by GitHub, or received here more than its
+		 * lifetime (an hour, or longer where GitHub said so) and `TOKEN_ELAPSED_MARGIN_MS` ago on the
+		 * monotonic clock. Only what this process minted: a token another process minted isn't known.
+		 */
+		settled(machineId: string): boolean {
+			if (minting.has(machineId)) return false;
+			reap();
+			for (let item of unconfirmed.keys()) if (item.machineId === machineId) return false;
+			return true;
+		},
+		/** Resolves once `settled(machineId)`, asking again at most every `pollMs`. */
+		async whenSettled(machineId: string, pollMs = 5_000): Promise<void> {
+			while (!this.settled(machineId)) {
+				await new Promise(resolve => setTimeout(resolve, pollMs).unref?.());
+			}
 		},
 		/**
 		 * Whether `token` is still kept: added, and not revoked since by an end of what it was for (its
