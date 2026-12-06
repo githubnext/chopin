@@ -8879,6 +8879,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!begun.effects) return "unrecorded";
 		if (begun.effects.some(effect => effect.type === "hold-turn")) return "held";
 		let { machineId } = begun;
+		if (start.kind === "job") {
+			// Only a job its runner still counts pending needs remembering.
+			let pending = plannerTurns.get(machineId)?.jobs ?? {};
+			let silent = unreportedJobs.get(documentId) ?? new Map<string, string>();
+			for (let session of silent.keys()) {
+				if (!Object.hasOwn(pending, session)) silent.delete(session);
+			}
+			if (start.reportsSaved) silent.delete(start.session);
+			else silent.set(start.session, start.turn);
+			if (silent.size) unreportedJobs.set(documentId, silent);
+			else unreportedJobs.delete(documentId);
+		}
 		let before: PlannerTurnRecord | undefined;
 		let rollback = () =>
 			connections.locked("pool", async () => {
@@ -9008,15 +9020,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * never on one spent.
 	 */
 	function runnerUnsaved(documentId: string, turn: { session: string; turn: string }): boolean {
-		// A job's files wait for its client's word that they are saved. A client that never gives it
-		// (no `portable-idle`) would keep each ended job pending for good, and with it the login that
-		// job rested on: for it, a job counts only while its link runs it (`plannerWorkRunning`).
-		let reports = options.attachments?.()?.reportsSaved(documentId) ?? true;
+		// A job's files wait for its client's word that they are saved. A job whose client said, as it
+		// started, that it never gives it (no `portable-idle`) would stay pending for good, and keep the
+		// login it rested on: it counts only while its link runs it (`plannerWorkRunning`). One not
+		// known so, as after a restart, counts as pending.
+		let silent = unreportedJobs.get(documentId)?.get(turn.session) === turn.turn;
 		for (let [machineId, record] of plannerTurns) {
 			let runner = runnerOf(machineId);
 			if (spent(runner) || runnerDocument(runner) !== documentId) continue;
 			if (record.n > 0 && record.turn === turn.turn && record.saved !== true) return true;
-			if (reports && record.jobs[turn.session] === turn.turn) return true;
+			if (!silent && record.jobs[turn.session] === turn.turn) return true;
 		}
 		return false;
 	}
@@ -9189,6 +9202,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * (`readPoolRunners`); changed only by `plannerRecord`, once storage has the change.
 	 */
 	let plannerTurns = new Map<string, PlannerTurnRecord>();
+	/**
+	 * By document, then job session, the turn begun last there whose client said, as it started,
+	 * that it never tells whether a turn's files are saved (`TurnStart.reportsSaved`). Kept in this
+	 * process only: after a restart no job is known so, and each counts as pending again.
+	 */
+	let unreportedJobs = new Map<string, Map<string, string>>();
 	/** Each pool runner's Planner record's changes, one after another, in the order they were asked. */
 	let plannerWrites = new Map<string, Promise<unknown>>();
 	function queuePlannerWrite<T>(machineId: string, write: () => Promise<T>): Promise<T> {
