@@ -1,6 +1,5 @@
--- When GitHub last refused each person, kept after they sign in again, which clears refused_at: a
--- sign-in on a code whose exchange began by then is refused, even when a newer sign-in cleared the
--- refusal first. Additive: an earlier release never reads it.
+-- When GitHub last refused each person, kept after they sign in again, which clears refused_at.
+-- Additive, and instant: no rows are rewritten under this statement's lock. A row refused before it
+-- ran keeps the time in refused_at, which readers fall back to and a sign-in moves here as it clears
+-- refused_at. An earlier release never reads it.
 ALTER TABLE github_refusals ADD COLUMN last_refused_at timestamptz;
-
-UPDATE github_refusals SET last_refused_at = refused_at WHERE refused_at IS NOT NULL;

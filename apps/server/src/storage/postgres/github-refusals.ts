@@ -28,7 +28,10 @@ export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 						SELECT id, ${at}, ${at} FROM users WHERE id = ${userId}
 						ON CONFLICT (user_id) DO UPDATE SET
 							refused_at = EXCLUDED.refused_at,
-							last_refused_at = GREATEST(github_refusals.last_refused_at, EXCLUDED.last_refused_at)
+							last_refused_at = GREATEST(
+								COALESCE(github_refusals.last_refused_at, github_refusals.refused_at),
+								EXCLUDED.last_refused_at
+							)
 						WHERE github_refusals.signed_in_at IS NULL
 							OR github_refusals.signed_in_at <= ${signedInAt}
 						RETURNING user_id
@@ -57,11 +60,22 @@ export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 		});
 	}
 	lastRefusedAt(userId: string) {
-		return this.run("read when GitHub last refused an authorization", async () => {
-			let [row] = await this.sql<{ at: Date | string | null }[]>`
-				SELECT last_refused_at AS at FROM github_refusals WHERE user_id = ${userId}
+		return this.refusal(userId).then(found => found.lastRefusedAt);
+	}
+	refusal(userId: string) {
+		return this.run("read when GitHub refused an authorization, now and last", async () => {
+			// A row refused before last_refused_at existed keeps that time in refused_at alone.
+			let [row] = await this.sql<
+				{ refusedAt: Date | string | null; lastRefusedAt: Date | string | null }[]
+			>`
+				SELECT refused_at AS "refusedAt",
+					COALESCE(last_refused_at, refused_at) AS "lastRefusedAt"
+				FROM github_refusals WHERE user_id = ${userId}
 			`;
-			return row?.at ? new Date(row.at) : undefined;
+			return {
+				...(row?.refusedAt ? { refusedAt: new Date(row.refusedAt) } : {}),
+				...(row?.lastRefusedAt ? { lastRefusedAt: new Date(row.lastRefusedAt) } : {}),
+			};
 		});
 	}
 	refusedAmong(userIds: readonly string[]) {
@@ -80,6 +94,8 @@ export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 				INSERT INTO github_refusals (user_id, signed_in_at)
 				SELECT id, ${at} FROM users WHERE id = ${userId}
 				ON CONFLICT (user_id) DO UPDATE SET
+					-- The refusal it lifts is still when GitHub last refused them.
+					last_refused_at = COALESCE(github_refusals.last_refused_at, github_refusals.refused_at),
 					refused_at = NULL,
 					signed_in_at = GREATEST(github_refusals.signed_in_at, EXCLUDED.signed_in_at)
 			`;

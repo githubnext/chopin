@@ -42,12 +42,18 @@ export function githubRefusalContract(name: string, factory: StorageFactory) {
 				);
 				expect(await storage.githubRefusals.refusedAt(id)).toEqual(AT);
 				expect(await storage.githubRefusals.lastRefusedAt(id)).toEqual(LATER);
+				// Both, read in one step.
+				expect(await storage.githubRefusals.refusal(id)).toEqual({
+					refusedAt: AT,
+					lastRefusedAt: LATER,
+				});
 
 				let unknown = `U_${crypto.randomUUID()}`;
 				expect(await storage.githubRefusals.refuse(unknown, AT, SIGNED_IN)).toBe(false);
 				await storage.githubRefusals.signedIn(unknown, AT);
 				expect(await storage.githubRefusals.refusedAt(unknown)).toBeUndefined();
 				expect(await storage.githubRefusals.lastRefusedAt(unknown)).toBeUndefined();
+				expect(await storage.githubRefusals.refusal(unknown)).toEqual({});
 			} finally {
 				await storage.close();
 			}

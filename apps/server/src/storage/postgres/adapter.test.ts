@@ -144,6 +144,35 @@ function card(id: string, status: string) {
 
 if (url) {
 	storageContract("postgres", () => new PostgresStorage(url));
+	it("counts a refusal recorded before GitHub's last refusal was kept, also once a sign-in lifts it", async () => {
+		let storage = new PostgresStorage(url);
+		await storage.migrate();
+		let sql = new SQL(url);
+		try {
+			let id = `U_${crypto.randomUUID()}`;
+			let refused = new Date("2026-01-03T03:04:05.000Z");
+			await storage.users.put({ id, login: id, avatarUrl: "", now: refused });
+			// As a release before last_refused_at left it.
+			await sql`INSERT INTO github_refusals (user_id, refused_at) VALUES (${id}, ${refused})`;
+			expect(await storage.githubRefusals.refusal(id)).toEqual({
+				refusedAt: refused,
+				lastRefusedAt: refused,
+			});
+			await storage.githubRefusals.signedIn(id, new Date(refused.getTime() + 60_000));
+			expect(await storage.githubRefusals.refusal(id)).toEqual({ lastRefusedAt: refused });
+			// An earlier refusal recorded later never moves it back.
+			let again = new Date(refused.getTime() - 60_000);
+			let other = `U_${crypto.randomUUID()}`;
+			await storage.users.put({ id: other, login: other, avatarUrl: "", now: refused });
+			await sql`INSERT INTO github_refusals (user_id, refused_at) VALUES (${other}, ${refused})`;
+			expect(await storage.githubRefusals.refuse(other, again, again)).toBe(true);
+			expect(await storage.githubRefusals.lastRefusedAt(other)).toEqual(refused);
+		} finally {
+			await sql.close();
+			await storage.close();
+		}
+	});
+
 	it("stores only a verifier hash and opaque ciphertext for persistent credentials", async () => {
 		let storage = new PostgresStorage(url);
 		await storage.migrate();
