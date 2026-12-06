@@ -31,6 +31,8 @@ const STORE_ERRORS = new Set([
 type Alias = {
 	begin(signal: AbortSignal): Promise<{ fromGeneration: number; generation: number } | undefined>;
 	finish(generation: number, signal: AbortSignal): Promise<void>;
+	/** Tells Chopin the saved point a person asked to restore is published as `generation`. */
+	restored(generation: number, signal: AbortSignal): Promise<void>;
 };
 type Ledger = {
 	document: string;
@@ -344,25 +346,41 @@ export class PlannerImage {
 				...sameBase,
 			];
 			let force = this.#detachedHere() ? ["--force"] : [];
+			// A saved point a person asked to restore is restored, then published after Chopin's newest.
+			let rollback = grant.rollback;
 			let start = grant.generation === 0
 				? ["host", "init", "--base", grant.base.contentId, "--worktree", this.#worktree, ...force]
 				: [
 					"host",
-					"restore",
+					rollback ? "rollback" : "restore",
 					"--into",
 					this.#worktree,
 					"--generation",
 					String(grant.generation),
 					...force,
 				];
-			let mounted = await run([...start, ...selection, "--head-must-be", String(grant.generation)]);
+			let head = rollback?.head ?? grant.generation;
+			let mounted = await run([...start, ...selection, "--head-must-be", String(head)]);
 			let failure = commandError(mounted.value);
 			let recorded = grant.generation;
 			let skipped: number | undefined;
-			if (
-				grant.generation > 0 && mounted.code !== 0 && failure?.code === "chain-conflict"
-				&& failure.conflict === "head-advanced" && failure.headGeneration === grant.generation + 1
-			) {
+			let advanced = grant.generation > 0 && mounted.code !== 0
+				&& failure?.code === "chain-conflict" && failure.conflict === "head-advanced"
+				&& failure.headGeneration === head + 1;
+			if (rollback) {
+				// Over one save Chopin never accepted, it is published after that one.
+				if (advanced) {
+					mounted = await run([...start, ...selection, "--head-must-be", String(head + 1)]);
+				}
+				let answer = snapshotObject(mounted.value);
+				let published = answer?.generation;
+				if (
+					!confirmed(mounted) || answer?.chain !== grant.chain || typeof published !== "number"
+					|| published !== head + (advanced ? 2 : 1)
+				) throw problem(mounted.value);
+				await alias.restored(published, signal);
+				recorded = published;
+			} else if (advanced) {
 				let begin = await alias.begin(signal);
 				if (
 					!begin || begin.fromGeneration !== grant.generation
