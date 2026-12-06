@@ -11,6 +11,7 @@ import {
 } from "../oauth/server";
 import { claimsAccessToken } from "../oauth/tokens";
 import { GitHubError } from "../github/client";
+import { StorageError } from "../storage/errors";
 import { BEARER, hosted } from "./hosted";
 
 import type { HostedAuth } from "../auth/routes";
@@ -29,6 +30,13 @@ function failure(err: unknown): Response {
 	// The app's token may still be good: it keeps it and calls again, rather than signing in anew.
 	if (err instanceof TokenCheckUnavailable) {
 		return new Response(err.message, {
+			status: 503,
+			headers: { "retry-after": String(STORAGE_RETRY_S) },
+		});
+	}
+	// The database can't be reached, as while it fails over: the call is worth making again shortly.
+	if (err instanceof StorageError && err.failure === "unavailable") {
+		return new Response("Chopin's database is temporarily unavailable", {
 			status: 503,
 			headers: { "retry-after": String(STORAGE_RETRY_S) },
 		});

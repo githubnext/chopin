@@ -5,6 +5,7 @@ import { Sessions } from "../auth/session";
 import { Admission } from "../auth/admission";
 import { Router } from "../http/router";
 import { GitHubError } from "../github/client";
+import { StorageUnreachable } from "../storage/errors";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { registerMcpRoutes } from "./routes";
 
@@ -119,7 +120,7 @@ function setup(overrides: Partial<HostedAuth["config"]> = {}) {
 	};
 	let router = new Router();
 	registerMcpRoutes(router, auth);
-	return { github, router };
+	return { github, router, storage };
 }
 
 function request(method: string, init: RequestInit = {}): Request {
@@ -347,6 +348,29 @@ describe("the hosted MCP route", () => {
 			});
 			expect(JSON.stringify(body)).not.toContain("private repository title");
 		}
+	});
+
+	it("answers a call that couldn't reach the database 503 with when to try again, as a failover does, not 500", async () => {
+		let { router, storage } = setup();
+		// The database is failing over: every read of documents finds it unreachable.
+		let unreachable = new StorageUnreachable(
+			"cannot list channels",
+			"the connection closed",
+			new Error("Connection closed"),
+		);
+		let channels = new Proxy(storage.channels, {
+			get: (target, name) => {
+				let value = Reflect.get(target, name);
+				return typeof value === "function" ? () => Promise.reject(unreachable) : value;
+			},
+		});
+		Object.defineProperty(storage, "channels", { value: channels });
+		let response = await router.handle(request("POST", listDocuments()));
+
+		expect(response?.status).toBe(503);
+		expect(response?.headers.get("retry-after")).toBe("5");
+		expectProtected(response);
+		expect(await response?.text()).toBe("Chopin's database is temporarily unavailable");
 	});
 
 	it("maps direct repository authentication and provider failures", async () => {
