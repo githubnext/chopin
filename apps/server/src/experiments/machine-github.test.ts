@@ -4,6 +4,7 @@ import { ExperimentError } from "@chopin/experiment";
 import { AppSigner, SignerRefusal } from "../github/app-signer";
 import { launchGitHubToken } from "./machine-github";
 import type { PlannerHolder } from "./machine-github";
+import { issuedTokens } from "./issued-tokens";
 import type { IssuedToken } from "./issued-tokens";
 import { MachineError } from "../auth/machines";
 
@@ -324,7 +325,11 @@ describe("an App installation token for a launch on a machine", () => {
 				asked.push(`${machineId} ${document}`);
 				return { kind: "guest" as const, requester: "alice" };
 			},
-			issued: { add: (item: IssuedToken) => void kept.push(item), revoke: () => {} },
+			issued: {
+				kept: () => true,
+				add: (item: IssuedToken) => void kept.push(item),
+				revoke: () => {},
+			},
 		};
 		let grant = await launchGitHubToken(guest, MACHINE, {
 			repository: "octo-org/score",
@@ -460,7 +465,7 @@ describe("an App installation token for a launch on a machine", () => {
 			{
 				...deps(github).value,
 				planner: async () => holders.shift() ?? { kind: "none" as const },
-				issued: { add: () => {}, revoke: token => void revoked.push(token) },
+				issued: { kept: () => true, add: () => {}, revoke: token => void revoked.push(token) },
 			},
 			MACHINE,
 			{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
@@ -599,6 +604,7 @@ describe("an App installation token for a launch on a machine", () => {
 				run: id => live ? value.run(id) : Promise.resolve(undefined),
 				issued: {
 					add: item => void kept.push(item),
+					kept: () => true,
 					revoke: token => void revoked.push(token),
 				},
 			},
@@ -613,6 +619,7 @@ describe("an App installation token for a launch on a machine", () => {
 			run: "run-1",
 			document: "D_1",
 			user: "alice",
+			issuedAt: expect.any(Number),
 		}]);
 		expect(revoked).toEqual(["ghs_1"]);
 	});
@@ -631,7 +638,7 @@ describe("an App installation token for a launch on a machine", () => {
 					let run = await value.run(id);
 					return run && (placed ? run : { ...run, machineId: undefined });
 				},
-				issued: { add: () => {}, revoke: token => void revoked.push(token) },
+				issued: { kept: () => true, add: () => {}, revoke: token => void revoked.push(token) },
 			},
 			MACHINE,
 			{ repository: "octo-org/score", purpose: "run", run: "run-1", document: "D_1" },
@@ -660,7 +667,7 @@ describe("an App installation token for a launch on a machine", () => {
 					let run = await value.run(id);
 					return run && (placed ? run : { ...run, machineId: undefined });
 				},
-				issued: { add: () => {}, revoke: token => void revoked.push(token) },
+				issued: { kept: () => true, add: () => {}, revoke: token => void revoked.push(token) },
 			},
 			MACHINE,
 			{ repository: "octo-org/score", purpose: "run", run: "run-1", document: "D_1" },
@@ -683,7 +690,7 @@ describe("an App installation token for a launch on a machine", () => {
 					},
 				},
 				planner: async () => holder,
-				issued: { add: () => {}, revoke: token => void revoked.push(token) },
+				issued: { kept: () => true, add: () => {}, revoke: token => void revoked.push(token) },
 			},
 			MACHINE,
 			{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
@@ -697,7 +704,7 @@ describe("an App installation token for a launch on a machine", () => {
 		await launchGitHubToken(
 			{
 				...deps(app()).value,
-				issued: { add: item => void kept.push(item), revoke: () => {} },
+				issued: { kept: () => true, add: item => void kept.push(item), revoke: () => {} },
 			},
 			MACHINE,
 			{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
@@ -709,6 +716,7 @@ describe("an App installation token for a launch on a machine", () => {
 			planner: "D_1",
 			requester: "alice",
 			user: "alice",
+			issuedAt: expect.any(Number),
 		}]);
 	});
 
@@ -730,7 +738,7 @@ describe("an App installation token for a launch on a machine", () => {
 							return MACHINE;
 						},
 					},
-					issued: { add: () => {}, revoke: token => void revoked.push(token) },
+					issued: { kept: () => true, add: () => {}, revoke: token => void revoked.push(token) },
 				},
 				MACHINE,
 				{
@@ -776,7 +784,7 @@ describe("an App installation token for a launch on a machine", () => {
 								? { ...MACHINE, tokenIssuedAt: NOW, tokenHash: new Uint8Array(32) }
 								: MACHINE,
 					},
-					issued: { add: () => {}, revoke: token => void revoked.push(token) },
+					issued: { kept: () => true, add: () => {}, revoke: token => void revoked.push(token) },
 				},
 				MACHINE,
 				{
@@ -790,6 +798,173 @@ describe("an App installation token for a launch on a machine", () => {
 			expect((error as MachineError).code, purpose).toBe("machine-revoked");
 			expect(revoked, purpose).toEqual(["ghs_1"]);
 		}
+	});
+
+	/**
+	 * Asks for a token through the real registry of tokens kept, whose revocations at GitHub never
+	 * finish; `last` runs during the machine's token read after the placement read, the last await.
+	 */
+	async function endedDuringLastRead(
+		purpose: "run" | "planner",
+		last: (registry: ReturnType<typeof issuedTokens>) => void,
+	) {
+		let github = app();
+		let { value } = deps(github, { run: { kind: "build", starter: "alice" } });
+		let started: string[] = [];
+		let registry = issuedTokens({
+			revoke: token => {
+				started.push(token);
+				return new Promise<never>(() => {});
+			},
+			live: async () => true,
+		});
+		let reads = 0;
+		let error = await launchGitHubToken(
+			{
+				...value,
+				// A token GitHub keeps for an hour from now, which the registry revokes until then.
+				signer: {
+					mint: async (...args) => ({
+						...await value.signer!.mint(...args),
+						expiresAt: Date.now() + 3_600_000,
+					}),
+				},
+				machines: {
+					current: async () => {
+						// The first read follows the mint; the second follows the placement read.
+						if (++reads === 2) last(registry);
+						return MACHINE;
+					},
+				},
+				issued: registry,
+			},
+			MACHINE,
+			{
+				repository: "octo-org/score",
+				purpose,
+				...(purpose === "run" ? { run: "run-1" } : {}),
+				document: "D_1",
+			},
+		).then(() => undefined, (caught: unknown) => caught);
+		return { error: error as ExperimentError, started };
+	}
+
+	it("goes to no one when its run's end is heard during the last read, though GitHub hasn't revoked it yet", async () => {
+		let { error, started } = await endedDuringLastRead("run", registry => registry.ended("run-1"));
+		expect(error).toBeInstanceOf(ExperimentError);
+		expect(error.code).toBe("run-unknown");
+		expect(started).toEqual(["ghs_1"]);
+	});
+
+	it("goes to no one when its Planner leaves the machine during the last read, though GitHub hasn't revoked it yet", async () => {
+		let { error, started } = await endedDuringLastRead(
+			"planner",
+			registry => registry.plannerEnded("M_1", "D_1"),
+		);
+		expect(error).toBeInstanceOf(ExperimentError);
+		expect(error.code).toBe("run-unknown");
+		expect(started).toEqual(["ghs_1"]);
+	});
+
+	it("goes to no one, and is revoked at once, when this process marks its run ended at any point after it was asked for", async () => {
+		let github = app();
+		let { value } = deps(github, { run: { kind: "build", starter: "alice" } });
+		let ends: string[] = [];
+		let revoked: string[] = [];
+		let reads = 0;
+		let error = await refused(launchGitHubToken(
+			{
+				...value,
+				endedRuns: {
+					mark: () => ends.length,
+					endedSince: (runId, mark) => ends.slice(mark).includes(runId),
+				},
+				// A person stops the build as the machine's token is read the last time: its record
+				// read before that still had it here.
+				machines: {
+					current: async () => {
+						if (++reads === 2) ends.push("run-1");
+						return MACHINE;
+					},
+				},
+				issued: { kept: () => true, add: () => {}, revoke: token => void revoked.push(token) },
+			},
+			MACHINE,
+			{ repository: "octo-org/score", purpose: "run", run: "run-1", document: "D_1" },
+		));
+		expect(error.code).toBe("run-unknown");
+		expect(revoked).toEqual(["ghs_1"]);
+	});
+
+	it("goes to no one, and is revoked at once, when Chopin stops vouching for its person while it is minted", async () => {
+		for (let how of ["ended here", "refused elsewhere"] as const) {
+			let github = app();
+			let { value } = deps(github, { run: { kind: "build", starter: "alice" } });
+			let ends = 0;
+			let refusedNow = false;
+			let revoked: string[] = [];
+			let error = await refused(launchGitHubToken(
+				{
+					...value,
+					admitted: async () => "admitted" as const,
+					people: { mark: () => ends, endedSince: (_userId, mark) => ends !== mark },
+					refused: async () => refusedNow,
+					// GitHub refuses alice's authorization while the token is minted: heard by this process,
+					// or stored by another.
+					signer: {
+						mint: (...args) =>
+							value.signer!.mint(...args).finally(() => {
+								if (how === "ended here") ends++;
+								else refusedNow = true;
+							}),
+					},
+					issued: { kept: () => true, add: () => {}, revoke: token => void revoked.push(token) },
+				},
+				MACHINE,
+				{ repository: "octo-org/score", purpose: "run", run: "run-1", document: "D_1" },
+			));
+			expect(error.code, how).toBe("starter-cannot-push");
+			expect(revoked, how).toEqual(["ghs_1"]);
+		}
+	});
+
+	it("is kept as minted when its person's admission was checked, so a refusal sent after that check revokes it", async () => {
+		let github = app();
+		let { value } = deps(github, { run: { kind: "build", starter: "alice" } });
+		let started: string[] = [];
+		let registry = issuedTokens({
+			revoke: async token => void started.push(token),
+			live: async () => true,
+		});
+		let sent = 0;
+		let error = await refused(launchGitHubToken(
+			{
+				...value,
+				admitted: async () => "admitted" as const,
+				// GitHub sends a refusal of alice while the token is minted; it is heard only once the
+				// token is kept, and covers what was minted on her word before it was sent.
+				signer: {
+					mint: async (...args) => {
+						await Bun.sleep(5);
+						sent = Date.now();
+						await Bun.sleep(5);
+						return { ...await value.signer!.mint(...args), expiresAt: Date.now() + 3_600_000 };
+					},
+				},
+				app: {
+					...github,
+					canPush: async (...args) => {
+						registry.userEnded("alice", new Date(sent));
+						return await github.canPush(...args);
+					},
+				},
+				issued: registry,
+			},
+			MACHINE,
+			{ repository: "octo-org/score", purpose: "run", run: "run-1", document: "D_1" },
+		));
+		expect(error.code).toBe("run-unknown");
+		expect(started).toEqual(["ghs_1"]);
 	});
 
 	it("only says whether it would go out when asked to check, and never to a person's own machine", async () => {

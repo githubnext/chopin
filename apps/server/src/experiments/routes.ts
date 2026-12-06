@@ -4587,6 +4587,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					...(appTokens ? { issued: appTokens } : {}),
 					planner: plannerHolder,
 					admitted: admittedToMint,
+					people: {
+						mark: userId => endings.get(userId) ?? 0,
+						endedSince: (userId, mark) => (endings.get(userId) ?? 0) !== mark,
+					},
+					refused: async userId => !!await auth.storage.githubRefusals.refusedAt(userId),
 					machineMay,
 					workflowEdits: repository =>
 						!!auth.config.workflowRepositories?.has(repository.toLowerCase()),

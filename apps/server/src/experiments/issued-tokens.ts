@@ -28,7 +28,11 @@ export type IssuedToken = {
 	 * machine.
 	 */
 	user?: string;
-	/** When it was kept here, in ms. */
+	/**
+	 * When what it was minted on was decided, in ms: the check that Chopin still admits `user`, so an
+	 * end of theirs GitHub sent after that check revokes it, however long the mint took. When it was
+	 * kept here, without one.
+	 */
 	issuedAt?: number;
 };
 
@@ -107,6 +111,13 @@ export function issuedTokens(options: {
 				);
 			}
 			held.set(item.token, { ...item, issuedAt: item.issuedAt ?? Date.now() });
+		},
+		/**
+		 * Whether `token` is still kept: added, and not revoked since by an end of what it was for (its
+		 * run, its Planner on the machine, its machine, the machine's token, its person) or by `revoke`.
+		 */
+		kept(token: string): boolean {
+			return held.has(token);
 		},
 		/** Revokes one token now, as one minted for a run that ended meanwhile. */
 		revoke(token: string) {

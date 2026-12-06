@@ -66,7 +66,16 @@ export type LaunchGitHub = {
 	/** Hears who each token went out for, by user ID. */
 	remember?: (userId: string, identity: GitHubIdentity) => void;
 	/** Keeps every token minted, to revoke at GitHub once what it is for is over. */
-	issued?: Pick<IssuedTokens, "add" | "revoke">;
+	issued?: Pick<IssuedTokens, "add" | "kept" | "revoke">;
+	/** The runs this process saw end, as each ended: one that ends while its token is minted gets none. */
+	endedRuns?: { mark(): number; endedSince(runId: string, mark: number): boolean };
+	/**
+	 * The people this process stopped vouching for, as each was ended: one ended after their
+	 * admission was checked gets no token minted on it.
+	 */
+	people?: { mark(userId: string): number; endedSince(userId: string, mark: number): boolean };
+	/** Whether GitHub refused a person's authorization of Chopin, as storage has it now. */
+	refused?: (userId: string) => Promise<boolean>;
 	/**
 	 * Who a document's Planner on a machine runs for now, as Chopin placed it there; refuses a
 	 * document that isn't in `repository`.
@@ -212,6 +221,8 @@ export async function launchGitHubToken(
 	let [owner, name, extra] = request.repository.split("/");
 	if (!owner || !name || extra !== undefined) fail("invalid-request");
 	let repository = `${owner}/${name}`;
+	// Any end of the run this process sees from here on refuses its token, however late.
+	let mark = deps.endedRuns?.mark();
 	let app = deps.app;
 	if (!app) {
 		fail(
@@ -292,6 +303,11 @@ export async function launchGitHubToken(
 				: `${login} can't push to ${repository}, so their Planner there gets no token.`,
 		);
 	}
+	// The token rests on the person's admission as checked here: it is kept as minted at this point,
+	// so an end of theirs that GitHub sent after it revokes it, and an end of theirs this process
+	// hears from here on refuses it.
+	let vouchedAt = Date.now();
+	let vouched = deps.people?.mark(starterId);
 	if (deps.admitted) {
 		refuseUnadmitted(await deps.admitted(starter), login, `a token for ${repository}`);
 	}
@@ -330,6 +346,7 @@ export async function launchGitHubToken(
 		...(!run && request.document ? { planner: request.document } : {}),
 		...(!run ? { requester: starterId } : {}),
 		user: starterId,
+		issuedAt: vouchedAt,
 	});
 	try {
 		if (!await app.canPush(minted.token, owner, name, starter.login)) cannotPush();
@@ -363,8 +380,29 @@ export async function launchGitHubToken(
 		if (deps.admitted) {
 			refuseUnadmitted(await deps.admitted(starter), login, `a token for ${repository}`);
 		}
-		// Last, with nothing awaited after it before the token goes out.
+		// Nor does one for a person GitHub refused meanwhile, wherever Chopin heard it.
+		if (deps.refused && await deps.refused(starterId)) {
+			refuseUnadmitted("refused", login, `a token for ${repository}`);
+		}
 		await tokenHeld();
+		// Last, with nothing awaited from here until the token goes out: an end this process heard
+		// meanwhile, of the run, of the Planner on this machine, of the machine or of its person, took
+		// the token from those kept or marked the run ended, and the token goes out to no one, however
+		// long GitHub takes to revoke it.
+		if (vouched !== undefined && deps.people!.endedSince(starterId, vouched)) {
+			fail(
+				"starter-cannot-push",
+				`Chopin stopped vouching for ${login} while their token was minted, so nothing of theirs `
+					+ `gets a token for ${repository}.`,
+			);
+		}
+		if (
+			(deps.issued && !deps.issued.kept(minted.token))
+			|| (run && mark !== undefined && deps.endedRuns!.endedSince(request.run!, mark))
+		) {
+			if (!run) notPlaced();
+			fail("run-unknown", `Chopin has no run ${request.run} of this machine in ${repository}.`);
+		}
 		(deps.log ?? console.info)(
 			`chopin: GitHub App token (${request.purpose}${run ? ` ${run.kind}` : ""}) for machine `
 				+ `${machine.id} in ${repository}`
