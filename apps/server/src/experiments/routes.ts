@@ -313,7 +313,7 @@ import { investigationSummary } from "./document";
 import { ARCHIVED, implementationSchemas } from "../tasks/connector";
 import type { ImplementationConnector } from "../tasks/connector";
 import { connectorSchemas } from "./mcp-schema";
-import type { Lease } from "../storage/model";
+import type { Lease, SnapshotGeneration } from "../storage/model";
 import type { PoolWork } from "../storage/pool-work";
 import { createHash, randomBytes } from "node:crypto";
 import { GitHubError, GitHubTokenError } from "../github/client";
@@ -8614,7 +8614,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		if (still.id !== open.id) fail("run-unknown", "This copier holds no such copy now.");
 		if (still.signerRevoked) return await copyEnded(still, "failed");
-		let left = still.leftMs - (performance.now() - asked);
+		// Whole milliseconds, as the copier is told them: none is never handed out.
+		let left = Math.floor(still.leftMs - (performance.now() - asked));
 		if (!(left > 0)) return await copyEnded(still, "expired");
 		askedAs.delete(request);
 		let [source, own, baseKey] = opened;
@@ -8637,7 +8638,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			expiresAt: open.expiresAt.toISOString(),
 			// What the copy has left by storage's clock, which the copier times its work from: never its
 			// own clock against `expiresAt`.
-			expiresInMs: Math.floor(left),
+			expiresInMs: left,
 			source: {
 				...sourceGrant,
 				chain: open.fork.chain,
@@ -8692,15 +8693,33 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		);
 		let open = await auth.storage.machines.openCopy(machine.id);
 		if (open?.id !== input.copy) fail("run-unknown", "This copier holds no such copy now.");
+		// Each end the copier reports is written only while its token is still the one that asked, in
+		// the same write; `route` then reads nothing more.
+		let ending = async (outcome: "recorded" | "failed", head?: SnapshotGeneration) => {
+			let ended = await auth.storage.machines.endCopy(
+				options.lease(),
+				open.id,
+				machine.id,
+				outcome,
+				head,
+				machine.tokenHash,
+			);
+			if (!ended) {
+				await stillAsked(request);
+				fail("run-unknown", "The fork changed while Chopin recorded its copy.");
+			}
+			askedAs.delete(request);
+			return ended;
+		};
 		let refused = async () => {
-			await auth.storage.machines.endCopy(options.lease(), open.id, machine.id, "failed");
+			await ending("failed");
 			return json({
 				error: "fork-copy-refused",
 				message: "Chopin couldn't verify this copy, so the fork waits for another copier.",
 			}, 409);
 		};
 		if ("failed" in input) {
-			await auth.storage.machines.endCopy(options.lease(), open.id, machine.id, "failed");
+			await ending("failed");
 			return new Response(null, { status: 204 });
 		}
 		let destination = await auth.storage.channels.get(open.destination);
@@ -8733,25 +8752,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			|| head.manifestSha256 !== input.manifestSha256
 			|| checkpointFingerprint(head.attestation) !== checkpoint.attestationFingerprint
 		) return await refused();
-		let ended = await auth.storage.machines.endCopy(
-			options.lease(),
-			open.id,
-			machine.id,
-			"recorded",
-			{
-				generation: 1,
-				baseId: record.baseId,
-				digest: checkpoint.digest,
-				turn: checkpoint.turn,
-				signerKeyId: checkpoint.signerKeyId,
-				signerMachineId: machine.id,
-				recordedAt: now,
-				attestationFingerprint: checkpoint.attestationFingerprint,
-				snapshotId: input.snapshot,
-				manifestSha256: input.manifestSha256,
-			},
-		);
-		if (!ended) fail("run-unknown", "The fork changed while Chopin recorded its copy.");
+		let ended = await ending("recorded", {
+			generation: 1,
+			baseId: record.baseId,
+			digest: checkpoint.digest,
+			turn: checkpoint.turn,
+			signerKeyId: checkpoint.signerKeyId,
+			signerMachineId: machine.id,
+			recordedAt: now,
+			attestationFingerprint: checkpoint.attestationFingerprint,
+			snapshotId: input.snapshot,
+			manifestSha256: input.manifestSha256,
+		});
 		// Past its time by storage's clock, or its saved point's signer revoked: ended, not recorded.
 		if (ended !== "recorded") return copyEndedAnswer(ended);
 		return json({ generation: 1 });
