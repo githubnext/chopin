@@ -107,7 +107,8 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 				let lease = await testLease(storage);
 				let sessionId = await login(storage, await person(storage));
 				let work = id("planner");
-				let turn = turnOf();
+				// With the AI launch its session held as it started.
+				let turn = { ...turnOf(), launch: id("launch") };
 				let { restId } = await storage.sessions.rest(sessionId, work, turn, NOW, lease);
 				expect(restId).toBeString();
 				let rests = [{ work, restId: restId!, turn }];

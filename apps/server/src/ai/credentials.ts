@@ -392,7 +392,9 @@ export type AiCredentialsOptions = {
 	 * Chopin holds no live sign-in of theirs to read it from.
 	 */
 	githubToken: (
-		launch: Pick<AiPlaceholder, "userId" | "machineId" | "channelId" | "owner">,
+		launch:
+			& Pick<AiPlaceholder, "userId" | "machineId" | "channelId" | "owner">
+			& Partial<Pick<AiPlaceholder, "launchId">>,
 	) => Promise<string | undefined>;
 	/**
 	 * Asks Copilot's model API what it takes for a GitHub token, and whether the account can use
@@ -2143,7 +2145,9 @@ export class AiCredentials {
 
 	async #launchToken(
 		record: AiCredentialRecord,
-		launch: Pick<AiPlaceholder, "userId" | "machineId" | "channelId" | "owner">,
+		launch:
+			& Pick<AiPlaceholder, "userId" | "machineId" | "channelId" | "owner">
+			& Partial<Pick<AiPlaceholder, "launchId">>,
 	): Promise<string | undefined> {
 		if (record.kind !== "github-sign-in") return this.#secret(record);
 		return this.#githubToken(launch).catch(() => undefined);

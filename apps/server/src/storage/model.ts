@@ -262,8 +262,11 @@ export type StoredWebSession = WebSession & {
 	rests?: LoginRest[];
 };
 
-/** A turn work rests on a login for: its agent session, and the turn's id in it. */
-export type RestTurn = { session: string; turn: string };
+/**
+ * A turn work rests on a login for: its agent session, the turn's id in it, and the AI launch the
+ * session held as the turn started, where it held one.
+ */
+export type RestTurn = { session: string; turn: string; launch?: string };
 
 /**
  * Work resting on a login (`SessionStore.rest`): what it is, the agent session's turn it was written

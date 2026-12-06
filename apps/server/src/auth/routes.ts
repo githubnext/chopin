@@ -47,6 +47,8 @@ type Dependencies = {
 	workRunning?: (rest: LoginRest) => boolean;
 	/** A person was signed out everywhere (`Sessions`' `onSignedOutEverywhere`). */
 	onSignedOutEverywhere?: (userId: string) => Promise<void>;
+	/** Whether an AI launch is the one a rest's session holds now (`Sessions`' `launchCurrent`). */
+	launchCurrent?: (rest: LoginRest, launchId: string) => boolean;
 	onCredentialsWillRotate?: (sessionId: string, revision: number) => Promise<void>;
 	/**
 	 * The writer lease this process holds, which revoking a machine and binding an allowed team are
@@ -267,6 +269,7 @@ export function registerAuthRoutes(
 		...(dependencies.onSignedOutEverywhere
 			? { onSignedOutEverywhere: dependencies.onSignedOutEverywhere }
 			: {}),
+		...(dependencies.launchCurrent ? { launchCurrent: dependencies.launchCurrent } : {}),
 		persist: config.local
 			? (id, grant, revision) => local!.persist(id, grant, revision)
 			: undefined,

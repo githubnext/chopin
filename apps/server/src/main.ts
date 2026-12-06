@@ -4434,6 +4434,12 @@ let hostedAuth = registerAuthRoutes(router, {
 	workRunning,
 	// What was minted on their word ends at once, whether or not a login of theirs was left.
 	onSignedOutEverywhere: async userId => experiments?.userEnded(userId),
+	// The AI launch a rest's session holds now on its document's link: its turn's, renewed or not.
+	launchCurrent: (rest, launchId) => {
+		let channelId = workDocument(rest.work);
+		return channelId !== undefined
+			&& attachedLink(channelId)?.sessionLaunch(rest.turn.session) === launchId;
+	},
 	onCredentialsWillRotate: credentialsWillRotate,
 	lease: heldLease,
 	writer: () => writerLease.holds(),

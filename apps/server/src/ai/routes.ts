@@ -75,20 +75,24 @@ async function connection(request: Request): Promise<ConnectAiCredential | undef
 /**
  * The current GitHub token of the person a launch runs for, which Chopin renews: their live browser
  * sign-in, wherever the launch runs, or, for the Planner session's turn still finishing after they
- * signed out of the browser, the sign-in that very turn rests on (`Sessions.forWork`): only a
- * launch that session holds (`owner` `session:<id>`), and only while that turn runs. No machine holds
- * a GitHub authorization of its own.
+ * signed out of the browser, the sign-in that very turn rests on (`Sessions.forWork`): only the
+ * launch that turn started with, or the one its session renewed it to (`owner` `session:<id>`), and
+ * only while that turn runs. No machine holds a GitHub authorization of its own.
  */
 export function githubSignIn(auth: HostedAuth) {
 	return async (
-		launch: Pick<AiPlaceholder, "userId" | "channelId" | "owner">,
+		launch: Pick<AiPlaceholder, "userId" | "channelId" | "owner"> & { launchId?: string },
 	): Promise<string | undefined> => {
 		let session = launch.owner?.startsWith(SESSION_OWNER)
 			? launch.owner.slice(SESSION_OWNER.length)
 			: undefined;
 		let login = launch.channelId === undefined || session === undefined
 			? await auth.sessions.forUser(launch.userId)
-			: await auth.sessions.forWork(launch.userId, { document: launch.channelId, session });
+			: await auth.sessions.forWork(launch.userId, {
+				document: launch.channelId,
+				session,
+				...(launch.launchId === undefined ? {} : { launch: launch.launchId }),
+			});
 		return login?.access.token;
 	};
 }

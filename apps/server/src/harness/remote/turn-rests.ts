@@ -25,12 +25,16 @@ export async function restTurn(
 	sessions: Pick<Sessions, "forUser" | "rest">,
 	origin: string,
 	channelId: string,
-	start: Pick<TurnStart, "session" | "turn" | "payer">,
+	start: Pick<TurnStart, "session" | "turn" | "payer" | "launch">,
 ): Promise<string | undefined> {
 	let owner = attachments?.owner(channelId);
 	if (!owner) return undefined;
 	let work = plannerWork(channelId);
-	let turn: RestTurn = { session: start.session, turn: start.turn };
+	let turn: RestTurn = {
+		session: start.session,
+		turn: start.turn,
+		...(start.launch === undefined ? {} : { launch: start.launch }),
+	};
 	let rested = false;
 	// A sign-out may take the live sign-in between finding it and resting on it: one more look.
 	for (let tries = 0; tries < 2 && !rested; tries++) {

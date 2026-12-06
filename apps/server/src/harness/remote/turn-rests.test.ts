@@ -14,7 +14,10 @@ const DOCUMENT = "D_turns";
 const START = { session: "S_planner", turn: "T_1" };
 const SESSION_LAUNCH = { channelId: DOCUMENT, owner: "session:S_planner" };
 
-async function people(running?: (rest: LoginRest) => boolean) {
+async function people(
+	running?: (rest: LoginRest) => boolean,
+	launchCurrent?: (rest: LoginRest, launchId: string) => boolean,
+) {
 	let storage = new MemoryStorage();
 	let now = new Date("2026-08-13T12:00:00.000Z");
 	let clock = () => now;
@@ -24,6 +27,7 @@ async function people(running?: (rest: LoginRest) => boolean) {
 	let sessions = new Sessions(storage, true, clock, {
 		persistence: { key: new Uint8Array(32).fill(7), origin: ORIGIN, clientId: "test-app" },
 		...(running ? { workRunning: running } : {}),
+		...(launchCurrent ? { launchCurrent } : {}),
 	});
 	let signIn = async (login: string) => {
 		let issued = await sessions.issue(`U_${login}`, {
@@ -104,6 +108,40 @@ describe("a Planner turn's rests", () => {
 			.toBeUndefined();
 		expect(sessions.held(payer.id)).toBe(false);
 		expect(await token({ userId: "U_payer", ...SESSION_LAUNCH })).toBeUndefined();
+	});
+
+	it("serves a payer's held sign-in only to the AI launch its turn started with, or the one it was renewed to, never one an earlier turn of the same payer held", async () => {
+		let current = { turn: "T_1", launch: "L_1" };
+		let { sessions, owner, payer } = await people(
+			rest => rest.turn.turn === current.turn,
+			(_rest, launchId) => launchId === current.launch,
+		);
+		let attachments = {
+			owner: () => ({ userId: "U_owner", login: "owner", ownerSessionId: owner.id }),
+		};
+		let start = (turn: string, launch: string) =>
+			restTurn(attachments, sessions, ORIGIN, DOCUMENT, {
+				...START,
+				turn,
+				payer: "U_payer",
+				launch,
+			});
+		await start("T_1", "L_1");
+		// The same payer's next turn, on a launch a renewal gave the session meanwhile; the first one
+		// stays live a while after it was replaced.
+		current = { turn: "T_2", launch: "L_2" };
+		await start("T_2", "L_2");
+		await sessions.revoke(payer.request);
+		expect(sessions.held(payer.id)).toBe(true);
+		let token = githubSignIn({ sessions } as unknown as HostedAuth);
+		let asked = (launchId: string) => token({ userId: "U_payer", ...SESSION_LAUNCH, launchId });
+		expect(await asked("L_2")).toBe("ghu_payer");
+		expect(await asked("L_1")).toBeUndefined();
+		// Renewed again during T_2: the session's launch now serves the turn, the replaced one too.
+		current = { turn: "T_2", launch: "L_3" };
+		expect(await asked("L_3")).toBe("ghu_payer");
+		expect(await asked("L_2")).toBe("ghu_payer");
+		expect(await asked("L_1")).toBeUndefined();
 	});
 
 	it("serves a held sign-in to nothing once the turn resting on it is no longer the one its session runs", async () => {
