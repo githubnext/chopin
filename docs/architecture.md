@@ -42,7 +42,7 @@ flowchart LR
 Each boundary enforces a distinct authentication and writer model:
 
 - **Browser traffic:** Uses an encrypted GitHub App session cookie and requires both a GitHub repository role and an App installation.
-- **External MCP (`/mcp`):** Signs in with OAuth, with Chopin as the authorization server, and presents a Chopin token issued for `/mcp` alone; Chopin reads GitHub for the person with their own sign-in, with no App installation required. Older clients may still send a GitHub bearer token unless `MCP_GITHUB_BEARER=deny` (see [MCP clients and OAuth](authentication.md#mcp-clients-and-oauth)).
+- **External MCP (`/mcp`):** Signs in with OAuth, with Chopin as the authorization server, and presents a Chopin token issued for `/mcp` alone; Chopin reads GitHub for the person with the GitHub App user access token of their own sign-in, which reaches only repositories that both they and the App can access. Older clients may still send a GitHub bearer token, which Chopin reads GitHub with, unless `MCP_GITHUB_BEARER=deny` (see [MCP clients and OAuth](authentication.md#mcp-clients-and-oauth)).
 - **Hosted runner pool:** Authenticates VMs through Azure managed-identity attestation or operator pairing keys, minting per-launch 1-hour GitHub App tokens and proxied AI stand-ins so raw keys never leave the server.
 - **Single-writer lease:** One server process writes to PostgreSQL at a time; `HANDOVER=wait` overlaps deploys cleanly (see [Deploys nobody can see](zero-downtime-deploys.md)).
 

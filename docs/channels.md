@@ -8,11 +8,11 @@ In Chopin's API and storage layer, a **channel** is the durable container for on
 
 Every caller must pass the server's allowlist if configured. Repository access then depends on how the caller connects—through the browser, the hosted Planner, or the Model Context Protocol (MCP) endpoint `/mcp`—as shown in the following table:
 
-| Access path                  | Credential                     | How repository access is checked                                          |
-| ---------------------------- | ------------------------------ | ------------------------------------------------------------------------- |
-| Browser (HTTP and WebSocket) | Signed-in GitHub App session   | Repository must be in a GitHub App installation the user can reach.       |
-| Hosted Planner               | Owning user's GitHub App token | Installation access, session validity, and role recheck before tools run. |
-| External MCP client (`/mcp`) | Caller's GitHub bearer token   | Checked directly on GitHub; no App installation is required.              |
+| Access path                  | Credential                           | How repository access is checked                                                                                                                                                                                                        |
+| ---------------------------- | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Browser (HTTP and WebSocket) | Signed-in GitHub App session         | Repository must be in a GitHub App installation the user can reach.                                                                                                                                                                     |
+| Hosted Planner               | Owning user's GitHub App token       | Installation access, session validity, and role recheck before tools run.                                                                                                                                                               |
+| External MCP client (`/mcp`) | Chopin OAuth access token for `/mcp` | Checked with the GitHub App user access token of the person's Chopin sign-in, which reaches only repositories that both they and the App can access. A deprecated GitHub bearer token, where still allowed, is checked with that token. |
 
 Permissions follow GitHub repository roles and enforce these rules:
 
