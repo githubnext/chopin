@@ -1,9 +1,11 @@
 import { expect, it } from "bun:test";
 import { storageContract } from "../contract";
+import { credentialFormContract } from "../credential-form-contract";
 import { backgroundJob, contractId as id, testLease, userAndChannel } from "../contract-support";
 import { MemoryStorage } from "./adapter";
 
 storageContract("memory", () => new MemoryStorage());
+credentialFormContract("memory", () => new MemoryStorage());
 
 it("commits all research projections before a linked job can become terminal", async () => {
 	let storage = new MemoryStorage();

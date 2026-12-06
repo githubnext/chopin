@@ -16,7 +16,12 @@ function copy(value: StoredRepositoryLogin): StoredRepositoryLogin {
 export class MemoryRepositoryLoginStore implements RepositoryLoginStore {
 	#records = new Map<string, StoredRepositoryLogin>();
 	constructor(
-		private deps: { machineExists: (id: string) => boolean; assertLease: (lease: Lease) => void },
+		private deps: {
+			machineExists: (id: string) => boolean;
+			assertLease: (lease: Lease) => void;
+			/** Throws where a value about to be written is sealed under a fenced form. */
+			admit?: (bytes: Uint8Array, kept: readonly Uint8Array[]) => void;
+		},
 	) {}
 	#slot(key: string) {
 		return [...this.#records.values()].find(value => value.key === key);
@@ -29,6 +34,7 @@ export class MemoryRepositoryLoginStore implements RepositoryLoginStore {
 		let kept = this.#slot(record.key);
 		if (kept) return copy(kept);
 		if (this.#records.has(record.role)) throw conflict(`role ${record.role} is another slot's`);
+		this.deps.admit?.(record.ciphertext, []);
 		this.#records.set(record.role, copy(record));
 		return copy(record);
 	}
@@ -46,6 +52,7 @@ export class MemoryRepositoryLoginStore implements RepositoryLoginStore {
 		if (!kept || kept.revision !== revision) return false;
 		let other = this.#slot(record.key);
 		if (other && other.role !== record.role) throw conflict(`slot ${record.key} has another login`);
+		this.deps.admit?.(record.ciphertext, [kept.ciphertext]);
 		this.#records.set(record.role, copy(record));
 		return true;
 	}

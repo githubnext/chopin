@@ -20,6 +20,7 @@ import { MemoryMcpSessionStore } from "./mcp-sessions";
 import { MemoryPlannerCredentialStore } from "./planner-credentials";
 import { MemoryMachineDatabaseStore } from "./machine-databases";
 import { MemoryRepositoryLoginStore } from "./repository-logins";
+import { MemoryCredentialFormStore } from "./credential-forms";
 import { MemoryAiCredentialStore, MemoryAiPlaceholderStore } from "./ai-credentials";
 import { MemoryAiUsageStore } from "./ai-usage";
 import { MemoryAllowedTeamStore } from "./allowed-teams";
@@ -87,6 +88,7 @@ import type {
 	UserProject,
 	UserRecord,
 } from "../model";
+import type { SealedValue } from "./credential-forms";
 import type {
 	AiCredentialStore,
 	AiPlaceholderStore,
@@ -100,6 +102,7 @@ import type {
 	ChatThreadStore,
 	CollaborationStore,
 	CopilotAnswerStore,
+	CredentialFormStore,
 	DecisionAnswerStore,
 	DecisionInboxStore,
 	DeferredTurnStore,
@@ -477,15 +480,55 @@ export class MemoryStorage implements StorageAdapter {
 		machineExists: id => this.#machines.has(id),
 		machineRevoked: id => this.#machines.isRevoked(id),
 	});
+	readonly #forms: MemoryCredentialFormStore = new MemoryCredentialFormStore(async () => {
+		let found: SealedValue[] = [];
+		for (let [id, value] of this.#sessions) {
+			if (!value.credentials) continue;
+			found.push({
+				column: value.signedOutAt
+					? "web_sessions.held_ciphertext"
+					: "web_sessions.credential_ciphertext",
+				key: id,
+				bytes: value.credentials.ciphertext,
+			});
+		}
+		for (let [id, owed] of this.#owed) {
+			found.push({
+				column: "revocations_owed.ciphertext",
+				key: id,
+				bytes: owed.credentials.ciphertext,
+			});
+		}
+		for (let login of await this.repositoryLogins.list()) {
+			found.push({
+				column: "repository_logins.ciphertext",
+				key: login.role,
+				bytes: login.ciphertext,
+			});
+		}
+		for (let record of this.#aiCredentials.all()) {
+			let key = `${record.userId}\n${record.provider}`;
+			if (record.ciphertext) {
+				found.push({ column: "ai_credentials.ciphertext", key, bytes: record.ciphertext });
+			}
+			if (record.tokens) found.push({ column: "ai_credentials.tokens", key, bytes: record.tokens });
+		}
+		return found;
+	});
+	readonly credentialForms: CredentialFormStore = this.#forms;
 	readonly repositoryLogins: RepositoryLoginStore = new MemoryRepositoryLoginStore({
 		assertLease: held => this.#assertLease(held),
 		machineExists: id => this.#machines.has(id),
+		admit: (bytes, kept) => this.#forms.admit(bytes, kept),
 	});
-	readonly aiCredentials: AiCredentialStore = new MemoryAiCredentialStore({
+	readonly #aiCredentials = new MemoryAiCredentialStore({
 		userExists: id => this.#users.has(id),
 		assertLease: held => this.#assertLease(held),
 		cutoffs: this.#aiCutoffs,
+		admit: (bytes, kept) => this.#forms.admit(bytes, kept),
+		settled: attempt => this.#forms.settled(attempt),
 	});
+	readonly aiCredentials: AiCredentialStore = this.#aiCredentials;
 	readonly #aiPlaceholders = new MemoryAiPlaceholderStore({
 		userExists: id => this.#users.has(id),
 		assertLease: held => this.#assertLease(held),
@@ -587,19 +630,22 @@ export class MemoryStorage implements StorageAdapter {
 	};
 
 	readonly sessions: SessionStore = {
-		create: input => {
+		create: async (input, attempt) => {
 			if (!this.#users.has(input.userId)) throw missing(`user ${input.userId} does not exist`);
 			if (this.#sessions.has(input.id)) throw conflict(`session ${input.id} already exists`);
+			this.#forms.admit(input.credentials?.ciphertext);
 			this.#sessions.set(input.id, session(input));
-			return Promise.resolve();
+			this.#forms.settled(attempt);
 		},
-		createAuthorized: async (input, authorizedAt) => {
+		createAuthorized: async (input, authorizedAt, attempt) => {
 			if (!this.#users.has(input.userId)) throw missing(`user ${input.userId} does not exist`);
 			if (this.#sessions.has(input.id)) throw conflict(`session ${input.id} already exists`);
 			// Checked and created in one step, as the transaction Postgres runs.
 			let refused = this.#githubRefusals.lastRefusedNow(input.userId);
 			if (refused && refused >= authorizedAt) return false;
+			this.#forms.admit(input.credentials?.ciphertext);
 			this.#sessions.set(input.id, session(input));
+			this.#forms.settled(attempt);
 			return true;
 		},
 		get: (id, now) => {
@@ -629,7 +675,7 @@ export class MemoryStorage implements StorageAdapter {
 			[...this.#sessions.values()].some(value =>
 				value.userId === userId && value.expiresAt > now && !value.signedOutAt
 			),
-		rotate: async (id, expectedRevision, credentials, lease, createdAt) => {
+		rotate: async (id, expectedRevision, credentials, lease, createdAt, attempt) => {
 			if (lease) {
 				try {
 					this.#assertLease(lease);
@@ -642,6 +688,7 @@ export class MemoryStorage implements StorageAdapter {
 			if (credentials.revision !== expectedRevision + 1) {
 				throw conflict("invalid credential revision");
 			}
+			this.#forms.admit(credentials.ciphertext, [current.credentials.ciphertext]);
 			let { presented: _, ...next } = current;
 			this.#sessions.set(
 				id,
@@ -652,9 +699,10 @@ export class MemoryStorage implements StorageAdapter {
 				}),
 			);
 			this.#presentedAt.delete(id);
+			this.#forms.settled(attempt);
 			return true;
 		},
-		present: async (id, revision, claim, lease, now) => {
+		present: async (id, revision, claim, lease, now, intent) => {
 			if (lease) {
 				try {
 					this.#assertLease(lease);
@@ -664,11 +712,13 @@ export class MemoryStorage implements StorageAdapter {
 			}
 			let current = this.#sessions.get(id);
 			if (current?.credentials?.revision !== revision || current.presented) return false;
+			this.#forms.recorded(intent);
 			this.#sessions.set(id, session({ ...current, presented: claim }));
 			this.#presentedAt.set(id, new Date(now));
 			return true;
 		},
-		unpresent: async (id, claim) => {
+		unpresent: async (id, claim, attempt) => {
+			this.#forms.settled(attempt);
 			let current = this.#sessions.get(id);
 			if (!current?.presented || !Buffer.from(current.presented).equals(claim)) return;
 			let { presented: _, ...rest } = current;
@@ -892,24 +942,28 @@ export class MemoryStorage implements StorageAdapter {
 					},
 					...(owed.presented ? { presented: bytes(owed.presented) } : {}),
 				})),
-		present: async (sessionId, revision, claim, lease, now) => {
+		present: async (sessionId, revision, claim, lease, now, intent) => {
 			this.#assertLease(lease);
 			let owed = this.#owed.get(sessionId);
 			if (!owed || owed.credentials.revision !== revision || owed.presented) return false;
+			this.#forms.recorded(intent);
 			owed.presented = bytes(claim);
 			owed.presentedAt = new Date(now);
 			return true;
 		},
-		unpresent: async (sessionId, claim) => {
+		unpresent: async (sessionId, claim, attempt) => {
+			this.#forms.settled(attempt);
 			let owed = this.#owed.get(sessionId);
 			if (owed?.presented && Buffer.from(owed.presented).equals(claim)) {
 				delete owed.presented;
 				delete owed.presentedAt;
 			}
 		},
-		restage: async (sessionId, claim, credentials) => {
+		restage: async (sessionId, claim, credentials, attempt) => {
 			let owed = this.#owed.get(sessionId);
 			if (!owed?.presented || !Buffer.from(owed.presented).equals(claim)) return false;
+			this.#forms.admit(credentials.ciphertext, [owed.credentials.ciphertext]);
+			this.#forms.settled(attempt);
 			delete owed.presented;
 			delete owed.presentedAt;
 			owed.credentials = {
@@ -919,7 +973,7 @@ export class MemoryStorage implements StorageAdapter {
 			};
 			return true;
 		},
-		reclaim: async (sessionId, revision, from, to, olderThanMs, lease, now) => {
+		reclaim: async (sessionId, revision, from, to, olderThanMs, lease, now, intent) => {
 			this.#assertLease(lease);
 			let owed = this.#owed.get(sessionId);
 			if (
@@ -929,6 +983,7 @@ export class MemoryStorage implements StorageAdapter {
 			) {
 				return false;
 			}
+			this.#forms.recorded(intent);
 			owed.presented = bytes(to);
 			owed.presentedAt = new Date(now);
 			return true;
@@ -940,8 +995,9 @@ export class MemoryStorage implements StorageAdapter {
 			owed.attempts++;
 			owed.nextAt = new Date(nextAt);
 		},
-		done: async (sessionId, covered, lease) => {
+		done: async (sessionId, covered, lease, attempt) => {
 			this.#assertLease(lease);
+			this.#forms.settled(attempt);
 			let owed = this.#owed.get(sessionId);
 			let claimed = owed?.presented && Buffer.from(owed.presented);
 			if (

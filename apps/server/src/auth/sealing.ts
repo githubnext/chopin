@@ -14,6 +14,7 @@ import { corrupt, StorageError } from "../storage/errors";
 import { TwoClockMoment } from "../two-clocks";
 
 import type { KeyVaultKey } from "../azure/key-vault";
+import type { CredentialForm } from "../storage/port";
 
 const LOCAL_VERSION = 1;
 const VAULT_VERSION = 2;
@@ -117,8 +118,14 @@ export type CredentialVault = {
 	seal: "local" | "key-vault";
 };
 
-/** A seal made ready by `CredentialSealer.prepare`: it seals one credential, with local work alone. */
-export type PreparedSeal = { seal(aad: string, value: unknown): Promise<Uint8Array> };
+/**
+ * A seal made ready by `CredentialSealer.prepare`: it seals one credential, with local work alone,
+ * under `form`, as storage reads it from the sealed bytes (`credentialForm`).
+ */
+export type PreparedSeal = {
+	form: CredentialForm;
+	seal(aad: string, value: unknown): Promise<Uint8Array>;
+};
 
 /**
  * Seals and opens one kind of stored credential, `context`, from the deployment's
@@ -176,7 +183,7 @@ export class CredentialSealer {
 	async prepare(): Promise<PreparedSeal> {
 		let local = this.#local;
 		if (this.#vault?.seal !== "key-vault") {
-			return { seal: async (aad, value) => encrypted(await local, aad, value) };
+			return { form: "local", seal: async (aad, value) => encrypted(await local, aad, value) };
 		}
 		let dataKey = random(DATA_KEY_BYTES);
 		let wrapped: { keyId: string; value: Uint8Array };
@@ -209,6 +216,7 @@ export class CredentialSealer {
 		dataKey.fill(0);
 		let used = false;
 		return {
+			form: `kv:${wrapped.keyId}`,
 			seal: async (aad, value) => {
 				// One data key seals one credential.
 				if (used) throw new Error("A prepared seal seals one credential");

@@ -177,7 +177,7 @@ export class PostgresAiCredentialStore implements AiCredentialStore {
 		if (marked) this.cutoffs.cut(record.userId);
 		return marked;
 	}
-	refreshed(lease: Lease, record: AiCredentialRecord, tokens: Uint8Array) {
+	refreshed(lease: Lease, record: AiCredentialRecord, tokens: Uint8Array, attempt?: string) {
 		return this.run(
 			"save an AI sign-in's refreshed tokens",
 			() =>
@@ -191,11 +191,20 @@ export class PostgresAiCredentialStore implements AiCredentialStore {
 						AND tokens IS NOT DISTINCT FROM ${record.tokens ?? null}
 					RETURNING provider
 				`;
-					return rows.length > 0;
+					if (rows.length === 0) return false;
+					if (attempt) {
+						await transaction`DELETE FROM credential_custody WHERE attempt = ${attempt}::uuid`;
+					}
+					return true;
 				}),
 		);
 	}
-	signedIn(lease: Lease, record: AiCredentialRecord, replaced: AiCredentialRecord | undefined) {
+	signedIn(
+		lease: Lease,
+		record: AiCredentialRecord,
+		replaced: AiCredentialRecord | undefined,
+		attempt?: string,
+	) {
 		return this.#cut(
 			record.userId,
 			this.run("save an AI sign-in", () =>
@@ -229,7 +238,11 @@ export class PostgresAiCredentialStore implements AiCredentialStore {
 						ON CONFLICT (user_id, provider) DO NOTHING
 						RETURNING provider
 					`;
-					return rows.length > 0;
+					if (rows.length === 0) return false;
+					if (attempt) {
+						await transaction`DELETE FROM credential_custody WHERE attempt = ${attempt}::uuid`;
+					}
+					return true;
 				})),
 		);
 	}

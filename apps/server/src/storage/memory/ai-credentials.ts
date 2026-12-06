@@ -40,11 +40,26 @@ export class MemoryAiCredentialStore implements AiCredentialStore {
 			/** Throws unless `lease` is held now, as every cutoff must be written under it. */
 			assertLease: (lease: Lease) => void;
 			cutoffs: AiCutoffs;
+			/** Throws where a value about to be written is sealed under a fenced form. */
+			admit?: (bytes: Uint8Array | undefined, kept: readonly (Uint8Array | undefined)[]) => void;
+			/** Removes the custody record of `attempt`, the attempt a write settles. */
+			settled?: (attempt: string | undefined) => void;
 		},
 	) {}
+	/** Every credential kept, for a census. */
+	all(): AiCredentialRecord[] {
+		return [...this.#records.values()].map(copyCredential);
+	}
+	/** Refused where `record`'s values written over `before`'s are sealed under a fenced form. */
+	#admit(record: AiCredentialRecord, before: AiCredentialRecord | undefined) {
+		let kept = [before?.ciphertext, before?.tokens];
+		this.deps.admit?.(record.ciphertext, kept);
+		this.deps.admit?.(record.tokens, kept);
+	}
 	async put(lease: Lease, record: AiCredentialRecord) {
 		this.deps.assertLease(lease);
 		if (!this.deps.userExists(record.userId)) throw missing(`user ${record.userId} does not exist`);
+		this.#admit(record, this.#records.get(`${record.userId}\n${record.provider}`));
 		this.#records.set(`${record.userId}\n${record.provider}`, copyCredential(record));
 		this.deps.cutoffs.cut(record.userId);
 	}
@@ -77,24 +92,35 @@ export class MemoryAiCredentialStore implements AiCredentialStore {
 		this.deps.cutoffs.cut(record.userId);
 		return true;
 	}
-	async refreshed(lease: Lease, record: AiCredentialRecord, tokens: Uint8Array) {
+	async refreshed(lease: Lease, record: AiCredentialRecord, tokens: Uint8Array, attempt?: string) {
 		this.deps.assertLease(lease);
 		let found = this.#same(record);
 		if (!found || !sameBytes(found.tokens, record.tokens)) return false;
+		this.deps.admit?.(tokens, [found.ciphertext, found.tokens]);
 		found.tokens = new Uint8Array(tokens);
+		this.deps.settled?.(attempt);
 		return true;
 	}
 	async signedIn(
 		lease: Lease,
 		record: AiCredentialRecord,
 		replaced: AiCredentialRecord | undefined,
+		attempt?: string,
 	) {
 		this.deps.assertLease(lease);
 		if (!this.deps.userExists(record.userId)) throw missing(`user ${record.userId} does not exist`);
 		let key = `${record.userId}\n${record.provider}`;
 		let current = replaced ? this.#same(replaced) !== undefined : !this.#records.has(key);
-		if (current) this.#records.set(key, copyCredential(record));
-		this.deps.cutoffs.cut(record.userId);
+		try {
+			if (current) {
+				this.#admit(record, this.#records.get(key));
+				this.#records.set(key, copyCredential(record));
+				this.deps.settled?.(attempt);
+			}
+		} finally {
+			// Counted whether or not it was written, as PostgreSQL's counts every write that settles.
+			this.deps.cutoffs.cut(record.userId);
+		}
 		return current;
 	}
 	/** The stored row while it is still the credential `record` was read as. */

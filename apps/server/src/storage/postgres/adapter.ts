@@ -8,6 +8,7 @@ import { childSidecarWithoutConversation } from "../child-conversation";
 import {
 	conflict,
 	corrupt,
+	CredentialFormFenced,
 	missing,
 	StorageError,
 	StorageUnreachable,
@@ -16,6 +17,7 @@ import {
 } from "../errors";
 import { migrate, verifyMigrations } from "./migrations";
 import { PostgresNavigationStore } from "./navigation";
+import { PostgresCredentialFormStore } from "./credential-forms";
 import { PostgresBackgroundJobStore } from "./jobs";
 import { PostgresExperimentStore } from "./experiments";
 import { PostgresChatAttachmentStore } from "./chat-attachments";
@@ -109,6 +111,7 @@ import type {
 	BackgroundJobStore,
 	ChannelStore,
 	CollaborationStore,
+	CustodyIntent,
 	LeaseStore,
 	NavigationStore,
 	OwedRevocation,
@@ -490,6 +493,24 @@ function lease(row: LeaseRow): Lease {
 	};
 }
 
+/**
+ * Writes `intent`'s custody record, where there is one, in the transaction `sql` is: refused by the
+ * database (CF001) where its form is fenced, which ends that transaction.
+ */
+async function intended(sql: SQL, intent: CustodyIntent | undefined): Promise<void> {
+	if (!intent) return;
+	await sql`
+		INSERT INTO credential_custody (attempt, kind, target_table, target_row, form)
+		VALUES (${intent.attempt}::uuid, ${intent.kind}, ${intent.table}, ${intent.row}, ${intent.form})
+	`;
+}
+
+/** Removes the custody record of `attempt`, where there is one, in the transaction `sql` is. */
+async function settled(sql: SQL, attempt: string | undefined): Promise<void> {
+	if (!attempt) return;
+	await sql`DELETE FROM credential_custody WHERE attempt = ${attempt}::uuid`;
+}
+
 function postgresCode(err: unknown): string | undefined {
 	if (!err || typeof err !== "object") return undefined;
 	if ("errno" in err && typeof err.errno === "string") return err.errno;
@@ -758,15 +779,26 @@ function recyclable(open: () => SQL): { sql: SQL; recycle(): Promise<void> } {
 	};
 }
 
+/**
+ * What every connection this release opens to its database says as it opens: `chopin.fence`, which
+ * the database's triggers read to tell this release's sessions from an earlier release's (migration
+ * 111), and an `application_name` beginning `chopin fence-v1`, which `pg_stat_activity` shows of
+ * every connection, so a retirement lists those that aren't this release's.
+ */
+export function fenceTagged(name = `chopin fence-v1 ${process.pid}`): Record<string, string> {
+	return { application_name: name, "chopin.fence": "v1" };
+}
+
 function leaseConnection(url: string): LeaseConnection {
-	// A name unique to this connection lets the main pool find and end its session.
-	let name = `chopin-lease-renewal-${crypto.randomUUID()}`;
+	// A name unique to this connection lets the main pool find and end its session; PostgreSQL keeps
+	// 63 bytes of it.
+	let name = `chopin fence-v1 lease ${crypto.randomUUID()}`;
 	let sql = new SQL(url, {
 		connectionTimeout: 5,
 		idleTimeout: 30,
 		max: 1,
 		connection: {
-			application_name: name,
+			...fenceTagged(name),
 			statement_timeout: LEASE_RENEW_TIMEOUT_MS,
 			lock_timeout: LEASE_RENEW_LOCK_TIMEOUT_MS,
 			idle_in_transaction_session_timeout: LEASE_RENEW_IDLE_MS,
@@ -791,7 +823,9 @@ export class PostgresStorage implements StorageAdapter {
 	constructor(url: string, options: { connections?: number } = {}) {
 		this.#url = url;
 		let max = options.connections ?? 10;
-		let pool = recyclable(() => new SQL(url, { connectionTimeout: 10, idleTimeout: 30, max }));
+		let pool = recyclable(() =>
+			new SQL(url, { connectionTimeout: 10, idleTimeout: 30, max, connection: fenceTagged() })
+		);
 		this.#sql = pool.sql;
 		this.#pool = pool;
 		this.#renewal = leaseConnection(url);
@@ -878,6 +912,10 @@ export class PostgresStorage implements StorageAdapter {
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
 			(transaction, lease) => this.#assertLease(transaction, lease),
+		);
+		this.credentialForms = new PostgresCredentialFormStore(
+			this.#sql,
+			(action, execute) => this.#run(action, execute),
 		);
 		this.aiCredentials = new PostgresAiCredentialStore(
 			this.#sql,
@@ -999,19 +1037,22 @@ export class PostgresStorage implements StorageAdapter {
 	};
 
 	readonly sessions: SessionStore = {
-		create: input =>
-			this.#run("create login session", async () => {
-				await this.#sql`
-				INSERT INTO web_sessions (
-					id, user_id, expires_at, created_at, secret_hash, credential_ciphertext, credential_revision
-				) VALUES (
-					${input.id}, ${input.userId}, ${input.expiresAt}, ${input.createdAt},
-					${input.credentials?.secretHash ?? null}, ${input.credentials?.ciphertext ?? null},
-					${input.credentials?.revision ?? null}
-				)
-			`;
-			}),
-		createAuthorized: (input, authorizedAt) =>
+		create: (input, attempt) =>
+			this.#run("create login session", () =>
+				this.#sql.begin(async transaction => {
+					await transaction`
+						INSERT INTO web_sessions (
+							id, user_id, expires_at, created_at, secret_hash, credential_ciphertext,
+							credential_revision
+						) VALUES (
+							${input.id}, ${input.userId}, ${input.expiresAt}, ${input.createdAt},
+							${input.credentials?.secretHash ?? null}, ${input.credentials?.ciphertext ?? null},
+							${input.credentials?.revision ?? null}
+						)
+					`;
+					await settled(transaction, attempt);
+				})),
+		createAuthorized: (input, authorizedAt, attempt) =>
 			this.#run("create an authorized login session", () =>
 				this.#sql.begin(async transaction => {
 					// The person's row orders this with a refusal of theirs (GitHubRefusalStore.refuse).
@@ -1032,6 +1073,7 @@ export class PostgresStorage implements StorageAdapter {
 							${input.credentials?.revision ?? null}
 						)
 					`;
+					await settled(transaction, attempt);
 					return true;
 				})),
 		get: (id, now) =>
@@ -1081,7 +1123,7 @@ export class PostgresStorage implements StorageAdapter {
 			`;
 				return !!found;
 			}),
-		rotate: (id, expectedRevision, credentials, lease, createdAt) =>
+		rotate: (id, expectedRevision, credentials, lease, createdAt, attempt) =>
 			this.#run("rotate session credentials", async () => {
 				if (credentials.revision !== expectedRevision + 1) {
 					throw conflict("invalid credential revision");
@@ -1113,17 +1155,21 @@ export class PostgresStorage implements StorageAdapter {
 							AND COALESCE(credential_revision, held_revision) = ${expectedRevision}
 						RETURNING id
 					`;
-					return updated.length > 0;
+					if (updated.length === 0) return false;
+					await settled(sql, attempt);
+					return true;
 				};
-				if (!lease) return rotate(this.#sql);
+				if (!lease && !attempt) return rotate(this.#sql);
 				return this.#sql.begin(async transaction => {
-					await this.#assertLease(transaction, lease).catch((err: unknown) => {
-						throw unavailable("ending a login needs the writer lease", err);
-					});
+					if (lease) {
+						await this.#assertLease(transaction, lease).catch((err: unknown) => {
+							throw unavailable("ending a login needs the writer lease", err);
+						});
+					}
 					return rotate(transaction);
 				});
 			}),
-		present: (id, revision, claim, lease) =>
+		present: (id, revision, claim, lease, _now, intent) =>
 			this.#run("claim a renewal's refresh token", async () => {
 				let present = async (sql: SQL) => {
 					let updated = await sql<{ id: string }[]>`
@@ -1132,24 +1178,30 @@ export class PostgresStorage implements StorageAdapter {
 							AND presented IS NULL
 						RETURNING id
 					`;
-					return updated.length > 0;
+					if (updated.length === 0) return false;
+					// Refused, with the claim, where the form it prepared is fenced: nothing is asked.
+					await intended(sql, intent);
+					return true;
 				};
-				if (!lease) return present(this.#sql);
+				if (!lease && !intent) return present(this.#sql);
 				return this.#sql.begin(async transaction => {
-					await this.#assertLease(transaction, lease).catch((err: unknown) => {
-						throw unavailable("a renewal needs the writer lease", err);
-					});
+					if (lease) {
+						await this.#assertLease(transaction, lease).catch((err: unknown) => {
+							throw unavailable("a renewal needs the writer lease", err);
+						});
+					}
 					return present(transaction);
 				});
 			}),
-		unpresent: (id, claim) =>
-			this.#run("clear a renewal's claim", async () => {
-				await this
-					.#sql`
+		unpresent: (id, claim, attempt) =>
+			this.#run("clear a renewal's claim", () =>
+				this.#sql.begin(async transaction => {
+					await transaction`
 						UPDATE web_sessions SET presented = NULL, presented_at = NULL
 						WHERE id = ${id} AND presented = ${claim}
 					`;
-			}),
+					await settled(transaction, attempt);
+				})),
 		delete: (id, lease, now) =>
 			this.#run("delete login session", () =>
 				this.#sql.begin(async transaction => {
@@ -1484,6 +1536,7 @@ export class PostgresStorage implements StorageAdapter {
 	readonly plannerCredentials: PostgresPlannerCredentialStore;
 	readonly machineDatabases: PostgresMachineDatabaseStore;
 	readonly repositoryLogins: PostgresRepositoryLoginStore;
+	readonly credentialForms: PostgresCredentialFormStore;
 	readonly revocationsOwed: RevocationOwedStore = {
 		due: (now, limit) =>
 			this.#run("read owed revocations", async () => {
@@ -1498,7 +1551,7 @@ export class PostgresStorage implements StorageAdapter {
 				`;
 				return rows.map(owed);
 			}),
-		present: (sessionId, revision, claim, lease) =>
+		present: (sessionId, revision, claim, lease, _now, intent) =>
 			this.#run("claim a revocation's refresh token", () =>
 				this.#sql.begin(async transaction => {
 					await this.#assertLease(transaction, lease);
@@ -1507,27 +1560,34 @@ export class PostgresStorage implements StorageAdapter {
 						WHERE session_id = ${sessionId} AND revision = ${revision} AND presented IS NULL
 						RETURNING session_id AS "sessionId"
 					`;
-					return updated.length > 0;
+					if (updated.length === 0) return false;
+					await intended(transaction, intent);
+					return true;
 				})),
-		unpresent: (sessionId, claim) =>
-			this.#run("clear an owed revocation's claim", async () => {
-				await this.#sql`
-					UPDATE revocations_owed SET presented = NULL, presented_at = NULL
-					WHERE session_id = ${sessionId} AND presented = ${claim}
-				`;
-			}),
-		restage: (sessionId, claim, credentials) =>
-			this.#run("keep a grant to revoke", async () => {
-				let updated = await this.#sql<{ sessionId: string }[]>`
-					UPDATE revocations_owed
-					SET secret_hash = ${credentials.secretHash}, ciphertext = ${credentials.ciphertext},
-						revision = ${credentials.revision}, presented = NULL, presented_at = NULL
-					WHERE session_id = ${sessionId} AND presented = ${claim}
-					RETURNING session_id AS "sessionId"
-				`;
-				return updated.length > 0;
-			}),
-		reclaim: (sessionId, revision, from, to, olderThanMs, lease) =>
+		unpresent: (sessionId, claim, attempt) =>
+			this.#run("clear an owed revocation's claim", () =>
+				this.#sql.begin(async transaction => {
+					await transaction`
+						UPDATE revocations_owed SET presented = NULL, presented_at = NULL
+						WHERE session_id = ${sessionId} AND presented = ${claim}
+					`;
+					await settled(transaction, attempt);
+				})),
+		restage: (sessionId, claim, credentials, attempt) =>
+			this.#run("keep a grant to revoke", () =>
+				this.#sql.begin(async transaction => {
+					let updated = await transaction<{ sessionId: string }[]>`
+						UPDATE revocations_owed
+						SET secret_hash = ${credentials.secretHash}, ciphertext = ${credentials.ciphertext},
+							revision = ${credentials.revision}, presented = NULL, presented_at = NULL
+						WHERE session_id = ${sessionId} AND presented = ${claim}
+						RETURNING session_id AS "sessionId"
+					`;
+					if (updated.length === 0) return false;
+					await settled(transaction, attempt);
+					return true;
+				})),
+		reclaim: (sessionId, revision, from, to, olderThanMs, lease, _now, intent) =>
 			this.#run("take over a revocation's claim", () =>
 				this.#sql.begin(async transaction => {
 					await this.#assertLease(transaction, lease);
@@ -1541,7 +1601,9 @@ export class PostgresStorage implements StorageAdapter {
 					}))
 						RETURNING session_id AS "sessionId"
 					`;
-					return updated.length > 0;
+					if (updated.length === 0) return false;
+					await intended(transaction, intent);
+					return true;
 				})),
 		failed: (sessionId, nextAt, lease) =>
 			this.#run("put off an owed revocation", () =>
@@ -1552,7 +1614,7 @@ export class PostgresStorage implements StorageAdapter {
 						WHERE session_id = ${sessionId}
 					`;
 				})),
-		done: (sessionId, covered, lease) =>
+		done: (sessionId, covered, lease, attempt) =>
 			this.#run("remove an owed revocation", () =>
 				this.#sql.begin(async transaction => {
 					await this.#assertLease(transaction, lease);
@@ -1562,6 +1624,7 @@ export class PostgresStorage implements StorageAdapter {
 							AND presented IS NOT DISTINCT FROM ${covered.claim ?? null}
 						RETURNING session_id AS "sessionId"
 					`;
+					await settled(transaction, attempt);
 					return deleted.length > 0;
 				})),
 		count: () =>
@@ -1759,7 +1822,12 @@ export class PostgresStorage implements StorageAdapter {
 			// behind on the pool. The database ends each of its statements after a little longer, so one that
 			// waits on a lock doesn't outlive the check either; the client's limit comes first, so the start
 			// always hears that it can't reach the database.
-			let probe = new SQL(this.#url, { connectionTimeout: 3, idleTimeout: 1, max: 1 });
+			let probe = new SQL(this.#url, {
+				connectionTimeout: 3,
+				idleTimeout: 1,
+				max: 1,
+				connection: fenceTagged(),
+			});
 			try {
 				await answered(
 					probe`SELECT set_config('statement_timeout', ${String(HEALTH_ANSWER_MS + 1_000)}, false)`,
@@ -1788,6 +1856,12 @@ export class PostgresStorage implements StorageAdapter {
 			let code = postgresCode(err);
 			if (code === "23505") throw conflict(`${action} conflicts with an existing record`);
 			if (code === "23503") throw missing(`${action} refers to a missing record`);
+			if (code === "CF001") {
+				throw new CredentialFormFenced(
+					`cannot ${action}: the form it was sealed under is being retired`,
+					{ cause: err },
+				);
+			}
 			let lost = connectionLost(err);
 			if (lost) throw new StorageUnreachable(`cannot ${action}`, lost, err);
 			let refused = code === undefined ? undefined : SIGN_IN_REFUSED.get(code);

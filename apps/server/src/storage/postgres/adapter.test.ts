@@ -2933,6 +2933,7 @@ if (url) {
 				"110_sign_out_generation",
 				"112_github_refusals_database_clock",
 				"113_chat_queue_caller",
+				"115_credential_forms",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,
