@@ -8,7 +8,8 @@ import { GitHubError } from "./client";
 
 type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
-const REQUEST_TIMEOUT_MS = 15_000;
+/** How long one GitHub request may take before it is abandoned. */
+export const REQUEST_TIMEOUT_MS = 15_000;
 /** The most check runs, statuses and workflow runs one read returns; GitHub's own page size. */
 export const READ_LIMIT = 100;
 const MESSAGE_LIMIT = 300;
