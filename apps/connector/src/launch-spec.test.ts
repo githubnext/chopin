@@ -743,6 +743,34 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 		});
 	}
 
+	test("with settings Git reads from elsewhere, or a git directory elsewhere, is left where it is", () => {
+		// Settings only this work tree reads.
+		let worktree = restored();
+		git(worktree.work, "config", "extensions.worktreeConfig", "true");
+		git(worktree.work, "config", "--worktree", "core.fsmonitor", `touch ${worktree.ran}`);
+		expect(start(worktree).status).toBe(0);
+		expect(existsSync(worktree.ran)).toBe(false);
+		expect(git(worktree.work, "rev-parse", "HEAD")).toBe(worktree.base);
+		// A setting a plain clone doesn't write, however harmless.
+		let other = restored();
+		git(other.work, "config", "user.name", "Mona");
+		expect(start(other).status).toBe(0);
+		expect(git(other.work, "rev-parse", "HEAD")).toBe(other.base);
+		// A git directory shared with another repository.
+		let common = restored();
+		writeFileSync(join(common.work, ".git", "commondir"), "../elsewhere\n");
+		expect(start(common).status).toBe(0);
+		rmSync(join(common.work, ".git", "commondir"));
+		expect(git(common.work, "rev-parse", "HEAD")).toBe(common.base);
+		// A .git that is a file naming a git directory elsewhere.
+		let linked = restored();
+		let moved = join(linked.work, "..", "moved.git");
+		spawnSync("mv", [join(linked.work, ".git"), moved]);
+		writeFileSync(join(linked.work, ".git"), `gitdir: ${moved}\n`);
+		expect(start(linked).status).toBe(0);
+		expect(git(linked.work, "rev-parse", "HEAD")).toBe(linked.base);
+	});
+
 	test("with a hook in its own folder moves, and the hook doesn't run", () => {
 		let repo = restored();
 		writeFileSync(
