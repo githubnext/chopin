@@ -4033,8 +4033,7 @@ export class AgentLink {
 				let control = this.#controls.get(message.request);
 				this.#controls.delete(message.request);
 				if (message.ok) control?.resolve();
-				else if (message.unsent) control?.reject(new SteerUnsent(message.message));
-				else control?.reject(new Error(message.message ?? "The machine refused."));
+				else control?.reject(steerRefusal(message, this.#options.features));
 				return;
 			}
 			case "input-request":
@@ -4239,4 +4238,17 @@ export class AgentLink {
 			this.#inputs.delete(request);
 		}
 	}
+}
+
+/**
+ * What a refused `steer` fails with: `SteerUnsent`, that nothing of it reached the turn, only from a
+ * link that took `steer-unsent`. Any other link may have given it to the turn, whatever it says.
+ */
+export function steerRefusal(
+	message: { message?: string; unsent?: true },
+	features: readonly string[] | undefined,
+): Error {
+	return message.unsent && features?.includes(AGENT_FEATURES.steerUnsent)
+		? new SteerUnsent(message.message)
+		: new Error(message.message ?? "The machine refused.");
 }
