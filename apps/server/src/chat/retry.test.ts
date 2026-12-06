@@ -8,7 +8,7 @@ import { expect, test } from "bun:test";
 import * as Chat from "./service";
 import { retryTarget } from "./retry";
 import { harness, installJobCleanup, member, until } from "./job.test-fixtures";
-import { PlannerDisconnectedError } from "../harness/remote/link";
+import { PlannerDisconnectedError, PlannerLinkClosedError } from "../harness/remote/link";
 
 import type { Chat as Wire, Request } from "@chopin/protocol";
 import type { PlannerTurnMessage } from "../harness/session";
@@ -147,51 +147,69 @@ test("a Retry that fails again leaves one failure, the new one, after the same m
 	expect(h.chat.entries[2]!.turnFailure).toMatchObject({ kind: "error", request: ask.requestId });
 });
 
-test("a reply its machine's dropped connection cut off is run again by its sender's Retry once the machine is back, never while it is away", async () => {
-	let h = recording();
-	let ask = member("@chopin draft it");
-	await Chat.send(h.context, speaking("ana"), ask);
-	await until(() => h.prompts.length > 0);
-	h.emit("assistant.message_delta", { messageId: "m1", deltaContent: "Partial draft." });
-	h.emit("assistant.message", { messageId: "m1" });
-	await until(() => h.chat.entries.some(entry => entry.text === "Partial draft."));
-	// The machine's connector restarts: the agent goes with it, and the turn with its connection.
-	h.emitPart({ type: "error", error: new PlannerDisconnectedError() });
-	h.emit("session.idle");
-	await until(() => !h.chat.busy);
-	expect(h.chat.entries.at(-1)!.turnFailure).toEqual({ kind: "dropped", request: ask.requestId });
-	let before = [...h.chat.entries];
+for (
+	let [how, cut] of [
+		["kept for its client", () => new PlannerDisconnectedError()],
+		["closed for good", () => new PlannerLinkClosedError()],
+	] as const
+) {
+	test(`a reply cut off as its machine's link was ${how} is run again by its sender's Retry once the machine is back, exactly once, never while it is away`, async () => {
+		let h = recording();
+		let ask = member("@chopin draft it");
+		await Chat.send(h.context, speaking("ana"), ask);
+		await until(() => h.prompts.length > 0);
+		h.emit("assistant.message_delta", { messageId: "m1", deltaContent: "Partial draft." });
+		h.emit("assistant.message", { messageId: "m1" });
+		await until(() => h.chat.entries.some(entry => entry.text === "Partial draft."));
+		// The machine's connector restarts: the agent goes with it, and the turn with its connection.
+		h.emitPart({ type: "error", error: cut() });
+		h.emit("session.idle");
+		await until(() => !h.chat.busy);
+		expect(h.chat.entries.at(-1)!.turnFailure).toEqual({ kind: "dropped", request: ask.requestId });
+		let before = [...h.chat.entries];
 
-	// While the machine is away, asking again can't run, and nothing changes.
-	let away: Frame[] = [];
-	h.context.plannerNotAttached = async () => ({
-		reason: "reconnecting",
-		message: "This session's machine is reconnecting, so this message wasn't sent.",
-	});
-	await Chat.retry(h.context, speaking("ana", away), retrying(ask.requestId));
-	expect(away).toEqual([
-		expect.objectContaining({ kind: "session:error", code: "planner-not-attached" }),
-	]);
-	expect(h.chat.entries).toEqual(before);
-	expect(h.given).toHaveLength(1);
+		// While the machine is away, asking again can't run, and nothing changes.
+		let away: Frame[] = [];
+		h.context.plannerNotAttached = async () => ({
+			reason: "reconnecting",
+			message: "This session's machine is reconnecting, so this message wasn't sent.",
+		});
+		await Chat.retry(h.context, speaking("ana", away), retrying(ask.requestId));
+		expect(away).toEqual([
+			expect.objectContaining({ kind: "session:error", code: "planner-not-attached" }),
+		]);
+		expect(h.chat.entries).toEqual(before);
+		expect(h.given).toHaveLength(1);
 
-	// Once it is back, the same message runs again, and the cut-off attempt goes.
-	let back: Frame[] = [];
-	h.context.plannerNotAttached = async () => undefined;
-	// The room finds the Planner's owner the machine holds, as a hosted room does.
-	Object.assign(h.context.auth.storage.channels, {
-		readAgent: async () => ({
-			agent: { ownerSessionId: "session", generation: 1, summary: "", transcriptCursor: 0 },
-		}),
+		// Once it is back, the same message runs again, and the cut-off attempt goes.
+		let back: Frame[] = [];
+		h.context.plannerNotAttached = async () => undefined;
+		// The room finds the Planner's owner the machine holds, as a hosted room does.
+		Object.assign(h.context.auth.storage.channels, {
+			readAgent: async () => ({
+				agent: { ownerSessionId: "session", generation: 1, summary: "", transcriptCursor: 0 },
+			}),
+		});
+		await Chat.retry(h.context, speaking("ana", back), retrying(ask.requestId));
+		expect(back).toEqual([
+			expect.objectContaining({ kind: "chat:retry", message: ask.requestId }),
+		]);
+		await until(() => h.given.length === 2);
+		expect(h.given[1]!.message).toEqual({ id: ask.requestId, retry: true });
+		expect(h.chat.entries.map(entry => entry.text)).toEqual(["draft it"]);
+		// Its turn ends, and nothing runs it again.
+		h.emit("assistant.message_delta", { messageId: "m2", deltaContent: "Drafted." });
+		h.emit("assistant.message", { messageId: "m2" });
+		h.emit("session.idle");
+		await until(() => !h.chat.busy);
+		await Bun.sleep(20);
+		expect(h.given).toHaveLength(2);
+		expect(h.chat.entries.map(entry => [entry.author.kind, entry.text])).toEqual([
+			["member", "draft it"],
+			["agent", "Drafted."],
+		]);
 	});
-	await Chat.retry(h.context, speaking("ana", back), retrying(ask.requestId));
-	expect(back).toEqual([
-		expect.objectContaining({ kind: "chat:retry", message: ask.requestId }),
-	]);
-	await until(() => h.given.length === 2);
-	expect(h.given[1]!.message).toEqual({ id: ask.requestId, retry: true });
-	expect(h.chat.entries.map(entry => entry.text)).toEqual(["draft it"]);
-});
+}
 
 test("a Retry whose machine goes again while its account is checked starts nothing, and the cut-off reply stays", async () => {
 	let h = recording();
