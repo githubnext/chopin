@@ -94,10 +94,10 @@ export class MemoryOAuthStore implements OAuthStore {
 	}
 	async redeem(id: string, at: Date) {
 		let found = this.#grants.get(id);
-		if (found && this.deps.pending(found.userId)) return "pending" as const;
 		if (!found || found.generation !== 0 || found.endedAt || found.codeExpiresAt <= at) {
 			return false;
 		}
+		if (this.deps.pending(found.userId)) return "pending" as const;
 		found.generation = 1;
 		found.rotatedAt = new Date(at);
 		found.usedAt = new Date(at);
@@ -105,12 +105,17 @@ export class MemoryOAuthStore implements OAuthStore {
 	}
 	async rotate(id: string, from: number, at: Date) {
 		let found = this.#grants.get(id);
-		if (found && this.deps.pending(found.userId)) return "pending" as const;
 		if (!found || from < 1 || found.generation !== from || found.endedAt) return false;
+		if (this.deps.pending(found.userId)) return "pending" as const;
 		found.generation = from + 1;
 		found.rotatedAt = new Date(at);
 		if (found.usedAt < at) found.usedAt = new Date(at);
 		return true;
+	}
+	async standsAt(id: string, generation: number) {
+		let found = this.#grants.get(id);
+		if (!found || found.generation !== generation || found.endedAt) return false;
+		return this.deps.pending(found.userId) ? "pending" as const : true;
 	}
 	async revoke(id: string, at: Date) {
 		let found = this.#grants.get(id);

@@ -1008,10 +1008,13 @@ ${
 					await storage.oauth.revoke(grant.id, now);
 					return oauthError("invalid_grant", "The refresh token was already used");
 				}
-				if (await pending(grant.userId)) return pendingAnswer();
-				// The client lost the answer to its refresh: the same successor, again. Nothing is
-				// written, so a revocation that lands just after this read still holds: every token
-				// answered here reads the grant again at its first use and its next refresh.
+				// The client lost the answer to its refresh: the same successor, again, while the grant is
+				// still at it, read with whether the person's refusal is pending. Nothing is written, so a
+				// revocation that lands just after this read still holds: every token answered here reads
+				// the grant again at its first use and its next refresh.
+				let stands = await storage.oauth.standsAt(grant.id, grant.generation);
+				if (stands === "pending") return pendingAnswer();
+				if (!stands) continue;
 				return issued(grant, grant.generation, now, scopes);
 			}
 			let rotated = await storage.oauth.rotate(grant.id, grant.generation, now);

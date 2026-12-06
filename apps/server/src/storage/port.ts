@@ -1299,9 +1299,10 @@ export interface OAuthStore {
 	byCode(codeHash: Uint8Array): Promise<OAuthGrantRecord | undefined>;
 	/**
 	 * Redeems the grant's code: generation 0 becomes 1 at `at`, while the code hasn't expired and
-	 * the grant hasn't ended. Returns whether this call redeemed it, or `pending`, changing nothing,
-	 * while a GitHub refusal of the grant's person is pending (`GitHubRefusalStore.pend`), ordered
-	 * with that as an approval is.
+	 * the grant hasn't ended. Returns whether this call redeemed it; where it could, `pending`,
+	 * changing nothing, while a GitHub refusal of the grant's person is pending
+	 * (`GitHubRefusalStore.pend`), decided in one step with the grant's state, ordered with that as an
+	 * approval is.
 	 */
 	redeem(id: string, at: Date): Promise<boolean | "pending">;
 	/**
@@ -1309,6 +1310,11 @@ export interface OAuthStore {
 	 * `from` and hasn't ended. Returns whether this call moved it, or `pending`, as `redeem`.
 	 */
 	rotate(id: string, from: number, at: Date): Promise<boolean | "pending">;
+	/**
+	 * Whether the grant is still at `generation` and hasn't ended; where it is, `pending` while a
+	 * GitHub refusal of its person is pending, decided in one step as `rotate` is.
+	 */
+	standsAt(id: string, generation: number): Promise<boolean | "pending">;
 	/** Ends the grant at `at`; false when it had ended already or doesn't exist. */
 	revoke(id: string, at: Date): Promise<boolean>;
 	/**

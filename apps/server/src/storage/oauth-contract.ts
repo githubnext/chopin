@@ -324,12 +324,21 @@ export function oauthContract(name: string, factory: StorageFactory) {
 				await storage.githubRefusals.pend(alice.userId, later(MINUTE / 4), "check-failed");
 				expect(await storage.oauth.redeem(unredeemed.id, later(MINUTE / 2))).toBe("pending");
 				expect(await storage.oauth.rotate(redeemed.id, 1, later(MINUTE / 2))).toBe("pending");
+				expect(await storage.oauth.standsAt(redeemed.id, 1)).toBe("pending");
 				expect((await storage.oauth.grant(unredeemed.id))?.generation).toBe(0);
 				expect((await storage.oauth.grant(redeemed.id))?.generation).toBe(1);
+				// What couldn't go on anyway says so first, hold or not: a code used already, a refresh
+				// token moved on from.
+				expect(await storage.oauth.redeem(redeemed.id, later(MINUTE / 2))).toBe(false);
+				expect(await storage.oauth.rotate(redeemed.id, 2, later(MINUTE / 2))).toBe(false);
+				expect(await storage.oauth.standsAt(redeemed.id, 2)).toBe(false);
 
 				await storage.githubRefusals.settle(alice.userId, later(MINUTE / 2));
 				expect(await storage.oauth.redeem(unredeemed.id, later(MINUTE / 2))).toBe(true);
 				expect(await storage.oauth.rotate(redeemed.id, 1, later(MINUTE / 2))).toBe(true);
+				expect(await storage.oauth.standsAt(redeemed.id, 2)).toBe(true);
+				expect(await storage.oauth.revoke(redeemed.id, later(MINUTE))).toBe(true);
+				expect(await storage.oauth.standsAt(redeemed.id, 2)).toBe(false);
 			} finally {
 				await storage.close();
 			}
