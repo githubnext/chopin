@@ -8,7 +8,7 @@
 import { MachineError, sameToken } from "../auth/machines";
 import type { McpTokens } from "./mcp-token";
 import type { Machines } from "../auth/machines";
-import type { AccessDecision, AccessRefusal } from "../git-proxy/access";
+import type { AccessContext, AccessDecision, AccessRefusal } from "../git-proxy/access";
 import type { AppPermissions, GitHubApp } from "../github/app";
 import type {
 	InstallationPermissions,
@@ -17,6 +17,7 @@ import type {
 	InstallationTokens,
 } from "../github/installation-tokens";
 import type { ChannelRecord } from "../storage/model";
+import type { IssuedTokens } from "./issued-tokens";
 import type { Admitted } from "./machine-github";
 import type { MachineMay } from "./machine-may";
 
@@ -204,6 +205,11 @@ export type AppInstallationTokenDeps = {
 	machineMay: MachineMay;
 	/** The App acting as itself; without it no installation token can be minted. */
 	app?: GitHubApp;
+	/**
+	 * The ends of launches, machines and people this process hears, watched while a token is minted
+	 * (`IssuedTokens.watch`).
+	 */
+	ends?: Pick<IssuedTokens, "watch">;
 	/** Runs one read of `owner/name` with the server's own read-only token for it. */
 	read<T>(owner: string, name: string, operation: (token: string) => Promise<T>): Promise<
 		T | undefined
@@ -216,7 +222,8 @@ export type AppInstallationTokenDeps = {
  * Installation tokens minted with this server's App key for exactly the repository of a live git
  * token's launch: `gitAccess` decides the launch and the person's push access first, and GitHub
  * mints for the repository's numeric ID, found from its stored node ID, never for a name. A token
- * GitHub minted for anything more, or one whose launch ended while it was minted, is revoked at once.
+ * GitHub minted for anything more, or one whose launch ended while it was minted, is revoked at once:
+ * an end stored before the last check, or one this process heard at any point after the first.
  */
 export class AppInstallationTokens implements InstallationTokens {
 	#deps: AppInstallationTokenDeps;
@@ -235,6 +242,27 @@ export class AppInstallationTokens implements InstallationTokens {
 			);
 		}
 		let { context } = decision;
+		// From here on, an end of the launch, its machine or its person that this process hears is
+		// noted, wherever the mint is when it comes.
+		let watch = this.#deps.ends?.watch({
+			machineId: context.machineId,
+			...(context.launch.kind === "run"
+				? { run: context.launch.runId }
+				: { planner: context.documentId, requester: context.userId }),
+			user: context.userId,
+		});
+		try {
+			return await this.#minted(request, context, watch);
+		} finally {
+			watch?.stop();
+		}
+	}
+
+	async #minted(
+		request: InstallationTokenRequest,
+		context: AccessContext,
+		watch: { ended(): boolean } | undefined,
+	): Promise<InstallationToken> {
 		let { id, owner, name } = context.repository;
 		let repository = `${owner}/${name}`;
 		if (request.repositoryId !== id) {
@@ -296,7 +324,9 @@ export class AppInstallationTokens implements InstallationTokens {
 			request.permissions as AppPermissions,
 		);
 		// The launch, its machine, its person and their push access, asked again now GitHub has
-		// minted: one that ended meanwhile gets nothing, and the token is revoked at once.
+		// minted: one that ended meanwhile gets nothing, and the token is revoked at once. These checks
+		// read storage; an end this process heard during them, or at any point since the first, is
+		// in the watch, decided with nothing awaited after it.
 		let after = await this.#deps.access(request.gitToken).catch(() => undefined);
 		let stillMay = after?.ok && after.context.repository.id === id
 			&& await this.#deps.machineMay(
@@ -305,7 +335,7 @@ export class AppInstallationTokens implements InstallationTokens {
 				context.documentId,
 				context.userId,
 			).catch(() => false);
-		if (!stillMay) {
+		if (!stillMay || watch?.ended()) {
 			await app.revoke(minted.token).catch(() => {});
 			let refusal = after && !after.ok ? after.refusal : undefined;
 			throw new MintRefusal(

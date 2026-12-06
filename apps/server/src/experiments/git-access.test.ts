@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from "bun:test";
 
 import { MachineError } from "../auth/machines";
 import { AppInstallationTokens, gitAccess, type GitAccessSources, MintRefusal } from "./git-access";
+import { type IssuedTokens, issuedTokens } from "./issued-tokens";
 import { credentialDigest, McpTokens } from "./mcp-token";
 import type { AccessDecision } from "../git-proxy/access";
 import type { GitHubApp } from "../github/app";
@@ -382,6 +383,93 @@ describe("an installation token for the git proxy", () => {
 			state.planner = true;
 			state.role = "push";
 			state.machine = "live";
+		}
+	});
+
+	/**
+	 * A minter whose last check, the machine's, runs `during` with this process's ends as it is asked:
+	 * the machine still serves the document, so only what this process heard can tell.
+	 */
+	function heard(github: GitHubApp, during: (ends: IssuedTokens) => void) {
+		let ends = issuedTokens({ revoke: async () => {}, live: async () => true });
+		let asked = 0;
+		let mints = new AppInstallationTokens({
+			access: token => gitAccess(sources, token),
+			machineMay: async () => {
+				if (++asked === 2) during(ends);
+				return true;
+			},
+			app: github,
+			ends,
+			read: async (_owner, _name, operation) => operation("ghs_reader"),
+			log: () => {},
+			now: () => NOW,
+		});
+		return { mints, ends };
+	}
+
+	it("is revoked, and refused, when this process hears its launch, machine or person end during its last check", async () => {
+		let cases: Array<[string, () => string, (ends: IssuedTokens) => void]> = [
+			["run taken from the machine", runToken, ends => ends.endedOn("B_1", "M_1")],
+			["run stopped", runToken, ends => ends.ended("B_1")],
+			["Planner withdrawn", plannerToken, ends => ends.plannerEnded("M_1", "D_1")],
+			["person no longer vouched for", plannerToken, ends => ends.userEnded("U_bob")],
+			["machine revoked", runToken, ends => ends.machineRevoked("M_1")],
+			[
+				"Planner placed for another person",
+				plannerToken,
+				ends =>
+					ends.add({
+						token: "ghs_carol",
+						expiresAt: NOW + 3_600_000,
+						machineId: "M_1",
+						planner: "D_1",
+						requester: "U_carol",
+						user: "U_carol",
+					}),
+			],
+		];
+		for (let [, gitToken, end] of cases) {
+			let { value, calls } = app();
+			let { mints } = heard(value, end);
+			expect(
+				await refusedWith(
+					mints.mint({ gitToken: gitToken(), repositoryId: "R_kgDOscore", permissions: read }),
+				),
+			).toBe("launch-ended");
+			expect(calls).toEqual([
+				'token I_1 101 {"contents":"read","metadata":"read"}',
+				"revoke ghs_minted",
+			]);
+		}
+	});
+
+	it("is handed out when what this process hears during its last check is another launch's end, or its Planner's token renewed for the same person", async () => {
+		let cases: Array<[() => string, (ends: IssuedTokens) => void]> = [
+			[runToken, ends => ends.endedOn("B_1", "M_2")],
+			[runToken, ends => ends.ended("B_2")],
+			[plannerToken, ends => ends.plannerEnded("M_1", "D_2")],
+			[plannerToken, ends => ends.userEnded("U_carol")],
+			[
+				plannerToken,
+				ends =>
+					ends.add({
+						token: "ghs_bob",
+						expiresAt: NOW + 3_600_000,
+						machineId: "M_1",
+						planner: "D_1",
+						requester: "U_bob",
+						user: "U_bob",
+					}),
+			],
+		];
+		for (let [gitToken, end] of cases) {
+			let { value, calls } = app();
+			let { mints } = heard(value, end);
+			expect(
+				await mints.mint({ gitToken: gitToken(), repositoryId: "R_kgDOscore", permissions: read }),
+			).toEqual({ token: "ghs_minted", expiresAt: NOW + 3_600_000 });
+			expect(calls).toEqual(['token I_1 101 {"contents":"read","metadata":"read"}']);
 		}
 	});
 });

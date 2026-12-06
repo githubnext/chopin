@@ -4313,6 +4313,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				access,
 				machineMay,
 				...(options.app ? { app: options.app } : {}),
+				...(appTokens ? { ends: appTokens } : {}),
 				read: (owner, name, operation) =>
 					options.app
 						? withRepositoryReader(options.app, owner, name, operation)
