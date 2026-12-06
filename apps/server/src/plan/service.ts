@@ -1905,13 +1905,17 @@ export async function open(
 	let line = loaded.channel.parentChannelId
 		? []
 		: await backend.storage.chatQueue?.list(id) ?? [];
-	let chat = () =>
-		Chat.restore(sidecar.transcript, sidecar.initiativePaused, line, "", {
+	let chat = () => {
+		let restored = Chat.restore(sidecar.transcript, sidecar.initiativePaused, line, "", {
 			...(sidecar.transcriptSeq !== undefined ? { lastSeq: sidecar.transcriptSeq } : {}),
 			// A turn the process before handed over is the root's alone: a child has no Chat.
 			...(loaded.channel.parentChannelId ? {} : { handed: handedTurn(id) }),
 			...(backend.continuesCutTurns ? { continues: true } : {}),
 		});
+		// Who sent which message, kept by this process for the document across its closing.
+		restored.senders = Chat.sendersOf(id, restored.senders);
+		return restored;
+	};
 
 	let plan: Plan = {
 		id,

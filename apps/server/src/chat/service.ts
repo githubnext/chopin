@@ -830,6 +830,14 @@ async function endAdopting(context: Room, adopting: Adopting, why: HandedTurnEnd
 	chat.tooling = undefined;
 	let notice = handedEnd(why, handed.login, handed.origin);
 	let request = half.request;
+	// Its sender's own browsers hear it is theirs to retry, before the notice reaches them.
+	if (request) {
+		context.tellAccount?.(request.userId, {
+			kind: "chat:yours",
+			ts: 0,
+			requests: [request.entryId],
+		});
+	}
 	say(
 		chat,
 		server,
@@ -1164,8 +1172,9 @@ export type Chat = {
 	/**
 	 * Who sent each member message whose turn started in this process, by account (its verified
 	 * GitHub user ID): only that account may Retry the message's reply, whatever login another holds
-	 * later. Kept only here, as nothing private rides on an entry: after a restart, a reply that
-	 * failed before it can't be retried.
+	 * later. Kept only in this process, as nothing private rides on an entry, and across its closing
+	 * the room and opening it again (`sendersOf`). After a restart, only a reply a restart cut keeps
+	 * its sender, from the process before or the row its turn kept.
 	 */
 	senders?: Map<string, string>;
 	/**
@@ -1979,9 +1988,29 @@ function announce(server: Server<SocketData>, room: string, entry: Wire.Entry): 
 }
 
 /**
- * What has been said, for somebody who has just arrived: everything, or the newest page to a browser
- * that asks for pages (`pages.ts`).
+ * Each document's senders (`Chat.senders`), by its id, its threads' among them: they outlive a
+ * room this process closes and opens again, as an idle one is, though not the process. The
+ * documents used last are kept, up to `SENDER_ROOMS`.
  */
+let roomSenders = new Map<string, Map<string, string>>();
+const SENDER_ROOMS = 5_000;
+
+/**
+ * The senders this process keeps for document `id`, with `kept`, what its restore found, added:
+ * one map, which the document's Chat and its threads' share.
+ */
+export function sendersOf(id: string, kept?: ReadonlyMap<string, string>): Map<string, string> {
+	let senders = roomSenders.get(id) ?? new Map<string, string>();
+	roomSenders.delete(id);
+	roomSenders.set(id, senders);
+	for (let [entry, principal] of kept ?? []) senders.set(entry, principal);
+	for (let oldest of roomSenders.keys()) {
+		if (roomSenders.size <= SENDER_ROOMS) break;
+		roomSenders.delete(oldest);
+	}
+	return senders;
+}
+
 /**
  * The message whose reply failed last, where `ws`'s account sent it: the one it may retry (`Yours`).
  * Told to that account's browsers alone; an account sends none it didn't.
@@ -1991,6 +2020,10 @@ export function yoursOf(chat: Chat, ws: Socket): string[] {
 	return request && chat.senders?.get(request) === ws.data.principalId ? [request] : [];
 }
 
+/**
+ * What has been said, for somebody who has just arrived: everything, or the newest page to a browser
+ * that asks for pages (`pages.ts`).
+ */
 export function greet(chat: Chat, ws: Socket): void {
 	let page = ws.data.chatPages ? newestPage(chat.entries) : undefined;
 	tell(ws, {
@@ -4100,6 +4133,12 @@ async function processRetry(
 	if (refusal) {
 		undo();
 		return refusal();
+	}
+	// A row that couldn't be saved would leave nothing to send the message back by, were the process
+	// to stop before the turn saves anything: the failed reply stays, and the Retry may be asked again.
+	if (row && !marked) {
+		undo();
+		return fail(ws, rid, "could not retry the reply", PASSING);
 	}
 	let before = chat.entries;
 	takeOut(chat, removed);
