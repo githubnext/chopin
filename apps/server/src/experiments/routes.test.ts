@@ -8502,6 +8502,23 @@ test("an investigation kept before its attempts were timed counts as begun befor
 		.toBeUndefined();
 });
 
+test("an investigation's run gets nothing more once a later attempt was asked for by someone else, whose standing isn't its own", async () => {
+	let world = await setup(undefined, { app: fakeApp(new Set(["bob"])).app });
+	let { claim, machine } = await bobsRunOnPool(world);
+	expect(typeof (await machine("/api/connector/mcp-token", { run: claim.runToken })).token)
+		.toBe("string");
+	// As if a retry asked for with alice's authority lands between reading the run and its attempt,
+	// with her own generation, which says nothing of bob's.
+	let experiments = world.storage.experiments;
+	let attempt = experiments.attempt.bind(experiments);
+	spyOn(experiments, "attempt").mockImplementation(async id => {
+		let read = (await attempt(id))!;
+		return { ...read, input: { ...read.input!, authorizer: "alice" }, at: new Date() };
+	});
+	expect((await machine("/api/connector/mcp-token", { run: claim.runToken })).token)
+		.toBeUndefined();
+});
+
 test("an investigation's run gets nothing more once its person is signed out everywhere, though the database's clock read earlier when the sign-out finished", async () => {
 	let world = await setup(undefined, { app: fakeApp(new Set(["bob"])).app });
 	let adapter: StorageAdapter = world.storage;

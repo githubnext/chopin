@@ -1335,14 +1335,13 @@ export class PostgresStorage implements StorageAdapter {
 					// whatever stops this process before then. The time their last sign-out was finished at
 					// is kept, so the next is never given an earlier one.
 					await transaction`
-					INSERT INTO signed_out_everywhere (user_id, signed_out_at, pending_id, generation)
-					SELECT id, ${SIGN_OUT_PENDING}, ${operation}::uuid, 1 FROM users WHERE id = ${userId}
+					INSERT INTO signed_out_everywhere (user_id, signed_out_at, pending_id)
+					SELECT id, ${SIGN_OUT_PENDING}, ${operation}::uuid FROM users WHERE id = ${userId}
 					ON CONFLICT (user_id) DO UPDATE SET
 						finished_at = CASE WHEN signed_out_everywhere.pending_id IS NULL
 							THEN signed_out_everywhere.signed_out_at ELSE signed_out_everywhere.finished_at END,
 						signed_out_at = EXCLUDED.signed_out_at,
-						pending_id = EXCLUDED.pending_id,
-						generation = signed_out_everywhere.generation + 1
+						pending_id = EXCLUDED.pending_id
 				`;
 					await transaction`
 					UPDATE oauth_grants SET ended_at = ${now} WHERE user_id = ${userId} AND ended_at IS NULL
@@ -1368,7 +1367,7 @@ export class PostgresStorage implements StorageAdapter {
 						let finished = await transaction`
 					UPDATE signed_out_everywhere
 					SET signed_out_at = GREATEST(${at}::timestamptz, finished_at), pending_id = NULL,
-						finished_at = NULL, generation = generation + 1
+						finished_at = NULL
 					WHERE user_id = ${userId} AND pending_id = ${operation}::uuid
 					RETURNING user_id
 				`;

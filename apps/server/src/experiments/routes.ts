@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { ClientMessageOf } from "@chopin/agent-link";
-import { capabilities, ExperimentError, limits, sourceSchema } from "@chopin/experiment";
+import { canonical, capabilities, ExperimentError, limits, sourceSchema } from "@chopin/experiment";
 import { publicInvestigation as publicRecord } from "@chopin/experiment/records";
 import { selectionPatchSchema } from "@chopin/experiment/selection";
 import type { Investigation, InvestigationProvenance } from "@chopin/experiment/records";
@@ -5437,12 +5437,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * process's clock, which can't be compared with the sign-out's.
 	 */
 	async function attemptSignedOut(investigation: Investigation): Promise<boolean> {
+		// What its latest attempt was asked for with, when, and its person's generation then, read at
+		// once. An attempt asked for since with anything else, another person's authority above all,
+		// lends no standing to the one read: refused.
+		let attempt = await auth.storage.experiments.attempt(investigation.id);
+		if (!attempt || canonical(attempt.input ?? null) !== canonical(investigation.input ?? null)) {
+			return true;
+		}
 		let starter = investigation.input?.authorizer ?? investigation.requester;
-		let [at, generation] = await Promise.all([
-			auth.storage.experiments.attemptAt(investigation.id),
-			auth.storage.experiments.attemptGeneration(investigation.id),
-		]);
-		return signedOutSince(auth.storage, starter, at, generation);
+		return signedOutSince(auth.storage, starter, attempt.at, attempt.generation);
 	}
 	/** Whether a build still under way began before its person was signed out everywhere. */
 	async function buildSignedOut(documentId: string, id: string): Promise<boolean> {

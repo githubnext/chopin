@@ -111,8 +111,16 @@ export class MemoryExperimentStore implements ExperimentStore {
 		let at = this.#attempts.get(id);
 		return at === undefined ? undefined : new Date(at);
 	}
-	async attemptGeneration(id: string) {
-		return this.#attemptGenerations.get(id);
+	async attempt(id: string) {
+		let value = this.#records.get(id);
+		if (!value) return undefined;
+		let at = this.#attempts.get(id);
+		let generation = this.#attemptGenerations.get(id);
+		return {
+			...(value.input ? { input: structuredClone(value.input) } : {}),
+			...(at === undefined ? {} : { at: new Date(at) }),
+			...(generation === undefined ? {} : { generation }),
+		};
 	}
 	async publish(
 		value: Investigation,
