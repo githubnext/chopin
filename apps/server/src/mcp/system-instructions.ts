@@ -25,9 +25,9 @@ export class PendingSystemInstructions {
 	/** Each document's people's actions under way that asked for its Planner (`during`). */
 	#acting = new Map<string, number>();
 	/** Each document's `allow` write under way, and the latest time asked of it meanwhile. */
-	#allows = new Map<string, { latest: Date; done: Promise<void> }>();
+	#allows = new Map<string, { latest: Date; done: Promise<unknown> }>();
 	/** Each document's `allow` write a resume waits for (`during`): one resume per write. */
-	#resumeAfter = new Map<string, Promise<void>>();
+	#resumeAfter = new Map<string, Promise<unknown>>();
 
 	constructor(
 		private deps: {
@@ -80,16 +80,30 @@ export class PendingSystemInstructions {
 
 	/**
 	 * A person asked for work at `at`: what waited before then may reach the Planner. One write per
-	 * document at a time: an ask that comes while one is written is taken by the next, at the latest
-	 * time asked, and settles with it, so asks never stack writes on storage, however many come.
+	 * document at a time (`#allowing`): an ask that comes while one is written is taken by the next,
+	 * at the latest time asked, and settles with it, so asks never stack writes on storage.
 	 */
-	allow(channelId: string, at: Date): Promise<void> {
+	async allow(channelId: string, at: Date): Promise<void> {
+		let failed = await this.#allowing(channelId, at);
+		if (failed !== undefined) throw failed;
+	}
+
+	/**
+	 * The write `allow` shares for a document: entered before anything of it runs, so even a lease
+	 * refused at once ends it and lets the next ask write again. Never rejects: it resolves with what
+	 * failed, so the many asks that wait on it attach nothing that outlives them.
+	 */
+	#allowing(channelId: string, at: Date): Promise<unknown> {
 		let pending = this.#allows.get(channelId);
 		if (pending) {
 			if (at > pending.latest) pending.latest = at;
 			return pending.done;
 		}
-		let started = { latest: at, done: Promise.resolve() };
+		let started: { latest: Date; done: Promise<unknown> } = {
+			latest: at,
+			done: Promise.resolve(undefined),
+		};
+		this.#allows.set(channelId, started);
 		started.done = (async () => {
 			try {
 				let written: Date | undefined;
@@ -97,11 +111,14 @@ export class PendingSystemInstructions {
 					written = started.latest;
 					await this.deps.store.allow(this.deps.lease(), channelId, written);
 				}
+				return undefined;
+			} catch (error) {
+				console.error("chopin: could not let automatic instructions reach the Planner -", error);
+				return error ?? new Error("The automatic instructions could not be let through.");
 			} finally {
 				if (this.#allows.get(channelId) === started) this.#allows.delete(channelId);
 			}
 		})();
-		this.#allows.set(channelId, started);
 		return started.done;
 	}
 
@@ -120,30 +137,35 @@ export class PendingSystemInstructions {
 	async during<T>(
 		run: (requested: (channelId: string, at: Date) => void) => Promise<T>,
 	): Promise<T> {
-		let asked: Array<{ channelId: string; saved: Promise<void> }> = [];
+		let asked: string[] = [];
 		try {
 			return await run((channelId, at) => {
 				this.#acting.set(channelId, (this.#acting.get(channelId) ?? 0) + 1);
-				let saved = this.allow(channelId, at).catch(err =>
-					console.error("chopin: could not let automatic instructions reach the Planner -", err)
-				);
-				asked.push({ channelId, saved });
+				// Shared and never rejecting: this action attaches nothing to it.
+				void this.#allowing(channelId, at);
+				asked.push(channelId);
 			});
 		} finally {
-			for (let { channelId, saved } of asked) {
+			for (let channelId of asked) {
 				let left = this.#acting.get(channelId)! - 1;
 				if (left) this.#acting.set(channelId, left);
 				else this.#acting.delete(channelId);
+				let resume = () =>
+					this.resume(channelId).catch(err =>
+						console.error("chopin: could not hand an automatic instruction to the Planner -", err)
+					);
 				// One resume waits for each write, however many actions that asked in it end meanwhile.
-				let write = this.#allows.get(channelId)?.done ?? saved;
+				let write = this.#allows.get(channelId)?.done;
+				if (!write) {
+					void resume();
+					continue;
+				}
 				if (this.#resumeAfter.get(channelId) === write) continue;
 				this.#resumeAfter.set(channelId, write);
-				void saved.then(() => {
+				void write.then(() => {
 					if (this.#resumeAfter.get(channelId) === write) this.#resumeAfter.delete(channelId);
-					return this.resume(channelId);
-				}).catch(err =>
-					console.error("chopin: could not hand an automatic instruction to the Planner -", err)
-				);
+					return resume();
+				});
 			}
 		}
 	}
