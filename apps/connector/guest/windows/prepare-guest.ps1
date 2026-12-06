@@ -295,15 +295,15 @@ using System; using System.Collections.Generic; using System.ComponentModel; usi
 using System.Security.Principal; using Microsoft.Win32.SafeHandles;
 public static class ChopinLaunchProbe {
 	[DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool LogonUser(string user, string domain, string password, int type, int provider, out IntPtr token);
-	public static string Created(string user, string password, string path) {
+	// Signs in as the account and tries to create folder path and file path.txt; adds to made each one it created, as it
+	// creates it, so a failure after one still says what is there to remove.
+	public static void Try(string user, string password, string path, List<string> made) {
 		IntPtr token;
 		if (!LogonUser(user, ".", password, 2, 0, out token)) throw new Win32Exception(Marshal.GetLastWin32Error());
 		using (var handle = new SafeAccessTokenHandle(token)) {
-			return WindowsIdentity.RunImpersonated(handle, () => {
-				var made = new List<string>();
-				try { Directory.CreateDirectory(path); made.Add("a folder"); } catch (UnauthorizedAccessException) { }
-				try { File.Create(path + ".txt").Dispose(); made.Add("a file"); } catch (UnauthorizedAccessException) { }
-				return string.Join(" and ", made);
+			WindowsIdentity.RunImpersonated(handle, () => {
+				try { Directory.CreateDirectory(path); made.Add(path); } catch (UnauthorizedAccessException) { }
+				try { File.Create(path + ".txt").Dispose(); made.Add(path + ".txt"); } catch (UnauthorizedAccessException) { }
 			});
 		}
 	}
@@ -311,29 +311,30 @@ public static class ChopinLaunchProbe {
 "@
 	$Probe = 'chopin-probe-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
 	$Path = Join-Path $env:ProgramData $Probe
-	$ProbeProfile = "C:\Users\$Probe"
-	# What the probe may leave is only what wasn't there before it: an account, its folder and file, and a profile by its name.
-	if (Get-LocalUser -Name $Probe -ErrorAction SilentlyContinue) { throw "An account named $Probe is already there." }
-	foreach ($Item in $Path, "$Path.txt") { if (Test-Path -LiteralPath $Item) { throw "$Item is already there." } }
-	$HadProfile = Test-Path -LiteralPath $ProbeProfile
 	$Bytes = New-Object byte[] 30
 	[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($Bytes)
 	$Password = [Convert]::ToBase64String($Bytes) + 'Aa1!'
-	$Made = $false
-	$Created = ''
+	# The probe removes exactly what it made: the account by the SID New-LocalUser gave it, and each folder or file the
+	# account created, as the probe recorded it; a removal it can't confirm fails the boot.
+	$Account = $null
+	$Made = New-Object 'System.Collections.Generic.List[string]'
+	$Left = @()
 	try {
-		New-LocalUser -Name $Probe -Password (ConvertTo-SecureString $Password -AsPlainText -Force) -AccountNeverExpires -Description 'Chopin guest image: a check of launch accounts' | Out-Null
-		$Made = $true
-		Add-LocalGroupMember -SID 'S-1-5-32-586' -Member $Probe
-		$Created = [ChopinLaunchProbe]::Created($Probe, $Password, $Path)
+		$Account = New-LocalUser -Name $Probe -Password (ConvertTo-SecureString $Password -AsPlainText -Force) -AccountNeverExpires -Description 'Chopin guest image: a check of launch accounts'
+		Add-LocalGroupMember -SID 'S-1-5-32-586' -Member $Account
+		[ChopinLaunchProbe]::Try($Probe, $Password, $Path, $Made)
 	} finally {
 		$Password = $null
-		if ($Made) { Remove-LocalUser -Name $Probe -ErrorAction SilentlyContinue }
-		foreach ($Item in $Path, "$Path.txt") { if (Test-Path -LiteralPath $Item) { Remove-Item -LiteralPath $Item -Recurse -Force -ErrorAction SilentlyContinue } }
-		if ($Made -and -not $HadProfile -and (Test-Path -LiteralPath $ProbeProfile)) { Remove-Item -LiteralPath $ProbeProfile -Recurse -Force -ErrorAction SilentlyContinue }
+		foreach ($Item in $Made) {
+			try { Remove-Item -LiteralPath $Item -Recurse -Force -ErrorAction Stop } catch { $Left += "$Item ($($_.Exception.Message))" }
+		}
+		if ($Account) {
+			try { Remove-LocalUser -SID $Account.SID -ErrorAction Stop } catch { $Left += "the account $Probe ($($_.Exception.Message))" }
+		}
+		if ($Left) { "Couldn't remove what the check of C:\ProgramData made: $($Left -join '; ')" }
 	}
-	if ($Made -and (Get-LocalUser -Name $Probe -ErrorAction SilentlyContinue)) { throw "The account $Probe, made for the check of C:\ProgramData, couldn't be deleted." }
-	if ($Created) { throw "A launch account (BUILTIN\Agent Users) could create $Created directly in C:\ProgramData: deny that group writing or creating anywhere it could leave something for another launch, before the disk is taken." }
+	if ($Left) { throw "The check of C:\ProgramData couldn't remove what it made: $($Left -join '; ')." }
+	if ($Made.Count) { throw "A launch account (BUILTIN\Agent Users) could create $($Made -join ' and ') directly in C:\ProgramData: deny that group writing or creating anywhere it could leave something for another launch, before the disk is taken." }
 	Set-Content -LiteralPath (Join-Path $State 'launch-account-probe') -Value 'refused'
 	'A launch account can create nothing directly in C:\ProgramData'
 	& schtasks.exe /Delete /TN 'chopin-guest-first-boot' /F | Out-Null
