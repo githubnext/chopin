@@ -92,6 +92,9 @@ function machine(
 		// ext4 unless said.
 		statfs: path => ({ type: filesystems[path] ?? 0xef53 }),
 		swaps: () => "Filename\tType\tSize\tUsed\tPriority\n",
+		corePattern: () => "core\n",
+		limits: () =>
+			"Limit                     Soft Limit           Hard Limit           Units\nMax core file size        0                    0                    bytes\n",
 	};
 }
 
@@ -284,6 +287,18 @@ test.skipIf(process.platform !== "linux")(
 			expect(keysInMemory(paths, facts)).toBe(false);
 			await engineReadsKeyFiles(engine);
 			expect(keysInMemory(paths, facts)).toBe(true);
+			// Core dumps handed to a program, or a limit that lets one be written: nothing of keys either.
+			expect(
+				keysInMemory(paths, { ...facts, corePattern: () => "|/lib/systemd/systemd-coredump %P" }),
+			)
+				.toBe(false);
+			expect(
+				keysInMemory(paths, {
+					...facts,
+					limits: () =>
+						"Max core file size        unlimited            unlimited            bytes\n",
+				}),
+			).toBe(false);
 			// Swap turned on between two requests: the next says nothing of keys.
 			swaps += "/swapfile\tfile\t4194300\t0\t-2\n";
 			expect(keysInMemory(paths, facts)).toBe(false);

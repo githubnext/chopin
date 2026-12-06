@@ -258,7 +258,12 @@ const sealed: SnapshotGrant = {
 const input = { session: "session", turn: "first-turn", kind: "turn" } as const;
 const SWAP_HEADING = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n";
 /** This machine as it is, but with no swap on, as a pool machine that takes sealed files has. */
-const NO_SWAP = { ...HOST_FACTS, swaps: () => SWAP_HEADING };
+const NO_SWAP = {
+	...HOST_FACTS,
+	swaps: () => SWAP_HEADING,
+	corePattern: () => "core\n",
+	limits: () => "Max core file size        0                    0                    bytes\n",
+};
 
 /** Every text form a file could hold `key` in. */
 function keyForms(key: Uint8Array) {
@@ -383,12 +388,48 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
+	"where a core dump could be kept, sealed files are refused and nothing runs",
+	async () => {
+		let said =
+			"This pool machine could keep a core dump that holds Chopin's encryption keys: its kernel sends core dumps to a program, such as apport or systemd-coredump, or its connector's core file limit isn't 0. It can't restore or save this Planner's files. Set kernel.core_pattern to a file in the pool image, and run the connector as its service.";
+		for (
+			let facts of [
+				// Core dumps go to a program, which keeps them whatever the limit says.
+				{ ...NO_SWAP, corePattern: () => "|/usr/share/apport/apport -p%p -- %E\n" },
+				// To a file, but this process may write one.
+				{
+					...NO_SWAP,
+					limits: () =>
+						"Max core file size        unlimited            unlimited            bytes\n",
+				},
+				// Neither can be read.
+				{
+					...NO_SWAP,
+					corePattern: () => {
+						throw new Error("EACCES: /proc/sys/kernel/core_pattern");
+					},
+				},
+			]
+		) {
+			let f = await fixture();
+			try {
+				let image = new PlannerImage(f.paths, DOCUMENT, facts);
+				await expect(image.wake(sealed, new AbortController().signal, alias)).rejects.toThrow(said);
+				expect(await readFile(join(image.cwd, "commands"), "utf8").catch(() => "")).toBe("");
+			} finally {
+				await f.close();
+			}
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
 	"with swap on, sealed files are refused and nothing runs, as a key in memory could reach the disk",
 	async () => {
 		let f = await fixture();
 		try {
 			let swapping = {
-				...HOST_FACTS,
+				...NO_SWAP,
 				swaps: () => `${SWAP_HEADING}/swapfile\tfile\t4194300\t0\t-2\n`,
 			};
 			let image = new PlannerImage(f.paths, DOCUMENT, swapping);
@@ -398,7 +439,7 @@ test.skipIf(process.platform !== "linux")(
 			expect(await readFile(join(image.cwd, "commands"), "utf8").catch(() => "")).toBe("");
 			// Where the swap areas can't be read, swap may be on.
 			let unread = {
-				...HOST_FACTS,
+				...NO_SWAP,
 				swaps: () => {
 					throw new Error("EACCES: /proc/swaps");
 				},
