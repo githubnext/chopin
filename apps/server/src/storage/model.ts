@@ -466,11 +466,13 @@ export type SnapshotView = {
 	priorLeaseActive: boolean;
 	signerRevoked: boolean;
 	/**
-	 * With the request's Planner credential (`SnapshotAccess.credential`): the milliseconds it has
-	 * left as storage's own clock reads it, with every lock of the change held. What decides whether
-	 * it is still live when what the change made is handed out: no server process's clock.
+	 * With the request's Planner credential (`SnapshotAccess.credential`): when it ends, on this
+	 * process's monotonic clock (`performance.now()`), as the time storage's own clock gives it left
+	 * with every lock of the change held, counted from before storage was asked, so the time its
+	 * answer took to arrive is never added to it. What decides whether it is still live when what the
+	 * change made is handed out: no server process's wall clock.
 	 */
-	credentialLeftMs?: number;
+	credentialEnds?: number;
 };
 
 export type SnapshotChange<T> = {
