@@ -52,6 +52,8 @@ export class MemoryOAuthStore implements OAuthStore {
 			loginKept: (sessionId: string) => boolean;
 			/** Whether GitHub's refusal of the person stands or is pending. */
 			withheld: (userId: string) => boolean;
+			/** Whether a GitHub refusal of the person is pending. */
+			pending: (userId: string) => boolean;
 		},
 	) {}
 
@@ -92,6 +94,7 @@ export class MemoryOAuthStore implements OAuthStore {
 	}
 	async redeem(id: string, at: Date) {
 		let found = this.#grants.get(id);
+		if (found && this.deps.pending(found.userId)) return "pending" as const;
 		if (!found || found.generation !== 0 || found.endedAt || found.codeExpiresAt <= at) {
 			return false;
 		}
@@ -102,6 +105,7 @@ export class MemoryOAuthStore implements OAuthStore {
 	}
 	async rotate(id: string, from: number, at: Date) {
 		let found = this.#grants.get(id);
+		if (found && this.deps.pending(found.userId)) return "pending" as const;
 		if (!found || from < 1 || found.generation !== from || found.endedAt) return false;
 		found.generation = from + 1;
 		found.rotatedAt = new Date(at);

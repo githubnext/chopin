@@ -949,10 +949,11 @@ ${
 			return oauthError("invalid_grant", "The code was already used");
 		}
 		if (grant.codeExpiresAt <= now) return oauthError("invalid_grant", "The code has expired");
-		// Nothing is minted while GitHub's answer about the person is pending; the code stays good
-		// until it expires.
-		if (await pending(grant.userId)) return pendingAnswer();
-		if (!await storage.oauth.redeem(grant.id, now)) {
+		let redeemed = await storage.oauth.redeem(grant.id, now);
+		// Nothing is minted while GitHub's answer about the person is pending, and nothing changes:
+		// the code stays good until it expires.
+		if (redeemed === "pending") return pendingAnswer();
+		if (!redeemed) {
 			await storage.oauth.revoke(grant.id, now);
 			return oauthError("invalid_grant", "The code was already used");
 		}
@@ -998,21 +999,24 @@ ${
 				if (claims.generation < grant.generation) await storage.oauth.revoke(grant.id, now);
 				return oauthError("invalid_grant", "The refresh token was already used");
 			}
-			// Nothing is minted while GitHub's answer about the person is pending, and the client keeps
-			// its refresh token to ask again: never invalid_grant for this.
-			if (await pending(grant.userId)) return pendingAnswer();
+			// While GitHub's answer about the person is pending, a refresh that would otherwise succeed
+			// mints nothing, and the client keeps its refresh token to ask again: never invalid_grant
+			// for this. A token found reused above has ended the grant first.
 			if (claims.generation === grant.generation - 1) {
 				let rotatedAt = grant.rotatedAt?.getTime() ?? 0;
 				if (now.getTime() - rotatedAt > REFRESH_GRACE_MS) {
 					await storage.oauth.revoke(grant.id, now);
 					return oauthError("invalid_grant", "The refresh token was already used");
 				}
+				if (await pending(grant.userId)) return pendingAnswer();
 				// The client lost the answer to its refresh: the same successor, again. Nothing is
 				// written, so a revocation that lands just after this read still holds: every token
 				// answered here reads the grant again at its first use and its next refresh.
 				return issued(grant, grant.generation, now, scopes);
 			}
-			if (await storage.oauth.rotate(grant.id, grant.generation, now)) {
+			let rotated = await storage.oauth.rotate(grant.id, grant.generation, now);
+			if (rotated === "pending") return pendingAnswer();
+			if (rotated) {
 				await storage.oauth.useClient(clientId, now);
 				return issued(grant, grant.generation + 1, now, scopes);
 			}

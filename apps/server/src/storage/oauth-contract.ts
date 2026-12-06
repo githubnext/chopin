@@ -313,6 +313,28 @@ export function oauthContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("a pending GitHub refusal keeps a grant's code and refresh generation where they are, and they go on once it ends", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let alice = await person(storage);
+				let client = app();
+				let unredeemed = approval(alice, client.id);
+				expect(await storage.oauth.approve(unredeemed, client)).toBe(true);
+				let redeemed = await connected(storage, alice, client);
+				await storage.githubRefusals.pend(alice.userId, later(MINUTE / 4), "check-failed");
+				expect(await storage.oauth.redeem(unredeemed.id, later(MINUTE / 2))).toBe("pending");
+				expect(await storage.oauth.rotate(redeemed.id, 1, later(MINUTE / 2))).toBe("pending");
+				expect((await storage.oauth.grant(unredeemed.id))?.generation).toBe(0);
+				expect((await storage.oauth.grant(redeemed.id))?.generation).toBe(1);
+
+				await storage.githubRefusals.settle(alice.userId, later(MINUTE / 2));
+				expect(await storage.oauth.redeem(unredeemed.id, later(MINUTE / 2))).toBe(true);
+				expect(await storage.oauth.rotate(redeemed.id, 1, later(MINUTE / 2))).toBe(true);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("a GitHub refusal refuses approvals in every login the person had, whatever the clocks say", async () => {
 			let storage = await openedStorage(factory);
 			try {

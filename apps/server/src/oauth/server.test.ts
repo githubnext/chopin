@@ -881,6 +881,68 @@ describe("Chopin's OAuth authorization server for /mcp", () => {
 		expect((await redeem()).status).toBe(200);
 	});
 
+	it("consumes no code and moves no refresh token on when a pending refusal lands while one is redeemed or refreshed", async () => {
+		let { register, connect, signIn, consent, authorizePath, handle, refresh, storage, clock } =
+			setup();
+		let clientId = await register();
+		let tokens = await connect(clientId);
+		let path = authorizePath(clientId, {}, await challengeOf(VERIFIER));
+		let { cookie } = await signIn(path);
+		let fields = await consent(path, cookie);
+		let approved = await handle(
+			"/oauth/authorize",
+			form({ ...fields, decision: "approve" }, { cookie, origin: ORIGIN }),
+		);
+		let code = new URL(approved.headers.get("location")!).searchParams.get("code")!;
+		let redeem = () =>
+			handle(
+				"/oauth/token",
+				form({
+					grant_type: "authorization_code",
+					client_id: clientId,
+					code,
+					code_verifier: VERIFIER,
+					redirect_uri: "http://127.0.0.1:43123/callback",
+					resource: RESOURCE,
+				}),
+			);
+		clock.advance(1_000);
+		// The refusal becomes pending after the endpoint read the grant, just before it writes.
+		let pendFirst =
+			<T extends unknown[], R>(write: (...args: T) => Promise<R>) => async (...args: T) => {
+				await storage.githubRefusals.pend("U_alice", clock.now, "check-failed");
+				return write(...args);
+			};
+		let { redeem: redeemCode, rotate } = storage.oauth;
+		storage.oauth.redeem = pendFirst(redeemCode.bind(storage.oauth));
+		storage.oauth.rotate = pendFirst(rotate.bind(storage.oauth));
+		expect(held(await redeem())).toEqual({ status: 503, retryAfter: "60" });
+		expect(held(await refresh(clientId, tokens.refresh_token))).toEqual({
+			status: 503,
+			retryAfter: "60",
+		});
+		storage.oauth.redeem = redeemCode;
+		storage.oauth.rotate = rotate;
+
+		clock.advance(1_000);
+		await storage.githubRefusals.settle("U_alice", clock.now);
+		expect((await redeem()).status).toBe(200);
+		expect((await refresh(clientId, tokens.refresh_token)).status).toBe(200);
+	});
+
+	it("ends a grant whose earlier refresh token comes back past its grace, even while a refusal is pending", async () => {
+		let { register, connect, refresh, storage, clock } = setup();
+		let clientId = await register();
+		let tokens = await connect(clientId);
+		let rotated = await refresh(clientId, tokens.refresh_token);
+		expect(rotated.status).toBe(200);
+		clock.advance(REFRESH_GRACE_MS + 1_000);
+		await storage.githubRefusals.pend("U_alice", clock.now, "check-failed");
+		let replayed = await refresh(clientId, tokens.refresh_token);
+		expect([replayed.status, (await replayed.json()).error]).toEqual([400, "invalid_grant"]);
+		expect(await storage.oauth.list("U_alice")).toEqual([]);
+	});
+
 	it("keeps an app disconnected after the signed-out login's own expiry would have passed", async () => {
 		let { register, connect, handle, refresh, mcp, clock } = setup();
 		let clientId = await register();
