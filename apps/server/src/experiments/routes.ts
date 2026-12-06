@@ -3202,7 +3202,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Whether a pool machine with no connection left is waited for is decided first, however its
 		// connection ended, before anything of it stops or moves (`waitedFor`, `mayWait`), however
 		// long the line keeps it waiting.
-		if (last && pooled) deciding.set(machineId, auth.clock().getTime());
+		if (last && pooled) deciding.set(machineId, performance.now());
 		let ended = (async () => {
 			// One that can't be told now is lost, as before any of this.
 			let waited = last && pooled && await waitedFor(machineId, farewell).catch(error => {
@@ -3248,9 +3248,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let saidGoodbye = new Set<string>();
 	/**
-	 * Pool machines whose last connection ended, and when, until it is decided whether they are
-	 * waited for (`waitedFor`): meanwhile, as the line may be busy, nothing of them moves (`mayWait`),
-	 * for at most `POOL_RUNNER_RECOVERY_MS`, past which one still undecided counts as lost.
+	 * Pool machines whose last connection ended, and when on this process's monotonic clock, until it
+	 * is decided whether they are waited for (`waitedFor`): meanwhile, as the line may be busy,
+	 * nothing of them moves (`mayWait`), for at most `POOL_RUNNER_RECOVERY_MS` of that clock, past
+	 * which one still undecided counts as lost. A step of the wall clock neither lengthens nor
+	 * shortens it.
 	 */
 	let deciding = new Map<string, number>();
 	/**
@@ -3687,7 +3689,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	function mayWait(machineId: string) {
 		let since = deciding.get(machineId);
-		if (since !== undefined && auth.clock().getTime() - since < POOL_RUNNER_RECOVERY_MS) {
+		if (since !== undefined && performance.now() - since < POOL_RUNNER_RECOVERY_MS) {
 			return true;
 		}
 		if (!runnerStates) return false;
