@@ -665,12 +665,12 @@ describe("a pool machine's service that can't hold its agents to the machine's l
 		}
 	});
 
-	test("chopin asked to run as its service from another systemd service takes no work; from a terminal, or as a terminal's connect, it runs its agents as they come", () => {
+	test("chopin asked to run as its service anywhere but its own unit takes no work, while a terminal's connect runs its agents as they come", () => {
 		let started = (cgroup: string, service: boolean) => {
 			let { fs } = cgroupTree({ "/proc/self/cgroup": `0::${cgroup}\n` });
 			let cap = cgroupCap({ service, files: fs, root: ROOT, delegated: () => true });
 			if (!("reason" in cap)) throw new Error("capped");
-			return capRefusal({ platform: "linux", service, uncapped: cap.reason, ...cap });
+			return capRefusal({ platform: "linux", service, uncapped: cap.reason, detail: cap.detail });
 		};
 		let user = "/user.slice/user-1000.slice/user@1000.service/app.slice";
 		let refused = started(`${user}/pool-boot.service`, true);
@@ -678,8 +678,18 @@ describe("a pool machine's service that can't hold its agents to the machine's l
 			"This pool machine can't take Chopin's work: its service runs every agent within the machine's limits, and can't set them here. chopin doesn't run as its background service (it runs in pool-boot.service, not in its own unit chopin.service).",
 			"Fix: Run chopin as its own service: chopin connect --install-service installs and starts it.",
 		]);
-		expect(started("/user.slice/user-1000.slice/session-4.scope", true)).toBeUndefined();
-		expect(started("/system.slice/runner.service", true)).toBeUndefined();
+		// Another user service, a system service, or a terminal's session: none is chopin's own unit.
+		for (
+			let cgroup of [
+				"/system.slice/chopin-pool.service",
+				"/user.slice/user-1000.slice/session-4.scope",
+			]
+		) {
+			expect({ cgroup, refused: started(cgroup, true)?.supported }).toEqual({
+				cgroup,
+				refused: false,
+			});
+		}
 		expect(started(`${user}/pool-boot.service`, false)).toBeUndefined();
 	});
 

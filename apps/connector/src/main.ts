@@ -752,7 +752,6 @@ export async function connect(
 			service,
 			uncapped: pool.applied().uncapped,
 			detail: uncapped,
-			unit: "reason" in cap ? cap.unit : undefined,
 		});
 		if (refused) throw new MachineUnsupported(refused);
 		sandbox = await (injected.openSandbox ?? openMachineSandbox)({
