@@ -378,10 +378,11 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 	let resources = [resource, agentResource];
 	let tokens = new OAuthTokens(config.encryptionKey);
 	/**
-	 * Now on the clock OAuth's stored windows are kept on: the database's, which every process
-	 * sharing it reads alike, so a code's minute, a refresh token's grace and a device code's ten
-	 * minutes last as long whichever process writes or judges them; this process's clock when
-	 * storage is kept in it. Tokens and DPoP proofs are made and read on this process's clock.
+	 * Now on the clock OAuth's stored times are kept on: the database's, which every process
+	 * sharing it reads alike, so a code's minute, a refresh token's grace, a device code's ten
+	 * minutes and a grant's 30 and 90 days last as long whichever process writes or judges them;
+	 * this process's clock when storage is kept in it. Tokens and DPoP proofs are made and read on
+	 * this process's clock.
 	 */
 	let storedNow: () => Promise<Date> = storage.now
 		? storage.now.bind(storage)
@@ -1844,25 +1845,25 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 	async function own(
 		request: Request,
 		id: string,
-	): Promise<{ asking: AuthenticatedSession; grant: OAuthGrantRecord } | Response> {
+	): Promise<{ asking: AuthenticatedSession; grant: OAuthGrantRecord; now: Date } | Response> {
 		if (!ownOrigin(config, request.headers.get("origin"))) {
 			return json({ error: "origin is not allowed" }, 403);
 		}
 		let asking = await askingPerson(request);
 		if (asking instanceof Response) return asking;
-		let grant = await storage.oauth.grant(id).catch(unavailable);
-		if (grant instanceof Response) return grant;
-		if (!grant || grant.userId !== asking.user.id) {
+		let read = await storage.oauth.grantNow(id, clock()).catch(unavailable);
+		if (read instanceof Response) return read;
+		if (!read || read.grant.userId !== asking.user.id) {
 			return json({ error: "no such connected app" }, 404);
 		}
-		return { asking, grant };
+		return { asking, ...read };
 	}
 
 	router.on("GET", "/api/oauth/grants", async request => {
 		let asking = await askingPerson(request);
 		if (asking instanceof Response) return asking;
 		try {
-			let now = clock();
+			let now = await storedNow();
 			let grants = (await storage.oauth.list(asking.user.id)).filter(grant => acting(grant, now));
 			let clients = new Map<string, OAuthClientRecord | undefined>();
 			for (let grant of grants) {
@@ -1896,8 +1897,7 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 	router.on("POST", "/api/oauth/grants/:id/acknowledge", async (request, _url, params) => {
 		let found = await own(request, params.id!);
 		if (found instanceof Response) return found;
-		let { asking, grant } = found;
-		let now = clock();
+		let { asking, grant, now } = found;
 		if (!acting(grant, now)) return json({ error: "no such connected app" }, 404);
 		if (grant.sessionId === asking.session.id) {
 			// The browser that approved it saw the consent page; the notice is for the others.
@@ -1955,14 +1955,19 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 		target: string,
 		scopes?: readonly string[],
 	): Promise<OAuthPerson | undefined> {
-		let now = clock();
-		let grant = await storage.oauth.grant(grantId);
-		if (!grant || grant.resource !== target || !standing(grant, now)) return undefined;
+		// Each read of the grant comes with the store's time, which judges its 30 and 90 days.
+		let read = await storage.oauth.grantNow(grantId, clock());
+		if (!read || read.grant.resource !== target || !standing(read.grant, read.now)) {
+			return undefined;
+		}
+		let { grant } = read;
 		let held = await login(grant.userId);
 		if (!held || held.user.id !== grant.userId) return undefined;
 		// The grant again, the last thing read: one revoked while the login was found doesn't pass.
-		let still = await storage.oauth.grant(grantId);
-		if (!still || still.userId !== grant.userId || !standing(still, clock())) return undefined;
+		let still = await storage.oauth.grantNow(grantId, clock());
+		if (!still || still.grant.userId !== grant.userId || !standing(still.grant, still.now)) {
+			return undefined;
+		}
 		return {
 			grantId: grant.id,
 			sessionId: grant.sessionId,

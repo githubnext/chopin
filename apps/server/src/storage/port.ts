@@ -1434,6 +1434,12 @@ export interface OAuthStore {
 	 */
 	approve(grant: OAuthGrantRecord, client: OAuthClientRecord): Promise<boolean>;
 	grant(id: string): Promise<OAuthGrantRecord | undefined>;
+	/**
+	 * Grant `id` and the time on the store's clock, read in one statement: the database's, or
+	 * `at`, the caller's, where storage is kept in its process. A grant's 30 and 90 days are judged
+	 * as of that time.
+	 */
+	grantNow(id: string, at: Date): Promise<{ grant: OAuthGrantRecord; now: Date } | undefined>;
 	/** The grant whose code has this digest, redeemed or not. */
 	byCode(codeHash: Uint8Array): Promise<OAuthGrantRecord | undefined>;
 	/**
