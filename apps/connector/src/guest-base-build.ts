@@ -1,0 +1,295 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import {
+	type BaseBuildRuntime,
+	type BaseCheckpoint,
+	type BaseSetup,
+	runBaseBuild,
+} from "./base-build";
+import type { BuilderJob, PoolBuilderOptions } from "./base-builder";
+import {
+	baseEngine,
+	CLEANUP_MS,
+	engineCheckpoint,
+	type HostTools,
+	reportBase,
+} from "./base-engine";
+import { BUILDER_SETUP, setupOutcome } from "./builder-blueprint";
+import { errorCode } from "./machine";
+import { gitCredentials } from "./github-token";
+import { GUEST_NO_PROXY, guestRepositoryPath } from "./launch-spec";
+import { askImageHelper } from "./pool-image-helper";
+import type { GuestEnded, GuestLaunches, GuestMachines, VmSession } from "./vm-session";
+
+/** The search path of every step the builder runs in a guest machine. */
+export const GUEST_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/** How much of a guest step's stdout the builder reads: the setup's one result line. */
+const STDOUT_BYTES = 4096;
+
+/** How long a guest step stopped by the lease may take to end before the builder goes on. */
+const STOP_MS = 10_000;
+
+/**
+ * Clones `$1` into `$2` without checking it out, and fetches commit `$3` when the clone lacks it.
+ * The clone is made beside the repository's path and moved into it whole. GitHub's token is read
+ * only by the credential helper the environment names, so it is never written to the guest's disk.
+ */
+export const GUEST_CLONE = [
+	'set -e; origin="$1"; R="$2"; commit="$3"; P="$R.part"',
+	'if [ -e "$R" ]; then echo "$R already exists in the guest." >&2; exit 1; fi',
+	'rm -rf "$P"; mkdir -p "$(dirname "$R")"',
+	'git clone -q --no-checkout -- "$origin" "$P"',
+	'git -C "$P" cat-file -e "$commit^{commit}" 2>/dev/null || git -C "$P" fetch -q origin "$commit"',
+	'mv "$P" "$R"',
+].join("\n");
+
+/** Gives the guest's free blocks back, so the base holds only what its files hold, then flushes it. */
+export const GUEST_TRIM = "fstrim -a >&2 || true; sync";
+
+type GuestBaseOptions = PoolBuilderOptions & { guests: GuestMachines };
+
+/** The environment of every step the builder runs in a guest machine: the proxy is its network. */
+export function guestEnv(session: Pick<VmSession, "proxy">): Record<string, string> {
+	let { proxy } = session;
+	return {
+		PATH: GUEST_PATH,
+		HOME: "/root",
+		LANG: "C.UTF-8",
+		HTTPS_PROXY: proxy,
+		HTTP_PROXY: proxy,
+		https_proxy: proxy,
+		http_proxy: proxy,
+		NO_PROXY: GUEST_NO_PROXY,
+		no_proxy: GUEST_NO_PROXY,
+	};
+}
+
+/**
+ * Runs one step in the guest as `launch`, waits for its end, and forgets it, which removes the
+ * launch's credential files. Answers its exit code and the start of its stdout. When `signal`
+ * aborts, the step's process group is killed first.
+ */
+export async function runInGuest(
+	launcher: GuestLaunches,
+	launch: string,
+	step: { argv: string[]; env: Record<string, string>; cwd: string },
+	signal: AbortSignal,
+) {
+	let exited = Promise.withResolvers<GuestEnded>();
+	let stopped = Promise.withResolvers<never>();
+	// The race below reads it; until then a stop must not count as unhandled.
+	stopped.promise.catch(() => {});
+	let stdout = "";
+	let truncated = false;
+	let aborted = () => stopped.reject(signal.reason);
+	try {
+		signal.throwIfAborted();
+		signal.addEventListener("abort", aborted, { once: true });
+		await launcher.start(launch, step);
+		await launcher.attach(launch, { stdout: 0, stderr: 0 }, {
+			output(stream, data) {
+				if (stream !== "stdout") return;
+				if (stdout.length + data.byteLength > STDOUT_BYTES) truncated = true;
+				else if (!truncated) stdout += data.toString("utf8");
+			},
+			exit: end => exited.resolve(end),
+		});
+		let end = await Promise.race([exited.promise, stopped.promise]);
+		return { code: end.code, stdout: truncated ? "" : stdout };
+	} catch (error) {
+		if (signal.aborted) {
+			await launcher.signal(launch, "SIGKILL").catch(() => {});
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			await Promise.race([
+				exited.promise,
+				new Promise<void>(resolve => timer = setTimeout(resolve, STOP_MS)),
+			]);
+			clearTimeout(timer);
+		}
+		throw error;
+	} finally {
+		signal.removeEventListener("abort", aborted);
+		// Forgetting the launch removes its credential files. A step that can't be forgotten fails the
+		// build, which stops the machine, and its memory goes with it.
+		await launcher.forget(launch);
+	}
+}
+
+/** What a guest base build runs on: the job, the machines, and the host steps it calls. */
+export type GuestBaseSteps = {
+	job: Pick<BuilderJob, "leaseId" | "baseId" | "lease" | "repository" | "commit" | "clone">;
+	guests: GuestMachines;
+	/** The image helper's socket, which also starts the guest machine. */
+	helper: string;
+	askHelper(request: { op: string } & Record<string, unknown>, signal: AbortSignal): Promise<
+		Record<string, unknown>
+	>;
+	/** The helper's checkpoint of the machine's disk; its publish reads the base for `secrets` first. */
+	checkpoint(signal: AbortSignal, secrets: readonly string[]): Promise<BaseCheckpoint>;
+	/** Makes the build's private folder on the host, and removes it. */
+	scratch: { make(): Promise<void>; remove(): Promise<void> };
+	report: BaseBuildRuntime["report"];
+};
+
+/**
+ * The steps of a base build inside a guest machine: the helper makes the machine's disk from the pool
+ * image's prepared guest disk, the repository is checked out in the guest with GitHub's token held
+ * only by the clone's own step, the blueprint runs as root in the guest, and a setup that succeeds
+ * ends with the guest powered off, so the prepared base is cloned from a disk nothing writes. Every
+ * publish reads the whole base for the token first. The machine is always stopped before its disk
+ * goes.
+ */
+export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
+	let { job, guests, askHelper } = steps;
+	let slot = job.baseId;
+	let repository = guestRepositoryPath(job.repository);
+	let launch = (step: string) => `base-${job.leaseId}-${step}`;
+	let created = false;
+	let session: VmSession | undefined;
+	let running = () => {
+		if (!session) throw new Error("The base build's guest machine isn't running.");
+		return session;
+	};
+	return {
+		async mount(signal) {
+			await steps.scratch.make();
+			created = true;
+			let disk = await askHelper({ op: "create-disk", lease: job.lease }, signal);
+			if (disk.imageId !== slot) throw new Error("The image helper returned the wrong base disk.");
+			session = await guests.startVm(steps.helper, {
+				imageId: slot,
+				cpus: guests.cpus,
+				memoryMiB: guests.memoryMiB,
+				tap: true,
+				launchId: launch("vm"),
+			}, signal);
+		},
+		async clone(signal) {
+			let vm = running();
+			let clone = launch("clone");
+			let cloneTime = job.clone.deadline - performance.now();
+			if (cloneTime <= 0) throw new Error("Chopin's checkout credential expired.");
+			await vm.launcher.put(clone, "github", Buffer.from(`${job.clone.token}\n`));
+			let cloned = await runInGuest(vm.launcher, clone, {
+				argv: [
+					"sh",
+					"-c",
+					GUEST_CLONE,
+					"sh",
+					`https://github.com/${job.repository}.git`,
+					repository,
+					job.commit,
+				],
+				env: {
+					...guestEnv(vm),
+					...gitCredentials(vm.credentialFile(clone, "github"), job.repository, [[
+						"http.followRedirects",
+						"false",
+					]]),
+					GIT_TERMINAL_PROMPT: "0",
+				},
+				cwd: "/",
+			}, AbortSignal.any([signal, AbortSignal.timeout(cloneTime)]));
+			if (cloned.code !== 0) throw new Error(`Couldn't clone ${job.repository} in the guest.`);
+			let checkedOut = await runInGuest(vm.launcher, launch("checkout"), {
+				argv: ["git", "-C", repository, "checkout", "-q", "--detach", job.commit],
+				env: guestEnv(vm),
+				cwd: "/",
+			}, signal);
+			if (checkedOut.code !== 0) {
+				throw new Error("The repository wasn't checked out in the guest.");
+			}
+		},
+		checkpoint: signal => steps.checkpoint(signal, [job.clone.token]),
+		async setup(signal): Promise<BaseSetup> {
+			let vm = running();
+			let result = await runInGuest(vm.launcher, launch("setup"), {
+				argv: [
+					vm.tools.node,
+					"--input-type=module",
+					"--eval",
+					BUILDER_SETUP,
+					vm.tools.atomic,
+					job.repository,
+				],
+				env: guestEnv(vm),
+				cwd: repository,
+			}, signal);
+			if (result.code !== 0) throw new Error("The guest couldn't run the repository's setup.");
+			let setup = setupOutcome(result.stdout);
+			if (!setup.ok) return setup;
+			let trimmed = await runInGuest(vm.launcher, launch("trim"), {
+				argv: ["sh", "-c", GUEST_TRIM],
+				env: guestEnv(vm),
+				cwd: "/",
+			}, signal);
+			if (trimmed.code !== 0) throw new Error("The guest couldn't flush its disk.");
+			await vm.stop(signal);
+			return setup;
+		},
+		async detach() {
+			try {
+				await session?.stop(AbortSignal.timeout(CLEANUP_MS));
+				if (created) {
+					await askHelper({ op: "detach", imageId: slot }, AbortSignal.timeout(CLEANUP_MS));
+				}
+			} catch (error) {
+				if (errorCode(error) !== "pool-image-not-attached") throw error;
+			} finally {
+				await steps.scratch.remove();
+			}
+		},
+		report: steps.report,
+	};
+}
+
+/** Builds the base of `job` inside one of `options.guests`' machines, and reports it to Chopin. */
+export async function runGuestBase(
+	options: GuestBaseOptions,
+	host: HostTools,
+	job: BuilderJob,
+	signal: AbortSignal,
+	renew: (signal: AbortSignal) => Promise<BuilderJob["store"]>,
+) {
+	let { url, machine, output, guests } = options;
+	let imagePath = join(host.images, `${job.baseId}.img`);
+	let scratch: string | undefined;
+	let runEngine = baseEngine(host, () => scratch);
+	let runtime = guestBaseRuntime({
+		job,
+		guests,
+		helper: host.helper,
+		askHelper: (request, signal) => askImageHelper(host.helper, request, signal),
+		checkpoint: (signal, secrets) =>
+			engineCheckpoint(
+				{ host, imagePath, job, scratch: () => scratch, runEngine, renew, secrets },
+				signal,
+			),
+		scratch: {
+			async make() {
+				scratch = await mkdtemp(join(host.staging, "base-"));
+			},
+			async remove() {
+				if (scratch) await rm(scratch, { recursive: true, force: true });
+			},
+		},
+		report: (result, signal) => reportBase(url, machine, job.baseId, result, signal),
+	});
+	let outcome = await runBaseBuild({
+		leaseId: job.leaseId,
+		deadline: job.deadline,
+		signal,
+		runtime,
+	});
+	if (outcome === "failed") {
+		output.error(
+			"This machine didn't make a repository base in a guest machine. Check the pool image helper, the guest machine's console, the repository, and the snapshot store.",
+		);
+	}
+	if (outcome === "unconfirmed") {
+		output.error(
+			"This machine couldn't confirm its base build result with Chopin. Check the server's pool logs.",
+		);
+	}
+}

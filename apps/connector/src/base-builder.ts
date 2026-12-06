@@ -1,23 +1,32 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { baseBuildRequest, classifyConnectorError, errorCode, serverBuildsBases } from "./machine";
+import { baseBuildRequest, errorCode, serverBuildsBases } from "./machine";
 import { askImageHelper } from "./pool-image-helper";
-import { hostSnapshotPaths, runHostSnapshots } from "./snapshot-engine";
+import { hostSnapshotPaths } from "./snapshot-engine";
 import { snapshotObject } from "./snapshot-json";
 import { BUILDER_SETUP, builderBlueprint, setupOutcome } from "./builder-blueprint";
 import { type BaseBuildReport, runBaseBuild } from "./base-build";
 import { guestRepositoryPath } from "./launch-spec";
-import { delay } from "./reconnect";
 import { type Launch, type Sandbox, spawnIn } from "./sandbox";
 import { stopBackend } from "./planner";
 import { cloneBaseSource } from "./checkouts";
 import type { Output } from "./output";
+import { runGuestBase } from "./guest-base-build";
+import {
+	baseEngine,
+	CLEANUP_MS,
+	engineCheckpoint,
+	type HostTools,
+	reportBase,
+} from "./base-engine";
+import type { GuestMachines } from "./vm-session";
+
+export { baseCheckpoint, baseEngineArgs } from "./base-engine";
 
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
 const COMMIT = /^[0-9a-f]{40}$/;
 const GIB = 1024 ** 3;
-const CLEANUP_MS = 75_000;
 /** The longest builder lease Chopin gives. */
 const BUILDER_LEASE_MS = 60 * 60_000;
 
@@ -98,31 +107,9 @@ export function jobOf(value: unknown, expectedImage: string, receivedAt = perfor
 	};
 }
 
-type BuilderJob = NonNullable<ReturnType<typeof jobOf>>;
+export type BuilderJob = NonNullable<ReturnType<typeof jobOf>>;
 
-/**
- * What `base checkpoint` answered: the helper's handle for its copy (opaque, passed back as given),
- * the helper's attestation, and the copy's position (1 for the clean checkout, 2 after setup).
- */
-export function baseCheckpoint(answer: Record<string, unknown>) {
-	let { handle, attestation } = answer;
-	let position: 1 | 2 | undefined = answer.position === 1
-		? 1
-		: answer.position === 2
-		? 2
-		: undefined;
-	if (typeof handle !== "string" || !handle || !snapshotObject(attestation) || !position) {
-		return undefined;
-	}
-	return { handle, attestation, position };
-}
-
-/** A base build's call of the host snapshot CLI: one of its host commands, through the image helper. */
-export function baseEngineArgs(args: readonly string[], helper: string) {
-	return ["host", ...args, "--mount-helper", helper, "--json"];
-}
-
-type PoolBuilderOptions = {
+export type PoolBuilderOptions = {
 	url: string;
 	machine: string;
 	env: NodeJS.ProcessEnv;
@@ -130,6 +117,11 @@ type PoolBuilderOptions = {
 	capabilities: readonly string[];
 	sandbox: Sandbox;
 	output: Output;
+	/**
+	 * The guest machines of a pool image whose Planners run in machines of their own: a base is then
+	 * built inside a guest machine, from the image's prepared guest disk, instead of on the host.
+	 */
+	guests?: GuestMachines;
 };
 
 export function poolBaseBuilder(options: PoolBuilderOptions) {
@@ -143,15 +135,19 @@ export function poolBaseBuilder(options: PoolBuilderOptions) {
 		);
 		return;
 	}
-	if (sandbox.report.engine !== "mxc") return;
+	let { guests } = options;
+	if (!guests && sandbox.report.engine !== "mxc") return;
 	let raw = env.CHOPIN_SNAPSHOT_IMAGE_BYTES;
 	let sizeBytes = Number(raw);
 	let tools: ReturnType<typeof hostSnapshotPaths>;
-	let blueprint: ReturnType<typeof builderBlueprint>;
+	// A guest machine runs the blueprint with the tools disk's own Atomic, so the host needs none.
+	let blueprint: ReturnType<typeof builderBlueprint> | undefined;
 	try {
+		// A guest machine's disk has the size of the pool image's prepared guest disk.
 		if (
-			!raw || !/^\d+$/.test(raw) || !Number.isSafeInteger(sizeBytes) || sizeBytes < GIB
-			|| sizeBytes % 4096 !== 0
+			!guests
+			&& (!raw || !/^\d+$/.test(raw) || !Number.isSafeInteger(sizeBytes) || sizeBytes < GIB
+				|| sizeBytes % 4096 !== 0)
 		) {
 			throw new Error(
 				"Set CHOPIN_SNAPSHOT_IMAGE_BYTES in the pool image to a whole multiple of 4096 bytes, at least 1 GiB.",
@@ -159,7 +155,7 @@ export function poolBaseBuilder(options: PoolBuilderOptions) {
 		}
 		tools = hostSnapshotPaths(env, options.helper);
 		if (!tools) return;
-		blueprint = builderBlueprint(env);
+		if (!guests) blueprint = builderBlueprint(env);
 	} catch (error) {
 		output.error(
 			error instanceof Error ? error.message : "The pool image's base tools aren't set up.",
@@ -188,8 +184,12 @@ export function poolBaseBuilder(options: PoolBuilderOptions) {
 				await refuseBaseBuild(url, machine, answer, signal);
 			};
 		}
+		let run = (signal: AbortSignal, renew: (signal: AbortSignal) => Promise<BuilderJob["store"]>) =>
+			guests
+				? runGuestBase({ ...options, guests }, host, job, signal, renew)
+				: runPoolBase(options, host, blueprint!, sizeBytes, job, signal, renew);
 		return (signal: AbortSignal) =>
-			runPoolBase(options, host, blueprint, sizeBytes, job, signal, async signal => {
+			run(signal, async signal => {
 				let renewed = jobOf(await ask(signal), image);
 				if (
 					!renewed || renewed.leaseId !== job.leaseId || renewed.baseId !== job.baseId
@@ -206,7 +206,7 @@ export function poolBaseBuilder(options: PoolBuilderOptions) {
 
 async function runPoolBase(
 	options: PoolBuilderOptions,
-	host: NonNullable<ReturnType<typeof hostSnapshotPaths>>,
+	host: HostTools,
 	blueprint: ReturnType<typeof builderBlueprint>,
 	sizeBytes: number,
 	job: BuilderJob,
@@ -221,23 +221,7 @@ async function runPoolBase(
 	let cwd = join(host.exportsDirectory, `${slot}.work`, repository.split("/").at(-1)!);
 	let scratch: string | undefined;
 	let createAsked = false;
-	let runEngine = async (args: string[], signal: AbortSignal) => {
-		if (!scratch) throw new Error("The base build's private folder isn't available.");
-		let result = await runHostSnapshots({
-			engine: host.engine,
-			cwd: scratch,
-			args: baseEngineArgs(args, host.helper),
-			env: { baseCacheDir: join(scratch, "cache") },
-			signal,
-		});
-		let answer = snapshotObject(result.value);
-		if (result.code !== 0 || !answer) {
-			throw new Error(
-				"Atomic couldn't prepare the repository base. Check the pool image's snapshot tools and storage.",
-			);
-		}
-		return answer;
-	};
+	let runEngine = baseEngine(host, () => scratch);
 	let report = (result: BaseBuildReport, signal: AbortSignal) =>
 		reportBase(url, machine, job.baseId, result, signal);
 	let outcome = await runBaseBuild({
@@ -291,62 +275,11 @@ async function runPoolBase(
 				}
 				await rm(clone, { recursive: true, force: true });
 			},
-			async checkpoint(signal) {
-				let copy = baseCheckpoint(
-					await runEngine([
-						"checkpoint",
-						"--mount-helper-image-dir",
-						host.images,
-						"--image",
-						imagePath,
-					], signal),
-				);
-				if (!copy) throw new Error("The image helper returned an invalid base checkpoint.");
-				let { position } = copy;
-				let handle = JSON.stringify(copy.handle);
-				return {
-					attestation: copy.attestation,
-					position,
-					async upload(signal) {
-						let grant = await renew(signal);
-						if (!scratch) throw new Error("The base build's private folder isn't available.");
-						let credentialTime = grant.deadline - performance.now();
-						if (credentialTime <= 0) throw new Error("Chopin's upload credential expired.");
-						let path = join(scratch, "store.json");
-						await writeFile(path, JSON.stringify(grant.credential), { mode: 0o600, flag: "wx" });
-						try {
-							let value = await runEngine([
-								"publish",
-								"--handle",
-								handle,
-								"--storage",
-								grant.url,
-								"--credential-file",
-								path,
-								"--repo-url",
-								`https://github.com/${job.repository}.git`,
-								"--head",
-								job.commit,
-							], AbortSignal.any([signal, AbortSignal.timeout(credentialTime)]));
-							let base = snapshotObject(value.base);
-							if (
-								typeof base?.baseId !== "string" || typeof base.rawSha256 !== "string"
-								|| typeof base.compactSha256 !== "string"
-							) throw new Error("Atomic returned incomplete base information.");
-							return {
-								contentId: base.baseId,
-								rawSha256: base.rawSha256,
-								compactSha256: base.compactSha256,
-							};
-						} finally {
-							await rm(path, { force: true });
-						}
-					},
-					async release() {
-						await runEngine(["release", "--handle", handle], AbortSignal.timeout(CLEANUP_MS));
-					},
-				};
-			},
+			checkpoint: signal =>
+				engineCheckpoint(
+					{ host, imagePath, job, scratch: () => scratch, runEngine, renew },
+					signal,
+				),
 			async setup(signal) {
 				let result = await runInBuilder(sandbox, {
 					command: [
@@ -412,35 +345,6 @@ export async function refuseBaseBuild(
 	let lease = snapshotObject(answer)?.leaseId;
 	if (typeof lease !== "string" || !UUID.test(lease)) return;
 	await reportBase(url, machine, "", { lease, failed: true }, signal).catch(() => {});
-}
-
-async function reportBase(
-	url: string,
-	machine: string,
-	baseId: string,
-	report: BaseBuildReport,
-	signal: AbortSignal,
-) {
-	for (let attempt = 0;; attempt++) {
-		signal.throwIfAborted();
-		try {
-			let value = await baseBuildRequest(url, machine, "base-build/result", report, signal);
-			if ("failed" in report) {
-				if (!value) return;
-			} else {
-				let base = snapshotObject(value?.base);
-				if (
-					base?.id === baseId && base.contentId === report.contentId
-					&& base.rawSha256 === report.rawSha256 && base.compactSha256 === report.compactSha256
-					&& base.kind === (report.setup.ok ? "blueprint" : "clone-only")
-				) return;
-			}
-			throw new Error("Chopin didn't confirm the base build result.");
-		} catch (error) {
-			if (attempt >= 2 || signal.aborted || classifyConnectorError(error) !== "retry") throw error;
-			await delay(1_000 * (attempt + 1), signal);
-		}
-	}
 }
 
 async function runInBuilder(sandbox: Sandbox, launch: Launch, signal: AbortSignal) {

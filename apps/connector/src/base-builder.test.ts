@@ -352,3 +352,31 @@ test.skipIf(process.platform !== "linux")(
 		}
 	},
 );
+
+test.skipIf(process.platform !== "linux")(
+	"a pool machine with guest machines builds in them whatever its sandbox, with no host image size or blueprint",
+	() => {
+		let text = "";
+		let stream = { isTTY: false, write: (value: string) => text += value };
+		let builder = poolBaseBuilder({
+			url: "http://127.0.0.1:1",
+			machine: "machine-credential",
+			// No image size and no blueprint runner on the host: a guest has its prepared disk's size and
+			// the tools disk's Atomic. The host tools are still checked, and these aren't set up.
+			env: { CHOPIN_HOST_ATOMIC: "/usr/local/bin/atomic" },
+			helper: undefined,
+			capabilities: ["image:1"],
+			sandbox: { report: { engine: "bubblewrap" } } as unknown as Sandbox,
+			output: createOutput(stream, stream, {}),
+			guests: {
+				cpus: 2,
+				memoryMiB: 2048,
+				startVm: () => Promise.reject(new Error("not started in this test")),
+			},
+		});
+		expect(builder).toBeUndefined();
+		expect(text).toContain("The pool snapshot tools aren't set up.");
+		expect(text).not.toContain("CHOPIN_SNAPSHOT_IMAGE_BYTES");
+		expect(text).not.toContain("blueprint runner");
+	},
+);
