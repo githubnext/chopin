@@ -221,6 +221,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 	);
 	let starter = createBuildStarter({
 		withPlan: options.withPlan,
+		now: async () => auth.storage.now ? await auth.storage.now() : auth.clock(),
 		connections: options.connections,
 		connector,
 		takers: options.takers,

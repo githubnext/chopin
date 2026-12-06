@@ -108,6 +108,8 @@ export class Experiments {
 		id: string,
 		action: (value: StoredInvestigation) => void,
 		assigned?: InvestigationClaim,
+		/** When it changed, when that was before now: as of when it was asked for. */
+		at?: Date,
 	) {
 		for (let attempt = 0; attempt < 5; attempt++) {
 			let current = await this.store.get(id);
@@ -116,7 +118,7 @@ export class Experiments {
 			action(value);
 			if (canonical(value) === canonical(current)) return current;
 			value.revision++;
-			value.updatedAt = this.now();
+			value.updatedAt = at ? Math.min(at.getTime(), this.now()) : this.now();
 			if (await this.store.save(value, current.revision, this.lease(), assigned)) {
 				this.#saved(current, value);
 				return value;
@@ -124,22 +126,31 @@ export class Experiments {
 		}
 		fail("revision-conflict");
 	}
-	authorize(id: string, connectionId: string, input: RunInput) {
+	/**
+	 * Queues an attempt. One asked for `at`, before its person's sign-in was read, counts as begun
+	 * then, so signing them out everywhere at or after it refuses it (`signedOutSince`).
+	 */
+	authorize(id: string, connectionId: string, input: RunInput, at?: Date) {
 		let parsed = requestSchema.parse(input);
-		return this.mutate(id, value => {
-			if (
-				value.input && value.connectionId === connectionId
-				&& canonical(value.input) === canonical(parsed)
-			) return;
-			if (
-				value.state !== "requested" || parsed.id !== value.id
-				|| parsed.documentId !== value.documentId
-				|| parsed.brief !== value.brief || parsed.requester !== value.requester
-			) fail("invalid-state");
-			value.input = parsed;
-			value.connectionId = connectionId;
-			value.state = "queued";
-		});
+		return this.mutate(
+			id,
+			value => {
+				if (
+					value.input && value.connectionId === connectionId
+					&& canonical(value.input) === canonical(parsed)
+				) return;
+				if (
+					value.state !== "requested" || parsed.id !== value.id
+					|| parsed.documentId !== value.documentId
+					|| parsed.brief !== value.brief || parsed.requester !== value.requester
+				) fail("invalid-state");
+				value.input = parsed;
+				value.connectionId = connectionId;
+				value.state = "queued";
+			},
+			undefined,
+			at,
+		);
 	}
 	claim(id: string, connectionId: string, assigned?: InvestigationClaim) {
 		return this.mutate(id, value => {

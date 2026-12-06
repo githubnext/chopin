@@ -212,6 +212,11 @@ export type DraftBuildStarter = (input: {
 
 export type BuildStarterDeps = {
 	withPlan<T>(id: string, action: (plan: Plan) => Promise<T>): Promise<T>;
+	/**
+	 * Now on the database's clock, which signing a person out everywhere is stamped on: when a build
+	 * is asked for, read before its person's standing is. This process's clock where there is none.
+	 */
+	now?: () => Promise<Date>;
 	connections: Connections;
 	connector: Pick<ImplementationConnector, "room" | "settle" | "track">;
 	/**
@@ -417,6 +422,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		input: ExplicitBuildInput,
 	): ReturnType<BuildStarter["queueExplicitBuild"]> {
 		let { documentId: id, repositoryId, userId } = input;
+		let asked = deps.now ? await deps.now() : new Date();
 		let refused = await checkUnavailable(userId, repositoryId, id);
 		if (refused) return refused;
 		let connection = await line(userId, repositoryId, id);
@@ -474,7 +480,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 					// The person's access is read last, inside the plan's lock, just before the record.
 					...(input.mayQueue ? { mayCommit: input.mayQueue } : {}),
 					...(input.requireSettledDecisions ? { requireSettledDecisions: true } : {}),
-				});
+				}, asked);
 				return { ok: true as const, build, ...await waits(build, id) };
 			} catch (error) {
 				let message = error instanceof Error ? error.message : "build refused";
@@ -504,6 +510,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		input: ExplicitRebuildInput,
 	): ReturnType<BuildStarter["queueExplicitRebuild"]> {
 		let { documentId: id, repositoryId, userId } = input;
+		let asked = deps.now ? await deps.now() : new Date();
 		let refused = await checkUnavailable(userId, repositoryId, id);
 		if (refused) return refused;
 		// A pressed rebuild waits in the pool's line, as a build does.
@@ -512,7 +519,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		}
 		let denied = await notAllowed(input.mayQueue);
 		if (denied) return denied;
-		let result = await deps.withPlan(id, plan => queueRebuild(plan, { by: userId }));
+		let result = await deps.withPlan(id, plan => queueRebuild(plan, { by: userId, asked }));
 		if (result.kind === "busy") {
 			return {
 				ok: false,

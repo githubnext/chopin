@@ -1045,6 +1045,9 @@ export class AiCredentials {
 	 * nothing is stored, and the caller starts no runner.
 	 */
 	async launch(input: AiLaunch, steps?: LaunchSteps): Promise<AiLaunchGrants> {
+		// Handed out as of now on the database's clock, which signing the person out everywhere is
+		// stamped on, read before anything of theirs is: one signed out from here on refuses it.
+		let startedAt = this.#storage.now ? await this.#storage.now() : this.#clock();
 		// Nothing new is launched on the word of a person GitHub refused, or whose refusal waits for
 		// GitHub's answer (`GitHubRefusalStore.pend`); launches handed out before go on. Asked first,
 		// so nothing is prepared, and again once the launch is stored, right before it is handed out.
@@ -1081,7 +1084,7 @@ export class AiCredentials {
 				keyVariable: AI_KEY_VARIABLES[record.provider],
 				account: accountId(this.#accountKey, record),
 			}));
-			let rows = this.#rows(launchId, launchDigest, input, generation, grants);
+			let rows = this.#rows(launchId, launchDigest, input, generation, grants, startedAt);
 			if (grants.length && !await this.#storage.aiPlaceholders.put(rows)) return cancelled();
 			took("stored");
 			let version = this.#storage.aiCredentials.version(input.userId);
@@ -1324,6 +1327,7 @@ export class AiCredentials {
 		input: AiLaunch,
 		generation: number | undefined,
 		grants: AiLaunchGrant[],
+		startedAt: Date,
 	): AiPlaceholder[] {
 		return grants.map(grant => ({
 			digest: digest(grant.placeholder),
@@ -1339,7 +1343,7 @@ export class AiCredentials {
 			...(input.owner ? { owner: input.owner } : {}),
 			account: grant.account,
 			expiresAt: input.expiresAt,
-			createdAt: this.#clock(),
+			createdAt: startedAt,
 		}));
 	}
 

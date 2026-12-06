@@ -4926,8 +4926,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		) fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
 		// The credential counts as handed out when their sign-in was found, and is stored only while
 		// that sign-in still has its cookie: a browser's sign-out of it, or signing them out
-		// everywhere, while the rest of this is checked leaves nothing stored.
-		let authorizedAt = auth.clock();
+		// everywhere, while the rest of this is checked leaves nothing stored. Found as of the
+		// database's clock, which signing them out everywhere is stamped on.
+		let authorizedAt = await storedNow();
 		let session = await auth.sessions.forUser(requester);
 		if (!session) {
 			let user = await auth.storage.users.get(requester);
@@ -9150,6 +9151,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		);
 	});
 	route("POST", "/api/documents/:id/experiments/:experiment/run", async (request, params) => {
+		// The attempt is asked for as of now on the database's clock, before its person's sign-in is
+		// read: signing them out everywhere from here on refuses it.
+		let asked = await storedNow();
 		let { session, channel } = await access(
 			await auth.sessions.authenticate(request),
 			params.id,
@@ -9171,7 +9175,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			source: value.input?.source
 				?? await sourceFor(connection, channel.id, undefined, session.user.id),
 			context: `Document revision ${context.revision}\n${context.source}`,
-		});
+		}, asked);
 		// It waits in the line until a machine admits it: a new attempt anew, wherever an earlier
 		// attempt of it was admitted.
 		poolQueue.release(result.id);

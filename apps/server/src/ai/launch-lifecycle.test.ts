@@ -3,6 +3,7 @@
  * while it is prepared or used: a key its provider refuses, a machine revoked, and the run or
  * session it was handed to ending.
  */
+import type { StorageAdapter } from "../storage/port";
 import { afterEach, expect, test } from "bun:test";
 
 import { AI_LAUNCH_HEADER, AI_PROXY_PATH } from "@chopin/protocol/ai-credentials";
@@ -348,6 +349,26 @@ test("a launch handed out before its person was signed out everywhere sends noth
 	sessions.add(later.launchId);
 	expect((await ask(proxy, later, "openai")).status).toBe(200);
 	expect(submitted).toHaveLength(2);
+});
+
+test("a launch whose person is signed out everywhere while it is handed out is refused, though this server's clock runs ahead of the database's", async () => {
+	let { launch, proxy, storage, sessions, lease } = await owned();
+	// The database's clock is two hours behind this server's.
+	let database = () => new Date(Date.now() - 2 * 60 * 60_000);
+	let adapter: StorageAdapter = storage;
+	adapter.now = async () => database();
+	// Signed out everywhere, on the database's clock, after the launch began and before it is stored.
+	let storing = delay(storage.aiPlaceholders, "put");
+	let launching = launch({ owner: "session:session-1" });
+	await storing.reached;
+	await Bun.sleep(2);
+	await storage.sessions.deleteForUser("U_mona", database(), lease);
+	storing.release();
+	let launched = await launching;
+	sessions.add(launched.launchId);
+	let answer = await ask(proxy, launched, "openai");
+	expect(answer.status).toBe(401);
+	expect(await answer.json()).toMatchObject({ error: { code: "launch-ended" } });
 });
 
 test("a request waiting when its run's end is asked is never sent, though storage has not ended the launch yet", async () => {

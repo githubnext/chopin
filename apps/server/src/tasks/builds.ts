@@ -95,11 +95,12 @@ let buildSchema = z.object({
 
 /**
  * Now, as a build's start is kept: no later than the database's clock says, which signing its person
- * out everywhere is stamped on (`signedOutSince`), whatever this process's clock says.
+ * out everywhere is stamped on (`signedOutSince`), whatever this process's clock says. `asked`: when
+ * it was asked for, on that clock, before its person's standing was read; then no later than that.
  */
-async function startedNow(plan: Plan): Promise<string> {
+async function startedNow(plan: Plan, asked?: Date): Promise<string> {
 	let here = new Date();
-	let stored = await plan.persistence.storage.now?.();
+	let stored = asked ?? await plan.persistence.storage.now?.();
 	return (stored && stored < here ? stored : here).toISOString();
 }
 
@@ -282,7 +283,12 @@ type BuildInput = {
 	requireSettledDecisions?: boolean;
 };
 
-export async function queueBuild(plan: Plan, input: BuildInput): Promise<BuildRequest> {
+export async function queueBuild(
+	plan: Plan,
+	input: BuildInput,
+	/** When it was asked for, on the database's clock, before its person's standing was read. */
+	asked?: Date,
+): Promise<BuildRequest> {
 	let {
 		approvedBy,
 		operationKey,
@@ -363,7 +369,7 @@ export async function queueBuild(plan: Plan, input: BuildInput): Promise<BuildRe
 			let build: BuildRequest = buildSchema.parse({
 				...buildFields,
 				id,
-				createdAt: await startedNow(plan),
+				createdAt: await startedNow(plan, asked),
 				expiresAt: Date.now() + BUILD_CLAIM_MS,
 				state: "queued",
 			});
@@ -426,6 +432,8 @@ export async function queueRebuild(
 	options: {
 		automatic?: boolean;
 		by?: string;
+		/** When it was asked for, on the database's clock, before its person's standing was read. */
+		asked?: Date;
 	} = {},
 ): Promise<RebuildResult> {
 	await drain(plan);
@@ -479,7 +487,7 @@ export async function queueRebuild(
 			targetRevision: plan.revision,
 			graphVersion: original.graphVersion,
 			graphRevision: original.graphRevision,
-			createdAt: await startedNow(plan),
+			createdAt: await startedNow(plan, options.asked),
 			expiresAt: Date.now() + BUILD_CLAIM_MS,
 			state: "queued",
 		});
