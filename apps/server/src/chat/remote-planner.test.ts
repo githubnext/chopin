@@ -424,7 +424,7 @@ test("@chopin and invoke_planner wait for a Planner that is starting, then run o
 	expect(started).toBe(2);
 });
 
-test("@chopin and invoke_planner are refused as still starting within the bound when the Planner a machine is starting never attaches", async () => {
+test("within the bound, @chopin waits in line for the Planner a machine is starting, and invoke_planner is refused as still starting, when it never attaches", async () => {
 	let room = await remoteRoom();
 	let { context } = room;
 	// A machine is starting the document's Planner, as the pool says, and it never attaches. The
@@ -441,15 +441,10 @@ test("@chopin and invoke_planner are refused as still starting within the bound 
 	context.plannerNotAttached = async () => startingRefusal();
 
 	let start = performance.now();
-	let refused = await room.send("@chopin draft the plan");
+	// A message to the Planner asked for the machine: it is kept, and waits for it (`Queued.machine`).
+	let kept = await room.send("@chopin draft the plan");
 	let sent = performance.now() - start;
-	expect(refused).toMatchObject({
-		kind: "session:error",
-		code: "planner-not-attached",
-		reason: "still-starting",
-		message: "This session is still starting, so this message wasn't sent. Send it again in a "
-			+ "moment.",
-	});
+	expect(kept).toMatchObject({ kind: "chat:send" });
 	start = performance.now();
 	expect(await Chat.invoke(context, RIVAL, "Run the review")).toBe("planner-not-attached");
 	let invoked = performance.now() - start;
@@ -457,7 +452,7 @@ test("@chopin and invoke_planner are refused as still starting within the bound 
 		expect(waited).toBeGreaterThanOrEqual(bound - 20);
 		expect(waited).toBeLessThan(bound + 800);
 	}
-	expect(context.chat.entries).toEqual([]);
+	expect(context.chat.entries.map(entry => entry.queued?.machine)).toEqual([true]);
 });
 
 test("time a Planner request spent before it asked counts against its bound", async () => {
@@ -497,7 +492,7 @@ test("a Planner request is let go at its bound even when asking for the Planner 
 	expect(waited).toBeLessThan(1_000);
 });
 
-test("a Planner request whose wait ran out is refused at once, without waiting on the lookups that would word it", async () => {
+test("a Planner request whose wait ran out is answered at once, without waiting on the lookups that would word a refusal: @chopin waits in line, and invoke_planner is refused", async () => {
 	let room = await remoteRoom();
 	let { context } = room;
 	let bound = 150;
@@ -520,11 +515,7 @@ test("a Planner request whose wait ran out is refused at once, without waiting o
 
 	request();
 	let start = performance.now();
-	expect(await room.send("@chopin draft the plan")).toMatchObject({
-		kind: "session:error",
-		code: "planner-not-attached",
-		reason: "still-starting",
-	});
+	expect(await room.send("@chopin draft the plan")).toMatchObject({ kind: "chat:send" });
 	let sent = performance.now() - start;
 	request();
 	start = performance.now();
@@ -534,7 +525,7 @@ test("a Planner request whose wait ran out is refused at once, without waiting o
 		expect(waited).toBeGreaterThanOrEqual(bound - 20);
 		expect(waited).toBeLessThan(bound + 800);
 	}
-	expect(context.chat.entries).toEqual([]);
+	expect(context.chat.entries.map(entry => entry.queued?.machine)).toEqual([true]);
 });
 
 test("one ask of a document's Planner runs at a time: requests that time out while it is held join it instead of starting another", async () => {
@@ -565,7 +556,7 @@ test("one ask of a document's Planner runs at a time: requests that time out whi
 	expect(started).toBe(2);
 });
 
-test("a request whose starting Planner never attaches within its bound ran out, and is refused at once through Chat", async () => {
+test("a message whose starting Planner never attaches within its bound is answered at once through Chat, and waits in line for it", async () => {
 	let room = await remoteRoom();
 	let { context } = room;
 	let bound = 150;
@@ -584,11 +575,9 @@ test("a request whose starting Planner never attaches within its bound ran out, 
 	context.plannerNotAttached = () =>
 		wait.refusal(room.server.attachments, room.channel.id, () => new Promise<never>(() => {}));
 	let start = performance.now();
-	expect(await room.send("@chopin draft the plan")).toMatchObject({
-		code: "planner-not-attached",
-		reason: "still-starting",
-	});
+	expect(await room.send("@chopin draft the plan")).toMatchObject({ kind: "chat:send" });
 	expect(performance.now() - start).toBeLessThan(bound + 800);
+	expect(context.chat.entries.map(entry => entry.queued?.machine)).toEqual([true]);
 });
 
 test("a request whose bound is already spent still asks for its Planner, and waits for none of it", async () => {
