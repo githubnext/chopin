@@ -46,6 +46,8 @@ function keyOf(tab: Tab): string {
  */
 export class Overflowed {
 	readonly #tabs = new Map<string, { principalId: string; until: number }>();
+	/** Each person's kept tabs, oldest first, as `#tabs` keeps them. */
+	readonly #people = new Map<string, Set<string>>();
 	readonly #limit: number;
 	readonly #ms: number;
 	readonly #now: () => number;
@@ -64,17 +66,28 @@ export class Overflowed {
 	/** The tab's socket sent more than the intake holds: turn it away for the next `ms`. */
 	add(tab: Tab): void {
 		let key = keyOf(tab);
-		// Taken out first, so the order of the map is the order of the latest overflows.
-		this.#tabs.delete(key);
+		// Taken out first, so the order of the maps is the order of the latest overflows.
+		this.#remove(key);
 		this.#tabs.set(key, { principalId: tab.principalId, until: this.#now() + this.#ms });
-		let mine = [...this.#tabs].filter(([, entry]) => entry.principalId === tab.principalId);
-		for (let [oldest] of mine.slice(0, Math.max(0, mine.length - COOL_OFF_TABS_A_PERSON))) {
-			this.#tabs.delete(oldest);
+		let mine = this.#people.get(tab.principalId) ?? new Set<string>();
+		this.#people.set(tab.principalId, mine.add(key));
+		for (let oldest of mine) {
+			if (mine.size <= COOL_OFF_TABS_A_PERSON) break;
+			this.#remove(oldest);
 		}
 		for (let oldest of this.#tabs.keys()) {
 			if (this.#tabs.size <= this.#limit) break;
-			this.#tabs.delete(oldest);
+			this.#remove(oldest);
 		}
+	}
+
+	#remove(key: string): void {
+		let entry = this.#tabs.get(key);
+		if (!entry) return;
+		this.#tabs.delete(key);
+		let mine = this.#people.get(entry.principalId);
+		mine?.delete(key);
+		if (mine?.size === 0) this.#people.delete(entry.principalId);
 	}
 
 	/** How long the tab is still turned away, in ms, or nothing; one whose time has passed is let go. */
@@ -84,7 +97,7 @@ export class Overflowed {
 		if (!entry) return undefined;
 		let left = entry.until - this.#now();
 		if (left > 0) return left;
-		this.#tabs.delete(key);
+		this.#remove(key);
 		return undefined;
 	}
 }
