@@ -429,13 +429,28 @@ const REST_COLUMNS = `
 	work,
 	rest_id AS "restId",
 	turn_session AS "turnSession",
-	turn
+	turn,
+	launch_id AS "launchId"
 `;
 
-type RestRow = { work: string; restId: string; turnSession: string; turn: string };
+type RestRow = {
+	work: string;
+	restId: string;
+	turnSession: string;
+	turn: string;
+	launchId: string | null;
+};
 
 function loginRest(row: RestRow): LoginRest {
-	return { work: row.work, restId: row.restId, turn: { session: row.turnSession, turn: row.turn } };
+	return {
+		work: row.work,
+		restId: row.restId,
+		turn: {
+			session: row.turnSession,
+			turn: row.turn,
+			...(row.launchId === null ? {} : { launch: row.launchId }),
+		},
+	};
 }
 
 const SESSION_COLUMNS = `
@@ -1001,10 +1016,15 @@ export class PostgresStorage implements StorageAdapter {
 					let ended = await this.#deleteSessions(transaction, emptied.map(row => row.id));
 					let restId = crypto.randomUUID();
 					await transaction`
-					INSERT INTO login_rests (session_id, work, turn_session, turn, rest_id, rested_at)
-					VALUES (${id}, ${work}, ${turn.session}, ${turn.turn}, ${restId}, ${now})
+					INSERT INTO login_rests (
+						session_id, work, turn_session, turn, launch_id, rest_id, rested_at
+					)
+					VALUES (
+						${id}, ${work}, ${turn.session}, ${turn.turn}, ${turn.launch ?? null}, ${restId}, ${now}
+					)
 					ON CONFLICT (session_id, work, turn_session) DO UPDATE
-					SET turn = EXCLUDED.turn, rest_id = EXCLUDED.rest_id, rested_at = EXCLUDED.rested_at
+					SET turn = EXCLUDED.turn, launch_id = EXCLUDED.launch_id, rest_id = EXCLUDED.rest_id,
+						rested_at = EXCLUDED.rested_at
 				`;
 					return { restId, ended };
 				})),

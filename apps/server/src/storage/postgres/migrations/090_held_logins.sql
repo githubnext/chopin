@@ -27,6 +27,8 @@ CREATE TABLE login_rests (
 	work text NOT NULL,
 	turn_session text NOT NULL,
 	turn text NOT NULL,
+	-- The AI launch the session held as the turn started, where it held one.
+	launch_id text,
 	-- New at each write of the rest, so removing one read earlier never removes a newer one.
 	rest_id text NOT NULL,
 	rested_at timestamptz NOT NULL,

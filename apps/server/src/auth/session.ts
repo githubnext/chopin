@@ -311,6 +311,11 @@ type SessionOptions = {
 	 * rest's turn counts as running.
 	 */
 	workRunning?: (rest: LoginRest) => boolean;
+	/**
+	 * Whether `launchId` is the AI launch the session of the turn a rest was written for holds now:
+	 * the one it renewed the turn's launch to, which serves that turn as the one it started with does.
+	 */
+	launchCurrent?: (rest: LoginRest, launchId: string) => boolean;
 	invalidate?: (accessToken: string) => void;
 	persist?: (sessionId: string, grant: GitHubTokenGrant, revision: number) => Promise<void>;
 	cookieSuffix?: string;
@@ -1139,19 +1144,25 @@ export class Sessions {
 	 * The login a document's Planner's work runs on for `userId`: a live one of theirs (`forUser`),
 	 * else one whose browser signed out while a turn of that work rested on it, only while that very
 	 * turn still runs (`SessionOptions.workRunning`). With `session`, only a turn of that agent
-	 * session, the one an AI launch was handed to; without, only the Planner's own turns.
+	 * session, the one an AI launch was handed to; without, only the Planner's own turns. With
+	 * `launch`, only for the AI launch the turn started with, or the one its session holds now in its
+	 * place (`SessionOptions.launchCurrent`): never an earlier one a renewal replaced.
 	 */
 	async forWork(
 		userId: string,
-		work: { document: string; session?: string },
+		work: { document: string; session?: string; launch?: string },
 	): Promise<AuthenticatedSession | undefined> {
 		let live = await this.forUser(userId);
 		if (live) return live;
+		let launched = (rest: LoginRest) =>
+			work.launch === undefined || rest.turn.launch === work.launch
+			|| this.#options.launchCurrent?.(rest, work.launch) === true;
 		let serves = (rest: LoginRest) =>
 			workDocument(rest.work) === work.document
 			&& (work.session === undefined
 				? rest.work === plannerWork(work.document)
 				: rest.turn.session === work.session)
+			&& launched(rest)
 			&& (this.#options.workRunning?.(rest) ?? true);
 		for (let id of [...this.#held.keys(), ...this.#signingOut]) {
 			let current = this.#sessions.get(id);

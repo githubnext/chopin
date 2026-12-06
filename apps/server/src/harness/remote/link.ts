@@ -110,11 +110,12 @@ export type PlannerTurnId = string & { readonly [plannerTurnBrand]: true };
 
 /**
  * A turn about to start: one of the Planner's own, by its id, or a background job's, in its session;
- * with the person who caused it (`payer`), whose accounts it runs on, where it names one.
+ * with the person who caused it (`payer`), whose accounts it runs on, and the AI launch the session
+ * holds for it (`launch`), where it names them.
  */
 export type TurnStart =
-	| { kind: "planner"; session: string; turn: PlannerTurnId; payer?: string }
-	| { kind: "job"; session: string; turn: string; payer?: string };
+	| { kind: "planner"; session: string; turn: PlannerTurnId; payer?: string; launch?: string }
+	| { kind: "job"; session: string; turn: string; payer?: string; launch?: string };
 
 export type TurnReservation = {
 	transmit: (send: (committed: () => void) => boolean) => Promise<boolean>;
@@ -738,6 +739,11 @@ class RemoteSession {
 	/** The id of the turn starting, while one is (`starting`). */
 	get startingTurn(): string | undefined {
 		return this.#starting ? this.#startingTurn : undefined;
+	}
+
+	/** The AI launch the session holds now: none a renewal replaced. */
+	get launchId(): string | undefined {
+		return this.#launchId;
 	}
 
 	/** The id of the turn under way, if one is. */
@@ -1758,7 +1764,10 @@ class RemoteSession {
 			let payer = this.planner.payer?.();
 			await this.#payFor(payer);
 			this.#ready();
-			let causedBy = payer === undefined ? {} : { payer: payer.userId };
+			let causedBy = {
+				...(payer === undefined ? {} : { payer: payer.userId }),
+				...(this.#launchId === undefined ? {} : { launch: this.#launchId }),
+			};
 			let admission = await this.#port.turnHeld(
 				plannerTurn
 					? { kind: "planner", session: this.id, turn: plannerTurn, ...causedBy }
@@ -2552,6 +2561,11 @@ export class AgentLink {
 		if (this.#inputs.size > 0 || this.#heldWaits > 0) return true;
 		for (let session of this.#sessions.values()) if (session.replying) return true;
 		return false;
+	}
+
+	/** The AI launch agent session `sessionId` holds now on this link, none a renewal replaced. */
+	sessionLaunch(sessionId: string): string | undefined {
+		return this.#sessions.get(sessionId)?.launchId;
 	}
 
 	/**
