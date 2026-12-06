@@ -45,6 +45,8 @@ export type Loss = {
 	code: number;
 	/** Whether the server said it is restarting, by the close code or by `session:restarting`. */
 	announced: boolean;
+	/** What its `session:restarting` said to spread the first attempt over, if it said anything. */
+	reconnectSpreadMs?: unknown;
 	lostAt: number;
 	/** When the socket that got the document back opened. */
 	socketOpenedAt?: number;
@@ -116,6 +118,8 @@ export class EditorClient {
 	#synced = false;
 	#stopped = false;
 	#announced = false;
+	/** What the open socket's `session:restarting` said to spread the first attempt over. */
+	#spread: unknown;
 	#counter = 0;
 	#timers: Array<ReturnType<typeof setInterval>> = [];
 	#waiting: Array<() => void> = [];
@@ -336,6 +340,7 @@ export class EditorClient {
 		});
 		this.#socket = socket;
 		this.#announced = false;
+		this.#spread = undefined;
 		socket.addEventListener("open", () => {
 			if (this.#socket !== socket) return;
 			if (attempt) {
@@ -365,6 +370,7 @@ export class EditorClient {
 				current = {
 					code: event.code,
 					announced: kind === "restart",
+					...(this.#spread === undefined ? {} : { reconnectSpreadMs: this.#spread }),
 					lostAt: performance.now(),
 					attempts: [],
 				};
@@ -381,6 +387,7 @@ export class EditorClient {
 			lostAt: loss.lostAt,
 			now: performance.now(),
 			random: Math.random,
+			said: loss.reconnectSpreadMs,
 			jitterMs: this.#options.jitterMs,
 		});
 		if (plan.probe) {
@@ -594,6 +601,7 @@ export class EditorClient {
 				break;
 			case "session:restarting":
 				this.#announced = true;
+				this.#spread = frame.reconnectSpreadMs;
 				break;
 			case "comment:sync":
 				this.threads = frame.threads as typeof this.threads;

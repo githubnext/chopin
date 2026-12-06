@@ -9,6 +9,7 @@ import {
 	lossOf,
 	quietLeft,
 	RESTART_JITTER_MS,
+	restartDelay,
 	restartRetryDelay,
 } from "../../apps/web/src/wire-loss";
 
@@ -42,12 +43,18 @@ export function next(input: {
 	lostAt: number;
 	now: number;
 	random: () => number;
-	/** The spread of the first attempt after an announced restart; a tab's own is `RESTART_JITTER_MS`. */
+	/** What the restart's notice said to spread the first attempt over (`reconnectSpreadMs`). */
+	said?: unknown;
+	/** The spread of the first attempt after an announced restart, whatever the notice said. */
 	jitterMs?: number;
 }): Next {
-	let { restarting, attempts, lostAt, now, random, jitterMs = RESTART_JITTER_MS } = input;
+	let { restarting, attempts, lostAt, now, random, said, jitterMs } = input;
 	if (restarting && attempts === 0) {
-		return { probe: false, delayMs: Math.floor(random() * jitterMs) };
+		// As a tab does, unless the run sets its own.
+		let delayMs = jitterMs === undefined
+			? restartDelay(random(), said)
+			: Math.floor(random() * jitterMs);
+		return { probe: false, delayMs };
 	}
 	let quiet = quietLeft(restarting, lostAt, now) > 0;
 	if (quiet) return { probe: true, delayMs: restartRetryDelay(random()) };

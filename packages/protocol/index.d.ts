@@ -273,7 +273,15 @@ export declare namespace Session {
 	 * is expected to take over within `reconnectWithinMs`. Sent just before the close, so a client
 	 * that sees the close as anything but 1012 still treats it as a restart. Older clients ignore it.
 	 */
-	export type Restarting = KIND<"session:restarting"> & { reconnectWithinMs: number };
+	export type Restarting = KIND<"session:restarting"> & {
+		reconnectWithinMs: number;
+		/**
+		 * How long the client spreads its first attempt to come back, from 0: 0 behind a proxy that
+		 * holds that attempt until the next process is ready. Absent, the client spreads it over its
+		 * own interval.
+		 */
+		reconnectSpreadMs?: number;
+	};
 
 	/** Broadcast whenever the membership of the room changes. */
 	export type Presence = KIND<"session:presence"> & {

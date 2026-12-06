@@ -196,6 +196,8 @@ export class Wire {
 	#restarting = false;
 	/** Whether the open socket was told by `session:restarting` that its close is a restart. */
 	#announced = false;
+	/** How long that notice said to spread the first attempt to come back over (`reconnectSpreadMs`). */
+	#spread: unknown;
 	#disposed = false;
 	#terminal = false;
 	#connectionGeneration = 0;
@@ -389,6 +391,7 @@ export class Wire {
 		let socket = new WebSocket(endpoint(this.#options));
 		this.#socket = socket;
 		this.#announced = false;
+		this.#spread = undefined;
 		this.#serverOffset = undefined;
 
 		let opened = false;
@@ -422,7 +425,9 @@ export class Wire {
 			let deletion = this.#ended();
 			if (this.#terminal) return;
 			let loss = lossOf(event.code, this.#announced);
+			let spread = this.#spread;
 			this.#announced = false;
+			this.#spread = undefined;
 			if (deletion || loss === "deleted") {
 				this.#deleted(deletion?.by);
 				return;
@@ -436,7 +441,7 @@ export class Wire {
 			this.#abandon("connection lost", loss === "restart");
 			// Said now, not once the probe has answered: until then nothing else says it is lost.
 			this.#set("reconnecting");
-			if (loss === "restart") this.#restart();
+			if (loss === "restart") this.#restart(spread);
 			else void this.#retry();
 		});
 	}
@@ -474,16 +479,18 @@ export class Wire {
 	 *
 	 * Not asked first whether the door is open: it is about to be shut, and the first attempt
 	 * is what finds out. It waits a jittered moment so that every tab of the server does not
-	 * return in the same instant. An attempt that fails is followed by another soon while the
-	 * restart is quiet, and after that the ordinary ladder goes on from where it was.
+	 * return in the same instant, over what the restart's notice said (`spread`): none behind a
+	 * proxy that holds the attempt until the next process is ready. An attempt that fails is
+	 * followed by another soon while the restart is quiet, and after that the ordinary ladder goes
+	 * on from where it was.
 	 */
-	#restart(): void {
+	#restart(spread: unknown): void {
 		if (this.#disposed || this.#terminal) return;
 		this.#attempts++;
 		this.#timer = setTimeout(() => {
 			this.#timer = undefined;
 			this.#connect();
-		}, restartDelay(Math.random()));
+		}, restartDelay(Math.random(), spread));
 	}
 
 	/**
@@ -557,7 +564,10 @@ export class Wire {
 			let now = (frame as { now?: unknown }).now;
 			if (typeof now === "number" && Number.isFinite(now)) this.#serverOffset = now - Date.now();
 		}
-		if (frame.kind === "session:restarting") this.#announced = true;
+		if (frame.kind === "session:restarting") {
+			this.#announced = true;
+			this.#spread = (frame as { reconnectSpreadMs?: unknown }).reconnectSpreadMs;
+		}
 		let early = this.#early;
 		if (early && frame.rid === early.rid) {
 			early.arrived = frame;

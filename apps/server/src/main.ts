@@ -476,7 +476,9 @@ let pendingSystemInstructions = new PendingSystemInstructions({
 });
 /** Browser sockets by login, so a login that ends closes them before another broadcast. */
 let sessionSockets = new SessionSockets(sessionId => hostedAuth.sessions.isLive(sessionId));
-const openSockets = new OpenSockets();
+// Behind the hand-over proxy, which holds a browser's attempt until the next process is ready,
+// browsers come back at once.
+const openSockets = new OpenSockets({ reconnectSpreadMs: config.handover.wait ? 0 : undefined });
 let jobRunner: JobRunner | undefined;
 let researchService: ResearchWorkspaceService | undefined;
 let researchRecoveryTimer: ReturnType<typeof setTimeout> | undefined;

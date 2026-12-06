@@ -42,9 +42,17 @@ export function runningBuild(
  */
 export const RESTART_JITTER_MS = 1000;
 
-/** How long a restart waits before its first attempt, for a `random` in [0, 1). */
-export function restartDelay(random: number): number {
-	return Math.floor(random * RESTART_JITTER_MS);
+/**
+ * How long a restart waits before its first attempt, for a `random` in [0, 1): spread over what its
+ * notice said (`reconnectSpreadMs`, `said`), none at all for 0, as a proxy that holds the attempt
+ * until the next process is ready makes waiting only a delay. A notice that says nothing it can use
+ * leaves `RESTART_JITTER_MS`, which it never lengthens.
+ */
+export function restartDelay(random: number, said?: unknown): number {
+	let spread = typeof said === "number" && Number.isFinite(said) && said >= 0
+		? Math.min(said, RESTART_JITTER_MS)
+		: RESTART_JITTER_MS;
+	return Math.floor(random * spread);
 }
 
 /**

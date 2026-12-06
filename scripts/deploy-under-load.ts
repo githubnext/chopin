@@ -68,7 +68,7 @@ options: --proxy <caddy|holding, caddy> --port <proxy port, 8810> --documents <3
   the documents> --hand-overs <3> --mcp-clients <2> --held <documents with a turn running at each
   signal, 3> --type-ms <250> --request-ms <1500> --turn-ms <300> --turn-wait-ms <10000>
   --unready-ms <300> --planner-window-ms <10000> --warm-ms <1500> --settle-ms <2000>
-  --between-ms <3000> --restart-jitter-ms <a tab's own, 1000> --max-gap-ms <${BUDGET_MS}> --report <.scratch/deploy-under-load.json>
+  --between-ms <3000> --restart-jitter-ms <as the restart notice says, as a tab does> --max-gap-ms <${BUDGET_MS}> --report <.scratch/deploy-under-load.json>
   --skip-build --keep-database`;
 
 export function parseArguments(argv: string[], env: Record<string, string | undefined>): Options {
