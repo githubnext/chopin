@@ -75,7 +75,11 @@ done
 [[ ! -e "$output" ]] || refuse "$output already exists. Remove it or name another output."
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 qga="$here/qga.py"
-[[ -f "$qga" ]] || refuse "qga.py must be next to this script."
+for file in qga.py network-fence.sh; do
+  [[ -f "$here/$file" ]] || refuse "$file must be next to this script."
+done
+# shellcheck source-path=SCRIPTDIR source=network-fence.sh
+source "$here/network-fence.sh"
 
 # Azure's KMS, as Azure documents it for Windows VMs: its two addresses, which the activation may reach. The image keeps
 # the first as its KMS host, by address, because a guest has no DNS.
@@ -97,16 +101,7 @@ copy=""
 # a VMM by its PID, which another process may hold once the VMM has ended. It asks a VMM to stop through its control
 # socket (QEMU's QMP, Cloud Hypervisor's API) and waits for it.
 qemu_job="" ch_job="" ch_api=""
-# The guest's network device is fenced from its creation until it is gone: nothing from it reaches this machine or goes
-# on, in IPv4 or IPv6 (deny_rules). Only for the activation does the guest also get TCP 1688 to Azure's KMS
-# (grant_rules, grant_nat), with forwarding on; then that goes again, and forwarding is as it was (forwarding).
-fenced="" granted="" forwarding=""
-deny_rules=("INPUT -i $tap -j DROP" "FORWARD -i $tap -j DROP")
-grant_rules=(
-  "FORWARD -i $egress -o $tap -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
-  "FORWARD -i $tap -o $egress -s $guest_ip -d $(IFS=,; echo "${kms_addresses[*]}") -p tcp --dport 1688 -j ACCEPT"
-)
-grant_nat="POSTROUTING -o $egress -s $guest_ip -p tcp --dport 1688 -j MASQUERADE"
+# With IPv6 on this machine, network-fence.sh fences the guest's network device for it too.
 ipv6=""
 [[ ! -d /proc/sys/net/ipv6 ]] || ipv6=1
 
@@ -148,38 +143,11 @@ vmm_stop() {
     ch_job=""
   fi
 }
-# Takes the activation's grant away: TCP 1688 to Azure's KMS, the address on the device, and forwarding.
-withdraw_grant() {
-  [[ -n "$granted" ]] || return 0
-  local rule
-  for rule in "${grant_rules[@]}"; do
-    # shellcheck disable=SC2086
-    while iptables -w -D $rule 2>/dev/null; do :; done
-  done
-  # shellcheck disable=SC2086
-  while iptables -w -t nat -D $grant_nat 2>/dev/null; do :; done
-  ip addr flush dev "$tap" 2>/dev/null || true
-  sysctl -qw net.ipv4.ip_forward="$forwarding" || true
-  granted=""
-}
+# Stops the VMs, takes a grant away, and deletes the device and then its fence; each says on stderr what it leaves.
 cleanup() {
   vmm_stop
-  withdraw_grant
-  if [[ -n "$fenced" ]]; then
-    # The device goes before its fence does; while it can't be shown gone, the fence stays.
-    ip link delete "$tap" 2>/dev/null || true
-    if ip link show "$tap" >/dev/null 2>&1; then
-      echo "convert-guest: network device $tap is still there, so its firewall rules stay: delete it (ip link delete $tap), then the rules that name it." >&2
-    else
-      local rule
-      for rule in "${deny_rules[@]}"; do
-        # shellcheck disable=SC2086
-        while iptables -w -D $rule 2>/dev/null; do :; done
-        # shellcheck disable=SC2086
-        [[ -z "$ipv6" ]] || while ip6tables -w -D $rule 2>/dev/null; do :; done
-      done
-    fi
-  fi
+  grant_close || true
+  fence_down || true
   [[ -z "$copy" ]] || rm -f "$copy"
   rm -rf "$work"
 }
@@ -199,15 +167,17 @@ rm -f "$partial"
 cp --reflink=auto --sparse=always "$source" "$partial"
 truncate -s "$size" "$partial"
 
-# Waits, at most $1 seconds, for Cloud Hypervisor to end once Windows has shut down; cleanup stops it if it doesn't.
+# Waits, at most $1 seconds, for Cloud Hypervisor to end once Windows has shut down, and requires it to exit 0: it exits
+# otherwise when it crashed or reached its time limit (124). Cleanup stops it if it doesn't end.
 ch_wait_exit() {
-  local deadline=$(( SECONDS + $1 ))
+  local deadline=$(( SECONDS + $1 )) status=0
   while vmm_control ch "$ch_api" ping 2>/dev/null; do
     (( SECONDS < deadline )) || fail "Windows didn't shut down within $1 s. $partial is left for you to look at."
     sleep 2
   done
-  wait "$ch_job" 2>/dev/null || true
+  wait "$ch_job" || status=$?
   ch_job=""
+  (( status == 0 )) || { cat "$work/ch.log" >&2; fail "Cloud Hypervisor exited $status, not 0, after Windows shut down (124: its time limit). $partial is left for you to look at."; }
 }
 # Starts Cloud Hypervisor on disk $1 with the devices a Planner's VM has, its agent socket $2, for at most $3 seconds.
 ch_start() {
@@ -252,16 +222,7 @@ fi
 # its activation to the hardware, the system disk's serial among it, and Cloud Hypervisor otherwise makes the serial from
 # the image file, which differs for every copy.
 say "booting under Cloud Hypervisor"
-ip tuntap add "$tap" mode tap
-fenced=1
-[[ -z "$ipv6" ]] || sysctl -qw "net.ipv6.conf.$tap.disable_ipv6=1"
-for rule in "${deny_rules[@]}"; do
-  # shellcheck disable=SC2086
-  iptables -w -I $rule
-  # shellcheck disable=SC2086
-  [[ -z "$ipv6" ]] || ip6tables -w -I $rule
-done
-ip link set "$tap" up
+fence_up || fail "couldn't make the guest's network device $tap behind its firewall rules."
 ch_start "$partial" "$work/agent.sock" 2400
 python3 "$qga" "$work/agent.sock" wait 900 || { cat "$work/ch.log" >&2; fail "the guest agent didn't answer on COM1 within 900 s under Cloud Hypervisor."; }
 os="$(python3 "$qga" "$work/agent.sock" call guest-get-osinfo)"
@@ -308,16 +269,7 @@ say "checks passed: agent allow list, TRIM, no cloud agent or provisioning files
 # The activation. For this step only, the guest gets a fixed address on the tap and a way out to Azure's KMS on TCP 1688,
 # which it asks by address; then its KMS host is set to Azure KMS's first address, the guest's address goes, and its
 # network adapter takes DHCP again, as it did before.
-forwarding="$(sysctl -n net.ipv4.ip_forward)"
-granted=1
-for rule in "${grant_rules[@]}"; do
-  # shellcheck disable=SC2086
-  iptables -w -I $rule
-done
-# shellcheck disable=SC2086
-iptables -w -t nat -I $grant_nat
-ip addr add "$host_ip/30" dev "$tap"
-sysctl -qw net.ipv4.ip_forward=1
+grant_open || fail "couldn't give the guest its way out to Azure's KMS for the activation."
 # Windows' own license (its application ID), activated (LicenseStatus 1); and the guest's one network adapter.
 licensed="(Get-CimInstance SoftwareLicensingProduct -Filter \"PartialProductKey IS NOT NULL AND ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f'\").LicenseStatus -eq 1"
 adapter='(Get-NetAdapter -Physical | Where-Object Status -eq Up | Select-Object -First 1).ifIndex'
@@ -339,7 +291,7 @@ for check in "${activation[@]}"; do
   guest_ps "$work/agent.sock" "if (${check%% ~~ *}) { exit 0 } else { exit 1 }" > /dev/null || bad+=("${check#* ~~ }")
 done
 (( ${#bad[@]} == 0 )) || fail "$(IFS=';'; echo "${bad[*]}")."
-withdraw_grant
+grant_close || fail "couldn't show that the guest's way out to Azure's KMS is gone, so the image isn't checked with no network. $partial is left for you to look at."
 say "Windows activated against Azure's KMS, which it renews against at ${kms_addresses[0]}:1688"
 guest_ps "$work/agent.sock" 'Stop-Service sshd; Get-ChildItem C:\ProgramData\ssh -Filter "ssh_host_*" | Remove-Item -Force' ||
   fail "couldn't remove the SSH host keys sshd made at this boot."
@@ -387,6 +339,7 @@ say "checking that a new copy of the image boots activated with no network"
 # The copy goes beside the image, where a reflink copy takes no time or room. Now and then a boot under Cloud Hypervisor
 # spins without reaching the agent, so a copy whose agent doesn't answer in 300 s is booted once more, as Planners' VMs are.
 copy="$partial.copy"
+fence_holds || fail "the guest's network device isn't behind its firewall rules, so the image isn't checked with no network. $partial is left for you to look at."
 for attempt in 1 2; do
   rm -f "$copy" "$work/copy.sock"
   cp --reflink=auto --sparse=always "$partial" "$copy"

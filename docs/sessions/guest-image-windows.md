@@ -85,10 +85,10 @@ Replace `RESOURCE_GROUP` and `VM_NAME` with the virtual machine's resource group
   sudo ./convert-guest.sh --source windows.vhd --output windows-guest.img --firmware CLOUDHV.fd
   ```
 
-  Keep `qga.py` in the same folder as `convert-guest.sh`. The conversion boots the disk twice:
+  Keep `qga.py` and `network-fence.sh` in the same folder as `convert-guest.sh`. The conversion boots the disk twice:
 
   - Under QEMU, from its NVMe disk with a virtio disk and a virtio network adapter attached, so Windows binds viostor and NetKVM. A task the preparation left makes viostor a boot driver, clears the serial ports Windows has seen, removes the cloud's VM agent and the files the cloud left from provisioning, replaces the administrator's password, and shuts Windows down. If any of these steps fails, the conversion stops at the next boot and names the step, and no image is made.
-  - Under Cloud Hypervisor, so Windows installs Cloud Hypervisor's devices once, here, and not at every Planner's first boot. Through the guest agent, the script checks that a VSS freeze and thaw cover the same volumes, that TRIM runs, that the agent refuses commands outside its list, and each setting in [What the image holds](#what-the-image-holds). Then Windows activates: for that step only, the guest gets an address on the conversion's network device and can reach Azure's KMS on TCP port 1688, and nothing else. The script checks that Windows is activated, with its KMS host `20.118.99.224:1688`, and that its network adapter takes DHCP again. It removes the SSH host keys this boot made, and Windows shuts down.
+  - Under Cloud Hypervisor, so Windows installs Cloud Hypervisor's devices once, here, and not at every Planner's first boot. Through the guest agent, the script checks that a VSS freeze and thaw cover the same volumes, that TRIM runs, that the agent refuses commands outside its list, and each setting in [What the image holds](#what-the-image-holds). Then Windows activates: for that step only, the guest gets an address on the conversion's network device and can reach Azure's KMS on TCP port 1688, and nothing else. The script checks that Windows is activated, with its KMS host `20.118.99.224:1688`, and that its network adapter takes DHCP again. Then it takes the way out away and checks that the firewall rules, the address, and the forwarding setting are as before; if it can't show that, it stops, and no image is made. It removes the SSH host keys this boot made, and Windows shuts down.
 
   Then it writes the image again in order, with a hole for each aligned MiB of zeros, so the image has few extents and reflink copies of it take milliseconds. Last, it boots a new copy of the image as a Planner's VM boots it, with no network, and checks that Windows is activated. On a `Standard_D8ads_v6`, the conversion of a 127 GiB disk takes 8 to 11 minutes, and the image holds 16 to 20 GB. To size both boots, add `convert-guest.sh --cpus N --memory SIZE` (defaults 4 and `8G`). If OVMF's files aren't in `/usr/share/OVMF`, name them with `convert-guest.sh --ovmf-code FILE --ovmf-vars FILE`.
 
@@ -105,6 +105,8 @@ Replace `RESOURCE_GROUP` and `VM_NAME` with the virtual machine's resource group
 3. Read `windows-guest.img.json`. It names the Windows version the guest reported, the image's size and allocated bytes, and its SHA-256.
 
 If the conversion exits 2, it leaves `windows-guest.img.partial` and names the step that failed. A failed check names each setting that is wrong. Exit 1 means it refused to start, and the message names the fix.
+
+Whatever the exit code, if the conversion can't show that its network device (`cg` and the script's process ID) is gone, or that the activation's way out is gone, it keeps the device's firewall rules and says so, with the commands that remove them.
 
 ## Boot the image
 
@@ -154,7 +156,7 @@ Replace `CHAIN` with the chain's id (1 to 64 letters, digits, `-`, or `_`) and `
 {"changed":true,"restarting":false,"sshHostKeys":["ecdsa-sha2-nistp256 SHA256:FINGERPRINT","ssh-ed25519 SHA256:FINGERPRINT","ssh-rsa SHA256:FINGERPRINT"],"sshHostKey":"ssh-ed25519 PUBLIC_KEY","address":"ADDRESS"}
 ```
 
-- **Same chain as last time:** nothing changes, and the script prints `"changed":false` and the same fingerprints as before.
+- **Same chain as last time:** the guest keeps its identity, and the script prints `"changed":false` and the same fingerprints as before. Only its address can change: a guest restored from memory into another slot takes that slot's `ADDRESS`, which the answer's `"address"` shows.
 - **Another chain, cold boot:** the first wake of a chain from the image, and a fork into another document, which always starts from its copied disk and carries no running programs. Pass `-ColdBoot`. The guest gets new SSH host keys, a new MachineGuid and Windows Update client ID, and the host name `NAME`, then restarts within 5 seconds, so the new computer name applies before any network. While the answer says `"restarting":true`, wait for the agent to answer again and run the script again with the same arguments. It answers `"restarting":true` until the restart has happened, and `"changed":false,"restarting":false` after it.
 - **Another chain, restored from memory:** a document starts a new chain from its own memory checkpoint. The host does that only from a sleep checkpoint that was never restored before. The guest gets the same new identity without a restart, and its running programs keep going. Its DNS host name is `NAME` at once, and its computer name becomes `NAME` at its next boot.
 
