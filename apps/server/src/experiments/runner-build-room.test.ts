@@ -26,15 +26,26 @@ const ONE_AT_A_TIME: ResourcesReport = {
 	},
 };
 
+/** The same runner, its connector holding its launches under one budget. */
+const SHARED: ResourcesReport = {
+	...ONE_AT_A_TIME,
+	applied: { ...ONE_AT_A_TIME.applied!, sharedBudget: true },
+};
+
 type Env = Awaited<ReturnType<typeof poolServer>>;
 
 /**
  * The document's runner, its Planner attached there and its one turn ended, saved or not
  * (`flushed`). Without `portable`, its client can't say whether a turn is saved.
  */
-async function plannerAfterTurn(env: Env, flushed: boolean, portable = true) {
+async function plannerAfterTurn(
+	env: Env,
+	flushed: boolean,
+	portable = true,
+	resources: ResourcesReport = ONE_AT_A_TIME,
+) {
 	let doc = env.channel.id;
-	let vm = await env.connectPool("pool-1", "os:linux,arch:x64,size:8", ONE_AT_A_TIME);
+	let vm = await env.connectPool("pool-1", "os:linux,arch:x64,size:8", resources);
 	await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 	expect((await vm.poll([])).planners).toHaveLength(1);
 	let link = await vm.backend(portable ? AGENT_FEATURES.portableIdle : undefined);
@@ -67,10 +78,10 @@ async function plannerAfterTurn(env: Env, flushed: boolean, portable = true) {
 }
 
 /** A build of the document, asked for on the pool. */
-async function askBuild(env: Env) {
-	env.builds.set("b1", { state: "queued", connectionId: POOL_CHOICE });
+async function askBuild(env: Env, id = "b1") {
+	env.builds.set(id, { state: "queued", connectionId: POOL_CHOICE });
 	await env.runtime.pool.asked({
-		id: "b1",
+		id,
 		user: "U_member",
 		repositoryId: env.channel.repositoryId,
 		createdAt: new Date(env.now()).toISOString(),
@@ -81,6 +92,74 @@ async function askBuild(env: Env) {
 async function stopped(env: Env, vm: Awaited<ReturnType<Env["connectPool"]>>) {
 	return (await vm.poll([env.channel.id])).stopped?.[env.channel.id];
 }
+
+describe("a document's Planner and its builds share its pool runner", () => {
+	it("a document's build starts beside its own Planner on its pool runner when their sizes together pass the runner's memory", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			// Its last turn kept files it hasn't saved, so it never gives up its place.
+			let { vm } = await plannerAfterTurn(env, false, true, SHARED);
+			await askBuild(env);
+			await vm.pollWork();
+			expect(env.builds.get("b1")).toMatchObject({ state: "queued", machineId: vm.id });
+			expect(env.runtime.runnerState(vm.id)).toMatchObject({ vm: "open", planner: "idle" });
+			expect(env.server.attachments.attached(doc)).toBe(true);
+			expect(env.runtime.pool.waitingForPlanner("b1")).toBeUndefined();
+			expect(env.notices).toEqual([]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("an investigation starts beside its own Planner the same way", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let { vm } = await plannerAfterTurn(env, false, true, SHARED);
+			let id = crypto.randomUUID();
+			let path = `/api/documents/${doc}/experiments`;
+			await env.req("POST", path, { login: "member", body: { id, brief: "Measure startup" } });
+			await env.req("POST", `${path}/${id}/run`, { login: "member", body: {} });
+			await vm.pollWork();
+			expect((await env.runtime.service.store.get(id))?.connectionId).not.toBe(POOL_CHOICE);
+			expect(env.runtime.runnerState(vm.id)).toMatchObject({ vm: "open", planner: "idle" });
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("a connector that doesn't hold them under one budget keeps the build waiting for its Planner, saying so", async () => {
+		let env = await poolServer();
+		try {
+			let { vm } = await plannerAfterTurn(env, false, true, ONE_AT_A_TIME);
+			await askBuild(env);
+			await vm.pollWork();
+			expect(env.builds.get("b1")).toEqual({ state: "queued", connectionId: POOL_CHOICE });
+			expect(env.runtime.pool.waitingForPlanner("b1")).toMatchObject({ unsaved: true });
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("build slots still bound runs on a pool runner", async () => {
+		let env = await poolServer();
+		try {
+			let { vm } = await plannerAfterTurn(env, true, true, SHARED);
+			await askBuild(env, "b1");
+			await askBuild(env, "b2");
+			await vm.pollWork();
+			// The runner runs one build at a time: the second waits for the first's slot, not for the
+			// Planner.
+			expect(env.builds.get("b1")).toMatchObject({ state: "queued", machineId: vm.id });
+			expect(env.builds.get("b2")).toEqual({ state: "queued", connectionId: POOL_CHOICE });
+			expect(env.runtime.pool.waitingForPlanner("b2")).toBeUndefined();
+			expect(env.runtime.runnerState(vm.id).planner).not.toBe("none");
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
 
 describe("a build of a document whose runner has room for its Planner or the build, not both", () => {
 	it("starts at once in the room of a Planner that saved its last turn and is idle", async () => {

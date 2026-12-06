@@ -16,6 +16,7 @@ import {
 	CONNECTOR_SANDBOX_HEADER,
 	CONNECTOR_SANDBOX_HYPERVISOR_HEADER,
 	CONNECTOR_SANDBOX_REASON_HEADER,
+	CONNECTOR_SHARED_BUDGET_HEADER,
 	defaultLimits,
 	limitRanges,
 	limitsFit,
@@ -281,6 +282,38 @@ test("what a connector still holds round-trips with its resources, and anything 
 		let read = parseResourcesReport(headers({ ...sent, [CONNECTOR_HELD_HEADER]: value }));
 		expect({ value, held: read?.applied?.held }).toEqual({ value, held: undefined });
 	}
+});
+
+test("a connector that holds a runner's launches under one budget says so with its resources, and only as `1`", () => {
+	let report = {
+		host: { processors: 8, memoryMib: 32_086, multiVcpu: true },
+		applied: {
+			cpus: 8,
+			memoryMib: 28_672,
+			capped: true,
+			agentProcessors: 8,
+			agentMemoryMib: 16_384,
+			sharedBudget: true as const,
+		},
+	};
+	let sent = resourcesHeaders(report);
+	expect(sent[CONNECTOR_SHARED_BUDGET_HEADER]).toBe("1");
+	expect(parseResourcesReport(headers(sent))).toEqual(report);
+	let { sharedBudget: _, ...applied } = report.applied;
+	expect(resourcesHeaders({ ...report, applied })).not.toHaveProperty(
+		CONNECTOR_SHARED_BUDGET_HEADER,
+	);
+	for (let value of ["0", "true", "yes", ""]) {
+		let read = parseResourcesReport(headers({ ...sent, [CONNECTOR_SHARED_BUDGET_HEADER]: value }));
+		expect({ value, shared: read?.applied?.sharedBudget }).toEqual({ value, shared: undefined });
+	}
+	// Without limits it says nothing of how they are held.
+	let { applied: _applied, ...host } = report;
+	expect(
+		parseResourcesReport(
+			headers({ ...resourcesHeaders(host), [CONNECTOR_SHARED_BUDGET_HEADER]: "1" }),
+		),
+	).toEqual(host);
 });
 
 test("a connector that can't hold its agents together says why", () => {
