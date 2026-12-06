@@ -30,7 +30,7 @@ The new slot claims the lease within about 100 ms, returns `200` from `/api/heal
 
 ## Reverse proxy requirements
 
-Your reverse proxy must actively poll `/api/health/ready` at an interval shorter than `HANDOVER_UNREADY_MS` (about 250 ms), queue and retry all HTTP methods while no slot is ready, leave open WebSockets alone, and never synthesize `4xx` errors during failover.
+Your reverse proxy must actively poll `/api/health/ready` at an interval shorter than `HANDOVER_UNREADY_MS` (about 250 ms), queue and retry all HTTP methods while no slot is ready, leave open WebSockets alone, and never synthesize `4xx` errors during failover. When no slot is ready within the time it holds a request, it must answer `503` with `Retry-After`, never its own `502`. On `/oauth/token` and `/oauth/revoke`, it must answer the JSON error `temporarily_unavailable`, as Chopin's own `503` does. MCP clients and OAuth apps ask again after a `503` that says when, and give up on a `502`. A `502`, `503` or `504` that Chopin itself sends passes through unchanged.
 
 The following snippet from [`deploy/overlap/Caddyfile`](../deploy/overlap/Caddyfile) shows a verified Caddy 2.11 configuration:
 
@@ -44,9 +44,21 @@ reverse_proxy chopin-a:8787 chopin-b:8787 {
 	health_timeout 1s
 	health_status 200
 }
+handle_errors 502 503 504 {
+	header Retry-After 5
+	@oauth path /oauth/token /oauth/revoke
+	handle @oauth {
+		header Content-Type application/json
+		header Cache-Control no-store
+		respond `{"error":"temporarily_unavailable","error_description":"Chopin is restarting"}` 503
+	}
+	handle {
+		respond "Chopin is restarting. Try again in a few seconds." 503
+	}
+}
 ```
 
-Omit `lb_retry_match`. If you raise `health_fails` to `2`, double `HANDOVER_UNREADY_MS` plus margin.
+Each request waits up to `lb_try_duration` (5 seconds) for a ready slot. During a hand-over, that wait goes unnoticed. While no slot answers at all, each request takes about 5 seconds to get its `503`. Omit `lb_retry_match`. If you raise `health_fails` to `2`, double `HANDOVER_UNREADY_MS` plus margin.
 
 ## Deploy across two slots
 
