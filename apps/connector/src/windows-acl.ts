@@ -44,6 +44,11 @@ function open() {
 		},
 		GetFileInformationByHandle: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
 		GetFileAttributesW: { args: [FFIType.ptr], returns: FFIType.u32 },
+		GetLongPathNameW: { args: [FFIType.ptr, FFIType.ptr, FFIType.u32], returns: FFIType.u32 },
+		GetFinalPathNameByHandleW: {
+			args: [FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.u32],
+			returns: FFIType.u32,
+		},
 		SetFileInformationByHandle: {
 			args: [FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.u32],
 			returns: FFIType.i32,
@@ -505,7 +510,7 @@ const USERS = "S-1-5-32-545";
  * leads to, and on it alone, so nothing in it changes. Node finds where a folder really is by reading
  * the attributes of every folder it is in, which in a profile no other account may. Answers false,
  * changing nothing, for one that isn't a folder of chopin's user's own: another's, one whose access
- * it may not change, or a link.
+ * it may not change, a link, or one reached through a link on the way (`opensAsNamed`).
  */
 export function letEveryoneSee(path: string): boolean {
 	let k = api();
@@ -535,6 +540,7 @@ export function letEveryoneSee(path: string): boolean {
 		}
 		// A folder (FILE_ATTRIBUTE_DIRECTORY), not a link (FILE_ATTRIBUTE_REPARSE_POINT).
 		if ((info[0]! & 0x410) !== 0x10) return false;
+		if (!opensAsNamed(handle as number, path)) return false;
 		let owner = new BigUint64Array(1);
 		let acl = new BigUint64Array(1);
 		let descriptor = new BigUint64Array(1);
@@ -595,6 +601,25 @@ export function letEveryoneSee(path: string): boolean {
 	} finally {
 		k.CloseHandle(handle);
 	}
+}
+
+/**
+ * Whether `handle` opens the folder `path` names, by the way it names: Windows follows a link in any
+ * folder on the way to the last, so what it opened is where its final path, as Windows resolves it,
+ * is `path` in full (its long form, as an 8.3 name would differ).
+ */
+function opensAsNamed(handle: number, path: string) {
+	let k = api();
+	let text = (units: Uint16Array, length: number) =>
+		Buffer.from(units.buffer, 0, length * 2).toString("utf16le").toLowerCase();
+	let named = new Uint16Array(32_768);
+	let long = k.GetLongPathNameW(ptr(wide(path)), ptr(named), named.length);
+	if (!long || long >= named.length) return false;
+	let opened = new Uint16Array(32_768);
+	// FILE_NAME_NORMALIZED | VOLUME_NAME_DOS: `\\?\C:\…`.
+	let final = k.GetFinalPathNameByHandleW(handle as never, ptr(opened), opened.length, 0);
+	if (!final || final >= opened.length) return false;
+	return text(opened, final) === `\\\\?\\${text(named, long)}`;
 }
 
 /**
