@@ -2266,7 +2266,7 @@ describe("the pool", () => {
 		});
 	}
 
-	it("says no base is being built for a Planner whose machine names no pool image", async () => {
+	it("starts a Planner whose machine names no pool image from a plain clone, and says how to label it", async () => {
 		let world = await dispatchServer({
 			app: teamApp().app,
 			operators: ["member"],
