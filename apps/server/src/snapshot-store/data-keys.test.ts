@@ -350,11 +350,10 @@ describe("repositories' base keys", () => {
 			.toEqual(before.key);
 	});
 
-	test("refuse to start, and to make a key, where keys are kept but the deployment ID is lost", async () => {
+	test("start where only documents' keys are kept, as before base keys, and mint the deployment ID with the next key", async () => {
 		let storage = new MemoryStorage();
 		let { channelId, lease } = await userAndChannel(storage);
-		await checkSnapshotDeployment(storage.machines);
-		// As after a partial restore: a document's key, and no deployment ID.
+		// As a database from before base keys: a document's key, and no deployment ID.
 		await storage.machines.addSnapshotKey(lease, {
 			document: channelId,
 			purpose: "disk",
@@ -362,11 +361,36 @@ describe("repositories' base keys", () => {
 			wrapperId: "local:aaaaaaaaaaaaaaaa",
 			wrapped: new Uint8Array([1]),
 		});
+		await checkSnapshotDeployment(storage.machines);
+		expect(await storage.machines.snapshotDeployment()).toEqual({ baseKeys: false });
+		let keys = new SnapshotKeys(localWrapper(SECRET), storage.machines);
+		let other = (await userAndChannel(storage)).channelId;
+		await keys.key(lease, other, "disk");
+		let deployment = (await storage.machines.snapshotDeployment()).id;
+		expect(deployment).toMatch(/^[0-9a-f-]{36}$/);
+		await keys.baseKey(lease, "R_one");
+		expect((await storage.machines.snapshotDeployment()).id).toBe(deployment!);
+	});
+
+	test("refuse to start, and to open or make a base key, where a base key is kept but the deployment ID is lost", async () => {
+		let storage = new MemoryStorage();
+		let { lease } = await userAndChannel(storage);
+		await checkSnapshotDeployment(storage.machines);
+		// As after a partial restore: a repository's base key, and no deployment ID.
+		await storage.machines.addSnapshotBaseKey(lease, {
+			repositoryId: "R_one",
+			version: 1,
+			wrapperId: "local:aaaaaaaaaaaaaaaa",
+			wrapped: new Uint8Array([1]),
+		});
 		await expect(checkSnapshotDeployment(storage.machines)).rejects.toThrow(
-			"Chopin's database keeps snapshot keys (in snapshot_keys or snapshot_base_keys) but no deployment ID (snapshot_deployment): a new ID would leave every base unreadable. Restore snapshot_deployment from the backup this database came from.",
+			"Chopin's database keeps repositories' snapshot base keys (snapshot_base_keys) but not the deployment ID they are bound to (snapshot_deployment): a new ID would leave every base unreadable. Restore snapshot_deployment from the backup this database came from.",
 		);
-		await expect(
-			new SnapshotKeys(localWrapper(SECRET), storage.machines).baseKey(lease, "R_one"),
-		).rejects.toThrow("no deployment ID (snapshot_deployment)");
+		let keys = new SnapshotKeys(localWrapper(SECRET), storage.machines);
+		for (let repository of ["R_one", "R_two"]) {
+			await expect(keys.baseKey(lease, repository)).rejects.toThrow(
+				"not the deployment ID they are bound to (snapshot_deployment)",
+			);
+		}
 	});
 });
