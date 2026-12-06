@@ -332,6 +332,7 @@ const STEPS: Record<string, string> = {
 	check: "checking what it was asked",
 	lock: "making sure no other Chopin setup runs at the same time",
 	folder: "making C:\\Program Files\\Chopin chopin's own",
+	locks: "making C:\\ProgramData\\agent-desktop, where agent-desktop keeps each account's lock",
 	stage: "checking the programs this chopin carries",
 	programs: "putting the programs in place",
 	helper: "the session helper",

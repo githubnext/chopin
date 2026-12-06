@@ -320,6 +320,18 @@ impl Platform for WindowsPlatform {
 		super::leftovers::remove(sid, agent)
 	}
 
+	fn make_agent_lock(&self, sid: &str) -> Result<(), String> {
+		super::agent_locks::make(sid)
+	}
+
+	fn remove_agent_lock(&self, sid: &str) -> Result<(), String> {
+		super::agent_locks::remove(sid)
+	}
+
+	fn sweep_agent_locks(&self, live: &[String]) -> Result<Vec<String>, String> {
+		super::agent_locks::sweep(live)
+	}
+
 	fn delete_namespace(&self, id: &str) -> Result<(), String> {
 		crate::namespace::Hcn::delete(&Hcs, id)
 	}

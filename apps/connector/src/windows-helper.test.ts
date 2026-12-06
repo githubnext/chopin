@@ -97,14 +97,14 @@ test("a build the helper ended because its pool's memory was full is said apart 
 	]);
 });
 
-test("a helper older than the one that checks a launch's network can be made is too old, and this one's helper isn't", () => {
+test("a helper older than the one that makes each launch's agent-desktop lock folder is too old, and this one's helper isn't", () => {
 	let cargo = readFileSync(join(import.meta.dir, "../../session-helper/Cargo.toml"), "utf8");
 	expect(helperTooOld(/^version = "(.*)"$/m.exec(cargo)![1]!)).toBe(false);
 	expect(helperTooOld(HELPER_VERSION)).toBe(false);
-	for (let version of ["0.1.0", "0.2.0", "0.2.9", "unknown", "0.3", ""]) {
+	for (let version of ["0.1.0", "0.2.0", "0.3.0", "0.3.9", "unknown", "0.4", ""]) {
 		expect(helperTooOld(version)).toBe(true);
 	}
-	for (let version of ["0.3.0", "0.3.1", "0.10.0", "1.0.0"]) {
+	for (let version of ["0.4.0", "0.4.1", "0.10.0", "1.0.0"]) {
 		expect(helperTooOld(version)).toBe(false);
 	}
 });

@@ -66,6 +66,7 @@ export const SETUP_STEPS = [
 	"check",
 	"lock",
 	"folder",
+	"locks",
 	"stage",
 	"programs",
 	"helper",
@@ -261,7 +262,32 @@ function Stage {
 	} catch { Gone $stage; throw }
 	Did 'stage'
 }
+# agent-desktop keeps each account's interaction lock in a folder of that account's own, in
+# ProgramData\agent-desktop on Windows' own drive. No launch account may add to it: the session helper
+# makes each launch account's folder as its launch starts. The person chopin runs as gets theirs here.
+function Locks {
+	$script:step = 'locks'
+	$pd = [IO.Path]::Combine([IO.Path]::GetPathRoot($sys), 'ProgramData')
+	if (Link $pd) { throw "$pd is a link, which chopin never follows." }
+	$locks = [IO.Path]::Combine($pd, 'agent-desktop')
+	if (Exists $locks) { if (Link $locks) { throw "$locks is a link, which chopin never follows. Have an administrator remove it." } } else { [void][IO.Directory]::CreateDirectory($locks, (Private '(A;;0x1200a9;;;BU)')) }
+	Seal $locks '(A;;0x1200a9;;;BU)'
+	$mine = [IO.Path]::Combine($locks, $owner)
+	if (-not (Exists $mine)) {
+		[void][IO.Directory]::CreateDirectory($mine, (Private ''))
+		# The owner's, with the access agent-desktop gives a folder of its own: SYSTEM's, the Administrators' and theirs.
+		Privileged {
+			$h = Handle $mine 0xE0080
+			try {
+				if (((Attributes $h) -band 0x410) -ne 0x10 -or (Final $h) -ne $mine) { throw "$mine is a link, which chopin never follows." }
+				Secure $h "O:$($owner)G:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$owner)"
+			} finally { $h.Dispose() }
+		}
+	}
+	Did 'locks'
+}
 function Install {
+	Locks
 	Stage
 	$script:step = 'programs'
 	$changed = $false

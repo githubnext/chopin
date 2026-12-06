@@ -122,6 +122,22 @@ pub trait Platform {
 	fn remove_leftovers(&self, _sid: &str, _agent: &str) -> Result<(), String> {
 		Ok(())
 	}
+	/// Makes agent-desktop's interaction-lock folder for the launch account `sid` afresh, its own
+	/// alone, before anything of its launch runs (`crate::windows::agent_locks` on Windows). Answers
+	/// why not, with the fix.
+	fn make_agent_lock(&self, _sid: &str) -> Result<(), String> {
+		Ok(())
+	}
+	/// Removes the lock folder of the launch account `sid`, whose launch has ended, never following
+	/// a link in it.
+	fn remove_agent_lock(&self, _sid: &str) -> Result<(), String> {
+		Ok(())
+	}
+	/// Removes the lock folder of every launch account but those `live` names (by SID), and of every
+	/// account that is gone; answers the SIDs whose folders went.
+	fn sweep_agent_locks(&self, _live: &[String]) -> Result<Vec<String>, String> {
+		Ok(Vec::new())
+	}
 	/// Deletes the namespace `id`, which nothing runs in, before it answers: gone already is done.
 	/// A helper that can't is refused, so a check that can't run fails.
 	fn delete_namespace(&self, _id: &str) -> Result<(), String> {
@@ -612,10 +628,12 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		live
 	}
 
-	/// Removes what each ended launch's account left that would outlive it
-	/// (`Platform::remove_leftovers`), once no record names the account: nothing of it runs, or is
-	/// policed, any more. Its SID stays kept until that is done, through a helper that starts again.
-	/// Answers why Windows wouldn't, for each it wouldn't.
+	/// Removes what each ended launch's account left that would outlive it, once no record names the
+	/// account: nothing of it runs, or is policed, any more. Its agent-desktop lock folder first
+	/// (`Platform::remove_agent_lock`), then the rest (`Platform::remove_leftovers`). Its SID stays
+	/// kept until all of it is done, through a helper that starts again. Then the lock folders of every
+	/// other account no record names go (`Platform::sweep_agent_locks`). Answers why Windows wouldn't,
+	/// for each it wouldn't.
 	pub fn leftovers_tick(&self) -> Vec<String> {
 		let named = |records: &[Record], sid: &str| {
 			records.iter().any(|r| r.sid.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(sid)))
@@ -627,6 +645,18 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		};
 		let mut refused = Vec::new();
 		for (sid, agent) in ended {
+			// Under the lock, so no attach of an account of the same SID makes its folder meanwhile.
+			let lock_removed = {
+				let _guard = self.lock();
+				if named(&self.store.records(), &sid) {
+					continue;
+				}
+				self.platform.remove_agent_lock(&sid)
+			};
+			if let Err(error) = lock_removed {
+				refused.push(error);
+				continue;
+			}
 			match self.platform.remove_leftovers(&sid, &agent) {
 				Ok(()) => {
 					let _guard = self.lock();
@@ -635,6 +665,13 @@ impl<P: Platform, S: Store> Helper<P, S> {
 					}
 				}
 				Err(error) => refused.push(error),
+			}
+		}
+		{
+			let _guard = self.lock();
+			let live: Vec<String> = self.store.records().into_iter().filter_map(|r| r.sid).collect();
+			if let Err(error) = self.platform.sweep_agent_locks(&live) {
+				refused.push(error);
 			}
 		}
 		refused
@@ -733,6 +770,14 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			}
 			if let Err(error) = self.store.create(&record) {
 				return Response::refused("compartment-failed", error);
+			}
+			// agent-desktop's lock folder for the account, made afresh before anything of the launch runs,
+			// after the record and the kept SID that remove it (`leftovers_tick`), whatever the helper dies
+			// in. Its SID is the one Windows recorded for it, never one a request names.
+			if let Err(error) = self.platform.make_agent_lock(&sid) {
+				record.deleting = true;
+				let _ = self.store.update_if_match(&record.agent, &record.namespace, &record);
+				return self.finish_attach_rollback(Some((record, "agent-lock-failed", error)), _guard);
 			}
 
 			// The job after the record that names it: a job's name outlives the helper, so a helper
@@ -1641,6 +1686,14 @@ mod tests {
 		refuse_namespace_delete: Option<String>,
 		/// What Windows says removing what a launch's account left, where it refuses.
 		refuse_leftovers: Option<String>,
+		/// Each agent-desktop lock folder made or removed, by SID: "make SID", "remove SID".
+		locks: Vec<String>,
+		/// What making a lock folder answers, where it can't be made.
+		refuse_lock: Option<String>,
+		/// What removing a lock folder answers, where it can't be removed.
+		refuse_lock_remove: Option<String>,
+		/// The live SIDs each lock folder sweep was given.
+		lock_sweeps: Vec<Vec<String>>,
 	}
 
 	#[derive(Default)]
@@ -1687,6 +1740,20 @@ mod tests {
 				return Err("timed out deleting namespace".into());
 			}
 			Ok(if s.slow_delete { Deleted::Later } else { Deleted::Now })
+		}
+		fn make_agent_lock(&self, sid: &str) -> Result<(), String> {
+			let mut s = self.lock();
+			s.locks.push(format!("make {sid}"));
+			s.refuse_lock.clone().map_or(Ok(()), Err)
+		}
+		fn remove_agent_lock(&self, sid: &str) -> Result<(), String> {
+			let mut s = self.lock();
+			s.locks.push(format!("remove {sid}"));
+			s.refuse_lock_remove.clone().map_or(Ok(()), Err)
+		}
+		fn sweep_agent_locks(&self, live: &[String]) -> Result<Vec<String>, String> {
+			self.lock().lock_sweeps.push(live.to_vec());
+			Ok(Vec::new())
 		}
 		fn remove_leftovers(&self, sid: &str, agent: &str) -> Result<(), String> {
 			let mut s = self.lock();
@@ -2202,6 +2269,73 @@ mod tests {
 		assert!((&memory).leftovers().is_empty());
 		assert_eq!(swept(&fake), 2);
 		assert!(fake.lock().calls.contains(&format!("leftovers of {sid} (E3-M6)")));
+	}
+
+	#[test]
+	fn an_attach_makes_the_accounts_own_agent_desktop_lock_folder_by_the_sid_windows_recorded_never_the_requests() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { ok: true, .. }));
+		// The SID Windows recorded for the account the owner asked for: no request names one.
+		assert_eq!(fake.lock().locks, ["make S-1-5-21-1-2-3-1006"]);
+		// The same launch attached again makes nothing again.
+		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { ok: true, .. }));
+		assert_eq!(fake.lock().locks, ["make S-1-5-21-1-2-3-1006"]);
+		// Nobody else's account gets one.
+		assert!(matches!(helper.handle(OWNER, attach("Q1-Q1")), Response::Refused { .. }));
+		assert_eq!(fake.lock().locks, ["make S-1-5-21-1-2-3-1006"]);
+	}
+
+	#[test]
+	fn an_attach_whose_lock_folder_cant_be_made_is_refused_undone_and_its_folder_removed_once_it_has_ended() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		let sid = "S-1-5-21-1-2-3-1006";
+		fake.lock().refuse_lock =
+			Some("C:\\ProgramData\\agent-desktop is a link. Have an administrator fix it.".into());
+		assert_eq!(
+			helper.handle(OWNER, attach("E3-M6")),
+			Response::refused(
+				"agent-lock-failed",
+				"C:\\ProgramData\\agent-desktop is a link. Have an administrator fix it."
+			)
+		);
+		// Nothing of the launch was given a network or a session mapping, and its record is gone.
+		assert!(!fake.lock().calls.iter().any(|c| c.starts_with("relay") || c.starts_with("map")));
+		assert!((&memory).records().is_empty());
+		// Its SID was kept before anything was made, so whatever was made of its folder goes.
+		assert_eq!((&memory).leftovers(), [(sid.to_string(), "E3-M6".to_string())]);
+		helper.leftovers_tick();
+		assert_eq!(fake.lock().locks, [format!("make {sid}"), format!("remove {sid}")]);
+		assert!((&memory).leftovers().is_empty());
+	}
+
+	#[test]
+	fn an_ended_launchs_lock_folder_goes_before_its_sid_is_forgotten_and_a_refused_removal_is_tried_again() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		let sid = "S-1-5-21-1-2-3-1006";
+		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { .. }));
+		let removals = |fake: &Fake| fake.lock().locks.iter().filter(|c| c.starts_with("remove")).count();
+		// While its launch is recorded, its folder stays, and the sweep is told it is live.
+		helper.leftovers_tick();
+		assert_eq!(removals(&fake), 0);
+		assert_eq!(fake.lock().lock_sweeps.last().unwrap(), &[sid.to_string()]);
+		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
+		// A removal Windows refused keeps the SID, and is tried again; the account's other leftovers wait for it.
+		fake.lock().refuse_lock_remove = Some("It is in use.".into());
+		assert_eq!(helper.leftovers_tick(), ["It is in use."]);
+		assert_eq!((&memory).leftovers(), [(sid.to_string(), "E3-M6".to_string())]);
+		assert!(!fake.lock().calls.iter().any(|c| c.starts_with("leftovers of")));
+		fake.lock().refuse_lock_remove = None;
+		helper.leftovers_tick();
+		assert_eq!(removals(&fake), 2);
+		assert!((&memory).leftovers().is_empty());
+		// With no launch left, no SID is live to the sweep.
+		assert_eq!(fake.lock().lock_sweeps.last().unwrap(), &Vec::<String>::new());
 	}
 
 	#[test]

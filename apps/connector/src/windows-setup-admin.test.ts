@@ -282,6 +282,17 @@ test.skipIf(!run || (installed && !ci))(
 		expect(acl).not.toMatch(/BUILTIN\\Users:\(OI\)\(CI\)\((F|M)\)/);
 		expect(acl).toContain("NT AUTHORITY\\SYSTEM:(OI)(CI)(F)");
 		for (let name of NAMES) expect(existsSync(join(DIR, name))).toBe(true);
+		// agent-desktop's lock folder: the Administrators', which every account may read and none else
+		// add to; and in it the folder of the person chopin runs as, theirs.
+		let locks = "C:\\ProgramData\\agent-desktop";
+		expect(powershell(`(Get-Acl -LiteralPath '${locks}').Sddl`)).toMatch(
+			/^O:BAG:[^:]+D:PAI\(A;OICI;FA;;;SY\)\(A;OICI;FA;;;BA\)\(A;;0x1200a9;;;BU\)$/,
+		);
+		expect(powershell(`(Get-Acl -LiteralPath '${join(locks, me)}').Sddl`)).toMatch(
+			new RegExp(
+				`^O:${me}G:[^:]+D:PAI\\(A;OICI;FA;;;SY\\)\\(A;OICI;FA;;;BA\\)\\(A;OICI;FA;;;${me}\\)$`,
+			),
+		);
 		// The lock that keeps runs apart is no one else's to open, so no one else can hold it.
 		let lock = access(join(DIR, "setup.lock"));
 		expect(lock).toContain("NT AUTHORITY\\SYSTEM:(F)");
