@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 
 import {
 	attestedBase,
@@ -9,6 +9,7 @@ import {
 	BaseRefused,
 	BUILDER_LEASE_MS,
 	builderLeaseFor,
+	publishedBase,
 	signBuilderLease,
 } from "./pool-bases";
 import { SignedObjectRefused, signer, trustedKeys, verifySigned } from "./pool-signed";
@@ -152,6 +153,10 @@ describe("a builder's base attestation", () => {
 				{ baseId: crypto.randomUUID() },
 				{ digest: DIGEST.toUpperCase() },
 				{ digest: DIGEST.slice(2) },
+				// Exactly 64 hex characters: no more before or after them.
+				{ digest: `${DIGEST}0` },
+				{ digest: `0${DIGEST}` },
+				{ digest: 7 },
 				{ position: 3 },
 				{ position: 0 },
 				{ position: "2" },
@@ -162,6 +167,28 @@ describe("a builder's base attestation", () => {
 		}
 		let { digest: _, ...noDigest } = fields;
 		expect(read(attest(noDigest))).toBe("base-refused");
+	});
+
+	test("says why it refused, in words an operator reads in the server's log", () => {
+		let why = (values: Record<string, string | number>) => {
+			try {
+				attestedBase(attest(values), helper.publicKey, lease, NOW);
+				return "accepted";
+			} catch (error) {
+				return error instanceof BaseRefused ? error.message : "other";
+			}
+		};
+		let { position: _, ...unpositioned } = fields;
+		expect(why(unpositioned)).toBe("The base attestation doesn't name exactly what a base's does");
+		expect(why({ ...fields, os: "windows" })).toBe(
+			"The base attestation isn't for what its builder lease builds",
+		);
+		expect(why({ ...fields, digest: 7 })).toBe(
+			"The base attestation's digest isn't a SHA-256 in lowercase hex",
+		);
+		expect(why({ ...fields, position: 3 })).toBe(
+			"The base attestation's position isn't its lease's first or second",
+		);
 	});
 });
 
@@ -267,5 +294,133 @@ describe("the base builds Chopin wants", () => {
 		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ building: true });
 		expect(wanted.waiting()).toEqual([]);
 		expect(wanted.ended(lease.id, "recorded")).toEqual(["doc-1"]);
+	});
+
+	test("keeps each repository, OS and image's build apart, and tells only a document that asked", async () => {
+		let { wanted } = builds();
+		await wanted.request(KEY, REPOSITORY, "doc-1");
+		wanted.take(wanted.waiting()[0]!, "lease-1");
+		// Another image's build, asked for while the first builds, waits on its own.
+		let other = { ...KEY, image: "2026.1206.0900" };
+		expect(await wanted.request(other, REPOSITORY, "doc-2")).toEqual({ building: true });
+		expect(wanted.waiting().map(wait => [wait.key.image, [...wait.documents]])).toEqual([
+			["2026.1206.0900", ["doc-2"]],
+		]);
+		// Asked for with no document, it tells nobody when it ends.
+		expect(await wanted.request(KEY, REPOSITORY)).toEqual({ building: true });
+		expect(wanted.ended("lease-1", "recorded")).toEqual(["doc-1"]);
+	});
+
+	test("lists the waiting builds oldest first", async () => {
+		let { wanted, clock } = builds();
+		let later = { ...KEY, os: "windows" as const };
+		await wanted.request(later, REPOSITORY, "doc-2");
+		clock.now -= 60_000;
+		await wanted.request(KEY, REPOSITORY, "doc-1");
+		expect(wanted.waiting().map(wait => wait.key.os)).toEqual(["linux", "windows"]);
+	});
+
+	test("lets go of a build its repository's App can't read only while that same wait is the one asked for", async () => {
+		let { wanted } = builds();
+		await wanted.request(KEY, REPOSITORY, "doc-1");
+		let first = wanted.waiting()[0]!;
+		wanted.take(first, "lease-1");
+		wanted.ended("lease-1", "lost");
+		// The wait read before the builder was lost is no longer the one that waits: nothing changes.
+		wanted.unbuildable(first);
+		expect(wanted.waiting()).toHaveLength(1);
+		wanted.unbuildable(wanted.waiting()[0]!);
+		expect(wanted.waiting()).toEqual([]);
+		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ building: false });
+	});
+
+	test("forgets a build that left no base once another build of the same base is recorded", async () => {
+		let bases: SnapshotBase[] = [];
+		let { wanted } = builds(bases);
+		await wanted.request(KEY, REPOSITORY, "doc-1");
+		wanted.take(wanted.waiting()[0]!, "lease-1");
+		// A builder of the same base, read back after a restart, builds too.
+		let lease = builderLeaseFor(
+			"machine-2",
+			freshKey().publicKey,
+			{ key: KEY, repository: REPOSITORY },
+			COMMIT,
+			NOW,
+		);
+		wanted.restore(lease);
+		wanted.ended("lease-1", "none");
+		wanted.ended(lease.id, "recorded");
+		// Its base already a day old, the next ask builds again at once: the failure was forgotten.
+		bases.push(recorded(NOW - BASE_REFRESH_MS));
+		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toMatchObject({ building: true });
+	});
+
+	test("reads a builder back once, with its repository's name as its lease recorded it", async () => {
+		let { wanted } = builds();
+		let lease = builderLeaseFor(
+			"machine-1",
+			freshKey().publicKey,
+			{ key: KEY, repository: REPOSITORY },
+			COMMIT,
+			NOW,
+		);
+		wanted.restore(lease);
+		await wanted.request(KEY, REPOSITORY, "doc-1");
+		// Read back again, it keeps the document that waited on it.
+		wanted.restore(lease);
+		expect(wanted.ended(lease.id, "recorded")).toEqual(["doc-1"]);
+	});
+
+	test("rebuilds a base a day after it was recorded, and waits an hour after a build that left none", () => {
+		expect(BASE_REFRESH_MS).toBe(24 * 60 * 60_000);
+		expect(BASE_RETRY_MS).toBe(60 * 60_000);
+	});
+});
+
+describe("a published base's descriptor", () => {
+	let raw = "1".repeat(64);
+	let compact = "2".repeat(64);
+	let id = `base-${createHash("sha256").update(`raw\0${raw}`).digest("hex").slice(0, 32)}`;
+	let lease = (os: "linux" | "windows") =>
+		builderLeaseFor(
+			"machine-1",
+			freshKey().publicKey,
+			{ key: { ...KEY, os }, repository: REPOSITORY },
+			COMMIT,
+			NOW,
+		);
+	let descriptor = (os: string) =>
+		JSON.stringify({
+			version: 1,
+			baseId: id,
+			os,
+			imageFormat: "raw",
+			rawSha256: raw,
+			compactKey: `data/sha256/22/${compact}`,
+			compactSha256: compact,
+			compactBytes: 10,
+			repoUrl: "https://github.com/octo-org/score.git",
+			head: COMMIT,
+		});
+	let reported = { contentId: id, rawSha256: raw, compactSha256: compact };
+
+	test("names the OS as the snapshot engine does: linux, and win32 for Windows", () => {
+		expect(publishedBase(descriptor("linux"), reported, lease("linux"))).toEqual({
+			key: `data/sha256/22/${compact}`,
+			bytes: 10,
+		});
+		expect(publishedBase(descriptor("win32"), reported, lease("windows"))).toEqual({
+			key: `data/sha256/22/${compact}`,
+			bytes: 10,
+		});
+		expect(typeof publishedBase(descriptor("windows"), reported, lease("windows"))).toBe("string");
+		expect(typeof publishedBase(descriptor("win32"), reported, lease("linux"))).toBe("string");
+	});
+
+	test("takes only a content id of exactly the engine's shape", () => {
+		for (let contentId of [`${id}0`, `x${id}`]) {
+			expect(typeof publishedBase(descriptor("linux"), { ...reported, contentId }, lease("linux")))
+				.toBe("string");
+		}
 	});
 });
