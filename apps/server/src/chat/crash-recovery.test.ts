@@ -744,3 +744,21 @@ test("a restart that cuts a machine's Planner's reply that showed only reads nev
 	await Bun.sleep(20);
 	expect(next.prompts).toEqual([]);
 });
+
+test("a Retry where nothing keeps rows runs, but isn't marked as running: nothing could send it back", async () => {
+	let h = recorded();
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => h.prompts.length === 1);
+	h.emit("session.error", { message: "503 Service Unavailable" });
+	await until(() => !h.chat.busy);
+	let request = h.chat.entries.at(-1)?.turnFailure?.request;
+	(h.context.auth.storage as { chatQueue?: unknown }).chatQueue = undefined;
+	await Chat.retry(h.context, socket(), {
+		kind: "chat:retry",
+		rid: crypto.randomUUID(),
+		ts: 0,
+		message: request!,
+	});
+	await until(() => h.prompts.length === 2);
+	expect(h.saved().some(entry => "turnRunning" in entry)).toBe(false);
+});

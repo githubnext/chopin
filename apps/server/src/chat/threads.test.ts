@@ -1888,10 +1888,72 @@ describe("a thread's messages waiting in line", () => {
 		expect(last?.text).toBe(Chat.RESTART_INTERRUPTED);
 		expect(last?.turnFailure?.request).toBe(askedId);
 		expect(reopenedThread.queue).toEqual([]);
+		// The message wasn't sent to Chat: neither is its notice.
+		expect(fresh.entries.some(entry => entry.fromThread === rootId)).toBe(false);
+		// Nothing was sent back, so nothing saved says a restart picked it up.
+		let saved = await w.storage.chatThreads.getThread(w.channel.id, rootId);
+		expect(saved!.entries.some(entry => "recovery" in entry)).toBe(false);
 		await Bun.sleep(20);
 		expect(w.prompts).toHaveLength(1);
 		await Chat.close(fresh);
 		hold.resolve();
+	});
+
+	test("a person's reply also sent to Chat stays in Chat though the thread's saved record lost it", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let replyId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "reply",
+			requestId: replyId,
+			to: "room",
+			thread: rootId,
+			alsoToChat: true,
+			text: "The faster one, I think.",
+			ts: 0,
+		});
+		expect(w.plan.chat.entries.some(entry => entry.id === replyId)).toBe(true);
+		await Plan.persist(w.plan);
+		// The thread's record, saved before the reply was, lacks it.
+		let record = (await w.storage.chatThreads.getThread(w.channel.id, rootId))!;
+		await w.storage.chatThreads.putThread(w.lease, {
+			...record,
+			entries: record.entries.filter(entry => entry.id !== replyId),
+		});
+		let { fresh } = await reopen(w, rootId);
+		expect(fresh.entries.some(entry => entry.id === replyId)).toBe(true);
+		await Chat.close(fresh);
+	});
+
+	test("a thread restores a reply of its own that Chat has a copy of, cut mid-answer, as cut", () => {
+		let rootId = "root";
+		let thread = Chat.restore(
+			[
+				{ id: "asked", author: { kind: "member", handle: "alice" }, text: "which one?", ts: 1 },
+				{
+					id: "answer",
+					author: { kind: "agent" },
+					text: "The first",
+					ts: 2,
+					streaming: true,
+					fromThread: rootId,
+				},
+			],
+			false,
+			[],
+			rootId,
+		);
+		expect(thread.entries.at(-1)?.text).toBe(Chat.RESTART_INTERRUPTED);
 	});
 
 	/** A thread whose reply alice also sent to Chat is mid-answer, its first words in both. */
@@ -2021,7 +2083,26 @@ describe("a thread's messages waiting in line", () => {
 				),
 			)
 				.toEqual([notice.id]);
+			// Opened once more from what this process saves of both, Chat still says it once.
+			let record = (await w.storage.chatThreads.getThread(w.channel.id, rootId))!;
+			await w.storage.chatThreads.putThread(w.lease, {
+				...record,
+				entries: thread.entries.map(Chat.storedThreadEntry),
+			});
 			await Chat.close(fresh);
+			let again = Chat.restore(
+				structuredClone(fresh.entries),
+				false,
+				await w.storage.chatQueue.list(w.channel.id),
+			);
+			await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: again }));
+			expect(
+				again.entries.filter(entry => entry.text === Chat.RESTART_INTERRUPTED).map(entry =>
+					entry.id
+				),
+			)
+				.toEqual([notice.id]);
+			await Chat.close(again);
 		} finally {
 			release();
 		}
@@ -2077,6 +2158,12 @@ describe("a thread's messages waiting in line", () => {
 			Chat.interrupt(thread, Chat.RESTART_INTERRUPTED);
 			hold.resolve();
 			await settle(() => !thread.busy);
+			// That it waits to be answered again is said in the thread only: Chat is told only a Retry.
+			expect(thread.entries.some(entry => /waits to be answered again/.test(entry.text))).toBe(
+				true,
+			);
+			expect(w.plan.chat.entries.some(entry => /waits to be answered again/.test(entry.text)))
+				.toBe(false);
 			await Plan.persist(w.plan);
 			let rows = await w.storage.chatQueue.list(w.channel.id);
 			let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
