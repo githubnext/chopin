@@ -933,11 +933,12 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				});
 				planner && holding && given < planner_floor(cap)
 			};
+			// One deadline for every wait of this pass: what a pass may hold the helper's lock for.
+			let started = Instant::now();
+			let wait = if joining.is_some() { JOINING_WAIT } else { ENDED_WAIT };
 			if !ended.is_empty() || short(&members, &read, &used) {
 				// Their memory goes as Windows ends their processes: read again once it has, so this pass
 				// gives it to the Planner, not the next. Every limit still comes from one reading.
-				let wait = if joining.is_some() { JOINING_WAIT } else { ENDED_WAIT };
-				let started = Instant::now();
 				loop {
 					read = raw(&members);
 					used = counted(&members, &read);
@@ -955,8 +956,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			// limits each job has, and a launch joining waits for a whole reading, or is refused.
 			if !read.iter().all(Option::is_some) {
 				let Some((job, _)) = joining else { return Ok(()) };
-				let started = Instant::now();
-				while !read.iter().all(Option::is_some) && started.elapsed() < JOINING_WAIT {
+				while !read.iter().all(Option::is_some) && started.elapsed() < wait {
 					std::thread::sleep(Duration::from_millis(20));
 					read = raw(&members);
 				}
@@ -1619,6 +1619,8 @@ mod tests {
 		partly_holds: Option<String>,
 		/// Windows won't say what the job of this name commits.
 		unread: Option<String>,
+		/// Windows won't say what a job commits once the helper has ended it.
+		unread_once_ended: bool,
 		/// What Windows says making a namespace, where it refuses.
 		refuse_namespace: Option<String>,
 		/// What Windows says deleting a namespace at once, where it refuses.
@@ -1802,6 +1804,9 @@ mod tests {
 		fn end_job(&self, name: &str) -> Result<(), String> {
 			let mut s = self.lock();
 			s.calls.push(format!("end {name}"));
+			if s.unread_once_ended {
+				s.unread = Some(name.into());
+			}
 			if s.refuse_end {
 				return Err(format!("Windows wouldn't end {name}."));
 			}
@@ -3225,6 +3230,29 @@ mod tests {
 		assert!((&memory).records().iter().all(|r| r.ended.is_none()));
 		// Nor is any limit moved on that guess: each job keeps the limit it has.
 		assert!(fake.lock().calls.is_empty(), "{:?}", fake.lock().calls);
+	}
+
+	#[test]
+	fn a_launch_joining_waits_once_for_whatever_windows_is_slow_to_say_never_twice() {
+		let fake = fake();
+		another(&fake);
+		third(&fake);
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, shared_pool());
+		helper.handle(OWNER, shared_launch("E3-M6", Some(Kind::Planner)));
+		helper.handle(OWNER, shared_launch("K7-A8", Some(Kind::Build)));
+		// The Planner grew to 10 GiB while the build holds 17.6: the build must go as another joins, and
+		// Windows neither ends it nor says what it commits once ended.
+		fake.lock().job_memory.insert("job1".into(), 10 * 1024 * MIB);
+		fake.lock().job_memory.insert("job2".into(), 17 * 1024 * MIB + 600 * MIB);
+		fake.lock().refuse_end = true;
+		fake.lock().unread_once_ended = true;
+		fake.lock().calls.clear();
+		let started = std::time::Instant::now();
+		let refused = helper.handle(OWNER, shared_launch("M2-N4", Some(Kind::Build)));
+		assert!(matches!(&refused, Response::Refused { code: "job-failed", .. }), "{refused:?}");
+		assert!(started.elapsed() < JOINING_WAIT + std::time::Duration::from_secs(2), "{:?}", started.elapsed());
 	}
 
 	#[test]
