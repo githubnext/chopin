@@ -895,7 +895,7 @@ describe("the snapshot store's sweep", () => {
 	let now = Date.parse("2026-12-05T12:00:00Z");
 	let hour = 60 * 60_000;
 
-	test("keeps everything where the current head, or the manifest it names, is there but can't be read whole or isn't one, and only then", async () => {
+	test("keeps everything where the current head, or the manifest it names, is there but can't be read whole or isn't one, or the head names a manifest that isn't there, and only then", async () => {
 		let named = data("n");
 		let head = JSON.stringify({ manifestKey: "manifests/snap-head.json" });
 		let cases: Array<[string, string | undefined, string | undefined, string[]]> = [
@@ -915,6 +915,9 @@ describe("the snapshot store's sweep", () => {
 				[],
 			],
 			["no head", undefined, undefined, [`repo/doc/${named}`]],
+			// A head naming a manifest that isn't there: the engine writes the manifest first, so the chain
+			// and the store disagree.
+			["head naming a manifest that isn't there", head, undefined, []],
 			// The manifest it names: past the 1 MiB a manifest may be, malformed, of another shape, and one
 			// that names no data at all, which is a manifest all the same.
 			["manifest too large", head, "x".repeat(1024 * 1024 + 65_536), []],
