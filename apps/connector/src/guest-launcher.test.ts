@@ -146,8 +146,8 @@ describe.skipIf(!linux)("the guest launcher", () => {
 		expect(await client.list()).toEqual([]);
 	});
 
-	test("a running launch is not forgotten; an ended one is, with its output", async () => {
-		let { socket } = launcher();
+	test("a running launch is not forgotten; an ended one is, with its output, and gets no credentials after", async () => {
+		let { root, socket } = launcher();
 		let client = await channel(socket);
 		await client.start("brief", sh("sleep 0.3"));
 		expect((await client.forget("brief").catch(error => error)).refusal).toBe("running");
@@ -157,6 +157,11 @@ describe.skipIf(!linux)("the guest launcher", () => {
 		let again = await client.attach("brief", { stdout: 0, stderr: 0 }, { output() {}, exit() {} })
 			.catch(error => error);
 		expect(again.refusal).toBe("unknown-launch");
+		let late = await client.put("brief", "planner", new TextEncoder().encode("token")).catch(
+			error => error,
+		);
+		expect(late.refusal).toBe("ended");
+		expect(existsSync(join(root, "launches", "brief"))).toBe(false);
 	});
 
 	test("credentials are written whole into root-only folders on the tmpfs, and removed when the launch ends", async () => {
@@ -411,6 +416,64 @@ describe.skipIf(process.platform === "win32")("the host's channel to a guest", (
 		expect((await older.catch(error => error)).refusal).toBe("unknown-launch");
 		await Bun.sleep(50);
 		expect([first, second]).toEqual([[], ["ab", "cd"]]);
+	});
+
+	test("the resync's answer is taken after a frame an earlier client left half written", async () => {
+		let path = fakeGuest(socket => {
+			socket.once("data", chunk => {
+				let { arguments: { id } } = JSON.parse(chunk.toString("latin1").replace(/^\xff/, ""));
+				let half = Buffer.concat([Buffer.from([0xff]), Buffer.from('{"return": 17, "pa')]);
+				let answer = Buffer.concat([Buffer.from([0xff]), Buffer.from(`{"return": ${id}}\n`)]);
+				socket.write(Buffer.concat([half, answer]));
+				socket.on("data", () => socket.write('{"return": {}}\n'));
+			});
+		});
+		let agent = await GuestAgent.open(await openRaw(path), { timeoutMs: 500 });
+		cleanups.push(() => agent.close());
+		expect(await agent.execute("guest-ping")).toEqual({});
+	});
+
+	test("two attaches to one launch each hear the output their own answer starts", async () => {
+		let path = fakeGuest(socket => {
+			let held = "";
+			let ids: number[] = [];
+			socket.on("data", chunk => {
+				held += chunk.toString();
+				let lines = held.split("\n");
+				held = lines.pop()!;
+				for (let line of lines) ids.push(JSON.parse(line).id);
+				if (ids.length < 2) return;
+				let send = (message: object) => socket.write(`${JSON.stringify(message)}\n`);
+				let state = { launch: "x", pid: 7, ended: null, written: { stdout: 10, stderr: 0 } };
+				let output = (offset: number, text: string) =>
+					send({ event: "output", launch: "x", stream: "stdout", offset, data: base64(text) });
+				send({ id: ids[0], ok: true, launch: state });
+				output(5, "fghij");
+				send({ id: ids[1], ok: true, launch: state });
+				output(0, "abcdefghij");
+			});
+		});
+		let socket = connect(path);
+		await new Promise(resolve => socket.once("connect", resolve));
+		let client = new GuestLauncher(socket);
+		cleanups.push(() => client.close());
+		let first: string[] = [];
+		let second: string[] = [];
+		await Promise.all([
+			client.attach("x", { stdout: 5, stderr: 0 }, {
+				output: (_s, data) => first.push(data.toString()),
+				exit() {},
+			}),
+			client.attach("x", { stdout: 0, stderr: 0 }, {
+				output: (_s, data) => second.push(data.toString()),
+				exit() {},
+			}),
+		]);
+		await Bun.sleep(50);
+		expect([first, second, client.offsets("x")]).toEqual([["fghij"], ["abcdefghij"], {
+			stdout: 10,
+			stderr: 0,
+		}]);
 	});
 
 	test("an answer to the resync longer than any agent line is not taken", async () => {

@@ -8,6 +8,8 @@
 #     file systems around a save;
 #   - the kernel's VM Generation ID driver (from linux-modules-extra), which reseeds the guest's
 #     random number generator each time a checkpoint of its memory is restored;
+#   - no vsock loopback transport, so no process inside the guest can connect to those two ports:
+#     only the host can;
 #   - the Chopin launcher on vsock port 1002, run from the read-only tools disk the host attaches
 #     (serial chopin-tools), which starts Planners and writes their credentials to /run/chopin;
 #   - a fixed address for each of the pool VM's two guest slots, chosen by the network card's MAC
@@ -35,6 +37,14 @@ apt-get install -y -q qemu-guest-agent "linux-modules-extra-$(uname -r)"
 modprobe vmgenid
 
 units=/etc/systemd/system
+
+say "keeping the vsock loopback transport from loading"
+cat > /etc/modprobe.d/chopin-vsock.conf <<'EOF'
+# Chopin: with this transport a process inside the guest could connect to the guest agent (vsock
+# port 1001) and the launcher (port 1002), which only the host may reach.
+install vsock_loopback /bin/false
+EOF
+modprobe -r vsock_loopback 2>/dev/null || true
 
 say "writing the guest agent, tools disk and launcher units"
 cat > "$units/chopin-guest-agent.service" <<'EOF'

@@ -151,10 +151,32 @@ export type AttachHandlers = {
 };
 
 type Pending = {
+	/** What was asked, which its reply must fit. */
+	request: { op: Request["op"]; launch?: string };
+	/** Run as the fitting answer is read, before any message after it. */
+	accepted?: (reply: Reply) => void;
 	resolve(reply: Reply): void;
 	reject(error: GuestChannelError): void;
 	timer: ReturnType<typeof setTimeout>;
 };
+
+/** Whether `reply`, an answer that isn't a refusal, is the kind of answer `request` gets. */
+function fits(request: Pending["request"], reply: Reply) {
+	switch (request.op) {
+		case "hello":
+			return "version" in reply;
+		case "start":
+		case "attach":
+			return "launch" in reply && reply.launch.launch === request.launch;
+		case "list":
+			return "launches" in reply;
+		case "identity":
+			return "changed" in reply;
+		default:
+			return !("version" in reply || "launch" in reply || "launches" in reply
+				|| "changed" in reply);
+	}
+}
 
 type Reader = { next: Offsets; handlers: AttachHandlers; exited: boolean };
 
@@ -234,6 +256,13 @@ export class GuestLauncher {
 		if (!pending) return;
 		this.#pending.delete(message.id);
 		clearTimeout(pending.timer);
+		if (message.ok && !fits(pending.request, message)) {
+			let words =
+				`The guest launcher answered ${pending.request.op} with a reply of another request.`;
+			pending.reject(new GuestChannelError("protocol", words));
+			throw new GuestProtocolError(words);
+		}
+		if (message.ok) pending.accepted?.(message);
 		pending.resolve(message);
 	}
 
@@ -267,10 +296,11 @@ export class GuestLauncher {
 
 	async #ask(
 		request: Request extends infer R ? R extends { id: number } ? Omit<R, "id"> : never : never,
-		timeoutMs = this.#timeoutMs,
+		options: { timeoutMs?: number; accepted?: (reply: Reply) => void } = {},
 	) {
 		if (this.#failure) throw this.#failure;
 		let id = this.#nextId++;
+		let timeoutMs = options.timeoutMs ?? this.#timeoutMs;
 		let reply = await new Promise<Reply>((resolve, reject) => {
 			let timer = later("give up on a guest launcher request", timeoutMs, () => {
 				this.#pending.delete(id);
@@ -281,7 +311,8 @@ export class GuestLauncher {
 				reject(error);
 				this.#close(error);
 			});
-			this.#pending.set(id, { resolve, reject, timer });
+			let asked = { op: request.op, launch: "launch" in request ? request.launch : undefined };
+			this.#pending.set(id, { request: asked, accepted: options.accepted, resolve, reject, timer });
 			this.#socket.write(encode({ id, ...request } as Request));
 		});
 		if (!reply.ok) {
@@ -290,23 +321,6 @@ export class GuestLauncher {
 				`The guest launcher refused ${request.op}: ${reply.message}`,
 				reply.code,
 			);
-		}
-		let fits = request.op === "hello"
-			? "version" in reply
-			: request.op === "start" || request.op === "attach"
-			? "launch" in reply && reply.launch.launch === request.launch
-			: request.op === "list"
-			? "launches" in reply
-			: request.op === "identity"
-			? "changed" in reply
-			: !("version" in reply || "launch" in reply || "launches" in reply || "changed" in reply);
-		if (!fits) {
-			let error = new GuestChannelError(
-				"protocol",
-				`The guest launcher answered ${request.op} with a reply of another request.`,
-			);
-			this.#close(error);
-			throw error;
 		}
 		return reply;
 	}
@@ -349,16 +363,12 @@ export class GuestLauncher {
 	 * ends. Attaching again replaces the earlier handlers.
 	 */
 	async attach(launch: string, from: Offsets, handlers: AttachHandlers) {
-		let reader: Reader = { next: { ...from }, handlers, exited: false };
-		this.#readers.set(launch, reader);
-		try {
-			let reply = await this.#ask({ op: "attach", launch, from });
-			return (reply as { launch: LaunchState }).launch;
-		} catch (error) {
-			// A later attach to the same launch replaced this one, and keeps its own handlers.
-			if (this.#readers.get(launch) === reader) this.#readers.delete(launch);
-			throw error;
-		}
+		// The launcher answers an attach before the output it starts, and what came before that answer
+		// is the earlier attach's, so the new handlers take over exactly at the answer.
+		let reply = await this.#ask({ op: "attach", launch, from }, {
+			accepted: () => this.#readers.set(launch, { next: { ...from }, handlers, exited: false }),
+		});
+		return (reply as { launch: LaunchState }).launch;
 	}
 
 	/** The next byte of each of `launch`'s streams this channel expects: where to attach again from. */
@@ -393,7 +403,7 @@ export class GuestLauncher {
 	 * anything changed. `hostname` is one RFC 1123 label.
 	 */
 	async identity(chain: string, hostname: string) {
-		let reply = await this.#ask({ op: "identity", chain, hostname }, IDENTITY_MS);
+		let reply = await this.#ask({ op: "identity", chain, hostname }, { timeoutMs: IDENTITY_MS });
 		return (reply as { changed: boolean }).changed;
 	}
 
@@ -470,23 +480,20 @@ export class GuestAgent {
 	#skipToSync() {
 		let bytes = this.#bytes;
 		for (;;) {
-			let at = bytes.indexOf(SENTINEL);
-			if (at === -1) {
-				bytes = Buffer.alloc(0);
-				break;
-			}
-			bytes = bytes.subarray(at);
 			let end = bytes.indexOf(10);
 			if (end === -1) {
-				if (bytes.length > MAX_AGENT_LINE) {
-					bytes = bytes.subarray(1);
-					continue;
-				}
+				// Keep only the frame the last 0xFF starts, while it can still be an answer.
+				let at = bytes.lastIndexOf(SENTINEL);
+				bytes = at === -1 || bytes.length - at > MAX_AGENT_LINE + 1
+					? Buffer.alloc(0)
+					: bytes.subarray(at);
 				break;
 			}
-			let line = bytes.subarray(1, end);
+			// A frame starts at the last 0xFF before its newline: one left half written before it is gone.
+			let at = bytes.lastIndexOf(SENTINEL, end);
+			let line = at === -1 ? undefined : bytes.subarray(at + 1, end);
 			bytes = bytes.subarray(end + 1);
-			if (line.length > MAX_AGENT_LINE) continue;
+			if (!line || line.length > MAX_AGENT_LINE) continue;
 			let reply: unknown;
 			try {
 				reply = JSON.parse(line.toString("utf8"));
