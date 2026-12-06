@@ -4,8 +4,9 @@
 #
 #   sudo ./convert-guest.sh --source windows.vhd --output windows-guest.img --firmware CLOUDHV.fd
 #
-# Run it as root on a Linux machine with KVM (/dev/kvm), QEMU with OVMF, Cloud Hypervisor, Python 3 and diffutils.
-# Put the output on XFS with reflink=1 or on btrfs, so the copies it makes take no time or room.
+# Run it as root on an Azure Linux VM with KVM (/dev/kvm), QEMU with OVMF, Cloud Hypervisor, Python 3, diffutils and
+# iptables. It must be an Azure VM, because Windows activates against Azure's KMS, which answers Azure VMs only. Put the
+# output on XFS with reflink=1 or on btrfs, so the copies it makes take no time or room.
 #
 # The source is the prepared machine's whole disk, taken after Windows shut down cleanly: a raw disk, or a fixed VHD
 # such as an Azure managed disk's export. The machine must have booted from an NVMe disk, so Windows' own NVMe driver
@@ -21,11 +22,14 @@
 #      installed and no chain is recorded, the page file is on C: and encrypted, nothing else writes
 #      memory or script text to the disk (no hibernation file, crash dump, error-report dump or PowerShell script block
 #      log), automatic updates are off, Windows
-#      has a time zone, and the cloud's VM agent is gone. It removes the SSH host keys sshd made at this boot. Windows
-#      shuts down;
+#      has a time zone, and the cloud's VM agent is gone. Then Windows activates against Azure's KMS (TCP 1688 to its
+#      two addresses, the guest's only way out, for that step only), and the script checks it is activated with its KMS
+#      host Azure KMS's first address, so every guest starts activated and renews there with no DNS. It removes the SSH
+#      host keys sshd made at this boot. Windows shuts down;
 #   4. writes the image again in order, with a hole for each aligned 1 MiB of zeros, so it has few extents and reflink
 #      copies of it are fast, and writes OUTPUT (read-only), OUTPUT.sha256 and OUTPUT.json.
-# Each boot gets no network: the adapters are there for Windows to bind its drivers, and nothing answers on them.
+# The QEMU boot gets no network, and the Cloud Hypervisor boot none but the activation's: the adapters are there for
+# Windows to bind its drivers.
 #
 # Exit codes: 0 converted; 1 refused (a wrong argument or a missing tool: the message names the fix); 2 a boot or a
 # check failed (OUTPUT.partial and the boot logs are left for you to look at).
@@ -58,7 +62,7 @@ done
 [[ -n "$source" && -n "$output" && -n "$firmware" ]] || usage
 (( EUID == 0 )) || refuse "run it as root (sudo $0 ...): it creates a network device and gives QEMU and Cloud Hypervisor /dev/kvm."
 [[ -c /dev/kvm ]] || refuse "/dev/kvm is missing. Run it on a machine with hardware virtualization (on Azure, a size that offers nested virtualization)."
-for tool in qemu-system-x86_64 cloud-hypervisor python3 cmp sha256sum ip iconv; do
+for tool in qemu-system-x86_64 cloud-hypervisor python3 cmp sha256sum ip iconv iptables sysctl; do
   command -v "$tool" >/dev/null || refuse "$tool isn't installed."
 done
 for file in "$source" "$firmware" "$ovmf_code" "$ovmf_vars"; do
@@ -69,12 +73,42 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 qga="$here/qga.py"
 [[ -f "$qga" ]] || refuse "qga.py must be next to this script."
 
+# Azure's KMS, as Azure documents it for Windows VMs: its two addresses, which the activation may reach. The image keeps
+# the first as its KMS host, by address, because a guest has no DNS.
+kms_addresses=(20.118.99.224 40.83.235.53)
+# The activation's link between the host and the guest, which nothing else on this machine may use.
+host_ip=192.168.249.1 guest_ip=192.168.249.2
+[[ -z "$(ip -o -4 addr show to "$host_ip/30")" ]] ||
+  refuse "$host_ip/30, which the activation uses between this machine and the guest, is already on one of this machine's interfaces."
+egress="$(ip -o route get "${kms_addresses[0]}" | sed -n 's/.* dev \([^ ]*\).*/\1/p')"
+[[ -n "$egress" ]] || refuse "this machine has no route to Azure's KMS (${kms_addresses[0]})."
+
 partial="$output.partial"
 work="$(mktemp -d)"
 tap="cg$$"
 vmm=""
+forwarding=""
+# What the guest may reach through its network device: Azure's KMS on TCP 1688, once the activation turns forwarding on,
+# and nothing else, not this machine's own services nor Azure's instance metadata service, which hands out its tokens.
+kms_rules=(
+  "INPUT -i $tap -j DROP"
+  "FORWARD -i $tap -j DROP"
+  "FORWARD -i $egress -o $tap -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+  "FORWARD -i $tap -o $egress -s $guest_ip -d $(IFS=,; echo "${kms_addresses[*]}") -p tcp --dport 1688 -j ACCEPT"
+)
+kms_nat="POSTROUTING -o $egress -s $guest_ip -p tcp --dport 1688 -j MASQUERADE"
 cleanup() {
   [[ -z "$vmm" ]] || kill "$vmm" 2>/dev/null || true
+  if [[ -n "$forwarding" ]]; then
+    local rule
+    for rule in "${kms_rules[@]}"; do
+      # shellcheck disable=SC2086
+      while iptables -w -D $rule 2>/dev/null; do :; done
+    done
+    # shellcheck disable=SC2086
+    while iptables -w -t nat -D $kms_nat 2>/dev/null; do :; done
+    sysctl -qw net.ipv4.ip_forward="$forwarding" || true
+  fi
   ip link delete "$tap" 2>/dev/null || true
   rm -rf "$work"
 }
@@ -132,6 +166,13 @@ vmm=""
 # 3. The Cloud Hypervisor boot that installs the guest's devices once, and the checks.
 say "booting under Cloud Hypervisor"
 ip tuntap add "$tap" mode tap
+forwarding="$(sysctl -n net.ipv4.ip_forward)"
+for rule in "${kms_rules[@]}"; do
+  # shellcheck disable=SC2086
+  iptables -w -I $rule
+done
+# shellcheck disable=SC2086
+iptables -w -t nat -I $kms_nat
 ip link set "$tap" up
 cloud-hypervisor --firmware "$firmware" --disk path="$partial",image_type=raw,direct=off \
   --cpus boot="$cpus",kvm_hyperv=on --memory size="$memory" --net tap="$tap" --rng src=/dev/urandom \
@@ -160,6 +201,7 @@ checks=(
   '(Get-LocalUser | Where-Object { $_.SID.Value -like "S-1-5-21-*-500" }).PasswordLastSet -gt [DateTime]::Parse((Get-Content C:\ProgramData\chopin-guest\prepared)) ~~ the administrator password wasn'"'"'t replaced after the preparation'
   '(Get-Service sshd).Status -eq "Running" ~~ sshd isn'"'"'t running'
   '(Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\viostor).Start -eq 0 ~~ viostor isn'"'"'t a boot driver'
+  '@(Get-PnpDevice -Class DiskDrive -PresentOnly | Where-Object InstanceId -like "SCSI\DISK&VEN_RED_HAT&PROD_VIRTIO*" | Where-Object { $p = Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Enum\$($_.InstanceId)\Device Parameters\Disk" -ErrorAction SilentlyContinue; $p.UserWriteCacheSetting -ne 1 -or $p.CacheIsPowerProtected -ne 1 }).Count -eq 0 ~~ the virtio disk'"'"'s write cache isn'"'"'t marked power-protected'
   '[bool](Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation).TimeZoneKeyName ~~ Windows has no time zone'
   '(Get-ItemProperty HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU -ErrorAction SilentlyContinue).NoAutoUpdate -eq 1 ~~ automatic updates are on'
   '(Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl).CrashDumpEnabled -eq 0 ~~ crash dumps are on'
@@ -176,7 +218,35 @@ for check in "${checks[@]}"; do
   guest_ps "$work/agent.sock" "if (${check% ~~ *}) { exit 0 } else { exit 1 }" > /dev/null || bad+=("${check#* ~~ }")
 done
 (( ${#bad[@]} == 0 )) || fail "the guest failed its checks: $(IFS=';'; echo "${bad[*]}")."
-say "checks passed: agent allow list, TRIM, no cloud agent or provisioning files, administrator password replaced, page file on C: encrypted, no hibernation file, crash dump, error-report dump or script block log, no automatic updates, time zone, viostor boot driver, sshd, identity.ps1, no chain"
+say "checks passed: agent allow list, TRIM, no cloud agent or provisioning files, administrator password replaced, page file on C: encrypted, no hibernation file, crash dump, error-report dump or script block log, no automatic updates, time zone, viostor boot driver, system disk write cache, sshd, identity.ps1, no chain"
+
+# The activation. For this step only, the guest gets a fixed address on the tap and a way out to Azure's KMS on TCP 1688,
+# which it asks by address; then its KMS host is set to Azure KMS's first address, the guest's address goes, and its
+# network adapter takes DHCP again, as it did before.
+ip addr add "$host_ip/30" dev "$tap"
+sysctl -qw net.ipv4.ip_forward=1
+# Windows' own license (its application ID), activated (LicenseStatus 1); and the guest's one network adapter.
+licensed="(Get-CimInstance SoftwareLicensingProduct -Filter \"PartialProductKey IS NOT NULL AND ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f'\").LicenseStatus -eq 1"
+adapter='(Get-NetAdapter -Physical | Where-Object Status -eq Up | Select-Object -First 1).ifIndex'
+guest_ps "$work/agent.sock" "\$i = $adapter; New-NetIPAddress -InterfaceIndex \$i -IPAddress $guest_ip -PrefixLength 30 -DefaultGateway $host_ip | Out-Null; Start-Sleep 3" > /dev/null ||
+  fail "couldn't give the guest's network adapter the activation's address $guest_ip."
+answer=""
+for address in "${kms_addresses[@]}"; do
+  answer="$(guest_ps "$work/agent.sock" "cscript //nologo \$env:windir\System32\slmgr.vbs /skms $address:1688 | Out-Null; cscript //nologo \$env:windir\System32\slmgr.vbs /ato" 2>&1)" || true
+  guest_ps "$work/agent.sock" "if ($licensed) { exit 0 } else { exit 1 }" > /dev/null && break
+done
+guest_ps "$work/agent.sock" "cscript //nologo \$env:windir\System32\slmgr.vbs /skms ${kms_addresses[0]}:1688 | Out-Null; \$i = $adapter; Remove-NetRoute -InterfaceIndex \$i -DestinationPrefix 0.0.0.0/0 -Confirm:\$false; Remove-NetIPAddress -InterfaceIndex \$i -IPAddress $guest_ip -Confirm:\$false; Set-NetIPInterface -InterfaceIndex \$i -Dhcp Enabled" > /dev/null ||
+  fail "couldn't take the activation's address off the guest's network adapter."
+activation=(
+  "$licensed ~~ Windows isn't activated. Azure's KMS answers Azure VMs only: run the conversion on one whose network lets TCP 1688 out to ${kms_addresses[*]}. slmgr said: $(tr -s '\r\n' ' ' <<<"$answer")"
+  "(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform').KeyManagementServiceName -eq '${kms_addresses[0]}' ~~ Windows' KMS host isn't ${kms_addresses[0]}"
+  "-not (Get-NetIPAddress -IPAddress $guest_ip -ErrorAction SilentlyContinue) -and (Get-NetIPInterface -AddressFamily IPv4 -InterfaceIndex $adapter).Dhcp -eq 'Enabled' ~~ the activation's address is still on the guest's network adapter, or the adapter doesn't take DHCP"
+)
+for check in "${activation[@]}"; do
+  guest_ps "$work/agent.sock" "if (${check%% ~~ *}) { exit 0 } else { exit 1 }" > /dev/null || bad+=("${check#* ~~ }")
+done
+(( ${#bad[@]} == 0 )) || fail "$(IFS=';'; echo "${bad[*]}")."
+say "Windows activated against Azure's KMS, which it renews against at ${kms_addresses[0]}:1688"
 guest_ps "$work/agent.sock" 'Stop-Service sshd; Get-ChildItem C:\ProgramData\ssh -Filter "ssh_host_*" | Remove-Item -Force' ||
   fail "couldn't remove the SSH host keys sshd made at this boot."
 python3 "$qga" "$work/agent.sock" shutdown
