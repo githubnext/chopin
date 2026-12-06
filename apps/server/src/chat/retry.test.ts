@@ -764,6 +764,19 @@ test("a reply that fails on its own as the process starts to stop keeps no row, 
 	expect(Chat.yoursOf(next.chat, speaking("ana"))).toEqual([]);
 });
 
+test("who sent each message is kept for the 5,000 documents used last: one used again is kept, and the one used longest ago goes", () => {
+	let ids = (count: number) => Array.from({ length: count }, () => crypto.randomUUID());
+	let kept = crypto.randomUUID();
+	Chat.sendersOf(kept).set("message", "U_ana");
+	for (let id of ids(4_999)) Chat.sendersOf(id);
+	// Used again: it is the newest now.
+	Chat.sendersOf(kept);
+	for (let id of ids(4_999)) Chat.sendersOf(id);
+	expect(Chat.sendersOf(kept).get("message")).toBe("U_ana");
+	for (let id of ids(5_000)) Chat.sendersOf(id);
+	expect(Chat.sendersOf(kept).get("message")).toBeUndefined();
+});
+
 test("the failed attempt is what the agent wrote between the message and its failure; what members said stays", () => {
 	let ask: Wire.Entry = {
 		id: "ask",
