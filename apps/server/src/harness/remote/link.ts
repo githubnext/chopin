@@ -2340,6 +2340,11 @@ export class AgentLink {
 		return this.#state === "attached";
 	}
 
+	/** Whether the link has ended, closed or suspended: nothing it waits on is its to take any more. */
+	get ended(): boolean {
+		return this.#state === "closed" || this.#state === "suspended";
+	}
+
 	/**
 	 * What the client last reported with `capabilities` for the person's AI accounts as they are
 	 * now; absent until it does, while a report made before they last changed is all there is, and
@@ -2660,6 +2665,11 @@ export class AgentLink {
 			return this.#violate("protocol", "Send attach first, and nothing else until it is answered.");
 		}
 		if (this.#takeover) return this.#confirm(message);
+		this.#accept(message);
+	}
+
+	/** Takes `message` as it comes, after the link attached: behind a `resume` under way, if one is. */
+	#accept(message: ClientMessage): void {
 		if (this.#resuming) return this.#hold(this.#resuming, message);
 		this.#admit(message);
 	}
@@ -2712,14 +2722,16 @@ export class AgentLink {
 		}
 	}
 
-	/** `work`, or `"late"` once a takeover or resume has kept frames waiting as long as it may. */
-	async #within<T>(work: Promise<T>): Promise<T | "late"> {
+	/** When a takeover or a resume starting now has kept frames waiting as long as it may. */
+	#pendingDeadline(): number {
+		return Date.now() + (this.#options.pendingTimeoutMs ?? PENDING_TIMEOUT_MS);
+	}
+
+	/** `work`, or `"late"` at `deadline`, when a takeover or resume has kept frames waiting as long as it may. */
+	async #within<T>(work: Promise<T>, deadline: number): Promise<T | "late"> {
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let late = new Promise<"late">(resolve => {
-			timer = setTimeout(
-				() => resolve("late"),
-				this.#options.pendingTimeoutMs ?? PENDING_TIMEOUT_MS,
-			);
+			timer = setTimeout(() => resolve("late"), Math.max(0, deadline - Date.now()));
 		});
 		try {
 			return await Promise.race([work, late]);
@@ -2793,7 +2805,7 @@ export class AgentLink {
 		void deciding.then(outcome => {
 			if (this.#state !== "attached" && outcome.ok) outcome.detach?.();
 		}, () => {});
-		void this.#within(deciding).then(outcome => {
+		void this.#within(deciding, this.#pendingDeadline()).then(outcome => {
 			this.#confirming = false;
 			this.#takeover = undefined;
 			if (this.#state !== "attached") return;
@@ -2804,7 +2816,8 @@ export class AgentLink {
 			this.#bind(outcome);
 			this.#heldBytes = 0;
 			this.#admit(message);
-			for (let later of this.#queued.splice(0)) this.#admit(later);
+			// What came after the first message waits behind its `resume`, as anything sent now would.
+			for (let later of this.#queued.splice(0)) this.#accept(later);
 		}, error => {
 			console.error("[agent] taking over an attachment failed:", error);
 			this.#confirming = false;
@@ -3007,11 +3020,16 @@ export class AgentLink {
 	async #resume(message: ClientMessageOf<"resume">): Promise<void> {
 		// Nothing is taken back for a caller who may no longer act: what the earlier link kept, and
 		// the launches its sessions renew, are the caller's to take only while its grant stands.
+		// One deadline for all of it: the checks of the grant and the wait for Chat.
+		let deadline = this.#pendingDeadline();
 		if (this.#options.gate) {
-			let allowed = await this.#gateAnswer();
+			let allowed = await this.#within(this.#gateAnswer(), deadline);
 			if (this.#stopping || this.#state !== "attached") {
 				this.#resuming = undefined;
 				return;
+			}
+			if (allowed === "late") {
+				return this.#refuse("unavailable", "The connection couldn't be resumed in time.");
 			}
 			if (allowed !== true) return this.#refuseUngated(allowed);
 		}
@@ -3035,7 +3053,10 @@ export class AgentLink {
 		if (handed.length > 0) {
 			// Chat holds the turn open before it is taken back, so nothing that waits in its line starts
 			// beside it; a turn Chat ended, or that ended meanwhile, is not taken back.
-			let opened = await this.#within(Promise.all(handed.map(({ turn }) => turn.opened.promise)));
+			let opened = await this.#within(
+				Promise.all(handed.map(({ turn }) => turn.opened.promise)),
+				deadline,
+			);
 			if (this.#stopping || this.#state !== "attached") {
 				this.#resuming = undefined;
 				return;
@@ -3048,10 +3069,13 @@ export class AgentLink {
 			}
 			// The grant again, after that wait: the last check before anything is taken back.
 			if (this.#options.gate) {
-				let still = await this.#gateAnswer();
+				let still = await this.#within(this.#gateAnswer(), deadline);
 				if (this.#stopping || this.#state !== "attached") {
 					this.#resuming = undefined;
 					return;
+				}
+				if (still === "late") {
+					return this.#refuse("unavailable", "The connection couldn't be resumed in time.");
 				}
 				if (still !== true) return this.#refuseUngated(still);
 			}
