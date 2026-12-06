@@ -24,9 +24,9 @@ export const OUTSTANDING_CALLS = 64;
  * logged once, with `what` named. During a hang only one call at a time is made, to learn whether
  * PostgreSQL answers again, until it answers or its deadline passes; any other fails as unavailable
  * at once, without being made. At most `outstanding` calls are under way at once, each until it
- * answers or its deadline passes. So few calls wait behind a hang, to land once PostgreSQL answers:
- * those under way as it began, and one more for each deadline that passes. Calls stuck since don't
- * keep a hang from ending, nor hold back the calls after it.
+ * answers, late ones included: no more than that can wait behind a hang to land once PostgreSQL
+ * answers. While that many are stuck, every call fails as unavailable until some answer, or the
+ * process ends: a hang longer than the writer lease ends it anyway.
  */
 export function answeringWithin(
 	ms: number,
@@ -43,21 +43,15 @@ export function answeringWithin(
 		if (probe) probing = true;
 		underWay++;
 		let answer = Promise.resolve().then(call) as Promise<V>;
-		// A call that answers after its deadline is dropped, its failure too. It counts as under way
-		// until it answers or its deadline passes: a hang admits no more past that, and once one
-		// answers in time, calls stuck since don't hold others back.
-		let counted = true;
-		let uncount = () => {
-			if (counted) underWay--;
-			counted = false;
-		};
-		answer.then(uncount, uncount);
+		// A call that answers after its deadline is dropped, its failure too. It is under way until it
+		// answers: nothing that might still run once PostgreSQL answers goes uncounted.
+		let settled = () => underWay--;
+		answer.then(settled, settled);
 		let timedOut = false;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let deadline = new Promise<never>((_, reject) => {
 			timer = setTimeout(() => {
 				timedOut = true;
-				uncount();
 				if (!hanging) {
 					hanging = true;
 					console.error(
