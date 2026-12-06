@@ -463,9 +463,11 @@ export class Connections {
 		}
 	}
 	/**
-	 * What this process keeps of pool machines' recent opens: how many machines, and how many opens
-	 * in all. Only pool machines that opened a connection in the last `POOL_OPEN_WINDOW_MS` are kept,
-	 * each with its opens in that window, so it stays bounded however many machines ever connected.
+	 * What this process keeps of pool machines' opens: how many machines, and how many opens in all.
+	 * A machine is kept while its last open is within `POOL_OPEN_WINDOW_MS` (a sweep drops it after);
+	 * its older opens go as it next connects, so it keeps at most `POOL_MACHINE_OPENS` of them. That
+	 * bounds the record by the machines that opened in the last minute, however many ever connected,
+	 * though an older open of a kept machine may still be counted.
 	 */
 	poolOpenRecord() {
 		let opens = 0;

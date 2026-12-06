@@ -325,7 +325,7 @@ test("a person's machine that connects again and again is never slowed for it", 
 	}
 });
 
-test("what a process keeps of pool machines' opens is only those of the last minute, however many machines connected", () => {
+test("what a process keeps of pool machines' opens stays bounded by those that opened in the last minute, however many machines connected", () => {
 	let now = 0;
 	let connections = new Connections(() => now, undefined, undefined, () => now);
 	for (let index = 0; index < 50; index++) {
@@ -350,6 +350,26 @@ test("what a process keeps of pool machines' opens is only those of the last min
 	void connections.revoke(connections.all().at(-1)!.id);
 	poolConnect(connections, "pool-50");
 	expect(connections.poolOpenRecord()).toEqual({ machines: 1, opens: 2 });
+});
+
+test("a kept pool machine's older open is counted until it connects again or a sweep drops it", () => {
+	let now = 0;
+	let connections = new Connections(() => now, undefined, undefined, () => now);
+	let open = (machine: string) => {
+		poolConnect(connections, machine);
+		void connections.revoke(connections.all().at(-1)!.id);
+	};
+	open("a");
+	now = POOL_OPEN_WINDOW_MS / 2;
+	open("a");
+	now = POOL_OPEN_WINDOW_MS;
+	open("b");
+	// a's first open is a minute old, but a's last is within it: a is kept with both.
+	expect(connections.poolOpenRecord()).toEqual({ machines: 2, opens: 3 });
+	// Once a's last open is a minute old too, a sweep drops a.
+	now = POOL_OPEN_WINDOW_MS * 1.5;
+	void connections.sweep();
+	expect(connections.poolOpenRecord()).toEqual({ machines: 1, opens: 1 });
 });
 
 test("a pool machine refused before it ever opened leaves nothing kept once its minute is up", () => {
