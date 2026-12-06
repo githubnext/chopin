@@ -307,6 +307,20 @@ describe("a field under what only wraps it is still the schema's own", () => {
 		["a prefault", inner.prefault({ b: 1 })],
 		["non-optional", inner.optional().nonoptional()],
 		["read-only", inner.readonly()],
+		// A catch() takes any failure of its schema; a check added after it can still name a field.
+		[
+			"caught, with a check after it",
+			inner.catch({ b: 0 }).superRefine((value, context) => {
+				if (typeof value.b !== "number" || value.b < 1) {
+					context.addIssue({
+						code: "invalid_type",
+						expected: "number",
+						path: ["b"],
+						input: value.b,
+					});
+				}
+			}),
+		],
 		["transformed", inner.transform(value => value.b)],
 		["lazy", z.lazy(() => inner)],
 	];
@@ -343,6 +357,19 @@ describe("unions the schema reads", () => {
 		]);
 		expect(told(kinds, { kind: "c" })).toBe(refused('`kind` takes one of "a", "b"'));
 		expect(told(kinds, { kind: "a" })).toBe(refused("`x` needs a string"));
+	});
+	test("values a message can't show, a bigint's digits aside, say only that they don't fit", () => {
+		expect(told(z.object({ n: z.literal([1n, 2n]) }), { n: 3n })).toBe(
+			refused("`n` takes one of 1, 2"),
+		);
+		let kinds = z.discriminatedUnion("kind", [
+			z.object({ kind: z.literal(1n) }).strict(),
+			z.object({ kind: z.literal(2n) }).strict(),
+		]);
+		expect(told(kinds, { kind: 3n })).toBe(refused("`kind` takes one of 1, 2"));
+		expect(told(z.object({ u: z.literal(undefined) }), { u: 1 })).toBe(
+			refused("`u` isn't accepted"),
+		);
 	});
 	test("a discriminator under a key the request chose says its values, never the key", () => {
 		let kinds = z.discriminatedUnion("kind", [
