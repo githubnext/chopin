@@ -9,8 +9,7 @@ import {
 	verifySigned,
 } from "./pool-signed";
 
-import type { SnapshotBase } from "../storage/model";
-
+import type { RestoreCompatibility, SnapshotBase } from "../storage/model";
 const CHECKPOINT_AGE_MS = 400 * 24 * 60 * 60_000;
 /** How far ahead of Chopin's clock a helper's may run when it signs a checkpoint. */
 const HELPER_CLOCK_SKEW_MS = 5 * 60_000;
@@ -109,9 +108,25 @@ export function wakeGuestBase(base: Pick<SnapshotBase, "os" | "guestBase">): str
 }
 
 /**
+ * What a wake that resumes memory hands the helper with its record: the memory image as Chopin
+ * recorded it from the helper's signed checkpoint, the document and terminal flag copied as signed,
+ * never derived from the lease. The helper refuses to restore unless `document` is the record's own
+ * and `terminal` is true, then checks each file against its digest and size.
+ */
+export type AttestedMemory = {
+	document: string;
+	terminal: boolean;
+	parent: number | null;
+	memory: { digest: string; bytes: number };
+	state: { digest: string; bytes: number };
+	config: { digest: string };
+	compat: RestoreCompatibility;
+};
+
+/**
  * The record a wake hands the helper for the disk at `generation` of `document`'s chain, signed by
- * Chopin for five minutes: the generation's digest, the helper key that may restore it, and the
- * guest base of the chain's base (`wakeGuestBase`), the same for each of its generations.
+ * Chopin for five minutes: the generation's digest, the helper key that may restore it, the guest
+ * base of the chain's base (`wakeGuestBase`), and any attested memory image the wake may resume.
  */
 export function signWakeRecord(
 	signing: Signer,
@@ -119,6 +134,7 @@ export function signWakeRecord(
 	helperKeyId: string,
 	now: number,
 	base: Pick<SnapshotBase, "os" | "guestBase">,
+	attested?: AttestedMemory,
 ): SignedEnvelope {
 	let guestBase = wakeGuestBase(base);
 	return signing.sign("record", now + WAKE_RECORD_MS, {
@@ -127,6 +143,7 @@ export function signWakeRecord(
 		digest,
 		helperKeyId,
 		...(guestBase === undefined ? {} : { guestBase }),
+		...(attested ? { attested } : {}),
 	});
 }
 

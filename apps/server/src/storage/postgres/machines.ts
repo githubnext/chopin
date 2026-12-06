@@ -35,6 +35,7 @@ import type {
 	SnapshotChange,
 	SnapshotGeneration,
 	SnapshotKeyPurpose,
+	SnapshotMemory,
 	SnapshotState,
 	SnapshotUsage,
 	SnapshotView,
@@ -1407,6 +1408,24 @@ export class PostgresMachineStore implements MachineStore {
 						)}
 						)
 					`;
+						let memory = head.memory;
+						if (memory) {
+							await transaction`
+							INSERT INTO snapshot_memory (
+								document, chain, generation, memory_digest, memory_bytes, state_digest, state_bytes,
+								config_digest, parent_generation, attested_document, terminal, compatibility, reseeds,
+								authority, key_version
+							) VALUES (
+								${document}, ${next.state.chain}, ${head.generation}, ${memory.memory.digest},
+								${memory.memory.bytes}, ${memory.state.digest}, ${memory.state.bytes},
+								${memory.config.digest}, ${
+								memory.parent ?? null
+							}, ${memory.document}, ${memory.terminal},
+								${JSON.stringify(memory.compatibility)}::text::jsonb, ${memory.reseeds},
+								${JSON.stringify(memory.authority)}::text::jsonb, ${memory.keyVersion}
+							)
+						`;
+						}
 					}
 					await transaction`
 					INSERT INTO snapshot_state (document, state) VALUES (${document}, ${
@@ -1429,6 +1448,16 @@ export class PostgresMachineStore implements MachineStore {
 						planner_unsaved = ${unsaved}::text::jsonb
 					WHERE id = ${current.id}
 				`;
+				}
+				let consume = next.consume;
+				if (consume) {
+					let made = await transaction<{ memory_digest: string }[]>`
+					INSERT INTO snapshot_memory_consumed (memory_digest, document, machine_id)
+					VALUES (${consume.digest}, ${document}, ${consume.machineId})
+					ON CONFLICT (memory_digest) DO NOTHING
+					RETURNING memory_digest
+				`;
+					return consume.consumed(made.length > 0);
 				}
 				return next.result;
 			}));
@@ -1663,29 +1692,82 @@ export class PostgresMachineStore implements MachineStore {
 			if (!channel) return undefined;
 			let rows = await this.sql<
 				Array<
-					Omit<SnapshotGeneration, "generation" | "recordedAt" | "aliasedFrom"> & {
+					Omit<SnapshotGeneration, "generation" | "recordedAt" | "aliasedFrom" | "memory"> & {
 						generation: string;
 						recordedAt: Date | string;
 						aliasedFrom: string | null;
+						memoryDigest: string | null;
+						memoryBytes: string | null;
+						stateDigest: string | null;
+						stateBytes: string | null;
+						configDigest: string | null;
+						parentGeneration: string | null;
+						attestedDocument: string | null;
+						terminal: boolean | null;
+						compatibility: unknown;
+						reseeds: boolean | null;
+						authority: unknown;
+						keyVersion: number | null;
 					}
 				>
 			>`
-				SELECT generation::text AS generation, base_id AS "baseId", digest, turn_id AS turn,
-					signer_key_id AS "signerKeyId", signer_machine_id AS "signerMachineId",
-					recorded_at AS "recordedAt", attestation_fingerprint AS "attestationFingerprint",
-					snapshot_id AS "snapshotId", manifest_sha256 AS "manifestSha256",
-					aliased_from::text AS "aliasedFrom"
-				FROM snapshot_generations
-				WHERE document = ${document} AND chain = ${channel.chain}
-				ORDER BY generation
+				SELECT g.generation::text AS generation, g.base_id AS "baseId", g.digest, g.turn_id AS turn,
+					g.signer_key_id AS "signerKeyId", g.signer_machine_id AS "signerMachineId",
+					g.recorded_at AS "recordedAt", g.attestation_fingerprint AS "attestationFingerprint",
+					g.snapshot_id AS "snapshotId", g.manifest_sha256 AS "manifestSha256",
+					g.aliased_from::text AS "aliasedFrom",
+					m.memory_digest AS "memoryDigest", m.memory_bytes::text AS "memoryBytes",
+					m.state_digest AS "stateDigest", m.state_bytes::text AS "stateBytes",
+					m.config_digest AS "configDigest", m.parent_generation::text AS "parentGeneration",
+					m.attested_document AS "attestedDocument", m.terminal, m.compatibility, m.reseeds, m.authority, m.key_version AS "keyVersion"
+				FROM snapshot_generations g
+				LEFT JOIN snapshot_memory m
+					ON m.document = g.document AND m.chain = g.chain AND m.generation = g.generation
+				WHERE g.document = ${document} AND g.chain = ${channel.chain}
+				ORDER BY g.generation
 			`;
 			return {
 				chain: channel.chain,
-				generations: rows.map(({ generation, recordedAt, aliasedFrom, ...row }) => ({
+				generations: rows.map((
+					{
+						generation,
+						recordedAt,
+						aliasedFrom,
+						memoryDigest,
+						memoryBytes,
+						stateDigest,
+						stateBytes,
+						configDigest,
+						parentGeneration,
+						attestedDocument,
+						terminal,
+						compatibility,
+						reseeds,
+						authority,
+						keyVersion,
+						...row
+					},
+				): SnapshotGeneration => ({
 					...row,
 					generation: Number(generation),
 					recordedAt: new Date(recordedAt).getTime(),
 					...(aliasedFrom === null ? {} : { aliasedFrom: Number(aliasedFrom) }),
+					...(memoryDigest === null
+						? {}
+						: {
+							memory: {
+								memory: { digest: memoryDigest, bytes: Number(memoryBytes) },
+								state: { digest: stateDigest!, bytes: Number(stateBytes) },
+								config: { digest: configDigest! },
+								...(parentGeneration === null ? {} : { parent: Number(parentGeneration) }),
+								document: attestedDocument!,
+								terminal: terminal!,
+								compatibility: parsed(compatibility as SnapshotMemory["compatibility"]),
+								reseeds: reseeds!,
+								authority: parsed(authority as SnapshotMemory["authority"]),
+								keyVersion: keyVersion!,
+							},
+						}),
 				})),
 			};
 		});

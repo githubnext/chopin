@@ -13,7 +13,7 @@ import { contractId as id, openedStorage, userAndChannel } from "./contract-supp
 import { machine } from "./machine-contract";
 
 import type { StorageFactory } from "./contract-support";
-import type { Lease, SnapshotBase } from "./model";
+import type { Lease, SnapshotBase, SnapshotMemory } from "./model";
 import type { StorageAdapter } from "./port";
 
 /** A pool machine whose helper key is bound, with the key that signs its checkpoints. */
@@ -447,6 +447,84 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 				expect(
 					(await storage.machines.snapshotUsage()).some(kept => kept.document === channelId),
 				).toBe(false);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps the memory image a generation was saved with, lists it with the generation, and gives a rollback's new head a copy", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				let memory: SnapshotMemory = {
+					memory: { digest: "6".repeat(64), bytes: 24 * 2 ** 30 },
+					state: { digest: "7".repeat(64), bytes: 2_000_000 },
+					config: { digest: "8".repeat(64) },
+					parent: 1,
+					document: channelId,
+					terminal: true,
+					compatibility: {
+						cpuModel: "genoa-turin-1",
+						cpuFeatures: "a".repeat(64),
+						vmm: "b".repeat(64),
+						snapshotFormat: 1,
+						firmware: "c".repeat(64),
+						toolsDisk: "e".repeat(64),
+						devices: "f".repeat(64),
+						memoryBytes: 24 * 2 ** 30,
+					},
+					reseeds: true,
+					authority: { requester: "U_1", repositoryId: "R_1", credentialSet: "planner-v1" },
+					keyVersion: 1,
+				};
+				// The next head saved with memory, then a rollback's new head naming it: each a generation.
+				let advance = (
+					generation: number,
+					change: { memory?: SnapshotMemory; aliasedFrom?: number },
+				) =>
+					storage.machines.editSnapshots(lease, channelId, runner.machine.id, ({ state }) => ({
+						result: true,
+						state: {
+							...state!,
+							head: { ...state!.head!, generation, ...change },
+						},
+					}));
+				expect(await advance(2, { memory })).toBe(true);
+				let listed = await storage.machines.snapshotGenerations(channelId);
+				let [first, second] = listed!.generations;
+				expect(first!.memory).toBeUndefined();
+				expect(second!.memory).toEqual(memory);
+				expect(await advance(3, { memory: second!.memory!, aliasedFrom: 2 })).toBe(true);
+				let after = await storage.machines.snapshotGenerations(channelId);
+				expect(after!.generations.map(saved => [saved.generation, saved.aliasedFrom, saved.memory]))
+					.toEqual([[1, undefined, undefined], [2, undefined, memory], [3, 2, memory]]);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("consumes a memory image once, in a wake's own write under the writer's fence, whichever wake or document asks again", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				let consume = (on: Lease, document: string, digest: string, machineId: string) =>
+					storage.machines.editSnapshots(on, document, machineId, () => ({
+						result: "no write" as string,
+						consume: { digest, machineId, consumed: made => made ? "consumed" : "consumed before" },
+					}));
+				let digest = "6".repeat(64);
+				expect(await consume(lease, channelId, digest, runner.machine.id)).toBe("consumed");
+				// A retry, another runner, or a rollback's generation naming the same image: consumed before.
+				expect(await consume(lease, channelId, digest, runner.machine.id)).toBe("consumed before");
+				expect(await consume(lease, channelId, digest, "M_other")).toBe("consumed before");
+				expect(await consume(lease, channelId, "9".repeat(64), "M_other")).toBe("consumed");
+				// A writer whose lease was taken over consumes nothing.
+				let stale = { ...lease, fencing: lease.fencing - 1 };
+				await expect(consume(stale, channelId, "a".repeat(64), runner.machine.id)).rejects
+					.toThrow();
+				expect(await consume(lease, channelId, "a".repeat(64), runner.machine.id)).toBe("consumed");
 			} finally {
 				await storage.close();
 			}

@@ -3,6 +3,7 @@ import type { RollbackCandidate } from "../snapshot-store/checkpoint-head";
 import type {
 	SnapshotChange,
 	SnapshotGeneration,
+	SnapshotRecordChange,
 	SnapshotState,
 	SnapshotView,
 } from "../storage/model";
@@ -68,7 +69,7 @@ export function finishRollback(
 	expected: SnapshotState,
 	read: RollbackCandidate,
 	now: number,
-): SnapshotChange<"recorded" | "unreachable" | "skipped" | "changed"> {
+): SnapshotRecordChange<"recorded" | "unreachable" | "skipped" | "changed"> {
 	let { state, chain, signerRevoked, collecting } = view;
 	let intent = state?.rollback;
 	if (
