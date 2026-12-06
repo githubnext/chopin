@@ -3887,4 +3887,64 @@ describe("Chopin's OAuth endpoints while PostgreSQL can't be reached", () => {
 			expect((await mcp(tokens.access_token, tools)).status).toBe(200);
 		}
 	});
+
+	it("redeems a code or a device's code again once storage answers, wherever storage stopped answering while it was redeemed", async () => {
+		let kinds = {
+			async "authorization code"() {
+				let harness = setup();
+				let clientId = await harness.register();
+				let path = harness.authorizePath(clientId, {}, await challengeOf(VERIFIER));
+				let { cookie } = await harness.signIn(path);
+				let fields = await harness.consent(path, cookie);
+				let approved = await harness.handle(
+					"/oauth/authorize",
+					form({ ...fields, decision: "approve" }, { cookie, origin: ORIGIN }),
+				);
+				let code = new URL(approved.headers.get("location")!).searchParams.get("code")!;
+				let redeemed = () =>
+					harness.handle(
+						"/oauth/token",
+						form({
+							grant_type: "authorization_code",
+							client_id: clientId,
+							code,
+							code_verifier: VERIFIER,
+							redirect_uri: "http://127.0.0.1:43123/callback",
+						}),
+					);
+				let works = async (token: string) => (await harness.mcp(token, LIST)).status === 200;
+				return { storage: harness.storage, redeemed, works };
+			},
+			async "device code"() {
+				let harness = setup();
+				let device = deviceFlow(harness);
+				let clientId = await device.registerDevice();
+				let started = await device.start(clientId);
+				let { cookie } = await device.signInAt(started.verification_uri_complete);
+				let fields = await device.lookUp(cookie, started.user_code);
+				expect((await device.decide(cookie, fields, "approve")).status).toBe(200);
+				let redeemed = () => device.poll(clientId, started.device_code);
+				let works = async (token: string) => !!(await harness.auth.oauth?.accept(token, AGENT));
+				return { storage: harness.storage, redeemed, works };
+			},
+		};
+		for (let [kind, asked] of Object.entries(kinds)) {
+			let counted = await asked();
+			let counting = outage(counted.storage);
+			expect((await counted.redeemed()).status).toBe(200);
+			counting.restore();
+			expect(counting.calls).toBeGreaterThan(0);
+			for (let at = 1; at <= counting.calls; at++) {
+				let { storage, redeemed, works } = await asked();
+				let down = outage(storage, at);
+				let answer = await redeemed();
+				down.restore();
+				expect([kind, at, held(answer)]).toEqual([kind, at, { status: 503, retryAfter: "5" }]);
+				let again = await redeemed();
+				expect([kind, at, again.status]).toEqual([kind, at, 200]);
+				let { access_token } = (await again.json()) as { access_token: string };
+				expect([kind, at, await works(access_token)]).toEqual([kind, at, true]);
+			}
+		}
+	});
 });
