@@ -171,7 +171,7 @@ describe("recording a restore", () => {
 		expect(recorded.state?.notices).toEqual([{
 			id: "snapshot-rollback:doc:planner-0:4",
 			text:
-				"The Planner's files were restored to the saved point of 2026-12-06 10:01 UTC. Later saved points are kept.",
+				"The Planner's files were restored to saved point 1, from 2026-12-06 10:01 UTC. Later saved points are kept.",
 		}]);
 	});
 

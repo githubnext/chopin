@@ -895,6 +895,9 @@ async function noFields(request: Request) {
 /** What a route that hands out a document's saved files says while snapshot images are off. */
 const SNAPSHOT_IMAGES_OFF = "Snapshot images are off on this Chopin: a document's saved files need "
 	+ "SNAPSHOT_IMAGES=on as well as SNAPSHOT_STORE_URL.";
+/** What a person's saved points routes say while snapshot images are off: theirs to ask for. */
+const SAVED_POINTS_OFF = "Snapshot images are off on this Chopin, so its Planners keep no saved "
+	+ "points. Ask its operator to set SNAPSHOT_IMAGES=on as well as SNAPSHOT_STORE_URL.";
 /** What a route that needs the snapshot store says while snapshots are off. */
 const SNAPSHOTS_OFF = "This Chopin has no snapshot store: SNAPSHOT_STORE_URL is unset, "
 	+ "or its server's log says why it couldn't use it.";
@@ -4320,6 +4323,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 								|| code === "attestation-required"
 						? 403
 						: code === "not-found" || code === "pool-disabled" || code === "attestation-disabled"
+								|| code === "snapshot-images-off"
 						? 404
 						: code === "pool-labels-invalid"
 						? 422
@@ -8364,7 +8368,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			false,
 		);
 		if (!options.snapshotStore || !auth.config.snapshotImages) {
-			fail("not-found", SNAPSHOT_IMAGES_OFF);
+			fail("snapshot-images-off", SAVED_POINTS_OFF);
 		}
 		let found = await auth.storage.machines.snapshotGenerations(channel.id);
 		if (!found) fail("not-found");
@@ -8404,10 +8408,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			true,
 		);
 		if (!options.snapshotStore || !auth.config.snapshotImages) {
-			fail("not-found", SNAPSHOT_IMAGES_OFF);
+			fail("snapshot-images-off", SAVED_POINTS_OFF);
 		}
 		let { generation } = fit(
-			z.object({ generation: z.number().int().positive() }).strict(),
+			z.object({ generation: z.number().int().min(1) }).strict(),
 			await body(request),
 		);
 		if (options.attachments?.()?.busy(channel.id)) {
