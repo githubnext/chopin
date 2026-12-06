@@ -129,8 +129,7 @@ export type HostedCaller = {
 		/**
 		 * A Planner's call made outside any live turn of its session (`AI_LAUNCH_HEADER` names no live
 		 * launch of one): it is made as nobody, so it only reads, and every tool that changes a
-		 * document or starts work is refused (`TURN_REQUIRED`), but a client's own writes
-		 * (`CLIENT_WRITES` in `mcp.ts`).
+		 * document or starts work is refused (`TURN_REQUIRED`).
 		 */
 		unpaid?: true;
 		/** Told of each call made with this launch, for the host's log (`CallReport`). */
