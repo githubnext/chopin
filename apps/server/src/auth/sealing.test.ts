@@ -338,6 +338,27 @@ describe("stored credentials sealed under Key Vault", () => {
 		expect(unwraps()).toBe(asked);
 	});
 
+	it("keep a data key no longer for a clock set back", async () => {
+		let { key, state } = vault();
+		let sealed = await new CredentialSealer(SECRET, CONTEXT, { key, seal: "key-vault" }).seal(
+			"row-1",
+			{ secret: "one" },
+		);
+		let now = 1_000_000;
+		let steady = performance.now();
+		let ticking = spyOn(performance, "now").mockImplementation(() => steady);
+		let opener = new CredentialSealer(SECRET, CONTEXT, { key, seal: "key-vault" }, () => now);
+		let unwraps = () => state.calls.filter(call => call.includes("unwrapkey")).length;
+		await opener.open("row-1", sealed);
+		// The wall clock is set back an hour, and 10 minutes pass.
+		now -= 60 * 60_000;
+		steady += UNWRAPPED_FOR_MS;
+		state.up = false;
+		expect(await failure(opener.open("row-1", sealed))).toBeInstanceOf(CredentialKeyUnavailable);
+		expect(unwraps()).toBe(2);
+		ticking.mockRestore();
+	});
+
 	it("wipe each raw data key from memory once Key Vault has wrapped or unwrapped it", async () => {
 		let { key } = vault();
 		let raw: Uint8Array[] = [];
