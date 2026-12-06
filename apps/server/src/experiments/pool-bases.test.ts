@@ -38,7 +38,7 @@ describe("a builder lease", () => {
 			COMMIT,
 			NOW,
 		);
-		expect(lease).toMatchObject({
+		expect(lease).toEqual(expect.objectContaining({
 			machineId: "machine-1",
 			repositoryId: "R_kgDOabc",
 			repositoryOwner: "octo-org",
@@ -48,7 +48,7 @@ describe("a builder lease", () => {
 			keyId: helper.keyId,
 			leasedAt: new Date(NOW),
 			expiresAt: new Date(NOW + BUILDER_LEASE_MS),
-		});
+		}));
 		expect(lease.id).toMatch(/^[0-9a-f-]{36}$/);
 		expect(lease.baseId).toMatch(/^[0-9a-f-]{36}$/);
 		let again = builderLeaseFor(
