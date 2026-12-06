@@ -103,18 +103,15 @@ describe("Chopin's OAuth tokens", () => {
 		}
 	});
 
-	it("makes and reads the very tokens an earlier release made, so a deploy ends none of them", () => {
+	it("makes and reads the very refresh and access tokens an earlier release made, so a deploy ends none of them", () => {
 		// Recorded from the release that first issued them: each is derived from the key alone, by
-		// the same labels and separators, so a refresh token, an access token or a client ID made
-		// before a deploy is read after it.
+		// the same labels and separators, so a token made before a deploy is read after it.
 		let tokens = new OAuthTokens(new Uint8Array(32).fill(7));
 		let grant = "6f9619ff-8b86-4011-b42d-00c04fc964ff";
 		let refresh =
 			"chopin_rt_6f9619ff-8b86-4011-b42d-00c04fc964ff_3_lXTSb4uxD5Cr3sy6Cb-JRkUJ1_lUzXQdc3DfcAYJXRM";
 		let access =
 			"chopin_at_eyJ2IjoxLCJnIjoiNmY5NjE5ZmYtOGI4Ni00MDExLWI0MmQtMDBjMDRmYzk2NGZmIiwiYXVkIjoiaHR0cHM6Ly9jaG9waW4uZXhhbXBsZS9tY3AiLCJzY29wZSI6ImRvY3VtZW50czpyZWFkIGRvY3VtZW50czp3cml0ZSIsImV4cCI6MTc3MjM2MjgwMH0_uDR1z1fyFcH7Ny3RDaqzeUL4uHjm-TWqI_jx_UDexeY";
-		let client =
-			"chopin_ci_eyJ2IjoxLCJrIjoiRUozS1pJZWMtNHhSYnFVZSIsIm4iOiJFeGFtcGxlIGFwcCIsInIiOlsiaHR0cDovLzEyNy4wLjAuMS9jYWxsYmFjayJdLCJ0IjoxNzcyMzU5MjAwfQ_7I7Q7hZ2FOmktTUv-02SjaWmhjGxo991TIfQ5Tfy9KE";
 		let made = new Date("2026-03-01T10:00:00.000Z");
 		expect(tokens.refresh(grant, 3)).toBe(refresh);
 		expect(tokens.readRefresh(refresh)).toEqual({ grantId: grant, generation: 3 });
@@ -132,11 +129,35 @@ describe("Chopin's OAuth tokens", () => {
 			scopes: ["documents:read", "documents:write"],
 			expiresAt: new Date(made.getTime() + 3_600_000),
 		});
-		expect(tokens.readClient(client)).toEqual({
+	});
+
+	it("reads a client ID an earlier release issued, and issues one of the same form, apart from its random part", () => {
+		let tokens = new OAuthTokens(new Uint8Array(32).fill(7));
+		let made = new Date("2026-03-01T10:00:00.000Z");
+		// Recorded from the release that first issued it. Each ID holds a random part, so an ID
+		// issued now can't be the same string; its form is the same.
+		let earlier =
+			"chopin_ci_eyJ2IjoxLCJrIjoiRUozS1pJZWMtNHhSYnFVZSIsIm4iOiJFeGFtcGxlIGFwcCIsInIiOlsiaHR0cDovLzEyNy4wLjAuMS9jYWxsYmFjayJdLCJ0IjoxNzcyMzU5MjAwfQ_7I7Q7hZ2FOmktTUv-02SjaWmhjGxo991TIfQ5Tfy9KE";
+		let claims = {
 			name: "Example app",
 			redirectUris: ["http://127.0.0.1/callback"],
 			issuedAt: made,
+		};
+		expect(tokens.readClient(earlier)).toEqual(claims);
+		let issued = tokens.client(claims);
+		// The payload runs from the prefix to the underscore before the 43-character signature.
+		let payload = issued.slice("chopin_ci_".length, issued.length - 44);
+		let { k, ...fields } = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as {
+			k: string;
+		};
+		expect(fields).toEqual({
+			v: 1,
+			n: "Example app",
+			r: ["http://127.0.0.1/callback"],
+			t: 1_772_359_200,
 		});
+		expect(k).toMatch(/^[A-Za-z0-9_-]{16}$/);
+		expect(new OAuthTokens(new Uint8Array(32).fill(7)).readClient(issued)).toEqual(claims);
 	});
 
 	it("reads a token, a code, a client ID or a challenge only as the whole value, with nothing before or after it", () => {
