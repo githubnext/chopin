@@ -403,6 +403,9 @@ test("words wrong on their own are refused before the state folder is made or to
 				["init", "--pool"],
 				["init", "--name", "m1", "--agent", "atomic"],
 				["init", "--capability", "size:8", "--agent", "atomic"],
+				// An image is staged from init's own words alone: its agent and the folder its installs read.
+				["init"],
+				["init", "--agent", "atomic", "--install-from", scratch],
 				["connect", "--prepare"],
 				["connect", "atomic"],
 				["connect", "--agent", "claude-code"],
@@ -1130,7 +1133,7 @@ test.skipIf(process.platform === "win32")(
 		expect(unread.code).toBe(2);
 		expect(unread.stderr).toBe(
 			"--install-from names a folder for the commands of --install and --planner-install to read, "
-				+ `and this connect has neither.\n${HINT}\n`,
+				+ `and neither is given.\n${HINT}\n`,
 		);
 		expect(unread.requests).toEqual([]);
 	},
