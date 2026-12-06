@@ -528,6 +528,8 @@ The following table lists what the snapshot store's routes answer, and the serve
 
   The answer names the chain the Planner saves to and includes a signed record of the files to restore. The record names the receiving machine's helper key and expires after five minutes. The `base` field gives the machine a read-only SAS and a separate signed record for its prepared starting image. Its `id` names the image for the helper. The snapshot store uses `contentId`, `rawSha256`, and `compactSha256` to identify the stored base and check its files. Resetting a Planner starts a new chain. A Planner that starts without an image grant doesn't switch to snapshot images during that launch.
 
+  A Planner whose repository has no base yet for the machine's OS and pool image gets `503 snapshot-base-unavailable` with `Retry-After: 30`, and Chopin asks a builder for one. See [Build repository bases on pool builders](pool-image-bases.md).
+
   If a Planner already has saved files, it waits until a Linux pool machine can restore them. The Planner stays queued if no such machine is available. Chopin posts one line in Chat instead of starting without those files. If you turn snapshot images off, Chopin tells Chat before the Planner starts without restoring files from its earlier runs.
 
   If the store has one newer generation that Chopin didn't accept, the restored files can become a new generation. The connector calls `POST /api/connector/snapshot-store/alias` with `action: "begin"` before publishing and `action: "finish"` after. Chopin checks the saved files' references and signature against the original record before accepting the result. It keeps the original signer.
