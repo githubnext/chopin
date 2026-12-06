@@ -4,7 +4,14 @@ import * as Chat from "../chat/service";
 import { notAttachedRefusal } from "../harness/remote/attachments";
 import { handler, TOOLS } from "../mcp";
 import { rooted } from "../testing/rooted";
-import { invokeRouted, MAX_SYSTEM_TURNS_PER_HOUR, SystemTurns } from "./invoke";
+import { MemoryMcpInvocationStore } from "../storage/memory/mcp-invocations";
+import {
+	IdempotentInvocations,
+	invocationFingerprint,
+	invokeRouted,
+	MAX_SYSTEM_TURNS_PER_HOUR,
+	SystemTurns,
+} from "./invoke";
 import { PendingSystemInstructions } from "./system-instructions";
 import { testLease } from "../storage/contract-support";
 
@@ -14,7 +21,8 @@ afterEach(async () => {
 });
 
 import type { InvokePlanner, InvokePlannerInput } from "../mcp";
-import type { InvocationRoute } from "./invoke";
+import type { Lease } from "../storage/model";
+import type { InvocationRoute, KeyedInvocation } from "./invoke";
 
 type Rooted = Awaited<ReturnType<typeof rooted>>;
 
@@ -210,6 +218,7 @@ async function routed(options: {
 			system?: boolean;
 			instruction?: string;
 			orchestrated?: Chat.Orchestrated;
+			keyed?: KeyedInvocation;
 		} = {},
 	) => {
 		let channel = (await fixture.storage.channels.get(channelId))!;
@@ -225,6 +234,7 @@ async function routed(options: {
 			instruction: as.instruction ?? "Summarize the open findings.",
 			...(as.system ? { system: true } : {}),
 			...(as.orchestrated ? { orchestrated: as.orchestrated } : {}),
+			...(as.keyed ? { keyed: as.keyed } : {}),
 		} as never);
 	};
 	return { ...fixture, invoke, opened, released: () => released };
@@ -450,6 +460,82 @@ test("an automatic follow-up that reaches a server on its way out runs once on t
 	await queue!.resume(root.channel.id);
 	await queue!.resume(root.channel.id);
 	expect(delivered).toEqual([FOLLOW_UP]);
+});
+
+test("a keyed automatic follow-up whose acceptance a hand-over lost runs once: the retry after the next server delivered it starts nothing", async () => {
+	let delivered: string[] = [];
+	let queue: PendingSystemInstructions | undefined;
+	let { invoke, root, turns, user } = await routed({
+		systemInstructions: fixture =>
+			queue = new PendingSystemInstructions({
+				store: fixture.storage.systemInstructions,
+				lease: () => fixture.lease,
+				now: () => new Date(),
+				available: async () => true,
+				deliver: async row => {
+					delivered.push(row.instruction.text);
+					return "done";
+				},
+			}),
+	});
+	await attachRemotePlanner(root.context);
+	let store = new MemoryMcpInvocationStore({ channelExists: () => true, assertLease() {} });
+	let scope = { userId: user.id, channelId: root.channel.id, key: "workflow-run-17" };
+	let result = {
+		document: { id: root.channel.id, title: "Root", url: "https://chopin.test/root" },
+	};
+	// Each call is a server process of its own, sharing the stored keys.
+	let call = () =>
+		new IdempotentInvocations(store, () => ({}) as Lease, () => new Date()).run(
+			scope,
+			invocationFingerprint({ instruction: FOLLOW_UP, as: "system" }, root.channel.id),
+			result,
+			async keyed => {
+				let code = await invoke(root.channel.id, undefined, {
+					system: true,
+					instruction: FOLLOW_UP,
+					keyed,
+				});
+				return code ? { kind: "refused", code } : { kind: "invoked", document: result.document };
+			},
+		);
+	Chat.holdStarts();
+	cleanups.push(async () => Chat.holdStarts(false));
+	// Its answer never reaches the caller.
+	expect(await call()).toMatchObject({ kind: "invoked" });
+	Chat.holdStarts(false);
+	await queue!.resume(root.channel.id);
+	expect(delivered).toEqual([FOLLOW_UP]);
+
+	// The caller asks the next server again under the same key.
+	expect(await call()).toMatchObject({ kind: "invoked" });
+	await queue!.resume(root.channel.id);
+	expect(delivered).toEqual([FOLLOW_UP]);
+	expect(turns.prompts).toEqual([]);
+});
+
+test("an automatic follow-up whose turn was taken before the server began stopping, its notice still being saved, starts: the Chat counts as running throughout", async () => {
+	let { invoke, root, turns } = await routed();
+	await attachRemotePlanner(root.context);
+	let saving = Promise.withResolvers<void>();
+	let persist = root.context.persist;
+	root.context.persist = async (...args) => {
+		await saving.promise;
+		return persist(...args);
+	};
+	let invoking = invoke(root.channel.id, undefined, { system: true, instruction: FOLLOW_UP });
+	while (!root.plan.chat.busy) await Bun.sleep(1);
+	Chat.holdStarts();
+	cleanups.push(async () => Chat.holdStarts(false));
+	// A stopping server waits for a running turn before its cut, and this one is running.
+	expect(root.plan.chat.busy).toBe(true);
+	root.context.persist = persist;
+	saving.resolve();
+	expect(await invoking).toBeUndefined();
+	await turns.started();
+	expect(turns.prompts.at(-1)).toContain(FOLLOW_UP);
+	await turns.finish();
+	await root.plan.chat.running;
 });
 
 test("an automatic follow-up that reaches a server on its way out while a turn runs is refused as busy, as it is anywhere", async () => {
