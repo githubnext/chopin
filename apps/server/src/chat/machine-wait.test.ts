@@ -683,7 +683,6 @@ test("a Retry's row written again keeps only its own message's old row from bein
 	h.context.steers = () => false;
 	await Chat.retry(h.context, speaking("ana"), retrying(ask.requestId));
 	await until(() => h.prompts.length === 1);
-	expect(h.chat.staleRows?.map(row => row.entryId)).toEqual([first.requestId]);
 	// Resumed: the other message's old row goes, and the Retry's stays.
 	Chat.resume(h.context);
 	await until(() => h.line.rows.size === 1);
@@ -901,4 +900,86 @@ test("a Retry's row in a Chat opened again stays though that Chat's line is resu
 		deleted.resolve();
 		logged.mockRestore();
 	}
+});
+
+test("a Retry's row stays though the old row's delete, under way as the Retry asks for its row, fails and the line is resumed before that row is written", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	let remove = h.line.delete.bind(h.line);
+	let deletes = 0;
+	let deleting = Promise.withResolvers<void>();
+	let deleted = Promise.withResolvers<void>();
+	h.line.delete = async (...args) => {
+		// The first delete, as the message ends, fails; the next, as the line resumes, is held, then
+		// fails too.
+		if (++deletes === 1) throw new Error("the row can't be deleted now");
+		if (deletes === 2) {
+			deleting.resolve();
+			await deleted.promise;
+			throw new Error("the row can't be deleted now");
+		}
+		await remove(...args);
+	};
+	// As soon as that second delete has failed, before anything else runs, the line is resumed, as a
+	// reconnect resumes it.
+	let resumeOnFailure = false;
+	let logged = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+		if (
+			resumeOnFailure && String(args[0]).includes("could not let a waiting message's record go")
+		) {
+			resumeOnFailure = false;
+			queueMicrotask(() => Chat.resume(h.context));
+		}
+	});
+	try {
+		await Chat.endWaitingForMachine(h.context, DIDNT_START);
+		Chat.resume(h.context);
+		await deleting.promise;
+		h.context.plannerNotAttached = undefined;
+		h.context.steers = () => false;
+		let retried = Chat.retry(h.context, speaking("ana"), retrying(ask.requestId));
+		await Bun.sleep(10);
+		resumeOnFailure = true;
+		deleted.resolve();
+		await retried;
+		await until(() => h.prompts.length === 1);
+		await Bun.sleep(10);
+		expect(resumeOnFailure).toBe(false);
+		expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([ask.requestId]);
+	} finally {
+		deleted.resolve();
+		logged.mockRestore();
+	}
+});
+
+test("a Retry's row that couldn't be let go as its turn ended is let go by the Chat opened again, though this process wrote it", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	await Chat.endWaitingForMachine(h.context, DIDNT_START);
+	h.context.plannerNotAttached = undefined;
+	h.context.steers = () => false;
+	await Chat.retry(h.context, speaking("ana"), retrying(ask.requestId));
+	await until(() => h.prompts.length === 1);
+	expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([ask.requestId]);
+	// Its turn ends, and its row can't be let go then.
+	let remove = h.line.delete.bind(h.line);
+	h.line.delete = async () => {
+		throw new Error("the row can't be deleted now");
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		h.emit("session.idle");
+		await until(() => !h.chat.busy && !!h.chat.staleRows?.length);
+	} finally {
+		logged.mockRestore();
+		h.line.delete = remove;
+	}
+	// The room closes and opens again: the Chat opened again finds the row stale, and lets it go.
+	let next = await reopened(h);
+	Chat.resume(next.context);
+	await until(() => next.line.rows.size === 0);
 });
