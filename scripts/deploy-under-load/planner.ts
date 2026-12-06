@@ -18,6 +18,7 @@ import {
 	CONNECTOR_VERSION_HEADER,
 } from "../../packages/protocol/connector";
 import { CONNECTOR_PROTOCOL } from "../../apps/connector/src/version";
+import { PLANNER_CREDENTIAL_MS } from "../../apps/server/src/harness/remote/machine-planners";
 import { finishTurn, resumeAfterRestart } from "../../apps/server/src/testing/agent-link";
 import { RELEASE } from "../../e2e/release";
 import { Calls } from "./session";
@@ -42,6 +43,38 @@ export type Machine = {
 	poll(planners: string[]): Promise<{ kind?: string; planners?: Array<{ id: string }> }>;
 	disconnect(): Promise<unknown>;
 };
+
+/**
+ * A backend's Planner credential, renewed from its machine 5 minutes before each would end, as the
+ * connector renews the one it writes for a Planner (`CHOPIN_PLANNER_TOKEN_FILE`): a credential
+ * opens links for `PLANNER_CREDENTIAL_MS` only, and a backend resumes after a restart however
+ * long it has run. A renewal that isn't answered keeps the one it has and is asked again soon.
+ */
+export function renewedCredential(
+	machine: Pick<Machine, "credential">,
+	document: string,
+	first: string,
+	options: { everyMs?: number; retryMs?: number } = {},
+): { current(): string; stop(): void } {
+	let { everyMs = PLANNER_CREDENTIAL_MS - 5 * 60_000, retryMs = 30_000 } = options;
+	let current = first;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let stopped = false;
+	let renew = async () => {
+		let renewed = await machine.credential(document).catch(() => undefined);
+		if (stopped) return;
+		if (renewed) current = renewed;
+		timer = setTimeout(renew, renewed ? everyMs : retryMs);
+	};
+	timer = setTimeout(renew, everyMs);
+	return {
+		current: () => current,
+		stop() {
+			stopped = true;
+			clearTimeout(timer);
+		},
+	};
+}
 
 /** A one-time pool pairing key for a machine labelled `label`, which the operator signed in as `cookie` mints. */
 export async function mintPoolKey(origin: string, cookie: string, label: string): Promise<string> {
@@ -160,10 +193,12 @@ const TAG = /\[([a-z]\d+)\]/g;
  */
 export async function startBackend(
 	origin: string,
-	token: string,
+	token: string | (() => string),
 	document: string,
 	options: { turnMs: number },
 ): Promise<Backend> {
+	// Read for each link it opens, as a Planner reads its renewed credential before each.
+	let credential = typeof token === "function" ? token : () => token;
 	let prompts: Prompt[] = [];
 	let resumes: Resume[] = [];
 	let closes: Close[] = [];
@@ -212,7 +247,12 @@ export async function startBackend(
 			finishTurn(context);
 		},
 	};
-	let client: AgentClient = await connectAgent({ url: origin, token, document, handlers });
+	let client: AgentClient = await connectAgent({
+		url: origin,
+		token: credential(),
+		document,
+		handlers,
+	});
 	let watching = (async () => {
 		while (!state.ended) {
 			let previous = client;
@@ -229,7 +269,7 @@ export async function startBackend(
 					url: origin,
 					document,
 					handlers,
-					token,
+					token: credential,
 				});
 				client = resumed.client;
 				resumes.push({ document, attempts: resumed.attempts, at: performance.now() });

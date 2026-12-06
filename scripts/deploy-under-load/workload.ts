@@ -8,7 +8,7 @@ import { SQL } from "bun";
 import { createChannel, registerTestDatabase, seedChannel } from "../../e2e/database";
 import { bearerOf, Calls, connectAi, signIn } from "./session";
 import { EditorClient } from "./client";
-import { OPERATOR, pairMachine, pollPlanners, startBackend } from "./planner";
+import { OPERATOR, pairMachine, pollPlanners, renewedCredential, startBackend } from "./planner";
 
 import type { Prompt, Request } from "./analysis";
 import type { Backend, Machine } from "./planner";
@@ -117,12 +117,16 @@ export async function startPlanners(
 		throw new Error(`the pool is asked for ${asked.length} Planners, not ${documents.length}`);
 	}
 	let backends: Backend[] = [];
+	let credentials: Array<ReturnType<typeof renewedCredential>> = [];
 	let connectors: Array<ReturnType<typeof pollPlanners>> = [];
 	for (let [machine, ids] of placed) {
 		for (let id of ids) {
 			let token = await machine.credential(id);
 			if (!token) throw new Error(`no credential for ${id}`);
-			backends.push(await startBackend(env.origin, token, id, { turnMs }));
+			// Renewed while the run lasts, so a hand-over long after the start still finds it current.
+			let credential = renewedCredential(machine, id, token);
+			credentials.push(credential);
+			backends.push(await startBackend(env.origin, credential.current, id, { turnMs }));
 		}
 		connectors.push(pollPlanners(machine, () => ids));
 	}
@@ -141,6 +145,7 @@ export async function startPlanners(
 		stop: async () => {
 			for (let connector of connectors) await connector.stop();
 			for (let backend of backends) await backend.detach();
+			for (let credential of credentials) credential.stop();
 		},
 	};
 }

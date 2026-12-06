@@ -15,13 +15,19 @@ afterEach(async () => {
  * A server that attaches every link with both features and refuses each `resume` the way a
  * restarted one does before the owner's login is back, until it has refused `refusals` of them.
  */
-function restartedServer(refusals: { retry: number; final?: boolean }) {
+function restartedServer(refusals: { retry: number; final?: boolean; accepts?: string }) {
 	let sockets = new Set<ServerWebSocket<unknown>>();
 	let resumes: number[] = [];
 	let server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
 		fetch(request, self) {
+			// Only this credential opens a link, as a restarted Chopin refuses an expired one's upgrade.
+			if (
+				refusals.accepts && request.headers.get("authorization") !== `Bearer ${refusals.accepts}`
+			) {
+				return new Response("unauthorized", { status: 401 });
+			}
 			return self.upgrade(request, {
 					data: undefined,
 					headers: { "sec-websocket-protocol": AGENT_SUBPROTOCOL },
@@ -121,6 +127,25 @@ it("goes on its own backoff once the announced window has passed, instead of eve
 	let gaps = refusing.resumes.slice(1).map((at, index) => at - refusing.resumes[index]!);
 	expect(gaps[0]).toBeLessThan(450);
 	expect(gaps.at(-1)).toBeGreaterThanOrEqual(650);
+});
+
+it("reads its credential afresh for each attempt, so one renewed while it was away is the one it resumes with", async () => {
+	let server = restartedServer({ retry: 0 });
+	let { client, handlers } = await firstLink(server.url);
+	server.restart(2_000);
+	let next = restartedServer({ retry: 0, accepts: "renewed" });
+	// The credential it launched with has expired; a renewed one comes while it is away.
+	let current = "launched";
+	setTimeout(() => current = "renewed", 300);
+	let { client: back, attempts } = await resumeAfterRestart(client, {
+		url: next.url,
+		document: "d",
+		handlers,
+		token: () => current,
+	});
+	stops.push(() => back.detach());
+	expect(attempts).toBeGreaterThan(1);
+	expect(next.resumes).toHaveLength(1);
 });
 
 it("stops at a refusal that is a decision", async () => {
