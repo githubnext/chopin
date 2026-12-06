@@ -747,6 +747,37 @@ describe("delivering local edits", () => {
 		expect(room.received).toHaveLength(2);
 	});
 
+	it("sends more of the queue when an update sent before a retry is let in, though the retry merged it", async () => {
+		jest.useFakeTimers();
+		let room = server(() => true);
+		let doc = new Y.Doc();
+		let provider = new PlanProvider({ wire: room.transport, doc });
+		await provider.connect();
+		let text = doc.getText("typed");
+		// 64 edits of 2 KiB fill the window by its count of frames.
+		for (let i = 0; i < 64; i++) {
+			text.insert(text.length, "x".repeat(2048));
+			jest.advanceTimersByTime(20);
+		}
+		expect(room.received).toHaveLength(64);
+
+		// The first is refused, and the retry merges the rest into a few updates, sending one into the
+		// last room in the window.
+		room.transport.emit("session:error", {
+			kind: "session:error",
+			message: "implementation is active",
+			rid: room.received[0]!.rid,
+		});
+		jest.advanceTimersByTime(2_100);
+		let sent = room.received.length;
+
+		// The server lets in the second edit, sent before the retry.
+		room.transport.emit("plan:ack", { kind: "plan:ack", id: room.received[1]!.id });
+		jest.advanceTimersByTime(20);
+
+		expect(room.received.length).toBe(sent + 1);
+	});
+
 	it("goes on sending when another request is refused because a build runs", async () => {
 		jest.useFakeTimers();
 		let room = server(() => true);
