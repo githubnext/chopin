@@ -422,11 +422,12 @@ let repositoryStores = machineStoreServer
 		live: async record => {
 			if (record.slot.kind === "run") {
 				try {
-					// A login of an earlier attempt of a run that started again is not the next one's.
+					// A login of an earlier attempt of a run that started again is not the next one's; one
+					// from before attempts were named stands for the first attempt alone (`sameAttempt`).
 					return await experiments?.runLive(
 						record.slot.runId,
 						record.slot.documentId,
-						record.slot.attempt === undefined ? undefined : record.slot,
+						record.slot,
 					);
 				} catch {
 					return undefined;
