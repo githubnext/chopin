@@ -195,18 +195,25 @@ if (database) {
 			async () => {
 				let setup = new PostgresStorage(database);
 				await setup.migrate();
-				// Taken by a server that stopped without warning, with three seconds left.
-				let held = (await setup.leases.acquire("chopin:writer", "stopped-instance", 3_000))!;
+				// Taken by a server that stopped without warning, with eight seconds left: enough that
+				// this one, however slow its start, still finds it held when it first reads it.
+				let held = (await setup.leases.acquire("chopin:writer", "stopped-instance", 8_000))!;
 				await setup.close();
 				let child = spawn(9079, "ignore", {}, "pipe");
 				let said = await started(child);
-				expect(said).toContain(
-					"chopin: waiting up to 3s for the previous server's writer lease to expire (held until "
-						+ `${held.expiresAt.toISOString()}); if a running server still renews it, this one exits 5 seconds after that`,
+				// How much is left when it reads the lease depends on how long its start took.
+				let line = said.split("\n").find(text =>
+					text.includes("for the previous server's writer lease")
+				);
+				expect(line).toMatch(
+					/^chopin: waiting up to [1-8]s for the previous server's writer lease to expire /,
+				);
+				expect(line).toEndWith(
+					`(held until ${held.expiresAt.toISOString()}); if a running server still renews it, this one exits 5 seconds after that`,
 				);
 				await ready(9079);
 			},
-			20_000,
+			30_000,
 		);
 
 		it(
