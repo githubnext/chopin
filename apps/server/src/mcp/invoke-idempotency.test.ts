@@ -300,7 +300,7 @@ test("a tenth follow-up whose start could not be recorded is answered by its ret
 	expect(await invoke({ ...request, idempotencyKey: "eleventh" })).toEqual({
 		kind: "refused",
 		code: "system-turn-limited",
-		message: expect.stringContaining("Send it again after the hour"),
+		message: expect.stringContaining("share their automatic follow-ups"),
 	});
 	expect(notices()).toHaveLength(1);
 	expect(turns.prompts).toHaveLength(1);
@@ -501,7 +501,7 @@ test("a refusal that kept nothing leaves the key for a corrected retry", async (
 	expect(await invoke({ ...request, as: "system" }, RIVAL)).toEqual({
 		kind: "refused",
 		code: "system-turn-forbidden",
-		message: expect.stringContaining("Only the document's creator"),
+		message: expect.stringContaining("or of its parent for a child document"),
 	});
 	expect(root.plan.chat.entries).toEqual([]);
 	expect(await invoke(request, RIVAL)).toMatchObject({ kind: "invoked" });
