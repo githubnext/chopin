@@ -408,6 +408,95 @@ test("a waiting automatic instruction stopped before its prompt goes out says so
 	expect(turns.prompts).toEqual([]);
 });
 
+/** A remote Planner holds the document: its owner is claimed, and it is attached. */
+async function attachRemotePlanner(context: Chat.Room) {
+	await Chat.resolveOwner(
+		context.auth,
+		context.repository,
+		context.room,
+		context.claimantSessionId,
+	);
+	context.plannerNotAttached = async () => undefined;
+}
+
+test("an automatic follow-up that reaches a server on its way out runs once on the next, with no request first", async () => {
+	let delivered: string[] = [];
+	let queue: PendingSystemInstructions | undefined;
+	let { invoke, released, root, turns } = await routed({
+		systemInstructions: fixture =>
+			queue = new PendingSystemInstructions({
+				store: fixture.storage.systemInstructions,
+				lease: () => fixture.lease,
+				now: () => new Date(),
+				available: async () => true,
+				deliver: async row => {
+					delivered.push(row.instruction.text);
+					return "done";
+				},
+			}),
+	});
+	await attachRemotePlanner(root.context);
+	Chat.holdStarts();
+	cleanups.push(async () => Chat.holdStarts(false));
+	let system = { system: true, instruction: FOLLOW_UP };
+	expect(await invoke(root.channel.id, undefined, system)).toBeUndefined();
+	// It started nothing here, and the same follow-up sent again adds nothing.
+	expect(await invoke(root.channel.id, undefined, system)).toBeUndefined();
+	expect(turns.prompts).toEqual([]);
+	expect(root.plan.chat.entries).toEqual([]);
+	expect(released()).toBe(2);
+
+	// The next server delivers it as soon as its Planner can take it, without a person asking.
+	await queue!.resume(root.channel.id);
+	await queue!.resume(root.channel.id);
+	expect(delivered).toEqual([FOLLOW_UP]);
+});
+
+test("an automatic follow-up that reaches a server on its way out while a turn runs is refused as busy, as it is anywhere", async () => {
+	let kept: string[] = [];
+	let { invoke, root, turns, user } = await routed({
+		systemInstructions: () => ({
+			seen: async () => false,
+			waiting: async () => false,
+			keep: async value => {
+				kept.push(value.instruction.text);
+				return "kept";
+			},
+		}),
+	});
+	await attachRemotePlanner(root.context);
+	expect(await Chat.invoke(root.context, user, "First")).toBeUndefined();
+	await turns.started(1);
+	Chat.holdStarts();
+	cleanups.push(async () => Chat.holdStarts(false));
+	expect(await invoke(root.channel.id, undefined, { system: true, instruction: FOLLOW_UP }))
+		.toBe("planner-busy");
+	expect(kept).toEqual([]);
+	await turns.finish();
+	await root.plan.chat.running;
+});
+
+test("an automatic follow-up that reaches a server on its way out is kept only when a remote Planner would take it", async () => {
+	let kept: string[] = [];
+	let { invoke, root, turns } = await routed({
+		systemInstructions: () => ({
+			seen: async () => false,
+			waiting: async () => false,
+			keep: async value => {
+				kept.push(value.instruction.text);
+				return "kept";
+			},
+		}),
+	});
+	// The Planner runs in this server (no remote Planner to deliver to later): refused as before.
+	Chat.holdStarts();
+	cleanups.push(async () => Chat.holdStarts(false));
+	expect(await invoke(root.channel.id, undefined, { system: true, instruction: FOLLOW_UP }))
+		.toBe("planner-unavailable");
+	expect(kept).toEqual([]);
+	expect(turns.prompts).toEqual([]);
+});
+
 test("a system invocation while a turn runs is refused, not held, and gives the allowance back", async () => {
 	let { invoke, released, root, turns, user } = await routed();
 	expect(await Chat.invoke(root.context, user, "First")).toBeUndefined();
