@@ -547,6 +547,21 @@ describe("a resumable link that drops", () => {
 		expect(changes).toEqual(["disconnected", "attached"]);
 	});
 
+	it("counts its returning client as reconnecting, not attached, until its resume is answered, so no turn starts on what it may take back", async () => {
+		let h = await held();
+		await h.drop();
+		let next = await h.reattach();
+		await next.next("attached");
+		expect(h.server.attachments.unavailable(h.channel.id)).toMatchObject({
+			reason: "reconnecting",
+		});
+		expect(await h.server.attachments.confirmed(h.channel.id)).toBe(false);
+		next.send({ type: "resume", sessions: [{ session: h.sessionId, requests: ["ask-1"] }] });
+		await next.next("resumed");
+		expect(h.server.attachments.unavailable(h.channel.id)).toBeUndefined();
+		expect(await h.server.attachments.confirmed(h.channel.id)).toBe(true);
+	});
+
 	it("is still resumable long after the account's grace period would have ended", async () => {
 		let h = await held({ graceMs: 150 });
 		await h.drop();

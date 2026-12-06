@@ -296,7 +296,10 @@ export class PlannerAttachments {
 	 * says the message wasn't sent.
 	 */
 	unavailable(channelId: string): Refusal | undefined {
-		if (this.reconnecting(channelId)) return refusal("reconnecting");
+		// A returning client is still reconnecting until it has said what it takes back.
+		if (this.reconnecting(channelId) || this.#holds.get(channelId)?.link?.settling) {
+			return refusal("reconnecting");
+		}
 		let { state } = this.status(channelId);
 		if (state === "disconnected" || state === "held") return refusal("offline");
 		return undefined;
@@ -448,12 +451,14 @@ export class PlannerAttachments {
 
 	/**
 	 * Whether a client is attached and its ownership still stands, checked as
-	 * the link's periodic recheck does. A stale attachment is closed and
+	 * the link's periodic recheck does, and it has said what it takes back of
+	 * an earlier link's work (`settling`). A stale attachment is closed and
 	 * released here, so a Planner request never proceeds on it.
 	 */
 	async confirmed(channelId: string): Promise<boolean> {
 		let link = this.#holds.get(channelId)?.link;
-		return link !== undefined && await this.verify(channelId, link);
+		// One whose client hasn't yet said what it takes back of an earlier link's work isn't yet.
+		return link !== undefined && !link.settling && await this.verify(channelId, link);
 	}
 
 	/**
