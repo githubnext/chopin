@@ -162,9 +162,14 @@ function readyChild(text: string): string | undefined {
 /** A GitHub pull request link a build's line names as `[#12](url)`; nothing else is a link. */
 const PULL_LINK = /\[#(\d+)\]\((https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\1)\)/g;
 
-/** A system line's words, with a build's pull request links drawn as links. */
-export function systemParts(text: string): Array<string | { number: string; url: string }> {
-	let parts: Array<string | { number: string; url: string }> = [];
+/** A code span in a system line, such as a file a session's notice names: drawn as code, never parsed. */
+const CODE_SPAN = /`([^`\n]+)`/g;
+
+type SystemPart = string | { number: string; url: string } | { code: string };
+
+/** Words of a system line outside its code spans, with a build's pull request links drawn as links. */
+function linkParts(text: string): SystemPart[] {
+	let parts: SystemPart[] = [];
 	let last = 0;
 	for (let match of text.matchAll(PULL_LINK)) {
 		if (match.index > last) parts.push(text.slice(last, match.index));
@@ -173,6 +178,31 @@ export function systemParts(text: string): Array<string | { number: string; url:
 	}
 	if (last < text.length) parts.push(text.slice(last));
 	return parts;
+}
+
+/**
+ * A system line's words: its code spans drawn as code, and a build's pull request links drawn as
+ * links.
+ */
+export function systemParts(text: string): SystemPart[] {
+	let parts: SystemPart[] = [];
+	let last = 0;
+	for (let match of text.matchAll(CODE_SPAN)) {
+		if (match.index > last) parts.push(...linkParts(text.slice(last, match.index)));
+		parts.push({ code: match[1]! });
+		last = match.index + match[0].length;
+	}
+	if (last < text.length) parts.push(...linkParts(text.slice(last)));
+	return parts;
+}
+
+/**
+ * A system line's words outside its code spans as `displayText` shows them, keeping the spaces that
+ * part them from the code beside them. A code span is shown as written.
+ */
+function shownWords(words: string): string {
+	let [, before, middle, after] = /^(\s*)([\s\S]*?)(\s*)$/.exec(words)!;
+	return middle ? `${before}${displayText(middle!)}${after}` : words;
 }
 
 function SystemEntry(
@@ -211,9 +241,11 @@ function SystemEntry(
 					: <SignInIcon aria-hidden="true" size={16} />}
 			</div>
 			<p className="m-0 min-w-0 break-words text-sm [overflow-wrap:anywhere]">
-				{systemParts(displayText(item.text)).map((part, index) =>
+				{systemParts(item.text).map((part, index) =>
 					typeof part === "string"
-						? part
+						? shownWords(part)
+						: "code" in part
+						? <code className="inline-code" key={index}>{part.code}</code>
 						: (
 							<a
 								className="link tabular-nums"
