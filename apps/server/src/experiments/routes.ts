@@ -8854,15 +8854,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			});
 		let recorded = await plannerRecord(machineId, from => {
 			before = from;
-			if (start.kind === "planner") {
-				return { n: (from?.n ?? 0) + 1, turn: start.turn, jobs: from?.jobs ?? {} };
-			}
-			// A job's files wait for its client's word that they are saved, from a client that gives it
-			// (`reportsSaved`). One that never will leaves nothing pending: its job would count as running
-			// for good, and keep the login it rested on (`plannerWorkRunning`).
-			return start.reportsSaved
-				? { ...from ?? { n: 0 }, jobs: { ...from?.jobs, [start.session]: start.turn } }
-				: from ?? { n: 0, jobs: {} };
+			return start.kind === "planner"
+				? { n: (from?.n ?? 0) + 1, turn: start.turn, jobs: from?.jobs ?? {} }
+				: { ...from ?? { n: 0 }, jobs: { ...from?.jobs, [start.session]: start.turn } };
 		}).catch(error => {
 			console.error("chopin: could not record a pool runner's turn starting -", error);
 			return false;
@@ -8980,11 +8974,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * never on one spent.
 	 */
 	function runnerUnsaved(documentId: string, turn: { session: string; turn: string }): boolean {
+		// A job's files wait for its client's word that they are saved. A client that never gives it
+		// (no `portable-idle`) would keep each ended job pending for good, and with it the login that
+		// job rested on: for it, a job counts only while its link runs it (`plannerWorkRunning`).
+		let reports = options.attachments?.()?.reportsSaved(documentId) ?? true;
 		for (let [machineId, record] of plannerTurns) {
 			let runner = runnerOf(machineId);
 			if (spent(runner) || runnerDocument(runner) !== documentId) continue;
 			if (record.n > 0 && record.turn === turn.turn && record.saved !== true) return true;
-			if (record.jobs[turn.session] === turn.turn) return true;
+			if (reports && record.jobs[turn.session] === turn.turn) return true;
 		}
 		return false;
 	}
