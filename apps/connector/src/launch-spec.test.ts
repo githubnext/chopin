@@ -1,6 +1,15 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { managedEnvironment, privateAgentState } from "./ai-agent";
@@ -625,6 +634,145 @@ describe.skipIf(process.platform === "win32")("a restored repository's branch he
 		let done2 = start(missing.work, missing.host, "f".repeat(40));
 		expect({ status: done2.status, stdout: done2.stdout }).toEqual({ status: 0, stdout: "ran\n" });
 		expect(git(missing.work, "rev-parse", "HEAD")).toBe(missing.base);
+	});
+});
+
+describe.skipIf(process.platform === "win32")("a restored repository's own Git settings", () => {
+	let scratch = mkdtempSync(join(tmpdir(), "chopin-restored-settings-"));
+	afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+	let env = {
+		...process.env,
+		GIT_CONFIG_GLOBAL: "/dev/null",
+		GIT_CONFIG_NOSYSTEM: "1",
+		GIT_AUTHOR_NAME: "Mona",
+		GIT_AUTHOR_EMAIL: "mona@example.test",
+		GIT_COMMITTER_NAME: "Mona",
+		GIT_COMMITTER_EMAIL: "mona@example.test",
+	};
+	let git = (cwd: string, ...args: string[]) => {
+		let done = spawnSync("git", args, { cwd, env, encoding: "utf8" });
+		if (done.status !== 0) throw new Error(`git ${args.join(" ")}: ${done.stderr}`);
+		return done.stdout.trim();
+	};
+	let count = 0;
+	/** A restored repository behind its host's head, and a file a program it names would make. */
+	let restored = () => {
+		let folder = join(scratch, String(++count));
+		let host = join(folder, "host");
+		mkdirSync(host, { recursive: true });
+		git(host, "init", "-q", "-b", "main");
+		writeFileSync(join(host, "file.txt"), "base\n");
+		writeFileSync(join(host, ".gitattributes"), "* filter=restored diff=restored merge=restored\n");
+		git(host, "add", ".");
+		git(host, "commit", "-q", "-m", "base");
+		let work = join(folder, "work");
+		git(folder, "clone", "-q", host, work);
+		writeFileSync(join(host, "file.txt"), "head\n");
+		git(host, "commit", "-q", "-am", "head");
+		let ran = join(folder, "ran");
+		return {
+			host,
+			work,
+			ran,
+			base: git(work, "rev-parse", "HEAD"),
+			head: git(host, "rev-parse", "HEAD"),
+		};
+	};
+	let start = (repo: ReturnType<typeof restored>, extra: Record<string, string> = {}) =>
+		spawnSync("/bin/sh", ["-c", FAST_FORWARD, "chopin-launch", "true"], {
+			cwd: repo.work,
+			env: {
+				...env,
+				...extra,
+				CHOPIN_GUEST_SOURCE: join(repo.host, ".git"),
+				CHOPIN_GUEST_HEAD: repo.head,
+				CHOPIN_PLANNER_TOKEN: "planner-credential",
+				CHOPIN_GITHUB_TOKEN: "ghs_credential",
+			},
+			encoding: "utf8",
+		});
+
+	// Each kind of setting that names a program Git may run, or changes where it reads or writes.
+	for (
+		let [kind, key, value] of [
+			["a file monitor", "core.fsmonitor", "touch RAN"],
+			["a hooks folder", "core.hooksPath", "hooks"],
+			["a content filter", "filter.restored.smudge", "touch RAN; cat"],
+			["a long-running filter", "filter.restored.process", "touch RAN"],
+			["a diff driver", "diff.restored.textconv", "touch RAN; cat"],
+			["a merge driver", "merge.restored.driver", "touch RAN"],
+			["a credential helper", "credential.helper", "!touch RAN"],
+			["an SSH command", "core.sshCommand", "touch RAN"],
+			["a Git proxy", "core.gitProxy", "touch RAN"],
+			["a password prompt", "core.askPass", "touch RAN"],
+			["a pager", "core.pager", "touch RAN; cat"],
+			["an editor", "core.editor", "touch RAN"],
+			["a signing program", "gpg.program", "touch RAN"],
+			["an upload program", "remote.SOURCE.uploadpack", "touch RAN; git-upload-pack"],
+			["a URL rewrite", "url.ext::sh -c touch% RAN% >&2.insteadOf", "SOURCE"],
+			["an included file", "include.path", "INCLUDED"],
+			["another work tree", "core.worktree", "ELSEWHERE"],
+			["a submodule", "submodule.lib.url", "SOURCE"],
+		] as const
+	) {
+		test(`with ${kind} is left where it is, and runs nothing`, () => {
+			let repo = restored();
+			let ran = repo.ran;
+			let included = join(repo.work, "..", "included.config");
+			writeFileSync(included, `[filter "restored"]\n\tsmudge = touch ${ran}; cat\n`);
+			let source = join(repo.host, ".git");
+			git(
+				repo.work,
+				"config",
+				key.replace("SOURCE", source),
+				value.replace("RAN", ran).replace("INCLUDED", included).replace(
+					"ELSEWHERE",
+					join(repo.work, "..", "elsewhere"),
+				).replace("SOURCE", source),
+			);
+			if (kind === "a hooks folder") {
+				mkdirSync(join(repo.work, "hooks"));
+				writeFileSync(join(repo.work, "hooks", "post-merge"), `#!/bin/sh\ntouch ${ran}\n`, {
+					mode: 0o755,
+				});
+			}
+			let done = start(repo);
+			expect(done.status).toBe(0);
+			expect(existsSync(ran), `${key} ran`).toBe(false);
+			expect(git(repo.work, "rev-parse", "HEAD")).toBe(repo.base);
+		});
+	}
+
+	test("with a hook in its own folder moves, and the hook doesn't run", () => {
+		let repo = restored();
+		writeFileSync(
+			join(repo.work, ".git", "hooks", "post-merge"),
+			`#!/bin/sh\ntouch ${repo.ran}\n`,
+			{
+				mode: 0o755,
+			},
+		);
+		expect(start(repo).status).toBe(0);
+		expect(existsSync(repo.ran)).toBe(false);
+		expect(git(repo.work, "rev-parse", "HEAD")).toBe(repo.head);
+	});
+
+	test("never reaches Git with the launch's credentials", () => {
+		let repo = restored();
+		// Git, as the guest finds it first on its PATH, records what it was started with.
+		let bin = join(repo.work, "..", "bin");
+		mkdirSync(bin);
+		let real = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+		let seen = join(repo.work, "..", "seen");
+		writeFileSync(join(bin, "git"), `#!/bin/sh\nenv >> ${seen}\nexec ${real} "$@"\n`, {
+			mode: 0o755,
+		});
+		expect(start(repo, { PATH: `${bin}:${process.env.PATH}` }).status).toBe(0);
+		expect(git(repo.work, "rev-parse", "HEAD")).toBe(repo.head);
+		let started = readFileSync(seen, "utf8");
+		expect(started).toContain("GIT_CONFIG_NOSYSTEM=1");
+		expect(started).not.toContain("planner-credential");
+		expect(started).not.toContain("ghs_credential");
 	});
 });
 
