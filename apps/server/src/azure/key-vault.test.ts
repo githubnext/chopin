@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { constants, createHash, generateKeyPairSync, privateEncrypt } from "node:crypto";
 
 import { KeyVaultError, KeyVaultKey, keyVaultKeyId, managedIdentityToken } from "./key-vault";
@@ -327,5 +327,355 @@ describe("an answer cut off midway", () => {
 		let final = await failure<KeyVaultError>(whole.sign("RS256", new Uint8Array(32)));
 		expect(final.transient).toBe(false);
 		expect(final.message).toContain("gave an answer Chopin can't read");
+	});
+});
+
+const SHORT = "https://chopin-prod.vault.azure.net/keys/github-app";
+
+/** `answer` standing in for the platform's own fetch. */
+const platform = (answer: () => Promise<Response>) => answer as unknown as typeof fetch;
+
+describe("a Key Vault key identifier, read strictly", () => {
+	it("takes one with spaces around it or trailing slashes, and the US government cloud's vaults", () => {
+		expect(keyVaultKeyId(`  ${KEY}  `, "SETTING").url).toBe(KEY);
+		// Pasted from a page: spaces a URL itself doesn't take.
+		expect(keyVaultKeyId(`\u00a0${KEY}\u2003`, "SETTING").url).toBe(KEY);
+		expect(keyVaultKeyId(`${KEY}///`, "SETTING").url).toBe(KEY);
+		expect(keyVaultKeyId("https://v.vault.usgovcloudapi.net/keys/k", "SETTING")).toEqual({
+			url: "https://v.vault.usgovcloudapi.net/keys/k",
+			host: "v.vault.usgovcloudapi.net",
+			name: "k",
+			resource: "https://vault.usgovcloudapi.net",
+		});
+	});
+
+	it("refuses one with no key name, a path past the version, or a name or version with anything around it", () => {
+		for (
+			let value of [
+				"https://chopin.vault.azure.net/keys",
+				`${KEY}/extra`,
+				"https://chopin.vault.azure.net/keys/key_name",
+				"https://chopin.vault.azure.net/keys/_key",
+				`https://chopin.vault.azure.net/keys/${"k".repeat(128)}`,
+				"https://chopin.vault.azure.net/keys/k/x0123456789abcdef0123456789abcdef",
+				"https://chopin.vault.azure.net/keys/k/0123456789abcdef0123456789abcdefx",
+			]
+		) {
+			expect(() => keyVaultKeyId(value, "SETTING"), value).toThrow(
+				"SETTING must be a Key Vault key identifier",
+			);
+		}
+		expect(keyVaultKeyId(`https://chopin.vault.azure.net/keys/${"k".repeat(127)}`, "S").name)
+			.toHaveLength(127);
+	});
+});
+
+/** What `asked` a managed-identity token with, and the token: `answer` is the endpoint's reply. */
+function identity(answer: () => Response | Promise<Response>) {
+	let asked: Asked[] = [];
+	let fetch = async (input: string | URL | Request, init?: RequestInit) => {
+		asked.push({
+			url: new URL(String(input)),
+			method: "GET",
+			headers: new Headers(init?.headers),
+			...(init ? { init } : {}),
+		});
+		return await answer();
+	};
+	return { asked, fetch };
+}
+
+describe("the server's managed identity, asked strictly", () => {
+	it("asks a VM's metadata service, with no identity named, where the host sets only half of App Service's endpoint", async () => {
+		for (
+			let env of [
+				{ IDENTITY_ENDPOINT: "http://localhost:42356/msi/token" },
+				{ IDENTITY_HEADER: "secret-header" },
+			]
+		) {
+			let { asked, fetch } = identity(() =>
+				Response.json({ access_token: "vm-token", expires_on: "4102444800" })
+			);
+			let token = managedIdentityToken({ env, fetch });
+			expect(await token("https://vault.azure.net")).toBe("vm-token");
+			let url = asked[0]!.url;
+			expect(url.origin + url.pathname).toBe(
+				"http://169.254.169.254/metadata/identity/oauth2/token",
+			);
+			expect(url.searchParams.get("api-version")).toBe("2018-02-01");
+			expect(url.searchParams.has("client_id")).toBe(false);
+			expect(asked[0]!.headers.get("metadata")).toBe("true");
+			expect(asked[0]!.headers.has("x-identity-header")).toBe(false);
+			expect(asked[0]!.init?.redirect).toBe("error");
+		}
+	});
+
+	it("uses the platform's fetch where it is given none", async () => {
+		let fetched = spyOn(globalThis, "fetch").mockImplementation(
+			platform(async () =>
+				Response.json({ access_token: "platform-token", expires_on: "4102444800" })
+			),
+		);
+		try {
+			expect(await managedIdentityToken({ env: {} })("https://vault.azure.net"))
+				.toBe("platform-token");
+			expect(fetched).toHaveBeenCalledTimes(1);
+		} finally {
+			fetched.mockRestore();
+		}
+	});
+
+	it("gives no token, and says why, for an answer that isn't a whole token with its expiry", async () => {
+		let answers: Array<[Response, boolean]> = [
+			[Response.json({ access_token: "t", expires_on: "4102444800" }, { status: 500 }), true],
+			[Response.json({ access_token: 42, expires_on: "4102444800" }), false],
+			[Response.json({ access_token: "", expires_on: "4102444800" }), false],
+			[Response.json({ access_token: "t", expires_on: "never" }), false],
+			[Response.json({ access_token: "t" }), false],
+			[Response.json(["t"]), false],
+			[Response.json("t"), false],
+			[new Response("null"), false],
+		];
+		for (let [answer, transient] of answers) {
+			let status = answer.status;
+			let token = managedIdentityToken({ env: {}, fetch: async () => answer.clone() });
+			let error = await failure<KeyVaultError>(token("https://vault.azure.net"));
+			expect(error).toBeInstanceOf(KeyVaultError);
+			expect(error.name).toBe("KeyVaultError");
+			expect(error.transient, String(status)).toBe(transient);
+			expect(error.message).toBe(
+				`The host's managed identity endpoint gave no token for Key Vault (HTTP ${status}). `
+					+ "Assign a managed identity to this host, or name a user-assigned one with AZURE_CLIENT_ID.",
+			);
+		}
+		let named = managedIdentityToken({
+			env: {},
+			clientId: "client-1",
+			fetch: async () => new Response("{}", { status: 400 }),
+		});
+		expect((await failure<KeyVaultError>(named("https://vault.azure.net"))).message).toBe(
+			"The host's managed identity endpoint gave no token for Key Vault (HTTP 400). "
+				+ "Check that the user-assigned identity AZURE_CLIENT_ID names is assigned to this host.",
+		);
+	});
+
+	it("is a passing failure, saying how to fix it, when the endpoint can't be reached", async () => {
+		let token = managedIdentityToken({
+			env: {},
+			fetch: async () => {
+				throw new TypeError("fetch failed");
+			},
+		});
+		let error = await failure<KeyVaultError>(token("https://vault.azure.net"));
+		expect([error.transient, error.status]).toEqual([true, undefined]);
+		expect(error.message).toBe(
+			"Chopin can't reach this host's managed identity endpoint, so it can't use Azure Key Vault. "
+				+ "Run Chopin on an Azure host with a managed identity assigned.",
+		);
+	});
+
+	it("asks for a new token from the moment five minutes before the old one expires", async () => {
+		let now = Date.parse("2026-12-05T12:00:00Z");
+		let answers = [
+			Response.json({ access_token: "first", expires_on: String(now / 1000 + 600) }),
+			Response.json({ access_token: "second", expires_on: String(now / 1000 + 3600) }),
+		];
+		let token = managedIdentityToken({
+			env: {},
+			clock: () => now,
+			fetch: async () => answers.shift()!,
+		});
+		expect(await token("https://vault.azure.net")).toBe("first");
+		now += 5 * 60_000 - 1;
+		expect(await token("https://vault.azure.net")).toBe("first");
+		now += 1;
+		expect(await token("https://vault.azure.net")).toBe("second");
+	});
+});
+
+/**
+ * A key of a Key Vault whose every answer `answer` gives, recording what it was asked; it waits
+ * nothing between attempts, and says how long it would have.
+ */
+function keyAnswering(
+	answer: (asked: Asked) => Response | Promise<Response>,
+	id = KEY,
+) {
+	let asked: Asked[] = [];
+	let waits: number[] = [];
+	let key = new KeyVaultKey(keyVaultKeyId(id, "SETTING"), async () => "vault-token", {
+		fetch: async (input, init) => {
+			let entry: Asked = {
+				url: new URL(String(input)),
+				method: init?.method ?? "GET",
+				headers: new Headers(init?.headers),
+				...(init?.body ? { body: JSON.parse(String(init.body)) } : {}),
+				...(init ? { init } : {}),
+			};
+			asked.push(entry);
+			return await answer(entry);
+		},
+		wait: async ms => void waits.push(ms),
+	});
+	return { key, asked, waits };
+}
+
+const VERSION = "fedcba9876543210fedcba9876543210";
+
+describe("a key in Key Vault, used strictly", () => {
+	it("wraps and unwraps a key through its own operations, and unwraps only at the version it is told", async () => {
+		let { key, asked } = keyAnswering(
+			entry => Response.json({ kid: `${SHORT}/${VERSION}`, value: String(entry.body!.value) }),
+			SHORT,
+		);
+		let wrapped = await key.wrap("RSA-OAEP-256", new Uint8Array([1, 2, 3]));
+		expect(wrapped).toEqual({ keyId: `${SHORT}/${VERSION}`, value: new Uint8Array([1, 2, 3]) });
+		let unwrapped = await key.unwrap("RSA-OAEP-256", new Uint8Array([4, 5]), `${SHORT}/${VERSION}`);
+		expect(unwrapped.value).toEqual(new Uint8Array([4, 5]));
+		expect(asked.map(entry => `${entry.method} ${entry.url.origin}${entry.url.pathname}`)).toEqual([
+			`POST ${SHORT}/wrapkey`,
+			`POST ${SHORT}/${VERSION}/unwrapkey`,
+		]);
+		expect(asked.map(entry => entry.body)).toEqual([
+			{ alg: "RSA-OAEP-256", value: Buffer.from([1, 2, 3]).toString("base64url") },
+			{ alg: "RSA-OAEP-256", value: Buffer.from([4, 5]).toString("base64url") },
+		]);
+		for (let entry of asked) {
+			expect(entry.headers.get("content-type")).toBe("application/json");
+			expect(entry.init?.redirect).toBe("error");
+		}
+	});
+
+	it("refuses for good, sending nothing, to unwrap with another vault's or key's version, or an identifier it can't read", async () => {
+		let { key, asked } = keyAnswering(() => Response.json({}), SHORT);
+		for (
+			let elsewhere of [`https://other.vault.azure.net/keys/github-app/${VERSION}`, "not a key"]
+		) {
+			let error = await failure<KeyVaultError>(
+				key.unwrap("RSA-OAEP-256", new Uint8Array(1), elsewhere),
+			);
+			expect([error.transient, error.status]).toEqual([false, undefined]);
+			expect(error.message).toBe(
+				"A stored key names a key other than github-app in chopin-prod.vault.azure.net, so Chopin won't unwrap it.",
+			);
+		}
+		expect(asked).toHaveLength(0);
+	});
+
+	it("waits longer before each try again, from about a fifth of a second", async () => {
+		let random = spyOn(Math, "random").mockReturnValue(0.5);
+		try {
+			let { key, waits } = keyAnswering(() => new Response("{}", { status: 503 }));
+			await failure(key.sign("RS256", new Uint8Array(32)));
+			expect(waits).toEqual([200, 400]);
+		} finally {
+			random.mockRestore();
+		}
+	});
+
+	it("waits by the clock where it is given no wait, and asks with the platform's fetch where it is given none", async () => {
+		let answers = [new Response("{}", { status: 503 }), Response.json({ kid: KEY, value: "AQ" })];
+		let fetched = spyOn(globalThis, "fetch").mockImplementation(
+			platform(async () => answers.shift()!),
+		);
+		let random = spyOn(Math, "random").mockReturnValue(0.5);
+		try {
+			let key = new KeyVaultKey(keyVaultKeyId(KEY, "SETTING"), async () => "t");
+			let started = performance.now();
+			expect((await key.sign("RS256", new Uint8Array(32))).value).toEqual(new Uint8Array([1]));
+			expect(performance.now() - started).toBeGreaterThanOrEqual(190);
+			expect(fetched).toHaveBeenCalledTimes(2);
+		} finally {
+			fetched.mockRestore();
+			random.mockRestore();
+		}
+	});
+
+	it("is a passing failure, tried three times, when Key Vault can't be reached", async () => {
+		let { key, asked } = keyAnswering(() => {
+			throw new TypeError("fetch failed");
+		});
+		let error = await failure<KeyVaultError>(key.wrap("RSA-OAEP-256", new Uint8Array(1)));
+		expect(asked).toHaveLength(3);
+		expect([error.transient, error.status]).toEqual([true, undefined]);
+		expect(error.message).toBe(
+			"Chopin can't reach Azure Key Vault chopin-prod.vault.azure.net to wrap a key with key github-app.",
+		);
+	});
+
+	it("refuses an answer that isn't a key identifier and a value, and never takes it as one", async () => {
+		for (
+			let body of [
+				{ value: "AQ" },
+				{ kid: 42, value: "AQ" },
+				{ kid: KEY, value: 42 },
+				{ kid: KEY, value: "" },
+				{ kid: KEY },
+				// A whole answer that is a word, not an object, whatever the word.
+				"interrupted",
+				["AQ"],
+				null,
+			]
+		) {
+			let { key } = keyAnswering(() => Response.json(body));
+			let error = await failure<KeyVaultError>(key.sign("RS256", new Uint8Array(32)));
+			expect(error.transient, JSON.stringify(body)).toBe(false);
+			expect(error.message).toBe(
+				"Azure Key Vault chopin-prod.vault.azure.net gave an answer Chopin can't read when asked to sign with key github-app.",
+			);
+		}
+	});
+
+	it("says what Key Vault refused and what fixes it, for each operation and each kind of refusal", async () => {
+		let host = "Azure Key Vault chopin-prod.vault.azure.net";
+		let cases: Array<[
+			"sign" | "wrap" | "unwrap",
+			number,
+			unknown,
+			string,
+		]> = [
+			[
+				"wrap",
+				403,
+				{ error: { code: "Forbidden" } },
+				`${host} refused to wrap a key with key github-app (HTTP 403, Forbidden). Give the server's managed identity the wrapKey permission on that key, and nothing more: a custom role with Microsoft.KeyVault/vaults/keys/wrap/action, or an access policy granting only wrapKey.`,
+			],
+			[
+				"unwrap",
+				401,
+				{},
+				`${host} refused to unwrap a key with key github-app (HTTP 401). Give the server's managed identity the unwrapKey permission on that key, and nothing more: a custom role with Microsoft.KeyVault/vaults/keys/unwrap/action, or an access policy granting only unwrapKey.`,
+			],
+			[
+				"sign",
+				404,
+				{ error: { code: 42 } },
+				`${host} refused to sign with key github-app (HTTP 404). Check the key identifier: no such key or version exists in that vault.`,
+			],
+			[
+				"sign",
+				400,
+				{ error: "BadParameter" },
+				`${host} refused to sign with key github-app (HTTP 400). Check that the key is an RSA key that allows this operation.`,
+			],
+			[
+				"sign",
+				502,
+				{ error: { code: "BadGateway" } },
+				`${host} refused to sign with key github-app (HTTP 502, BadGateway). Key Vault may be busy or briefly down; Chopin tries again on the next request.`,
+			],
+		];
+		for (let [operation, status, body, message] of cases) {
+			let { key } = keyAnswering(() => Response.json(body, { status }));
+			let error = await failure<KeyVaultError>(
+				operation === "sign"
+					? key.sign("RS256", new Uint8Array(32))
+					: operation === "wrap"
+					? key.wrap("RSA-OAEP-256", new Uint8Array(1))
+					: key.unwrap("RSA-OAEP-256", new Uint8Array(1), KEY),
+			);
+			expect(error.status, `${operation} ${status}`).toBe(status);
+			expect(error.message).toBe(message);
+		}
 	});
 });
