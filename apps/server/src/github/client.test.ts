@@ -259,11 +259,35 @@ describe("the GitHub client", () => {
 		// GitHub no longer knows it, as after an earlier revocation or its expiry: nothing is left.
 		answer = new Response(null, { status: 404 });
 		await client.revokeToken(input);
-		answer = new Response(null, { status: 422 });
-		await client.revokeToken(input);
 		// GitHub couldn't answer: its caller tries again.
 		answer = new Response(null, { status: 502 });
 		await expect(client.revokeToken(input)).rejects.toBeInstanceOf(GitHubError);
+	});
+
+	it("takes a revocation GitHub answers 422 as done only where GitHub's check then says it doesn't know the token", async () => {
+		let asked: string[] = [];
+		let checked: number;
+		let client = new GitHubClient({
+			fetch: (async (_: string | URL | Request, init?: RequestInit) => {
+				let method = init?.method ?? "GET";
+				asked.push(method);
+				// Validation failed, or the endpoint has been spammed: nothing said of the token.
+				if (method === "DELETE") return new Response(null, { status: 422 });
+				return checked === 200
+					? Response.json({ token: "ghu_ended", user: { login: "mona" } })
+					: new Response(null, { status: checked });
+			}) as typeof fetch,
+			endpoints: { api: "https://api.github.test" },
+		});
+		let input = { clientId: "Iv1.client", clientSecret: "secret", accessToken: "ghu_ended" };
+		checked = 404;
+		await client.revokeToken(input);
+		expect(asked).toEqual(["DELETE", "POST"]);
+		// GitHub still knows it, or can't say: not revoked, so its caller tries again.
+		for (let status of [200, 422, 502]) {
+			checked = status;
+			await expect(client.revokeToken(input)).rejects.toBeInstanceOf(GitHubError);
+		}
 	});
 
 	it("asks GitHub whether it still knows a user's token with the App's own credentials, and fails where GitHub can't say", async () => {
