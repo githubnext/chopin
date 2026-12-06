@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { readOwn, writeOwn } from "./ai-agent";
-import { askImageHelper } from "./pool-image-helper";
+import { askImageHelper, plainCode } from "./pool-image-helper";
 import { type HostSnapshotPaths, runHostSnapshots } from "./snapshot-engine";
 import type { SnapshotGrant } from "./snapshot-grant";
 import { snapshotObject } from "./snapshot-json";
@@ -13,8 +13,9 @@ import type {
 } from "./snapshot-service";
 
 const COMMAND_CLEANUP_MS = 75_000;
-const REFUSAL =
-	"Couldn't verify the Planner's image. Its files were left on this machine. Check the pool image helper and the machine log.";
+const REFUSAL_FIX =
+	"Its files were left on this machine. Check the pool image helper and the machine log.";
+const REFUSAL = `Couldn't verify the Planner's image. ${REFUSAL_FIX}`;
 const STORE_ERRORS = new Set([
 	"no-storage",
 	"bad-storage-url",
@@ -83,7 +84,10 @@ function problem(value: unknown) {
 			"Couldn't reach the snapshot store. Check its credentials and connection.",
 		);
 	}
-	return new PlannerSnapshotBlocked("snapshot-refused", REFUSAL);
+	return new PlannerSnapshotBlocked(
+		"snapshot-refused",
+		`Couldn't verify the Planner's image (${plainCode(code)}). ${REFUSAL_FIX}`,
+	);
 }
 
 /** The shortest value the host engine scans for: it refuses a save asked to scan a shorter one. */
