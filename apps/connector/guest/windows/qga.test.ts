@@ -1,3 +1,4 @@
+import type { Socket } from "bun";
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -26,12 +27,15 @@ function agent(options: {
 	let received: number[] = [];
 	let requests: Request[] = [];
 	let closedAt = 0;
-	let server = Bun.listen<{ pending: string }>({
+	let server = Bun.listen<{ pending: string; out: Buffer }>({
 		unix: path,
 		socket: {
 			open(socket) {
-				socket.data = { pending: "" };
-				if (options.connected) socket.write(options.connected());
+				socket.data = { pending: "", out: Buffer.alloc(0) };
+				if (options.connected) send(socket, options.connected());
+			},
+			drain(socket) {
+				send(socket, "");
 			},
 			data(socket, chunk) {
 				received.push(...chunk);
@@ -42,7 +46,7 @@ function agent(options: {
 					let request = JSON.parse(line.replace(/^\xff/, "")) as Request;
 					requests.push(request);
 					let reply = options.answer(request);
-					if (reply !== null) socket.write(Buffer.from(reply, "latin1"));
+					if (reply !== null) send(socket, reply);
 					let delay = options.closeAfter?.(request);
 					if (delay !== undefined) {
 						setTimeout(() => {
@@ -55,6 +59,13 @@ function agent(options: {
 		},
 	});
 	return { path, received, requests, closedAt: () => closedAt, stop: () => server.stop(true) };
+}
+
+/** Writes text (latin1) to the socket, keeping what the socket doesn't take yet for its next drain. */
+function send(socket: Socket<{ pending: string; out: Buffer }>, text: string) {
+	let out = Buffer.concat([socket.data.out, Buffer.from(text, "latin1")]);
+	let written = out.length > 0 ? socket.write(out) : 0;
+	socket.data.out = out.subarray(Math.max(written, 0));
 }
 
 /** The agent's answer to a resync: 0xFF, then the reply that carries the request's id. */
@@ -184,6 +195,60 @@ describe.skipIf(process.platform === "win32" || !python)("qga.py", () => {
 		expect(result.code).toBe(1);
 		expect(result.stdout).toBe("refused\n");
 		expect(result.stderr).toContain("powershell.exe exited 2");
+	});
+
+	test("text from the guest reaches the host's terminal with its control characters escaped", async () => {
+		let fake = agent({
+			answer: (request) => {
+				if (request.execute === "guest-sync-delimited") return synced(request);
+				if (request.execute === "guest-exec") {
+					return `${JSON.stringify({ return: { pid: 7 }, id: request.id })}\n`;
+				}
+				let output = Buffer.from("line one\r\n\x1b[2Jcleared\x07\n").toString("base64");
+				return `${
+					JSON.stringify({
+						return: { exited: true, exitcode: 0, "out-data": output },
+						id: request.id,
+					})
+				}\n`;
+			},
+		});
+		let result = await qga(fake.path, "exec", "cmd.exe");
+		fake.stop();
+		expect(result.code).toBe(0);
+		expect(result.stdout).toBe("line one\n\\x1b[2Jcleared\\x07\n");
+	});
+
+	test("an agent error's text is escaped too", async () => {
+		let fake = agent({
+			answer: (request) =>
+				request.execute === "guest-sync-delimited"
+					? synced(request)
+					: `${
+						JSON.stringify({
+							error: { class: "GenericError", desc: "bad\x1b]0;title\x07" },
+							id: request.id,
+						})
+					}\n`,
+		});
+		let result = await qga(fake.path, "call", "guest-ping");
+		fake.stop();
+		expect(result.code).toBe(1);
+		expect(result.stderr).toContain("bad\\x1b]0;title\\x07");
+		expect(result.stderr).not.toContain("\x1b");
+	});
+
+	test("a reply line over 1 MiB is refused even when its newline arrives with it", async () => {
+		let fake = agent({
+			answer: (request) =>
+				request.execute === "guest-sync-delimited"
+					? synced(request)
+					: `${JSON.stringify({ return: "x".repeat(2 * 1024 * 1024), id: request.id })}\n`,
+		});
+		let result = await qga(fake.path, "call", "guest-ping");
+		fake.stop();
+		expect(result.code).toBe(2);
+		expect(result.stderr).toContain("longer than 1 MiB");
 	});
 
 	test("waiting for an agent that never answers exits 2", async () => {

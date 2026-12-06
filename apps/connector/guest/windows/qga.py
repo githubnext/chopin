@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Talk to the QEMU guest agent in a Windows guest through a Unix socket.
+r"""Talk to the QEMU guest agent in a Windows guest through a Unix socket.
 
 The socket is Cloud Hypervisor's `--serial socket=PATH` (or QEMU's `-serial chardev:...`), and the agent in the
 guest listens on COM1 (`qemu-ga -m isa-serial -p COM1`). Every connection starts by resynchronizing, as libvirt
@@ -8,7 +8,8 @@ does: it sends 0xFF, which makes the agent drop any request a previous client le
 the reply carrying that id. Cloud Hypervisor hands a new client what the guest wrote while no client was attached,
 so replies meant for an earlier client are never taken for this one's. Each later request carries its own id, and
 only the reply with that id answers it. A request may be at most 2 KiB: the agent on a Windows serial port can lose
-part of a longer one and never answer it.
+part of a longer one and never answer it. Everything the guest sends is printed with its control characters escaped
+(\x1b, \r and the like), so it can't drive the host's terminal.
 
   qga.py SOCKET wait SECONDS                 wait until the agent answers
   qga.py SOCKET call COMMAND [ARGUMENTS]     run an agent command; print its "return" as JSON
@@ -24,11 +25,21 @@ import secrets
 import socket
 import sys
 import time
+import unicodedata
 
 SENTINEL = b"\xff"
 MAX_LINE = 1 << 20
 # The agent on a Windows serial port can lose part of a request of about 4 KiB or more, and then never answers it.
 MAX_REQUEST = 2048
+
+
+def printable(text, keep="\n\t"):
+    """The guest's text with every control character but those in keep written as an escape, such as \\x1b, so
+    nothing the guest sends can drive the host's terminal."""
+    return "".join(
+        c if c in keep or unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp") else c.encode("unicode_escape").decode("ascii")
+        for c in text
+    )
 
 
 class NoAnswer(Exception):
@@ -74,6 +85,8 @@ class Agent:
         while b"\n" not in self.buffer:
             self._more()
         line, self.buffer = self.buffer.split(b"\n", 1)
+        if len(line) > MAX_LINE:
+            raise NoAnswer("the guest sent a line longer than 1 MiB")
         return line
 
     def sync(self):
@@ -108,7 +121,8 @@ class Agent:
             if reply is None or reply.get("id") != token:
                 continue
             if "error" in reply:
-                raise AgentError(reply["error"].get("desc", json.dumps(reply["error"])))
+                error = reply["error"]
+                raise AgentError(printable(str(error.get("desc", json.dumps(error))) if isinstance(error, dict) else json.dumps(error), keep=""))
             return reply.get("return")
 
     def send_only(self, command, arguments=None):
@@ -153,13 +167,16 @@ def run(path, argv, timeout):
             break
         time.sleep(0.5)
     agent.close()
-    for name, stream in (("out-data", sys.stdout.buffer), ("err-data", sys.stderr.buffer)):
+    for name, stream in (("out-data", sys.stdout), ("err-data", sys.stderr)):
         if status.get(name):
-            stream.write(base64.b64decode(status[name]))
+            text = base64.b64decode(status[name]).decode("utf-8", "backslashreplace").replace("\r\n", "\n")
+            stream.write(printable(text))
             stream.flush()
     code = status.get("exitcode", 1)
+    if not isinstance(code, int):
+        code = 1
     if code != 0:
-        print(f"qga: {argv[0]} exited {code}", file=sys.stderr)
+        print(f"qga: {printable(argv[0], keep='')} exited {code}", file=sys.stderr)
     return code
 
 
