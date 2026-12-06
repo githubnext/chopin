@@ -266,6 +266,37 @@ test("an instruction whose turn keeps ending before its prompt goes out is dropp
 	}
 });
 
+test("an instruction whose turn ends before its prompt goes out is dropped on the third try, even with a restart between tries", async () => {
+	let room = await openPlan("# Notes\n");
+	try {
+		let attempts = 0;
+		// Each try runs in a new process, which knows only what the store keeps.
+		let process = () =>
+			new PendingSystemInstructions({
+				store: room.storage.systemInstructions,
+				lease: () => room.lease,
+				now: () => new Date(10_000),
+				available: async () => true,
+				deliver: async () => {
+					attempts++;
+					return "unsent";
+				},
+			});
+		let id = room.channel.id;
+		await process().keep({
+			channelId: id,
+			id: "follow-up",
+			instruction: { userId: "U_member", handle: "member", text: "Update the summary." },
+		}, true);
+		await process().requested(id, new Date(10_001));
+		for (let restart = 0; restart < 3; restart++) await process().resume(id);
+		expect(attempts).toBe(3);
+		expect(await process().seen(id, "follow-up")).toBe(true);
+	} finally {
+		await Service.close(room.plan);
+	}
+});
+
 test("archiving a child drops the instructions about it, so restoring it brings none back", async () => {
 	let room = await openPlan("# Finding\n", { parent: "Root" });
 	try {

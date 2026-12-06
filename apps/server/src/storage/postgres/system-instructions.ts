@@ -105,6 +105,7 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 					expiresAt: Date;
 					instruction: Body | string;
 					sending: boolean;
+					unsentTries: number;
 				}[]>`
 				UPDATE planner_system_instructions AS instruction
 				SET claim_token = ${input.token}, claim_fence = ${lease.fencing}, claimed_until = ${input.until}
@@ -118,7 +119,7 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 					AND NOT delivered AND (claimed_until IS NULL OR claimed_until <= ${input.now}
 						OR claim_fence <> ${lease.fencing})
 				RETURNING entry_id AS id, request_key AS key, queued_at AS "queuedAt", expires_at AS "expiresAt",
-					instruction.instruction, instruction.sending
+					instruction.instruction, instruction.sending, instruction.unsent_tries AS "unsentTries"
 			`;
 				return row && {
 					...row,
@@ -149,7 +150,14 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 		);
 	}
 
-	settle(lease: Lease, channelId: string, id: string, token: string, delivered: boolean) {
+	settle(
+		lease: Lease,
+		channelId: string,
+		id: string,
+		token: string,
+		outcome: "delivered" | "waiting" | "unsent",
+	) {
+		let delivered = outcome === "delivered";
 		return this.run(
 			"settle a system instruction for the Planner",
 			() =>
@@ -157,7 +165,8 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 					await this.fence(db, lease);
 					await db`
 				UPDATE planner_system_instructions
-				SET delivered = ${delivered}, sending = sending AND ${delivered}, claim_token = NULL,
+				SET delivered = ${delivered}, sending = sending AND ${delivered},
+					unsent_tries = unsent_tries + ${outcome === "unsent" ? 1 : 0}, claim_token = NULL,
 					claim_fence = NULL, claimed_until = NULL
 				WHERE channel_id = ${channelId} AND entry_id = ${id} AND claim_token = ${token}
 			`;

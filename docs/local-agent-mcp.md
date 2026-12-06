@@ -208,7 +208,7 @@ A successful reply confirms that Chopin accepted the follow-up, not that it ran.
 
 Chopin counts a follow-up as delivered when its prompt reaches the Planner, not when its notice appears in Chat:
 
-- If its turn ends before the prompt goes out, for example because the machine disconnects while the turn starts, the follow-up waits for the next chance under the same notice. After three such tries, Chopin drops it.
+- If its turn ends before the prompt goes out, for example because the machine disconnects while the turn starts, the follow-up waits for the next chance under the same notice. After three such tries, counted across server restarts, Chopin drops it.
 - If a restart or a dropped connection cuts the turn off after the prompt might have reached the Planner, Chopin doesn't send it again.
 - If someone stops its turn before the prompt goes out, Chopin drops it.
 - Before delivery, Chopin checks again that you're still the document's creator (the parent's, for a child document) or the Planner's holder, and that you still have write access.

@@ -32,19 +32,21 @@ test.skipIf(!url)(
 			};
 			expect(await store.claim(lease, claim)).toBeUndefined();
 			await store.allow(lease, channelId, new Date(now + 1));
-			expect(await store.claim(lease, claim)).toEqual({ ...row, sending: false });
+			expect(await store.claim(lease, claim)).toEqual({ ...row, sending: false, unsentTries: 0 });
 			await storage.leases.release(lease);
 			let successor = (await storage.leases.acquire(lease.name, "successor", 60_000))!;
-			await expect(store.settle(lease, channelId, row.id, claim.token, true)).rejects.toThrow();
+			await expect(store.settle(lease, channelId, row.id, claim.token, "delivered")).rejects
+				.toThrow();
 			await expect(store.sending(lease, channelId, row.id, claim.token, claim.now)).rejects
 				.toThrow();
 			expect(await store.claim(successor, { ...claim, token: "new-claim" })).toEqual({
 				...row,
 				sending: false,
+				unsentTries: 0,
 			});
 			expect(await store.sending(successor, channelId, row.id, "old-claim", claim.now)).toBe(false);
 			expect(await store.sending(successor, channelId, row.id, "new-claim", claim.now)).toBe(true);
-			await store.settle(successor, channelId, row.id, "new-claim", true);
+			await store.settle(successor, channelId, row.id, "new-claim", "delivered");
 			expect(await store.claim(successor, claim)).toBeUndefined();
 			expect(await store.seen(channelId, row.id, claim.now)).toBe(true);
 			expect(await store.waiting(channelId, row.key, claim.now)).toBe(false);
@@ -56,7 +58,11 @@ test.skipIf(!url)(
 			let later = { ...claim, now: new Date(now + 3) };
 			expect(await store.claim(successor, later)).toBeUndefined();
 			await store.allow(successor, channelId, new Date(now + 3));
-			expect(await store.claim(successor, later)).toEqual({ ...repeated, sending: false });
+			expect(await store.claim(successor, later)).toEqual({
+				...repeated,
+				sending: false,
+				unsentTries: 0,
+			});
 			await storage.channels.archive({ id: channelId, now: claim.now, lease: successor });
 			expect(await store.seen(channelId, repeated.id, claim.now)).toBe(false);
 		} finally {
@@ -101,14 +107,14 @@ test.skipIf(!url)(
 			expect(await store.keep(lease, row, 10)).toEqual({ result: "kept", expired: false });
 			await store.allow(lease, channelId, new Date(now + 1));
 			let claim = { channelId, now: new Date(now + 1), token: "first", until: new Date(now + 1) };
-			expect(await store.claim(lease, claim)).toEqual({ ...row, sending: false });
+			expect(await store.claim(lease, claim)).toEqual({ ...row, sending: false, unsentTries: 0 });
 			expect(await store.sending(lease, channelId, row.id, "first", claim.now)).toBe(true);
-			await store.settle(lease, channelId, row.id, "first", false);
+			await store.settle(lease, channelId, row.id, "first", "unsent");
 			let second = { ...claim, token: "second", until: new Date(now + 2) };
-			expect(await store.claim(lease, second)).toEqual({ ...row, sending: false });
+			expect(await store.claim(lease, second)).toEqual({ ...row, sending: false, unsentTries: 1 });
 			expect(await store.sending(lease, channelId, row.id, "second", claim.now)).toBe(true);
 			let third = { ...claim, now: new Date(now + 2), token: "third", until: new Date(now + 3) };
-			expect(await store.claim(lease, third)).toEqual({ ...row, sending: true });
+			expect(await store.claim(lease, third)).toEqual({ ...row, sending: true, unsentTries: 1 });
 
 			await storage.channels.archive({ id: child.id, now: new Date(), lease });
 			expect(await store.seen(channelId, row.id, claim.now)).toBe(false);

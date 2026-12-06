@@ -7,7 +7,10 @@ import type { SystemInstructionStore } from "../storage/port";
 export const MAX_WAITING_SYSTEM_INSTRUCTIONS = 10;
 const TTL_MS = 60 * 60_000;
 const CLAIM_MS = 60_000;
-/** Turns that may end before an instruction's prompt goes out before it is dropped. */
+/**
+ * Turns that may end before an instruction's prompt goes out before it is dropped, counted with the
+ * instruction, so a restart doesn't start the count again.
+ */
 const UNSENT_ATTEMPTS = 3;
 
 /**
@@ -21,8 +24,6 @@ export class PendingSystemInstructions {
 	#again = new Set<string>();
 	/** Each document's people's actions under way that asked for its Planner (`during`). */
 	#acting = new Map<string, number>();
-	/** Each instruction's turns that ended before its prompt went out, until it expires. */
-	#unsent = new Map<string, { tries: number; expiresAt: Date }>();
 
 	constructor(
 		private deps: {
@@ -142,7 +143,7 @@ export class PendingSystemInstructions {
 				until: new Date(now.getTime() + CLAIM_MS),
 			});
 			if (!instruction) return;
-			let { sending: sent, ...row } = instruction;
+			let { sending: sent, unsentTries, ...row } = instruction;
 			let outcome: SystemDelivery = "later";
 			try {
 				if (sent) {
@@ -169,35 +170,26 @@ export class PendingSystemInstructions {
 					channelId,
 					row.id,
 					token,
-					this.#delivered(row, outcome),
+					this.#settled(row, unsentTries, outcome),
 				);
 			}
 			if (outcome !== "done") return;
 		}
 	}
 
-	/** Whether an attempt settles the instruction: an unsent one is tried again, a few times. */
-	#delivered(row: PendingSystemInstruction, outcome: SystemDelivery) {
-		let key = `${row.channelId}\n${row.id}`;
+	/** How an attempt settles the instruction: an unsent one is tried again, a few times in all. */
+	#settled(row: PendingSystemInstruction, unsentTries: number, outcome: SystemDelivery) {
+		if (outcome === "later") return "waiting";
+		if (outcome === "unsent" && unsentTries + 1 < UNSENT_ATTEMPTS) return "unsent";
 		if (outcome === "unsent") {
-			let tries = (this.#unsent.get(key)?.tries ?? 0) + 1;
-			if (tries < UNSENT_ATTEMPTS) {
-				this.#unsent.set(key, { tries, expiresAt: row.expiresAt });
-				return false;
-			}
 			console.info(
 				`chopin: automatic Planner instruction dropped document=${row.channelId} reason=undeliverable`,
 			);
 		}
-		if (outcome === "later") return false;
-		this.#unsent.delete(key);
-		return true;
+		return "delivered";
 	}
 
 	async expire(now: Date) {
-		for (let [key, { expiresAt }] of this.#unsent) {
-			if (expiresAt <= now) this.#unsent.delete(key);
-		}
 		for (let channelId of await this.deps.store.expire(this.deps.lease(), now)) {
 			console.info(`chopin: automatic Planner instructions expired document=${channelId}`);
 		}
