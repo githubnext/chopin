@@ -1,4 +1,4 @@
-import { LoaderIcon, ProgressRingIcon, WarningIcon } from "@chopin/icons";
+import { ClockIcon, LoaderIcon, ProgressRingIcon, WarningIcon } from "@chopin/icons";
 import { PLANNER_NAME } from "@chopin/editor/people";
 import {
 	lazy,
@@ -61,6 +61,8 @@ export type BuildPlan = {
 	busy: boolean;
 	/** Build plan, or Retry after a first build stopped. */
 	press: () => void;
+	/** Give up a press the server keeps until the session runs (`queued`); rejects with why not. */
+	cancel: () => Promise<void>;
 	/** Build the changes since the last build, or retry a failed one. */
 	rebuild: () => void;
 	/** Why the last Build or Retry of changes was refused. */
@@ -185,17 +187,30 @@ export function useBuildPlan(
 			dispatch({ type: step.next });
 			return;
 		}
+		if (step.next === "held-ended") {
+			dispatch({
+				type: "held-ended",
+				message: snapshot?.buildHeld?.ended ?? "The build stopped before it started",
+			});
+			return;
+		}
 		if (step.next === "draft") {
 			if (!snapshot || !wire?.connected) {
 				dispatch({ type: "draft-refused", message: "Chopin isn’t connected." });
 				return;
 			}
 			dispatch({ type: "draft-sent" });
-			void wire.ask<Implementation.Drafted>("implementation:draft", {
+			void wire.ask<Implementation.Drafted | Implementation.Held>("implementation:draft", {
 				requestId: crypto.randomUUID(),
 				planRevision: snapshot.planRevision,
 				build: true,
 			}).then(answer => {
+				// The session isn't running: the server keeps the press and builds once it runs.
+				if ("held" in answer) {
+					dispatch({ type: "held", id: answer.held.id, seq: answer.held.seq });
+					reload();
+					return;
+				}
 				draftId.current = answer.id;
 				if (answer.state === "ended") void drafted();
 			}, error => {
@@ -256,6 +271,9 @@ export function useBuildPlan(
 		look,
 		tabReady: enabled && buildTabReady(snapshot, look),
 		busy: state.stage === "drafting" || state.stage === "starting",
+		cancel() {
+			return cancelBuildRequest(room).finally(reload);
+		},
 		press() {
 			pressed.current = true;
 			// The press drafts or starts against the latest revision, never a stale read.
@@ -299,7 +317,9 @@ export function BuildGlyph(
 			</span>
 		);
 	}
-	let inner = look.kind === "tasks" || look.kind === "rebuilding"
+	let inner = look.kind === "queued"
+		? <ClockIcon aria-hidden="true" className="build-glyph-quiet" />
+		: look.kind === "tasks" || look.kind === "rebuilding"
 		? <LoaderIcon aria-hidden="true" className="build-glyph-spin" />
 		: look.kind === "building"
 		? <ProgressRingIcon progress={look.done / look.total} />
@@ -501,7 +521,9 @@ export function BuildPlanButton(
 	}
 	let label = buildLabel(look);
 	let blocked = look.kind === "stale" || look.kind === "failed" ? look.blocked : undefined;
-	let action = look.kind === "stopped" && look.retry && canEdit
+	let action = look.kind === "queued" && look.cancel && canEdit
+		? { name: "Cancel", run: () => void build.cancel().catch(() => {}) }
+		: look.kind === "stopped" && look.retry && canEdit
 		? { name: "Retry", run: build.press }
 		: look.kind === "failed" && look.retry && canEdit
 		? { name: "Retry", run: build.rebuild }

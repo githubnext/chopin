@@ -138,9 +138,7 @@ test("a message kept across a server restart gets a runner without anyone openin
 	await pool.leaseOne();
 });
 
-test("Build plan on a sleeping Planner requests one runner and says to build again once it runs", async ({ pool, page }) => {
-	// The press waits out the server's 30-second wait for a Planner on its way before it ends.
-	test.setTimeout(90_000);
+test("Build plan on a sleeping Planner is kept through a restart, asking one runner, until cancelled", async ({ pool, page }) => {
 	let id = crypto.randomUUID();
 	await createChannel(pool.port, id, undefined, MEMBER);
 	await seedChannel(pool.port, id, "# The score\n\nAdd tuning notes for the harp.\n");
@@ -149,13 +147,68 @@ test("Build plan on a sleeping Planner requests one runner and says to build aga
 	await expect(build).toBeEnabled();
 	expect(await pool.state()).toEqual({ queued: 0, leased: 0 });
 	await build.click();
-	// No machine takes the request during the wait, so nothing is drafted, and the press says so.
-	await expect(page.getByRole("button", { name: "Build stopped", exact: true }))
-		.toHaveAccessibleDescription(
-			"This session is waiting for a machine. Build again once it's running.",
-			{ timeout: 45_000 },
-		);
+	// No machine runs the session yet: the press is kept, and says what it waits for.
+	let queued = page.getByRole("button", { name: "Queued", exact: true });
+	await expect(queued).toHaveAccessibleDescription(
+		"Waiting for this session to start. It builds once the session runs, or stops after an hour.",
+	);
+	await expect.poll(pool.state).toEqual({ queued: 1, leased: 0 });
+	// A restart keeps it, and the process that starts asks for its one runner again.
+	await pool.restart();
+	await page.reload();
+	await ready(page);
+	await expect(queued).toBeVisible();
+	await expect.poll(pool.state).toEqual({ queued: 1, leased: 0 });
+	// Cancelling gives it up, with the runner it asked for, and Chat says who did.
+	await page.getByRole("button", { name: "Cancel", exact: true }).click();
+	await expect(build).toBeEnabled();
+	await expect(
+		page.getByRole("complementary", { name: "Chat" })
+			// The login reads as a mention, without its @.
+			.getByText(new RegExp(`Build didn’t start: @?${MEMBER} cancelled it\\.`)),
+	).toBeVisible();
+	await expect.poll(pool.state).toEqual({ queued: 0, leased: 0 });
+});
+
+test("Build plan on a sleeping Planner drafts once its Planner attaches, with no second press", async ({ pool, page }) => {
+	test.setTimeout(70_000);
+	let id = crypto.randomUUID();
+	await authenticate(page, MEMBER, pool.origin);
+	await connectAi(page, pool.origin);
+	await createChannel(pool.port, id, undefined, MEMBER);
+	await seedChannel(pool.port, id, "# The score\n\nAdd tuning notes for the harp.\n");
+	await page.goto(`${pool.origin}${roomPath(id)}`);
+	await ready(page);
+	await page.getByRole("button", { name: "Build plan", exact: true }).click();
+	await expect(page.getByRole("button", { name: "Queued", exact: true })).toBeVisible();
 	await pool.leaseOne();
+	let drafts = 0;
+	let client = await connectAgent({
+		url: pool.origin,
+		token: await pool.plannerCredential(id),
+		document: id,
+		handlers: {
+			ai() {},
+			turn(context) {
+				if (context.message.prompt.includes("Prepare an implementation graph")) drafts++;
+				// It saves no tasks, so the build can't start, and the press says why.
+				context.emit({ type: "text-start", id: "answer" });
+				context.emit({ type: "text-delta", id: "answer", delta: "Done." });
+				context.emit({ type: "text-end", id: "answer" });
+				finishTurn(context);
+			},
+		},
+	});
+	try {
+		await expect(page.getByRole("button", { name: "Build stopped", exact: true }))
+			.toHaveAccessibleDescription(
+				"Build didn’t start: chopin couldn’t break the plan into tasks. Build again to try once more.",
+			);
+		expect(drafts).toBe(1);
+		expect(await pool.state()).toEqual({ queued: 0, leased: 1 });
+	} finally {
+		await client.detach();
+	}
 });
 
 test("drafting a comment leases nothing; sending it to the Planner leases one", async ({ pool, page }) => {

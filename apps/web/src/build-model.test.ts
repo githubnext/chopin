@@ -452,11 +452,11 @@ describe("first build", () => {
 		expect(buildLook(fresh, context)).toEqual({ kind: "plan" });
 	});
 
-	it("ends a press whose session isn't running yet as stopped, saying to build again, with Retry", () => {
+	it("ends a press no machine would ever start as stopped, saying who can help, with Retry", () => {
 		let pressed = advanceFirstBuild(advanceFirstBuild(idle, { type: "press" }), {
 			type: "draft-sent",
 		});
-		let message = draftRefusalCopy("not attached", "planner-not-attached", "waiting");
+		let message = draftRefusalCopy("not attached", "planner-not-attached", "no-machine");
 		let state = advanceFirstBuild(pressed, { type: "draft-refused", message });
 		let look = buildLook(fresh, {
 			state,
@@ -467,11 +467,103 @@ describe("first build", () => {
 		});
 		expect(look).toEqual({
 			kind: "stopped",
-			tip: "This session is waiting for a machine. Build again once it's running.",
+			tip: "No machine for this session yet. Ask whoever runs this Chopin server to add runners.",
 			retry: true,
 		});
 		expect(buildLabel(look)).toBe("Build stopped");
 		expect(advanceFirstBuild(state, { type: "press" }).stage).toBe("drafting");
+	});
+
+	describe("a press kept until the session runs", () => {
+		let context = { canEdit: true, connected: true, planner: true, hasContent: true };
+		let pressed = advanceFirstBuild(advanceFirstBuild(idle, { type: "press" }), {
+			type: "draft-sent",
+		});
+		let held = advanceFirstBuild(pressed, { type: "held", id: "press-1", seq: 2 });
+		let kept = (buildHeld: ImplementationSnapshot["buildHeld"]) => ({ ...fresh, buildHeld });
+		let waiting = kept({
+			id: "press-1",
+			seq: 2,
+			by: "U_ana",
+			until: "2026-03-01T11:00:00.000Z",
+			state: "waiting",
+		});
+
+		it("reads Queued with Cancel, and the page takes no step of its own", () => {
+			expect(held).toEqual({ stage: "held", id: "press-1", seq: 2 });
+			expect(firstBuildStep(waiting, held, "U_ana")).toEqual({ view: "held" });
+			let look = buildLook(waiting, { ...context, state: held, userId: "U_ana" });
+			expect(look).toEqual({
+				kind: "queued",
+				tip: "Waiting for this session to start. It builds once the session runs, "
+					+ "or stops after an hour.",
+				cancel: true,
+			});
+			expect(buildLabel(look)).toBe("Queued");
+			// Another page of the presser's, and a reader, see it too; neither drafts or cancels.
+			let drafting = kept({ ...waiting.buildHeld!, state: "drafting" });
+			let theirs = { ...drafting, buildRequested: { by: "U_ana", revision: 4 } };
+			expect(firstBuildStep(theirs, idle, "U_ana")).toEqual({ view: "held" });
+			expect(buildLook(theirs, { ...context, state: idle, userId: "U_ana" })).toEqual({
+				kind: "tasks",
+				tip: "Breaking the document into tasks",
+			});
+			expect(buildLook(waiting, { ...context, canEdit: false, state: idle })).toMatchObject({
+				kind: "queued",
+				cancel: false,
+			});
+		});
+
+		it("waits for a read that shows it, and lets go once its own hold says it built", () => {
+			// A read from before the press was kept shows no hold: the page doesn't drop the press,
+			// whatever build it shows, an older one that failed included.
+			let older = snapshot({
+				build: { ...snapshot().build!, id: "an-older-build", state: "failed" },
+			});
+			for (let read of [fresh, older]) {
+				expect(firstBuildStep(read, held, "U_ana")).toEqual({ view: "held" });
+				expect(buildLook(read, { ...context, state: held, userId: "U_ana" })).toMatchObject({
+					kind: "queued",
+				});
+			}
+			// A read holding an earlier press's ended hold is from before this one was kept, too.
+			for (let state of ["built", "ended"] as const) {
+				let earlier = kept({ ...waiting.buildHeld!, id: "press-0", seq: 1, state });
+				expect(firstBuildStep(earlier, held, "U_ana")).toEqual({ view: "held" });
+			}
+			let built = kept({ ...waiting.buildHeld!, state: "built" });
+			expect(firstBuildStep(built, held, "U_ana")).toEqual({ view: "idle", next: "reset" });
+		});
+
+		it("stops with the server's reason when it ends without a build, and Retry presses again", () => {
+			let ended = kept({
+				...waiting.buildHeld!,
+				state: "ended",
+				ended: "Build didn’t start: @lee cancelled it.",
+			});
+			expect(firstBuildStep(ended, held, "U_ana")).toEqual({ view: "idle", next: "held-ended" });
+			let state = advanceFirstBuild(held, {
+				type: "held-ended",
+				message: ended.buildHeld!.ended!,
+			});
+			expect(buildLook(ended, { ...context, state, userId: "U_ana" })).toEqual({
+				kind: "stopped",
+				tip: "Build didn’t start: @lee cancelled it.",
+				retry: true,
+			});
+			expect(advanceFirstBuild(state, { type: "press" }).stage).toBe("drafting");
+			// A page that didn't press it shows Build plan again, and so does one whose press a later one
+			// replaced.
+			expect(firstBuildStep(ended, idle, "U_ana")).toEqual({ view: "idle" });
+			let later = kept({ ...ended.buildHeld!, id: "press-3", seq: 3 });
+			expect(firstBuildStep(later, held, "U_ana")).toEqual({ view: "idle", next: "reset" });
+		});
+	});
+
+	it("says the document moved on when a press found a newer revision than the page read", () => {
+		let words =
+			"The document changed as you pressed Build plan. Build again to build it as it is now.";
+		expect(draftRefusalCopy(words)).toBe(words);
 	});
 
 	it("maps refused starts and rebuilds to plain copy", () => {

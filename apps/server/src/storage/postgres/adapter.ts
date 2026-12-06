@@ -11,6 +11,7 @@ import { PostgresNavigationStore } from "./navigation";
 import { PostgresBackgroundJobStore } from "./jobs";
 import { PostgresExperimentStore } from "./experiments";
 import { PostgresChatAttachmentStore } from "./chat-attachments";
+import { PostgresBuildHoldStore } from "./build-holds";
 import { PostgresChatQueueStore } from "./chat-queue";
 import { PostgresImageStore } from "./images";
 import { PostgresDecisionAnswerStore } from "./decision-answers";
@@ -651,6 +652,11 @@ export class PostgresStorage implements StorageAdapter {
 			(action, execute) => this.#run(action, execute),
 			(transaction, lease) => this.#assertLease(transaction, lease),
 		);
+		this.buildHolds = new PostgresBuildHoldStore(
+			this.#sql,
+			(action, execute) => this.#run(action, execute),
+			(transaction, lease) => this.#assertLease(transaction, lease),
+		);
 		this.decisionAnswers = new PostgresDecisionAnswerStore(
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
@@ -1216,6 +1222,7 @@ export class PostgresStorage implements StorageAdapter {
 	readonly images: PostgresImageStore;
 	readonly chatAttachments: PostgresChatAttachmentStore;
 	readonly chatQueue: PostgresChatQueueStore;
+	readonly buildHolds: PostgresBuildHoldStore;
 	readonly decisionAnswers: PostgresDecisionAnswerStore;
 	readonly decisionInbox: PostgresDecisionInboxStore;
 	readonly versions: PostgresDocumentVersionStore;

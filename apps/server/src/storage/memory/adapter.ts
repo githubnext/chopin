@@ -44,6 +44,7 @@ import type {
 	AddUserProject,
 	AddUserProjectResult,
 	AgentState,
+	BuildHold,
 	ChannelArchiveInput,
 	ChannelArchiveResult,
 	ChannelCursor,
@@ -89,6 +90,7 @@ import type {
 	AiUsageStore,
 	AllowedTeamStore,
 	BackgroundJobStore,
+	BuildHoldStore,
 	ChannelStore,
 	ChatAttachmentStore,
 	ChatQueueStore,
@@ -275,6 +277,43 @@ export class MemoryStorage implements StorageAdapter {
 					return !!channel && !channel.archivedAt && !channel.parentChannelId;
 				})
 				.sort(),
+	};
+	readonly #buildHolds = new Map<string, BuildHold>();
+	readonly buildHolds: BuildHoldStore = {
+		hold: async (lease, hold) => {
+			this.#assertLease(lease);
+			if (!this.#channels.has(hold.channelId)) throw new Error("channel is missing");
+			let kept = this.#buildHolds.get(hold.channelId);
+			if (!kept || kept.endedAt) {
+				let next: BuildHold = { ...structuredClone(hold), seq: (kept?.seq ?? 0) + 1 };
+				delete next.endedAt;
+				delete next.ended;
+				kept = next;
+				this.#buildHolds.set(hold.channelId, kept);
+			}
+			return structuredClone(kept);
+		},
+		get: async channelId => {
+			let kept = this.#buildHolds.get(channelId);
+			return kept && structuredClone(kept);
+		},
+		end: async (lease, channelId, id, at, ended) => {
+			this.#assertLease(lease);
+			let kept = this.#buildHolds.get(channelId);
+			if (kept?.id !== id || kept.endedAt) return false;
+			Object.assign(kept, { endedAt: new Date(at), ...(ended === undefined ? {} : { ended }) });
+			return true;
+		},
+		live: async () =>
+			[...this.#buildHolds.values()]
+				.filter(hold => {
+					let channel = this.#channels.get(hold.channelId);
+					return !hold.endedAt && !!channel && !channel.archivedAt && !channel.parentChannelId;
+				})
+				.sort((a, b) =>
+					a.createdAt.getTime() - b.createdAt.getTime() || a.channelId.localeCompare(b.channelId)
+				)
+				.map(hold => structuredClone(hold)),
 	};
 	readonly #decisionAnswers = new MemoryDecisionAnswerStore(id => this.#channels.has(id));
 	readonly decisionAnswers: DecisionAnswerStore = this.#decisionAnswers;
@@ -1156,6 +1195,7 @@ export class MemoryStorage implements StorageAdapter {
 			this.#images.deleteChannel(id);
 			this.#chatAttachments.deleteChannel(id);
 			for (let [key, row] of this.#chatQueue) if (row.channelId === id) this.#chatQueue.delete(key);
+			this.#buildHolds.delete(id);
 			this.#decisionAnswers.deleteChannel(id);
 			this.#decisionInbox.deleteChannel(id);
 			this.#versions.deleteChannel(id);

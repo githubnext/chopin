@@ -26,6 +26,7 @@ import type { RouteHandler, Router } from "../http/router";
 import type {
 	BuildMachine,
 	BuildRequest,
+	HeldBuild,
 	ImplementationSnapshot,
 	PlanSource,
 } from "@chopin/protocol/implementation";
@@ -74,6 +75,14 @@ type Options = {
 	planStateChecking?: (channelId: string, revision: number) => boolean;
 	/** A member marked the plan draft or ready: Chat says so. */
 	planStateMarked?: (channelId: string, state: PlanState, about: PlanStateMarked) => void;
+	/**
+	 * Build plan presses kept until their document's Planner runs: the snapshot shows the
+	 * document's, and cancelling the one-click request cancels it.
+	 */
+	holds?: {
+		view(channelId: string): Promise<HeldBuild | undefined>;
+		cancel(channelId: string, login: string): Promise<"cancelled" | "built" | "none">;
+	};
 	/** The pool's line, which a build asked for on the pool waits in. */
 	pool?: {
 		asked(build: BuildRequest, documentId: string): Promise<number | undefined>;
@@ -268,6 +277,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			let holder = only ? await auth.storage.channels.get(only) : undefined;
 			let aheadTitle = holder?.repositoryId === channel.repositoryId ? holder.title : undefined;
 			let waiting = !!place?.held && !!await options.busy?.(queued!.connectionId);
+			let held = await options.holds?.view(id);
 			let current = await options.withPlan(id, plan =>
 				exclusive(plan, async () => {
 					let ready = await planningReadiness(plan, plan.revision);
@@ -300,6 +310,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 							}
 							: {}),
 						...(plan.buildRequested ? { buildRequested: { ...plan.buildRequested } } : {}),
+						...(held ? { buildHeld: held } : {}),
 						...(planState ? { planState } : {}),
 						lifecycle: plan.graph
 							? implementationLifecycle({
@@ -504,9 +515,15 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			if (!ownOrigin(auth.config, request.headers.get("origin"))) {
 				throw new GitHubError("origin is not allowed", 403);
 			}
-			let { channel, repository } = await browser(request, id);
+			let { session, channel, repository } = await browser(request, id);
 			if (!repository.permissions.push && !repository.permissions.admin || channel.archivedAt) {
 				throw new GitHubError("repository write access is required", 403);
+			}
+			// A press kept until the Planner runs is cancelled too, and Chat says who cancelled it; one
+			// whose build already started isn't, and says so.
+			let held = await options.holds?.cancel(id, session.user.login);
+			if (held === "built") {
+				return json({ error: "The build already started. Stop it in Build instead." }, 409);
 			}
 			await options.withPlan(id, async plan => requestBuild(plan, undefined));
 			return json({ accepted: true });

@@ -529,6 +529,8 @@ export function draftRefusalCopy(
 	if (/accepted comments/.test(message)) {
 		return "Update the document for accepted comments first.";
 	}
+	// The server's own sentence: the document moved on between the read and the press.
+	if (message.startsWith("The document changed as you pressed Build plan.")) return message;
 	if (/implementation is already active/.test(message)) return "A build is already running.";
 	if (/queue is full|too many/.test(message)) {
 		return `${PLANNER_NAME} is busy with other requests. Try again shortly.`;
@@ -603,6 +605,12 @@ export type FirstBuild =
 	| { stage: "waiting" }
 	| { stage: "starting" }
 	| { stage: "started" }
+	/**
+	 * The session wasn't running, so the server keeps the press (`buildHeld`, the press `id`, `seq`
+	 * among the document's) and drafts and starts the build itself once it runs: this page only shows
+	 * how it stands.
+	 */
+	| { stage: "held"; id: string; seq: number }
 	| { stage: "failed"; noMachine?: boolean; message?: string };
 
 export type FirstBuildEvent =
@@ -618,6 +626,10 @@ export type FirstBuildEvent =
 	 */
 	| { type: "draft-ended"; drafted: boolean; changed?: boolean }
 	| { type: "draft-refused"; message?: string }
+	/** The server kept the press (`id`, `seq` among the document's) until the session runs. */
+	| { type: "held"; id: string; seq: number }
+	/** The kept press ended without a build, for `message`. */
+	| { type: "held-ended"; message: string }
 	| { type: "start" }
 	| { type: "started" }
 	| { type: "start-refused"; noMachine: boolean; message?: string }
@@ -655,6 +667,10 @@ export function advanceFirstBuild(state: FirstBuild, event: FirstBuildEvent): Fi
 			};
 		case "draft-refused":
 			return state.stage === "drafting" ? { stage: "failed", message: event.message } : state;
+		case "held":
+			return state.stage === "drafting" ? { stage: "held", id: event.id, seq: event.seq } : state;
+		case "held-ended":
+			return state.stage === "held" ? { stage: "failed", message: event.message } : state;
 		case "start":
 			return state.stage === "drafting" || state.stage === "waiting" || state.stage === "failed"
 				? { stage: "starting" }
@@ -686,8 +702,8 @@ export function firstBuildStep(
 	state: FirstBuild,
 	userId?: string,
 ): {
-	view: "idle" | "working" | "waiting";
-	next?: "draft" | "start" | "reset" | "resume" | "wait";
+	view: "idle" | "working" | "waiting" | "held";
+	next?: "draft" | "start" | "reset" | "resume" | "wait" | "held-ended";
 } {
 	if (!snapshot) {
 		return { view: state.stage === "idle" || state.stage === "failed" ? "idle" : "working" };
@@ -695,6 +711,19 @@ export function firstBuildStep(
 	let phase = buildPhase(snapshot);
 	if (phase.kind === "building") {
 		return { view: "working", ...(state.stage === "idle" ? {} : { next: "reset" as const }) };
+	}
+	// The server keeps a press until the session runs, then drafts and starts it: no page steps in.
+	let held = snapshot.buildHeld;
+	if (held?.state === "waiting" || held?.state === "drafting") return { view: "held" };
+	if (state.stage === "held") {
+		// How this press's hold ended, by its id alone: built, or why not.
+		if (held?.id === state.id) {
+			return held.state === "ended"
+				? { view: "idle", next: "held-ended" }
+				: { view: "idle", next: "reset" };
+		}
+		// A later press's hold took its place; an earlier one, or none, is a read from before it was kept.
+		return held && held.seq > state.seq ? { view: "idle", next: "reset" } : { view: "held" };
 	}
 	let requested = !!userId && snapshot.buildRequested?.by === userId && !hasBuilt(snapshot);
 	let pending = phase.kind === "blocked" || phase.kind === "drafting" || phase.kind === "review";
@@ -732,6 +761,8 @@ export function firstBuildStep(
 export type BuildLook =
 	| { kind: "plan"; blocked?: string }
 	| { kind: "tasks"; tip: string }
+	/** A press the server keeps until the session runs; `cancel` when this viewer may give it up. */
+	| { kind: "queued"; tip: string; cancel: boolean }
 	| { kind: "building"; done: number; total: number; tip?: string }
 	| { kind: "stopped"; tip: string; retry: boolean }
 	| { kind: "built"; pullRequests: number; noChange?: number; tip: string }
@@ -791,6 +822,10 @@ function blockerReason(snapshot: Snapshot): string | undefined {
 		return "Update the document for accepted comments first";
 	}
 }
+
+/** What a press the server keeps until the document's session runs says it waits for. */
+export const QUEUED = "Waiting for this session to start. It builds once the session runs, "
+	+ "or stops after an hour.";
 
 /** Why Build plan cannot be pressed while the document has no Planner. */
 export const PLANNER_OFF = `${PLANNER_NAME} isn’t running for this document`;
@@ -909,6 +944,11 @@ export function buildLook(snapshot: Snapshot | undefined, context: BuildContext)
 			retry: false,
 		};
 	}
+	if (step.view === "held") {
+		return snapshot.buildHeld?.state === "drafting"
+			? { kind: "tasks", tip: "Breaking the document into tasks" }
+			: { kind: "queued", tip: QUEUED, cancel: context.canEdit && context.connected };
+	}
 	if (step.view === "working") return { kind: "tasks", tip: "Breaking the document into tasks" };
 	if (step.view === "waiting") {
 		return { kind: "plan", blocked: blockerReason(snapshot) };
@@ -960,6 +1000,8 @@ export function buildLabel(look: BuildLook): string {
 			return "Build plan";
 		case "tasks":
 			return "Preparing tasks";
+		case "queued":
+			return "Queued";
 		case "building":
 			return `Building ${look.done} of ${look.total}`;
 		case "stopped":

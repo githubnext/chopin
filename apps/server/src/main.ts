@@ -168,6 +168,8 @@ import type { BuildRequest } from "@chopin/protocol/implementation";
 import { startSettle } from "./experiments/settle-turn";
 import { openDecisions } from "./conversation-plan/decisions";
 import { locksEditing, requestBuild } from "./tasks/builds";
+import { buildHolds, builtAfter, DOCUMENT_CHANGED_AS_PRESSED } from "./tasks/build-holds";
+import type { BuildHolds } from "./tasks/build-holds";
 import { handBuildToPlanner } from "./tasks/build-handoff";
 import { StaleReadyWake } from "./tasks/plan-state-wake";
 import { announceImplementation } from "./tasks/notifications";
@@ -371,6 +373,8 @@ let experiments: ExperimentRuntime | undefined;
 let machineMay: MachineMay = async (machine, purpose, documentId, requester) =>
 	await experiments?.machineMay(machine, purpose, documentId, requester) ?? false;
 let implementations: ReturnType<typeof registerImplementationRoutes> | undefined;
+/** Build plan presses kept until their document's Planner runs (`HARNESS=remote` only). */
+let buildHoldService: BuildHolds | undefined;
 let stopExperimentSweeps: ReturnType<typeof startExperimentSweeps> | undefined;
 let sessionCleanup: ReturnType<typeof setInterval> | undefined;
 let refusalRecheck: ReturnType<typeof setInterval> | undefined;
@@ -1745,13 +1749,79 @@ function afterPlannerRequest<T>(run: (started: RequestStarted) => Promise<T>): P
 	return pendingSystemInstructions.during(run);
 }
 
+/**
+ * A Build plan press while the document has no Planner to draft its tasks: admitted by the hold
+ * service (`BuildHolds.admit`), which asks for one, as the press may (`build`), and keeps the press
+ * until it runs; answers the kept press, or why it was refused.
+ */
+async function holdBuildPress(
+	ws: Socket,
+	frame: { rid: string; requestId: string; planRevision: number },
+	room: Rooms.Room,
+	holds: BuildHolds,
+): Promise<void> {
+	let opened = room.plan!;
+	let admitted = await holds.admit({
+		press: {
+			channelId: room.id,
+			id: frame.requestId,
+			userId: ws.data.principalId,
+			handle: ws.data.handle,
+			repository: {
+				id: ws.data.repositoryId,
+				owner: ws.data.repositoryOwner,
+				name: ws.data.repositoryName,
+				defaultBranch: ws.data.repositoryDefaultBranch,
+			},
+			planRevision: frame.planRevision,
+			...(opened.builds.length ? { afterBuild: opened.builds.at(-1)!.id } : {}),
+		},
+		current: () => opened.revision,
+		ask: async () => {
+			await afterPlannerRequest(requested =>
+				askPlanner(room.id, "build", ws.data.principalId, requested)
+			);
+		},
+		refusal: async () => await chat(room, ws).plannerNotAttached?.(),
+	});
+	if (admitted.kind === "stale") {
+		fail(ws, frame.rid, DOCUMENT_CHANGED_AS_PRESSED);
+		return;
+	}
+	if (admitted.kind === "refused") {
+		let { refusal } = admitted;
+		fail(ws, frame.rid, refusal.message, "planner-not-attached", refusal.reason);
+		return;
+	}
+	reply(ws, frame.rid, { kind: "implementation:draft", ts: 0, held: admitted.held });
+}
+
+/**
+ * Asks for the document's Planner for `cause`, then, while a machine is starting it, waits up to
+ * `PLANNER_START_MS` for it to attach.
+ */
 async function plannerStarting(
 	channelId: string,
 	cause: LeaseCause,
 	by?: string,
 	requested?: RequestStarted,
 ): Promise<void> {
-	if (!plannerAttachments || !mayLease(cause)) return;
+	if (await askPlanner(channelId, cause, by, requested)) {
+		await plannerAttachments!.attachedWithin(channelId, PLANNER_START_MS);
+	}
+}
+
+/**
+ * Asks for the document's Planner for `cause`, which only a person's action may (`mayLease`):
+ * true when a machine is starting it now, which may attach in a moment.
+ */
+async function askPlanner(
+	channelId: string,
+	cause: LeaseCause,
+	by?: string,
+	requested?: RequestStarted,
+): Promise<boolean> {
+	if (!plannerAttachments || !mayLease(cause)) return false;
 	requested?.(channelId, hostedAuth.clock());
 	// A message to its Planner fixes its document's OS from now on, whether or not it runs yet; its
 	// first turn does too (`runnerTurnStart`), so one this can't fix still is before it runs.
@@ -1760,26 +1830,27 @@ async function plannerStarting(
 	);
 	if (plannerAttachments.attached(channelId)) {
 		await experiments?.plannerAsked(channelId, cause, by);
-		return;
+		return false;
 	}
 	// A Planner a cut closed is shown as attached through its window and is on its way back: the
 	// request waits for it there, never refused for arriving first.
 	if (plannerAttachments.reconnecting(channelId) && await plannerAttachments.resumed(channelId)) {
 		await experiments?.plannerAsked(channelId, cause, by);
-		return;
+		return false;
 	}
-	if (!experiments) return;
+	if (!experiments) return false;
 	await experiments.plannerAsked(channelId, cause, by);
 	let starting = await experiments.plannerStarting(channelId);
 	let phase = starting?.waiting === undefined
 		? undefined
 		: (await experiments.runnerStatus(channelId))?.phase;
 	if (
-		starting && (starting.waiting === undefined || phase === "starting" || phase === "connecting")
+		!starting || (starting.waiting !== undefined && phase !== "starting" && phase !== "connecting")
 	) {
-		void plannerAiReady(channelId);
-		await plannerAttachments.attachedWithin(channelId, PLANNER_START_MS);
+		return false;
 	}
+	void plannerAiReady(channelId);
+	return true;
 }
 
 /**
@@ -2423,6 +2494,11 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 					fail(ws, frame.rid, readiness.draft);
 					return;
 				}
+				// A Build press finds no Planner to draft its tasks: it is kept until one runs.
+				if (frame.build && buildHoldService && !await plannerReady(room.id)) {
+					await holdBuildPress(ws, frame, room, buildHoldService);
+					return;
+				}
 				let result = await afterPlannerRequest(async requested => {
 					if (frame.build) await plannerStarting(room.id, "build", ws.data.principalId, requested);
 					let { text, said } = draftInstruction(opened, ws.data.handle, frame.build);
@@ -2436,6 +2512,13 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 						ws.data.principalId,
 					);
 				});
+				if (
+					!result.ok && frame.build && buildHoldService && result.code === "planner-not-attached"
+				) {
+					// It left between the look and the draft.
+					await holdBuildPress(ws, frame, room, buildHoldService);
+					return;
+				}
 				if (!result.ok) {
 					fail(ws, frame.rid, result.reason, result.code, result.refusal);
 					return;
@@ -4663,6 +4746,11 @@ if (config.agent && config.harness === "remote") {
 				if (planner.state === "attached") await handBuildToPlanner(buildHandoffDeps(), channelId);
 			}).catch(err => console.error("chopin: could not resume waiting Planner work -", err));
 		}
+		// A Build press kept for this Planner drafts and builds now; one whose Planner left asks for
+		// its runner again.
+		if (planner.state === "attached" || planner.state === "none") {
+			void buildHoldService?.run(channelId);
+		}
 	});
 }
 let definitions: JobDefinition[] = [];
@@ -4884,8 +4972,53 @@ jobRunner = new JobRunner({
 	},
 	fatal: err => console.error("chopin: background job runner failed -", err),
 });
+buildHoldService = plannerAttachments && config.agent
+	? buildHolds({
+		store: storage.buildHolds,
+		lease: heldLease,
+		now: () => hostedAuth.clock(),
+		attached: plannerReady,
+		// Asked again only for a press kept through a restart: the press's own cause.
+		ask: (channelId, userId) =>
+			experiments?.plannerAsked(channelId, "build", userId) ?? Promise.resolve(),
+		writes: hold => memberWrites(hold.repository, hold.userId, undefined, hold.handle),
+		channel: channelId => storage.channels.get(channelId),
+		start: input => implementations!.startPlanBuild(input),
+		built: hold =>
+			withImplementationPlan(
+				hold.channelId,
+				async plan => builtAfter(plan.builds, hold.afterBuild),
+			),
+		forget: hold =>
+			withImplementationPlan(hold.channelId, plan =>
+				Service.exclusive(plan, async () => {
+					if (builtAfter(plan.builds, hold.afterBuild)) return "built" as const;
+					if (plan.buildRequested?.by === hold.userId) requestBuild(plan, undefined);
+					return "forgotten" as const;
+				})),
+		busy: channelId => Rooms.get(channelId)?.plan?.chat.running,
+		// Only while nothing else asks for the Planner: a message or a thread's reply waiting in
+		// line, or a saved answer waiting for it, keeps the request.
+		withdraw: async channelId => {
+			if (plannerAttachments?.attached(channelId)) return;
+			if ((await storage.chatQueue.list(channelId)).length > 0) return;
+			if ((await storage.decisionAnswers.pending(channelId)).length > 0) return;
+			experiments?.forgetPlannerRequest(channelId);
+		},
+		notice: (channelId, text) =>
+			announceBuildNotice(channelId, {
+				id: `build-held:${channelId}:${crypto.randomUUID()}`,
+				text,
+			}),
+		changed: channelId => {
+			let opened = Rooms.get(channelId)?.plan;
+			if (opened) announceImplementation(opened);
+		},
+	})
+	: undefined;
 implementations = registerImplementationRoutes(router, hostedAuth, {
 	resumeMs: config.buildResumeMs,
+	...(buildHoldService ? { holds: buildHoldService } : {}),
 	connections: experiments.connections,
 	takers: experiments.takers,
 	mayTake: experiments.mayTake,
@@ -5438,6 +5571,8 @@ try {
 			console.error("chopin: could not hold open the turns an earlier process handed over -", err)
 		).then(() => resumeWaitingChats()).catch(err =>
 			console.error("chopin: could not start the messages an earlier process kept waiting -", err)
+		).then(() => buildHoldService?.resume()).catch(err =>
+			console.error("chopin: could not resume the Build presses an earlier process kept -", err)
 		);
 		// Holds are rebuilt and runs recovered: an AI launch an earlier process left with no run or
 		// session, its end lost with it, ends now, and with each sweep from here on.

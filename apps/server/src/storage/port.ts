@@ -21,6 +21,7 @@ import type {
 	BaseBuild,
 	BaseRecorded,
 	BuilderLeaseRecord,
+	BuildHold,
 	CancelBackgroundJob,
 	ChannelAgent,
 	ChannelArchive,
@@ -821,6 +822,27 @@ export interface ChatQueueStore {
 	list(channelId: string): Promise<ChatQueueRow[]>;
 	/** The unarchived top-level documents with a row, for a starting process to open. */
 	channels(): Promise<string[]>;
+}
+
+/**
+ * Build plan presses kept until their document's Planner runs (`tasks/build-holds.ts`), apart from
+ * the sidecar so that an earlier release reads it unchanged. One row per document; it goes with its
+ * document. Writes are fenced by the writer lease.
+ */
+export interface BuildHoldStore {
+	/**
+	 * Keeps `hold` unless the document's hold is live (not ended), which it answers instead; an ended
+	 * hold is replaced, the new one's `seq` one more than its.
+	 */
+	hold(lease: Lease, hold: Omit<BuildHold, "seq">): Promise<BuildHold>;
+	get(channelId: string): Promise<BuildHold | undefined>;
+	/**
+	 * Ends the live hold `id`: built once its build is queued (no `ended`), else with why. False when
+	 * the document's live hold isn't `id`.
+	 */
+	end(lease: Lease, channelId: string, id: string, at: Date, ended?: string): Promise<boolean>;
+	/** The live holds of unarchived top-level documents, for a starting process. */
+	live(): Promise<BuildHold[]>;
 }
 
 export interface LeaseStore {
@@ -1679,6 +1701,7 @@ export interface StorageAdapter {
 	readonly images: ImageStore;
 	readonly chatAttachments: ChatAttachmentStore;
 	readonly chatQueue: ChatQueueStore;
+	readonly buildHolds: BuildHoldStore;
 	readonly decisionAnswers: DecisionAnswerStore;
 	readonly decisionInbox: DecisionInboxStore;
 	readonly versions: DocumentVersionStore;
