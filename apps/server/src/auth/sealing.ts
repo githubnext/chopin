@@ -26,7 +26,7 @@ const MAC_BYTES = 32;
 /** The sizes of a key RSA-OAEP wraps with a 2048-, 3072- or 4096-bit key. */
 const RSA_WRAPPED_BYTES = new Set([256, 384, 512]);
 /** How many unwrapped data keys a process keeps, newest first, so a credential opens without a call. */
-const UNWRAPPED_KEPT = 512;
+export const UNWRAPPED_KEPT = 512;
 /**
  * How long a process keeps a data key it unwrapped. Disabling a key version stops new unwraps at
  * once; credentials a process already opened keep opening there until this runs out.
@@ -261,13 +261,7 @@ export class CredentialSealer {
 	 */
 	async open(aad: string, envelope: Uint8Array): Promise<unknown> {
 		if (envelope[0] !== VAULT_VERSION) return decrypted(await this.#local, aad, envelope);
-		let body = envelope.subarray(0, envelope.length - MAC_BYTES);
-		let parts = envelope.length > MAC_BYTES ? parsed(body) : undefined;
-		if (!parts || !equal(this.#tag(body), envelope.subarray(body.length))) {
-			throw corrupt(
-				`a stored ${this.#context} credential is in Key Vault's format, but this deployment didn't seal it`,
-			);
-		}
+		let parts = this.#verified(envelope);
 		let key = await this.#unwrap(parts.keyId, parts.wrapped);
 		let inner = new Uint8Array(
 			await crypto.subtle.decrypt(
@@ -277,6 +271,30 @@ export class CredentialSealer {
 			),
 		);
 		return decrypted(await this.#local, aad, inner);
+	}
+
+	/**
+	 * Has Key Vault unwrap the data key of `envelope`, where it is in Key Vault's format, and keeps
+	 * it as `open` does, without opening the credential: a process about to take over then opens it
+	 * without waiting on Key Vault. Nothing for one sealed with SESSION_ENCRYPTION_KEY. Throws as
+	 * `open` does.
+	 */
+	async warm(envelope: Uint8Array): Promise<void> {
+		if (envelope[0] !== VAULT_VERSION) return;
+		let parts = this.#verified(envelope);
+		await this.#unwrap(parts.keyId, parts.wrapped);
+	}
+
+	/** An envelope in Key Vault's format, if this deployment sealed it, else `StorageError` "corrupt". */
+	#verified(envelope: Uint8Array) {
+		let body = envelope.subarray(0, envelope.length - MAC_BYTES);
+		let parts = envelope.length > MAC_BYTES ? parsed(body) : undefined;
+		if (!parts || !equal(this.#tag(body), envelope.subarray(body.length))) {
+			throw corrupt(
+				`a stored ${this.#context} credential is in Key Vault's format, but this deployment didn't seal it`,
+			);
+		}
+		return parts;
 	}
 
 	/** `error`, logged for the operator at most once a minute for this kind of credential. */

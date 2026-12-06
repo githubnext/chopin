@@ -9,6 +9,7 @@ import {
 	decrypted,
 	encrypted,
 	imported,
+	UNWRAPPED_KEPT,
 } from "./sealing";
 import { REVOCATION_LOGINS } from "../storage/port";
 import { SUPERSEDED, whileStill } from "../external-calls";
@@ -1002,6 +1003,27 @@ export class Sessions {
 		let checks = [...this.#unvetted].map(id => () => this.#vet(id));
 		this.#vettingAll = atMost(RESTORE_AT_ONCE, checks, check => check());
 		return restored.length;
+	}
+
+	/**
+	 * Has Key Vault unwrap the data keys of the logins storage keeps sealed, newest first and as many
+	 * as are kept unwrapped, `RESTORE_AT_ONCE` at a time, without opening any: a process waiting to
+	 * take over runs it, so that its restore, as it does, waits on no Key Vault. Answers the people
+	 * whose logins it read. Asks Key Vault nothing for a login sealed with SESSION_ENCRYPTION_KEY; a
+	 * login Key Vault can't unwrap now is left to the restore.
+	 */
+	async warm(): Promise<string[]> {
+		if (!this.#key || !this.#sealer) return [];
+		let sealed = (await this.#storage.sessions.sealed(this.#clock())).slice(0, UNWRAPPED_KEPT);
+		let people = new Set(sealed.map(stored => stored.userId));
+		await atMost(RESTORE_AT_ONCE, sealed, async stored => {
+			try {
+				await this.#sealer!.warm(stored.credentials!.ciphertext);
+			} catch {
+				// The restore opens it, or says why it can't.
+			}
+		});
+		return [...people];
 	}
 
 	/** Resolves once every login `restoreSealed` restored has had its admission checked once. */
