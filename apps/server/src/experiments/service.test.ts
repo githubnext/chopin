@@ -23,6 +23,36 @@ test("required investigation keeps its build blocker through failure and retry",
 		.toBe("Choose a startup approach from measured evidence");
 });
 
+test("an attempt counts from when it was asked for, before its person's sign-in was read, not from when it was saved", async () => {
+	let storage = new MemoryStorage();
+	let { userId, lease } = await userAndChannel(storage);
+	let channelId = crypto.randomUUID();
+	await storage.channels.create({
+		id: channelId,
+		repositoryId: "repo",
+		repositoryOwner: "org",
+		repositoryName: "repo",
+		title: "Investigation",
+		createdBy: userId,
+		now: new Date(),
+	});
+	let now = Date.now();
+	let service = new Experiments(storage.experiments, () => lease, undefined, () => now);
+	let draft = await service.create(channelId, userId, "Measure startup");
+	// Asked for on the database's clock, an hour behind this server's, before anything was read.
+	let asked = new Date(now - 60 * 60_000);
+	await service.authorize(draft.id, "connection", {
+		id: draft.id,
+		documentId: channelId,
+		requester: userId,
+		authorizer: userId,
+		brief: draft.brief,
+		context: "",
+		source: { repositoryId: "repo", repository: "org/repo", commit: "a".repeat(40) },
+	}, asked);
+	expect(await storage.experiments.attemptAt(draft.id)).toEqual(asked);
+});
+
 test("reviewing an investigation refuses stale and cross-document updates", async () => {
 	let storage = new MemoryStorage();
 	let { channelId, userId, lease } = await userAndChannel(storage);

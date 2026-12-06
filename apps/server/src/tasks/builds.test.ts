@@ -48,6 +48,22 @@ test("a build's start is kept no later than the database's clock says, which sig
 	expect(await signedOutSince(backend.storage, "U_test", Date.parse(build.createdAt))).toBe(true);
 });
 
+test("a build counts from when it was asked for, on the database's clock, before its person's standing was read", async () => {
+	let { plan } = await prepared();
+	let asked = new Date(Date.now() - 60 * 60_000);
+	let build = await queueBuild(plan, {
+		planRevision: 0,
+		graphVersion: 1,
+		graphRevision: 1,
+		user: "U_test",
+		connectionId: "laptop",
+		machineId: "M_laptop",
+		repositoryId: "R_test",
+		checkout,
+	}, asked);
+	expect(build.createdAt).toBe(asked.toISOString());
+});
+
 test("approval queues the reviewed graph once and pickup survives reopening", async () => {
 	let { plan, backend, server } = await prepared();
 	let input = {
