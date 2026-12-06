@@ -219,7 +219,8 @@ function realPath(path: string) {
 /** Whether `path` is `parent` or inside it. */
 export function within(path: string, parent: string) {
 	let between = posix.relative(parent, path);
-	return between === "" || !between.startsWith("..") && !posix.isAbsolute(between);
+	// A name like `..repo` is a child; only a `..` component leaves.
+	return between !== ".." && !between.startsWith("../") && !posix.isAbsolute(between);
 }
 
 /** Guest paths no share may be at or under: the sandbox's own, and where it clones repositories. */
@@ -296,10 +297,6 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 	let owned = new Set((launch.own ?? []).map(real));
 	let repository = launch.repository;
 	let snapshot = context.snapshot;
-	// A working directory inside the restored work is the guest's own: what the guest left there,
-	// links included, is never followed on the host, nor shared again.
-	let guestCwd = !!snapshot && within(launch.cwd, snapshot.work);
-	let cwd = repository ? undefined : guestCwd ? launch.cwd : real(launch.cwd);
 	if (
 		snapshot && (real(snapshot.work) !== snapshot.work || real(snapshot.home) !== snapshot.home)
 	) {
@@ -307,6 +304,19 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 			"Not run: a pool snapshot export leads to a different folder. Check the pool image helper.",
 		);
 	}
+	// A restored launch's working directory is the guest's own, inside its restored work: what the
+	// guest left there, links included, is never followed on the host, nor shared again.
+	let guestCwd = !!snapshot && !repository;
+	if (
+		snapshot && !repository
+		&& (!posix.isAbsolute(launch.cwd) || posix.normalize(launch.cwd) !== launch.cwd
+			|| !within(launch.cwd, snapshot.work))
+	) {
+		throw new SandboxRefused(
+			`Not run: ${launch.cwd} isn't a folder of this Planner's restored files. Check the pool image helper.`,
+		);
+	}
+	let cwd = repository ? undefined : guestCwd ? launch.cwd : real(launch.cwd);
 	let writes = [
 		...(launch.writable ?? []).map(real),
 		...launch.agentHome ? [real(launch.agentHome)] : [],

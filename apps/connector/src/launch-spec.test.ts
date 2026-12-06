@@ -109,9 +109,12 @@ describe("what a launch's sandbox is given", () => {
 			{ host: snapshot.home, guest: snapshot.home, mode: "rw" },
 			{ host: `${run}.tokens`, guest: `${run}.tokens`, mode: "ro" },
 		]);
-		expect(() => vmSpec({ ...launch, writable: ["/srv/pool"] }, { ...CONTEXT, snapshot })).toThrow(
-			SandboxRefused,
-		);
+		expect(() =>
+			vmSpec(
+				{ ...launch, repository: undefined, cwd: snapshot.work, writable: ["/srv/pool"] },
+				{ ...CONTEXT, snapshot },
+			)
+		).toThrow(/outside chopin's state directory/);
 		expect(() =>
 			vmSpec(launch, {
 				...CONTEXT,
@@ -140,6 +143,42 @@ describe("what a launch's sandbox is given", () => {
 			{ host: snapshot.home, guest: snapshot.home, mode: "rw" },
 			{ host: `${run}.tokens`, guest: `${run}.tokens`, mode: "ro" },
 		]);
+	});
+
+	test("a restored repository whose name starts with two dots is the guest's own too", () => {
+		let snapshot = {
+			work: "/srv/pool/exports/planner.work",
+			home: "/srv/pool/exports/planner.home",
+		};
+		let cwd = `${snapshot.work}/..repo`;
+		let spec = vmSpec({ ...launch, repository: undefined, cwd }, {
+			...CONTEXT,
+			snapshot,
+			real: path => path === cwd ? "/srv/private" : path,
+		});
+		expect(spec.cwd).toBe(cwd);
+		expect(spec.shares.map(share => share.host)).not.toContain("/srv/private");
+	});
+
+	test("a restored launch whose working directory isn't plainly inside its restored work is refused", () => {
+		let snapshot = {
+			work: "/srv/pool/exports/planner.work",
+			home: "/srv/pool/exports/planner.home",
+		};
+		for (
+			let cwd of [
+				"/home/mona/src/app",
+				"/srv/pool/exports/planner.home/repo",
+				`${snapshot.work}/../planner.home`,
+				`${snapshot.work}/repo/../../other`,
+				`${snapshot.work}//repo`,
+				`${snapshot.work}/./repo`,
+				"relative/repo",
+			]
+		) {
+			expect(() => vmSpec({ ...launch, repository: undefined, cwd }, { ...CONTEXT, snapshot }), cwd)
+				.toThrow(SandboxRefused);
+		}
 	});
 
 	test("a guest writes nothing outside chopin's state directory", () => {
