@@ -4,6 +4,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -832,6 +833,73 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 			expect(git(locked.work, "status", "--porcelain")).toBe("");
 		} finally {
 			spawnSync("chmod", ["0755", heads]);
+		}
+	});
+
+	test("whose branch is no plain file is left as it is, and never waits on it", () => {
+		// A folder where the branch file was, with the branch kept in packed-refs.
+		let folder = restored();
+		let main = join(folder.work, ".git", "refs", "heads", "main");
+		rmSync(main);
+		writeFileSync(join(folder.work, ".git", "packed-refs"), `${folder.base} refs/heads/main\n`);
+		mkdirSync(main);
+		expect(start(folder).status).toBe(0);
+		expect(readFileSync(join(folder.work, "file.txt"), "utf8")).toBe("base\n");
+		expect(readFileSync(join(folder.work, ".git", "packed-refs"), "utf8")).toBe(
+			`${folder.base} refs/heads/main\n`,
+		);
+		expect(readdirSync(main)).toEqual([]);
+		// A pipe where packed-refs should be: nothing reads it.
+		let piped = restored();
+		rmSync(join(piped.work, ".git", "refs", "heads", "main"));
+		spawnSync("mkfifo", [join(piped.work, ".git", "packed-refs")]);
+		let done = spawnSync("/bin/sh", ["-c", FAST_FORWARD, "chopin-launch", "true"], {
+			cwd: piped.work,
+			env: { ...env, CHOPIN_GUEST_SOURCE: join(piped.host, ".git"), CHOPIN_GUEST_HEAD: piped.head },
+			timeout: 10_000,
+		});
+		expect(done.status).toBe(0);
+		expect(readFileSync(join(piped.work, "file.txt"), "utf8")).toBe("base\n");
+	});
+
+	test("whose files can't all move is put back as it was before the agent starts", () => {
+		let folder = join(scratch, String(++count));
+		let host = join(folder, "host");
+		mkdirSync(join(host, "open"), { recursive: true });
+		mkdirSync(join(host, "shut"));
+		git(host, "init", "-q", "-b", "main");
+		writeFileSync(join(host, "open", "a.txt"), "base\n");
+		writeFileSync(join(host, "shut", "b.txt"), "base\n");
+		git(host, "add", ".");
+		git(host, "commit", "-q", "-m", "base");
+		let work = join(folder, "work");
+		git(folder, "clone", "-q", host, work);
+		let base = git(work, "rev-parse", "HEAD");
+		writeFileSync(join(host, "open", "a.txt"), "head\n");
+		writeFileSync(join(host, "open", "new.txt"), "head\n");
+		writeFileSync(join(host, "shut", "b.txt"), "head\n");
+		git(host, "add", ".");
+		git(host, "commit", "-q", "-m", "head");
+		let head = git(host, "rev-parse", "HEAD");
+		// One folder of the restored files can't be written.
+		spawnSync("chmod", ["0555", join(work, "shut")]);
+		try {
+			let done = spawnSync(
+				"/bin/sh",
+				["-c", FAST_FORWARD, "chopin-launch", "sh", "-c", "echo ran"],
+				{
+					cwd: work,
+					env: { ...env, CHOPIN_GUEST_SOURCE: join(host, ".git"), CHOPIN_GUEST_HEAD: head },
+					encoding: "utf8",
+				},
+			);
+			expect({ status: done.status, stdout: done.stdout }).toEqual({ status: 0, stdout: "ran\n" });
+			expect(git(work, "rev-parse", "HEAD")).toBe(base);
+			expect(readFileSync(join(work, "open", "a.txt"), "utf8")).toBe("base\n");
+			expect(existsSync(join(work, "open", "new.txt"))).toBe(false);
+			expect(git(work, "status", "--porcelain")).toBe("");
+		} finally {
+			spawnSync("chmod", ["0755", join(work, "shut")]);
 		}
 	});
 
