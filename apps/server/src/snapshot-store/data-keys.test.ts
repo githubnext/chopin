@@ -6,10 +6,12 @@ import { join } from "node:path";
 import { userAndChannel } from "../storage/contract-support";
 import { MemoryStorage } from "../storage/memory/adapter";
 import {
+	checkSnapshotDeployment,
 	keyVaultWrapper,
 	localWrapper,
 	memoryKeyId,
 	readSnapshotSecret,
+	snapshotBaseKeyContext,
 	snapshotKeyContext,
 	SnapshotKeys,
 	snapshotKeyWrapper,
@@ -293,5 +295,78 @@ describe("a runner's memory write key", () => {
 			.rejects
 			.toThrow("The document is gone.");
 		expect(wraps()).toBe(1);
+	});
+});
+
+describe("repositories' base keys", () => {
+	test("are made once per repository, under one deployment ID, and open only for their repository and deployment", async () => {
+		let storage = new MemoryStorage();
+		let { lease } = await userAndChannel(storage);
+		let wrapper = localWrapper(SECRET);
+		let [first, racing] = await Promise.all([
+			new SnapshotKeys(wrapper, storage.machines).baseKey(lease, "R_one"),
+			new SnapshotKeys(wrapper, storage.machines).baseKey(lease, "R_one"),
+		]);
+		expect(first.version).toBe(1);
+		expect(racing.key).toEqual(first.key);
+		let keys = new SnapshotKeys(wrapper, storage.machines);
+		expect((await keys.baseKey(lease, "R_one")).key).toEqual(first.key);
+		expect((await keys.baseKey(lease, "R_two")).key).not.toEqual(first.key);
+		let deployment = (await storage.machines.snapshotDeployment()).id!;
+		expect(deployment).toMatch(/^[0-9a-f-]{36}$/);
+		let kept = (await storage.machines.snapshotBaseKey("R_one"))!;
+		expect(Buffer.from(kept.wrapped).includes(Buffer.from(first.key))).toBe(false);
+		expect(
+			await wrapper.unwrap(
+				kept.wrapped,
+				kept.wrapperId,
+				snapshotBaseKeyContext(deployment, "R_one", 1),
+			),
+		)
+			.toEqual(first.key);
+		await expect(
+			wrapper.unwrap(kept.wrapped, kept.wrapperId, snapshotBaseKeyContext(deployment, "R_two", 1)),
+		).rejects.toThrow("isn't this document's");
+		await expect(
+			wrapper.unwrap(kept.wrapped, kept.wrapperId, snapshotBaseKeyContext("another", "R_one", 1)),
+		).rejects.toThrow("isn't this document's");
+	});
+
+	test("move under a rotated wrapping key without changing", async () => {
+		let storage = new MemoryStorage();
+		let { lease } = await userAndChannel(storage);
+		let before = await new SnapshotKeys(localWrapper(SECRET), storage.machines).baseKey(
+			lease,
+			"R_one",
+		);
+		let next = new Uint8Array(32).fill(2);
+		let rotated = new SnapshotKeys(localWrapper(next, [SECRET]), storage.machines);
+		expect(await rotated.rewrap(lease)).toBe(1);
+		let today = (await localWrapper(next).wrap(new Uint8Array(32), "probe")).wrapperId;
+		expect(await storage.machines.snapshotBaseKeysToRewrap(today, 10)).toEqual([]);
+		expect(
+			(await new SnapshotKeys(localWrapper(next), storage.machines).baseKey(lease, "R_one")).key,
+		)
+			.toEqual(before.key);
+	});
+
+	test("refuse to start, and to make a key, where keys are kept but the deployment ID is lost", async () => {
+		let storage = new MemoryStorage();
+		let { channelId, lease } = await userAndChannel(storage);
+		await checkSnapshotDeployment(storage.machines);
+		// As after a partial restore: a document's key, and no deployment ID.
+		await storage.machines.addSnapshotKey(lease, {
+			document: channelId,
+			purpose: "disk",
+			version: 1,
+			wrapperId: "local:aaaaaaaaaaaaaaaa",
+			wrapped: new Uint8Array([1]),
+		});
+		await expect(checkSnapshotDeployment(storage.machines)).rejects.toThrow(
+			"Chopin's database keeps snapshot keys (in snapshot_keys or snapshot_base_keys) but no deployment ID (snapshot_deployment): a new ID would leave every base unreadable. Restore snapshot_deployment from the backup this database came from.",
+		);
+		await expect(
+			new SnapshotKeys(localWrapper(SECRET), storage.machines).baseKey(lease, "R_one"),
+		).rejects.toThrow("no deployment ID (snapshot_deployment)");
 	});
 });
