@@ -1184,6 +1184,8 @@ export type Chat = {
 	 * is never the one let go.
 	 */
 	machineEnding?: Map<string, Promise<void>>;
+	/** Each message's row writes and deletes under way, by thread and message, in order (`rowTurn`). */
+	rowTurns?: Map<string, Promise<void>>;
 	/**
 	 * Senders whose access could not be read, whose waiting messages are held until `next` (`hold`):
 	 * since when, the current wait between asks, and the timer that asks again.
@@ -2602,15 +2604,38 @@ function lineStore(
 async function saveRow(context: Room, item: Queued): Promise<void> {
 	let line = lineStore(context);
 	let thread = lineThread(context);
-	await line?.store.put(line.lease(), rowOf(context.room, thread, item, new Date()));
-	// Its message's row written again is the one to keep: an earlier one that could not be let go is
-	// no longer to be (`forgetRow`), as that would let this one go.
-	let stale = context.chat.staleRows;
-	if (stale?.some(row => row.entryId === item.entry && row.thread === thread)) {
-		context.chat.staleRows = stale.filter(row =>
-			row.entryId !== item.entry || row.thread !== thread
-		);
-	}
+	await rowTurn(context.chat, thread, item.entry, async () => {
+		await line?.store.put(line.lease(), rowOf(context.room, thread, item, new Date()));
+		// Its message's row written again is the one to keep: an earlier one that could not be let go
+		// is no longer to be (`forgetRow`), as that would let this one go.
+		let stale = context.chat.staleRows;
+		if (stale?.some(row => row.entryId === item.entry && row.thread === thread)) {
+			context.chat.staleRows = stale.filter(row =>
+				row.entryId !== item.entry || row.thread !== thread
+			);
+		}
+	});
+}
+
+/**
+ * Runs `step`, a write or delete of one message's row, once the ones asked for it before have
+ * ended: a delete under way never lets go a row written after it was asked for.
+ */
+async function rowTurn(
+	chat: Chat,
+	thread: string,
+	entry: string,
+	step: () => Promise<void>,
+): Promise<void> {
+	let key = JSON.stringify([thread, entry]);
+	let turns = chat.rowTurns ??= new Map();
+	let done = (turns.get(key) ?? Promise.resolve()).then(step);
+	let settled = done.then(() => {}, () => {});
+	turns.set(key, settled);
+	void settled.then(() => {
+		if (turns.get(key) === settled) turns.delete(key);
+	});
+	await done;
 }
 
 /** What a row is found by: its Chat's document and thread. */
@@ -2629,12 +2654,15 @@ function dropRow(context: RowContext, entry: string): void {
 async function forgetRow(context: RowContext, entry: string): Promise<void> {
 	let line = lineStore(context);
 	if (!line) return;
-	try {
-		await line.store.delete(line.lease(), context.room, lineThread(context), entry);
-	} catch (err) {
-		console.error("[chat] could not let a waiting message's record go:", err);
-		(context.chat.staleRows ??= []).push({ thread: lineThread(context), entryId: entry });
-	}
+	let thread = lineThread(context);
+	await rowTurn(context.chat, thread, entry, async () => {
+		try {
+			await line.store.delete(line.lease(), context.room, thread, entry);
+		} catch (err) {
+			console.error("[chat] could not let a waiting message's record go:", err);
+			(context.chat.staleRows ??= []).push({ thread, entryId: entry });
+		}
+	});
 }
 
 /**
