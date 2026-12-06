@@ -18,6 +18,7 @@ import {
 	checkStatePath,
 	currentUserSid,
 	folderId,
+	letEveryoneSee,
 	makePrivateFolder,
 	makeStateFolder,
 	protectStateFolder,
@@ -165,6 +166,48 @@ test.skipIf(!windows)("a launch may see its own folder, and nothing in it by tha
 	expect(said).toContain("BUILTIN\\Users:(RA)");
 	expect(said).not.toMatch(/BUILTIN\\Users:\(OI\)|BUILTIN\\Users:\(CI\)/);
 });
+
+test.skipIf(!windows)(
+	"every account may see a folder of chopin's user's, its attributes alone and on it alone, kept in Windows' order; a link or another's is left as it is",
+	() => {
+		let parent = base();
+		let folder = join(parent, "state");
+		mkdirSync(join(folder, "guests"), { recursive: true });
+		// One entry of its own beside those it inherits.
+		execFileSync(ICACLS, [folder, "/grant", "*S-1-5-32-551:(RX)", "/q"]);
+		let reach = stateEntry(folder)?.reach;
+		let inside = access(join(folder, "guests"));
+		expect(letEveryoneSee(folder)).toBe(true);
+		let said = access(folder);
+		// icacls lists an access in its order: its own entries, the new one last of them, then the inherited.
+		let lines = said.split(/\r?\n/).filter(line => line.includes(":("));
+		let users = lines.findIndex(line => line.includes("BUILTIN\\Users:(RA)"));
+		expect(users).toBeGreaterThan(lines.findIndex(line => line.includes("Backup Operators:(RX)")));
+		expect(users).toBeLessThan(lines.findIndex(line => line.includes("(I)")));
+		expect(said.match(/BUILTIN\\Users/g)).toHaveLength(1);
+		// Nothing twice, nothing in it changed, and seeing it alone reads nothing of chopin's state.
+		expect(letEveryoneSee(folder)).toBe(true);
+		expect(access(folder)).toBe(said);
+		expect(access(join(folder, "guests"))).toBe(inside);
+		expect(stateEntry(folder)?.reach).toBe(reach);
+		// A folder chopin keeps stays protected.
+		let launches = join(parent, "launches");
+		makePrivateFolder(launches);
+		expect(letEveryoneSee(launches)).toBe(true);
+		expect(access(launches)).toContain("BUILTIN\\Users:(RA)");
+		expect(access(launches)).not.toContain("(I)");
+		expect(stateEntry(launches)?.reach).toBe("none");
+		// A link, and what it leads to, and Windows' own folder, are left as they are.
+		let link = join(parent, "link");
+		symlinkSync(join(folder, "guests"), link, "junction");
+		expect(letEveryoneSee(link)).toBe(false);
+		expect(access(join(folder, "guests"))).toBe(inside);
+		let windowsFolder = process.env.SystemRoot || "C:\\Windows";
+		let before = access(windowsFolder);
+		expect(letEveryoneSee(windowsFolder)).toBe(false);
+		expect(access(windowsFolder)).toBe(before);
+	},
+);
 
 test.skipIf(!windows)(
 	"what is in chopin's state folder is read as itself: who owns it, its names, a folder",

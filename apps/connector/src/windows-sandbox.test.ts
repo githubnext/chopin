@@ -10,7 +10,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, win32 } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import { PassThrough } from "node:stream";
 import type { Downloader } from "./images";
 import type { AgentSize } from "@chopin/protocol/connector";
@@ -321,6 +321,11 @@ async function sandboxFor(
 			},
 			async take(folder, sid) {
 				log.push(`take ${folder} ${sid}`);
+			},
+			// The test's folders are its user's own, and those it is in another's.
+			async show(folder) {
+				log.push(`show ${folder}`);
+				return folder.startsWith(base);
 			},
 		},
 		checkout: async (folder, at) => {
@@ -902,6 +907,40 @@ test("a session a dead chopin left that the start's sweep can't end holds its ro
 	await Bun.sleep(100);
 	expect(log).toContain("release planner 8192 MiB");
 	expect(existsSync(join(directory, "windows", "sessions", "00000000000000dd.json"))).toBe(false);
+});
+
+test("every account may see the folders a launch's own in chopin's state are in, up to the first that isn't chopin's user's, before its session signs in", async () => {
+	let log: Log = [];
+	let { sandbox, base, directory } = await sandboxFor(log);
+	// As a guest launch has them: its tokens and its agent's state, in its own folder in `guests`.
+	let guest = join(directory, "guests", "planner-shop-0a1b2c3d4e5f");
+	mkdirSync(guest, { recursive: true });
+	let way = [guest, join(directory, "guests"), directory, base, dirname(base)].map(at =>
+		`show ${at}`
+	);
+	let shown = () => log.filter(line => line.startsWith("show "));
+	await ran(sandbox, {
+		kind: "build",
+		command: ["atomic", "acp"],
+		cwd: "C:\\chopin-work",
+		env: {},
+		stdin: "ignore",
+		own: [join(guest, "launch.tokens"), join(guest, "launch.agent")],
+		agentHome: join(guest, "launch.agent"),
+	});
+	expect(shown()).toEqual([...way, ...way]);
+	expect(log.lastIndexOf(way.at(-1)!)).toBeLessThan(log.indexOf("start A1-B1"));
+	// A Planner's, given to its group, the same; its folder among the launches' is shown nothing.
+	log.length = 0;
+	let launch = { ...plannerLaunch(base, join(base, "shop")), own: [join(guest, "launch.tokens")] };
+	await sandbox.makeDisk!(launch.disk!);
+	await ran(sandbox, launch);
+	expect(shown()).toEqual(way);
+	expect(log.lastIndexOf(way.at(-1)!)).toBeLessThan(log.indexOf("start A2-B2"));
+	// Folders of a launch's own anywhere else are left as they are.
+	log.length = 0;
+	await ran(sandbox, plannerLaunch(base, join(base, "shop")));
+	expect(shown()).toEqual([]);
 });
 
 test("a launch with no repository starts in a working directory that is there", async () => {

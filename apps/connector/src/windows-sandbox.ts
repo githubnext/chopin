@@ -24,7 +24,13 @@ import { awaitingStart, type Launch, OutOfMemory, type Sandbox, type Spawned } f
 import { allowedEntry, allowedHosts, HOST_NAME, type SandboxSettings } from "./sandbox-policy";
 import { launchSecrets, startProxy } from "./sandbox-proxy";
 import { hostLoopbackInGuest } from "./launch-spec";
-import { checkOwnFolder, makePrivateFolder, sidKnown, takeSid } from "./windows-acl";
+import {
+	checkOwnFolder,
+	letEveryoneSee,
+	makePrivateFolder,
+	sidKnown,
+	takeSid,
+} from "./windows-acl";
 import { WINDOWS_PREPARE } from "./windows-prepare";
 import {
 	type Attached,
@@ -88,6 +94,12 @@ export type FolderAccess = {
 	lend(folder: string, sid: string, mode: "read" | "change" | "see"): Promise<void>;
 	/** Takes back everything `lend` gave `sid` on `folder`, refusing as `lend` does. */
 	take(folder: string, sid: string): Promise<void>;
+	/**
+	 * Lets every account see `folder` itself, its own attributes alone, nothing in it, and changes
+	 * nothing in it. Answers false, changing nothing, for a folder that isn't the connector's user's
+	 * own: another's, or a link.
+	 */
+	show(folder: string): Promise<boolean>;
 };
 
 const run = (file: string, args: string[]) =>
@@ -129,6 +141,9 @@ export function icaclsFolders(systemRoot = process.env.SystemRoot || "C:\\Window
 				return;
 			}
 			await run(icacls, [folder, "/remove:g", `*${sid}`, "/q"]);
+		},
+		async show(folder) {
+			return letEveryoneSee(folder);
 		},
 	};
 }
@@ -714,6 +729,20 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 	 * Makes `launch`'s account a member of its Planner's group, the group given the Planner's folder
 	 * and its `own` folders (each once, recorded), and answers where the Planner's repositories are.
 	 */
+	/**
+	 * Lets every account see the folders that `path`, a folder of a launch's own in chopin's state
+	 * (`directory`), is in: each one's own attributes alone, nothing in it, up from `path` while each
+	 * is the connector's user's own, the state folder and the profile's folders it is in among them.
+	 * Node finds where a folder really is by reading the attributes of every folder it is in, which in
+	 * a profile no other account may: a launch's Atomic couldn't read its AI accounts' model lists in
+	 * its state otherwise. From the first folder that isn't the user's own up, nothing changes.
+	 */
+	let showWay = async (path: string) => {
+		if (!under(path, directory)) return;
+		for (let at = dirname(path); dirname(at) !== at; at = dirname(at)) {
+			if (!(await folders.show(at))) return;
+		}
+	};
 	let joinPlanner = async (launch: Launch & { disk: string }, session: Session, held: Held) => {
 		let tree = plannerTree(launch.disk);
 		// Recorded before its group can exist, so a group is never left that no record names.
@@ -755,6 +784,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			record.giving = record.giving.filter(giving => giving !== key);
 			writeRecord(tree.record, record);
 		}
+		for (let [path] of wanted) await showWay(path);
 		return join(tree.folder, "work");
 	};
 	/** Runs `launch` in `held`'s session: in its job, through the launcher, where it has one (`inJob`). */
@@ -1080,6 +1110,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 								]);
 								for (let path of new Set([...launch.own ?? [], ...writes])) {
 									await lend(path, writes.has(path) ? "change" : "read");
+									await showWay(path);
 								}
 							}
 							for (let [index, path] of (launch.reads ?? []).entries()) {

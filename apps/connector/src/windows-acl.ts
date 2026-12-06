@@ -59,6 +59,10 @@ function open() {
 			returns: FFIType.i32,
 		},
 		ConvertSidToStringSidW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+		ConvertSecurityDescriptorToStringSecurityDescriptorW: {
+			args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.ptr],
+			returns: FFIType.i32,
+		},
 		GetSecurityInfo: {
 			args: [
 				FFIType.ptr,
@@ -130,11 +134,14 @@ function wide(text: string) {
 	return Buffer.from(`${text}\0`, "utf16le");
 }
 
-/** The UTF-16 string, ending in a NUL, at `at`, read a unit at a time; "" for a null pointer. */
-function wideAt(at: number) {
+/**
+ * The UTF-16 string, ending in a NUL, at `at`, read a unit at a time, `most` units at most; "" for a
+ * null pointer.
+ */
+function wideAt(at: number, most = 256) {
 	if (!at) return "";
 	let units: number[] = [];
-	for (let offset = 0; units.length < 256; offset += 2) {
+	for (let offset = 0; units.length < most; offset += 2) {
 		let unit = read.u16(at as never, offset);
 		if (!unit) break;
 		units.push(unit);
@@ -403,6 +410,9 @@ export function takeSid(path: string, sid: string) {
  */
 const WRITES = 0x2 | 0x4 | 0x40 | 0x10000 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000;
 
+/** What lets one see a folder or a file and nothing of it: FILE_READ_ATTRIBUTES and SYNCHRONIZE. */
+const SEES = 0x80 | 0x100000;
+
 /** How far others may reach a folder or a file, or what a folder holds: not at all, to read, or to change. */
 export type Reach = "none" | "read" | "write";
 
@@ -478,10 +488,136 @@ function othersReach(handle: number, path: string): Reach {
 			if (entry.type !== 0) return "write";
 			if (entry.sid && own.has(entry.sid)) continue;
 			if (entry.mask & WRITES) return "write";
+			// One that lets others see attributes alone, as `letEveryoneSee` gives, reads nothing.
+			if (!(entry.mask & ~SEES)) continue;
 			reach = "read";
 		}
 		return reach;
 	});
+}
+
+/** BUILTIN\\Users: every account that signs in to this machine, a launch's among them. */
+const USERS = "S-1-5-32-545";
+
+/**
+ * Lets every account see the folder `path` itself, its attributes alone: neither what is in it nor
+ * what its names are. Set through a handle to the folder itself, never what a link in its place
+ * leads to, and on it alone, so nothing in it changes. Node finds where a folder really is by reading
+ * the attributes of every folder it is in, which in a profile no other account may. Answers false,
+ * changing nothing, for one that isn't a folder of chopin's user's own: another's, one whose access
+ * it may not change, or a link.
+ */
+export function letEveryoneSee(path: string): boolean {
+	let k = api();
+	let name = wide(path);
+	// READ_CONTROL | WRITE_DAC; FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING,
+	// FILE_FLAG_BACKUP_SEMANTICS (a folder) | FILE_FLAG_OPEN_REPARSE_POINT (the link itself).
+	let handle = k.CreateFileW(
+		ptr(name),
+		0x20000 | 0x40000,
+		0x7,
+		null,
+		3,
+		0x02000000 | 0x00200000,
+		null,
+	);
+	if (!valid(handle)) {
+		let error = k.GetLastError();
+		// ERROR_ACCESS_DENIED.
+		if (error === 5) return false;
+		throw new Error(`Couldn't open ${path} (Windows error ${error}).`);
+	}
+	try {
+		// BY_HANDLE_FILE_INFORMATION: its attributes come first.
+		let info = new Uint32Array(13);
+		if (!k.GetFileInformationByHandle(handle, ptr(info))) {
+			throw new Error(`Couldn't read what ${path} is (Windows error ${k.GetLastError()}).`);
+		}
+		// A folder (FILE_ATTRIBUTE_DIRECTORY), not a link (FILE_ATTRIBUTE_REPARSE_POINT).
+		if ((info[0]! & 0x410) !== 0x10) return false;
+		let owner = new BigUint64Array(1);
+		let acl = new BigUint64Array(1);
+		let descriptor = new BigUint64Array(1);
+		// SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
+		let error = k.GetSecurityInfo(
+			handle,
+			1,
+			0x1 | 0x4,
+			ptr(owner),
+			null,
+			ptr(acl),
+			null,
+			ptr(descriptor),
+		);
+		if (error) throw new Error(`Couldn't read ${path}'s access (Windows error ${error}).`);
+		try {
+			if (sidText(Number(owner[0])) !== currentUserSid()) return false;
+			// None at all lets everyone in already.
+			if (!acl[0]) return true;
+			for (let entry of entries(Number(acl[0]), path)) {
+				// Not INHERIT_ONLY_ACE: it applies to the folder itself.
+				if (entry.type === 0 && entry.sid === USERS && !(entry.flags & 0x8) && entry.mask & 0x80) {
+					return true;
+				}
+			}
+			let text = new BigUint64Array(1);
+			let length = new Uint32Array(1);
+			// SDDL_REVISION_1, DACL_SECURITY_INFORMATION.
+			if (
+				!k.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+					Number(descriptor[0]) as never,
+					1,
+					0x4,
+					ptr(text),
+					ptr(length),
+				)
+			) {
+				throw new Error(`Couldn't read ${path}'s access (Windows error ${k.GetLastError()}).`);
+			}
+			let sddl: string;
+			try {
+				sddl = wideAt(Number(text[0]), length[0]! + 1);
+			} finally {
+				k.LocalFree(Number(text[0]) as never);
+			}
+			withDescriptor(seeing(sddl), made => {
+				// DACL_SECURITY_INFORMATION, set on this handle alone: Windows passes nothing on to what is in it.
+				if (!k.SetKernelObjectSecurity(handle as never, 0x4, made as never)) {
+					throw new Error(
+						`Couldn't let every account see ${path} (Windows error ${k.GetLastError()}).`,
+					);
+				}
+			});
+			return true;
+		} finally {
+			k.LocalFree(Number(descriptor[0]) as never);
+		}
+	} finally {
+		k.CloseHandle(handle);
+	}
+}
+
+/**
+ * The access `sddl` (`D:`, its flags, then its entries) with one more entry, letting every account
+ * read the folder's attributes, on it alone (`(A;;0x80;;;BU)`): after the folder's own entries and
+ * before those it inherits (`ID`), the order Windows keeps them in.
+ */
+function seeing(sddl: string) {
+	let at = sddl.length;
+	let depth = 0;
+	let start = 0;
+	for (let index = sddl.indexOf("("); index >= 0 && index < sddl.length; index++) {
+		let char = sddl[index];
+		if (char === "(" && depth++ === 0) start = index;
+		if (char !== ")" || --depth !== 0) continue;
+		// Its kind, then its flags, each two letters.
+		let flags = sddl.slice(start + 1, index).split(";")[1] ?? "";
+		if (flags.match(/../g)?.includes("ID")) {
+			at = start;
+			break;
+		}
+	}
+	return `${sddl.slice(0, at)}(A;;0x80;;;BU)${sddl.slice(at)}`;
 }
 
 /** TrustedInstaller, which owns Windows' own folders, as C:\'s may be. */
