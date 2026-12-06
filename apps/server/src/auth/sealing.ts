@@ -11,6 +11,7 @@ import { createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
 
 import { KeyVaultError, keyVaultKeyId } from "../azure/key-vault";
 import { corrupt, StorageError } from "../storage/errors";
+import { TwoClockMoment } from "../two-clocks";
 
 import type { KeyVaultKey } from "../azure/key-vault";
 
@@ -145,10 +146,7 @@ export class CredentialSealer {
 	 * Data keys unwrapped by this process, by key ID and wrapped key, each until it expires: on this
 	 * sealer's clock and on the monotonic clock both, so a clock set back keeps none longer.
 	 */
-	readonly #unwrapped = new Map<
-		string,
-		{ key: Promise<CryptoKey>; until: number; steady: number }
-	>();
+	readonly #unwrapped = new Map<string, { key: Promise<CryptoKey>; at: TwoClockMoment }>();
 	readonly #clock: () => number;
 	#reportedAt = -Infinity;
 
@@ -420,8 +418,8 @@ export class CredentialSealer {
 	}
 
 	/** How long `kept` is kept for yet: by whichever of the two clocks has less. */
-	#left(kept: { until: number; steady: number }): number {
-		return Math.min(kept.until - this.#clock(), kept.steady - performance.now());
+	#left(kept: { at: TwoClockMoment }): number {
+		return kept.at.left(UNWRAPPED_FOR_MS);
 	}
 
 	/** Drops every key kept past its time, read again or not. */
@@ -435,11 +433,7 @@ export class CredentialSealer {
 	#keep(name: string, key: Promise<CryptoKey>) {
 		this.#drop();
 		this.#unwrapped.delete(name);
-		this.#unwrapped.set(name, {
-			key,
-			until: this.#clock() + UNWRAPPED_FOR_MS,
-			steady: performance.now() + UNWRAPPED_FOR_MS,
-		});
+		this.#unwrapped.set(name, { key, at: new TwoClockMoment(this.#clock) });
 		while (this.#unwrapped.size > UNWRAPPED_KEPT) {
 			this.#unwrapped.delete(this.#unwrapped.keys().next().value!);
 		}
