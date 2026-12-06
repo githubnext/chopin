@@ -859,9 +859,14 @@ export async function requestSnapshotGrant(
 	);
 }
 
+/** How many times a restore's report is sent while Chopin waits for its snapshot store. */
+const RESTORED_TRIES = 5;
+/** The longest a restore's report waits before it is sent again. */
+const RESTORED_WAIT_MS = 10_000;
+
 async function sendSnapshotRequest(
 	url: string,
-	endpoint: "alias" | "status",
+	endpoint: "alias" | "rollback" | "status",
 	machine: string,
 	body: Record<string, unknown>,
 	signal: AbortSignal,
@@ -877,7 +882,14 @@ async function sendSnapshotRequest(
 	);
 	let parsed = await readSnapshotJson(response.body, IMAGE_REPLY_BYTES, deadline);
 	deadline.throwIfAborted();
-	return { status: response.status, value: snapshotObject(parsed) };
+	let retryAfter = response.headers.get("retry-after");
+	return {
+		status: response.status,
+		value: snapshotObject(parsed),
+		...(retryAfter !== null && /^[0-9]{1,5}$/.test(retryAfter)
+			? { retryAfterMs: Number(retryAfter) * 1000 }
+			: {}),
+	};
 }
 
 export function snapshotAlias(url: string, machine: string, planner: string) {
@@ -914,6 +926,31 @@ export function snapshotAlias(url: string, machine: string, planner: string) {
 					"snapshot-alias-refused",
 					"Chopin didn't confirm the restored generation.",
 				);
+			}
+		},
+		/**
+		 * Tells Chopin saved point `from`, the one the wake named, is published as `generation`. While
+		 * Chopin answers that it waits for its snapshot store, it asks again, after the wait Chopin
+		 * names, a few times.
+		 */
+		async restored(generation: number, from: number, signal: AbortSignal) {
+			for (let tries = 1;; tries++) {
+				let answer = await sendSnapshotRequest(url, "rollback", machine, {
+					planner,
+					from,
+					generation,
+				}, signal);
+				if (answer.status === 200 && answer.value?.generation === generation) return;
+				if (
+					answer.status !== 503 || answer.value?.error !== "snapshot-settlement-pending"
+					|| tries >= RESTORED_TRIES
+				) {
+					throw new ConnectorError(
+						"snapshot-rollback-refused",
+						"Chopin didn't confirm the restored saved point.",
+					);
+				}
+				await delay(Math.min(answer.retryAfterMs ?? RESTORED_WAIT_MS, RESTORED_WAIT_MS), signal);
 			}
 		},
 	};

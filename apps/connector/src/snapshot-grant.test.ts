@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { reportSnapshotStatus, requestSnapshotGrant } from "./machine";
+import { reportSnapshotStatus, requestSnapshotGrant, snapshotAlias } from "./machine";
 import { CONNECTOR_PROTOCOL_HEADER } from "@chopin/protocol/connector";
 
 const path = "/api/connector/snapshot-store";
@@ -193,6 +193,30 @@ test("a grant cannot substitute another document's storage prefix", async () => 
 	}
 });
 
+test("a grant restores a saved point only after a newer head it names, and an odd restore is no grant", async () => {
+	for (
+		let [rollback, read] of [
+			[{ head: 7 }, { head: 7 }],
+			[{ head: 4 }, "invalid"],
+			[{ head: 3 }, "invalid"],
+			[{ head: "7" }, "invalid"],
+			[{ head: 7, from: 1 }, "invalid"],
+			[7, "invalid"],
+		] as const
+	) {
+		let server = origin(() => Response.json({ ...grant(), rollback }));
+		try {
+			let answer = await ask(server.url).catch(() => "invalid" as const);
+			let outcome = answer === "invalid" || answer.kind !== "image"
+				? "invalid"
+				: answer.grant.rollback;
+			expect([rollback, outcome]).toEqual([rollback, read]);
+		} finally {
+			await server.stop(true);
+		}
+	}
+});
+
 test("a grant's base says the commit it was built from, and only a full commit hash counts", async () => {
 	for (
 		let [commit, read] of [
@@ -237,6 +261,39 @@ test("a Planner woken from its base tells Chopin both commits when its branch mo
 				head: "b".repeat(40),
 			},
 		]);
+	} finally {
+		await server.stop(true);
+	}
+});
+
+test("a restore's report names the saved point it restored, asks again while Chopin waits for its store, and fails on a refusal", async () => {
+	let asked: unknown[] = [];
+	let answers = [
+		() =>
+			Response.json({ error: "snapshot-settlement-pending" }, {
+				status: 503,
+				headers: { "Retry-After": "0" },
+			}),
+		() => Response.json({ generation: 4 }),
+		() => Response.json({ error: "snapshot-rollback-changed" }, { status: 409 }),
+	];
+	let server = origin(async request => {
+		expect(new URL(request.url).pathname).toBe("/api/connector/snapshot-store/rollback");
+		asked.push(await request.json());
+		return answers.shift()!();
+	});
+	try {
+		let report = snapshotAlias(server.url.origin, "machine-credential", "planner-credential");
+		let signal = new AbortController().signal;
+		await report.restored(4, 1, signal);
+		expect(asked).toEqual([
+			{ planner: "planner-credential", from: 1, generation: 4 },
+			{ planner: "planner-credential", from: 1, generation: 4 },
+		]);
+		await expect(report.restored(4, 1, signal)).rejects.toThrow(
+			"Chopin didn't confirm the restored saved point.",
+		);
+		expect(asked).toHaveLength(3);
 	} finally {
 		await server.stop(true);
 	}
