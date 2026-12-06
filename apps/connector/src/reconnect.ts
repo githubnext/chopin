@@ -57,6 +57,18 @@ export const CONNECT_TIMEOUT_MS = 15_000;
 export const HEALTHY_MS = 60_000;
 /** The longest a connector waits on Chopin's `Retry-After` before connecting again. */
 export const RETRY_AFTER_MOST_MS = 10 * 60_000;
+/**
+ * Chopin's refusals of a connection for now, because this machine's connections, or the pool's, are
+ * at their limit: tried again with the backoff, waits capped at `LIMITED_CAP_MS`, or as long as the
+ * refusal's `Retry-After` says.
+ */
+export const LIMITED_CODES = new Set([
+	"connection-limit",
+	"connection-rate-limited",
+	"pool-connections-full",
+]);
+/** The longest a connector's own backoff waits after a refusal for a connection limit. */
+export const LIMITED_CAP_MS = 60_000;
 
 /** Wait `ms`, or less when `signal` aborts first. */
 export function delay(ms: number, signal: AbortSignal) {

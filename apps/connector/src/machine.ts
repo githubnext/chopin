@@ -1749,6 +1749,10 @@ const RETRY_CODES = new Set([
 	"unavailable",
 	"owner-sign-in-required",
 	"requester-sign-in-required",
+	// A connection limit, this machine's or the pool's, frees up as connections end.
+	"connection-limit",
+	"connection-rate-limited",
+	"pool-connections-full",
 ]);
 /** Codes for a connection token Chopin no longer knows. */
 const FORGOTTEN_CODES = new Set(["connection-unavailable", "authentication-required"]);
