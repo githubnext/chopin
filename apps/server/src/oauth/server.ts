@@ -1689,8 +1689,10 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 		throw err;
 	}
 
-	/** Whether `grant` can still act at this Chopin's `/mcp`, as accepting and refreshing decide. */
-	/** A grant that can act for its person now, at `/mcp` or at the agent link. */
+	/**
+	 * Whether `grant` can still act for its person, at this Chopin's `/mcp` or its agent link, as
+	 * accepting and refreshing decide.
+	 */
 	function acting(grant: OAuthGrantRecord, now: Date): boolean {
 		return standing(grant, now) && resources.includes(grant.resource);
 	}
