@@ -156,12 +156,12 @@ test(
 	async ({ seed, join: enter }, testInfo) => {
 		let graph = preparedGraph();
 		let [connect, review] = graph.versions[0]!.definition.tasks;
-		Object.assign(connect!, { title: "Prove the decision core in `verified/src/login.rs`" });
+		Object.assign(connect!, { title: "Write the decision core in `authcore/src/login.rs`" });
 		Object.assign(review!, {
 			title: "Rewire `login` to call `plan_lookup` and `role_claim`",
-			goal: "`POST /api/auth/login` decides every outcome through **the proved code**.",
+			goal: "`POST /api/auth/login` decides every outcome through **the decision core**.",
 			acceptance: [
-				"`backend/Cargo.toml` depends on `verified` and `cargo build -p backend` succeeds.",
+				"`backend/Cargo.toml` depends on `authcore` and `cargo build -p backend` succeeds.",
 				"See [the plan](https://example.com/plan) for the _exact_ status codes.",
 			],
 		});
@@ -189,12 +189,12 @@ test(
 		await expect(detail.locator("code")).toHaveText([
 			"POST /api/auth/login",
 			"backend/Cargo.toml",
-			"verified",
+			"authcore",
 			"cargo build -p backend",
 			// The task it waits for, by its title.
-			"verified/src/login.rs",
+			"authcore/src/login.rs",
 		]);
-		await expect(detail.locator("strong")).toHaveText("the proved code");
+		await expect(detail.locator("strong")).toHaveText("the decision core");
 		await expect(detail.locator("em")).toHaveText("exact");
 		await expect(detail.getByRole("link", { name: "the plan", exact: true }))
 			.toHaveAttribute("href", "https://example.com/plan");
@@ -212,8 +212,8 @@ test(
 		let graph = preparedGraph();
 		let [connect] = graph.versions[0]!.definition.tasks;
 		Object.assign(connect!, {
-			title: "Prove the decision core in `verified/src/login.rs`, then keep every login, refresh"
-				+ " and logout outcome reachable through that one proved function so that nothing"
+			title: "Write the decision core in `authcore/src/login.rs`, then keep every login, refresh"
+				+ " and logout outcome reachable through that one shared function so that nothing"
 				+ " in the backend is decided twice or decided differently",
 		});
 		await seed("# Linked task\n\nThe second task is the one to read.\n", {
@@ -243,7 +243,7 @@ test(
 			expect(box.height, words).toBeGreaterThan(0);
 		}
 		// The title clamps at two lines with its code chip in the running text, not on a line of its own.
-		let toggle = view.getByRole("button", { name: /^Prove the decision core/ });
+		let toggle = view.getByRole("button", { name: /^Write the decision core/ });
 		let title = toggle.locator(".build-task-title");
 		let rows = await title.evaluate(element => {
 			let box = element.getBoundingClientRect();
