@@ -73,13 +73,16 @@ async function names(bar: Locator): Promise<string[]> {
  * Press a button on a message's toolbar as a pointer does: over the message, then on the button.
  * A row can still move under a resting pointer while the page settles after it opens, leaving the
  * pointer over the row before, whose text then lies over the bar; so the pointer goes back over
- * the message until the press lands on the button.
+ * the message until a trial press, which sends the page nothing, lands on the button. The button
+ * is then pressed once: a press that times out after the page took it would toggle twice if
+ * repeated.
  */
 async function press(message: Locator, button: Locator): Promise<void> {
 	await expect(async () => {
 		await message.hover();
-		await button.click({ timeout: 2_000 });
+		await button.click({ timeout: 2_000, trial: true });
 	}).toPass({ timeout: 15_000 });
+	await button.click();
 }
 
 async function openThread(page: Page): Promise<Locator> {
