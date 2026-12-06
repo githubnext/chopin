@@ -292,7 +292,7 @@ describe("the database for agent sessions on the connector", () => {
 		let atomic = AGENTS.find(agent => agent.id === "atomic")!;
 		let named = [...atomic.image, ...atomic.imageInstall ?? [], ...atomic.imageInstallWindows ?? []]
 			.flatMap(text =>
-				[...text.matchAll(/(?:\batomic@|--ref )(\d+\.\d+\.\d+)/g)].map(match => match[1])
+				[...text.matchAll(/(?:\batomic@|--ref )([^\s'"]+)/g)].map(match => match[1])
 			);
 		expect(named.length).toBeGreaterThan(2);
 		expect(new Set(named)).toEqual(new Set([STORE_ADAPTER_VERSION]));
