@@ -126,6 +126,8 @@ const ENGINE_NAME =
 /** The longest head and manifest a collection reads, as Chopin reads them elsewhere. */
 const HEAD_BYTES = 4 * 1024;
 const MANIFEST_BYTES = 1024 * 1024;
+/** A blob that is there, but longer than a read of it may take: never taken for one that isn't. */
+const TOO_LARGE = Symbol("too large");
 /** How many times a planned delete is asked before a sweep leaves its collection for the next. */
 const DELETE_TRIES = 3;
 /** How many deletes a collection has in flight at once. */
@@ -591,8 +593,8 @@ export class SnapshotStore {
 		let keep = new Set<string>();
 		for (let generation of begun.generations) {
 			let key = `manifests/${generation.snapshotId}.json`;
-			let text = await this.read(segments, key, MANIFEST_BYTES);
-			if (text === undefined) return undefined;
+			let text = await this.#readWhole(segments, key, MANIFEST_BYTES);
+			if (text === undefined || text === TOO_LARGE) return undefined;
 			let sha = createHash("sha256").update(text).digest("hex");
 			let names = text && sha === generation.manifestSha256 ? manifestNames(text) : undefined;
 			if (!names) return undefined;
@@ -602,12 +604,18 @@ export class SnapshotStore {
 		if (begun.chain === undefined) return keep;
 		let headKey = `heads/${begun.chain}.json`;
 		keep.add(headKey);
-		let head = await this.read(segments, headKey, HEAD_BYTES);
+		// A head, or the manifest it names, that is there but can't be read whole or as one names
+		// objects nobody can tell: everything is kept. Only one that isn't there names nothing more.
+		let head = await this.#readWhole(segments, headKey, HEAD_BYTES);
+		if (head === TOO_LARGE) return undefined;
 		let manifestKey = head === undefined ? undefined : headManifest(head);
 		if (manifestKey === undefined) return keep;
 		keep.add(manifestKey);
-		let text = await this.read(segments, manifestKey, MANIFEST_BYTES);
-		for (let name of (text === undefined ? undefined : manifestNames(text)) ?? []) keep.add(name);
+		let text = await this.#readWhole(segments, manifestKey, MANIFEST_BYTES);
+		if (text === undefined) return keep;
+		let names = text === TOO_LARGE ? undefined : manifestNames(text);
+		if (!names) return undefined;
+		for (let name of names) keep.add(name);
 		return keep;
 	}
 
@@ -743,10 +751,20 @@ export class SnapshotStore {
 	 * the store can't be read.
 	 */
 	async read(segments: string[], key: string, cap: number): Promise<string | undefined> {
+		let text = await this.#readWhole(segments, key, cap);
+		return text === TOO_LARGE ? undefined : text;
+	}
+
+	/** As `read`, but a blob that is there and longer than `cap` bytes is `TOO_LARGE`, never none. */
+	async #readWhole(
+		segments: string[],
+		key: string,
+		cap: number,
+	): Promise<string | undefined | typeof TOO_LARGE> {
 		let answer = await this.#blob("GET", segments, key, cap);
 		if (blobMissing(answer)) return undefined;
 		if (answer.status !== 200) throw this.#refused(`to read ${key}`, answer, DATA);
-		return answer.whole ? answer.text : undefined;
+		return answer.whole ? answer.text : TOO_LARGE;
 	}
 
 	/**

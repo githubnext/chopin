@@ -568,7 +568,7 @@ The following table lists what the snapshot store's routes answer, and the serve
   - In a document that still exists, Chopin deletes only the names the snapshot engine writes: chain heads (`heads/`), manifests (`manifests/`), and data objects (`data/`). Anything else stays.
   - Before its first delete, Chopin writes in PostgreSQL what it deletes, each blob with the ETag it was listed with. Until every blob on that list is gone, the document's wakes keep waiting.
   - Each blob goes only with the ETag it was listed with, so one written since stays.
-  - A prefix whose listing Chopin can't fully read keeps everything, and so does a document whose recorded manifest Chopin can't read, or that differs from the one it recorded.
+  - A prefix whose listing Chopin can't fully read keeps everything. So does a document whose recorded manifest Chopin can't read, or that differs from the one it recorded, and one whose current head, or the manifest the head names, is there but too large to read or not a manifest.
   - A top-level name starting with `_` is never a repository's.
   - On an account with a hierarchical namespace, Chopin deletes the files first, then the empty folders, deepest first, and a deleted document's own folder last. A folder that something was written to since stays.
   - No Planner's saved file is deleted for its age, and no clock decides which are deleted. Only the snapshot probe's own check files go after a day.
