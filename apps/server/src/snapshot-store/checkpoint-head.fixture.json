@@ -1,0 +1,10 @@
+{
+	"version": 1,
+	"generation": 2,
+	"writerId": "test-machine",
+	"snapshotId": "snap-d20fbe5c150f9210908b49fa62e7c952",
+	"manifestKey": "manifests/snap-d20fbe5c150f9210908b49fa62e7c952.json",
+	"manifestSha256": "404eba48d5ec80e1665a5649d73d534a8414b2449b6cccd44d62bcaf1e6abb69",
+	"baseFingerprint": "e4caa87b0a7fcd5258724bf5faef1d7615b7bd8e183af58eacf280c2afc39401",
+	"updatedAt": "2026-12-05T20:50:16.414Z"
+}

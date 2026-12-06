@@ -37,6 +37,22 @@
 			}
 		},
 		{
+			"purpose": "record",
+			"expiresAt": 1798758300000,
+			"fields": {
+				"baseId": "base-1",
+				"digest": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+				"helperKeyId": "c1cf04104a0f0a41"
+			},
+			"canonicalPayload": "{\"baseId\":\"base-1\",\"digest\":\"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\",\"expiresAt\":1798758300000,\"helperKeyId\":\"c1cf04104a0f0a41\",\"purpose\":\"record\"}",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZXhwaXJlc0F0IjoxNzk4NzU4MzAwMDAwLCJoZWxwZXJLZXlJZCI6ImMxY2YwNDEwNGEwZjBhNDEiLCJwdXJwb3NlIjoicmVjb3JkIn0",
+				"signature": "OF9xW6M808QJkuEl5WSsJfQ4-KIGCSLmD88e7eKMjnLI7C6uYdO7MNny0oRP9hNz5tJfZfyAYgdFGaRbylbgCg"
+			}
+		},
+		{
 			"purpose": "builder-lease",
 			"expiresAt": 1798761600000,
 			"fields": {
@@ -183,6 +199,45 @@
 				"keyId": "b184520a24c21584",
 				"payload": "eyJleHBpcmVzQXQiOjE3OTg3NjE2MDAwMDAsIm4iOltbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1sxXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXSwicHVycG9zZSI6InJlY29yZCJ9",
 				"signature": "IUx4bNZQnXjYfD606Q3U1Nx8Fx37zdaREt4RK3zxGT7HxwfsUk4zhsCkr-nuTvXZ_lLs_5jySxf6R7rZy2mCBw"
+			}
+		},
+		{
+			"note": "a helper's checkpoint of a Planner's image, signed for 400 days",
+			"purpose": "checkpoint",
+			"expiresAt": 1833318000000,
+			"fields": {
+				"document": "document-1",
+				"chain": "planner-0",
+				"generation": 1,
+				"baseId": "pool-base-1",
+				"digest": "3333333333333333333333333333333333333333333333333333333333333333",
+				"turn": "01JBZ8F5T3W2K9Q4M6N7P8R0SV"
+			},
+			"canonicalPayload": "{\"baseId\":\"pool-base-1\",\"chain\":\"planner-0\",\"digest\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"document\":\"document-1\",\"expiresAt\":1833318000000,\"generation\":1,\"purpose\":\"checkpoint\",\"turn\":\"01JBZ8F5T3W2K9Q4M6N7P8R0SV\"}",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJwb29sLWJhc2UtMSIsImNoYWluIjoicGxhbm5lci0wIiwiZGlnZXN0IjoiMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMyIsImRvY3VtZW50IjoiZG9jdW1lbnQtMSIsImV4cGlyZXNBdCI6MTgzMzMxODAwMDAwMCwiZ2VuZXJhdGlvbiI6MSwicHVycG9zZSI6ImNoZWNrcG9pbnQiLCJ0dXJuIjoiMDFKQlo4RjVUM1cySzlRNE02TjdQOFIwU1YifQ",
+				"signature": "7q0ePMfRODDXDxh1qQcETgLSkm9E5QnSCVN5KMyHiUx6V_G0SoIXNW8H-oAm0ohuZQAzU8ac_9y30518d3mJDA"
+			}
+		},
+		{
+			"note": "a helper's checkpoint of a repository base it built, signed for 400 days",
+			"purpose": "base",
+			"expiresAt": 1833318000000,
+			"fields": {
+				"repository": "octo/repo",
+				"os": "linux",
+				"environment": "env-1",
+				"baseId": "builder-image-1",
+				"digest": "4444444444444444444444444444444444444444444444444444444444444444"
+			},
+			"canonicalPayload": "{\"baseId\":\"builder-image-1\",\"digest\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"environment\":\"env-1\",\"expiresAt\":1833318000000,\"os\":\"linux\",\"purpose\":\"base\",\"repository\":\"octo/repo\"}",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJidWlsZGVyLWltYWdlLTEiLCJkaWdlc3QiOiI0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0IiwiZW52aXJvbm1lbnQiOiJlbnYtMSIsImV4cGlyZXNBdCI6MTgzMzMxODAwMDAwMCwib3MiOiJsaW51eCIsInB1cnBvc2UiOiJiYXNlIiwicmVwb3NpdG9yeSI6Im9jdG8vcmVwbyJ9",
+				"signature": "MY4r2gy9bgpO0rFD7yzVYpdMrI23GTTw4OhQw6UPngrT8ngQecdSrDPrkazzjJTGGU_uu_CduG97pHz_T8GxDw"
 			}
 		}
 	],

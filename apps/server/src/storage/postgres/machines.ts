@@ -23,7 +23,11 @@ import type {
 	PoolImageReservation,
 	PoolKeyChallenge,
 	PoolOs,
+	SnapshotAccess,
 	SnapshotBase,
+	SnapshotChange,
+	SnapshotState,
+	SnapshotView,
 	StoredMachine,
 } from "../model";
 import type { MachineStore } from "../port";
@@ -53,6 +57,9 @@ type MachineRow = {
 	resourceId: string | null;
 	vmId: string | null;
 	helperPublicKey: string | null;
+	snapshotSignerRevokedAt: Date | string | null;
+	snapshotModeChain: string | null;
+	snapshotMode: "image" | "legacy" | null;
 	runnerKey: string | null;
 	leasedDocument: string | null;
 	leasedTo: string | null;
@@ -73,6 +80,8 @@ const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS
 	revoked_at AS "revokedAt", vm_problem AS "vmProblem", resource_limits AS "resourceLimits",
 	resource_report AS "resourceReport", capabilities, draining_at AS "drainingAt",
 	resource_id AS "resourceId", vm_id AS "vmId", helper_public_key AS "helperPublicKey",
+	snapshot_signer_revoked_at AS "snapshotSignerRevokedAt",
+	snapshot_mode_chain AS "snapshotModeChain", snapshot_mode AS "snapshotMode",
 	runner_key AS "runnerKey", leased_document AS "leasedDocument",
 	leased_to AS "leasedTo", leased_at AS "leasedAt", spent_at AS "spentAt",
 	planner_saved AS "plannerSaved", planner_turn AS "plannerTurn",
@@ -124,6 +133,12 @@ function machine(row: MachineRow): StoredMachine {
 		...(row.resourceId ? { resourceId: row.resourceId } : {}),
 		...(row.vmId ? { vmId: row.vmId } : {}),
 		...(row.helperPublicKey ? { helperPublicKey: row.helperPublicKey } : {}),
+		...(row.snapshotSignerRevokedAt
+			? { snapshotSignerRevokedAt: new Date(row.snapshotSignerRevokedAt) }
+			: {}),
+		...(row.snapshotMode && row.snapshotModeChain
+			? { snapshotMode: { chain: row.snapshotModeChain, kind: row.snapshotMode } }
+			: {}),
 		...(row.runnerKey && row.leasedDocument && row.leasedTo && row.leasedAt
 			? {
 				lease: {
@@ -913,6 +928,167 @@ export class PostgresMachineStore implements MachineStore {
 					RETURNING id
 				`;
 				return updated.length > 0;
+			}));
+	}
+	editSnapshots<T>(
+		lease: Lease,
+		document: string,
+		machineId: string | undefined,
+		change: (view: SnapshotView) => SnapshotChange<T>,
+		access?: SnapshotAccess,
+	) {
+		return this.run("edit snapshot records", () =>
+			this.sql.begin(async transaction => {
+				await this.fence(transaction, lease);
+				let [channel] = await transaction<{ reset: Date | null }[]>`
+				SELECT planner_reset_at AS reset FROM channels
+				WHERE id = ${document} AND archived_at IS NULL FOR UPDATE
+			`;
+				if (!channel) return undefined;
+				let [row] = await transaction<{ state: SnapshotState | string }[]>`
+				SELECT state FROM snapshot_state WHERE document = ${document}
+			`;
+				let state = row && parsed(row.state);
+				let id = machineId ?? state?.machineId;
+				let [current] = id
+					? await transaction<MachineRow[]>`
+				SELECT ${transaction.unsafe(COLUMNS)} FROM machines
+				WHERE id = ${id} AND leased_document = ${document} AND kind = 'pool'
+				FOR UPDATE
+			`
+					: [];
+				// The credential the request came with, still live for this machine's current token and
+				// this document, held against its withdrawal until the change commits.
+				let issued = access?.credential;
+				if (issued) {
+					if (!current) return undefined;
+					let [held] = await transaction<{ live: number }[]>`
+					SELECT 1 AS live FROM planner_credentials
+					WHERE digest = ${issued.digest} AND channel_id = ${document} AND machine_id = ${current.id}
+						AND expires_at > clock_timestamp()
+						AND (machine_token_hash = ${current.tokenHash}
+							OR (machine_token_hash IS NULL AND ${
+						current.tokenIssuedAt ?? null
+					}::timestamptz IS NULL))
+					FOR SHARE
+				`;
+					if (!held) return undefined;
+				}
+				let priorLeaseActive = false;
+				if (state && state.machineId !== id && !state.loss) {
+					let [prior] = await transaction<{ id: string }[]>`
+					SELECT id FROM machines WHERE id = ${state.machineId} AND leased_document = ${document}
+						AND spent_at IS NULL AND revoked_at IS NULL
+				`;
+					priorLeaseActive = !!prior;
+				}
+				let chain = `planner-${channel.reset?.getTime() ?? 0}`;
+				let signerRevoked = false;
+				let signers = new Set([
+					access?.baseSignerId,
+					state?.chain === chain ? state.head?.signerMachineId : undefined,
+				]);
+				for (let originId of signers) {
+					if (!originId) continue;
+					let [origin] = originId === id ? (current ? [current] : []) : await transaction<
+						{ snapshotSignerRevokedAt: Date | null }[]
+					>`SELECT snapshot_signer_revoked_at AS "snapshotSignerRevokedAt"
+				  FROM machines WHERE id = ${originId} FOR SHARE`;
+					if (!origin || origin.snapshotSignerRevokedAt !== null) signerRevoked = true;
+				}
+				// The row lock above keeps the credential from being withdrawn, not from running out while
+				// the other locks were waited for: its deadline is read again, now that they are held.
+				if (issued) {
+					let [live] = await transaction<{ live: number }[]>`
+					SELECT 1 AS live FROM planner_credentials
+					WHERE digest = ${issued.digest} AND expires_at > clock_timestamp()
+				`;
+					if (!live) return undefined;
+				}
+				let next = change({
+					chain,
+					state,
+					machine: current && machine(current),
+					priorLeaseActive,
+					signerRevoked,
+				});
+				if (next.state) {
+					let head = next.state.head;
+					if (head && head.generation !== state?.head?.generation) {
+						await transaction`
+						INSERT INTO snapshot_generations (
+							document, chain, generation, base_id, digest, turn_id, signer_key_id,
+							signer_machine_id, attestation_fingerprint, snapshot_id, manifest_sha256, aliased_from,
+							recorded_at
+						) VALUES (
+							${document}, ${next.state.chain}, ${head.generation}, ${head.baseId}, ${head.digest},
+							${head.turn}, ${head.signerKeyId}, ${head.signerMachineId}, ${head.attestationFingerprint},
+							${head.snapshotId}, ${head.manifestSha256}, ${head.aliasedFrom ?? null}, ${new Date(
+							head.recordedAt,
+						)}
+						)
+					`;
+					}
+					await transaction`
+					INSERT INTO snapshot_state (document, state) VALUES (${document}, ${
+						JSON.stringify(next.state)
+					}::text::jsonb)
+					ON CONFLICT (document) DO UPDATE SET state = EXCLUDED.state
+				`;
+				}
+				if (current && next.mode && current.snapshotModeChain !== chain) {
+					await transaction`UPDATE machines SET snapshot_mode_chain = ${chain}, snapshot_mode = ${next.mode} WHERE id = ${current.id}`;
+				}
+				if (current && next.planner) {
+					let planner = next.planner;
+					await transaction`
+					UPDATE machines SET planner_saved = ${planner.plannerSaved ?? null},
+						planner_jobs = ${JSON.stringify(planner.plannerJobs ?? {})}::text::jsonb
+					WHERE id = ${current.id}
+				`;
+				}
+				return next.result;
+			}));
+	}
+	snapshotPlacement() {
+		return this.run("read snapshot placement needs", async () => {
+			let rows = await this.sql<{ id: string; chain: string | null }[]>`
+				SELECT id, NULL::text AS chain FROM machines
+				WHERE kind = 'pool' AND helper_public_key IS NOT NULL
+					AND revoked_at IS NULL AND snapshot_signer_revoked_at IS NULL AND spent_at IS NULL
+				UNION ALL
+				SELECT channels.id, state->>'chain' AS chain FROM snapshot_state
+				JOIN channels ON channels.id = snapshot_state.document
+				WHERE channels.archived_at IS NULL
+					AND state->>'chain' = 'planner-' || COALESCE(floor(EXTRACT(EPOCH FROM planner_reset_at) * 1000)::bigint, 0)
+					AND (state ? 'head' OR (state ? 'loss' AND NOT (state->'loss' ? 'settled')))
+			`;
+			return {
+				helpers: rows.filter(row => row.chain === null).map(row => row.id),
+				documents: rows.flatMap(row =>
+					row.chain === null ? [] : [{ document: row.id, chain: row.chain }]
+				),
+			};
+		});
+	}
+	snapshotNoticeDocuments() {
+		return this.run("read pending snapshot notices", async () => {
+			let rows = await this.sql<{ document: string }[]>`
+				SELECT snapshot_state.document FROM snapshot_state
+				JOIN channels ON channels.id = snapshot_state.document
+				WHERE snapshot_state.state ? 'notices' AND channels.archived_at IS NULL
+			`;
+			return rows.map(row => row.document);
+		});
+	}
+	revokeSnapshotSigner(lease: Lease, id: string, now: Date) {
+		return this.run("revoke snapshot signer", () =>
+			this.sql.begin(async transaction => {
+				await this.fence(transaction, lease);
+				await transaction`
+				UPDATE machines SET snapshot_signer_revoked_at = ${now}
+				WHERE id = ${id} AND kind = 'pool' AND snapshot_signer_revoked_at IS NULL
+			`;
 			}));
 	}
 	reportCapabilities(id: string, capabilities?: string[], tokenHash?: Uint8Array) {

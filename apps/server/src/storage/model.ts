@@ -374,6 +374,8 @@ export type StoredMachine = {
 	resourceId?: string;
 	vmId?: string;
 	helperPublicKey?: string;
+	snapshotSignerRevokedAt?: Date;
+	snapshotMode?: { chain: string; kind: "image" | "legacy" };
 	/**
 	 * The runner a pool machine is leased as, set once (`MachineStore.lease`): its key
 	 * (`runnerKey`), its document, and who asked for the work that leased it, and when.
@@ -416,6 +418,62 @@ export type PlannerRecord =
 	& Pick<StoredMachine, "plannerTurnId" | "plannerSaved" | "plannerJobs" | "plannerUnsaved">;
 /** What a pool machine is leased as: one document's runner. */
 export type MachineLease = { key: string; document: string; userId: string; at: Date };
+
+export type SnapshotGeneration = {
+	generation: number;
+	baseId: string;
+	digest: string;
+	turn: string;
+	signerKeyId: string;
+	signerMachineId: string;
+	recordedAt: number;
+	attestationFingerprint: string;
+	snapshotId: string;
+	/** The SHA-256 of the generation's manifest as Chopin accepted it. */
+	manifestSha256: string;
+	aliasedFrom?: number;
+};
+
+export type SnapshotAlias = {
+	fromGeneration: number;
+	generation: number;
+	machineId: string;
+	contentHash: string;
+};
+
+export type SnapshotState = {
+	chain: string;
+	machineId: string;
+	baseId: string;
+	baseContent?: { id: string; rawSha256: string; compactSha256: string };
+	head?: SnapshotGeneration;
+	alias?: SnapshotAlias;
+	aliasBlocked?: true;
+	issuedTurns?: { turn: string; session?: string }[];
+	notices?: { id: string; text: string }[];
+	loss?: {
+		at: number;
+		turn?: string;
+		jobs?: string[];
+		settled?: true;
+	};
+};
+
+export type SnapshotView = {
+	chain: string;
+	state: SnapshotState | undefined;
+	machine: StoredMachine | undefined;
+	priorLeaseActive: boolean;
+	signerRevoked: boolean;
+};
+
+export type SnapshotChange<T> = {
+	result: T;
+	state?: SnapshotState;
+	planner?: PlannerRecord;
+	mode?: "image" | "legacy";
+};
+
 /**
  * A pool machine's lease to build one repository's base, for one OS and one pool image: the base's
  * id, chosen as it is leased, and the helper key that must sign it. It ends at `expiresAt`.
@@ -494,6 +552,8 @@ export type PoolImageChallengeUse =
 export type CreateMachine = Omit<
 	StoredMachine,
 	| "helperPublicKey"
+	| "snapshotSignerRevokedAt"
+	| "snapshotMode"
 	| "reauthorizeAt"
 	| "revokedAt"
 	| "vmProblem"
@@ -1621,6 +1681,12 @@ export type StoredRepositoryLogin = {
 };
 
 /** A paired machine's Planner credential, known by the digest of its token and never the token. */
+/**
+ * What a snapshot edit checks in its own transaction: the machine that signed the document's base,
+ * and the Planner credential the request came with, still live for this machine and document.
+ */
+export type SnapshotAccess = { baseSignerId?: string; credential?: PlannerCredential };
+
 export type PlannerCredential = {
 	/** SHA-256 of the credential. */
 	digest: Uint8Array;

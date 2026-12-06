@@ -2168,6 +2168,7 @@ if (url) {
 				"078_oauth",
 				"079_oauth_grant_acknowledged",
 				"080_snapshot_pairing",
+				"081_snapshot_generations",
 				"082_github_revocations",
 				"083_oauth_dpop",
 				"084_snapshot_builders",

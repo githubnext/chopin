@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ClientMessageOf } from "@chopin/agent-link";
 import { capabilities, ExperimentError, limits, sourceSchema } from "@chopin/experiment";
 import { publicInvestigation as publicRecord } from "@chopin/experiment/records";
 import type { Investigation, InvestigationProvenance } from "@chopin/experiment/records";
@@ -13,6 +14,7 @@ import type {
 	ChannelRecord,
 	RepositoryLoginSlot,
 	SnapshotBase,
+	SnapshotState,
 	StoredMachine,
 } from "../storage/model";
 import { signedOutSince } from "../auth/session";
@@ -132,6 +134,16 @@ import {
 	signBuilderLease,
 } from "./pool-bases";
 import type { BaseKey, BaseWait } from "./pool-bases";
+import { checkpointFingerprint, signBaseRecord, signWakeRecord } from "./snapshot-checkpoint";
+import { beginSnapshotAlias, canPublishAlias, finishSnapshotAlias } from "./snapshot-alias";
+import { readAliasCandidate, readAliasPreparation } from "../snapshot-store/checkpoint-head";
+import {
+	acknowledgeSnapshot,
+	markSnapshotLoss,
+	prepareSnapshotWake,
+	resolveSnapshotLoss,
+	storeIssuedSnapshotTurn,
+} from "./snapshot-generations";
 import {
 	lacking,
 	osOf as documentOs,
@@ -313,6 +325,7 @@ type Options = {
 	 * (`POST /api/pool/notices`); resolves once it is there.
 	 */
 	operatorNotice?: (documentId: string, notice: { id: string; text: string }) => Promise<void>;
+	snapshotNotice?: (documentId: string, notice: { id: string; text: string }) => Promise<boolean>;
 	/** Who may start a document's Planner changed, so what Chat says about it may have. */
 	plannerStatus?: (documentId: string) => void;
 	/** What a document's runner runs or how far it has come changed (`runnerStatus`). */
@@ -1178,8 +1191,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let from = runnerOf(machineId);
 		let now = auth.clock();
 		let { state, effects } = step(from, event, now.getTime(), options.poolRunnerReleaseMs);
+		let snapshotLossDocument: string | undefined;
 		// What storage must hold first: the step is committed only once it does.
 		for (let effect of effects) {
+			if (
+				auth.config.snapshotImages && options.snapshotStore && effect.type === "notice"
+				&& effect.why === "gone" && effect.document
+				&& (effect.notice === "unsaved-dropped" || effect.notice === "unconfirmed-dropped")
+			) {
+				let marked = await auth.storage.machines.editSnapshots(
+					options.lease(),
+					effect.document,
+					machineId,
+					view => markSnapshotLoss(view, now.getTime()),
+				);
+				if (marked) snapshotLossDocument = effect.document;
+			}
 			if (effect.type === "persist-lease" && effect.builder !== undefined) {
 				let leasing = leasingBuilders.get(effect.builder);
 				// Its lease runs from this step, as its runner's does: one instant for both clocks.
@@ -1259,6 +1286,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 							effect.document,
 							NOTICES["signed-out"](user?.login ?? person ?? "someone", auth.config.origin),
 						);
+					} else if (effect.why === "gone" && snapshotLossDocument === effect.document) {
+						options.attachments?.()?.forgetUnsaved(effect.document);
+						await settleSnapshotLoss(effect.document, machineId);
 					} else if (effect.why === "gone" && effect.notice === "unsaved-dropped") {
 						lostUnsaved(effect.document, true);
 					} else {
@@ -1403,6 +1433,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			case "persist-spend":
 				try {
 					await auth.storage.machines.spend(options.lease(), machineId, auth.clock());
+					snapshotStartWaiters.delete(machineId);
 				} catch (error) {
 					console.error("chopin: could not spend a pool machine -", error);
 					return false;
@@ -1444,6 +1475,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * End a runner's Planner's copy there: its link closes, its credentials, App tokens, repository
 	 * login and hold end, its place in the line goes, and its connector hears it left, so it removes
 	 * what it kept. False where it can't be now: its runner still owes it, and it is ended again.
+	 * One the machine couldn't start for want of restoring its saved files (`sentBack`) goes back in
+	 * line where it stood, with its person's turn, before anyone's ask for it places it anew.
 	 */
 	async function endRunnerPlanner(machineId: string, documentId: string): Promise<boolean> {
 		let id = plannerItem(documentId);
@@ -1454,7 +1487,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			console.error("chopin: could not end a runner's Planner -", error);
 			return false;
 		}
-		poolQueue.release(id);
+		if (sentBack.get(id) === machineId && poolQueue.machineOf(id) === machineId) {
+			poolQueue.requeue(id);
+		} else poolQueue.release(id);
 		plannerStopped(machineId, documentId);
 		if (plannerRequests.has(documentId)) {
 			let channel = await auth.storage.channels.get(documentId);
@@ -1471,6 +1506,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		poolIdle.delete(id);
 		yielding.delete(id);
 		runnerStops.delete(id);
+		sentBack.delete(id);
 		if (defaults.get(documentId) === machineId) defaults.delete(documentId);
 		let told = yieldedOn.get(machineId) ?? new Set<string>();
 		told.add(documentId);
@@ -1520,6 +1556,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		machineId: string,
 		how: "start-deadline" | "start-failed",
 	) {
+		if (snapshotStartWaiters.has(machineId)) return;
 		let said = startFailures.get(documentId)?.get(machineId);
 		if (!said || START_FAILURE_SIDE[said.kind] === "machine") {
 			breakerStep({ type: "miss", document: documentId, machine: machineId });
@@ -1687,6 +1724,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return admitted !== false && admits(runnerOf(machineId));
 		}
 		if (item.kind === "planner" && !plannerCanLease(item)) return false;
+		if (item.kind === "planner") await settleSnapshotLoss(item.documentId);
 		let leased = await runnerEvent(machineId, {
 			type: "lease",
 			key,
@@ -1720,11 +1758,33 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * where the App reads the repository for its requester, as it starts from what the App read
 	 * (`sourceFor`, `appReaches`, asked before admission: `knowReach`).
 	 */
+	let snapshotNeeds = new Map<string, string>();
+	let snapshotHelpers = new Set<string>();
+	let snapshotStartWaiters = new Set<string>();
+	/**
+	 * The Planners a machine couldn't start for want of restoring their saved files, by item, and that
+	 * machine, until their copy there ends (`endRunnerPlanner`, tried again while it can't).
+	 */
+	let sentBack = new Map<string, string>();
+	let snapshotWaitNotices = new Map<string, string>();
+
+	function snapshotPlacementAllows(
+		machineId: string,
+		capabilities: string[] | undefined,
+		document: string,
+	) {
+		if (!auth.config.snapshotImages || !snapshotNeeds.has(document)) return true;
+		let labels = poolLabels(capabilities);
+		return !!options.snapshotStore && snapshotHelpers.has(machineId) && labels.ok
+			&& labels.labels.os === "linux";
+	}
+
 	function lineTakes(machineId: string, item: PoolItem) {
 		let connection = connections.newest(machineId);
 		if (
 			!connection || !isPool(connection) || !takesGuests(connection)
 			|| !serves(connection, item.repositoryId) || !runnerTakes(machineId, connection, item)
+			|| !snapshotPlacementAllows(machineId, connection.about?.capabilities, item.documentId)
 		) return false;
 		if (lacking(connection.about?.capabilities, needsOnPool(item.needs)).length) return false;
 		if (item.kind === "planner" && !runsPlanners(connection)) return false;
@@ -2246,6 +2306,202 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		poolCopies.set(item.id, { machineId, item, after: "move" });
 		connections.wakePool();
 	}
+	async function settleSnapshotLoss(documentId: string, atLoss?: string): Promise<boolean> {
+		let store = options.snapshotStore;
+		if (!auth.config.snapshotImages || !store) return true;
+		let machineStore = auth.storage.machines;
+		let current = () =>
+			machineStore.editSnapshots(options.lease(), documentId, undefined, ({ chain, state }) => ({
+				result: { chain, state },
+			}));
+		let initial = await current();
+		let pending = initial?.state;
+		postSnapshotNotices(documentId, pending);
+		if (
+			!pending?.loss || pending.chain !== initial?.chain || pending.loss.settled
+			|| (atLoss && pending.machineId !== atLoss)
+		) return true;
+		let channel = await auth.storage.channels.get(documentId);
+		if (!channel || channel.archivedAt) return true;
+		let found = await store.checkpointHead(
+			channel.repositoryId,
+			documentId,
+			pending.chain,
+			{
+				generation: (pending.head?.generation ?? 0) + 1,
+				baseId: pending.baseId,
+				...(pending.baseContent ? { baseContent: pending.baseContent } : {}),
+			},
+		);
+		let outcome = await machineStore.editSnapshots(
+			options.lease(),
+			documentId,
+			pending.machineId,
+			view => {
+				let next = resolveSnapshotLoss(view, documentId, pending, found, auth.clock().getTime());
+				return { ...next, result: { kind: next.result, state: next.state } };
+			},
+		);
+		if (outcome?.kind === "pending") {
+			if (atLoss) {
+				console.warn(
+					`chopin: snapshot loss settlement deferred machine=${atLoss} document=${documentId}; the next wake will retry`,
+				);
+			}
+			return false;
+		}
+		let settled = outcome?.state ?? (await current())?.state;
+		if (!settled?.loss?.settled) return !settled?.loss;
+		if (
+			outcome?.state?.notices?.some(notice => notice.id === `snapshot-loss:${pending.machineId}`)
+		) {
+			console.error(
+				`chopin: snapshot loss machine=${pending.machineId} document=${documentId} decision=${outcome.kind} generation=${
+					settled.head?.generation ?? 0
+				}`,
+			);
+		}
+		postSnapshotNotices(documentId, settled);
+		return true;
+	}
+
+	let postingSnapshotNotices = new Set<string>();
+	function postSnapshotNotices(documentId: string, state: SnapshotState | undefined) {
+		let post = options.snapshotNotice;
+		if (!post) return;
+		for (let notice of state?.notices ?? []) {
+			if (postingSnapshotNotices.has(notice.id)) continue;
+			postingSnapshotNotices.add(notice.id);
+			void post(documentId, notice).then(async posted => {
+				if (!posted) return;
+				await auth.storage.machines.editSnapshots(
+					options.lease(),
+					documentId,
+					undefined,
+					({ state }) => {
+						if (!state?.notices?.some(candidate => candidate.id === notice.id)) {
+							return { result: undefined };
+						}
+						let { notices, ...rest } = state;
+						let left = notices.filter(candidate => candidate.id !== notice.id);
+						return { result: undefined, state: left.length ? { ...rest, notices: left } : rest };
+					},
+				);
+			}).catch(error => console.error("chopin: could not post a snapshot loss notice", error))
+				.finally(() => postingSnapshotNotices.delete(notice.id));
+		}
+	}
+
+	async function retrySnapshotNotices() {
+		if (!auth.config.snapshotImages || !options.snapshotNotice) return;
+		for (let documentId of await auth.storage.machines.snapshotNoticeDocuments()) {
+			let state = await auth.storage.machines.editSnapshots(
+				options.lease(),
+				documentId,
+				undefined,
+				view => ({ result: view.state }),
+			);
+			postSnapshotNotices(documentId, state);
+		}
+	}
+
+	const SNAPSHOT_WAIT_MESSAGE =
+		"This Planner is waiting for a pool machine that can restore its saved files. It starts when one is ready.";
+
+	function postSnapshotWait(documentId: string, chain: string) {
+		if (!options.snapshotNotice || snapshotWaitNotices.get(documentId) === chain) return;
+		snapshotWaitNotices.set(documentId, chain);
+		void options.snapshotNotice(documentId, {
+			id: `snapshot-wait:${documentId}:${chain}`,
+			text: SNAPSHOT_WAIT_MESSAGE,
+		})
+			.then(posted => {
+				if (!posted && snapshotWaitNotices.get(documentId) === chain) {
+					snapshotWaitNotices.delete(documentId);
+				}
+			}).catch(error => {
+				if (snapshotWaitNotices.get(documentId) === chain) snapshotWaitNotices.delete(documentId);
+				console.error("chopin: could not post a snapshot wait notice", error);
+			});
+	}
+
+	async function runnerSnapshotStart(
+		documentId: string,
+		machineId: string,
+	): Promise<string | undefined> {
+		let enabled = !!auth.config.snapshotImages;
+		let preflight = () =>
+			auth.storage.machines.editSnapshots(
+				options.lease(),
+				documentId,
+				machineId,
+				({ chain, state, machine }) => {
+					let mode = machine?.snapshotMode?.chain === chain ? machine.snapshotMode.kind : undefined;
+					if (state?.chain === chain && (state.head || state.loss && !state.loss.settled)) {
+						return {
+							result: {
+								chain,
+								blocked: state.aliasBlocked,
+								alias: !!state.alias,
+								image: mode === "image",
+								saved: !!state.head,
+							},
+						};
+					}
+					return {
+						result: undefined,
+						...(enabled && !mode && machineMayOf(machine, documentId) ? { mode: "legacy" } : {}),
+					};
+				},
+			);
+		let startup = await preflight();
+		if (!startup) return undefined;
+		if (!enabled) {
+			let posted = await options.snapshotNotice?.(documentId, {
+				id: `snapshot-disabled:${documentId}:${startup.chain}`,
+				text:
+					"Snapshot images are off on this server. The Planner starts without restoring files from its earlier runs. "
+					+ "Changes it makes now won't be kept in the snapshot store. "
+					+ (startup.saved
+						? "When snapshot images are back on, the next start restores the files from the last save."
+						: "When snapshot images are back on, Chopin checks whether it can recover the last save."),
+			});
+			if (posted) snapshotStartWaiters.delete(machineId);
+			else snapshotStartWaiters.add(machineId);
+			return posted
+				? undefined
+				: "Chopin is waiting to tell this document that it can't restore its saved files.";
+		}
+		if (startup.blocked || startup.alias) {
+			snapshotStartWaiters.add(machineId);
+			return startup.blocked
+				? "Chopin couldn't verify the restored files. Reset the Planner to start again from the repository's base."
+				: "Chopin is waiting to confirm the restored files.";
+		}
+		if (startup.image && !snapshotStartWaiters.has(machineId)) return undefined;
+		let waiting = await connections.locked("pool", async () => {
+			let latest = await preflight();
+			if (!latest || (latest.image && !snapshotStartWaiters.has(machineId))) return undefined;
+			snapshotStartWaiters.add(machineId);
+			await readPoolRunners();
+			let runner = runnerOf(machineId);
+			if (runnerDocument(runner) !== documentId || launched(runner)) return latest.chain;
+			sentBack.set(plannerItem(documentId), machineId);
+			if (await endRunnerPlanner(machineId, documentId)) {
+				await runnerEvent(machineId, { type: "planner-left" });
+			}
+			await runnerEvent(machineId, { type: "needs-changed", covered: false });
+			return latest.chain;
+		});
+		if (!waiting) return undefined;
+		postSnapshotWait(documentId, waiting);
+		console.info(
+			`chopin: Planner waiting for a signed restore grant machine=${machineId} document=${documentId}`,
+		);
+		connections.wakePool();
+		return SNAPSHOT_WAIT_MESSAGE;
+	}
+
 	/** Documents told their Planner's unsaved files went with a lost machine, until it attaches again. */
 	let toldLost = new Set<string>();
 	/**
@@ -3221,6 +3477,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (!live) release(item);
 		}
 		await settleRunners();
+		if (auth.config.snapshotImages) {
+			let { helpers, documents } = await auth.storage.machines.snapshotPlacement();
+			snapshotHelpers = new Set(helpers);
+			snapshotNeeds = new Map(documents.map(({ document, chain }) => [document, chain]));
+			for (let [document, chain] of snapshotWaitNotices) {
+				if (snapshotNeeds.get(document) !== chain) snapshotWaitNotices.delete(document);
+			}
+			let candidates = connections.all();
+			for (let item of poolQueue.waiting()) {
+				let chain = snapshotNeeds.get(item.documentId);
+				if (
+					item.kind === "planner" && chain !== undefined
+					&& !candidates.some(connection => lineTakes(connection.machineId, item))
+				) {
+					postSnapshotWait(item.documentId, chain);
+				}
+			}
+		}
 	}
 	/**
 	 * Each live runner, under the line's lock, observes what is so of its document's work there now
@@ -4446,7 +4720,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!await stillHolds()) fail("machine-revoked");
 		// The connector names the document by the id Chopin told it.
 		let documentId = document;
-		if (!dispatched.get(machine.id)?.has(documentId)) return json({ recorded: false });
+		if (snapshotStartWaiters.has(machine.id) || !dispatched.get(machine.id)?.has(documentId)) {
+			return json({ recorded: false });
+		}
 		// Recorded only while the token it was said with is still the machine's, read right before.
 		if (!await stillHolds()) fail("machine-revoked");
 		if (!failure) forgetStartFailure(documentId, machine.id);
@@ -5611,52 +5887,89 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	route("POST", "/api/connector/snapshot-store", async request => {
 		let snapshots = options.snapshotStore;
+		let images = auth.config.snapshotImages;
 		if (!snapshots) fail("not-found", SNAPSHOTS_OFF);
 		compatible(request, auth.config.origin, recommended);
 		microvmsOnly(request, auth.config.origin, recommended);
 		let machine = await machineOf(request);
+		if (
+			!sameToken(await machineRefusal(() => auth.machines.current(machine.id)), machine.tokenHash)
+		) fail("machine-revoked");
+		if (!images) fail("not-found");
 		let { planner } = z.object({ planner: z.string().min(1).max(1024) }).strict().parse(
 			await body(request),
 		);
-		// The Planner credential, its document and Chopin's word that this machine runs it, as they are
-		// now: checked before the store is asked, and again once it has answered.
-		let held = async () => {
-			let issued = await mcpSources.plannerCredential(credentialDigest(planner));
-			if (
-				!issued || issued.machineId !== machine.id || issued.expiresAt.getTime() <= Date.now()
-				|| !sameToken(machine, issued.machineTokenHash)
-			) {
-				fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
-			}
-			let channel = await auth.storage.channels.get(issued.channelId);
-			if (!channel || channel.archivedAt) {
-				fail("credential-invalid", "That Planner's document is archived or gone.");
-			}
-			if (
-				issued.requester === undefined
-				|| !await machineMay(machine.id, "snapshot-store", channel.id, issued.requester)
-			) {
-				fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
-			}
-			return { issued, channel };
-		};
+		let held = () => snapshotPlanner(machine, planner);
 		let { issued, channel } = await held();
+		let os = poolLabels(machine.capabilities);
+		if (os.ok && os.labels.os !== "linux") {
+			return json({
+				error: "snapshot-unsupported-os",
+				message: "Snapshot images are available on Linux pool machines only.",
+			}, 404);
+		}
+		if (!await settleSnapshotLoss(channel.id)) return snapshotPending();
+		let alias = await checkSnapshotAlias(snapshots, channel, machine, planner);
+		if (alias === "changed" || alias === "unreachable") return snapshotPending();
+		if (alias === "skipped") return snapshotAliasUnavailable();
 		await auth.machines.seen(machine);
-		let reset = await auth.storage.channels.plannerReset(channel.id);
-		let grant = await snapshots.grant(
-			[channel.repositoryId, channel.id],
-			issued.expiresAt.getTime(),
-			snapshotCorrelation(machine.id, channel.id),
-		).catch((error: unknown) => {
+		let selected = await auth.storage.machines.editSnapshots(
+			options.lease(),
+			channel.id,
+			machine.id,
+			({ chain, state, machine }) => ({
+				result: {
+					chain,
+					baseId: state?.chain === chain ? state.baseId : undefined,
+					mode: machine?.snapshotMode?.chain === chain ? machine.snapshotMode.kind : undefined,
+				},
+			}),
+		);
+		if (!selected) fail("run-unknown", "The Planner's document went away.");
+		if (selected.mode === "legacy") return snapshotLaunchLegacy();
+		let pinned = selected.baseId;
+		let imagesOnMachine = (machine.capabilities ?? []).filter(label => label.startsWith("image:"));
+		let image = imagesOnMachine.length === 1
+			? imagesOnMachine[0]?.slice("image:".length)
+			: undefined;
+		let base = pinned
+			? await auth.storage.machines.base(pinned)
+			: os.ok && image
+			? await auth.storage.machines.currentBase(channel.repositoryId, os.labels.os, image)
+			: undefined;
+		if (!base || base.repositoryId !== channel.repositoryId || !os.ok || base.os !== os.labels.os) {
+			if (pinned) {
+				snapshotStartWaiters.add(machine.id);
+				return snapshotStartBlocked(
+					channel.id,
+					selected.chain,
+					"snapshot-base-missing",
+					"Chopin can't find this Planner's saved starting image. Reset the Planner to start again from the repository's base.",
+				);
+			}
+			return json({
+				error: "snapshot-base-unavailable",
+				message: "Chopin has no saved base for this Planner.",
+			}, 503);
+		}
+		let correlation = snapshotCorrelation(machine.id, channel.id);
+		let grants = await Promise.all([
+			snapshots.grant([channel.repositoryId, channel.id], issued.expiresAt.getTime(), correlation),
+			snapshots.grant(
+				[channel.repositoryId, "_bases", base.id],
+				issued.expiresAt.getTime(),
+				correlation,
+				"r",
+			),
+		]).catch((error: unknown) => {
 			if (!(error instanceof SnapshotStoreError)) throw error;
 			console.error(`chopin: could not hand out a snapshot store credential: ${error.message}`);
 			return undefined;
 		});
-		if (!grant) return snapshotStoreUnavailable();
+		if (!grants) return snapshotStoreUnavailable();
 		// Withdrawn, archived, moved or no longer this runner's while Azure answered: nothing is handed
-		// out. Then, in one read, the machine's token, the Planner's credential and its document's
-		// archive and reset, with nothing awaited after it before the credential, which can't be taken
-		// back, goes out (`route`'s own check of the machine's token finds nothing more to ask).
+		// out. In one read: the machine's token, the Planner's credential, and its document's archive
+		// and reset.
 		let now = await held();
 		if (now.channel.id !== channel.id) {
 			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
@@ -5666,7 +5979,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			machine.tokenHash,
 			new Date(),
 		);
-		askedAs.delete(request);
 		if (standing && !standing.machineHolds) fail("machine-revoked");
 		if (
 			!standing || standing.credential.machineId !== machine.id
@@ -5679,17 +5991,272 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			fail("credential-invalid", "That Planner's document is archived or gone.");
 		}
 		// Reset meanwhile: the chain read before belongs to the files the reset let go.
-		if (standing.document.plannerResetAt?.getTime() !== reset?.getTime()) {
+		if (`planner-${standing.document.plannerResetAt?.getTime() ?? 0}` !== selected.chain) {
 			fail("credential-invalid", "This document's Planner was reset; ask again.");
 		}
-		// A runner this server found gone or let go of while that read ran gives nothing more: its
-		// state here is read again, with no wait, as `machineMay` reads it.
+		let wake = await auth.storage.machines.editSnapshots(
+			options.lease(),
+			channel.id,
+			machine.id,
+			view => {
+				if (view.chain !== selected.chain) return { result: { kind: "reset" as const } };
+				return view.machine && sameToken(view.machine, machine.tokenHash)
+					? prepareSnapshotWake(view, channel.id, base)
+					: { result: { kind: "changed" as const } };
+			},
+			// Withdrawn between that check and this write: no wake is recorded or handed out. The write
+			// checks the credential under the machine's token as storage holds it, so `route`'s own check
+			// of the token finds nothing more to ask.
+			{ baseSignerId: base.machineId, credential: now.issued },
+		);
+		askedAs.delete(request);
+		if (wake?.kind === "pending") return snapshotPending();
+		if (wake?.kind === "legacy") return snapshotLaunchLegacy();
+		if (wake?.kind === "reset") {
+			fail("credential-invalid", "This document's Planner was reset; ask again.");
+		}
+		if (wake?.kind === "revoked") {
+			snapshotStartWaiters.add(machine.id);
+			return snapshotStartBlocked(
+				channel.id,
+				selected.chain,
+				"snapshot-signer-revoked",
+				"An operator revoked the machine that signed this Planner's saved files, so Chopin won't restore them. Reset the Planner to start again from the repository's base.",
+			);
+		}
+		if (wake?.kind !== "ready") {
+			fail("run-unknown", "The files or machine changed while Chopin prepared the wake.");
+		}
+		// A runner this server found gone or let go of meanwhile gives nothing more: its state here is
+		// read again, with no wait, as `machineMay` reads it.
 		if (
 			machine.owner.kind === "pool"
 			&& !holds(runnerOf(machine.id), runnerKey(channel.id, now.issued.requester!))
 		) fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
-		return json({ ...grant, chain: `planner-${reset?.getTime() ?? 0}` });
+		snapshotStartWaiters.delete(machine.id);
+		let time = auth.clock().getTime();
+		let [grant, baseGrant] = grants;
+		return json({
+			...grant,
+			chain: wake.chain,
+			...(wake.turn === undefined ? {} : { turn: wake.turn }),
+			record: signWakeRecord(
+				images.signing,
+				{ document: channel.id, ...wake },
+				wake.helperKeyId,
+				time,
+			),
+			base: {
+				...baseGrant,
+				id: base.id,
+				contentId: base.contentId,
+				rawSha256: base.rawSha256,
+				compactSha256: base.compactSha256,
+				record: signBaseRecord(
+					images.signing,
+					{ baseId: base.id, digest: base.digest },
+					wake.helperKeyId,
+					time,
+				),
+			},
+		});
 	});
+	async function snapshotPlanner(machine: StoredMachine, planner: string) {
+		let issued = await mcpSources.plannerCredential(credentialDigest(planner));
+		if (
+			!issued || issued.machineId !== machine.id || issued.expiresAt.getTime() <= Date.now()
+			|| !sameToken(machine, issued.machineTokenHash)
+		) {
+			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
+		}
+		let channel = await auth.storage.channels.get(issued.channelId);
+		if (!channel || channel.archivedAt) {
+			fail("credential-invalid", "That Planner's document is archived or gone.");
+		}
+		if (
+			issued.requester === undefined
+			|| !await machineMay(machine.id, "snapshot-store", channel.id, issued.requester)
+		) {
+			fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
+		}
+		return { issued, channel };
+	}
+
+	async function readSnapshotAliasState(documentId: string, machineId: string) {
+		return auth.storage.machines.editSnapshots(options.lease(), documentId, machineId, view => ({
+			result: view.state?.chain === view.chain ? view : undefined,
+		}));
+	}
+
+	async function checkSnapshotAlias(
+		store: SnapshotStore,
+		channel: ChannelRecord,
+		machine: StoredMachine,
+		planner: string,
+		generation?: number,
+	) {
+		let view = await readSnapshotAliasState(channel.id, machine.id);
+		let state = view?.state;
+		if (!view || !state?.head) return generation !== undefined ? "changed" : "none";
+		if (view.signerRevoked) return "none";
+		if (state.aliasBlocked) return "skipped";
+		if (
+			!view.machine || !sameToken(view.machine, machine.tokenHash)
+			|| (generation !== undefined && !canPublishAlias(view, channel.id))
+		) return "changed";
+		if (!state.alias) {
+			return generation === undefined
+				? "none"
+				: state.head.aliasedFrom !== undefined && generation === state.head.generation
+				? "recorded"
+				: "changed";
+		}
+		if (
+			generation !== undefined
+			&& (generation !== state.alias.generation || state.alias.machineId !== machine.id)
+		) return "changed";
+		let read = await store.documentReader(channel.repositoryId, channel.id);
+		if (!read) return "unreachable";
+		let candidate = await readAliasCandidate(state.chain, {
+			...state.head,
+			contentHash: state.alias.contentHash,
+			...(state.baseContent ? { baseContent: state.baseContent } : {}),
+		}, read);
+		let { issued } = await snapshotPlanner(machine, planner);
+		let outcome = await auth.storage.machines.editSnapshots(
+			options.lease(),
+			channel.id,
+			machine.id,
+			locked => {
+				if (
+					!locked.machine || !machineMayOf(locked.machine, channel.id)
+					|| !sameToken(locked.machine, machine.tokenHash)
+				) return { result: { result: "changed" as const, state: undefined } };
+				let decision = finishSnapshotAlias(
+					locked,
+					channel.id,
+					state,
+					candidate,
+					auth.clock().getTime(),
+					generation === undefined ? undefined : machine.id,
+				);
+				return { ...decision, result: { result: decision.result, state: decision.state } };
+			},
+			{ credential: issued },
+		);
+		if (outcome?.result === "skipped") {
+			console.error(
+				`chopin: snapshot alias not verified machine=${machine.id} document=${channel.id} generation=${state.alias.generation}`,
+			);
+			postSnapshotNotices(channel.id, outcome.state);
+		}
+		return outcome?.result ?? "changed";
+	}
+
+	route("POST", "/api/connector/snapshot-store/alias", async request => {
+		let store = options.snapshotStore;
+		if (!store) fail("not-found");
+		compatible(request, auth.config.origin, recommended);
+		microvmsOnly(request, auth.config.origin, recommended);
+		let machine = await machineOf(request);
+		if (
+			!sameToken(await machineRefusal(() => auth.machines.current(machine.id)), machine.tokenHash)
+		) fail("machine-revoked");
+		if (!auth.config.snapshotImages) fail("not-found");
+		let planner = z.string().min(1).max(1024);
+		let input = z.discriminatedUnion("action", [
+			z.strictObject({ planner, action: z.literal("begin") }),
+			z.strictObject({
+				planner,
+				action: z.literal("finish"),
+				generation: z.number().int().positive(),
+			}),
+		]).parse(await body(request));
+		let { channel } = await snapshotPlanner(machine, input.planner);
+		if (input.action === "finish") {
+			let outcome = await checkSnapshotAlias(
+				store,
+				channel,
+				machine,
+				input.planner,
+				input.generation,
+			);
+			if (outcome === "recorded") return json({ generation: input.generation });
+			return outcome === "unreachable" ? snapshotPending() : snapshotAliasUnavailable();
+		}
+		let view = await readSnapshotAliasState(channel.id, machine.id);
+		let state = view?.state;
+		if (!view || !state || !canPublishAlias(view, channel.id)) return snapshotAliasUnavailable();
+		if (!state.head) return new Response(null, { status: 204 });
+		let get = await store.documentReader(channel.repositoryId, channel.id);
+		if (!get) return snapshotPending();
+		let prepared = await readAliasPreparation(state.chain, {
+			...state.head,
+			...(state.baseContent ? { baseContent: state.baseContent } : {}),
+		}, get);
+		if (prepared.kind === "unreachable") return snapshotPending();
+		if (prepared.kind === "current") return new Response(null, { status: 204 });
+		if (prepared.kind !== "ready") return snapshotAliasUnavailable();
+		let { issued } = await snapshotPlanner(machine, input.planner);
+		let begun = await auth.storage.machines.editSnapshots(
+			options.lease(),
+			channel.id,
+			machine.id,
+			locked =>
+				locked.machine && sameToken(locked.machine, machine.tokenHash)
+					? beginSnapshotAlias(locked, channel.id, state, prepared.contentHash)
+					: { result: false },
+			{ credential: issued },
+		);
+		return begun
+			? json({ fromGeneration: state.head.generation, generation: state.head.generation + 2 })
+			: snapshotAliasUnavailable();
+	});
+
+	async function snapshotStartBlocked(
+		documentId: string,
+		chain: string,
+		error: string,
+		text: string,
+	) {
+		let state = await auth.storage.machines.editSnapshots(
+			options.lease(),
+			documentId,
+			undefined,
+			view => {
+				if (view.chain !== chain || view.state?.chain !== chain) return { result: undefined };
+				let id = `${error}:${documentId}:${chain}`;
+				if (view.state.notices?.some(notice => notice.id === id)) return { result: view.state };
+				let state = { ...view.state, notices: [...view.state.notices ?? [], { id, text }] };
+				return { result: state, state };
+			},
+		);
+		postSnapshotNotices(documentId, state);
+		return json({ error, message: text }, 409);
+	}
+
+	function snapshotAliasUnavailable() {
+		return json({
+			error: "snapshot-alias-unavailable",
+			message:
+				"Chopin can restore over only one newer save, and the files must match the last accepted save. Reset the Planner to start again from the repository's base.",
+		}, 409);
+	}
+
+	function snapshotLaunchLegacy() {
+		return json({
+			error: "snapshot-launch-legacy",
+			message:
+				"This Planner started without snapshot images. It can't switch until its next launch.",
+		}, 409);
+	}
+	function snapshotPending() {
+		return json({
+			error: "snapshot-settlement-pending",
+			message:
+				"Chopin is waiting for its snapshot store before it can restore the Planner's files.",
+		}, 503);
+	}
 	/**
 	 * A pool machine's credential for its own scratch prefix in the snapshot store,
 	 * `_probe/<machine id>/`, read, create and write for 15 minutes: an operator's health check
@@ -6446,6 +7013,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		z.object({}).strict().parse(await body(request));
 		let machine = await auth.storage.machines.get(params.id);
 		if (!machine || machine.owner.kind !== "pool") fail("not-found");
+		if (auth.config.snapshotImages) {
+			await auth.storage.machines.revokeSnapshotSigner(options.lease(), machine.id, auth.clock());
+		}
 		let revoked = await auth.machines.revokePool(machine.id).catch((error: unknown) => {
 			if (error instanceof MachineCutoffError) return error;
 			throw error;
@@ -6870,6 +7440,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		for (let { item, needs } of runnerWaits()) {
 			let capable = shown.filter(machine =>
 				machine.spare && !taken.has(machine.id) && !lacking(machine.capabilities, needs).length
+				&& snapshotPlacementAllows(machine.id, machine.capabilities, item.documentId)
 			);
 			let spare = capable.find(machine =>
 				poolRoom(machine.id, item, poolQueue.admittedTo(machine.id))
@@ -7283,7 +7854,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			});
 		}
 		let coming = machines.filter(machine =>
-			poolOs(machine) === os && (
+			poolOs(machine) === os
+			&& snapshotPlacementAllows(machine.id, machine.capabilities, documentId) && (
 				spareNow(machine)
 					? !!item && poolQueue.considers(machine.id, item)
 					: !connections.machine(machine.id).length && !machine.lease && !machine.drainingAt
@@ -7432,7 +8004,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 							sent = true;
 						});
 					} finally {
-						if (sent) await runnerEvent(machineId, { type: "turn-sent" });
+						if (sent) {
+							if (auth.config.snapshotImages) {
+								await queuePlannerWrite(machineId, () =>
+									auth.storage.machines.editSnapshots(
+										options.lease(),
+										documentId,
+										machineId,
+										view =>
+											storeIssuedSnapshotTurn(view, documentId, {
+												turn: start.turn,
+												...(start.kind === "job" ? { session: start.session } : {}),
+											}),
+									)).catch(error =>
+										console.error("chopin: could not record the turn for snapshot saves", error)
+									);
+							}
+							await runnerEvent(machineId, { type: "turn-sent" });
+						}
 					}
 				}),
 			async unsent() {
@@ -7521,6 +8110,96 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return false;
 	}
 	/**
+	 * The SHA-256 of the manifest a saved report names, read from the store with the document's
+	 * read-only credential and accepted only where it is that generation of the chain, on the
+	 * document's base, carrying the report's attestation; none where it can't be read or isn't.
+	 */
+	async function acceptedManifest(
+		documentId: string,
+		chain: string,
+		report: ClientMessageOf<"flushed">,
+	): Promise<string | undefined> {
+		let store = options.snapshotStore;
+		let fingerprint = checkpointFingerprint(report.attestation);
+		if (
+			!store || !report.flushed || report.generation === undefined
+			|| typeof report.snapshot !== "string" || !fingerprint
+		) return undefined;
+		let state: SnapshotState | undefined = await auth.storage.machines.editSnapshots(
+			options.lease(),
+			documentId,
+			undefined,
+			view => ({ result: view.chain === chain ? view.state : undefined }),
+		);
+		if (!state || state.chain !== chain) return undefined;
+		let channel = await auth.storage.channels.get(documentId);
+		if (!channel || channel.archivedAt) return undefined;
+		let read = await store.acceptedManifest(channel.repositoryId, documentId, chain, {
+			generation: report.generation,
+			snapshotId: report.snapshot,
+			attestationFingerprint: fingerprint,
+			baseId: state.baseId,
+			...(state.baseContent ? { baseContent: state.baseContent } : {}),
+		});
+		if (read.kind === "unreachable") {
+			console.warn(`chopin: snapshot manifest unreadable document=${documentId}; not saved yet`);
+		}
+		return read.kind === "candidate" ? read.manifestSha256 : undefined;
+	}
+	async function runnerSnapshotFlushed(
+		documentId: string,
+		machineId: string,
+		chain: string,
+		report: ClientMessageOf<"flushed">,
+		job: boolean,
+		late?: true,
+	): Promise<boolean> {
+		if (!auth.config.snapshotImages) return false;
+		let saved = await queuePlannerWrite(machineId, async () => {
+			// Read in the machine's write order, so reports of consecutive generations are taken in
+			// the order they came, whichever store read answers first.
+			let manifestSha256 = await acceptedManifest(documentId, chain, report);
+			let ack = await auth.storage.machines.editSnapshots(
+				options.lease(),
+				documentId,
+				machineId,
+				view => {
+					if (view.chain !== chain) return { result: { saved: false, planner: undefined } };
+					let change = acknowledgeSnapshot(view, documentId, {
+						turn: report.turn,
+						flushed: report.flushed,
+						...(report.snapshot === undefined ? {} : { snapshot: report.snapshot }),
+						...(report.generation === undefined ? {} : { generation: report.generation }),
+						...(manifestSha256 ? { manifestSha256 } : {}),
+						attestation: report.attestation,
+						...(job || late ? { session: report.session } : {}),
+						...(late ? { late } : {}),
+					}, auth.clock().getTime());
+					return { ...change, result: { saved: change.result, planner: change.planner } };
+				},
+			);
+			if (!ack?.planner) return ack?.saved ?? false;
+			let planner = ack.planner;
+			plannerTurns.set(machineId, {
+				n: planner.plannerTurn,
+				...(planner.plannerTurnId === undefined
+					? {}
+					: { turn: planner.plannerTurnId as PlannerTurnId }),
+				...(planner.plannerSaved === undefined ? {} : { saved: planner.plannerSaved }),
+				jobs: planner.plannerJobs ?? {},
+				...(planner.plannerUnsaved ? { unsaved: planner.plannerUnsaved } : {}),
+			});
+			return ack.saved;
+		});
+		if (report.flushed && !saved) {
+			console.warn(
+				`chopin: snapshot checkpoint refused machine=${machineId} document=${documentId}`,
+			);
+		}
+		await tellRunnerSaved(machineId);
+		return saved;
+	}
+	/**
 	 * What a client said of its files, on the document's runner, as `change` makes the runner's
 	 * Planner record of it (none: of nothing that runs there now). Its runner hears it once stored:
 	 * where the record now says the Planner is saved (its own last turn, and no job's files
@@ -7541,7 +8220,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (recorded === false) {
 			console.info(`chopin: pool machine ${machineId}'s word of an older turn was not kept`);
 		}
-		if (!recorded) return;
+		if (recorded) await tellRunnerSaved(machineId);
+	}
+
+	async function tellRunnerSaved(machineId: string) {
 		await connections.locked("pool", async () => {
 			let record = plannerTurns.get(machineId);
 			let saved = record?.saved === true && Object.keys(record.jobs).length === 0;
@@ -7562,10 +8244,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!isPoolMachine(machineId) || runnerDocument(runnerOf(machineId)) !== documentId) {
 			return undefined;
 		}
+		let snapshotChain = auth.config.snapshotImages
+			? await auth.storage.machines.editSnapshots(
+				options.lease(),
+				documentId,
+				machineId,
+				({ chain, machine }) => ({
+					result: machine?.snapshotMode?.chain === chain ? chain : undefined,
+				}),
+			)
+			: undefined;
 		let last = plannerTurns.get(machineId);
-		if (!last) return undefined;
+		if (!last && snapshotChain === undefined) return undefined;
 		return {
-			...(last.turn === undefined
+			...(snapshotChain === undefined ? {} : { snapshotChain }),
+			...(last?.turn === undefined
 				? {}
 				: {
 					lastTurn: {
@@ -7573,7 +8266,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						...(last.saved === undefined ? {} : { flushed: last.saved }),
 					},
 				}),
-			...(Object.keys(last.jobs).length ? { jobs: { ...last.jobs } } : {}),
+			...(last && Object.keys(last.jobs).length ? { jobs: { ...last.jobs } } : {}),
 		};
 	}
 	/**
@@ -7583,6 +8276,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	let plannerTurns = new Map<string, PlannerTurnRecord>();
 	/** Each pool runner's Planner record's changes, one after another, in the order they were asked. */
 	let plannerWrites = new Map<string, Promise<unknown>>();
+	function queuePlannerWrite<T>(machineId: string, write: () => Promise<T>): Promise<T> {
+		let done = (plannerWrites.get(machineId) ?? Promise.resolve()).then(write);
+		plannerWrites.set(machineId, done.catch(() => {}));
+		return done;
+	}
 	/**
 	 * Changes a runner's Planner record, after every change of it asked before: `change` decides, from
 	 * the record as storage has it then, what it becomes (none, or the record itself: nothing). It is
@@ -7594,7 +8292,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		machineId: string,
 		change: (from: PlannerTurnRecord | undefined) => PlannerTurnRecord | undefined,
 	): Promise<boolean> {
-		let done = (plannerWrites.get(machineId) ?? Promise.resolve()).then(async () => {
+		return queuePlannerWrite(machineId, async () => {
 			let from = plannerTurns.get(machineId);
 			let to = change(from);
 			if (!to) return false;
@@ -7610,8 +8308,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			plannerTurns.set(machineId, to);
 			return true;
 		});
-		plannerWrites.set(machineId, done.catch(() => {}));
-		return done;
 	}
 	/**
 	 * Whether a runner still has what its document needs of a pool machine, as its connector last
@@ -8614,6 +9310,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// A run that ended without a word here, as one its machine never came back for, has its
 		// GitHub tokens revoked too, whatever the rest of the sweep meets.
 		await appTokens?.check();
+		await retrySnapshotNotices().catch(error =>
+			console.error("chopin: could not retry snapshot loss notices", error)
+		);
 		announceStalled();
 		await plannersIdle().catch(error =>
 			console.error("chopin: could not stop an unused document's Planner -", error)
@@ -8734,6 +9433,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		runnerTurnStart,
 		runnerFlushed,
 		runnerJobFlushed,
+		runnerSnapshotStart,
+		runnerSnapshotFlushed,
 		runnerSaving,
 		runnerUnsaved,
 		runnerState,
