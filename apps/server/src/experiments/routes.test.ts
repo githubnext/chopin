@@ -5135,6 +5135,49 @@ test("a launch's credential and its machine's token are exchanged at /oauth/toke
 	expect(tokens.read(brief.access_token, Date.now(), "mcp")?.expiresAt).toBe(shorter.getTime());
 });
 
+test("a credential that runs out while its token is made gets no token, at /oauth/token or at /api/connector/mcp-token", async () => {
+	let { exchange, request, connection, auth, storage, documentId, clock } = await buildOnRunner();
+	let credential = "chopin_p_" + "e".repeat(43);
+	await storage.plannerCredentials.put({
+		digest: credentialDigest(credential),
+		machineId: connection.machine,
+		channelId: documentId,
+		requester: "bob",
+		expiresAt: new Date(Date.now() + clock.offset + 60_000),
+	});
+	// The machine's bookkeeping, after the token is minted, takes the rest of the credential's minute.
+	let seen = auth.machines.seen.bind(auth.machines);
+	let slow = false;
+	auth.machines.seen = async machine => {
+		if (slow) clock.offset += 61_000;
+		return await seen(machine);
+	};
+	slow = true;
+	let exchanged = await exchange({
+		resource: "https://chopin.test/mcp",
+		subject_token: credential,
+		subject_token_type: PLANNER_CREDENTIAL_TYPE,
+		actor_token: connection.machineToken,
+		actor_token_type: MACHINE_TOKEN_TYPE,
+	});
+	expect(exchanged.status).toBe(400);
+	expect(await exchanged.json()).toMatchObject({
+		error: "invalid_grant",
+		chopin_error: "credential-invalid",
+	});
+	clock.offset -= 61_000;
+	let alias = await request(
+		"/api/connector/mcp-token",
+		{ planner: credential },
+		undefined,
+		connection.machineToken,
+	);
+	let body = await alias.json();
+	expect(body.token).toBeUndefined();
+	expect(body).toMatchObject({ error: "credential-invalid" });
+	expect(alias.ok).toBe(false);
+});
+
 test("a token exchange needs the machine's own live token, a credential given to that machine and a connector that sandboxes its agents", async () => {
 	let { exchange, connection, runToken, pairPool, request, clock } = await buildOnRunner();
 	let asked = {

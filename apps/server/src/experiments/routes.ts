@@ -3757,7 +3757,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		]).parse(await body(request));
 		let minted = await mintMcpToken(mcpSources, machine, from);
 		await auth.machines.seen(machine);
-		return json(minted);
+		return json(await stillLive(request, minted));
 	});
 	/**
 	 * A model relay token for the AI launch whose own credential is `credential`, while that launch
@@ -3797,11 +3797,26 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				? await aiLaunchToken(machine, asked.subject.aiLaunch)
 				: await mintMcpToken(mcpSources, machine, asked.subject);
 			await auth.machines.seen(machine);
-			await stillAsked(asked.request);
-			return minted;
+			return await stillLive(asked.request, minted);
 		} catch (error) {
 			return { refused: exchangeRefusal(error) };
 		}
+	}
+	/**
+	 * A launch token as answered: only while the machine still has the token it asked with, and the
+	 * token still has time left by the clock read after that, the last wait before it goes out. The
+	 * route's own check after this finds nothing more to ask.
+	 */
+	async function stillLive<T extends { expiresAt: number }>(request: Request, minted: T) {
+		await stillAsked(request);
+		askedAs.delete(request);
+		if (minted.expiresAt <= auth.clock().getTime()) {
+			fail(
+				"credential-invalid",
+				"The credential expired while its token was made; ask with a renewed one.",
+			);
+		}
+		return minted;
 	}
 	if (auth.machines.durable) {
 		auth.oauth?.serveExchange(exchangeLaunchToken, options.ai ? ["mcp", "ai"] : ["mcp"]);

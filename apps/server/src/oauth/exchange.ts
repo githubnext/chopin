@@ -37,12 +37,12 @@ export const EXCHANGE_PATHS: Readonly<Record<ExchangeAudience, string>> = {
 export type ExchangeSubject = { planner: string } | { run: string } | { aiLaunch: string };
 
 /** Which subject types each audience takes. */
-const SUBJECTS: Readonly<Record<string, { audience: ExchangeAudience; subject: keyof Subjects }>> =
-	{
-		[PLANNER_CREDENTIAL_TYPE]: { audience: "mcp", subject: "planner" },
-		[RUN_CREDENTIAL_TYPE]: { audience: "mcp", subject: "run" },
-		[AI_LAUNCH_CREDENTIAL_TYPE]: { audience: "ai", subject: "aiLaunch" },
-	};
+const SUBJECTS: ReadonlyMap<string, { audience: ExchangeAudience; subject: keyof Subjects }> =
+	new Map([
+		[PLANNER_CREDENTIAL_TYPE, { audience: "mcp", subject: "planner" }],
+		[RUN_CREDENTIAL_TYPE, { audience: "mcp", subject: "run" }],
+		[AI_LAUNCH_CREDENTIAL_TYPE, { audience: "ai", subject: "aiLaunch" }],
+	]);
 type Subjects = { planner: string; run: string; aiLaunch: string };
 
 /** A token exchange as asked: one resource, the launch's credential and the machine's token. */
@@ -125,15 +125,15 @@ export function exchangeAsked(
 	if (!subjectToken || !subjectType) {
 		return refused("invalid_request", "subject_token and subject_token_type are required");
 	}
-	let subject = SUBJECTS[subjectType];
+	let subject = SUBJECTS.get(subjectType);
 	if (!subject) {
 		return refused(
 			"invalid_request",
-			`subject_token_type must be one of ${Object.keys(SUBJECTS).join(", ")}`,
+			`subject_token_type must be one of ${[...SUBJECTS.keys()].join(", ")}`,
 		);
 	}
 	if (subject.audience !== audience) {
-		let path = Object.entries(EXCHANGE_PATHS).find(([name]) => name === subject.audience)![1];
+		let path = EXCHANGE_PATHS[subject.audience];
 		return refused(
 			"invalid_target",
 			`A ${subjectType} is exchanged only for the resource at ${path}`,
