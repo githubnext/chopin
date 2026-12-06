@@ -149,7 +149,7 @@ import {
 	readRollbackCandidate,
 } from "../snapshot-store/checkpoint-head";
 import { finishRollback, requestRollback } from "./snapshot-rollback";
-import type { SnapshotDataKey, SnapshotKeys } from "../snapshot-store/data-keys";
+import type { SnapshotBaseKey, SnapshotDataKey, SnapshotKeys } from "../snapshot-store/data-keys";
 import {
 	acknowledgeSnapshot,
 	markSnapshotLoss,
@@ -6330,9 +6330,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// checks below, so that what storage withdrew while Key Vault answered is refused like what it
 		// withdrew while Azure did.
 		let disk: SnapshotDataKey | undefined;
+		// And its repository's base key, which the base it starts from is sealed under: read alone.
+		let baseKey: SnapshotBaseKey | undefined;
 		if (options.snapshotKeys) {
 			try {
 				disk = await options.snapshotKeys.key(options.lease(), channel.id, "disk");
+				baseKey = await options.snapshotKeys.baseKey(options.lease(), channel.repositoryId);
 			} catch (error) {
 				console.error(
 					`chopin: could not open the snapshot key of document ${channel.id}: ${
@@ -6481,11 +6484,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					},
 				}
 				: {}),
-			// The key the engine encrypts the document's saved files under, and its version.
-			...(disk
+			// The key the engine encrypts the document's saved files under, its repository's base key, which
+			// the base is sealed under, and their versions.
+			...(disk && baseKey
 				? {
 					encryption: {
 						disk: { version: disk.version, key: Buffer.from(disk.key).toString("base64url") },
+						base: {
+							version: baseKey.version,
+							key: Buffer.from(baseKey.key).toString("base64url"),
+						},
 					},
 				}
 				: {}),
@@ -7045,6 +7053,26 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				message: "Chopin can't reach its snapshot store just now",
 			}, 503);
 		}
+		// The base this builder makes is sealed under its repository's base key, and under no other.
+		let baseKey: SnapshotBaseKey | undefined;
+		if (options.snapshotKeys) {
+			try {
+				baseKey = await options.snapshotKeys.baseKey(options.lease(), lease.repositoryId);
+			} catch (error) {
+				console.error(
+					`chopin: could not open the snapshot base key of repository ${lease.repositoryId}: ${
+						error instanceof Error ? error.message : String(error)
+					}`,
+				);
+				let unavailable = json({
+					error: "snapshot-keys-unavailable",
+					message:
+						"Chopin can't open this repository's snapshot base key just now. Its server's log says why.",
+				}, 503);
+				unavailable.headers.set("retry-after", "30");
+				return unavailable;
+			}
+		}
 		let github = await cloneToken(machine, lease);
 		if (!github) fail("repository-forbidden", "Chopin can't read this repository with its App.");
 		let left = await builderHandoff(request, machine, lease);
@@ -7069,6 +7097,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// its own clock against `expiresAt`.
 			expiresInMs: Math.floor(left),
 			store: grant,
+			...(baseKey
+				? {
+					encryption: {
+						base: {
+							version: baseKey.version,
+							key: Buffer.from(baseKey.key).toString("base64url"),
+						},
+					},
+				}
+				: {}),
 			github: { token: github.token, expiresAt: github.expiresAt },
 		});
 	}

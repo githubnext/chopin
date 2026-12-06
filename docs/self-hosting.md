@@ -670,6 +670,8 @@ The snapshot engine seals each saved point's manifest, the list of what it saved
 
 Turn snapshot images and encryption on together, before Planners save files. A Planner's saved files are sealed, or not, as encryption was when its chain started. After you turn encryption on, a Planner whose files were saved without it can't restore them; after you turn it off, neither can one whose files were sealed. Its wake answers `409 snapshot-encryption-changed`, and Chat says so once. Reset the Planner to start again from the repository's base, or turn encryption back the way it was.
 
+Each repository has a base key too, which its starting images (bases) are sealed under. Chopin hands it to the repository's builder, which makes the base, and to the pool machines that run the repository's Planners, which read it, never to another repository's. It is bound to the repository's ID and to a deployment ID that Chopin makes once, at random, and keeps in its database. Restoring the database restores the deployment ID. A backup of the wrapping key opens nothing without the database, and the database opens nothing without the wrapping key. If the database keeps snapshot keys but its deployment ID is gone, as after a partial restore, Chopin refuses to start and says to restore `snapshot_deployment` from the same backup.
+
 > [!CAUTION]
 > If you lose the wrapping key, the Key Vault key or the secret's file, no Planner's saved files can be read again. Back it up where you back up `SESSION_ENCRYPTION_KEY`.
 
