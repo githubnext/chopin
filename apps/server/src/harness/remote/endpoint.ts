@@ -227,10 +227,11 @@ export class GrantedLinks {
 	}
 
 	/**
-	 * The login `sessionId` ended: links on a grant it approved are rechecked now, and, when the
-	 * person's every grant ended with it (a refusal, or admission withdrawn), all of `userId`'s.
+	 * The login `sessionId` ended, or its browser signed out of it: links on a grant it approved are
+	 * rechecked now, and, when the person's every grant ended with it (a refusal, admission withdrawn,
+	 * or signing them out everywhere), all of `userId`'s; with no `sessionId`, only those.
 	 */
-	ended(sessionId: string, userId?: string): void {
+	ended(sessionId: string | undefined, userId?: string): void {
 		for (let [link, held] of this.#links) {
 			if (held.grant.sessionId === sessionId || held.userId === userId) void link.recheck();
 		}

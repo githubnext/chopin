@@ -4362,6 +4362,8 @@ async function sessionRevoked(sessionId: string, ended?: SessionEnd): Promise<vo
  */
 async function sessionSignedOut(sessionId: string, works: readonly string[]): Promise<void> {
 	sessionSockets.revoke(sessionId);
+	// The sign-out's write ended the apps this login approved: a link on one reads its grant again.
+	grantedLinks.ended(sessionId);
 	let resting = new Set(works.map(workDocument).filter(channelId => channelId !== undefined));
 	let jobs = jobRunner?.ownerRevoked(sessionId, resting);
 	ownerBindings?.revokeSession(sessionId, resting);
@@ -4424,8 +4426,12 @@ let hostedAuth = registerAuthRoutes(router, {
 	onSessionRevoked: sessionRevoked,
 	onSignedOut: sessionSignedOut,
 	workRunning,
-	// What was minted on their word ends at once, whether or not a login of theirs was left.
-	onSignedOutEverywhere: async userId => experiments?.userEnded(userId),
+	// What was minted on their word ends at once, whether or not a login of theirs was left, and a
+	// link on any of their apps, which that write ended, reads its grant again.
+	onSignedOutEverywhere: async userId => {
+		grantedLinks.ended(undefined, userId);
+		experiments?.userEnded(userId);
+	},
 	// Its delete also ended the apps it approved: a link on one of them reads its grant again now,
 	// and finds it ended.
 	onDeleted: (sessionId, ended) =>
