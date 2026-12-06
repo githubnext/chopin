@@ -115,7 +115,26 @@ async function fixture() {
 		paths.engine,
 		`#!/bin/sh
 set -eu
+# Its help, which says whether it reads a key from a file: nothing else runs.
+if [ "$*" = "snapshots host save --help" ]; then
+  if [ -e "$(dirname "$0")/no-key-files" ]; then
+    printf 'atomic snapshots host save [--worktree <dir>] [--json]\n'
+  else
+    printf 'atomic snapshots host save [--worktree <dir>] [--encryption-key-file <path>] [--json]\n'
+  fi
+  exit 0
+fi
 printf '%s\n' "$*" >> arguments
+# What a key file it was handed held, how it was kept, and what the command's environment held.
+prev=
+for arg; do
+  if [ "$prev" = "--encryption-key-file" ]; then
+    od -An -tx1 "$arg" | tr -d ' \n' >> key-seen
+    printf ' %s %s\n' "$(stat -c %a "$arg")" "$(stat -c %a "$(dirname "$arg")")" >> key-seen
+  fi
+  prev=$arg
+done
+env >> environment
 # The host commands, as the host snapshot CLI has them: anything else is a usage error.
 if [ "$1" != snapshots ] || [ "$2" != host ]; then
   printf '{"type":"result","error":{"code":"usage"}}\n'
@@ -183,6 +202,75 @@ esac
 		},
 	};
 }
+
+const KEY = new Uint8Array(32).map((_, i) => i + 1);
+const sealed: SnapshotGrant = { ...grant, encryption: { disk: { version: 1, key: KEY } } };
+
+test.skipIf(process.platform !== "linux")(
+	"with Chopin's encryption on, each command that reads or writes saved files reads the document's key from a file of its own, gone after, never from its environment",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			let image = new PlannerImage(f.paths, DOCUMENT);
+			await image.wake(sealed, signal, alias);
+			let input = { session: "session", turn: "first-turn", kind: "turn" } as const;
+			expect(await image.save(sealed, input, () => {}, [], signal)).toMatchObject({ saved: true });
+			let lines = (await readFile(join(image.cwd, "arguments"), "utf8")).trim().split("\n");
+			let keyed = lines.filter(line => line.includes("--encryption-key-file"));
+			expect(keyed.map(line => line.split(" ")[2])).toEqual(["init", "save"]);
+			expect(lines.find(line => line.startsWith("snapshots host fetch"))).not.toContain(
+				"--encryption-key-file",
+			);
+			let hex = Buffer.from(KEY).toString("hex");
+			expect((await readFile(join(image.cwd, "key-seen"), "utf8")).trim().split("\n")).toEqual([
+				`${hex} 600 700`,
+				`${hex} 600 700`,
+			]);
+			for (let line of keyed) {
+				let file = after(line.split(" "), "--encryption-key-file");
+				expect(file.startsWith(join(image.cwd, "key-"))).toBe(true);
+				expect(await stat(file).catch(() => undefined)).toBeUndefined();
+				expect(await stat(join(file, "..")).catch(() => undefined)).toBeUndefined();
+			}
+			let environment = await readFile(join(image.cwd, "environment"), "utf8");
+			for (
+				let form of [
+					hex,
+					Buffer.from(KEY).toString("base64url"),
+					Buffer.from(KEY).toString("base64"),
+				]
+			) {
+				expect(environment).not.toContain(form);
+			}
+			// The save's scan looks for the key too, should a file have it.
+			let scanned = JSON.parse(await readFile(join(image.cwd, "scanned.json"), "utf8")).values;
+			expect(scanned).toEqual(
+				expect.arrayContaining([hex, Buffer.from(KEY).toString("base64url")]),
+			);
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"an engine that can't read a key file is refused, and never runs without the key",
+	async () => {
+		let f = await fixture();
+		try {
+			await writeFile(join(f.paths.engine, "..", "no-key-files"), "");
+			let image = new PlannerImage(f.paths, DOCUMENT);
+			await expect(image.wake(sealed, new AbortController().signal, alias)).rejects.toThrow(
+				"This pool machine's snapshot engine can't read Chopin's encryption keys, so it can't restore or save this Planner's files. Update the pool image.",
+			);
+			let commands = await readFile(join(image.cwd, "commands"), "utf8").catch(() => "");
+			expect(commands.trim().split("\n").filter(Boolean)).toEqual(["fetch"]);
+		} finally {
+			await f.close();
+		}
+	},
+);
 
 test.skipIf(process.platform !== "linux")(
 	"the host engine starts and saves the Planner's image only over the base and head Chopin granted",

@@ -1,10 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readOwn, writeOwn } from "./ai-agent";
 import { FAST_FORWARD_FOLDER } from "./launch-spec";
 import { askImageHelper, plainCode } from "./pool-image-helper";
-import { type HostSnapshotPaths, runHostSnapshots } from "./snapshot-engine";
+import { engineReadsKeyFiles, type HostSnapshotPaths, runHostSnapshots } from "./snapshot-engine";
 import type { SnapshotGrant } from "./snapshot-grant";
 import { snapshotObject } from "./snapshot-json";
 import type {
@@ -159,6 +159,35 @@ export class PlannerImage {
 		};
 	}
 
+	/**
+	 * Runs `use` with the arguments that hand the engine the document's disk key: none where its saved
+	 * files aren't sealed, or where `needed` is false; else `--encryption-key-file` naming a file of its
+	 * own, 0600 in a 0700 folder of this image's private one, removed once `use` ends, whatever it came
+	 * to. Never in an argument's text or an environment. An engine that can't read a key file is
+	 * refused, never run without it.
+	 */
+	async #withKey<T>(
+		grant: SnapshotGrant,
+		needed: boolean,
+		use: (key: string[]) => Promise<T>,
+	): Promise<T> {
+		if (!grant.encryption || !needed) return await use([]);
+		if (!await engineReadsKeyFiles(this.paths.engine)) {
+			throw new PlannerSnapshotBlocked(
+				"snapshot-refused",
+				"This pool machine's snapshot engine can't read Chopin's encryption keys, so it can't restore or save this Planner's files. Update the pool image.",
+			);
+		}
+		let folder = mkdtempSync(join(this.cwd, "key-"));
+		try {
+			let file = join(folder, "disk.key");
+			writeFileSync(file, grant.encryption.disk.key, { mode: 0o600, flag: "wx" });
+			return await use(["--encryption-key-file", file]);
+		} finally {
+			rmSync(folder, { recursive: true, force: true });
+		}
+	}
+
 	#credentials(grant: SnapshotGrant) {
 		let env = this.#options(grant);
 		writeOwn(env.credentialFile, JSON.stringify(grant.credential));
@@ -289,14 +318,16 @@ export class PlannerImage {
 				...(grant.turn ? { turn: grant.turn } : {}),
 			};
 		}
+		// Each command that reads or writes the document's saved files gets its key, when they are sealed.
 		let run = (args: string[], useSignal = signal) =>
-			runHostSnapshots({
-				engine: this.paths.engine,
-				cwd: this.cwd,
-				args: [...args, "--json"],
-				signal: useSignal,
-				env,
-			});
+			this.#withKey(grant, args[1] !== "fetch", key =>
+				runHostSnapshots({
+					engine: this.paths.engine,
+					cwd: this.cwd,
+					args: [...args, ...key, "--json"],
+					signal: useSignal,
+					env,
+				}));
 		let env = this.#credentials(grant);
 		let baseRecord = join(this.cwd, "base-record.json");
 		let record = join(this.cwd, "record.json");
@@ -471,43 +502,57 @@ export class PlannerImage {
 		let env = this.#credentials(grant);
 		let secrets = join(this.cwd, "scan.json");
 		try {
+			let key = grant.encryption?.disk.key;
 			writeOwn(
 				secrets,
 				JSON.stringify({
 					values: [
 						...new Set(
-							[...values, grant.credential.sas, grant.base.credential.sas].filter(Boolean),
+							[
+								...values,
+								grant.credential.sas,
+								grant.base.credential.sas,
+								// The key, as text a file could hold it in, is never saved either.
+								...key
+									? [Buffer.from(key).toString("base64url"), Buffer.from(key).toString("hex")]
+									: [],
+							].filter(Boolean),
 						),
 					],
 				}),
 			);
-			let response = await runHostSnapshots({
-				engine: this.paths.engine,
-				cwd: this.cwd,
-				signal,
-				captured,
-				env,
-				args: [
-					"host",
-					"save",
-					"--worktree",
-					this.#worktree,
-					"--image",
-					this.image,
-					"--base",
-					grant.base.contentId,
-					"--helper-base-id",
-					grant.base.id,
-					"--head-must-be",
-					String(ledger.generation),
-					"--turn",
-					input.turn,
-					"--scan-secrets-file",
-					secrets,
-					"--json",
-					"--json-events",
-				],
-			});
+			let response = await this.#withKey(grant, true, keyArgs =>
+				runHostSnapshots({
+					engine: this.paths.engine,
+					cwd: this.cwd,
+					signal,
+					captured,
+					env,
+					args: [
+						"host",
+						"save",
+						"--worktree",
+						this.#worktree,
+						"--image",
+						this.image,
+						"--base",
+						grant.base.contentId,
+						"--helper-base-id",
+						grant.base.id,
+						"--head-must-be",
+						String(ledger.generation),
+						"--turn",
+						input.turn,
+						"--scan-secrets-file",
+						secrets,
+						...keyArgs,
+						"--json",
+						"--json-events",
+					],
+				})).catch((error: unknown) => {
+					if (error instanceof PlannerSnapshotBlocked) return { code: 1, value: undefined };
+					throw error;
+				});
 			let report = snapshotObject(response.value);
 			let failure = commandError(report);
 			if (response.code !== 0 || report?.saved !== true) {
