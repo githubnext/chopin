@@ -179,8 +179,14 @@ function machineKey(machineId: string) {
 	return `machine:${machineId}`;
 }
 
-/** How many live connections one owner may have at once. */
+/** How many live connections one person's machines may have at once, together. */
 const OWNER_CONNECTIONS = 32;
+/**
+ * How many live connections one pool machine may have at once: enough for its service to hand over
+ * to a new process while the old connection still lives. Pool machines all carry `POOL_OWNER`, so
+ * each is capped on its own rather than together, and the pool grows with its machines.
+ */
+export const POOL_MACHINE_CONNECTIONS = 4;
 /** How many runs' documents a process remembers, newest first, so a moved run can be found. */
 const RUNS = 1000;
 /** How long a process remembers a connection that ended, to tell it from one it never knew. */
@@ -334,16 +340,20 @@ export class Connections {
 	) {
 		this.#expire();
 		let anyRepository = (machine.protocol ?? 1) >= ANY_REPOSITORY_PROTOCOL;
-		let owned = [...this.#connections.values()].filter(value =>
-			value.owner === machine.owner && value.expiresAt > this.now()
-		);
-		if (
-			owned.length >= OWNER_CONNECTIONS
-			|| !anyRepository
-				&& checkouts.some(checkout =>
-					owned.filter(value => serves(value, checkout.repositoryId)).length >= 8
-				)
-		) fail("connection-limit");
+		let live = [...this.#connections.values()].filter(value => value.expiresAt > this.now());
+		if (machine.owner === POOL_OWNER) {
+			let own = live.filter(value => value.machineId === machine.id);
+			if (own.length >= POOL_MACHINE_CONNECTIONS) fail("connection-limit");
+		} else {
+			let owned = live.filter(value => value.owner === machine.owner);
+			if (
+				owned.length >= OWNER_CONNECTIONS
+				|| !anyRepository
+					&& checkouts.some(checkout =>
+						owned.filter(value => serves(value, checkout.repositoryId)).length >= 8
+					)
+			) fail("connection-limit");
+		}
 		let connection: Connection = {
 			id: crypto.randomUUID(),
 			owner: machine.owner,
