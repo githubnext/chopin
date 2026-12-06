@@ -452,17 +452,14 @@ export class SnapshotStore {
 		let token = await managedIdentityToken(this.#fetch(), this.config.clientId);
 		let deleted = 0;
 		// A collection left unfinished holds back its scope's writes, so it is finished first: its plan to
-		// the last blob, whichever process wrote it.
+		// the last blob, whichever process wrote it. An earlier pass may have left a delete unanswered,
+		// which may still land, so even a refusal now keeps it, for the next sweep a minute later.
 		for (let unfinished of await collections.unfinishedCollections()) {
-			let refused = false;
 			try {
-				if (unfinished.plan) {
-					deleted += await this.#carryOut(token, unfinished.plan, () => (refused = true));
-				}
+				if (unfinished.plan) deleted += await this.#carryOut(token, unfinished.plan);
 				await collections.endCollection(lease(), unfinished.epoch);
 			} catch (error) {
-				if (refused) await collections.endCollection(lease(), unfinished.epoch);
-				else this.#nextSweep = now + UNFINISHED_RETRY_MS;
+				this.#nextSweep = now + UNFINISHED_RETRY_MS;
 				throw error;
 			}
 		}
@@ -677,10 +674,11 @@ export class SnapshotStore {
 	 * a blob a recorded generation needs. So a plan never runs after its marker ends.
 	 *
 	 * Where Azure refused a delete outright (any other 4xx, such as a role without delete), so that it
-	 * never ran, `refused` is told once every delete in flight has stopped: the collection may end, as
-	 * no delete of its plan can land after. Rejects with a `SnapshotStoreError` either way. Where a
-	 * delete got no answer after `DELETE_TRIES` asks, it may still land, so the plan stays for the
-	 * next sweep to finish. Resolves with how many blobs went.
+	 * never ran, `refused` is told once every delete in flight has stopped: a collection on its first
+	 * pass, whose every ask this pass made, may end, as no delete of its plan can land after. A plan an
+	 * earlier pass ran is finished without `refused`. Rejects with a `SnapshotStoreError` either way.
+	 * Where a delete got no answer after `DELETE_TRIES` asks, it may still land, so the plan stays for
+	 * the next sweep to finish. Resolves with how many blobs went.
 	 */
 	async #carryOut(token: string, plan: CollectionItem[], refused?: () => void): Promise<number> {
 		let deleted = 0;
