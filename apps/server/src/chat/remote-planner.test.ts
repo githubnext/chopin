@@ -2444,7 +2444,7 @@ for (let where of ["Chat", "a thread"] as const) {
 	});
 }
 
-test("an unplanned disconnect mid-turn with no open input-request keeps the Retry failure banner", async () => {
+test("an unplanned disconnect mid-turn with no open input-request ends the turn as dropped, which its sender may ask again once the Planner is back", async () => {
 	let room = await remoteRoom();
 	let { context, server } = room;
 	let turning = Promise.withResolvers<void>();
@@ -2467,10 +2467,12 @@ test("an unplanned disconnect mid-turn with no open input-request keeps the Retr
 	await context.chat.running;
 	let failed = context.chat.entries.filter(entry => entry.turnFailure);
 	expect(failed).toHaveLength(1);
-	expect(failed[0]!.turnFailure).toMatchObject({
-		kind: "error",
-		detail: "The machine disconnected during the turn.",
-	});
+	let ask = context.chat.entries.find(entry => entry.author.kind === "member")!;
+	expect(failed[0]!.turnFailure).toEqual({ kind: "dropped", request: ask.id });
+	// The link closed for good: nothing of the session is kept, so its words don't say so.
+	expect(failed[0]!.text).toBe(
+		"The machine's connection closed during this reply. You can retry once it's back.",
+	);
 });
 
 test("a fast reconnect that clears suspended before turn catch runs still classifies the interrupted turn as dropped", async () => {
