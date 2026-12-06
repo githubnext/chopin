@@ -1020,6 +1020,32 @@ describe("the snapshot store's sweep", () => {
 		expect(await store.sweep(...collections().args)).toBe(2);
 	});
 
+	test("keeps a collection an earlier pass left unanswered, even when Azure refuses its deletes now", async () => {
+		let azure = container({ "repo/gone/manifests/a.json": now });
+		let clock = now;
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => clock });
+		let first = collections();
+		azure.failing.deletes = 500;
+		await expect(store.sweep(...first.args)).rejects.toThrow("didn't answer a delete");
+		// That pass's deletes may still land; a refusal of the next pass's says nothing of them.
+		let replay = collections({
+			unfinished: [{
+				epoch: 7,
+				scope: { kind: "document", repositoryId: "repo", document: "gone" },
+				plan: first.plans.get("repo/gone")!,
+			}],
+		});
+		azure.failing.deletes = 403;
+		clock = now + 60_000;
+		await expect(store.sweep(...replay.args)).rejects.toThrow("Storage Blob Data Contributor");
+		expect(replay.ended).toEqual([]);
+		// A minute later, once Azure deletes, it ends.
+		azure.failing.deletes = false;
+		clock = now + 120_000;
+		expect(await store.sweep(...replay.args)).toBe(1);
+		expect(replay.ended).toEqual(["7"]);
+	});
+
 	test("deletes at most 1,000 blobs in one collection, and the rest at the next sweep", async () => {
 		let blobs: Record<string, number> = {};
 		for (let i = 0; i < 1_001; i++) blobs[`repo/gone/manifests/${i}.json`] = now;
