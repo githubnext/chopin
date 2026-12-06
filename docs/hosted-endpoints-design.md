@@ -240,7 +240,7 @@ The live metadata is in [References](#references). GitHub's authorization server
 - Chopin learning of a refusal;
 - its lifetimes running out;
 - the deployment moving to another origin, at the grant's next refresh, since its resource is the old `/mcp`;
-- the sign-out of the browser session that approved it (decision [D8](#decisions)). That session's own 30-day expiry does not end the grant: an expiry is not the person's act, and the grant's own lifetimes bound it.
+- the sign-out of the browser session that approved it (decision [D8](#decisions)), or any other end of that session but its expiry: Chopin no longer admitting the person through it, or GitHub refusing its token while it still takes another of theirs. That session's own 30-day expiry does not end the grant: an expiry is not the person's act, and the grant's own lifetimes bound it.
 
 **Storage.**
 
@@ -1128,7 +1128,7 @@ Where a rule lists what would break it, those are the simpler designs it rules o
 - **Work keeps its tokens across a deploy, provided every renewal that can succeed does happen.** A launch that stays live on a live machine for an admitted person, whose authorization GitHub keeps, keeps obtaining tokens across a deploy, and across sign-outs while the work running at the sign-out runs. After that work, and its save, end, a launch resting on a held login stops renewing (_Held logins are bounded_). The deploy side and the held-login side hold together. This is the outage, stated as a rule.
 - **Consent binds the code.** A code is issued only after consent for the exact person, client, redirect, resource and scopes, given within 10 minutes of a GitHub authorization. A code is single-use and PKCE-bound, and the token endpoint's `resource` equals the one at authorize.
 - **`work:start` is decided at use time,** from a live turn or the person's admission and paying accounts, never from a token's claim alone.
-- **Grants end, with and without the webhook.** A grant ends on revoke, on sign out everywhere, on the sign-out of the session that approved it, at 90 days, and once Chopin has learned of a refusal. It is never used after any of these. Learning of a refusal is a step of its own: the webhook, or the person's next login refresh.
+- **Grants end, with and without the webhook.** A grant ends on revoke, on sign out everywhere, on the sign-out of the session that approved it or any other end of that session but its expiry, at 90 days, and once Chopin has learned of a refusal. It is never used after any of these. Learning of a refusal is a step of its own: the webhook, or the person's next login refresh.
 - **Key separation.** A token signed for audience A, or for version 1, never verifies as audience B or version 2. A rotated key ID verifies only until its tokens expire, and nothing that only verifies tokens holds a key that can sign one.
 
 ## Decisions

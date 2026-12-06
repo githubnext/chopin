@@ -520,8 +520,13 @@ export class MemoryStorage implements StorageAdapter {
 			this.#sessions.set(id, session({ ...current, credentials }));
 			return true;
 		},
-		delete: async (id, lease) => {
+		delete: async (id, lease, now) => {
 			this.#signOutLease(lease);
+			// The apps it approved end with it, in the same step, unless it ended by its expiry.
+			let login = this.#sessions.get(id);
+			if (login && (!now || login.expiresAt > now)) {
+				await this.#oauth.signOut(id, now ?? new Date());
+			}
 			return this.#deleteSessions([id]).length > 0;
 		},
 		deleteRefusedOf: async (userId, held, { lease, notAfter } = {}) => {

@@ -2364,7 +2364,7 @@ export class Sessions {
 			}
 			let deleted: boolean;
 			try {
-				deleted = stored || await this.#storage.sessions.delete(id, this.#fence());
+				deleted = stored || await this.#storage.sessions.delete(id, this.#fence(), this.#clock());
 				this.#pendingDeletes.delete(id);
 			} catch (err) {
 				this.#pendingDeletes.add(id);
@@ -2487,7 +2487,7 @@ export class Sessions {
 				await this.#signOutExact(current);
 			}
 			for (let id of this.#pendingDeletes) {
-				await this.#storage.sessions.delete(id, this.#fence());
+				await this.#storage.sessions.delete(id, this.#fence(), now);
 				this.#pendingDeletes.delete(id);
 			}
 			for (let current of this.#sessions.values()) {
