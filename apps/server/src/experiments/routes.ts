@@ -6796,7 +6796,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// A push while the head is read may come after it: its build follows this one (`take`).
 		let pushes = offered?.pushes ?? 0;
 		let commit = offered && await baseCommit(offered);
-		if (offered && !commit) baseBuilds!.unbuildable(offered);
+		if (offered && !commit) baseBuilds!.unbuildable(offered, pushes);
 		let lease = await connections.locked("pool", async () => {
 			await readPoolRunners();
 			let held = builderOf(runnerOf(machine.id));

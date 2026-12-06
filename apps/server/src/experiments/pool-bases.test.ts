@@ -363,6 +363,19 @@ describe("the base builds Chopin wants", () => {
 		expect(wanted.waiting()).toHaveLength(1);
 	});
 
+	test("keeps a build waiting when a push came while a failed read of its repository was under way", async () => {
+		let { wanted } = builds();
+		wanted.rebuild(KEY, REPOSITORY, head(1));
+		let wait = wanted.waiting()[0]!;
+		let pushes = wait.pushes;
+		wanted.rebuild(KEY, REPOSITORY, head(2));
+		wanted.unbuildable(wait, pushes);
+		expect(wanted.waiting()).toEqual([wait]);
+		// Without a push meanwhile, it waits no more.
+		wanted.unbuildable(wait, wait.pushes);
+		expect(wanted.waiting()).toEqual([]);
+	});
+
 	test("follows a build with one more when a push came while its builder read the head it builds", async () => {
 		let { wanted, clock } = builds();
 		wanted.rebuild(KEY, REPOSITORY, head(1));

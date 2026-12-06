@@ -339,12 +339,15 @@ export class BaseBuilds {
 	}
 
 	/**
-	 * `wait`'s build can't be built now, as its repository can't be read: it waits no more, and isn't
-	 * asked for again for `BASE_RETRY_MS`.
+	 * `wait`'s build can't be built now, as its repository couldn't be read while it had `pushes`
+	 * pushes: it waits no more, and isn't asked for again for `BASE_RETRY_MS`, unless a push came
+	 * since, which keeps it waiting.
 	 */
-	unbuildable(wait: BaseWait) {
+	unbuildable(wait: BaseWait, pushes = wait.pushes ?? 0) {
 		let text = keyText(wait.key);
 		if (this.#waits.get(text) !== wait) return;
+		// A push since its repository was read asks again: it waits on, for the next builder.
+		if ((wait.pushes ?? 0) !== pushes) return;
 		this.#waits.delete(text);
 		this.#failed.set(text, this.now());
 	}
