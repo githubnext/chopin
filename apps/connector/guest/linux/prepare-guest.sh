@@ -86,6 +86,11 @@ cat > "$units/chopin-launcher.service" <<'EOF'
 [Unit]
 Description=Chopin launcher
 RequiresMountsFor=/opt/chopin
+# Started at boot, but the boot doesn't wait for it: without the tools disk it waits alone.
+DefaultDependencies=no
+After=basic.target
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Service]
 ExecStart=/opt/chopin/node/bin/node /opt/chopin/guest/launcher.mjs /run/chopin/launcher.sock
