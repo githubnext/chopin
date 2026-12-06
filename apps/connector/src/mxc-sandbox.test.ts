@@ -245,7 +245,11 @@ test.skipIf(process.platform === "win32" || !existsSync("/usr/bin/setpriv"))(
 test.skipIf(process.platform === "win32" || !existsSync("/usr/bin/setpriv"))(
 	"a build's shell the pool image's helper pins joins its share, waits for the pin, then starts its program under no_new_privs; one whose pin is refused starts nothing",
 	async () => {
-		let run = async (pin: (pid: number, startTime: number) => Promise<void>) => {
+		let run = async (
+			pin: (pid: number, startTime: number) => Promise<void>,
+			/** Stops the launch once its pin has been asked for, before the helper answers. */
+			stopped?: () => void,
+		) => {
 			let procs = join(mkdtempSync(join(scratch, "procs-")), "cgroup.procs");
 			writeFileSync(procs, "");
 			let asked: Array<{ pid: number; startTime: number; joined: string }> = [];
@@ -265,7 +269,15 @@ test.skipIf(process.platform === "win32" || !existsSync("/usr/bin/setpriv"))(
 			child.on("error", () => {});
 			let gateOpened = false;
 			child.once("pinned", () => gateOpened = true);
-			let code = await new Promise(resolve => child.once("close", resolve));
+			let closed = new Promise(resolve => child.once("close", resolve));
+			if (stopped) {
+				while (!asked.length) await Bun.sleep(5);
+				child.kill("SIGKILL");
+				await closed;
+				stopped();
+				await Bun.sleep(20);
+			}
+			let code = await closed;
 			return { code, out: out.trim(), asked, pid: child.pid, gateOpened };
 		};
 		let pinned = await run(async () => {});
@@ -289,6 +301,13 @@ test.skipIf(process.platform === "win32" || !existsSync("/usr/bin/setpriv"))(
 			out: "",
 			gateOpened: false,
 		});
+		// One stopped while the helper answers starts nothing, even when the helper then pinned it.
+		let answer!: () => void;
+		let late = await run(
+			() => new Promise<void>(resolve => answer = resolve),
+			() => answer(),
+		);
+		expect({ out: late.out, gateOpened: late.gateOpened }).toEqual({ out: "", gateOpened: false });
 	},
 );
 

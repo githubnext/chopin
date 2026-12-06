@@ -632,6 +632,8 @@ function startPinned(
 			"pin a build's out-of-memory score",
 			pin(pid, startTime).then(
 				() => {
+					// A launch stopped while its helper answered starts nothing.
+					if (child.killed || child.exitCode !== null || child.signalCode !== null) return;
 					gate.end("go\n");
 					child.emit("pinned");
 				},
