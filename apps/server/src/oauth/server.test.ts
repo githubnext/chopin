@@ -815,18 +815,34 @@ describe("Chopin's OAuth authorization server for /mcp", () => {
 		expect((await refresh(clientId, tokens.refresh_token)).status).toBe(200);
 	});
 
-	it("keeps a grant whose person has no sign-in, and tells its app where to sign in", async () => {
-		let { register, connect, mcp, refresh, auth } = setup();
+	it("keeps a grant whose person has no sign-in left after the approving one expired, and tells its app where to sign in", async () => {
+		let { register, connect, mcp, refresh, auth, clock } = setup();
+		let clientId = await register();
+		let tokens = await connect(clientId);
+		clock.advance(20 * 24 * 60 * 60_000);
+		let renewed = (await (await refresh(clientId, tokens.refresh_token)).json()) as {
+			access_token: string;
+			refresh_token: string;
+		};
+		clock.advance(11 * 24 * 60 * 60_000);
+		await auth.sessions.cleanupExpired();
+		expect(await auth.sessions.forUser("U_alice")).toBeUndefined();
+		let refused = await mcp(renewed.access_token, LIST);
+		expect(refused.status).toBe(401);
+		expect(refused.headers.get("www-authenticate")).toContain(`Sign in at ${ORIGIN}`);
+		// The grant stands: a refresh still works, and the next sign-in makes its tokens work again.
+		expect((await refresh(clientId, renewed.refresh_token)).status).toBe(200);
+	});
+
+	it("ends a grant when the login that approved it ends other than by its expiry, as when it is ended alone", async () => {
+		let { register, connect, mcp, refresh, auth, storage } = setup();
 		let clientId = await register();
 		let tokens = await connect(clientId);
 		let login = await auth.sessions.forUser("U_alice");
 		await auth.sessions.end(login!.session.id);
-		let refused = await mcp(tokens.access_token, LIST);
-		expect(refused.status).toBe(401);
-		expect(refused.headers.get("www-authenticate")).toContain(`Sign in at ${ORIGIN}`);
-		// The grant stands: a refresh still works, and the next sign-in makes its tokens work again.
-		let renewed = await refresh(clientId, tokens.refresh_token);
-		expect(renewed.status).toBe(200);
+		expect(await storage.oauth.list("U_alice")).toEqual([]);
+		expect((await mcp(tokens.access_token, LIST)).status).toBe(401);
+		expect((await refresh(clientId, tokens.refresh_token)).status).toBe(400);
 	});
 
 	it("offers no authorization server under local sign-in", async () => {

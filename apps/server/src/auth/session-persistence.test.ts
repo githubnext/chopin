@@ -597,6 +597,51 @@ describe("encrypted hosted sessions", () => {
 		expect(github.checked).toEqual(["ghu_rotated_1"]);
 	});
 
+	it("a login that ends alone, its refresh token refused while GitHub takes another of the person's, ends the apps it approved, and the other's stay", async () => {
+		let { storage, clock, advance, github, laptop, phone, writer } = await laptopAndPhone();
+		let approve = async (sessionId: string) => {
+			let clientId = `chopin_ci_${crypto.randomUUID()}`;
+			let id = crypto.randomUUID();
+			expect(
+				await storage.oauth.approve({
+					id,
+					userId: "U_test",
+					clientId,
+					resource: "https://chopin.test/mcp",
+					scopes: ["documents:read"],
+					sessionId,
+					createdAt: clock(),
+					codeHash: crypto.getRandomValues(new Uint8Array(32)),
+					codeChallenge: "challenge",
+					redirectUri: "",
+					codeExpiresAt: new Date(clock().getTime() + 60_000),
+					generation: 0,
+					usedAt: clock(),
+				}, {
+					id: clientId,
+					name: "Example app",
+					redirectUris: [],
+					createdAt: clock(),
+					usedAt: clock(),
+				}),
+			).toBe(true);
+			expect(await storage.oauth.redeem(id, clock())).toBe(true);
+			return async () => (await storage.oauth.grant(id))?.endedAt !== undefined;
+		};
+		let [laptopApp, phoneApp] = [await approve(laptop.id), await approve(phone.id)];
+		await github.refresh("ghr_laptop");
+		let taking = writer();
+		expect(await taking.restoreSealed()).toBe(2);
+		advance(63 * 60_000);
+		expect(await taking.resolve(laptop.id)).toBeUndefined();
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		expect(await storage.sessions.get(phone.id, clock())).toBeDefined();
+		expect(await laptopApp()).toBe(true);
+		expect(await phoneApp()).toBe(false);
+		// Its browser's later sign-out finds no login to end, and nothing it approved is left working.
+		expect(await storage.oauth.list("U_test")).toHaveLength(1);
+	});
+
 	it("GitHub revoking the person's authorization still ends every login of theirs and records the refusal", async () => {
 		let { storage, clock, advance, github, laptop, phone, writer } = await laptopAndPhone();
 		let taking = writer();

@@ -187,11 +187,14 @@ export interface SessionStore {
 		lease?: Lease,
 	): Promise<boolean>;
 	/**
-	 * Deletes a login. With `lease`, it deletes only while that lease is held, checked in the same
-	 * transaction, so a process taking the lease over waits for it and can't restore what it
-	 * deleted; once the lease has passed, it deletes nothing and throws unavailable.
+	 * Deletes a login as it ends. Unless it has expired by `now` (when given), which isn't its
+	 * person's doing, every OAuth grant it approved ends at `now` and it approves none again, in
+	 * the same write; `deleteExpired` ends no grant either. With `lease`, it deletes only while that
+	 * lease is held, checked in the same transaction, so a process taking the lease over waits for
+	 * it and can't restore what it deleted; once the lease has passed, it deletes nothing and throws
+	 * unavailable.
 	 */
-	delete(id: string, lease?: Lease): Promise<boolean>;
+	delete(id: string, lease?: Lease, now?: Date): Promise<boolean>;
 	/**
 	 * Deletes every login of `userId`'s that GitHub's refusal of them covers, begun no later than it
 	 * was recorded, only while that refusal still stands, checked in the same transaction, so a

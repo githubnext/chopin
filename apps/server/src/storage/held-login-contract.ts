@@ -359,6 +359,39 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("a login deleted as it ends ends the apps it approved in the same write, and approves none again; expiry ends none", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let userId = await person(storage);
+				let [ending, staying, expiring] = [
+					await login(storage, userId),
+					await login(storage, userId),
+					await login(storage, userId),
+				];
+				let [endingApp, stayingApp, expiringApp] = [
+					await approved(storage, userId, ending),
+					await approved(storage, userId, staying),
+					await approved(storage, userId, expiring),
+				];
+				expect(await storage.sessions.delete(ending, lease)).toBe(true);
+				expect((await storage.oauth.grant(endingApp.id))?.endedAt).toBeDefined();
+				expect((await storage.oauth.grant(stayingApp.id))?.endedAt).toBeUndefined();
+				// A login already gone ends nothing more.
+				expect(await storage.sessions.delete(ending, lease)).toBe(false);
+				// Its own expiry, which isn't its person's doing, ends no app: deleted as it ends at its
+				// expiry, or with every expired one.
+				let afterExpiry = new Date(NOW.getTime() + 25 * 60 * 60_000);
+				expect(await storage.sessions.delete(expiring, lease, afterExpiry)).toBe(true);
+				expect((await storage.oauth.grant(expiringApp.id))?.endedAt).toBeUndefined();
+				expect(await storage.sessions.deleteExpired(afterExpiry)).toBeGreaterThanOrEqual(1);
+				expect(await storage.sessions.get(staying, NOW)).toBeUndefined();
+				expect((await storage.oauth.grant(stayingApp.id))?.endedAt).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("signing out everywhere deletes every login of the person, ends their apps, and keeps when", async () => {
 			let storage = await openedStorage(factory);
 			try {

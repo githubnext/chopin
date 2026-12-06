@@ -1,0 +1,122 @@
+import { describe, expect, it } from "bun:test";
+
+import { MemoryStorage } from "../storage/memory/adapter";
+import { Sessions } from "./session";
+
+import type { GitHubTokenGrant } from "../github/client";
+import type { OAuthGrantRecord } from "../storage/model";
+
+const ORIGIN = "https://chopin.test";
+const persistence = { key: new Uint8Array(32).fill(7), origin: ORIGIN, clientId: "test-app" };
+
+function signIn(accessToken: string): GitHubTokenGrant {
+	return {
+		accessToken,
+		accessExpiresIn: 28_800,
+		refreshToken: `${accessToken}_refresh`,
+		refreshExpiresIn: 15_897_600,
+	};
+}
+
+/**
+ * Mona's two sign-ins and Hubot's one, each having approved an app; GitHub's admission check, as a
+ * restored or a browser's sign-in asks it, refuses only the token `refused` holds.
+ */
+async function world() {
+	let storage = new MemoryStorage();
+	let now = new Date("2026-08-13T12:00:00.000Z");
+	let clock = () => now;
+	for (let [id, login] of [["U_mona", "mona"], ["U_hubot", "hubot"]] as const) {
+		await storage.users.put({ id, login, avatarUrl: "", now });
+	}
+	let refused = { token: "" };
+	let options = {
+		persistence,
+		authorize: async (_user: unknown, token: string) => token !== refused.token,
+	};
+	let sessions = new Sessions(storage, true, clock, options);
+	let login = async (userId: string, token: string) => {
+		let issued = await sessions.issue(userId, signIn(token));
+		let cookie = issued.cookie.split(";", 1)[0]!;
+		let approved = await approve(storage, userId, issued.id, now);
+		return { ...issued, request: new Request(`${ORIGIN}/`, { headers: { cookie } }), approved };
+	};
+	let first = await login("U_mona", "ghu_first");
+	let second = await login("U_mona", "ghu_second");
+	let other = await login("U_hubot", "ghu_other");
+	let ended = async (value: { approved: OAuthGrantRecord }) =>
+		(await storage.oauth.grant(value.approved.id))?.endedAt !== undefined;
+	let restart = () => new Sessions(storage, true, clock, options);
+	return { storage, sessions, first, second, other, refused, ended, restart, options, clock };
+}
+
+/** An app the login approved, its code redeemed. */
+async function approve(storage: MemoryStorage, userId: string, sessionId: string, now: Date) {
+	let clientId = `chopin_ci_${crypto.randomUUID()}`;
+	let grant: OAuthGrantRecord = {
+		id: crypto.randomUUID(),
+		userId,
+		clientId,
+		resource: `${ORIGIN}/mcp`,
+		scopes: ["documents:read"],
+		sessionId,
+		createdAt: now,
+		codeHash: crypto.getRandomValues(new Uint8Array(32)),
+		codeChallenge: "challenge",
+		redirectUri: "",
+		codeExpiresAt: new Date(now.getTime() + 60_000),
+		generation: 0,
+		usedAt: now,
+	};
+	let client = { id: clientId, name: "Example app", redirectUris: [], createdAt: now, usedAt: now };
+	expect(await storage.oauth.approve(grant, client)).toBe(true);
+	expect(await storage.oauth.redeem(grant.id, now)).toBe(true);
+	return grant;
+}
+
+describe("the apps a sign-in approved", () => {
+	it("end with it when its browser signs out of it, and no other sign-in's do", async () => {
+		let { sessions, first, second, other, ended } = await world();
+		expect(await sessions.revoke(first.request)).toBe(first.id);
+		expect(await ended(first)).toBe(true);
+		expect(await ended(second)).toBe(false);
+		expect(await ended(other)).toBe(false);
+	});
+
+	it("end with it when Chopin finds its person no longer admitted through it, and no other sign-in's do", async () => {
+		let { sessions, first, second, other, refused, ended } = await world();
+		refused.token = "ghu_first";
+		expect(await sessions.resolve(first.id)).toBeUndefined();
+		expect(await ended(first)).toBe(true);
+		expect(await ended(second)).toBe(false);
+		expect(await ended(other)).toBe(false);
+	});
+
+	it("end with it when a restarted server's check of its admission refuses it, and no other sign-in's do", async () => {
+		let { storage, first, second, other, refused, ended, restart, clock } = await world();
+		refused.token = "ghu_first";
+		let taking = restart();
+		expect(await taking.restoreSealed()).toBe(3);
+		await taking.vetted();
+		expect(await storage.sessions.get(first.id, clock())).toBeUndefined();
+		expect(await ended(first)).toBe(true);
+		expect(await ended(second)).toBe(false);
+		expect(await ended(other)).toBe(false);
+	});
+
+	it("end with every sign-in of the person signed out everywhere, and no one else's", async () => {
+		let { sessions, first, second, other, ended } = await world();
+		expect(await sessions.signOutEverywhere("U_mona")).toBe(2);
+		expect(await ended(first)).toBe(true);
+		expect(await ended(second)).toBe(true);
+		expect(await ended(other)).toBe(false);
+	});
+
+	it("outlive its own expiry, which isn't its person's doing", async () => {
+		let { storage, first, second, ended } = await world();
+		let afterExpiry = new Date(Date.parse("2026-08-13T12:00:00.000Z") + 31 * 24 * 60 * 60_000);
+		expect(await storage.sessions.deleteExpired(afterExpiry)).toBe(3);
+		expect(await ended(first)).toBe(false);
+		expect(await ended(second)).toBe(false);
+	});
+});

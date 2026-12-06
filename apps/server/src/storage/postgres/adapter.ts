@@ -939,10 +939,26 @@ export class PostgresStorage implements StorageAdapter {
 					return rotate(transaction);
 				});
 			}),
-		delete: (id, lease) =>
+		delete: (id, lease, now) =>
 			this.#run("delete login session", () =>
 				this.#sql.begin(async transaction => {
 					await this.#signOutLease(transaction, lease);
+					// Locked as an approval in it locks it: the apps it approved end with it, and an
+					// approval waiting on its row finds it gone.
+					let [login] = await transaction<{ expiresAt: Timestamp }[]>`
+					SELECT expires_at AS "expiresAt" FROM web_sessions WHERE id = ${id} FOR UPDATE
+				`;
+					if (!login) return false;
+					if (!now || new Date(login.expiresAt) > now) {
+						let at = now ?? new Date();
+						await transaction`
+						INSERT INTO oauth_sign_outs (session_id, signed_out_at) VALUES (${id}, ${at})
+						ON CONFLICT (session_id) DO NOTHING
+					`;
+						await transaction`
+						UPDATE oauth_grants SET ended_at = ${at} WHERE session_id = ${id} AND ended_at IS NULL
+					`;
+					}
 					return (await this.#deleteSessions(transaction, [id])).length > 0;
 				})),
 		deleteRefusedOf: (userId, held, { lease, notAfter } = {}) =>
