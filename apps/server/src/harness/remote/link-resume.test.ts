@@ -574,6 +574,10 @@ describe("a resumable link that drops", () => {
 			reason: "reconnecting",
 		});
 		expect(await h.server.attachments.confirmed(h.channel.id)).toBe(false);
+		// No turn, a Retry's or a message's, starts on it yet: it isn't ready to take one.
+		expect(await h.server.attachments.turnReady(h.channel.id, async () => false)).toBe(
+			"unattached",
+		);
 		// What waits for the Planner hears nothing yet: it wakes once the Planner is ready.
 		expect(changes).toEqual(["disconnected"]);
 		next.send({ type: "resume", sessions: [{ session: h.sessionId, requests: ["ask-1"] }] });
@@ -581,6 +585,7 @@ describe("a resumable link that drops", () => {
 		expect(changes).toEqual(["disconnected", "attached"]);
 		expect(h.server.attachments.unavailable(h.channel.id)).toBeUndefined();
 		expect(await h.server.attachments.confirmed(h.channel.id)).toBe(true);
+		expect(await h.server.attachments.turnReady(h.channel.id, async () => false)).toBe("ready");
 	});
 
 	it("counts a fresh resumable link, with nothing kept for it, as attached at once", async () => {
