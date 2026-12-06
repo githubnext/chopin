@@ -4135,7 +4135,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let machine = await machineOf(request);
 		// A pool machine is placed by what its labels say it is: one that doesn't say is refused,
 		// before anything of it is written.
-		if (machine.owner.kind === "pool") poolLabelsSaid(about.capabilities);
+		if (machine.owner.kind === "pool") {
+			poolLabelsSaid(about.capabilities);
+			saysImage(machine, about.capabilities);
+		}
 		// Work goes only to a connector that runs each agent in a sandbox of its own. An older one is
 		// told what its image needs, whatever it says of its agents, and one that says it can't is
 		// refused with its own words; either is kept on the machine, as `/api/connector/capability`
@@ -5700,6 +5703,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		]);
 		let labels = poolLabels(machine?.capabilities);
 		let image = poolImage(machine?.capabilities);
+		if (machine && image === undefined) saysImage(machine, machine.capabilities);
 		if (!channel || !labels.ok || image === undefined) return undefined;
 		let asked = await baseBuilds.request(
 			{ repositoryId: channel.repositoryId, os: labels.labels.os, image },
@@ -6490,6 +6494,29 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/** Pool machines whose labels don't say what they are, already logged as a deploy error. */
 	let osless = new Set<string>();
+	/** Pool machines that name no one pool image while Chopin builds bases, already logged. */
+	let imageless = new Set<string>();
+	/**
+	 * Logs once, as its deploy's error, a pool machine that names no pool image, or more than one
+	 * (`poolImage`), while Chopin builds bases: it builds none, and its Planners start from a plain
+	 * clone. The log says what is wrong with its labels and where to fix them.
+	 */
+	function saysImage(machine: StoredMachine, capabilities: readonly string[] | undefined) {
+		if (!baseBuilds || poolImage(capabilities) !== undefined || imageless.has(machine.id)) return;
+		imageless.add(machine.id);
+		let count = (capabilities ?? []).filter(value => value.startsWith("image:")).length;
+		console.error(
+			`chopin: pool machine ${machine.label} (${machine.id}) `
+				+ (count
+					? `reports ${count} \`image:\` labels, so it builds no repository base and its Planners`
+						+ " start from a plain clone. Keep only its pool image's own label,"
+						+ " `--capability image:VERSION` in the `chopin init` that builds the image, where"
+						+ " VERSION is the image's version, and remove the others."
+					: "reports no `image:` label, so it builds no repository base and its Planners start"
+						+ " from a plain clone. Add `--capability image:VERSION` to the `chopin init` that"
+						+ " builds its pool image, where VERSION is the image's version."),
+		);
+	}
 	/**
 	 * The OS a pool machine runs, as its labels say (`poolLabels`). `none` only for one stored before
 	 * its pairing and connections were refused without them, logged once as its deploy's error: the
