@@ -486,8 +486,15 @@ export function full(chat: Chat): boolean {
  * the Chat: nothing new starts ahead of them.
  */
 function occupied(chat: Chat): boolean {
-	return chat.busy || !!chat.starting || startsHeld || lineAhead(chat) || !!chat.lining
-		|| !!chat.givingCount;
+	return engaged(chat) || startsHeld;
+}
+
+/**
+ * Whether a turn is running, or being started, or messages wait in line for the Chat: what keeps a
+ * new turn from starting on any process, a stopping one or not.
+ */
+function engaged(chat: Chat): boolean {
+	return chat.busy || !!chat.starting || lineAhead(chat) || !!chat.lining || !!chat.givingCount;
 }
 
 /**
@@ -3136,8 +3143,9 @@ export type Placed =
  * A turn it starts holds the Chat from before its entry is saved, so no other turn takes the Chat
  * meanwhile. A stopping process starts no turn, gives nothing to a running one and stops none: an
  * instruction, one that interrupts too, waits in line there, saved, for the next process to start,
- * since an MCP caller doesn't ask again. An automatic follow-up, which needs a turn now, is refused
- * with `planner-unavailable` instead, for its route to keep for the next process.
+ * since an MCP caller doesn't ask again. An automatic follow-up, which needs a turn now, is answered
+ * `planner-restarting` instead when any other process would start it now, for its route to keep for
+ * the next process; otherwise it is refused as it would be anywhere.
  */
 export async function invoke(
 	context: Room,
@@ -3156,6 +3164,7 @@ export async function invoke(
 	| "planner-busy"
 	| "queue-full"
 	| "checkout-unverified"
+	| "planner-restarting"
 	| undefined
 > {
 	let { chat, server, room } = context;
@@ -3177,10 +3186,14 @@ export async function invoke(
 			return "planner-owner-unavailable" as const;
 		}
 		if (chat.closed) return "planner-unavailable" as const;
-		// A process that is stopping starts no turn: an automatic follow-up is refused, for its route
-		// to keep for the next process.
-		if (startsHeld && notice !== undefined && !chat.busy && !chat.starting) {
-			return "planner-unavailable" as const;
+		let expired = () =>
+			invoked.expiresAt !== undefined
+			&& context.auth.clock().getTime() >= invoked.expiresAt;
+		// A process that is stopping starts no turn: an automatic follow-up that any other process
+		// would start now is answered `planner-restarting`, for its route to keep for the next process.
+		// One that no process would start now is answered as it would be anywhere, below.
+		if (startsHeld && notice !== undefined && !engaged(chat) && !expired()) {
+			return "planner-restarting" as const;
 		}
 		let posted = chat.entries.find(value => value.id === invoked.entryId);
 		// The turn holds the Chat from here, as a message's does, so no other turn starts while its
@@ -3195,9 +3208,6 @@ export async function invoke(
 			chat.turn = undefined;
 		};
 		if (notice !== undefined) {
-			let expired = () =>
-				invoked.expiresAt !== undefined
-				&& context.auth.clock().getTime() >= invoked.expiresAt;
 			if (expired()) return "planner-unavailable" as const;
 			// An automatic follow-up needs a turn of its own, which a running one cannot give it.
 			if (occupied(chat)) return "planner-busy" as const;

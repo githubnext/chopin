@@ -17,7 +17,7 @@ import {
 	until,
 } from "../chat/job.test-fixtures";
 import { MemoryMcpInvocationStore } from "../storage/memory/mcp-invocations";
-import { IdempotentInvocations, invocationFingerprint, UNCONFIRMED } from "./invoke";
+import { IdempotentInvocations, invocationFingerprint, refusalOf, UNCONFIRMED } from "./invoke";
 
 import type { Lease } from "../storage/model";
 
@@ -48,7 +48,7 @@ function keyed(h: ReturnType<typeof harness>, instruction: string) {
 					undefined,
 					delivery,
 				);
-				return code ? { kind: "refused", code } : { kind: "invoked", ...RESULT };
+				return code ? { kind: "refused", code: refusalOf(code) } : { kind: "invoked", ...RESULT };
 			}),
 		/** A new process over the same storage and Chat, holding none of the calls' memory. */
 		restart: () => {
