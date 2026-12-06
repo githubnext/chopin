@@ -41,7 +41,10 @@ export class MemorySystemInstructionStore implements SystemInstructionStore {
 		if ([...rows.values()].filter(row => !row.delivered).length >= limit) {
 			return { result: "full" as const, expired };
 		}
-		rows.set(input.key, { input: structuredClone(input) });
+		rows.set(input.key, {
+			input: structuredClone(input),
+			...input.eligible ? { eligible: true } : {},
+		});
 		return { result: "kept" as const, expired };
 	}
 

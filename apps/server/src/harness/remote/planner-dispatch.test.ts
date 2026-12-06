@@ -120,6 +120,7 @@ async function dispatchServer(
 		snapshotImages,
 		snapshotHelper = true,
 		snapshotBase = true,
+		instructionGate = async () => {},
 		snapshotNoticeWritable = () => true,
 	}: {
 		planners?: boolean;
@@ -147,6 +148,8 @@ async function dispatchServer(
 		snapshotImages?: AuthConfig["snapshotImages"];
 		snapshotHelper?: boolean;
 		snapshotBase?: boolean;
+		/** Awaited before an automatic instruction is kept, as a slow store or delivery would be. */
+		instructionGate?: () => Promise<void>;
 		snapshotNoticeWritable?: () => boolean;
 	} = {},
 ) {
@@ -263,6 +266,7 @@ async function dispatchServer(
 				plannerStatus: id => announced.push(id),
 				plannerNotice: (id, text) => notices.push([id, text]),
 				plannerInstruction: async (id, instruction) => {
+					await instructionGate();
 					if (instructionIds.has(instruction.id)) return;
 					instructionIds.add(instruction.id);
 					instructions.push([id, instruction.text]);
@@ -2284,40 +2288,53 @@ describe("the pool", () => {
 		});
 	}
 
-	it("tells a Planner woken from its repository's base, once, that setup didn't run for newer commits", async () => {
-		let world = await dispatchServer({
-			app: teamApp().app,
-			operators: ["member"],
+	it("tells a Planner woken from its repository's base, once per wake, that setup didn't run for newer commits", async () => {
+		let world = await pooled(undefined, {
 			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
 			snapshotStore: fakeSnapshotStore(),
-			snapshotBase: false,
 		});
-		let { machine, channel, visit, send, instructions } = world;
+		let { first, channel, visit, send, instructions } = world;
+		let built = "b".repeat(40);
+		let head = "c".repeat(40);
 		await visit();
-		let runner = await machine("pool-base-wake", { headers: CONNECTOR });
-		expect(await runner.poll([])).toMatchObject({ planners: [{ id: channel.id }] });
-		let planner = await runner.credential();
+		await first.poll([]);
+		let planner = await first.credential();
 		let status = (body: object) =>
 			send("/api/connector/snapshot-store/status", {
-				bearer: runner.token,
+				bearer: first.token,
 				headers: CONNECTOR,
 				body: { planner, ...body },
 			});
-		let base = "a".repeat(40);
-		let head = "b".repeat(40);
-		// A wake from a saved generation says nothing of a base.
-		expect((await status({ state: "ready" })).status).toBe(204);
+		let wake = () =>
+			send("/api/connector/snapshot-store", {
+				bearer: first.token,
+				headers: CONNECTOR,
+				body: { planner },
+			});
+		// No base was granted yet: a claimed one says nothing.
+		expect((await status({ state: "ready", baseCommit: built, head })).status).toBe(204);
 		expect(instructions).toEqual([]);
-		expect((await status({ state: "ready", baseCommit: base, head })).status).toBe(204);
-		expect((await status({ state: "ready", baseCommit: base, head })).status).toBe(204);
-		expect(instructions).toEqual([[channel.id, expect.stringContaining(`built at ${base}`)]]);
+		let granted = await wake();
+		expect((await granted.json()).base.commit).toBe(built);
+		// Another base than the one granted says nothing either.
+		expect((await status({ state: "ready", baseCommit: "d".repeat(40), head })).status).toBe(204);
+		expect(instructions).toEqual([]);
+		expect((await status({ state: "ready", baseCommit: built, head })).status).toBe(204);
+		expect((await status({ state: "ready", baseCommit: built, head })).status).toBe(204);
+		for (let i = 0; i < 20 && !instructions.length; i++) await Bun.sleep(5);
+		expect(instructions).toEqual([[channel.id, expect.stringContaining(`built at ${built}`)]]);
 		expect(instructions[0]![1]).toContain(`now points at ${head}`);
+		// A later wake from the base is told again.
+		await wake();
+		expect((await status({ state: "ready", baseCommit: built, head })).status).toBe(204);
+		for (let i = 0; i < 20 && instructions.length < 2; i++) await Bun.sleep(5);
+		expect(instructions).toHaveLength(2);
 		// Only with both commits, only once ready, and only when they differ.
 		for (
 			let body of [
-				{ state: "ready", baseCommit: base },
-				{ state: "restoring", baseCommit: base, head },
-				{ state: "ready", baseCommit: base, head: base },
+				{ state: "ready", baseCommit: built },
+				{ state: "restoring", baseCommit: built, head },
+				{ state: "ready", baseCommit: built, head: built },
 				{ state: "ready", baseCommit: "not-a-commit", head },
 			]
 		) {
@@ -2325,6 +2342,44 @@ describe("the pool", () => {
 			expect(refused.status, JSON.stringify(body)).toBe(409);
 			expect((await refused.json()).error).toBe("invalid-request");
 		}
+	});
+
+	it("answers a Planner's ready report at once, however long its note takes to keep", async () => {
+		let release!: () => void;
+		let slow = new Promise<void>(resolve => {
+			release = resolve;
+		});
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: fakeSnapshotStore(),
+			instructionGate: () => slow,
+		});
+		let { first, visit, send, instructions } = world;
+		await visit();
+		await first.poll([]);
+		let planner = await first.credential();
+		let ask = (path: string, body: object) =>
+			send(path, { bearer: first.token, headers: CONNECTOR, body: { planner, ...body } });
+		await ask("/api/connector/snapshot-store", {});
+		let ready = ask("/api/connector/snapshot-store/status", {
+			state: "ready",
+			baseCommit: "b".repeat(40),
+			head: "c".repeat(40),
+		});
+		let answered = await Promise.race([
+			ready.then(answer => answer.status),
+			Bun.sleep(1_000).then(() => "late"),
+		]);
+		expect(answered).toBe(204);
+		// The pool's lock is free for the next report meanwhile.
+		let next = await Promise.race([
+			ask("/api/connector/snapshot-store/status", { state: "ready" }).then(answer => answer.status),
+			Bun.sleep(1_000).then(() => "late"),
+		]);
+		expect(next).toBe(204);
+		expect(instructions).toEqual([]);
+		release();
+		for (let i = 0; i < 20 && !instructions.length; i++) await Bun.sleep(5);
 		expect(instructions).toHaveLength(1);
 	});
 

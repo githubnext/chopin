@@ -1963,6 +1963,8 @@ export type PendingSystemInstruction = {
 	key: string;
 	queuedAt: Date;
 	expiresAt: Date;
+	/** It follows from work a person already asked for, so it waits for no later request. */
+	eligible?: true;
 	instruction: {
 		userId: string;
 		handle: string;

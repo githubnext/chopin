@@ -53,10 +53,12 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 				}
 				await db`
 				INSERT INTO planner_system_instructions
-					(channel_id, entry_id, request_key, focus_id, instruction, queued_at, expires_at)
+					(channel_id, entry_id, request_key, focus_id, instruction, queued_at, expires_at, eligible)
 				VALUES (${input.channelId}, ${input.id}, ${input.key}, ${
 					input.instruction.focus?.channelId ?? null
-				}, ${JSON.stringify(input.instruction)}::jsonb, ${input.queuedAt}, ${input.expiresAt})
+				}, ${JSON.stringify(input.instruction)}::jsonb, ${input.queuedAt}, ${input.expiresAt}, ${
+					input.eligible === true
+				})
 			`;
 				return { result: "kept" as const, expired };
 			}));
