@@ -5098,6 +5098,7 @@ implementations = registerImplementationRoutes(router, hostedAuth, {
 			kind: "drafting",
 			planRevision: result.draft.planRevision,
 			draftId: result.draft.id,
+			...(result.existing ? { joined: true } : {}),
 			ended: done.promise,
 			release,
 		};
