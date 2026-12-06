@@ -3526,8 +3526,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			dropped = true;
 		}
 		if (!yielded) return false;
-		// Idle still: a turn or a question that started since it was last seen idle keeps it.
-		if (attachments?.busy(yielded.documentId) || attachments?.waiting(yielded.documentId)) {
+		// Idle still: a turn or a question that started since it was last seen idle keeps it, and so
+		// does one starting, not yet sent: it began its runner's turn under this same lock, or will
+		// only once this yield is over, and its link is closed by then.
+		if (
+			attachments?.busy(yielded.documentId) || attachments?.waiting(yielded.documentId)
+			|| attachments?.starting(yielded.documentId)
+		) {
 			poolIdle.delete(yielded.id);
 			return false;
 		}
