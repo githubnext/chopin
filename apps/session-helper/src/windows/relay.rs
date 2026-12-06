@@ -19,9 +19,9 @@ use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::NetworkManagement::IpHelper::SetCurrentThreadCompartmentId;
 use windows::Win32::NetworkManagement::Ndis::NET_IF_COMPARTMENT_ID;
 use windows::Win32::Networking::WinSock::{
-	connect, getsockopt, socket, WSAGetLastError, WSAPoll, AF_INET, IN_ADDR, IN_ADDR_0, IPPROTO_TCP, POLLERR, POLLHUP,
-	POLLNVAL, POLLRDNORM, POLLWRNORM, SOCKADDR, SOCKADDR_IN, SOCKET, SOCKET_ERROR, SOCK_STREAM, SOL_SOCKET, SO_ERROR,
-	WSAEINPROGRESS, WSAEWOULDBLOCK, WSAPOLLFD, WSAPOLL_EVENT_FLAGS,
+	connect, getsockopt, setsockopt, socket, WSAGetLastError, WSAPoll, AF_INET, IN_ADDR, IN_ADDR_0, IPPROTO_TCP,
+	LINGER, POLLERR, POLLHUP, POLLNVAL, POLLRDNORM, POLLWRNORM, SOCKADDR, SOCKADDR_IN, SOCKET, SOCKET_ERROR,
+	SOCK_STREAM, SOL_SOCKET, SO_ERROR, SO_LINGER, WSAEINPROGRESS, WSAEWOULDBLOCK, WSAPOLLFD, WSAPOLL_EVENT_FLAGS,
 };
 
 /// What a launch's connection opens with, before its request (the proxy's `LAUNCH_LINE`).
@@ -187,6 +187,30 @@ impl Conn {
 		let _ = self.inner.shutdown(Shutdown::Both);
 		let _ = self.outer.shutdown(Shutdown::Both);
 	}
+
+	/// Both sockets reset as they close, so neither peer takes a stream the other side broke off for
+	/// one that ended: a FIN after a reset would pass a cut reply or request on as whole.
+	fn reset_both(&self) {
+		reset_on_close(&self.inner);
+		reset_on_close(&self.outer);
+	}
+}
+
+/// What a connection does after a step.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+	CarryOn,
+	/// Both directions ended, or it never opened or went idle: each side is shut down cleanly.
+	End,
+	/// A side was reset or failed while data could still flow: each side is reset.
+	Break,
+}
+
+/// Makes closing `stream` send a reset rather than a FIN (`SO_LINGER` on, with no wait).
+fn reset_on_close(stream: &TcpStream) {
+	let linger = LINGER { l_onoff: 1, l_linger: 0 };
+	let bytes = unsafe { std::slice::from_raw_parts((&linger as *const LINGER).cast::<u8>(), size_of::<LINGER>()) };
+	unsafe { setsockopt(SOCKET(stream.as_raw_socket() as usize), SOL_SOCKET, SO_LINGER, Some(bytes)) };
 }
 
 /// Starts a non-blocking TCP connection to `127.0.0.1:<port>` in the current thread's compartment.
@@ -455,11 +479,15 @@ fn run_loop<F>(
 		let mut conn_i = 0;
 		while conn_i < conns.len() {
 			let (in_rev, out_rev) = revents_by_conn[conn_i];
-			let keep = step_conn(&mut conns[conn_i], in_rev, out_rev, launch_line, now, limits);
-			if keep {
+			let next = step_conn(&mut conns[conn_i], in_rev, out_rev, launch_line, now, limits);
+			if next == Next::CarryOn {
 				conn_i += 1;
 			} else {
-				conns[conn_i].shutdown_both();
+				if next == Next::Break {
+					conns[conn_i].reset_both();
+				} else {
+					conns[conn_i].shutdown_both();
+				}
 				conns.swap_remove(conn_i);
 				revents_by_conn.swap_remove(conn_i);
 			}
@@ -519,17 +547,18 @@ fn step_conn(
 	launch_line: &[u8],
 	now: Instant,
 	limits: Limits,
-) -> bool {
+) -> Next {
 	let zero = WSAPOLL_EVENT_FLAGS(0);
 	let err_mask = POLLERR | POLLNVAL;
+	let go_on = |carry: bool| if carry { Next::CarryOn } else { Next::End };
 	match &mut conn.state {
 		State::Connecting { started } => {
 			if (out_rev & (err_mask | POLLHUP)) != zero {
-				return false;
+				return Next::End;
 			}
 			if (out_rev & POLLWRNORM) != zero {
 				if socket_error(&conn.outer) != Some(0) {
-					return false;
+					return Next::End;
 				}
 				conn.state = State::Open {
 					i2o: Buf::from_bytes(launch_line),
@@ -540,13 +569,13 @@ fn step_conn(
 					outer_shutdown_w: false,
 					last_activity: now,
 				};
-				return true;
+				return Next::CarryOn;
 			}
-			now.duration_since(*started) < limits.connect_timeout
+			go_on(now.duration_since(*started) < limits.connect_timeout)
 		}
 		State::Open { i2o, o2i, inner_eof, outer_eof, inner_shutdown_w, outer_shutdown_w, last_activity } => {
 			if (in_rev & err_mask) != zero || (out_rev & err_mask) != zero {
-				return false;
+				return Next::Break;
 			}
 			let mut active = false;
 
@@ -554,14 +583,14 @@ fn step_conn(
 				match read_into(&mut conn.inner, i2o) {
 					Ok(Some(n)) => active |= n > 0,
 					Ok(None) => *inner_eof = true,
-					Err(()) => return false,
+					Err(()) => return Next::Break,
 				}
 			}
 
 			if !i2o.is_empty() && (out_rev & POLLWRNORM) != zero {
 				match write_from(&mut conn.outer, i2o) {
 					Ok(n) => active |= n > 0,
-					Err(()) => return false,
+					Err(()) => return Next::Break,
 				}
 			}
 			if *inner_eof && i2o.is_empty() && !*outer_shutdown_w {
@@ -573,14 +602,14 @@ fn step_conn(
 				match read_into(&mut conn.outer, o2i) {
 					Ok(Some(n)) => active |= n > 0,
 					Ok(None) => *outer_eof = true,
-					Err(()) => return false,
+					Err(()) => return Next::Break,
 				}
 			}
 
 			if !o2i.is_empty() && (in_rev & POLLWRNORM) != zero {
 				match write_from(&mut conn.inner, o2i) {
 					Ok(n) => active |= n > 0,
-					Err(()) => return false,
+					Err(()) => return Next::Break,
 				}
 			}
 			if *outer_eof && o2i.is_empty() && !*inner_shutdown_w {
@@ -592,9 +621,9 @@ fn step_conn(
 				*last_activity = now;
 			}
 			if *inner_eof && i2o.is_empty() && *outer_eof && o2i.is_empty() {
-				return false;
+				return Next::End;
 			}
-			now.duration_since(*last_activity) < limits.idle_timeout
+			go_on(now.duration_since(*last_activity) < limits.idle_timeout)
 		}
 	}
 }
@@ -788,6 +817,98 @@ mod tests {
 		std::thread::sleep(Duration::from_millis(100));
 		assert_eq!(total.load(Ordering::SeqCst), 0);
 		stop_relay(relay);
+	}
+
+	/// Whether a read ended as the relay resets a connection it passes a broken stream on to.
+	fn was_reset(kind: ErrorKind) -> bool {
+		matches!(kind, ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted)
+	}
+
+	#[test]
+	fn relay_passes_an_upstream_reset_on_as_a_reset_never_as_a_clean_end() {
+		let upstream = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+		let upstream_port = upstream.local_addr().unwrap().port();
+		let payload: Vec<u8> = (0..64 * 1024).map(|i| ((i * 19 + 7) & 0xff) as u8).collect();
+		let server = std::thread::spawn(move || {
+			let (mut conn, _) = upstream.accept().unwrap();
+			let mut request = [0u8; LAUNCH_LINE.len() + "cut\ngo".len()];
+			conn.read_exact(&mut request).unwrap();
+			conn.write_all(&payload).unwrap();
+			// The reply breaks off: the connection is reset, not ended.
+			reset_on_close(&conn);
+		});
+
+		let total = Arc::new(AtomicUsize::new(0));
+		let (relay_port, relay) = start_loop(
+			None,
+			0,
+			upstream_port,
+			format!("{LAUNCH_LINE}cut\n"),
+			|_| true,
+			Limits::default(),
+			total.clone(),
+			None,
+		)
+		.unwrap();
+
+		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
+		client.write_all(b"go").unwrap();
+		server.join().unwrap();
+		// It reads only once the upstream has reset, as a client slow to read does.
+		std::thread::sleep(Duration::from_millis(100));
+		client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+		let mut got = Vec::new();
+		let read = client.read_to_end(&mut got);
+		assert!(
+			matches!(&read, Err(e) if was_reset(e.kind())),
+			"a reply the upstream broke off reached the client as {read:?} after {} bytes",
+			got.len()
+		);
+		drop(client);
+
+		stop_relay(relay);
+		assert_eq!(total.load(Ordering::SeqCst), 0);
+	}
+
+	#[test]
+	fn relay_passes_a_client_reset_on_as_a_reset_never_as_a_clean_end() {
+		let upstream = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+		let upstream_port = upstream.local_addr().unwrap().port();
+		let server = std::thread::spawn(move || {
+			let (mut conn, _) = upstream.accept().unwrap();
+			conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+			let mut got = Vec::new();
+			let read = conn.read_to_end(&mut got).map_err(|e| e.kind());
+			(read, got.len())
+		});
+
+		let total = Arc::new(AtomicUsize::new(0));
+		let (relay_port, relay) = start_loop(
+			None,
+			0,
+			upstream_port,
+			format!("{LAUNCH_LINE}cut\n"),
+			|_| true,
+			Limits::default(),
+			total.clone(),
+			None,
+		)
+		.unwrap();
+
+		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
+		client.write_all(b"the first part of a request").unwrap();
+		// Once the relay has passed that on, the request breaks off.
+		std::thread::sleep(Duration::from_millis(100));
+		reset_on_close(&client);
+		drop(client);
+
+		let (read, length) = server.join().unwrap();
+		assert!(
+			matches!(read, Err(kind) if was_reset(kind)),
+			"a request the client broke off reached the upstream as {read:?} after {length} bytes"
+		);
+		stop_relay(relay);
+		assert_eq!(total.load(Ordering::SeqCst), 0);
 	}
 
 	#[test]
