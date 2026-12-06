@@ -137,6 +137,24 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 				return taken.length > 0;
 			}));
 	}
+	renew(lease: Lease, hold: RefHold & { now: Date; until: Date }) {
+		return this.run("hold a branch longer for one write", () =>
+			this.sql.begin(async sql => {
+				await this.fence(sql, lease);
+				let held = await this.#hold(sql, hold);
+				if (
+					!held || held.holder !== hold.holder || held.resolved
+					|| new Date(held.until) <= hold.now || held.documentId !== hold.documentId
+					|| held.operation !== hold.operation || held.epoch !== hold.epoch
+				) return false;
+				await sql`
+					UPDATE document_ref_holds
+					SET until = GREATEST(until, ${hold.until}), fencing = ${lease.fencing}
+					WHERE repository_id = ${hold.repositoryId} AND ref = ${hold.ref}
+				`;
+				return true;
+			}));
+	}
 	release(lease: Lease, input: RepositoryRef & { holder: string }) {
 		return this.run("let a branch go after a push", () =>
 			this.sql.begin(async sql => {

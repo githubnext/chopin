@@ -465,6 +465,25 @@ describe("the branch's lock fences open_pull_request against pushes through Chop
 		expect(github.pulls.get(theirs)!.state).toBe("open");
 	});
 
+	test("a hold gone by the time its renewal reaches the store is never taken anew, and nothing is sent", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		let asks = 0;
+		// The renewal before the write is slow: meanwhile the hold lapsed, another write took the
+		// branch and let it go, and no hold is left for the renewal to find.
+		github.hooks.beforeTake = () => {
+			if (++asks === 2) github.locks.delete("refs/heads/chopin/fix");
+		};
+		let outcome = await github.tools().openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+		});
+		expect(outcome).toMatchObject({ code: "hold-lapsed" });
+		expect(github.writes).toEqual([]);
+		expect(github.locks.has("refs/heads/chopin/fix")).toBe(false);
+	});
+
 	test("no GitHub write starts with less of the hold left than the write can take", async () => {
 		let github = world();
 		github.push(DOCUMENT, "chopin/fix", "c1");

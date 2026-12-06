@@ -56,9 +56,9 @@ export function world(options: { permissions?: Record<string, string>; installed
 	let hooks: {
 		beforeOpen?: () => void;
 		open?: () => Promise<void>;
-		/** Runs as the tool asks to hold a branch, before the hold is granted. */
+		/** Runs as the tool asks to hold a branch, or to hold it longer, before the store answers. */
 		beforeTake?: () => void;
-		/** Runs once the hold is granted, as a slow store answering late. */
+		/** Runs once the hold is granted or renewed, as a slow store answering late. */
 		afterTake?: () => void;
 		add?: () => boolean;
 		/** The head commit GitHub's create answer names, as when the branch moved meanwhile. */
@@ -218,6 +218,17 @@ export function world(options: { permissions?: Record<string, string>; installed
 			hooks.beforeTake?.();
 			if (!free(ref, holder)) return false;
 			locks.set(ref, { holder, until, documentId, ...(epoch === undefined ? {} : { epoch }) });
+			hooks.afterTake?.();
+			return true;
+		},
+		async renew({ ref, holder, until, documentId, epoch }) {
+			hooks.beforeTake?.();
+			let lock = locks.get(ref);
+			if (
+				lock?.holder !== holder || lock.until <= clock.now || lock.documentId !== documentId
+				|| lock.epoch !== epoch
+			) return false;
+			lock.until = Math.max(lock.until, until);
 			hooks.afterTake?.();
 			return true;
 		},
