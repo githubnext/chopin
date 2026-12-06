@@ -879,6 +879,59 @@ describe("Chat threads server", () => {
 		expect(w.plan.chat.entries.some(entry => entry.id === inThread)).toBe(false);
 	});
 
+	test("two sends at once under one id, to Chat and to a thread, can't both take it: the one sent first is kept, the other refused", async () => {
+		let w = await buildWorld();
+		let ana = w.makeSocket("ana", "U_ana");
+		let bo = w.makeSocket("bo", "U_bo");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		// ana's message to the Planner waits for one a machine is starting, not yet in Chat.
+		let starting = Promise.withResolvers<void>();
+		let started = Promise.withResolvers<void>();
+		w.context.plannerStarting = async () => {
+			started.resolve();
+			await starting.promise;
+		};
+		let id = crypto.randomUUID();
+		let first = Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "first",
+			requestId: id,
+			to: "planner",
+			text: "@chopin first",
+			ts: 0,
+		});
+		await started.promise;
+		await Threads.sendMessage(w.context, bo.ws, {
+			kind: "chat:send",
+			rid: "second",
+			requestId: id,
+			to: "room",
+			thread: rootId,
+			text: "Second.",
+			ts: 0,
+		});
+		expect(bo.frames.find(frame => frame.rid === "second")).toMatchObject({
+			kind: "session:error",
+			message: "chat request id conflicts with existing state",
+		});
+		starting.resolve();
+		await first;
+		expect(ana.frames.find(frame => frame.rid === "first")).toMatchObject({
+			kind: "chat:send",
+			id,
+		});
+		expect(w.plan.chat.childChats?.get(rootId)?.entries.some(entry => entry.id === id) ?? false)
+			.toBe(false);
+	});
+
 	test("a thread message also sent to Chat is acknowledged when its browser sends it again, its copy in Chat being the same message", async () => {
 		let w = await buildWorld();
 		let ana = w.makeSocket("ana", "U_ana");
