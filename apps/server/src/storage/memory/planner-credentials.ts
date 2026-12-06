@@ -1,7 +1,7 @@
 import { conflict, missing } from "../errors";
 
 import type { Lease, PlannerCredential } from "../model";
-import type { PlannerCredentialStore } from "../port";
+import type { PlannerCredentialStanding, PlannerCredentialStore } from "../port";
 
 function hex(value: Uint8Array): string {
 	return Buffer.from(value).toString("hex");
@@ -26,6 +26,8 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 			machineHolds: (id: string, tokenHash: Uint8Array) => boolean;
 			channelExists: (id: string) => boolean;
 			userExists: (id: string) => boolean;
+			/** A document's archive time and last Planner reset; undefined once it is gone. */
+			document: (id: string) => { archivedAt?: Date; plannerResetAt?: Date } | undefined;
 		},
 	) {}
 	async put(credential: PlannerCredential) {
@@ -50,6 +52,20 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 	async find(digest: Uint8Array, now: Date) {
 		let found = this.#credentials.get(hex(digest));
 		return found && found.expiresAt > now ? copy(found) : undefined;
+	}
+	async standing(
+		digest: Uint8Array,
+		tokenHash: Uint8Array,
+		now: Date,
+	): Promise<PlannerCredentialStanding | undefined> {
+		let found = this.#credentials.get(hex(digest));
+		if (!found || found.expiresAt <= now) return undefined;
+		let document = this.deps.document(found.channelId);
+		return {
+			credential: copy(found),
+			machineHolds: this.deps.machineHolds(found.machineId, tokenHash),
+			...(document ? { document } : {}),
+		};
 	}
 	async forDocument(machineId: string, channelId: string, now: Date) {
 		return [...this.#credentials.values()]

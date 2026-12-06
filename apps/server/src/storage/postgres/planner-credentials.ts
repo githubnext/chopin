@@ -1,6 +1,6 @@
 import type { SQL, TransactionSQL } from "bun";
 import type { Lease, PlannerCredential } from "../model";
-import type { PlannerCredentialStore } from "../port";
+import type { PlannerCredentialStanding, PlannerCredentialStore } from "../port";
 
 type Fence = (transaction: TransactionSQL, lease: Lease) => Promise<void>;
 
@@ -67,6 +67,46 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 				WHERE digest = ${digest} AND expires_at > ${now}
 			`;
 			return row && credential(row);
+		});
+	}
+	standing(digest: Uint8Array, tokenHash: Uint8Array, now: Date) {
+		return this.run("read a Planner credential and what it rests on", async () => {
+			// One statement, so the credential, its machine's token and its document are read at one
+			// moment.
+			let [row] = await this.sql<
+				(CredentialRow & {
+					machineHolds: boolean;
+					documentFound: boolean;
+					archivedAt: Date | string | null;
+					plannerResetAt: Date | string | null;
+				})[]
+			>`
+				SELECT pc.*,
+					EXISTS (
+						SELECT 1 FROM machines m
+						WHERE m.id = pc."machineId" AND m.token_hash = ${tokenHash} AND m.revoked_at IS NULL
+					) AS "machineHolds",
+					c.id IS NOT NULL AS "documentFound",
+					c.archived_at AS "archivedAt",
+					c.planner_reset_at AS "plannerResetAt"
+				FROM (
+					SELECT ${this.sql.unsafe(COLUMNS)} FROM planner_credentials
+					WHERE digest = ${digest} AND expires_at > ${now}
+				) pc
+				LEFT JOIN channels c ON c.id = pc."channelId"
+			`;
+			if (!row) return undefined;
+			let standing: PlannerCredentialStanding = {
+				credential: credential(row),
+				machineHolds: row.machineHolds,
+			};
+			if (row.documentFound) {
+				standing.document = {
+					...(row.archivedAt ? { archivedAt: new Date(row.archivedAt) } : {}),
+					...(row.plannerResetAt ? { plannerResetAt: new Date(row.plannerResetAt) } : {}),
+				};
+			}
+			return standing;
 		});
 	}
 	forDocument(machineId: string, channelId: string, now: Date) {

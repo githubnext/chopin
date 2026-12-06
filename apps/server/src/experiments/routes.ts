@@ -4997,19 +4997,33 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				message: "Chopin can't reach its snapshot store just now",
 			}, 503);
 		}
-		// The machine's token is read again first, so the Planner's checks after it are the last reads
-		// before the credential goes out, with nothing awaited after them (`route`'s own check after
-		// this finds nothing more to ask): a Planner withdrawn, archived, moved or reset while Azure
-		// answered or while the machine's token was read gets nothing.
-		await stillAsked(request);
-		askedAs.delete(request);
+		// Withdrawn, archived, moved or no longer this runner's while Azure answered: nothing is handed
+		// out. Then, in one read, the machine's token, the Planner's credential and its document's
+		// archive and reset, with nothing awaited after it before the credential, which can't be taken
+		// back, goes out (`route`'s own check of the machine's token finds nothing more to ask).
 		let now = await held();
 		if (now.channel.id !== channel.id) {
 			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
 		}
+		let standing = await auth.storage.plannerCredentials.standing(
+			credentialDigest(planner),
+			machine.tokenHash,
+			new Date(),
+		);
+		askedAs.delete(request);
+		if (standing && !standing.machineHolds) fail("machine-revoked");
+		if (
+			!standing || standing.credential.machineId !== machine.id
+			|| standing.credential.channelId !== channel.id
+			|| !sameToken(machine, standing.credential.machineTokenHash)
+		) {
+			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
+		}
+		if (!standing.document || standing.document.archivedAt) {
+			fail("credential-invalid", "That Planner's document is archived or gone.");
+		}
 		// Reset meanwhile: the chain read before belongs to the files the reset let go.
-		let resetNow = await auth.storage.channels.plannerReset(channel.id);
-		if (resetNow?.getTime() !== reset?.getTime()) {
+		if (standing.document.plannerResetAt?.getTime() !== reset?.getTime()) {
 			fail("credential-invalid", "This document's Planner was reset; ask again.");
 		}
 		return json({ ...grant, chain: `planner-${reset?.getTime() ?? 0}` });

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { MICROVMS, WINDOWS_SESSIONS } from "../../testing/microvms";
 import { testLease } from "../../storage/contract-support";
+import { replacedToken } from "../../storage/machine-contract";
 import { credentialDigest } from "../../experiments/mcp-token";
 import {
 	PROVIDER_SECRETS,
@@ -2098,10 +2099,10 @@ describe("the pool", () => {
 	});
 
 	/**
-	 * A snapshot store credential asked for while `change` runs during the last read of the
-	 * machine's token, after Azure answered: the read the route made last before this change.
+	 * A snapshot store credential asked for while `change` runs as the Planner's document is read
+	 * again, after Azure answered and after the Planner's credential was read again.
 	 */
-	async function changedAsTokenRead(
+	async function changedAsDocumentReadAgain(
 		change: (world: Awaited<ReturnType<typeof pooled>>, credential: string) => Promise<void>,
 	) {
 		let answered = false;
@@ -2118,18 +2119,19 @@ describe("the pool", () => {
 			},
 		});
 		let world = await pooled(undefined, { snapshotStore: store });
-		let { first, visit, send, machines } = world;
+		let { first, visit, send, storage } = world;
 		await visit();
 		await first.poll([]);
 		let credential = await first.credential();
-		let current = machines.current.bind(machines);
+		let read = storage.channels.get.bind(storage.channels);
 		let changed = false;
-		machines.current = async id => {
+		storage.channels.get = async id => {
+			let found = await read(id);
 			if (answered && !changed) {
 				changed = true;
 				await change(world, credential);
 			}
-			return current(id);
+			return found;
 		};
 		let answer = await send("/api/connector/snapshot-store", {
 			bearer: first.token,
@@ -2140,16 +2142,24 @@ describe("the pool", () => {
 		return answer;
 	}
 
-	it("hands out no snapshot store credential for a Planner withdrawn while the machine's token was read again", async () => {
-		let refused = await changedAsTokenRead(async ({ storage }, credential) => {
+	it("hands out no snapshot store credential for a machine whose token was replaced as its Planner was checked again", async () => {
+		let refused = await changedAsDocumentReadAgain(async ({ storage, first }) => {
+			await replacedToken(storage, first.id);
+		});
+		expect(refused.status).not.toBe(200);
+		expect((await refused.json()).error).toBe("machine-revoked");
+	});
+
+	it("hands out no snapshot store credential for a Planner withdrawn as it was checked again", async () => {
+		let refused = await changedAsDocumentReadAgain(async ({ storage }, credential) => {
 			await storage.plannerCredentials.delete(credentialDigest(credential));
 		});
 		expect(refused.status).not.toBe(200);
 		expect((await refused.json()).error).toBe("credential-invalid");
 	});
 
-	it("hands out no snapshot store credential for a Planner reset while the machine's token was read again", async () => {
-		let refused = await changedAsTokenRead(async ({ storage, channel }) => {
+	it("hands out no snapshot store credential for a Planner reset as it was checked again", async () => {
+		let refused = await changedAsDocumentReadAgain(async ({ storage, channel }) => {
 			await storage.channels.markPlannerReset(channel.id, new Date(Date.now() + 1_000));
 		});
 		expect(refused.status).not.toBe(200);
