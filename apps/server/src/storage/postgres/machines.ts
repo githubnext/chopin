@@ -1269,6 +1269,15 @@ export class PostgresMachineStore implements MachineStore {
 				`;
 					if (!held) return undefined;
 				}
+				// The memory key version issued to this machine, and the image first recorded under it, held until
+				// the change commits.
+				let [issuedKey] = current
+					? await transaction<{ version: number; image: string | null }[]>`
+					SELECT version, image FROM snapshot_memory_write_keys
+					WHERE document = ${document} AND machine_id = ${current.id}
+					FOR UPDATE
+				`
+					: [];
 				let priorLeaseActive = false;
 				if (state && state.machineId !== id && !state.loss) {
 					let [prior] = await transaction<{ id: string }[]>`
@@ -1313,6 +1322,14 @@ export class PostgresMachineStore implements MachineStore {
 					machine: current && machine(current),
 					priorLeaseActive,
 					signerRevoked,
+					...(issuedKey
+						? {
+							memoryKey: {
+								version: issuedKey.version,
+								...(issuedKey.image === null ? {} : { image: issuedKey.image }),
+							},
+						}
+						: {}),
 					...(credentialEnds === undefined ? {} : { credentialEnds }),
 					...(collecting ? { collecting } : {}),
 					...(basePinnable === undefined ? {} : { basePinnable }),
@@ -1335,6 +1352,17 @@ export class PostgresMachineStore implements MachineStore {
 					`;
 						let memory = head.memory;
 						if (memory) {
+							// The version is this image's from its first recording: no other is recorded under it.
+							let [bound] = await transaction<{ image: string }[]>`
+							UPDATE snapshot_memory_write_keys SET image = COALESCE(image, ${memory.memory.digest})
+							WHERE document = ${document} AND version = ${memory.keyVersion}
+							RETURNING image
+						`;
+							if (bound?.image !== memory.memory.digest) {
+								throw new Error(
+									`memory key version ${memory.keyVersion} of document ${document} is another image's`,
+								);
+							}
 							await transaction`
 							INSERT INTO snapshot_memory (
 								document, chain, generation, memory_digest, memory_bytes, state_digest, state_bytes,
@@ -1793,9 +1821,16 @@ export class PostgresMachineStore implements MachineStore {
 							JOIN channels c ON c.id = s.document
 							WHERE s.document = k.document
 								AND (s.state -> 'head' -> 'memory' ->> 'keyVersion')::int = k.version
-								-- Only the current chain's head: a reset leaves the old chain's image for no wake.
+								-- Only the current chain's head, while its image can resume: a reset leaves the old chain's
+								-- image for no wake, and an image that doesn't reseed or whose signer was revoked never resumes.
 								AND s.state ->> 'chain' = 'planner-'
 									|| COALESCE(floor(extract(epoch FROM c.planner_reset_at) * 1000)::bigint, 0)
+								AND (s.state -> 'head' -> 'memory' ->> 'reseeds')::boolean
+								AND EXISTS (
+									SELECT 1 FROM machines signer
+									WHERE signer.id = s.state -> 'head' ->> 'signerMachineId'
+										AND signer.snapshot_signer_revoked_at IS NULL
+								)
 						)
 						AND NOT EXISTS (
 							SELECT 1 FROM snapshot_memory_write_keys w
@@ -1826,15 +1861,6 @@ export class PostgresMachineStore implements MachineStore {
 				version: issued,
 				...(wrapped !== null ? { key: snapshotKey({ ...key, wrapped }) } : {}),
 			};
-		});
-	}
-	memoryWriteKeyIssuedTo(document: string, version: number) {
-		return this.run("read whom a memory write key was issued to", async () => {
-			let [row] = await this.sql<{ machineId: string }[]>`
-				SELECT machine_id AS "machineId" FROM snapshot_memory_write_keys
-				WHERE document = ${document} AND version = ${version}
-			`;
-			return row?.machineId;
 		});
 	}
 	snapshotKeysToRewrap(wrapperId: string, limit: number) {

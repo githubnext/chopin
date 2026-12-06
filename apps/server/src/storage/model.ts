@@ -615,6 +615,11 @@ export type SnapshotView = {
 	 * bases is under way.
 	 */
 	basePinnable?: boolean;
+	/**
+	 * The memory key version issued to `machine` for this document, if one was, with the image first recorded
+	 * under it (its memory file's digest), if one was: a version is one image's, so its key opens no other.
+	 */
+	memoryKey?: { version: number; image?: string };
 };
 
 export type SnapshotChange<T> = {

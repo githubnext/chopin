@@ -486,7 +486,7 @@ test("a late report of a turn Chopin gave saves it as the next head, though it i
 	});
 });
 
-test("a save records its memory image only when the helper signed it terminal, written with the key version issued to that runner", () => {
+test("a save records its memory image only when the helper signed it terminal, written with the key version issued to that runner, as that version's one image", () => {
 	let image = {
 		memory: { digest: "6".repeat(64), bytes: 24 * 2 ** 30 },
 		state: { digest: "7".repeat(64), bytes: 2_000_000 },
@@ -517,9 +517,10 @@ test("a save records its memory image only when the helper signed it terminal, w
 		});
 	let save = (
 		signed: unknown,
-		memory?: { reseeds: boolean; keyVersion: number; issuedTo: string | undefined },
+		memory?: { reseeds: boolean; keyVersion: number },
+		memoryKey: SnapshotView["memoryKey"] | null = { version: 3 },
 	) =>
-		acknowledgeSnapshot(issued, "doc", {
+		acknowledgeSnapshot({ ...issued, ...(memoryKey ? { memoryKey } : {}) }, "doc", {
 			turn: "first-turn",
 			generation: 1,
 			attestation: signed,
@@ -527,7 +528,7 @@ test("a save records its memory image only when the helper signed it terminal, w
 			manifestSha256,
 			...(memory ? { memory: { ...memory, repositoryId: "repo" } } : {}),
 		}, now);
-	let recorded = save(sleep(), { reseeds: true, keyVersion: 3, issuedTo: vm.id });
+	let recorded = save(sleep(), { reseeds: true, keyVersion: 3 });
 	expect(recorded.result).toBe(true);
 	expect(recorded.state?.head?.memory).toEqual({
 		memory: image.memory,
@@ -540,17 +541,29 @@ test("a save records its memory image only when the helper signed it terminal, w
 		authority: { requester: "alice", repositoryId: "repo", credentialSet: "planner-v1" },
 		keyVersion: 3,
 	});
-	// Saved as files alone: a turn-end image, a key version issued to another runner or to none, or no
-	// memory said with the report.
+	// The same image again under its version, as a retry or a later generation would report it: recorded.
+	expect(
+		save(sleep(), { reseeds: true, keyVersion: 3 }, { version: 3, image: image.memory.digest })
+			.state?.head,
+	)
+		.toHaveProperty("memory");
+	// Saved as files alone: a turn-end image, a key version not this runner's, or none issued to it, an image
+	// other than the one its version was first recorded with, or no memory said with the report.
 	for (
-		let [why, change, memory] of [
-			["turn-end", { terminal: false }, { reseeds: true, keyVersion: 3, issuedTo: vm.id }],
-			["another runner's key", {}, { reseeds: true, keyVersion: 3, issuedTo: "other" }],
-			["no key issued", {}, { reseeds: true, keyVersion: 3, issuedTo: undefined }],
-			["nothing said", {}, undefined],
+		let [why, change, memory, memoryKey] of [
+			["turn-end", { terminal: false }, { reseeds: true, keyVersion: 3 }, { version: 3 }],
+			["another runner's key", {}, { reseeds: true, keyVersion: 3 }, { version: 4 }],
+			["no key issued", {}, { reseeds: true, keyVersion: 3 }, null],
+			[
+				"a second image under one version",
+				{ memory: { digest: "5".repeat(64), bytes: 24 * 2 ** 30 } },
+				{ reseeds: true, keyVersion: 3 },
+				{ version: 3, image: image.memory.digest },
+			],
+			["nothing said", {}, undefined, { version: 3 }],
 		] as const
 	) {
-		let saved = save(sleep(change), memory);
+		let saved = save(sleep(change), memory, memoryKey);
 		expect(saved.result, why).toBe(true);
 		expect(saved.state?.head, why).toBeDefined();
 		expect(saved.state?.head, why).not.toHaveProperty("memory");

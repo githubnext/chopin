@@ -49,17 +49,20 @@ function record(
 /**
  * The memory image a save records with its generation: only one the helper signed terminal (taken as the VM
  * slept, which never ran again), with every memory field, written with the key version Chopin issued to the
- * runner that reports it, for whom its lease was for. Anything else saves the generation's files alone.
+ * runner that reports it, for whom its lease was for, and the first image recorded under that version or that
+ * same image again. Anything else saves the generation's files alone.
  */
 function savedMemory(
 	checkpoint: Checkpoint,
 	machine: StoredMachine,
-	said:
-		| { reseeds: boolean; keyVersion: number; issuedTo: string | undefined; repositoryId: string }
-		| undefined,
+	issued: SnapshotView["memoryKey"],
+	said: { reseeds: boolean; keyVersion: number; repositoryId: string } | undefined,
 ): { memory?: SnapshotMemory } {
 	let attested = checkpoint.memory;
-	if (!attested?.terminal || !said || said.issuedTo !== machine.id || !machine.lease) return {};
+	if (
+		!attested?.terminal || !said || issued?.version !== said.keyVersion
+		|| (issued.image !== undefined && issued.image !== attested.memory.digest) || !machine.lease
+	) return {};
 	return {
 		memory: {
 			memory: attested.memory,
@@ -81,7 +84,7 @@ function savedMemory(
 }
 
 export function acknowledgeSnapshot(
-	{ chain, state, machine, collecting }: SnapshotView,
+	{ chain, state, machine, collecting, memoryKey }: SnapshotView,
 	document: string,
 	report: CheckpointReport & {
 		turn: string;
@@ -92,14 +95,9 @@ export function acknowledgeSnapshot(
 		omitted?: UnsavedThing[];
 		/**
 		 * The memory image the save wrote, as its runner said: whether its guest reseeds, and the memory key
-		 * version it was written with, with whom Chopin issued that version to and the document's repository.
+		 * version it was written with, with the document's repository.
 		 */
-		memory?: {
-			reseeds: boolean;
-			keyVersion: number;
-			issuedTo: string | undefined;
-			repositoryId: string;
-		};
+		memory?: { reseeds: boolean; keyVersion: number; repositoryId: string };
 	},
 	now: number,
 ): SnapshotRecordChange<boolean> {
@@ -189,7 +187,7 @@ export function acknowledgeSnapshot(
 					...state,
 					head: {
 						...record(checkpoint, machine.id, now, locator.data!, report.manifestSha256!),
-						...savedMemory(checkpoint, machine, report.memory),
+						...savedMemory(checkpoint, machine, memoryKey, report.memory),
 					},
 					issuedTurns: index === -1 ? [] : issued.slice(index + 1),
 				},

@@ -101,6 +101,8 @@ export class MemoryMachineStore implements MachineStore {
 	#consumedMemory = new Map<string, { document: string; machineId: string }>();
 	/** Which runner each memory key version was issued to, by `document\u0000version`: kept for good. */
 	#memoryWriteKeys = new Map<string, string>();
+	/** By the same key, the memory file digest of the one image recorded under that version. */
+	#memoryKeyImages = new Map<string, string>();
 	#builderLeases = new Map<string, BuilderLeaseRecord>();
 	/** Each base recorded, by id, in the order recorded. */
 	#bases = new Map<string, SnapshotBase>();
@@ -687,12 +689,25 @@ export class MemoryMachineStore implements MachineStore {
 			});
 		let repositoryId = this.documentOf(document)?.repositoryId;
 		let pin = access?.pinBase;
+		let issue = current
+			&& [...this.#memoryWriteKeys].find(([found, runner]) =>
+				runner === current.id && found.startsWith(`${document}\u0000`)
+			)?.[0];
+		let image = issue === undefined ? undefined : this.#memoryKeyImages.get(issue);
 		let next = change({
 			chain,
 			state: structuredClone(state),
 			machine: current && copy(current),
 			priorLeaseActive: !!prior && !prior.spentAt && !prior.revokedAt,
 			signerRevoked,
+			...(issue === undefined
+				? {}
+				: {
+					memoryKey: {
+						version: Number(issue.slice(document.length + 1)),
+						...(image === undefined ? {} : { image }),
+					},
+				}),
 			...(this.#collections.has(document) ? { collecting: true as const } : {}),
 			...(pin && repositoryId !== undefined
 				? {
@@ -710,6 +725,9 @@ export class MemoryMachineStore implements MachineStore {
 		if (next.state) {
 			let head = next.state.head;
 			if (head && head.generation !== state?.head?.generation) {
+				if (head.memory) {
+					this.#bindMemoryKey(document, head.memory.keyVersion, head.memory.memory.digest);
+				}
 				let recorded = this.#generations.get(document) ?? [];
 				recorded.push({ ...structuredClone(head), chain: next.state.chain });
 				this.#generations.set(document, recorded);
@@ -738,6 +756,15 @@ export class MemoryMachineStore implements MachineStore {
 			return consume.consumed(true, key && structuredClone(key));
 		}
 		return next.result;
+	}
+	/** The issued version is `digest`'s image's from its first recording: no other image is recorded under it. */
+	#bindMemoryKey(document: string, version: number, digest: string) {
+		let issue = `${document}\u0000${version}`;
+		let bound = this.#memoryKeyImages.get(issue) ?? digest;
+		if (!this.#memoryWriteKeys.has(issue) || bound !== digest) {
+			throw new Error(`memory key version ${version} of document ${document} is another image's`);
+		}
+		this.#memoryKeyImages.set(issue, digest);
 	}
 	async revokeSnapshotSigner(lease: Lease, id: string, now: Date) {
 		this.assertLease(lease);
@@ -927,10 +954,13 @@ export class MemoryMachineStore implements MachineStore {
 		this.assertLease(lease);
 		let erased = 0;
 		for (let [document, kept] of this.#keys) {
-			// Only the current chain's head: a reset leaves the old chain's image for no wake.
+			// Only the current chain's head, while its image can resume: a reset leaves the old chain's image for no
+			// wake, and an image that doesn't reseed or whose signer was revoked never resumes.
 			let state = this.#snapshotState.get(document);
-			let head = state?.chain === this.documentOf(document)?.chain
-				? state?.head?.memory?.keyVersion
+			let current = state?.chain === this.documentOf(document)?.chain ? state?.head : undefined;
+			let signer = current && this.#machines.get(current.signerMachineId);
+			let head = current?.memory?.reseeds && signer && !signer.snapshotSignerRevokedAt
+				? current.memory.keyVersion
 				: undefined;
 			let keep = kept.filter(key => {
 				if (key.purpose !== "memory" || key.version === head) return true;
@@ -942,9 +972,6 @@ export class MemoryMachineStore implements MachineStore {
 			this.#keys.set(document, keep);
 		}
 		return erased;
-	}
-	async memoryWriteKeyIssuedTo(document: string, version: number) {
-		return this.#memoryWriteKeys.get(`${document}\u0000${version}`);
 	}
 	async snapshotKeysToRewrap(wrapperId: string, limit: number) {
 		return [...this.#keys.values()].flat().filter(key => key.wrapperId !== wrapperId)

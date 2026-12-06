@@ -639,8 +639,6 @@ export interface MachineStore {
 		key: StoredSnapshotKey,
 		machineId: string,
 	): Promise<"issued" | "taken" | "gone">;
-	/** The runner `document`'s memory key `version` was issued to, if it was. */
-	memoryWriteKeyIssuedTo(document: string, version: number): Promise<string | undefined>;
 	/**
 	 * The memory key version issued to `machineId` for `document`, if one was, with its key as kept: none once its
 	 * image was resumed or the key erased.
@@ -651,8 +649,9 @@ export interface MachineStore {
 	): Promise<{ version: number; key?: StoredSnapshotKey } | undefined>;
 	/**
 	 * Delete, under `lease`, every memory key version no wake could still use: one that is neither the key of the
-	 * memory image its document's head was saved with, nor issued to a runner still leased (unspent, unrevoked), which
-	 * may yet save its image under it. Resolves with how many were deleted. Their images can't be read again.
+	 * memory image its document's current chain's head was saved with, while that image can still resume (it
+	 * reseeds, and its signer isn't revoked), nor issued to a runner still leased (unspent, unrevoked), which may
+	 * yet save its image under it. Resolves with how many were deleted. Their images can't be read again.
 	 */
 	eraseUnresumableMemoryKeys(lease: Lease): Promise<number>;
 	/** Up to `limit` data keys wrapped under any wrapping key but `wrapperId`. */

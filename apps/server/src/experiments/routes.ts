@@ -9089,14 +9089,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// Read in the machine's write order, so reports of consecutive generations are taken in
 			// the order they came, whichever store read answers first.
 			let manifestSha256 = await acceptedManifest(documentId, chain, report);
-			// A memory image the save says it wrote: whom its key version was issued to decides whether it is
-			// recorded.
+			// A memory image the save says it wrote: the key version issued to this runner, and the image first
+			// recorded under it, as the write reads them, decide whether it is recorded.
 			let memory = report.memory && {
 				...report.memory,
-				issuedTo: await auth.storage.machines.memoryWriteKeyIssuedTo(
-					documentId,
-					report.memory.keyVersion,
-				),
 				repositoryId: (await auth.storage.channels.get(documentId))?.repositoryId ?? "",
 			};
 			let ack = await auth.storage.machines.editSnapshots(
