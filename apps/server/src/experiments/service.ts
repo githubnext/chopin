@@ -35,17 +35,20 @@ const RUNNING = new Set<InvestigationState>(["queued", "running", "publishing"])
 export class Experiments {
 	/**
 	 * `ended` hears of each investigation whose run this process ended, as the write that ended it
-	 * returns: from queued, running or publishing to any other state.
+	 * returns: from queued, running or publishing to any other state, with the attempt that ended
+	 * (its `generation`).
 	 */
 	constructor(
 		readonly store: ExperimentStore,
 		private lease: () => Lease,
 		private changed: (documentId: string) => void = () => {},
 		private now = () => Date.now(),
-		private ended: (id: string) => void = () => {},
+		private ended: (id: string, attempt: number) => void = () => {},
 	) {}
 	#saved(before: Investigation, after: Investigation) {
-		if (RUNNING.has(before.state) && !RUNNING.has(after.state)) this.ended(after.id);
+		if (RUNNING.has(before.state) && !RUNNING.has(after.state)) {
+			this.ended(after.id, after.generation);
+		}
 		this.changed(after.documentId);
 		if (after.childId) this.changed(after.childId);
 	}

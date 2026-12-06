@@ -281,13 +281,19 @@ export type McpTokenSources = {
 	plannerCredential(digest: Uint8Array): Promise<
 		{ machineId: string; channelId: string; expiresAt: Date; requester?: string } | undefined
 	>;
-	/** The run a run credential this server issued names, and the machine it was issued to. */
+	/**
+	 * The run a run credential this server issued names, the machine it was issued to, and the
+	 * attempt of the run it was issued for, when the run can start again (an investigation's).
+	 */
 	runCredential(
 		token: string,
-	): { runId: string; documentId: string; machineId?: string } | undefined;
-	/** The run as Chopin has it while it is live: who started it and the machine it went to. */
+	): { runId: string; documentId: string; machineId?: string; attempt?: number } | undefined;
+	/**
+	 * The run as Chopin has it while it is live: who started it, the machine it went to, and how many
+	 * times it started under its ID, when it can start again.
+	 */
 	run(id: string, documentId: string): Promise<
-		{ starter: string; documentId?: string; machineId?: string } | undefined
+		{ starter: string; documentId?: string; machineId?: string; attempt?: number } | undefined
 	>;
 	/** Throws unless Chopin still vouches for `userId`, whom a run's or a Planner's token acts as. */
 	vouch?(userId: string): Promise<void>;
@@ -358,6 +364,7 @@ export async function mintMcpToken(
  *
  * Given `starter`, whom an earlier check found the run acts for, the machine's gate is asked first
  * and the run's own record read last: a run that moves or ends while the machine is read is refused.
+ * `attempt`, read with the run, is how many times the run started under its ID.
  */
 export async function liveRun(
 	sources: Pick<McpTokenSources, "runCredential" | "run" | "machineMay">,
@@ -365,7 +372,7 @@ export async function liveRun(
 	credential: string,
 	purpose: CredentialPurpose,
 	starter?: string,
-): Promise<{ runId: string; documentId: string; userId: string }> {
+): Promise<{ runId: string; documentId: string; userId: string; attempt?: number }> {
 	let named = sources.runCredential(credential);
 	if (!named || (named.machineId !== undefined && named.machineId !== machine.id)) {
 		fail("credential-invalid", "That run credential isn't one Chopin gave this machine.");
@@ -384,7 +391,12 @@ export async function liveRun(
 		starter === undefined
 		&& !await sources.machineMay(machine.id, purpose, named.documentId, run.starter)
 	) fail("run-unknown", "Chopin has no such run on this machine now.");
-	return { runId: named.runId, documentId: named.documentId, userId: run.starter };
+	return {
+		runId: named.runId,
+		documentId: named.documentId,
+		userId: run.starter,
+		...(run.attempt === undefined ? {} : { attempt: run.attempt }),
+	};
 }
 
 /**

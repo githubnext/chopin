@@ -35,6 +35,8 @@ export type LaunchRun = {
 	machineId?: string;
 	/** The document it works on. */
 	documentId?: string;
+	/** How many times it started under its ID: an investigation's, which starts again when retried. */
+	attempt?: number;
 };
 
 /** A GitHub account as a commit and a pull request name it. */

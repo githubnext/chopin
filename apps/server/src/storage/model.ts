@@ -1486,10 +1486,14 @@ export type StoredMachineDatabase = {
 	droppedAt?: Date;
 };
 
-/** What one repository login is for: a Planner of a document, or a run. */
+/**
+ * What one repository login is for: a Planner of a document, or a run. A run's `attempt` counts the
+ * times it started under its ID, as an investigation starts again when it is retried; a build, which
+ * never starts again, has none.
+ */
 export type RepositoryLoginSlot =
 	| { kind: "planner"; documentId: string }
-	| { kind: "run"; documentId: string; runId: string };
+	| { kind: "run"; documentId: string; runId: string; attempt?: number };
 
 /**
  * One launch's login to its repository's database, kept from before the role is made until after

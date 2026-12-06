@@ -81,11 +81,11 @@ export function slotKey(machineId: string, slot: RepositoryLoginSlot): string {
  * several repositories holds one login for each launch, never one for the machine.
  *
  * A launch asking again gets the same role and password for as long as its slot lasts, with a later
- * deadline: a login is never replaced under a running process. A run that moves to another machine
- * gets a new one, and the machine it left loses its own. The server lets a login in until its
- * deadline; the sweep drops its role once the deadline has passed (asking again makes it anew), and
- * forgets the login when its launch ends (said by its machine, or found by the sweep), its machine
- * is revoked, or a week after a deadline nobody renewed.
+ * deadline: a login is never replaced under a running process. A run that moves to another machine,
+ * or starts again under its ID, gets a new one, and the machine or attempt it left loses its own.
+ * The server lets a login in until its deadline; the sweep drops its role once the deadline has
+ * passed (asking again makes it anew), and forgets the login when its launch ends (said by its
+ * machine, or found by the sweep), its machine is revoked, or a week after a deadline nobody renewed.
  */
 export class RepositoryStores {
 	readonly #options: Options;
@@ -117,15 +117,20 @@ export class RepositoryStores {
 	}
 
 	/**
-	 * Ends the login of run `runId`, on whichever machine holds it, as the run ends: through the run's
-	 * own slot queue, so an ask under way for it finishes first and the login it handed out ends right
-	 * after. Nothing for a run that holds none, and again nothing once it is ended.
+	 * Ends the login of run `runId`, on whichever machine holds it, as the run's attempt `attempt`
+	 * ends: through the run's own slot queue, so an ask under way for it finishes first and the login
+	 * it handed out ends right after. A login made for a later attempt, as a retried investigation's
+	 * asked for before this came, is left to that attempt. Nothing for a run that holds none, and again
+	 * nothing once it is ended.
 	 */
-	runEnded(runId: string): Promise<void> {
+	runEnded(runId: string, attempt?: number): Promise<void> {
 		let key = slotKey("", { kind: "run", documentId: "", runId });
 		return this.#serial(key, async () => {
 			let record = await this.#options.storage.repositoryLogins.bySlot(key);
-			if (record) await this.#serial(record.role, () => this.#dropKept(record.role));
+			// Asks for the slot wait in this queue: none makes or renews its login meanwhile.
+			if (record && !later(record.slot, attempt)) {
+				await this.#serial(record.role, () => this.#dropKept(record.role));
+			}
 		});
 	}
 
@@ -307,14 +312,19 @@ export class RepositoryStores {
 			// A run's ask let in before the run moved makes, renews and ends nothing.
 			await this.#runHere(launch);
 			let record = await this.#record(launch, key);
-			// The run moved, and the machine it left keeps nothing that lets it in; or its launch ended
-			// and the drop is not done yet: it is finished now, and the slot gets a new login.
-			// Another machine's login ends only for the run's machine, as checked right before it does.
-			if (record.machineId !== launch.machineId || record.state === "dropping") {
+			// The run started again since this ask was let in: the login is the later attempt's.
+			if (later(record.slot, attemptOf(launch.slot))) {
+				throw new MachineStoreRefusal("Chopin no longer runs this launch on this machine");
+			}
+			// The run moved or started again, and the machine or attempt it left keeps nothing that lets
+			// it in; or its launch ended and the drop is not done yet: it is finished now, and the slot
+			// gets a new login. Another machine's or attempt's login ends only for the run's machine and
+			// attempt, as checked right before it does.
+			let left = record.machineId !== launch.machineId
+				|| later(launch.slot, attemptOf(record.slot));
+			if (left || record.state === "dropping") {
 				await this.#serial(record.role, async () => {
-					if (record.machineId !== launch.machineId && record.state !== "dropping") {
-						await this.#runHere(launch);
-					}
+					if (left && record.state !== "dropping") await this.#runHere(launch);
 					await this.#dropKept(record.role);
 				});
 				continue;
@@ -475,6 +485,17 @@ export class RepositoryStores {
 		await this.#options.server.dropLogin(ending.role, ending.revision, ending.expiresAt);
 		await storage.delete(this.#options.lease(), ending.role, ending.revision);
 	}
+}
+
+/** How many times a run's login's run had started under its ID when the login was asked for. */
+function attemptOf(slot: RepositoryLoginSlot): number | undefined {
+	return slot.kind === "run" ? slot.attempt : undefined;
+}
+
+/** Whether `slot` is for a later attempt of its run than `attempt`: never when either is unknown. */
+function later(slot: RepositoryLoginSlot, attempt: number | undefined): boolean {
+	let own = attemptOf(slot);
+	return own !== undefined && attempt !== undefined && own > attempt;
 }
 
 function reasonOf(error: unknown): string {

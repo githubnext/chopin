@@ -315,6 +315,29 @@ describe("repository database logins", () => {
 		expect(server.admits(other.login, other.password, database, now())).toBe(true);
 	});
 
+	test("give a run that started again under its ID a login of its own, end the earlier attempt's, and leave the new one to its own end however late the earlier end comes", async () => {
+		let { server, stores, paired, launch, now } = await setup();
+		let laptop = await paired("doc-1");
+		let attempt = (n: number) =>
+			launch(laptop.id, "repo-a", { kind: "run", documentId: "doc-1", runId: "run-1", attempt: n });
+		let database = repositoryStoreName("repo-a");
+		let first = await stores.open(attempt(1));
+		// The run is retried, and its next attempt asks before the first attempt's end comes.
+		let next = await stores.open(attempt(2));
+		expect(next.login).not.toBe(first.login);
+		expect(server.admits(first.login, first.password, database, now())).toBe(false);
+		expect(server.admits(next.login, next.password, database, now())).toBe(true);
+		await stores.runEnded("run-1", 1);
+		expect(server.admits(next.login, next.password, database, now())).toBe(true);
+		// An ask let in for the first attempt, answered after the run started again, gets nothing.
+		await expect(stores.open(attempt(1))).rejects.toThrow(
+			"Chopin no longer runs this launch on this machine",
+		);
+		expect(server.admits(next.login, next.password, database, now())).toBe(true);
+		await stores.runEnded("run-1", 2);
+		expect(server.admits(next.login, next.password, database, now())).toBe(false);
+	});
+
 	test("end a run's login only after an ask under way for it, and the login that ask handed out", async () => {
 		let { storage, server, stores, paired, launch, now } = await setup();
 		let laptop = await paired("doc-1");
