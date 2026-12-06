@@ -24,9 +24,11 @@ export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 					await transaction`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
 					let refused = await transaction<{ userId: string }[]>`
 					WITH refused AS (
-						INSERT INTO github_refusals (user_id, refused_at)
-						SELECT id, ${at} FROM users WHERE id = ${userId}
-						ON CONFLICT (user_id) DO UPDATE SET refused_at = EXCLUDED.refused_at
+						INSERT INTO github_refusals (user_id, refused_at, last_refused_at)
+						SELECT id, ${at}, ${at} FROM users WHERE id = ${userId}
+						ON CONFLICT (user_id) DO UPDATE SET
+							refused_at = EXCLUDED.refused_at,
+							last_refused_at = GREATEST(github_refusals.last_refused_at, EXCLUDED.last_refused_at)
 						WHERE github_refusals.signed_in_at IS NULL
 							OR github_refusals.signed_in_at <= ${signedInAt}
 						RETURNING user_id
@@ -52,6 +54,14 @@ export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 				SELECT refused_at AS "refusedAt" FROM github_refusals WHERE user_id = ${userId}
 			`;
 			return row?.refusedAt ? new Date(row.refusedAt) : undefined;
+		});
+	}
+	lastRefusedAt(userId: string) {
+		return this.run("read when GitHub last refused an authorization", async () => {
+			let [row] = await this.sql<{ at: Date | string | null }[]>`
+				SELECT last_refused_at AS at FROM github_refusals WHERE user_id = ${userId}
+			`;
+			return row?.at ? new Date(row.at) : undefined;
 		});
 	}
 	refusedAmong(userIds: readonly string[]) {
