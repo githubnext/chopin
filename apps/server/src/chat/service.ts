@@ -42,7 +42,7 @@ import { rememberCheckout } from "../harness/atomic/workspace";
 import { plannerInstructions } from "../agent/planner";
 import { AI_ACCOUNT_UNCHECKED } from "../ai/account-check";
 import type { AiAccountRefusal } from "../ai/account-check";
-import type { Refusal } from "@chopin/protocol/reasons";
+import type { Refusal, RefusalCode } from "@chopin/protocol/reasons";
 import {
 	aiAccountUncheckedFor,
 	ModelsUnreadError,
@@ -3698,7 +3698,7 @@ export type TaskDraftResult =
 		state: "running" | "ended";
 		existing: boolean;
 	}
-	| { ok: false; reason: string; code?: "planner-not-attached" };
+	| { ok: false; reason: string; code?: "planner-not-attached"; refusal?: RefusalCode };
 
 /**
  * Ask the Planner for implementation tasks without a member message.
@@ -3747,7 +3747,12 @@ async function postDraft(
 	if (chat.closed) return { ok: false, reason: "chat is closed" };
 	let unattached = await context.plannerNotAttached?.();
 	if (unattached) {
-		return { ok: false, reason: unattached.message, code: "planner-not-attached" };
+		return {
+			ok: false,
+			reason: unattached.message,
+			code: "planner-not-attached",
+			refusal: unattached.reason,
+		};
 	}
 	let existing = liveDraft(chat);
 	if (existing) {
