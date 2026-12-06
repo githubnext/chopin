@@ -66,7 +66,7 @@ The proxy holds the git audience's public keys and the installation tokens it fe
 
    ```sh
    docker run --detach --name chopin-git-proxy --restart unless-stopped \
-     --no-healthcheck --stop-timeout 300 \
+     --network NETWORK --no-healthcheck --stop-timeout 300 \
      -e GIT_PROXY=on \
      -e APP_ORIGIN=https://chopin.example.com \
      -e GIT_PROXY_SERVER=http://CHOPIN_SERVER:8787 \
@@ -76,7 +76,7 @@ The proxy holds the git audience's public keys and the installation tokens it fe
      IMAGE bun apps/server/src/git-proxy/main.ts
    ```
 
-   Replace `IMAGE` with the server's image. `--no-healthcheck` turns off the image's health check, which asks the server's port, not the proxy's. `--stop-timeout 300` gives the proxy the 5 minutes it takes to finish the requests it accepted when it stops; Docker's default is 10 seconds.
+   Replace `IMAGE` with the server's image, and `NETWORK` with a Docker network the server's container is on, so `CHOPIN_SERVER` can be that container's name. Docker's default network gives containers no names to reach each other by, and `127.0.0.1` inside the proxy's container is the proxy itself. If the server's container is on no such network yet, create one and connect it: `docker network create chopin`, then `docker network connect chopin CHOPIN_SERVER`. `--no-healthcheck` turns off the image's health check, which asks the server's port, not the proxy's. `--stop-timeout 300` gives the proxy the 5 minutes it takes to finish the requests it accepted when it stops; Docker's default is 10 seconds.
 
    If the proxy can't start, its log says what to change: a server that doesn't serve the proxy's routes needs `GIT_PROXY=on` and `GIT_PROXY_SECRET`, a refusal means the two `GIT_PROXY_SECRET` values differ, and an address it can't reach names `GIT_PROXY_SERVER`.
 
