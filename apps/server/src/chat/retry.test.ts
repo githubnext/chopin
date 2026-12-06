@@ -9,6 +9,8 @@ import * as Chat from "./service";
 import { retryTarget } from "./retry";
 import { harness, installJobCleanup, member, reopened, until } from "./job.test-fixtures";
 import { PlannerDisconnectedError, PlannerLinkClosedError } from "../harness/remote/link";
+import { HandedTurn } from "../harness/remote/handed-turns";
+import { guard } from "./handover";
 
 import type { Chat as Wire, Request } from "@chopin/protocol";
 import type { PlannerTurnMessage } from "../harness/session";
@@ -334,6 +336,139 @@ test("a reply that failed before a restart can't be retried after it, as nothing
 	expect(next.chat.busy).toBe(false);
 });
 
+test("the account that sent a message may retry it after it changes its login", async () => {
+	let h = recording();
+	let ask = await failedTurn(h, "draft it", "503");
+	let renamed: Frame[] = [];
+	await Chat.retry(
+		h.context,
+		{
+			data: { handle: "ana-renamed", principalId: "U_ana" },
+			send: (raw: string) => renamed.push(JSON.parse(raw) as Frame),
+		} as unknown as Socket,
+		retrying(ask.requestId),
+	);
+	expect(renamed).toEqual([
+		expect.objectContaining({ kind: "chat:retry", message: ask.requestId }),
+	]);
+});
+
+test("the account whose turn the process before handed over may retry it once this process had to end it", async () => {
+	let h = harness();
+	let entry: Wire.Entry = {
+		id: "message",
+		text: "@chopin draft it",
+		ts: 0,
+		author: { kind: "member", handle: "ana" },
+		to: "planner",
+	};
+	let handed = new HandedTurn({
+		channelId: "room",
+		sessionId: "s",
+		userId: "U_ana",
+		login: "ana",
+		adoptable: true,
+		until: new Date(Date.now() + 60_000),
+		held: {
+			id: "turn",
+			after: 0,
+			withinMs: 10_000,
+			decided: [],
+			rerun: [],
+			hostIds: [],
+			own: [],
+			ownCalls: [],
+			chat: {
+				turn: { id: "turn", handle: "ana", started: 0, entryOffset: 1, responded: false },
+				messageIds: [],
+				toolEntries: [],
+				captured: [],
+				entries: [],
+				guard: guard([entry], []),
+				request: { entryId: entry.id, userId: "U_ana" },
+			},
+		},
+	});
+	Object.assign(h.chat, Chat.restore([entry], false, [], "", { handed }));
+	let done = Chat.adopt(h.context);
+	handed.end("unnamed");
+	await done;
+	expect(h.chat.entries.at(-1)?.turnFailure).toMatchObject({ request: entry.id });
+	let frames: Frame[] = [];
+	await Chat.retry(h.context, speaking("ana", frames), retrying(entry.id));
+	expect(frames).toEqual([expect.objectContaining({ kind: "chat:retry", message: entry.id })]);
+});
+
+for (let saving of ["its row", "the transcript"] as const) {
+	test(`a Retry whose machine goes while ${saving} is saved takes nothing out, starts nothing, and says why`, async () => {
+		let h = recording();
+		let ask = await failedTurn(h, "draft it", "503");
+		let before = h.chat.entries.map(entry => entry.id);
+		let attached = true;
+		h.context.plannerNotAttached = async () =>
+			attached ? undefined : {
+				reason: "offline",
+				message: "This session's machine is offline, so this message wasn't sent.",
+			};
+		let held = Promise.withResolvers<void>();
+		let release = Promise.withResolvers<void>();
+		if (saving === "its row") {
+			let put = h.line.put.bind(h.line);
+			h.line.put = async (...args) => {
+				held.resolve();
+				await release.promise;
+				await put(...args);
+			};
+		} else {
+			let persist = h.context.persist;
+			let first = true;
+			h.context.persist = async (...args) => {
+				if (first) {
+					first = false;
+					held.resolve();
+					await release.promise;
+				}
+				await persist(...args);
+			};
+		}
+		let frames: Frame[] = [];
+		let retried = Chat.retry(h.context, speaking("ana", frames), retrying(ask.requestId));
+		await held.promise;
+		attached = false;
+		release.resolve();
+		await retried;
+		expect(frames).toEqual([
+			expect.objectContaining({ kind: "session:error", code: "planner-not-attached" }),
+		]);
+		expect(h.chat.entries.map(entry => entry.id)).toEqual(before);
+		expect(h.chat.busy).toBe(false);
+		expect(h.given).toHaveLength(1);
+	});
+}
+
+test("a message that waited in line, its own reply failed, is retried by the account that sent it", async () => {
+	let h = recording();
+	// Its harness takes no message mid-run, as a remote client without `steer-turn`.
+	h.context.steers = () => false;
+	await Chat.send(h.context, speaking("bo"), member("@chopin first"));
+	await until(() => h.given.length === 1);
+	// Sent while that reply runs, it waits in line.
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	await until(() => h.chat.queue.length === 1);
+	h.emit("assistant.message_delta", { messageId: "m1", deltaContent: "First done." });
+	h.emit("assistant.message", { messageId: "m1" });
+	h.emit("session.idle");
+	// Its own turn starts from the line, and fails.
+	await until(() => h.given.length === 2);
+	h.emit("session.error", { message: "503" });
+	await until(() => !h.chat.busy && h.chat.entries.at(-1)?.turnFailure !== undefined);
+	expect(h.chat.entries.at(-1)?.turnFailure).toMatchObject({ request: ask.requestId });
+	let frames: Frame[] = [];
+	await Chat.retry(h.context, speaking("ana", frames), retrying(ask.requestId));
+	expect(frames).toEqual([expect.objectContaining({ kind: "chat:retry", message: ask.requestId })]);
+});
+
 test("the failed attempt is what the agent wrote between the message and its failure; what members said stays", () => {
 	let ask: Wire.Entry = {
 		id: "ask",
@@ -357,12 +492,12 @@ test("the failed attempt is what the agent wrote between the message and its fai
 		},
 		{ id: "after", author: { kind: "member", handle: "bo" }, text: "oh no", ts: 4 },
 	];
-	expect(retryTarget(entries, "ask", "ana")).toMatchObject({
+	expect(retryTarget(entries, "ask")).toMatchObject({
 		request: { id: "ask" },
 		removed: ["partial", "tools", "failure"],
 	});
 	// A later Planner turn, or a failure asking again cannot help, has nothing to retry.
-	expect(retryTarget([...entries, { ...ask, id: "next" }], "ask", "ana")).toHaveProperty("refusal");
+	expect(retryTarget([...entries, { ...ask, id: "next" }], "ask")).toHaveProperty("refusal");
 	expect(
 		retryTarget(
 			entries.map(entry =>
@@ -371,10 +506,9 @@ test("the failed attempt is what the agent wrote between the message and its fai
 					: entry
 			),
 			"ask",
-			"ana",
 		),
 	).toHaveProperty("refusal");
 	// A message that was not to the Planner, or a failure that names another message.
-	expect(retryTarget(entries, "room", "bo")).toHaveProperty("refusal");
-	expect(retryTarget(entries, "earlier", "ana")).toHaveProperty("refusal");
+	expect(retryTarget(entries, "room")).toHaveProperty("refusal");
+	expect(retryTarget(entries, "earlier")).toHaveProperty("refusal");
 });

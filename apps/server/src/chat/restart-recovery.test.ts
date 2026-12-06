@@ -127,6 +127,43 @@ test("a reply that called a write on a harness that keeps no session is left wit
 	expect(await savedLine(h)).toEqual([]);
 });
 
+test("a reply a restart left with its Retry is retried in the next process by the account that sent it, and by no other", async () => {
+	let h = await running(["refine_decision"]);
+	await restart(h);
+	let request = h.chat.entries.at(-1)?.turnFailure?.request;
+	expect(request).toBeDefined();
+	let next = await nextProcess(h);
+	let said = (principalId: string) => {
+		let frames: Array<{ kind: string; message?: string }> = [];
+		let ws = {
+			data: { handle: "ana", principalId },
+			send: (raw: string) => frames.push(JSON.parse(raw)),
+		} as unknown as Socket;
+		return { ws, frames };
+	};
+	let other = said("U_someone_else");
+	await Chat.retry(next.context, other.ws, {
+		kind: "chat:retry",
+		rid: crypto.randomUUID(),
+		ts: 0,
+		message: request!,
+	});
+	expect(other.frames).toEqual([
+		expect.objectContaining({
+			kind: "session:error",
+			message: "only the person who sent the message can retry its reply",
+		}),
+	]);
+	let own = said("U_ana");
+	await Chat.retry(next.context, own.ws, {
+		kind: "chat:retry",
+		rid: crypto.randomUUID(),
+		ts: 0,
+		message: request!,
+	});
+	expect(own.frames).toEqual([expect.objectContaining({ kind: "chat:retry", message: request })]);
+});
+
 test("a message is picked up once: cut again after it was, it is left with the notice and its Retry", async () => {
 	let h = await running(["read_plan"]);
 	await restart(h);

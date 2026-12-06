@@ -216,10 +216,10 @@ test(
 		let entries = room.plan.chat.entries.map(entry =>
 			entry.id === failure.request ? { ...entry, to: "planner" as const } : entry
 		);
-		expect(retryTarget(entries, failure.request!, "member", failure.retryAt! - 1)).toEqual({
+		expect(retryTarget(entries, failure.request!, failure.retryAt! - 1)).toEqual({
 			refusal: "the AI provider asked to wait, and the time it gave hasn't come yet",
 		});
-		expect(retryTarget(entries, failure.request!, "member", failure.retryAt!)).toMatchObject({
+		expect(retryTarget(entries, failure.request!, failure.retryAt!)).toMatchObject({
 			request: { id: failure.request },
 			failure,
 		});
