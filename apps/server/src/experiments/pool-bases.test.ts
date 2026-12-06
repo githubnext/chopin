@@ -415,7 +415,7 @@ describe("the base builds Chopin wants", () => {
 			// What storage held when the read began.
 			let found = bases.at(-1);
 			await late?.promise;
-			return found;
+			return found && { base: found, due: false };
 		}, () => NOW);
 		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ building: true });
 		wanted.take(wanted.waiting()[0]!, "lease-1");
