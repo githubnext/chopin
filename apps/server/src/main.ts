@@ -2718,6 +2718,14 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 			);
 			return;
 
+		case "comment:retry":
+			if (!room.plan) return;
+			if (!await plannerWritable(room, ws, frame.rid)) return;
+			await afterPlannerRequest(requested =>
+				Comments.retry(room.plan!, ws, frame, chat(room, ws, "comment-send", requested))
+			);
+			return;
+
 		case "comment:typing":
 			if (room.plan) Comments.typing(room.plan, ws, frame);
 			return;

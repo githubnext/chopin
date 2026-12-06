@@ -268,6 +268,23 @@ export class ThreadStore {
 			.catch(failed);
 	}
 
+	/**
+	 * Send the last note sent to Chopin on a thread whose turn failed to Chopin again; settles with
+	 * the server's reason when it is refused.
+	 */
+	retry(id: string): Promise<Sent> {
+		if (!this.#wire) return Promise.resolve(UNSENT);
+		return this.#wire
+			.ask<Comment.Retry.Reply>("comment:retry", { id })
+			.then((frame): Sent => {
+				if (!frame.ok) return { ok: false, message: frame.message };
+				this.#sent(id, frame.planner);
+				this.refresh();
+				return { ok: true };
+			})
+			.catch(failed);
+	}
+
 	/** A thread's status, including one that is hidden because it was resolved. */
 	status(id: string): Comment.Status | undefined {
 		return this.#threads.get(id)?.status;
@@ -346,8 +363,16 @@ export class ThreadStore {
 	/** Replace everything, from `comment:sync`. */
 	sync(threads: Comment.Thread[]): void {
 		this.#threads = new Map(threads.map(thread => [thread.id, thread]));
+		// A turn that failed after its note was accepted is kept on the thread, so it shows to
+		// whoever opens it later, with Retry.
 		this.#planner = new Map(
-			threads.flatMap(thread => thread.working ? [[thread.id, "working" as const]] : []),
+			threads.flatMap((thread): Array<[string, "working" | "failed"]> =>
+				thread.working
+					? [[thread.id, "working"]]
+					: thread.failed
+					? [[thread.id, "failed"]]
+					: []
+			),
 		);
 		this.refresh();
 	}
@@ -362,6 +387,7 @@ export class ThreadStore {
 	/** Unlike `opened`, leaves any draft alone: somebody else's undo is not a reply to it. */
 	reopened(thread: Comment.Thread): void {
 		this.#threads.set(thread.id, thread);
+		if (thread.failed) this.#planner.set(thread.id, "failed");
 		this.refresh();
 	}
 
