@@ -4633,9 +4633,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let link = attachedLink(launch.documentId);
 		let ownersOnly = link !== undefined && link.machineId === launch.machineId
 			&& !link.turnLaunches;
-		let paying = launch.kind === "planner" && !ownersOnly
+		let turn = launch.kind === "planner" && !ownersOnly
 			? await turnOf(launch, sessionLaunch)
-			: launch.userId;
+			: undefined;
+		let paying = launch.kind === "planner" && !ownersOnly ? turn?.userId : launch.userId;
 		let user = await auth.storage.users.get(paying ?? launch.userId);
 		// A launch reads its repository as its requester may, with the App's reader for them, and
 		// rests on Chopin still vouching for them: no machine holds a GitHub authorization of its own.
@@ -4656,12 +4657,40 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let credited = paying ? user.id : undefined;
 		let github = tools
 			? await launchGitHubTools(launch, channel, paying ? user : undefined, async () => {
-				// Checked again as at the call: the launch, its machine's token, the turn whose person
-				// is credited, Chopin vouching for its requester, and the document still in use.
-				let again = await mcpCaller(token, sessionLaunch, false);
+				// Checked again as at the call: the document still in use in the same repository, then
+				// the launch, the turn whose person is credited and Chopin vouching for its requester,
+				// read between two reads of the machine's token, which must be the launch's both times.
+				// Then, with nothing awaited until the write goes out, no end this process heard
+				// meanwhile, of the run, of the credited turn's launch, or of the requester or the
+				// credited person, may have come.
+				let ai = options.ai?.();
+				let marks = {
+					runs: endedRuns.mark(),
+					launches: ai?.endedLaunches.mark(),
+					requester: endings.get(launch.userId) ?? 0,
+					credited: credited === undefined ? 0 : endings.get(credited) ?? 0,
+				};
+				let tokenHeld = async () => {
+					try {
+						return sameToken(await auth.machines.current(launch.machineId), minted);
+					} catch (error) {
+						if (error instanceof MachineError) return false;
+						throw error;
+					}
+				};
+				if (!await tokenHeld()) return false;
 				let now = await auth.storage.channels.get(channel.id);
-				return !!again && !!now && !now.archivedAt && now.repositoryId === channel.repositoryId
-					&& (again.launch?.unpaid ? undefined : again.user.id) === credited;
+				if (!now || now.archivedAt || now.repositoryId !== channel.repositoryId) return false;
+				let again = await mcpCaller(token, sessionLaunch, false);
+				if (!again || (again.launch?.unpaid ? undefined : again.user.id) !== credited) {
+					return false;
+				}
+				if (!await tokenHeld()) return false;
+				return !(launch.kind === "run" && endedRuns.endedSince(launch.runId, marks.runs))
+					&& !(turn && marks.launches !== undefined
+						&& ai!.endedLaunches.endedSince(turn.launchId, marks.launches))
+					&& (endings.get(launch.userId) ?? 0) === marks.requester
+					&& (credited === undefined || (endings.get(credited) ?? 0) === marks.credited);
 			})
 			: undefined;
 		return {
@@ -4709,10 +4738,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function turnOf(
 		launch: { machineId: string; documentId: string },
 		sessionLaunch: string | undefined,
-	): Promise<string | undefined> {
+	): Promise<{ userId: string; launchId: string } | undefined> {
 		let held = sessionLaunch ? await options.ai?.()?.sessionLaunch(sessionLaunch) : undefined;
 		return held && held.machineId === launch.machineId && held.channelId === launch.documentId
-			? held.userId
+			? { userId: held.userId, launchId: held.launchId }
 			: undefined;
 	}
 
