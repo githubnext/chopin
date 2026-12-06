@@ -601,11 +601,6 @@ describe("delivering local edits", () => {
 		await provider.connect();
 
 		typing(doc, 1);
-		room.transport.emit("session:error", {
-			kind: "session:error",
-			message: "implementation is active",
-		});
-		typing(doc, 1);
 		// Too large, in the real server: refused without rotating the epoch.
 		jest.advanceTimersByTime(100);
 		room.transport.emit("plan:reset", {
@@ -614,8 +609,18 @@ describe("delivering local edits", () => {
 			reason: "rebuilt",
 		});
 		jest.advanceTimersByTime(10 * 60_000);
+		expect(room.received).toHaveLength(1);
 
-		expect(room.received).toHaveLength(2);
+		// Refused again while a build runs; what is typed after waits for the next open, which sends it
+		// after what was refused.
+		room.transport.emit("session:error", {
+			kind: "session:error",
+			message: "implementation is active",
+		});
+		typing(doc, 1);
+		jest.advanceTimersByTime(10 * 60_000);
+
+		expect(room.received).toHaveLength(1);
 	});
 
 	it("stops resending once the epoch is replaced", async () => {
@@ -775,6 +780,32 @@ describe("delivering local edits", () => {
 		jest.advanceTimersByTime(100);
 
 		expect(room.received).toHaveLength(64);
+		expect(provider.unsaved).toBe(true);
+	});
+
+	it("sends nothing after the server refuses an edit outright, even with nothing waiting in the queue", async () => {
+		jest.useFakeTimers();
+		let room = server(() => true);
+		let doc = new Y.Doc();
+		let provider = new PlanProvider({ wire: room.transport, doc });
+		await provider.connect();
+		let text = doc.getText("typed");
+		text.insert(0, "a");
+		jest.advanceTimersByTime(20);
+		text.insert(1, "b");
+		jest.advanceTimersByTime(20);
+		expect(room.received).toHaveLength(2);
+
+		// The second is refused outright; the first is acknowledged after.
+		room.transport.emit("session:error", {
+			kind: "session:error",
+			message: "implementation is active",
+		});
+		room.transport.emit("plan:ack", { kind: "plan:ack", id: room.received[0]!.id });
+		text.insert(2, "c");
+		jest.advanceTimersByTime(100);
+
+		expect(room.received).toHaveLength(2);
 		expect(provider.unsaved).toBe(true);
 	});
 
