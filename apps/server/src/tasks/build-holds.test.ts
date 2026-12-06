@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
 
-import { answerBy, askOnce, askWithin, PlannerAsks } from "../harness/remote/attachments";
+import {
+	answerBy,
+	askOnce,
+	askWithin,
+	PlannerAsks,
+	RequestWait,
+} from "../harness/remote/attachments";
 import { userAndChannel } from "../storage/contract-support";
 import { MemoryStorage } from "../storage/memory/adapter";
 import {
@@ -661,6 +667,45 @@ describe("admitting a Build plan press while the Planner sleeps", () => {
 						answerBy(performance.now(), 100),
 					),
 				refusal: async () => ({ reason: "reconnecting", message: "Reconnecting." }),
+			});
+			let answered = await Promise.race([admitted, Bun.sleep(1_000).then(() => "still asking")]);
+			expect(answered).toMatchObject({ kind: "held", held: { id: "press-1", state: "waiting" } });
+		} finally {
+			back.resolve(false);
+		}
+	});
+
+	test("keeps a press whose ask ran out without waiting on the lookups that would say why", async () => {
+		let w = await world();
+		let asks = new PlannerAsks();
+		let back = Promise.withResolvers<boolean>();
+		let returning = {
+			attached: () => false,
+			reconnecting: () => true,
+			resumed: () => back.promise,
+		};
+		try {
+			let wait = new RequestWait();
+			let admitted = w.holds.admit({
+				press: press(w),
+				current: () => 4,
+				ask: () =>
+					wait.asking(
+						signal =>
+							asks.ask(
+								w.channelId,
+								() => askOnce(returning, w.channelId, async () => {}, async () => false),
+								signal,
+							),
+						answerBy(performance.now(), 100),
+					),
+				// The lookups that word why the session isn't there hang.
+				refusal: () =>
+					wait.refusal(
+						{ attached: () => false, unavailable: () => undefined },
+						w.channelId,
+						() => new Promise<never>(() => {}),
+					),
 			});
 			let answered = await Promise.race([admitted, Bun.sleep(1_000).then(() => "still asking")]);
 			expect(answered).toMatchObject({ kind: "held", held: { id: "press-1", state: "waiting" } });

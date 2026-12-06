@@ -437,7 +437,7 @@ test("asks that come while one is being written take one write, at the latest ti
 			deliver: async () => "done",
 		});
 		let id = room.channel.id;
-		let asked = [10_001, 10_005, 10_003, 10_009].map(time => queue.allow(id, new Date(time)));
+		let asked = [10_001, 10_009, 10_003, 10_005].map(time => queue.allow(id, new Date(time)));
 		await Bun.sleep(10);
 		// One write is under way; the three that came meanwhile wait for one more.
 		expect(writes).toEqual([10_001]);
