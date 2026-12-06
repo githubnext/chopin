@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { fakeAzure as azure } from "./fake-azure.test-fixtures";
 import {
 	SNAPSHOT_SAS_MS,
+	SNAPSHOT_SWEEP_MS,
 	snapshotCorrelation,
 	SnapshotProbeBusy,
 	SnapshotStore,
@@ -484,6 +485,65 @@ describe("Chopin's check of its snapshot store at startup", () => {
 			"chopin: snapshot store can't hand out credentials: Azure refused Chopin a user delegation key on chopinsnap.blob.core.windows.net (403 AuthorizationPermissionMismatch). Give this VM's managed identity the Storage Blob Delegator role on the storage account chopinsnap.",
 		);
 		expect(line).not.toContain("\n");
+	});
+});
+
+describe("what Chopin logs of its snapshot store", () => {
+	test("logs a misconfiguration once, though the startup check and every sweep after it meet it, and again once it's back after the store worked", async () => {
+		// The storage account's network rules leave Chopin's subnet out, so Azure refuses each request.
+		let allowed = false;
+		let working = container({});
+		let fetch = async (url: string, init?: RequestInit) =>
+			allowed || url.startsWith("http://169.254.169.254/")
+				? working.fetch(url, init)
+				: new Response("<Error><Code>AuthorizationFailure</Code></Error>", { status: 403 });
+		let now = Date.parse("2026-12-05T12:00:00Z");
+		let store = new SnapshotStore(config, { fetch, now: () => now });
+		let lines: string[] = [];
+		let sweep = async () => {
+			now += SNAPSHOT_SWEEP_MS;
+			await store.sweep(everythingGone).catch(error => {
+				let line = store.sweepFailed(error);
+				if (line) lines.push(line);
+			});
+		};
+		lines.push((await store.check()).line);
+		await sweep();
+		await sweep();
+		expect(lines).toEqual([
+			"chopin: snapshot store can't hand out credentials: Azure refused Chopin a user delegation key on chopinsnap.blob.core.windows.net (403 AuthorizationFailure). Allow Chopin's subnet in the networking of the storage account chopinsnap: public network access enabled from selected virtual networks, not Disabled, and a virtual network rule for the subnet.",
+		]);
+
+		allowed = true;
+		await sweep();
+		allowed = false;
+		await sweep();
+		await sweep();
+		expect(lines).toHaveLength(2);
+		expect(lines[1]).toBe(
+			"chopin: could not sweep the snapshot store: Azure refused to list the container snapshots on chopinsnap.blob.core.windows.net (403 AuthorizationFailure). Allow Chopin's subnet in the networking of the storage account chopinsnap: public network access enabled from selected virtual networks, not Disabled, and a virtual network rule for the subnet.",
+		);
+	});
+
+	test("logs each of two misconfigurations the check and a sweep meet", async () => {
+		// Chopin's identity has neither the role that asks for a delegation key nor the one that reads
+		// the container.
+		let fetch = async (url: string, init?: RequestInit) =>
+			url.includes("comp=userdelegationkey") || url.includes("comp=list")
+				? new Response("<Error><Code>AuthorizationPermissionMismatch</Code></Error>", {
+					status: 403,
+				})
+				: azure().fetch(url, init);
+		let store = new SnapshotStore(config, { fetch });
+		let lines = [(await store.check()).line];
+		await store.sweep(everythingGone).catch(error => {
+			let line = store.sweepFailed(error);
+			if (line) lines.push(line);
+		});
+		expect(lines.map(line => line.slice(line.indexOf(". ") + 2))).toEqual([
+			"Give this VM's managed identity the Storage Blob Delegator role on the storage account chopinsnap.",
+			"Give this VM's managed identity the Storage Blob Data Contributor role on the container snapshots, and check that the container exists in the storage account chopinsnap.",
+		]);
 	});
 });
 

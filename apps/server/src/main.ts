@@ -3446,16 +3446,14 @@ function cleanSessions(): void {
 		await machineStores?.sweep();
 		await repositoryStores?.sweep();
 		// What deleted documents' Planners saved goes, once an hour at most; an archived document's stays.
+		// A misconfiguration the startup check, or the last sweep, logged isn't logged again.
 		await snapshotStore?.sweep(async (_repository, document) =>
 			!await storage.channels.get(document)
 		)
-			.catch(err =>
-				console.error(
-					`chopin: could not sweep the snapshot store: ${
-						err instanceof Error ? err.message : String(err)
-					}`,
-				)
-			);
+			.catch(err => {
+				let line = snapshotStore!.sweepFailed(err);
+				if (line) console.error(line);
+			});
 	}).catch(err => {
 		console.error(
 			"chopin: could not delete idle MCP sessions, expired idempotency keys or credentials -",
