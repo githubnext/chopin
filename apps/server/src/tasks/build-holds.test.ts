@@ -737,6 +737,21 @@ describe("an agent's build request while the Planner sleeps", () => {
 		]);
 	});
 
+	test("isn't kept when its caller signs out everywhere and back in while it is admitted", async () => {
+		let w = await world();
+		w.state.answer = notAttached;
+		let start = w.deps.start;
+		w.deps.start = async input => {
+			// Half a minute in, a sign-out everywhere; then a new sign-in; then the answer.
+			await w.pass(30_000);
+			w.state.signedOutAt = new Date("2026-03-01T10:00:30.000Z");
+			await w.pass(30_000);
+			return start(input);
+		};
+		expect(await w.holds.startOrKeep(request(w), around(() => 4))).toEqual(notAttached());
+		expect(await w.holds.view(w.channelId)).toBeUndefined();
+	});
+
 	test("answers a request for a newer revision by starting it, not with the kept older one", async () => {
 		let w = await world();
 		w.state.answer = notAttached;

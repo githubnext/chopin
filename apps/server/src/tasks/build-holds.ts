@@ -98,6 +98,8 @@ export type BuildPress = {
 	planRevision: number;
 	/** What the request asks of its build; a Build plan press builds a stopped build's tasks again. */
 	options?: BuildHoldOptions;
+	/** When it was asked for, which its authorization dates from; now when not given. */
+	at?: Date;
 };
 
 /** How a Build plan press on a document whose Planner isn't attached was admitted (`admit`). */
@@ -395,9 +397,10 @@ export function buildHolds(deps: BuildHoldDeps) {
 					true,
 				);
 			}
-			let now = deps.now();
+			let { at, ...press } = input;
+			let now = at ?? deps.now();
 			return deps.store.hold(deps.lease(), {
-				...input,
+				...press,
 				createdAt: now,
 				expiresAt: new Date(now.getTime() + BUILD_HOLD_MS),
 			});
@@ -480,6 +483,9 @@ export function buildHolds(deps: BuildHoldDeps) {
 			},
 		): Promise<StartPlanBuildResult> {
 			let channelId = input.channel.id;
+			// When it was asked for, before anything waits: what it is kept on dates from then, so a
+			// sign-out everywhere while it is admitted, even one followed by a new sign-in, refuses it.
+			let anchor = deps.now();
 			let before = await around.read();
 			// Only a request kept for the revision this one asks for answers it.
 			let asked = input.planRevision ?? before.revision;
@@ -504,7 +510,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 				return result;
 			}
 			// What lets it run later is its caller's sign-in here: with none, nothing is kept.
-			if (!await deps.signedIn(input.user.id, deps.now())) return result;
+			if (!await deps.signedIn(input.user.id, anchor)) return result;
 			let admitted = await admit({
 				press: {
 					channelId,
@@ -514,6 +520,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 					repository: input.repository,
 					planRevision: result.planRevision,
 					...(before.lastBuild ? { afterBuild: before.lastBuild } : {}),
+					at: anchor,
 					options: {
 						...(input.requireSettledDecisions !== undefined
 							? { requireSettledDecisions: input.requireSettledDecisions }
