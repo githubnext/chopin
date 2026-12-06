@@ -32,7 +32,9 @@ function record(
 	snapshot: string,
 	manifestSha256: string,
 ): SnapshotGeneration {
-	let { document: _, chain: _chain, ...fields } = checkpoint;
+	// The memory image the checkpoint attested isn't a field of the generation: it is recorded, when it may be,
+	// as `memory`.
+	let { document: _, chain: _chain, memory: _memory, ...fields } = checkpoint;
 	return {
 		...fields,
 		signerMachineId: machineId,
