@@ -6337,7 +6337,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return stalled;
 		});
 		let asked = 0;
-		for (let documentId of [...resetAsks]) {
+		for (let documentId of resetAsks) {
 			// Taken first, so a reset sent again meanwhile doesn't ask for it twice.
 			if (!resetAsks.delete(documentId)) continue;
 			try {
