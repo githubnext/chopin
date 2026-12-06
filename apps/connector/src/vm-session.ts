@@ -1,6 +1,7 @@
 import { createConnection, type Socket } from "node:net";
 import { GuestAgent, GuestChannelError, GuestLauncher } from "./guest-channel";
 import { CREDENTIALS_ROOT, GUEST_AGENT_PORT, LAUNCHER_PORT } from "./guest-protocol";
+import { later } from "./background";
 import { imageHelperReply } from "./pool-image-helper";
 
 /**
@@ -104,7 +105,15 @@ export type GuestMachines = { startVm: StartVm; cpus: number; memoryMiB: number 
 /** Why the helper didn't start a guest machine: its own code, and what it said. */
 export class VmRefused extends Error {
 	override name = "VmRefused";
-	constructor(readonly code: string, message: string) {
+	constructor(
+		readonly code: string,
+		message: string,
+		/**
+		 * Where a start failed and the machine it may have started couldn't be confirmed down: takes it
+		 * down, for the caller to try again before it gives the machine's disk back.
+		 */
+		readonly cleanup?: (signal: AbortSignal) => Promise<void>,
+	) {
 		super(message);
 	}
 }
@@ -117,6 +126,9 @@ export const GUEST_TOOLS = {
 
 /** How long a guest's own shutdown may take before the helper takes its machine down. */
 const SHUTDOWN_MS = 20_000;
+/** How often a failed start's cleanup is tried before it goes to the caller, and how far apart. */
+const CLEANUP_ATTEMPTS = 3;
+const CLEANUP_WAIT_MS = 1_000;
 /** The longest first line the helper answers a stream request with. */
 const MAX_STREAM_ANSWER = 4 * 1024;
 /** How long the helper has to answer a stream request's first line. */
@@ -141,10 +153,11 @@ export function helperStream(
 		let answer = Buffer.alloc(0);
 		let done = false;
 		// Only the helper's first line has a deadline; the stream it then carries has none.
-		let late = setTimeout(
+		let late = later(
+			"end a stream request the pool image helper didn't answer",
+			answerMs,
 			() =>
 				fail(new VmRefused("timeout", "The pool image helper didn't answer the stream request.")),
-			answerMs,
 		);
 		let fail = (error: Error) => {
 			if (done) return;
@@ -222,8 +235,29 @@ export const startVm: StartVm = async (helper, request, signal) => {
 			fenced: request.fenced === true,
 			...request.memory === false ? { memory: false } : {},
 		}, signal);
-	/** Takes down the machine this start may have started, and only it, whatever the caller's signal. */
-	let undo = () => stopMachine(helper, imageId, launchId).catch(() => {});
+	/**
+	 * Takes down the machine this start may have started, and only it (by its launch id), whatever the
+	 * caller's signal; a few times, then, unconfirmed, it hands the caller the cleanup with `error`.
+	 */
+	let undo = async (error: Error) => {
+		let cleanup = (cleanupSignal: AbortSignal) =>
+			stopMachine(helper, imageId, launchId, cleanupSignal);
+		for (let attempt = 0; attempt < CLEANUP_ATTEMPTS; attempt++) {
+			try {
+				await cleanup(AbortSignal.timeout(SHUTDOWN_MS + 30_000));
+				return error;
+			} catch {
+				await new Promise<void>(resolve =>
+					later("try a guest machine's cleanup again", CLEANUP_WAIT_MS, () => resolve())
+				);
+			}
+		}
+		return new VmRefused(
+			"cleanup-unconfirmed",
+			`${error.message} The machine it may have started isn't confirmed down.`,
+			cleanup,
+		);
+	};
 	let reply: Record<string, unknown>;
 	try {
 		reply = await ask();
@@ -232,8 +266,7 @@ export const startVm: StartVm = async (helper, request, signal) => {
 		}
 	} catch (error) {
 		// No answer, or one cut short: the helper may have started the machine all the same.
-		await undo();
-		throw error;
+		throw await undo(error instanceof Error ? error : new Error(String(error)));
 	}
 	if (reply.ok === false && reply.op === "start-vm") {
 		let code = typeof reply.code === "string" ? reply.code : "malformed";
@@ -245,8 +278,9 @@ export const startVm: StartVm = async (helper, request, signal) => {
 		reply.ok !== true || reply.op !== "start-vm" || typeof slot !== "number"
 		|| !Number.isSafeInteger(slot) || slot < 0 || typeof proxy !== "string" || !proxyAddress(proxy)
 	) {
-		await undo();
-		throw new VmRefused("malformed", "The pool image helper's answer to start-vm can't be used.");
+		throw await undo(
+			new VmRefused("malformed", "The pool image helper's answer to start-vm can't be used."),
+		);
 	}
 	let launcher: GuestLauncher | undefined;
 	let agent: GuestAgent | undefined;
@@ -261,10 +295,11 @@ export const startVm: StartVm = async (helper, request, signal) => {
 	} catch (error) {
 		launcher?.close();
 		agent?.close();
-		await undo();
-		throw error instanceof VmRefused || error instanceof GuestChannelError
-			? error
-			: new VmRefused("guest-unreachable", "The guest machine's launcher didn't answer.");
+		throw await undo(
+			error instanceof VmRefused || error instanceof GuestChannelError
+				? error
+				: new VmRefused("guest-unreachable", "The guest machine's launcher didn't answer."),
+		);
 	}
 	let stopping: Promise<void> | undefined;
 	let stopped = false;
@@ -320,12 +355,15 @@ function proxyAddress(proxy: string) {
  * it, or its own refusal that no such machine runs (`not-running`), confirms it down. Anything else,
  * a stop for another launch included (`other-launch`), throws: the machine may still write its disk.
  */
-async function stopMachine(helper: string, imageId: string, launchId: string) {
-	let reply = await imageHelperReply(
-		helper,
-		{ op: "stop-vm", imageId, launchId },
-		AbortSignal.timeout(SHUTDOWN_MS + 30_000),
-	).catch(() => undefined);
+async function stopMachine(
+	helper: string,
+	imageId: string,
+	launchId: string,
+	signal = AbortSignal.timeout(SHUTDOWN_MS + 30_000),
+) {
+	let reply = await imageHelperReply(helper, { op: "stop-vm", imageId, launchId }, signal).catch(
+		() => undefined,
+	);
 	if (
 		reply?.op === "stop-vm"
 		&& (reply.ok === true || reply.ok === false && reply.code === "not-running")
