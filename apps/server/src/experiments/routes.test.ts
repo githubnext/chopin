@@ -4906,6 +4906,17 @@ test("the pool scaler alone says a retired pool machine's VM is gone, once, and 
 		403,
 		"scaler-required",
 	]);
+	// A scaler revoked after its token was read, before the write: nothing is kept.
+	let read = context.storage.pool.scalerToken.bind(context.storage.pool);
+	context.storage.pool.scalerToken = async digest => {
+		context.storage.pool.scalerToken = read;
+		let found = await read(digest);
+		await context.storage.pool.revokeScalerToken(found!.id, new Date());
+		return found;
+	};
+	expect(await answer(await deleted({ token }))).toEqual([401, "authentication-required"]);
+	expect((await context.storage.machines.get(machine.id))?.deletedAt).toBeUndefined();
+	({ token } = await scaler(context));
 	expect(await answer(await deleted({ token }))).toEqual([204, undefined]);
 	let at = (await context.storage.machines.get(machine.id))?.deletedAt;
 	expect(at).toBeInstanceOf(Date);

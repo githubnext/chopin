@@ -1288,12 +1288,16 @@ export class PostgresMachineStore implements MachineStore {
 		);
 	}
 
-	markMachineDeleted(lease: Lease, id: string, _now: Date) {
+	markMachineDeleted(lease: Lease, id: string, _now: Date, scaler?: Uint8Array) {
 		return this.run(
 			"record a pool machine's VM gone",
 			() =>
-				this.sql.begin(async (transaction): Promise<"recorded" | "not-retired" | undefined> => {
+				this.sql.begin(async (
+					transaction,
+				): Promise<"recorded" | "not-retired" | "unauthorized" | undefined> => {
 					await this.fence(transaction, lease);
+					// The scaler that says so still holds its token, until this write commits.
+					if (scaler && !await this.#scalerLive(transaction, scaler)) return "unauthorized";
 					let [found] = await transaction<{ retired: boolean }[]>`
 					SELECT revoked_at IS NOT NULL OR spent_at IS NOT NULL AS retired FROM machines
 					WHERE id = ${id} AND kind = 'pool' FOR UPDATE

@@ -9340,11 +9340,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			fail("scaler-required", "Only the pool scaler says that a pool machine's VM is gone.");
 		}
 		fit(z.object({}).strict(), await body(request));
+		// The scaler's token is read again in the write itself: one revoked meanwhile records nothing.
 		let said = await auth.storage.machines.markMachineDeleted(
 			options.lease(),
 			params.id,
 			auth.clock(),
+			sha256(bearer(request)),
 		);
+		if (said === "unauthorized") fail("authentication-required");
 		// A code of its own, which a Chopin without this route never answers.
 		if (!said) fail("pool-machine-not-found", "This Chopin has no pool machine with that ID.");
 		if (said === "not-retired") {
