@@ -550,8 +550,8 @@ Chopin stores the credentials it holds for people and launches in PostgreSQL, en
 Before you begin, you need:
 
 - The [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli), signed in with `az login`.
-- A Key Vault, and permission to create keys in it (for example, the **Key Vault Crypto Officer** role on the vault).
-- Permission to create a custom role and assign it (**Owner**, **User Access Administrator**, or **Role Based Access Control Administrator** on the scope).
+- A Key Vault, and permission to create keys in it: the **Key Vault Crypto Officer** role on a vault that uses Azure role-based access control, or an access policy with the `create` key permission on one that uses access policies. Add `update` to that policy to disable or enable key versions later.
+- On a vault that uses Azure role-based access control, permission to create a custom role and assign it: **Owner** or **User Access Administrator** on the scope. **Role Based Access Control Administrator** can assign roles but not create them; with it, assign the built-in **Key Vault Crypto Service Encryption User** role instead, which also lets the identity read the key's public part.
 - A managed identity on the host that runs Chopin, and its object (principal) ID. Set `AZURE_CLIENT_ID` to its client ID if the host has more than one.
 
 To seal stored credentials under a Key Vault key:
@@ -580,6 +580,14 @@ To seal stored credentials under a Key Vault key:
        --scope "$(az keyvault show --name VAULT --query id -o tsv)/keys/chopin-credentials"
      ```
 
+     If you can assign roles but not create them, assign the built-in **Key Vault Crypto Service Encryption User** role on the key instead. It also lets the identity read the key's public part:
+
+     ```bash
+     az role assignment create --assignee-object-id PRINCIPAL_ID --assignee-principal-type ServicePrincipal \
+       --role "Key Vault Crypto Service Encryption User" \
+       --scope "$(az keyvault show --name VAULT --query id -o tsv)/keys/chopin-credentials"
+     ```
+
    - **Access policies:** grant only those two permissions. An access policy applies to every key in the vault:
 
      ```bash
@@ -603,7 +611,7 @@ To stop sealing new credentials under the key, set `CREDENTIAL_SEAL=local` and d
 
 A process keeps the key of each credential it opened or sealed for up to 10 minutes. Disabling a key version stops new unwraps at once, and credentials a process already opened keep working there for up to 10 minutes. To cut them off sooner, restart Chopin's processes.
 
-When Key Vault doesn't answer, refuses, or `CREDENTIAL_KEY_VAULT_KEY` isn't set for a credential sealed under the key, Chopin doesn't treat the credential as missing. It signs nobody out and deletes nothing. A request that needs that credential, or that would store a new one, fails: sign-in and AI account requests answer `503`, and so does a launch's model request (`credential-unavailable`). Chopin asks Key Vault before it asks GitHub or an AI provider to renew a token, so a sign-in due for renewal keeps its current token until Key Vault answers, and a renewed token is never lost. The server logs what Key Vault answered and what to change, at most once a minute for each kind of credential. A credential the same process already opened keeps working meanwhile, for up to 10 minutes.
+When Key Vault doesn't answer, refuses, or `CREDENTIAL_KEY_VAULT_KEY` isn't set for a credential sealed under the key, Chopin doesn't treat the credential as missing. It deletes nothing, and the same sign-in works again once Key Vault answers. Until then, a request that needs that credential, or that would store a new one, fails: sign-in and AI account requests answer `503` ("Chopin can't open stored sign-ins now"), and so does a launch's model request (`credential-unavailable`). A person whose sign-in can't be opened can see Chopin as signed out in the browser, and signing in again fails the same way, so ask them to wait rather than sign in again. Chopin asks Key Vault before it asks GitHub or an AI provider to renew a token, so a sign-in due for renewal keeps its current token until Key Vault answers, and a renewed token is never lost. The server logs what Key Vault answered, including its own cause (such as `ForbiddenByFirewall` or a disabled key version), and the change that fixes it, at most once a minute for each kind of credential. A credential the same process already opened keeps working meanwhile, for up to 10 minutes.
 
 ### Backups and upgrades
 
