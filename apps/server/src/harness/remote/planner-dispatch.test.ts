@@ -3659,6 +3659,32 @@ describe("the pool", () => {
 		expect(await begin.json()).toMatchObject({ fromGeneration: 1, generation: 3 });
 	});
 
+	it("tells a person that saved points need snapshot images, which are off, and refuses saved point 0", async () => {
+		let { send, channel } = await pooled();
+		let listed = await send(`/api/channels/${channel.id}/agent/saved-points`, { login: "member" });
+		let restored = await send(`/api/channels/${channel.id}/agent/rollback`, {
+			login: "member",
+			body: { generation: 1 },
+		});
+		for (let answer of [listed, restored]) {
+			expect([answer.status, await answer.json()]).toEqual([404, {
+				error: "snapshot-images-off",
+				message:
+					"Snapshot images are off on this Chopin, so its Planners keep no saved points. Ask its operator to set SNAPSHOT_IMAGES=on as well as SNAPSHOT_STORE_URL.",
+			}]);
+		}
+		let images = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: fakeSnapshotStore(),
+		});
+		let zero = await images.send(`/api/channels/${images.channel.id}/agent/rollback`, {
+			login: "member",
+			body: { generation: 0 },
+		});
+		expect(zero.status).toBe(400);
+		expect((await zero.json()).message).toContain("at least 1");
+	});
+
 	it("changes nothing for a report of a restore a writer has since replaced, and the replacement stands", async () => {
 		let store = fakeSnapshotStore();
 		let world = await pooled(undefined, {
@@ -3863,7 +3889,7 @@ describe("the pool", () => {
 				latest: 3,
 			});
 			expect((await points()).restoring).toBeUndefined();
-			expect(notices.at(-1)?.[1]).toContain("restored to the saved point of");
+			expect(notices.at(-1)?.[1]).toContain("restored to saved point 1, from");
 			let again = await grant(receiver);
 			expect(
 				verifySigned(
