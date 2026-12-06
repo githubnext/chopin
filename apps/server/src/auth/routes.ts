@@ -546,6 +546,9 @@ export function registerAuthRoutes(
 					user: null,
 					agent: dependencies.agent ?? true,
 					...(local ? { auth: "local" } : {}),
+					// A sign-in kept from before Chopin ordered GitHub's refusals on one clock, which a
+					// refusal of theirs since may cover: its browser is asked to sign in again.
+					...(sessions.signInAgain(request) ? { signInAgain: "refused-since" } : {}),
 				});
 			if (restoredCookie) reply.headers.append("set-cookie", restoredCookie);
 			if (clearBinding) reply.headers.append("set-cookie", local!.clearBinding);

@@ -93,7 +93,9 @@ export function App() {
 	if (!session.user) {
 		return (
 			<Suspense fallback={<HostedLoading />}>
-				{session.auth === "local" ? <LocalLogin /> : <HostedLogin />}
+				{session.auth === "local"
+					? <LocalLogin />
+					: <HostedLogin {...(session.signInAgain ? { signInAgain: session.signInAgain } : {})} />}
 			</Suspense>
 		);
 	}

@@ -4,7 +4,7 @@ import { keyVaultKeyId } from "../azure/key-vault";
 import { GitHubError, GitHubTokenError } from "../github/client";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { StorageError } from "../storage/errors";
-import { CredentialKeyUnavailable } from "./sealing";
+import { CredentialKeyUnavailable, CredentialSealer } from "./sealing";
 import { WriterLease } from "../storage/writer-lease";
 import { AuthorizationEnded, plannerWork, REST_QUIET_MS, Sessions } from "./session";
 
@@ -3853,6 +3853,56 @@ describe("GitHub's refusals, ordered on the database's clock", () => {
 		// The writer after that doesn't take back the login the refusal covers.
 		db = at(4);
 		expect(await new Sessions(storage, true, () => db, { persistence }).restoreSealed()).toBe(0);
+	});
+
+	it("restores no login sealed before its times were taken on the database's clock for a person GitHub has refused, and tells its browser to sign in again", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		for (let [id, login] of [["U_test", "mona"], ["U_other", "octo"]] as const) {
+			await storage.users.put({ id, login, avatarUrl: "", now });
+		}
+		// An earlier release sealed their logins on a clock two minutes ahead, saying nothing of it.
+		let seal = CredentialSealer.prototype.seal;
+		let sealing = spyOn(CredentialSealer.prototype, "seal").mockImplementation(
+			function(this: CredentialSealer, aad, value) {
+				let { clock: _clock, ...earlier } = value as Record<string, unknown>;
+				return seal.call(this, aad, earlier);
+			},
+		);
+		let earlier = new Sessions(storage, true, () => new Date(now.getTime() + 2 * 60_000), {
+			persistence,
+		});
+		let mona: Awaited<ReturnType<Sessions["issue"]>>;
+		let octo: Awaited<ReturnType<Sessions["issue"]>>;
+		try {
+			mona = await earlier.issue("U_test", grant);
+			octo = await earlier.issue("U_other", grant);
+		} finally {
+			sealing.mockRestore();
+		}
+		// GitHub refused mona a minute later, as that release recorded it, and she signed in again
+		// elsewhere since: her login reads as authorized after the refusal, which can't be so.
+		now = new Date(now.getTime() + 60_000);
+		expect(await storage.githubRefusals.refuse("U_test", now, new Date(now.getTime() + 60_000)))
+			.toBe(true);
+		now = new Date(now.getTime() + 2 * 60_000);
+		await storage.githubRefusals.signedIn("U_test", now);
+		let taking = new Sessions(storage, true, clock, { persistence });
+		expect(await taking.restoreSealed()).toBe(1);
+		let browser = (issued: { cookie: string }, secret?: string) => {
+			let [name, value] = issued.cookie.split(";", 1)[0]!.split("=");
+			let id = value!.split(".")[0];
+			return new Request(`${persistence.origin}/api/session`, {
+				headers: { cookie: `${name}=${secret ? `${id}.${secret}` : value}` },
+			});
+		};
+		expect(await taking.authenticate(browser(mona))).toBeUndefined();
+		expect(taking.signInAgain(browser(mona))).toBe(true);
+		// Not for another secret under her login's ID, nor for octo, whom GitHub never refused.
+		expect(taking.signInAgain(browser(mona, "bm90LWhlci1zZWNyZXQ"))).toBe(false);
+		expect(await taking.authenticate(browser(octo))).toBeDefined();
+		expect(taking.signInAgain(browser(octo))).toBe(false);
 	});
 
 	it("records a refusal pending 24 hours by the database's clock, though this process's clock runs an hour ahead", async () => {

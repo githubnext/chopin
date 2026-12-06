@@ -540,6 +540,12 @@ export class Sessions {
 	#read: { database: number; monotonic: number } | undefined;
 	/** When an admission check last asked to read the refusals' clock (`#admitted`), monotonic. */
 	#admissionRead = -Infinity;
+	/**
+	 * Logins, by ID and proof, not restored because they were sealed before their times were taken
+	 * on the refusals' clock, for a person GitHub has refused since (`#unseal`): their browser is told
+	 * to sign in again (`signInAgain`).
+	 */
+	readonly #sealedBefore = new Set<string>();
 	/** The people whose pending refusal is being recorded as one (`settlePending`). */
 	readonly #agingOut = new Set<string>();
 	/**
@@ -594,6 +600,15 @@ export class Sessions {
 		this.cookieName = `${secure ? "__Host-chopin_session" : "chopin_session"}${
 			options.cookieSuffix ?? ""
 		}`;
+	}
+
+	/**
+	 * Whether `request`'s login wasn't restored because it was sealed before its times were taken on
+	 * the refusals' clock, for a person GitHub has refused since (`#unseal`): they sign in again.
+	 */
+	signInAgain(request: Request): boolean {
+		let parsed = this.#parse(request);
+		return !!parsed && this.#sealedBefore.has(`${parsed.id}.${base64(hash(parsed.secret))}`);
 	}
 
 	/**
@@ -907,6 +922,8 @@ export class Sessions {
 					refreshToken: current.refreshToken,
 					refreshExpiresAt: current.refreshExpiresAt.getTime(),
 					authorizedAt: current.authorizedAt.getTime(),
+					// Its times are taken on the refusals' clock (`stamp`).
+					clock: "database",
 				},
 			),
 		};
@@ -1297,6 +1314,13 @@ export class Sessions {
 		let lastRefused = refused
 			? refused.last
 			: await this.#storage.githubRefusals.lastRefusedAt(session.userId);
+		// Sealed before its times were taken on the refusals' clock, for a person GitHub has refused:
+		// which came first, the refusal or its authorization, can't be told, so it is never restored, and
+		// they sign in again.
+		if (lastRefused && value.clock !== "database") {
+			this.#sealedBefore.add(`${id}.${base64(proof)}`);
+			return undefined;
+		}
 		if (lastRefused && lastRefused >= current.authorizedAt) return undefined;
 		if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) return undefined;
 		if (moved || ahead) {

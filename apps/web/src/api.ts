@@ -11,6 +11,8 @@ export type Session = {
 	expiresAt?: string;
 	auth?: "local";
 	demo?: { actors: { id: string; name: string; avatar: string }[] };
+	/** Why the browser's sign-in wasn't kept: it was made before a refusal of theirs might cover it. */
+	signInAgain?: "refused-since";
 };
 
 export type Repository = {
