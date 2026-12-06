@@ -29,6 +29,13 @@ export function everywhereFailure(reason: unknown): { message: string; reached: 
 			reached: false,
 		};
 	}
+	if (reason.status === 409) {
+		return {
+			message:
+				"This browser is signed in to another account now, so Chopin didn't sign anyone out. Reload the page to see which account it is.",
+			reached: false,
+		};
+	}
 	if (reason.status === 403) {
 		return {
 			message:
@@ -86,7 +93,7 @@ export function SignOutEverywhereDialog(
 	let reached = useRef(false);
 	let [running, setRunning] = useState(false);
 	let [waiting, setWaiting] = useState<number>();
-	let [error, setError] = useState<{ message: string; ended: boolean }>();
+	let [error, setError] = useState<{ message: string; next?: "sign-in" | "reload" }>();
 	let dismiss = () => {
 		if (!running) onDismiss();
 	};
@@ -100,9 +107,11 @@ export function SignOutEverywhereDialog(
 		} catch (reason) {
 			let failure = everywhereFailure(reason);
 			reached.current ||= failure.reached;
+			let status = reason instanceof Api.ApiError ? reason.status : undefined;
 			setError({
 				message: failure.message,
-				ended: reason instanceof Api.ApiError && reason.status === 401,
+				...status === 401 ? { next: "sign-in" as const } : {},
+				...status === 409 ? { next: "reload" as const } : {},
 			});
 			setWaiting(undefined);
 			setRunning(false);
@@ -117,12 +126,11 @@ export function SignOutEverywhereDialog(
 			title="Sign out everywhere?"
 		>
 			<p className="mt-2 text-sm text-text-secondary [overflow-wrap:anywhere]">
-				Every Chopin sign-in of{" "}
-				<strong className="font-semibold text-text-primary">@{login}</strong>{" "}
-				ends: in every browser, this one included, and any kept for work still running. Every app
-				you approved is disconnected. Your Planners stop, with their running turns, and so do the
-				builds, investigations and AI launches you started. Work you start after you sign in again
-				runs as usual.
+				This ends every Chopin sign-in of{" "}
+				<strong className="font-semibold text-text-primary">@{login}</strong>: in every browser,
+				this one included, and any kept for work still running. It disconnects every app you
+				approved and stops your Planners, with their running turns, and the builds, investigations
+				and AI launches you started. Work you start after you sign in again runs as usual.
 			</p>
 			{waiting !== undefined && (
 				<p className="mt-3 text-sm text-text-secondary" role="status">{waitLine(waiting)}</p>
@@ -140,10 +148,10 @@ export function SignOutEverywhereDialog(
 				>
 					Cancel
 				</button>
-				{error?.ended
+				{error?.next
 					? (
 						<a className="btn btn-md btn-primary" href="/">
-							Sign in again
+							{error.next === "sign-in" ? "Sign in again" : "Reload"}
 						</a>
 					)
 					: (

@@ -945,7 +945,11 @@ export function NavigationShell(
 						() => {},
 					);
 				}
-				let outcome = await Api.logout({ everywhere, ...options });
+				let outcome = await Api.logout({
+					everywhere,
+					...everywhere ? { as: user.id } : {},
+					...options,
+				});
 				if (everywhere) {
 					await import("./connected-apps/sign-out").then(
 						apps => apps.settleSignOutEverywhere(outcome),

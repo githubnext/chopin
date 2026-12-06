@@ -637,9 +637,20 @@ export function registerAuthRoutes(
 		}
 		try {
 			// Everywhere: every login of the signed-in person ends, and everything resting on them.
-			if (new URL(request.url).searchParams.get("everywhere") === "1") {
+			let url = new URL(request.url);
+			if (url.searchParams.get("everywhere") === "1") {
 				let signedIn = await sessions.authenticate(request);
 				if (!signedIn) return json({ error: "sign in to sign out everywhere" }, 401);
+				// `as` names the person who confirmed it: a browser whose cookie is another account's by
+				// now (another tab signed in as them) signs nobody out. It never chooses whose sign-ins
+				// end, which is the cookie's account alone.
+				let as = url.searchParams.get("as");
+				if (as !== null && as !== signedIn.user.id) {
+					return json(
+						{ error: "this browser is signed in to another account now, so nobody was signed out" },
+						409,
+					);
+				}
 				await sessions.signOutEverywhere(signedIn.user.id);
 				console.info(`[sessions] @${signedIn.user.login} signed out everywhere`);
 			}
