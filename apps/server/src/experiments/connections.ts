@@ -933,6 +933,13 @@ export class Connections {
 		this.#released = true;
 		for (let waiters of this.#waiters.values()) for (let resolve of waiters) resolve();
 	}
+	/**
+	 * Whether the waits were stopped: a poll woken by that answers with what it already found, asking
+	 * the pool nothing more, so the cut that waits for it is not held by work it would then do.
+	 */
+	get waitsStopped(): boolean {
+		return this.#released;
+	}
 	/** Wake the connectors that wait on what this connection serves. */
 	wakeConnection(connection: Connection) {
 		if (connection.anyRepository) this.wake(ANY);
