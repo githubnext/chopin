@@ -897,25 +897,33 @@ describe("an App installation token for a launch on a machine", () => {
 	});
 
 	it("goes to no one, and is revoked at once, when Chopin stops vouching for its person while it is minted", async () => {
-		for (let how of ["ended here", "refused elsewhere"] as const) {
+		for (
+			let how of [
+				"ended here",
+				"refused elsewhere",
+				"refused elsewhere, then signed in again",
+			] as const
+		) {
 			let github = app();
 			let { value } = deps(github, { run: { kind: "build", starter: "alice" } });
 			let ends = 0;
-			let refusedNow = false;
+			/** GitHub's refusal of alice as storage has it: when it came, and whether it still stands. */
+			let refusal: { at?: number; standing: boolean } = { standing: false };
 			let revoked: string[] = [];
 			let error = await refused(launchGitHubToken(
 				{
 					...value,
 					admitted: async () => "admitted" as const,
 					people: { mark: () => ends, endedSince: (_userId, mark) => ends !== mark },
-					refused: async () => refusedNow,
+					refusedSince: async (_userId, since) =>
+						refusal.standing || (refusal.at !== undefined && refusal.at >= since),
 					// GitHub refuses alice's authorization while the token is minted: heard by this process,
-					// or stored by another.
+					// or stored by another, which may have heard her sign in again since.
 					signer: {
 						mint: (...args) =>
 							value.signer!.mint(...args).finally(() => {
 								if (how === "ended here") ends++;
-								else refusedNow = true;
+								else refusal = { at: Date.now(), standing: how === "refused elsewhere" };
 							}),
 					},
 					issued: { kept: () => true, add: () => {}, revoke: token => void revoked.push(token) },
@@ -926,6 +934,29 @@ describe("an App installation token for a launch on a machine", () => {
 			expect(error.code, how).toBe("starter-cannot-push");
 			expect(revoked, how).toEqual(["ghs_1"]);
 		}
+	});
+
+	it("still goes out when GitHub refused its person before their admission was checked, and they signed in again since", async () => {
+		let github = app();
+		let { value } = deps(github, { run: { kind: "build", starter: "alice" } });
+		let asked: number[] = [];
+		let ask = (refusedAt: number) =>
+			launchGitHubToken(
+				{
+					...value,
+					now: () => NOW.getTime(),
+					admitted: async () => "admitted" as const,
+					refusedSince: async (_userId, since) => {
+						asked.push(since);
+						return refusedAt >= since;
+					},
+				},
+				MACHINE,
+				{ repository: "octo-org/score", purpose: "run", run: "run-1", document: "D_1" },
+			).then(grant => "token" in grant, () => false);
+		expect(await ask(NOW.getTime() - 1)).toBe(true);
+		// Asked about refusals since the admission check, by the clock refusals are recorded on.
+		expect(asked).toEqual([NOW.getTime()]);
 	});
 
 	it("is kept as minted when its person's admission was checked, so a refusal sent after that check revokes it", async () => {

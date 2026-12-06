@@ -74,8 +74,14 @@ export type LaunchGitHub = {
 	 * admission was checked gets no token minted on it.
 	 */
 	people?: { mark(userId: string): number; endedSince(userId: string, mark: number): boolean };
-	/** Whether GitHub refused a person's authorization of Chopin, as storage has it now. */
-	refused?: (userId: string) => Promise<boolean>;
+	/**
+	 * Whether GitHub's refusal of a person's authorization of Chopin stands, or GitHub refused it at
+	 * or after `since` (ms), even if they signed in again since: as storage has it, wherever it was
+	 * heard.
+	 */
+	refusedSince?: (userId: string, since: number) => Promise<boolean>;
+	/** The time now, in ms, on the clock refusals and ends are recorded by. */
+	now?: () => number;
 	/**
 	 * Who a document's Planner on a machine runs for now, as Chopin placed it there; refuses a
 	 * document that isn't in `repository`.
@@ -306,7 +312,7 @@ export async function launchGitHubToken(
 	// The token rests on the person's admission as checked here: it is kept as minted at this point,
 	// so an end of theirs that GitHub sent after it revokes it, and an end of theirs this process
 	// hears from here on refuses it.
-	let vouchedAt = Date.now();
+	let vouchedAt = (deps.now ?? Date.now)();
 	let vouched = deps.people?.mark(starterId);
 	if (deps.admitted) {
 		refuseUnadmitted(await deps.admitted(starter), login, `a token for ${repository}`);
@@ -380,8 +386,9 @@ export async function launchGitHubToken(
 		if (deps.admitted) {
 			refuseUnadmitted(await deps.admitted(starter), login, `a token for ${repository}`);
 		}
-		// Nor does one for a person GitHub refused meanwhile, wherever Chopin heard it.
-		if (deps.refused && await deps.refused(starterId)) {
+		// Nor does one for a person GitHub refused since their admission was checked, wherever Chopin
+		// heard it, though they signed in again since.
+		if (deps.refusedSince && await deps.refusedSince(starterId, vouchedAt)) {
 			refuseUnadmitted("refused", login, `a token for ${repository}`);
 		}
 		await tokenHeld();

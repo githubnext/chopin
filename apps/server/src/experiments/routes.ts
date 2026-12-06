@@ -4592,7 +4592,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						mark: userId => endings.get(userId) ?? 0,
 						endedSince: (userId, mark) => (endings.get(userId) ?? 0) !== mark,
 					},
-					refused: async userId => !!await auth.storage.githubRefusals.refusedAt(userId),
+					now: () => auth.clock().getTime(),
+					refusedSince: async (userId, since) => {
+						let [now, last] = await Promise.all([
+							auth.storage.githubRefusals.refusedAt(userId),
+							auth.storage.githubRefusals.lastRefusedAt(userId),
+						]);
+						return !!now || (!!last && last.getTime() >= since);
+					},
 					machineMay,
 					workflowEdits: repository =>
 						!!auth.config.workflowRepositories?.has(repository.toLowerCase()),
