@@ -24,7 +24,7 @@ import {
 import { roomRefusal } from "@chopin/protocol/agent-failure";
 import { NoRoom } from "./sandbox";
 import { CONNECTOR_CGROUP, UNIT } from "./service";
-import { type SessionHelper, sessionHelper } from "./windows-helper";
+import { HelperRefused, type SessionHelper, sessionHelper } from "./windows-helper";
 import { every, later } from "./background";
 
 /**
@@ -902,6 +902,11 @@ export const POOL_EVERY_MS = 2_000;
  * launches use is what their jobs commit, as the helper last said. `set` throws, after telling it,
  * where the helper refused the last time it was told; `failed` hears it at once, each time the
  * helper refuses after it had answered.
+ *
+ * The launches share the pool as one budget, a Planner kept and a build ended first when memory runs
+ * out, where the helper holds them so: `shared` is true only while its last answer said it does, and
+ * `sharesChanged` hears each change. A helper older than one that shares a budget refuses to be
+ * asked, so it is told again without, and never asked again.
  */
 export function windowsCap(
 	appId: string,
@@ -909,12 +914,25 @@ export function windowsCap(
 		helper?: Pick<SessionHelper, "pool">;
 		everyMs?: number;
 		failed?: (error: unknown) => void;
+		sharesChanged?: () => void;
 	} = {},
 ): PoolCap {
 	let helper = options.helper ?? sessionHelper();
 	let wanted: { appId: string; memoryMib: number; cpus?: number } | undefined;
 	let used: number | undefined;
 	let failure: unknown;
+	/** Whether the helper said, last it was told, that it holds every launch under one budget. */
+	let shared = false;
+	/** Why it doesn't, while it doesn't. */
+	let why: string | undefined = "the session helper hasn't answered yet";
+	/** Set once the helper refused to be asked to share a budget, as one older than that does. */
+	let old = false;
+	let heard = (now: boolean, reason?: string) => {
+		why = now ? undefined : reason;
+		if (now === shared) return;
+		shared = now;
+		options.sharesChanged?.();
+	};
 	// One request at a time, the latest limits last: never an older one after a newer.
 	let telling: Promise<void> | undefined;
 	let again = false;
@@ -927,13 +945,27 @@ export function windowsCap(
 		telling = (async () => {
 			do {
 				again = false;
+				let asking = !old;
 				try {
-					used = (await helper.pool(wanted)).memoryUsed;
+					let answer = await helper.pool({ ...wanted, ...asking ? { sharedBudget: true } : {} });
+					used = answer.memoryUsed;
 					failure = undefined;
+					heard(
+						answer.sharedBudget,
+						old
+							? "this machine's session helper is older than one that holds them under one budget (to update it, run `chopin windows setup --for <the local user chopin runs as>` as an administrator)"
+							: "a launch started before the session helper held them under one budget still runs",
+					);
 				} catch (error) {
+					if (asking && error instanceof HelperRefused && error.code === "malformed") {
+						old = true;
+						again = true;
+						continue;
+					}
 					if (failure === undefined) options.failed?.(error);
 					used = undefined;
 					failure = error;
+					heard(false, `the session helper couldn't be told the pool (${errorText(error)})`);
 				}
 			} while (again);
 			telling = undefined;
@@ -954,6 +986,8 @@ export function windowsCap(
 		},
 		used: () => used,
 		cpu: true,
+		shared: () => shared,
+		unshared: () => why,
 		close: () => clearInterval(timer),
 	};
 }
@@ -980,7 +1014,10 @@ export function machineCap(
 		});
 	}
 	if (platform === "win32") {
-		return windowsCap(appId, options.failed ? { failed: options.failed } : {});
+		return windowsCap(appId, {
+			...options.failed ? { failed: options.failed } : {},
+			...options.sharesChanged ? { sharesChanged: options.sharesChanged } : {},
+		});
 	}
 	return { reason: "unsupported-os" };
 }
