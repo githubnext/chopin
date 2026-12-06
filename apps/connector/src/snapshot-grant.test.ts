@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { requestSnapshotGrant } from "./machine";
+import { reportSnapshotStatus, requestSnapshotGrant } from "./machine";
 import { CONNECTOR_PROTOCOL_HEADER } from "@chopin/protocol/connector";
 
 const path = "/api/connector/snapshot-store";
@@ -117,6 +117,55 @@ test("a grant cannot substitute another document's storage prefix", async () => 
 	);
 	try {
 		await expect(ask(server.url)).rejects.toThrow("invalid snapshot grant");
+	} finally {
+		await server.stop(true);
+	}
+});
+
+test("a grant's base says the commit it was built from, and only a full commit hash counts", async () => {
+	for (
+		let [commit, read] of [
+			["e".repeat(40), "e".repeat(40)],
+			["E".repeat(40), undefined],
+			["e".repeat(39), undefined],
+			["../../e", undefined],
+		] as const
+	) {
+		let given = grant();
+		let server = origin(() => Response.json({ ...given, base: { ...given.base, commit } }));
+		try {
+			let answer = await ask(server.url);
+			expect(answer.kind).toBe("image");
+			expect(answer.kind === "image" ? answer.grant.base.commit : "none").toBe(read);
+		} finally {
+			await server.stop(true);
+		}
+	}
+});
+
+test("a Planner woken from its base tells Chopin both commits when its branch moved on", async () => {
+	let bodies: unknown[] = [];
+	let server = origin(async request => {
+		bodies.push(await request.json());
+		return new Response(null, { status: 204 });
+	});
+	try {
+		let signal = new AbortController().signal;
+		let at = server.url.origin;
+		await reportSnapshotStatus(at, "machine-credential", "planner-credential", "ready", signal);
+		await reportSnapshotStatus(at, "machine-credential", "planner-credential", "ready", signal, {
+			baseCommit: "a".repeat(40),
+			head: "b".repeat(40),
+		});
+		expect(bodies).toEqual([
+			{ planner: "planner-credential", state: "ready" },
+			{
+				planner: "planner-credential",
+				state: "ready",
+				baseCommit: "a".repeat(40),
+				head: "b".repeat(40),
+			},
+		]);
 	} finally {
 		await server.stop(true);
 	}
