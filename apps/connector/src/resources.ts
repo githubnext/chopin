@@ -22,6 +22,7 @@ import {
 } from "@chopin/protocol/connector";
 import { roomRefusal } from "@chopin/protocol/agent-failure";
 import { NoRoom } from "./sandbox";
+import type { Unsupported } from "./launch-spec";
 import { CONNECTOR_CGROUP, UNIT } from "./service";
 import { type SessionHelper, sessionHelper } from "./windows-helper";
 import { every, later } from "./background";
@@ -535,6 +536,48 @@ export function systemdDelegates(unit: string, env: NodeJS.ProcessEnv = process.
 
 /** The microsecond period `cpu.max` counts its quota in. */
 const CPU_PERIOD = 100_000;
+
+/**
+ * How a pool machine's service on Linux comes to hold its agents to the machine's limits, where it
+ * can't: what to change on the machine.
+ */
+const CAP_FIXES: Partial<Record<UncappedReason, string>> = {
+	"old-service":
+		"Install chopin's service again with this chopin: chopin connect --install-service.",
+	"no-cgroup-v2":
+		"Boot the machine with cgroup v2: add systemd.unified_cgroup_hierarchy=1 to its kernel command line.",
+	"no-memory-controller":
+		"Give user services the memory controller: add a drop-in for user@.service that sets Delegate=cpu memory pids under [Service], then restart the machine.",
+	"cgroup-failed":
+		"Check that chopin's service owns its cgroup (Delegate=yes) and can write to it, then start the service again.",
+	"cap-failed":
+		"Check that chopin's service owns its cgroup (Delegate=yes) and can write to it, then start the service again.",
+};
+
+/**
+ * Why a pool machine's service on Linux takes no work, where it can't hold its agents to the
+ * machine's limits (`uncapped`, with `detail` where there is more to say): its agents' cgroup
+ * couldn't be made, or its first limits couldn't be set on it. Chopin's pool counts on every launch
+ * there being held to them. Undefined where it can take work: its pool is held to them, chopin runs
+ * in a terminal (`not-service`), whose agents run as they come, or only the CPU controller is
+ * missing, which leaves the memory limit in force. Windows holds its agents with the session
+ * helper's jobs instead, which this leaves as they are.
+ */
+export function capRefusal(
+	platform: NodeJS.Platform,
+	uncapped: UncappedReason | undefined,
+	detail?: string,
+): Unsupported | undefined {
+	let fix = uncapped && CAP_FIXES[uncapped];
+	if (platform !== "linux" || !uncapped || !fix) return undefined;
+	return {
+		supported: false,
+		lead:
+			"This pool machine can't take Chopin's work: its service runs every agent within the machine's limits, and can't set them here.",
+		reason: `${UNCAPPED_REASONS[uncapped]}${detail ? ` (${detail})` : ""}.`,
+		fix,
+	};
+}
 
 /**
  * The pool as one cgroup v2, `agents`, inside the cgroup systemd delegates to chopin's own service
