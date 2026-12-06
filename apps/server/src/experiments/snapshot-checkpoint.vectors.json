@@ -1,0 +1,761 @@
+{
+	"description": "Test vectors for a pool helper's `checkpoint` attestation as Chopin verifies it (docs/pool-signed-objects.md): the disk alone, or the disk and the whole memory set, and Chopin's verdict on each, for the record `expected` at `now`, trusting `helperKey` alone. `resumable` says whether a wake may resume the memory image an accepted checkpoint records. The keys are the published test keys of pool-signed.vectors.json. `anchors` are checkpoints a pool image helper signed with its own key, each with that key, the time to verify at, and its record.",
+	"helperKey": {
+		"publicKey": "_U9gwG8pAa6G0Fg7v2cC77u8vdw6t97pPLZvoz7QAu0",
+		"keyId": "b184520a24c21584"
+	},
+	"otherKey": {
+		"publicKey": "MmPvxMBMjz7FC9OMUFTJIsndc_n4puyjDDCMx7sKi94",
+		"keyId": "c1cf04104a0f0a41"
+	},
+	"now": 1798758000000,
+	"expiresAt": 1833318000000,
+	"expected": {
+		"document": "doc-1",
+		"chain": "planner-0",
+		"generation": 4,
+		"baseId": "base-1",
+		"turn": "turn-7"
+	},
+	"vectors": [
+		{
+			"name": "A turn's end: the disk alone, the fields a disk-only save has always signed.",
+			"verdict": "accept",
+			"resumable": false,
+			"fields": {
+				"document": "doc-1",
+				"chain": "planner-0",
+				"generation": 4,
+				"baseId": "base-1",
+				"digest": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+				"turn": "turn-7"
+			},
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "liQ3Qr5Mqe7kcMKxwLIA7gj9CIzXWOHAN6SJwZGTnZxDnN58BJeaofzAsay0T765HmBIogWE7782mZIQA6-GAA"
+			}
+		},
+		{
+			"name": "A sleep checkpoint: the disk and the whole memory set, terminal.",
+			"verdict": "accept",
+			"resumable": true,
+			"fields": {
+				"document": "doc-1",
+				"chain": "planner-0",
+				"generation": 4,
+				"baseId": "base-1",
+				"digest": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+				"turn": "turn-7",
+				"memory": {
+					"digest": "6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f",
+					"bytes": 4294967296
+				},
+				"state": {
+					"digest": "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+					"bytes": 183729
+				},
+				"config": {
+					"digest": "8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b"
+				},
+				"parent": 3,
+				"compat": {
+					"cpuModel": "chopin-pool-cpu-1",
+					"cpuFeatures": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+					"vmm": "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b",
+					"firmware": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+					"toolsDisk": "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d",
+					"memoryBytes": 4294967296,
+					"snapshotFormat": 1,
+					"devices": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+				},
+				"terminal": true
+			},
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "HHKZZ8y4SaFPUCSfkzRzAoyjhZaH9hOLgDmbsG4JjA1GuNb53TkuW5WCwHi44hkGpKHiXGBEycx2g7XOaln4BQ"
+			}
+		},
+		{
+			"name": "A checkpoint with its memory that isn't the sleep one: kept, never resumed.",
+			"verdict": "accept",
+			"resumable": false,
+			"fields": {
+				"document": "doc-1",
+				"chain": "planner-0",
+				"generation": 4,
+				"baseId": "base-1",
+				"digest": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+				"turn": "turn-7",
+				"memory": {
+					"digest": "6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f",
+					"bytes": 4294967296
+				},
+				"state": {
+					"digest": "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+					"bytes": 183729
+				},
+				"config": {
+					"digest": "8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b"
+				},
+				"parent": 3,
+				"compat": {
+					"cpuModel": "chopin-pool-cpu-1",
+					"cpuFeatures": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+					"vmm": "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b",
+					"firmware": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+					"toolsDisk": "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d",
+					"memoryBytes": 4294967296,
+					"snapshotFormat": 1,
+					"devices": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+				},
+				"terminal": false
+			},
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOmZhbHNlLCJ0dXJuIjoidHVybi03In0",
+				"signature": "ZLps8XBg-cKfvxdtpzURQczokeEeEzl4g8rrZcFfPO6twYaMjZT1Hpao_mDntBML-ltUqGHFaUCbBEhgA4LADw"
+			}
+		},
+		{
+			"name": "The first memory checkpoint of a chain, after a cold boot: no parent.",
+			"verdict": "accept",
+			"resumable": true,
+			"fields": {
+				"document": "doc-1",
+				"chain": "planner-0",
+				"generation": 4,
+				"baseId": "base-1",
+				"digest": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+				"turn": "turn-7",
+				"memory": {
+					"digest": "6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f",
+					"bytes": 4294967296
+				},
+				"state": {
+					"digest": "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+					"bytes": 183729
+				},
+				"config": {
+					"digest": "8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b"
+				},
+				"parent": null,
+				"compat": {
+					"cpuModel": "chopin-pool-cpu-1",
+					"cpuFeatures": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+					"vmm": "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b",
+					"firmware": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+					"toolsDisk": "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d",
+					"memoryBytes": 4294967296,
+					"snapshotFormat": 1,
+					"devices": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+				},
+				"terminal": true
+			},
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjpudWxsLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "u45Knin9BqaJ6iFhCzhE5oYBtzcErieIqw1-rQ7X82F_Nnpw42jGEq42l1LHcXe74057OhNztVolRULYM3dzBg"
+			}
+		},
+		{
+			"name": "No CPU profile pinned yet: no CPU model or features; kept, never resumed.",
+			"verdict": "accept",
+			"resumable": false,
+			"fields": {
+				"document": "doc-1",
+				"chain": "planner-0",
+				"generation": 4,
+				"baseId": "base-1",
+				"digest": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+				"turn": "turn-7",
+				"memory": {
+					"digest": "6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f",
+					"bytes": 4294967296
+				},
+				"state": {
+					"digest": "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+					"bytes": 183729
+				},
+				"config": {
+					"digest": "8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b"
+				},
+				"parent": 3,
+				"compat": {
+					"cpuModel": null,
+					"cpuFeatures": null,
+					"vmm": "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b",
+					"firmware": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+					"toolsDisk": "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d",
+					"memoryBytes": 4294967296,
+					"snapshotFormat": 1,
+					"devices": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+				},
+				"terminal": true
+			},
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6bnVsbCwiY3B1TW9kZWwiOm51bGwsImRldmljZXMiOiI1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlIiwiZmlybXdhcmUiOiIzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjIiwibWVtb3J5Qnl0ZXMiOjQyOTQ5NjcyOTYsInNuYXBzaG90Rm9ybWF0IjoxLCJ0b29sc0Rpc2siOiI0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkIiwidm1tIjoiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYiJ9LCJjb25maWciOnsiZGlnZXN0IjoiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YiJ9LCJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTgzMzMxODAwMDAwMCwiZ2VuZXJhdGlvbiI6NCwibWVtb3J5Ijp7ImJ5dGVzIjo0Mjk0OTY3Mjk2LCJkaWdlc3QiOiI2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmIn0sInBhcmVudCI6MywicHVycG9zZSI6ImNoZWNrcG9pbnQiLCJzdGF0ZSI6eyJieXRlcyI6MTgzNzI5LCJkaWdlc3QiOiI3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhIn0sInRlcm1pbmFsIjp0cnVlLCJ0dXJuIjoidHVybi03In0",
+				"signature": "dhSQ_ProROWnwIk24eOBFrqBmBdsYmWb6yklI6qim8o6h7ju7Db_95RJ_mkMjOMYQ3wsaVtTj2zv6zQe_KsCBA"
+			}
+		},
+		{
+			"name": "No tools disk attached.",
+			"verdict": "accept",
+			"resumable": true,
+			"fields": {
+				"document": "doc-1",
+				"chain": "planner-0",
+				"generation": 4,
+				"baseId": "base-1",
+				"digest": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+				"turn": "turn-7",
+				"memory": {
+					"digest": "6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f",
+					"bytes": 4294967296
+				},
+				"state": {
+					"digest": "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+					"bytes": 183729
+				},
+				"config": {
+					"digest": "8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b"
+				},
+				"parent": 3,
+				"compat": {
+					"cpuModel": "chopin-pool-cpu-1",
+					"cpuFeatures": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+					"vmm": "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b",
+					"firmware": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+					"toolsDisk": null,
+					"memoryBytes": 4294967296,
+					"snapshotFormat": 1,
+					"devices": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+				},
+				"terminal": true
+			},
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6bnVsbCwidm1tIjoiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYiJ9LCJjb25maWciOnsiZGlnZXN0IjoiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YiJ9LCJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTgzMzMxODAwMDAwMCwiZ2VuZXJhdGlvbiI6NCwibWVtb3J5Ijp7ImJ5dGVzIjo0Mjk0OTY3Mjk2LCJkaWdlc3QiOiI2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmIn0sInBhcmVudCI6MywicHVycG9zZSI6ImNoZWNrcG9pbnQiLCJzdGF0ZSI6eyJieXRlcyI6MTgzNzI5LCJkaWdlc3QiOiI3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhIn0sInRlcm1pbmFsIjp0cnVlLCJ0dXJuIjoidHVybi03In0",
+				"signature": "P1j5UnSlhUDUMjknFK_-xkx4Et6UFv6yGq78irOSWdH5TYJZ5vBBN4fqzSMJmxA2WZQzZAUyr68E3HsUvxzrAA"
+			}
+		},
+		{
+			"name": "The memory set without `memory`.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJwYXJlbnQiOjMsInB1cnBvc2UiOiJjaGVja3BvaW50Iiwic3RhdGUiOnsiYnl0ZXMiOjE4MzcyOSwiZGlnZXN0IjoiN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YSJ9LCJ0ZXJtaW5hbCI6dHJ1ZSwidHVybiI6InR1cm4tNyJ9",
+				"signature": "C3XJCQxsyLbEYuKE-pgVTOv4Uj2tLFCX_9Hh0VmPKUyUHZRiU-adMIZ5xf_NAtaRqYBM75F1X6r5nr77kbJkBA"
+			}
+		},
+		{
+			"name": "The memory set without `state`.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInRlcm1pbmFsIjp0cnVlLCJ0dXJuIjoidHVybi03In0",
+				"signature": "QQrdYadcZFwBO2y_eZwnFPx6vHaIaM3gG2Hw9fCqgAQbniHDXEHR712KW-25w4dBbBnikNUDisHgtEDZzEIsBQ"
+			}
+		},
+		{
+			"name": "The memory set without `config`.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "nZfDixobtBXPY9TQl0YX7q5K4haBwPrNMSIY_1F7nDDw4_tNE70ydCJqUeMHXmKVng6u8PAWiGODDb8iepcjBw"
+			}
+		},
+		{
+			"name": "The memory set without `parent`.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicHVycG9zZSI6ImNoZWNrcG9pbnQiLCJzdGF0ZSI6eyJieXRlcyI6MTgzNzI5LCJkaWdlc3QiOiI3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhIn0sInRlcm1pbmFsIjp0cnVlLCJ0dXJuIjoidHVybi03In0",
+				"signature": "y3EbkXhdg7wwwM1R3TsecZ-X2ydnq7lYrXwxHjzs7f0FkiUO0tQFXPcrya8Ka_McTWAOu37JsToSA1__HAvLCw"
+			}
+		},
+		{
+			"name": "The memory set without `compat`.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "8ZjRIzOaDGJxvRh0UWO71FcxlE_s2TxNdwWzY0TCRUnhLNeIGJjMZEXERmYWSGC4mPW6fPul2V6yOLVS6ce4BA"
+			}
+		},
+		{
+			"name": "The memory set without `terminal`.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidHVybiI6InR1cm4tNyJ9",
+				"signature": "ue_tC8O33lAYDUuOLmh_BZQRf3NwqK5wwoZe4jZaIzxfu6QUT_nicjKT49IhKvpQevnv_eoqr7XuNWn3I4xPDg"
+			}
+		},
+		{
+			"name": "The disk with `memory` alone of the memory set.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicHVycG9zZSI6ImNoZWNrcG9pbnQiLCJ0dXJuIjoidHVybi03In0",
+				"signature": "S4ayJCckFSPZswCuPKy3yuw0GiI3P4uDwqw-yh7c9UBKPKAMDyP0fpXYtcZVeia9hGh-1UV_dc0COLP7w-C_CA"
+			}
+		},
+		{
+			"name": "The disk with `state` alone of the memory set.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidHVybiI6InR1cm4tNyJ9",
+				"signature": "h3quC8kj6lszJeq7rK2KQwiDVKpvsPtpvBedhy6f6WpV4d2d-kdgfttvtuzc1b7iG9i6GqM1WL-aCLGdljBTBw"
+			}
+		},
+		{
+			"name": "The disk with `config` alone of the memory set.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "Ra_yitMMHXrIzgXLPXHEG9a6dndL4xrgPgIIq1sxDrQHHjedOLYU5BcNO1Tz2mqqIJAoCfUh1pU_9j1gKIIkDg"
+			}
+		},
+		{
+			"name": "The disk with `parent` alone of the memory set.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJwYXJlbnQiOjMsInB1cnBvc2UiOiJjaGVja3BvaW50IiwidHVybiI6InR1cm4tNyJ9",
+				"signature": "QIe4nC_B5gmghNGWIO-BD2yuBEJpSuhWInkz-cRVzzpoSzXcYdAwe8WGQ8ttO1snG0uQUhzrBChH3NDFbf9lDg"
+			}
+		},
+		{
+			"name": "The disk with `compat` alone of the memory set.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "T9sEFCv_v6lRMok1-biw2wGbEcFIHj1Jrf6rS6cBeWXAg_lK2h0ypxQdTnZKQ2gjAInSGB9UQ4JYTpLRlzQiBg"
+			}
+		},
+		{
+			"name": "The disk with `terminal` alone of the memory set.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInRlcm1pbmFsIjp0cnVlLCJ0dXJuIjoidHVybi03In0",
+				"signature": "P4cMBFhpqOv2RYuVuFTGyKakokJCLa4dW1-FYHCdoxuWnqyy3HhYiEmgCRPBy4WJ6vZrNcaU7YjsB6_pHk6yAA"
+			}
+		},
+		{
+			"name": "An unknown field beside the memory set.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInJlc2VlZHMiOnRydWUsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "7MP8Uv25kFz-Iv6F5ppb76cIoyITqszaOpd1VathqBLGa7zykFHAlPT9GYZo02K6drF4vbysBAGclQRsJ6c4AQ"
+			}
+		},
+		{
+			"name": "An unknown field on a disk-only checkpoint.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJleHRyYSI6IngiLCJnZW5lcmF0aW9uIjo0LCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInRlcm1pbmFsIjp0cnVlLCJ0dXJuIjoidHVybi03In0",
+				"signature": "3OgE_g8_Y1kSTN_hiyUL7vVZf6kENO2OvwlcBVaKLsMiFOfZRf3dHCCPE9IIzi2tE5qVBSO9zSTP265dyYHyAw"
+			}
+		},
+		{
+			"name": "A member with a field it doesn't have (`config.bytes`).",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJieXRlcyI6MSwiZGlnZXN0IjoiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YiJ9LCJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTgzMzMxODAwMDAwMCwiZ2VuZXJhdGlvbiI6NCwibWVtb3J5Ijp7ImJ5dGVzIjo0Mjk0OTY3Mjk2LCJkaWdlc3QiOiI2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmIn0sInBhcmVudCI6MywicHVycG9zZSI6ImNoZWNrcG9pbnQiLCJzdGF0ZSI6eyJieXRlcyI6MTgzNzI5LCJkaWdlc3QiOiI3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhIn0sInRlcm1pbmFsIjp0cnVlLCJ0dXJuIjoidHVybi03In0",
+				"signature": "Gt86VMO01yjGv8myS4FSETe0yPXuHuYoKxQSPdZLSdRoDl4WGKYmJ9b_2FzCvwCQs0sr-KYyhUkQPuFN43-GDw"
+			}
+		},
+		{
+			"name": "`compat` without `devices`.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZmlybXdhcmUiOiIzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjIiwibWVtb3J5Qnl0ZXMiOjQyOTQ5NjcyOTYsInNuYXBzaG90Rm9ybWF0IjoxLCJ0b29sc0Rpc2siOiI0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkIiwidm1tIjoiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYiJ9LCJjb25maWciOnsiZGlnZXN0IjoiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YiJ9LCJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTgzMzMxODAwMDAwMCwiZ2VuZXJhdGlvbiI6NCwibWVtb3J5Ijp7ImJ5dGVzIjo0Mjk0OTY3Mjk2LCJkaWdlc3QiOiI2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmIn0sInBhcmVudCI6MywicHVycG9zZSI6ImNoZWNrcG9pbnQiLCJzdGF0ZSI6eyJieXRlcyI6MTgzNzI5LCJkaWdlc3QiOiI3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhIn0sInRlcm1pbmFsIjp0cnVlLCJ0dXJuIjoidHVybi03In0",
+				"signature": "CAEyUmQo5ovp6g9D-lQxwB6GicjwtPby6Jacbhe8rJUSKxcIVKvU9PgGxUFg2MD7da6ODKNGIydE-rqPKnLADQ"
+			}
+		},
+		{
+			"name": "`compat` with a field it doesn't have (`baseImage`).",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJiYXNlSW1hZ2UiOiI5YzljOWM5YzljOWM5YzljOWM5YzljOWM5YzljOWM5YzljOWM5YzljOWM5YzljOWM5YzljOWM5YzljOWM5YzljIiwiY3B1RmVhdHVyZXMiOiIxYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhIiwiY3B1TW9kZWwiOiJjaG9waW4tcG9vbC1jcHUtMSIsImRldmljZXMiOiI1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlIiwiZmlybXdhcmUiOiIzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjIiwibWVtb3J5Qnl0ZXMiOjQyOTQ5NjcyOTYsInNuYXBzaG90Rm9ybWF0IjoxLCJ0b29sc0Rpc2siOiI0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkIiwidm1tIjoiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYiJ9LCJjb25maWciOnsiZGlnZXN0IjoiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YiJ9LCJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTgzMzMxODAwMDAwMCwiZ2VuZXJhdGlvbiI6NCwibWVtb3J5Ijp7ImJ5dGVzIjo0Mjk0OTY3Mjk2LCJkaWdlc3QiOiI2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmIn0sInBhcmVudCI6MywicHVycG9zZSI6ImNoZWNrcG9pbnQiLCJzdGF0ZSI6eyJieXRlcyI6MTgzNzI5LCJkaWdlc3QiOiI3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhIn0sInRlcm1pbmFsIjp0cnVlLCJ0dXJuIjoidHVybi03In0",
+				"signature": "OlBAzs-f1mC7jLRV7xwQXbL4IRINNg3Xa126aqNUPtx0QNweUZktxnM5fL53HCQwEWJULvP0CwWpSQiOn_AwCA"
+			}
+		},
+		{
+			"name": "`terminal` as a string.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOiJ0cnVlIiwidHVybiI6InR1cm4tNyJ9",
+				"signature": "IZi8l5oSN-6AYwcOKFlDWkRF4vMsYjb28ylQY7UZ1VxMf_za6pCRhlahOpKxTpwsS-PEEZ5-4u-iNa9CPprqAQ"
+			}
+		},
+		{
+			"name": "`terminal` null.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOm51bGwsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "TNCdrYHulN9QpV2ycfWrH8QZbstVb6Bptz4Ww3yU8XGwW3gixuhJ4gZyv63o_T5zA8VpkyghP05mp0LSDWTpAQ"
+			}
+		},
+		{
+			"name": "`memory.bytes` negative.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOi0xLCJkaWdlc3QiOiI2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmIn0sInBhcmVudCI6MywicHVycG9zZSI6ImNoZWNrcG9pbnQiLCJzdGF0ZSI6eyJieXRlcyI6MTgzNzI5LCJkaWdlc3QiOiI3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhIn0sInRlcm1pbmFsIjp0cnVlLCJ0dXJuIjoidHVybi03In0",
+				"signature": "fLnmLBixamPGjokneRanz7cTTwJKAKulAfoubxz9x1hU0wP-5hQWhU6f515pG1TTNDULLlQLHicgBFiywCSVAg"
+			}
+		},
+		{
+			"name": "`state.bytes` as a string.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoiMTgzNzI5IiwiZGlnZXN0IjoiN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YSJ9LCJ0ZXJtaW5hbCI6dHJ1ZSwidHVybiI6InR1cm4tNyJ9",
+				"signature": "be5-T4d2r6Aeh_EqiCBIFHHWewslyHH02cUHd4oV-8S3xXY7tCkTclUf2-o_zW_xiVcxex3O_qfyVNtWHLnJAg"
+			}
+		},
+		{
+			"name": "`memory.digest` in uppercase.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "ia8Raaa1Aqw9YR4IEvpONiC87MHOrTYhy86c145lnK1UULXXyxiNBxHOkzXSn8alxcZXtc48HRWWLfVjoeSiBw"
+			}
+		},
+		{
+			"name": "`config.digest` 63 characters.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjgifSwiZGlnZXN0IjoiMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZiIsImRvY3VtZW50IjoiZG9jLTEiLCJleHBpcmVzQXQiOjE4MzMzMTgwMDAwMDAsImdlbmVyYXRpb24iOjQsIm1lbW9yeSI6eyJieXRlcyI6NDI5NDk2NzI5NiwiZGlnZXN0IjoiNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZiJ9LCJwYXJlbnQiOjMsInB1cnBvc2UiOiJjaGVja3BvaW50Iiwic3RhdGUiOnsiYnl0ZXMiOjE4MzcyOSwiZGlnZXN0IjoiN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YSJ9LCJ0ZXJtaW5hbCI6dHJ1ZSwidHVybiI6InR1cm4tNyJ9",
+				"signature": "5Knf7GAkMkWEL55jgBr5oqNN14m8_PNZ7OWZiBSXBqS7NHSfkWQ8GDUzBNchI2QALNOVEcmsmUqk-9-9mjfcBA"
+			}
+		},
+		{
+			"name": "`parent` zero.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjowLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "7m5cTGgFmD73K1eRNU5k9D9zJOJNW-KfPUZPa9k3jorJDEA0BdKkvuBIn7baF9HUeS9zA0eJgfwxBDUBWH6RCQ"
+			}
+		},
+		{
+			"name": "`parent` as a string.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjoiMyIsInB1cnBvc2UiOiJjaGVja3BvaW50Iiwic3RhdGUiOnsiYnl0ZXMiOjE4MzcyOSwiZGlnZXN0IjoiN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YSJ9LCJ0ZXJtaW5hbCI6dHJ1ZSwidHVybiI6InR1cm4tNyJ9",
+				"signature": "N2T1qeL_Odeb4RuRqyHSSYHyIT4ow7f0Ief7o9KPgFAUraJYNNkgP7m3rrZcZaQ_VV01Cdz9CaIJFGDReosYBw"
+			}
+		},
+		{
+			"name": "`compat.snapshotFormat` as a string.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOiIxIiwidG9vbHNEaXNrIjoiNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZCIsInZtbSI6IjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIifSwiY29uZmlnIjp7ImRpZ2VzdCI6IjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGIifSwiZGlnZXN0IjoiMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZiIsImRvY3VtZW50IjoiZG9jLTEiLCJleHBpcmVzQXQiOjE4MzMzMTgwMDAwMDAsImdlbmVyYXRpb24iOjQsIm1lbW9yeSI6eyJieXRlcyI6NDI5NDk2NzI5NiwiZGlnZXN0IjoiNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZiJ9LCJwYXJlbnQiOjMsInB1cnBvc2UiOiJjaGVja3BvaW50Iiwic3RhdGUiOnsiYnl0ZXMiOjE4MzcyOSwiZGlnZXN0IjoiN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YSJ9LCJ0ZXJtaW5hbCI6dHJ1ZSwidHVybiI6InR1cm4tNyJ9",
+				"signature": "a4cwlRz37DOrcgb4ivhbdVpzhrwnXXAn7qhFGgD6YOH7pcyEfEPdkyf1JcfYoNHranK6etDBiT-IGB0kHT6sCw"
+			}
+		},
+		{
+			"name": "`compat.vmm` null.",
+			"verdict": "refuse",
+			"why": "malformed",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOm51bGx9LCJjb25maWciOnsiZGlnZXN0IjoiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YiJ9LCJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTgzMzMxODAwMDAwMCwiZ2VuZXJhdGlvbiI6NCwibWVtb3J5Ijp7ImJ5dGVzIjo0Mjk0OTY3Mjk2LCJkaWdlc3QiOiI2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmIn0sInBhcmVudCI6MywicHVycG9zZSI6ImNoZWNrcG9pbnQiLCJzdGF0ZSI6eyJieXRlcyI6MTgzNzI5LCJkaWdlc3QiOiI3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhIn0sInRlcm1pbmFsIjp0cnVlLCJ0dXJuIjoidHVybi03In0",
+				"signature": "Cfo6D5pNrJQeA0c22bKtYUqQw_aXTqC8OXtKgbksBtxLmtRF4RbuQVT-DVcNcy4A8qP7p5W-soDsOD8eqlmhBQ"
+			}
+		},
+		{
+			"name": "Another document's checkpoint.",
+			"verdict": "refuse",
+			"why": "other-document",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0yIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "mY6urZFAROwKWqqwUjbkacXKftIg2jXjBHBT4XXwt74YRW2LTdvrgX81B6LjqavWZUWU3qT15jeEK1MzfIaHDg"
+			}
+		},
+		{
+			"name": "`memory.digest` changed after signing.",
+			"verdict": "refuse",
+			"why": "bad-signature",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjYwNjA2MDYwNjA2MDYwNjA2MDYwNjA2MDYwNjA2MDYwNjA2MDYwNjA2MDYwNjA2MDYwNjA2MDYwNjA2MDYwNjAifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "HHKZZ8y4SaFPUCSfkzRzAoyjhZaH9hOLgDmbsG4JjA1GuNb53TkuW5WCwHi44hkGpKHiXGBEycx2g7XOaln4BQ"
+			}
+		},
+		{
+			"name": "`memory.bytes` changed after signing.",
+			"verdict": "refuse",
+			"why": "bad-signature",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjMyMDAsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "HHKZZ8y4SaFPUCSfkzRzAoyjhZaH9hOLgDmbsG4JjA1GuNb53TkuW5WCwHi44hkGpKHiXGBEycx2g7XOaln4BQ"
+			}
+		},
+		{
+			"name": "`state.digest` changed after signing.",
+			"verdict": "refuse",
+			"why": "bad-signature",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjcwNzA3MDcwNzA3MDcwNzA3MDcwNzA3MDcwNzA3MDcwNzA3MDcwNzA3MDcwNzA3MDcwNzA3MDcwNzA3MDcwNzAifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "HHKZZ8y4SaFPUCSfkzRzAoyjhZaH9hOLgDmbsG4JjA1GuNb53TkuW5WCwHi44hkGpKHiXGBEycx2g7XOaln4BQ"
+			}
+		},
+		{
+			"name": "`state.bytes` changed after signing.",
+			"verdict": "refuse",
+			"why": "bad-signature",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjgsImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "HHKZZ8y4SaFPUCSfkzRzAoyjhZaH9hOLgDmbsG4JjA1GuNb53TkuW5WCwHi44hkGpKHiXGBEycx2g7XOaln4BQ"
+			}
+		},
+		{
+			"name": "`config.digest` changed after signing.",
+			"verdict": "refuse",
+			"why": "bad-signature",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4MDgwODA4MDgwODA4MDgwODA4MDgwODA4MDgwODA4MDgwODA4MDgwODA4MDgwODA4MDgwODA4MDgwODA4MDgwIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "HHKZZ8y4SaFPUCSfkzRzAoyjhZaH9hOLgDmbsG4JjA1GuNb53TkuW5WCwHi44hkGpKHiXGBEycx2g7XOaln4BQ"
+			}
+		},
+		{
+			"name": "`terminal` changed after signing.",
+			"verdict": "refuse",
+			"why": "bad-signature",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOmZhbHNlLCJ0dXJuIjoidHVybi03In0",
+				"signature": "HHKZZ8y4SaFPUCSfkzRzAoyjhZaH9hOLgDmbsG4JjA1GuNb53TkuW5WCwHi44hkGpKHiXGBEycx2g7XOaln4BQ"
+			}
+		},
+		{
+			"name": "Signed by a key that isn't the helper's.",
+			"verdict": "refuse",
+			"why": "unknown-key",
+			"envelope": {
+				"v": 1,
+				"keyId": "c1cf04104a0f0a41",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "1hbejzqU2FJ79e1t4XlPdFygNPwSgTfkp8p2g9W1f3liGgOGFXyDPjxCdMVghGFOLNlWSu9BvKrsMc_0ZcO6Cg"
+			}
+		},
+		{
+			"name": "Signed by another key under the helper's key ID.",
+			"verdict": "refuse",
+			"why": "bad-signature",
+			"fields": {
+				"document": "doc-1",
+				"chain": "planner-0",
+				"generation": 4,
+				"baseId": "base-1",
+				"digest": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+				"turn": "turn-7",
+				"memory": {
+					"digest": "6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f",
+					"bytes": 4294967296
+				},
+				"state": {
+					"digest": "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+					"bytes": 183729
+				},
+				"config": {
+					"digest": "8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b"
+				},
+				"parent": 3,
+				"compat": {
+					"cpuModel": "chopin-pool-cpu-1",
+					"cpuFeatures": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+					"vmm": "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b",
+					"firmware": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+					"toolsDisk": "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d",
+					"memoryBytes": 4294967296,
+					"snapshotFormat": 1,
+					"devices": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+				},
+				"terminal": true
+			},
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
+				"signature": "1hbejzqU2FJ79e1t4XlPdFygNPwSgTfkp8p2g9W1f3liGgOGFXyDPjxCdMVghGFOLNlWSu9BvKrsMc_0ZcO6Cg"
+			}
+		}
+	],
+	"anchors": [
+		{
+			"name": "A pool image helper's disk-only checkpoint of a running guest, as it signed it.",
+			"verdict": "accept",
+			"resumable": false,
+			"publicKey": "U9_OBRIB5y0Kq-sCHkV_aJ_rRhOlGZ9lfmILRQ5qY6U",
+			"now": 1796569014160,
+			"expiresAt": 1831129014160,
+			"expected": {
+				"document": "doc-1",
+				"chain": "planner-0",
+				"generation": 4,
+				"baseId": "base-1",
+				"turn": "01JBZ8F5T3W2K9Q4M6N7P8R0SV"
+			},
+			"fields": {
+				"baseId": "base-1",
+				"chain": "planner-0",
+				"digest": "a8527db84510f11bc4a32ad4e895c76aefe8da0ff0ab1a523f6f4a1c46d04cce",
+				"document": "doc-1",
+				"generation": 4,
+				"turn": "01JBZ8F5T3W2K9Q4M6N7P8R0SV"
+			},
+			"envelope": {
+				"keyId": "48343b73c8cfce76",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImRpZ2VzdCI6ImE4NTI3ZGI4NDUxMGYxMWJjNGEzMmFkNGU4OTVjNzZhZWZlOGRhMGZmMGFiMWE1MjNmNmY0YTFjNDZkMDRjY2UiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMxMTI5MDE0MTYwLCJnZW5lcmF0aW9uIjo0LCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInR1cm4iOiIwMUpCWjhGNVQzVzJLOVE0TTZON1A4UjBTViJ9",
+				"signature": "x_9dQN-Qe6YaSPH9Ur7Vsl4ReHPCYV9sDBuEAhkSxoTBUmQSevRAjM-yPRIilFztmRJbmg2r4WhdhPHI4ZO5DA",
+				"v": 1
+			}
+		},
+		{
+			"name": "A pool image helper's sleep checkpoint with its memory, as it signed it: no CPU profile pinned, so never resumed.",
+			"verdict": "accept",
+			"resumable": false,
+			"publicKey": "U9_OBRIB5y0Kq-sCHkV_aJ_rRhOlGZ9lfmILRQ5qY6U",
+			"now": 1796569030736,
+			"expiresAt": 1831129030736,
+			"expected": {
+				"document": "doc-1",
+				"chain": "planner-0",
+				"generation": 5,
+				"baseId": "base-1",
+				"turn": "01JBZ8F5T3W2K9Q4M6N7P8R0SV"
+			},
+			"fields": {
+				"baseId": "base-1",
+				"chain": "planner-0",
+				"compat": {
+					"cpuFeatures": null,
+					"cpuModel": null,
+					"devices": "b13e7f0a5a449a33736a08fa90452d67d909e9b4de70681922f13fc525c29e3b",
+					"firmware": "dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624",
+					"memoryBytes": 1073741824,
+					"snapshotFormat": 1,
+					"toolsDisk": null,
+					"vmm": "ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59"
+				},
+				"config": {
+					"digest": "0d2b3aebd0d9a38f6b4fc0e29e8d5f0041b1e98880bba0bc9fd6dc24e70e2eb2"
+				},
+				"digest": "15af702f611438c1e2e696dc7be83f267175f383dc11a400a723038aad15a11d",
+				"document": "doc-1",
+				"generation": 5,
+				"memory": {
+					"bytes": 1073741824,
+					"digest": "2f66924db7a68f67a10ab584c6473cd2fc7f1dc70acb8bbc21373940c4a5254f"
+				},
+				"parent": null,
+				"state": {
+					"bytes": 57502,
+					"digest": "2155b3802a80480b5e29975c7ecfc61ad9e6151b3d7f768fc225443d8ed2a82c"
+				},
+				"terminal": true,
+				"turn": "01JBZ8F5T3W2K9Q4M6N7P8R0SV"
+			},
+			"envelope": {
+				"keyId": "48343b73c8cfce76",
+				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6bnVsbCwiY3B1TW9kZWwiOm51bGwsImRldmljZXMiOiJiMTNlN2YwYTVhNDQ5YTMzNzM2YTA4ZmE5MDQ1MmQ2N2Q5MDllOWI0ZGU3MDY4MTkyMmYxM2ZjNTI1YzI5ZTNiIiwiZmlybXdhcmUiOiJkYzJmYzhmMGU0M2I5NjcxMmQ5ZmNjYzUyYTNhNTkwNzY5NjA2NDEyYjNlMWJjOTExZDIxN2FkZGQzYmVmNjI0IiwibWVtb3J5Qnl0ZXMiOjEwNzM3NDE4MjQsInNuYXBzaG90Rm9ybWF0IjoxLCJ0b29sc0Rpc2siOm51bGwsInZtbSI6ImNlNzEzM2JmNTM1ZWQ1YTRlMmE2M2VhMWYyNjAyNTQ0NWE1YjEyNDFmNzNkZGZiODFmZjJmYmNiMmU4MDNhNTkifSwiY29uZmlnIjp7ImRpZ2VzdCI6IjBkMmIzYWViZDBkOWEzOGY2YjRmYzBlMjllOGQ1ZjAwNDFiMWU5ODg4MGJiYTBiYzlmZDZkYzI0ZTcwZTJlYjIifSwiZGlnZXN0IjoiMTVhZjcwMmY2MTE0MzhjMWUyZTY5NmRjN2JlODNmMjY3MTc1ZjM4M2RjMTFhNDAwYTcyMzAzOGFhZDE1YTExZCIsImRvY3VtZW50IjoiZG9jLTEiLCJleHBpcmVzQXQiOjE4MzExMjkwMzA3MzYsImdlbmVyYXRpb24iOjUsIm1lbW9yeSI6eyJieXRlcyI6MTA3Mzc0MTgyNCwiZGlnZXN0IjoiMmY2NjkyNGRiN2E2OGY2N2ExMGFiNTg0YzY0NzNjZDJmYzdmMWRjNzBhY2I4YmJjMjEzNzM5NDBjNGE1MjU0ZiJ9LCJwYXJlbnQiOm51bGwsInB1cnBvc2UiOiJjaGVja3BvaW50Iiwic3RhdGUiOnsiYnl0ZXMiOjU3NTAyLCJkaWdlc3QiOiIyMTU1YjM4MDJhODA0ODBiNWUyOTk3NWM3ZWNmYzYxYWQ5ZTYxNTFiM2Q3Zjc2OGZjMjI1NDQzZDhlZDJhODJjIn0sInRlcm1pbmFsIjp0cnVlLCJ0dXJuIjoiMDFKQlo4RjVUM1cySzlRNE02TjdQOFIwU1YifQ",
+				"signature": "xBXQjlCL0iATHP8nApbpdSp1sootY7ltPZ-yUSmnDwFV4B0kSzBbc3-wcsHxK4tXiuLwYfTwgfoOgAR80JTSBA",
+				"v": 1
+			}
+		}
+	]
+}

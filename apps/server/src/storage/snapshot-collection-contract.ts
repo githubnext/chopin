@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { generateKeyPairSync, randomInt } from "node:crypto";
+import { createHash, generateKeyPairSync, randomInt } from "node:crypto";
 
 import { signer } from "../experiments/pool-signed";
 import { runnerKey } from "../experiments/runner-key";
@@ -478,6 +478,16 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 					authority: { requester: "U_1", repositoryId: "R_1", credentialSet: "planner-v1" },
 					keyVersion: 1,
 				};
+				// Written under the version issued to the runner that saved it.
+				expect(
+					await storage.machines.issueMemoryWriteKey(lease, {
+						document: channelId,
+						purpose: "memory",
+						version: 1,
+						wrapperId: "local:test",
+						wrapped: new Uint8Array(48).fill(1),
+					}, runner.machine.id),
+				).toBe("issued");
 				// The next head saved with memory, then a rollback's new head naming it: each a generation.
 				let advance = (
 					generation: number,
@@ -512,7 +522,13 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 				let consume = (on: Lease, document: string, digest: string, machineId: string) =>
 					storage.machines.editSnapshots(on, document, machineId, () => ({
 						result: "no write" as string,
-						consume: { digest, machineId, consumed: made => made ? "consumed" : "consumed before" },
+						consume: {
+							digest,
+							machineId,
+							keyVersion: 1,
+							signer: machineId,
+							consumed: made => made ? "consumed" : "consumed before",
+						},
 					}));
 				let digest = "6".repeat(64);
 				expect(await consume(lease, channelId, digest, runner.machine.id)).toBe("consumed");
@@ -525,6 +541,433 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 				await expect(consume(stale, channelId, "a".repeat(64), runner.machine.id)).rejects
 					.toThrow();
 				expect(await consume(lease, channelId, "a".repeat(64), runner.machine.id)).toBe("consumed");
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("issues each memory key version once, to one runner, and deletes it with the image it wrote when that is consumed", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				let key = (version: number, fill: number) => ({
+					document: channelId,
+					purpose: "memory" as const,
+					version,
+					wrapperId: "local:test",
+					wrapped: new Uint8Array(48).fill(fill),
+				});
+				expect(await storage.machines.nextMemoryKeyVersion(channelId)).toBe(1);
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(1, 1), "M_a")).toBe("issued");
+				// The same version again, to anyone: refused, so one version is one lease's.
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(1, 2), "M_b")).toBe("taken");
+				expect((await storage.machines.memoryWriteKeyOf(channelId, "M_a"))?.version).toBe(1);
+				expect(await storage.machines.nextMemoryKeyVersion(channelId)).toBe(2);
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(2, 3), "M_b")).toBe("issued");
+				expect(await storage.machines.nextMemoryKeyVersion(channelId)).toBe(3);
+				// One version per runner: M_a's lease writes under version 1 alone, however often it wakes.
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(3, 5), "M_a")).toBe("taken");
+				expect(await storage.machines.memoryWriteKeyOf(channelId, "M_a")).toEqual({
+					version: 1,
+					key: key(1, 1),
+				});
+				expect(await storage.machines.memoryWriteKeyOf(channelId, "M_none")).toBeUndefined();
+				// Unique to this run: consumption is kept for good, across documents.
+				let digest = createHash("sha256").update(channelId).digest("hex");
+				let consume = (digest: string, keyVersion: number, signer = "M_b") =>
+					storage.machines.editSnapshots(lease, channelId, runner.machine.id, () => ({
+						result: undefined as undefined | { made: boolean; wrapped?: number[] },
+						consume: {
+							digest,
+							machineId: runner.machine.id,
+							keyVersion,
+							signer,
+							consumed: (made, kept) => ({
+								made,
+								...(kept ? { wrapped: [...kept.wrapped] } : {}),
+							}),
+						},
+					}));
+				// An image claiming a version issued to another runner than the one that saved it gets no key.
+				let other = createHash("sha256").update(`${channelId}-other`).digest("hex");
+				expect(await consume(other, 1, "M_b")).toEqual({ made: true });
+				expect((await storage.machines.memoryWriteKeyOf(channelId, "M_a"))?.version).toBe(1);
+				// The consuming write hands over the image's key as kept, and keeps it no more.
+				expect(await consume(digest, 2)).toEqual({
+					made: true,
+					wrapped: [...key(2, 3).wrapped],
+				});
+				expect((await storage.machines.snapshotKey(channelId, "memory"))?.version).toBe(1);
+				expect(await consume(digest, 2)).toEqual({ made: false });
+				// Its version is never issued again, though its key is gone.
+				expect(await storage.machines.nextMemoryKeyVersion(channelId)).toBe(3);
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(2, 4), "M_c")).toBe("taken");
+				// Its runner still reads as issued that version, with no key to write under.
+				expect(await storage.machines.memoryWriteKeyOf(channelId, "M_b")).toEqual({ version: 2 });
+				// A memory key kept with no runner it was issued to still counts: the next version is past it.
+				await storage.machines.addSnapshotKey(lease, key(7, 7));
+				expect(await storage.machines.nextMemoryKeyVersion(channelId)).toBe(8);
+				// A document that doesn't exist is told apart from a version or runner already issued.
+				expect(
+					await storage.machines.issueMemoryWriteKey(
+						lease,
+						{ ...key(1, 1), document: "gone" },
+						"M_a",
+					),
+				)
+					.toBe("gone");
+				// A stale writer issues nothing.
+				let stale = { ...lease, fencing: lease.fencing - 1 };
+				await expect(storage.machines.issueMemoryWriteKey(stale, key(3, 5), "M_c")).rejects
+					.toThrow();
+				expect(await storage.machines.memoryWriteKeyOf(channelId, "M_c")).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("erases every memory key no wake can use: one neither its head's image's nor issued to a runner still leased", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				let key = (version: number) => ({
+					document: channelId,
+					purpose: "memory" as const,
+					version,
+					wrapperId: "local:test",
+					wrapped: new Uint8Array(48).fill(version),
+				});
+				let kept = async () =>
+					(await storage.machines.snapshotKeysToRewrap("none", 1_000))
+						.filter(found => found.document === channelId && found.purpose === "memory")
+						.map(found => found.version)
+						.sort();
+				// Version 1 goes to the leased runner; version 2 to a runner no longer there.
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(1), runner.machine.id)).toBe(
+					"issued",
+				);
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(2), "M_gone")).toBe("issued");
+				expect(await storage.machines.eraseUnresumableMemoryKeys(lease)).toBeGreaterThanOrEqual(1);
+				expect(await kept()).toEqual([1]);
+				// The runner saves its image under version 1 and is spent: the head's image keeps its key.
+				let image: SnapshotMemory = {
+					memory: { digest: "6".repeat(64), bytes: 1 << 30 },
+					state: { digest: "7".repeat(64), bytes: 1 << 20 },
+					config: { digest: "8".repeat(64) },
+					document: channelId,
+					terminal: true,
+					compatibility: {
+						cpuModel: "genoa-turin-1",
+						cpuFeatures: "a".repeat(64),
+						vmm: "b".repeat(64),
+						snapshotFormat: 1,
+						firmware: "c".repeat(64),
+						toolsDisk: null,
+						devices: "f".repeat(64),
+						memoryBytes: 1 << 30,
+					},
+					reseeds: true,
+					authority: { requester: "U_1", repositoryId: "R_1", credentialSet: "planner-v1" },
+					keyVersion: 1,
+				};
+				let head = (generation: number, memory?: SnapshotMemory) =>
+					storage.machines.editSnapshots(lease, channelId, runner.machine.id, ({ state }) => {
+						let { memory: _, ...files } = state!.head!;
+						return {
+							result: true,
+							state: { ...state!, head: { ...files, generation, ...(memory ? { memory } : {}) } },
+						};
+					});
+				expect(await head(2, image)).toBe(true);
+				expect(await storage.machines.spend(lease, runner.machine.id, new Date())).toBe(true);
+				await storage.machines.eraseUnresumableMemoryKeys(lease);
+				expect(await kept()).toEqual([1]);
+				// A newer head without memory: the older image can never be resumed, and its key goes.
+				expect(await head(3)).toBe(true);
+				await storage.machines.eraseUnresumableMemoryKeys(lease);
+				expect(await kept()).toEqual([]);
+				// A writer whose lease was taken over erases nothing.
+				let stale = { ...lease, fencing: lease.fencing - 1 };
+				await expect(storage.machines.eraseUnresumableMemoryKeys(stale)).rejects.toThrow();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("binds a memory key version to the first image recorded under it, and keeps no key of a head's image that can't resume", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				let key = (version: number) => ({
+					document: channelId,
+					purpose: "memory" as const,
+					version,
+					wrapperId: "local:test",
+					wrapped: new Uint8Array(48).fill(version),
+				});
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(1), runner.machine.id)).toBe(
+					"issued",
+				);
+				let image = (digest: string, reseeds = true): SnapshotMemory => ({
+					memory: { digest, bytes: 1 << 30 },
+					state: { digest: "7".repeat(64), bytes: 1 << 20 },
+					config: { digest: "8".repeat(64) },
+					document: channelId,
+					terminal: true,
+					compatibility: {
+						cpuModel: "genoa-turin-1",
+						cpuFeatures: "a".repeat(64),
+						vmm: "b".repeat(64),
+						snapshotFormat: 1,
+						firmware: "c".repeat(64),
+						toolsDisk: null,
+						devices: "f".repeat(64),
+						memoryBytes: 1 << 30,
+					},
+					reseeds,
+					authority: { requester: "U_1", repositoryId: "R_1", credentialSet: "planner-v1" },
+					keyVersion: 1,
+				});
+				let issued = () =>
+					storage.machines.editSnapshots(lease, channelId, runner.machine.id, view => ({
+						result: view.memoryKey,
+					}));
+				let head = (generation: number, memory?: SnapshotMemory) =>
+					storage.machines.editSnapshots(lease, channelId, runner.machine.id, ({ state }) => {
+						let { memory: _, ...files } = state!.head!;
+						return {
+							result: true,
+							state: { ...state!, head: { ...files, generation, ...(memory ? { memory } : {}) } },
+						};
+					});
+				expect(await issued()).toEqual({ version: 1 });
+				// Its first image binds the version; the same image again, at a later generation, is still its own.
+				expect(await head(2, image("6".repeat(64), false))).toBe(true);
+				expect(await issued()).toEqual({ version: 1, image: "6".repeat(64) });
+				expect(await head(3, image("6".repeat(64), false))).toBe(true);
+				// Another image under it would share its key: never recorded.
+				await expect(head(4, image("5".repeat(64)))).rejects.toThrow();
+				expect(await issued()).toEqual({ version: 1, image: "6".repeat(64) });
+				// While its runner is leased, the key stays; once it is spent, an image that doesn't reseed, which no
+				// wake resumes, keeps no key, though it is the head's.
+				let kept = async () =>
+					(await storage.machines.snapshotKeysToRewrap("none", 1_000))
+						.filter(found => found.document === channelId && found.purpose === "memory")
+						.map(found => found.version);
+				await storage.machines.eraseUnresumableMemoryKeys(lease);
+				expect(await kept()).toEqual([1]);
+				expect(await storage.machines.spend(lease, runner.machine.id, new Date())).toBe(true);
+				await storage.machines.eraseUnresumableMemoryKeys(lease);
+				expect(await kept()).toEqual([]);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps no key of a head's image saved without a known CPU, which no runner matches", async () => {
+			for (let unknown of [{ cpuModel: null }, { cpuFeatures: null }]) {
+				let storage = await openedStorage(factory);
+				try {
+					let { channelId, lease, base, runner } = await wokenDocument(storage);
+					expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+					expect(
+						await storage.machines.issueMemoryWriteKey(lease, {
+							document: channelId,
+							purpose: "memory",
+							version: 1,
+							wrapperId: "local:test",
+							wrapped: new Uint8Array(48).fill(1),
+						}, runner.machine.id),
+					).toBe("issued");
+					let image = (
+						compatibility: Partial<SnapshotMemory["compatibility"]>,
+					): SnapshotMemory => ({
+						memory: { digest: "6".repeat(64), bytes: 1 << 30 },
+						state: { digest: "7".repeat(64), bytes: 1 << 20 },
+						config: { digest: "8".repeat(64) },
+						document: channelId,
+						terminal: true,
+						compatibility: {
+							cpuModel: "genoa-turin-1",
+							cpuFeatures: "a".repeat(64),
+							vmm: "b".repeat(64),
+							snapshotFormat: 1,
+							firmware: "c".repeat(64),
+							toolsDisk: null,
+							devices: "f".repeat(64),
+							memoryBytes: 1 << 30,
+							...compatibility,
+						},
+						reseeds: true,
+						authority: { requester: "U_1", repositoryId: "R_1", credentialSet: "planner-v1" },
+						keyVersion: 1,
+					});
+					expect(
+						await storage.machines.editSnapshots(
+							lease,
+							channelId,
+							runner.machine.id,
+							({ state }) => ({
+								result: true,
+								state: {
+									...state!,
+									head: { ...state!.head!, generation: 2, memory: image(unknown) },
+								},
+							}),
+						),
+					).toBe(true);
+					expect(await storage.machines.spend(lease, runner.machine.id, new Date())).toBe(true);
+					await storage.machines.eraseUnresumableMemoryKeys(lease);
+					expect(
+						(await storage.machines.snapshotKeysToRewrap("none", 1_000))
+							.filter(found => found.document === channelId && found.purpose === "memory"),
+						JSON.stringify(unknown),
+					).toEqual([]);
+				} finally {
+					await storage.close();
+				}
+			}
+		});
+
+		it("keeps no key of a head's image whose signer was revoked", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				expect(
+					await storage.machines.issueMemoryWriteKey(lease, {
+						document: channelId,
+						purpose: "memory",
+						version: 1,
+						wrapperId: "local:test",
+						wrapped: new Uint8Array(48).fill(1),
+					}, runner.machine.id),
+				).toBe("issued");
+				expect(
+					await storage.machines.editSnapshots(
+						lease,
+						channelId,
+						runner.machine.id,
+						({ state }) => ({
+							result: true,
+							state: {
+								...state!,
+								head: {
+									...state!.head!,
+									generation: 2,
+									memory: {
+										memory: { digest: "6".repeat(64), bytes: 1 << 30 },
+										state: { digest: "7".repeat(64), bytes: 1 << 20 },
+										config: { digest: "8".repeat(64) },
+										document: channelId,
+										terminal: true,
+										compatibility: {
+											cpuModel: "genoa-turin-1",
+											cpuFeatures: "a".repeat(64),
+											vmm: "b".repeat(64),
+											snapshotFormat: 1,
+											firmware: "c".repeat(64),
+											toolsDisk: null,
+											devices: "f".repeat(64),
+											memoryBytes: 1 << 30,
+										},
+										reseeds: true,
+										authority: {
+											requester: "U_1",
+											repositoryId: "R_1",
+											credentialSet: "planner-v1",
+										},
+										keyVersion: 1,
+									},
+								},
+							},
+						}),
+					),
+				).toBe(true);
+				expect(await storage.machines.spend(lease, runner.machine.id, new Date())).toBe(true);
+				let kept = async () =>
+					(await storage.machines.snapshotKeysToRewrap("none", 1_000))
+						.filter(found => found.document === channelId && found.purpose === "memory")
+						.map(found => found.version);
+				await storage.machines.eraseUnresumableMemoryKeys(lease);
+				expect(await kept()).toEqual([1]);
+				await storage.machines.revokeSnapshotSigner(lease, runner.machine.id, new Date());
+				await storage.machines.eraseUnresumableMemoryKeys(lease);
+				expect(await kept()).toEqual([]);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("erases the key of a head's image once a reset leaves its chain for no wake", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				let key = {
+					document: channelId,
+					purpose: "memory" as const,
+					version: 1,
+					wrapperId: "local:test",
+					wrapped: new Uint8Array(48).fill(1),
+				};
+				expect(await storage.machines.issueMemoryWriteKey(lease, key, runner.machine.id)).toBe(
+					"issued",
+				);
+				expect(
+					await storage.machines.editSnapshots(
+						lease,
+						channelId,
+						runner.machine.id,
+						({ state }) => ({
+							result: true,
+							state: {
+								...state!,
+								head: {
+									...state!.head!,
+									generation: 2,
+									memory: {
+										memory: { digest: "6".repeat(64), bytes: 1 << 30 },
+										state: { digest: "7".repeat(64), bytes: 1 << 20 },
+										config: { digest: "8".repeat(64) },
+										document: channelId,
+										terminal: true,
+										compatibility: {
+											cpuModel: "genoa-turin-1",
+											cpuFeatures: "a".repeat(64),
+											vmm: "b".repeat(64),
+											snapshotFormat: 1,
+											firmware: "c".repeat(64),
+											toolsDisk: null,
+											devices: "f".repeat(64),
+											memoryBytes: 1 << 30,
+										},
+										reseeds: true,
+										authority: {
+											requester: "U_1",
+											repositoryId: "R_1",
+											credentialSet: "planner-v1",
+										},
+										keyVersion: 1,
+									},
+								},
+							},
+						}),
+					),
+				).toBe(true);
+				expect(await storage.machines.spend(lease, runner.machine.id, new Date())).toBe(true);
+				let kept = async () =>
+					(await storage.machines.snapshotKeysToRewrap("none", 1_000))
+						.filter(found => found.document === channelId && found.purpose === "memory")
+						.map(found => found.version);
+				await storage.machines.eraseUnresumableMemoryKeys(lease);
+				expect(await kept()).toEqual([1]);
+				await storage.channels.markPlannerReset(channelId, new Date(Date.now() + 1_000));
+				await storage.machines.eraseUnresumableMemoryKeys(lease);
+				expect(await kept()).toEqual([]);
 			} finally {
 				await storage.close();
 			}

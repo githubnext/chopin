@@ -239,15 +239,26 @@ export class SnapshotKeys {
 		readonly wrapper: SnapshotKeyWrapper,
 		private readonly store: Pick<
 			MachineStore,
-			"snapshotKey" | "addSnapshotKey" | "snapshotKeysToRewrap" | "rewrapSnapshotKey"
+			| "snapshotKey"
+			| "addSnapshotKey"
+			| "snapshotKeysToRewrap"
+			| "rewrapSnapshotKey"
+			| "nextMemoryKeyVersion"
+			| "issueMemoryWriteKey"
+			| "memoryWriteKeyOf"
 		>,
 	) {}
 
 	/**
 	 * `document`'s current data key for `purpose`, made the first time it is asked for. Two servers
-	 * asking at once end up with the same key: storage keeps the first one written.
+	 * asking at once end up with the same key: storage keeps the first one written. A memory key is only
+	 * ever issued to one runner, by `memoryWriteKey`.
 	 */
-	async key(lease: Lease, document: string, purpose: SnapshotKeyPurpose): Promise<SnapshotDataKey> {
+	async key(
+		lease: Lease,
+		document: string,
+		purpose: Exclude<SnapshotKeyPurpose, "memory">,
+	): Promise<SnapshotDataKey> {
 		let stored = await this.store.snapshotKey(document, purpose);
 		if (!stored) {
 			let fresh = new Uint8Array(randomBytes(DATA_KEY_BYTES));
@@ -271,6 +282,52 @@ export class SnapshotKeys {
 				stored.wrapped,
 				stored.wrapperId,
 				snapshotKeyContext(document, purpose, stored.version),
+			),
+		};
+	}
+
+	/**
+	 * The version of `document`'s memory key issued to the runner `machineId` as its lease's write key: the key
+	 * its one sleep checkpoint is encrypted with. A runner's first wake gets a fresh version and every later
+	 * wake of its lease the same one; no version is issued twice, nor ever again once its image was resumed and
+	 * its key deleted. A runner whose key is gone that way gets none again.
+	 */
+	async memoryWriteKey(
+		lease: Lease,
+		document: string,
+		machineId: string,
+	): Promise<SnapshotDataKey> {
+		for (let attempt = 0; attempt < 5; attempt++) {
+			let issued = await this.store.memoryWriteKeyOf(document, machineId);
+			if (issued?.key) return this.open(issued.key);
+			if (issued) {
+				throw new SnapshotKeyRefused(
+					"This runner's memory key was used up, so its lease can't save memory again.",
+				);
+			}
+			let version = await this.store.nextMemoryKeyVersion(document);
+			let fresh = new Uint8Array(randomBytes(DATA_KEY_BYTES));
+			let { wrapperId, wrapped } = await this.wrapper.wrap(
+				fresh,
+				snapshotKeyContext(document, "memory", version),
+			);
+			let key = { document, purpose: "memory" as const, version, wrapperId, wrapped };
+			let outcome = await this.store.issueMemoryWriteKey(lease, key, machineId);
+			if (outcome === "issued") return { purpose: "memory", version, key: fresh };
+			if (outcome === "gone") throw new SnapshotKeyRefused("The document is gone.");
+		}
+		throw new SnapshotKeyRefused("Another server kept issuing the same memory key version.");
+	}
+
+	/** A data key as storage kept it, opened. */
+	async open(stored: StoredSnapshotKey): Promise<SnapshotDataKey> {
+		return {
+			purpose: stored.purpose,
+			version: stored.version,
+			key: await this.wrapper.unwrap(
+				stored.wrapped,
+				stored.wrapperId,
+				snapshotKeyContext(stored.document, stored.purpose, stored.version),
 			),
 		};
 	}

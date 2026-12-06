@@ -615,6 +615,11 @@ export type SnapshotView = {
 	 * bases is under way.
 	 */
 	basePinnable?: boolean;
+	/**
+	 * The memory key version issued to `machine` for this document, if one was, with the image first recorded
+	 * under it (its memory file's digest), if one was: a version is one image's, so its key opens no other.
+	 */
+	memoryKey?: { version: number; image?: string };
 };
 
 export type SnapshotChange<T> = {
@@ -628,7 +633,19 @@ export type SnapshotChange<T> = {
 	 * this change made the consumption, and `consumed(false)` where the image was consumed before, in
 	 * place of `result`. An image is consumed once, ever, whichever generation names it.
 	 */
-	consume?: { digest: string; machineId: string; consumed: (made: boolean) => T };
+	consume?: {
+		digest: string;
+		machineId: string;
+		/**
+		 * The version of the document's memory key the image was written with. Where this change makes the
+		 * consumption, that version's key is deleted in the same write (crypto-erasure) and handed to
+		 * `consumed` as it was kept, to be opened once; none where no key of that version is kept.
+		 */
+		keyVersion: number;
+		/** The runner that saved the image: its key is handed over only if that version was issued to it. */
+		signer: string;
+		consumed: (made: boolean, key?: StoredSnapshotKey) => T;
+	};
 };
 
 /** A change to a document's snapshot records that consumes no memory image. */

@@ -104,6 +104,37 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 			}
 		});
 
+		test("reads which signers' signatures no longer stand with the credential, only when asked", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { credential, tokenHash } = await paired(storage);
+				let stored = credential(later(900));
+				await storage.plannerCredentials.put(stored);
+				let signer = machine(await owner(storage), {
+					owner: { kind: "pool" },
+					repositories: [],
+					autoRun: false,
+				});
+				delete signer.credentials;
+				await storage.machines.create(signer);
+				let standing = (asked?: readonly string[]) =>
+					storage.plannerCredentials.standing(stored.digest, tokenHash, AT, asked);
+				expect(await standing()).not.toHaveProperty("revokedSigners");
+				expect((await standing([]))?.revokedSigners).toEqual([]);
+				expect((await standing([signer.id]))?.revokedSigners).toEqual([]);
+				// An unknown machine is no signer.
+				let unknown = id("machine");
+				expect((await standing([signer.id, unknown]))?.revokedSigners).toEqual([unknown]);
+				await storage.machines.revokeSnapshotSigner(await testLease(storage), signer.id, AT);
+				expect((await standing([unknown, signer.id]))?.revokedSigners).toEqual([
+					unknown,
+					signer.id,
+				]);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("refuses a digest already stored, an unknown machine and an unknown document", async () => {
 			let storage = await openedStorage(factory);
 			try {

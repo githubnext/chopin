@@ -626,6 +626,34 @@ export interface MachineStore {
 	 * that doesn't exist.
 	 */
 	addSnapshotKey(lease: Lease, key: StoredSnapshotKey): Promise<StoredSnapshotKey | undefined>;
+	/** The next version of `document`'s memory key to issue: one past every version ever issued or kept. */
+	nextMemoryKeyVersion(document: string): Promise<number>;
+	/**
+	 * Keep the memory key `key` and record, under `lease`, that its version was issued to `machineId` as a
+	 * wake's write key: `issued` only where neither was kept before and `machineId` has no version of
+	 * `document`'s yet, so no version is issued twice and a runner has one. `taken` where one of those was, and
+	 * `gone` for a document that doesn't exist.
+	 */
+	issueMemoryWriteKey(
+		lease: Lease,
+		key: StoredSnapshotKey,
+		machineId: string,
+	): Promise<"issued" | "taken" | "gone">;
+	/**
+	 * The memory key version issued to `machineId` for `document`, if one was, with its key as kept: none once its
+	 * image was resumed or the key erased.
+	 */
+	memoryWriteKeyOf(
+		document: string,
+		machineId: string,
+	): Promise<{ version: number; key?: StoredSnapshotKey } | undefined>;
+	/**
+	 * Delete, under `lease`, every memory key version no wake could still use: one that is neither the key of the
+	 * memory image its document's current chain's head was saved with, while some runner could still resume that
+	 * image (it reseeds, it was saved with a known CPU model and features, and its signer isn't revoked), nor
+	 * issued to a runner still leased (unspent, unrevoked), which may yet save its image under it. Resolves with how many were deleted. Their images can't be read again.
+	 */
+	eraseUnresumableMemoryKeys(lease: Lease): Promise<number>;
 	/** Up to `limit` data keys wrapped under any wrapping key but `wrapperId`. */
 	snapshotKeysToRewrap(wrapperId: string, limit: number): Promise<StoredSnapshotKey[]>;
 	/**
@@ -1147,6 +1175,8 @@ export type PlannerCredentialStanding = {
 	/** Its machine is live and its token is the one asked about. */
 	machineHolds: boolean;
 	document?: { archivedAt?: Date; plannerResetAt?: Date };
+	/** With `signers` asked about: those of them that aren't there, or whose signature on saved files was revoked. */
+	revokedSigners?: string[];
 };
 
 /**
@@ -1173,9 +1203,15 @@ export interface PlannerCredentialStore {
 	 * it rests on: whether its machine is live with the token `tokenHash`, and its document's archive
 	 * time and last Planner reset (`document` undefined once the document is gone). For handing out
 	 * something that can't be taken back on facts read together. It leaves out a credential as `find`
-	 * does once its requester was signed out everywhere since it was handed out.
+	 * does once its requester was signed out everywhere since it was handed out. With `signers`, which of those
+	 * machines' signatures on saved files no longer stand is read in the same step.
 	 */
-	standing(digest: Uint8Array, tokenHash: Uint8Array, now: Date): Promise<
+	standing(
+		digest: Uint8Array,
+		tokenHash: Uint8Array,
+		now: Date,
+		signers?: readonly string[],
+	): Promise<
 		PlannerCredentialStanding | undefined
 	>;
 	/** One machine's credentials for one document that have not expired at `now`. */

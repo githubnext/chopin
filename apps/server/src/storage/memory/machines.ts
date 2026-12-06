@@ -99,6 +99,10 @@ export class MemoryMachineStore implements MachineStore {
 	#keys = new Map<string, StoredSnapshotKey[]>();
 	/** Memory images consumed, by their memory file's digest: kept whatever generations are deleted. */
 	#consumedMemory = new Map<string, { document: string; machineId: string }>();
+	/** Which runner each memory key version was issued to, by `document\u0000version`: kept for good. */
+	#memoryWriteKeys = new Map<string, string>();
+	/** By the same key, the memory file digest of the one image recorded under that version. */
+	#memoryKeyImages = new Map<string, string>();
 	#builderLeases = new Map<string, BuilderLeaseRecord>();
 	/** Each base recorded, by id, in the order recorded. */
 	#bases = new Map<string, SnapshotBase>();
@@ -340,6 +344,11 @@ export class MemoryMachineStore implements MachineStore {
 	holds(id: string, tokenHash?: Uint8Array) {
 		let found = this.#machines.get(id);
 		return !!found && !found.revokedAt && (!tokenHash || hex(found.tokenHash) === hex(tokenHash));
+	}
+	/** Whether machine `id` is there and the saved files it signed are still trusted. */
+	signerStands(id: string) {
+		let found = this.#machines.get(id);
+		return !!found && !found.snapshotSignerRevokedAt;
 	}
 	runnerHolds(machineId: string, documentId: string, tokenHash: string) {
 		let machine = this.#machines.get(machineId);
@@ -685,12 +694,25 @@ export class MemoryMachineStore implements MachineStore {
 			});
 		let repositoryId = this.documentOf(document)?.repositoryId;
 		let pin = access?.pinBase;
+		let issue = current
+			&& [...this.#memoryWriteKeys].find(([found, runner]) =>
+				runner === current.id && found.startsWith(`${document}\u0000`)
+			)?.[0];
+		let image = issue === undefined ? undefined : this.#memoryKeyImages.get(issue);
 		let next = change({
 			chain,
 			state: structuredClone(state),
 			machine: current && copy(current),
 			priorLeaseActive: !!prior && !prior.spentAt && !prior.revokedAt,
 			signerRevoked,
+			...(issue === undefined
+				? {}
+				: {
+					memoryKey: {
+						version: Number(issue.slice(document.length + 1)),
+						...(image === undefined ? {} : { image }),
+					},
+				}),
 			...(this.#collections.has(document) ? { collecting: true as const } : {}),
 			...(pin && repositoryId !== undefined
 				? {
@@ -708,6 +730,9 @@ export class MemoryMachineStore implements MachineStore {
 		if (next.state) {
 			let head = next.state.head;
 			if (head && head.generation !== state?.head?.generation) {
+				if (head.memory) {
+					this.#bindMemoryKey(document, head.memory.keyVersion, head.memory.memory.digest);
+				}
 				let recorded = this.#generations.get(document) ?? [];
 				recorded.push({ ...structuredClone(head), chain: next.state.chain });
 				this.#generations.set(document, recorded);
@@ -722,13 +747,29 @@ export class MemoryMachineStore implements MachineStore {
 		}
 		let consume = next.consume;
 		if (consume) {
-			let made = !this.#consumedMemory.has(consume.digest);
-			if (made) {
-				this.#consumedMemory.set(consume.digest, { document, machineId: consume.machineId });
-			}
-			return consume.consumed(made);
+			if (this.#consumedMemory.has(consume.digest)) return consume.consumed(false);
+			this.#consumedMemory.set(consume.digest, { document, machineId: consume.machineId });
+			// The image's key goes with its consumption.
+			let kept = this.#keys.get(document) ?? [];
+			// Only the version issued to the runner that saved the image.
+			let issuedToSigner =
+				this.#memoryWriteKeys.get(`${document}\u0000${consume.keyVersion}`) === consume.signer;
+			let at = issuedToSigner
+				? kept.findIndex(key => key.purpose === "memory" && key.version === consume.keyVersion)
+				: -1;
+			let [key] = at === -1 ? [] : kept.splice(at, 1);
+			return consume.consumed(true, key && structuredClone(key));
 		}
 		return next.result;
+	}
+	/** The issued version is `digest`'s image's from its first recording: no other image is recorded under it. */
+	#bindMemoryKey(document: string, version: number, digest: string) {
+		let issue = `${document}\u0000${version}`;
+		let bound = this.#memoryKeyImages.get(issue) ?? digest;
+		if (!this.#memoryWriteKeys.has(issue) || bound !== digest) {
+			throw new Error(`memory key version ${version} of document ${document} is another image's`);
+		}
+		this.#memoryKeyImages.set(issue, digest);
 	}
 	async revokeSnapshotSigner(lease: Lease, id: string, now: Date) {
 		this.assertLease(lease);
@@ -877,6 +918,68 @@ export class MemoryMachineStore implements MachineStore {
 		}
 		this.#keys.set(key.document, kept);
 		return this.snapshotKey(key.document, key.purpose);
+	}
+	async nextMemoryKeyVersion(document: string) {
+		let issued = [...this.#memoryWriteKeys.keys()]
+			.filter(key => key.startsWith(`${document}\u0000`))
+			.map(key => Number(key.slice(document.length + 1)));
+		let kept = (this.#keys.get(document) ?? []).filter(key => key.purpose === "memory")
+			.map(key => key.version);
+		return Math.max(0, ...issued, ...kept) + 1;
+	}
+	async issueMemoryWriteKey(lease: Lease, key: StoredSnapshotKey, machineId: string) {
+		this.assertLease(lease);
+		if (!this.documentOf(key.document)) return "gone" as const;
+		let issue = `${key.document}\u0000${key.version}`;
+		let kept = this.#keys.get(key.document) ?? [];
+		let hasOne = [...this.#memoryWriteKeys].some(([found, runner]) =>
+			runner === machineId && found.startsWith(`${key.document}\u0000`)
+		);
+		if (
+			hasOne || this.#memoryWriteKeys.has(issue)
+			|| kept.some(found => found.purpose === "memory" && found.version === key.version)
+		) return "taken" as const;
+		this.#memoryWriteKeys.set(issue, machineId);
+		kept.push(structuredClone({ ...key, purpose: "memory" as const }));
+		this.#keys.set(key.document, kept);
+		return "issued" as const;
+	}
+	async memoryWriteKeyOf(document: string, machineId: string) {
+		for (let [issue, runner] of this.#memoryWriteKeys) {
+			if (runner !== machineId || !issue.startsWith(`${document}\u0000`)) continue;
+			let version = Number(issue.slice(document.length + 1));
+			let key = (this.#keys.get(document) ?? []).find(found =>
+				found.purpose === "memory" && found.version === version
+			);
+			return { version, ...(key ? { key: structuredClone(key) } : {}) };
+		}
+		return undefined;
+	}
+	async eraseUnresumableMemoryKeys(lease: Lease) {
+		this.assertLease(lease);
+		let erased = 0;
+		for (let [document, kept] of this.#keys) {
+			// Only the current chain's head, while some runner could resume its image (as `memoryResume` decides):
+			// a reset leaves the old chain's image for no wake, and one that doesn't reseed, was saved without a
+			// known CPU, or whose signer was revoked never resumes.
+			let state = this.#snapshotState.get(document);
+			let current = state?.chain === this.documentOf(document)?.chain ? state?.head : undefined;
+			let memory = current?.memory;
+			let head = memory?.reseeds && memory.compatibility.cpuModel !== null
+					&& memory.compatibility.cpuFeatures !== null
+					&& this.signerStands(current!.signerMachineId)
+				? memory.keyVersion
+				: undefined;
+			let keep = kept.filter(key => {
+				if (key.purpose !== "memory" || key.version === head) return true;
+				let runner = this.#memoryWriteKeys.get(`${document}\u0000${key.version}`);
+				let machine = runner === undefined ? undefined : this.#machines.get(runner);
+				return !!machine && !machine.spentAt && !machine.revokedAt;
+			});
+			erased += kept.length - keep.length;
+			this.#keys.set(document, keep);
+		}
+		return erased;
 	}
 	async snapshotKeysToRewrap(wrapperId: string, limit: number) {
 		return [...this.#keys.values()].flat().filter(key => key.wrapperId !== wrapperId)

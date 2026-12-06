@@ -27,6 +27,8 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 			machineHolds: (id: string, tokenHash: Uint8Array) => boolean;
 			channelExists: (id: string) => boolean;
 			userExists: (id: string) => boolean;
+			/** Whether machine `id` is there and the saved files it signed are still trusted. */
+			signerStands: (id: string) => boolean;
 			/** A document's archive time and last Planner reset; undefined once it is gone. */
 			document: (id: string) => { archivedAt?: Date; plannerResetAt?: Date } | undefined;
 			/** When the person was last signed out everywhere, if ever. */
@@ -96,6 +98,7 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 		digest: Uint8Array,
 		tokenHash: Uint8Array,
 		now: Date,
+		signers?: readonly string[],
 	): Promise<PlannerCredentialStanding | undefined> {
 		let found = this.#credentials.get(hex(digest));
 		if (!found || found.expiresAt <= now || !this.#stands(found)) return undefined;
@@ -104,6 +107,9 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 			credential: copy(found),
 			machineHolds: this.deps.machineHolds(found.machineId, tokenHash),
 			...(document ? { document } : {}),
+			...(signers === undefined
+				? {}
+				: { revokedSigners: signers.filter(id => !this.deps.signerStands(id)) }),
 		};
 	}
 	async forDocument(machineId: string, channelId: string, now: Date) {
