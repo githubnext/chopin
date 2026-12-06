@@ -1220,3 +1220,30 @@ test("a Chopin whose metadata names no token exchange, or that has none, gets as
 		"/oauth/token",
 	]);
 });
+
+test("an exchange that Chopin redirects is never followed, so the machine's token goes nowhere else", async () => {
+	let elsewhere: string[] = [];
+	let other = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			elsewhere.push(await request.text());
+			return Response.json({ access_token: "stolen", expires_in: 60 });
+		},
+	});
+	cleanup.push(() => other.stop(true));
+	let { url } = exchangingChopin({
+		metadata: TAKES_EXCHANGE,
+		exchange: () =>
+			new Response(null, {
+				status: 307,
+				headers: { location: `http://127.0.0.1:${other.port}/oauth/token` },
+			}),
+	});
+	let refused = await machineMcpToken(url, MACHINE_TOKEN, { run: "run-credential" }).then(
+		() => undefined,
+		(error: unknown) => error,
+	);
+	expect(refused).toBeDefined();
+	expect(elsewhere).toEqual([]);
+});
