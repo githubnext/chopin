@@ -6,7 +6,7 @@ This page is for contributors who work on the connector's side of a Planner's vi
 
 Each guest has one virtio-vsock device with the guest address (CID) `3`. The host reaches a guest port through the unix socket that Cloud Hypervisor creates for `cloud-hypervisor --vsock cid=3,socket=PATH`, where `PATH` is the socket's path: the host connects to that socket, writes a line such as `CONNECT 1002`, and reads a line that starts with `OK` before the stream to that guest port starts. `openVsock` in `apps/connector/src/guest-channel.ts` does this.
 
-The guest listens on the following ports, bound to its own address `3`, so only the host reaches them. Both are below 1024, so only root in the guest can listen on them:
+The guest listens on the following ports, bound to its own address `3`. The guest image keeps the vsock loopback transport (`vsock_loopback`) from loading, so no process inside the guest can connect to them; only the host can. Both ports are below 1024, so only root in the guest can listen on them:
 
 | Port   | Service                            | What the host uses it for                                                                           |
 | ------ | ---------------------------------- | --------------------------------------------------------------------------------------------------- |
@@ -17,6 +17,7 @@ The guest listens on the following ports, bound to its own address `3`, so only 
 
 Run `apps/connector/guest/linux/prepare-guest.sh` once, as root, inside an Ubuntu 24.04 guest while its base disk is built, for example as the cloud-init user data of its first boot. The script:
 
+- Keeps the `vsock_loopback` kernel module from loading (`/etc/modprobe.d/chopin-vsock.conf`), so processes in the guest can't connect to the guest agent or the launcher.
 - Installs `qemu-guest-agent` and runs it on vsock port `1001` with only the commands in [Guest agent commands](#guest-agent-commands) allowed.
 - Installs `linux-modules-extra` for the running kernel and loads `vmgenid`, the driver that reseeds the kernel's random number generator each time a memory checkpoint of the guest is restored.
 - Mounts the read-only tools disk the host attaches with serial `chopin-tools` at `/opt/chopin`, and runs the launcher from it: `/opt/chopin/node/bin/node /opt/chopin/guest/launcher.mjs`.
@@ -87,7 +88,7 @@ A launch's state is `{"launch", "pid", "ended", "written"}`: `ended` is `null` w
 The launcher handles requests as follows:
 
 - **`start`** runs `argv` as root in its own process group, with exactly `env`, in `cwd`, with stdin closed. A launch ID that the launcher already holds answers that launch instead of starting another process, so a host can retry a start after its connection dropped.
-- **`attach`** sends the launch's output from `from` on, then its end. Attaching again on the same connection replaces the earlier offsets.
+- **`attach`** answers, then sends the launch's output from `from` on, then its end. Attaching again on the same connection replaces the earlier offsets; `GuestLauncher` hands output to the new handlers from that attach's answer on.
 - **`signal`** sends the signal to the launch's whole process group. A launch that has ended is left as it is.
 - **`put`** writes the file `/run/chopin/launches/LAUNCH/NAME`, where `LAUNCH` is the launch ID and `NAME` is the file name. See [Credentials](#credentials).
 - **`forget`** drops an ended launch with its output. The host signals a running launch first.
@@ -109,22 +110,22 @@ After `attach`, the launcher sends these events on its own:
 
 ### Dropped connections
 
-A dropped connection never stops a launch. After a memory checkpoint is restored, or after the connector restarts, the host connects again, checks `hello`'s `boot` (the same boot ID means the guest's processes are still there), and calls `attach` with the offsets from `GuestLauncher.offsets()`. Output the launcher held is neither repeated nor lost; output it no longer held arrives as one `skipped` event.
+A dropped connection never stops a launch. After a memory checkpoint is restored, or after the connector restarts, the host connects again, checks `hello`'s `boot` (the same boot ID means the guest's processes are still there), and calls `attach` with the offsets from `GuestLauncher.offsets(launch)`. Output the launcher held is neither repeated nor lost; output it no longer held arrives as one `skipped` event.
 
 ## Guest identity
 
-Every document's guest boots from a shared base disk, and a fork starts from another document's disk, so a guest's machine ID, SSH host keys, and hostname start out as another guest's. On every wake, after `hello` and before the guest reaches the network, the host sends `identity` with the document's chain ID and a hostname of one RFC 1123 label, for example `{"op": "identity", "chain": "doc-1", "hostname": "planner-doc-1"}`.
+Every document's guest boots from a shared base disk, and a fork starts from another document's disk, so a guest's machine ID, SSH host keys, and hostname start out as another guest's. On every wake, after `hello` and before the guest reaches the network, the host sends `identity` with the document's chain ID and a hostname of one lowercase RFC 1123 label, for example `{"op": "identity", "chain": "doc-1", "hostname": "planner-doc-1"}`.
 
 The guest compares `chain` with the chain its disk records in `/var/lib/chopin/chain`:
 
 - **The same chain** changes nothing and answers `changed: false`, so a guest keeps its identity from one wake to the next.
-- **Another chain, or none** gets a new random `/etc/machine-id` (and `/var/lib/dbus/machine-id` when it's a file of its own), new SSH host keys from `ssh-keygen -A` with a running `ssh.service` restarted, and the new hostname in the kernel, `/etc/hostname`, and the `127.0.1.1` line of `/etc/hosts`. The guest records the chain last, so a guest stopped halfway does every step again on the next `identity`.
+- **Another chain, or none** gets a new random `/etc/machine-id` (and `/var/lib/dbus/machine-id` when it's a file of its own) with `systemd-journald` restarted, new SSH host keys from `ssh-keygen -A` with a running `ssh.service` restarted, and the new hostname in the kernel, `/etc/hostname`, and the `127.0.1.1` line of `/etc/hosts`. Every file is flushed to the disk before the guest records the chain, and the chain is flushed before the answer, so a guest stopped at any point, even by losing power, either does every step again on the next `identity` or keeps the identity it answered with. If a running `ssh.service` can't restart, the request fails with `failed` and records nothing.
 
 Processes that already ran in a restored guest keep the old values they read before.
 
 ## Credentials
 
-`put` writes credentials only into `/run/chopin`, which must be a tmpfs that only root can open; the launcher refuses with `not-tmpfs` otherwise. Each file is written whole: a new file with mode `0600` is renamed over the old one, so a process reading it sees the old file or the new one, never part of either. Each launch's folder has mode `0700`. The launcher removes a launch's folder when the launch ends, and refuses `put` for an ended launch with `ended`. The launcher logs launch IDs only, never what a launch prints or is given.
+`put` writes credentials only into `/run/chopin`, which must be a tmpfs that only root can open; the launcher refuses with `not-tmpfs` otherwise. Each file is written whole: a new file with mode `0600` is renamed over the old one, so a process reading it sees the old file or the new one, never part of either. Each launch's folder has mode `0700`. The host can `put` a launch's credentials before it starts the launch. The launcher removes a launch's folder when the launch ends, and refuses `put` with `ended` for a launch that ended or was forgotten. A folder whose launch never started stays until the host sends `forget`. The launcher logs launch IDs only, never what a launch prints or is given.
 
 ## Limits
 

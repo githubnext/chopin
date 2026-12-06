@@ -2,9 +2,12 @@ import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
 	chmodSync,
+	closeSync,
 	existsSync,
+	fsyncSync,
 	lstatSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	renameSync,
@@ -13,7 +16,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { background, later } from "./background";
 import {
 	BadRequest,
@@ -151,6 +154,8 @@ export function serveLauncher(
 	let root = options.root ?? CREDENTIALS_ROOT;
 	let log = options.log ?? (() => {});
 	let launches = new Map<string, Launch>();
+	/** Launches that ended or were forgotten: their ids never come back, and get no credentials. */
+	let finished = new Set<string>();
 	let boot = bootId();
 
 	let folder = (launch: string) => join(root, "launches", launch);
@@ -192,6 +197,7 @@ export function serveLauncher(
 	let end = (launch: Launch, how: Ended) => {
 		if (launch.ended) return;
 		launch.ended = how;
+		finished.add(launch.id);
 		for (let stream of STREAMS) launch.child?.[stream]?.destroy();
 		rmSync(folder(launch.id), { recursive: true, force: true });
 		log(`launch ${launch.id} ended`);
@@ -333,7 +339,7 @@ export function serveLauncher(
 					request.launch,
 					request.name,
 					Buffer.from(request.data, "base64"),
-					launches.get(request.launch),
+					finished.has(request.launch),
 				);
 				return { id: request.id, ok: true };
 			case "forget": {
@@ -342,6 +348,7 @@ export function serveLauncher(
 					throw new Refused("running", `Launch ${request.launch} still runs; signal it first.`);
 				}
 				launches.delete(request.launch);
+				finished.add(request.launch);
 				rmSync(folder(request.launch), { recursive: true, force: true });
 				return { id: request.id, ok: true };
 			}
@@ -440,17 +447,32 @@ export function serveLauncher(
 /** Where the guest records the chain its disk belongs to. */
 const CHAIN_FILE = "/var/lib/chopin/chain";
 
-/** Writes `text` to `path` whole: a new file beside it, then renamed over it. */
+/** Writes what `path` holds onto the disk: a file's content, or a folder's entries. */
+function flush(path: string) {
+	let handle = openSync(path, "r");
+	try {
+		fsyncSync(handle);
+	} finally {
+		closeSync(handle);
+	}
+}
+
+/**
+ * Writes `text` to `path` whole and onto the disk: a new file beside it, flushed, renamed over it,
+ * then the folder flushed, so after a crash `path` holds the old text or the new.
+ */
 function replaceFile(path: string, text: string, mode: number) {
 	let fresh = `${path}.chopin-${randomBytes(6).toString("hex")}`;
 	writeFileSync(fresh, text, { mode, flag: "wx" });
 	try {
 		chmodSync(fresh, mode);
+		flush(fresh);
 		renameSync(fresh, path);
 	} catch (error) {
 		rmSync(fresh, { force: true });
 		throw error;
 	}
+	flush(dirname(path));
 }
 
 /** Runs `program` with `args`; a program that fails or is missing fails the identity request. */
@@ -467,9 +489,10 @@ function run(program: string, args: string[]) {
 /**
  * Makes the guest the machine of `chain`: when its disk was recorded for another chain (a new
  * document's first launch from a shared base, or a fork of another document), it gets a fresh random
- * machine ID, new SSH host keys and `hostname`, so no two documents' guests share them; the chain is
- * recorded last, so a guest stopped halfway does every step again the next time. The same chain
- * changes nothing. Answers whether anything changed.
+ * machine ID, new SSH host keys and `hostname`, so no two documents' guests share them. Every file is
+ * on the disk before the chain is recorded, and the chain is on the disk before the answer, so a
+ * guest stopped at any point, even by losing power, does every step again the next time or keeps
+ * what it answered. The same chain changes nothing. Answers whether anything changed.
  */
 function applyIdentity(chain: string, hostname: string, log: (line: string) => void): boolean {
 	let recorded = existsSync(CHAIN_FILE) ? readFileSync(CHAIN_FILE, "utf8").trim() : undefined;
@@ -492,10 +515,17 @@ function applyIdentity(chain: string, hostname: string, log: (line: string) => v
 			if (/^ssh_host_.*_key(?:\.pub)?$/.test(name)) rmSync(join(ssh, name), { force: true });
 		}
 		run("/usr/bin/ssh-keygen", ["-A"]);
-		spawnSync("/usr/bin/systemctl", ["try-restart", "ssh.service"], {
+		for (let name of readdirSync(ssh)) {
+			if (/^ssh_host_.*_key(?:\.pub)?$/.test(name)) flush(join(ssh, name));
+		}
+		flush(ssh);
+		// A running SSH server loaded the old keys: it starts again on the new ones, or the chain isn't
+		// recorded and the next identity request does every step again.
+		let active = spawnSync("/usr/bin/systemctl", ["is-active", "--quiet", "ssh.service"], {
 			stdio: "ignore",
 			timeout: 60_000,
 		});
+		if (active.status === 0) run("/usr/bin/systemctl", ["restart", "ssh.service"]);
 	}
 	writeFileSync("/proc/sys/kernel/hostname", hostname);
 	replaceFile("/etc/hostname", `${hostname}\n`, 0o644);
@@ -503,7 +533,10 @@ function applyIdentity(chain: string, hostname: string, log: (line: string) => v
 	let named = hosts.filter(line => !/^127\.0\.1\.1\s/.test(line));
 	if (named.at(-1) === "") named.pop();
 	replaceFile("/etc/hosts", `${[...named, `127.0.1.1\t${hostname}`].join("\n")}\n`, 0o644);
-	mkdirSync("/var/lib/chopin", { recursive: true, mode: 0o755 });
+	if (!existsSync(dirname(CHAIN_FILE))) {
+		mkdirSync(dirname(CHAIN_FILE), { recursive: true, mode: 0o755 });
+		flush(dirname(dirname(CHAIN_FILE)));
+	}
 	replaceFile(CHAIN_FILE, `${chain}\n`, 0o644);
 	log(`identity set for chain ${chain}`);
 	return true;
@@ -520,10 +553,13 @@ function writeCredential(
 	launch: string,
 	name: string,
 	data: Buffer,
-	running?: { ended?: Ended },
+	finished: boolean,
 ) {
-	if (running?.ended) {
-		throw new Refused("ended", `Launch ${launch} has ended; its credentials are gone.`);
+	if (finished) {
+		throw new Refused(
+			"ended",
+			`Launch ${launch} has ended or was forgotten; its credentials are gone.`,
+		);
 	}
 	if (statfsSync(root).type !== TMPFS_MAGIC) {
 		throw new Refused("not-tmpfs", `${root} isn't a tmpfs, so no credential is written there.`);
