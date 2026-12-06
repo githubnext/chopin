@@ -1371,6 +1371,50 @@ describe("a remote turn armed as it started, whose process is killed", () => {
 		expect(next.context.chat.entries.at(-1)?.turnFailure).toMatchObject({ kind: "error" });
 	});
 
+	it("is not taken back once Chat saved the end of a turn no message asked for that wrote nothing", async () => {
+		let a: Armed | undefined;
+		let ended = false;
+		let killed = Promise.withResolvers<void>();
+		a = await armed({
+			// Killed just after the save that holds the instruction turn's end, before the row lets it go.
+			saved: async () => {
+				// Its client ended it, and Chat has let it go: the save that holds its end.
+				if (!a || !ended || a.first.context.chat.armed) return;
+				ended = false;
+				await a.first.kill();
+				killed.resolve();
+			},
+		});
+		// The person's own turn ends first, as any reply does.
+		a.client.tools();
+		a.client.text("t1", "Done.");
+		a.client.finish();
+		a.client.end();
+		await until(() => !a!.first.context.chat.busy);
+		// Then a turn Chopin starts with no message of anyone's, which writes nothing.
+		void Chat.instruct(a.first.context, "member", "Tidy the plan.", "", {
+			payer: { userId: "U_member", handle: "member" },
+		});
+		let start = await a.raw.next("start");
+		a.raw.send({ type: "started", session: start.session });
+		let turn = await a.raw.next("turn");
+		expect(turn.reattachWithinMs).toBe(120_000);
+		let quiet = frames(a.raw, start.session, turn.turn, 1);
+		quiet.finish();
+		ended = true;
+		quiet.end();
+		await killed.promise;
+		a.raw.socket.close();
+		await until(() => !a!.first.context.chat.busy);
+		let before = said(a.first.context);
+
+		let next = await takeOver(a);
+		expect(handedTurn(a.linked.channel.id)).toBeUndefined();
+		await next.browserReturns();
+		await until(() => !next.context.chat.busy);
+		expect(said(next.context)).toEqual(before);
+	});
+
 	it("fails as before when its link drops while its process runs on, kept for no client", async () => {
 		let a = await armed();
 		await write(a.raw, a.client, a.first.plan.revision);

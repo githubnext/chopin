@@ -216,7 +216,7 @@ To keep an armed turn alive across a server that stops without warning, follow t
 
 Arming covers a server that stops, not a link that drops while the server runs on. Then the server ends the turn as it would without `turn-reattach`: its `resumed` doesn't list the turn, so you abort it.
 
-The next server process writes the reply again from the frames you send. It answers each write host call the turn made before as that call came out, and never runs it again. If the old process was killed before it saved how a write came out, the call's result is an error that says it isn't known whether the write applied. Read host calls run again. If no client takes the turn back in time, Chopin ends it in Chat, says why it stopped and offers Retry, however little of the reply it saved. A turn that had ended, whose reply Chopin saved before it stopped, isn't taken back: `resumed` doesn't list it.
+The next server process writes the reply again from the frames you send. It answers each write host call the turn made before as that call came out, and never runs it again. If the old process was killed before it saved how a write came out, the call's result is an error that says it isn't known whether the write applied. Read host calls run again. If no client takes the turn back in time, Chopin ends it in Chat and says why it stopped, however little of the reply it saved, with Retry when the turn answered a person's message. A turn that had ended, whose reply Chopin saved before it stopped, isn't taken back: `resumed` doesn't list it.
 
 ## Planner backend commands
 
