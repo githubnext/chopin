@@ -145,7 +145,7 @@ function card(id: string, status: string) {
 
 if (url) {
 	storageContract("postgres", () => new PostgresStorage(url));
-	it("fails a checkpoint or replacement whose sidecar can't be written as a rejected promise", async () => {
+	it("fails a checkpoint or replacement whose sidecar can't be written with the mapped storage error", async () => {
 		let storage = new PostgresStorage(url);
 		await storage.migrate();
 		try {
@@ -166,7 +166,11 @@ if (url) {
 				sidecar,
 				createdAt: new Date(),
 			});
-			await expect(checkpoint).rejects.toThrow();
+			// Mapped as every storage failure is: unavailable, saying what it could not do.
+			await expect(checkpoint).rejects.toMatchObject({
+				failure: "unavailable",
+				message: "cannot checkpoint channel",
+			});
 			let replace = storage.collaboration.replace({
 				channelId,
 				lease,
@@ -180,7 +184,10 @@ if (url) {
 				sidecar,
 				now: new Date(),
 			});
-			await expect(replace).rejects.toThrow();
+			await expect(replace).rejects.toMatchObject({
+				failure: "unavailable",
+				message: "cannot replace channel",
+			});
 		} finally {
 			await storage.close();
 		}
