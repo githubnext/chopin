@@ -5907,11 +5907,16 @@ async function run(
 				: dropped
 				? chopinWords(
 					// A link closed for good took what it had open with it; one kept for its client keeps it.
+					// Only a reply a member's message asked for can be run again (`failure.request`).
 					err instanceof PlannerLinkClosedError
-						? "This session's machine disconnected during this reply. Whoever sent the message can "
-							+ "retry it once the machine is back."
-						: "This session's machine disconnected during this reply. Its open questions are kept, "
-							+ "and whoever sent the message can retry it once the machine is back.",
+						? failure.request
+							? "This session's machine disconnected during this reply. Whoever sent the message "
+								+ "can retry it once the machine is back."
+							: "This session's machine disconnected during this reply."
+						: failure.request
+						? "This session's machine disconnected during this reply. Its open questions are kept, "
+							+ "and whoever sent the message can retry it once the machine is back."
+						: "This session's machine disconnected during this reply. Its open questions are kept.",
 				)
 				: failure.kind === "tool"
 				? TOOL_UNAVAILABLE
