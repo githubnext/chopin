@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
 	engineReadsKeyFiles,
 	hostSnapshotPaths,
+	keysInMemory,
 	type PathFacts,
 	runHostSnapshots,
 	snapshotKeyFolder,
@@ -240,6 +241,45 @@ test.skipIf(process.platform !== "linux")(
 			// Once its help ran to its end, the answer stands.
 			await writeFile(engine, "#!/bin/sh\nprintf '  [--json]\\n'\n", { mode: 0o700 });
 			expect(await engineReadsKeyFiles(engine)).toBe(true);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"each request says the machine keeps keys in memory alone only while swap is off, the key folder is private in memory, and the engine reads key files",
+	async () => {
+		let root = await mkdtemp(join(tmpdir(), "keys-in-memory-"));
+		try {
+			let engine = join(root, "engine");
+			await writeFile(
+				engine,
+				"#!/bin/sh\nprintf '  [--encryption-key-file <path>] [--base-encryption-key-file <path>]\\n'\n",
+				{ mode: 0o700 },
+			);
+			let keys = "/run/user/1000/chopin-snapshot-keys";
+			let swaps = "Filename\tType\tSize\tUsed\tPriority\n";
+			let facts = {
+				...machine({ [keys]: { kind: "folder", uid: 1000, mode: 0o700 } }, {}, {
+					[keys]: 0x01021994,
+				}),
+				swaps: () => swaps,
+			};
+			let paths = { engine, keys } as Parameters<typeof keysInMemory>[0];
+			// Its engine not asked yet: not yet, and it is asked meanwhile.
+			expect(keysInMemory(paths, facts)).toBe(false);
+			await engineReadsKeyFiles(engine);
+			expect(keysInMemory(paths, facts)).toBe(true);
+			// Swap turned on between two requests: the next says nothing of keys.
+			swaps += "/swapfile\tfile\t4194300\t0\t-2\n";
+			expect(keysInMemory(paths, facts)).toBe(false);
+			swaps = "Filename\tType\tSize\tUsed\tPriority\n";
+			expect(keysInMemory(paths, facts)).toBe(true);
+			// A key folder on a disk, or none, says nothing either.
+			expect(keysInMemory(paths, { ...facts, statfs: () => ({ type: 0xef53 }) })).toBe(false);
+			expect(keysInMemory({ ...paths!, keys: undefined }, facts)).toBe(false);
+			expect(keysInMemory(undefined, facts)).toBe(false);
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
