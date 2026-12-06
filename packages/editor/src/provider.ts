@@ -198,7 +198,7 @@ export class PlanProvider implements Provider {
 	 * before the ones it builds on.
 	 */
 	#replayedOn: number | undefined;
-	/** The server refused an update outright (`#park`): the queue waits for the next open. */
+	/** The server refused an update outright (`#park`): nothing more goes until the next open. */
 	#parked = false;
 
 	#epoch: string | undefined;
@@ -658,7 +658,7 @@ export class PlanProvider implements Provider {
 		clearTimeout(this.#pumping);
 		this.#pumping = undefined;
 		let next = this.#queue[0];
-		if (next === undefined || !this.#epoch || this.#parked || this.#behind()) return;
+		if (next === undefined || !this.#epoch || this.#behind()) return;
 		if (!this.#room(this.#outbox.get(next)!.byteLength)) return;
 		this.#queue.shift();
 		this.#overdue.delete(next);
@@ -667,9 +667,13 @@ export class PlanProvider implements Provider {
 		this.#send(next);
 	}
 
-	/** Whether the connection is down, or the outbox has yet to be sent again on it (`#replayedOn`). */
+	/**
+	 * Whether nothing may be sent until the next open: the connection is down, the outbox has yet to
+	 * be sent again on it (`#replayedOn`), or the server refused an update outright (`#parked`).
+	 */
 	#behind(): boolean {
-		return this.#wire.connected === false || this.#wire.generation !== this.#replayedOn;
+		return this.#parked || this.#wire.connected === false
+			|| this.#wire.generation !== this.#replayedOn;
 	}
 
 	/**
@@ -789,15 +793,11 @@ export class PlanProvider implements Provider {
 	}
 
 	/**
-	 * Stop resending what is outstanding now, and send no more of the queue until the next open,
-	 * which sends it all again, in order. The queue keeps its place, so what is typed meanwhile
-	 * waits behind it rather than going ahead of what it builds on.
+	 * Send nothing more until the next open, which sends it all again, in order: not again, not from
+	 * the queue, and not what is typed meanwhile, which would build on what the server refused. The
+	 * queue keeps its place, and what is typed waits behind it.
 	 */
 	#park(): void {
-		let queued = new Set(this.#queue);
-		for (let id of this.#outbox.keys()) {
-			if (!this.#unsent.has(id) && !queued.has(id)) this.#sends.set(id, MAX_SENDS);
-		}
 		this.#parked = true;
 	}
 
