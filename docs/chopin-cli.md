@@ -206,13 +206,13 @@ A machine that `chopin init` staged runs on the settings it saved. At boot, give
 
 `chopin` exits with one of these codes, as `chopin help` lists them:
 
-| Code   | Meaning                                                                                                                                                                                                        |
-| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `0`    | The command succeeded.                                                                                                                                                                                         |
-| `1`    | The command ran and failed, or an option's value is invalid. The message says why and what to do.                                                                                                              |
-| `2`    | The command was called wrongly, for example with an unknown command or option, a missing value, or no agent. The message says what to change and ends with ``Run `chopin help` for every command and option.`` |
-| `130`  | A second Ctrl+C interrupted the command while it was stopping.                                                                                                                                                 |
-| `3010` | `windows setup` enabled a Windows feature that needs a reboot. Restart, then run the same command again.                                                                                                       |
+| Code   | Meaning                                                                                                                                                                                                                                                                                    |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `0`    | The command succeeded.                                                                                                                                                                                                                                                                     |
+| `1`    | The command ran and failed, or a value it was given can't be used, such as an `--env`, `--capability`, or `--install-from` folder that isn't valid. The message says why and what to do.                                                                                                   |
+| `2`    | The command was called wrongly, for example with an unknown command, option, or built-in agent, a missing value, or no agent. The message says what to change and ends with ``Run `chopin help` for every command and option.``; with no command at all, `chopin` prints the help instead. |
+| `130`  | A second Ctrl+C interrupted the command while it was stopping.                                                                                                                                                                                                                             |
+| `3010` | `windows setup` enabled a Windows feature that needs a reboot. Restart, then run the same command again.                                                                                                                                                                                   |
 
 ### Server URL and state folder
 
