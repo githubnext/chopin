@@ -1195,7 +1195,8 @@ const HELP = [
 	"  version, -v, --version",
 	"      Prints the chopin version.",
 	"  help, -h, --help",
-	"      Prints this help text, as --help or -h after any command does.",
+	"      Prints this help text. --help or -h after a command prints that",
+	"      command's own help.",
 	"",
 	"Options for init and connect:",
 	`  --agent AGENT_ID              Built-in agent recipe (${
