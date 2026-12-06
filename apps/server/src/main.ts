@@ -909,6 +909,12 @@ async function plan(
 				console.error("chopin: could not start a document's waiting messages -", err)
 			);
 		}
+		// So do comments to the Planner a writer's stop kept from their turns.
+		if (Comments.resending(opened)) {
+			void resumeComments(room.id).catch(err =>
+				console.error("chopin: could not send a document's kept comments again -", err)
+			);
+		}
 		return opened;
 	} finally {
 		if (room.opening === opening) {
@@ -1500,6 +1506,28 @@ async function adoptHandedTurns(): Promise<void> {
 			handedTurn(id)?.end("ended");
 		});
 	}
+}
+
+/**
+ * Sends each comment to the Planner that a writer's stop kept from its turn, once, as its sender's
+ * (`Comments.resume`): when its document opens here as the writer's, and again when a Planner
+ * attaches, since one waits for a Planner.
+ */
+async function resumeComments(channelId: string): Promise<void> {
+	if (!config.agent || !writerLease.held) return;
+	if (deletingChannels.has(channelId) || archivingChannels.has(channelId)) return;
+	let room = Rooms.get(channelId);
+	let opened = room?.plan;
+	if (!room || !opened || opened.chat.closed || opened.parentChannelId) return;
+	if (!Comments.resending(opened)) return;
+	await Comments.resume(opened, mark =>
+		conversation(
+			room,
+			mark.sessionId,
+			mark.repository,
+			{ userId: mark.userId, handle: mark.handle },
+			"comment-send",
+		));
 }
 
 /**
@@ -4770,6 +4798,11 @@ if (config.agent && config.harness === "remote") {
 		if (planner.state === "attached") {
 			void ownerAvailable(channelId).catch(err =>
 				console.error("chopin: could not wake work after a Planner attached -", err)
+			);
+		}
+		if (planner.state === "attached") {
+			void resumeComments(channelId).catch(err =>
+				console.error("chopin: could not send a document's kept comments again -", err)
 			);
 		}
 		if (planner.state === "attached" || planner.state === "none") {
