@@ -123,7 +123,7 @@ test("the leak check flags every banned term in any form, and none of the plain 
 		"Build box stepped away. Your work is kept until 10:31 AM.",
 		"No machine is connected.",
 		"This session has no agent client yet, so this message wasn't sent.",
-		"This session's machine is offline. Build again once it's back.",
+		"This session's machine is offline. Select Build plan once it's back.",
 		"The shelled output was upheld",
 		"Chopin",
 	];
@@ -440,8 +440,8 @@ test("every reason Build plan waits and every refusal Build shows is plain, mach
 	] as const;
 	let shown = refusals.map(([message, code, reason]) => draftRefusalCopy(message, code, reason));
 	expect(shown.filter(Boolean)).toHaveLength(refusals.length);
-	expect(shown).toContain("This session's machine is offline. Build again once it's back.");
-	expect(shown).toContain(`${SESSION_NOT_RUNNING}. Build again once it's running.`);
+	expect(shown).toContain("This session's machine is offline. Select Build plan once it's back.");
+	expect(shown).toContain(`${SESSION_NOT_RUNNING}. Select Build plan once it's running.`);
 	expectPlain("Build's refusals", shown.filter(Boolean) as string[]);
 });
 
@@ -458,10 +458,10 @@ test("Build plan says why it waits plainly, in the inert button's tooltip and de
 	let waiting = plan("Waiting for a machine, 2nd in line");
 	expect(waiting).toContain('aria-label="Build plan"');
 	expect(decode(waiting)).toContain(`data-tooltip="Waiting for a machine, 2nd in line"`);
-	let reconnect = plan("This session's machine is offline. Build again once it's back");
+	let reconnect = plan("This session's machine is offline. Select Build plan once it's back");
 	expect(reconnect).toContain('aria-label="Build plan"');
 	expect(decode(reconnect)).toContain(
-		`data-tooltip="This session's machine is offline. Build again once it's back"`,
+		`data-tooltip="This session's machine is offline. Select Build plan once it's back"`,
 	);
 	expectPlain("Build plan's tooltip", words(reconnect));
 });

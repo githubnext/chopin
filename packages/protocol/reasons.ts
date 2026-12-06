@@ -376,7 +376,7 @@ export const RUN_REASONS = {
 		+ "server to add a runner that has it.",
 	/** Its machine had no room for its agent in time; it goes back to its place in the line. */
 	"no-room": () =>
-		"Not run: its machine had no room for its agent in time. Build again once it has room.",
+		"Not run: its machine had no room for its agent in time. Select Retry once it has room.",
 	/** Its document was archived before it started. */
 	archived: () => "The document was archived before this build started.",
 	/** Its machine stopped taking it, as Chopin said before every machine took work from one line. */

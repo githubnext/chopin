@@ -523,8 +523,9 @@ export function BuildPlanButton(
 	let blocked = look.kind === "stale" || look.kind === "failed" ? look.blocked : undefined;
 	let action = look.kind === "queued" && look.cancel && canEdit
 		? { name: "Cancel", run: () => void build.cancel().catch(() => {}) }
+		// It presses Build plan again, so it is named so, as the reason above it says.
 		: look.kind === "stopped" && look.retry && canEdit
-		? { name: "Retry", run: build.press }
+		? { name: "Build plan", run: build.press }
 		: look.kind === "failed" && look.retry && canEdit
 		? { name: "Retry", run: build.rebuild }
 		: look.kind === "stale" && look.build && canEdit

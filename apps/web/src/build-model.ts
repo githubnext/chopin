@@ -514,16 +514,16 @@ export const NO_MACHINE =
 const SESSION_REFUSED_DRAFT: Record<RefusalCode, string> = {
 	"no-machine":
 		"No machine for this session yet. Ask whoever runs this Chopin server to add runners.",
-	"no-client": "This session has no agent client yet. Connect one, then build again.",
-	offline: "This session's machine is offline. Build again once it's back.",
+	"no-client": "This session has no agent client yet. Connect one, then select Build plan.",
+	offline: "This session's machine is offline. Select Build plan once it's back.",
 	reconnecting: "This session is reconnecting to its machine. Try again in a moment.",
-	waiting: "This session is waiting for a machine. Build again once it's running.",
+	waiting: "This session is waiting for a machine. Select Build plan once it's running.",
 	"still-starting": "This session is still starting. Try again in a moment.",
-	"cant-start": "This session can't start. Build again to try once more.",
+	"cant-start": "This session can't start. Select Build plan to try once more.",
 	"start-stalled":
-		"This session didn't start on 2 machines in a row. Build again to try once more.",
+		"This session didn't start on 2 machines in a row. Select Build plan to try once more.",
 	"pool-start-paused":
-		"Chopin paused new sessions after several in a row failed to start. Build again once this session is running.",
+		"Chopin paused new sessions after several in a row failed to start. Select Build plan once this session is running.",
 	"runner-moving": "This session is moving to another machine. Try again in a moment.",
 	"turn-unrecorded": "Chopin couldn't save this request. Try again in a moment.",
 };
@@ -541,7 +541,7 @@ export function draftRefusalCopy(
 	if (code === "planner-not-attached") {
 		// A code a newer server added has no words here yet: it reads as a session not running.
 		return (reason && SESSION_REFUSED_DRAFT[reason])
-			?? `${SESSION_NOT_RUNNING}. Build again once it's running.`;
+			?? `${SESSION_NOT_RUNNING}. Select Build plan once it's running.`;
 	}
 	if (/accepted comments/.test(message)) {
 		return "Update the document for accepted comments first.";

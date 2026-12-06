@@ -202,7 +202,7 @@ test("Build plan on a sleeping Planner drafts once its Planner attaches, with no
 	try {
 		await expect(page.getByRole("button", { name: "Build stopped", exact: true }))
 			.toHaveAccessibleDescription(
-				"Build didn’t start: chopin couldn’t break the plan into tasks. Build again to try once more.",
+				"Build didn’t start: chopin couldn’t break the plan into tasks. Select Build plan to try once more.",
 			);
 		expect(drafts).toBe(1);
 		expect(await pool.state()).toEqual({ queued: 0, leased: 1 });

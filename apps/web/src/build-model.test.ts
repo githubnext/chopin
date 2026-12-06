@@ -453,7 +453,7 @@ describe("first build", () => {
 		expect(buildLook(fresh, context)).toEqual({ kind: "plan" });
 	});
 
-	it("ends a press no machine would ever start as stopped, saying who can help, with Retry", () => {
+	it("ends a press no machine would ever start as stopped, saying who can help, with Build plan again", () => {
 		let pressed = advanceFirstBuild(advanceFirstBuild(idle, { type: "press" }), {
 			type: "draft-sent",
 		});
@@ -536,7 +536,7 @@ describe("first build", () => {
 			expect(firstBuildStep(built, held, "U_ana")).toEqual({ view: "idle", next: "reset" });
 		});
 
-		it("stops with the server's reason when it ends without a build, and Retry presses again", () => {
+		it("stops with the server's reason when it ends without a build, and Build plan presses again", () => {
 			let ended = kept({
 				...waiting.buildHeld!,
 				state: "ended",
@@ -563,7 +563,7 @@ describe("first build", () => {
 
 	it("says the document moved on when a press found a newer revision than the page read", () => {
 		let words =
-			"The document changed as you pressed Build plan. Build again to build it as it is now.";
+			"The document changed as you pressed Build plan. Select Build plan to build it as it is now.";
 		expect(draftRefusalCopy(words)).toBe(words);
 	});
 
@@ -587,10 +587,10 @@ describe("first build", () => {
 			),
 		).toBe("build-box is offline");
 		expect(draftRefusalCopy("anything", "planner-not-attached"))
-			.toBe("This session isn't running yet. Build again once it's running.");
+			.toBe("This session isn't running yet. Select Build plan once it's running.");
 		// Read by why the session refused it, never by its words.
 		expect(draftRefusalCopy("anything", "planner-not-attached", "offline")).toBe(
-			"This session's machine is offline. Build again once it's back.",
+			"This session's machine is offline. Select Build plan once it's back.",
 		);
 		expect(draftRefusalCopy("anything", "planner-not-attached", "reconnecting")).toBe(
 			"This session is reconnecting to its machine. Try again in a moment.",
@@ -600,7 +600,7 @@ describe("first build", () => {
 		);
 		// A reason a newer server added, read by a page loaded before it, says the session isn't running.
 		expect(draftRefusalCopy("anything", "planner-not-attached", "newer" as RefusalCode)).toBe(
-			"This session isn't running yet. Build again once it's running.",
+			"This session isn't running yet. Select Build plan once it's running.",
 		);
 	});
 
@@ -1124,7 +1124,7 @@ describe("build status", () => {
 		expect(buildLabel(failed)).toBe("Build stopped");
 		expect(look(snapshot({ build: build("failed") }), { canEdit: false }))
 			.toMatchObject({ retry: false });
-		// A press that found no machine to take it says who can add one, and offers Retry.
+		// A press that found no machine to take it says who can add one, and offers Build plan again.
 		let noMachine = look(snapshot(), { state: { stage: "failed", noMachine: true } });
 		expect(noMachine).toEqual({
 			kind: "stopped",

@@ -158,7 +158,7 @@ export function githubWithdrawn(repository: string, code: string): Told {
 		case "starter-cannot-push":
 			return sentence(
 				`Chopin stopped renewing this build's GitHub token for ${repository}: whoever it is `
-					+ `for can no longer push there, so it stopped. Ask for write access, then build again.`,
+					+ `for can no longer push there, so it stopped. Ask for write access, then select Retry.`,
 			);
 		case "app-cannot-push":
 			return sentence(
