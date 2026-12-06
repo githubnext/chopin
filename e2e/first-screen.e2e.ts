@@ -430,7 +430,7 @@ test("a lookup answered after another tab signed out keeps nothing back for the 
 	await other.goto(first);
 	await ready(other);
 	await other.getByRole("button", { name: "ana", exact: true }).click();
-	await other.getByRole("menuitem", { name: "Sign out" }).click();
+	await other.getByRole("menuitem", { name: "Sign out", exact: true }).click();
 	await expect.poll(() => ending.length).toBe(1);
 	expect(await owner(page)).toBeUndefined();
 

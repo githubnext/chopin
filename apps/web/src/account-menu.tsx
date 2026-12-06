@@ -31,6 +31,8 @@ export type AccountMenuState = {
 	onConnectedApps?: () => void;
 	onShortcuts: () => void;
 	onSignOut: () => void;
+	/** Set where people sign in with GitHub: asks first, then signs out of every browser. */
+	onSignOutEverywhere?: () => void;
 };
 
 export function menuItemTarget(key: string, current: number, count: number): number {
@@ -141,6 +143,12 @@ export function AccountMenu({ id, menu }: { id?: string; menu: AccountMenuState 
 				<SignInIcon aria-hidden="true" className="-scale-x-100" size={16} />
 				Sign out
 			</MenuItem>
+			{menu.onSignOutEverywhere && (
+				<MenuItem density="compact" onClick={menu.onSignOutEverywhere}>
+					<SignInIcon aria-hidden="true" className="-scale-x-100" size={16} />
+					Sign out everywhere…
+				</MenuItem>
+			)}
 		</div>
 	);
 }

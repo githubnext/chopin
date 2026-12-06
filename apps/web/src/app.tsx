@@ -104,6 +104,7 @@ export function App() {
 		<HostedApp
 			agent={session.agent}
 			connectedApps={session.auth !== "local"}
+			signOutEverywhere={session.auth !== "local"}
 			user={session.user}
 		/>
 	);

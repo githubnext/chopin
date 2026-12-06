@@ -154,10 +154,12 @@ function Loading({ document, label = "Loading" }: { document?: boolean; label?: 
 }
 
 export function HostedApp(
-	{ agent, connectedApps = false, user }: {
+	{ agent, connectedApps = false, signOutEverywhere = false, user }: {
 		agent: boolean;
 		/** This Chopin lets apps connect to it with OAuth, so a person has Connected apps. */
 		connectedApps?: boolean;
+		/** People sign in with GitHub, so they can sign out of every browser at once. */
+		signOutEverywhere?: boolean;
 		user: Api.User;
 	},
 ) {
@@ -390,6 +392,7 @@ export function HostedApp(
 			navigate={navigate}
 			navigationRevision={navigationRevision}
 			route={route}
+			signOutEverywhere={signOutEverywhere}
 			user={user}
 		>
 			{workspace}

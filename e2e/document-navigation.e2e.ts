@@ -190,7 +190,7 @@ test("account menu closes on Escape and outside click, and returns focus", async
 	let page = await join("ana");
 	let account = sidebar(page).locator(".project-sidebar-account");
 	let menu = page.getByRole("menu").filter({
-		has: page.getByRole("menuitem", { name: "Sign out" }),
+		has: page.getByRole("menuitem", { name: "Sign out", exact: true }),
 	});
 	await account.click();
 	await expect(menu).toBeVisible();
@@ -202,7 +202,9 @@ test("account menu closes on Escape and outside click, and returns focus", async
 	await page.keyboard.press("ArrowDown");
 	await expect(menu.getByRole("menuitemradio", { name: "System", exact: true })).toBeFocused();
 	await page.keyboard.press("ArrowDown");
-	await expect(menu.getByRole("menuitem", { name: "Sign out" })).toBeFocused();
+	await expect(menu.getByRole("menuitem", { name: "Sign out", exact: true })).toBeFocused();
+	await page.keyboard.press("ArrowDown");
+	await expect(menu.getByRole("menuitem", { name: "Sign out everywhere…" })).toBeFocused();
 	await page.keyboard.press("Escape");
 	await expect(menu).toHaveCount(0);
 	await expect(account).toBeFocused();
@@ -216,7 +218,7 @@ test("account menu closes on Escape and outside click, and returns focus", async
 test("the account menu takes arrow keys from the moment it appears", async ({ join }) => {
 	let page = await join("ana");
 	let menu = page.getByRole("menu").filter({
-		has: page.getByRole("menuitem", { name: "Sign out" }),
+		has: page.getByRole("menuitem", { name: "Sign out", exact: true }),
 	});
 	// A key can arrive before the next frame is drawn; it must already move through the menu.
 	await sidebar(page).locator(".project-sidebar-account").evaluate(async account => {

@@ -190,7 +190,7 @@ test("signing out deletes every document kept in this browser before the page le
 	});
 	let left = page.waitForEvent("framenavigated", frame => frame === page.mainFrame());
 	await page.getByRole("button", { name: "ana", exact: true }).click();
-	await page.getByRole("menuitem", { name: "Sign out" }).click();
+	await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
 	await left;
 
 	await expect.poll(() => kept(page)).toEqual([]);
@@ -213,7 +213,7 @@ test("signing out during a writer's takeover says it is signing out and leaves o
 	});
 	let left = page.waitForEvent("framenavigated", frame => frame === page.mainFrame());
 	await page.getByRole("button", { name: "ana", exact: true }).click();
-	await page.getByRole("menuitem", { name: "Sign out" }).click();
+	await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
 	await expect(page.getByRole("status").filter({ hasText: "Signing out…" })).toBeVisible();
 	await left;
 	expect(refused).toBe(2);
@@ -245,7 +245,7 @@ test("signing out on a phone closes the documents sheet to say it is signing out
 			.click();
 		let sheet = page.getByRole("dialog", { name: "Documents" });
 		let account = sheet.getByRole("button", { name: "ana", exact: true });
-		let signOutButton = page.getByRole("button", { name: "Sign out" });
+		let signOutButton = page.getByRole("button", { name: "Sign out", exact: true });
 		// The sheet opens on its documents, or again on the account choices it last showed.
 		await expect(account.or(signOutButton)).toBeVisible();
 		if (!await signOutButton.isVisible()) await account.click();
@@ -282,7 +282,7 @@ test("a page open before another tab signed out keeps nothing for the account wh
 	let ending: Route[] = [];
 	await page.route("**/auth/logout", route => void ending.push(route));
 	await page.getByRole("button", { name: "ana", exact: true }).click();
-	await page.getByRole("menuitem", { name: "Sign out" }).click();
+	await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
 	await expect.poll(() => ending.length).toBe(1);
 	await expect.poll(() => kept(page)).toEqual([]);
 

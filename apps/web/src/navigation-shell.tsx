@@ -156,6 +156,11 @@ let DocumentSearchDialog = lazy(() =>
 let DeleteDocumentDialog = lazy(() =>
 	import("./delete-document-dialog").then(module => ({ default: module.DeleteDocumentDialog }))
 );
+let SignOutEverywhereDialog = lazy(() =>
+	import("./sign-out-everywhere-dialog").then(module => ({
+		default: module.SignOutEverywhereDialog,
+	}))
+);
 let KeyboardShortcutsDialog = lazy(() =>
 	import("./keyboard-shortcuts-dialog").then(module => ({
 		default: module.KeyboardShortcutsDialog,
@@ -252,6 +257,7 @@ export function NavigationShell(
 		navigate,
 		navigationRevision,
 		route,
+		signOutEverywhere = false,
 		user,
 	}: {
 		children?: ReactNode;
@@ -260,6 +266,8 @@ export function NavigationShell(
 		navigate: Navigate;
 		navigationRevision: number;
 		route: NavigationRoute;
+		/** People sign in with GitHub, so they can sign out of every browser at once. */
+		signOutEverywhere?: boolean;
 		user: Api.User;
 	},
 ) {
@@ -320,6 +328,7 @@ export function NavigationShell(
 		| "new"
 		| "search"
 		| "shortcuts"
+		| "sign-out-everywhere"
 		| { channel: Api.Channel; type: "delete" }
 	>();
 	let [accountOpen, setAccountOpen] = useState(false);
@@ -912,40 +921,56 @@ export function NavigationShell(
 	);
 
 	// Signing out until a server has: it may wait out a writer's takeover, saying so where the page
-	// shows it, with the menu and the drawer closed. One sign-out at a time: pressing it again while
-	// one runs waits on that one, so no second one starts, nor fails while the first may still land.
+	// shows it, with the menu and the drawer closed. One sign-out at a time, of this browser or
+	// everywhere: pressing either again while one runs waits on that one, so no second one starts,
+	// nor fails while the first may still land.
 	let [signingOut, setSigningOut] = useState(false);
 	let signingOutRun = useRef<Promise<void> | undefined>(undefined);
-	let signOut = () => {
-		closeAccount(false);
-		setDrawerOpen(false);
-		return signingOutRun.current ??= (async () => {
-			setSigningOut(true);
+	let leave = (
+		everywhere: boolean,
+		options: { onWait?: (milliseconds: number) => void; retried?: boolean } = {},
+	) =>
+		signingOutRun.current ??= (async () => {
 			try {
 				// Every document kept in this browser goes before the session does: the room's
 				// connection, refused once it is, reloads the page, which can come before anything after
 				// this. The sign-in page clears again in case this one could not.
 				await import("./document-cache").then(cache => cache.clearDocumentCache(), () => {});
-				// The apps this browser approved go with its sign-out, and the sign-in page says which:
-				// kept before the sign-out for the same reason, and forgotten if it fails.
-				if (connectedApps) {
-					await import("./connected-apps/sign-out").then(apps => apps.beforeSignOut(), () => {});
-				}
-				await Api.logout();
-				clearRepositoryCache(user.id);
-				location.assign("/");
-			} catch (reason) {
-				if (connectedApps) {
-					void import("./connected-apps/sign-out").then(
-						apps => apps.forgetSignedOutApps(),
+				// The apps this browser approved go with its sign-out, every app the person approved with
+				// signing out everywhere, and the sign-in page says which: kept before the sign-out for the
+				// same reason, and forgotten if it fails.
+				if (connectedApps || everywhere) {
+					await import("./connected-apps/sign-out").then(
+						apps => apps.beforeSignOut(everywhere),
 						() => {},
 					);
 				}
+				let outcome = await Api.logout({ everywhere, ...options });
+				if (outcome === "unconfirmed") {
+					await import("./connected-apps/sign-out").then(
+						apps => apps.signedOutUnconfirmed(),
+						() => {},
+					);
+				}
+				clearRepositoryCache(user.id);
+				location.assign("/");
+			} catch (reason) {
+				void import("./connected-apps/sign-out").then(
+					apps => apps.forgetSignedOutApps(),
+					() => {},
+				);
 				signingOutRun.current = undefined;
-				setSigningOut(false);
-				setError({ reason, retry: "refresh" });
+				throw reason;
 			}
 		})();
+	let signOut = () => {
+		closeAccount(false);
+		setDrawerOpen(false);
+		setSigningOut(true);
+		return leave(false).catch(reason => {
+			setSigningOut(false);
+			setError({ reason, retry: "refresh" });
+		});
 	};
 
 	let retryError = () => {
@@ -1107,6 +1132,9 @@ export function NavigationShell(
 					...(connectedApps ? { onConnectedApps: () => closeAccount(false) } : {}),
 					onShortcuts: () => showDialog("shortcuts"),
 					onSignOut: () => void signOut(),
+					...(signOutEverywhere
+						? { onSignOutEverywhere: () => showDialog("sign-out-everywhere") }
+						: {}),
 				}}
 				accountMenuId={accountMenuId}
 				accountMenuOpen={accountOpen}
@@ -1314,6 +1342,9 @@ export function NavigationShell(
 												}
 												: {})}
 											onSignOut={signOut}
+											{...(signOutEverywhere
+												? { onSignOutEverywhere: () => showDialog("sign-out-everywhere") }
+												: {})}
 											open={drawerOpen}
 											opener={drawerOpener}
 										/>
@@ -1410,6 +1441,17 @@ export function NavigationShell(
 					{dialogMotion && presentedDialog === "shortcuts" && (
 						<LazyDialogBoundary onFailure={() => setDialogLoadFailed(true)}>
 							<KeyboardShortcutsDialog motion={dialogMotion} onDismiss={dismissDialog} />
+						</LazyDialogBoundary>
+					)}
+					{dialogMotion && presentedDialog === "sign-out-everywhere" && (
+						<LazyDialogBoundary onFailure={() => setDialogLoadFailed(true)}>
+							<SignOutEverywhereDialog
+								login={user.login}
+								motion={dialogMotion}
+								onDismiss={dismissDialog}
+								signOut={options =>
+									leave(true, options)}
+							/>
 						</LazyDialogBoundary>
 					)}
 					{dialogMotion && typeof presentedDialog === "object"

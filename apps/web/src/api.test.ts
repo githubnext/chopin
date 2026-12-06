@@ -18,10 +18,10 @@ afterEach(() => {
 
 describe("signing out", () => {
 	/** `fetch` as the server answers each sign-out, at the (fake) time it is asked. */
-	function answering(answer: (asked: number) => Response) {
+	function answering(answer: (asked: number) => Response, path = "/auth/logout") {
 		let times: number[] = [];
 		globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
-			expect([String(input), init?.method]).toEqual(["/auth/logout", "POST"]);
+			expect([String(input), init?.method]).toEqual([path, "POST"]);
 			times.push(Date.now());
 			return answer(times.length);
 		}, { preconnect: originalFetch.preconnect }) as typeof fetch;
@@ -88,6 +88,47 @@ describe("signing out", () => {
 		expect(times).toHaveLength(40);
 		let gaps = times.slice(1).map((at, index) => at - times[index]!);
 		expect(Math.min(...gaps)).toBeGreaterThanOrEqual(250);
+	});
+
+	it("signs out everywhere, asking again as told and saying each wait, and is done only once a server did", async () => {
+		jest.useFakeTimers();
+		let waits: number[] = [];
+		let times = answering(
+			asked => asked < 3 ? unavailable("1") : new Response(null, { status: 204 }),
+			"/auth/logout?everywhere=1",
+		);
+		await expect(settle(Api.logout({ everywhere: true, onWait: wait => waits.push(wait) })))
+			.resolves.toBe("signed-out");
+		expect(times.map(at => at - times[0]!)).toEqual([0, 1_000, 2_000]);
+		expect(waits).toEqual([1_000, 1_000]);
+	});
+
+	it("refuses to sign out everywhere from a browser whose sign-in already ended, since it can't say whose", async () => {
+		jest.useFakeTimers();
+		let times = answering(
+			() => new Response(null, { status: 401 }),
+			"/auth/logout?everywhere=1",
+		);
+		await expect(settle(Api.logout({ everywhere: true }))).rejects.toMatchObject({ status: 401 });
+		expect(times).toHaveLength(1);
+	});
+
+	it("can't confirm signing out everywhere when an earlier try may have ended this sign-in with the rest", async () => {
+		jest.useFakeTimers();
+		// The first try's write landed, and a later step of it couldn't: the next finds no sign-in.
+		answering(
+			asked => asked === 1 ? unavailable("1") : new Response(null, { status: 401 }),
+			"/auth/logout?everywhere=1",
+		);
+		await expect(settle(Api.logout({ everywhere: true }))).resolves.toBe("unconfirmed");
+		// A try the person made before, which got no answer, may have done it too.
+		answering(() => new Response(null, { status: 401 }), "/auth/logout?everywhere=1");
+		await expect(settle(Api.logout({ everywhere: true, retried: true }))).resolves.toBe(
+			"unconfirmed",
+		);
+		// Signing out of this browser alone is never unconfirmed: a 401 there is a failure.
+		answering(asked => asked === 1 ? unavailable("1") : new Response(null, { status: 401 }));
+		await expect(settle(Api.logout())).rejects.toMatchObject({ status: 401 });
 	});
 
 	it("asks no more once it wakes past its 30 seconds, as a computer that slept does", async () => {
