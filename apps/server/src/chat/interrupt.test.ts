@@ -471,7 +471,7 @@ test("an instruction whose entry was saved as the process began stopping stops n
 		saving.resolve();
 		let { code, placed } = await instructing;
 		expect(code).toBeUndefined();
-		expect(placed).toMatchObject({ kind: "next", interrupted: false });
+		expect(placed).toEqual({ kind: "restarting" });
 		expect(h.aborts()).toBe(0);
 		await finish(h);
 		expect(unread(h)).toBe(false);
@@ -589,19 +589,50 @@ test("an instruction queued behind the same document's earlier instruction survi
 	expect(unread(after)).toBe(false);
 });
 
-test("a process that is stopping refuses an instruction to a busy Planner, posting nothing, for its caller to ask the next process", async () => {
+test("a process that is stopping keeps an instruction to a busy Planner in line, stopping nothing, and the next process starts it", async () => {
 	let h = harness();
 	await Chat.instruct(h.context, "ana", "Tidy the plan.", "");
 	await until(() => h.prompts.length === 1);
+	let heard: Chat.Reached[] = [];
 	Chat.holdStarts();
 	try {
-		let { code, placed } = await instruct(h, "Add rate limiting.");
-		expect(code).toBe("planner-unavailable");
-		expect(placed).toBeUndefined();
+		let { code, placed } = await instruct(
+			h,
+			"Add rate limiting.",
+			"Whole app",
+			outcome => heard.push(outcome),
+		);
+		expect(code).toBeUndefined();
+		expect(placed).toEqual({ kind: "restarting" });
+		expect(heard).toEqual(["reached"]);
 		expect(h.aborts()).toBe(0);
-		expect(h.chat.entries.map(entry => entry.text)).not.toContain("Add rate limiting.");
+		expect(await savedLine(h)).toEqual(["Add rate limiting."]);
+		await finish(h);
+		expect(h.prompts).toHaveLength(1);
+		expect(unread(h)).toBe(false);
 	} finally {
 		Chat.holdStarts(false);
 	}
+	Chat.resume(h.context);
+	await until(() => h.prompts.length === 2);
+	expect(h.prompts[1]).toBe("@bo: Add rate limiting.");
+	await finish(h);
+});
+
+test("a process that is stopping keeps an instruction to an idle Planner in line, and the next process starts it", async () => {
+	let h = harness();
+	Chat.holdStarts();
+	try {
+		let { code, placed } = await instruct(h, "Add rate limiting.");
+		expect(code).toBeUndefined();
+		expect(placed).toEqual({ kind: "restarting" });
+		expect(await savedLine(h)).toEqual(["Add rate limiting."]);
+		expect(h.prompts).toEqual([]);
+	} finally {
+		Chat.holdStarts(false);
+	}
+	Chat.resume(h.context);
+	await until(() => h.prompts.length === 1);
+	expect(h.prompts[0]).toBe("@bo: Add rate limiting.");
 	await finish(h);
 });

@@ -1032,7 +1032,9 @@ export const TOOLS: Tool[] = [
 			+ "owner, and otherwise the call is refused. A member's instruction can request a pool "
 			+ 'runner. With as: "system", an automatic follow-up never requests a runner. If the '
 			+ "remote Planner is asleep, Chopin keeps the follow-up for up to an hour and delivers it "
-			+ "after a later request makes the Planner available. Up to ten follow-ups can wait per "
+			+ "after a later request makes the Planner available. During a server restart, a follow-up "
+			+ "that would have run at once is kept, and the new server delivers it when its Planner "
+			+ "can take it. Up to ten follow-ups can wait per "
 			+ "document, its child documents included. Only the document creator or the current "
 			+ "Planner holder can request one (on a child document, the parent's); "
 			+ "Chopin checks that permission again before delivery. Acceptance doesn't mean a waiting "

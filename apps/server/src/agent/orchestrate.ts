@@ -875,6 +875,9 @@ async function instruct(
 					: "Its Planner finishes an earlier instruction first; this one starts right after it.";
 				return known({ ...shown, started: false, queued: true, message });
 			}
+			if (placed?.kind === "restarting") {
+				return known({ ...shown, started: false, queued: true, message: RESTARTING });
+			}
 			if (!placed) return known({ ...shown, started: true });
 			let next = placed;
 			// Waited for together once every document has its instruction, so one slow turn holds none.
@@ -914,8 +917,9 @@ async function instruct(
 		...(unknown?.length ? { unknown } : {}),
 		next: "Each started Planner runs on its own; this turn need not wait for them. `interrupted` "
 			+ "means a turn no person asked for there was stopped for the instruction. `queued` means "
-			+ "its Planner finishes a person's own request, or an earlier instruction, first and starts "
-			+ "this one right after. `pending` means the turn ahead of it has not ended yet, and it "
+			+ "it waits in that document's line: its Planner finishes a person's own request, or an "
+			+ "earlier instruction, first and starts this one right after, or Chopin is restarting and "
+			+ "the server that takes over starts it. `pending` means the turn ahead of it has not ended yet, and it "
 			+ "starts as soon as that turn does. None of those needs instructing again. Tell the "
 			+ "person which started, were queued or are pending, with their links, and why any did not.",
 	};
@@ -923,6 +927,9 @@ async function instruct(
 
 const TOO_MUCH_WAITING = "Its Planner has too much waiting already to take another instruction "
 	+ "now.";
+/** What an instruction that reached a server on its way out is told. */
+const RESTARTING = "Chopin is restarting. The instruction waits in that document's line, and the "
+	+ "server that takes over starts it.";
 /** What an instruction that left the line before it started is told, by why it left. */
 const LET_GO: Record<LetGo, string> = {
 	archived: "Its document was archived before the instruction started; its Chat says it was not "

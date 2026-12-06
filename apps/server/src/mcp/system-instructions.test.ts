@@ -168,6 +168,48 @@ test("a person's request lets a waiting instruction through for a writer that ta
 	}
 });
 
+test("an instruction kept let through reaches the next writer's Planner once, with no request first, whatever its clock reads", async () => {
+	let room = await openPlan("# Notes\n");
+	try {
+		let time = 10_000;
+		let delivered: string[] = [];
+		let writer = (available: boolean) =>
+			new PendingSystemInstructions({
+				store: room.storage.systemInstructions,
+				lease: () => room.lease,
+				now: () => new Date(time),
+				available: async () => available,
+				deliver: async row => {
+					delivered.push(row.instruction.text);
+					return "done";
+				},
+			});
+		let id = room.channel.id;
+		let stopping = writer(false);
+		let keep = (text: string, eligible: boolean) =>
+			stopping.keep(
+				{
+					channelId: id,
+					id: crypto.randomUUID(),
+					instruction: { userId: "U_member", handle: "member", text },
+				},
+				false,
+				eligible,
+			);
+		expect(await keep("Update the summary.", true)).toBe("kept");
+		expect(await keep("Check the build.", false)).toBe("kept");
+
+		// The next writer's clock reads earlier than the one that kept it.
+		time -= 5_000;
+		let next = writer(true);
+		await next.resume(id);
+		await next.resume(id);
+		expect(delivered).toEqual(["Update the summary."]);
+	} finally {
+		await Service.close(room.plan);
+	}
+});
+
 test("a Planner that attaches while a person's Build waits for it takes the Build's drafting before a waiting instruction", async () => {
 	let room = await openPlan("# Notes\n");
 	try {

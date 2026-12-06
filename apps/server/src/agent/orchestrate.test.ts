@@ -702,6 +702,25 @@ describe("orchestrate", () => {
 		expect(result.next).toContain("None of those needs instructing again.");
 	});
 
+	test("instruct says at once that a server on its way out kept the instruction in line for the server that takes over", async () => {
+		let context = await fixture({ place: { Login: { kind: "restarting" } } });
+		let [login] = await context.open(piece("login-page", "Login"));
+		let result = await context.call({ operation: "instruct", instruction: "Add rate limiting." });
+		if (!result.ok || result.operation !== "instruct") throw new Error("instruct failed");
+		expect(result.documents).toEqual([
+			{
+				id: login!.id,
+				title: "Login",
+				url: login!.url,
+				started: false,
+				queued: true,
+				message: "Chopin is restarting. The instruction waits in that document's line, and the "
+					+ "server that takes over starts it.",
+			},
+		]);
+		expect(result.next).toContain("Chopin is restarting and the server that takes over starts it");
+	});
+
 	test("instruct reports an instruction whose stopped turn has not ended within the wait as pending, kept to start next, and waits for every document at once", async () => {
 		let never = new Promise<true>(() => {});
 		let context = await fixture({

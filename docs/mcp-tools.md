@@ -85,6 +85,7 @@ A successful reply confirms that Chopin accepted the follow-up, not that it ran.
 
 - **The Planner is attached and idle.** The follow-up runs at once as its own turn. While another turn runs, the call returns `planner-busy`.
 - **The remote Planner is asleep.** Chopin keeps the follow-up, without requesting a runner, for up to an hour; up to 10 follow-ups can wait for a document and its child documents together. After the next work request on the document, such as someone's Chat message or Build press, makes the Planner available, Chopin delivers the follow-ups that were already waiting when that request came, each as its own turn after the work that request asked for. A server restart before the Planner arrives changes nothing, and a Chat message still waiting across a restart counts as a work request. A follow-up that arrives after the request waits for the next one.
+- **The server is restarting.** During a deploy, a follow-up that would have run at once is kept, and the new server delivers it as soon as its Planner can take it, without waiting for a work request. While a turn runs, the call still returns `planner-busy`.
 - **The same follow-up again.** A follow-up sent again without an `idempotencyKey` while the same one, also sent without a key, still waits is accepted and starts nothing. A follow-up kept under a key matches only that key.
 
 Chopin counts a follow-up as delivered when its prompt reaches the Planner, not when its notice appears in Chat:
@@ -261,7 +262,7 @@ Manages direct, unarchived, same-repository top-level documents created from an 
 | `read`      | Read                     | Read one `target` document with paginated text (`offset`, `limit`, `column`) and structured `blocks`, `questions`, `comments`, `source`.                                                            |
 | `decisions` | Read                     | Read decisions across all or selected `targets` with optional `status` and `origin` filters.                                                                                                        |
 | `answer`    | Write                    | Settle one decision on a `target` document using `answer_decision` rules.                                                                                                                           |
-| `instruct`  | Write                    | Send an instruction (≤64 KiB) to all or selected `targets`; interrupts non-human turns and queues behind human turns.                                                                               |
+| `instruct`  | Write                    | Send an instruction (≤64 KiB) to all or selected `targets`; interrupts non-human turns and queues behind human turns. During a server restart, it queues for the new server.                        |
 | `build`     | Write                    | Start builds for all or selected `targets` (`draftIfNeeded`, `requireSettledDecisions`, `retry`, `rebuild`) on the runner pool; a target whose Planner sleeps answers `held`, as `build_plan` does. |
 | `index`     | Write                    | Create or refresh `## Documents created from this one` inside the umbrella document.                                                                                                                |
 

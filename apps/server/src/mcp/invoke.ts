@@ -177,12 +177,23 @@ export async function invokeRouted(
 				input.system ? `Automatic follow-up requested by @${input.user.login}.` : undefined,
 				input.orchestrated ? { ...delivery, orchestrated: input.orchestrated } : delivery,
 			);
-			if (code === "planner-not-attached" && input.system && route.systemInstructions) {
-				let kept = await route.systemInstructions.keep({
-					channelId: rootId,
-					id: delivery.entryId,
-					instruction,
-				}, !!input.keyed);
+			// A server on its way out starts no turn. An automatic follow-up it would have started now, for
+			// a remote Planner, is kept let through, so the server that takes over delivers it as soon as
+			// that Planner can take it: an MCP caller does not ask again.
+			let handedOver = code === "planner-unavailable" && Chat.startsAreHeld()
+				&& !!context.plannerNotAttached;
+			if (
+				(code === "planner-not-attached" || handedOver) && input.system && route.systemInstructions
+			) {
+				let kept = await route.systemInstructions.keep(
+					{
+						channelId: rootId,
+						id: delivery.entryId,
+						instruction,
+					},
+					!!input.keyed,
+					handedOver,
+				);
 				if (kept === "kept") {
 					delivery.delivered?.("reached");
 					release();

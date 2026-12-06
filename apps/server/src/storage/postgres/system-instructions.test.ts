@@ -129,3 +129,47 @@ test.skipIf(!url)(
 		}
 	},
 );
+
+test.skipIf(!url)(
+	"an instruction kept let through can be claimed by the next writer with no request first",
+	async () => {
+		let storage = new PostgresStorage(url!);
+		try {
+			await storage.migrate();
+			let { channelId, userId, lease } = await userAndChannel(storage);
+			let now = Date.now();
+			let row = {
+				channelId,
+				id: "follow-up",
+				key: "follow-up",
+				queuedAt: new Date(now),
+				expiresAt: new Date(now + 60_000),
+				instruction: { userId, handle: "octocat", text: "Read the run's results." },
+			};
+			let store = storage.systemInstructions;
+			expect(await store.keep(lease, { ...row, eligible: true }, 10)).toEqual({
+				result: "kept",
+				expired: false,
+			});
+			await storage.leases.release(lease);
+			let successor = (await storage.leases.acquire(lease.name, "successor", 60_000))!;
+			// The successor's clock reads earlier than the row's, and no person has asked yet.
+			let claim = {
+				channelId,
+				now: new Date(now - 5_000),
+				token: "next-writer",
+				until: new Date(now + 30_000),
+			};
+			expect(await store.claim(successor, claim)).toEqual({
+				...row,
+				sending: false,
+				unsentTries: 0,
+			});
+			expect(await store.sending(successor, channelId, row.id, claim.token, claim.now)).toBe(true);
+			await store.settle(successor, channelId, row.id, claim.token, "delivered");
+			expect(await store.claim(successor, { ...claim, token: "again" })).toBeUndefined();
+		} finally {
+			await storage.close();
+		}
+	},
+);
