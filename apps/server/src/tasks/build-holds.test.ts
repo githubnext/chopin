@@ -829,9 +829,10 @@ describe("an agent's build request while the Planner sleeps", () => {
 
 	test("passes anything else on, and refuses one nothing would start with its own words", async () => {
 		let w = await world();
-		w.state.answer = () => ({ status: "drafting", planRevision: 4 });
+		w.state.answer = () => ({ status: "refused", code: "graph-required", planRevision: 4 });
 		expect(await w.holds.startOrKeep(request(w), around(() => 4))).toEqual({
-			status: "drafting",
+			status: "refused",
+			code: "graph-required",
 			planRevision: 4,
 		});
 		w.state.answer = notAttached;
@@ -849,6 +850,86 @@ describe("an agent's build request while the Planner sleeps", () => {
 			revision: 5,
 		});
 		expect(await w.holds.view(w.channelId)).toBeUndefined();
+	});
+});
+
+describe("an agent's build request that drafts at once", () => {
+	let silent =
+		"Build didn’t start: Chopin stopped answering while drafting tasks; nothing was built. "
+		+ "Select Build plan to try again.";
+	let request = (w: Awaited<ReturnType<typeof world>>, session = "login-1") => ({
+		channel: { id: w.channelId } as unknown as ChannelRecord,
+		repository: REPOSITORY,
+		user: { id: "U_ana", login: "ana" },
+		session: { session: { id: session } } as never,
+	});
+
+	test("is followed as drafting, and ends at 10 minutes without output, saying so, its draft stopped", async () => {
+		let w = await world();
+		w.state.attached = true;
+		expect(await w.holds.startOrKeep(request(w), around(() => 4))).toEqual({
+			status: "drafting",
+			planRevision: 4,
+		});
+		expect(await w.holds.view(w.channelId)).toMatchObject({ state: "drafting" });
+		await w.pass(10 * 60_000 - 1);
+		expect((await w.holds.view(w.channelId))?.state).toBe("drafting");
+		await w.pass(1);
+		expect(await w.holds.view(w.channelId)).toMatchObject({ state: "ended", ended: silent });
+		expect(w.notices).toEqual([silent]);
+		expect(w.stopped).toEqual([`draft-1: ${DRAFT_STOPPED}`]);
+		// Its late end builds nothing, and asking again drafts afresh.
+		await w.draftEnds({ kind: "queued", build: {} as never });
+		expect(w.state.builds).toEqual([]);
+		expect(await w.holds.startOrKeep(request(w), around(() => 4))).toEqual({
+			status: "drafting",
+			planRevision: 4,
+		});
+		expect(w.starts).toHaveLength(2);
+		expect(await w.holds.view(w.channelId)).toMatchObject({ state: "drafting" });
+	});
+
+	test("reads as built once its build is queued, even when that comes before it is followed", async () => {
+		for (let early of [false, true]) {
+			let w = await world();
+			w.state.attached = true;
+			if (early) {
+				let start = w.deps.start;
+				w.deps.start = async input => {
+					let answer = await start(input);
+					await w.draftEnds({ kind: "queued", build: {} as never });
+					return answer;
+				};
+			}
+			await w.holds.startOrKeep(request(w), around(() => 4));
+			if (!early) await w.draftEnds({ kind: "queued", build: {} as never });
+			await w.settled();
+			expect({ early, held: await w.holds.view(w.channelId) }).toMatchObject({
+				early,
+				held: { state: "built" },
+			});
+			expect(w.notices).toEqual([]);
+		}
+	});
+
+	test("ends with the reason its draft gave when it builds nothing", async () => {
+		let w = await world();
+		w.state.attached = true;
+		await w.holds.startOrKeep(request(w), around(() => 4));
+		await w.draftEnds({ kind: "ended", reason: "resolve accepted comments first" });
+		expect(await w.holds.view(w.channelId)).toMatchObject({
+			state: "ended",
+			ended: "Build didn’t start: resolve accepted comments first.",
+		});
+		expect(w.notices).toEqual(["Build didn’t start: resolve accepted comments first."]);
+	});
+
+	test("isn't followed for a caller signed out of Chopin, whose start goes on as it did", async () => {
+		let w = await world();
+		w.state.attached = true;
+		await w.holds.startOrKeep(request(w, "login-gone"), around(() => 4));
+		expect(await w.holds.view(w.channelId)).toBeUndefined();
+		expect(w.starts[0]!.settled).toBeUndefined();
 	});
 });
 

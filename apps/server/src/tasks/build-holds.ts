@@ -425,12 +425,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 		let hold = await serial(input.channelId, async () => {
 			let kept = await deps.store.get(input.channelId);
 			if (kept && !kept.endedAt && kept.planRevision < input.planRevision) {
-				await end(
-					kept,
-					`the document changed after it was pressed. @${input.handle} pressed Build plan `
-						+ "again for it as it is now",
-					true,
-				);
+				await end(kept, replaced(input.handle), true);
 			}
 			let { at, ...press } = input;
 			let now = at ?? deps.now();
@@ -443,6 +438,38 @@ export function buildHolds(deps: BuildHoldDeps) {
 		deps.changed(input.channelId);
 		void run(input.channelId);
 		return hold;
+	}
+
+	/**
+	 * Follows a request whose start already answered `drafting` as the document's kept request:
+	 * kept as drafting, watched for silence with the draft it started (`draftId`; none for one it
+	 * joined, which isn't its to stop), and ended as its draft's build ends. Undefined when a request
+	 * for the same or a newer revision is kept already, which goes on as it was.
+	 */
+	async function follow(
+		press: BuildPress,
+		draftId: string | undefined,
+	): Promise<BuildHold | undefined> {
+		return serial(press.channelId, async () => {
+			let kept = await deps.store.get(press.channelId);
+			if (kept && !kept.endedAt) {
+				if (kept.planRevision >= press.planRevision) return undefined;
+				await end(kept, replaced(press.handle), true);
+			}
+			let { at, ...request } = press;
+			let now = at ?? deps.now();
+			let hold = await deps.store.hold(deps.lease(), {
+				...request,
+				createdAt: now,
+				expiresAt: new Date(now.getTime() + BUILD_HOLD_MS),
+			});
+			if (hold.id !== press.id || hold.endedAt) return undefined;
+			await deps.store.drafting(deps.lease(), press.channelId, hold.id, deps.now());
+			drafting.set(press.channelId, hold.id);
+			watch(hold, draftId);
+			deps.changed(press.channelId);
+			return hold;
+		});
 	}
 
 	/** The document's hold as its people read it, or nothing. */
@@ -541,36 +568,76 @@ export function buildHolds(deps: BuildHoldDeps) {
 				let shown = await view(channelId);
 				if (shown) return { status: "held", held: shown };
 			}
-			let result = await deps.start(input);
+			// What lets it be kept is the login it was asked under: with none, or one signed out
+			// since, nothing is kept or followed.
+			let live = sessionId !== undefined && await deps.sessionLive(sessionId);
+			let press = (planRevision: number): BuildPress => ({
+				channelId,
+				id: crypto.randomUUID(),
+				userId: input.user.id,
+				handle: input.user.login,
+				repository: input.repository,
+				planRevision,
+				...(before.lastBuild ? { afterBuild: before.lastBuild } : {}),
+				at: anchor,
+				options: {
+					...(input.requireSettledDecisions !== undefined
+						? { requireSettledDecisions: input.requireSettledDecisions }
+						: {}),
+					...(input.idempotencyKey !== undefined ? { operationKey: input.idempotencyKey } : {}),
+					retry: input.retry ?? false,
+					signIn: true,
+					...(sessionId !== undefined ? { sessionId } : {}),
+				},
+			});
+			// A request whose start drafts is followed as a kept request (`follow`), so its draft is
+			// watched for silence and `read_implementation` says how it ends. Its build's outcome can
+			// come before it is kept; one not followed after all is said in Chat, as it was before.
+			let followed: BuildHold | false | undefined;
+			let outcome: DraftedBuild | undefined;
+			let draftId: string | undefined;
+			let told = (ended: DraftedBuild) => {
+				if (followed) void settle(followed, ended);
+				else if (followed === false && ended.kind === "ended") {
+					void deps.notice(channelId, `Build didn’t start: ${ended.reason}.`).catch(err =>
+						console.error("chopin: could not say why a Build didn't start -", err)
+					);
+				} else outcome = ended;
+			};
+			let result = await deps.start(
+				live
+					? {
+						...input,
+						settled: ended => {
+							input.settled?.(ended);
+							told(ended);
+						},
+						drafting: id => {
+							input.drafting?.(id);
+							draftId = id;
+						},
+					}
+					: input,
+			);
+			// Kept on the login it was asked under alone: a sign-out while it started leaves it unkept.
+			live &&= await deps.sessionLive(sessionId!);
+			if (live && result.status === "drafting") {
+				followed = await follow(press(result.planRevision), draftId).catch(err => {
+					console.error("chopin: could not follow a Build's draft -", err);
+					return undefined;
+				}) ?? false;
+				if (outcome) told(outcome);
+				return result;
+			}
 			if (
 				result.status !== "refused" || result.code !== "planner-not-attached"
 				|| result.planRevision === undefined
 			) {
 				return result;
 			}
-			// What lets it run later is the login it was asked under: with none, or one signed out
-			// since, nothing is kept.
-			if (sessionId === undefined || !await deps.sessionLive(sessionId)) return result;
+			if (!live) return result;
 			let admitted = await admit({
-				press: {
-					channelId,
-					id: crypto.randomUUID(),
-					userId: input.user.id,
-					handle: input.user.login,
-					repository: input.repository,
-					planRevision: result.planRevision,
-					...(before.lastBuild ? { afterBuild: before.lastBuild } : {}),
-					at: anchor,
-					options: {
-						...(input.requireSettledDecisions !== undefined
-							? { requireSettledDecisions: input.requireSettledDecisions }
-							: {}),
-						...(input.idempotencyKey !== undefined ? { operationKey: input.idempotencyKey } : {}),
-						retry: input.retry ?? false,
-						signIn: true,
-						sessionId,
-					},
-				},
+				press: press(result.planRevision),
 				current: async () => (await around.read()).revision,
 				// Its start asked for the runner already, as the request's own cause.
 				ask: async () => {},
@@ -633,6 +700,12 @@ export function buildHolds(deps: BuildHoldDeps) {
 }
 
 /** Why an agent's request isn't answered by a kept one of the same revision that builds otherwise. */
+/** Why a kept request ended when one for a newer revision of its document came. */
+function replaced(handle: string): string {
+	return `the document changed after it was pressed. @${handle} pressed Build plan again for it `
+		+ "as it is now";
+}
+
 export const KEPT_OTHERWISE = "A build of this revision is already kept for this document with "
 	+ "other terms (its decisions gate or retry). Wait for it, or cancel it, then ask again.";
 
