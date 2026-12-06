@@ -60,6 +60,12 @@ let buildSchema = z.object({
 	graphVersion: z.number().int().positive(),
 	graphRevision: z.number().int().positive(),
 	createdAt: z.string().datetime(),
+	/**
+	 * Its person's sign-out generation, read before their sign-in was last checked for it
+	 * (`signOutGeneration`): signing them out everywhere after that refuses it, whatever any clock
+	 * says. A build stored before generations were kept has none, and is judged by `createdAt`.
+	 */
+	signOutGeneration: z.number().int().nonnegative().optional(),
 	finishedAt: z.string().datetime().optional(),
 	expiresAt: z.number().int().nonnegative(),
 	state: z.enum(["queued", "starting", "running", "stopped", "failed"]),
@@ -270,6 +276,8 @@ type BuildInput = {
 	checkout: CheckoutContext;
 	/** The plan source `checkout` starts from, as it was when the build was asked for. */
 	planSource?: PlanSource;
+	/** Its person's sign-out generation, as `asked` was read (`signOutGeneration`). */
+	signOutGeneration?: number;
 	/** Approval provenance recorded on the graph version when transitioning draft -> approved. */
 	approvedBy?: string;
 	operationKey?: string;
@@ -436,6 +444,8 @@ export async function queueRebuild(
 		by?: string;
 		/** When it was asked for, on the database's clock, before its person's standing was read. */
 		asked?: Date;
+		/** Its person's sign-out generation, read with `asked` (`signOutGeneration`). */
+		signOutGeneration?: number;
 	} = {},
 ): Promise<RebuildResult> {
 	await drain(plan);
@@ -490,6 +500,9 @@ export async function queueRebuild(
 			graphVersion: original.graphVersion,
 			graphRevision: original.graphRevision,
 			createdAt: await startedNow(plan, options.asked),
+			...(options.signOutGeneration === undefined
+				? {}
+				: { signOutGeneration: options.signOutGeneration }),
 			expiresAt: Date.now() + BUILD_CLAIM_MS,
 			state: "queued",
 		});

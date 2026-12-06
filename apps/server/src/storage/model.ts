@@ -140,6 +140,8 @@ export type BuildHoldOptions = {
 	 * build it leads to counts from, so signing its presser out everywhere after it refuses that build.
 	 */
 	asked?: string;
+	/** Its presser's sign-out generation, read with `asked` (`signOutGeneration`). */
+	generation?: number;
 };
 
 export type PutChatAttachment =
@@ -1862,6 +1864,12 @@ export type PlannerCredential = {
 	 * on one handed out before this was kept: it counts as handed out before any such sign-out.
 	 */
 	createdAt?: Date;
+	/**
+	 * Its requester's sign-out generation, read as it was handed out, before their sign-in was read
+	 * for it (`signOutGeneration`): once theirs has grown it stands no more, whatever any clock says.
+	 * None on one handed out before this was kept, which `createdAt` judges.
+	 */
+	signOutGeneration?: number;
 };
 
 /**
@@ -1983,6 +1991,12 @@ export type AiPlaceholder = {
 	 * one handed out before this was kept: it counts as handed out before any such sign-out.
 	 */
 	createdAt?: Date;
+	/**
+	 * Its person's sign-out generation, read as it began, before their sign-in was read for it
+	 * (`signOutGeneration`): once theirs has grown it is refused, whatever any clock says. None on
+	 * one handed out before this was kept, which `createdAt` judges.
+	 */
+	signOutGeneration?: number;
 };
 
 /**

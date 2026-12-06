@@ -722,6 +722,27 @@ describe("admitting a Build plan press while the Planner sleeps", () => {
 		expect(w.starts[0]?.asked).toBeUndefined();
 	});
 
+	test("carries its presser's sign-out generation, read as the press is stamped, to the build it leads to", async () => {
+		let w = await world();
+		let generations = 3;
+		w.deps.signOutGeneration = async () => generations;
+		w.state.logins.add("press-login");
+		expect(
+			await w.holds.admit({
+				press: press(w),
+				current: () => 4,
+				ask: async () => {},
+				refusal: async () => ({ reason: "waiting", message: "Waiting for a machine." }),
+				sessionId: "press-login",
+			}),
+		).toMatchObject({ kind: "held" });
+		// Signed out everywhere later: the build still carries the generation of the press.
+		generations = 5;
+		w.state.attached = true;
+		await w.holds.run(w.channelId);
+		expect(w.starts[0]?.signOutGeneration).toBe(3);
+	});
+
 	test("keeps nothing for a press whose presser's sign-in ended before it was kept", async () => {
 		let w = await world();
 		let admitted = await w.holds.admit({

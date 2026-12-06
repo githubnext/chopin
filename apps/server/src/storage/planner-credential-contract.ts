@@ -260,6 +260,47 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 			}
 		});
 
+		test("never reads again a credential whose requester's sign-out generation grew since it was handed out, whatever the times say", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { credential, userId, tokenHash } = await paired(storage);
+				let lease = await testLease(storage);
+				let { generation } = await storage.sessions.signOutStanding(userId);
+				// Handed out at a time later than the sign-out below is stamped with, as when the
+				// database's clock stepped back between them.
+				let kept = credential(later(900), {
+					requester: userId,
+					createdAt: later(60),
+					signOutGeneration: generation,
+				});
+				expect(await storage.plannerCredentials.put(kept)).toBe(true);
+				let operation = crypto.randomUUID();
+				await storage.sessions.deleteForUser(userId, AT, lease, operation);
+				await storage.sessions.finishSignOutEverywhere(userId, operation, AT, lease);
+				expect(await storage.plannerCredentials.find(kept.digest, AT)).toBeUndefined();
+				expect(await storage.plannerCredentials.standing(kept.digest, tokenHash, AT))
+					.toBeUndefined();
+				// One handed out with the generation read before the sign-out is never stored after it.
+				let late = credential(later(900), {
+					requester: userId,
+					createdAt: later(120),
+					signOutGeneration: generation,
+				});
+				expect(await storage.plannerCredentials.put(late)).toBe(false);
+				// One with the generation read after it stands, whatever its time.
+				let { generation: now } = await storage.sessions.signOutStanding(userId);
+				let fresh = credential(later(900), {
+					requester: userId,
+					createdAt: later(-60),
+					signOutGeneration: now,
+				});
+				expect(await storage.plannerCredentials.put(fresh)).toBe(true);
+				expect(await storage.plannerCredentials.find(fresh.digest, AT)).toEqual(fresh);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("never reads again a credential handed out at or before its requester was signed out everywhere", async () => {
 			let storage = await openedStorage(factory);
 			try {

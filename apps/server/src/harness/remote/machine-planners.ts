@@ -16,7 +16,7 @@
 import { createHash, randomBytes } from "node:crypto";
 
 import { ownOrigin } from "../../auth/config";
-import { signedOutSince } from "../../auth/session";
+import { signedOutSince, signOutGeneration } from "../../auth/session";
 import { MachineError, sameToken } from "../../auth/machines";
 import { documentUrl } from "../../channels/document-url";
 import { GitHubError, GitHubTokenError } from "../../github/client";
@@ -131,12 +131,16 @@ export class MachinePlanners {
 		machine: StoredMachine,
 		channelId: string,
 		requester: string,
-		authorized?: { at: Date; login: string },
+		authorized?: { at: Date; login: string; generation?: number },
 	): Promise<{ token: string; expiresAt: number }> {
 		if (!await this.#machineMay(machine, "planner-credential", channelId, requester)) {
 			throw new MachineError("machine-revoked");
 		}
 		let now = await this.#storedNow();
+		// The requester's sign-out generation, as of when it counts as handed out: once theirs has
+		// grown, it isn't stored, and stands no more, whatever any clock says.
+		let generation = authorized?.generation
+			?? await signOutGeneration(this.#auth.storage, requester);
 		// Forgotten as of the earlier clock, so neither one running ahead forgets a credential early.
 		await this.#auth.storage.plannerCredentials.deleteExpired(
 			new Date(Math.min(now, this.#now()) - PLANNER_CREDENTIAL_KEPT_MS),
@@ -152,13 +156,14 @@ export class MachinePlanners {
 			requester,
 			machineTokenHash: machine.tokenHash,
 			createdAt,
+			signOutGeneration: generation,
 		}, authorized?.login);
 		let login = !stored && authorized
 			? await this.#auth.storage.sessions.get(authorized.login, new Date(now))
 			: undefined;
 		if (
 			!stored
-			&& (await signedOutSince(this.#auth.storage, requester, createdAt)
+			&& (await signedOutSince(this.#auth.storage, requester, createdAt, generation)
 				|| authorized && (!login || login.signedOutAt))
 		) {
 			let user = await this.#auth.storage.users.get(requester);

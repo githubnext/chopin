@@ -156,6 +156,8 @@ export type StartPlanBuildInput = {
 	 * (`ExplicitBuildInput.asked`), however long a draft takes.
 	 */
 	asked?: Date;
+	/** Its person's sign-out generation, read with `asked` (`ExplicitBuildInput.signOutGeneration`). */
+	signOutGeneration?: number;
 };
 
 /**
@@ -223,6 +225,11 @@ export type BuildStarterDeps = {
 	 * is asked for, read before its person's standing is. This process's clock where there is none.
 	 */
 	now?: () => Promise<Date>;
+	/**
+	 * A person's sign-out generation now (`signOutGeneration`), read with `now` before their
+	 * standing is: a build keeps it, and signing them out everywhere after it refuses that build.
+	 */
+	signOutGeneration?: (userId: string) => Promise<number>;
 	connections: Connections;
 	connector: Pick<ImplementationConnector, "room" | "settle" | "track">;
 	/**
@@ -278,6 +285,8 @@ export type ExplicitBuildInput = {
 	 * (`BuildStarterDeps.now`); read as it is queued where not given.
 	 */
 	asked?: Date;
+	/** Its person's sign-out generation, read with `asked` (`BuildStarterDeps.signOutGeneration`). */
+	signOutGeneration?: number;
 };
 
 export type ExplicitRebuildInput = {
@@ -288,6 +297,8 @@ export type ExplicitRebuildInput = {
 	mayQueue?: () => Promise<boolean | undefined>;
 	/** As `ExplicitBuildInput.asked`. */
 	asked?: Date;
+	/** As `ExplicitBuildInput.signOutGeneration`. */
+	signOutGeneration?: number;
 };
 
 /**
@@ -436,6 +447,9 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 	): ReturnType<BuildStarter["queueExplicitBuild"]> {
 		let { documentId: id, repositoryId, userId } = input;
 		let asked = input.asked ?? (deps.now ? await deps.now() : new Date());
+		let generation = input.asked === undefined
+			? await deps.signOutGeneration?.(userId)
+			: input.signOutGeneration;
 		let refused = await checkUnavailable(userId, repositoryId, id);
 		if (refused) return refused;
 		let connection = await line(userId, repositoryId, id);
@@ -485,6 +499,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 					repositoryId,
 					checkout,
 					...(planSource ? { planSource } : {}),
+					...(generation === undefined ? {} : { signOutGeneration: generation }),
 					...(input.approvedBy ? { approvedBy: input.approvedBy } : {}),
 					...(input.operationKey ? { operationKey: input.operationKey } : {}),
 					...(input.requireBuildRequestedBy !== undefined
@@ -524,6 +539,9 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 	): ReturnType<BuildStarter["queueExplicitRebuild"]> {
 		let { documentId: id, repositoryId, userId } = input;
 		let asked = input.asked ?? (deps.now ? await deps.now() : new Date());
+		let generation = input.asked === undefined
+			? await deps.signOutGeneration?.(userId)
+			: input.signOutGeneration;
 		let refused = await checkUnavailable(userId, repositoryId, id);
 		if (refused) return refused;
 		// A pressed rebuild waits in the pool's line, as a build does.
@@ -532,7 +550,12 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		}
 		let denied = await notAllowed(input.mayQueue);
 		if (denied) return denied;
-		let result = await deps.withPlan(id, plan => queueRebuild(plan, { by: userId, asked }));
+		let result = await deps.withPlan(id, plan =>
+			queueRebuild(plan, {
+				by: userId,
+				asked,
+				...(generation === undefined ? {} : { signOutGeneration: generation }),
+			}));
 		if (result.kind === "busy") {
 			return {
 				ok: false,
@@ -669,6 +692,9 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 				...(input.mayQueue ? { mayQueue: input.mayQueue } : {}),
 				...(input.requireSettledDecisions ? { requireSettledDecisions: true } : {}),
 				...(input.asked ? { asked: input.asked } : {}),
+				...(input.signOutGeneration === undefined
+					? {}
+					: { signOutGeneration: input.signOutGeneration }),
 			});
 			if (queued.ok) {
 				outcome = { kind: "queued", build: queued.build };
@@ -893,6 +919,9 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 				userId: user.id,
 				...(input.mayQueue ? { mayQueue: input.mayQueue } : {}),
 				...(input.asked ? { asked: input.asked } : {}),
+				...(input.signOutGeneration === undefined
+					? {}
+					: { signOutGeneration: input.signOutGeneration }),
 			});
 			if (rebuilt.ok) return { status: "rebuilding", build: rebuilt.build, ...rebuilt.waiting };
 			return {
@@ -973,6 +1002,9 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 			...(input.mayQueue ? { mayQueue: input.mayQueue } : {}),
 			...(input.requireSettledDecisions ? { requireSettledDecisions: true } : {}),
 			...(input.asked ? { asked: input.asked } : {}),
+			...(input.signOutGeneration === undefined
+				? {}
+				: { signOutGeneration: input.signOutGeneration }),
 		});
 		if (queued.ok) {
 			return queued.waiting

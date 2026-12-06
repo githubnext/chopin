@@ -22,6 +22,8 @@ export class MemoryExperimentStore implements ExperimentStore {
 	#records = new Map<string, StoredInvestigation>();
 	/** When each one's latest attempt was asked for (`attemptAt`). */
 	#attempts = new Map<string, number>();
+	/** Its person's sign-out generation as each one's latest attempt was asked for. */
+	#attemptGenerations = new Map<string, number>();
 	constructor(
 		private options: {
 			exists: (id: string) => boolean;
@@ -65,6 +67,7 @@ export class MemoryExperimentStore implements ExperimentStore {
 		expected: number | undefined,
 		lease: Lease,
 		assigned?: InvestigationClaim,
+		attemptGeneration?: number,
 	) {
 		this.options.fence(lease);
 		if (assigned && !this.options.runnerHolds(value.documentId, assigned)) return false;
@@ -86,6 +89,8 @@ export class MemoryExperimentStore implements ExperimentStore {
 		});
 		if (previous?.state === "requested" && value.state === "queued") {
 			this.#attempts.set(value.id, value.updatedAt);
+			if (attemptGeneration === undefined) this.#attemptGenerations.delete(value.id);
+			else this.#attemptGenerations.set(value.id, attemptGeneration);
 		}
 		return true;
 	}
@@ -105,6 +110,9 @@ export class MemoryExperimentStore implements ExperimentStore {
 	async attemptAt(id: string) {
 		let at = this.#attempts.get(id);
 		return at === undefined ? undefined : new Date(at);
+	}
+	async attemptGeneration(id: string) {
+		return this.#attemptGenerations.get(id);
 	}
 	async publish(
 		value: Investigation,

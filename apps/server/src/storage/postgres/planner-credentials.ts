@@ -12,21 +12,26 @@ type CredentialRow = {
 	requester: string | null;
 	machineTokenHash: Uint8Array | null;
 	createdAt: Date | string | null;
+	signOutGeneration: number | string | null;
 };
 
 const COLUMNS = `digest, machine_id AS "machineId", channel_id AS "channelId",
 	expires_at AS "expiresAt", requester_id AS "requester", machine_token_hash AS "machineTokenHash",
-	created_at AS "createdAt"`;
+	created_at AS "createdAt", sign_out_generation AS "signOutGeneration"`;
 
 /**
- * A credential stands while its requester wasn't signed out everywhere at or after it was handed out;
- * one without a time counts as handed out before any such sign-out.
+ * A credential stands while its requester isn't being signed out everywhere, and wasn't since it was
+ * handed out: by their sign-out generation where it kept one, else by its time, one without a time
+ * counting as handed out before any such sign-out.
  */
 const STANDS = `NOT EXISTS (
 	SELECT 1 FROM signed_out_everywhere everywhere
 	WHERE everywhere.user_id = planner_credentials.requester_id
-		AND (planner_credentials.created_at IS NULL
-			OR planner_credentials.created_at <= everywhere.signed_out_at)
+		AND (everywhere.pending_id IS NOT NULL
+			OR CASE WHEN planner_credentials.sign_out_generation IS NOT NULL
+				THEN everywhere.generation > planner_credentials.sign_out_generation
+				ELSE planner_credentials.created_at IS NULL
+					OR planner_credentials.created_at <= everywhere.signed_out_at END)
 )`;
 
 /** The time a read judges expiry at: `now`, or else the database's clock as the statement runs. */
@@ -43,6 +48,9 @@ function credential(row: CredentialRow): PlannerCredential {
 		...(row.requester === null ? {} : { requester: row.requester }),
 		...(row.machineTokenHash ? { machineTokenHash: new Uint8Array(row.machineTokenHash) } : {}),
 		...(row.createdAt !== null ? { createdAt: new Date(row.createdAt) } : {}),
+		...(row.signOutGeneration !== null
+			? { signOutGeneration: Number(row.signOutGeneration) }
+			: {}),
 	};
 }
 
@@ -77,11 +85,15 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 				// the first, and one handed out at or before that time is never stored.
 				if (credential.requester !== undefined) {
 					await transaction`SELECT id FROM users WHERE id = ${credential.requester} FOR SHARE`;
+					let generation = credential.signOutGeneration ?? null;
 					let [cut] = await transaction<{ cut: boolean }[]>`
 						SELECT EXISTS (
 							SELECT 1 FROM signed_out_everywhere
 							WHERE user_id = ${credential.requester}
-								AND (${createdAt}::timestamptz IS NULL OR signed_out_at >= ${createdAt}::timestamptz)
+								AND (pending_id IS NOT NULL
+									OR CASE WHEN ${generation}::bigint IS NOT NULL THEN generation > ${generation}::bigint
+										ELSE ${createdAt}::timestamptz IS NULL
+											OR signed_out_at >= ${createdAt}::timestamptz END)
 						) AS cut
 					`;
 					if (cut!.cut) return false;
@@ -100,12 +112,14 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 				}
 				await transaction`
 					INSERT INTO planner_credentials (
-						digest, machine_id, channel_id, expires_at, requester_id, machine_token_hash, created_at
+						digest, machine_id, channel_id, expires_at, requester_id, machine_token_hash, created_at,
+						sign_out_generation
 					)
 					VALUES (
 						${credential.digest}, ${credential.machineId}, ${credential.channelId},
 						${credential.expiresAt}, ${credential.requester ?? null},
-						${credential.machineTokenHash ?? null}, ${createdAt}
+						${credential.machineTokenHash ?? null}, ${createdAt},
+						${credential.signOutGeneration ?? null}::bigint
 					)
 				`;
 				return true;

@@ -362,6 +362,25 @@ test("a launch handed out before its person was signed out everywhere sends noth
 	expect(submitted).toHaveLength(2);
 });
 
+test("a launch handed out before its person was signed out everywhere sends nothing more, though the database's clock read earlier when the sign-out finished", async () => {
+	let { launch, proxy, storage, sessions, lease } = await owned();
+	let adapter: StorageAdapter = storage;
+	let database = Date.now();
+	adapter.now = async () => new Date(database);
+	let launched = await launch({ owner: "session:session-1" });
+	sessions.add(launched.launchId);
+	expect((await ask(proxy, launched, "openai")).status).toBe(200);
+	// The database's clock steps back an hour, as after a failover, before the sign-out is written
+	// and finished: its time is earlier than the launch's.
+	let earlier = new Date(database - 60 * 60_000);
+	let operation = crypto.randomUUID();
+	await storage.sessions.deleteForUser("U_mona", earlier, lease, operation);
+	await storage.sessions.finishSignOutEverywhere("U_mona", operation, earlier, lease);
+	let answer = await ask(proxy, launched, "openai");
+	expect(answer.status).toBe(401);
+	expect(await answer.json()).toMatchObject({ error: { code: "launch-ended" } });
+});
+
 test("a launch whose person is signed out everywhere while it is handed out is refused, though this server's clock runs ahead of the database's", async () => {
 	let { launch, proxy, storage, sessions, lease } = await owned();
 	// The database's clock is two hours behind this server's.

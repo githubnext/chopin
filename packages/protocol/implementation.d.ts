@@ -33,6 +33,8 @@ export type BuildRequest = {
 	graphVersion: number;
 	graphRevision: number;
 	createdAt: string;
+	/** Its person's sign-out generation as it was asked for; none on a build kept before it was. */
+	signOutGeneration?: number;
 	/** When it stopped or failed; a build that finished before this was recorded has none. */
 	finishedAt?: string;
 	expiresAt: number;

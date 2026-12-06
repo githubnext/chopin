@@ -110,6 +110,8 @@ export class Experiments {
 		assigned?: InvestigationClaim,
 		/** When it changed, when that was before now: as of when it was asked for. */
 		at?: Date,
+		/** Its person's sign-out generation, kept with an attempt it queues (`ExperimentStore.save`). */
+		attemptGeneration?: number,
 	) {
 		for (let attempt = 0; attempt < 5; attempt++) {
 			let current = await this.store.get(id);
@@ -119,7 +121,9 @@ export class Experiments {
 			if (canonical(value) === canonical(current)) return current;
 			value.revision++;
 			value.updatedAt = at ? Math.min(at.getTime(), this.now()) : this.now();
-			if (await this.store.save(value, current.revision, this.lease(), assigned)) {
+			if (
+				await this.store.save(value, current.revision, this.lease(), assigned, attemptGeneration)
+			) {
 				this.#saved(current, value);
 				return value;
 			}
@@ -128,9 +132,11 @@ export class Experiments {
 	}
 	/**
 	 * Queues an attempt. One asked for `at`, before its person's sign-in was read, counts as begun
-	 * then, so signing them out everywhere at or after it refuses it (`signedOutSince`).
+	 * then, so signing them out everywhere at or after it refuses it (`signedOutSince`); with
+	 * `generation`, their sign-out generation read before their sign-in was last checked for it, it
+	 * is refused once that has grown, whatever any clock says.
 	 */
-	authorize(id: string, connectionId: string, input: RunInput, at?: Date) {
+	authorize(id: string, connectionId: string, input: RunInput, at?: Date, generation?: number) {
 		let parsed = requestSchema.parse(input);
 		return this.mutate(
 			id,
@@ -150,6 +156,7 @@ export class Experiments {
 			},
 			undefined,
 			at,
+			generation,
 		);
 	}
 	claim(id: string, connectionId: string, assigned?: InvestigationClaim) {

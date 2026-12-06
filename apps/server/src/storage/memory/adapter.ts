@@ -461,6 +461,10 @@ export class MemoryStorage implements StorageAdapter {
 			};
 		},
 		signedOutEverywhereAt: userId => this.#everywhere.get(userId),
+		signOutGeneration: userId => ({
+			generation: this.#everywhereGeneration.get(userId) ?? 0,
+			pending: this.#everywherePending.has(userId),
+		}),
 		loginBrowsed: (id, userId, at) => {
 			let login = this.#sessions.get(id);
 			return !!login && login.userId === userId && login.expiresAt > (at ?? new Date())
@@ -752,6 +756,7 @@ export class MemoryStorage implements StorageAdapter {
 			this.#signOutLease(lease);
 			let at = this.#everywhere.get(userId);
 			let pending = this.#everywherePending.get(userId);
+			this.#everywhereGeneration.set(userId, (this.#everywhereGeneration.get(userId) ?? 0) + 1);
 			this.#everywherePending.set(userId, {
 				operation,
 				...(pending ? pending.finished && { finished: pending.finished } : at && { finished: at }),
@@ -767,6 +772,7 @@ export class MemoryStorage implements StorageAdapter {
 			let pending = this.#everywherePending.get(userId);
 			if (pending?.operation !== operation) return false;
 			this.#everywherePending.delete(userId);
+			this.#everywhereGeneration.set(userId, (this.#everywhereGeneration.get(userId) ?? 0) + 1);
 			this.#everywhere.set(
 				userId,
 				new Date(Math.max(at.getTime(), pending.finished?.getTime() ?? 0)),
@@ -780,6 +786,12 @@ export class MemoryStorage implements StorageAdapter {
 			if (this.#everywherePending.has(userId)) return "pending";
 			let at = this.#everywhere.get(userId);
 			return at && new Date(at);
+		},
+		signOutStanding: async userId => {
+			let generation = this.#everywhereGeneration.get(userId) ?? 0;
+			if (this.#everywherePending.has(userId)) return { at: "pending", generation };
+			let at = this.#everywhere.get(userId);
+			return at ? { at: new Date(at), generation } : { generation };
 		},
 		reset: async (now, held, ttlMs) => {
 			this.#assertLease(held);
@@ -816,6 +828,8 @@ export class MemoryStorage implements StorageAdapter {
 	 * operation that may finish it, and the time the person's last finished one was given.
 	 */
 	#everywherePending = new Map<string, { operation: string; finished?: Date }>();
+	/** Each person's sign-out generation (`signOutStanding`): grows as each is written and finished. */
+	#everywhereGeneration = new Map<string, number>();
 
 	#restsOf(id: string): LoginRest[] {
 		return [...this.#rests.get(id)?.values() ?? []]

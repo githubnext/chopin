@@ -52,6 +52,14 @@ export class PostgresExperimentStore implements ExperimentStore {
 		`;
 		return row?.at ? new Date(row.at) : undefined;
 	}
+	async attemptGeneration(id: string) {
+		let [row] = await this.sql<{ generation: number | string | null }[]>`
+			SELECT attempt_generation AS generation FROM experiments WHERE id = ${id}
+		`;
+		return row?.generation === null || row?.generation === undefined
+			? undefined
+			: Number(row.generation);
+	}
 	async active() {
 		let rows = await this.sql<Row[]>`SELECT payload, claim FROM experiments
 			WHERE state IN ('queued', 'running', 'publishing')`;
@@ -62,6 +70,7 @@ export class PostgresExperimentStore implements ExperimentStore {
 		expected: number | undefined,
 		lease: Lease,
 		assigned?: InvestigationClaim,
+		attemptGeneration?: number,
 	): Promise<boolean> {
 		let { claim, ...record } = value;
 		let parsed = investigationSchema.parse(record);
@@ -99,6 +108,11 @@ export class PostgresExperimentStore implements ExperimentStore {
 						WHEN state = 'requested' AND ${value.state} = 'queued'
 						THEN LEAST(${new Date(value.updatedAt)}::timestamptz, clock_timestamp())
 						ELSE attempt_at
+					END,
+					attempt_generation = CASE
+						WHEN state = 'requested' AND ${value.state} = 'queued'
+						THEN ${attemptGeneration ?? null}::bigint
+						ELSE attempt_generation
 					END
 					WHERE id = ${value.id} AND channel_id = ${value.documentId} AND revision = ${expected} RETURNING id`;
 			return rows.length === 1;
