@@ -510,17 +510,21 @@ mod tests {
 	/// everyone, inheriting nothing.
 	fn as_setup_makes_it(folder: &Path) {
 		let at = folder.to_string_lossy().replace('\'', "''");
-		run(
-			"powershell.exe",
-			&[
+		// Windows' own PowerShell, with its own modules: a PSModulePath a newer PowerShell (a CI step's
+		// shell) left would keep it from loading Microsoft.PowerShell.Security.
+		let out = Command::new("powershell.exe")
+			.env_remove("PSModulePath")
+			.args([
 				"-NoProfile",
 				"-NonInteractive",
 				"-Command",
 				&format!(
 					"$a = Get-Acl -LiteralPath '{at}'; $a.SetSecurityDescriptorSddlForm('O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)'); Set-Acl -LiteralPath '{at}' -AclObject $a"
 				),
-			],
-		);
+			])
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "Set-Acl {at}: {}", String::from_utf8_lossy(&out.stderr));
 	}
 
 	/// This process's user's SID, an account's, which the tests give folders to.

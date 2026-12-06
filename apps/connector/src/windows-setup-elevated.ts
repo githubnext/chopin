@@ -277,16 +277,16 @@ function Locks {
 	if ((Exists $mine) -and ((Link $mine) -or -not (Item $mine).PSIsContainer -or (Microsoft.PowerShell.Security\Get-Acl -LiteralPath $mine).GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $owner)) {
 		throw "$mine isn't the folder of the person chopin runs as: it is a link, a file, or someone else's. Have an administrator remove it, then run the same command again."
 	}
-	if (-not (Exists $mine)) {
-		[void][IO.Directory]::CreateDirectory($mine, (Private ''))
-		# The owner's, with the access agent-desktop gives a folder of its own: SYSTEM's, the Administrators' and theirs.
-		Privileged {
-			$h = Handle $mine 0xE0080
-			try {
-				if (((Attributes $h) -band 0x410) -ne 0x10 -or (Final $h) -ne $mine) { throw "$mine is a link, which chopin never follows." }
-				Secure $h "O:$($owner)G:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$owner)"
-			} finally { $h.Dispose() }
-		}
+	if (-not (Exists $mine)) { [void][IO.Directory]::CreateDirectory($mine, (Private '')) }
+	# The owner's, with the access agent-desktop gives a folder of its own, and accepts on no other: SYSTEM's, the
+	# Administrators' and theirs, inheriting nothing. One already theirs is given exactly that again, and what is in
+	# it is left as it is.
+	Privileged {
+		$h = Handle $mine 0xE0080
+		try {
+			if (((Attributes $h) -band 0x410) -ne 0x10 -or (Final $h) -ne $mine) { throw "$mine is a link, which chopin never follows." }
+			Secure $h "O:$($owner)G:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$owner)"
+		} finally { $h.Dispose() }
 	}
 	Did 'locks'
 }
