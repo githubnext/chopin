@@ -72,14 +72,14 @@ function disk(reason: DiskBootReason): ResumeDecision {
 }
 
 /**
- * Decides whether the waking runner of `document` resumes the memory image `head` was saved with (for a
- * rollback, the generation it names: its record carries that one's memory), or boots the saved disk,
- * and why. Memory resumes only when all of these hold, checked in this order: there is an image; the
- * document its checkpoint was signed for is `document`; it is terminal (its VM never ran after it); the
- * runner that saved it isn't quarantined; its guest reseeds on a restore; its key version isn't
- * retired; the waking runner matches every field of its compatibility (a CPU profile not known on
- * either side never matches); and the authority now is known
- * and equal, field for field, to the one it was saved under. The first that fails is the reason. Each
+ * Decides whether the waking runner of `document` resumes the memory image its head was saved with, or
+ * boots the saved disk, and why. A rollback never asks (it starts from files), and a rollback's or an
+ * alias's generation records no image. Memory resumes only when all of these hold, checked in this
+ * order: there is an image; the document its checkpoint was signed for is `document`; it is terminal
+ * (its VM never ran after it); the runner that saved it isn't quarantined; its guest reseeds on a
+ * restore; its key version isn't retired; the waking runner matches every field of its compatibility
+ * (a CPU profile not known on either side never matches); and the authority now is known and equal,
+ * field for field, to the one it was saved under. The first that fails is the reason. Each
  * image restores once at most: the wake consumes it before its key goes out (`consumed` otherwise).
  */
 export function memoryResume(input: {
