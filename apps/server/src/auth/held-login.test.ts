@@ -681,12 +681,17 @@ function github() {
 	let asked: string[] = [];
 	let next = 1;
 	let hold: { entered: PromiseWithResolvers<void>; gate: PromiseWithResolvers<void> } | undefined;
+	let lose = false;
 	let refresh = async (refreshToken: string): Promise<GitHubTokenGrant> => {
 		asked.push(refreshToken);
 		if (spent.has(refreshToken)) {
 			throw new GitHubTokenError("The refresh token passed is incorrect or expired.", 401, true);
 		}
 		spent.add(refreshToken);
+		if (lose) {
+			lose = false;
+			throw new Error("socket hang up");
+		}
 		let answer = { ...grant, accessToken: `ghu_${next}`, refreshToken: `ghr_${next}` };
 		next++;
 		let held = hold;
@@ -700,6 +705,10 @@ function github() {
 	return {
 		refresh,
 		asked,
+		/** Loses GitHub's answer to the next refresh, after GitHub has spent its token. */
+		loseNext() {
+			lose = true;
+		},
 		/** Holds the next refresh in flight, after GitHub has spent its token, until released. */
 		holdNext() {
 			hold = { entered: Promise.withResolvers(), gate: Promise.withResolvers() };
@@ -732,11 +741,105 @@ describe("a login ended while GitHub renews it", () => {
 				await sessions.revocations();
 				expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
 				expect(gh.asked).toEqual([grant.refreshToken]);
-				expect(revoked).toContain("ghu_1");
-				if (expired) expect(revoked).not.toContain(grant.accessToken);
+				// The token GitHub answered with, and the one the login had where it was still valid.
+				expect(revoked.toSorted()).toEqual(
+					expired ? ["ghu_1"] : [grant.accessToken, "ghu_1"].toSorted(),
+				);
 			},
 		);
 	}
+});
+
+describe("a login signed out of with its token still valid while GitHub renews it", () => {
+	it("has that token revoked at once, though it runs out before GitHub answers", async () => {
+		let { storage, issued, request, clock, options, revoked, advance } = await fixture();
+		let gh = github();
+		let sessions = new Sessions(storage, true, clock, options({ refresh: gh.refresh }));
+		expect(await sessions.restoreSealed()).toBe(1);
+		advance(grant.accessExpiresIn * 1_000 - 60_000);
+		let held = gh.holdNext();
+		let resolving = sessions.resolve(issued.id);
+		await held.entered.promise;
+		expect(await sessions.revoke(request)).toBe(issued.id);
+		advance(120_000);
+		held.gate.resolve();
+		await resolving;
+		await sessions.revocations();
+		expect(revoked.toSorted()).toEqual([grant.accessToken, "ghu_1"].toSorted());
+	});
+});
+
+describe("a login whose renewal's answer was lost", () => {
+	it("never presents that refresh token again to revoke it", async () => {
+		let { storage, issued, request, clock, options, revoked, advance } = await fixture();
+		let gh = github();
+		let sessions = new Sessions(storage, true, clock, options({ refresh: gh.refresh }));
+		expect(await sessions.restoreSealed()).toBe(1);
+		advance(grant.accessExpiresIn * 1_000 - 60_000);
+		gh.loseNext();
+		// GitHub spends the token, but its answer never arrives; the login goes on with its token.
+		expect((await sessions.resolve(issued.id))?.access.token).toBe(grant.accessToken);
+		advance(120_000);
+		expect(await sessions.revoke(request)).toBe(issued.id);
+		await sessions.revocations();
+		expect(gh.asked).toEqual([grant.refreshToken]);
+		expect(revoked).toEqual([]);
+	});
+});
+
+describe("a renewal storage took before it heard back", () => {
+	it("keeps the grant a read took from storage meanwhile, as the writer hands over", async () => {
+		let { storage, issued, clock, options, revoked, advance } = await fixture();
+		let gh = github();
+		let writing = true;
+		let sessions = new Sessions(
+			storage,
+			true,
+			clock,
+			options({ refresh: gh.refresh, writer: () => writing }),
+		);
+		expect(await sessions.restoreSealed()).toBe(1);
+		advance(grant.accessExpiresIn * 1_000 - 60_000);
+		let rotate = storage.sessions.rotate.bind(storage.sessions);
+		let committed = Promise.withResolvers<void>();
+		let heard = Promise.withResolvers<void>();
+		storage.sessions.rotate = async (...args) => {
+			let result = await rotate(...args);
+			committed.resolve();
+			await heard.promise;
+			return result;
+		};
+		let renewing = sessions.resolve(issued.id);
+		await committed.promise;
+		// The lease goes to the next writer; a request here takes the login from storage, then waits
+		// for the renewal under way.
+		writing = false;
+		let reading = sessions.resolve(issued.id);
+		await Bun.sleep(10);
+		heard.resolve();
+		expect((await renewing)?.access.token).toBe("ghu_1");
+		expect((await reading)?.access.token).toBe("ghu_1");
+		await sessions.revocations();
+		expect(revoked).toEqual([]);
+		expect((await storage.sessions.get(issued.id, clock()))!.credentials!.revision).toBe(2);
+	});
+
+	it("revokes the grant whose write lost to a sign-out", async () => {
+		let { storage, issued, request, clock, options, revoked, advance } = await fixture();
+		let gh = github();
+		let sessions = new Sessions(storage, true, clock, options({ refresh: gh.refresh }));
+		expect(await sessions.restoreSealed()).toBe(1);
+		advance(grant.accessExpiresIn * 1_000 - 60_000);
+		let held = gh.holdNext();
+		let renewing = sessions.resolve(issued.id);
+		await held.entered.promise;
+		// The sign-out lands while GitHub's answer is on its way: the renewal's write then loses.
+		expect(await sessions.revoke(request)).toBe(issued.id);
+		held.gate.resolve();
+		expect(await renewing).toBeUndefined();
+		await sessions.revocations();
+		expect(revoked.toSorted()).toEqual([grant.accessToken, "ghu_1"].toSorted());
+	});
 });
 
 describe("a login signed out of while the writer goes to renew it", () => {
