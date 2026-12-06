@@ -76,7 +76,7 @@ The inbox supports these actions:
 External agents on `/mcp` (and `orchestrate` `decisions` and `answer`) follow the same rules as the browser:
 
 - **`read_document`:** Accepts `includeDecisions`, `decisionStatus` (`"all"`, one status, or a list), and `decisionOrigin` (`"planner"`, `"conversation"`, or `"human"`), returning matching cards, revisions, draft flags, settled answers, and document-wide counts.
-- **`answer_decision`:** Takes a decision or question ID, open revision, `idempotencyKey`, and answer (`optionIds`, `text`, or `answers`). It refuses to overwrite an unsaved human draft (`draft-in-progress`), deduplicates retries, and triggers the same Planner follow-up as **Save**. See [Answering decisions with `answer_decision`](local-agent-mcp.md#answering-decisions-with-answer_decision).
+- **`answer_decision`:** Takes a decision or question ID, open revision, `idempotencyKey`, and answer (`optionIds`, `text`, or `answers`). It refuses to overwrite an unsaved human draft (`draft-in-progress`), deduplicates retries, and triggers the same Planner follow-up as **Save**. See [Answer decisions with `answer_decision`](mcp-tools.md#answer-decisions-with-answer_decision).
 
 ## Decisions raised from Chat (`CONVERSATION_PLAN`)
 

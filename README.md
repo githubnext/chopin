@@ -187,6 +187,7 @@ The following table lists guides for people collaborating in Chopin or connectin
 | Run codebase investigations on the pool                                      | [Codebase investigations](docs/investigations.md)          |
 | Turn approved plans into tracked builds                                      | [Building from a plan](docs/implementation-lifecycle.md)   |
 | Connect a coding agent (Claude Code, Codex, Copilot CLI, or Atomic) over MCP | [Connect a coding agent over MCP](docs/local-agent-mcp.md) |
+| Look up what each MCP tool takes, returns, and refuses                       | [Chopin MCP tool reference](docs/mcp-tools.md)             |
 
 ### Operating Chopin
 

@@ -155,20 +155,26 @@ test("chopin commands and options are the connector's, and its guide names every
 	]);
 });
 
-test("the MCP guide names every tool, and nothing else as one", () => {
+test("the MCP tool reference names every tool, and neither MCP page names anything else as one", () => {
 	let problems = checkMcp(
-		docs([
-			"docs/local-agent-mcp.md",
-			"Call `list_documents`, then `read_documents`. A missing scope answers `insufficient_scope`.",
-		]),
+		docs(
+			[
+				"docs/mcp-tools.md",
+				"Call `list_documents`, then `read_documents`. A missing scope answers `insufficient_scope`.",
+			],
+			["docs/local-agent-mcp.md", "Ask it to call `list_document`."],
+		),
 		facts(),
 	);
 	expect(messages(problems)).toEqual([
-		"docs/local-agent-mcp.md:1: never names `read_document`, an MCP tool in "
+		"docs/mcp-tools.md:1: never names `read_document`, an MCP tool in "
 		+ "apps/server/src/mcp.ts's TOOLS. Document it.",
-		"docs/local-agent-mcp.md:1: names `read_documents`, which isn't an MCP tool "
+		"docs/mcp-tools.md:1: names `read_documents`, which isn't an MCP tool "
 		+ "(apps/server/src/mcp.ts's TOOLS has list_documents, read_document). Fix the name, or add it "
 		+ "to EXCEPTIONS.mcpNames with what it is. Did you mean read_document?",
+		"docs/local-agent-mcp.md:1: names `list_document`, which isn't an MCP tool "
+		+ "(apps/server/src/mcp.ts's TOOLS has list_documents, read_document). Fix the name, or add it "
+		+ "to EXCEPTIONS.mcpNames with what it is. Did you mean list_documents?",
 	]);
 });
 
