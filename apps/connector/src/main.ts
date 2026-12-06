@@ -1123,7 +1123,7 @@ export async function connect(
 			: undefined;
 		// Where Chopin's keys are handed to the engine: a private folder in memory, emptied of what a
 		// connector stopped part way left there.
-		let keys = snapshotTools && snapshotKeyFolder(process.env);
+		let keys = snapshotTools && snapshotKeyFolder(process.env, directory);
 		let snapshot = snapshotTools && { ...snapshotTools, ...keys ? { keys } : {} };
 		snapshotPaths = snapshot || undefined;
 		let machine = stored
