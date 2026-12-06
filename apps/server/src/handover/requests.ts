@@ -11,16 +11,25 @@ const ABANDONED = Symbol("abandoned");
 
 export type Exempt = (request: Request, url: URL) => boolean | Promise<boolean>;
 
+/** The body of the 503 a held request is answered once its hold runs out. */
+export type RetryLater = { contentType: string; body: string };
+
 export type RequestsOptions = {
 	/** How long a held request waits before it is answered 503. */
 	holdMs: number;
 	/** Requests that need no lease: they are answered at once while others are held. */
 	exempt: Exempt;
+	/**
+	 * What a held request whose hold ran out is told, for a path whose clients read another body
+	 * than plain text; it is still a 503 with Retry-After.
+	 */
+	retryLater?: (request: Request, url: URL) => RetryLater | undefined;
 };
 
 export class Requests {
 	readonly #holdMs: number;
 	readonly #exempt: Exempt;
+	readonly #retryLater: RequestsOptions["retryLater"];
 	readonly #running = new Map<number, string>();
 	readonly #abandons = new Map<number, () => void>();
 	#sealed = false;
@@ -37,6 +46,7 @@ export class Requests {
 	constructor(options: RequestsOptions) {
 		this.#holdMs = options.holdMs;
 		this.#exempt = options.exempt;
+		this.#retryLater = options.retryLater;
 	}
 
 	/** Starts holding every request that needs the lease, until `release`. */
@@ -156,11 +166,13 @@ export class Requests {
 		this.#longest = Math.max(this.#longest, performance.now() - started);
 		if (outcome === "released") return undefined;
 		if (outcome === "expired") this.#expired++;
-		return new Response("standby", {
+		let answer = this.#retryLater?.(request, new URL(request.url))
+			?? { contentType: "text/plain; charset=utf-8", body: "standby" };
+		return new Response(answer.body, {
 			status: 503,
 			headers: {
 				"cache-control": "no-store",
-				"content-type": "text/plain; charset=utf-8",
+				"content-type": answer.contentType,
 				"retry-after": "1",
 			},
 		});

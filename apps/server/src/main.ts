@@ -160,6 +160,7 @@ import {
 	SystemTurns,
 } from "./mcp/invoke";
 import { answerDecisionFingerprint, IdempotentDecisionAnswers } from "./mcp/decisions";
+import { RESTARTING } from "./mcp";
 import { createNewDocument } from "./agent/new-documents";
 import { senderSignedIn, senderWrites } from "./chat/sender-access";
 import { buildState, orchestrate } from "./agent/orchestrate";
@@ -365,6 +366,9 @@ const requests = new Requests({
 		if (url.pathname === "/" || url.pathname.startsWith("/assets/")) return !config.devClient;
 		return !config.devClient && await Bun.file(join(CLIENT, url.pathname)).exists();
 	},
+	// An MCP client shows the body of a refused call, so it says what happened in its own terms.
+	retryLater: (_request, url) =>
+		url.pathname === "/mcp" ? { contentType: "application/json", body: RESTARTING } : undefined,
 });
 let experiments: ExperimentRuntime | undefined;
 /**

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 
+import { RESTARTING } from "../mcp";
 import { Requests } from "./requests";
 
 function request(path: string, method = "GET", signal?: AbortSignal): Request {
@@ -47,6 +48,34 @@ test("a request held past the bound is answered 503 with Retry-After, never 4xx"
 	expect([response.status, response.headers.get("retry-after")]).toEqual([503, "1"]);
 	expect(ran).toBe(false);
 	expect(gate.release()).toMatchObject({ held: 1, expired: 1 });
+});
+
+test("a held request whose hold runs out is told in the words its path asks for, still 503 with Retry-After", async () => {
+	let gate = new Requests({
+		holdMs: 40,
+		exempt: () => false,
+		retryLater: (_request, url) =>
+			url.pathname === "/mcp" ? { contentType: "application/json", body: RESTARTING } : undefined,
+	});
+	gate.hold();
+	let [mcp, other] = await Promise.all([
+		gate.handle(request("/mcp", "POST"), OK),
+		gate.handle(request("/api/session", "POST"), OK),
+	]);
+	expect([mcp!.status, mcp!.headers.get("retry-after"), mcp!.headers.get("content-type")])
+		.toEqual([503, "1", "application/json"]);
+	expect(await mcp!.json()).toEqual({
+		jsonrpc: "2.0",
+		id: null,
+		error: {
+			code: -32000,
+			message: "Chopin is restarting, and the server taking over isn't serving yet. Nothing in "
+				+ "this request was run. Send it again in a second.",
+			data: { retryAfterSeconds: 1 },
+		},
+	});
+	expect([other!.status, await other!.text()]).toEqual([503, "standby"]);
+	gate.release();
 });
 
 test("a held request whose client goes away stops being held", async () => {
