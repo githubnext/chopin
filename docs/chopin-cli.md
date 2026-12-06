@@ -115,16 +115,31 @@ Complete the prerequisite setup for your VM's operating system:
 
 ### 2. Stage the image (`chopin init`)
 
-During the image build, run `chopin init` with `CHOPIN_URL` and every agent, Planner, `--env`, `--install`, `--install-from`, `--sandbox-host`, and non-size `--capability` option:
+During the image build, run `chopin init` with `CHOPIN_URL` and the agent the pool runs:
 
 ```sh
-CHOPIN_URL=https://chopin.example chopin init \
-  --agent atomic \
-  --planner-command "my-planner" \
+CHOPIN_URL=https://CHOPIN_HOST chopin init --agent atomic
+```
+
+Replace `CHOPIN_HOST` with your Chopin server's host.
+
+`chopin init` installs MXC, runs the sandbox start check, builds every agent's tools directory, and saves the settings `chopin connect` runs at boot. It pairs nothing, installs no service, and doesn't contact the server. When it finishes, it prints the `chopin connect` command to run at boot.
+
+To run a Planner backend of your own, or to label the machine for documents that need a tool, add those options. The Planner's program has to be installed into the tools, so give its install command too:
+
+```sh
+CHOPIN_URL=https://CHOPIN_HOST chopin init --agent atomic \
+  --planner-command PLANNER_COMMAND \
+  --planner-install 'npm install -g PLANNER_PACKAGE' \
   --capability tool:cuda
 ```
 
-`chopin init` installs MXC, runs the sandbox start check, builds every agent's tools directory, and saves the settings `chopin connect` runs at boot. It pairs nothing, installs no service, and doesn't contact the server.
+Replace the following:
+
+- `PLANNER_COMMAND`: the command that runs a document's Planner, such as the program `PLANNER_PACKAGE` installs.
+- `PLANNER_PACKAGE`: the npm package that installs that program.
+
+Every option `chopin init` takes is in [Commands and environment](#commands-and-environment).
 
 ### 3. Boot and join the pool
 

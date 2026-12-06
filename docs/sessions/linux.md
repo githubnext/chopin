@@ -37,7 +37,20 @@ You need the following:
    apt-get install -y bubblewrap slirp4netns uidmap
    ```
 
-2. Extract the pinned `lxc-exec` binary from `@microsoft/mxc-sdk` `1.1.0` (verified against the SHA-256 digest in `apps/connector/src/windows-mxc.ts`) to `/opt/chopin/mxc/1.1.0/x64/lxc-exec`, owned by `root`. `chopin` uses that path when valid and never writes to it; otherwise it installs under `BASE_DIR/mxc/1.1.0/bin/x64/lxc-exec`, which requires updating the AppArmor profile path to match.
+2. Install the pinned `lxc-exec` from `@microsoft/mxc-sdk` `1.1.0`, owned by `root`. Check both SHA-256 digests; they're the ones this `chopin` release pins:
+
+   ```bash
+   SDK_SHA256=22806bcc1ff61768c47c8463905129cd479a96bcfcd54c9acf93f316e4b82e19
+   EXEC_SHA256=1c0ef66ef237405051747ff5bab0b3796932a7938137f516dc2c5f076756095a
+   curl -fsSLO https://registry.npmjs.org/@microsoft/mxc-sdk/-/mxc-sdk-1.1.0.tgz
+   echo "$SDK_SHA256  mxc-sdk-1.1.0.tgz" | sha256sum -c
+   tar xzf mxc-sdk-1.1.0.tgz
+   echo "$EXEC_SHA256  package/bin/x64/lxc-exec" | sha256sum -c
+   install -D -o root -g root -m 0755 package/bin/x64/lxc-exec \
+     /opt/chopin/mxc/1.1.0/x64/lxc-exec
+   ```
+
+   `chopin` uses `/opt/chopin/mxc/1.1.0/x64/lxc-exec` when it's there and valid, and never writes to it. Without it, `chopin init` installs `lxc-exec` under `BASE_DIR/mxc/1.1.0/bin/x64/lxc-exec` instead, and the AppArmor profile in the next step must name that path.
 3. Create `/etc/apparmor.d/mxc-lxc-exec` to let `lxc-exec` and its network supervisor create user namespaces while binding the rule to the root-owned path:
 
    ```text

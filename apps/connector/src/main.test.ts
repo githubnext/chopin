@@ -1408,8 +1408,24 @@ test("--help or -h with any command, or chopin windows alone, shows the help and
 			process.exitCode = 0;
 			await runCli(argv, { host });
 			expect(process.exitCode, argv.join(" ")).toBe(0);
-			expect(shown, argv.join(" ")).toStartWith(`Usage: ${SELF} <command>`);
+			// Each command's own help: its usage, then the exit codes, and where the rest is.
+			expect(shown, argv.join(" ")).toStartWith(`Usage: ${SELF} ${argv[0]} `);
+			expect(shown, argv.join(" ")).toContain("\nExit codes:\n");
+			expect(shown, argv.join(" ")).toEndWith(`Run \`${SELF} help\` for every command.\n`);
 		}
+		// init's help shows what init takes, and nothing only a boot's connect does.
+		shown = "";
+		await runCli(["init", "--help"], { host });
+		expect(shown).toContain("Options for init and connect:");
+		expect(shown).not.toContain("Options for connect only:");
+		expect(shown).not.toContain("CHOPIN_POOL_KEY");
+		shown = "";
+		await runCli(["connect", "--help"], { host });
+		expect(shown).toContain("Options for connect only:");
+		// The whole help is `chopin help`'s.
+		shown = "";
+		await runCli(["help"], { host });
+		expect(shown).toStartWith(`Usage: ${SELF} <command>`);
 		expect(calls).toEqual([]);
 	} finally {
 		console.log = log;
