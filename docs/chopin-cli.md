@@ -66,7 +66,7 @@ Replace `CHOPIN_HOST` with your Chopin server's host. `GITHUB_TOKEN` is your Git
 
 A pool status or scaler token used on an operator-only endpoint answers `403 operator-required`. An endpoint that can't answer now, such as while Chopin's database doesn't respond, answers `503 unavailable` with `Retry-After: 5`. A `503` doesn't say whether the request took effect, so wait that many seconds and then:
 
-- Send a `GET`, `PUT`, or `DELETE`, or a drain, retire, revoke, or fence request, again as it was: each is safe to repeat. A repeat may answer that nothing is left to do, such as `404 not-found` for a token already revoked.
+- Send a `GET`, `PUT`, or `DELETE`, or a drain, retire, revoke, fence, or start-breaker reset request, again as it was: each is safe to repeat. A repeat may answer that nothing is left to do, such as `404 not-found` for a token already revoked. A start-breaker reset sent again asks for the documents an earlier one couldn't; if Chopin restarted in between, the restart already asked for every document whose message waits.
 - Mint a pairing key again: a new key for the same label replaces one not spent yet.
 - Mint a scaler or status token again only if you still need one: the first request may have minted a token you never received, which nobody holds but stays active.
 
