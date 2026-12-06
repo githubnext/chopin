@@ -524,14 +524,19 @@ const VERSION = "fedcba9876543210fedcba9876543210";
 
 describe("a key in Key Vault, used strictly", () => {
 	it("wraps and unwraps a key through its own operations, and unwraps only at the version it is told", async () => {
+		// Key Vault answers bytes of its own, unlike anything it was sent.
 		let { key, asked } = keyAnswering(
-			entry => Response.json({ kid: `${SHORT}/${VERSION}`, value: String(entry.body!.value) }),
+			entry =>
+				Response.json({
+					kid: `${SHORT}/${VERSION}`,
+					value: entry.url.pathname.endsWith("/wrapkey") ? "CQkJ" : "CAg",
+				}),
 			SHORT,
 		);
 		let wrapped = await key.wrap("RSA-OAEP-256", new Uint8Array([1, 2, 3]));
-		expect(wrapped).toEqual({ keyId: `${SHORT}/${VERSION}`, value: new Uint8Array([1, 2, 3]) });
+		expect(wrapped).toEqual({ keyId: `${SHORT}/${VERSION}`, value: new Uint8Array([9, 9, 9]) });
 		let unwrapped = await key.unwrap("RSA-OAEP-256", new Uint8Array([4, 5]), `${SHORT}/${VERSION}`);
-		expect(unwrapped.value).toEqual(new Uint8Array([4, 5]));
+		expect(unwrapped.value).toEqual(new Uint8Array([8, 8]));
 		expect(asked.map(entry => `${entry.method} ${entry.url.origin}${entry.url.pathname}`)).toEqual([
 			`POST ${SHORT}/wrapkey`,
 			`POST ${SHORT}/${VERSION}/unwrapkey`,
