@@ -178,7 +178,7 @@ test("variables the code reads are documented, a table's short names included", 
 			["CHOPIN_TOKEN", "apps/server/src/a.ts:1"],
 			["CHOPIN_TOKEN_FILE", "apps/server/src/a.ts:2"],
 			["SESSION_KEY", "apps/server/src/a.ts:3"],
-			["HOME", "apps/server/src/home.ts:13"],
+			["PATH", "apps/server/src/path.ts:13"],
 			["PROXY_PORT", "apps/server/src/git-proxy/main.ts:71"],
 		]),
 	});
