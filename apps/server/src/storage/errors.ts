@@ -29,6 +29,17 @@ export class WriteGivenUp extends StorageError {
 	}
 }
 
+/**
+ * The database could not be reached, or ended the connection under the request: what a failover
+ * or a restart of the database looks like from here. It passes, so the same request may succeed
+ * when it is tried again.
+ */
+export class StorageUnreachable extends StorageError {
+	constructor(message: string, cause: unknown) {
+		super("unavailable", message, { cause });
+	}
+}
+
 export class PoolVmMappingMissing extends StorageError {
 	constructor() {
 		super("conflict", "The Azure VM is not registered for pairing");

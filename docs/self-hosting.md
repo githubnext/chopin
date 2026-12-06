@@ -563,6 +563,35 @@ The following table lists what the snapshot store's routes answer, and the serve
 
 PostgreSQL holds one `chopin:writer` lease (30 s TTL, renewed every 10 s). Stop Chopin before restoring backups. After a crash, wait up to 30 s for lease expiry before takeover.
 
+### When the database is unavailable
+
+A managed PostgreSQL's failover or maintenance restart refuses connections for seconds to minutes. Chopin keeps serving through a short outage and comes back by itself after a long one:
+
+- **Up to 15 s:** The server keeps serving. A save the database drops waits and runs again, for as long as the server holds the writer lease. An editor's change is acknowledged only after it's committed, and until then the browser keeps it and sends it again after a reconnect.
+- **Longer than 25 s:** The server can no longer renew the writer lease, so it stops. Between 15 s and 25 s, whether it stops depends on when it last renewed the lease.
+- **After the server stops:** The process that starts next, or a slot waiting with `HANDOVER=wait`, waits for the database instead of exiting, so a restart policy's backoff doesn't add to the outage. It takes the writer lease within about 5 s of the database answering again, then starts as usual.
+
+While a process waits, the server log says where it's trying to reach and why it can't, then how long the wait took:
+
+```text
+chopin: can't reach the database at pg.internal:5432 (Failed to connect); trying again until it answers
+chopin: the database at pg.internal:5432 answered after 142 s (37 tries)
+```
+
+The process keeps logging that it's waiting every 30 s. A wrong host in `DATABASE_URL` looks the same as a database that's down, so check the host the log names. A wrong password or database name stops the process at once, and the log says which:
+
+```text
+chopin: storage could not start - cannot check storage (password authentication failed for user "chopin")
+```
+
+If your PostgreSQL keeps a standby in another availability zone, a failover leaves the primary in the standby's zone. Every commit then crosses zones and takes about 2.5 times as long, which lowers how many edits a second the server can save. After a failover, fail the primary back to the server's zone at a quiet time. For example, with Azure Database for PostgreSQL flexible server:
+
+```bash
+az postgres flexible-server restart --resource-group RESOURCE_GROUP --name SERVER_NAME --failover Planned
+```
+
+Replace `RESOURCE_GROUP` and `SERVER_NAME` with the database server's resource group and name. A planned failover refuses connections for about 20 s, which the server usually serves through.
+
 ### Seal stored credentials under a Key Vault key
 
 Chopin stores the credentials it holds for people and launches in PostgreSQL, encrypted: sign-ins' GitHub tokens, AI accounts' keys and sign-in tokens, and launches' repository database passwords. By default each is encrypted with a key derived from `SESSION_ENCRYPTION_KEY`, so anyone who has that key and a database copy can open every credential. With `CREDENTIAL_SEAL=key-vault`, each credential is encrypted again under a random key of its own, and Azure Key Vault encrypts that key under a Key Vault key the server can't read. A database copy and `SESSION_ENCRYPTION_KEY` then open nothing without Key Vault, and only a server holding `SESSION_ENCRYPTION_KEY` can make a credential that opens.
@@ -648,6 +677,7 @@ Add the new callback URL to your GitHub App beside the old one, keep the old dom
 - **`503` "GitHub organization membership is temporarily unavailable":** Confirm **Members: Read-only** is saved on the App, installed on every org in `GITHUB_ALLOWED_ORGANIZATIONS` and `GITHUB_ALLOWED_TEAMS`, and accepted by an org owner. See [Organization admission](authentication.md#organization-admission).
 - **Server started right after a crash waits before it starts:** A server that stopped without warning (killed, or crashed) keeps the `chopin:writer` lease until it expires, at most 30 seconds after it last renewed it. A server started in that time logs `chopin: waiting up to Ns for the previous server's writer lease to expire (held until <time>); if a running server still renews it, this one exits 5 seconds after that`, waits, then starts. Nothing needs doing.
 - **Second process refuses to start:** If the lease is still held after that wait, another server is running and renewing it, and the new one exits at most 35 seconds after it first read the lease (the time the lease had left, at most 30 seconds, plus 5), with `chopin: storage writer lease could not start - another Chopin instance is running and still renews the database's writer lease, held until <time>: stop it, or start this one with HANDOVER=wait to take over once it stops.` Use `HANDOVER=wait` for overlapping deploys too.
+- **Server logs `can't reach the database at HOST:PORT` and doesn't become ready:** It's waiting for PostgreSQL. Confirm that the database is up and that `HOST:PORT` is the host in `DATABASE_URL`. See [When the database is unavailable](#when-the-database-is-unavailable).
 - **UI returns 404 while API works:** Run `bun run build` or fix `CLIENT_DIR`.
 - **A Planner, build, or investigation fails to start on a pool machine:** Chat shows only the classified failure kind (and exit status for a Planner). When the connector reports recent `stderr` lines (up to 5 lines of 300 characters each, sandbox launcher lines like `bwrap:` / `lxc-exec` first, scrubbed of secrets and terminal controls), Chopin scrubs them again and writes them only to the server log (`chopin: <launch ids> failed to start; what it last printed:`), never to the document, Chat, or status.
 - **Pool launches wait while VMs are free:** If the server logs `chopin: pool machine <id> wasn't leased now; its launch keeps its place in line, and no runner is leased for 2000 ms`, the database didn't record a VM's lease within 2 seconds. The launch is placed once the database records leases in time again. Check the database's CPU, commit latency, and connection count. See [Hosted runner pool](chopin-cli.md#the-pool).

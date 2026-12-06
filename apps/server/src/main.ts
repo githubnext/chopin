@@ -249,9 +249,10 @@ import {
 } from "./socket/decision-watch";
 import { OpenSockets } from "./socket/open-sockets";
 import { SessionSockets } from "./socket/session-sockets";
-import { StorageError } from "./storage/errors";
+import { StorageError, StorageUnreachable } from "./storage/errors";
 import { machineUser } from "./storage/model";
 import { createStorage } from "./storage/registry";
+import { databaseHost, untilReachable } from "./storage/reachable";
 import { WriterLease } from "./storage/writer-lease";
 import {
 	broadcast,
@@ -625,6 +626,7 @@ function documentBackend(): Service.Backend {
 			if (!writerLease.held) throw new Error("storage writer lease is unavailable");
 			return writerLease.held;
 		},
+		writer: () => writerLease.holds(),
 		fatal: err => {
 			console.error("chopin: plan persistence failed -", err);
 			abandon();
@@ -819,6 +821,34 @@ async function placeInvestigationReference(
 	});
 }
 
+/**
+ * The research an earlier process left unfinished: what is pending, then what ended. A database
+ * that can't be reached meanwhile is tried again in a while; any other failure stops the process.
+ */
+function recoverResearch(): void {
+	let recovering: Promise<void> = (async () => {
+		let recovery = await researchService!.recoverPendingPlannerInline(placeResearchReference);
+		scheduleResearchRecovery(recovery.deferred);
+		await researchService!.recoverTerminalPlannerInline();
+	})().catch(err => {
+		if (unreachableWhileWriter(err)) {
+			console.warn("chopin: research recovery couldn't reach the database; trying again -", err);
+			// Over the schedule's pending-only recovery, which this one does too.
+			if (researchRecoveryTimer) clearTimeout(researchRecoveryTimer);
+			researchRecoveryTimer = setTimeout(() => {
+				researchRecoveryTimer = undefined;
+				if (!draining) recoverResearch();
+			}, RESEARCH_RECOVERY_RETRY_MS);
+			return;
+		}
+		console.error("chopin: research recovery failed -", err);
+		abandon();
+	}).finally(() => {
+		if (recoveringResearch === recovering) recoveringResearch = undefined;
+	});
+	recoveringResearch = recovering;
+}
+
 function scheduleResearchRecovery(deferred: number): void {
 	if (deferred === 0 || researchRecoveryTimer || draining) return;
 	researchRecoveryTimer = setTimeout(() => {
@@ -829,6 +859,14 @@ function scheduleResearchRecovery(deferred: number): void {
 				scheduleResearchRecovery(result.deferred);
 			},
 			err => {
+				if (unreachableWhileWriter(err)) {
+					console.warn(
+						"chopin: research reference recovery couldn't reach the database; trying again -",
+						err,
+					);
+					scheduleResearchRecovery(1);
+					return;
+				}
 				console.error("chopin: research reference recovery failed -", err);
 				abandon();
 			},
@@ -3557,7 +3595,29 @@ function abandon(): void {
 	stop(false);
 }
 
+/**
+ * How long a process that cannot go on gives its last steps. A database that stopped answering
+ * without closing the connection holds a query for minutes, and the next process, or this one
+ * restarted, would wait for it.
+ */
+const ABANDON_EXIT_MS = 10_000;
+
+/** Whether `err` is a database that can't be reached, met while this process is still the writer. */
+function unreachableWhileWriter(err: unknown): boolean {
+	return err instanceof StorageUnreachable && writerLease.holds() && !draining;
+}
+
 function stop(graceful: boolean): void {
+	if (!graceful) {
+		setTimeout(() => {
+			console.error(
+				`chopin: stopping took over ${
+					ABANDON_EXIT_MS / 1_000
+				} s, so the process exits without the steps left`,
+			);
+			process.exit(1);
+		}, ABANDON_EXIT_MS).unref();
+	}
 	void drain(graceful).then(
 		() => process.exit(0),
 		err => {
@@ -5438,11 +5498,15 @@ registerConnectorScript(router, {
 registerHealthRoutes(router, readiness);
 
 try {
-	await storage.health();
+	await untilReachable(() => storage.health(), { where: databaseHost(config.storage.url) });
 } catch (err) {
 	await storage.close().catch(() => {});
 	let reason = err instanceof Error ? err.message : String(err);
-	console.error(`chopin: storage could not start - ${reason}`);
+	// The database's own words: a password it refused, or a database it doesn't have.
+	let cause = err instanceof Error && err.cause instanceof Error
+		? ` (${err.cause.message.replace(/\/\/[^@\s/]*@/g, "//")})`
+		: "";
+	console.error(`chopin: storage could not start - ${reason}${cause}`);
 	process.exit(1);
 }
 
@@ -5530,29 +5594,32 @@ try {
 	} else {
 		// A server that stopped without warning keeps the lease until it expires, as nothing renews
 		// it: one started by hand right after waits that out, and only a running writer refuses it.
-		acquired = await outlastStoppedHolder(storage.leases, {
-			name: "chopin:writer",
-			owner,
-			ttlMs: LEASE_TTL_MS,
-			pollMs: LEASE_POLL_MS,
-			graceMs: LEASE_GRACE_MS,
-			waiting: (left, holder) =>
-				console.log(
-					`chopin: waiting up to ${
-						Math.ceil(left / 1000)
-					}s for the previous server's writer lease to expire (held until ${holder.expiresAt.toISOString()}); `
-						+ `if a running server still renews it, this one exits ${
-							LEASE_GRACE_MS / 1000
-						} seconds after that`,
-				),
-			failed: err =>
-				console.warn(
-					`chopin: could not read the writer lease; trying again - ${leaseReadFailure(err)}`,
-				),
-		}).catch(err => {
-			console.warn(`chopin: could not read the writer lease - ${leaseReadFailure(err)}`);
-			return undefined;
-		});
+		// While the database can't be reached at all, the start waits for it (`untilReachable`), as for
+		// the health check: a restart during a database failover then serves once it is back.
+		acquired = await untilReachable(() =>
+			outlastStoppedHolder(storage.leases, {
+				name: "chopin:writer",
+				owner,
+				ttlMs: LEASE_TTL_MS,
+				pollMs: LEASE_POLL_MS,
+				graceMs: LEASE_GRACE_MS,
+				waiting: (left, holder) =>
+					console.log(
+						`chopin: waiting up to ${
+							Math.ceil(left / 1000)
+						}s for the previous server's writer lease to expire (held until ${holder.expiresAt.toISOString()}); `
+							+ `if a running server still renews it, this one exits ${
+								LEASE_GRACE_MS / 1000
+							} seconds after that`,
+					),
+				failed: err =>
+					console.warn(
+						`chopin: could not read the writer lease; trying again - ${leaseReadFailure(err)}`,
+					),
+			}), { where: databaseHost(config.storage.url) }).catch(err => {
+				console.warn(`chopin: could not read the writer lease - ${leaseReadFailure(err)}`);
+				return undefined;
+			});
 	}
 	if (warming) clearTimeout(warming);
 	if (!acquired) {
@@ -5721,18 +5788,9 @@ try {
 			}`,
 		);
 		// After readiness, because it grows with the work a document left unfinished and a
-		// proxy must not wait for that. A failure stops the process, as it did before readiness.
-		let recovering: Promise<void> = (async () => {
-			let recovery = await researchService.recoverPendingPlannerInline(placeResearchReference);
-			scheduleResearchRecovery(recovery.deferred);
-			await researchService.recoverTerminalPlannerInline();
-		})().catch(err => {
-			console.error("chopin: research recovery failed -", err);
-			abandon();
-		}).finally(() => {
-			if (recoveringResearch === recovering) recoveringResearch = undefined;
-		});
-		recoveringResearch = recovering;
+		// proxy must not wait for that. A failure stops the process, as it did before readiness,
+		// unless the database could not be reached.
+		recoverResearch();
 	}
 } catch (err) {
 	let expiring = experiments?.connections.stopExpiring();
