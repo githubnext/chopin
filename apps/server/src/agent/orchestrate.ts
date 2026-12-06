@@ -472,6 +472,11 @@ export type OrchestrateDeps = NewDocumentDeps & {
 	/** Starts (or drafts-then-starts, retries, or rebuilds) a created document's build. */
 	startBuild?: (input: StartPlanBuildInput) => Promise<StartPlanBuildResult>;
 	/**
+	 * Now on the database's clock: a build's start, read before its caller is authorized, so signing
+	 * them out everywhere after that refuses it. Read as each build is queued where not given.
+	 */
+	now?: () => Promise<Date>;
+	/**
 	 * Optional caller write authorization override (used by MCP callers authenticated via bearer or
 	 * launch token rather than a browser login). Defaults to `deps.login` + `deps.repository`.
 	 */
@@ -981,6 +986,9 @@ async function buildTargets(
 	let chosen = args.targets
 		? all.filter(channel => args.targets!.some(wanted => names(deps, channel, wanted)))
 		: all;
+	// Asked for as of now, before the caller is authorized: signing them out everywhere from then
+	// on refuses the builds.
+	let asked = await deps.now?.();
 	let auth = await authorizeWrite(deps, request, source);
 	if (!auth.ok) return refused(auth.reason);
 	let hosted: HostedRepository = {
@@ -1005,6 +1013,8 @@ async function buildTargets(
 					: {}),
 				...(args.retry !== undefined ? { retry: args.retry } : {}),
 				...(args.rebuild !== undefined ? { rebuild: args.rebuild } : {}),
+				// Its person's, as authorized: only theirs counts from before that.
+				...(asked && auth.user.id === request.creator.userId ? { asked } : {}),
 			});
 		} catch (err) {
 			console.error("[chat] building a created document failed:", err);

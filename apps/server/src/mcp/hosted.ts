@@ -108,6 +108,12 @@ export type HostedCaller = {
 	 */
 	scopes?: readonly string[];
 	/**
+	 * Reads the caller's credential again, as the call's start read it: false once it stands no
+	 * more (its grant or launch ended, as signing its person out everywhere ends them). None for a
+	 * credential Chopin can't end, a person's own GitHub token.
+	 */
+	standing?: () => Promise<boolean>;
+	/**
 	 * A launch's MCP token: the documents it may reach, in one repository, and how that
 	 * repository's access is read (with the machine's own grant) instead of `oauthToken`.
 	 */
@@ -620,6 +626,15 @@ export function hosted(
 		directRepositoryFor(auth, caller, owner, name);
 	let locatedChannel = (caller: HostedCaller, locator: string) =>
 		locateDocument(auth, caller, locator);
+	/** Now on the database's clock, which signing a person out everywhere is stamped on. */
+	let storedNow = async () => auth.storage.now ? await auth.storage.now() : auth.clock();
+	/** What a build answers when its person's sign-in, or the caller's grant or launch, has ended. */
+	let signedOutBuild = (caller: HostedCaller) => ({
+		status: "refused" as const,
+		code: "sign-in-required" as const,
+		message: `@${caller.user.login} signed out of Chopin, so no new build starts `
+			+ `for them. They can sign in again at ${auth.config.origin} to start new work.`,
+	});
 
 	async function writableChannel(caller: HostedCaller, locator: string) {
 		let located = await locatedChannel(caller, locator);
@@ -927,11 +942,14 @@ export function hosted(
 			let oauthToken = match[1]!;
 			if (claimsMcpToken(oauthToken)) {
 				// A Planner's call names the launch of the session whose work made it.
-				let caller = await callbacks.launchCaller?.(
-					oauthToken,
-					request.headers.get(AI_LAUNCH_HEADER) ?? undefined,
-				);
-				return caller && { ...caller, signal: request.signal };
+				let sessionLaunch = request.headers.get(AI_LAUNCH_HEADER) ?? undefined;
+				let caller = await callbacks.launchCaller?.(oauthToken, sessionLaunch);
+				return caller && {
+					...caller,
+					signal: request.signal,
+					standing: async () =>
+						(await callbacks.launchCaller?.(oauthToken, sessionLaunch))?.user.id === caller.user.id,
+				};
 			}
 			// A token Chopin issued for `/mcp` names a person through their grant. Their GitHub reads use
 			// their own login's token, held here; the bearer itself goes nowhere.
@@ -942,6 +960,9 @@ export function hosted(
 					user: person.user,
 					scopes: person.scopes,
 					signal: request.signal,
+					standing: async () =>
+						(await auth.oauth?.current(person.grantId, auth.oauth.resource))?.user.id
+							=== person.user.id,
 				};
 			}
 			// A GitHub App installation token reaches GitHub only, never Chopin's tools; a launch's own
@@ -1343,6 +1364,9 @@ export function hosted(
 					? {
 						buildPlan: {
 							async build(caller, input) {
+								// Asked for as of now, before the caller's credential and their sign-in are
+								// read again below: signing them out everywhere from then on refuses the build.
+								let asked = await storedNow();
 								let located = await locatedChannel(caller, input.id);
 								if (!located) {
 									return { status: "refused", code: "document-unavailable" };
@@ -1367,14 +1391,9 @@ export function hosted(
 								let session = await auth.sessions.forUser(caller.user.id);
 								// A build is new work: a launch whose person signed out, such as a Planner turn
 								// still finishing on that sign-in, starts none.
-								if (caller.launch && !session) {
-									return {
-										status: "refused",
-										code: "sign-in-required",
-										message: `@${caller.user.login} signed out of Chopin, so no new build starts `
-											+ `for them. They can sign in again at ${auth.config.origin} to start new work.`,
-									};
-								}
+								if (caller.launch && !session) return signedOutBuild(caller);
+								// The caller's grant or launch, the last thing read before the build is asked for.
+								if (caller.standing && !await caller.standing()) return signedOutBuild(caller);
 								return callbacks.startBuild!({
 									channel,
 									repository: {
@@ -1399,6 +1418,7 @@ export function hosted(
 										: {}),
 									...(input.retry !== undefined ? { retry: input.retry } : {}),
 									...(input.rebuild !== undefined ? { rebuild: input.rebuild } : {}),
+									asked,
 								});
 							},
 						},
@@ -1669,9 +1689,15 @@ export function hosted(
 								decisions: readDocumentDecisions,
 								answerDecision: input => answerChannelDecision(input.channel, input.user, input),
 								...(callbacks.startBuild ? { startBuild: callbacks.startBuild } : {}),
+								// A build's start, read before its caller is authorized (`authorize`).
+								now: storedNow,
 								authorize: async () => {
 									if (!canWrite) return { ok: false, reason: "repository-forbidden" };
 									let session = await auth.sessions.forUser(caller.user.id);
+									// The caller's grant or launch, read again after anything this call read before it.
+									if (caller.standing && !await caller.standing()) {
+										return { ok: false, reason: "sign-in-required" };
+									}
 									return {
 										ok: true,
 										user: caller.user,

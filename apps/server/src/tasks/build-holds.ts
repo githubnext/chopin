@@ -50,6 +50,13 @@ export const REVISION_CHANGED = "the document changed after Build plan was press
 export const PRESSER_SIGNED_OUT = "You were signed out of Chopin as you pressed Build plan. "
 	+ "Sign in again, then select Build plan.";
 
+/**
+ * What Chat says, whole, of a kept press whose presser was signed out everywhere after pressing
+ * Build: its build is never queued.
+ */
+export const SIGNED_OUT_AFTER_PRESS = "This build didn't start because you signed out everywhere "
+	+ "after pressing Build. Press Build again to start it.";
+
 /** Why a Build plan press was refused when the document changed between its read and the press. */
 export const DOCUMENT_CHANGED_AS_PRESSED = "The document changed as you pressed Build plan. "
 	+ "Select Build plan to build it as it is now.";
@@ -106,10 +113,12 @@ export type BuildHoldDeps = {
 	 */
 	sessionLive: (sessionId: string) => Promise<boolean>;
 	/**
-	 * Whether `userId` was ever signed out everywhere: a Build plan press kept with no time of its
-	 * own, as one an earlier release kept, counts as made before any such sign-out.
+	 * Whether `userId` was signed out everywhere at or after `asked`, a Build plan press's time on
+	 * the database's clock, or while that sign-out is still being finished (`signedOutSince`). A
+	 * press kept with no time of its own, as one an earlier release kept, counts as made before any
+	 * such sign-out.
 	 */
-	signedOutEverywhere?: (userId: string) => Promise<boolean>;
+	signedOutEverywhere?: (userId: string, asked?: Date) => Promise<boolean>;
 	/** Runs `action` after `ms`; the function it returns stops it. */
 	after?: (ms: number, action: () => void) => () => void;
 	/** A clock that only moves forward, in milliseconds, that a draft's silence is timed on. */
@@ -220,15 +229,20 @@ export function buildHolds(deps: BuildHoldDeps) {
 
 	/**
 	 * For an agent's request: whether the very login its caller asked under is still signed in, so a
-	 * sign-out since, even one followed by a new sign-in, refuses it. For a Build plan press kept
-	 * with no time of its own, as an earlier release kept one: whether its presser was never signed
-	 * out everywhere, as it counts as made before any such sign-out, and its build is never given a
-	 * time after one. A press with its time counts from it (`asked`).
+	 * sign-out since, even one followed by a new sign-in, refuses it. For a Build plan press: whether
+	 * its presser was not signed out everywhere since they pressed (`asked`), a sign-out still being
+	 * finished included, so its build is never queued after one; an ordinary sign-out of a browser
+	 * leaves it be. A press kept with no time of its own, as an earlier release kept one, counts as
+	 * made before any such sign-out.
 	 */
 	async function stillSignedIn(hold: BuildHold): Promise<boolean> {
 		if (!hold.options?.signIn) {
-			if (hold.options?.asked !== undefined || !deps.signedOutEverywhere) return true;
-			return !await deps.signedOutEverywhere(hold.userId);
+			if (!deps.signedOutEverywhere) return true;
+			let asked = hold.options?.asked;
+			return !await deps.signedOutEverywhere(
+				hold.userId,
+				asked === undefined ? undefined : new Date(asked),
+			);
 		}
 		let sessionId = hold.options.sessionId;
 		return sessionId !== undefined && await deps.sessionLive(sessionId);
@@ -236,7 +250,8 @@ export function buildHolds(deps: BuildHoldDeps) {
 
 	/** Why the hold's person may not start its work: signed out, or no longer able to edit. */
 	async function notAllowed(hold: BuildHold): Promise<string> {
-		return await stillSignedIn(hold) ? lostAccess(hold) : signedOut(hold);
+		if (await stillSignedIn(hold)) return lostAccess(hold);
+		return hold.options?.signIn ? signedOut(hold) : SIGNED_OUT_AFTER_PRESS;
 	}
 
 	function unwatch(channelId: string): void {
@@ -299,7 +314,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 			);
 		}
 		if (reason === undefined) return "built";
-		await deps.notice(channelId, `Build didn’t start: ${reason}.`).catch(err =>
+		await deps.notice(channelId, endedText(reason)).catch(err =>
 			console.error("chopin: could not say why a held Build didn't start -", err)
 		);
 		return "ended";
@@ -510,7 +525,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 			by: hold.userId,
 			until: hold.expiresAt.toISOString(),
 			...(hold.ended
-				? { state: "ended" as const, ended: `Build didn’t start: ${hold.ended}.` }
+				? { state: "ended" as const, ended: endedText(hold.ended) }
 				: hold.endedAt
 				? { state: "built" as const }
 				: {
@@ -643,7 +658,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 			let told = (ended: DraftedBuild) => {
 				if (followed) void settle(followed, ended);
 				else if (followed === false && ended.kind === "ended") {
-					void deps.notice(channelId, `Build didn’t start: ${ended.reason}.`).catch(err =>
+					void deps.notice(channelId, endedText(ended.reason)).catch(err =>
 						console.error("chopin: could not say why a Build didn't start -", err)
 					);
 				} else outcome = ended;
@@ -770,6 +785,11 @@ function sameTerms(
 	let kept = options ?? { retry: true };
 	return !!kept.requireSettledDecisions === !!input.requireSettledDecisions
 		&& !!kept.retry === !!input.retry;
+}
+
+/** What Chat and the page say of a hold that ended without a build, for `reason`. */
+function endedText(reason: string): string {
+	return reason === SIGNED_OUT_AFTER_PRESS ? reason : `Build didn’t start: ${reason}.`;
 }
 
 /** Its presser can no longer edit the document. */

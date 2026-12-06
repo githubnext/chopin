@@ -762,6 +762,70 @@ describe("admitting a Build plan press while the Planner sleeps", () => {
 		expect(w.starts[0]).toMatchObject({ retry: true });
 	});
 
+	/**
+	 * A world whose presser's sign-outs everywhere are kept as times on the database's clock, as
+	 * `signedOutSince` compares them with a press's time; and a press admitted at `pressed`.
+	 */
+	async function timedPress(pressed: Date) {
+		let w = await world();
+		let signedOutAt = new Map<string, Date>();
+		w.deps.signedOutEverywhere = async (userId, asked) => {
+			let at = signedOutAt.get(userId);
+			return at !== undefined && (asked === undefined || asked.getTime() <= at.getTime());
+		};
+		w.deps.storedNow = async () => pressed;
+		w.state.logins.add("press-login");
+		let admitted = await w.holds.admit({
+			press: press(w),
+			current: () => 4,
+			ask: async () => {},
+			refusal: async () => ({ reason: "waiting", message: "Waiting for a machine." }),
+			sessionId: "press-login",
+		});
+		expect(admitted).toMatchObject({ kind: "held" });
+		return { w, signedOutAt };
+	}
+
+	test("builds nothing for a press whose presser was signed out everywhere after pressing, and says so in Chat", async () => {
+		let pressed = new Date("2026-03-01T10:00:00.000Z");
+		let { w, signedOutAt } = await timedPress(pressed);
+		signedOutAt.set("U_ana", new Date(pressed.getTime() + 60_000));
+		w.state.attached = true;
+		await w.holds.run(w.channelId);
+		expect(w.starts).toEqual([]);
+		expect(w.notices).toEqual([
+			"This build didn't start because you signed out everywhere after pressing Build. "
+			+ "Press Build again to start it.",
+		]);
+		expect(await w.holds.view(w.channelId)).toMatchObject({
+			state: "ended",
+			ended: "This build didn't start because you signed out everywhere after pressing Build. "
+				+ "Press Build again to start it.",
+		});
+	});
+
+	test("queues nothing for a press whose presser is signed out everywhere after pressing, while its tasks draft", async () => {
+		let pressed = new Date("2026-03-01T10:00:00.000Z");
+		let { w, signedOutAt } = await timedPress(pressed);
+		w.state.attached = true;
+		await w.holds.run(w.channelId);
+		expect(w.starts).toHaveLength(1);
+		expect(await w.starts[0]!.mayQueue!()).toBe(true);
+		signedOutAt.set("U_ana", new Date(pressed.getTime() + 60_000));
+		expect(await w.starts[0]!.mayQueue!()).toBe(false);
+	});
+
+	test("builds a press made after its presser was signed out everywhere", async () => {
+		let pressed = new Date("2026-03-01T10:00:00.000Z");
+		let { w, signedOutAt } = await timedPress(pressed);
+		signedOutAt.set("U_ana", new Date(pressed.getTime() - 60_000));
+		w.state.attached = true;
+		await w.holds.run(w.channelId);
+		expect(w.starts).toHaveLength(1);
+		expect(w.starts[0]?.asked).toEqual(pressed);
+		expect(w.notices).toEqual([]);
+	});
+
 	test("builds nothing for a press kept with no time of its own once its presser was signed out everywhere, even across a restart", async () => {
 		let w = await world();
 		let signedOut = new Set<string>();
@@ -774,8 +838,8 @@ describe("admitting a Build plan press while the Planner sleeps", () => {
 		await holds.run(w.channelId);
 		expect(w.starts).toEqual([]);
 		expect(w.notices).toEqual([
-			"Build didn’t start: @ana signed out of Chopin, so nothing new starts for them. "
-			+ "They can sign in again and ask again.",
+			"This build didn't start because you signed out everywhere after pressing Build. "
+			+ "Press Build again to start it.",
 		]);
 	});
 
