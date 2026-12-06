@@ -361,7 +361,7 @@ const writerLease = new WriterLease(storage.leases, {
 	renewMs: LEASE_RENEW_MS,
 	safetyMs: LEASE_SAFETY_MS,
 	retryMs: LEASE_RETRY_MS,
-}, () => abandon());
+}, () => stops().leaseLost());
 const readiness = new Readiness(() => writerLease.held !== undefined, {
 	standby: config.handover.wait,
 });
@@ -3586,7 +3586,8 @@ function drain(graceful: boolean): Promise<void> {
 
 /**
  * How the process stops: once, as the first of a signal and a failure it can't go on from says. A
- * process that can't go on exits within 10 s however its last steps go (`handover/stop.ts`).
+ * process that can't go on, or that loses the writer lease even while it hands over, exits within
+ * 10 s however its last steps go (`handover/stop.ts`).
  */
 let stopping: Stopper | undefined;
 function stops(): Stopper {
