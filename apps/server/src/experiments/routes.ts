@@ -133,6 +133,7 @@ import {
 } from "./start-breaker";
 import type { RunnerOs } from "@chopin/protocol/pool-size";
 import { type LeaseCause, mayLease } from "./lease-cause";
+import { FOCUS_KEEPALIVE_MS, TYPING_WAKE_EXPIRY_MS } from "./view-activity";
 import { runnerKey } from "./runner-key";
 import { machineMayOf } from "./machine-may";
 import type { CredentialPurpose } from "./machine-may";
@@ -2277,24 +2278,75 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 
 	/**
-	 * Someone has `documentId` in view with focus (`focused-view`): it is in use now, and an open
-	 * runner of it starts its release time again, as activity does. Nothing is leased, woken or placed
-	 * again: `mayLease("focused-view")` is false, so this never reaches `plannerAsked`.
+	 * Someone has `documentId` in view with focus (`focused-view`): where its runner is awake and its
+	 * last real work was within `FOCUS_KEEPALIVE_MS`, the document is in use now and the runner's
+	 * release time starts again, as activity does. Nothing is leased, woken or placed again, and a
+	 * request still waiting for a machine isn't kept alive: `mayLease("focused-view")` is false, so
+	 * this never reaches `plannerAsked`.
 	 */
 	async function plannerFocused(documentId: string): Promise<void> {
-		let channel = await useDocument(documentId);
-		if (!channel) return;
+		let channel = await auth.storage.channels.get(documentId);
+		if (channel?.parentChannelId) {
+			channel = await auth.storage.channels.get(channel.parentChannelId);
+		}
+		if (!channel || channel.archivedAt) return;
+		let id = channel.id;
+		if (!focusKeepsAwake(id, auth.clock().getTime())) return;
+		inUse.set(id, auth.clock().getTime());
 		await connections.locked("pool", async () => {
 			for (let [runner, state] of Array.from(runnerStates ?? [])) {
-				if (runnerDocument(state) === channel.id) await runnerEvent(runner, { type: "focused" });
+				if (runnerDocument(state) === id) await runnerEvent(runner, { type: "focused" });
 			}
 		});
+	}
+	/**
+	 * When each document last had real work: a request that may lease other than typing (a message, a
+	 * Build, a retry, a Decision answer, an investigation run), or a turn running. Forgotten with a
+	 * restart, after which focus keeps nothing awake until the next.
+	 */
+	let lastWork = new Map<string, number>();
+	/**
+	 * Wakes typing started that no message followed yet, by document, with when: one at a time, each
+	 * let go after `TYPING_WAKE_EXPIRY_MS` (`typingWakesExpired`).
+	 */
+	let typingWakes = new Map<string, number>();
+	/** Whether focus may keep `documentId`'s runner awake now: open, within its cap since real work. */
+	function focusKeepsAwake(documentId: string, now: number): boolean {
+		let last = lastWork.get(documentId);
+		return last !== undefined && now - last < FOCUS_KEEPALIVE_MS
+			&& Array.from(runnerStates?.values() ?? []).some(state =>
+				runnerDocument(state) === documentId && state.vm === "open" && !state.gone
+			);
+	}
+	/**
+	 * Typing's wakes that no message followed within `TYPING_WAKE_EXPIRY_MS` let go: a request still
+	 * waiting for a machine is withdrawn; a runner it took sleeps on its usual idle time.
+	 */
+	function typingWakesExpired(now: number) {
+		for (let [documentId, at] of Array.from(typingWakes)) {
+			if (now - at < TYPING_WAKE_EXPIRY_MS && now >= at) continue;
+			typingWakes.delete(documentId);
+			if (!options.attachments?.()?.attached(documentId)) forgetPlannerRequest(documentId);
+		}
 	}
 
 	async function plannerAsked(documentId: string, cause: LeaseCause, by?: string) {
 		if (!mayLease(cause)) return;
 		let channel = await useDocument(documentId);
 		if (!channel) return;
+		let now = auth.clock().getTime();
+		if (cause === "composer-typing") {
+			// Typing never retries a failed start, adds nothing to a request already made, and wakes
+			// a document one time until a message follows or the wake lets go.
+			if (
+				stalledSince(channel.id) !== undefined || plannerRequests.has(channel.id)
+				|| typingWakes.has(channel.id)
+			) return;
+			typingWakes.set(channel.id, now);
+		} else {
+			typingWakes.delete(channel.id);
+			lastWork.set(channel.id, now);
+		}
 		let holder = options.attachments?.()?.holding(channel.id);
 		if (holder?.attached) {
 			let moving = await runnerTurnHeld(channel.id, by ?? channel.createdBy);
@@ -2447,11 +2499,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	async function plannersIdle() {
 		let now = auth.clock().getTime();
+		typingWakesExpired(now);
 		for (let [documentId, seen] of inUse) {
 			let attached = options.attachments?.();
+			if (attached?.busy(documentId)) lastWork.set(documentId, now);
 			if (
-				options.documentFocused?.(documentId) || attached?.waiting(documentId)
-				|| attached?.busy(documentId) || attached?.starting(documentId)
+				options.documentFocused?.(documentId) && focusKeepsAwake(documentId, now)
+				|| attached?.waiting(documentId) || attached?.busy(documentId)
+				|| attached?.starting(documentId)
 			) {
 				inUse.set(documentId, now);
 				continue;

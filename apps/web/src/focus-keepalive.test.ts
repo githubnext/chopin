@@ -40,7 +40,10 @@ describe("a page's focus keepalive", () => {
 	it("says the document is in view at once and every minute while it keeps focus, and nothing while hidden", () => {
 		let sent = 0;
 		let test = page();
-		let stop = keepFocusAlive(() => sent++, test.page);
+		let keeper = keepFocusAlive(() => {
+			sent++;
+			return true;
+		}, test.page);
 		expect(sent).toBe(1);
 		expect(test.state.every).toBe(FOCUS_EVERY_MS);
 		expect(FOCUS_EVERY_MS).toBe(60_000);
@@ -55,7 +58,7 @@ describe("a page's focus keepalive", () => {
 		test.set(true);
 		test.set(true);
 		expect(sent).toBe(3);
-		stop();
+		keeper.stop();
 		expect(test.state.tick).toBeUndefined();
 		expect(test.state.changed).toBeUndefined();
 	});
@@ -63,10 +66,35 @@ describe("a page's focus keepalive", () => {
 	it("says nothing for a page opened in the background until it comes into view", () => {
 		let sent = 0;
 		let test = page(false);
-		keepFocusAlive(() => sent++, test.page);
+		keepFocusAlive(() => {
+			sent++;
+			return true;
+		}, test.page);
 		test.state.tick?.();
 		expect(sent).toBe(0);
 		test.set(true);
 		expect(sent).toBe(1);
+	});
+
+	it("reports as soon as its connection is ready, when the page was already in view before it was", () => {
+		let ready = false;
+		let sent = 0;
+		let test = page();
+		let keeper = keepFocusAlive(() => {
+			if (!ready) return false;
+			sent++;
+			return true;
+		}, test.page);
+		expect(sent).toBe(0);
+		// Ready, with the browser still focused: said at once, not a minute later.
+		ready = true;
+		keeper.connected();
+		expect(sent).toBe(1);
+		// The connection drops and comes back: said again as it returns.
+		ready = false;
+		test.state.tick?.();
+		ready = true;
+		keeper.connected();
+		expect(sent).toBe(2);
 	});
 });

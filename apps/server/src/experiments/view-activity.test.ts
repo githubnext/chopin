@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import {
 	FOCUS_FRESH_MS,
 	FOCUS_TAKEN_MS,
+	focusReport,
 	focusTaken,
 	inView,
 	TYPING_WAKE_MS,
@@ -17,6 +18,16 @@ describe("a page's focus and typing, as they bear on a runner", () => {
 		expect(focusTaken(1_000, 1_000 + 19_999)).toBe(false);
 		expect(focusTaken(1_000, 1_000 + 20_000)).toBe(true);
 		expect(focusTaken(100_000, 50_000)).toBe(true);
+	});
+
+	test("reports every ten seconds keep the runner awake every twenty, paced from the last one taken", () => {
+		let socket: { focusedAt?: number; focusTakenAt?: number } = {};
+		let taken: number[] = [];
+		for (let at = 0; at <= 60_000; at += 10_000) {
+			if (focusReport(socket, at)) taken.push(at);
+		}
+		expect(taken).toEqual([0, 20_000, 40_000, 60_000]);
+		expect(socket.focusedAt).toBe(60_000);
 	});
 
 	test("a document is in view for two and a half minutes after its page's last focus report", () => {

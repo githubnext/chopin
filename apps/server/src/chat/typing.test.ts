@@ -14,6 +14,7 @@ import {
 	TYPING_SKEW_MS,
 	TYPING_START_INTERVAL_MS,
 } from "./typing";
+import type { TypingReport } from "./typing";
 
 import type { Chat as Wire } from "@chopin/protocol";
 import type { AuthorizationResult, Socket } from "../wire";
@@ -199,6 +200,26 @@ test("a thread that is not a message of Chat, or a report with no number or no e
 	r.presence.type("ana-tab", "ana", "ana", { active: true, seq: 52, at: Number.NaN });
 	await flush();
 	expect(bo.frames).toEqual([]);
+});
+
+test("a report says whether it was taken as someone writing now: a fresh one is, a late, stopped, ended or malformed one isn't", () => {
+	let r = room();
+	r.join("ana");
+	let now = r.clock.now();
+	let type = (report: TypingReport) => r.presence.type("ana-tab", "ana", "ana", report);
+	expect(type({ active: true, seq: 5, at: now })).toBe(true);
+	// Late: numbered at or before one already taken.
+	expect(type({ active: true, seq: 4, at: now })).toBe(false);
+	expect(type({ active: true, seq: 5, at: now })).toBe(false);
+	// A stop is taken, but says nobody writes.
+	expect(type({ active: false, seq: 6 })).toBe(false);
+	// An edit long ended, one placed far past the server's clock, and malformed ones.
+	expect(type({ active: true, seq: 7, at: now - 60_000 })).toBe(false);
+	expect(type({ active: true, seq: 8, at: now + 60_000 })).toBe(false);
+	expect(type({ active: true, seq: "9", at: now })).toBe(false);
+	expect(type({ active: true, seq: 10 })).toBe(false);
+	expect(type({ active: true, seq: 11, thread: "unknown", at: now })).toBe(false);
+	expect(type({ active: true, seq: 12, at: now })).toBe(true);
 });
 
 test("a person is shown once while any tab of theirs writes there; stopping or closing one leaves the other", async () => {

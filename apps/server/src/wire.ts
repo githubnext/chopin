@@ -58,6 +58,8 @@ export type SocketData = Identity & {
 	chatPages?: true;
 	/** When this socket's page last said its document was in view with focus (`session:focus`). */
 	focusedAt?: number;
+	/** When such a report last kept the document's runner awake (`focusTaken` paces it). */
+	focusTakenAt?: number;
 };
 
 export type Socket = ServerWebSocket<SocketData>;

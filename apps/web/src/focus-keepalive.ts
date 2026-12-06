@@ -11,25 +11,36 @@ export type FocusPage = {
 	every(ms: number, tick: () => void): () => void;
 };
 
+/** A running keepalive: `connected` reports at once when the page's connection is ready again. */
+export type FocusKeeper = { stop(): void; connected(): void };
+
 /**
  * Tells the server, with `send`, that this page's document is in view with focus: at once and on
  * regaining focus, then every `FOCUS_EVERY_MS` while it keeps it, and never while the page is hidden
- * or another window has focus. It keeps a runner the document already has from going to sleep, as
- * activity does; it never starts one. Returns a stop.
+ * or another window has focus. `send` says whether the report went out: one that couldn't, as before
+ * the connection is ready, goes out as soon as `connected` is called with the page still in view.
+ * It keeps a runner the document already has from going to sleep, as activity does; it never starts
+ * one.
  */
-export function keepFocusAlive(send: () => void, page: FocusPage = browserPage()): () => void {
+export function keepFocusAlive(send: () => boolean, page: FocusPage = browserPage()): FocusKeeper {
 	let shown = false;
 	let tell = (again: boolean) => {
 		let now = page.inView();
-		if (now && (again || !shown)) send();
-		shown = now;
+		if (now && (again || !shown)) {
+			shown = send();
+			return;
+		}
+		shown = now && shown;
 	};
 	tell(true);
 	let stopTimer = page.every(FOCUS_EVERY_MS, () => tell(true));
 	let stopListening = page.listen(() => tell(false));
-	return () => {
-		stopTimer();
-		stopListening();
+	return {
+		stop: () => {
+			stopTimer();
+			stopListening();
+		},
+		connected: () => tell(true),
 	};
 }
 

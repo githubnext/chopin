@@ -100,8 +100,11 @@ async function ask(check: () => Promise<AuthorizationResult>): Promise<Authoriza
 export type TypingReport = { active: boolean; thread?: unknown; seq?: unknown; at?: unknown };
 
 export type TypingPresence = {
-	/** A composer's report, from one connection of one person, bound to that connection. */
-	type(client: string, actor: string, handle: string, report: TypingReport): void;
+	/**
+	 * A composer's report, from one connection of one person, bound to that connection: true only for
+	 * an active one taken as current, not one malformed, out of order, ended or placed past the clock.
+	 */
+	type(client: string, actor: string, handle: string, report: TypingReport): boolean;
 	/** A message sent in a place ends its connection's writing there, whatever its reports said. */
 	sent(client: string, thread: unknown): void;
 	/** A connection lost write access: what it was writing ends everywhere, and its numbers stand. */
@@ -360,26 +363,28 @@ export function createTypingPresence(options: {
 
 	return {
 		type(client, actor, handle, report) {
-			if (closed) return;
+			if (closed) return false;
 			let where = place(report.thread);
 			let order = report.seq;
-			if (where === undefined || typeof order !== "number" || !Number.isSafeInteger(order)) return;
+			if (where === undefined || typeof order !== "number" || !Number.isSafeInteger(order)) {
+				return false;
+			}
 			let at = report.at;
-			if (report.active && (typeof at !== "number" || !Number.isFinite(at))) return;
+			if (report.active && (typeof at !== "number" || !Number.isFinite(at))) return false;
 			let key = intentKey(client, where);
-			if (order <= newest(client, where)) return;
+			if (order <= newest(client, where)) return false;
 			reported(client, where, order);
 			if (!report.active) {
 				if (intents.delete(key)) settle();
-				return;
+				return false;
 			}
 			let now = time.now();
 			let edited = at as number;
 			// An edit placed past the server's clock by more than the skew can't be placed, and one
 			// five seconds old has ended: neither shows anyone nor changes what was shown.
-			if (edited > now + TYPING_SKEW_MS) return;
+			if (edited > now + TYPING_SKEW_MS) return false;
 			let until = Math.min(edited, now) + TYPING_IDLE_MS;
-			if (until <= now || !room(key)) return;
+			if (until <= now || !room(key)) return false;
 			let person = personKey(actor, where);
 			let allowed = allowances.get(person);
 			let intent: Intent = {
@@ -399,6 +404,7 @@ export function createTypingPresence(options: {
 			} else if (!showing) intent.held = true;
 			intents.set(key, intent);
 			settle();
+			return true;
 		},
 		sent(client, thread) {
 			let where = place(thread);
@@ -446,6 +452,7 @@ export function createTypingPresence(options: {
 }
 
 /** A composer's `chat:typing`: what Chat shows of who is writing, and nothing else. */
-export function typed(context: Room, ws: Socket, report: TypingReport): void {
-	context.chat.typists?.type(ws.data.client, actor(ws), ws.data.handle, report);
+/** `TypingPresence.type` for a socket: true only where an active report was taken as current. */
+export function typed(context: Room, ws: Socket, report: TypingReport): boolean {
+	return context.chat.typists?.type(ws.data.client, actor(ws), ws.data.handle, report) ?? false;
 }
