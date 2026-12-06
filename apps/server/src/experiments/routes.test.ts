@@ -576,7 +576,7 @@ test("only an operator mints a pool pairing key, signed in or with their own Git
 	let said = await misnamed.json() as { error: string; message: string };
 	expect(said.error).toBe("invalid-request");
 	expect(said.message).toBe(
-		"The request doesn't fit this route: name needs a string; it has a field this route doesn't "
+		"The request doesn't fit this route: `name` needs a string; it has a field this route doesn't "
 			+ "take.",
 	);
 	// Nothing sent is quoted back, a field it doesn't take included: one may hold a secret.
@@ -628,15 +628,17 @@ test("a request whose body isn't there, isn't an object or fits no form says wha
 		refused("The request doesn't fit this route: the body needs an object."),
 	);
 	expect(await refusal("POST", "/api/pool/pairing-keys", { label: "pool-1", ttlMinutes: 1.5 }))
-		.toEqual(refused("The request doesn't fit this route: ttlMinutes needs a whole number."));
+		.toEqual(refused("The request doesn't fit this route: `ttlMinutes` needs a whole number."));
 	// The composer's OS menu sends { os }: what of that form didn't fit is said, not only that no
 	// form did.
 	let needs = `/api/documents/${context.documentId}/needs`;
 	expect(await refusal("PUT", needs, { os: "macos" })).toEqual(
-		refused('The request doesn\'t fit this route: os takes one of "linux", "windows".'),
+		refused('The request doesn\'t fit this route: `os` takes one of "linux", "windows".'),
 	);
 	expect(await refusal("PUT", needs, {})).toEqual(
-		refused("The request doesn't fit this route: the body doesn't fit any form it takes."),
+		refused(
+			"The request doesn't fit this route: the body needs one of these forms: `{ needs }` or `{ os }`.",
+		),
 	);
 });
 
@@ -666,9 +668,15 @@ test("the scaler's VM mapping refuses a body that isn't JSON, or isn't there, sa
 		400,
 		{
 			error: "invalid-request",
-			message: "The request doesn't fit this route: vmId needs the guid format.",
+			message: "The request doesn't fit this route: `vmId` needs the guid format.",
 		},
 	]);
+	expect(await map(JSON.stringify({ resourceId: "/subscriptions/x", vmId: crypto.randomUUID() })))
+		.toEqual([400, {
+			error: "invalid-request",
+			message:
+				"resourceId isn't a virtual machine's Azure resource ID: give /subscriptions/SUBSCRIPTION/resourceGroups/GROUP/providers/Microsoft.Compute/virtualMachines/NAME.",
+		}]);
 });
 
 test("a pool machine pairs once with an operator's key for its label, owned by nobody, and replaces one of the same label", async () => {
@@ -2304,7 +2312,7 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 					expect(await (await vmMapping(b, controller, legacyResource, "not-a-vm-id")).json())
 						.toEqual({
 							error: "invalid-request",
-							message: "The request doesn't fit this route: vmId needs the guid format.",
+							message: "The request doesn't fit this route: `vmId` needs the guid format.",
 						});
 					expect(
 						(await (await vmMapping(b, controller, "/subscriptions/x", newVm)).json()).message,

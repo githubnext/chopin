@@ -71,7 +71,18 @@ A pool status or scaler token used on an operator-only endpoint answers `403 ope
 - Mint a pairing key again: a new key for the same label replaces one not spent yet.
 - Mint a scaler or status token again only if you still need one: the first request may have minted a token you never received, which nobody holds but stays active.
 
-A request whose body isn't JSON, or whose fields don't fit the endpoint, answers `400` with `{ "error": "invalid-request", "message" }`, where `message` says what didn't fit (up to three things: the body or a field and what it needs, or that the body has a field the endpoint doesn't take), for example `The request doesn't fit this route: name needs a string; it has a field this route doesn't take.` Where an endpoint takes more than one form of body, the message says what didn't fit in the one form whose fields the body names. The message never quotes what the request sent. An endpoint that takes a JSON body, such as `POST /api/pool/scaler-tokens`, answers a request with no body with `400` and `The request has no body: send its fields as JSON.`; `GET` endpoints take no body.
+A request whose body isn't JSON, or whose fields don't fit the endpoint, answers `400` with `{ "error": "invalid-request", "message" }`. The `message` says up to three things that didn't fit, for example:
+
+```text
+The request doesn't fit this route: `name` needs a string; it has a field this route doesn't take.
+```
+
+- A field the endpoint declares is named in backticks, with what it needs. Any other field, such as a key you chose in a map, is "a field".
+- A field the endpoint doesn't take is never named: the message says the body has one.
+- An endpoint that takes more than one form of body says what didn't fit in the one form whose fields the body names. If the body names the fields of none of its forms, or of several, the message lists the forms, for example `` the body needs one of these forms: `{ needs }` or `{ os }` ``.
+- The message never quotes a value the request sent.
+
+An endpoint that takes a JSON body, such as `POST /api/pool/scaler-tokens`, answers a request with no body with `400` and `The request has no body: send its fields as JSON.` `GET` endpoints take no body.
 
 **Azure VM attestation:** Give pool VMs a user-assigned managed identity with **no Azure role**. Chopin verifies the IMDS JSON Web Token (JWT) (`RS256`, Entra v1 issuer, audience, `oid`, `xms_mirid`, and Flexible VM `xms_az_rid`—never Uniform scale sets). Each VM pairs by attestation at most once (`409 attestation-in-use` afterward, preventing retired VMs from returning).
 

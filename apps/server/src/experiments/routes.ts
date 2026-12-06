@@ -7,7 +7,7 @@ import { AdmissionDenied } from "../auth/admission";
 import { ownOrigin } from "../auth/config";
 import { MachineCutoffError, MachineError, sameToken } from "../auth/machines";
 import type { StartBreaker, StartBreakerChange, StartBreakerEvent } from "./start-breaker";
-import { unreadBody } from "./unread-body";
+import { fit, unreadBody } from "./unread-body";
 import { machineUser } from "../storage/model";
 import type { ChannelRecord, RepositoryLoginSlot, StoredMachine } from "../storage/model";
 import { signedOutSince } from "../auth/session";
@@ -3691,18 +3691,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					!token.startsWith(POOL_SCALER_PREFIX) || !auth.config.operators?.size
 					|| !await auth.storage.pool.scalerToken(scaler)
 				) fail("authentication-required");
-				let asked;
-				try {
-					asked = await body(request, 2048);
-				} catch (error) {
-					if (error instanceof SyntaxError) {
-						return json({ error: "invalid-request", message: unreadBody(error) }, 400);
-					}
-					throw error;
-				}
-				let input = (method === "PUT" ? mappingPut : mappingSchema).safeParse(asked);
+				let asked = await body(request, 2048);
+				let mapping = method === "PUT" ? mappingPut : mappingSchema;
+				let input = mapping.safeParse(asked);
 				if (!input.success) {
-					return json({ error: "invalid-request", message: unreadBody(input.error) }, 400);
+					return json({ error: "invalid-request", message: unreadBody(input.error, mapping) }, 400);
 				}
 				let vm = virtualMachine(input.data.resourceId);
 				if (!vm) {
@@ -3805,7 +3798,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		});
 		route("POST", "/api/connector/register-key-challenges", async request => {
 			let { machine } = await snapshotMachineOf(request);
-			let { publicKey } = z.strictObject({ publicKey: z.unknown() }).parse(
+			let { publicKey } = fit(
+				z.strictObject({ publicKey: z.unknown() }),
 				await body(request, 1024),
 			);
 			let key = poolImagePublicKey.safeParse(publicKey);
@@ -3824,7 +3818,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		});
 		route("POST", "/api/connector/register-key", async request => {
 			let { machine, vmId, subscriptionId } = await snapshotMachineOf(request);
-			let { challenge, document, proof } = registerPoolImageKey.parse(
+			let { challenge, document, proof } = fit(
+				registerPoolImageKey,
 				await body(request, 64 * 1024),
 			);
 			let now = auth.clock();
@@ -3878,13 +3873,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let capabilities = aboutMachine(request).capabilities;
 		if (asked && typeof asked === "object" && "attestation" in asked) {
 			if (auth.config.snapshotImages) {
-				let parsed = attestedPairingSchema.extend(poolImageAnswer.partial().shape).parse(asked);
-				let proof = parsed.challenge || parsed.document ? poolImageAnswer.parse(parsed) : undefined;
+				let parsed = fit(attestedPairingSchema.extend(poolImageAnswer.partial().shape), asked);
+				let proof = parsed.challenge || parsed.document ? fit(poolImageAnswer, parsed) : undefined;
 				return json(await attested(parsed.attestation, capabilities, proof));
 			}
-			return json(await attested(attestedPairingSchema.parse(asked).attestation, capabilities));
+			return json(await attested(fit(attestedPairingSchema, asked).attestation, capabilities));
 		}
-		let { key, pool, label } = pairingSchema.parse(asked);
+		let { key, pool, label } = fit(pairingSchema, asked);
 		// A person's own machine pairs no more: Chopin runs work only on its pool.
 		if (!pool) {
 			fail(
@@ -4068,7 +4063,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (problem) await auth.storage.machines.vmProblem(machine.id, problem, machine.tokenHash);
 			microvmsOnly(request, auth.config.origin, recommended);
 		}
-		let input = connectionSchema.parse(await body(request));
+		let input = fit(connectionSchema, await body(request));
 		if (machine.vmProblem) {
 			await auth.storage.machines.vmProblem(machine.id, undefined, machine.tokenHash);
 		}
@@ -4157,7 +4152,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	route("POST", "/api/connector/agent", async request => {
 		compatible(request, auth.config.origin, recommended);
 		let { connection } = connections.lookup(bearer(request));
-		connection.about = { ...connection.about, agent: agentSchema.parse(await body(request)) };
+		connection.about = { ...connection.about, agent: fit(agentSchema, await body(request)) };
 		return json({ ok: true });
 	});
 	/**
@@ -4174,7 +4169,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		compatible(request, auth.config.origin, recommended);
 		microvmsOnly(request, auth.config.origin, recommended);
 		let machine = await machineOf(request);
-		let { document } = z.object({ document: z.string().min(1).max(2048) }).strict().parse(
+		let { document } = fit(
+			z.object({ document: z.string().min(1).max(2048) }).strict(),
 			await body(request),
 		);
 		let id = isChannelId(document) ? document : await toldAddress(machine.id, document);
@@ -4251,14 +4247,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	route("POST", "/api/connector/planner/kept", async request => {
 		compatible(request, auth.config.origin, recommended);
 		await machineOf(request);
-		let { documents } = z.object({
-			documents: z.array(
-				z.object({
-					id: z.string().min(1).max(256),
-					reset: z.number().int().nonnegative().optional(),
-				}).strict(),
-			).max(500),
-		}).strict().parse(await body(request));
+		let { documents } = fit(
+			z.object({
+				documents: z.array(
+					z.object({
+						id: z.string().min(1).max(256),
+						reset: z.number().int().nonnegative().optional(),
+					}).strict(),
+				).max(500),
+			}).strict(),
+			await body(request),
+		);
 		let forget = new Set<string>();
 		let reset = new Set<string>();
 		for (let disk of documents) {
@@ -4283,17 +4282,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!options.planners || !auth.machines.durable) fail("not-found");
 		compatible(request, auth.config.origin, recommended);
 		let machine = await machineOf(request);
-		let { document, failure } = z.object({
-			document: z.string().min(1).max(2048),
-			failure: z.object({
-				attempts: z.number().int().min(1).max(1_000_000),
-				how: z.string().max(2000),
-				reason: z.string().max(2000).optional(),
-				/** What the backend and its launcher last printed: for the server's log alone. */
-				lines: launchLines.optional(),
-				at: z.number().int().positive(),
-			}).strict().optional(),
-		}).strict().parse(await body(request));
+		let { document, failure } = fit(
+			z.object({
+				document: z.string().min(1).max(2048),
+				failure: z.object({
+					attempts: z.number().int().min(1).max(1_000_000),
+					how: z.string().max(2000),
+					reason: z.string().max(2000).optional(),
+					/** What the backend and its launcher last printed: for the server's log alone. */
+					lines: launchLines.optional(),
+					at: z.number().int().positive(),
+				}).strict().optional(),
+			}).strict(),
+			await body(request),
+		);
 		let stillHolds = async () =>
 			sameToken(await machineRefusal(() => auth.machines.current(machine.id)), machine.tokenHash);
 		if (!await stillHolds()) fail("machine-revoked");
@@ -4520,10 +4522,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		microvmsOnly(request, auth.config.origin, recommended);
 		let machine = await machineOf(request);
 		let credential = z.string().min(1).max(1024);
-		let from = z.union([
-			z.object({ planner: credential }).strict(),
-			z.object({ run: credential }).strict(),
-		]).parse(await body(request));
+		let from = fit(
+			z.union([
+				z.object({ planner: credential }).strict(),
+				z.object({ run: credential }).strict(),
+			]),
+			await body(request),
+		);
 		if ("run" in from) await resumeInvestigationCredential(from.run, machine.id);
 		let minted = await mintMcpToken(mcpSources, machine, from);
 		await auth.machines.seen(machine);
@@ -4731,9 +4736,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		compatible(request, auth.config.origin, recommended);
 		microvmsOnly(request, auth.config.origin, recommended);
 		let machine = await machineOf(request);
-		let { run } = z.object({ run: z.string().min(1).max(1024) }).strict().parse(
-			await body(request),
-		);
+		let { run } = fit(z.object({ run: z.string().min(1).max(1024) }).strict(), await body(request));
 		let live = await liveRun(mcpSources, machine, run, "ai-launch");
 		await auth.machines.seen(machine);
 		let expiresAt = auth.clock().getTime() + RUN_AI_LAUNCH_MS;
@@ -4780,7 +4783,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!credentials || !auth.machines.durable) fail("not-found");
 		compatible(request, auth.config.origin, recommended);
 		let machine = await machineOf(request);
-		let { launch } = z.object({ launch: z.string().min(1).max(256) }).strict().parse(
+		let { launch } = fit(
+			z.object({ launch: z.string().min(1).max(256) }).strict(),
 			await body(request),
 		);
 		return json({ ended: await credentials.endHeld(launch, machine.id) });
@@ -5131,12 +5135,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		microvmsOnly(request, auth.config.origin, recommended);
 		let machine = await machineOf(request);
 		let id = z.string().min(1).max(2048);
-		let asked = z.object({
-			repository: z.string().min(3).max(256),
-			purpose: z.enum(["run", "planner", "check"]),
-			run: id.optional(),
-			document: id.optional(),
-		}).strict().parse(await body(request));
+		let asked = fit(
+			z.object({
+				repository: z.string().min(3).max(256),
+				purpose: z.enum(["run", "planner", "check"]),
+				run: id.optional(),
+				document: id.optional(),
+			}).strict(),
+			await body(request),
+		);
 		let purpose = asked.purpose;
 		// Contact is recorded first, so the token's checks are the last thing done before it goes out.
 		await auth.machines.seen(machine);
@@ -5266,7 +5273,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		compatible(request, auth.config.origin, recommended);
 		let machine = await machineOf(request);
 		let text = z.string().min(1).max(SANDBOX_TEXT_LIMIT);
-		let said = z.object({ reason: text, fix: text.optional() }).strict().parse(await body(request));
+		let said = fit(z.object({ reason: text, fix: text.optional() }).strict(), await body(request));
 		let reason = plainText(said.reason).slice(0, SANDBOX_TEXT_LIMIT);
 		let fix = said.fix && plainText(said.fix).slice(0, SANDBOX_TEXT_LIMIT);
 		if (!reason) fail("invalid-request");
@@ -5287,7 +5294,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!stores) fail("not-found");
 		compatible(request, auth.config.origin, recommended);
 		let machine = await machineOf(request);
-		z.object({}).strict().parse(await body(request));
+		fit(z.object({}).strict(), await body(request));
 		if (machine.owner.kind !== "pool") {
 			fail("not-found", "Chopin keeps no database of this machine.");
 		}
@@ -5411,10 +5418,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		microvmsOnly(request, auth.config.origin, recommended);
 		let machine = await machineOf(request);
 		let credential = z.string().min(1).max(1024);
-		let asked = z.union([
-			z.object({ planner: credential }).strict(),
-			z.object({ run: credential }).strict(),
-		]).parse(await body(request));
+		let asked = fit(
+			z.union([
+				z.object({ planner: credential }).strict(),
+				z.object({ run: credential }).strict(),
+			]),
+			await body(request),
+		);
 		if (!privateOrigin) {
 			return json({
 				error: "machine-store-unavailable",
@@ -5448,7 +5458,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!stores) fail("not-found");
 		compatible(request, auth.config.origin, recommended);
 		let machine = await machineOf(request);
-		let { login } = z.object({ login: z.string().regex(REPOSITORY_LOGIN) }).strict().parse(
+		let { login } = fit(
+			z.object({ login: z.string().regex(REPOSITORY_LOGIN) }).strict(),
 			await body(request),
 		);
 		return machineStoreAnswer(async () => json({ ended: await stores.end(machine.id, login) }));
@@ -5468,7 +5479,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		compatible(request, auth.config.origin, recommended);
 		microvmsOnly(request, auth.config.origin, recommended);
 		let machine = await machineOf(request);
-		let { planner } = z.object({ planner: z.string().min(1).max(1024) }).strict().parse(
+		let { planner } = fit(
+			z.object({ planner: z.string().min(1).max(1024) }).strict(),
 			await body(request),
 		);
 		// The Planner credential, its document and Chopin's word that this machine runs it, as they are
@@ -5706,10 +5718,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	route("POST", "/api/pool/pairing-keys", async request => {
 		let who = await operator(request);
-		let { label, ttlMinutes } = z.object({
-			label: machineLabel,
-			ttlMinutes: z.number().int().min(1).max(60).optional(),
-		}).strict().parse(await body(request));
+		let { label, ttlMinutes } = fit(
+			z.object({
+				label: machineLabel,
+				ttlMinutes: z.number().int().min(1).max(60).optional(),
+			}).strict(),
+			await body(request),
+		);
 		let key = `${POOL_KEY_PREFIX}${randomBytes(32).toString("base64url")}`;
 		let now = auth.clock();
 		let expiresAt = new Date(now.getTime() + (ttlMinutes ?? 15) * 60_000);
@@ -5727,7 +5742,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** An operator mints a token that reads the pool's status and nothing else. */
 	route("POST", "/api/pool/status-tokens", async request => {
 		let who = await operator(request);
-		let { name } = z.object({ name: z.string().trim().min(1).max(100) }).strict().parse(
+		let { name } = fit(
+			z.object({ name: z.string().trim().min(1).max(100) }).strict(),
 			await body(request),
 		);
 		let token = `${POOL_STATUS_PREFIX}${randomBytes(32).toString("base64url")}`;
@@ -5747,7 +5763,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	route("POST", "/api/pool/scaler-tokens", async request => {
 		let who = await operator(request);
-		let { name } = z.object({ name: z.string().trim().min(1).max(100) }).strict().parse(
+		let { name } = fit(
+			z.object({ name: z.string().trim().min(1).max(100) }).strict(),
 			await body(request),
 		);
 		let token = `${POOL_SCALER_PREFIX}${randomBytes(32).toString("base64url")}`;
@@ -5775,10 +5792,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let schema = z.strictObject({ resourceId: z.string().min(1).max(1024) });
 		let asked = await body(request);
 		let windowsMode = !!auth.config.snapshotImages;
-		let parsed =
-			(windowsMode ? schema.extend({ os: z.enum(["windows", "linux"]).optional() }) : schema).parse(
-				asked,
-			);
+		let parsed = fit(
+			windowsMode ? schema.extend({ os: z.enum(["windows", "linux"]).optional() }) : schema,
+			asked,
+		);
 		let vm = virtualMachine(parsed.resourceId);
 		if (!vm) fail("invalid-request", NOT_A_VM);
 		if (windowsMode) {
@@ -5860,7 +5877,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** An operator revokes a pool machine: its connection ends and its token is refused from then on. */
 	route("POST", "/api/pool/machines/:id/revoke", async (request, params) => {
 		await operator(request);
-		z.object({}).strict().parse(await body(request));
+		fit(z.object({}).strict(), await body(request));
 		let machine = await auth.storage.machines.get(params.id);
 		if (!machine || machine.owner.kind !== "pool") fail("not-found");
 		let revoked = await auth.machines.revokePool(machine.id).catch((error: unknown) => {
@@ -6294,10 +6311,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	route("PUT", "/api/pool/sizes", async request => {
 		let who = await operator(request);
-		let asked = z.object({
-			linux: z.literal(RUNNER_CORES.linux).optional(),
-			windows: z.literal(RUNNER_CORES.windows).optional(),
-		}).strict().parse(await body(request));
+		let asked = fit(
+			z.object({
+				linux: z.literal(RUNNER_CORES.linux).optional(),
+				windows: z.literal(RUNNER_CORES.windows).optional(),
+			}).strict(),
+			await body(request),
+		);
 		await readPoolRunners();
 		for (let os of ["linux", "windows"] as const) {
 			let cores = asked[os];
@@ -6327,11 +6347,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let who = await operator(request);
 		let post = options.operatorNotice;
 		if (!post) fail("not-found");
-		let { id, text, documents } = z.object({
-			id: z.string().regex(/^[a-z0-9][a-z0-9.-]{0,63}$/),
-			text: z.string().trim().min(1).max(500),
-			documents: z.array(z.string().min(1).max(128)).min(1).max(500),
-		}).strict().parse(await body(request));
+		let { id, text, documents } = fit(
+			z.object({
+				id: z.string().regex(/^[a-z0-9][a-z0-9.-]{0,63}$/),
+				text: z.string().trim().min(1).max(500),
+				documents: z.array(z.string().min(1).max(128)).min(1).max(500),
+			}).strict(),
+			await body(request),
+		);
 		let told: Record<string, "posted" | "skipped"> = {};
 		for (let documentId of new Set(documents)) {
 			let channel = await auth.storage.channels.get(documentId);
@@ -6395,7 +6418,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	route("POST", "/api/operators/people/:login/sign-out-everywhere", async (request, params) => {
 		let who = await operator(request);
-		z.object({}).strict().parse(await body(request));
+		fit(z.object({}).strict(), await body(request));
 		let [person] = await auth.storage.users.byLogins([params.login]);
 		if (!person) fail("not-found");
 		let ended = await auth.sessions.signOutEverywhere(person.id);
@@ -6407,10 +6430,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** An operator sets how many Planners and runs one person may have at once on the pool. */
 	route("PUT", "/api/pool/caps/:userId", async (request, params) => {
 		await operator(request);
-		let caps = z.object({
-			planners: z.number().int().min(0).max(100),
-			runs: z.number().int().min(0).max(100),
-		}).strict().parse(await body(request));
+		let caps = fit(
+			z.object({
+				planners: z.number().int().min(0).max(100),
+				runs: z.number().int().min(0).max(100),
+			}).strict(),
+			await body(request),
+		);
 		if (!await auth.storage.users.get(params.userId)) fail("not-found");
 		await auth.storage.pool.setCaps({ userId: params.userId, ...caps });
 		poolCaps.set(params.userId, caps);
@@ -6536,10 +6562,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	route("PUT", "/api/documents/:id/needs", async (request, params) => {
 		let { channel } = await access(await auth.sessions.authenticate(request), params.id, true);
-		let asked = z.union([
-			z.object({ needs: z.array(z.string().max(100)).max(64) }).strict(),
-			z.object({ os: z.enum(["linux", "windows"]) }).strict(),
-		]).parse(await body(request));
+		let asked = fit(
+			z.union([
+				z.object({ needs: z.array(z.string().max(100)).max(64) }).strict(),
+				z.object({ os: z.enum(["linux", "windows"]) }).strict(),
+			]),
+			await body(request),
+		);
 		let set = await setNeeds(
 			channel,
 			"needs" in asked ? asked.needs : withOs(channel.needs ?? [], asked.os),
@@ -7038,10 +7067,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Like Research, investigations start only in a top-level document.
 		if (channel.parentChannelId) fail("child-document");
 		await mutationAllowed(params.id);
-		let input = z.object({
-			id: z.string().uuid(),
-			brief: z.string().min(1).max(limits.brief),
-		}).strict().parse(await body(request));
+		let input = fit(
+			z.object({
+				id: z.string().uuid(),
+				brief: z.string().min(1).max(limits.brief),
+			}).strict(),
+			await body(request),
+		);
 		return json(
 			publicInvestigation(
 				await service.create(params.id, session.user.id, input.brief, input.id),
@@ -7074,7 +7106,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			true,
 		);
 		await mutationAllowed(params.id);
-		z.object({}).strict().parse(await body(request));
+		fit(z.object({}).strict(), await body(request));
 		let value = await service.store.get(params.experiment);
 		if (!value || value.documentId !== params.id) fail("not-found");
 		let context = await options.context(params.id);
@@ -7111,7 +7143,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	route("POST", "/api/documents/:id/experiments/:experiment/retry", async (request, params) => {
 		await access(await auth.sessions.authenticate(request), params.id, true);
 		await mutationAllowed(params.id);
-		z.object({}).strict().parse(await body(request));
+		fit(z.object({}).strict(), await body(request));
 		let value = await service.store.get(params.experiment);
 		if (!value || value.documentId !== params.id) fail("not-found");
 		return json(publicInvestigation(await service.retry(value.id)));
@@ -7433,11 +7465,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	route("POST", "/api/documents/:id/experiments/:experiment/placement", async (request, params) => {
 		await access(await auth.sessions.authenticate(request), params.id, true);
 		await mutationAllowed(params.id);
-		let input = z.object({
-			view: z.string().min(1).max(64),
-			decision: z.string().uuid().optional(),
-			remove: z.boolean().optional(),
-		}).strict().parse(await body(request));
+		let input = fit(
+			z.object({
+				view: z.string().min(1).max(64),
+				decision: z.string().uuid().optional(),
+				remove: z.boolean().optional(),
+			}).strict(),
+			await body(request),
+		);
 		let value = await owned(params.experiment, params.id);
 		await parentAllowed(value, params.id);
 		if (!value.result?.views.some(view => view.key === input.view)) fail("not-found");
@@ -7460,7 +7495,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	route("POST", "/api/documents/:id/experiments/:experiment/state", async (request, params) => {
 		let { session } = await access(await auth.sessions.authenticate(request), params.id, true);
 		let value = await owned(params.experiment, params.id);
-		let input = z.object({ view: z.string().max(64), patch: z.unknown() }).strict().parse(
+		let input = fit(
+			z.object({ view: z.string().max(64), patch: z.unknown() }).strict(),
 			await body(request),
 		);
 		return json(
@@ -7504,12 +7540,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				? Math.max(MAX_BODY_BYTES, MAX_IMAGE_REQUEST_BYTES)
 				: MAX_BODY_BYTES,
 		);
-		let call = z.object({
-			jsonrpc: z.literal("2.0"),
-			id: z.union([z.string(), z.number()]).optional(),
-			method: z.string(),
-			params: z.record(z.string(), z.unknown()).optional(),
-		}).parse(JSON.parse(bytes.toString("utf8")));
+		let call = fit(
+			z.object({
+				jsonrpc: z.literal("2.0"),
+				id: z.union([z.string(), z.number()]).optional(),
+				method: z.string(),
+				params: z.record(z.string(), z.unknown()).optional(),
+			}),
+			JSON.parse(bytes.toString("utf8")),
+		);
 		if (
 			bytes.length > MAX_BODY_BYTES
 			&& (call.method !== "tools/call" || call.params?.name !== "upload_investigation_image")
