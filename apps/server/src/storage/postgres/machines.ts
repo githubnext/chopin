@@ -687,13 +687,19 @@ export class PostgresMachineStore implements MachineStore {
 			}
 		});
 	}
-	leaseBuilder(lease: Lease, builder: BuilderLeaseRecord, now: Date, tokenHash: Uint8Array) {
+	leaseBuilder(lease: Lease, builder: BuilderLeaseRecord, _now: Date, tokenHash: Uint8Array) {
 		return this.run("lease pool machine as a builder", async () => {
 			try {
 				return await this.sql.begin(async transaction => {
 					await this.fence(transaction, lease);
+					// The lease runs from the database's clock, which alone judges it, for its length.
+					let [clock] = await transaction<{ at: Date }[]>`SELECT clock_timestamp() AS at`;
+					let leasedAt = new Date(clock!.at);
+					let expiresAt = new Date(
+						leasedAt.getTime() + builder.expiresAt.getTime() - builder.leasedAt.getTime(),
+					);
 					let updated = await transaction<{ id: string }[]>`
-						UPDATE machines SET runner_key = ${BUILDER_KEY + builder.id}, leased_at = ${now}
+						UPDATE machines SET runner_key = ${BUILDER_KEY + builder.id}, leased_at = ${leasedAt}
 						WHERE id = ${builder.machineId} AND kind = 'pool' AND revoked_at IS NULL
 							AND runner_key IS NULL AND spent_at IS NULL AND draining_at IS NULL
 							AND helper_public_key IS NOT NULL AND token_hash = ${tokenHash}
@@ -707,7 +713,7 @@ export class PostgresMachineStore implements MachineStore {
 						) VALUES (
 							${builder.id}, ${builder.machineId}, ${builder.baseId}, ${builder.repositoryId},
 							${builder.repositoryOwner}, ${builder.repositoryName}, ${builder.commit}, ${builder.os},
-							${builder.image}, ${builder.keyId}, ${now}, ${builder.expiresAt}
+							${builder.image}, ${builder.keyId}, ${leasedAt}, ${expiresAt}
 						)
 					`;
 					return true;
@@ -727,28 +733,34 @@ export class PostgresMachineStore implements MachineStore {
 			return row && builderLease(row);
 		});
 	}
-	builderLeaseOpen(id: string, _now: Date) {
-		return this.run("read whether a builder lease is open", async () => {
-			let [row] = await this.sql<{ id: string }[]>`
-				SELECT b.id FROM builder_leases b JOIN machines m ON m.id = b.machine_id
-				WHERE b.id = ${id} AND b.expires_at > clock_timestamp()
-					AND m.runner_key = ${BUILDER_KEY} || b.id::text AND m.spent_at IS NULL
-					AND m.revoked_at IS NULL
-					AND NOT EXISTS (SELECT 1 FROM snapshot_bases s WHERE s.builder_lease_id = b.id)
+	builderLeaseState(id: string, _now: Date) {
+		return this.run("read a builder lease's state", async () => {
+			let [row] = await this.sql<{ recorded: boolean; held: boolean; leftMs: number }[]>`
+				SELECT
+					EXISTS (SELECT 1 FROM snapshot_bases s WHERE s.builder_lease_id = b.id) AS recorded,
+					(m.runner_key = ${BUILDER_KEY} || b.id::text AND m.spent_at IS NULL
+						AND m.revoked_at IS NULL) AS held,
+					(EXTRACT(EPOCH FROM (b.expires_at - clock_timestamp())) * 1000)::float8 AS "leftMs"
+				FROM builder_leases b JOIN machines m ON m.id = b.machine_id
+				WHERE b.id = ${id}
 			`;
-			return row !== undefined;
+			if (!row) return undefined;
+			if (row.recorded) return { recorded: true as const };
+			let leftMs = Number(row.leftMs);
+			return row.held && leftMs > 0 ? { leftMs } : undefined;
 		});
 	}
-	builderHolds(id: string, tokenHash: Uint8Array, now: Date) {
+	builderHolds(id: string, tokenHash: Uint8Array, _now: Date) {
 		return this.run("read whether a builder lease is open", async () => {
-			let [row] = await this.sql<{ id: string }[]>`
-				SELECT b.id FROM builder_leases b JOIN machines m ON m.id = b.machine_id
-				WHERE b.id = ${id} AND b.expires_at > greatest(${now}::timestamptz, clock_timestamp())
+			let [row] = await this.sql<{ leftMs: number }[]>`
+				SELECT (EXTRACT(EPOCH FROM (b.expires_at - clock_timestamp())) * 1000)::float8 AS "leftMs"
+				FROM builder_leases b JOIN machines m ON m.id = b.machine_id
+				WHERE b.id = ${id} AND b.expires_at > clock_timestamp()
 					AND m.runner_key = ${BUILDER_KEY} || b.id::text AND m.spent_at IS NULL
 					AND m.revoked_at IS NULL AND m.token_hash = ${tokenHash}
 					AND NOT EXISTS (SELECT 1 FROM snapshot_bases s WHERE s.builder_lease_id = b.id)
 			`;
-			return row !== undefined;
+			return row ? Number(row.leftMs) : undefined;
 		});
 	}
 	endBuilder(lease: Lease, id: string, now: Date, tokenHash: Uint8Array) {
@@ -758,7 +770,7 @@ export class PostgresMachineStore implements MachineStore {
 				// The machine's row is held to the end, so a token replaced at the same time waits.
 				let [held] = await transaction<{ id: string }[]>`
 					SELECT m.id FROM machines m JOIN builder_leases b ON m.id = b.machine_id
-					WHERE b.id = ${id} AND b.expires_at > greatest(${now}::timestamptz, clock_timestamp())
+					WHERE b.id = ${id} AND b.expires_at > clock_timestamp()
 						AND m.runner_key = ${BUILDER_KEY} || b.id::text AND m.spent_at IS NULL
 						AND m.revoked_at IS NULL AND m.token_hash = ${tokenHash}
 						AND NOT EXISTS (SELECT 1 FROM snapshot_bases s WHERE s.builder_lease_id = b.id)
@@ -769,7 +781,7 @@ export class PostgresMachineStore implements MachineStore {
 				return true;
 			}));
 	}
-	recordBase(lease: Lease, recorded: SnapshotBase, now: Date, tokenHash: Uint8Array) {
+	recordBase(lease: Lease, recorded: SnapshotBase, _now: Date, tokenHash: Uint8Array) {
 		return this.run(
 			"record a repository's base",
 			() =>
@@ -780,8 +792,8 @@ export class PostgresMachineStore implements MachineStore {
 					await transaction`
 						SELECT id FROM machines WHERE id = ${recorded.machineId} FOR SHARE
 					`;
-					// One base per builder lease, written only while its lease holds: unexpired by the
-					// caller's clock and storage's own as it writes, and its machine still its live
+					// One base per builder lease, written only while its lease holds: unexpired by storage's
+					// clock as it writes, and its machine still its live
 					// builder, with the token that asked. Stamped with storage's own clock, which alone
 					// judges its age (`currentBaseDue`).
 					let [inserted] = await transaction<{ id: string }[]>`
@@ -796,7 +808,7 @@ export class PostgresMachineStore implements MachineStore {
 					WHERE b.id = ${recorded.builderLease} AND b.base_id = ${recorded.id}
 						AND b.repository_id = ${recorded.repositoryId} AND b.os = ${recorded.os}
 						AND b.image = ${recorded.image} AND b.machine_id = ${recorded.machineId}
-						AND b.key_id = ${recorded.keyId} AND b.expires_at > greatest(${now}::timestamptz, clock_timestamp())
+						AND b.key_id = ${recorded.keyId} AND b.expires_at > clock_timestamp()
 						AND m.runner_key = ${BUILDER_KEY} || b.id::text AND m.spent_at IS NULL
 						AND m.revoked_at IS NULL AND m.token_hash = ${tokenHash}
 					ON CONFLICT (builder_lease_id) DO NOTHING

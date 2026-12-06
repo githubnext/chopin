@@ -967,10 +967,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			poolPaired ||= machines.length > 0 || scaled;
 			let read = new Map<string, RunnerState>();
 			for (let machine of machines) {
-				// A builder whose lease storage's clock says has ended comes back ending, whatever this
-				// process's clock says, and holds no base build.
-				let over = machine.builder
-					&& !await auth.storage.machines.builderLeaseOpen(machine.builder.id, auth.clock());
+				// A builder comes back as storage's clock finds its lease, whatever this process's clock
+				// says: one whose base was recorded ends as built; one still open runs to the end storage
+				// gives it, counted from before it was asked; any other ends, holding no base build.
+				let asked = auth.clock().getTime();
+				let found = machine.builder
+					? await auth.storage.machines.builderLeaseState(machine.builder.id, auth.clock())
+					: undefined;
+				let left = found && "leftMs" in found ? found.leftMs : undefined;
 				if (machine.plannerTurn !== undefined) {
 					plannerTurns.set(machine.id, {
 						n: machine.plannerTurn,
@@ -998,8 +1002,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						? {
 							builder: {
 								id: machine.builder.id,
-								at: machine.builder.at.getTime(),
-								...(over ? { over: true as const } : {}),
+								at: left === undefined
+									? machine.builder.at.getTime()
+									: asked + left - POOL_BUILDER_LIFE_MS,
+								...(left !== undefined
+									? {}
+									: { ended: found ? "built" as const : "over" as const }),
 							},
 						}
 						: {}),
@@ -1012,7 +1020,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				read.set(machine.id, state);
 				// A builder still building holds its base build: no other is leased for it meanwhile.
 				let building = builderOf(state);
-				if (building !== undefined && !over && baseBuilds) {
+				if (building !== undefined && left !== undefined && baseBuilds) {
 					let held = await auth.storage.machines.builderLease(building);
 					if (held) baseBuilds.restore(held);
 				}
@@ -5728,32 +5736,37 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return madeAt(capabilities, key.os, poolCores[key.os]) && poolImage(capabilities) === key.image;
 	}
 	/**
-	 * Whether a machine holds builder lease `lease` now, as the runners and storage both say: its
-	 * builder, not gone or being spent, the lease unexpired, and no base recorded for it yet.
+	 * Whether a machine holds builder lease `lease` now, as its runner and storage both say: its
+	 * builder, not gone or being spent, and the lease open by storage's clock with no base recorded
+	 * for it yet (`builderLeaseState`).
 	 */
 	async function holdsBuilder(machineId: string, lease: BuilderLeaseRecord) {
 		await readPoolRunners();
-		return builds(runnerOf(machineId), lease.id) && lease.expiresAt > auth.clock()
-			&& !await auth.storage.machines.base(lease.baseId);
+		if (!builds(runnerOf(machineId), lease.id)) return false;
+		let found = await auth.storage.machines.builderLeaseState(lease.id, auth.clock());
+		return !!found && "leftMs" in found;
 	}
 	/**
-	 * Whether a builder's job, minted for `lease`, may be handed to `machine` now: storage says, in one
+	 * When a builder's job, minted for `lease`, may be handed to `machine` now: storage says, in one
 	 * read, that the machine's token is still the one that asked, the lease is open and no base is
-	 * recorded for it; then, with nothing awaited from there to the answer, this server's runner still
-	 * builds that lease, and its end hasn't come. The machine's token was read with the lease, so the
-	 * route's own check of it after the answer has nothing more to ask.
+	 * recorded for it, and how long it has left by storage's clock; then, with nothing awaited from
+	 * there to the answer, this server's runner still builds that lease, and that time, counted on this
+	 * process's monotonic clock from before storage was asked, hasn't run out. The milliseconds left
+	 * now, or none. The machine's token was read with the lease, so the route's own check of it after
+	 * the answer has nothing more to ask.
 	 */
 	async function builderHandoff(
 		request: Request,
 		machine: StoredMachine,
 		lease: BuilderLeaseRecord,
 	) {
-		if (!await auth.storage.machines.builderHolds(lease.id, machine.tokenHash, auth.clock())) {
-			return false;
-		}
-		if (!builds(runnerOf(machine.id), lease.id) || lease.expiresAt <= auth.clock()) return false;
+		let asked = performance.now();
+		let left = await auth.storage.machines.builderHolds(lease.id, machine.tokenHash, auth.clock());
+		if (left === undefined) return undefined;
+		let remaining = asked + left - performance.now();
+		if (!builds(runnerOf(machine.id), lease.id) || !(remaining > 0)) return undefined;
 		askedAs.delete(request);
-		return true;
+		return remaining;
 	}
 	/**
 	 * A builder's job as its connector is handed it, with a fresh credential to its base's prefix:
@@ -5779,7 +5792,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		let github = await cloneToken(machine, lease);
 		if (!github) fail("repository-forbidden", "Chopin can't read this repository with its App.");
-		if (!await builderHandoff(request, machine, lease)) {
+		let left = await builderHandoff(request, machine, lease);
+		if (left === undefined) {
 			appTokens?.revoke(github.token);
 			fail("run-unknown", "This machine holds no such builder lease now.");
 		}
@@ -5796,9 +5810,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			os: lease.os,
 			image: lease.image,
 			expiresAt: lease.expiresAt.toISOString(),
-			// What its lease has left by this server's clock, which its machine times its build from:
-			// never its own clock against `expiresAt`.
-			expiresInMs: Math.max(0, lease.expiresAt.getTime() - auth.clock().getTime()),
+			// What its lease has left by storage's clock, which its machine times its build from: never
+			// its own clock against `expiresAt`.
+			expiresInMs: Math.floor(left),
 			store: grant,
 			github: { token: github.token, expiresAt: github.expiresAt },
 		});

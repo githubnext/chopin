@@ -403,9 +403,11 @@ export interface MachineStore {
 	): Promise<boolean>;
 	/**
 	 * Lease a live, unleased, unspent pool machine that isn't draining, has a registered helper key
-	 * and still has `tokenHash` as its token, as the builder of `builder`, from `now`, written under
-	 * `lease` with the builder lease itself: true only for the call that leased it, false for anything
-	 * else. A machine leased so is never leased again, as a runner or a builder.
+	 * and still has `tokenHash` as its token, as the builder of `builder`, written under `lease` with
+	 * the builder lease itself: true only for the call that leased it, false for anything else. A
+	 * machine leased so is never leased again, as a runner or a builder. The lease runs from storage's
+	 * own clock as it writes (the database's; `now` only for storage with no clock of its own), for as
+	 * long as `builder` says, and `builderLease` reads it back as stored.
 	 */
 	leaseBuilder(
 		lease: Lease,
@@ -416,18 +418,23 @@ export interface MachineStore {
 	/** The builder lease `id`, if one was written. */
 	builderLease(id: string): Promise<BuilderLeaseRecord | undefined>;
 	/**
-	 * Whether builder lease `id` is still open by storage's own clock: the database's, so no server
-	 * process's clock decides it (`now` only for storage with no clock of its own, kept by one
-	 * process). Open is unexpired, with its machine still its builder, neither spent nor revoked, and
-	 * no base recorded for it. What a restart reads a builder back by.
+	 * Builder lease `id` as storage's own clock finds it (the database's, so no server process's clock
+	 * decides it; `now` only for storage with no clock of its own, kept by one process): `recorded`
+	 * where a base was recorded for it; else, while it is unexpired and its machine is still its
+	 * builder, neither spent nor revoked, the milliseconds it has left; else none. What a restart reads
+	 * a builder back by.
 	 */
-	builderLeaseOpen(id: string, now: Date): Promise<boolean>;
+	builderLeaseState(
+		id: string,
+		now: Date,
+	): Promise<{ recorded: true } | { leftMs: number } | undefined>;
 	/**
-	 * Whether builder lease `id` is open, in one read: unexpired at `now` and as storage's own clock
-	 * reads it, its machine still its builder, unspent and unrevoked, with `tokenHash` still its token,
-	 * and no base recorded for it.
+	 * The milliseconds builder lease `id` has left, in one read, while it is open: unexpired by
+	 * storage's own clock (`now` only for storage with no clock of its own), its machine still its
+	 * builder, unspent and unrevoked, with `tokenHash` still its token, and no base recorded for it.
+	 * None otherwise.
 	 */
-	builderHolds(id: string, tokenHash: Uint8Array, now: Date): Promise<boolean>;
+	builderHolds(id: string, tokenHash: Uint8Array, now: Date): Promise<number | undefined>;
 	/**
 	 * Spend the builder of builder lease `id` at `now`, written under `lease`, only while that lease is
 	 * open as `builderHolds` says, with its machine's row held so that a token replaced at the same time
@@ -436,7 +443,8 @@ export interface MachineStore {
 	endBuilder(lease: Lease, id: string, now: Date, tokenHash: Uint8Array): Promise<boolean>;
 	/**
 	 * Record `base` for its builder lease, written under `lease`, only while that builder lease is
-	 * unexpired at `now` and as storage's own clock reads it as it writes, its machine is still its
+	 * unexpired by storage's own clock as it writes (`now` only for storage with no clock of its own),
+	 * its machine is still its
 	 * builder, unspent and unrevoked, with `tokenHash` still its token (its row held, as `endBuilder`
 	 * holds it, against a token replaced meanwhile), and `base` names the lease's
 	 * repository, OS, image, machine and key: `recorded` for the one call that wrote it, `already`

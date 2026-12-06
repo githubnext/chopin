@@ -379,15 +379,24 @@ export class MemoryMachineStore implements MachineStore {
 		let found = this.#builderLeases.get(id);
 		return found && structuredClone(found);
 	}
-	async builderLeaseOpen(id: string, now: Date) {
+	async builderLeaseState(
+		id: string,
+		now: Date,
+	): Promise<{ recorded: true } | { leftMs: number } | undefined> {
 		let builder = this.#builderLeases.get(id);
 		let machine = builder && this.#machines.get(builder.machineId);
-		return !!builder && !!machine && machine.builder?.id === id && !machine.spentAt
-			&& !machine.revokedAt && builder.expiresAt > now
-			&& ![...this.#bases.values()].some(value => value.builderLease === id);
+		if (!builder) return undefined;
+		if ([...this.#bases.values()].some(value => value.builderLease === id)) {
+			return { recorded: true };
+		}
+		let leftMs = builder.expiresAt.getTime() - now.getTime();
+		return machine?.builder?.id === id && !machine.spentAt && !machine.revokedAt && leftMs > 0
+			? { leftMs }
+			: undefined;
 	}
 	async builderHolds(id: string, tokenHash: Uint8Array, now: Date) {
-		return this.#builderOpen(id, tokenHash, now) !== undefined;
+		let open = this.#builderOpen(id, tokenHash, now);
+		return open ? this.#builderLeases.get(id)!.expiresAt.getTime() - now.getTime() : undefined;
 	}
 	async endBuilder(lease: Lease, id: string, now: Date, tokenHash: Uint8Array) {
 		this.assertLease(lease);

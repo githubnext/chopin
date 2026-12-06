@@ -78,10 +78,11 @@ export type RunnerPlanner = "none" | "starting" | "idle" | "running-turn";
 export type RunnerLease = { key: string; document: string; userId: string };
 
 /**
- * A builder's lease: the id of the one base build it was leased for, and when. `over` where a restart
- * read it back already ended by storage's clock, whatever this process's clock says.
+ * A builder's lease: the id of the one base build it was leased for, and when, on this process's
+ * clock. `ended` where a restart read it back already over by storage's clock: `built`, its base
+ * recorded before its machine was spent, or `over`, its lease ended or let go.
  */
-export type BuilderLease = { id: string; at: number; over?: true };
+export type BuilderLease = { id: string; at: number; ended?: "built" | "over" };
 
 export type RunnerState = {
 	vm: RunnerVm;
@@ -470,7 +471,7 @@ export type PersistedRunner = {
  * Planner it may still have there: that copy is ended again (an idempotent end) before it may be
  * spent, as a Kubernetes finalizer runs again after a restart. A builder comes back a builder, with
  * no Planner, its build taken as still running there until its machine says it ended or is gone, or
- * its lease ends; one storage's clock says already ended (`over`) closes at its first tick.
+ * its lease ends; one storage's clock says already ended (`ended`) closes at its first tick.
  */
 export function restore(persisted: PersistedRunner, now: number): RunnerState {
 	let state = spareRunner(persisted.connected);
@@ -1066,10 +1067,16 @@ export function step(
 				return step(state, { type: "gone", why: "away" }, now, releaseMs);
 			}
 			if (lifeUp()) break;
+			// A builder read back with its base recorded: built, as its report would have closed it.
+			if (state.builder?.ended === "built" && state.vm === "open") {
+				state.runs = 0;
+				close("built");
+				break;
+			}
 			// A builder whose lease has ended: what it still builds can't be recorded.
 			if (
 				state.builder && state.vm === "open"
-				&& (state.builder.over || now - state.builder.at >= POOL_BUILDER_LIFE_MS)
+				&& (state.builder.ended === "over" || now - state.builder.at >= POOL_BUILDER_LIFE_MS)
 			) {
 				state.runs = 0;
 				close("max-life");

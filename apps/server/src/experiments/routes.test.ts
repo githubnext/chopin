@@ -2871,10 +2871,9 @@ test("a builder's job isn't handed out if its lease ends as Chopin reads it a la
 		let holds = context.storage.machines.builderHolds.bind(context.storage.machines);
 		context.storage.machines.builderHolds = async (id, tokenHash, now) => {
 			let open = await holds(id, tokenHash, now);
-			// Its lease's end comes as storage answers.
-			let lease = (await context.storage.machines.builderLease(id))!;
-			context.clock.offset = lease.expiresAt.getTime() - Date.now() + 1;
-			return open;
+			// Its lease's end comes as storage answers: it says 2 ms are left, and the answer is late.
+			await Bun.sleep(10);
+			return open === undefined ? undefined : 2;
 		};
 		let answer = await ask("/api/connector/base-build");
 		expect(answer.status).toBe(409);
@@ -3159,6 +3158,135 @@ test("a builder read back after a restart is still a builder, holding its lease"
 		)
 			.toBe(false);
 	}));
+
+/**
+ * Two servers on one PostgreSQL database: the first leases a builder for a fresh pool image's base
+ * and hands it its job, then `between` runs, and the second, whose clock runs `offsetMs` from the
+ * first's, reads the runners back.
+ */
+async function builderRestart(
+	fixture: ReturnType<typeof imdsFixture>,
+	offsetMs: number,
+	between: (sql: SQL, job: { leaseId: string }) => Promise<void>,
+	then: (world: {
+		b: Awaited<ReturnType<typeof builderPool>>;
+		first: Awaited<ReturnType<Awaited<ReturnType<typeof builderPool>>["builder"]>>;
+		job: Record<string, unknown> & { leaseId: string };
+		document: string;
+		image: string;
+		cores: number;
+	}) => Promise<void>,
+	before?: (storage: PostgresStorage) => void,
+) {
+	let aStorage = new PostgresStorage(process.env.TEST_DATABASE_URL!);
+	let bStorage = new PostgresStorage(process.env.TEST_DATABASE_URL!);
+	let sql = new SQL(process.env.TEST_DATABASE_URL!);
+	try {
+		await aStorage.migrate();
+		let lease = await aStorage.leases.acquire("writer", crypto.randomUUID(), 60_000);
+		expect(lease).toBeDefined();
+		let cores = (await aStorage.pool.sizes()).linux.cores;
+		let pools: Array<Awaited<ReturnType<typeof builderPool>>> = [];
+		try {
+			let a = await builderPool(fixture, { shared: { storage: aStorage, lease } });
+			pools.push(a);
+			// A pool image of its own, so no base or build other tests stored is its.
+			let image = `image-${crypto.randomUUID()}`;
+			let first = await a.builder(crypto.randomUUID(), crypto.randomUUID(), image, cores);
+			let document = await a.context.document("repo");
+			await a.context.runtime.requestBase(first.machine.id, document);
+			before?.(aStorage);
+			let job = await (await first.ask("/api/connector/base-build")).json();
+			await between(sql, job);
+			let b = await builderPool(fixture, { shared: { storage: bStorage, lease } });
+			pools.push(b);
+			b.context.clock.offset = offsetMs;
+			await b.context.runtime.runnersRead();
+			await then({ b, first, job, document, image, cores });
+		} finally {
+			for (let pool of pools) await pool.close();
+			if (lease) await aStorage.leases.release(lease);
+		}
+	} finally {
+		await sql.close();
+		await Promise.all([aStorage.close(), bStorage.close()]);
+	}
+}
+
+test.skipIf(!process.env.TEST_DATABASE_URL)(
+	"a builder read back by a server whose clock runs two hours ahead keeps its lease's time left, and finishes its build",
+	() =>
+		withImds(fixture =>
+			builderRestart(fixture, 2 * 60 * 60_000, async () => {}, async ({ b, first, job }) => {
+				await send(b.context, "GET", "/api/pool/demand", { cookie: b.context.alice.cookie });
+				expect(b.context.runtime.runnerState(first.machine.id)).toMatchObject({
+					vm: "open",
+					builder: { id: job.leaseId },
+				});
+				let ask = (path: string, body: unknown = {}) =>
+					b.context.request(path, body, undefined, first.token);
+				// Its job, asked again of the new server, keeps nearly its whole hour.
+				let again = await (await ask("/api/connector/base-build")).json();
+				expect(again.expiresInMs).toBeGreaterThan(59 * 60_000);
+				publish(b.written, job as never, {}, "repo");
+				let reported = await ask("/api/connector/base-build/result", {
+					lease: job.leaseId,
+					attestation: attestation(first.helper, job as never),
+					setup: { ok: true },
+					...PUBLISHED,
+				});
+				expect(reported.status).toBe(200);
+				await send(b.context, "GET", "/api/pool/demand", { cookie: b.context.alice.cookie });
+				expect(b.context.runtime.runnerState(first.machine.id)).toMatchObject({
+					closeWhy: "built",
+				});
+			})
+		),
+);
+
+test.skipIf(!process.env.TEST_DATABASE_URL)(
+	"a builder whose base was recorded before a restart spent its machine comes back built",
+	() =>
+		withImds(fixture =>
+			builderRestart(
+				fixture,
+				0,
+				async (sql, job) => {
+					// The first server recorded the base and went away before it spent the machine.
+					let [row] = await sql<
+						{
+							id: string;
+							base_id: string;
+							machine_id: string;
+							repository_id: string;
+							image: string;
+							key_id: string;
+						}[]
+					>`
+						SELECT id, base_id, machine_id, repository_id, image, key_id FROM builder_leases
+						WHERE id = ${job.leaseId}
+					`;
+					await sql`
+						INSERT INTO snapshot_bases (
+							id, builder_lease_id, repository_id, os, image, kind, digest, content_id, raw_sha256,
+							compact_sha256, machine_id, key_id, recorded_at
+						) VALUES (
+							${row!.base_id}, ${row!.id}, ${row!.repository_id}, 'linux', ${row!.image},
+							'blueprint', ${"d".repeat(64)}, ${`base-${"c".repeat(32)}`}, ${"1".repeat(64)},
+							${"2".repeat(64)}, ${row!.machine_id}, ${row!.key_id}, clock_timestamp()
+						)
+					`;
+				},
+				async ({ b, first }) => {
+					await send(b.context, "GET", "/api/pool/demand", { cookie: b.context.alice.cookie });
+					expect(b.context.runtime.runnerState(first.machine.id)).toMatchObject({
+						vm: "closing",
+						closeWhy: "built",
+					});
+				},
+			)
+		),
+);
 
 test.skipIf(!process.env.TEST_DATABASE_URL)(
 	"a builder whose lease the database's clock says has ended comes back ending after a restart, and its build is asked for again",
