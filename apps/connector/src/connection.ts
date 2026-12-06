@@ -18,6 +18,7 @@ import {
 	delay,
 	FORGET_MS,
 	HEALTHY_MS,
+	RETRY_AFTER_MOST_MS,
 	transient,
 } from "./reconnect";
 import { forgottenMessage } from "./told-chopin";
@@ -465,6 +466,11 @@ export async function serveWork(options: {
 			let wait = failures === 1 && attempt === 0 && api && answered
 				? 0
 				: backoff(attempt++, options.random);
+			// Chopin said when to try again, as it does when this machine's connections or the pool's
+			// are at their limit: wait that long, up to ten minutes.
+			if (cause instanceof ConnectorError && cause.retryAfterMs !== undefined) {
+				wait = Math.max(wait, Math.min(cause.retryAfterMs, RETRY_AFTER_MOST_MS));
+			}
 			// The last try for a forgotten connection comes as its window ends.
 			if (forgottenSince !== undefined) {
 				wait = Math.min(wait, forgottenSince + forgetMs - now());

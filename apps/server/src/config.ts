@@ -15,6 +15,7 @@ import { snapshotStoreConfig } from "./snapshot-store/store";
 import type { SnapshotStoreConfig } from "./snapshot-store/store";
 import { CAPABILITY_LABEL } from "@chopin/protocol/connector";
 import { POOL_DEFAULT_NEEDS } from "./experiments/needs";
+import { POOL_CONNECTIONS_MAX } from "./experiments/connections";
 import { POOL_RUNNER_RELEASE_MINUTES, POOL_RUNNER_RELEASE_MS } from "./experiments/runner-machine";
 import type { Caps } from "./experiments/fair-share";
 import { DEFAULT_COPILOT_MODEL } from "./harness/copilot-sdk/model";
@@ -126,6 +127,11 @@ export type Config = {
 	 * timeout. 30 by default.
 	 */
 	poolRunnerReleaseMs: number;
+	/**
+	 * POOL_CONNECTIONS_MAX: how many live pool connections one server process takes at once, a whole
+	 * number from 32 to 100000; 4096 by default. A pool machine holds at most 4 of them.
+	 */
+	poolConnectionsMax: number;
 	/**
 	 * Origin of a running Vite, when developing.
 	 *
@@ -342,6 +348,17 @@ function poolRunnerReleaseMs(): number {
 	return minutes * 60_000;
 }
 
+/** POOL_CONNECTIONS_MAX: a whole number from 32 to 100000, `POOL_CONNECTIONS_MAX` (4096) by default. */
+function poolConnectionsMax(): number {
+	let raw = process.env.POOL_CONNECTIONS_MAX;
+	if (raw === undefined) return POOL_CONNECTIONS_MAX;
+	let most = Number(raw);
+	if (!/^\d+$/.test(raw) || most < 32 || most > 100_000) {
+		throw new Error("POOL_CONNECTIONS_MAX must be a whole number from 32 to 100000");
+	}
+	return most;
+}
+
 /** RESEARCH_EVIDENCE_TIMEOUT_MS: whole milliseconds, 2 minutes to 30 minutes, 10 minutes by default. */
 function researchEvidenceTimeoutMs(): number {
 	let raw = process.env.RESEARCH_EVIDENCE_TIMEOUT_MS;
@@ -523,6 +540,7 @@ export function load(): Config {
 		},
 		poolDefaultNeeds: labels("POOL_DEFAULT_NEEDS", POOL_DEFAULT_NEEDS),
 		poolRunnerReleaseMs: poolRunnerReleaseMs(),
+		poolConnectionsMax: poolConnectionsMax(),
 		devClient: process.env.DEV_CLIENT || undefined,
 		clientDir: process.env.CLIENT_DIR || undefined,
 		handover: handover(),

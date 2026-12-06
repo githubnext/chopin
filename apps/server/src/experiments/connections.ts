@@ -1,4 +1,5 @@
 import { createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
+import { ExperimentError } from "@chopin/experiment";
 import type { Source } from "@chopin/experiment";
 import type { ResourcesReport, SandboxReport } from "@chopin/protocol/connector";
 import { DEFAULT_CAPS, fairOrder, Turns } from "./fair-share";
@@ -187,6 +188,36 @@ const OWNER_CONNECTIONS = 32;
  * each is capped on its own rather than together, and the pool grows with its machines.
  */
 export const POOL_MACHINE_CONNECTIONS = 4;
+/** How many connections one pool machine may open in `POOL_OPEN_WINDOW_MS`, so a connector that crashes or reconnects in a loop can't churn. */
+export const POOL_MACHINE_OPENS = 6;
+/** The window `POOL_MACHINE_OPENS` counts a pool machine's opened connections in. */
+export const POOL_OPEN_WINDOW_MS = 60_000;
+/** How many live pool connections one server process takes at once, unless POOL_CONNECTIONS_MAX says otherwise. */
+export const POOL_CONNECTIONS_MAX = 4096;
+/** How long a pool machine refused for the pool being full waits before it tries again. */
+const POOL_FULL_RETRY_SECONDS = 30;
+
+/**
+ * A pool machine's connection refused for now: it may connect again once `retryAfter` seconds have
+ * passed, which the refusal's `Retry-After` says, with `status` 429 for this machine's own limits
+ * and 503 for the pool's.
+ */
+export class ConnectLater extends ExperimentError {
+	constructor(
+		code: "connection-limit" | "connection-rate-limited" | "pool-connections-full",
+		message: string,
+		readonly status: 429 | 503,
+		readonly retryAfter: number,
+	) {
+		super(code, message);
+		this.name = "ConnectLater";
+	}
+}
+
+/** Whole seconds from `now` until `at`, at least one. */
+function secondsUntil(at: number, now: number) {
+	return Math.max(1, Math.ceil((at - now) / 1000));
+}
 /** How many runs' documents a process remembers, newest first, so a moved run can be found. */
 const RUNS = 1000;
 /** How long a process remembers a connection that ended, to tell it from one it never knew. */
@@ -214,6 +245,8 @@ export class Connections {
 	#ended = new Map<string, number>();
 	/** When each live connection opened, by id. */
 	#opened = new Map<string, number>();
+	/** When each pool machine opened its connections in the last `POOL_OPEN_WINDOW_MS`, oldest first. */
+	#poolOpens = new Map<string, number[]>();
 	#waiters = new Map<string, Set<() => void>>();
 	/** How many times each machine's polls were woken for it (`wakeMachine`). */
 	#machineWakes = new Map<string, number>();
@@ -250,6 +283,8 @@ export class Connections {
 		private now = () => Date.now(),
 		/** The deployment's SESSION_ENCRYPTION_KEY, from which build run credentials are derived. */
 		key?: Uint8Array,
+		/** POOL_CONNECTIONS_MAX: how many live pool connections this process takes at once. */
+		private poolConnectionsMax = POOL_CONNECTIONS_MAX,
 	) {
 		this.#runKey = key
 			? Buffer.from(hkdfSync("sha256", key, "", RUN_CONTEXT, 32))
@@ -341,10 +376,8 @@ export class Connections {
 		this.#expire();
 		let anyRepository = (machine.protocol ?? 1) >= ANY_REPOSITORY_PROTOCOL;
 		let live = [...this.#connections.values()].filter(value => value.expiresAt > this.now());
-		if (machine.owner === POOL_OWNER) {
-			let own = live.filter(value => value.machineId === machine.id);
-			if (own.length >= POOL_MACHINE_CONNECTIONS) fail("connection-limit");
-		} else {
+		if (machine.owner === POOL_OWNER) this.#admitPool(machine.id, live);
+		else {
 			let owned = live.filter(value => value.owner === machine.owner);
 			if (
 				owned.length >= OWNER_CONNECTIONS
@@ -373,11 +406,50 @@ export class Connections {
 		let token = randomBytes(32).toString("base64url");
 		this.#connections.set(connection.id, connection);
 		this.#opened.set(connection.id, this.now());
+		if (machine.owner === POOL_OWNER) {
+			this.#poolOpens.set(machine.id, [...this.#poolOpens.get(machine.id) ?? [], this.now()]);
+		}
 		// A machine that had no live connection starts what waited for it, as this one says it may.
 		this.#promote(machine.id);
 		this.#about.set(machine.id, about);
 		this.#tokens.set(fingerprint(token), { connectionId: connection.id });
 		return { connection, token };
+	}
+	/**
+	 * Refuses a pool machine's new connection, for now, past its own limits or the pool's: its live
+	 * connections (`POOL_MACHINE_CONNECTIONS`), the connections it opened in the last minute
+	 * (`POOL_MACHINE_OPENS`), or the pool's live connections in this process (POOL_CONNECTIONS_MAX).
+	 * Each refusal says when to try again. A refused connection is not counted as opened.
+	 */
+	#admitPool(machineId: string, live: Connection[]) {
+		let now = this.now();
+		let own = live.filter(value => value.machineId === machineId);
+		if (own.length >= POOL_MACHINE_CONNECTIONS) {
+			throw new ConnectLater(
+				"connection-limit",
+				`This pool machine already has ${POOL_MACHINE_CONNECTIONS} live connections. Chopin takes another as one ends: connect again after the time in Retry-After.`,
+				429,
+				secondsUntil(Math.min(...own.map(value => value.expiresAt)), now),
+			);
+		}
+		let opens = (this.#poolOpens.get(machineId) ?? []).filter(at => at > now - POOL_OPEN_WINDOW_MS);
+		this.#poolOpens.set(machineId, opens);
+		if (opens.length >= POOL_MACHINE_OPENS) {
+			throw new ConnectLater(
+				"connection-rate-limited",
+				`This pool machine opened ${POOL_MACHINE_OPENS} connections in the last minute. Connect again after the time in Retry-After.`,
+				429,
+				secondsUntil(opens[0]! + POOL_OPEN_WINDOW_MS, now),
+			);
+		}
+		if (live.filter(isPool).length >= this.poolConnectionsMax) {
+			throw new ConnectLater(
+				"pool-connections-full",
+				`This server already has its most live pool connections (POOL_CONNECTIONS_MAX, ${this.poolConnectionsMax}). Connect again after the time in Retry-After.`,
+				503,
+				POOL_FULL_RETRY_SECONDS,
+			);
+		}
 	}
 	/** Whether any machine is connected now. */
 	any() {
@@ -816,6 +888,9 @@ export class Connections {
 			void ended.then(forget, forget);
 		}
 		for (let [id, at] of this.#ended) if (at <= this.now() - ENDED_MS) this.#ended.delete(id);
+		for (let [id, opens] of this.#poolOpens) {
+			if ((opens.at(-1) ?? 0) <= this.now() - POOL_OPEN_WINDOW_MS) this.#poolOpens.delete(id);
+		}
 	}
 	#waitForExpiry() {
 		if (this.#expiring.size) return Promise.allSettled(this.#expiring).then(() => {});

@@ -87,6 +87,7 @@ import {
 	ANY_REPOSITORY_PROTOCOL,
 	connectionOwner,
 	Connections,
+	ConnectLater,
 	isPool,
 	NVX_PROTOCOL,
 	NVX_RELEASE,
@@ -327,6 +328,8 @@ type Options = {
 	 * it is released (`POOL_RUNNER_RELEASE_MS` unless set).
 	 */
 	poolRunnerReleaseMs?: number;
+	/** POOL_CONNECTIONS_MAX: how many live pool connections this process takes at once (`POOL_CONNECTIONS_MAX` in connections.ts unless set). */
+	poolConnectionsMax?: number;
 };
 
 /**
@@ -896,7 +899,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			workflowEdits: repository => !!auth.config.workflowRepositories?.has(repository),
 		})
 		: undefined);
-	let connections = new Connections(undefined, auth.config.encryptionKey);
+	let connections = new Connections(
+		undefined,
+		auth.config.encryptionKey,
+		options.poolConnectionsMax,
+	);
 	if (options.caps) connections.caps = options.caps;
 	/**
 	 * The caps operators set for people on the pool, by person, in place of the server's; read from
@@ -3748,6 +3755,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					}, 503);
 					retry.headers.set("retry-after", "5");
 					return retry;
+				}
+				if (error instanceof ConnectLater) {
+					let later = json({ error: error.code, message: error.message }, error.status);
+					later.headers.set("retry-after", String(error.retryAfter));
+					return later;
 				}
 				if (error instanceof PoolImageBusy || error instanceof PoolVmMappingMissing) {
 					let response = error instanceof PoolImageBusy

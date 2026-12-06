@@ -4542,6 +4542,7 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 	caps: config.caps,
 	poolDefaultNeeds: config.poolDefaultNeeds,
 	poolRunnerReleaseMs: config.poolRunnerReleaseMs,
+	poolConnectionsMax: config.poolConnectionsMax,
 	lease() {
 		if (!writerLease.held) throw new Error("storage writer lease is unavailable");
 		return writerLease.held;

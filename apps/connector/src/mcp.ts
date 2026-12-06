@@ -15,6 +15,8 @@ export class ConnectorError extends Error {
 		readonly status?: number,
 		/** What the server said of it in its own words, where it said anything. */
 		readonly said?: string,
+		/** How long the server said to wait before trying again (`Retry-After`), in milliseconds. */
+		readonly retryAfterMs?: number,
 	) {
 		super(message);
 	}
