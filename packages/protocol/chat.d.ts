@@ -38,6 +38,7 @@ export declare namespace Chat {
 		| State
 		| Sent
 		| Retried
+		| Yours
 		| QueuedEdited
 		| QueuedCancelled
 		| Removed
@@ -604,6 +605,11 @@ export declare namespace Chat {
 	 */
 	export type History = KIND<"chat:history"> & {
 		entries: Entry[];
+		/**
+		 * Which messages among `entries` whose reply failed this browser's account sent, as `Yours`
+		 * tells them later. An earlier server sends none, and a browser then goes by the login.
+		 */
+		yours?: string[];
 		/** The transcript holds entries older than `entries`, which only a `PageAsk` sends. */
 		more?: true;
 		/**
@@ -749,6 +755,13 @@ export declare namespace Chat {
 	export type Retried = KIND<"chat:retry"> & { message: string };
 
 	/**
+	 * Messages whose reply failed and that this browser's account sent, so it may retry them
+	 * (`Retry`): told to that account's own browsers alone, as each such reply fails, so Chat names
+	 * no account to anyone. The account decides, never the login a message shows.
+	 */
+	export type Yours = KIND<"chat:yours"> & { requests: string[] };
+
+	/**
 	 * Change the words of one's own message while it waits in line (`Entry.queued` with a
 	 * `position`), keeping its place. `text` is plain words, read as a message to the Planner is:
 	 * a leading `@chopin` is dropped. Only its sender may, and only until its turn starts; the
@@ -850,6 +863,8 @@ export declare namespace Chat {
 		root: Entry;
 		forkedAt: number;
 		entries: Entry[];
+		/** As `History.yours`, for the thread's entries. */
+		yours?: string[];
 		/** As `History.seq`, for the thread's entries; absent when the thread has none yet. */
 		seq?: number;
 		busy: boolean;

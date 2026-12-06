@@ -1057,6 +1057,12 @@ function conversation(
 		plan: opened,
 		server,
 		room: room.id,
+		tellAccount: (principalId, frame) => {
+			if (Rooms.get(room.id) !== room || room.plan !== opened) return;
+			for (let member of room.members.values()) {
+				if (!member.data.closed && member.data.principalId === principalId) tell(member, frame);
+			}
+		},
 		config,
 		decide,
 		auth: hostedAuth,

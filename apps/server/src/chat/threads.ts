@@ -759,6 +759,7 @@ function buildThreadRoom(
 			await saveThreadRecord(topContext, managed, override, next?.().entries);
 		},
 		threadRoot: managed.record.rootId,
+		...(topContext.tellAccount ? { tellAccount: topContext.tellAccount } : {}),
 		tellChat: tellChat(topContext, managed, override),
 		threadAsked: ids => {
 			let asked = new Set(managed.record.askedQuestions ?? []);
@@ -966,6 +967,7 @@ export async function openThread(
 		root: result.root,
 		forkedAt: managed?.record.forkedAt ?? nowSeconds(),
 		entries: managed ? managed.chat.entries.map(Chat.publicEntry) : [],
+		yours: managed ? Chat.yoursOf(managed.chat, ws) : [],
 		...(managed ? { seq: snapshotSeq(managed.chat) } : {}),
 		busy: managed?.chat.busy ?? false,
 		...(managed?.chat.turn ? { turn: managed.chat.turn } : {}),

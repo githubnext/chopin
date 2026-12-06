@@ -122,7 +122,8 @@ export type FailureBanner = FailureView & {
  * after it (a member or the agent has moved on) or a reply is running (a new turn). A system
  * notice after it, such as a pause, does not end it. `retry` is also false unless this person
  * asked for the reply that failed, in a message that was sent to the Planner: nobody runs
- * another's message again. Retry runs that message's turn again (`chat:retry`); it sends nothing new.
+ * another's message again. Who asked is their account, as the server tells each account's own
+ * browsers (`yours`); a server that tells none is read by the login. Retry runs that message's turn again (`chat:retry`); it sends nothing new.
  * While the wait its model's provider asked for lasts (`retryAt`), Retry is there but held. A reply
  * cut off as its machine's connection dropped is told only once the document's Planner is attached
  * again (`place`, where the room last said it is).
@@ -133,6 +134,7 @@ export function failureBanner(
 	handle: string,
 	now = Date.now(),
 	place?: PlannerPlace,
+	yours?: ReadonlySet<string>,
 ): FailureBanner | undefined {
 	let machineBack = place === "attached";
 	if (turn) return undefined;
@@ -144,8 +146,8 @@ export function failureBanner(
 			let asked = entry.turnFailure.request
 				? entries.find(candidate => candidate.id === entry.turnFailure!.request)
 				: undefined;
-			let mine = !!asked && asked.author.kind === "member" && asked.author.handle === handle
-				&& asked.to === "planner";
+			let mine = !!asked && asked.author.kind === "member" && asked.to === "planner"
+				&& (yours ? yours.has(asked.id) : asked.author.handle === handle);
 			return {
 				...view,
 				retry: view.retry && mine,

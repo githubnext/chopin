@@ -1982,12 +1982,22 @@ function announce(server: Server<SocketData>, room: string, entry: Wire.Entry): 
  * What has been said, for somebody who has just arrived: everything, or the newest page to a browser
  * that asks for pages (`pages.ts`).
  */
+/**
+ * The message whose reply failed last, where `ws`'s account sent it: the one it may retry (`Yours`).
+ * Told to that account's browsers alone; an account sends none it didn't.
+ */
+export function yoursOf(chat: Chat, ws: Socket): string[] {
+	let request = chat.entries.findLast(entry => !!entry.turnFailure)?.turnFailure?.request;
+	return request && chat.senders?.get(request) === ws.data.principalId ? [request] : [];
+}
+
 export function greet(chat: Chat, ws: Socket): void {
 	let page = ws.data.chatPages ? newestPage(chat.entries) : undefined;
 	tell(ws, {
 		kind: "chat:history",
 		ts: 0,
 		entries: (page?.entries ?? chat.entries).map(publicEntry),
+		yours: yoursOf(chat, ws),
 		...(page?.more ? { more: true as const } : {}),
 		seq: snapshotSeq(chat),
 		busy: chat.busy && !chat.held,
@@ -2130,6 +2140,8 @@ export type Room = {
 	/** Called when who is in the conversation may have changed. */
 	peopleChanged?: () => void;
 	openPlannerSession?: typeof import("../harness/session")["openPlannerSession"];
+	/** Tells an account's own browsers in the room, and nobody else's, `frame`. */
+	tellAccount?: (principalId: string, frame: Wire.Yours) => void;
 	/**
 	 * What the document's chosen model and thinking level come to for the next turn, checked against
 	 * what its harness offers now, or, where each turn runs on its own person's AI accounts, what
@@ -6155,6 +6167,11 @@ async function run(
 				? failureText(failure, err, chat.interruption)
 				: chopinWords("The agent could not be reached.");
 			failedWords = text;
+			// Its sender's own browsers hear it is theirs to retry, before the notice reaches them.
+			let sender = failure.request ? chat.senders?.get(failure.request) : undefined;
+			if (sender && failure.request) {
+				context.tellAccount?.(sender, { kind: "chat:yours", ts: 0, requests: [failure.request] });
+			}
 			say(chat, server, room, failureEntry(text, failure, now(), notice));
 		}
 		chat.interruption = undefined;

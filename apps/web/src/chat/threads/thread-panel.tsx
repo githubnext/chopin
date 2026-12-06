@@ -93,6 +93,8 @@ export type ThreadPanelProps = {
 	 * machine's dropped connection cut off may be asked again.
 	 */
 	plannerPlace?: PlannerPlace;
+	/** The failed replies' messages this browser's account sent, as the server tells it (`failureBanner`). */
+	yours?: ReadonlySet<string>;
 	readonly: boolean;
 	archived: boolean;
 	handle: string;
@@ -125,6 +127,7 @@ export function ThreadPanel(
 		offline,
 		connected,
 		plannerPlace,
+		yours,
 		readonly,
 		archived,
 		handle,
@@ -469,6 +472,7 @@ export function ThreadPanel(
 		handle,
 		now,
 		plannerPlace,
+		yours,
 	);
 	// One's own message waiting in this thread's line: changed or taken out in the thread, and one
 	// that may not have been read sent again as a new reply to Chopin.

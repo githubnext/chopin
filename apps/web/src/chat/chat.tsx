@@ -424,6 +424,14 @@ export function Chat(
 		dispatchThreads({ kind: "reset" });
 	}, [room]);
 
+	/**
+	 * The failed replies' messages this browser's account sent, as the server tells it alone; none
+	 * from a server that tells none, which is read by the login (`failureBanner`).
+	 */
+	let [yours, setYours] = useState<ReadonlySet<string>>();
+	let addYours = useCallback((requests: readonly string[] | undefined) => {
+		if (requests?.length) setYours(before => new Set([...before ?? [], ...requests]));
+	}, []);
 	let closeThread = useCallback(
 		(options?: { restoreFocus?: boolean }) => {
 			let closingRoot = openRootRef.current;
@@ -465,12 +473,15 @@ export function Chat(
 					rootId,
 					create: !readonly && !archived,
 				}).then(
-					opened => dispatchThreads({ kind: "opened", frame: opened }),
+					opened => {
+						addYours(opened.yours);
+						dispatchThreads({ kind: "opened", frame: opened });
+					},
 					() => {},
 				);
 			}
 		},
-		[wire, readonly, archived],
+		[wire, readonly, archived, addYours],
 	);
 
 	useEffect(() => {
@@ -641,7 +652,7 @@ export function Chat(
 	// A reply whose model's provider asked to wait shows again as that wait ends, with Retry free.
 	let now = useNowUntil(failureWait(entries));
 	// A reply its machine's dropped connection cut off is told, with Retry, once the Planner is back.
-	let failed = failureBanner(entries, turn, handle, now, plannerPlace);
+	let failed = failureBanner(entries, turn, handle, now, plannerPlace, yours);
 	let sendBanner = shownSend ? sendFailureView(shownSend, shownSend.code) : undefined;
 	// Retry runs the same message's turn again: nothing new is sent, and the failed attempt leaves
 	// the transcript for everyone (`chat:removed`) as the turn starts.
@@ -908,6 +919,7 @@ export function Chat(
 					...(frame.more ? { more: true } : {}),
 				});
 				dispatchOutbox({ kind: "history", ids: frame.entries.map(entry => entry.id) });
+				setYours(frame.yours ? new Set(frame.yours) : undefined);
 				dispatchIntents({ kind: "history", entries: frame.entries, handle });
 				setBusy(frame.busy);
 				reportedBusy.current = frame.busy;
@@ -940,6 +952,7 @@ export function Chat(
 					dispatchTranscript(responded);
 				}
 			}),
+			wire.on<Wire.Yours>("chat:yours", frame => addYours(frame.requests)),
 			wire.on<Wire.Removed>("chat:removed", frame => {
 				dispatchTranscript({ kind: "removed", ids: frame.ids });
 			}),
@@ -998,7 +1011,10 @@ export function Chat(
 						rootId: openRootRef.current,
 						create: false,
 					}).then(
-						opened => dispatchThreads({ kind: "opened", frame: opened }),
+						opened => {
+							addYours(opened.yours);
+							dispatchThreads({ kind: "opened", frame: opened });
+						},
 						() => {},
 					);
 				}
@@ -1680,6 +1696,7 @@ export function Chat(
 					plannerPlace={plannerPlace}
 					readonly={readonly}
 					root={entries.find(entry => entry.id === openThreadView.rootId)}
+					yours={yours}
 					referencesEnabled={referencesEnabled}
 					repository={repository}
 					room={room}

@@ -146,6 +146,19 @@ test("only the person who asked can ask again; anyone else sees the failure with
 	expect(failureBanner(entries, undefined, "ada")?.retry).toBe(false);
 });
 
+test("who asked is the account the server tells its own browsers, whatever login the message shows", () => {
+	let entries = [ASK, failed("f1", { kind: "error", request: "ask" })];
+	let now = Date.now();
+	// The account that sent it, under the login it has now.
+	expect(failureBanner(entries, undefined, "mona-renamed", now, undefined, new Set(["ask"])))
+		.toMatchObject({ retry: true, request: "ask" });
+	// Another account that holds the login the message shows.
+	expect(failureBanner(entries, undefined, "mona", now, undefined, new Set()))
+		.toMatchObject({ retry: false });
+	// A server that tells no account: by the login.
+	expect(failureBanner(entries, undefined, "mona", now)?.retry).toBe(true);
+});
+
 test("a failure whose request is not in the transcript, or never had one, has nothing to ask again", () => {
 	expect(
 		failureBanner([failed("f1", { kind: "error", request: "gone" })], undefined, "mona")?.retry,
