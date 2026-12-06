@@ -614,6 +614,63 @@ test("only an operator mints a pool pairing key, signed in or with their own Git
 	expect((await disabled.json()).error).toBe("pool-disabled");
 });
 
+test("a request whose body isn't there, isn't an object or fits no form says what the route needs", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let refusal = async (method: string, path: string, body?: unknown) => {
+		let answer = await send(context, method, path, { body, cookie: context.alice.cookie });
+		return [answer.status, await answer.json()];
+	};
+	let refused = (message: string) => [400, { error: "invalid-request", message }];
+	expect(await refusal("POST", "/api/pool/scaler-tokens")).toEqual(
+		refused("The request has no body: send its fields as JSON."),
+	);
+	expect(await refusal("POST", "/api/pool/scaler-tokens", ["scaler"])).toEqual(
+		refused("The request doesn't fit this route: the body needs an object."),
+	);
+	expect(await refusal("POST", "/api/pool/pairing-keys", { label: "pool-1", ttlMinutes: 1.5 }))
+		.toEqual(refused("The request doesn't fit this route: ttlMinutes needs a whole number."));
+	// The composer's OS menu sends { os }: what of that form didn't fit is said, not only that no
+	// form did.
+	let needs = `/api/documents/${context.documentId}/needs`;
+	expect(await refusal("PUT", needs, { os: "macos" })).toEqual(
+		refused('The request doesn\'t fit this route: os takes one of "linux", "windows".'),
+	);
+	expect(await refusal("PUT", needs, {})).toEqual(
+		refused("The request doesn't fit this route: the body doesn't fit any form it takes."),
+	);
+});
+
+test("the scaler's VM mapping refuses a body that isn't JSON, or isn't there, saying so", async () => {
+	let keys = await snapshotPairing();
+	let context = await setup(undefined, keys.config);
+	let { token } = await scaler(context);
+	let map = async (body?: string) => {
+		let answer = (await context.router.handle(
+			new Request("https://chopin.test/api/pool/attestations/mappings", {
+				method: "PUT",
+				headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+				...(body === undefined ? {} : { body }),
+			}),
+		))!;
+		return [answer.status, await answer.json()];
+	};
+	expect(await map("{resourceId")).toEqual([400, {
+		error: "invalid-request",
+		message: "The request body isn't JSON.",
+	}]);
+	expect(await map()).toEqual([400, {
+		error: "invalid-request",
+		message: "The request has no body: send its fields as JSON.",
+	}]);
+	expect(await map(JSON.stringify({ resourceId: keys.resource("vm-1"), vmId: "vm-1" }))).toEqual([
+		400,
+		{
+			error: "invalid-request",
+			message: "The request doesn't fit this route: vmId needs the guid format.",
+		},
+	]);
+});
+
 test("a pool machine pairs once with an operator's key for its label, owned by nobody, and replaces one of the same label", async () => {
 	let context = await setup(undefined, { operators: ["alice"] });
 	let mint = async (label: string) =>
@@ -2586,10 +2643,15 @@ test("a pool status token reads the pool's machines and nothing else, until revo
 		queued: 0,
 	})]);
 	// It reads status alone: minting a pairing key with it is refused, saying an operator must.
-	expect(
-		(await send(context, "POST", "/api/pool/pairing-keys", { body: { label: "x" }, token }))
-			.status,
-	).toBe(403);
+	let minting = await send(context, "POST", "/api/pool/pairing-keys", {
+		body: { label: "x" },
+		token,
+	});
+	expect([minting.status, await minting.json()]).toEqual([403, {
+		error: "operator-required",
+		message:
+			"A pool status or scaler token can't do this: use an operator's GitHub token, or sign in as one.",
+	}]);
 	expect(
 		(await send(context, "DELETE", `/api/pool/status-tokens/${id}`, {
 			cookie: context.alice.cookie,
