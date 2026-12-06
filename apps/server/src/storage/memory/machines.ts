@@ -490,30 +490,36 @@ export class MemoryMachineStore implements MachineStore {
 	async baseAsked(lease: Lease, ask: BaseAsk) {
 		this.assertLease(lease);
 		let key = `${ask.repositoryId}\n${ask.os}\n${ask.image}`;
-		let found = this.#asks.get(key);
-		if (!found || found.askedAt < ask.askedAt) this.#asks.set(key, structuredClone(ask));
+		// The later call is the newer ask, as one process makes them all.
+		this.#asks.set(key, structuredClone(ask));
 	}
-	async baseAsks(since: Date, repositoryId?: string) {
+	async baseAsks(now: Date, activeMs: number, repositoryId?: string) {
+		let since = now.getTime() - activeMs;
 		return [...this.#asks.values()]
 			.filter(ask =>
-				ask.askedAt >= since && (repositoryId === undefined || ask.repositoryId === repositoryId)
+				ask.askedAt.getTime() >= since
+				&& (repositoryId === undefined || ask.repositoryId === repositoryId)
 			)
 			.map(ask => structuredClone(ask));
 	}
-	async basePushed(push: BasePush, since: Date) {
+	async basePushed(push: BasePush, activeMs: number) {
 		let key = `${push.repositoryId}\n${push.push}`;
 		if (this.#pushes.has(key)) return "duplicate" as const;
+		let since = push.receivedAt.getTime() - activeMs;
 		let asked = [...this.#asks.values()].some(ask =>
-			ask.repositoryId === push.repositoryId && ask.askedAt >= since
+			ask.repositoryId === push.repositoryId && ask.askedAt.getTime() >= since
 		);
 		if (!asked) return "unasked" as const;
 		this.#pushes.set(key, structuredClone(push));
 		return "recorded" as const;
 	}
-	async takeBasePushes(lease: Lease, now: Date, since: Date, forgetBefore: Date) {
+	async takeBasePushes(lease: Lease, now: Date, activeMs: number, forgetMs: number) {
 		this.assertLease(lease);
+		let since = new Date(now.getTime() - activeMs);
 		for (let [key, push] of this.#pushes) {
-			if (push.takenAt && push.receivedAt < forgetBefore) this.#pushes.delete(key);
+			if (push.takenAt && push.receivedAt.getTime() < now.getTime() - forgetMs) {
+				this.#pushes.delete(key);
+			}
 		}
 		let taken = [...this.#pushes.values()].filter(push => !push.takenAt);
 		for (let push of taken) {

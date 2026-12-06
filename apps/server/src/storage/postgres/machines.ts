@@ -947,37 +947,39 @@ export class PostgresMachineStore implements MachineStore {
 					INSERT INTO snapshot_base_asks
 						(repository_id, os, image, repository_owner, repository_name, asked_at)
 					VALUES (${ask.repositoryId}, ${ask.os}, ${ask.image}, ${ask.repositoryOwner},
-						${ask.repositoryName}, ${ask.askedAt})
+						${ask.repositoryName}, clock_timestamp())
 					ON CONFLICT (repository_id, os, image) DO UPDATE
 					SET repository_owner = EXCLUDED.repository_owner,
-						repository_name = EXCLUDED.repository_name, asked_at = EXCLUDED.asked_at
-					WHERE snapshot_base_asks.asked_at < EXCLUDED.asked_at
+						repository_name = EXCLUDED.repository_name, asked_at = EXCLUDED.asked_at,
+						seq = EXCLUDED.seq
+					WHERE snapshot_base_asks.seq < EXCLUDED.seq
 				`;
 			}));
 	}
-	baseAsks(since: Date, repositoryId?: string) {
+	baseAsks(_now: Date, activeMs: number, repositoryId?: string) {
 		return this.run("read the bases Planners asked for", async () => {
 			let rows = await this.sql<(Omit<BaseAsk, "askedAt"> & { askedAt: Date | string })[]>`
 				SELECT repository_id AS "repositoryId", os, image, repository_owner AS "repositoryOwner",
 					repository_name AS "repositoryName", asked_at AS "askedAt"
 				FROM snapshot_base_asks
-				WHERE asked_at >= ${since}
+				WHERE asked_at >= clock_timestamp() - (${activeMs} * interval '1 millisecond')
 					AND (${repositoryId ?? null}::text IS NULL OR repository_id = ${repositoryId ?? null})
 				ORDER BY repository_id, os, image
 			`;
 			return rows.map(row => ({ ...row, askedAt: new Date(row.askedAt) }));
 		});
 	}
-	basePushed(push: BasePush, since: Date) {
+	basePushed(push: BasePush, activeMs: number) {
 		return this.run("keep a push for its bases", async () => {
 			let kept = await this.sql<{ kept: boolean }[]>`
 				INSERT INTO snapshot_base_pushes
 					(repository_id, push, repository_owner, repository_name, received_at)
 				SELECT ${push.repositoryId}, ${push.push}, ${push.repositoryOwner}, ${push.repositoryName},
-					${push.receivedAt}
+					clock_timestamp()
 				WHERE EXISTS (
 					SELECT 1 FROM snapshot_base_asks
-					WHERE repository_id = ${push.repositoryId} AND asked_at >= ${since}
+					WHERE repository_id = ${push.repositoryId}
+						AND asked_at >= clock_timestamp() - (${activeMs} * interval '1 millisecond')
 				)
 				ON CONFLICT (repository_id, push) DO NOTHING
 				RETURNING true AS kept
@@ -990,13 +992,14 @@ export class PostgresMachineStore implements MachineStore {
 			return found ? "duplicate" as const : "unasked" as const;
 		});
 	}
-	takeBasePushes(lease: Lease, _now: Date, since: Date, forgetBefore: Date) {
+	takeBasePushes(lease: Lease, _now: Date, activeMs: number, forgetMs: number) {
 		return this.run("take the pushes kept for bases", () =>
 			this.sql.begin(async transaction => {
 				await this.fence(transaction, lease);
 				await transaction`
 					DELETE FROM snapshot_base_pushes
-					WHERE taken_at IS NOT NULL AND received_at < ${forgetBefore}
+					WHERE taken_at IS NOT NULL
+						AND received_at < clock_timestamp() - (${forgetMs} * interval '1 millisecond')
 				`;
 				let taken = await transaction<{ repositoryId: string; owner: string; name: string }[]>`
 					UPDATE snapshot_base_pushes SET taken_at = now()
@@ -1012,7 +1015,8 @@ export class PostgresMachineStore implements MachineStore {
 						SELECT repository_id, os, image, ${push.owner}, ${push.name},
 							nextval('snapshot_base_wanted_revision'), now()
 						FROM snapshot_base_asks
-						WHERE repository_id = ${push.repositoryId} AND asked_at >= ${since}
+						WHERE repository_id = ${push.repositoryId}
+							AND asked_at >= clock_timestamp() - (${activeMs} * interval '1 millisecond')
 						ON CONFLICT (repository_id, os, image) DO UPDATE
 						SET repository_owner = EXCLUDED.repository_owner,
 							repository_name = EXCLUDED.repository_name, revision = EXCLUDED.revision,

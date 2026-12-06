@@ -1236,9 +1236,14 @@ export function machineContract(name: string, factory: StorageFactory) {
 						repositoryOwner: "octo-org",
 						repositoryName: "score",
 						receivedAt: at,
-					}, at),
+					}, 7 * 24 * 60 * 60_000),
 				).toBe("recorded");
-				await storage.machines.takeBasePushes(lease, later, at, at);
+				await storage.machines.takeBasePushes(
+					lease,
+					later,
+					7 * 24 * 60 * 60_000,
+					7 * 24 * 60 * 60_000,
+				);
 				let [pushWanted] = (await storage.machines.wantedBases(later)).filter(value =>
 					value.repositoryId === built.repositoryId
 				);
@@ -1269,7 +1274,7 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
-		it("keeps each base's last ask, moving it only forward, and lists those since a time", async () => {
+		it("keeps each base's last ask, the one it takes later, and lists those asked within a time", async () => {
 			let storage = await openedStorage(factory);
 			try {
 				let lease = await testLease(storage);
@@ -1294,28 +1299,24 @@ export function machineContract(name: string, factory: StorageFactory) {
 				await storage.machines.baseAsked(lease, linux);
 				await storage.machines.baseAsked(lease, windows);
 				await storage.machines.baseAsked(lease, other);
-				// An earlier ask changes nothing; a later one moves the time on and takes the new name.
-				await storage.machines.baseAsked(lease, {
-					...linux,
-					repositoryName: "old",
-					askedAt: at(1),
-				});
-				let renamed = { ...linux, repositoryName: "score-renamed", askedAt: at(30) };
+				// The ask it takes later takes the new name, though its process's clock read earlier.
+				let renamed = { ...linux, repositoryName: "score-renamed", askedAt: at(1) };
 				await storage.machines.baseAsked(lease, renamed);
-				let byKey = (asks: BaseAsk[]) =>
-					asks.toSorted((a, b) =>
+				/** Each ask's key and name, by key; its time is the store's, where it has a clock. */
+				let named = (asks: BaseAsk[]) =>
+					asks.map(({ askedAt: _at, ...ask }) => ask).toSorted((a, b) =>
 						`${a.repositoryId}${a.os}`.localeCompare(`${b.repositoryId}${b.os}`)
 					);
-				let ours = async (since: Date) =>
-					byKey(
-						(await storage.machines.baseAsks(since)).filter(ask =>
+				let week = 7 * 24 * 60 * 60_000;
+				let ours = async () =>
+					named(
+						(await storage.machines.baseAsks(at(30), week)).filter(ask =>
 							ask.repositoryId === repository || ask.repositoryId === other.repositoryId
 						),
 					);
-				expect(await ours(at(0))).toEqual(byKey([other, renamed, windows]));
-				expect(await ours(at(6))).toEqual(byKey([other, renamed]));
-				expect(byKey(await storage.machines.baseAsks(at(0), repository))).toEqual(
-					byKey([renamed, windows]),
+				expect(await ours()).toEqual(named([other, renamed, windows]));
+				expect(named(await storage.machines.baseAsks(at(30), week, repository))).toEqual(
+					named([renamed, windows]),
 				);
 				await storage.leases.release(lease);
 				await expect(storage.machines.baseAsked(lease, { ...other, askedAt: at(40) })).rejects
@@ -1345,31 +1346,31 @@ export function machineContract(name: string, factory: StorageFactory) {
 					repositoryName: "score",
 					receivedAt: at(minutes),
 				});
+				let week = 7 * 24 * 60 * 60_000;
 				let first = push("a", "b", 1, 20);
-				expect(await storage.machines.basePushed(first, at(0))).toBe("recorded");
-				expect(await storage.machines.basePushed({ ...first, receivedAt: at(21) }, at(0))).toBe(
+				expect(await storage.machines.basePushed(first, week)).toBe("recorded");
+				expect(await storage.machines.basePushed({ ...first, receivedAt: at(21) }, week)).toBe(
 					"duplicate",
 				);
-				// No Planner asked since then, or ever, for this repository's bases: nothing is kept.
-				expect(await storage.machines.basePushed(push("b", "c", 2, 22), at(11))).toBe("unasked");
+				// No Planner ever asked for this repository's bases: nothing is kept.
 				expect(
 					await storage.machines.basePushed(
 						{ ...push("b", "c", 2, 22), repositoryId: id("repository") },
-						at(0),
+						week,
 					),
 				).toBe("unasked");
 				// Back to an earlier commit, or the same change pushed again later, is another push.
-				expect(await storage.machines.basePushed(push("b", "a", 3, 23), at(0))).toBe("recorded");
-				expect(await storage.machines.basePushed(push("a", "b", 4, 24), at(0))).toBe("recorded");
+				expect(await storage.machines.basePushed(push("b", "a", 3, 23), week)).toBe("recorded");
+				expect(await storage.machines.basePushed(push("a", "b", 4, 24), week)).toBe("recorded");
 				let ours = async () =>
 					(await storage.machines.wantedBases(at(40))).filter(value =>
 						value.repositoryId === repository
 					);
 				expect(await ours()).toEqual([]);
 				// Taken once, in the write that wants the repository's bases built.
-				expect(await storage.machines.takeBasePushes(lease, at(30), at(0), at(0)))
+				expect(await storage.machines.takeBasePushes(lease, at(30), week, week))
 					.toBeGreaterThanOrEqual(3);
-				expect(await storage.machines.takeBasePushes(lease, at(31), at(0), at(0))).toBe(0);
+				expect(await storage.machines.takeBasePushes(lease, at(31), week, week)).toBe(0);
 				let [wanted] = await ours();
 				expect(wanted).toMatchObject({
 					...key,
@@ -1379,19 +1380,19 @@ export function machineContract(name: string, factory: StorageFactory) {
 				expect(wanted!.sinceStartMs).toBeUndefined();
 				// A later take moves the revision on: a build at the earlier revision that ends leaves the base
 				// wanted; one at this revision doesn't.
-				expect(await storage.machines.basePushed(push("b", "c", 5, 25), at(0))).toBe("recorded");
-				await storage.machines.takeBasePushes(lease, at(32), at(0), at(0));
+				expect(await storage.machines.basePushed(push("b", "c", 5, 25), week)).toBe("recorded");
+				await storage.machines.takeBasePushes(lease, at(32), week, week);
 				let [moved] = await ours();
 				expect(moved!.revision).toBeGreaterThan(wanted!.revision);
 				await storage.machines.fulfilBase(lease, key, wanted!.revision);
 				expect(await ours()).toHaveLength(1);
 				await storage.machines.fulfilBase(lease, key, moved!.revision);
 				expect(await ours()).toEqual([]);
-				// A taken push is forgotten once older than asked, and then kept again.
-				await storage.machines.takeBasePushes(lease, at(50), at(0), at(21));
-				expect(await storage.machines.basePushed(first, at(0))).toBe("recorded");
+				// A taken push is forgotten once kept longer than asked, and then kept again.
+				await storage.machines.takeBasePushes(lease, at(50), week, 0);
+				expect(await storage.machines.basePushed(first, week)).toBe("recorded");
 				await storage.leases.release(lease);
-				await expect(storage.machines.takeBasePushes(lease, at(60), at(0), at(0))).rejects
+				await expect(storage.machines.takeBasePushes(lease, at(60), week, week)).rejects
 					.toThrow();
 				await expect(storage.machines.fulfilBase(lease, key, moved!.revision)).rejects.toThrow();
 			} finally {

@@ -1,6 +1,6 @@
 import { expect, it } from "bun:test";
 import { storageContract } from "../contract";
-import { backgroundJob, contractId as id, userAndChannel } from "../contract-support";
+import { backgroundJob, contractId as id, testLease, userAndChannel } from "../contract-support";
 import { MemoryStorage } from "./adapter";
 
 storageContract("memory", () => new MemoryStorage());
@@ -72,6 +72,45 @@ it("commits all research projections before a linked job can become terminal", a
 		let [result, observedRevision] = await Promise.all([commit, revisionBeforeTerminalization]);
 		expect(observedRevision).toBe(result.revision);
 		expect(result.revision).toBe(1);
+	} finally {
+		await storage.close();
+	}
+});
+
+it("judges Planner asks and pushes by the times its one process gives it", async () => {
+	let storage = new MemoryStorage();
+	await storage.migrate();
+	try {
+		let lease = await testLease(storage);
+		let day = 24 * 60 * 60_000;
+		let at = (days: number) => new Date(Date.UTC(2026, 11, 6) + days * day);
+		let repositoryId = id("repository");
+		let ask = {
+			repositoryId,
+			os: "linux" as const,
+			image: "chopin-pool-1",
+			repositoryOwner: "octo-org",
+			repositoryName: "score",
+			askedAt: at(0),
+		};
+		await storage.machines.baseAsked(lease, ask);
+		let ours = async (now: Date) =>
+			(await storage.machines.baseAsks(now, 7 * day)).filter(value =>
+				value.repositoryId === repositoryId
+			);
+		expect(await ours(at(6))).toEqual([ask]);
+		expect(await ours(at(8))).toEqual([]);
+		let push = {
+			repositoryId,
+			push: `${"a".repeat(40)}..${"b".repeat(40)}@1`,
+			repositoryOwner: "octo-org",
+			repositoryName: "score",
+			receivedAt: at(8),
+		};
+		expect(await storage.machines.basePushed(push, 7 * day)).toBe("unasked");
+		expect(await storage.machines.basePushed({ ...push, receivedAt: at(6) }, 7 * day)).toBe(
+			"recorded",
+		);
 	} finally {
 		await storage.close();
 	}

@@ -497,26 +497,31 @@ export interface MachineStore {
 	/** Every builder lease, with its base if one was recorded, and whether it is open at `now`. */
 	baseBuilds(now: Date): Promise<BaseBuild[]>;
 	/**
-	 * Record, under `lease`, that a Planner asked for `ask`'s base at `ask.askedAt`: a later ask moves
-	 * the time on and takes the repository's name then; an earlier one changes nothing.
+	 * Record, under `lease`, that a Planner asked for `ask`'s base, at the store's time (`ask.askedAt`
+	 * where it has no clock of its own): of two asks for a base, the one the store takes later sets
+	 * its time and the repository's name, whatever time each process's clock read.
 	 */
 	baseAsked(lease: Lease, ask: BaseAsk): Promise<void>;
-	/** The bases asked for at or after `since`, of `repositoryId` only where it is given. */
-	baseAsks(since: Date, repositoryId?: string): Promise<BaseAsk[]>;
 	/**
-	 * Keep `push` for the writer to build from (`takeBasePushes`), by any process: `recorded` for the
-	 * one call that kept it, `duplicate` where the same push of the repository was kept before (a
-	 * delivery again, or a replay), `unasked` where no Planner asked for one of its bases at or after
-	 * `since`, and nothing is kept.
+	 * The bases asked for in the `activeMs` before the store's time (`now` where it has no clock of
+	 * its own), of `repositoryId` only where it is given.
 	 */
-	basePushed(push: BasePush, since: Date): Promise<"recorded" | "duplicate" | "unasked">;
+	baseAsks(now: Date, activeMs: number, repositoryId?: string): Promise<BaseAsk[]>;
 	/**
-	 * Under `lease`, in one write: each push kept and not taken yet is taken once, and asks for each
-	 * base of its repository a Planner asked for at or after `since` to be built again
-	 * (`wantedBases`), at the store's time, or `now` where it has no clock of its own. Taken pushes
-	 * older than `forgetBefore` are forgotten. Resolves with how many pushes it took.
+	 * Keep `push` for the writer to build from (`takeBasePushes`), by any process, at the store's time
+	 * (`push.receivedAt` where it has no clock of its own): `recorded` for the one call that kept it,
+	 * `duplicate` where the same push of the repository was kept before (a delivery again, or a
+	 * replay), `unasked` where no Planner asked for one of its bases in the `activeMs` before then,
+	 * and nothing is kept.
 	 */
-	takeBasePushes(lease: Lease, now: Date, since: Date, forgetBefore: Date): Promise<number>;
+	basePushed(push: BasePush, activeMs: number): Promise<"recorded" | "duplicate" | "unasked">;
+	/**
+	 * Under `lease`, in one write, at the store's time (`now` where it has no clock of its own): each
+	 * push kept and not taken yet is taken once, and asks for each base of its repository a Planner
+	 * asked for in the `activeMs` before then to be built again (`wantedBases`). Taken pushes kept
+	 * more than `forgetMs` before then are forgotten. Resolves with how many pushes it took.
+	 */
+	takeBasePushes(lease: Lease, now: Date, activeMs: number, forgetMs: number): Promise<number>;
 	/**
 	 * The bases taken pushes ask to be built again, until `fulfilBase`, with how long ago their last
 	 * builds started by the store's clock (`now` where it has none).

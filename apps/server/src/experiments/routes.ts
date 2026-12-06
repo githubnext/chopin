@@ -6597,7 +6597,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			repositoryOwner: repository.owner,
 			repositoryName: repository.name,
 			receivedAt: now,
-		}, new Date(now.getTime() - BASE_ACTIVE_MS));
+		}, BASE_ACTIVE_MS);
 		if (kept !== "recorded") return 0;
 		await takeBasePushes().catch(error =>
 			console.error("chopin: could not take the pushes kept for bases -", error)
@@ -6616,8 +6616,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function takeBasePushes() {
 		if (!baseBuilds) return;
 		let now = auth.clock();
-		let since = new Date(now.getTime() - BASE_ACTIVE_MS);
-		await auth.storage.machines.takeBasePushes(options.lease(), now, since, since);
+		await auth.storage.machines.takeBasePushes(
+			options.lease(),
+			now,
+			BASE_ACTIVE_MS,
+			BASE_ACTIVE_MS,
+		);
 		let asked = false;
 		for (let wanted of await auth.storage.machines.wantedBases(now)) {
 			let key = { repositoryId: wanted.repositoryId, os: wanted.os, image: wanted.image };
@@ -6665,7 +6669,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let now = auth.clock().getTime();
 		if (basesRefreshedAt !== undefined && now - basesRefreshedAt < BASE_REFRESH_CHECK_MS) return;
 		basesRefreshedAt = now;
-		let asks = await auth.storage.machines.baseAsks(new Date(now - BASE_ACTIVE_MS));
+		let asks = await auth.storage.machines.baseAsks(new Date(now), BASE_ACTIVE_MS);
 		let asked = false;
 		for (let ask of asks) {
 			let { building } = await baseBuilds.request(

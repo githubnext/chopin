@@ -2354,7 +2354,8 @@ describe("the pool", () => {
 			body: { planner: await runner.credential() },
 		});
 		expect(wake.status).toBe(503);
-		let asks = () => auth.storage.machines.baseAsks(new Date(0), channel.repositoryId);
+		let asks = () =>
+			auth.storage.machines.baseAsks(new Date(), 7 * 24 * 60 * 60_000, channel.repositoryId);
 		for (let tries = 0; (await asks()).length === 0 && tries < 100; tries++) await Bun.sleep(5);
 		expect(await asks()).toEqual([
 			expect.objectContaining({
