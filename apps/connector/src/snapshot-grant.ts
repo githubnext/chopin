@@ -21,6 +21,11 @@ export type SnapshotGrant = StorageGrant & {
 	rollback?: { head: number };
 	record: SignedImageRecord;
 	recordExpiresAt: number;
+	/**
+	 * With Chopin's snapshot encryption on: the key the document's saved files are sealed under, with
+	 * its version, which the engine reads from a private file for each command that needs it.
+	 */
+	encryption?: { disk: SnapshotKey };
 	base: StorageGrant & {
 		id: string;
 		contentId: string;
@@ -31,12 +36,28 @@ export type SnapshotGrant = StorageGrant & {
 		record: SignedImageRecord;
 	};
 };
+/** A 32-byte snapshot key Chopin handed out, and its version. */
+export type SnapshotKey = { version: number; key: Uint8Array };
+
+/** A key as a wake answers it, `{ version, key }` with the key in base64url: none where it isn't one. */
+function readKey(value: unknown): SnapshotKey | undefined {
+	let data = snapshotObject(value);
+	if (!data || Object.keys(data).length !== 2) return undefined;
+	let { version, key } = data;
+	if (
+		typeof version !== "number" || !Number.isSafeInteger(version) || version < 1
+		|| typeof key !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(key)
+	) return undefined;
+	let bytes = Buffer.from(key, "base64url");
+	return bytes.length === 32 ? { version, key: new Uint8Array(bytes) } : undefined;
+}
+
 export type SnapshotGrantResult =
 	| { kind: "image"; grant: SnapshotGrant }
 	| { kind: "legacy" }
 	| {
 		kind: "pending";
-		reason: "settlement-pending" | "base-unavailable" | "store-unavailable";
+		reason: "settlement-pending" | "base-unavailable" | "store-unavailable" | "keys-unavailable";
 		retryAfterMs?: number;
 	};
 
@@ -111,6 +132,10 @@ export function snapshotGrant(value: unknown, document: string): SnapshotGrant |
 	let wake = readRecord(data.record);
 	let adopted = readRecord(base.record);
 	let generation = wake?.fields.generation;
+	// Keys Chopin handed out that can't be read are a grant this connector can't use, never one without.
+	let sealed = data.encryption === undefined ? undefined : snapshotObject(data.encryption);
+	let disk = sealed && readKey(sealed.disk);
+	if (data.encryption !== undefined && !disk) return undefined;
 	let rollback = data.rollback === undefined ? undefined : snapshotObject(data.rollback);
 	let head = rollback?.head;
 	if (
@@ -138,6 +163,7 @@ export function snapshotGrant(value: unknown, document: string): SnapshotGrant |
 		...(typeof head === "number" ? { rollback: { head } } : {}),
 		record: wake.envelope,
 		recordExpiresAt: Math.min(wake.expiresAt, adopted.expiresAt),
+		...(disk ? { encryption: { disk } } : {}),
 		base: {
 			...baseStore.storage,
 			id,
