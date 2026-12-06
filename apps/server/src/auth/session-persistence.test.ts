@@ -8,6 +8,7 @@ import { CredentialKeyUnavailable, CredentialSealer } from "./sealing";
 import { WriterLease } from "../storage/writer-lease";
 import { AuthorizationEnded, plannerWork, REST_QUIET_MS, Sessions } from "./session";
 
+import type { AuthenticatedSession } from "./session";
 import type { GitHubTokenGrant } from "../github/client";
 import type { StoredWebSession } from "../storage/model";
 import type { CredentialVault } from "./sealing";
@@ -2415,6 +2416,35 @@ describe("a login sealed under Key Vault", () => {
 		expect((await process({ key, seal: "key-vault" }).authenticate(request))?.user.id).toBe(
 			"U_test",
 		);
+	});
+
+	it("is found for its person while a retry opens it, though the retry lands as they are looked for", async () => {
+		let { key, state } = heldKeys();
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let process = () =>
+			new Sessions(storage, true, clock, {
+				persistence: { ...persistence, vault: { key, seal: "key-vault" } },
+			});
+		let issued = await process().issue("U_test", grant);
+		// The next writer starts while Key Vault is down: the login waits to be opened again.
+		state.up = false;
+		let next = process();
+		expect(await next.restoreSealed()).toBe(0);
+		expect(await next.forUser("U_test").catch(err => err)).toBeInstanceOf(CredentialKeyUnavailable);
+		// Key Vault answers. The person is looked for just as the retry's last read comes back.
+		state.up = true;
+		let among = storage.githubRefusals.lastRefusedAmong.bind(storage.githubRefusals);
+		let looking: Promise<AuthenticatedSession | undefined> | undefined;
+		storage.githubRefusals.lastRefusedAmong = people => {
+			let read = among(people);
+			void read.then(() => looking ??= next.forUser("U_test"));
+			return read;
+		};
+		expect(await next.restoreSealed(new Set([issued.id]))).toBe(1);
+		expect((await looking)?.session.id).toBe(issued.id);
 	});
 
 	describe("signed out of while a turn rests on it, as the next writer starts with Key Vault down", () => {

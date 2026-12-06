@@ -486,6 +486,8 @@ export class Sessions {
 	 * and so does `sweep`, for every person, so that a login kept for a turn ends once its turn has.
 	 */
 	readonly #unopenedByUser = new Map<string, Set<string>>();
+	/** How many logins `restoreSealed` has held here, each counted as it is held. */
+	#restoredCount = 0;
 	readonly #reopenedAt = new Map<string, number>();
 	#sweptOpenAt = -Infinity;
 	/** `sweep`'s try at opening them again, while it runs. */
@@ -1128,6 +1130,7 @@ export class Sessions {
 			// In the order storage gave, oldest first, whatever order they were opened in.
 			this.#sessions.delete(current.session.id);
 			this.#sessions.set(current.session.id, current);
+			this.#restoredCount++;
 			let stored = kept.get(id);
 			if (stored?.rests?.length) this.#rests.set(id, stored.rests.map(copyRest));
 			if (stored?.signedOutAt) this.#held.set(id, new Date(stored.signedOutAt));
@@ -1386,28 +1389,34 @@ export class Sessions {
 	 * still unopened (`restoreSealed`): they may well have one, so none is never said.
 	 */
 	async forUser(userId: string): Promise<AuthenticatedSession | undefined> {
-		let found = await this.#liveFor(userId);
-		if (found) return found;
-		let waiting = this.#unopenedByUser.get(userId);
-		if (!waiting?.size) return undefined;
-		let now = this.#clock().getTime();
-		let reopening = this.#reopening.get(userId);
-		if (!reopening && now - (this.#reopenedAt.get(userId) ?? -Infinity) >= REOPEN_EVERY_MS) {
-			this.#reopenedAt.set(userId, now);
-			reopening = this.restoreSealed(new Set(waiting)).finally(() =>
-				this.#reopening.delete(userId)
-			);
-			this.#reopening.set(userId, reopening);
-		}
-		if (reopening) {
-			await reopening;
-			found = await this.#liveFor(userId);
+		let reopened = false;
+		for (;;) {
+			// A login a retry (`restoreSealed`) holds while this looks no longer waits to be opened,
+			// and isn't among those looked at: it is looked for again.
+			let restored = this.#restoredCount;
+			let found = await this.#liveFor(userId);
 			if (found) return found;
+			if (this.#restoredCount !== restored) continue;
+			let waiting = this.#unopenedByUser.get(userId);
+			if (!waiting?.size) return undefined;
+			let now = this.#clock().getTime();
+			let reopening = this.#reopening.get(userId);
+			if (!reopening && now - (this.#reopenedAt.get(userId) ?? -Infinity) >= REOPEN_EVERY_MS) {
+				this.#reopenedAt.set(userId, now);
+				reopening = this.restoreSealed(new Set(waiting)).finally(() =>
+					this.#reopening.delete(userId)
+				);
+				this.#reopening.set(userId, reopening);
+			}
+			if (reopening && !reopened) {
+				reopened = true;
+				await reopening;
+				continue;
+			}
+			throw new CredentialKeyUnavailable(
+				"A sign-in of this person is sealed under Key Vault, which couldn't open it yet; it is tried again.",
+			);
 		}
-		if (!this.#unopenedByUser.get(userId)?.size) return undefined;
-		throw new CredentialKeyUnavailable(
-			"A sign-in of this person is sealed under Key Vault, which couldn't open it yet; it is tried again.",
-		);
 	}
 
 	async #liveFor(userId: string): Promise<AuthenticatedSession | undefined> {
