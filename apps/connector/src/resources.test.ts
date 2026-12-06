@@ -11,10 +11,11 @@ import {
 	resourcePool,
 	resourcesWords,
 	savedLimits,
+	sharesWords,
 	windowsCap,
 } from "./resources";
 import { pass } from "./testing/clock";
-import type { UncappedReason } from "@chopin/protocol/connector";
+import { CONNECTOR_SHARED_BUDGET_HEADER, type UncappedReason } from "@chopin/protocol/connector";
 
 const GIB = 1024 ** 3;
 const HOST = { processors: 12, memoryMib: 64 * 1024, multiVcpu: false };
@@ -611,9 +612,14 @@ const DIR = posix.join(ROOT, UNIT);
  * and a cgroup with a process of its own can't hand its children controllers. `forked` are started
  * in the unit's cgroup while the first processes move, as the connector's children may be.
  */
-function cgroupTree(tree: Record<string, string>, forked: string[] = []) {
+function cgroupTree(
+	tree: Record<string, string>,
+	forked: string[] = [],
+	failing = new Set<string>(),
+) {
 	let files = new Map(Object.entries(tree));
 	let writes: Array<[string, string]> = [];
+	let removed: string[] = [];
 	let fs: CgroupFiles = {
 		read(path) {
 			let value = files.get(path);
@@ -622,6 +628,7 @@ function cgroupTree(tree: Record<string, string>, forked: string[] = []) {
 		},
 		write(path, value) {
 			writes.push([path, value]);
+			if (failing.has(posix.basename(path))) throw new Error(`EACCES: ${path}`);
 			if (path.endsWith("/cgroup.procs")) {
 				for (let [name, content] of files) {
 					if (name.endsWith("/cgroup.procs")) {
@@ -642,8 +649,14 @@ function cgroupTree(tree: Record<string, string>, forked: string[] = []) {
 		mkdir(path) {
 			if (!files.has(`${path}/cgroup.procs`)) files.set(`${path}/cgroup.procs`, "");
 		},
+		rmdir(path) {
+			// A cgroup with a process in it can't go.
+			if (files.get(`${path}/cgroup.procs`)) throw new Error("EBUSY: Device or resource busy");
+			for (let name of files.keys()) if (name.startsWith(`${path}/`)) files.delete(name);
+			removed.push(path);
+		},
 	};
-	return { fs, files, writes };
+	return { fs, files, writes, removed };
 }
 
 describe("one cgroup for the pool, on Linux", () => {
@@ -668,7 +681,10 @@ describe("one cgroup for the pool, on Linux", () => {
 		expect(files.get(`${DIR}/connector/cgroup.procs`)).toBe("4242\n4250\n4260");
 		expect(files.get(`${DIR}/cgroup.procs`)).toBe("");
 		expect(files.get(`${DIR}/cgroup.subtree_control`)).toBe("+memory +cpu");
-		expect(cap.join).toEqual({ procs: `${DIR}/agents/cgroup.procs` });
+		// Each launch has a share of its own inside the agents' cgroup; one that couldn't be given one
+		// joins `launches`.
+		expect(files.get(`${DIR}/agents/cgroup.subtree_control`)).toBe("+memory +cpu");
+		expect(cap.join).toEqual({ procs: `${DIR}/agents/launches/cgroup.procs` });
 		writes.length = 0;
 		cap.set(8 * GIB, 4);
 		cap.set(16 * GIB, undefined);
@@ -695,7 +711,7 @@ describe("one cgroup for the pool, on Linux", () => {
 		let cap = cgroupCap({ service: true, files: fs, root: ROOT, delegated: () => true });
 		if ("reason" in cap) throw new Error(cap.reason);
 		expect(files.get(`${DIR}/cgroup.subtree_control`)).toBe("+memory +cpu");
-		expect(cap.join).toEqual({ procs: `${DIR}/agents/cgroup.procs` });
+		expect(cap.join).toEqual({ procs: `${DIR}/agents/launches/cgroup.procs` });
 	});
 
 	test("without the CPU controller it holds only the memory", () => {
@@ -752,6 +768,133 @@ describe("one cgroup for the pool, on Linux", () => {
 			}]);
 			expect(each.writes).toEqual([]);
 		}
+	});
+});
+
+describe("each launch's own share of the pool, on Linux", () => {
+	let tree = {
+		"/proc/self/cgroup": `0::${UNIT}\n`,
+		[`${DIR}/cgroup.controllers`]: "cpu memory pids",
+		[`${DIR}/cgroup.procs`]: "4242\n",
+	};
+	let capOf = (fs: CgroupFiles) => {
+		let cap = cgroupCap({ service: true, files: fs, root: ROOT, delegated: () => true });
+		if ("reason" in cap) throw new Error(cap.reason);
+		return cap;
+	};
+	let child = (procs: string) => posix.dirname(procs);
+
+	test("a Planner joins a cgroup of its own with a memory floor and a higher CPU weight", () => {
+		let { fs, files } = cgroupTree(tree);
+		let cap = capOf(fs);
+		expect(files.get(`${DIR}/agents/cgroup.subtree_control`)).toBe("+memory +cpu");
+		cap.set(28 * GIB, undefined);
+		let planner = cap.share!("planner")!;
+		expect(planner.procs).toMatch(new RegExp(`^${DIR}/agents/planner-[0-9a-f]{12}/cgroup.procs$`));
+		expect(planner.oomScoreAdj).toBeUndefined();
+		expect(files.get(`${child(planner.procs)}/memory.low`)).toBe(String(4 * GIB));
+		expect(files.get(`${child(planner.procs)}/cpu.weight`)).toBe("200");
+		expect(cap.shared!()).toBe(true);
+		// Its floor is a quarter of a smaller limit, and follows the limit as it changes.
+		cap.set(8 * GIB, undefined);
+		expect(files.get(`${child(planner.procs)}/memory.low`)).toBe(String(2 * GIB));
+	});
+
+	test("a build joins a cgroup the kernel ends whole, and its processes are the kernel's first choice when memory runs out", () => {
+		let { fs, files } = cgroupTree(tree);
+		let cap = capOf(fs);
+		cap.set(28 * GIB, undefined);
+		let build = cap.share!("build")!;
+		expect(build.procs).toMatch(new RegExp(`^${DIR}/agents/build-[0-9a-f]{12}/cgroup.procs$`));
+		expect(files.get(`${child(build.procs)}/memory.oom.group`)).toBe("1");
+		expect(files.get(`${child(build.procs)}/cpu.weight`)).toBe("100");
+		expect(build.oomScoreAdj).toBe(1000);
+		expect(files.has(`${child(build.procs)}/memory.low`)).toBe(false);
+	});
+
+	test("a build the kernel ended for memory says so once its processes are gone, and its cgroup goes", () => {
+		let { fs, files, removed } = cgroupTree(tree);
+		let cap = capOf(fs);
+		let killed = cap.share!("build")!;
+		let fine = cap.share!("build")!;
+		files.set(
+			`${child(killed.procs)}/memory.events`,
+			"low 0\nhigh 0\nmax 7\noom 1\noom_kill 0\noom_group_kill 1\n",
+		);
+		files.set(
+			`${child(fine.procs)}/memory.events`,
+			"low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n",
+		);
+		expect(killed.ended()).toEqual({ outOfMemory: true });
+		expect(fine.ended()).toEqual({ outOfMemory: false });
+		expect(removed).toEqual([child(killed.procs), child(fine.procs)]);
+		// One whose last process is still going goes once it has.
+		let slow = cap.share!("build")!;
+		files.set(`${child(slow.procs)}/memory.events`, "oom_kill 2\n");
+		files.set(slow.procs, "5150");
+		expect(slow.ended()).toEqual({ outOfMemory: true });
+		expect(removed).not.toContain(child(slow.procs));
+		files.set(slow.procs, "");
+		cap.share!("planner");
+		expect(removed).toContain(child(slow.procs));
+	});
+
+	test("a launch whose own cgroup can't be set up joins the pool without one, and the pool no longer says each has its own until it ends", () => {
+		let { fs, files } = cgroupTree(tree, [], new Set(["memory.oom.group"]));
+		let cap = capOf(fs);
+		let build = cap.share!("build")!;
+		expect(build.procs).toBe(`${DIR}/agents/launches/cgroup.procs`);
+		expect(build.oomScoreAdj).toBeUndefined();
+		expect(cap.shared!()).toBe(false);
+		// The cgroup it was given went.
+		expect([...files.keys()].some(name => /\/agents\/build-/.test(name))).toBe(false);
+		expect(build.ended()).toEqual({ outOfMemory: false });
+		expect(cap.shared!()).toBe(true);
+	});
+
+	test("chopin says each launch has its own share, with the Planner's floor, or why one hasn't", () => {
+		let { fs } = cgroupTree(tree, [], new Set(["memory.oom.group"]));
+		let cap = capOf(fs);
+		let pool = resourcePool({
+			host: { processors: 8, memoryMib: 32_768, multiVcpu: true },
+			saved: { memoryMib: 28_672 },
+			cap,
+		});
+		expect(resourcesWords(pool)).toEndWith(
+			"one build runs at a time. Each launch has its own share of it: a Planner keeps at least 4 GiB, and a build is stopped first if memory runs out.",
+		);
+		let build = pool.share!("build")!;
+		expect(resourcesWords(pool)).toContain(
+			"one build runs at a time. Launches have no share of their own in it now, so a build isn't stopped before its Planner if memory runs out: a launch's own share couldn't be set up (EACCES: ",
+		);
+		build.ended();
+		// On a smaller machine the floor is a quarter of the limit.
+		expect(sharesWords({ own: true }, 6144)).toBe(
+			" Each launch has its own share of it: a Planner keeps at least 1.5 GiB, and a build is stopped first if memory runs out.",
+		);
+	});
+
+	test("Chopin hears the pool shares its budget only while every launch has its own share, and not while one runs without", () => {
+		let { fs } = cgroupTree(tree, [], new Set(["memory.oom.group"]));
+		let cap = capOf(fs);
+		let pool = resourcePool({ host: { processors: 8, memoryMib: 32_768, multiVcpu: true }, cap });
+		expect(pool.applied().sharedBudget).toBe(true);
+		expect(pool.headers()[CONNECTOR_SHARED_BUDGET_HEADER]).toBe("1");
+		// A build whose own share couldn't be set up runs without one, and Chopin hears it at once.
+		let build = pool.share!("build")!;
+		expect(pool.applied().sharedBudget).toBeUndefined();
+		expect(pool.headers()).not.toHaveProperty(CONNECTOR_SHARED_BUDGET_HEADER);
+		build.ended();
+		expect(pool.headers()[CONNECTOR_SHARED_BUDGET_HEADER]).toBe("1");
+	});
+
+	test("a pool whose agents' cgroup can't hand its controllers on holds every launch together as before, and says none has its own", () => {
+		let busy = { ...tree, [`${DIR}/agents/cgroup.procs`]: "5150\n" };
+		let { fs } = cgroupTree(busy);
+		let cap = capOf(fs);
+		expect(cap.join).toEqual({ procs: `${DIR}/agents/cgroup.procs` });
+		expect(cap.share).toBeUndefined();
+		expect(cap.shared!()).toBe(false);
 	});
 });
 

@@ -91,6 +91,7 @@ import {
 	resourcePool,
 	resourcesWords,
 	savedLimits,
+	sharesWords,
 } from "./resources";
 import {
 	buildsAtOnceRecord,
@@ -739,6 +740,8 @@ export async function connect(
 	let uncapped: string | undefined;
 	/** Stops what the machine's cap does in the background, as chopin stops. */
 	let closeCap: (() => void) | undefined;
+	/** Hears whether every launch has its own share of the pool change, once under way. */
+	let sharesChanged: (() => void) | undefined;
 	let release: (() => Promise<void>) | undefined;
 	try {
 		requireSupport(injected.support);
@@ -760,7 +763,11 @@ export async function connect(
 					errorLine(error)
 				}).`,
 			);
-		let cap = (injected.cap ?? machineCap)(service, appIdFor(directory), { failed: capFailed });
+		let cap = (injected.cap ?? machineCap)(service, appIdFor(directory), {
+			failed: capFailed,
+			// Said as it changes, once the connector is under way (`sharesChanged` below).
+			sharesChanged: () => sharesChanged?.(),
+		});
 		if ("reason" in cap) uncapped = cap.detail;
 		else closeCap = cap.close;
 		let waiting = waitingLaunches(directory, directory);
@@ -898,7 +905,18 @@ export async function connect(
 	}
 	let failures = startFailures(directory, directory);
 	let builds = buildsAtOnceRecord(directory, directory);
-	background("record how many builds run at once", builds.record(pool.builds()));
+	/** How many builds run at once, and whether each launch has its own share of the pool. */
+	let recordBuilds = () =>
+		background(
+			"record how many builds run at once",
+			builds.record({ ...pool.builds(), ...pool.shares ? { shares: pool.shares() } : {} }),
+		);
+	sharesChanged = () => {
+		recordBuilds();
+		let shares = pool.shares?.();
+		if (shares) output.say(output.style.dim(`…${sharesWords(shares, pool.applied().memoryMib)}`));
+	};
+	recordBuilds();
 	/** How many runs are going now, so each run's terminal lines name it while others go too. */
 	let going = 0;
 	let checkouts = (injected.checkouts ?? machineCheckouts)();
@@ -943,7 +961,7 @@ export async function connect(
 		let before = shown();
 		pool.update(saved);
 		if (shown() === before) return false;
-		background("record how many builds run at once", builds.record(pool.builds()));
+		recordBuilds();
 		output.say(
 			output.style.dim(
 				`… This machine's limits changed in Chopin, for agents started from now on. ${

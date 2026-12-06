@@ -227,6 +227,13 @@ export const AGENT_TIMED_OUT = new RegExp(
 export const NO_ROOM_RUN = RUN_REASONS["no-room"]();
 
 /**
+ * What a run tells Chopin it ended with when its machine's memory ran out while it ran and the
+ * machine ended it (on Linux, the kernel ended its cgroup whole; on Windows, its job hit its memory
+ * limit), which Chopin keeps.
+ */
+export const OUT_OF_MEMORY_RUN = RUN_REASONS["out-of-memory"]();
+
+/**
  * The connector's own words, in its terminal, for a launch its machine's pool had no room for in
  * time: the `minutes` it waited, and `why`, which names what the machine runs, so never Chopin's.
  */
@@ -279,6 +286,7 @@ const CONNECTOR = [
 	NO_ROOM_RUN,
 	// not copy: a past connector's words, which connectors not yet updated still send
 	"Not run: its machine had no room for its agent in time. Build again once it has room.",
+	OUT_OF_MEMORY_RUN,
 ].map(literal).concat([
 	String.raw`Chopin ended this run \(${CODE}\)\.`,
 	String.raw`Chopin was out of reach for (?:[1-9]\d{0,4} minutes?|\d{1,2} seconds)\.`,

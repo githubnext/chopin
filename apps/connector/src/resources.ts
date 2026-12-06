@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { mkdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { availableParallelism, freemem, totalmem } from "node:os";
 import { join, posix } from "node:path";
@@ -64,6 +65,23 @@ export function hostSize(): HostSize {
  */
 export type PoolJoin = { procs: string };
 
+/**
+ * A launch's own share of the pool (`PoolCap.share`): a cgroup of its own inside the pool's, which
+ * its shell joins, as it would the pool's (`PoolJoin`), before it starts anything.
+ */
+export type LaunchShare = PoolJoin & {
+	/**
+	 * What its shell writes to its own `oom_score_adj` before it starts anything, which every process
+	 * it starts inherits and none in its sandbox may lower: a build's, so the kernel ends it first.
+	 */
+	oomScoreAdj?: number;
+	/**
+	 * Once its processes are gone: whether the kernel ended any of them for memory. Its cgroup goes
+	 * then, or as soon as its last process has.
+	 */
+	ended(): { outOfMemory: boolean };
+};
+
 /** How the machine holds its agents to the limits together: their sandboxes, or their sessions. */
 export type PoolCap = {
 	/**
@@ -76,6 +94,17 @@ export type PoolCap = {
 	cpu: boolean;
 	/** How a launch's process joins the pool, where it does so itself. */
 	join?: PoolJoin;
+	/**
+	 * A share of its own for a launch of `kind`, where the pool gives each launch one: a Planner's
+	 * keeps a floor of memory and the larger CPU weight; a build's (or an investigation's) is ended
+	 * whole, and first, when the pool's memory runs out. Undefined where it gives none, when the
+	 * launch joins the pool as a whole (`join`).
+	 */
+	share?(kind: AgentKind): LaunchShare | undefined;
+	/** Whether every launch it holds now has its own share (`share`), as Chopin hears it. */
+	shared?(): boolean;
+	/** Why a launch it holds now has no share of its own, while one hasn't. */
+	unshared?(): string | undefined;
 	/** Stops what it does in the background, where it does anything: as chopin stops. */
 	close?(): void;
 };
@@ -132,6 +161,13 @@ export type ResourcePool = {
 	memory(): { total: number; available: number; waiting: number };
 	/** How a launch's process joins the pool, where the machine holds it to the limits. */
 	join?: PoolJoin;
+	/** A launch's own share of the pool, where the machine gives each one (`PoolCap.share`). */
+	share?(kind: AgentKind): LaunchShare | undefined;
+	/**
+	 * Where the machine gives each launch a share of its own: whether every launch has one now, and
+	 * why not while one hasn't (`PoolCap.shared`). Undefined where it gives none.
+	 */
+	shares?(): { own: boolean; why?: string };
 	/** How many launches wait for room. */
 	waiting(): number;
 	/**
@@ -340,6 +376,9 @@ export function resourcePool(options: {
 			>,
 			builds: builds(),
 			...holding.size ? { held: held() } : {},
+			// Chopin admits a document's builds beside its Planner only while every launch has its own
+			// share, the Planner's floor and a build ended first among them (`PoolCap.shared`).
+			...cap?.shared?.() && !why ? { sharedBudget: true as const } : {},
 		};
 	};
 	reconcile();
@@ -401,6 +440,15 @@ export function resourcePool(options: {
 			waiting: queue.length,
 		}),
 		...cap?.join ? { join: cap.join } : {},
+		...cap?.share ? { share: cap.share } : {},
+		...cap?.unshared
+			? {
+				shares: () => {
+					let why = cap.unshared?.();
+					return { own: !!cap.shared?.(), ...why ? { why } : {} };
+				},
+			}
+			: {},
 		waiting: () => queue.length,
 		hold(kind, memoryMib) {
 			let entry = { kind, memoryMib };
@@ -411,6 +459,24 @@ export function resourcePool(options: {
 		},
 		held,
 	};
+}
+
+/**
+ * What `resourcesWords` adds of each launch's own share of the pool, where the machine gives each
+ * one: the Planner's floor of the `limitMib`, and which goes first when memory runs out; or why a
+ * launch has none now. Nothing where the machine gives none.
+ */
+export function sharesWords(shares: { own: boolean; why?: string } | undefined, limitMib: number) {
+	if (!shares) return "";
+	if (!shares.own) {
+		return ` Launches have no share of their own in it now, so a build isn't stopped before its Planner if memory runs out: ${
+			shares.why ?? "chopin couldn't give them one"
+		}.`;
+	}
+	let floor = Math.min(PLANNER_FLOOR_BYTES / MIB, Math.floor(limitMib / 4));
+	return ` Each launch has its own share of it: a Planner keeps at least ${
+		gib(floor)
+	}, and a build is stopped first if memory runs out.`;
 }
 
 /** `mib` as a person reads it: `16 GiB`, `1.5 GiB`. */
@@ -435,7 +501,7 @@ function buildsWords(count: number) {
  * the fix where there is one.
  */
 export function resourcesWords(
-	pool: Pick<ResourcePool, "host" | "applied" | "builds">,
+	pool: Pick<ResourcePool, "host" | "applied" | "builds" | "shares">,
 	detail?: string,
 	/** `installing`: said by `connect --install-service`, whose service then holds them. */
 	options: { installing?: boolean } = {},
@@ -452,7 +518,7 @@ export function resourcesWords(
 			apart
 				? `each Planner boots with ${sizeWords(planner)} and each build with ${sizeWords(build)}`
 				: `each boots with ${sizeWords(planner)}`
-		}; ${builds}.`;
+		}; ${builds}.${sharesWords(pool.shares?.(), applied.memoryMib)}`;
 	}
 	let why = applied.uncapped ? UNCAPPED_REASONS[applied.uncapped] : "nothing holds them here";
 	let service = applied.uncapped === "not-service" || applied.uncapped === "old-service";
@@ -510,6 +576,8 @@ export type CgroupFiles = {
 	read(path: string): string;
 	write(path: string, value: string): void;
 	mkdir(path: string): void;
+	/** Removes a cgroup; throws while a process is still in it. */
+	rmdir(path: string): void;
 };
 
 const SYSTEM_FILES: CgroupFiles = {
@@ -518,7 +586,23 @@ const SYSTEM_FILES: CgroupFiles = {
 	mkdir: path => {
 		mkdirSync(path, { recursive: true });
 	},
+	rmdir: path => rmdirSync(path),
 };
+
+/** An error's words, for a reason said on this machine. */
+function errorText(error: unknown) {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/** The most memory a Planner's own share of the pool keeps from what its builds would reclaim. */
+export const PLANNER_FLOOR_BYTES = 4 * 1024 * MIB;
+/**
+ * What a build's processes add to their `oom_score_adj`: the most, so when the pool's memory runs
+ * out the kernel ends a build, whole (`memory.oom.group`), before its document's Planner.
+ */
+export const BUILD_OOM_SCORE_ADJ = 1000;
+/** The CPU weight of a launch's share of the pool, by kind: a Planner's twice a build's. */
+const CPU_WEIGHT: Record<AgentKind, number> = { planner: 200, build: 100 };
 
 /**
  * Whether the user's systemd unit `unit` has its cgroup delegated to it (`Delegate=yes`), asking the
@@ -562,6 +646,8 @@ export function cgroupCap(
 		files?: CgroupFiles;
 		delegated?: (unit: string) => boolean;
 		root?: string;
+		/** Hears whether every launch has its own share of the pool change (`PoolCap.shared`). */
+		sharesChanged?: () => void;
 	} = {},
 ): PoolCap | NoCap {
 	let files = options.files ?? SYSTEM_FILES;
@@ -611,11 +697,100 @@ export function cgroupCap(
 			detail: error instanceof Error ? error.message : String(error),
 		};
 	}
+	// Each launch gets a share of its own inside the pool's cgroup, which can hand its children the
+	// controllers only while no process is in it itself: where one still is (a launch an earlier
+	// chopin left running), every launch joins the pool as a whole, as before.
+	let shares = true;
+	/** Why a launch has no share of its own, while one hasn't. */
+	let why: string | undefined;
+	try {
+		files.write(posix.join(agents, "cgroup.subtree_control"), cpu ? "+memory +cpu" : "+memory");
+	} catch (error) {
+		shares = false;
+		why = `a launch an earlier chopin started still runs in the pool's cgroup (${
+			errorText(error)
+		})`;
+	}
+	// A launch whose own share couldn't be set up runs in this one, which holds them only together.
+	let plain = posix.join(agents, "launches");
+	if (shares) files.mkdir(plain);
+	/** The memory limit last set, in bytes, which a Planner's floor is a part of. */
+	let limit: number | undefined;
+	let floor = () => Math.min(PLANNER_FLOOR_BYTES, Math.floor((limit ?? Infinity) / 4));
+	/** The Planners' shares that run now, whose floor follows the limit. */
+	let planners = new Set<string>();
+	/** How many launches run without a share of their own now. */
+	let unshared = 0;
+	/** Shares whose launch ended while a process of it was still going, removed once none is. */
+	let leftover = new Set<string>();
+	let remove = (dir: string) => {
+		try {
+			files.rmdir(dir);
+			leftover.delete(dir);
+		} catch {
+			leftover.add(dir);
+		}
+	};
 	return {
 		cpu,
-		join: { procs: posix.join(agents, "cgroup.procs") },
+		join: { procs: posix.join(shares ? plain : agents, "cgroup.procs") },
+		...shares
+			? {
+				share(kind: AgentKind): LaunchShare {
+					for (let dir of leftover) remove(dir);
+					let dir = posix.join(agents, `${kind}-${randomBytes(6).toString("hex")}`);
+					try {
+						files.mkdir(dir);
+						if (kind === "planner") {
+							files.write(posix.join(dir, "memory.low"), String(floor()));
+						} else files.write(posix.join(dir, "memory.oom.group"), "1");
+						if (cpu) files.write(posix.join(dir, "cpu.weight"), String(CPU_WEIGHT[kind]));
+					} catch (error) {
+						remove(dir);
+						if (unshared++ === 0) {
+							why = `a launch's own share couldn't be set up (${errorText(error)})`;
+							options.sharesChanged?.();
+						}
+						return {
+							procs: posix.join(plain, "cgroup.procs"),
+							ended() {
+								if (--unshared === 0) {
+									why = undefined;
+									options.sharesChanged?.();
+								}
+								return { outOfMemory: false };
+							},
+						};
+					}
+					if (kind === "planner") planners.add(dir);
+					return {
+						procs: posix.join(dir, "cgroup.procs"),
+						...kind === "planner" ? {} : { oomScoreAdj: BUILD_OOM_SCORE_ADJ },
+						ended() {
+							planners.delete(dir);
+							let events = "";
+							try {
+								events = files.read(posix.join(dir, "memory.events"));
+							} catch { /* Read as none. */ }
+							let count = (name: string) =>
+								Number(new RegExp(`^${name} (\\d+)$`, "m").exec(events)?.[1] ?? 0);
+							remove(dir);
+							return { outOfMemory: count("oom_kill") + count("oom_group_kill") > 0 };
+						},
+					};
+				},
+				shared: () => unshared === 0,
+				unshared: () => why,
+			}
+			: { shared: () => false, unshared: () => why },
 		set(memoryBytes, cpus) {
 			files.write(posix.join(agents, "memory.max"), String(Math.floor(memoryBytes)));
+			limit = memoryBytes;
+			for (let dir of planners) {
+				try {
+					files.write(posix.join(dir, "memory.low"), String(floor()));
+				} catch { /* It ended meanwhile. */ }
+			}
 			if (cpu) {
 				files.write(
 					posix.join(agents, "cpu.max"),
@@ -716,10 +891,19 @@ export function windowsCap(
 export function machineCap(
 	service: boolean,
 	appId: string,
-	options: { platform?: NodeJS.Platform; failed?: (error: unknown) => void } = {},
+	options: {
+		platform?: NodeJS.Platform;
+		failed?: (error: unknown) => void;
+		sharesChanged?: () => void;
+	} = {},
 ): PoolCap | NoCap {
 	let platform = options.platform ?? process.platform;
-	if (platform === "linux") return cgroupCap({ service });
+	if (platform === "linux") {
+		return cgroupCap({
+			service,
+			...options.sharesChanged ? { sharesChanged: options.sharesChanged } : {},
+		});
+	}
 	if (platform === "win32") {
 		return windowsCap(appId, options.failed ? { failed: options.failed } : {});
 	}

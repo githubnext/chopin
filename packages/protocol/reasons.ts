@@ -383,6 +383,13 @@ export const RUN_REASONS = {
 	/** Its machine had no room for its agent in time; it goes back to its place in the line. */
 	"no-room": () =>
 		"Not run: its machine had no room for its agent in time. Try again once it has room.",
+	/**
+	 * Its machine's memory ran out while it ran, and the machine ended it, whole, before its
+	 * document's Planner (a build or an investigation, as its connector says).
+	 */
+	"out-of-memory": () =>
+		"Ran out of memory: its machine's memory was full, so chopin stopped it. Start it again; if it "
+		+ "runs out again, ask whoever runs this Chopin server for larger runners.",
 	/** Its document was archived before it started. */
 	archived: () => "The document was archived before this build started.",
 	/** Its machine stopped taking it, as Chopin said before every machine took work from one line. */
@@ -442,6 +449,10 @@ export const LEGACY: ReadonlyArray<readonly [RegExp, RunCode]> = [
 	[
 		/^Not run: its machine had no room for its agent in time\. Build again once it has room\.$/,
 		"no-room",
+	],
+	[
+		/^Ran out of memory: its machine's memory was full, so chopin stopped it\. Start it again; if it runs out again, ask whoever runs this Chopin server for larger runners\.$/,
+		"out-of-memory",
 	],
 	[/^The document was archived before this build started\.$/, "archived"],
 	[

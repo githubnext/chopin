@@ -31,9 +31,9 @@ import { clockTime } from "@chopin/protocol/provider-wait";
 import { isFixedReason } from "@chopin/protocol/agent-failure";
 import { BOT, STARTER, testGitHubToken } from "./testing/github-grant";
 import { ended } from "./testing/ended";
-import { githubRefusal, MACHINE_STOPPED, NO_ROOM, STOPPED } from "./told-chopin";
-import { awaitingStart, NoRoom } from "./sandbox";
-import { NO_ROOM_RUN } from "@chopin/protocol/agent-failure";
+import { githubRefusal, MACHINE_STOPPED, NO_ROOM, OUT_OF_MEMORY, STOPPED } from "./told-chopin";
+import { awaitingStart, NoRoom, OutOfMemory } from "./sandbox";
+import { NO_ROOM_RUN, OUT_OF_MEMORY_RUN } from "@chopin/protocol/agent-failure";
 import { reasonOf } from "@chopin/protocol/reasons";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -209,6 +209,30 @@ test("a build whose connector stops other than by a Ctrl-C at its terminal, as w
 	}]);
 	// Chopin reads it as its own reason for a pool machine it lost, never as a stop at the terminal.
 	expect(reasonOf(String(report![1].error))).toBe("machine-lost");
+});
+
+test("a build its machine ended because the pool's memory ran out tells Chopin so, in the sentence that says what to do", async () => {
+	let host = hostSandbox();
+	let memoryFull = hostSandbox({
+		spawn(launch) {
+			let child = host.spawn(launch);
+			// The machine ends its whole share as the pool's memory runs out, and says so as it exits.
+			child.once("workload", () => {
+				child.prependOnceListener(
+					"exit",
+					() => child.emit("out-of-memory", new OutOfMemory("the pool's memory ran out")),
+				);
+				setTimeout(() => child.kill("SIGKILL"), 50);
+			});
+			return child;
+		},
+	});
+	let { id, calls } = await run({}, ["--hang"], () => ({}), undefined, { sandbox: memoryFull });
+	expect(calls.findLast(([name]) => name === "report_implementation_build")).toEqual([
+		"report_implementation_build",
+		{ id, state: "failed", error: OUT_OF_MEMORY },
+	]);
+	expect<string>(OUT_OF_MEMORY).toBe(OUT_OF_MEMORY_RUN);
 });
 
 test("a build's agent has no time limit: it works on until it ends its turn or someone stops it", async () => {
