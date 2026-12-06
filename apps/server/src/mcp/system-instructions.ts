@@ -3,7 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Lease, PendingSystemInstruction } from "../storage/model";
 import type { SystemInstructionStore } from "../storage/port";
 
-const CAPACITY = 10;
+/** How many automatic instructions may wait for one document's sleeping Planner. */
+export const MAX_WAITING_SYSTEM_INSTRUCTIONS = 10;
 const TTL_MS = 60 * 60_000;
 const CLAIM_MS = 60_000;
 /** Turns that may end before an instruction's prompt goes out before it is dropped. */
@@ -59,7 +60,7 @@ export class PendingSystemInstructions {
 			key: keyed ? input.id : contentKey(input.instruction),
 			queuedAt,
 			expiresAt: new Date(queuedAt.getTime() + TTL_MS),
-		}, CAPACITY);
+		}, MAX_WAITING_SYSTEM_INSTRUCTIONS);
 		if (expired) {
 			console.info(`chopin: automatic Planner instructions expired document=${input.channelId}`);
 		}
