@@ -3274,6 +3274,83 @@ describe("the pool", () => {
 		expect(await wake(null)).not.toHaveProperty("memory");
 	});
 
+	it("records the memory image a runner saved at sleep under the key its wake issued, and the next runner resumes it with exactly that key", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(7)),
+		});
+		let { first, second, visit, send, channel, server, storage } = world;
+		let wake = async (machine: typeof first) =>
+			(await send("/api/connector/snapshot-store", {
+				bearer: machine.token,
+				headers: CONNECTOR,
+				body: { planner: await machine.credential(), runner: MEMORY_RUNNER },
+			})).json();
+		await visit();
+		await first.poll([]);
+		let initial = await wake(first);
+		expect(initial.memory).toMatchObject({ resume: "disk", reason: { code: "no-memory" } });
+		let writeKey = initial.memory.writeKey as { version: number; key: string };
+		let { chain, base } = initial;
+		let link = await ranOneTurn(server, first, channel.id, false);
+		let turn = (await storage.machines.get(first.id))?.plannerTurnId;
+		let image = {
+			memory: { digest: "6".repeat(64), bytes: 24 * 2 ** 30 },
+			state: { digest: "7".repeat(64), bytes: 2_000_000 },
+			config: { digest: "8".repeat(64) },
+			parent: null,
+			compat: MEMORY_RUNNER,
+			terminal: true,
+		};
+		let attestation = first.helper!.sign("checkpoint", Date.now() + 60_000, {
+			document: channel.id,
+			chain,
+			generation: 1,
+			baseId: base.id,
+			digest: "e".repeat(64),
+			turn: turn!,
+			...image,
+		});
+		let snapshot = "snap-" + "a".repeat(32);
+		store.objects.set(
+			`manifests/${snapshot}.json`,
+			JSON.stringify(
+				savedManifest({ chain, generation: 1, snapshotId: snapshot, attestation }, base),
+			),
+		);
+		link.send({
+			type: "flushed",
+			session: "planner-session",
+			turn,
+			flushed: true,
+			generation: 1,
+			snapshot,
+			attestation,
+			memory: { reseeds: true, keyVersion: writeKey.version },
+		});
+		for (let i = 0; i < 20 && !(await storage.machines.get(first.id))?.plannerSaved; i++) {
+			await Bun.sleep(5);
+		}
+		let generations = await storage.machines.snapshotGenerations(channel.id);
+		expect(generations?.generations.at(-1)?.memory).toMatchObject({
+			memory: image.memory,
+			terminal: true,
+			reseeds: true,
+			keyVersion: writeKey.version,
+			document: channel.id,
+		});
+		link.socket.close();
+		await link.closed;
+		await first.lose();
+		await visit();
+		await second.poll([]);
+		let resumed = await wake(second);
+		expect(resumed.memory).toMatchObject({ resume: "memory", key: writeKey });
+		expect(resumed.memory.writeKey.version).toBeGreaterThan(writeKey.version);
+	});
+
 	it("boots the disk without consuming the image when it isn't terminal, names another document, or the runner differs", async () => {
 		let store = fakeSnapshotStore();
 		let world = await pooled(undefined, {

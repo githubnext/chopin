@@ -485,3 +485,74 @@ test("a late report of a turn Chopin gave saves it as the next head, though it i
 		result: false,
 	});
 });
+
+test("a save records its memory image only when the helper signed it terminal, written with the key version issued to that runner", () => {
+	let image = {
+		memory: { digest: "6".repeat(64), bytes: 24 * 2 ** 30 },
+		state: { digest: "7".repeat(64), bytes: 2_000_000 },
+		config: { digest: "8".repeat(64) },
+		parent: null,
+		compat: {
+			cpuModel: "genoa-turin-1",
+			cpuFeatures: "a".repeat(64),
+			vmm: "b".repeat(64),
+			firmware: "c".repeat(64),
+			toolsDisk: null,
+			memoryBytes: 24 * 2 ** 30,
+			snapshotFormat: 1,
+			devices: "f".repeat(64),
+		},
+		terminal: true,
+	};
+	let sleep = (change: Partial<typeof image> = {}) =>
+		helper.sign("checkpoint", now + 60_000, {
+			document: "doc",
+			chain: "planner-0",
+			baseId: "base",
+			generation: 1,
+			digest: "d".repeat(64),
+			turn: "first-turn",
+			...image,
+			...change,
+		});
+	let save = (
+		signed: unknown,
+		memory?: { reseeds: boolean; keyVersion: number; issuedTo: string | undefined },
+	) =>
+		acknowledgeSnapshot(issued, "doc", {
+			turn: "first-turn",
+			generation: 1,
+			attestation: signed,
+			snapshot: snapshotId,
+			manifestSha256,
+			...(memory ? { memory: { ...memory, repositoryId: "repo" } } : {}),
+		}, now);
+	let recorded = save(sleep(), { reseeds: true, keyVersion: 3, issuedTo: vm.id });
+	expect(recorded.result).toBe(true);
+	expect(recorded.state?.head?.memory).toEqual({
+		memory: image.memory,
+		state: image.state,
+		config: image.config,
+		document: "doc",
+		terminal: true,
+		compatibility: image.compat,
+		reseeds: true,
+		authority: { requester: "alice", repositoryId: "repo", credentialSet: "planner-v1" },
+		keyVersion: 3,
+	});
+	// Saved as files alone: a turn-end image, a key version issued to another runner or to none, or no
+	// memory said with the report.
+	for (
+		let [why, change, memory] of [
+			["turn-end", { terminal: false }, { reseeds: true, keyVersion: 3, issuedTo: vm.id }],
+			["another runner's key", {}, { reseeds: true, keyVersion: 3, issuedTo: "other" }],
+			["no key issued", {}, { reseeds: true, keyVersion: 3, issuedTo: undefined }],
+			["nothing said", {}, undefined],
+		] as const
+	) {
+		let saved = save(sleep(change), memory);
+		expect(saved.result, why).toBe(true);
+		expect(saved.state?.head, why).toBeDefined();
+		expect(saved.state?.head, why).not.toHaveProperty("memory");
+	}
+});

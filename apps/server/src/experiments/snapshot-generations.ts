@@ -11,10 +11,11 @@ import type {
 	SnapshotRecordChange,
 	SnapshotState,
 	SnapshotView,
+	StoredMachine,
 	StoredSnapshotKey,
 } from "../storage/model";
 import { machineMayOf } from "./machine-may";
-import { type DiskBootReason, memoryResume } from "./memory-resume";
+import { type DiskBootReason, memoryResume, PLANNER_CREDENTIAL_SET } from "./memory-resume";
 import { trustedKeys } from "./pool-signed";
 import { type Checkpoint, verifyCheckpoint } from "./snapshot-checkpoint";
 
@@ -45,6 +46,40 @@ function record(
 	};
 }
 
+/**
+ * The memory image a save records with its generation: only one the helper signed terminal (taken as the VM
+ * slept, which never ran again), with every memory field, written with the key version Chopin issued to the
+ * runner that reports it, for whom its lease was for. Anything else saves the generation's files alone.
+ */
+function savedMemory(
+	checkpoint: Checkpoint,
+	machine: StoredMachine,
+	said:
+		| { reseeds: boolean; keyVersion: number; issuedTo: string | undefined; repositoryId: string }
+		| undefined,
+): { memory?: SnapshotMemory } {
+	let attested = checkpoint.memory;
+	if (!attested?.terminal || !said || said.issuedTo !== machine.id || !machine.lease) return {};
+	return {
+		memory: {
+			memory: attested.memory,
+			state: attested.state,
+			config: attested.config,
+			...(attested.parent === null ? {} : { parent: attested.parent }),
+			document: checkpoint.document,
+			terminal: true,
+			compatibility: attested.compat,
+			reseeds: said.reseeds,
+			authority: {
+				requester: machine.lease.userId,
+				repositoryId: said.repositoryId,
+				credentialSet: PLANNER_CREDENTIAL_SET,
+			},
+			keyVersion: said.keyVersion,
+		},
+	};
+}
+
 export function acknowledgeSnapshot(
 	{ chain, state, machine, collecting }: SnapshotView,
 	document: string,
@@ -55,6 +90,16 @@ export function acknowledgeSnapshot(
 		late?: true;
 		/** What the client named as not saved, kept for its Planner's own latest turn alone. */
 		omitted?: UnsavedThing[];
+		/**
+		 * The memory image the save wrote, as its runner said: whether its guest reseeds, and the memory key
+		 * version it was written with, with whom Chopin issued that version to and the document's repository.
+		 */
+		memory?: {
+			reseeds: boolean;
+			keyVersion: number;
+			issuedTo: string | undefined;
+			repositoryId: string;
+		};
 	},
 	now: number,
 ): SnapshotRecordChange<boolean> {
@@ -142,7 +187,10 @@ export function acknowledgeSnapshot(
 			? {
 				state: {
 					...state,
-					head: record(checkpoint, machine.id, now, locator.data!, report.manifestSha256!),
+					head: {
+						...record(checkpoint, machine.id, now, locator.data!, report.manifestSha256!),
+						...savedMemory(checkpoint, machine, report.memory),
+					},
 					issuedTurns: index === -1 ? [] : issued.slice(index + 1),
 				},
 			}

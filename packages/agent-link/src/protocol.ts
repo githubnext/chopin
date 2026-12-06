@@ -712,6 +712,14 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
 		flushed: z.boolean(),
 		generation: z.number().int().positive().optional(),
 		attestation: z.unknown().optional(),
+		/**
+		 * With a memory checkpoint's attestation: whether the guest said it reseeds its random generator on a
+		 * restore, and the version of the document's memory key the image was written with.
+		 */
+		memory: z.strictObject({
+			reseeds: z.boolean(),
+			keyVersion: z.number().int().positive(),
+		}).optional(),
 		snapshot: z.string().min(1).max(256).nullable().optional(),
 		omitted: z.array(z.strictObject({
 			reason: z.string().min(1).max(64),
