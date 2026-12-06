@@ -67,6 +67,7 @@ import type {
 	EnqueueBackgroundJob,
 	FailBackgroundJob,
 	FixChannelOsInput,
+	ForkCopy,
 	ForkStarted,
 	GitStagingRef,
 	JsonValue,
@@ -137,6 +138,7 @@ import type {
 	SnapshotDeployment,
 	SnapshotGeneration,
 	SnapshotKeyPurpose,
+	SnapshotState,
 	SnapshotUsage,
 	SnapshotView,
 	StagedChatAttachments,
@@ -689,7 +691,45 @@ export interface MachineStore {
 		document: string,
 		source: string,
 		generation: number,
+		options?: { by?: string; sealed?: boolean },
 	): Promise<ForkStarted | undefined>;
+	/**
+	 * Lease pool machine `machineId` as the copier of fork `destination` until `expiresAt`, written
+	 * under `lease`: `leased` only where the fork waits on its first generation, no copy of it is open,
+	 * and the machine is unspent, unrevoked and never copied before. A copy is single use.
+	 */
+	leaseCopier(
+		lease: Lease,
+		copy: { id: string; destination: string; machineId: string; expiresAt: Date },
+	): Promise<"leased" | "busy">;
+	/** The copy machine `machineId` holds open, and the fork it copies for, if it holds one. */
+	openCopy(
+		machineId: string,
+	): Promise<(ForkCopy & { fork: NonNullable<SnapshotState["fork"]> }) | undefined>;
+	/** Forks whose saved files are sealed, waiting on their first generation with no copy open. */
+	copiesWaiting(): Promise<
+		Array<{ destination: string; fork: NonNullable<SnapshotState["fork"]> }>
+	>;
+	/** The copies open past their time. */
+	expiredCopies(now: Date): Promise<ForkCopy[]>;
+	/**
+	 * End open copy `id` of machine `machineId` under `lease`, spending the machine in the same write:
+	 * `recorded` keeps `head` as the fork's first generation, its fork ended; `failed` and `expired`
+	 * leave the fork waiting for another copier. False where the copy isn't open, or `head` isn't the
+	 * fork's next generation.
+	 */
+	endCopy(
+		lease: Lease,
+		id: string,
+		machineId: string,
+		outcome: "recorded" | "failed" | "expired",
+		head?: SnapshotGeneration,
+	): Promise<boolean>;
+	/**
+	 * Every copy of fork `destination`, in the order they were leased, each with whether its
+	 * machine's VM is reported gone.
+	 */
+	forkCopies(destination: string): Promise<Array<ForkCopy & { erased: boolean }>>;
 }
 
 /** What operators keep for the pool: pairing keys, status tokens and per-person caps. */

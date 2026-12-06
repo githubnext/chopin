@@ -21,6 +21,11 @@ const fields = z.strictObject({
 	baseId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
 	digest: z.string().regex(/^[0-9a-f]{64}$/),
 	turn: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+	/**
+	 * A fork copier's: the attestation fingerprint of the saved point it copied, which a helper signs
+	 * only for an image it checked has that saved point's digest.
+	 */
+	copyOf: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 });
 
 const envelope = z.strictObject({
@@ -50,7 +55,11 @@ export type Checkpoint = z.infer<typeof fields> & {
 	signerKeyId: string;
 	attestationFingerprint: string;
 };
-type Expect = Pick<Checkpoint, "document" | "chain" | "generation" | "baseId"> & { turn?: string };
+type Expect = Pick<Checkpoint, "document" | "chain" | "generation" | "baseId"> & {
+	turn?: string;
+	/** The saved point a copier's checkpoint must say it copied; none for any other's, which names none. */
+	copyOf?: string;
+};
 
 export function verifyCheckpoint(
 	attestation: unknown,
@@ -70,6 +79,8 @@ export function verifyCheckpoint(
 			|| generation !== expected.generation
 			|| baseId !== expected.baseId
 			|| (expected.turn !== undefined && turn !== expected.turn)
+			// A copy's checkpoint only from the copier of exactly that saved point, and from nobody else.
+			|| parsed.data.copyOf !== expected.copyOf
 		) return undefined;
 		let [signerKeyId] = keys.keys();
 		return {

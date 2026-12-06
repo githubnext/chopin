@@ -41,6 +41,7 @@ import {
 	CONNECTOR_SNAPSHOT_KEYS_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
 	CONNECTOR_VERSION_HEADER,
+	COPIER_ROLE,
 	parseCapabilities,
 	parseResourcesReport,
 	parseSandboxReport,
@@ -125,7 +126,12 @@ import {
 	registerPoolImageKey,
 } from "./pool-image-challenges";
 import { type ImdsVerifier, verifyImdsDocument } from "./pool-imds";
-import { publicKeyFromRaw, SignedObjectRefused, verifyPoolKeyProof } from "./pool-signed";
+import {
+	publicKeyFromRaw,
+	SignedObjectRefused,
+	trustedKeys,
+	verifyPoolKeyProof,
+} from "./pool-signed";
 import {
 	attestedBase,
 	BASE_ACTIVE_MS,
@@ -141,7 +147,12 @@ import {
 	signBuilderLease,
 } from "./pool-bases";
 import type { BaseKey, BaseWait, RepositoryName } from "./pool-bases";
-import { checkpointFingerprint, signBaseRecord, signWakeRecord } from "./snapshot-checkpoint";
+import {
+	checkpointFingerprint,
+	signBaseRecord,
+	signWakeRecord,
+	verifyCheckpoint,
+} from "./snapshot-checkpoint";
 import { beginSnapshotAlias, canPublishAlias, finishSnapshotAlias } from "./snapshot-alias";
 import {
 	readAliasCandidate,
@@ -6246,11 +6257,40 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					mode: machine?.snapshotMode?.chain === chain ? machine.snapshotMode.kind : undefined,
 					// The document whose saved point a fork starts from, until this chain saves its own.
 					fork: state?.chain === chain && !state.head ? state.fork?.document : undefined,
+					// Whether this chain's files are sealed, and whether a fork's first generation was copied.
+					sealed: state?.chain === chain && !!state.sealed,
+					copied: state?.chain === chain && !!state.forkedFrom,
 				},
 			}),
 		);
 		if (!selected) fail("run-unknown", "The Planner's document went away.");
 		if (selected.mode === "legacy") return snapshotLaunchLegacy();
+		let sealedNow = !!options.snapshotKeys;
+		if (selected.fork !== undefined && selected.sealed !== sealedNow) {
+			snapshotStartWaiters.add(machine.id);
+			return snapshotStartBlocked(
+				channel.id,
+				selected.chain,
+				"snapshot-encryption-changed",
+				sealedNow
+					? "This document started from a saved point before snapshot encryption was turned on, so its Planner can't start from it. Reset the Planner to start again from the repository's base."
+					: "This document started from a saved point while snapshot encryption was on, which is off now, so its Planner can't start from it. Turn snapshot encryption back on, or reset the Planner to start again from the repository's base.",
+			);
+		}
+		// A sealed fork's first generation is a copier's: nothing is handed out until the copy is
+		// recorded and every copier that held the source's key is gone.
+		if (
+			sealedNow && (selected.fork !== undefined
+				|| (selected.copied
+					&& (await auth.storage.machines.forkCopies(channel.id)).some(copy => !copy.erased)))
+		) {
+			let copying = json({
+				error: "snapshot-settlement-pending",
+				message: "Chopin is copying the saved point this document started from. Ask again shortly.",
+			}, 503);
+			copying.headers.set("retry-after", "30");
+			return copying;
+		}
 		if (selected.fork !== undefined) {
 			let refused = await forkWakeRefusal(machine, channel, selected.fork);
 			if (refused) {
@@ -7250,6 +7290,268 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!lease) return new Response(null, { status: 204 });
 		await auth.machines.seen(machine);
 		return await builderJob(request, machine, lease);
+	});
+	/** How long a copier holds its copy: its credentials last 15 minutes of it, asked for again. */
+	const COPY_MS = 60 * 60_000;
+	/**
+	 * The pool machine asking, as a fork's copier: of the pool's copier set, with its helper key, and
+	 * unspent, while snapshot encryption is on.
+	 */
+	async function copierMachine(request: Request) {
+		if (!options.snapshotStore || !auth.config.snapshotImages || !options.snapshotKeys) {
+			fail("not-found");
+		}
+		compatible(request, auth.config.origin, recommended);
+		let machine = await machineOf(request);
+		if (
+			machine.owner.kind !== "pool" || !machine.helperPublicKey
+			|| !machine.capabilities?.includes(COPIER_ROLE)
+		) {
+			fail("copier-required", "Only a pool machine of the copier set copies a fork's saved point.");
+		}
+		if (machine.spentAt) fail("run-unknown", "This copier has copied once already.");
+		return { machine, helperPublicKey: machine.helperPublicKey };
+	}
+	/**
+	 * Whether the person who started fork `destination` can still read its repository, which holds the
+	 * document it started from, as the App reads their role now. Not where it can't tell: then the
+	 * fork's Chat says why it waits, once.
+	 */
+	async function forkerReads(destination: ChannelRecord, by: string | undefined) {
+		let app = options.app;
+		let person = by === undefined ? undefined : await auth.storage.users.get(by);
+		let found = app && person
+			? await launchRepository(app, destination.repositoryOwner, destination.repositoryName, {
+				login: person.login,
+				nodeId: person.id,
+			}).catch(() => undefined)
+			: undefined;
+		if (found?.id === destination.repositoryId && found.permissions.pull) return true;
+		await options.snapshotNotice?.(destination.id, {
+			id: `fork-copy-access:${destination.id}`,
+			text:
+				"Chopin couldn't confirm that the person who started this document can still read the repository it started from, so it doesn't copy the saved point yet. Reset the Planner to start it from the repository's base instead.",
+		}).catch(() => false);
+		return false;
+	}
+	/** The chain and base of fork `destination`'s Planner, as its state keeps them. */
+	async function forkTarget(destination: string) {
+		return await auth.storage.machines.editSnapshots(
+			options.lease(),
+			destination,
+			undefined,
+			view => ({
+				result: view.state?.chain === view.chain
+					? { chain: view.chain, baseId: view.state.baseId, baseContent: view.state.baseContent }
+					: undefined,
+			}),
+		);
+	}
+	/**
+	 * Ends copies past their time, as the database's clock says: each spends its copier, and its fork
+	 * waits for another. The writer runs it with its other cleanups.
+	 */
+	async function expireForkCopies() {
+		for (let copy of await auth.storage.machines.expiredCopies(auth.clock())) {
+			await auth.storage.machines.endCopy(options.lease(), copy.id, copy.machineId, "expired");
+		}
+	}
+	/**
+	 * A pool machine of the copier set asks for a copy: leased, in storage first, as the copier of the
+	 * first sealed fork waiting whose starter can still read its repository, and handed its job. A
+	 * copier asking again while its copy is open is handed the same job, with fresh credentials. 204
+	 * where there's nothing for it. A machine copies once.
+	 */
+	route("POST", "/api/connector/fork-copy", async request => {
+		let { machine, helperPublicKey } = await copierMachine(request);
+		fit(z.object({}).strict(), await body(request));
+		await expireForkCopies();
+		let open = await auth.storage.machines.openCopy(machine.id);
+		for (let waiting of open ? [] : await auth.storage.machines.copiesWaiting()) {
+			let destination = await auth.storage.channels.get(waiting.destination);
+			if (!destination || !await forkerReads(destination, waiting.fork.by)) continue;
+			let leased = await auth.storage.machines.leaseCopier(options.lease(), {
+				id: crypto.randomUUID(),
+				destination: destination.id,
+				machineId: machine.id,
+				expiresAt: new Date(auth.clock().getTime() + COPY_MS),
+			});
+			if (leased !== "leased") continue;
+			open = await auth.storage.machines.openCopy(machine.id);
+			break;
+		}
+		if (!open) return new Response(null, { status: 204 });
+		let destination = await auth.storage.channels.get(open.destination);
+		let target = await forkTarget(open.destination);
+		let base = await auth.storage.machines.base(open.fork.record.baseId);
+		if (!destination || !target || !base) fail("run-unknown", "The fork this copy is for is gone.");
+		let repository = destination.repositoryId;
+		let ends = open.expiresAt.getTime();
+		let correlation = snapshotCorrelation(machine.id, destination.id);
+		let store = options.snapshotStore!;
+		let grants = await Promise.all([
+			store.grant([repository, open.fork.document], ends, correlation, "r"),
+			store.grant([repository, destination.id], ends, correlation),
+			store.grant([repository, "_bases", base.id], ends, correlation, "r"),
+		]).catch((error: unknown) => {
+			if (!(error instanceof SnapshotStoreError)) throw error;
+			console.error(`chopin: could not hand out a fork copy's credentials: ${error.message}`);
+			return undefined;
+		});
+		if (!grants) return snapshotStoreUnavailable();
+		let keys = options.snapshotKeys!;
+		let opened = await Promise.all([
+			keys.key(options.lease(), open.fork.document, "disk"),
+			keys.key(options.lease(), destination.id, "disk"),
+			keys.baseKey(options.lease(), repository),
+		]).catch((error: unknown) => {
+			console.error(
+				`chopin: could not open a fork copy's keys for document ${destination.id}: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+			);
+			return undefined;
+		});
+		if (!opened) {
+			let unavailable = json({
+				error: "snapshot-keys-unavailable",
+				message: "Chopin can't open this copy's keys just now. Its server's log says why.",
+			}, 503);
+			unavailable.headers.set("retry-after", "30");
+			return unavailable;
+		}
+		let [source, own, baseKey] = opened;
+		let [sourceGrant, storeGrant, baseGrant] = grants;
+		let key = (opened: { version: number; key: Uint8Array }) => ({
+			version: opened.version,
+			key: Buffer.from(opened.key).toString("base64url"),
+		});
+		let [helperKeyId] = trustedKeys([helperPublicKey]).keys();
+		let time = auth.clock().getTime();
+		// Exactly what the copy needs: the source's disk key and a read of its files, the fork's own disk
+		// key and a write of its files, the base's key and a read of it. No memory key, no credential of
+		// a Planner, and nothing of any other document.
+		return json({
+			copy: open.id,
+			document: destination.id,
+			chain: target.chain,
+			turn: `copy-${open.id}`,
+			copyOf: open.fork.record.attestationFingerprint,
+			expiresAt: open.expiresAt.toISOString(),
+			source: {
+				...sourceGrant,
+				chain: open.fork.chain,
+				generation: open.fork.record.generation,
+				key: key(source),
+			},
+			store: { ...storeGrant, key: key(own) },
+			base: {
+				...baseGrant,
+				id: base.id,
+				contentId: base.contentId,
+				rawSha256: base.rawSha256,
+				compactSha256: base.compactSha256,
+				record: signBaseRecord(
+					auth.config.snapshotImages!.signing,
+					{ baseId: base.id, digest: base.digest },
+					helperKeyId!,
+					time,
+				),
+				key: key(baseKey),
+			},
+			record: signWakeRecord(
+				auth.config.snapshotImages!.signing,
+				{ document: destination.id, generation: 0, digest: open.fork.record.digest },
+				helperKeyId!,
+				time,
+			),
+		});
+	});
+	/**
+	 * A copier reports its copy: the fork's first generation it saved, as its helper signed it for
+	 * exactly the saved point it copied, or that it failed. A copy is recorded only from the copier
+	 * holding it open, only where the helper's checkpoint names the fork at generation 1 with the saved
+	 * point's digest and its attestation (`copyOf`), and only where the fork's head in the store is
+	 * that very save. Either way, the copier is spent in the same write.
+	 */
+	route("POST", "/api/connector/fork-copy/report", async request => {
+		let { machine, helperPublicKey } = await copierMachine(request);
+		let input = fit(
+			z.union([
+				z.strictObject({ copy: z.uuid(), failed: z.literal(true) }),
+				z.strictObject({
+					copy: z.uuid(),
+					generation: z.literal(1),
+					snapshot: z.string().regex(/^[A-Za-z0-9_-]{1,256}$/),
+					manifestSha256: z.string().regex(/^[0-9a-f]{64}$/),
+					attestation: z.unknown(),
+				}),
+			]),
+			await body(request),
+		);
+		let open = await auth.storage.machines.openCopy(machine.id);
+		if (open?.id !== input.copy) fail("run-unknown", "This copier holds no such copy now.");
+		let refused = async () => {
+			await auth.storage.machines.endCopy(options.lease(), open.id, machine.id, "failed");
+			return json({
+				error: "fork-copy-refused",
+				message: "Chopin couldn't verify this copy, so the fork waits for another copier.",
+			}, 409);
+		};
+		if ("failed" in input) {
+			await auth.storage.machines.endCopy(options.lease(), open.id, machine.id, "failed");
+			return new Response(null, { status: 204 });
+		}
+		let destination = await auth.storage.channels.get(open.destination);
+		let target = await forkTarget(open.destination);
+		if (!destination || !target) return await refused();
+		let record = open.fork.record;
+		let now = auth.clock().getTime();
+		let checkpoint = verifyCheckpoint(input.attestation, helperPublicKey, {
+			document: destination.id,
+			chain: target.chain,
+			generation: 1,
+			baseId: record.baseId,
+			turn: `copy-${open.id}`,
+			copyOf: record.attestationFingerprint,
+		}, now);
+		if (!checkpoint || checkpoint.digest !== record.digest) return await refused();
+		let head = await options.snapshotStore!.checkpointHead(
+			destination.repositoryId,
+			destination.id,
+			target.chain,
+			{
+				generation: 1,
+				baseId: target.baseId,
+				...(target.baseContent ? { baseContent: target.baseContent } : {}),
+			},
+		);
+		if (head.kind === "unreachable") return snapshotPending();
+		if (
+			head.kind !== "candidate" || head.snapshotId !== input.snapshot
+			|| head.manifestSha256 !== input.manifestSha256
+			|| checkpointFingerprint(head.attestation) !== checkpoint.attestationFingerprint
+		) return await refused();
+		let recorded = await auth.storage.machines.endCopy(
+			options.lease(),
+			open.id,
+			machine.id,
+			"recorded",
+			{
+				generation: 1,
+				baseId: record.baseId,
+				digest: checkpoint.digest,
+				turn: checkpoint.turn,
+				signerKeyId: checkpoint.signerKeyId,
+				signerMachineId: machine.id,
+				recordedAt: now,
+				attestationFingerprint: checkpoint.attestationFingerprint,
+				snapshotId: input.snapshot,
+				manifestSha256: input.manifestSha256,
+			},
+		);
+		if (!recorded) fail("run-unknown", "The fork changed while Chopin recorded its copy.");
+		return json({ generation: 1 });
 	});
 	/** A builder's report, as `/api/connector/base-build/result` takes it. */
 	const builderReport = z.union([
@@ -8688,6 +8990,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				`That document's Planner has no saved point ${generation}. List them with GET /api/channels/${document}/agent/saved-points.`,
 		}, 404);
 	}
+	/** Whether an unrevoked, unspent pool machine of the copier set says its engine forks. */
+	async function copierReady() {
+		return (await auth.storage.machines.pool()).some(machine =>
+			!machine.spentAt && machine.capabilities?.includes(COPIER_ROLE)
+			&& machine.capabilities.includes(SNAPSHOT_FORK_CAPABILITY)
+		);
+	}
 	/**
 	 * Whether a pool machine that can still take work, unrevoked and unspent, says its snapshot engine
 	 * forks.
@@ -8699,22 +9008,25 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/** Why a fork of another document's saved point can't start on this deployment, or none. */
 	async function forkBlocked(source: ChannelRecord): Promise<string | undefined> {
-		// No key of a document is ever opened for another: its saved files can't be read for a fork.
-		if (options.snapshotKeys) {
-			return "Chopin can't start a document from a saved point while snapshot encryption is on: forks of encrypted saved files aren't available yet.";
+		// No key of a document is ever opened for another's Planner: a sealed saved point is copied by a
+		// copier, a pool machine of the copier set that boots no guest, and none is there.
+		if (options.snapshotKeys && !(await copierReady())) {
+			return "Chopin can't start a document from a saved point while snapshot encryption is on and the pool has no copier: a machine of its copier set copies sealed saved points. Its operator adds the copier set.";
 		}
 		if (osOf(source.needs) === "windows") {
 			return "Chopin can't start a document from a Windows document's saved point yet.";
 		}
-		// Files sealed while encryption was on can't be read with it off, by a fork or by their own.
+		// Files sealed otherwise than encryption is now can't be read, by a fork or by their own.
 		let sealed = await auth.storage.machines.editSnapshots(
 			options.lease(),
 			source.id,
 			undefined,
-			view => ({ result: view.state?.chain === view.chain ? view.state.sealed : undefined }),
+			view => ({ result: view.state?.chain === view.chain && !!view.state.sealed }),
 		);
-		if (sealed) {
-			return "Chopin can't start a document from that saved point: its files were saved with snapshot encryption on, which is off now.";
+		if (!!sealed !== !!options.snapshotKeys) {
+			return sealed
+				? "Chopin can't start a document from that saved point: its files were saved with snapshot encryption on, which is off now."
+				: "Chopin can't start a document from that saved point: its files were saved before snapshot encryption was turned on.";
 		}
 		return undefined;
 	}
@@ -8762,12 +9074,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		document: string,
 		source: string,
 		generation: number,
+		by: string,
 	): Promise<Response | undefined> {
+		// With encryption on, the fork's own files are sealed, and a copier makes its first generation.
 		let started = await auth.storage.machines.startFork(
 			options.lease(),
 			document,
 			source,
 			generation,
+			{ by, sealed: !!options.snapshotKeys },
 		);
 		if (started === "forked") return undefined;
 		if (started === "busy") {
@@ -10563,6 +10878,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		runnerFlushed,
 		runnerJobFlushed,
 		runnerSnapshotStart,
+		expireForkCopies,
 		forkRefusal,
 		startFork,
 		runnerSnapshotFlushed,

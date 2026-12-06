@@ -69,3 +69,22 @@ test("a checkpoint signed for 400 days by a helper whose clock runs up to five m
 			.toBeUndefined();
 	}
 });
+
+test("a copy's checkpoint is accepted only where the copy of exactly that saved point is expected, and nowhere else", () => {
+	let holder = key();
+	let { document, chain, generation, baseId, turn } = checkpoint;
+	let expected = { document, chain, generation, baseId, turn };
+	let copyOf = "c".repeat(64);
+	let copied = holder.sign("checkpoint", now + 10_000, { ...checkpoint, copyOf });
+	expect(verifyCheckpoint(copied, holder.publicKey, { ...expected, copyOf }, now)).toMatchObject({
+		copyOf,
+	});
+	// A copy's checkpoint where an ordinary save is expected, or a copy of another saved point.
+	expect(verifyCheckpoint(copied, holder.publicKey, expected, now)).toBeUndefined();
+	expect(
+		verifyCheckpoint(copied, holder.publicKey, { ...expected, copyOf: "d".repeat(64) }, now),
+	).toBeUndefined();
+	// An ordinary save's checkpoint where a copy is expected.
+	let saved = holder.sign("checkpoint", now + 10_000, checkpoint);
+	expect(verifyCheckpoint(saved, holder.publicKey, { ...expected, copyOf }, now)).toBeUndefined();
+});

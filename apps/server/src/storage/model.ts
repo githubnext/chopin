@@ -523,7 +523,13 @@ export type SnapshotState = {
 	 * `chain` of document `document`, as Chopin recorded it there. Its objects stay in that document's
 	 * prefix until this chain's first save is recorded, which copies them in, and ends the fork.
 	 */
-	fork?: { document: string; chain: string; record: SnapshotGeneration };
+	fork?: {
+		document: string;
+		chain: string;
+		record: SnapshotGeneration;
+		/** Who started it, whose access to the source is checked again before a copier reads it. */
+		by?: string;
+	};
 	/** The saved point a fork started this chain from, once its first save was recorded. */
 	forkedFrom?: { document: string; generation: number };
 	loss?: {
@@ -719,6 +725,18 @@ export type StoredSnapshotBaseKey = {
  * is kept all the same. Documents' keys aren't bound to it.
  */
 export type SnapshotDeployment = { id: string } | { id?: undefined; baseKeys: boolean };
+/**
+ * A copy of a fork's saved point, made by a single-use copier machine where saved files are sealed:
+ * open until it ends, `recorded` as the fork's first generation, `failed` or `expired`.
+ */
+export type ForkCopy = {
+	id: string;
+	destination: string;
+	machineId: string;
+	leasedAt: Date;
+	expiresAt: Date;
+	outcome?: "recorded" | "failed" | "expired";
+};
 /** What starting a document's Planner from another document's saved point came to. */
 export type ForkStarted = "forked" | "unknown" | "started" | "busy";
 /** What a document's prefix held when its last collection listed it, after that collection's deletes. */

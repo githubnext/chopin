@@ -138,6 +138,16 @@ const EXCUSED = new Map([
 		"tells whether a fork may be taken, which hands nothing out",
 	],
 	[
+		"experiments/routes.ts, copierReady(): machine.spentAt",
+		"tells whether a fork of sealed saved files may be taken, which hands nothing out",
+	],
+	[
+		"experiments/routes.ts, copierMachine(): machine.spentAt",
+		"refuses a spent copier early: a copier holds no document runner's lease for machineMay to "
+		+ "read, and what it is handed is gated by its copy lease, which storage gives only to an "
+		+ "unspent, unrevoked machine (leaseCopier) and reads back for it (openCopy)",
+	],
+	[
 		'experiments/routes.ts, route("POST", "/api/pool/machines/:id/retire"): machine.revokedAt',
 		"retires a pool machine for the scaler, which hands nothing out",
 	],

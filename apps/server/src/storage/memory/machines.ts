@@ -17,6 +17,7 @@ import type {
 	CollectionScope,
 	CreateMachine,
 	DocumentCollection,
+	ForkCopy,
 	ForkStarted,
 	KeptGeneration,
 	Lease,
@@ -100,6 +101,8 @@ export class MemoryMachineStore implements MachineStore {
 	#usage = new Map<string, SnapshotUsage & { epoch: number }>();
 	/** Each document's snapshot data keys, wrapped. */
 	#keys = new Map<string, StoredSnapshotKey[]>();
+	/** Each fork copy, by its ID. */
+	#copies = new Map<string, ForkCopy>();
 	/** Each repository's snapshot base keys, by repository ID. */
 	#baseKeys = new Map<string, StoredSnapshotBaseKey[]>();
 	/** The deployment's ID, once minted. */
@@ -742,6 +745,7 @@ export class MemoryMachineStore implements MachineStore {
 		document: string,
 		source: string,
 		generation: number,
+		options: { by?: string; sealed?: boolean } = {},
 	): Promise<ForkStarted | undefined> {
 		this.assertLease(lease);
 		let chain = this.snapshotChain(document);
@@ -767,9 +771,99 @@ export class MemoryMachineStore implements MachineStore {
 			machineId: "",
 			baseId: record.baseId,
 			...(baseContent ? { baseContent: structuredClone(baseContent) } : {}),
-			fork: { document: source, chain: from.chain, record },
+			fork: {
+				document: source,
+				chain: from.chain,
+				record,
+				...(options.by === undefined ? {} : { by: options.by }),
+			},
+			...(options.sealed ? { sealed: true as const } : {}),
 		});
 		return "forked";
+	}
+	async leaseCopier(
+		lease: Lease,
+		copy: { id: string; destination: string; machineId: string; expiresAt: Date },
+	): Promise<"leased" | "busy"> {
+		this.assertLease(lease);
+		let state = this.#snapshotState.get(copy.destination);
+		let machine = this.#machines.get(copy.machineId);
+		let copies = [...this.#copies.values()];
+		if (
+			!state?.fork || state.head || !state.sealed
+			|| this.snapshotChain(copy.destination) !== state.chain
+			|| copies.some(found =>
+				found.machineId === copy.machineId
+				|| (found.destination === copy.destination && !found.outcome)
+			)
+			|| !machine || machine.owner.kind !== "pool" || machine.revokedAt || machine.spentAt
+		) return "busy";
+		this.#copies.set(copy.id, {
+			...copy,
+			expiresAt: new Date(copy.expiresAt),
+			leasedAt: new Date(),
+		});
+		return "leased";
+	}
+	async openCopy(machineId: string) {
+		let found = [...this.#copies.values()].find(copy =>
+			copy.machineId === machineId && !copy.outcome
+		);
+		let fork = found && this.#snapshotState.get(found.destination)?.fork;
+		return found && fork ? { ...structuredClone(found), fork: structuredClone(fork) } : undefined;
+	}
+	async copiesWaiting() {
+		let open = new Set(
+			[...this.#copies.values()].filter(copy => !copy.outcome).map(copy => copy.destination),
+		);
+		return [...this.#snapshotState].flatMap(([destination, state]) =>
+			state.fork && !state.head && state.sealed && !open.has(destination)
+				&& this.snapshotChain(destination) === state.chain
+				? [{ destination, fork: structuredClone(state.fork) }]
+				: []
+		);
+	}
+	async expiredCopies(now: Date) {
+		return [...this.#copies.values()].filter(copy =>
+			!copy.outcome && copy.expiresAt.getTime() <= now.getTime()
+		).map(copy => structuredClone(copy));
+	}
+	async endCopy(
+		lease: Lease,
+		id: string,
+		machineId: string,
+		outcome: "recorded" | "failed" | "expired",
+		head?: SnapshotGeneration,
+	) {
+		this.assertLease(lease);
+		let copy = this.#copies.get(id);
+		if (!copy || copy.outcome || copy.machineId !== machineId) return false;
+		if (outcome === "recorded") {
+			let state = this.#snapshotState.get(copy.destination);
+			if (!state?.fork || state.head || !head || head.generation !== 1) return false;
+			let { fork, ...rest } = state;
+			this.#snapshotState.set(copy.destination, {
+				...rest,
+				head: structuredClone(head),
+				forkedFrom: { document: fork.document, generation: fork.record.generation },
+			});
+			let recorded = this.#generations.get(copy.destination) ?? [];
+			recorded.push({ ...structuredClone(head), chain: state.chain });
+			this.#generations.set(copy.destination, recorded);
+		}
+		copy.outcome = outcome;
+		let machine = this.#machines.get(machineId);
+		if (machine && !machine.spentAt) machine.spentAt = new Date();
+		return true;
+	}
+	async forkCopies(destination: string) {
+		// Kept in the order they were leased.
+		return [...this.#copies.values()].filter(copy => copy.destination === destination).map(
+			copy => ({
+				...structuredClone(copy),
+				erased: !!this.#machines.get(copy.machineId)?.deletedAt,
+			}),
+		);
 	}
 	async revokeSnapshotSigner(lease: Lease, id: string, now: Date) {
 		this.assertLease(lease);

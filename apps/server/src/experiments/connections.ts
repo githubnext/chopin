@@ -1,6 +1,7 @@
 import { createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import { ExperimentError } from "@chopin/experiment";
 import type { Source } from "@chopin/experiment";
+import { COPIER_ROLE } from "@chopin/protocol/connector";
 import type { ResourcesReport, SandboxReport } from "@chopin/protocol/connector";
 import { DEFAULT_CAPS, fairOrder, Turns } from "./fair-share";
 import type { Caps, Turn } from "./fair-share";
@@ -131,12 +132,13 @@ export function serves(connection: Connection, repositoryId: string) {
 
 /**
  * Whether a connection may take a guest launch, one whose requester isn't its machine's owner: its
- * connector said it runs one apart from everything of the owner's (P3), it isn't draining, and it
- * isn't a person's own Windows machine, which takes none whatever its connector says (P2,
- * `refusesGuests`).
+ * connector said it runs one apart from everything of the owner's (P3), it isn't draining, it isn't
+ * a person's own Windows machine, which takes none whatever its connector says (P2,
+ * `refusesGuests`), and it isn't a fork's copier, which takes no work but its copy.
  */
 export function takesGuests(connection: Connection) {
-	return !!connection.about?.guests && !connection.about.draining && !refusesGuests(connection);
+	return !!connection.about?.guests && !connection.about.draining && !refusesGuests(connection)
+		&& !connection.about.capabilities?.includes(COPIER_ROLE);
 }
 
 /**
