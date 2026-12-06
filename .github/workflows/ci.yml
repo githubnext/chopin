@@ -277,8 +277,14 @@ jobs:
 
       # The client is a function of these sources, the lockfile, Bun and the
       # motion toggle, so a client built from the same ones is reused instead of
-      # rebuilt on every shard of every run. Restored before the install, so the
-      # hash never walks node_modules.
+      # rebuilt on every shard of every run. The sources are keyed by the content
+      # hashes git keeps for the tracked files, which reads no file: hashFiles
+      # read every one, and on a busy runner once ran past its 120 seconds.
+      - name: Key the client by its sources
+        id: client-sources
+        run: |
+          echo "hash=$(git ls-files -s -- apps/web apps/connector packages package.json bun.lock tsconfig.json patches | git hash-object --stdin)" >> "$GITHUB_OUTPUT"
+
       - name: Restore a client built from these sources
         id: client
         uses: actions/cache@v6
@@ -286,11 +292,7 @@ jobs:
           path: |
             apps/web/dist
             apps/connector/dist
-          key: >-
-            client-${{ runner.os }}-bun-${{ env.BUN_VERSION }}-motion-on-analysis-on-${{ hashFiles(
-              'apps/web/**', 'apps/connector/**', 'packages/**', '!**/node_modules/**', '!**/dist/**',
-              'package.json', 'bun.lock', 'tsconfig.json', 'patches/**'
-            ) }}
+          key: client-${{ runner.os }}-bun-${{ env.BUN_VERSION }}-motion-on-analysis-on-${{ steps.client-sources.outputs.hash }}
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -400,19 +402,21 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
 
       # The design audit's build is a function of these sources, the lockfile and Bun, so one
-      # built from the same ones is reused. Restored before the install, so the hash never walks
-      # node_modules.
+      # built from the same ones is reused. Keyed by git's content hashes of the tracked files, as
+      # the client is above.
+      - name: Key the design audit client by its sources
+        id: audit-sources
+        if: ${{ matrix.suite == 'design' }}
+        run: |
+          echo "hash=$(git ls-files -s -- apps/web packages package.json bun.lock tsconfig.json patches | git hash-object --stdin)" >> "$GITHUB_OUTPUT"
+
       - name: Restore a design audit client built from these sources
         id: audit-client
         if: ${{ matrix.suite == 'design' }}
         uses: actions/cache@v6
         with:
           path: e2e/.scratch/design-audit-client
-          key: >-
-            design-audit-client-${{ runner.os }}-bun-${{ env.BUN_VERSION }}-${{ hashFiles(
-              'apps/web/**', 'packages/**', '!**/node_modules/**', '!**/dist/**',
-              'package.json', 'bun.lock', 'tsconfig.json', 'patches/**'
-            ) }}
+          key: design-audit-client-${{ runner.os }}-bun-${{ env.BUN_VERSION }}-${{ steps.audit-sources.outputs.hash }}
 
       - run: bun install --frozen-lockfile
 
