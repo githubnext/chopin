@@ -285,6 +285,21 @@ export class GuestLauncher {
 				reply.code,
 			);
 		}
+		let fits = request.op === "hello"
+			? "version" in reply
+			: request.op === "start" || request.op === "attach"
+			? "launch" in reply && reply.launch.launch === request.launch
+			: request.op === "list"
+			? "launches" in reply
+			: !("version" in reply || "launch" in reply || "launches" in reply);
+		if (!fits) {
+			let error = new GuestChannelError(
+				"protocol",
+				`The guest launcher answered ${request.op} with a reply of another request.`,
+			);
+			this.#close(error);
+			throw error;
+		}
 		return reply;
 	}
 
@@ -326,12 +341,14 @@ export class GuestLauncher {
 	 * ends. Attaching again replaces the earlier handlers.
 	 */
 	async attach(launch: string, from: Offsets, handlers: AttachHandlers) {
-		this.#readers.set(launch, { next: { ...from }, handlers, exited: false });
+		let reader: Reader = { next: { ...from }, handlers, exited: false };
+		this.#readers.set(launch, reader);
 		try {
 			let reply = await this.#ask({ op: "attach", launch, from });
 			return (reply as { launch: LaunchState }).launch;
 		} catch (error) {
-			this.#readers.delete(launch);
+			// A later attach to the same launch replaced this one, and keeps its own handlers.
+			if (this.#readers.get(launch) === reader) this.#readers.delete(launch);
 			throw error;
 		}
 	}
@@ -450,6 +467,7 @@ export class GuestAgent {
 			}
 			let line = bytes.subarray(1, end);
 			bytes = bytes.subarray(end + 1);
+			if (line.length > MAX_AGENT_LINE) continue;
 			let reply: unknown;
 			try {
 				reply = JSON.parse(line.toString("utf8"));
