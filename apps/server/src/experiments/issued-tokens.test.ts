@@ -291,3 +291,58 @@ test("a token never confirmed revoked stays unsettled for an hour and the margin
 		clock.mockRestore();
 	}
 });
+
+test("a machine isn't settled while a mint for it is in flight, from before its gate until its token is kept or none came of it", () => {
+	let { tokens } = registry();
+	let first = tokens.minting("M_1");
+	let second = tokens.minting("M_1");
+	expect(tokens.settled("M_1")).toBe(false);
+	expect(tokens.settled("M_2")).toBe(true);
+	// GitHub refused the first: no token came of it, but the second is still in flight.
+	first.done();
+	first.done();
+	expect(tokens.settled("M_1")).toBe(false);
+	tokens.add({ token: "ghs_second", expiresAt: hour(), machineId: "M_1", planner: "D_1" });
+	second.done();
+	// Its token is kept now, never confirmed revoked: still not settled.
+	expect(tokens.settled("M_1")).toBe(false);
+});
+
+test("a mint whose outcome is unknown counts as a token received then and never revoked", () => {
+	let monotonic = 1_000;
+	let clock = spyOn(performance, "now").mockImplementation(() => monotonic);
+	try {
+		let { tokens } = registry();
+		let mint = tokens.minting("M_1");
+		monotonic += 30_000;
+		mint.unknown();
+		mint.done();
+		expect(tokens.settled("M_1")).toBe(false);
+		monotonic += 60 * 60_000 + TOKEN_ELAPSED_MARGIN_MS - 1;
+		expect(tokens.settled("M_1")).toBe(false);
+		monotonic += 1;
+		expect(tokens.settled("M_1")).toBe(true);
+	} finally {
+		clock.mockRestore();
+	}
+});
+
+test("a token GitHub says lives longer than an hour stays unsettled until then and the margin", () => {
+	let monotonic = 1_000;
+	let clock = spyOn(performance, "now").mockImplementation(() => monotonic);
+	try {
+		let { tokens } = registry(new Set(), Number.POSITIVE_INFINITY);
+		tokens.add({
+			token: "ghs_long",
+			expiresAt: Date.now() + 2 * 3_600_000,
+			machineId: "M_1",
+			planner: "D_1",
+		});
+		monotonic += 60 * 60_000 + TOKEN_ELAPSED_MARGIN_MS;
+		expect(tokens.settled("M_1")).toBe(false);
+		monotonic += 60 * 60_000;
+		expect(tokens.settled("M_1")).toBe(true);
+	} finally {
+		clock.mockRestore();
+	}
+});
