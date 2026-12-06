@@ -509,8 +509,9 @@ const USERS = "S-1-5-32-545";
  * what its names are. Set through a handle to the folder itself, never what a link in its place
  * leads to, and on it alone, so nothing in it changes. Node finds where a folder really is by reading
  * the attributes of every folder it is in, which in a profile no other account may. Answers false,
- * changing nothing, for one that isn't a folder of chopin's user's own: another's, one whose access
- * it may not change, a link, or one reached through a link on the way (`opensAsNamed`).
+ * changing nothing, for one that isn't a folder of chopin's (its user's, SYSTEM's or the
+ * Administrators', as `checkOwnFolder` takes them): another's, one whose access it may not change, a
+ * link, or one reached through a link on the way (`opensAsNamed`).
  */
 export function letEveryoneSee(path: string): boolean {
 	let k = api();
@@ -557,7 +558,7 @@ export function letEveryoneSee(path: string): boolean {
 		);
 		if (error) throw new Error(`Couldn't read ${path}'s access (Windows error ${error}).`);
 		try {
-			if (sidText(Number(owner[0])) !== currentUserSid()) return false;
+			if (![currentUserSid(), ...TRUSTED].includes(sidText(Number(owner[0])) ?? "")) return false;
 			// None at all lets everyone in already.
 			if (!acl[0]) return true;
 			for (let entry of entries(Number(acl[0]), path)) {
