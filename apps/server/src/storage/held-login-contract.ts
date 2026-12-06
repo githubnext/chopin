@@ -523,6 +523,32 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("a person's sign-out generation grows as each sign-out everywhere is written and as its own operation finishes it", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let userId = await person(storage);
+				expect(await storage.sessions.signOutStanding(userId)).toEqual({ generation: 0 });
+				let [first, second] = [crypto.randomUUID(), crypto.randomUUID()];
+				await storage.sessions.deleteForUser(userId, NOW, lease, first);
+				expect(await storage.sessions.signOutStanding(userId))
+					.toEqual({ at: "pending", generation: 1 });
+				// Another operation's finish changes nothing.
+				await storage.sessions.finishSignOutEverywhere(userId, second, LATER, lease);
+				expect((await storage.sessions.signOutStanding(userId)).generation).toBe(1);
+				await storage.sessions.finishSignOutEverywhere(userId, first, LATER, lease);
+				expect(await storage.sessions.signOutStanding(userId)).toEqual({
+					at: LATER,
+					generation: 2,
+				});
+				await storage.sessions.deleteForUser(userId, LATER, lease, second);
+				await storage.sessions.finishSignOutEverywhere(userId, second, NOW, lease);
+				expect((await storage.sessions.signOutStanding(userId)).generation).toBe(4);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("an investigation keeps when its latest attempt was asked for, as Run moves it from requested to queued", async () => {
 			let storage = await openedStorage(factory);
 			try {

@@ -8502,6 +8502,22 @@ test("an investigation kept before its attempts were timed counts as begun befor
 		.toBeUndefined();
 });
 
+test("an investigation's run gets nothing more once its person is signed out everywhere, though the database's clock read earlier when the sign-out finished", async () => {
+	let world = await setup(undefined, { app: fakeApp(new Set(["bob"])).app });
+	let adapter: StorageAdapter = world.storage;
+	let database = Date.now();
+	adapter.now = async () => new Date(database);
+	let { claim, machine } = await bobsRunOnPool(world);
+	expect(typeof (await machine("/api/connector/mcp-token", { run: claim.runToken })).token)
+		.toBe("string");
+	// The database's clock steps back an hour, as after a failover, before they are signed out
+	// everywhere: the sign-out's time is earlier than the attempt's.
+	database -= 60 * 60_000;
+	await world.sessions.signOutEverywhere("bob");
+	expect((await machine("/api/connector/mcp-token", { run: claim.runToken })).token)
+		.toBeUndefined();
+});
+
 test("an investigation's run gets nothing more from the connector's tools once its person is signed out everywhere, and its failure is still told", async () => {
 	let world = await setup(undefined, { app: fakeApp(new Set(["bob"])).app });
 	let { tool, sessions, request, documentId } = world;

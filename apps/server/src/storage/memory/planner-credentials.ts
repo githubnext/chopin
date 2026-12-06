@@ -35,6 +35,8 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 			document: (id: string) => { archivedAt?: Date; plannerResetAt?: Date } | undefined;
 			/** When the person was last signed out everywhere, if ever. */
 			signedOutEverywhereAt: (userId: string) => Date | undefined;
+			/** Their sign-out generation, and whether a sign-out everywhere of theirs is pending. */
+			signOutGeneration: (userId: string) => { generation: number; pending: boolean };
 			/**
 			 * Whether login `id` is stored, of `userId`, unexpired at `at` (now where none is given) and
 			 * still has its cookie.
@@ -44,11 +46,15 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 	) {}
 
 	/**
-	 * Whether a credential stands: its requester wasn't signed out everywhere at or after it was
-	 * handed out. One without a time counts as handed out before any such sign-out.
+	 * Whether a credential stands: its requester isn't being signed out everywhere, and wasn't since
+	 * it was handed out: by their sign-out generation where it kept one, else by its time, one without
+	 * a time counting as handed out before any such sign-out.
 	 */
 	#stands(value: PlannerCredential): boolean {
 		if (value.requester === undefined) return true;
+		let { generation, pending } = this.deps.signOutGeneration(value.requester);
+		if (pending) return false;
+		if (value.signOutGeneration !== undefined) return generation <= value.signOutGeneration;
 		let at = this.deps.signedOutEverywhereAt(value.requester);
 		return !at || !!value.createdAt && value.createdAt > at;
 	}

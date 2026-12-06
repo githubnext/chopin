@@ -1335,13 +1335,14 @@ export class PostgresStorage implements StorageAdapter {
 					// whatever stops this process before then. The time their last sign-out was finished at
 					// is kept, so the next is never given an earlier one.
 					await transaction`
-					INSERT INTO signed_out_everywhere (user_id, signed_out_at, pending_id)
-					SELECT id, ${SIGN_OUT_PENDING}, ${operation}::uuid FROM users WHERE id = ${userId}
+					INSERT INTO signed_out_everywhere (user_id, signed_out_at, pending_id, generation)
+					SELECT id, ${SIGN_OUT_PENDING}, ${operation}::uuid, 1 FROM users WHERE id = ${userId}
 					ON CONFLICT (user_id) DO UPDATE SET
 						finished_at = CASE WHEN signed_out_everywhere.pending_id IS NULL
 							THEN signed_out_everywhere.signed_out_at ELSE signed_out_everywhere.finished_at END,
 						signed_out_at = EXCLUDED.signed_out_at,
-						pending_id = EXCLUDED.pending_id
+						pending_id = EXCLUDED.pending_id,
+						generation = signed_out_everywhere.generation + 1
 				`;
 					await transaction`
 					UPDATE oauth_grants SET ended_at = ${now} WHERE user_id = ${userId} AND ended_at IS NULL
@@ -1367,7 +1368,7 @@ export class PostgresStorage implements StorageAdapter {
 						let finished = await transaction`
 					UPDATE signed_out_everywhere
 					SET signed_out_at = GREATEST(${at}::timestamptz, finished_at), pending_id = NULL,
-						finished_at = NULL
+						finished_at = NULL, generation = generation + 1
 					WHERE user_id = ${userId} AND pending_id = ${operation}::uuid
 					RETURNING user_id
 				`;
@@ -1388,6 +1389,20 @@ export class PostgresStorage implements StorageAdapter {
 				FROM signed_out_everywhere WHERE user_id = ${userId}
 			`;
 				return !row ? undefined : row.pending ? "pending" : new Date(row.at);
+			}),
+		signOutStanding: userId =>
+			this.#run("read where a person stands against signing out everywhere", async () => {
+				let [row] = await this.#sql<
+					{ at: Timestamp; pending: boolean; generation: number | string }[]
+				>`
+				SELECT signed_out_at AS at, pending_id IS NOT NULL AS pending, generation
+				FROM signed_out_everywhere WHERE user_id = ${userId}
+			`;
+				if (!row) return { generation: 0 };
+				return {
+					at: row.pending ? "pending" as const : new Date(row.at),
+					generation: Number(row.generation),
+				};
 			}),
 		deleteExpired: now =>
 			this.#run("delete expired login sessions", () =>

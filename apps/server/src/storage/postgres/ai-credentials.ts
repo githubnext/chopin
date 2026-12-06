@@ -33,6 +33,7 @@ type PlaceholderRow = {
 	account: string | null;
 	expiresAt: Date | string;
 	createdAt: Date | string | null;
+	signOutGeneration: number | string | null;
 };
 
 const CREDENTIAL_COLUMNS = `user_id AS "userId", provider, kind, ciphertext, tokens, suffix,
@@ -41,7 +42,8 @@ const PLACEHOLDER_COLUMNS = `digest, launch_id AS "launchId",
 	launch_digest AS "launchDigest", user_id AS "userId", provider,
 	machine_id AS "machineId", machine_token_hash AS "machineTokenHash", channel_id AS "channelId",
 	archive_generation AS "generation",
-	owner, account, expires_at AS "expiresAt", created_at AS "createdAt"`;
+	owner, account, expires_at AS "expiresAt", created_at AS "createdAt",
+	sign_out_generation AS "signOutGeneration"`;
 const PROVIDER_ORDER = `CASE provider WHEN 'github-copilot' THEN 0 WHEN 'openai' THEN 1
 	WHEN 'anthropic' THEN 2 WHEN 'chatgpt' THEN 3 ELSE 4 END`;
 
@@ -74,6 +76,9 @@ function placeholder(row: PlaceholderRow): AiPlaceholder {
 		...(row.account !== null ? { account: row.account } : {}),
 		expiresAt: new Date(row.expiresAt),
 		...(row.createdAt !== null ? { createdAt: new Date(row.createdAt) } : {}),
+		...(row.signOutGeneration !== null
+			? { signOutGeneration: Number(row.signOutGeneration) }
+			: {}),
 	};
 }
 
@@ -281,7 +286,8 @@ export class PostgresAiPlaceholderStore implements AiPlaceholderStore {
 					await transaction`
 						INSERT INTO ai_placeholders (
 							digest, launch_id, launch_digest, user_id, provider, machine_id, machine_token_hash,
-							channel_id, archive_generation, owner, account, expires_at, created_at
+							channel_id, archive_generation, owner, account, expires_at, created_at,
+							sign_out_generation
 						)
 						VALUES (
 							${value.digest}, ${value.launchId}, ${value.launchDigest}, ${value.userId},
@@ -293,7 +299,8 @@ export class PostgresAiPlaceholderStore implements AiPlaceholderStore {
 							-- Handed out no later than the database's clock says, which signing the person out
 							-- everywhere is stamped on (signedOutSince), whatever this process's clock says.
 							CASE WHEN ${value.createdAt ?? null}::timestamptz IS NULL THEN NULL
-								ELSE LEAST(${value.createdAt ?? null}::timestamptz, clock_timestamp()) END
+								ELSE LEAST(${value.createdAt ?? null}::timestamptz, clock_timestamp()) END,
+							${value.signOutGeneration ?? null}::bigint
 						)
 					`;
 				}

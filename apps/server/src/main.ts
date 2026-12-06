@@ -84,7 +84,7 @@ import { openaiTranscriber } from "./transcription/openai";
 import { registerTranscriptionRoutes } from "./transcription/routes";
 import type { ExperimentRuntime } from "./experiments/routes";
 import type { MachineMay } from "./experiments/machine-may";
-import { signedOutSince, workDocument } from "./auth/session";
+import { signedOutSince, signOutGeneration, workDocument } from "./auth/session";
 import type { SessionEnd } from "./auth/session";
 import type { Instruction, ServerInstructionDeps } from "./chat/server-instruction";
 import { fingerprint } from "./experiments/service";
@@ -5211,6 +5211,7 @@ buildHoldService = plannerAttachments && config.agent
 		storedNow: async () =>
 			hostedAuth.storage.now ? await hostedAuth.storage.now() : hostedAuth.clock(),
 		signedOutEverywhere: userId => signedOutSince(storage, userId, undefined),
+		signOutGeneration: userId => signOutGeneration(storage, userId),
 		attached: plannerReady,
 		// Asked again only for a press kept through a restart: the press's own cause.
 		ask: (channelId, userId) =>

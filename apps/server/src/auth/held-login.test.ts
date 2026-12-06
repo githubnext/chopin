@@ -1,7 +1,14 @@
 import { describe, expect, it } from "bun:test";
 
 import { MemoryStorage } from "../storage/memory/adapter";
-import { payerWork, plannerWork, REST_QUIET_MS, Sessions, signedOutSince } from "./session";
+import {
+	payerWork,
+	plannerWork,
+	REST_QUIET_MS,
+	Sessions,
+	signedOutSince,
+	signOutGeneration,
+} from "./session";
 
 import { GitHubError, GitHubTokenError } from "../github/client";
 import { StorageError } from "../storage/errors";
@@ -838,6 +845,25 @@ describe("signing out everywhere", () => {
 		// The database's clock steps back a minute, and they are signed out everywhere.
 		expect(await sessions.signOutEverywhere("U_test")).toBe(1);
 		expect(await signedOutSince(storage, "U_test", started)).toBe(true);
+	});
+
+	it("refuses a launch by the sign-out generation it kept, whatever the clock said, and judges one that kept none by its start", async () => {
+		let { storage, sessions, clock } = await fixture();
+		let at = clock().getTime();
+		let adapter: StorageAdapter = storage;
+		adapter.now = async () => new Date(at);
+		let before = await signOutGeneration(storage, "U_test");
+		let started = new Date(at);
+		// Signed out everywhere after the database's clock stepped back an hour.
+		at -= 60 * 60_000;
+		await sessions.signOutEverywhere("U_test");
+		expect(await signedOutSince(storage, "U_test", started, before)).toBe(true);
+		// One that kept no generation is judged by its start, as before.
+		expect(await signedOutSince(storage, "U_test", started)).toBe(false);
+		// One that read the generation after the sign-out runs, whatever its start.
+		let after = await signOutGeneration(storage, "U_test");
+		expect(after).toBeGreaterThan(before);
+		expect(await signedOutSince(storage, "U_test", new Date(at - 1), after)).toBe(false);
 	});
 
 	it("is refused as unavailable past the writer lease, ending nothing", async () => {

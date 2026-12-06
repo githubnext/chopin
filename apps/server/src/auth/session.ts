@@ -151,21 +151,37 @@ function copyRest(rest: LoginRest): LoginRest {
 }
 
 /**
- * Whether `userId` was signed out everywhere at or after `startedAt`, when a launch of theirs began
+ * Whether `userId` was signed out everywhere since a launch of theirs began
  * (`SessionStore.deleteForUser`): that launch is refused for good, after a restart and after they
- * sign in again. One begun at the very time of the sign-out is refused too, and one whose start
- * isn't known counts as begun before any. While their sign-out everywhere is still being finished,
- * every launch of theirs is refused.
+ * sign in again. While their sign-out everywhere is still being finished, every launch of theirs is
+ * refused. A launch that kept the sign-out generation it read before its person's sign-in was last
+ * checked for it (`generation`) is refused once theirs has grown, whatever any clock says. One that
+ * kept none, as one written before generations were kept, is judged by its start: refused when
+ * signed out at or after `startedAt`, or when its start isn't known.
  */
 export async function signedOutSince(
 	storage: Pick<StorageAdapter, "sessions">,
 	userId: string,
 	startedAt: Date | number | undefined,
+	generation?: number,
 ): Promise<boolean> {
-	let at = await storage.sessions.signedOutEverywhereAt(userId);
-	if (!at) return false;
+	let { at, generation: now } = await storage.sessions.signOutStanding(userId);
 	if (at === "pending") return true;
+	if (generation !== undefined) return now > generation;
+	if (!at) return false;
 	return startedAt === undefined || new Date(startedAt).getTime() <= at.getTime();
+}
+
+/**
+ * `userId`'s sign-out generation now (`SessionStore.signOutStanding`), for a launch to keep: read
+ * before its person's sign-in is last checked for it, so signing them out everywhere after that
+ * refuses it (`signedOutSince`).
+ */
+export async function signOutGeneration(
+	storage: Pick<StorageAdapter, "sessions">,
+	userId: string,
+): Promise<number> {
+	return (await storage.sessions.signOutStanding(userId)).generation;
 }
 
 /** A sign-out or sign-in only the writer can make last, refused as unavailable so it is asked again. */

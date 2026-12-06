@@ -63,6 +63,8 @@ export type BuildHoldDeps = {
 	 * (`signedOutSince`): when a Build plan press is made. `now` where there is none.
 	 */
 	storedNow?: () => Promise<Date>;
+	/** A person's sign-out generation now (`signOutGeneration`), read with `storedNow`. */
+	signOutGeneration?: (userId: string) => Promise<number>;
 	/** Whether the document's Planner is attached and may take a turn now. */
 	attached: (channelId: string) => Promise<boolean>;
 	/** Asks for a runner for the document's Planner, as the press does (cause `build`). */
@@ -379,6 +381,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 				...(options.retry !== undefined ? { retry: options.retry } : {}),
 				// A press counts from when it was made, however long it was kept.
 				...(options.asked !== undefined ? { asked: new Date(options.asked) } : {}),
+				...(options.generation !== undefined ? { signOutGeneration: options.generation } : {}),
 				settled: outcome => void settle(hold, outcome),
 				mayQueue: () => mayStart(hold),
 				drafting: id => {
@@ -536,9 +539,14 @@ export function buildHolds(deps: BuildHoldDeps) {
 		// Made as of now on the database's clock, before its login is read again below: the build it
 		// leads to counts from here, so signing its presser out everywhere from here on refuses it.
 		let asked = deps.storedNow ? await deps.storedNow() : deps.now();
+		let generation = await deps.signOutGeneration?.(input.press.userId);
 		let press: BuildPress = {
 			...input.press,
-			options: { ...input.press.options ?? { retry: true }, asked: asked.toISOString() },
+			options: {
+				...input.press.options ?? { retry: true },
+				asked: asked.toISOString(),
+				...(generation === undefined ? {} : { generation }),
+			},
 		};
 		if (press.planRevision !== await input.current()) return { kind: "stale" };
 		await input.ask();

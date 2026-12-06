@@ -302,6 +302,34 @@ test("a browser's rebuild counts from before its sign-in was read, as a Build do
 		await Plan.close(context.plan);
 	}
 });
+test("a browser's Build asked for before its person was signed out everywhere goes no further, though the database's clock read earlier when the sign-out finished", async () => {
+	let context = await setup();
+	try {
+		let connection = await paired(context);
+		let database = Date.now();
+		let adapter: StorageAdapter = context.storage;
+		adapter.now = async () => new Date(database);
+		let built = await (await context.call(context.path, {
+			planRevision: 0,
+			graphVersion: 1,
+			graphRevision: 1,
+		})).json();
+		// The database's clock steps back an hour, as after a failover, before they are signed out
+		// everywhere: the sign-out's time is earlier than the build's.
+		database -= 60 * 60_000;
+		await context.auth.sessions.signOutEverywhere("U_test");
+		let claim = await tool(context, connection.token, "claim_implementation_build", {
+			id: built.id,
+		});
+		expect(claim.isError).toBe(true);
+		expect(claim.content[0].text).toStartWith(
+			"invalid-state: @test was signed out of Chopin everywhere, so this run goes no further.",
+		);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
 test("a member marks the plan a draft or ready, and Build waits while it is a draft", async () => {
 	let marked: string[] = [];
 	let context = await setup({

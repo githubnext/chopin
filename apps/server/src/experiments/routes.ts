@@ -19,7 +19,7 @@ import type {
 	SnapshotState,
 	StoredMachine,
 } from "../storage/model";
-import { signedOutSince } from "../auth/session";
+import { signedOutSince, signOutGeneration } from "../auth/session";
 import type { AuthenticatedSession } from "../auth/session";
 import type { Router } from "../http/router";
 import { canonical as canonicalReport } from "../mcp/create";
@@ -5124,6 +5124,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// everywhere, while the rest of this is checked leaves nothing stored. Found as of the
 		// database's clock, which signing them out everywhere is stamped on.
 		let authorizedAt = await storedNow();
+		let generation = await signOutGeneration(auth.storage, requester);
 		let session = await auth.sessions.forUser(requester);
 		if (!session) {
 			let user = await auth.storage.users.get(requester);
@@ -5139,6 +5140,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			planners.issue(machine, channel.id, requester, {
 				at: authorizedAt,
 				login: session.session.id,
+				generation,
 			})
 		).catch((error: unknown) => {
 			if (error instanceof GitHubTokenError && error.terminal) {
@@ -5420,8 +5422,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!implementations) fail("unavailable", "Chopin is starting. Try again in a moment.");
 		let found = await implementations.build(document, id);
 		if (!found) return undefined;
-		let { startedAt, ...build } = found;
-		if (await signedOutSince(auth.storage, build.starter, startedAt)) return undefined;
+		let { startedAt, signOutGeneration, ...build } = found;
+		if (await signedOutSince(auth.storage, build.starter, startedAt, signOutGeneration)) {
+			return undefined;
+		}
 		return { kind: "build", ...build, documentId: document };
 	}
 	/**
@@ -5433,16 +5437,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	async function attemptSignedOut(investigation: Investigation): Promise<boolean> {
 		let starter = investigation.input?.authorizer ?? investigation.requester;
-		return signedOutSince(
-			auth.storage,
-			starter,
-			await auth.storage.experiments.attemptAt(investigation.id),
-		);
+		let [at, generation] = await Promise.all([
+			auth.storage.experiments.attemptAt(investigation.id),
+			auth.storage.experiments.attemptGeneration(investigation.id),
+		]);
+		return signedOutSince(auth.storage, starter, at, generation);
 	}
 	/** Whether a build still under way began before its person was signed out everywhere. */
 	async function buildSignedOut(documentId: string, id: string): Promise<boolean> {
 		let build = await options.implementations?.()?.build(documentId, id);
-		return !!build && await signedOutSince(auth.storage, build.starter, build.startedAt);
+		return !!build
+			&& await signedOutSince(
+				auth.storage,
+				build.starter,
+				build.startedAt,
+				build.signOutGeneration,
+			);
 	}
 	/** Why a run its person was signed out everywhere since it began goes no further. */
 	async function signedOutRun(userId: string) {
@@ -9486,11 +9496,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// The attempt is asked for as of now on the database's clock, before its person's sign-in is
 		// read: signing them out everywhere from here on refuses it.
 		let asked = await storedNow();
-		let { session, channel } = await access(
-			await auth.sessions.authenticate(request),
-			params.id,
-			true,
-		);
+		let signedIn = await auth.sessions.authenticate(request);
+		// Its person's sign-out generation, read before their sign-in is handed over for GitHub below:
+		// signing them out everywhere after this refuses the attempt, whatever any clock says.
+		let generation = signedIn ? await signOutGeneration(auth.storage, signedIn.user.id) : undefined;
+		let { session, channel } = await access(signedIn, params.id, true);
 		await mutationAllowed(params.id);
 		fit(z.object({}).strict(), await body(request));
 		let value = await service.store.get(params.experiment);
@@ -9498,16 +9508,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let context = await options.context(params.id);
 		if (!context) fail("not-found");
 		let connection = await choose(session.user.id, channel.repositoryId, params.id);
-		let result = await service.authorize(value.id, connection.id, {
-			id: value.id,
-			documentId: params.id,
-			requester: value.requester,
-			authorizer: session.user.id,
-			brief: value.brief,
-			source: value.input?.source
-				?? await sourceFor(connection, channel.id, undefined, session.user.id),
-			context: `Document revision ${context.revision}\n${context.source}`,
-		}, asked);
+		let result = await service.authorize(
+			value.id,
+			connection.id,
+			{
+				id: value.id,
+				documentId: params.id,
+				requester: value.requester,
+				authorizer: session.user.id,
+				brief: value.brief,
+				source: value.input?.source
+					?? await sourceFor(connection, channel.id, undefined, session.user.id),
+				context: `Document revision ${context.revision}\n${context.source}`,
+			},
+			asked,
+			generation,
+		);
 		// It waits in the line until a machine admits it: a new attempt anew, wherever an earlier
 		// attempt of it was admitted.
 		poolQueue.release(result.id);

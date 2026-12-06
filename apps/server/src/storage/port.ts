@@ -378,6 +378,13 @@ export interface SessionStore {
 	 */
 	signedOutEverywhereAt(userId: string): Promise<Date | "pending" | undefined>;
 	/**
+	 * Where `userId` stands against signing out everywhere: when they last were (as
+	 * `signedOutEverywhereAt`), and their generation, which grows as each sign-out everywhere is
+	 * written (`deleteForUser`) and again as it is finished (`finishSignOutEverywhere`); 0 if never.
+	 * A launch keeps the generation it read before its person's sign-in was last checked for it.
+	 */
+	signOutStanding(userId: string): Promise<{ at?: Date | "pending"; generation: number }>;
+	/**
 	 * Release all Planner owners; retain only unexpired sessions with encrypted credentials, and of
 	 * the held ones only those some work still rests on. A document whose persisted Planner hold
 	 * names a retained session keeps that owner.

@@ -8,7 +8,7 @@ import {
 
 import { sameToken } from "../auth/machines";
 import { McpTokens } from "../experiments/mcp-token";
-import { signedOutSince } from "../auth/session";
+import { signedOutSince, signOutGeneration } from "../auth/session";
 import { CredentialSealer, UNWRAPPED_KEPT, warmAll } from "../auth/sealing";
 import { SUPERSEDED, whileStill } from "../external-calls";
 import { StorageError } from "../storage/errors";
@@ -1048,6 +1048,9 @@ export class AiCredentials {
 		// Handed out as of now on the database's clock, which signing the person out everywhere is
 		// stamped on, read before anything of theirs is: one signed out from here on refuses it.
 		let startedAt = this.#storage.now ? await this.#storage.now() : this.#clock();
+		// And their sign-out generation, read before their sign-in or accounts are: once it has grown,
+		// the launch is refused whatever any clock says.
+		let signedOut = await signOutGeneration(this.#storage, input.userId);
 		// Nothing new is launched on the word of a person GitHub refused, or whose refusal waits for
 		// GitHub's answer (`GitHubRefusalStore.pend`); launches handed out before go on. Asked first,
 		// so nothing is prepared, and again once the launch is stored, right before it is handed out.
@@ -1084,7 +1087,15 @@ export class AiCredentials {
 				keyVariable: AI_KEY_VARIABLES[record.provider],
 				account: accountId(this.#accountKey, record),
 			}));
-			let rows = this.#rows(launchId, launchDigest, input, generation, grants, startedAt);
+			let rows = this.#rows(
+				launchId,
+				launchDigest,
+				input,
+				generation,
+				grants,
+				startedAt,
+				signedOut,
+			);
 			if (grants.length && !await this.#storage.aiPlaceholders.put(rows)) return cancelled();
 			took("stored");
 			let version = this.#storage.aiCredentials.version(input.userId);
@@ -1328,6 +1339,7 @@ export class AiCredentials {
 		generation: number | undefined,
 		grants: AiLaunchGrant[],
 		startedAt: Date,
+		signOutGeneration: number,
 	): AiPlaceholder[] {
 		return grants.map(grant => ({
 			digest: digest(grant.placeholder),
@@ -1344,6 +1356,7 @@ export class AiCredentials {
 			account: grant.account,
 			expiresAt: input.expiresAt,
 			createdAt: startedAt,
+			signOutGeneration,
 		}));
 	}
 
@@ -1985,7 +1998,12 @@ export class AiCredentials {
 			placeholder.machineId ? this.#storage.machines.get(placeholder.machineId) : undefined,
 			placeholder.channelId ? this.#storage.channels.get(placeholder.channelId) : undefined,
 			placeholder.owner ? this.#ownerLive(placeholder) : true,
-			signedOutSince(this.#storage, placeholder.userId, placeholder.createdAt),
+			signedOutSince(
+				this.#storage,
+				placeholder.userId,
+				placeholder.createdAt,
+				placeholder.signOutGeneration,
+			),
 		]);
 		if (cut) return false;
 		if (
