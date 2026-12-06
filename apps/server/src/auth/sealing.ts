@@ -365,10 +365,7 @@ export class CredentialSealer {
 		}
 		let name = `${keyId}\n${Buffer.from(wrapped).toString("base64")}`;
 		let now = this.#clock();
-		// A key past its time is dropped as soon as this asks Key Vault for any, read again or not.
-		for (let [other, { until }] of this.#unwrapped) {
-			if (until <= now) this.#unwrapped.delete(other);
-		}
+		this.#drop(now);
 		let kept = this.#unwrapped.get(name);
 		if (kept && kept.until > now) {
 			this.#unwrapped.delete(name);
@@ -416,8 +413,16 @@ export class CredentialSealer {
 		});
 	}
 
+	/** Drops every key kept past its time, read again or not. */
+	#drop(now: number) {
+		for (let [name, { until }] of this.#unwrapped) {
+			if (until <= now) this.#unwrapped.delete(name);
+		}
+	}
+
 	/** Keeps a data key for `UNWRAPPED_FOR_MS`, the newest `UNWRAPPED_KEPT` of them. */
 	#keep(name: string, key: Promise<CryptoKey>) {
+		this.#drop(this.#clock());
 		this.#unwrapped.delete(name);
 		this.#unwrapped.set(name, { key, until: this.#clock() + UNWRAPPED_FOR_MS });
 		while (this.#unwrapped.size > UNWRAPPED_KEPT) {
