@@ -2557,8 +2557,9 @@ export class PostgresStorage implements StorageAdapter {
 
 	#checkpoint(input: SaveCheckpoint): Promise<void> {
 		return this.#run("checkpoint channel", () => {
-			// Worked out before the transaction takes its locks.
+			// Both copies are worked out before the transaction takes its locks; it picks one.
 			let core = transcriptCore(input.sidecar);
+			let whole = JSON.stringify(input.sidecar);
 			return this.#sql.begin(async transaction => {
 				// Beside other documents' writes: it reads and writes only its channel's rows, locked first.
 				await this.#assertLease(transaction, input.lease, "shared");
@@ -2597,9 +2598,9 @@ export class PostgresStorage implements StorageAdapter {
 					${input.document}, ${await this.#checkpointSidecar(
 					transaction,
 					input.channelId,
-					input.sidecar,
 					revision,
 					core,
+					whole,
 				)}::jsonb, ${input.createdAt}
 				)
 				ON CONFLICT (channel_id) DO UPDATE SET
@@ -2622,15 +2623,16 @@ export class PostgresStorage implements StorageAdapter {
 	}
 
 	/**
-	 * A checkpoint's copy of a sidecar: less its transcript where the rows hold it at the revision
-	 * checkpointed. It is read only for a document whose own sidecar was never saved.
+	 * A checkpoint's copy of a sidecar: less its transcript (`core`) where the rows hold it at the
+	 * revision checkpointed, else `whole`; both written before the transaction. It is read only for a
+	 * document whose own sidecar was never saved.
 	 */
 	async #checkpointSidecar(
 		transaction: TransactionSQL,
 		channelId: string,
-		sidecar: JsonValue,
 		revision: number,
 		core: string | undefined,
+		whole: string,
 	): Promise<string> {
 		let [row] = await transaction<{ revision: Integer | null; held: boolean }[]>`
 			SELECT transcript_revision AS revision, sidecar_core IS NOT NULL AS held
@@ -2638,7 +2640,7 @@ export class PostgresStorage implements StorageAdapter {
 		`;
 		let current = !!row?.held && row.revision !== null
 			&& integer(row.revision, "transcript revision") === revision;
-		return (current ? core : undefined) ?? JSON.stringify(sidecar);
+		return (current ? core : undefined) ?? whole;
 	}
 
 	#dropChildConversations(lease: Lease): Promise<{ cleared: string[]; kept: string[] }> {
