@@ -1195,7 +1195,7 @@ if (url) {
 		}
 	});
 
-	it("stamps a base, judges its age and says whether a builder's lease is open on the database's clock, whatever a server's clock says", async () => {
+	it("stamps a base and a builder's lease, and judges their age and the lease's time left, on the database's clock, whatever a server's clock says", async () => {
 		let storage = new PostgresStorage(url);
 		let sql = new SQL(url);
 		try {
@@ -1213,7 +1213,8 @@ if (url) {
 			delete input.credentials;
 			await storage.machines.create(input);
 			await sql`UPDATE machines SET helper_public_key = ${"k".repeat(43)} WHERE id = ${input.id}`;
-			let at = new Date();
+			// A server whose clock is two hours behind leases it: the lease runs from the database's time.
+			let at = new Date(Date.now() - 2 * 60 * 60_000);
 			let built = {
 				id: crypto.randomUUID(),
 				machineId: input.id,
@@ -1228,22 +1229,36 @@ if (url) {
 				leasedAt: at,
 				expiresAt: new Date(at.getTime() + 60 * 60_000),
 			};
+			let databaseNow = async () =>
+				(await sql<{ now: Date }[]>`SELECT clock_timestamp() AS now`)[0]!.now.getTime();
 			expect(await storage.machines.leaseBuilder(lease, built, at, input.tokenHash)).toBe(true);
+			let written = (await storage.machines.builderLease(built.id))!;
+			expect(Math.abs(written.leasedAt.getTime() - await databaseNow())).toBeLessThan(60_000);
+			expect(written.expiresAt.getTime() - written.leasedAt.getTime()).toBe(60 * 60_000);
 			let behind = new Date(Date.now() - 2 * 60 * 60_000);
 			let ahead = new Date(Date.now() + 2 * 60 * 60_000);
-			let open = (now: Date) => storage.machines.builderLeaseOpen(built.id, now);
-			// Live by the database's clock: open, even for a server two hours ahead.
-			expect(await open(ahead)).toBe(true);
-			// Past its end by the database's clock: not open, even for a server two hours behind.
+			let found = (now: Date) => storage.machines.builderLeaseState(built.id, now);
+			let holds = (now: Date) => storage.machines.builderHolds(built.id, input.tokenHash, now);
+			// Live by the database's clock: its hour left, even for a server two hours ahead.
+			for (let left of [(await found(ahead) as { leftMs: number }).leftMs, (await holds(ahead))!]) {
+				expect(left).toBeGreaterThan(59 * 60_000);
+				expect(left).toBeLessThanOrEqual(60 * 60_000);
+			}
+			// Past its end by the database's clock: over, even for a server two hours behind, and its
+			// machine's token gets nothing, ends nothing and records nothing.
 			await sql`
 				UPDATE builder_leases
 				SET leased_at = clock_timestamp() - interval '1 hour',
 					expires_at = clock_timestamp() - interval '1 second'
 				WHERE id = ${built.id}
 			`;
-			expect(await open(behind)).toBe(false);
+			expect(await found(behind)).toBeUndefined();
+			expect(await holds(behind)).toBeUndefined();
+			expect(await storage.machines.endBuilder(lease, built.id, behind, input.tokenHash)).toBe(
+				false,
+			);
 			await sql`
-				UPDATE builder_leases SET leased_at = ${built.leasedAt}, expires_at = ${built.expiresAt}
+				UPDATE builder_leases SET leased_at = ${written.leasedAt}, expires_at = ${written.expiresAt}
 				WHERE id = ${built.id}
 			`;
 			// It records its base, as that server reports it: stamped with the database's time.
@@ -1272,6 +1287,8 @@ if (url) {
 			).toBe("recorded");
 			let stamped = (await storage.machines.base(built.baseId))!.recordedAt;
 			expect(stamped.getTime()).toBeGreaterThanOrEqual(before.getTime());
+			// Recorded, its machine not yet spent: a restart reads it back as built.
+			expect(await found(ahead)).toEqual({ recorded: true });
 			let day = 24 * 60 * 60_000;
 			let due = (now: Date) =>
 				storage.machines.currentBaseDue(built.repositoryId, "linux", built.image, day, now);

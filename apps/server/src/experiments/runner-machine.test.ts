@@ -1301,7 +1301,7 @@ describe("a pool builder", () => {
 		// Read back as storage's clock says its lease already ended, the same at its first tick,
 		// however early this process's clock is.
 		let over = restore({
-			builder: { id: "b1", at: 0, over: true },
+			builder: { id: "b1", at: 0, ended: "over" },
 			spent: false,
 			draining: false,
 			connected: true,
@@ -1313,6 +1313,18 @@ describe("a pool builder", () => {
 			"revoke-credentials",
 			"persist-spend",
 		]);
+		// Read back with its base recorded before its machine was spent: built, at its first tick.
+		let built = restore({
+			builder: { id: "b1", at: 0, ended: "built" },
+			spent: false,
+			draining: false,
+			connected: true,
+		}, 10);
+		expect(step(built, { type: "tick" }, 11).state).toMatchObject({
+			vm: "closing",
+			closeWhy: "built",
+			runs: 0,
+		});
 	});
 
 	test("ends with its machine: revoked, lost, or away past the recovery time, and owes only its spend", () => {
