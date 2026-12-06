@@ -238,6 +238,35 @@ export function poolWorkContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("a link hold's sessions are named as PostgreSQL writes them, numbers with exponents included", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { machineId, channelId, userId, lease } = await busy(storage);
+				await storage.plannerHolds.put(lease, {
+					channelId,
+					userId,
+					login: "octocat",
+					generation: 4,
+					sessions: [{
+						id: "session-1",
+						waiting: [],
+						owed: [{ measurement: 1e-7, large: 1.5e+22, mid: -2.5e-7, plain: 0.1 }],
+						stops: [],
+					}],
+					suspendedAt: AT,
+					machineId,
+					machine: "pool-linux-1",
+				});
+				// PostgreSQL writes them [{"id": "session-1", "owed": [{"mid": -0.00000025, "large":
+				// 15000000000000000000000, "plain": 0.1, "measurement": 0.0000001}], "stops": [], "waiting": []}].
+				expect((await storage.machines.poolWork(machineId))!.work).toContain(
+					`hold:${channelId}:4:${lease.fencing}:8192d2c22585f63a`,
+				);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("no link hold is written for a machine once it is revoked", async () => {
 			let storage = await openedStorage(factory);
 			try {
