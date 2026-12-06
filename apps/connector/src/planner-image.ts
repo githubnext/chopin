@@ -4,8 +4,13 @@ import { join } from "node:path";
 import { readOwn, writeOwn } from "./ai-agent";
 import { FAST_FORWARD_FOLDER } from "./launch-spec";
 import { askImageHelper, imageTooLarge, plainCode } from "./pool-image-helper";
-import { engineReadsKeyFiles, type HostSnapshotPaths, runHostSnapshots } from "./snapshot-engine";
-import type { SnapshotGrant } from "./snapshot-grant";
+import {
+	engineReadsKeyFiles,
+	type HostSnapshotPaths,
+	privateMemoryFolder,
+	runHostSnapshots,
+} from "./snapshot-engine";
+import type { SnapshotGrant, SnapshotKey } from "./snapshot-grant";
 import { snapshotObject } from "./snapshot-json";
 import type {
 	SnapshotSaveRequest,
@@ -43,6 +48,13 @@ type Ledger = {
 	rollbackHead?: number;
 	turn?: string;
 };
+
+/** A key as the text forms a file could hold it in: hex, base64url and base64, padded or not. */
+function keyTexts(key: Uint8Array) {
+	let bytes = Buffer.from(key);
+	let base64 = bytes.toString("base64");
+	return [bytes.toString("hex"), bytes.toString("base64url"), base64, base64.replace(/=+$/, "")];
+}
 
 export class PlannerSnapshotBlocked extends Error {
 	constructor(
@@ -167,29 +179,44 @@ export class PlannerImage {
 	}
 
 	/**
-	 * Runs `use` with the arguments that hand the engine the document's disk key: none where its saved
-	 * files aren't sealed, or where `needed` is false; else `--encryption-key-file` naming a file of its
-	 * own, 0600 in a 0700 folder of this image's private one, removed once `use` ends, whatever it came
-	 * to. Never in an argument's text or an environment. An engine that can't read a key file is
-	 * refused, never run without it.
+	 * Runs `use` with the arguments that hand the engine Chopin's keys: none where the saved files
+	 * aren't sealed; else the base's key (`--base-encryption-key-file`) and, unless `baseOnly`, the
+	 * document's (`--encryption-key-file`), each a file of its own, 0600 in a fresh 0700 folder of the
+	 * machine's private folder in memory (`paths.keys`), removed once `use` ends, whatever it came to.
+	 * Never in an argument's text or an environment, and never on a disk. Without that folder, or with
+	 * an engine that can't read both key files, the files are refused, never used without the keys.
 	 */
-	async #withKey<T>(
+	async #withKeys<T>(
 		grant: SnapshotGrant,
-		needed: boolean,
-		use: (key: string[]) => Promise<T>,
+		baseOnly: boolean,
+		use: (keys: string[]) => Promise<T>,
 	): Promise<T> {
-		if (!grant.encryption || !needed) return await use([]);
+		if (!grant.encryption) return await use([]);
+		let keys = this.paths.keys;
+		if (!keys || !privateMemoryFolder(keys)) {
+			throw new PlannerSnapshotBlocked(
+				"snapshot-refused",
+				"This pool machine has no private folder in memory to hand Chopin's encryption keys to its snapshot engine in, so it can't restore or save this Planner's files. Run its connector as its user's systemd service, whose runtime folder ($XDG_RUNTIME_DIR) is in memory.",
+			);
+		}
 		if (!await engineReadsKeyFiles(this.paths.engine)) {
 			throw new PlannerSnapshotBlocked(
 				"snapshot-refused",
 				"This pool machine's snapshot engine can't read Chopin's encryption keys, so it can't restore or save this Planner's files. Update the pool image.",
 			);
 		}
-		let folder = mkdtempSync(join(this.cwd, "key-"));
+		let folder = mkdtempSync(join(keys, "key-"));
 		try {
-			let file = join(folder, "disk.key");
-			writeFileSync(file, grant.encryption.disk.key, { mode: 0o600, flag: "wx" });
-			return await use(["--encryption-key-file", file]);
+			let file = (name: string, key: SnapshotKey) => {
+				let path = join(folder, name);
+				writeFileSync(path, key.key, { mode: 0o600, flag: "wx" });
+				return path;
+			};
+			return await use([
+				...baseOnly ? [] : ["--encryption-key-file", file("disk.key", grant.encryption.disk)],
+				"--base-encryption-key-file",
+				file("base.key", grant.encryption.base),
+			]);
 		} finally {
 			rmSync(folder, { recursive: true, force: true });
 		}
@@ -358,9 +385,10 @@ export class PlannerImage {
 				...(grant.turn ? { turn: grant.turn } : {}),
 			};
 		}
-		// Each command that reads or writes the document's saved files gets its key, when they are sealed.
+		// Each command gets the keys of what it reads or writes, when they are sealed: a fetch reads only
+		// the base.
 		let run = (args: string[], useSignal = signal) =>
-			this.#withKey(grant, args[1] !== "fetch", key =>
+			this.#withKeys(grant, args[1] === "fetch", key =>
 				runHostSnapshots({
 					engine: this.paths.engine,
 					cwd: this.cwd,
@@ -562,7 +590,7 @@ export class PlannerImage {
 		let env = this.#credentials(grant);
 		let secrets = join(this.cwd, "scan.json");
 		try {
-			let key = grant.encryption?.disk.key;
+			let sealed = grant.encryption;
 			writeOwn(
 				secrets,
 				JSON.stringify({
@@ -572,16 +600,14 @@ export class PlannerImage {
 								...values,
 								grant.credential.sas,
 								grant.base.credential.sas,
-								// The key, as text a file could hold it in, is never saved either.
-								...key
-									? [Buffer.from(key).toString("base64url"), Buffer.from(key).toString("hex")]
-									: [],
+								// The keys, as text a file could hold them in, are never saved either.
+								...sealed ? [sealed.disk, sealed.base].flatMap(({ key }) => keyTexts(key)) : [],
 							].filter(Boolean),
 						),
 					],
 				}),
 			);
-			let response = await this.#withKey(grant, true, keyArgs =>
+			let response = await this.#withKeys(grant, false, keyArgs =>
 				runHostSnapshots({
 					engine: this.paths.engine,
 					cwd: this.cwd,
@@ -610,9 +636,11 @@ export class PlannerImage {
 						"--json-events",
 					],
 				})).catch((error: unknown) => {
-					if (error instanceof PlannerSnapshotBlocked) return { code: 1, value: undefined };
+					if (error instanceof PlannerSnapshotBlocked) return undefined;
 					throw error;
 				});
+			// The keys couldn't be handed to the engine here, as its wake could: said, so the notice says why.
+			if (!response) return { saved: false, reason: "keys-unreadable" };
 			let report = snapshotObject(response.value);
 			let failure = commandError(report);
 			if (response.code !== 0 || report?.saved !== true) {

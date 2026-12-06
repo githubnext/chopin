@@ -239,6 +239,8 @@ const UNSAVED_WHY: Record<string, string> = {
 	"head-missing": "This session's last save was missing from the store.",
 	"snapshot-conflict": "The files on its machine didn't match the save Chopin recorded.",
 	"credential-in-image": "A save would have held a credential, so its machine refused it.",
+	"keys-unreadable":
+		"Its machine couldn't hand its snapshot engine the keys this session's files are sealed under.",
 	"image-too-large": "Its files were too large to save.",
 	"checkpoint-failed": "Its machine couldn't capture the files to save them.",
 	"checkpoint-not-confirmed": "Its machine couldn't confirm the files it captured.",

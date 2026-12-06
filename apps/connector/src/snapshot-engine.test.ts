@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	engineReadsKeyFiles,
 	hostSnapshotPaths,
 	type PathFacts,
 	runHostSnapshots,
+	snapshotKeyFolder,
 	trustedHelper,
 } from "./snapshot-engine";
 
@@ -187,5 +189,56 @@ test.skipIf(process.platform !== "linux")(
 		// An image with no snapshot root has no snapshot tools, whatever else it was given.
 		expect(hostSnapshotPaths(undefined, machine())).toBeUndefined();
 		expect(hostSnapshotPaths({ imageHelper: HELPER }, machine())).toBeUndefined();
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"the keys folder is a private one in memory in the runtime folder, emptied of what a stopped connector left, and none on a disk",
+	async () => {
+		let runtime = await mkdtemp("/dev/shm/runtime-");
+		let disk = await mkdtemp(join(import.meta.dir, ".runtime-on-disk-"));
+		try {
+			let folder = snapshotKeyFolder({ XDG_RUNTIME_DIR: runtime })!;
+			expect(folder).toBe(join(runtime, "chopin-snapshot-keys"));
+			expect((await stat(folder)).mode & 0o777).toBe(0o700);
+			// What a connector stopped part way through a command left: gone at the next start.
+			await mkdir(join(folder, "key-stale"), { mode: 0o700 });
+			await writeFile(join(folder, "key-stale", "disk.key"), "key", { mode: 0o600 });
+			expect(snapshotKeyFolder({ XDG_RUNTIME_DIR: runtime })).toBe(folder);
+			expect(await readdir(folder)).toEqual([]);
+			// Another user's mode on it: no folder, never a key there.
+			await chmod(folder, 0o755);
+			expect(snapshotKeyFolder({ XDG_RUNTIME_DIR: runtime })).toBeUndefined();
+			expect(snapshotKeyFolder({ XDG_RUNTIME_DIR: disk })).toBeUndefined();
+			expect(snapshotKeyFolder({})).toBeUndefined();
+			expect(snapshotKeyFolder({ XDG_RUNTIME_DIR: "run/user/1000" })).toBeUndefined();
+		} finally {
+			await rm(runtime, { recursive: true, force: true });
+			await rm(disk, { recursive: true, force: true });
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"an engine's answer on key files is kept only once its help ran to its end",
+	async () => {
+		let root = await mkdtemp(join(tmpdir(), "key-files-"));
+		try {
+			let engine = join(root, "engine");
+			await writeFile(
+				engine,
+				"#!/bin/sh\nprintf '  [--encryption-key-file <path>] [--base-encryption-key-file <path>]\\n'\n",
+				{ mode: 0o600 },
+			);
+			// It couldn't start: asked again next time, never kept as "can't".
+			expect(await engineReadsKeyFiles(engine)).toBe(false);
+			await chmod(engine, 0o700);
+			expect(await engineReadsKeyFiles(engine)).toBe(true);
+			// Once its help ran to its end, the answer stands.
+			await writeFile(engine, "#!/bin/sh\nprintf '  [--json]\\n'\n", { mode: 0o700 });
+			expect(await engineReadsKeyFiles(engine)).toBe(true);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
 	},
 );

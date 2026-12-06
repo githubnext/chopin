@@ -12,7 +12,7 @@ import {
 } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { existsSync } from "node:fs";
+import { existsSync, statfsSync } from "node:fs";
 import { join } from "node:path";
 import { ConnectorError } from "./mcp";
 import { PlannerImage } from "./planner-image";
@@ -110,7 +110,10 @@ async function fixture() {
 		staging: join(root, "staging"),
 		slotsDirectory: join(root, "slots"),
 		exportsDirectory: join(root, "exports"),
+		// Chopin's keys are handed over in memory: a private folder on tmpfs.
+		keys: await mkdtemp("/dev/shm/planner-image-keys-"),
 	};
+	await chmod(paths.keys, 0o700);
 	await Promise.all(
 		[paths.images, paths.staging, paths.baseCache, paths.slotsDirectory, paths.exportsDirectory]
 			.map(path => mkdir(path)),
@@ -127,19 +130,24 @@ set -eu
 if [ "$*" = "snapshots host save --help" ]; then
   if [ -e "$(dirname "$0")/no-key-files" ]; then
     printf 'atomic snapshots host save [--worktree <dir>] [--json]\n'
-  else
+  elif [ -e "$(dirname "$0")/no-base-key-files" ]; then
     printf 'atomic snapshots host save [--worktree <dir>] [--encryption-key-file <path>] [--json]\n'
+  else
+    printf 'atomic snapshots host save [--worktree <dir>] [--encryption-key-file <path>]\n'
+    printf '  [--base-encryption-key-file <path>] [--json]\n'
   fi
   exit 0
 fi
 printf '%s\n' "$*" >> arguments
-# What a key file it was handed held, how it was kept, and what the command's environment held.
+# What each key file it was handed held, how it was kept, and what the command's environment held.
 prev=
 for arg; do
-  if [ "$prev" = "--encryption-key-file" ]; then
+  case "$prev" in
+  --encryption-key-file|--base-encryption-key-file)
+    printf '%s %s ' "$3" "$prev" >> key-seen
     od -An -tx1 "$arg" | tr -d ' \n' >> key-seen
-    printf ' %s %s\n' "$(stat -c %a "$arg")" "$(stat -c %a "$(dirname "$arg")")" >> key-seen
-  fi
+    printf ' %s %s\n' "$(stat -c %a "$arg")" "$(stat -c %a "$(dirname "$arg")")" >> key-seen ;;
+  esac
   prev=$arg
 done
 env >> environment
@@ -235,55 +243,66 @@ esac
 			await new Promise<void>(resolve => helper.close(() => resolve()));
 			await Promise.all(sockets);
 			await rm(root, { recursive: true, force: true });
+			await rm(paths.keys, { recursive: true, force: true });
 		},
 	};
 }
 
 const KEY = new Uint8Array(32).map((_, i) => i + 1);
-const sealed: SnapshotGrant = { ...grant, encryption: { disk: { version: 1, key: KEY } } };
+const BASE_KEY = new Uint8Array(32).map((_, i) => 100 + i);
+const sealed: SnapshotGrant = {
+	...grant,
+	encryption: { disk: { version: 1, key: KEY }, base: { version: 1, key: BASE_KEY } },
+};
+const input = { session: "session", turn: "first-turn", kind: "turn" } as const;
+
+/** Every text form a file could hold `key` in. */
+function keyForms(key: Uint8Array) {
+	let base64 = Buffer.from(key).toString("base64");
+	return [
+		Buffer.from(key).toString("hex"),
+		Buffer.from(key).toString("base64url"),
+		base64,
+		base64.replace(/=+$/, ""),
+	];
+}
 
 test.skipIf(process.platform !== "linux")(
-	"with Chopin's encryption on, each command that reads or writes saved files reads the document's key from a file of its own, gone after, never from its environment",
+	"with Chopin's encryption on, each command reads the keys of what it reads or writes from files of their own in memory, gone after, never from its environment",
 	async () => {
 		let f = await fixture();
 		try {
 			let signal = new AbortController().signal;
 			let image = new PlannerImage(f.paths, DOCUMENT);
 			await image.wake(sealed, signal, alias);
-			let input = { session: "session", turn: "first-turn", kind: "turn" } as const;
 			expect(await image.save(sealed, input, () => {}, [], signal)).toMatchObject({ saved: true });
-			let lines = (await readFile(join(image.cwd, "arguments"), "utf8")).trim().split("\n");
-			let keyed = lines.filter(line => line.includes("--encryption-key-file"));
-			expect(keyed.map(line => line.split(" ")[2])).toEqual(["init", "save"]);
-			expect(lines.find(line => line.startsWith("snapshots host fetch"))).not.toContain(
-				"--encryption-key-file",
-			);
-			let hex = Buffer.from(KEY).toString("hex");
+			let [disk, base] = [Buffer.from(KEY).toString("hex"), Buffer.from(BASE_KEY).toString("hex")];
+			// A fetch reads the base alone; the others read or write the document's files over it.
 			expect((await readFile(join(image.cwd, "key-seen"), "utf8")).trim().split("\n")).toEqual([
-				`${hex} 600 700`,
-				`${hex} 600 700`,
+				`fetch --base-encryption-key-file ${base} 600 700`,
+				`init --encryption-key-file ${disk} 600 700`,
+				`init --base-encryption-key-file ${base} 600 700`,
+				`save --encryption-key-file ${disk} 600 700`,
+				`save --base-encryption-key-file ${base} 600 700`,
 			]);
-			for (let line of keyed) {
-				let file = after(line.split(" "), "--encryption-key-file");
-				expect(file.startsWith(join(image.cwd, "key-"))).toBe(true);
-				expect(await stat(file).catch(() => undefined)).toBeUndefined();
-				expect(await stat(join(file, "..")).catch(() => undefined)).toBeUndefined();
+			let lines = (await readFile(join(image.cwd, "arguments"), "utf8")).trim().split("\n");
+			for (let line of lines) {
+				for (let flag of ["--encryption-key-file", "--base-encryption-key-file"]) {
+					if (!line.includes(flag)) continue;
+					let file = after(line.split(" "), flag);
+					// In the machine's private folder in memory, and gone with its own folder once it ran.
+					expect(file.startsWith(join(f.paths.keys, "key-"))).toBe(true);
+					expect(await stat(file).catch(() => undefined)).toBeUndefined();
+					expect(await stat(join(file, "..")).catch(() => undefined)).toBeUndefined();
+				}
 			}
 			let environment = await readFile(join(image.cwd, "environment"), "utf8");
-			for (
-				let form of [
-					hex,
-					Buffer.from(KEY).toString("base64url"),
-					Buffer.from(KEY).toString("base64"),
-				]
-			) {
+			for (let form of [...keyForms(KEY), ...keyForms(BASE_KEY)]) {
 				expect(environment).not.toContain(form);
 			}
-			// The save's scan looks for the key too, should a file have it.
+			// The save's scan looks for both keys too, in every form a file could hold them in.
 			let scanned = JSON.parse(await readFile(join(image.cwd, "scanned.json"), "utf8")).values;
-			expect(scanned).toEqual(
-				expect.arrayContaining([hex, Buffer.from(KEY).toString("base64url")]),
-			);
+			expect(scanned).toEqual(expect.arrayContaining([...keyForms(KEY), ...keyForms(BASE_KEY)]));
 		} finally {
 			await f.close();
 		}
@@ -291,19 +310,64 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
-	"an engine that can't read a key file is refused, and never runs without the key",
+	"an engine that can't read both key files is refused, and never runs without the keys",
 	async () => {
-		let f = await fixture();
+		for (let marker of ["no-key-files", "no-base-key-files"]) {
+			let f = await fixture();
+			try {
+				await writeFile(join(f.paths.engine, "..", marker), "");
+				let image = new PlannerImage(f.paths, DOCUMENT);
+				await expect(image.wake(sealed, new AbortController().signal, alias)).rejects.toThrow(
+					"This pool machine's snapshot engine can't read Chopin's encryption keys, so it can't restore or save this Planner's files. Update the pool image.",
+				);
+				expect(await readFile(join(image.cwd, "commands"), "utf8").catch(() => "")).toBe("");
+			} finally {
+				await f.close();
+			}
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"with no private folder in memory for the keys, sealed files are refused and nothing runs, and a save says the keys couldn't be read",
+	async () => {
+		let said =
+			"This pool machine has no private folder in memory to hand Chopin's encryption keys to its snapshot engine in, so it can't restore or save this Planner's files. Run its connector as its user's systemd service, whose runtime folder ($XDG_RUNTIME_DIR) is in memory.";
+		// A folder on a disk, as the image's own folder is: never one for a key.
+		let disk = await mkdtemp(join(import.meta.dir, ".keys-on-disk-"));
 		try {
-			await writeFile(join(f.paths.engine, "..", "no-key-files"), "");
-			let image = new PlannerImage(f.paths, DOCUMENT);
-			await expect(image.wake(sealed, new AbortController().signal, alias)).rejects.toThrow(
-				"This pool machine's snapshot engine can't read Chopin's encryption keys, so it can't restore or save this Planner's files. Update the pool image.",
-			);
-			let commands = await readFile(join(image.cwd, "commands"), "utf8").catch(() => "");
-			expect(commands.trim().split("\n").filter(Boolean)).toEqual(["fetch"]);
+			await chmod(disk, 0o700);
+			expect([0x01021994, 0x858458f6]).not.toContain(statfsSync(disk).type >>> 0);
+			for (let keys of [disk, undefined]) {
+				let f = await fixture();
+				try {
+					let image = new PlannerImage({ ...f.paths, keys }, DOCUMENT);
+					await expect(image.wake(sealed, new AbortController().signal, alias)).rejects.toThrow(
+						said,
+					);
+					expect(await readFile(join(image.cwd, "commands"), "utf8").catch(() => "")).toBe("");
+				} finally {
+					await f.close();
+				}
+			}
+			// Woken with its keys, then its folder gone before a save: the save says why it didn't run.
+			let f = await fixture();
+			try {
+				let signal = new AbortController().signal;
+				let image = new PlannerImage(f.paths, DOCUMENT);
+				await image.wake(sealed, signal, alias);
+				await rm(f.paths.keys, { recursive: true, force: true });
+				expect(await image.save(sealed, input, () => {}, [], signal)).toEqual({
+					saved: false,
+					reason: "keys-unreadable",
+				});
+				let commands = (await readFile(join(image.cwd, "commands"), "utf8")).trim().split("\n");
+				expect(commands).toEqual(["fetch", "init"]);
+			} finally {
+				await f.close();
+			}
 		} finally {
-			await f.close();
+			await rm(disk, { recursive: true, force: true });
 		}
 	},
 );
