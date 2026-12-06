@@ -417,7 +417,12 @@ function claimedAt(claim: Uint8Array): number {
 /**
  * How long an attempt that claimed an ended login's refresh token has to keep in what storage owes
  * what GitHub gave it (`restage`), or to clear its claim, before another writer takes its claim over
- * as one whose outcome nothing recorded.
+ * as one whose outcome nothing recorded. An attempt's process that has lost the writer lease exits
+ * within seconds, so only one paused for longer is still waiting on GitHub's answer then. Taking
+ * its claim over presents a token that attempt may have spent: GitHub refuses it, which ends what is
+ * owed, and that attempt, once it reads its answer, ends what GitHub gave it itself (`#endOrphan`).
+ * Neither alternative is safe: removing the row on the claim alone loses a grant whose attempt died
+ * before asking GitHub, and never presenting a claimed token leaves that grant live.
  */
 const CLAIM_SETTLE_MS = 2 * 60_000;
 
@@ -586,6 +591,12 @@ export class Sessions {
 	 * `revokeOwed` keeps it there and revokes it, rather than its claim being taken for done.
 	 */
 	readonly #unkept = new Map<string, OwedGrant & { revoking: boolean }>();
+	/**
+	 * Grants GitHub gave an attempt here whose claim another writer took over, or whose login storage
+	 * owes nothing for any more, by access token: ended from here, as nothing else holds them, and
+	 * tried again until they are (`#endOrphan`).
+	 */
+	readonly #orphans = new Map<string, { owed: OwedGrant; ending?: Promise<boolean> }>();
 	/**
 	 * Revocations by refresh under way here, each until what GitHub answered is kept in what storage
 	 * owes, or held here: what a drain waits for before the lease goes (`settled`).
@@ -2206,7 +2217,8 @@ export class Sessions {
 					authorizedAt: current.authorizedAt,
 				}
 				: undefined;
-			let kept = owed && await this.#keepOwed(owed, sealing);
+			// Sealed afresh: the seal this renewal prepared may have gone to its own write already.
+			let kept = owed && await this.#keepOwed(owed, undefined);
 			let revokeHeld = owed && kept === "failed" ? this.#holdUnkept(owed) : undefined;
 			if (marked && this.#markedHere.get(id) === settledMark.promise) this.#markedHere.delete(id);
 			settledMark.resolve();
@@ -2214,6 +2226,9 @@ export class Sessions {
 				this.#tracked(current.user.login, async () => {
 					await revokeHeld();
 				});
+			} else if (owed && kept === "not owed") {
+				// Its claim taken over, or nothing owed for its login any more: this process alone holds it.
+				void this.#endOrphan(owed);
 			} else if (unheld) this.#revokeToken(current.user.login, unheld.accessToken);
 			renewal.resolve();
 		}
@@ -3037,6 +3052,16 @@ export class Sessions {
 	 * each time. One revoked here already, or being revoked, is left to that.
 	 */
 	async revokeOwed(): Promise<number> {
+		// Grants this process alone holds are tried again first, whatever holds the writer lease: one
+		// being tried now is waited for, and tried again where that try failed.
+		if (this.#options.revokeToken) {
+			await Promise.all([...this.#orphans].map(async ([key, orphan]) => {
+				if (orphan.ending) await orphan.ending;
+				if (this.#orphans.get(key) === orphan) {
+					await this.#endOrphan(orphan.owed, OWED_FIRST_WAIT_MS, key);
+				}
+			}));
+		}
 		if (!this.#key || !this.#options.revokeToken || this.#options.writer?.() === false) return 0;
 		let lease = this.#options.lease?.();
 		if (!lease) return 0;
@@ -3090,10 +3115,10 @@ export class Sessions {
 				this.#unkept.delete(id);
 				return false;
 			}
-			// No longer owed under its claim: revoked from here, and nothing here completes the row.
+			// No longer owed under its claim: ended from here, and nothing here completes the row.
 			if (kept === "not owed") {
-				await this.#revoked(held.grant.accessToken, expiryOf(held));
 				this.#unkept.delete(id);
+				void this.#endOrphan(held);
 				return false;
 			}
 			// Storage can't keep it yet: revoked by its access token while that serves. Once that has
@@ -3204,8 +3229,15 @@ export class Sessions {
 				// Refused outright: GitHub keeps nothing of the refresh token to revoke, as where an
 				// attempt before spent it. Its access token is revoked where it may still serve.
 				if (err instanceof GitHubTokenError && err.terminal && err.status === 401) {
-					if (takeover && tokens.accessExpiresAt > this.#clock()) {
-						await this.#revoked(tokens.accessToken, tokens.accessExpiresAt).catch(() => false);
+					if (takeover) {
+						this.#tookOver(
+							id,
+							takeover,
+							"GitHub refused its refresh token, as that attempt spent it",
+						);
+						if (tokens.accessExpiresAt > this.#clock()) {
+							await this.#revoked(tokens.accessToken, tokens.accessExpiresAt).catch(() => false);
+						}
 					}
 					await this.#storage.revocationsOwed.done(id, { revision, claim }, lease);
 					return true;
@@ -3216,6 +3248,7 @@ export class Sessions {
 				await this.#storage.revocationsOwed.unpresent(id, claim);
 				return false;
 			}
+			if (takeover) this.#tookOver(id, takeover, "GitHub gave a grant, which is revoked");
 			// Kept where it is owed before it is revoked. Where storage can't keep it now, it is held
 			// here until it is.
 			owed = {
@@ -3232,6 +3265,11 @@ export class Sessions {
 			this.#keeping.delete(keeping.promise);
 			keeping.resolve();
 		}
+		// Its claim taken over meanwhile, or nothing owed any more: this process alone holds the grant.
+		if (kept === "not owed") {
+			void this.#endOrphan(owed);
+			return false;
+		}
 		let ended = kept === "failed"
 			? await this.#holdUnkept(owed)()
 			: await this.#revoked(owed.grant.accessToken, expiryOf(owed));
@@ -3242,6 +3280,85 @@ export class Sessions {
 			lease,
 		);
 		return true;
+	}
+
+	/** Tells, once per takeover, that a claim whose outcome nothing recorded was taken over. */
+	#tookOver(id: string, claim: Uint8Array, outcome: string): void {
+		console.info(
+			`[sessions] took over the claim on an ended sign-in ${
+				id.slice(0, 8)
+			}…, whose attempt recorded no outcome for ${
+				Math.round((this.#clock().getTime() - claimedAt(claim)) / 1_000)
+			} s: ${outcome}`,
+		);
+	}
+
+	/**
+	 * Ends `owed.grant` from here, which no other process holds: its claim was taken over, or nothing
+	 * is owed for its login any more. Revoked by its access token while that serves; once that has run
+	 * out, by its refresh token, which only this process holds, presented once. Where GitHub fails, it
+	 * stays held, and is tried again later, waiting longer each time, and at each pass of `revokeOwed`.
+	 */
+	#endOrphan(
+		owed: OwedGrant,
+		wait = OWED_FIRST_WAIT_MS,
+		key = owed.grant.accessToken,
+	): Promise<boolean> {
+		let orphan = this.#orphans.get(key) ?? { owed };
+		this.#orphans.set(key, orphan);
+		if (orphan.ending) return orphan.ending;
+		let ending = this.#endGrant(orphan.owed).catch((error: unknown) => {
+			console.warn(
+				`[sessions] could not revoke at GitHub a grant of an ended sign-in ${
+					owed.session.id.slice(0, 8)
+				}… yet; trying again in ${Math.round(wait / 1_000)} s -`,
+				error instanceof Error ? error.message : String(error),
+			);
+			return false;
+		}).then(ended => {
+			orphan.ending = undefined;
+			if (ended) {
+				this.#orphans.delete(key);
+			} else {
+				let next = Math.min(OWED_MAX_WAIT_MS, wait * 2);
+				let retry = setTimeout(() => {
+					if (this.#orphans.get(key) === orphan) void this.#endOrphan(orphan.owed, next, key);
+				}, wait);
+				retry.unref?.();
+			}
+			return ended;
+		});
+		orphan.ending = ending;
+		return ending;
+	}
+
+	/**
+	 * Ends `owed.grant` at GitHub: its access token revoked while it serves; once that has run out, its
+	 * refresh token, which only this process holds, presented once, and what that gives revoked in its
+	 * place. True once ended, or nothing is left that GitHub would take; throws where GitHub failed.
+	 */
+	async #endGrant(owed: OwedGrant): Promise<boolean> {
+		if (await this.#revoked(owed.grant.accessToken, expiryOf(owed))) return true;
+		let refresh = this.#options.refresh;
+		let refreshExpiresAt = owed.askedAt.getTime() + owed.grant.refreshExpiresIn * 1_000;
+		if (!refresh || refreshExpiresAt <= this.#clock().getTime()) return true;
+		let askedAt = this.#clock();
+		let grant: GitHubTokenGrant | typeof SUPERSEDED;
+		try {
+			// Held by this process alone: no other presents it, whatever holds the writer lease.
+			grant = await whileStill("github-refresh-to-revoke", {
+				writer: () => true,
+				current: () => true,
+			}, () => refresh(owed.grant.refreshToken));
+		} catch (err) {
+			if (err instanceof GitHubTokenError && err.terminal && err.status === 401) return true;
+			throw err;
+		}
+		if (grant === SUPERSEDED) return false;
+		// Held from here in its place, until it is revoked.
+		owed.grant = grant;
+		owed.askedAt = askedAt;
+		return this.#revoked(grant.accessToken, expiryOf(owed));
 	}
 
 	/**
