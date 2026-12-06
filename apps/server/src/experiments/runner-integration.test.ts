@@ -9,6 +9,7 @@ import {
 } from "@chopin/protocol/connector";
 import { maskedTokens } from "@chopin/protocol/secret-text";
 import { GitHubTokenError } from "../github/client";
+import { unavailable } from "../storage/errors";
 import { NOTICES } from "@chopin/protocol/reasons";
 import { wakePlanner } from "../chat/wake";
 import { rawLink } from "../testing/agent-link";
@@ -17,6 +18,8 @@ import { PoolQueue } from "./pool-queue";
 import {
 	PLANNER_FAILURE_SHOWN_AT,
 	PLANNER_IDLE_MS,
+	POOL_LEASE_WITHIN_MS,
+	POOL_READ_SETTLE_MS,
 	POOL_RUNNER_MAX_LIFE_MS,
 	POOL_RUNNER_RELEASE_MS,
 } from "./routes";
@@ -586,6 +589,93 @@ describe("a runner decides on what is so now, and every request of it is its own
 			await env.cleanup();
 		}
 	});
+
+	it("M6. a Planner whose runner storage can't lease in time keeps its place in line, admission stops trying for as long again, and a later poll places it", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await env.connectPool("pool-1");
+			let later = await document(env, "Asked for later");
+			let leaseIn = env.storage.machines.lease.bind(env.storage.machines);
+			let tries: Array<{ document: string; within?: number }> = [];
+			let slow = true;
+			env.storage.machines.lease = async (lease, id, runner, now, within) => {
+				tries.push({ document: runner.document, within });
+				if (slow) {
+					throw unavailable(
+						`cannot lease pool machine within ${within} ms, so nothing was written`,
+					);
+				}
+				return leaseIn(lease, id, runner, now, within);
+			};
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			env.advance(1_000);
+			await env.runtime.plannerAsked(later, "chat-send", "U_member");
+			expect(await m1.poll([])).toEqual({ waiting: true });
+			// One try, for the first in line, within the bound. The one behind it isn't tried, nor is
+			// the first again before the bound has passed once more.
+			expect(tries).toEqual([{ document: env.channel.id, within: POOL_LEASE_WITHIN_MS }]);
+			expect(env.runtime.runnerState(m1.id).vm).toBe("spare");
+			expect(await env.runtime.leasedRunner(m1.id)).toBeUndefined();
+			env.advance(1_000);
+			expect(await env.runtime.plannerStarting(later)).toMatchObject({ waiting: 2 });
+			expect(await env.runtime.plannerStarting(env.channel.id)).toMatchObject({ waiting: 1 });
+			slow = false;
+			await Bun.sleep(POOL_LEASE_WITHIN_MS);
+			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
+				env.channel.id,
+			]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it(
+		"M7. the pool's demand answers within its wait while a settle is held up, and readers queue one settle between them",
+		async () => {
+			let env = await poolServer();
+			try {
+				await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+				let get = env.storage.channels.get.bind(env.storage.channels);
+				let open!: () => void;
+				let gate = new Promise<void>(resolve => open = resolve);
+				let reached!: () => void;
+				let held = new Promise<void>(resolve => reached = resolve);
+				let settles = 0;
+				env.storage.channels.get = async (id: string) => {
+					if (id === env.channel.id && new Error().stack?.includes("settlePool")) {
+						settles++;
+						reached();
+						await gate;
+					}
+					return get(id);
+				};
+				let demand = async () => {
+					let started = performance.now();
+					let answer = await env.req("GET", "/api/pool/demand", { login: "member" });
+					return {
+						status: answer.status,
+						body: await answer.json(),
+						waited: performance.now() - started,
+					};
+				};
+				let first = demand();
+				await held;
+				let [second, third] = await Promise.all([demand(), demand()]);
+				for (let answer of [await first, second, third]) {
+					expect(answer.status).toBe(200);
+					expect(answer.body.queued).toBe(1);
+					expect(answer.waited).toBeLessThan(POOL_READ_SETTLE_MS + 1_500);
+				}
+				open();
+				await env.runtime.connections.locked("pool", async () => {});
+				// The first reader's settle, then one for the two that came while it was held up.
+				expect(settles).toBe(2);
+			} finally {
+				await env.cleanup();
+			}
+		},
+		15_000,
+	);
 
 	it("L6. a drained VM being made is not coming for a document: with no other of its OS, it waits for none", async () => {
 		let env = await poolServer();

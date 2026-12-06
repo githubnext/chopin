@@ -1,7 +1,7 @@
 import type { SQL, TransactionSQL } from "bun";
 import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
 import type { UnsavedThing } from "@chopin/protocol/reasons";
-import { conflict, PoolImageProofRequired, PoolVmMappingMissing } from "../errors";
+import { conflict, PoolImageProofRequired, PoolVmMappingMissing, unavailable } from "../errors";
 import {
 	machineUser,
 	POOL_IMAGE_CHALLENGE_CAP,
@@ -211,6 +211,48 @@ function base(row: BaseRow): SnapshotBase {
 function unique(error: unknown): boolean {
 	return (error as { errno?: unknown; code?: unknown } | undefined)?.errno === "23505"
 		|| (error as { code?: unknown } | undefined)?.code === "23505";
+}
+
+/** A write given up before its transaction began, which rolls back once it does. */
+class GivenUp extends Error {}
+
+/**
+ * Run a transaction that lands within `within` milliseconds or not at all. Its callback calls
+ * `begin` first: while the bound hasn't passed, that returns the milliseconds left, for its
+ * `lock_timeout`; past it, it throws and the transaction rolls back. Once begun, the transaction is
+ * waited for to its end, which its `lock_timeout` keeps near the bound. One still waiting for a
+ * connection as the bound passes is given up: its caller hears `unavailable`, and it writes nothing.
+ */
+function landsWithin<T>(
+	action: string,
+	within: number,
+	write: (begin: () => number) => Promise<T>,
+): Promise<T> {
+	let deadline = performance.now() + within;
+	let state: "waiting" | "begun" | "given-up" = "waiting";
+	let begin = () => {
+		if (state === "given-up") throw new GivenUp();
+		state = "begun";
+		// Never 0, which PostgreSQL takes as no limit.
+		return Math.max(1, Math.ceil(deadline - performance.now()));
+	};
+	return new Promise<T>((resolve, reject) => {
+		let timer = setTimeout(() => {
+			if (state !== "waiting") return;
+			state = "given-up";
+			reject(unavailable(`cannot ${action} within ${within} ms, so nothing was written`));
+		}, within);
+		write(begin).then(
+			value => {
+				clearTimeout(timer);
+				resolve(value);
+			},
+			error => {
+				clearTimeout(timer);
+				reject(error);
+			},
+		);
+	});
 }
 
 export class PostgresMachineStore implements MachineStore {
@@ -680,10 +722,15 @@ export class PostgresMachineStore implements MachineStore {
 		id: string,
 		runner: { key: string; document: string; userId: string },
 		now: Date,
+		within?: number,
 	) {
 		return this.run("lease pool machine", async () => {
-			try {
-				return await this.sql.begin(async transaction => {
+			let write = (begin?: () => number) =>
+				this.sql.begin(async transaction => {
+					if (begin) {
+						// Every lock it waits for, the writer's included, is waited for only as long as is left.
+						await transaction`SELECT set_config('lock_timeout', ${`${begin()}ms`}, true)`;
+					}
 					await this.fence(transaction, lease);
 					let updated = await transaction<{ id: string }[]>`
 						UPDATE machines
@@ -695,6 +742,10 @@ export class PostgresMachineStore implements MachineStore {
 					`;
 					return updated.length > 0;
 				});
+			try {
+				return await (within === undefined
+					? write()
+					: landsWithin("lease pool machine", within, write));
 			} catch (error) {
 				// The key has a live runner already.
 				if (unique(error)) return false;
