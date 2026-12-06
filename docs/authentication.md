@@ -5,7 +5,7 @@ This guide explains how Chopin authenticates browser users and external clients,
 Chopin uses GitHub for user sign-in, repository permissions, and GitHub Copilot access. Every request passes the server's optional user, organization, and team allowlists before Chopin checks repository access:
 
 - **Browser and hosted Planner:** Requires both a GitHub repository role and an accessible GitHub App installation on that repository.
-- **External MCP clients (`/mcp`):** Sign in with OAuth to Chopin's own authorization server and present a Chopin token issued for `/mcp` alone (see [MCP clients and OAuth](#mcp-clients-and-oauth)). Chopin reads their repository roles with their own sign-in, with no App installation required. A GitHub bearer token is still accepted from older clients unless `MCP_GITHUB_BEARER=deny`.
+- **External MCP clients (`/mcp`):** Sign in with OAuth to Chopin's own authorization server and present a Chopin token issued for `/mcp` alone (see [MCP clients and OAuth](#mcp-clients-and-oauth)). Chopin reads their repository roles with the GitHub App user access token of their own Chopin sign-in, which reaches only repositories that both they and the App can access. Older clients may still send a GitHub token as the bearer instead, unless `MCP_GITHUB_BEARER=deny`; Chopin then reads GitHub with that token.
 
 ## GitHub App
 
