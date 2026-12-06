@@ -124,14 +124,14 @@ export type Document = {
 	/** Monotonic within an epoch. */
 	seq: number;
 	/**
-	 * Last known-good Yjs state, and the source that matched it.
+	 * Last known-good Yjs state.
 	 *
 	 * Yjs cannot undo a transaction, so an update that turns out to be invalid
 	 * cannot be rolled back — the document is rebuilt from here instead. This
-	 * is refreshed when the room snapshots rather than on every commit: an
-	 * invalid update means a bug somewhere, and paying to re-encode the whole
-	 * document on the common path to soften a case that should never happen is
-	 * the wrong trade.
+	 * is refreshed when the room snapshots, and from the committed state just
+	 * before a rebuild, rather than on every commit: an invalid update means a
+	 * bug somewhere, and paying to re-encode the whole document on the common
+	 * path to soften a case that should never happen is the wrong trade.
 	 */
 	checkpoint: Uint8Array;
 };
