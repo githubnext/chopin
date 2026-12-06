@@ -1177,7 +1177,9 @@ export async function pruneWindowsTools(
 		}
 	};
 	let metaExists = existsSync(layout.meta);
-	for (let key of keys) {
+	// In name order, whatever order its folders list them in, so a run of it goes the same way on every
+	// file system.
+	for (let key of [...keys].sort()) {
 		if (!metaExists) await mkdir(layout.meta, { recursive: true }).catch(() => {});
 		let lockPath = join(layout.meta, `${key}.lock`);
 		let release = await tryLock(lockPath, probe);
