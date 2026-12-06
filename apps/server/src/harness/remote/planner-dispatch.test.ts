@@ -2859,7 +2859,14 @@ describe("the pool", () => {
 		expect((await grant(second)).status).toBe(200);
 	});
 
-	for (let result of ["same saved point", "different files"] as const) {
+	for (
+		let result of [
+			"same saved point",
+			"different files",
+			"another signed record",
+			"another saved point restored",
+		] as const
+	) {
 		it(`restores a saved point a writer asks for at the Planner's next wake, with ${result}`, async () => {
 			let signing = snapshotTestKey();
 			let store = fakeSnapshotStore();
@@ -2960,8 +2967,9 @@ describe("the pool", () => {
 				...source,
 				generation: 3,
 				snapshotId: "snap-" + "c".repeat(32),
-				rolledBackFromGeneration: 1,
+				rolledBackFromGeneration: result === "another saved point restored" ? 2 : 1,
 				...(result === "different files" ? { diff: { chunks: [{ dataKey: "later" }] } } : {}),
+				...(result === "another signed record" ? { attestation } : {}),
 			});
 			let finish = () =>
 				receiver.credential().then(planner =>
@@ -2972,7 +2980,7 @@ describe("the pool", () => {
 					})
 				);
 			let finished = await finish();
-			if (result === "different files") {
+			if (result !== "same saved point") {
 				expect([finished.status, (await finished.json()).error]).toEqual([
 					409,
 					"snapshot-rollback-unavailable",
