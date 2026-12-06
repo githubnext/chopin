@@ -25,6 +25,7 @@ const CLEANUP_TRIES = 4;
 const CLEANUP_WAIT_MS = 2_000;
 import { GUEST_NO_PROXY, guestRepositoryPath } from "./launch-spec";
 import { askImageHelper } from "./pool-image-helper";
+import { GuestChannelError } from "./guest-channel";
 import {
 	type GuestEnded,
 	type GuestLaunches,
@@ -80,18 +81,99 @@ export function guestEnv(session: Pick<VmSession, "proxy">): Record<string, stri
 	};
 }
 
+/** A fresh connection to the guest's launcher, for cleanup when the one a step ran on broke. */
+export type Relaunch = (signal: AbortSignal) => Promise<GuestLaunches & { close(): void }>;
+
+/**
+ * A step the guest's launcher couldn't confirm was killed and forgotten: the guest may still run it,
+ * or hold its credential files, so nothing else may run in that guest until it is stopped.
+ */
+export class GuestStepUnconfirmed extends Error {
+	override name = "GuestStepUnconfirmed";
+	/** What failed the step first, when anything did: the cleanup's own failure is the `cause`. */
+	failure?: unknown;
+	constructor(readonly launch: string, options?: { cause?: unknown }) {
+		super(
+			`The guest's launcher couldn't confirm step ${launch} was killed and forgotten. Stop the guest machine before anything else runs in it.`,
+			options,
+		);
+	}
+}
+
+/** Whether the launcher itself refused with `code`. */
+function refused(error: unknown, code: string) {
+	return error instanceof GuestChannelError && error.code === "refused" && error.refusal === code;
+}
+
+/** How often a forget refused while the killed step still ends is asked again. */
+const FORGET_AGAIN_MS = 100;
+
+/**
+ * Kills `launch` when `kill` says so, then forgets it, which removes its credential files: on
+ * `launcher`, then, when that connection fails for anything but the launcher's own answer, on a fresh
+ * one from `relaunch`. Throws `GuestStepUnconfirmed` when neither confirms both.
+ */
+async function endLaunch(
+	launcher: GuestLaunches,
+	launch: string,
+	kill: boolean,
+	relaunch?: Relaunch,
+) {
+	let end = async (guest: GuestLaunches) => {
+		if (kill) {
+			// A launch the launcher doesn't know never started.
+			await guest.signal(launch, "SIGKILL").catch((error: unknown) => {
+				if (!refused(error, "unknown-launch")) throw error;
+			});
+		}
+		// The launcher answers a kill before the step has ended, and refuses to forget a step that
+		// still runs: the forget is asked again until it ends, for at most STOP_MS.
+		let deadline = performance.now() + STOP_MS;
+		for (;;) {
+			try {
+				await guest.forget(launch);
+				return;
+			} catch (error) {
+				if (!refused(error, "running") || performance.now() >= deadline) throw error;
+				await delay(FORGET_AGAIN_MS, new AbortController().signal);
+			}
+		}
+	};
+	try {
+		await end(launcher);
+		return;
+	} catch (error) {
+		// The launcher answered, refusing: another connection would hear the same answer.
+		if (!relaunch || (error instanceof GuestChannelError && error.code === "refused")) {
+			throw new GuestStepUnconfirmed(launch, { cause: error });
+		}
+	}
+	let fresh: (GuestLaunches & { close(): void }) | undefined;
+	try {
+		fresh = await relaunch(AbortSignal.timeout(STOP_MS));
+		await end(fresh);
+	} catch (error) {
+		throw new GuestStepUnconfirmed(launch, { cause: error });
+	} finally {
+		fresh?.close();
+	}
+}
+
 /**
  * Runs one step in the guest as `launch`, waits for its end, and forgets it, which removes the
  * launch's credential files. Answers its exit code and the start of its stdout. When `signal`
- * aborts, the step's process group is killed first. A step that fails any other way once its start was
- * asked for is killed by its launch id too, even one whose start's answer was lost, so no step
- * outlives this call.
+ * aborts, or the step fails any other way once its start was asked for, even with its start's answer
+ * lost, the step is killed by its launch id, and its end awaited when its output is followed. The
+ * kill and the forget go over a fresh connection from `relaunch` when the step's own broke. When the
+ * launcher can't confirm both, the call throws `GuestStepUnconfirmed`, and the guest must be stopped
+ * before anything else runs in it.
  */
 export async function runInGuest(
 	launcher: GuestLaunches,
 	launch: string,
 	step: { argv: string[]; env: Record<string, string>; cwd: string },
 	signal: AbortSignal,
+	relaunch?: Relaunch,
 ) {
 	let exited = Promise.withResolvers<GuestEnded>();
 	let stopped = Promise.withResolvers<never>();
@@ -102,9 +184,14 @@ export async function runInGuest(
 	// Past STDOUT_BYTES, or with any of it lost, stdout isn't whole, so nothing of it is read.
 	let truncated = false;
 	let aborted = () => stopped.reject(signal.reason);
-	// Whether the launcher was asked to start the step, and whether its end can be awaited.
+	// Whether the launcher was asked to start the step, whether its end can be awaited, whether it
+	// ended, and whether it was killed.
 	let asked = false;
 	let attached = false;
+	let ended = false;
+	let killed = false;
+	let failed = false;
+	let failure: unknown;
 	try {
 		signal.throwIfAborted();
 		signal.addEventListener("abort", aborted, { once: true });
@@ -124,25 +211,33 @@ export async function runInGuest(
 		});
 		attached = true;
 		let end = await Promise.race([exited.promise, stopped.promise]);
+		ended = true;
 		return {
 			code: end.code,
 			stdout: truncated ? "" : Buffer.concat(kept).toString("utf8"),
 			truncated,
 		};
 	} catch (error) {
-		// A step never asked to start has nothing to kill. Any other is killed by its id, which the
-		// launcher refuses harmlessly when the step never started or has ended; only a step whose
-		// output is followed has an end to wait for.
-		if (asked) {
-			await launcher.signal(launch, "SIGKILL").catch(() => {});
-			if (attached) await atMost(exited.promise, STOP_MS);
+		failed = true;
+		failure = error;
+		// A step whose output is followed is killed on its own connection first, so its end can be
+		// awaited; when that kill fails, endLaunch below kills it, on a fresh connection if need be.
+		if (attached) {
+			killed = await launcher.signal(launch, "SIGKILL").then(() => true, () => false);
+			await atMost(exited.promise, STOP_MS);
 		}
 		throw error;
 	} finally {
 		signal.removeEventListener("abort", aborted);
-		// Forgetting the launch removes its credential files. A step that can't be forgotten fails the
-		// build, which stops the machine, and its memory goes with it.
-		await launcher.forget(launch);
+		// Forgotten whatever happened, which removes its credential files and keeps a start never asked
+		// for from beginning later; killed first unless it ended or was never asked to start. A cleanup
+		// that can't be confirmed carries what failed the step first.
+		try {
+			await endLaunch(launcher, launch, asked && !ended && !killed, relaunch);
+		} catch (error) {
+			if (error instanceof GuestStepUnconfirmed && failed) error.failure = failure;
+			throw error;
+		}
 	}
 }
 
@@ -190,6 +285,13 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 		if (!session) throw new Error("The base build's guest machine isn't running.");
 		return session;
 	};
+	// A step's kill and forget go over a fresh connection to the launcher when its own broke.
+	let inGuest = (
+		vm: VmSession,
+		id: string,
+		step: Parameters<typeof runInGuest>[2],
+		signal: AbortSignal,
+	) => runInGuest(vm.launcher, id, step, signal, relay => vm.connectLauncher(relay));
 	return {
 		async mount(signal) {
 			await steps.scratch.make();
@@ -215,7 +317,7 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 			let cloneTime = job.clone.deadline - performance.now();
 			if (cloneTime <= 0) throw new Error("Chopin's checkout credential expired.");
 			await vm.launcher.put(clone, "github", Buffer.from(`${job.clone.token}\n`));
-			let cloned = await runInGuest(vm.launcher, clone, {
+			let cloned = await inGuest(vm, clone, {
 				argv: [
 					"sh",
 					"-c",
@@ -237,7 +339,7 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 			}, AbortSignal.any([signal, AbortSignal.timeout(cloneTime)]));
 			if (cloned.code !== 0) throw new Error(`Couldn't clone ${job.repository} in the guest.`);
 			await steps.revokeToken(job.clone.token, signal);
-			let checkedOut = await runInGuest(vm.launcher, launch("checkout"), {
+			let checkedOut = await inGuest(vm, launch("checkout"), {
 				argv: ["git", "-C", repository, "checkout", "-q", "--detach", job.commit],
 				env: guestEnv(vm),
 				cwd: "/",
@@ -249,7 +351,7 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 		checkpoint: signal => steps.checkpoint(signal, [job.clone.token]),
 		async setup(signal): Promise<BaseSetup> {
 			let vm = running();
-			let result = await runInGuest(vm.launcher, launch("setup"), {
+			let result = await inGuest(vm, launch("setup"), {
 				argv: [
 					vm.tools.node,
 					"--input-type=module",
@@ -269,7 +371,7 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 			}
 			let setup = setupOutcome(result.stdout);
 			if (!setup.ok) return setup;
-			let trimmed = await runInGuest(vm.launcher, launch("trim"), {
+			let trimmed = await inGuest(vm, launch("trim"), {
 				argv: ["sh", "-c", GUEST_TRIM],
 				env: guestEnv(vm),
 				cwd: "/",
