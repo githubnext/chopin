@@ -78,11 +78,13 @@ const REVOKE_MS = 10_000;
 /**
  * Revokes Chopin's GitHub App installation token at GitHub, with the token itself, so it reaches
  * nothing from now on. One GitHub refuses as unknown or expired (401) reaches nothing already. Any
- * other answer, or none, rejects, to be tried again.
+ * other answer, or none, rejects, to be tried again. A redirect rejects too, never followed: only
+ * GitHub's own answer to the token says it ended.
  */
 export async function revokeGitHubToken(token: string, signal?: AbortSignal) {
 	let answer = await fetch(`${GITHUB_API}/installation/token`, {
 		method: "DELETE",
+		redirect: "error",
 		headers: {
 			accept: "application/vnd.github+json",
 			authorization: `Bearer ${token}`,
