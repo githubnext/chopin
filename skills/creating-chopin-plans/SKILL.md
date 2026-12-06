@@ -95,8 +95,11 @@ row flush h=xl
         lines n=2
 ```
 
-If a wireframe is invalid, Chopin refuses the write and names the failing line number counted
-inside the fence.
+Chopin checks each wireframe that a write adds or changes. If one is invalid, Chopin refuses the
+whole write with an `issues` entry. Its `code` is `invalid-wireframe`, its `message` names the
+failing lines, counted from inside the fence, and its `path` names the fence. A wireframe that the
+document already holds unchanged isn't checked again, so an update can keep one a person left
+broken.
 
 #### Captioned figures
 
