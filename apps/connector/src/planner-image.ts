@@ -31,8 +31,8 @@ const STORE_ERRORS = new Set([
 type Alias = {
 	begin(signal: AbortSignal): Promise<{ fromGeneration: number; generation: number } | undefined>;
 	finish(generation: number, signal: AbortSignal): Promise<void>;
-	/** Tells Chopin the saved point a person asked to restore is published as `generation`. */
-	restored(generation: number, signal: AbortSignal): Promise<void>;
+	/** Tells Chopin saved point `from`, the one the wake named, is published as `generation`. */
+	restored(generation: number, from: number, signal: AbortSignal): Promise<void>;
 };
 type Ledger = {
 	document: string;
@@ -272,6 +272,17 @@ export class PlannerImage {
 		}
 		if (state.attached) {
 			this.#match(grant, state, prior);
+			// A restore this image published, which Chopin hasn't heard of yet: told again before anything
+			// starts, as a stop or a refusal may have come between the publish and its report.
+			let ledger = this.#ledger!;
+			if (grant.rollback && ledger.generation > grant.rollback.head) {
+				await alias.restored(ledger.generation, grant.generation, signal);
+				return this.#wake ??= {
+					restored: "generation",
+					generation: ledger.generation,
+					...(grant.turn ? { turn: grant.turn } : {}),
+				};
+			}
 			return this.#wake ??= grant.generation === 0 ? { restored: "base" } : {
 				restored: "generation",
 				generation: grant.generation,
@@ -375,7 +386,20 @@ export class PlannerImage {
 					!confirmed(mounted) || answer?.chain !== grant.chain || typeof published !== "number"
 					|| published !== head + (advanced ? 2 : 1)
 				) throw problem(mounted.value);
-				await alias.restored(published, signal);
+				// What the image holds is kept before Chopin is told, so a stop or a refusal in between leaves
+				// a held image the next wake knows, which tells Chopin again.
+				let held = {
+					document: this.document,
+					chain: grant.chain,
+					base: grant.base.id,
+					attached: grant.generation,
+					generation: published,
+					...(grant.turn ? { turn: grant.turn } : {}),
+				};
+				this.#match(grant, await this.#status(signal), held);
+				this.#kept(held);
+				rmSync(this.#detachedPath, { force: true });
+				await alias.restored(published, grant.generation, signal);
 				recorded = published;
 			} else if (advanced) {
 				let begin = await alias.begin(signal);
