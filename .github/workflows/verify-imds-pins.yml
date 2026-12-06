@@ -63,9 +63,11 @@ jobs:
               what="The check failed before it compared anything, so nothing is known to differ. Check the run before changing any pin." ;;
           esac
           body="$(printf '%s\n\nRun: %s\n' "$what" "$RUN")"
-          # The exact title among every open issue, page by page, not the search index.
-          number="$(gh api --paginate "repos/$GH_REPO/issues?state=open&per_page=100" \
-            --jq '.[] | select(.pull_request == null and .title == env.TITLE) | .number' | head -n 1)"
+          # The exact title among every open issue, page by page, not the search index. Every page
+          # is read before the first match is taken.
+          numbers="$(gh api --paginate "repos/$GH_REPO/issues?state=open&per_page=100" \
+            --jq '.[] | select(.pull_request == null and .title == env.TITLE) | .number')"
+          number="${numbers%%$'\n'*}"
           if [ -n "$number" ]; then
             gh issue comment "$number" --body "$body"
           else
