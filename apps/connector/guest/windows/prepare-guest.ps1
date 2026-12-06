@@ -310,20 +310,29 @@ public static class ChopinLaunchProbe {
 }
 "@
 	$Probe = 'chopin-probe-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
+	$Path = Join-Path $env:ProgramData $Probe
+	$ProbeProfile = "C:\Users\$Probe"
+	# What the probe may leave is only what wasn't there before it: an account, its folder and file, and a profile by its name.
+	if (Get-LocalUser -Name $Probe -ErrorAction SilentlyContinue) { throw "An account named $Probe is already there." }
+	foreach ($Item in $Path, "$Path.txt") { if (Test-Path -LiteralPath $Item) { throw "$Item is already there." } }
+	$HadProfile = Test-Path -LiteralPath $ProbeProfile
 	$Bytes = New-Object byte[] 30
 	[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($Bytes)
 	$Password = [Convert]::ToBase64String($Bytes) + 'Aa1!'
-	$Path = Join-Path $env:ProgramData $Probe
+	$Made = $false
+	$Created = ''
 	try {
 		New-LocalUser -Name $Probe -Password (ConvertTo-SecureString $Password -AsPlainText -Force) -AccountNeverExpires -Description 'Chopin guest image: a check of launch accounts' | Out-Null
+		$Made = $true
 		Add-LocalGroupMember -SID 'S-1-5-32-586' -Member $Probe
 		$Created = [ChopinLaunchProbe]::Created($Probe, $Password, $Path)
 	} finally {
 		$Password = $null
-		Remove-LocalUser -Name $Probe -ErrorAction SilentlyContinue
-		Remove-Item -LiteralPath $Path, "$Path.txt", "C:\Users\$Probe" -Recurse -Force -ErrorAction SilentlyContinue
+		if ($Made) { Remove-LocalUser -Name $Probe -ErrorAction SilentlyContinue }
+		foreach ($Item in $Path, "$Path.txt") { if (Test-Path -LiteralPath $Item) { Remove-Item -LiteralPath $Item -Recurse -Force -ErrorAction SilentlyContinue } }
+		if ($Made -and -not $HadProfile -and (Test-Path -LiteralPath $ProbeProfile)) { Remove-Item -LiteralPath $ProbeProfile -Recurse -Force -ErrorAction SilentlyContinue }
 	}
-	if (Get-LocalUser -Name $Probe -ErrorAction SilentlyContinue) { throw "The account $Probe, made for the check of C:\ProgramData, couldn't be deleted." }
+	if ($Made -and (Get-LocalUser -Name $Probe -ErrorAction SilentlyContinue)) { throw "The account $Probe, made for the check of C:\ProgramData, couldn't be deleted." }
 	if ($Created) { throw "A launch account (BUILTIN\Agent Users) could create $Created directly in C:\ProgramData: deny that group writing or creating anywhere it could leave something for another launch, before the disk is taken." }
 	Set-Content -LiteralPath (Join-Path $State 'launch-account-probe') -Value 'refused'
 	'A launch account can create nothing directly in C:\ProgramData'
