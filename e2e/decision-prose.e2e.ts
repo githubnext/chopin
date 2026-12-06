@@ -5,6 +5,7 @@ import { openDecisionDocument } from "./decision-deck-fixtures";
 import { content, expect, ready, test } from "./room";
 import { keepCompany, noticed, openJevWire, sendChat, wireFrames, wireState } from "./jev-wire";
 import { releasePlannerJob, resetPlannerJobs, scriptJob } from "./planner-jobs";
+import { pauseClockNow } from "./page-clock";
 
 import type { Locator, Page } from "@playwright/test";
 import type { Question } from "../packages/protocol/index";
@@ -421,8 +422,7 @@ test("the collapse is inert, shrinks, and permits a collaborator to reopen befor
 	let decision = card(page);
 	await decision.getByText(OPTION, { exact: true }).click();
 	// Hold the closing node while inspecting its transition and interrupting it with Reopen.
-	await page.clock.install();
-	await page.clock.pauseAt(new Date());
+	await pauseClockNow(page);
 	await page.evaluate(() => {
 		let observer = new MutationObserver(() => {
 			let closing = document.querySelector("[data-decision-collapsing]");

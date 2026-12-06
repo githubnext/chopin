@@ -1,6 +1,7 @@
 import { authenticate, content, expect, ready, roomPath, test } from "./room";
 import { createChannel, documentPath, ownProject, seedChannel } from "./database";
 import { chatInput, expectChatValue, fillChat } from "./chat-input";
+import { pauseClockNow } from "./page-clock";
 
 function channel(id: string, title: string, description?: string) {
 	return {
@@ -533,8 +534,7 @@ test("an unrelated editor scroll preserves a pending sidebar description", async
 	let link = sidebar(page).getByRole("link", { name: title, exact: true });
 	await link.scrollIntoViewIfNeeded();
 	let box = (await link.boundingBox())!;
-	await page.clock.install();
-	await page.clock.pauseAt(new Date());
+	await pauseClockNow(page);
 	await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
 	let card = page.locator("[data-icon-tooltip]");
 	await page.clock.runFor(399);
@@ -836,8 +836,7 @@ test("overlapping document workspaces keep IDs, ARIA targets, and focus instance
 	await page.setViewportSize({ width: 390, height: 844 });
 	page = await join("ana");
 	await page.locator("body").dispatchEvent("pointerover", { pointerType: "mouse" });
-	await page.clock.install();
-	await page.clock.pauseAt(Date.now() + 1_000);
+	await pauseClockNow(page);
 	await page.evaluate(path => {
 		history.pushState(null, "", path);
 		dispatchEvent(new PopStateEvent("popstate"));

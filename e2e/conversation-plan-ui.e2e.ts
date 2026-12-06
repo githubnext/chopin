@@ -3,6 +3,7 @@ import { resetPlannerJobs } from "./planner-jobs";
 import { keepCompany, openJevWire, sendChat, wireRequest, wireState } from "./jev-wire";
 import { authenticate, content, expect, roomPath, test } from "./room";
 import { seedLinkedChildChannel } from "./database";
+import { pauseClockNow } from "./page-clock";
 
 import type { Page } from "@playwright/test";
 
@@ -241,8 +242,7 @@ test("a parent source highlight survives a child panel without creating child Ch
 	await waitForEvent(page, "thread.opened");
 	await waitForEvent(page, "card.linked");
 	await openDecisionDocument(page);
-	await page.clock.install();
-	await page.clock.pauseAt(Date.now() + 100);
+	await pauseClockNow(page);
 	let parent = page.locator(`[data-workspace-room="${room}"]`);
 	await parent.getByRole("button", { name: "Show source in chat" }).click();
 	let highlightedRooms = () =>
