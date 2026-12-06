@@ -40,6 +40,35 @@ export function createRootChat(deps: RootChatDeps): Chat.RootChat {
 				release();
 			}
 		},
+		async reserve() {
+			let { context, release } = await opened();
+			let admitted = Chat.admission(context);
+			let held = admitted === "running" ? Chat.reserveTurn(context) : undefined;
+			if (!held) {
+				release();
+				return { admitted: admitted === "running" ? "busy" : admitted };
+			}
+			// The root's room stays open while its Chat is held; the turn holds it again as it starts.
+			let open = true;
+			let close = () => {
+				if (!open) return;
+				open = false;
+				release();
+			};
+			return {
+				admitted,
+				reservation: {
+					take: () => {
+						held.take();
+						close();
+					},
+					release: () => {
+						held.release();
+						close();
+					},
+				},
+			};
+		},
 		async instruct(handle, text, said, about) {
 			let { child, context, release } = await opened();
 			// Held until this instruction's own turn has ended, however it ends. A folded or

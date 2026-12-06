@@ -282,8 +282,57 @@ describe("sending a new comment to the Planner", () => {
 		);
 	});
 
+	it("shows nobody a turn while the note is held for its turn", async () => {
+		let { context, started, storage } = await opened();
+		let ana = member("ana");
+		let kris = member("kris");
+		let commit = storage.collaboration.commit.bind(storage.collaboration);
+		let first = true;
+		storage.collaboration.commit = (async (...args: Parameters<typeof commit>) => {
+			if (first) {
+				first = false;
+				// Someone opens the document while the note is held for and saved.
+				Chat.greet(context.plan.chat, kris.socket);
+			}
+			return await commit(...args);
+		}) as typeof commit;
+
+		expect(await start(context, ana)).toMatchObject({ ok: true, planner: "running" });
+
+		let history = kris.replies.find(frame => frame.kind === "chat:history");
+		expect(history).toMatchObject({ busy: false });
+		expect(history).not.toHaveProperty("turn");
+		await started();
+	});
+
+	it("starts no turn for a held note once the process begins stopping, and says it couldn't reply", async () => {
+		let { broadcasts, context, storage, turns } = await opened();
+		let ana = member("ana");
+		let commit = storage.collaboration.commit.bind(storage.collaboration);
+		let first = true;
+		storage.collaboration.commit = (async (...args: Parameters<typeof commit>) => {
+			if (first) {
+				first = false;
+				Chat.holdStarts();
+			}
+			return await commit(...args);
+		}) as typeof commit;
+		try {
+			let answered = await start(context, ana);
+			let thread = idOf(answered);
+			await Bun.sleep(20);
+			expect(turns).toHaveLength(0);
+			expect(working(broadcasts)).toContainEqual(
+				expect.objectContaining({ id: thread, working: false, reason: "failed" }),
+			);
+			expect(context.plan.chat.busy).toBe(false);
+		} finally {
+			Chat.holdStarts(false);
+		}
+	});
+
 	it("holds nothing once the note can't be saved: a turn asked meanwhile still starts", async () => {
-		let { context, plan, started, storage, turns } = await opened();
+		let { broadcasts, context, plan, started, storage, turns } = await opened();
 		let ana = member("ana");
 		let commit = storage.collaboration.commit.bind(storage.collaboration);
 		let first = true;
@@ -302,6 +351,9 @@ describe("sending a new comment to the Planner", () => {
 		await started(1);
 		expect(turns[0]?.prompt).toContain("Tidy the plan.");
 		expect(plan.chat.waiting).toEqual([]);
+		// The Chat was said to be free once the hold let go, before the waiting turn took it.
+		expect(broadcasts.filter(frame => frame.kind === "chat:state").map(frame => frame.busy))
+			.toEqual([false, true]);
 	});
 
 	it("refuses before saving anything when no remote Planner is attached", async () => {
@@ -797,6 +849,28 @@ describe("a comment sent to Chopin inside a child document", () => {
 			ok: false,
 			reason: "not-asked",
 		});
+	});
+
+	it("runs a child's note it accepted even when the root starts a turn of its own while the note is saved", async () => {
+		let { child, childContext, rootContext, turns } = await rootAndChild();
+		let store = child.plan.persistence.storage;
+		let commit = store.collaboration.commit.bind(store.collaboration);
+		let first = true;
+		store.collaboration.commit = (async (...args: Parameters<typeof commit>) => {
+			if (first) {
+				first = false;
+				void Chat.instruct(rootContext, "chopin", "Tidy the root plan.", "", {});
+			}
+			return await commit(...args);
+		}) as typeof commit;
+
+		let answered = await start(childContext, member("ana"), "tighten this");
+
+		expect(answered).toMatchObject({ ok: true, planner: "running" });
+		await turns.started(1);
+		await turns.finish();
+		await turns.started(2);
+		expect(turns.prompts.some(prompt => prompt.includes("tighten this"))).toBe(true);
 	});
 
 	it("a busy root refuses the child comment before saving it", async () => {
