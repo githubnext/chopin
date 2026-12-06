@@ -78,7 +78,7 @@ Each subsystem enforces its own access and isolation boundary:
 - **Browser and WebSocket:** Checks session, instance admission, GitHub App installation, and repository role (`pull` to read, `push` or `admin` to edit), rechecked periodically on open sockets.
 - **Local MCP (`/mcp`):** Checks the OAuth access token Chopin issued for `/mcp` (or, deprecated, a GitHub bearer token unless `MCP_GITHUB_BEARER=deny`), admission, and repository role.
 - **Hosted agent (`HARNESS`):** `copilot-sdk` exposes only bounded repository-read and document tools. `atomic` runs unsandboxed as the server user (see [Full Atomic Planner](hosted-agent.md#full-atomic-planner)). `remote` runs models on pool VMs while Chopin enforces document tools, Decisions, and proxied AI credentials (see [Remote Planner](hosted-agent.md#remote-planner)).
-- **Pool runners:** For every launch, the VM fetches the repository from GitHub with a 1-hour, single-repository App token, and the launch clones its working copy from that fetch inside an isolated Linux MXC sandbox or Windows isolation session, with outbound traffic restricted by an allow-list proxy (see [Isolated agent sessions](sessions/README.md)).
+- **Pool runners:** For every launch, the VM fetches the repository from GitHub with a 1-hour, single-repository App token, and a launch that has no working copy yet clones one from that fetch inside an isolated Linux MXC sandbox or Windows isolation session (a resumed Planner keeps its existing working copy), with outbound traffic restricted by an allow-list proxy (see [Isolated agent sessions](sessions/README.md)).
 
 ## State ownership
 
