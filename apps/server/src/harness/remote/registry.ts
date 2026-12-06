@@ -86,6 +86,11 @@ export type RemotePlanner =
 		 * client is told to abort it.
 		 */
 		abandonHandOver?: () => void;
+		/**
+		 * Set by the session: Chat saved the end of the armed turn its client ended, so the hold row
+		 * lets the turn go and its client may forget it (`turn-applied`).
+		 */
+		endSaved?: () => void;
 	};
 
 let planners = new Map<string, RemotePlanner>();

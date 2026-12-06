@@ -796,6 +796,8 @@ class RemoteSession {
 	#pending: HandedTurn | undefined;
 	/** The armed turn kept in the link's hold row now: from just before it is sent until it ends. */
 	#armed: Turn | undefined;
+	/** The armed turn its client ended, kept in the row until Chat saved its end (`endSaved`). */
+	#ending: Turn | undefined;
 
 	constructor(id: string, planner: RemotePlanner, port: Port) {
 		this.id = id;
@@ -812,6 +814,7 @@ class RemoteSession {
 			if (this.#handedOver) this.#handedOver.held.chat = chat;
 		};
 		planner.abandonHandOver = () => this.#abandonHandOver();
+		planner.endSaved = () => this.#endSaved();
 	}
 
 	/** Whether a turn is under way: the Planner is replying. */
@@ -916,7 +919,7 @@ class RemoteSession {
 	 * before handed over that nobody has taken back or ended yet. Its hold keeps it.
 	 */
 	get heldTurn(): PlannerHeldTurn | undefined {
-		let armed = this.#armed;
+		let armed = this.#armed ?? this.#ending;
 		return this.handedTurn ?? (armed ? this.#record(armed) : undefined);
 	}
 
@@ -935,7 +938,7 @@ class RemoteSession {
 	 */
 	#record(turn: Turn): PlannerHeldTurn | undefined {
 		let journal = turn.journal;
-		if (!journal || journal.dropped || turn.ended) return undefined;
+		if (!journal || journal.dropped || (turn.ended && this.#ending !== turn)) return undefined;
 		return {
 			id: turn.id,
 			after: 0,
@@ -975,6 +978,8 @@ class RemoteSession {
 	 * it is sent: the client keeps an armed turn only for a process that can take it back.
 	 */
 	async #arm(turn: Turn): Promise<boolean> {
+		// The session's next turn starts only once Chat is done with the last one.
+		this.#ending = undefined;
 		let features = this.#port.features;
 		if (
 			this.planner.isolated || !this.#port.keep
@@ -989,6 +994,25 @@ class RemoteSession {
 		// Sent unarmed, so its client won't keep it for a process that could take it back.
 		this.#disarm(turn);
 		return false;
+	}
+
+	/**
+	 * Chat saved the end of the armed turn its client ended: the row is rewritten without it, and
+	 * once it is, no process takes the turn back, so its client is told it may let the turn go.
+	 */
+	#endSaved(): void {
+		let turn = this.#ending;
+		this.#ending = undefined;
+		if (!turn || this.#handedOver || this.planner.stopping) return;
+		void this.#keep().then(kept => {
+			if (!kept) return;
+			this.#port.send({
+				type: "turn-applied",
+				session: this.id,
+				turn: turn.id,
+				after: turn.cursor,
+			});
+		});
 	}
 
 	/** The turn is kept no more: its row is rewritten without it. */
@@ -1957,20 +1981,11 @@ class RemoteSession {
 		if (this.#armed === turn) {
 			this.#armed = undefined;
 			// Its row no longer holds it, unless it went to the next process by hand-over, whose row it
-			// is, or the server is going down, whose cut writes the row. Once the row no longer holds a
-			// turn its client ended, no process takes it back, so its client may let it go.
-			if (!this.#handedOver && !this.planner.stopping) {
-				void this.#keep().then(kept => {
-					if (kept && ended) {
-						this.#port.send({
-							type: "turn-applied",
-							session: this.id,
-							turn: turn.id,
-							after: turn.cursor,
-						});
-					}
-				});
-			}
+			// is, or the server is going down, whose cut writes the row. One its client ended stays in
+			// the row until Chat saved its end: a process that takes over before then takes it back and
+			// writes its reply whole.
+			if (ended) this.#ending = turn;
+			else if (!this.#handedOver && !this.planner.stopping) void this.#keep();
 		}
 		turn.hostTools?.abort(error ?? new Error("The turn has ended."));
 		if (error) turn.settle.reject(error);

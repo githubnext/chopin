@@ -208,7 +208,7 @@ A server that is killed sends no `turn-handover`, so without `turn-reattach` its
 
 To keep an armed turn alive across a server that stops without warning, follow these rules:
 
-- **Keep its frames:** Keep every numbered frame of the armed turn, its `turn-end` too, and still send each one as it comes. A `turn-applied` frame says the server saved the turn through frame `after`, so you can drop the frames up to it. Chopin takes an armed turn back from its first frame, so it sends `turn-applied` only after the turn has ended and Chopin keeps nothing more of it: `after` is the turn's last frame, and you can forget the turn.
+- **Keep its frames:** Keep every numbered frame of the armed turn, its `turn-end` too, and still send each one as it comes. A `turn-applied` frame says the server saved the turn through frame `after`, so you can drop the frames up to it. Chopin takes an armed turn back from its first frame, so it sends `turn-applied` only after the turn has ended, Chopin has saved its reply, and Chopin keeps nothing more of it: `after` is the turn's last frame, and you can forget the turn.
 - **Keep it running:** When the link closes with no `turn-handover`, keep the turn running, keep its host calls open, and hold back the frames it makes after the close.
 - **Resume it:** Reconnect, and list the turn in `resume.turns`. Retry `resume` every 250 ms until `reattachWithinMs` passes. The server replies `resumed` with `{ session, turn, after }`. Send every kept frame after `after` again, in order, then go on sending live frames.
 - **End it:** Abort the turn when no `resumed` lists it within `reattachWithinMs`.

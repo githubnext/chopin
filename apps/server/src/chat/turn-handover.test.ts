@@ -63,6 +63,8 @@ async function startProcess(
 		revalidateEveryMs?: number;
 		/** Waits before a hold row is written, as a slow database does. */
 		holdWrite?: (hold: PlannerLinkHold) => Promise<void> | undefined;
+		/** Waits before Chat's transcript is saved, as a slow database does. */
+		saving?: () => Promise<void> | undefined;
 	} = {},
 ) {
 	let { storage, channel, logins } = linked;
@@ -121,7 +123,10 @@ async function startProcess(
 				? undefined
 				: attachments.unavailable(channel.id) ?? notAttachedRefusal("", "octo-org/score"),
 		activeOwner: () => owners.resolve(channel.id),
-		persist: () => Plan.persist(plan),
+		persist: async () => {
+			await options.saving?.();
+			await Plan.persist(plan);
+		},
 		openPlannerSession: (binding, opening) =>
 			openPlannerSession(binding, opening, {
 				githubTools: async () => ({ ok: true, value: {} }),
@@ -1251,6 +1256,43 @@ describe("a remote turn armed as it started, whose process is killed", () => {
 		});
 		expect(await a.linked.storage.plannerHolds.get(a.linked.channel.id)).toBeUndefined();
 		await until(() => !a.first.context.chat.busy);
+	});
+
+	it("stays in the row, its client told nothing, until Chat saved its end, so a process killed before then takes it back whole", async () => {
+		let saving: Promise<void> | undefined;
+		let a = await armed({ saving: () => saving });
+		let before = a.first.plan.revision;
+		await write(a.raw, a.client, before);
+		let applied = a.first.plan.revision;
+		let save = Promise.withResolvers<void>();
+		saving = save.promise;
+		a.client.text("t1", " done.");
+		a.client.finish();
+		a.client.end();
+		await Bun.sleep(100);
+		expect(a.raw.messages.some(message => message.type === "turn-applied")).toBe(false);
+		let row = await a.linked.storage.plannerHolds.get(a.linked.channel.id);
+		expect(row?.sessions.find(session => session.id === a.session)?.turn).toMatchObject({
+			id: a.turn,
+			armed: true,
+		});
+		// Killed before Chat saved the turn's end: that save never happens.
+		let { next, raw, resumed } = await afterKill(
+			a,
+			() => save.reject(new Error("the database is not there")),
+		);
+		expect(resumed.turns).toEqual([{ session: a.session, turn: a.turn, after: 0 }]);
+		let client = frames(raw, a.session, a.turn, 1);
+		await write(raw, client, before);
+		client.text("t1", " done.");
+		client.finish();
+		client.end();
+		await next.adopted;
+		await until(() => !next.context.chat.busy);
+		expect(next.plan.revision).toBe(applied);
+		expect(said(next.context).filter(text => text.includes("Writing"))).toEqual(["Writing done."]);
+		expect(await raw.next("turn-applied")).toMatchObject({ turn: a.turn, after: client.seq });
+		expect(await a.linked.storage.plannerHolds.get(a.linked.channel.id)).toBeUndefined();
 	});
 
 	it("fails as before when its link drops while its process runs on, kept for no client", async () => {
