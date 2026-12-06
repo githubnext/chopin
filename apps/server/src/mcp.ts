@@ -372,8 +372,7 @@ export type McpOptions<Caller> = {
 	refuse?: (request: Request) => Response;
 	/**
 	 * Whether `caller` acts for nobody who could be credited with a change or pay for work (a
-	 * Planner's call made in no live turn): it may only read, and make a client's own writes
-	 * (`CLIENT_WRITES`), and is refused every other tool.
+	 * Planner's call made in no live turn): it may only read, and is refused every other tool.
 	 */
 	unpaid?: (caller: Caller) => boolean;
 	/**
@@ -1707,18 +1706,10 @@ export const RESTARTING = JSON.stringify({
 const ORCHESTRATE_READS = ["list", "read", "decisions"];
 
 /**
- * The writes a Planner's client makes itself in a turn, not through its model's tool calls: a picture
- * it uploads, and the commit it pushed a plan's files on. A client may not send the turn's launch with
- * them yet, so a call made as nobody still makes them; an uploaded picture is its requester's.
- */
-const CLIENT_WRITES = ["upload_image", "record_plan_source"];
-
-/**
  * Whether a tool call only reads: what its token needs is `documents:read` alone (`toolScopes`), or
  * it is one of `orchestrate`'s reading operations.
  */
 function onlyReads(tool: { name: string; arguments: Record<string, unknown> }): boolean {
-	if (CLIENT_WRITES.includes(tool.name)) return true;
 	if (tool.name === "orchestrate") {
 		return ORCHESTRATE_READS.includes(String(tool.arguments.operation));
 	}
@@ -1899,7 +1890,7 @@ export function handler<Caller>(
 					return fail(-32602, "invalid tool arguments");
 				}
 				// A Planner's call made in no live turn is made as nobody: it reads, since nobody could be
-				// credited with a change or pay for work, and makes only a client's own writes.
+				// credited with a change or pay for work.
 				if (options.unpaid?.(caller) && !onlyReads(tool)) {
 					return respond(text({ code: "turn-required", message: TURN_REQUIRED }, true));
 				}

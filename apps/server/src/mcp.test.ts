@@ -940,6 +940,7 @@ describe("a call made as nobody", () => {
 		"create_document",
 		"invoke_planner",
 		"open_pull_request",
+		"record_plan_source",
 		"rename_document",
 		"report_pr",
 		"report_verification",
@@ -951,9 +952,8 @@ describe("a call made as nobody", () => {
 		"start_task",
 		"update_document",
 		"update_pull_request",
+		"upload_image",
 	];
-	/** A client's own writes in a turn, which a client may not yet send the turn's launch with. */
-	const CLIENT_WRITES = ["record_plan_source", "upload_image"];
 	const READS = [
 		"list_documents",
 		"read_branch_rules",
@@ -962,11 +962,11 @@ describe("a call made as nobody", () => {
 		"read_pull_request",
 	];
 
-	it("only reads, and makes a client's own writes: every other tool that writes or starts work is refused before its host runs", async () => {
+	it("only reads: every tool that writes or starts work, a client's own included, is refused before its host runs", async () => {
 		let { ran, call, listed } = everyTool();
 		// Every tool offered is one or the other, so a new one is a choice this test makes.
 		expect((await listed()).filter(name => name !== "orchestrate").toSorted()).toEqual(
-			[...WRITES, ...CLIENT_WRITES, ...READS].toSorted(),
+			[...WRITES, ...READS].toSorted(),
 		);
 		for (let name of WRITES) {
 			expect({ name, code: (await call("nobody", name, { id: document.id }))?.code }).toEqual({
@@ -998,23 +998,6 @@ describe("a call made as nobody", () => {
 		expect(ran).toContain("documents.list");
 		expect(ran).toContain("documents.read");
 		expect(ran.filter(method => method.startsWith("pullRequests."))).toHaveLength(2);
-
-		// A client's own writes still reach the host.
-		await call("nobody", "upload_image", {
-			id: document.id,
-			data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]).toString(
-				"base64",
-			),
-			mimeType: "image/png",
-		});
-		await call("nobody", "record_plan_source", {
-			id: document.id,
-			revision: 4,
-			branch: "plans/release",
-			commit: "c".repeat(40),
-		});
-		expect(ran.filter(method => method.startsWith("upload."))).toHaveLength(1);
-		expect(ran.filter(method => method.startsWith("planSources."))).toHaveLength(1);
 	});
 
 	it("is the turn's person's: the same writes go through for a caller in a turn", async () => {
