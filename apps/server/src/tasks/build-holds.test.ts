@@ -681,6 +681,33 @@ describe("admitting a Build plan press while the Planner sleeps", () => {
 		expect(w.starts[0]).toMatchObject({ retry: true });
 	});
 
+	test("builds nothing for a press kept with no time of its own once its presser was signed out everywhere, even across a restart", async () => {
+		let w = await world();
+		let signedOut = new Set<string>();
+		w.deps.signedOutEverywhere = async userId => signedOut.has(userId);
+		// Kept as an earlier release kept a press: with no time of its own.
+		await w.press("press-1");
+		signedOut.add("U_ana");
+		let holds = w.restart();
+		w.state.attached = true;
+		await holds.run(w.channelId);
+		expect(w.starts).toEqual([]);
+		expect(w.notices).toEqual([
+			"Build didn’t start: @ana signed out of Chopin, so nothing new starts for them. "
+			+ "They can sign in again and ask again.",
+		]);
+	});
+
+	test("builds a press kept with no time of its own for a presser never signed out everywhere", async () => {
+		let w = await world();
+		w.deps.signedOutEverywhere = async () => false;
+		await w.press("press-1");
+		w.state.attached = true;
+		await w.holds.run(w.channelId);
+		expect(w.starts).toHaveLength(1);
+		expect(w.starts[0]?.asked).toBeUndefined();
+	});
+
 	test("keeps nothing for a press whose presser's sign-in ended before it was kept", async () => {
 		let w = await world();
 		let admitted = await w.holds.admit({
