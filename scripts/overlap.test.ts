@@ -212,6 +212,22 @@ describe("the reference configuration", () => {
 		expect(caddy!.depends_on).toBeUndefined();
 	});
 
+	it("answers an MCP call no slot took with the JSON-RPC error that says when to send it again", async () => {
+		let caddyfile = await read("../deploy/overlap/Caddyfile");
+		let unavailable = /\thandle_errors 503 \{\n([\s\S]*?)\n\t\}\n/.exec(caddyfile)?.[1] ?? "";
+		expect(unavailable).toContain("header Retry-After 5");
+		expect(unavailable).toContain("@mcp path /mcp");
+		let mcp = /handle @mcp \{\n([\s\S]*?)\n\t\t\}/.exec(unavailable)?.[1] ?? "";
+		expect(mcp).toContain("header Content-Type application/json");
+		let body = JSON.parse(/respond `([^`]+)` 503/.exec(mcp)?.[1] ?? "null");
+		expect(body).toMatchObject({
+			jsonrpc: "2.0",
+			id: null,
+			error: { code: -32000, data: { retryAfterSeconds: 5 } },
+		});
+		expect(body.error.message).toContain("Nothing in this request was run.");
+	});
+
 	it("checks liveness, which a slot waiting in standby answers, from the image", async () => {
 		let dockerfile = await read("../Dockerfile");
 		expect(dockerfile).toContain("/api/health/live");
