@@ -200,20 +200,28 @@ test.skipIf(process.platform !== "linux")(
 		let runtime = await mkdtemp("/dev/shm/runtime-");
 		let disk = await mkdtemp(join(import.meta.dir, ".runtime-on-disk-"));
 		try {
-			let folder = snapshotKeyFolder({ XDG_RUNTIME_DIR: runtime })!;
-			expect(folder).toBe(join(runtime, "chopin-snapshot-keys"));
+			let env = { XDG_RUNTIME_DIR: runtime };
+			let folder = snapshotKeyFolder(env, "/home/pool/.chopin")!;
+			expect(folder).toMatch(new RegExp(`^${runtime}/chopin-snapshot-keys-[0-9a-f]{12}$`));
 			expect((await stat(folder)).mode & 0o777).toBe(0o700);
-			// What a connector stopped part way through a command left: gone at the next start.
+			// Another connector of the same user, with its own state folder, has a folder of its own.
+			let other = snapshotKeyFolder(env, "/home/pool/.chopin-second")!;
+			expect(other).not.toBe(folder);
+			await mkdir(join(other, "key-in-flight"), { mode: 0o700 });
+			// What a connector stopped part way through a command left: gone at its next start, and only
+			// its own.
 			await mkdir(join(folder, "key-stale"), { mode: 0o700 });
 			await writeFile(join(folder, "key-stale", "disk.key"), "key", { mode: 0o600 });
-			expect(snapshotKeyFolder({ XDG_RUNTIME_DIR: runtime })).toBe(folder);
+			expect(snapshotKeyFolder(env, "/home/pool/.chopin")).toBe(folder);
 			expect(await readdir(folder)).toEqual([]);
+			expect(await readdir(other)).toEqual(["key-in-flight"]);
 			// Another user's mode on it: no folder, never a key there.
 			await chmod(folder, 0o755);
-			expect(snapshotKeyFolder({ XDG_RUNTIME_DIR: runtime })).toBeUndefined();
-			expect(snapshotKeyFolder({ XDG_RUNTIME_DIR: disk })).toBeUndefined();
-			expect(snapshotKeyFolder({})).toBeUndefined();
-			expect(snapshotKeyFolder({ XDG_RUNTIME_DIR: "run/user/1000" })).toBeUndefined();
+			expect(snapshotKeyFolder(env, "/home/pool/.chopin")).toBeUndefined();
+			expect(snapshotKeyFolder({ XDG_RUNTIME_DIR: disk }, "/home/pool/.chopin")).toBeUndefined();
+			expect(snapshotKeyFolder({}, "/home/pool/.chopin")).toBeUndefined();
+			expect(snapshotKeyFolder({ XDG_RUNTIME_DIR: "run/user/1000" }, "/home/pool/.chopin"))
+				.toBeUndefined();
 		} finally {
 			await rm(runtime, { recursive: true, force: true });
 			await rm(disk, { recursive: true, force: true });

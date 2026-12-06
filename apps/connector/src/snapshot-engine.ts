@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
 	constants,
 	lstatSync,
@@ -122,15 +123,18 @@ export function keysInMemory(paths: HostSnapshotPaths | undefined, facts = HOST_
 }
 
 /**
- * The folder the connector hands the snapshot engine Chopin's keys in: `chopin-snapshot-keys` in its
- * user's runtime folder (`XDG_RUNTIME_DIR`, in memory for a user's systemd service), made 0700 where
- * it isn't there, and emptied of the key folders a connector stopped part way left behind. None where
- * it isn't a private folder in memory, and then sealed saved files are refused, never keyed on a disk.
+ * The folder the connector whose state is in `stateFolder` hands the snapshot engine Chopin's keys in:
+ * `chopin-snapshot-keys-ID` in its user's runtime folder (`XDG_RUNTIME_DIR`, in memory for a user's
+ * systemd service, as a pool machine's connector runs), ID from `stateFolder`, so each connector of a
+ * user has its own. Made 0700 where it isn't there, and emptied of the key folders this connector,
+ * stopped part way, left behind. None where it isn't a private folder in memory, and then sealed saved
+ * files are refused, never keyed on a disk.
  */
-export function snapshotKeyFolder(env: NodeJS.ProcessEnv): string | undefined {
+export function snapshotKeyFolder(env: NodeJS.ProcessEnv, stateFolder: string): string | undefined {
 	let runtime = env.XDG_RUNTIME_DIR;
 	if (!runtime || !isAbsolute(runtime)) return undefined;
-	let folder = join(runtime, "chopin-snapshot-keys");
+	let id = createHash("sha256").update(resolve(stateFolder)).digest("hex").slice(0, 12);
+	let folder = join(runtime, `chopin-snapshot-keys-${id}`);
 	try {
 		mkdirSync(folder, { mode: 0o700 });
 	} catch (error) {
