@@ -462,3 +462,72 @@ test("a Retry in a Chat opened again for its document waits for a delete of its 
 		logged.mockRestore();
 	}
 });
+
+test("a Retry in a Chat opened again keeps its row while the closed Chat still ends other messages that waited for the machine", async () => {
+	let h = harness();
+	starting(h);
+	h.context.steers = () => false;
+	let first = member("@chopin draft it");
+	let latest = member("@chopin revise it");
+	await Chat.send(h.context, speaking("ana"), first);
+	await Chat.send(h.context, speaking("ana"), latest);
+	let remove = h.line.delete.bind(h.line);
+	let deleting = Promise.withResolvers<void>();
+	let deleted = Promise.withResolvers<void>();
+	h.line.delete = async (...args) => {
+		if (args[3] === first.requestId) {
+			deleting.resolve();
+			await deleted.promise;
+		}
+		await remove(...args);
+	};
+	let ending = Chat.endWaitingForMachine(h.context, DIDNT_START);
+	try {
+		await deleting.promise;
+		// The room closes and opens again while the first message's row is still being let go; its
+		// sender retries the latest.
+		await Chat.close(h.chat);
+		let next = await reopened(h);
+		// Who sent each message stays with this process's document (`sendersOf`).
+		next.chat.senders = h.chat.senders;
+		next.context.steers = () => false;
+		let frames: Frame[] = [];
+		await Chat.retry(next.context, speaking("ana", frames), retrying(latest.requestId));
+		expect(frames).toEqual([
+			expect.objectContaining({ kind: "chat:retry", message: latest.requestId }),
+		]);
+		await until(() => next.prompts.length === 1);
+		deleted.resolve();
+		expect(await ending).toBe(2);
+		await Bun.sleep(10);
+		// The closed Chat let go the rows it ended, and none written after.
+		expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([latest.requestId]);
+	} finally {
+		deleted.resolve();
+		await ending;
+	}
+});
+
+test("a closed Chat lets no row go as it is resumed, though one of its rows couldn't be let go before", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	let remove = h.line.delete.bind(h.line);
+	let deletes = 0;
+	h.line.delete = async (...args) => {
+		if (++deletes === 1) throw new Error("the row can't be deleted now");
+		await remove(...args);
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await Chat.endWaitingForMachine(h.context, DIDNT_START);
+		expect(h.chat.staleRows?.map(row => row.entryId)).toEqual([ask.requestId]);
+		await Chat.close(h.chat);
+		Chat.resume(h.context);
+		await Bun.sleep(10);
+		expect(deletes).toBe(1);
+	} finally {
+		logged.mockRestore();
+	}
+});

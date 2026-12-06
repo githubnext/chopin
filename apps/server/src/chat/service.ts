@@ -1179,12 +1179,6 @@ export type Chat = {
 	 */
 	senders?: Map<string, string>;
 	/**
-	 * Messages that waited for their machine and ended (`endWaitingForMachine`), by entry id, until
-	 * that end is saved and their rows are gone: a Retry of one waits for it, so its own running row
-	 * is never the one let go.
-	 */
-	machineEnding?: Map<string, Promise<void>>;
-	/**
 	 * Senders whose access could not be read, whose waiting messages are held until `next` (`hold`):
 	 * since when, the current wait between asks, and the timer that asks again.
 	 */
@@ -2656,17 +2650,20 @@ function dropRow(context: RowContext, entry: string): void {
  * nothing; one that could not be deleted is tried again as the Chat is resumed, or opened again.
  */
 async function forgetRow(context: RowContext, entry: string): Promise<void> {
+	await rowTurn(context.room, lineThread(context), entry, () => deleteRow(context, entry));
+}
+
+/** Deletes a message's row now, in its row's turn (`rowTurn`), as `forgetRow` says. */
+async function deleteRow(context: RowContext, entry: string): Promise<void> {
 	let line = lineStore(context);
 	if (!line) return;
 	let thread = lineThread(context);
-	await rowTurn(context.room, thread, entry, async () => {
-		try {
-			await line.store.delete(line.lease(), context.room, thread, entry);
-		} catch (err) {
-			console.error("[chat] could not let a waiting message's record go:", err);
-			(context.chat.staleRows ??= []).push({ thread, entryId: entry });
-		}
-	});
+	try {
+		await line.store.delete(line.lease(), context.room, thread, entry);
+	} catch (err) {
+		console.error("[chat] could not let a waiting message's record go:", err);
+		(context.chat.staleRows ??= []).push({ thread, entryId: entry });
+	}
 }
 
 /**
@@ -2857,8 +2854,10 @@ export function holdRunningTurn(chat: Chat, hold: () => () => void): void {
  */
 export function resume(context: Room): void {
 	let { chat } = context;
+	// A closed Chat lets nothing go: the Chat that opens its document next reads its rows again.
+	if (chat.closed) return;
 	for (let row of chat.staleRows?.splice(0) ?? []) dropRow(context, row.entryId);
-	if (chat.closed || startsHeld || !lineAhead(chat)) return;
+	if (startsHeld || !lineAhead(chat)) return;
 	chat.queueHold ??= context.hold?.();
 	advance(context);
 }
@@ -2952,27 +2951,32 @@ export async function endWaitingForMachine(
 		);
 	}
 	reline(context);
-	let ending = (async () => {
-		try {
-			await context.persist();
-		} catch (err) {
-			// As last saved, each still waits with its row: the Chat that opens it next ends it.
-			console.error("[chat] could not save that messages waiting for their machine ended:", err);
-			stopAfterPersistenceFailure(chat, server, room);
-			return;
-		}
-		// Only the latest failure may be retried: its sender's browsers hear it is theirs.
-		let last = gone.at(-1)!;
-		context.tellAccount?.(last.userId, { kind: "chat:yours", ts: 0, requests: [last.entry] });
-		for (let item of gone) await forgetRow(context, item.entry);
-	})();
-	let pending = chat.machineEnding ??= new Map();
-	for (let item of gone) pending.set(item.entry, ending);
+	// Each row's delete takes its place in that row's order now, before anything is awaited, in this
+	// Chat or a later one of its document: whatever is asked for the row after it, as a Retry's
+	// running row, comes after it. It deletes once the failure is saved, and keeps the row if that
+	// save failed.
+	let saved = Promise.withResolvers<boolean>();
+	let thread = lineThread(context);
+	let deletes = gone.map(item =>
+		rowTurn(context.room, thread, item.entry, async () => {
+			if (await saved.promise) await deleteRow(context, item.entry);
+		})
+	);
 	try {
-		await ending;
-	} finally {
-		for (let item of gone) if (pending.get(item.entry) === ending) pending.delete(item.entry);
+		await context.persist();
+		saved.resolve(true);
+	} catch (err) {
+		// As last saved, each still waits with its row: the Chat that opens it next ends it.
+		saved.resolve(false);
+		console.error("[chat] could not save that messages waiting for their machine ended:", err);
+		stopAfterPersistenceFailure(chat, server, room);
+		await Promise.all(deletes);
+		return gone.length;
 	}
+	// Only the latest failure may be retried: its sender's browsers hear it is theirs.
+	let last = gone.at(-1)!;
+	context.tellAccount?.(last.userId, { kind: "chat:yours", ts: 0, requests: [last.entry] });
+	await Promise.all(deletes);
 	return gone.length;
 }
 
@@ -4202,9 +4206,6 @@ async function processRetry(
 	let { chat, room, server } = context;
 	if (chat.closed) return refuseClosed(ws, rid);
 	if (!context.config.agent) return fail(ws, rid, `${PLANNER_NAME} is not running here`);
-	// A message whose wait for its machine is still ending is retried once its row has gone.
-	await chat.machineEnding?.get(message);
-	if (chat.closed) return refuseClosed(ws, rid);
 	let found = retryTarget(ownEntries(context), message);
 	if ("refusal" in found) return fail(ws, rid, found.refusal);
 	// Its sender by account, never by login alone: another account may hold that login now.
