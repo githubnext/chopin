@@ -1083,7 +1083,7 @@ describe("a subscription's stand-ins", () => {
 		let key: CredentialVault["key"] = {
 			wrap: async (_algorithm, dataKey) => {
 				if (!state.wraps) throw new Error("Key Vault refused");
-				let handle = crypto.getRandomValues(new Uint8Array(16));
+				let handle = crypto.getRandomValues(new Uint8Array(256));
 				state.kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());
 				return { keyId: `${KEY_ID}`, value: handle };
 			},
@@ -1131,12 +1131,50 @@ describe("a subscription's stand-ins", () => {
 			.toBeUndefined();
 	});
 
+	it("ask the provider nothing for a sign-in disconnected while Key Vault was wrapping its next key", async () => {
+		let kept = new Map<string, Uint8Array>();
+		let slow = { now: false };
+		let wrapping = Promise.withResolvers<void>();
+		let started = Promise.withResolvers<void>();
+		let key: CredentialVault["key"] = {
+			wrap: async (_algorithm, dataKey) => {
+				if (slow.now) {
+					started.resolve();
+					await wrapping.promise;
+				}
+				let handle = crypto.getRandomValues(new Uint8Array(256));
+				kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());
+				return { keyId: KEY_ID, value: handle };
+			},
+			unwrap: async (_algorithm, wrapped, keyId) => ({
+				keyId,
+				value: kept.get(Buffer.from(wrapped).toString("hex"))!.slice(),
+			}),
+		};
+		let world = await setup({ vault: { key, seal: "key-vault" } });
+		await world.signInChatgpt();
+		let { chatgpt } = await world.launch();
+		world.advance(3600_000);
+		world.chatgptReply.current = rotating("chatgpt", { scope: CHATGPT_SCOPE });
+		slow.now = true;
+		let calling = world.call(chatgpt!, "/responses", {
+			authorization: `Bearer ${chatgpt!.placeholder}`,
+		});
+		await started.promise;
+		// Disconnected while Key Vault was still wrapping.
+		await world.credentials.disconnect("U_mona", "chatgpt");
+		wrapping.resolve();
+		expect((await calling).status).not.toBe(200);
+		expect(world.chatgptAuth.seen).toHaveLength(1);
+		expect(world.upstreams.chatgpt.seen).toHaveLength(0);
+	});
+
 	it("answer a request whose account Key Vault can't open now with 503, sending nothing", async () => {
 		let up = { now: true };
 		let kept = new Map<string, Uint8Array>();
 		let key: CredentialVault["key"] = {
 			wrap: async (_algorithm, dataKey) => {
-				let handle = crypto.getRandomValues(new Uint8Array(16));
+				let handle = crypto.getRandomValues(new Uint8Array(256));
 				kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());
 				return { keyId: KEY_ID, value: handle };
 			},

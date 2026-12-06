@@ -2335,7 +2335,7 @@ function heldKeys() {
 	let key = {
 		wrap: async (_algorithm: "RSA-OAEP-256", dataKey: Uint8Array) => {
 			if (!state.up || !state.wraps) throw new Error("Key Vault refused");
-			let handle = crypto.getRandomValues(new Uint8Array(16));
+			let handle = crypto.getRandomValues(new Uint8Array(256));
 			state.kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());
 			return {
 				keyId: "https://chopin.vault.azure.net/keys/credentials/0123456789abcdef0123456789abcdef",
@@ -2449,5 +2449,46 @@ describe("a login sealed under Key Vault", () => {
 		);
 		now = new Date(now.getTime() + 30_000);
 		expect((await restarted.forUser("U_test"))?.user.id).toBe("U_test");
+	});
+
+	it("asks GitHub nothing for a login that ended while Key Vault was wrapping its next key", async () => {
+		let { key: keys } = heldKeys();
+		let wrapping = Promise.withResolvers<void>();
+		let started = Promise.withResolvers<void>();
+		let slow = { now: false };
+		let key: CredentialVault["key"] = {
+			wrap: async (algorithm, dataKey) => {
+				if (slow.now) {
+					started.resolve();
+					await wrapping.promise;
+				}
+				return keys.wrap(algorithm, dataKey);
+			},
+			unwrap: keys.unwrap,
+		};
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let asked = 0;
+		let sessions = new Sessions(storage, true, clock, {
+			persistence: { ...persistence, vault: { key, seal: "key-vault" } },
+			refresh: async refreshToken => {
+				asked++;
+				return github.refresh(refreshToken);
+			},
+		});
+		let issued = await sessions.issue("U_test", github.grant("phone"));
+		now = new Date(now.getTime() + 8 * 60 * 60_000 - 4 * 60_000);
+		slow.now = true;
+		let resolving = sessions.resolve(issued.id);
+		await started.promise;
+		// Signed out while Key Vault was still wrapping.
+		await sessions.end(issued.id);
+		wrapping.resolve();
+		await resolving.catch(() => undefined);
+		expect(asked).toBe(0);
+		expect(await github.checkToken("ghu_phone")).toBe(true);
 	});
 });

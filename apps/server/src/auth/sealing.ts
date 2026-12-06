@@ -23,6 +23,8 @@ const VAULT_CONTEXT = "chopin:credential-envelope:v2";
 /** What the key of version-2 envelopes' MAC is derived for, from SESSION_ENCRYPTION_KEY. */
 const MAC_CONTEXT = "chopin:credential-envelope:v2:mac";
 const MAC_BYTES = 32;
+/** The sizes of a key RSA-OAEP wraps with a 2048-, 3072- or 4096-bit key. */
+const RSA_WRAPPED_BYTES = new Set([256, 384, 512]);
 /** How many unwrapped data keys a process keeps, newest first, so a credential opens without a call. */
 const UNWRAPPED_KEPT = 512;
 /**
@@ -187,6 +189,18 @@ export class CredentialSealer {
 				),
 			);
 		}
+		// What will be stored must open later: a versioned key ID and a wrapped key the size of an RSA
+		// key's modulus, or nothing is sealed at all.
+		if (!wrappedFits(wrapped)) {
+			dataKey.fill(0);
+			throw this.#reported(
+				new CredentialKeyUnavailable(
+					`Key Vault answered a wrapped key Chopin couldn't open again (key ID ${
+						keyNamed(wrapped.keyId)
+					}, ${wrapped.value.length} bytes), so the credential wasn't stored. CREDENTIAL_KEY_VAULT_KEY must name an RSA key of 2048, 3072 or 4096 bits.`,
+				),
+			);
+		}
 		let key = await imported(dataKey);
 		dataKey.fill(0);
 		let used = false;
@@ -348,6 +362,18 @@ export class CredentialSealer {
 			this.#unwrapped.delete(this.#unwrapped.keys().next().value!);
 		}
 	}
+}
+
+/** Whether Key Vault's answer to a wrap can be stored and unwrapped later. */
+function wrappedFits(wrapped: { keyId: string; value: Uint8Array }): boolean {
+	let id: ReturnType<typeof keyVaultKeyId> | undefined;
+	try {
+		id = keyVaultKeyId(wrapped.keyId, "A wrapped key's key ID");
+	} catch {
+		id = undefined;
+	}
+	return !!id?.version && encoder.encode(wrapped.keyId).length <= 0xffff
+		&& RSA_WRAPPED_BYTES.has(wrapped.value.length);
 }
 
 /**
