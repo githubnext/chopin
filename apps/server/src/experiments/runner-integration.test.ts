@@ -3127,8 +3127,12 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 		}
 	});
 
-	it("a VM whose waiting is never decided, as the line never comes to it, counts as lost once the recovery time is up", async () => {
+	it("a VM whose waiting is never decided, as the line never comes to it, counts as lost once the recovery time is up on this process's own clock, whatever the wall clock does", async () => {
 		let env = await poolServer();
+		// This process's monotonic clock, which only the test moves here.
+		let base = performance.now();
+		let elapsed = 0;
+		let monotonic = spyOn(performance, "now").mockImplementation(() => base + elapsed);
 		try {
 			let { m1, link } = await idleUnsaved(env);
 			let other = await env.connectPool("pool-other");
@@ -3148,10 +3152,13 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 			// Within the recovery time nothing of it moves, whatever else the line does.
 			await other.pollWork(1000);
 			expect(env.notices.map(([, text]) => text)).not.toContain(DROPPED);
-			env.advance(POOL_RUNNER_RECOVERY_MS + 1_000);
+			// The wall clock steps two hours back, as the recovery time passes.
+			env.advance(-2 * 60 * 60_000);
+			elapsed = POOL_RUNNER_RECOVERY_MS + 1_000;
 			await other.pollWork(1000);
 			expect(env.notices.map(([, text]) => text)).toContain(DROPPED);
 		} finally {
+			monotonic.mockRestore();
 			await env.cleanup();
 		}
 	});
