@@ -677,7 +677,8 @@ describe("admitting a Build plan press while the Planner sleeps", () => {
 		w.state.attached = true;
 		await w.holds.run(w.channelId);
 		expect(w.starts).toHaveLength(1);
-		expect(w.starts[0]).toMatchObject({ asked: database, retry: true });
+		expect(w.starts[0]?.asked).toEqual(database);
+		expect(w.starts[0]).toMatchObject({ retry: true });
 	});
 
 	test("keeps nothing for a press whose presser's sign-in ended before it was kept", async () => {
