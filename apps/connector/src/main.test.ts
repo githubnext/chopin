@@ -400,6 +400,19 @@ test("init stages a pool machine's image with the settings given, and pairs noth
 	expect(existsSync(join(sized.directory, "config.json"))).toBe(false);
 });
 
+test("a connect with no agent, where config.json holds no settings to run, is refused as called wrongly", async () => {
+	// config.json is there, as status or an agent's last answer leaves it, but it holds neither a
+	// prepared image's settings nor the service's: the agent must come from connect's own words.
+	let directory = await mkdtemp(join(scratch, "state-"));
+	await writeFile(join(directory, "config.json"), JSON.stringify({ agents: {} }));
+	let refused = await connect("pairing", ["--name", "m1"], directory);
+	expect(refused.code).toBe(2);
+	expect(refused.stderr).toBe(
+		`${SELF} connect needs an agent. Name a built-in agent with --agent copilot or --agent atomic, or put an Agent Client Protocol (ACP) agent's command after --.\n${HINT}\n`,
+	);
+	expect(refused.requests).toEqual([]);
+});
+
 test("words wrong on their own are refused before the state folder is made or touched", async () => {
 	let said = "";
 	let write = process.stderr.write.bind(process.stderr);
@@ -1975,6 +1988,11 @@ test(
 			await write(VERSION);
 			await boot();
 			expect(process.exitCode, said).toBe(0);
+			// What it says of the machine's limits tells it of the service it installs, not to install one.
+			if (said.includes("together: chopin doesn't run as its background service.")) {
+				expect(said).toContain("The service this command installs holds them to it.");
+				expect(said).not.toContain("To hold them to it, run chopin as its service");
+			}
 			expect(opened, said).toEqual([{ prepared: true }, { prepared: true }]);
 			expect(ran).toEqual([
 				"systemctl --user show --property=Version",
