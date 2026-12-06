@@ -73,6 +73,9 @@ function session(log: string[], launches: GuestLaunches, stopFailures = 0): VmSe
 		proxy: "http://172.29.0.1:3128",
 		launcher: launches,
 		credentialFile: (launch, name) => `/run/chopin/launches/${launch}/${name}`,
+		async connectLauncher() {
+			throw new Error("A base build uses the session's own launcher.");
+		},
 		tools: { node: "/opt/chopin/node/bin/node", atomic: "/opt/chopin/atomic/index.js" },
 		async stop() {
 			log.push("stop");

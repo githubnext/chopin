@@ -1,3 +1,5 @@
+import { posix } from "node:path";
+
 /**
  * What a Planner's virtual machine and the machine that runs it say to each other: the guest
  * launcher's messages, one JSON object a line each way, read by both ends from this module.
@@ -27,6 +29,11 @@ export const LAUNCHER_PORT = 1002;
 
 /** The tmpfs folder that holds the launcher's socket and each launch's credentials. */
 export const CREDENTIALS_ROOT = "/run/chopin";
+
+/** The folder the launcher keeps `launch`'s credential files in, under `root`. */
+export function credentialFolder(launch: string, root = CREDENTIALS_ROOT) {
+	return posix.join(root, "launches", launch);
+}
 
 /** The longest line either end reads; a longer one ends the connection. */
 export const MAX_LINE = 1024 * 1024;

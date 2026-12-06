@@ -13,6 +13,7 @@ import { connect, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serveLauncher } from "./guest-launcher";
+import { CREDENTIALS_ROOT } from "./guest-protocol";
 import {
 	createStartVm,
 	helperStream,
@@ -108,7 +109,7 @@ function helper(
 		() => rmSync(root, { recursive: true, force: true }),
 		() => rmSync(folder, { recursive: true, force: true }),
 	);
-	return { path, asked, agent };
+	return { path, asked, agent, root };
 }
 
 const request = { imageId: "planner-1", cpus: 2, memoryMiB: 2048, tap: true, launchId: "launch-1" };
@@ -140,7 +141,7 @@ function failingMove(folder: string, state: "running" | "stopping") {
 
 describe.skipIf(!linux)("a guest machine started through the pool image helper", () => {
 	test("is reached only through the helper, its launcher answering, and stops in order", async () => {
-		let { path, asked, agent } = helper([{ ...started, restored: true }]);
+		let { path, asked, agent, root } = helper([{ ...started, restored: true }]);
 		let session = await startVm(path, { ...request, fenced: true }, new AbortController().signal);
 		expect({ slot: session.slot, proxy: session.proxy, restored: session.restored }).toEqual({
 			slot: 0,
@@ -153,9 +154,11 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 			{ op: "vsock", imageId: "planner-1", port: 1002 },
 			{ op: "vsock", imageId: "planner-1", port: 1001 },
 		]);
-		expect(session.credentialFile("launch-1", "planner-token")).toBe(
-			"/run/chopin/launch-1/planner-token",
-		);
+		// A credential file the launcher keeps is where the session says, in the guest's tmpfs.
+		await session.launcher.put("echo-1", "planner-token", Buffer.from("token"));
+		let file = session.credentialFile("echo-1", "planner-token");
+		expect(file.startsWith(`${CREDENTIALS_ROOT}/`)).toBe(true);
+		expect(readFileSync(`${root}${file.slice(CREDENTIALS_ROOT.length)}`, "utf8")).toBe("token");
 		// The launcher behind the relay runs a launch.
 		let launched = await session.launcher.start("echo-1", {
 			argv: ["/bin/sh", "-c", "echo hi"],
@@ -163,6 +166,13 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 			cwd: "/",
 		});
 		expect(launched).toMatchObject({ launch: "echo-1" });
+		// A launch can have a connection of its own to the launcher, through the helper too.
+		let own = await session.connectLauncher(new AbortController().signal);
+		expect(asked.at(-1)).toEqual({ op: "vsock", imageId: "planner-1", port: 1002 });
+		expect(await own.start("echo-2", { argv: ["/bin/true"], env: {}, cwd: "/" })).toMatchObject({
+			launch: "echo-2",
+		});
+		own.close();
 		await session.stop(new AbortController().signal);
 		await session.stop(new AbortController().signal);
 		expect(agent).toEqual(["guest-sync-delimited", "guest-shutdown"]);
