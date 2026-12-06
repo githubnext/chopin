@@ -32,9 +32,9 @@ const SOURCE = [
 	"- The total charged is the sum of the cart's lines, in minor units.",
 	"- A declined payment leaves the cart open.",
 	"",
-	"## Formal verification",
+	"## Tests",
 	"",
-	"`checkout` and the code it calls are proved in place: each property above is the contract of",
+	"`checkout` and the code it calls are tested in place: each property above has a test on",
 	"the function that keeps it.",
 	"",
 ].join("\n");
@@ -49,17 +49,17 @@ function graph(): Graph {
 			definition: {
 				tasks: [{
 					id: "contract",
-					title: "Prove the charge-once contract",
+					title: "Test the charge-once contract",
 					context: "The route and its idempotency store.",
-					goal: "Prove a cart is charged at most once for one key.",
-					acceptance: ["The proof passes.", "A declined payment leaves the cart open."],
+					goal: "Show a cart is charged at most once for one key.",
+					acceptance: ["The tests pass.", "A declined payment leaves the cart open."],
 					dependsOn: [],
 				}, {
 					id: "total",
-					title: "Prove the total",
+					title: "Test the total",
 					context: "The cart's lines.",
-					goal: "Prove the total is the sum of the lines.",
-					acceptance: ["The proof passes.", "An empty cart totals zero."],
+					goal: "Show the total is the sum of the lines.",
+					acceptance: ["The tests pass.", "An empty cart totals zero."],
 					dependsOn: ["contract"],
 				}],
 			},
@@ -71,7 +71,7 @@ let at = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOStrin
 
 const DRAFT: PlanState = {
 	state: "draft",
-	reason: "Planning is writing the formal files",
+	reason: "Planning is writing the plan files",
 	revision: REVISION,
 	by: { kind: "planner" },
 	at: at(3),
@@ -80,7 +80,7 @@ const DRAFT: PlanState = {
 };
 const READY: PlanState = {
 	state: "ready",
-	reason: "Spec and SPOTs are in and published",
+	reason: "Spec and tests are in and published",
 	revision: REVISION,
 	by: { kind: "planner" },
 	at: at(6),
@@ -128,12 +128,12 @@ for (let scheme of ["light", "dark"] as const) {
 		let plan = page.getByRole("button", { name: "Build plan", exact: true });
 		await expect(plan).toHaveAttribute("aria-disabled", "true");
 		await expect(plan).toHaveAccessibleDescription(
-			"The plan is a draft: Planning is writing the formal files",
+			"The plan is a draft: Planning is writing the plan files",
 		);
 		await expect(page.getByRole("img", { name: /^Plan: Draft\./ })).toBeVisible();
 		await openBuild(page);
 		let card = page.getByRole("region", { name: "Plan state" });
-		await expect(card).toContainText("Planning is writing the formal files");
+		await expect(card).toContainText("Planning is writing the plan files");
 		await expect(card).toContainText("Marked as draft by chopin at revision 14");
 		await shoot(page, `draft-${scheme}`);
 	});
@@ -177,7 +177,7 @@ test("Mark ready asks first, quoting why the plan is a draft, then lets the plan
 	await card.getByRole("button", { name: "Mark ready…" }).click();
 	let dialog = page.getByRole("dialog", { name: "Mark the plan ready to build?" });
 	await expect(dialog).toContainText(
-		"chopin left it a draft: “Planning is writing the formal files”.",
+		"chopin left it a draft: “Planning is writing the plan files”.",
 	);
 	await expect(dialog).toContainText("Chat records that you marked it.");
 	await page.waitForTimeout(300);
@@ -282,14 +282,14 @@ test("a fan-out document lists each document's plan state beside its build", asy
 		"",
 		"| Document | Planner | Open decisions | Build | Plan |",
 		"| --- | --- | --- | --- | --- |",
-		"| [Verify session tokens](/githubnext/chopin/verify-session-tokens) | idle | 0 | building | ready: Spec and SPOTs are in and published |",
-		"| [Verify the checkout route](/githubnext/chopin/verify-the-checkout-route) | working | 2 | not built | draft: Planning is writing the formal files |",
+		"| [Verify session tokens](/githubnext/chopin/verify-session-tokens) | idle | 0 | building | ready: Spec and tests are in and published |",
+		"| [Verify the checkout route](/githubnext/chopin/verify-the-checkout-route) | working | 2 | not built | draft: Planning is writing the plan files |",
 		"| [Verify the cart screen](/githubnext/chopin/verify-the-cart-screen) | idle | 1 | built | draft: changed since ready at revision 9 |",
 		"",
 	].join("\n"));
 	let page = await enter("ana", DESKTOP);
 	await expect(page.getByRole("table")).toContainText(
-		"draft: Planning is writing the formal files",
+		"draft: Planning is writing the plan files",
 	);
 	await shoot(page, "fanout-index-light");
 });
