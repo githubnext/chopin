@@ -192,9 +192,10 @@ test.skipIf(!windows)(
 		let reach = stateEntry(folder)?.reach;
 		let inside = sddl(join(folder, "guests"));
 		expect(letEveryoneSee(folder)).toBe(true);
-		// Its access as it was, flags and all, with the one entry after its own and before what it inherits.
+		// Its access as it was, flags and all, with the one entry after its own and before what it inherits
+		// (FILE_READ_ATTRIBUTES, 0x80, which SDDL names by its directory-service alias, LO).
 		let after = sddl(folder);
-		expect(after).toBe(`${before.slice(0, inherited)}(A;;0x80;;;BU)${before.slice(inherited)}`);
+		expect(after).toBe(`${before.slice(0, inherited)}(A;;LO;;;BU)${before.slice(inherited)}`);
 		// Nothing twice, nothing in it changed, and seeing it alone reads nothing of chopin's state.
 		expect(letEveryoneSee(folder)).toBe(true);
 		expect(sddl(folder)).toBe(after);
@@ -206,7 +207,7 @@ test.skipIf(!windows)(
 		let kept = sddl(launches);
 		expect(kept).toMatch(/D:P\(/);
 		expect(letEveryoneSee(launches)).toBe(true);
-		expect(sddl(launches)).toBe(`${kept}(A;;0x80;;;BU)`);
+		expect(sddl(launches)).toBe(`${kept}(A;;LO;;;BU)`);
 		expect(stateEntry(launches)?.reach).toBe("none");
 		// A link, a folder reached through one on the way, and Windows' own folder are left as they
 		// are, and so are what the link leads to and what is in it.
