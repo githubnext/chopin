@@ -1124,7 +1124,7 @@ export interface MachineStore {
 		key: StoredSnapshotKey,
 		next: { wrapperId: string; wrapped: Uint8Array },
 	): Promise<boolean>;
-	/** The deployment's ID, or none yet, and then whether any snapshot key is kept all the same. */
+	/** The deployment's ID, or none yet, and then whether any base key is kept all the same. */
 	snapshotDeployment(): Promise<SnapshotDeployment>;
 	/**
 	 * The deployment's ID, minted as `id` under `lease` where none is kept, and the one kept where

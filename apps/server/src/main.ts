@@ -464,8 +464,6 @@ let machineStores = config.machineStore && machineStoreServer
 let snapshotKeys = config.snapshotKeys
 	? new SnapshotKeys(config.snapshotKeys, storage.machines)
 	: undefined;
-// Keys kept without the deployment ID they are bound to, as after a partial restore: never started.
-if (snapshotKeys) await checkSnapshotDeployment(storage.machines);
 /**
  * Where pool Planners save their files (`SNAPSHOT_STORE_URL`). With encryption on, a document's
  * manifests are read under its disk key, opened for each read or collection that asks.
@@ -5835,6 +5833,9 @@ registerHealthRoutes(router, readiness, () => credentialHold.status());
 
 try {
 	await untilReachable(() => storage.health(), { where: databaseHost(config.storage.url) });
+	// Base keys kept without the deployment ID they are bound to, as after a partial restore: never
+	// started.
+	if (snapshotKeys) await checkSnapshotDeployment(storage.machines);
 } catch (err) {
 	await storage.close().catch(() => {});
 	let reason = err instanceof Error ? err.message : String(err);

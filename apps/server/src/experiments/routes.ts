@@ -7222,11 +7222,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return undefined;
 		});
 		if (!grants) return snapshotStoreUnavailable();
-		// The document's disk key opens here, for this wake's answer alone, and is never kept: before the
-		// checks below, so that what storage withdrew while Key Vault answered is refused like what it
-		// withdrew while Azure did.
+		// The document's disk key, and its repository's base key, which the base it starts from is sealed
+		// under, open here for this wake's answer alone, and are never kept: before the checks below, so
+		// that what storage withdrew while Key Vault answered is refused like what it withdrew while Azure
+		// did.
 		let disk: SnapshotDataKey | undefined;
-		// And its repository's base key, which the base it starts from is sealed under: read alone.
 		let baseKey: SnapshotBaseKey | undefined;
 		if (options.snapshotKeys) {
 			try {
