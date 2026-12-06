@@ -197,6 +197,13 @@ type MemberEntry = Wire.Entry & {
 	 */
 	turnWrote?: true;
 	/**
+	 * Set, and saved with the message, as it is given to the running turn, until that turn has ended
+	 * with it taken, or it falls back to a turn of its own or to the line: a process that dies before
+	 * then leaves it, and the next one says the message may not have been read (`unconfirmed`), never
+	 * nothing.
+	 */
+	turnGiven?: true;
+	/**
 	 * The remote turn armed as it ran (`turn-reattach`) whose end was saved with this entry: the
 	 * message it answered, or else its last entry. A process that takes over finds the reply whole
 	 * and does not take the turn back.
@@ -1237,6 +1244,8 @@ export type Chat = {
 	 * talked to runs (never a background job's), and open once its session can take one.
 	 */
 	steering?: Steering;
+	/** Messages the running turn took as they were given to it (`turnGiven`), cleared as it ends. */
+	givenTaken?: Set<string>;
 	/** The fallback notice the transcript last said, so a choice that stays gone is said once. */
 	modelNotice?: string;
 	/** Whether the composers were last told the choice could not be read, so only a change is sent. */
@@ -1583,8 +1592,16 @@ export function restore(
 			deliveryFailure: _failure,
 			turnRunning,
 			turnWrote,
+			turnGiven,
 			...rest
 		} = entry as MemberEntry & { deliveryState?: unknown; deliveryFailure?: unknown };
+		// Given to a turn the process that died never saw end with it: that turn may or may not have
+		// read it, so it is said to be one that may not have been read, as a steer its machine didn't
+		// confirm is (`unconfirmed`), never run again by itself, and its sender may send it again. A
+		// turn handed to this process goes on, and what it was given with it.
+		if (turnGiven && !adopting && (thread !== "" || entry.fromThread === undefined)) {
+			rest.unconfirmed = true;
+		}
 		if (turnRunning && entry.id === adoptedRequest) {
 			(rest as MemberEntry).turnRunning = turnRunning;
 			if (turnWrote) (rest as MemberEntry).turnWrote = true;
@@ -1864,6 +1881,7 @@ export function publicEntry(value: Wire.Entry): Wire.Entry {
 		recovery: _recovery,
 		turnRunning: _running,
 		turnWrote: _wrote,
+		turnGiven: _given,
 		endedTurn: _ended,
 		...entry
 	} = value as MemberEntry;
@@ -1871,7 +1889,8 @@ export function publicEntry(value: Wire.Entry): Wire.Entry {
 }
 
 export function storedThreadEntry(value: Wire.Entry): Wire.Entry {
-	let { viaReaction, answeredIntents, recovery, turnRunning, turnWrote } = value as MemberEntry;
+	let { viaReaction, answeredIntents, recovery, turnRunning, turnWrote, turnGiven } =
+		value as MemberEntry;
 	let kept: MemberEntry = publicEntry(value);
 	if (viaReaction) kept.viaReaction = viaReaction;
 	if (answeredIntents?.length) kept.answeredIntents = [...answeredIntents];
@@ -1879,6 +1898,7 @@ export function storedThreadEntry(value: Wire.Entry): Wire.Entry {
 	if (recovery) kept.recovery = { ...recovery };
 	if (turnRunning) kept.turnRunning = turnRunning;
 	if (turnWrote) kept.turnWrote = turnWrote;
+	if (turnGiven) kept.turnGiven = turnGiven;
 	return kept;
 }
 
@@ -2743,6 +2763,8 @@ async function keepRow(context: Room, row: Queued): Promise<boolean> {
 function markEntry(context: Room, entry: MemberEntry): void {
 	// Nothing of the turn's own is in the transcript yet: what comes after its last entry is.
 	entry.turnRunning = context.chat.entries.at(-1)?.id ?? entry.id;
+	// Given to a turn that couldn't take it, it starts one of its own.
+	delete entry.turnGiven;
 	if (context.config.harness === "remote") entry.turnWrote = true;
 	else delete entry.turnWrote;
 }
@@ -3178,6 +3200,8 @@ async function deliver(
 			sent = true;
 			if (message.waiter) message.waiter.sent = true;
 			await session.steer(prompt);
+			// The turn has it: its end, saved, says it was given to a turn that ended.
+			(chat.givenTaken ??= new Set()).add(message.entry);
 			return "reached";
 		} catch (err) {
 			console.error("[chat] a message could not be given to the running turn:", err);
@@ -3249,6 +3273,8 @@ async function lineUpSaved(context: Room, entry: Wire.Entry, item: Queued): Prom
 		}
 		return;
 	}
+	// No longer given to a turn: it waits in line, saved with its place.
+	delete (entry as MemberEntry).turnGiven;
 	lineUp(context, entry, item);
 	if (chat.closed) {
 		// Closing, it starts nothing more; its row keeps it for the Chat that opens it next, and the
@@ -3277,6 +3303,7 @@ async function unconfirmed(context: Room, id: string): Promise<void> {
 	let entry = chat.entries.find(value => value.id === id);
 	if (!entry || chat.closed) return;
 	entry.unconfirmed = true;
+	delete (entry as MemberEntry).turnGiven;
 	announce(server, room, entry);
 	await context.persist().catch(err =>
 		console.error("[chat] could not save that a message may not have been read:", err)
@@ -3624,11 +3651,12 @@ export async function invoke(
 		let rowKept = false;
 		try {
 			if (!entry) {
-				let fresh: Wire.Entry = {
+				let fresh: MemberEntry = {
 					id: invoked.entryId,
 					author: { kind: "member", handle: user.login },
 					text,
 					ts: now(),
+					...(steer && !source ? { turnGiven: true as const } : {}),
 				};
 				if (item) lineUp(context, fresh, item);
 				let row = idle && !source && lineStore(context)
@@ -4070,6 +4098,8 @@ async function processSend(
 		...(references?.length ? { references } : {}),
 		...withAttachments,
 		delivery: savedDelivery,
+		// Given to the running turn, it is saved so until that turn has it and ends (`turnGiven`).
+		...(steer && !idle ? { turnGiven: true as const } : {}),
 	};
 	let item: Queued | undefined;
 	// The row of the turn it starts at once, saved before it: the message is saved marked as running,
@@ -6570,6 +6600,13 @@ async function run(
 		if (marked && !handedOver) {
 			delete marked.turnRunning;
 			delete marked.turnWrote;
+		}
+		// What was given to it and it took ended with it: saved so with its end.
+		if (!handedOver) {
+			for (let id of chat.givenTaken ?? []) {
+				delete (chat.entries.find(entry => entry.id === id) as MemberEntry | undefined)?.turnGiven;
+			}
+			chat.givenTaken = undefined;
 		}
 		let ended = false;
 		try {
