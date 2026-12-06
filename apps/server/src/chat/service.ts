@@ -337,6 +337,11 @@ type MemberRequest = Pick<ActiveMemberRequest, "entryId" | "userId" | "focus"> &
 export type Ended = {
 	/** `skipped` means it never ran, because it was spent or withdrawn first. */
 	status: "done" | "stopped" | "failed" | "skipped";
+	/**
+	 * It never reached the Planner because this process began stopping: nothing of it was sent, so
+	 * the next process may send it, once.
+	 */
+	unsent?: true;
 	/** The last thing the Planner said in Chat during the turn, if anything. */
 	text?: string;
 };
@@ -4252,7 +4257,7 @@ export function instruct(
 		if (reservation) {
 			if (startsHeld) {
 				reservation.release();
-				return report(about, { status: "failed" });
+				return report(about, { status: "failed", unsent: true });
 			}
 			reservation.take();
 			startRun(context, handle, text, about, about.reader ? undefined : context.claimantSessionId);
@@ -5549,6 +5554,8 @@ async function run(
 	// The turn a failure notice names, kept past `finally`, which clears the live fields.
 	let began: { request?: string; focus?: string } = {};
 	let skipped = false;
+	// An instruction's turn this process's stop cut off before anything of it was sent.
+	let unsent = false;
 	// What the room said that this turn's prompt took, and whether its prompt went out: a turn that
 	// failed before it did (refused for its payer, a link that dropped, a stop) gives it back for the
 	// next turn.
@@ -5979,6 +5986,7 @@ async function run(
 		// opened sent nothing: the restart cut it off before it began, as it cuts a running turn.
 		let cut = chat.restartCut
 			|| (startsHeld && !sendStarted && err instanceof PlannerOwnerUnavailableError);
+		unsent = cut && startsHeld && !sendStarted && !jobTurn && !member;
 		// A job that gave way to a person's turn did not fail: it runs again later.
 		if (!jobTurn?.preempted) console.error("[chat] turn failed:", loggedFailure(err));
 		// A stop the room asked for is not a failure; an interruption is.
@@ -6300,6 +6308,7 @@ async function run(
 				: stopped
 				? "stopped"
 				: "done",
+			...(unsent && !persistenceError ? { unsent: true as const } : {}),
 			...(said?.text.trim() ? { text: said.text } : {}),
 		});
 	}
