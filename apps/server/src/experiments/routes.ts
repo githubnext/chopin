@@ -6250,7 +6250,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			options.lease(),
 			channel.id,
 			machine.id,
-			({ chain, state, machine }) => ({
+			({ chain, state, machine, signerRevoked }) => ({
 				result: {
 					chain,
 					baseId: state?.chain === chain ? state.baseId : undefined,
@@ -6260,6 +6260,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					// Whether this chain's files are sealed, and whether a fork's first generation was copied.
 					sealed: state?.chain === chain && !!state.sealed,
 					copied: state?.chain === chain && !!state.forkedFrom,
+					// Whether an operator revoked the signer of a saved point it hasn't saved its own over yet.
+					revoked: signerRevoked,
 				},
 			}),
 		);
@@ -6275,6 +6277,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				sealedNow
 					? "This document started from a saved point before snapshot encryption was turned on, so its Planner can't start from it. Reset the Planner to start again from the repository's base."
 					: "This document started from a saved point while snapshot encryption was on, which is off now, so its Planner can't start from it. Turn snapshot encryption back on, or reset the Planner to start again from the repository's base.",
+			);
+		}
+		// A sealed fork whose saved point's signer an operator revoked is copied by no copier: said, never
+		// waited on.
+		if (sealedNow && selected.fork !== undefined && selected.revoked) {
+			snapshotStartWaiters.add(machine.id);
+			return snapshotStartBlocked(
+				channel.id,
+				selected.chain,
+				"snapshot-signer-revoked",
+				"An operator revoked the machine that signed the saved point this document started from, so Chopin won't copy it. Reset the Planner to start again from the repository's base.",
 			);
 		}
 		// A sealed fork's first generation is a copier's: nothing is handed out until the copy is
@@ -7348,6 +7361,23 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		);
 	}
 	/**
+	 * Ends a copy that can't go on, spending its copier, and says why: its time is up, or an operator
+	 * revoked the signer of the saved point it copies, which no copier then copies.
+	 */
+	async function copyEnded(copy: { id: string; machineId: string }, why: "expired" | "failed") {
+		await auth.storage.machines.endCopy(options.lease(), copy.id, copy.machineId, why);
+		return copyEndedAnswer(why);
+	}
+	/** A copier told its copy ended: `expired` past its time, `failed` for its saved point's signer. */
+	function copyEndedAnswer(why: "expired" | "failed") {
+		return json({
+			error: "fork-copy-ended",
+			message: why === "expired"
+				? "This copy's time ran out, so Chopin ended it. The fork waits for another copier."
+				: "An operator revoked the machine that signed the saved point this copy is for, so Chopin doesn't copy it.",
+		}, 409);
+	}
+	/**
 	 * Ends copies past their time, as the database's clock says: each spends its copier, and its fork
 	 * waits for another. The writer runs it with its other cleanups.
 	 */
@@ -7367,6 +7397,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		fit(z.object({}).strict(), await body(request));
 		await expireForkCopies();
 		let open = await auth.storage.machines.openCopy(machine.id);
+		if (open && !(open.leftMs > 0)) return await copyEnded(open, "expired");
+		if (open?.signerRevoked) return await copyEnded(open, "failed");
 		for (let waiting of open ? [] : await auth.storage.machines.copiesWaiting()) {
 			let destination = await auth.storage.channels.get(waiting.destination);
 			if (!destination || !await forkerReads(destination, waiting.fork.by)) continue;
@@ -7374,7 +7406,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				id: crypto.randomUUID(),
 				destination: destination.id,
 				machineId: machine.id,
-				expiresAt: new Date(auth.clock().getTime() + COPY_MS),
+				forMs: COPY_MS,
 			});
 			if (leased !== "leased") continue;
 			open = await auth.storage.machines.openCopy(machine.id);
@@ -7420,6 +7452,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			unavailable.headers.set("retry-after", "30");
 			return unavailable;
 		}
+		// Ended, past its time or its saved point's signer revoked while Azure and Key Vault answered:
+		// nothing is handed out. Storage's time left is counted on this process's monotonic clock from
+		// before it was asked, and nothing is awaited from here to the answer.
+		let asked = performance.now();
+		let still = await auth.storage.machines.openCopy(machine.id);
+		if (still?.id !== open.id) fail("run-unknown", "This copier holds no such copy now.");
+		if (!(still.leftMs > 0)) return await copyEnded(still, "expired");
+		if (still.signerRevoked) return await copyEnded(still, "failed");
 		let [source, own, baseKey] = opened;
 		let [sourceGrant, storeGrant, baseGrant] = grants;
 		let key = (opened: { version: number; key: Uint8Array }) => ({
@@ -7438,6 +7478,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			turn: `copy-${open.id}`,
 			copyOf: open.fork.record.attestationFingerprint,
 			expiresAt: open.expiresAt.toISOString(),
+			// What the copy has left by storage's clock, which the copier times its work from: never its
+			// own clock against `expiresAt`.
+			expiresInMs: Math.floor(still.leftMs - (performance.now() - asked)),
 			source: {
 				...sourceGrant,
 				chain: open.fork.chain,
@@ -7532,7 +7575,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			|| head.manifestSha256 !== input.manifestSha256
 			|| checkpointFingerprint(head.attestation) !== checkpoint.attestationFingerprint
 		) return await refused();
-		let recorded = await auth.storage.machines.endCopy(
+		let ended = await auth.storage.machines.endCopy(
 			options.lease(),
 			open.id,
 			machine.id,
@@ -7550,7 +7593,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				manifestSha256: input.manifestSha256,
 			},
 		);
-		if (!recorded) fail("run-unknown", "The fork changed while Chopin recorded its copy.");
+		if (!ended) fail("run-unknown", "The fork changed while Chopin recorded its copy.");
+		// Past its time by storage's clock, or its saved point's signer revoked: ended, not recorded.
+		if (ended !== "recorded") return copyEndedAnswer(ended);
 		return json({ generation: 1 });
 	});
 	/** A builder's report, as `/api/connector/base-build/result` takes it. */

@@ -186,6 +186,17 @@ function machine(row: MachineRow): StoredMachine {
 const BUILDER_KEY = "builder:";
 type KeyRow = Omit<StoredSnapshotKey, "wrapped"> & { wrapped: Uint8Array | Buffer };
 const KEY_COLUMNS = `document, purpose, version, wrapper_id AS "wrapperId", wrapped`;
+/**
+ * Whether the machine that signed a saved point is gone, or its signing revoked, as a wake reads it:
+ * its row held `FOR SHARE` until the transaction ends, so it isn't revoked before then.
+ */
+async function signerRevoked(transaction: TransactionSQL, signerMachineId: string) {
+	let [signer] = await transaction<{ revoked: boolean }[]>`
+		SELECT snapshot_signer_revoked_at IS NOT NULL AS revoked FROM machines
+		WHERE id = ${signerMachineId} FOR SHARE
+	`;
+	return !signer || signer.revoked;
+}
 type CopyRow = {
 	id: string;
 	destination: string;
@@ -1906,7 +1917,7 @@ export class PostgresMachineStore implements MachineStore {
 	}
 	leaseCopier(
 		lease: Lease,
-		copy: { id: string; destination: string; machineId: string; expiresAt: Date },
+		copy: { id: string; destination: string; machineId: string; forMs: number },
 	) {
 		return this.run(
 			"lease a fork's copier",
@@ -1929,10 +1940,15 @@ export class PostgresMachineStore implements MachineStore {
 					FOR UPDATE
 				`;
 					if (!machine) return "busy";
-					// One open copy per fork, and one copy per machine, ever.
+					// The saved point's signer, kept and unrevoked, held so it isn't revoked before this commits.
+					if (await signerRevoked(transaction, state.fork.record.signerMachineId)) return "busy";
+					// One open copy per fork, and one copy per machine, ever. Its time is the database's.
 					let made = await transaction<{ id: string }[]>`
-					INSERT INTO fork_copies (id, destination, machine_id, expires_at)
-					VALUES (${copy.id}, ${copy.destination}, ${copy.machineId}, ${copy.expiresAt})
+					INSERT INTO fork_copies (id, destination, machine_id, leased_at, expires_at)
+					VALUES (
+						${copy.id}, ${copy.destination}, ${copy.machineId}, statement_timestamp(),
+						statement_timestamp() + ${copy.forMs} * interval '1 millisecond'
+					)
 					ON CONFLICT DO NOTHING
 					RETURNING id
 				`;
@@ -1942,13 +1958,33 @@ export class PostgresMachineStore implements MachineStore {
 	}
 	openCopy(machineId: string) {
 		return this.run("read a machine's open fork copy", async () => {
-			let [row] = await this.sql<Array<CopyRow & { state: SnapshotState | string }>>`
-				SELECT ${this.sql.unsafe(COPY_COLUMNS)}, snapshot_state.state
+			let [row] = await this.sql<
+				Array<
+					CopyRow & {
+						state: SnapshotState | string;
+						leftMs: number | string;
+						signerRevoked: boolean;
+					}
+				>
+			>`
+				SELECT ${this.sql.unsafe(COPY_COLUMNS)}, snapshot_state.state,
+					GREATEST(0, EXTRACT(EPOCH FROM (fork_copies.expires_at - statement_timestamp())) * 1000)
+						AS "leftMs",
+					signer.id IS NULL OR signer.snapshot_signer_revoked_at IS NOT NULL AS "signerRevoked"
 				FROM fork_copies JOIN snapshot_state ON snapshot_state.document = fork_copies.destination
+				LEFT JOIN machines AS signer
+					ON signer.id = snapshot_state.state->'fork'->'record'->>'signerMachineId'
 				WHERE fork_copies.machine_id = ${machineId} AND fork_copies.outcome IS NULL
 			`;
 			let fork = row && parsed(row.state)?.fork;
-			return row && fork ? { ...forkCopy(row), fork } : undefined;
+			return row && fork
+				? {
+					...forkCopy(row),
+					fork,
+					leftMs: Math.floor(Number(row.leftMs)),
+					signerRevoked: row.signerRevoked,
+				}
+				: undefined;
 		});
 	}
 	copiesWaiting() {
@@ -1962,6 +1998,11 @@ export class PostgresMachineStore implements MachineStore {
 					AND NOT EXISTS (
 						SELECT 1 FROM fork_copies
 						WHERE fork_copies.destination = snapshot_state.document AND fork_copies.outcome IS NULL
+					)
+					AND EXISTS (
+						SELECT 1 FROM machines AS signer
+						WHERE signer.id = snapshot_state.state->'fork'->'record'->>'signerMachineId'
+							AND signer.snapshot_signer_revoked_at IS NULL
 					)
 			`;
 			return rows.flatMap(row => {
@@ -1990,22 +2031,31 @@ export class PostgresMachineStore implements MachineStore {
 		return this.run(
 			"end a fork copy",
 			() =>
-				this.sql.begin(async (transaction): Promise<boolean> => {
+				this.sql.begin(async (transaction): Promise<ForkCopy["outcome"]> => {
 					await this.fence(transaction, lease);
-					let [copy] = await transaction<{ destination: string }[]>`
-					SELECT destination FROM fork_copies
+					let [copy] = await transaction<{ destination: string; live: boolean }[]>`
+					SELECT destination, expires_at > statement_timestamp() AS live FROM fork_copies
 					WHERE id = ${id} AND machine_id = ${machineId} AND outcome IS NULL
 					FOR UPDATE
 				`;
-					if (!copy) return false;
+					if (!copy) return undefined;
+					let state: SnapshotState | undefined;
 					if (outcome === "recorded") {
 						let [found] = await transaction<{ state: SnapshotState | string }[]>`
 						SELECT snapshot_state.state FROM channels
 						JOIN snapshot_state ON snapshot_state.document = channels.id
 						WHERE channels.id = ${copy.destination} FOR UPDATE OF channels
 					`;
-						let state = found && parsed(found.state);
-						if (!state?.fork || state.head || !head || head.generation !== 1) return false;
+						state = found && parsed(found.state);
+						if (!state?.fork || state.head || !head || head.generation !== 1) return undefined;
+						// Past its time by the database's clock, or its saved point's signer revoked meanwhile:
+						// no copy is recorded.
+						if (!copy.live) outcome = "expired";
+						else if (await signerRevoked(transaction, state.fork.record.signerMachineId)) {
+							outcome = "failed";
+						}
+					}
+					if (outcome === "recorded" && state?.fork && head) {
 						let { fork, ...rest } = state;
 						let next: SnapshotState = {
 							...rest,
@@ -2037,7 +2087,7 @@ export class PostgresMachineStore implements MachineStore {
 					UPDATE fork_copies SET outcome = ${outcome}, ended_at = statement_timestamp()
 					WHERE id = ${id}
 				`;
-					return true;
+					return outcome;
 				}),
 		);
 	}
