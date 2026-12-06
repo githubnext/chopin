@@ -119,6 +119,7 @@ export type VmContext = {
 	hosts?: readonly string[];
 	/** Real paths; the file system's by default. */
 	real?: (path: string) => string;
+	snapshot?: { work: string; home: string };
 };
 
 /** What a launch asks of its guest (the fields of `Launch` the spec reads). */
@@ -295,6 +296,14 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 	let owned = new Set((launch.own ?? []).map(real));
 	let repository = launch.repository;
 	let cwd = repository ? undefined : real(launch.cwd);
+	let snapshot = context.snapshot;
+	if (
+		snapshot && (real(snapshot.work) !== snapshot.work || real(snapshot.home) !== snapshot.home)
+	) {
+		throw new SandboxRefused(
+			"Not run: a pool snapshot export leads to a different folder. Check the pool image helper.",
+		);
+	}
 	let writes = [
 		...(launch.writable ?? []).map(real),
 		...launch.agentHome ? [real(launch.agentHome)] : [],
@@ -306,9 +315,11 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 			);
 		}
 	}
+	if (snapshot) writes.push(snapshot.work, snapshot.home);
+	let cwdRead = cwd && !(snapshot && within(cwd, snapshot.work)) ? [cwd] : [];
 	let reads = [
 		...[...owned].filter(path => !writes.includes(path)),
-		...cwd ? [cwd] : [],
+		...cwdRead,
 		...(launch.reads ?? []).map(real),
 		// The git directory a guest repository is cloned from: read whole, never written.
 		...repository ? [real(repository.source)] : [],
@@ -320,7 +331,7 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 		...(launch.reads ?? []).map(real),
 		...repository ? [real(repository.source)] : [],
 		...[...owned].filter(path => !writes.includes(path)),
-		...cwd && !owned.has(cwd) ? [cwd] : [],
+		...cwdRead.filter(path => !owned.has(path)),
 	];
 	for (let path of readOnly) {
 		let writable = writes.find(other => within(path, other));
@@ -377,7 +388,7 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 		if (WINDOWS_ONLY.has(name.toUpperCase())) continue;
 		environment[name] = reached(guest(value));
 	}
-	let home = launch.agentHome ? real(launch.agentHome) : "/tmp/home";
+	let home = snapshot?.home ?? (launch.agentHome ? real(launch.agentHome) : "/tmp/home");
 	if (repository) {
 		Object.assign(environment, {
 			CHOPIN_GUEST_REPOSITORY: repository.path,

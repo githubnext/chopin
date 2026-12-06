@@ -93,6 +93,34 @@ describe("what a launch's sandbox is given", () => {
 		]);
 	});
 
+	test("a restored image shares only its helper-exported work and home alongside the private agent state", () => {
+		let snapshot = {
+			work: "/srv/pool/exports/planner.work",
+			home: "/srv/pool/exports/planner.home",
+		};
+		let spec = vmSpec({ ...launch, repository: undefined, cwd: snapshot.work }, {
+			...CONTEXT,
+			snapshot,
+		});
+		expect(spec.environment.HOME).toBe(snapshot.home);
+		expect(spec.shares).toEqual([
+			{ host: `${run}.agent`, guest: `${run}.agent`, mode: "rw" },
+			{ host: snapshot.work, guest: snapshot.work, mode: "rw" },
+			{ host: snapshot.home, guest: snapshot.home, mode: "rw" },
+			{ host: `${run}.tokens`, guest: `${run}.tokens`, mode: "ro" },
+		]);
+		expect(() => vmSpec({ ...launch, writable: ["/srv/pool"] }, { ...CONTEXT, snapshot })).toThrow(
+			SandboxRefused,
+		);
+		expect(() =>
+			vmSpec(launch, {
+				...CONTEXT,
+				snapshot,
+				real: path => path === snapshot.work ? "/srv/other" : path,
+			})
+		).toThrow(SandboxRefused);
+	});
+
 	test("a guest writes nothing outside chopin's state directory", () => {
 		expect(() => vmSpec({ ...launch, writable: ["/home/mona/src/app"] }, CONTEXT)).toThrow(
 			SandboxRefused,

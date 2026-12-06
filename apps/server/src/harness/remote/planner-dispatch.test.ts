@@ -2194,6 +2194,87 @@ describe("the pool", () => {
 		await expect(rawLink(server.url, credential)).rejects.toThrow("raw link failed");
 	});
 
+	it("keeps repeated snapshot waits out of the start breaker without extending a runner's deadline", async () => {
+		let world = await dispatchServer({
+			app: teamApp().app,
+			operators: ["member"],
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: fakeSnapshotStore(),
+			snapshotBase: false,
+		});
+		let { machine, channel, runtime, visit, send, skew } = world;
+		for (let i = 0; i < 5; i++) {
+			await visit();
+			let runner = await machine(`pool-restore-${i}`, { headers: CONNECTOR });
+			expect(await runner.poll([])).toMatchObject({
+				kind: "planners",
+				planners: [{ id: channel.id }],
+			});
+			let planner = await runner.credential();
+			let reported = await send("/api/connector/snapshot-store/status", {
+				bearer: runner.token,
+				headers: CONNECTOR,
+				body: { planner, state: "base-unavailable" },
+			});
+			expect(reported.status, `${i}: ${await reported.text()}`).toBe(204);
+			expect(await runtime.runnerStatus(channel.id)).toMatchObject({
+				reason: "restoring-snapshots",
+			});
+			skew.ms += 10 * 60_000 + 1;
+			let demand = await (await send("/api/pool/demand", { login: "member" })).json();
+			expect(demand.startBreaker).toEqual({ state: "closed" });
+			expect(runtime.runnerState(runner.id).closeWhy).toBe("start-deadline");
+			expect((await runtime.plannerStarting(channel.id))?.failure?.code).not.toBe("start-stalled");
+			skew.ms = 0;
+		}
+	});
+
+	for (let asker of ["its person", "another person"] as const) {
+		it(`keeps a Planner whose restore missed its start ahead of a later ask by ${asker}`, async () => {
+			let world = await dispatchServer({
+				app: teamApp().app,
+				operators: ["member"],
+				caps: { planners: 1, runs: 2 },
+				snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+				snapshotStore: fakeSnapshotStore(),
+				snapshotBase: false,
+			});
+			let { machine, channel, runtime, visit, send, skew, storage } = world;
+			await visit();
+			let notes = await storage.channels.create({
+				id: crypto.randomUUID(),
+				repositoryId: channel.repositoryId,
+				repositoryOwner: channel.repositoryOwner,
+				repositoryName: channel.repositoryName,
+				title: "Notes document",
+				createdBy: "U_member",
+				now: new Date(),
+			});
+			skew.ms += 1_000;
+			await runtime.plannerAsked(
+				notes.id,
+				"chat-send",
+				asker === "its person" ? "U_member" : "U_rival",
+			);
+			let runner = await machine("pool-restore", { headers: CONNECTOR });
+			expect(await runner.poll([])).toMatchObject({ planners: [{ id: channel.id }] });
+			let planner = await runner.credential();
+			let reported = await send("/api/connector/snapshot-store/status", {
+				bearer: runner.token,
+				headers: CONNECTOR,
+				body: { planner, state: "base-unavailable" },
+			});
+			expect(reported.status).toBe(204);
+			// Its restore can't reach the store before its start deadline: Chopin starts it again,
+			// where it stood in line and with its person's turn, ahead of the ask that came after it.
+			skew.ms += 10 * 60_000 + 1;
+			await send("/api/pool/demand", { login: "member" });
+			expect(runtime.runnerState(runner.id).closeWhy).toBe("start-deadline");
+			expect(await runtime.plannerStarting(channel.id)).toMatchObject({ waiting: 1 });
+			expect(await runtime.plannerStarting(notes.id)).toMatchObject({ waiting: 2 });
+		});
+	}
+
 	it("a configured store hands out no document credential while snapshot images are off", async () => {
 		let { first, visit, send } = await pooled(undefined, { snapshotStore: fakeSnapshotStore() });
 		await visit();

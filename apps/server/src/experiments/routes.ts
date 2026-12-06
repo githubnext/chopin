@@ -1449,6 +1449,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					}
 					break;
 				case "planner-started":
+					snapshotStartWaiters.delete(machineId);
+					snapshotRestoreStages.delete(machineId);
 					// It started: its misses so far are forgiven, and Planners start on the pool.
 					if (effect.document) {
 						forgetStart(effect.document);
@@ -1585,6 +1587,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				try {
 					await auth.storage.machines.spend(options.lease(), machineId, auth.clock());
 					snapshotStartWaiters.delete(machineId);
+					snapshotRestoreStages.delete(machineId);
 				} catch (error) {
 					console.error("chopin: could not spend a pool machine -", error);
 					return false;
@@ -1626,8 +1629,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * End a runner's Planner's copy there: its link closes, its credentials, App tokens, repository
 	 * login and hold end, its place in the line goes, and its connector hears it left, so it removes
 	 * what it kept. False where it can't be now: its runner still owes it, and it is ended again.
-	 * One the machine couldn't start for want of restoring its saved files (`sentBack`) goes back in
-	 * line where it stood, with its person's turn, before anyone's ask for it places it anew.
+	 * One the machine couldn't start for want of restoring its saved files (`sentBack`), or whose
+	 * restore there missed its start deadline, goes back in line where it stood, with its person's
+	 * turn, before anyone's ask for it places it anew.
 	 */
 	async function endRunnerPlanner(machineId: string, documentId: string): Promise<boolean> {
 		let id = plannerItem(documentId);
@@ -1638,10 +1642,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			console.error("chopin: could not end a runner's Planner -", error);
 			return false;
 		}
-		if (sentBack.get(id) === machineId && poolQueue.machineOf(id) === machineId) {
+		let runner = runnerOf(machineId);
+		let retryRestore = snapshotRestoreStages.get(machineId) === documentId
+			&& runnerCloseWhy(runner) === "start-deadline";
+		if ((sentBack.get(id) === machineId || retryRestore) && poolQueue.machineOf(id) === machineId) {
 			poolQueue.requeue(id);
 		} else poolQueue.release(id);
 		plannerStopped(machineId, documentId);
+		snapshotRestoreStages.delete(machineId);
 		if (plannerRequests.has(documentId)) {
 			let channel = await auth.storage.channels.get(documentId);
 			if (channel) poolPlannerMachine(channel);
@@ -1712,7 +1720,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		machineId: string,
 		how: "start-deadline" | "start-failed",
 	) {
-		if (snapshotStartWaiters.has(machineId)) return;
+		if (
+			snapshotStartWaiters.has(machineId) || snapshotRestoreStages.get(machineId) === documentId
+		) return;
 		let said = startFailures.get(documentId)?.get(machineId);
 		if (!said || START_FAILURE_SIDE[said.kind] === "machine") {
 			breakerStep({ type: "miss", document: documentId, machine: machineId });
@@ -1946,6 +1956,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	let snapshotNeeds = new Map<string, string>();
 	let snapshotHelpers = new Set<string>();
 	let snapshotStartWaiters = new Set<string>();
+	let snapshotRestoreStages = new Map<string, string>();
 	/**
 	 * The Planners a machine couldn't start for want of restoring their saved files, by item, and that
 	 * machine, until their copy there ends (`endRunnerPlanner`, tried again while it can't).
@@ -6365,6 +6376,60 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			},
 		});
 	});
+	async function snapshotUnavailableNotice(document: string, machine: string) {
+		console.warn(`chopin: snapshot store unavailable machine=${machine} document=${document}`);
+		let date = auth.clock().toISOString().slice(0, 10);
+		await options.snapshotNotice?.(document, {
+			id: `snapshot-store-unavailable:${document}:${date}`,
+			text:
+				"Chopin can't reach this session's saved files right now. It keeps unsaved files on the current machine while it retries.",
+		}).catch(() => console.error("chopin: could not post the snapshot store notice"));
+	}
+
+	route("POST", "/api/connector/snapshot-store/status", async request => {
+		compatible(request, auth.config.origin, recommended);
+		microvmsOnly(request, auth.config.origin, recommended);
+		let machine = await machineOf(request);
+		if (
+			!sameToken(await machineRefusal(() => auth.machines.current(machine.id)), machine.tokenHash)
+		) {
+			fail("machine-revoked");
+		}
+		if (!auth.config.snapshotImages || !options.snapshotStore) fail("not-found");
+		let { planner, state } = z.object({
+			planner: z.string().min(1).max(1024),
+			state: z.enum(["restoring", "store-unavailable", "base-unavailable", "ready"]),
+		}).strict().parse(await body(request));
+		if (machine.owner.kind !== "pool" || !machine.helperPublicKey) fail("run-unknown");
+		let { channel } = await snapshotPlanner(machine, planner);
+		let document = channel.id;
+		return await connections.locked("pool", async () => {
+			await readPoolRunners();
+			let runner = runnerOf(machine.id);
+			if (
+				runnerDocument(runner) !== document || !admits(runner)
+				|| !sameToken(
+					await machineRefusal(() => auth.machines.current(machine.id)),
+					machine.tokenHash,
+				)
+			) {
+				fail("run-unknown");
+			}
+			if (state === "ready") {
+				if (snapshotRestoreStages.delete(machine.id)) options.runnerChanged?.(document);
+			} else if (startingDispatched(runner)) {
+				if (!snapshotRestoreStages.has(machine.id)) {
+					snapshotRestoreStages.set(machine.id, document);
+					options.runnerChanged?.(document);
+				}
+			}
+			if (state === "store-unavailable") {
+				void snapshotUnavailableNotice(document, machine.id);
+			}
+			return new Response(null, { status: 204 });
+		});
+	});
+
 	async function snapshotPlanner(machine: StoredMachine, planner: string) {
 		let issued = await mcpSources.plannerCredential(credentialDigest(planner));
 		if (
@@ -8417,6 +8482,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return { ...said, phase: "waiting", reason: "pool-start-paused" };
 		}
 		if (phase === "none") return said;
+		if (!started && open && snapshotRestoreStages.get(open) === documentId) {
+			return { ...said, phase: "connecting", reason: "restoring-snapshots" };
+		}
 		if (phase !== "waiting") return { ...said, phase };
 		// Unschedulable, not silent: the pool has no VM of its OS at all, not even one being made; or
 		// none made at the size its OS's runners are made at now, as until the next pool deploy after
@@ -8732,6 +8800,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			});
 			return ack.saved;
 		});
+		if (!report.flushed && report.omitted?.some(item => item.reason === "store-unavailable")) {
+			await snapshotUnavailableNotice(documentId, machineId);
+		}
 		if (report.flushed && !saved) {
 			console.warn(
 				`chopin: snapshot checkpoint refused machine=${machineId} document=${documentId}`,

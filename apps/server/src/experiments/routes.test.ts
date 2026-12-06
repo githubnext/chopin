@@ -6105,6 +6105,7 @@ const CONNECTOR_ROUTES = {
 	"POST /api/connector/repository-store": "probe",
 	"POST /api/connector/repository-store/end": "only ends a login",
 	"POST /api/connector/snapshot-store": "probe",
+	"POST /api/connector/snapshot-store/status": "probe",
 	"POST /api/connector/snapshot-store/alias": "probe",
 	"POST /api/connector/snapshot-probe": "probe",
 	"POST /api/connector/base-build":
@@ -6426,6 +6427,17 @@ test("every connector route writes or hands back what a machine's token asks for
 		"POST /api/connector/snapshot-probe": {
 			"{}": async () => {
 				await refused("/api/connector/snapshot-probe", {});
+			},
+		},
+		"POST /api/connector/snapshot-store/status": {
+			"{planner,state}": async () => {
+				let paired = await fresh();
+				let { token: planner } = await plannerCredential(paired);
+				await refused(
+					"/api/connector/snapshot-store/status",
+					{ planner, state: "restoring" },
+					paired,
+				);
 			},
 		},
 		"POST /api/connector/snapshot-store": {

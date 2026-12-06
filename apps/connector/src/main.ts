@@ -34,6 +34,7 @@ import {
 } from "./machine";
 import { createOutput } from "./output";
 import { commandWords, dispatchedPlanners } from "./planner";
+import { hostSnapshotPaths } from "./snapshot-engine";
 import { launchGate } from "./launch-gate";
 import { runWork } from "./run";
 import {
@@ -942,6 +943,9 @@ export async function connect(
 		if (!stored && !attestPairing && !poolPairing) poolKey();
 		let audience = attestPairing;
 		let helperPath = parsed.options.get("image-helper") ?? process.env.CHOPIN_IMAGE_HELPER;
+		let snapshot = !installing && plannerCommand.length && report.engine === "mxc"
+			? hostSnapshotPaths(process.env, helperPath)
+			: undefined;
 		let machine = stored
 			?? await pair({
 				url,
@@ -1013,6 +1017,7 @@ export async function connect(
 				env,
 				sandbox,
 				machineStore,
+				...(snapshot ? { snapshot } : {}),
 				// How many Planner launches start at once, in the order they asked.
 				gate: launchGate(),
 			})

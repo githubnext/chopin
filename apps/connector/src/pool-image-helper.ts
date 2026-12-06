@@ -87,13 +87,15 @@ export function imageDocument(value: unknown) {
 
 export async function askImageHelper(
 	path: string,
-	request: { op: string; challenge?: Record<string, unknown> },
+	request: { op: string } & Record<string, unknown>,
 	signal: AbortSignal,
 	expiresAt = Infinity,
 ) {
 	let line = Buffer.from(`${JSON.stringify(request)}\n`);
 	if (line.length > MAX_REQUEST_BYTES) {
-		throw helperError("The pool image challenge is too large. Check the server version.");
+		throw helperError(
+			"The request to the pool image helper is too large. Check the server and helper versions.",
+		);
 	}
 	let time = Math.min(HELPER_TIMEOUT_MS, expiresAt - Date.now());
 	if (time <= 0) {

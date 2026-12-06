@@ -204,7 +204,6 @@ const REQUESTS = new Set([
 	"machine.ts exchangeMcpToken",
 	"machine.ts imageRequest",
 	"machine.ts metadataTakesExchange",
-	"machine.ts post",
 	"machine.ts postResponse",
 	"machine.ts takes",
 	"mcp.ts remote",

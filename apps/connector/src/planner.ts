@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, utimes } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, utimes } from "node:fs/promises";
+import { basename, join } from "node:path";
 import type { Readable } from "node:stream";
 import type { PlannerAssignment } from "@chopin/protocol/connector";
 import { checkedHow, startFailureKind } from "@chopin/protocol/planner-start";
@@ -11,6 +11,9 @@ import {
 	plannerCredential,
 	type PlannerStartFailure,
 	reportPlannerFailure,
+	reportSnapshotStatus,
+	requestSnapshotGrant,
+	snapshotAlias,
 } from "./machine";
 import { ConnectorError } from "./mcp";
 import { backoff, delay, HEALTHY_MS, transient } from "./reconnect";
@@ -51,11 +54,16 @@ import {
 import { atMost, background, later } from "./background";
 import { errorLine, redacted, shownText } from "./terminal-text";
 import { type LaunchLines, launchLines } from "./launch-lines";
+import { PlannerImage, PlannerSnapshotBlocked } from "./planner-image";
+import type { HostSnapshotPaths } from "./snapshot-engine";
+import { startSnapshotService } from "./snapshot-service";
 
 /** How long a stopped Planner backend has to exit before it is killed. */
 const STOP_GRACE_MS = 5000;
 /** The longest a launch holds its gate slot without hearing its workload start. */
 const BOOT_SLOT_MS = 60_000;
+const IMAGE_WAIT_MS = 9 * 60_000;
+const IMAGE_RETRY_MS = 5_000;
 /**
  * How long a Planner Chopin withdrew as it yields (see `PlannerControl.yielded`) has to exit by
  * itself before it is stopped. Chopin has closed its link, which a backend closes its sessions and
@@ -154,6 +162,7 @@ export function dispatchedPlanners(options: {
 	machineStore?: MachineStores;
 	/** How many Planners boot at once; a launch waits for a slot (see `launchGate`). */
 	gate?: LaunchGate;
+	snapshot?: HostSnapshotPaths;
 	/** How long a yielded Planner has to exit by itself (`YIELD_CLOSE_MS`); for tests. */
 	yieldCloseMs?: number;
 }) {
@@ -171,6 +180,7 @@ export function dispatchedPlanners(options: {
 		hurried?: boolean;
 		/** Chopin withdrew it as it yields: it doesn't start again, and its slot goes with it. */
 		yielded?: boolean;
+		withdrawn?: boolean;
 	};
 	let running = new Map<string, Backend>();
 	/** Withdrawn backends whose launch hasn't gone yet, by document id; the yielded ones are `leaving`. */
@@ -183,6 +193,7 @@ export function dispatchedPlanners(options: {
 		now.abort();
 	};
 	let withdraw = (id: string, backend: Backend, reason?: string, yielded = false) => {
+		backend.withdrawn = true;
 		running.delete(id);
 		let late: ReturnType<typeof setTimeout> | undefined;
 		if (yielded) {
@@ -259,6 +270,7 @@ export function dispatchedPlanners(options: {
 					id: planner.id,
 					signal,
 					yielded: () => backend.yielded === true,
+					withdrawn: () => backend.withdrawn === true,
 					...before ? { after: before } : {},
 					pause: async (ms: number) => {
 						let now = () =>
@@ -349,6 +361,8 @@ type ServedPlanner = {
 	agentStore?: AgentStore;
 	machineStore?: MachineStores;
 	gate?: LaunchGate;
+	snapshot?: HostSnapshotPaths;
+	withdrawn?: () => boolean;
 	/**
 	 * Once the backend exits by itself, whether Chopin still asks for it, so it starts again.
 	 * Without it, a backend that exits is always started again.
@@ -384,6 +398,13 @@ async function servePlanner(options: ServedPlanner) {
 		await runPlanner(options, place);
 	} finally {
 		if (place.launch) await endGuestLaunch(place.launch).catch(() => {});
+		if (place.image && options.withdrawn?.()) {
+			await place.image.detach().catch(() =>
+				options.output.error(
+					"Couldn't detach a withdrawn Planner's image. Check the pool image helper.",
+				)
+			);
+		}
 		let slot = place.slot;
 		if (slot) {
 			let left = leavePlanner(slot, options.sandbox, options.output);
@@ -417,7 +438,67 @@ async function leavePlanner(slot: string, sandbox: Sandbox, output: Output) {
 }
 
 /** What a document's Planner has on this machine: its disk's slot and its launch's folder. */
-type PlannerPlace = { slot?: string; launch?: GuestFolder };
+type PlannerPlace = { slot?: string; launch?: GuestFolder; image?: PlannerImage };
+
+async function freshGrant(
+	options: ServedPlanner,
+	planner: string,
+	id: string,
+	signal: AbortSignal,
+) {
+	for (;;) {
+		let answer = await requestSnapshotGrant(options.url, options.machine, planner, id, signal);
+		if (answer.kind !== "pending") return answer;
+		let status = answer.reason === "base-unavailable"
+			? "base-unavailable" as const
+			: "store-unavailable" as const;
+		await reportSnapshotStatus(options.url, options.machine, planner, status, signal).catch(
+			() => {},
+		);
+		await delay(Math.max(IMAGE_RETRY_MS, answer.retryAfterMs ?? 0), signal);
+		signal.throwIfAborted();
+	}
+}
+
+async function selectPlannerImage(
+	options: ServedPlanner,
+	place: PlannerPlace,
+	planner: string,
+	id: string,
+) {
+	if (!options.snapshot || options.sandbox.report.engine !== "mxc") return undefined;
+	let deadline = AbortSignal.timeout(IMAGE_WAIT_MS);
+	let signal = AbortSignal.any([options.signal, deadline]);
+	let args = [options.url, options.machine, planner] as const;
+	try {
+		let answer = await freshGrant(options, planner, id, signal);
+		if (answer.kind === "legacy") return undefined;
+		await reportSnapshotStatus(...args, "restoring", signal);
+		let image = place.image ??= new PlannerImage(options.snapshot, id);
+		let wake = await image.wake(answer.grant, signal, snapshotAlias(...args), async () => {
+			let refreshed = await freshGrant(options, planner, id, signal);
+			if (refreshed.kind !== "image") {
+				throw new PlannerSnapshotBlocked(
+					"snapshot-refused",
+					"Chopin stopped authorizing the image while it was prepared.",
+				);
+			}
+			return refreshed.grant;
+		});
+		return { image, wake };
+	} catch (error) {
+		if (deadline.aborted && !options.signal.aborted) {
+			throw new PlannerSnapshotBlocked(
+				"timed-out",
+				"The Planner's saved files weren't ready before its start deadline.",
+			);
+		}
+		if (error instanceof PlannerSnapshotBlocked && error.reason === "store-unavailable") {
+			await reportSnapshotStatus(...args, "store-unavailable", signal).catch(() => {});
+		}
+		throw error;
+	}
+}
 
 async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 	let { output, signal } = options;
@@ -504,6 +585,26 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 		 * names its title.
 		 */
 		let shown = id;
+		let snapshot: Awaited<ReturnType<typeof selectPlannerImage>>;
+		try {
+			snapshot = await selectPlannerImage(options, place, credential.token, id);
+		} catch (error) {
+			if (signal.aborted) return;
+			let message = error instanceof PlannerSnapshotBlocked || error instanceof ConnectorError
+				? error.message
+				: "Couldn't prepare the Planner's saved files. Check the pool image and machine log.";
+			output.error(`Can't start the Planner for ${shownText(shown)}: ${shownText(message)}`);
+			let storageWait = error instanceof PlannerSnapshotBlocked
+				&& (error.reason === "store-unavailable" || error.reason === "timed-out");
+			if (!storageWait) {
+				await reportSnapshotStatus(options.url, options.machine, credential.token, "ready", signal)
+					.catch(() => {});
+				report(reportedAs, { attempts: ++streak, ...toldChopin(message), at: Date.now() });
+			}
+			if (options.again && !(await options.again())) return;
+			await pause(backoff(attempt++));
+			continue;
+		}
 		// Its tokens, agent state and disk in folders of its own (see `guests.ts`), and nothing it
 		// prints in the machine's log.
 		let slot = place.slot ??= guestPlannerSlot(options.directory, id);
@@ -585,7 +686,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 					let making = await options.gate?.acquire(signal).catch(() => undefined);
 					if (options.gate && !making) return;
 					try {
-						await prepareDisk(options, shown, worktree, credential.reset);
+						if (!snapshot) await prepareDisk(options, shown, worktree, credential.reset);
 					} finally {
 						making?.();
 					}
@@ -690,25 +791,56 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				// Chopin renewed its credential as another kind of launch, or a guest's for good no more.
 				let ended = tokens?.ended;
 				let store = await sessions;
-				outcome = await launch(
-					{
-						...options,
-						document,
-						shownAs: shown,
-						cwd: checkout,
-						signal: AbortSignal.any([signal, lapsed, ...ended ? [ended] : []]),
-						guest: own,
-						booted,
-						// Never the machine's own store in place of one Chopin refused: then none.
-						agentStore: store,
+				let snapshotService = snapshot && startSnapshotService({
+					wake: snapshot.wake,
+					async save(input, captured, saveSignal) {
+						let planner = tokens ? (await readFile(tokens.file, "utf8")).trim() : credential.token;
+						let answer = await requestSnapshotGrant(
+							options.url,
+							options.machine,
+							planner,
+							id,
+							saveSignal,
+						);
+						if (answer.kind !== "image") return { saved: false, reason: "store-unavailable" };
+						return snapshot.image.save(answer.grant, input, captured, [
+							credential.token,
+							planner,
+							...tokens?.secrets() ?? [],
+							...mcp?.secrets() ?? [],
+							...github?.secrets() ?? [],
+							...store?.secrets() ?? [],
+							...values,
+						], saveSignal);
 					},
-					credential.token,
-					worktree,
-					github!,
-					repository,
-					tokens,
-					mcp,
-				);
+				});
+				if (snapshotService) options.sandbox.allow?.(new URL(snapshotService.url).host);
+				try {
+					outcome = await launch(
+						{
+							...options,
+							document,
+							shownAs: shown,
+							cwd: checkout,
+							signal: AbortSignal.any([signal, lapsed, ...ended ? [ended] : []]),
+							guest: own,
+							booted,
+							// Never the machine's own store in place of one Chopin refused: then none.
+							agentStore: store,
+							snapshot: snapshot && snapshotService
+								? { image: snapshot.image, service: snapshotService.url }
+								: undefined,
+						},
+						credential.token,
+						worktree,
+						github!,
+						repository,
+						tokens,
+						mcp,
+					);
+				} finally {
+					await snapshotService?.close();
+				}
 				if (lapsed.aborted && !signal.aborted) {
 					outcome = { how: (lapsed.reason as Error).message };
 				} else if (ended?.aborted && !signal.aborted) {
@@ -957,6 +1089,7 @@ async function launch(
 		guest: GuestFolder;
 		/** Hears once that its workload started in its sandbox, or never will (see `LaunchGate`). */
 		booted?: () => void;
+		snapshot?: { image: PlannerImage; service: string };
 	},
 	token: string,
 	worktree: string,
@@ -991,11 +1124,34 @@ async function launch(
 				...(mcp ? { CHOPIN_MCP_TOKEN_FILE: mcp.file } : {}),
 				CHOPIN_CHECKOUT: options.cwd,
 				CHOPIN_WORKTREE: guestRepositoryPath(repository, options.sandbox.work),
+				...(options.snapshot
+					? { CHOPIN_SNAPSHOT_SERVICE: options.snapshot.service, ATOMIC_SNAPSHOTS: "0" }
+					: {}),
 				CHOPIN_GITHUB_TOKEN: github.token,
 				CHOPIN_GITHUB_TOKEN_EXPIRES_AT: new Date(github.expiresAt).toISOString(),
 			},
 			stdin: "ignore",
-			...plannerGuest(worktree, options.cwd, repository, options.sandbox.work, options.guest.slot),
+			...(options.snapshot
+				? {
+					cwd: join(
+						options.snapshot.image.exportWork,
+						basename(guestRepositoryPath(repository, options.sandbox.work)),
+					),
+					reads: [options.cwd],
+					own: [tokenFolder(options.guest.slot), agentFolder(options.guest.slot)],
+					agentHome: agentFolder(options.guest.slot),
+					snapshot: {
+						exportsDirectory: options.snapshot.image.paths.exportsDirectory,
+						slot: options.snapshot.image.slot,
+					},
+				}
+				: plannerGuest(
+					worktree,
+					options.cwd,
+					repository,
+					options.sandbox.work,
+					options.guest.slot,
+				)),
 		});
 	} catch (error) {
 		options.booted?.();

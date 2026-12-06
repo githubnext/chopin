@@ -43,6 +43,7 @@ export type Launch = {
 	repository?: GuestRepository;
 	/** The folder its work lasts in between its launches, which outlives it (a Planner's). */
 	disk?: string;
+	snapshot?: { exportsDirectory: string; slot: string };
 	/**
 	 * What it is, as `chopin status` names a launch waiting for room in the machine's pool, and the
 	 * refusal of one that waited too long names the agents filling it: "the Planner of <document>".

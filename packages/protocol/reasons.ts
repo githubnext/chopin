@@ -168,6 +168,7 @@ export const RUNNER_REASONS = [
 	"no-machine-for-os",
 	"no-machine-of-size",
 	"pool-start-paused",
+	"restoring-snapshots",
 ] as const;
 export type RunnerReason = (typeof RUNNER_REASONS)[number];
 

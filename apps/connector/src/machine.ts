@@ -65,6 +65,8 @@ import {
 	imageHelperPath,
 	PoolImageReplacement,
 } from "./pool-image-helper";
+import { snapshotGrant, type SnapshotGrantResult } from "./snapshot-grant";
+import { readSnapshotJson, snapshotObject } from "./snapshot-json";
 
 /**
  * How people run this connector: the installed `chopin` binary, or the downloaded script, which
@@ -790,6 +792,145 @@ async function imageRequest(
 		throw new ConnectorError(
 			"pool-image-request-failed",
 			"Can't reach Chopin to finish setting up this pool VM. Check CHOPIN_URL and network settings.",
+		);
+	}
+}
+
+export async function requestSnapshotGrant(
+	url: string,
+	machine: string,
+	planner: string,
+	document: string,
+	signal: AbortSignal,
+): Promise<SnapshotGrantResult> {
+	let requestSignal = AbortSignal.any([signal, AbortSignal.timeout(IMAGE_REQUEST_MS)]);
+	let response: Response;
+	try {
+		response = await postResponse(
+			`${url}/api/connector/snapshot-store`,
+			JSON.stringify({ planner }),
+			machine,
+			requestSignal,
+			undefined,
+			"error",
+		);
+	} catch {
+		signal.throwIfAborted();
+		throw new ConnectorError(
+			"snapshot-grant-unreachable",
+			"Can't reach Chopin to restore saved files.",
+		);
+	}
+	let value = await readSnapshotJson(response.body, IMAGE_REPLY_BYTES, requestSignal);
+	signal.throwIfAborted();
+	if (response.ok) {
+		let grant = snapshotGrant(value, document);
+		if (grant) return { kind: "image", grant };
+		throw new ConnectorError(
+			"snapshot-grant-invalid",
+			"Chopin returned an invalid snapshot grant. Check the server and connector releases.",
+		);
+	}
+	let code = snapshotObject(value)?.error;
+	if (
+		(response.status === 404 && (code === "not-found" || code === "snapshot-unsupported-os"))
+		|| (response.status === 409 && code === "snapshot-launch-legacy")
+	) return { kind: "legacy" };
+	if (response.status === 503) {
+		let reason = code === "snapshot-settlement-pending"
+			? "settlement-pending" as const
+			: code === "snapshot-base-unavailable"
+			? "base-unavailable" as const
+			: code === "snapshot-store-unavailable"
+			? "store-unavailable" as const
+			: undefined;
+		if (reason) {
+			let retryAfter = response.headers.get("retry-after");
+			let retryAfterMs = retryAfter !== null && /^[0-9]{1,5}$/.test(retryAfter)
+				? Number(retryAfter) * 1000
+				: undefined;
+			return { kind: "pending", reason, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
+		}
+	}
+	throw new ConnectorError(
+		"snapshot-grant-refused",
+		"Chopin refused access to this Planner's saved files. Check its machine and lease.",
+		response.status,
+	);
+}
+
+async function sendSnapshotRequest(
+	url: string,
+	endpoint: "alias" | "status",
+	machine: string,
+	body: Record<string, unknown>,
+	signal: AbortSignal,
+) {
+	let deadline = AbortSignal.any([signal, AbortSignal.timeout(IMAGE_REQUEST_MS)]);
+	let response = await postResponse(
+		`${url}/api/connector/snapshot-store/${endpoint}`,
+		JSON.stringify(body),
+		machine,
+		deadline,
+		undefined,
+		"error",
+	);
+	let parsed = await readSnapshotJson(response.body, IMAGE_REPLY_BYTES, deadline);
+	deadline.throwIfAborted();
+	return { status: response.status, value: snapshotObject(parsed) };
+}
+
+export function snapshotAlias(url: string, machine: string, planner: string) {
+	return {
+		async begin(signal: AbortSignal) {
+			let answer = await sendSnapshotRequest(
+				url,
+				"alias",
+				machine,
+				{ planner, action: "begin" },
+				signal,
+			);
+			if (answer.status === 204) return undefined;
+			let data = answer.value;
+			if (
+				answer.status !== 200 || typeof data?.generation !== "number"
+				|| typeof data.fromGeneration !== "number"
+			) {
+				throw new ConnectorError(
+					"snapshot-alias-refused",
+					"Chopin didn't approve restoring past a newer save.",
+				);
+			}
+			return { generation: data.generation, fromGeneration: data.fromGeneration };
+		},
+		async finish(generation: number, signal: AbortSignal) {
+			let answer = await sendSnapshotRequest(url, "alias", machine, {
+				planner,
+				action: "finish",
+				generation,
+			}, signal);
+			if (answer.status !== 200 || answer.value?.generation !== generation) {
+				throw new ConnectorError(
+					"snapshot-alias-refused",
+					"Chopin didn't confirm the restored generation.",
+				);
+			}
+		},
+	};
+}
+
+export async function reportSnapshotStatus(
+	url: string,
+	machine: string,
+	planner: string,
+	state: "restoring" | "store-unavailable" | "base-unavailable" | "ready",
+	signal: AbortSignal,
+) {
+	let answer = await sendSnapshotRequest(url, "status", machine, { planner, state }, signal);
+	if (answer.status !== 204) {
+		throw new ConnectorError(
+			"snapshot-status-refused",
+			"Chopin didn't accept this Planner's restore status.",
 		);
 	}
 }

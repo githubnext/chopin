@@ -1,0 +1,435 @@
+import { createHash } from "node:crypto";
+import { lstatSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { readOwn, writeOwn } from "./ai-agent";
+import { askImageHelper } from "./pool-image-helper";
+import { type HostSnapshotPaths, runHostSnapshots } from "./snapshot-engine";
+import type { SnapshotGrant } from "./snapshot-grant";
+import { snapshotObject } from "./snapshot-json";
+import type {
+	SnapshotSaveRequest,
+	SnapshotServiceResult,
+	SnapshotWakeReport,
+} from "./snapshot-service";
+
+const COMMAND_CLEANUP_MS = 75_000;
+const REFUSAL =
+	"Couldn't verify the Planner's image. Its files were left on this machine. Check the pool image helper and the machine log.";
+const STORE_ERRORS = new Set([
+	"no-storage",
+	"bad-storage-url",
+	"credentials-missing",
+	"credentials-invalid",
+	"credentials-expired",
+	"access-denied",
+	"unreachable",
+	"throttled",
+]);
+
+type Alias = {
+	begin(signal: AbortSignal): Promise<{ fromGeneration: number; generation: number } | undefined>;
+	finish(generation: number, signal: AbortSignal): Promise<void>;
+};
+type Ledger = {
+	document: string;
+	chain: string;
+	base: string;
+	attached: number;
+	generation: number;
+	turn?: string;
+};
+
+export class PlannerSnapshotBlocked extends Error {
+	constructor(
+		readonly reason: "store-unavailable" | "timed-out" | "snapshot-refused" | "snapshot-conflict",
+		message: string,
+	) {
+		super(message);
+	}
+}
+
+function optionalGeneration(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function readLedger(path: string): Ledger | undefined {
+	let raw = readOwn(path);
+	if (raw === undefined) return undefined;
+	let value = snapshotObject(JSON.parse(raw));
+	if (
+		!value || typeof value.document !== "string" || typeof value.chain !== "string"
+		|| typeof value.base !== "string" || !optionalGeneration(value.attached)
+		|| !optionalGeneration(value.generation) || value.generation < value.attached
+	) throw new PlannerSnapshotBlocked("snapshot-refused", REFUSAL);
+	return {
+		document: value.document,
+		chain: value.chain,
+		base: value.base,
+		attached: value.attached,
+		generation: value.generation,
+		...(typeof value.turn === "string" ? { turn: value.turn } : {}),
+	};
+}
+
+function commandError(value: unknown) {
+	return snapshotObject(snapshotObject(value)?.error);
+}
+
+function problem(value: unknown) {
+	let code = commandError(value)?.code;
+	if (typeof code === "string" && STORE_ERRORS.has(code)) {
+		return new PlannerSnapshotBlocked(
+			"store-unavailable",
+			"Couldn't reach the snapshot store. Check its credentials and connection.",
+		);
+	}
+	return new PlannerSnapshotBlocked("snapshot-refused", REFUSAL);
+}
+
+export class PlannerImage {
+	readonly cwd: string;
+	readonly slot: string;
+	readonly image: string;
+	readonly exportWork: string;
+	readonly #ledgerPath: string;
+	#ledger?: Ledger;
+	#wake?: SnapshotWakeReport;
+
+	constructor(readonly paths: HostSnapshotPaths, readonly document: string) {
+		this.slot = `planner-${createHash("sha256").update(document).digest("hex").slice(0, 48)}`;
+		this.cwd = join(paths.staging, this.slot);
+		this.image = join(paths.images, `${this.slot}.img`);
+		this.exportWork = join(paths.exportsDirectory, `${this.slot}.work`);
+		this.#ledgerPath = join(this.cwd, "mounted.json");
+	}
+
+	#open() {
+		mkdirSync(this.cwd, { mode: 0o700 });
+	}
+
+	#prepare() {
+		try {
+			this.#open();
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+		let dir = lstatSync(this.cwd);
+		if (
+			!dir.isDirectory() || dir.uid !== process.getuid!() || (dir.mode & 0o077)
+			|| realpathSync(this.cwd) !== this.cwd
+		) {
+			throw new PlannerSnapshotBlocked(
+				"snapshot-refused",
+				"The pool snapshot staging folder isn't private. Check the pool image.",
+			);
+		}
+	}
+
+	#options(grant: SnapshotGrant) {
+		return {
+			storeUrl: grant.url,
+			credentialFile: join(this.cwd, "store.json"),
+			baseStoreUrl: grant.base.url,
+			baseCredentialFile: join(this.cwd, "base-store.json"),
+			imageDir: this.paths.images,
+			baseCacheDir: this.paths.baseCache,
+			mountHelper: this.paths.helper,
+			helperImageDir: this.paths.images,
+			helperSlotDir: this.paths.slotsDirectory,
+			chain: grant.chain,
+		};
+	}
+
+	#credentials(grant: SnapshotGrant) {
+		let env = this.#options(grant);
+		writeOwn(env.credentialFile, JSON.stringify(grant.credential));
+		writeOwn(env.baseCredentialFile, JSON.stringify(grant.base.credential));
+		return env;
+	}
+
+	#kept(ledger: Ledger) {
+		writeOwn(this.#ledgerPath, JSON.stringify(ledger));
+		this.#ledger = ledger;
+	}
+
+	get #worktree() {
+		return join(this.paths.slotsDirectory, `${this.slot}.root`);
+	}
+
+	async #status(signal: AbortSignal) {
+		let state = await askImageHelper(
+			this.paths.helper,
+			{ op: "status", imageId: this.slot },
+			signal,
+		);
+		if (typeof state.attached !== "boolean") {
+			throw new PlannerSnapshotBlocked("snapshot-refused", REFUSAL);
+		}
+		return state;
+	}
+
+	#match(grant: SnapshotGrant, state: Record<string, unknown>, ledger: Ledger | undefined) {
+		if (
+			!ledger || ledger.document !== this.document || ledger.chain !== grant.chain
+			|| ledger.base !== grant.base.id || grant.generation > ledger.generation
+			|| grant.generation < ledger.attached || state.slot !== this.slot
+			|| state.document !== this.document || state.chain !== grant.chain
+			|| state.generation !== ledger.attached || state.root !== true || state.work !== true
+			|| state.home !== true
+		) {
+			throw new PlannerSnapshotBlocked(
+				"snapshot-conflict",
+				`Couldn't reconcile the held image for document ${this.document}, chain ${grant.chain}: Chopin recorded generation ${grant.generation}, this machine confirmed ${
+					ledger?.generation ?? "none"
+				}. The image stays attached.`,
+			);
+		}
+		this.#ledger = ledger;
+	}
+
+	async wake(
+		grant: SnapshotGrant,
+		signal: AbortSignal,
+		alias: Alias,
+		refresh?: () => Promise<SnapshotGrant>,
+	): Promise<SnapshotWakeReport> {
+		this.#prepare();
+		let state = await this.#status(signal);
+		let prior = readLedger(this.#ledgerPath);
+		if (
+			state.attached && state.document === this.document && typeof state.chain === "string"
+			&& state.chain !== grant.chain
+		) {
+			await this.detach();
+			return this.wake(grant, signal, alias, refresh);
+		}
+		if (state.attached) {
+			this.#match(grant, state, prior);
+			return this.#wake ??= grant.generation === 0 ? { restored: "base" } : {
+				restored: "generation",
+				generation: grant.generation,
+				...(grant.turn ? { turn: grant.turn } : {}),
+			};
+		}
+		let run = (args: string[], useSignal = signal) =>
+			runHostSnapshots({
+				engine: this.paths.engine,
+				cwd: this.cwd,
+				args: [...args, "--json"],
+				signal: useSignal,
+				env,
+			});
+		let env = this.#credentials(grant);
+		let baseRecord = join(this.cwd, "base-record.json");
+		let record = join(this.cwd, "record.json");
+		let baseImage = join(this.paths.images, `${grant.base.id}.img`);
+		let sameBase = [
+			"--expect-base",
+			grant.base.contentId,
+			"--expect-raw-sha256",
+			grant.base.rawSha256,
+			"--expect-compact-sha256",
+			grant.base.compactSha256,
+		];
+		let confirmed = (answer: Awaited<ReturnType<typeof runHostSnapshots>>) =>
+			answer.code === 0 && snapshotObject(answer.value);
+		try {
+			let fetched = await run([
+				"base",
+				"fetch",
+				grant.base.contentId,
+				"--expect-raw-sha256",
+				grant.base.rawSha256,
+				"--expect-compact-sha256",
+				grant.base.compactSha256,
+				"--output",
+				baseImage,
+			]);
+			if (!confirmed(fetched)) throw problem(fetched.value);
+			if (refresh) {
+				let next = await refresh();
+				if (
+					next.chain !== grant.chain || next.generation !== grant.generation
+					|| next.base.id !== grant.base.id
+					|| next.base.contentId !== grant.base.contentId
+					|| next.base.rawSha256 !== grant.base.rawSha256
+					|| next.base.compactSha256 !== grant.base.compactSha256
+				) throw new PlannerSnapshotBlocked("snapshot-conflict", REFUSAL);
+				grant = next;
+				env = this.#credentials(grant);
+			}
+			writeOwn(baseRecord, JSON.stringify(grant.base.record));
+			writeOwn(record, JSON.stringify(grant.record));
+			await askImageHelper(
+				this.paths.helper,
+				{ op: "adopt-base", baseId: grant.base.id, record: grant.base.record },
+				signal,
+				grant.recordExpiresAt,
+			);
+			let selection = [
+				"--image",
+				this.image,
+				"--expect",
+				record,
+				"--expect-generation",
+				String(grant.generation),
+				...sameBase,
+			];
+			let start = grant.generation === 0
+				? ["init", "--base", grant.base.contentId, "--worktree", this.#worktree]
+				: ["restore", "--into", this.#worktree, "--generation", String(grant.generation)];
+			let mounted = await run([...start, ...selection, "--head-must-be", String(grant.generation)]);
+			let failure = commandError(mounted.value);
+			let recorded = grant.generation;
+			let skipped: number | undefined;
+			if (
+				grant.generation > 0 && mounted.code !== 0 && failure?.code === "chain-conflict"
+				&& failure.conflict === "head-advanced" && failure.headGeneration === grant.generation + 1
+			) {
+				let begin = await alias.begin(signal);
+				if (
+					!begin || begin.fromGeneration !== grant.generation
+					|| begin.generation !== grant.generation + 2
+				) throw new PlannerSnapshotBlocked("snapshot-conflict", REFUSAL);
+				mounted = await run([
+					...start,
+					...selection,
+					"--head-must-be",
+					String(grant.generation + 1),
+					"--skip-unacknowledged",
+				]);
+				let answer = snapshotObject(mounted.value);
+				if (
+					mounted.code === 0 && answer?.generation === begin.generation
+					&& answer.skippedUnacknowledged === grant.generation + 1
+				) {
+					await alias.finish(begin.generation, signal);
+					recorded = begin.generation;
+					skipped = grant.generation + 1;
+				} else throw problem(mounted.value);
+			}
+			let answer = snapshotObject(mounted.value);
+			if (
+				!confirmed(mounted) || answer?.chain !== grant.chain
+				|| (grant.generation > 0 && answer.generation !== recorded)
+			) throw problem(mounted.value);
+			let ledger = {
+				document: this.document,
+				chain: grant.chain,
+				base: grant.base.id,
+				attached: grant.generation,
+				generation: recorded,
+				...(grant.turn ? { turn: grant.turn } : {}),
+			};
+			this.#match(grant, await this.#status(signal), ledger);
+			this.#kept(ledger);
+			return this.#wake = grant.generation === 0 ? { restored: "base" } : {
+				restored: "generation",
+				generation: recorded,
+				...(grant.turn ? { turn: grant.turn } : {}),
+				...(skipped === undefined ? {} : { skippedUnacknowledged: { generation: skipped } }),
+			};
+		} finally {
+			for (let file of [env.credentialFile, env.baseCredentialFile, baseRecord, record]) {
+				rmSync(file, { force: true });
+			}
+		}
+	}
+
+	async save(
+		grant: SnapshotGrant,
+		input: SnapshotSaveRequest,
+		captured: () => void,
+		values: readonly string[],
+		signal: AbortSignal,
+	): Promise<SnapshotServiceResult> {
+		let ledger = this.#ledger;
+		if (!ledger || ledger.chain !== grant.chain || ledger.base !== grant.base.id) {
+			return { saved: false, reason: "snapshot-conflict" };
+		}
+		let env = this.#credentials(grant);
+		let secrets = join(this.cwd, "scan.json");
+		try {
+			writeOwn(
+				secrets,
+				JSON.stringify({
+					values: [
+						...new Set(
+							[...values, grant.credential.sas, grant.base.credential.sas].filter(Boolean),
+						),
+					],
+				}),
+			);
+			let response = await runHostSnapshots({
+				engine: this.paths.engine,
+				cwd: this.cwd,
+				signal,
+				captured,
+				env,
+				args: [
+					"save",
+					"--worktree",
+					this.#worktree,
+					"--image",
+					this.image,
+					"--base",
+					grant.base.contentId,
+					"--helper-base-id",
+					grant.base.id,
+					"--head-must-be",
+					String(ledger.generation),
+					"--turn",
+					input.turn,
+					"--scan-secrets-file",
+					secrets,
+					"--json",
+					"--json-events",
+				],
+			});
+			let report = snapshotObject(response.value);
+			let failure = commandError(report);
+			if (response.code !== 0 || report?.saved !== true) {
+				let code = failure?.code;
+				let reason = code === "secret-in-diff"
+					? "credential-in-image"
+					: typeof code === "string" && STORE_ERRORS.has(code)
+					? "store-unavailable"
+					: code === "chain-conflict"
+					? failure?.conflict === "head-missing" ? "head-missing" : "head-advanced"
+					: code === "image-too-large"
+					? "image-too-large"
+					: code === "checkpoint-timeout" || code === "busy" || code === "not-mounted"
+					? "checkpoint-failed"
+					: "save-failed";
+				return { saved: false, reason };
+			}
+			// The head was this image's generation (`--head-must-be`): a save publishes the next one.
+			if (report.unchanged === true) return { saved: false, reason: "save-unchanged" };
+			let { generation, snapshotId, attestation } = report;
+			if (
+				generation !== ledger.generation + 1 || typeof snapshotId !== "string"
+				|| !/^[A-Za-z0-9_-]{1,256}$/.test(snapshotId) || !snapshotObject(attestation)
+			) {
+				return { saved: false, reason: "save-failed" };
+			}
+			this.#kept({ ...ledger, generation, turn: input.turn });
+			return { saved: true, generation, snapshot: snapshotId, attestation };
+		} finally {
+			for (let file of [env.credentialFile, env.baseCredentialFile, secrets]) {
+				rmSync(file, { force: true });
+			}
+		}
+	}
+
+	async detach() {
+		let signal = AbortSignal.timeout(COMMAND_CLEANUP_MS);
+		let state = await this.#status(signal);
+		if (state.attached) {
+			await askImageHelper(this.paths.helper, { op: "detach", imageId: this.slot }, signal);
+		}
+		rmSync(this.image, { force: true });
+		rmSync(this.cwd, { recursive: true, force: true });
+		this.#ledger = undefined;
+		this.#wake = undefined;
+	}
+}
