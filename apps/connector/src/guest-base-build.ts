@@ -83,9 +83,9 @@ export function guestEnv(session: Pick<VmSession, "proxy">): Record<string, stri
 /**
  * Runs one step in the guest as `launch`, waits for its end, and forgets it, which removes the
  * launch's credential files. Answers its exit code and the start of its stdout. When `signal`
- * aborts, the step's process group is killed first. A step whose start failed is never killed here,
- * even if the launcher started it before its answer was lost: only a guest that is stopped when the
- * build ends, as a base build's is, may run steps this way.
+ * aborts, the step's process group is killed first. A step that fails any other way once its start was
+ * asked for is killed by its launch id too, even one whose start's answer was lost, so no step
+ * outlives this call.
  */
 export async function runInGuest(
 	launcher: GuestLaunches,
@@ -102,12 +102,14 @@ export async function runInGuest(
 	// Past STDOUT_BYTES, or with any of it lost, stdout isn't whole, so nothing of it is read.
 	let truncated = false;
 	let aborted = () => stopped.reject(signal.reason);
-	let started = false;
+	// Whether the launcher was asked to start the step, and whether its end can be awaited.
+	let asked = false;
+	let attached = false;
 	try {
 		signal.throwIfAborted();
 		signal.addEventListener("abort", aborted, { once: true });
+		asked = true;
 		await launcher.start(launch, step);
-		started = true;
 		await launcher.attach(launch, { stdout: 0, stderr: 0 }, {
 			output(stream, data) {
 				if (stream !== "stdout" || truncated) return;
@@ -120,6 +122,7 @@ export async function runInGuest(
 			},
 			exit: end => exited.resolve(end),
 		});
+		attached = true;
 		let end = await Promise.race([exited.promise, stopped.promise]);
 		return {
 			code: end.code,
@@ -127,10 +130,12 @@ export async function runInGuest(
 			truncated,
 		};
 	} catch (error) {
-		// A step that never started has nothing to kill, and no end to wait for.
-		if (signal.aborted && started) {
+		// A step never asked to start has nothing to kill. Any other is killed by its id, which the
+		// launcher refuses harmlessly when the step never started or has ended; only a step whose
+		// output is followed has an end to wait for.
+		if (asked) {
 			await launcher.signal(launch, "SIGKILL").catch(() => {});
-			await atMost(exited.promise, STOP_MS);
+			if (attached) await atMost(exited.promise, STOP_MS);
 		}
 		throw error;
 	} finally {

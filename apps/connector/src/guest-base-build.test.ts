@@ -980,7 +980,7 @@ test.skipIf(process.platform !== "linux")(
 	30_000,
 );
 
-test("a guest step stopped while it starts, or whose output can't be followed, ends at once and is forgotten", async () => {
+test("a guest step stopped while it starts, or whose output can't be followed, is killed, ends at once and is forgotten", async () => {
 	let log: string[] = [];
 	let attached: GuestOutput | undefined;
 	let fake: GuestLaunches = {
@@ -1025,7 +1025,13 @@ test("a guest step stopped while it starts, or whose output can't be followed, e
 		),
 	)
 		.rejects.toThrow("The launcher's connection ended.");
-	expect(log).toEqual([`start ${id("lost")}`, `attach ${id("lost")}`, `forget ${id("lost")}`]);
+	// It is killed by its id all the same, without waiting for an end it can't see.
+	expect(log).toEqual([
+		`start ${id("lost")}`,
+		`attach ${id("lost")}`,
+		`signal ${id("lost")} SIGKILL`,
+		`forget ${id("lost")}`,
+	]);
 	expect(performance.now() - started).toBeLessThan(1_000);
 });
 
@@ -1042,4 +1048,44 @@ test("a clone still running when Chopin's checkout credential runs out is stoppe
 	await expect(runtime.clone(signal)).rejects.toThrow();
 	expect(log).toContain(`signal ${id("clone")} SIGKILL`);
 	expect(log).not.toContain("revoke clone token");
+});
+
+test("a step the launcher started but whose start answer was lost is killed by its launch id, so it doesn't outlive the call", async () => {
+	let log: string[] = [];
+	let running = new Set<string>();
+	let fake: GuestLaunches = {
+		async start(launch) {
+			log.push(`start ${launch}`);
+			running.add(launch);
+			throw new Error("The launcher's answer to start was lost.");
+		},
+		async attach(launch) {
+			log.push(`attach ${launch}`);
+		},
+		async signal(launch, signal) {
+			log.push(`signal ${launch} ${signal}`);
+			running.delete(launch);
+		},
+		put: async () => {},
+		async forget(launch) {
+			log.push(`forget ${launch}`);
+		},
+	};
+	let begun = performance.now();
+	await expect(
+		runInGuest(
+			fake,
+			id("setup"),
+			{ argv: ["true"], env: {}, cwd: "/" },
+			new AbortController().signal,
+		),
+	)
+		.rejects.toThrow("The launcher's answer to start was lost.");
+	expect(running.size, "the step the launcher started has ended").toBe(0);
+	expect(log).toEqual([
+		`start ${id("setup")}`,
+		`signal ${id("setup")} SIGKILL`,
+		`forget ${id("setup")}`,
+	]);
+	expect(performance.now() - begun, "no end is waited for that can't be seen").toBeLessThan(1_000);
 });
