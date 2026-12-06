@@ -183,18 +183,23 @@ type BuilderLeaseRow = {
 	keyId: string;
 	leasedAt: Date | string;
 	expiresAt: Date | string;
+	wantedRevision?: number | string | null;
 };
 
 const BUILDER_COLUMNS = `id, machine_id AS "machineId", base_id AS "baseId",
 	repository_id AS "repositoryId", repository_owner AS "repositoryOwner",
 	repository_name AS "repositoryName", commit_sha AS "commit", os, image, key_id AS "keyId",
-	leased_at AS "leasedAt", expires_at AS "expiresAt"`;
+	leased_at AS "leasedAt", expires_at AS "expiresAt", wanted_revision AS "wantedRevision"`;
 
 function builderLease(row: BuilderLeaseRow): BuilderLeaseRecord {
+	let { wantedRevision, ...rest } = row;
 	return {
-		...row,
+		...rest,
 		leasedAt: new Date(row.leasedAt),
 		expiresAt: new Date(row.expiresAt),
+		...wantedRevision === null || wantedRevision === undefined
+			? {}
+			: { wantedRevision: Number(wantedRevision) },
 	};
 }
 
@@ -797,11 +802,12 @@ export class PostgresMachineStore implements MachineStore {
 					await transaction`
 						INSERT INTO builder_leases (
 							id, machine_id, base_id, repository_id, repository_owner, repository_name, commit_sha,
-							os, image, key_id, leased_at, expires_at
+							os, image, key_id, leased_at, expires_at, wanted_revision
 						) VALUES (
 							${builder.id}, ${builder.machineId}, ${builder.baseId}, ${builder.repositoryId},
 							${builder.repositoryOwner}, ${builder.repositoryName}, ${builder.commit}, ${builder.os},
-							${builder.image}, ${builder.keyId}, ${leasedAt}, ${expiresAt}
+							${builder.image}, ${builder.keyId}, ${leasedAt}, ${expiresAt},
+							${builder.wantedRevision ?? null}
 						)
 					`;
 					return true;

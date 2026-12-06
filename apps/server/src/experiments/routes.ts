@@ -6607,9 +6607,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * On the writer: each push kept and not taken yet is taken, in the write that has storage want
 	 * each base of its repository a Planner asked for in the last 7 days built again; then each
 	 * wanted base this process hasn't asked for since storage last wanted it is (`BaseBuilds.rebuild`),
-	 * no sooner than 15 minutes after its last build started by storage's clock. A wanted base stays
-	 * wanted until a builder takes its build (`fulfilBase`), so a writer that stops first leaves it to
-	 * the next.
+	 * no sooner than 15 minutes after its last build started by storage's clock, unless a wait or a
+	 * build carries its revision, or a build at it ended and storage isn't told so yet. A wanted base
+	 * stays wanted until a build at its revision ends (`fulfilWanted`), so a writer that stops first
+	 * leaves it to the next.
 	 */
 	async function takeBasePushes() {
 		if (!baseBuilds) return;
@@ -6645,11 +6646,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		void (async () => {
 			let lease = await auth.storage.machines.builderLease(id);
 			if (!lease) return;
-			await auth.storage.machines.fulfilBase(
-				options.lease(),
-				{ repositoryId: lease.repositoryId, os: lease.os, image: lease.image },
-				wanted,
-			);
+			let key = { repositoryId: lease.repositoryId, os: lease.os, image: lease.image };
+			try {
+				await auth.storage.machines.fulfilBase(options.lease(), key, wanted);
+			} finally {
+				// Told or not: a row left wanted is asked for again, at least once.
+				baseBuilds?.fulfilled(key, wanted);
+			}
 		})().catch(error => console.error("chopin: could not record a wanted base as built -", error));
 	}
 	/**
@@ -6873,6 +6876,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				commit,
 				auth.clock().getTime(),
 			);
+			// The revision it is for, kept with the lease, so a writer that reads it back knows it.
+			if (wanted !== undefined) record.wantedRevision = wanted;
 			leasingBuilders.set(record.id, { builder: record, tokenHash: machine.tokenHash });
 			try {
 				await runnerEvent(machine.id, { type: "lease", kind: "builder", builder: record.id });
@@ -6880,7 +6885,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				leasingBuilders.delete(record.id);
 			}
 			if (builderOf(runnerOf(machine.id)) !== record.id) return undefined;
-			baseBuilds!.take(wait, record.id, pushes, wanted);
+			baseBuilds!.take(wait, record.id, { pushes, wanted });
 			// As storage keeps it, its times those of the step that leased it.
 			let leased = await auth.storage.machines.builderLease(record.id);
 			if (!leased) return undefined;

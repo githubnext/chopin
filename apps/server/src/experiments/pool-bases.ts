@@ -236,6 +236,10 @@ export class BaseBuilds {
 	#started = new Map<string, number>();
 	/** The latest revision storage wants each key built at (`rebuild`), for the build that follows one. */
 	#wanted = new Map<string, number>();
+	/** Revisions of builds that ended until storage stops wanting them (`fulfilled`), by key. */
+	#ending = new Map<string, number>();
+	/** The revision of each key's last build that ended, recorded or not, here. */
+	#done = new Map<string, number>();
 
 	constructor(
 		/**
@@ -345,7 +349,7 @@ export class BaseBuilds {
 	/** Whether a wait or a running build carries revision `wanted` of `key` (`rebuild`). */
 	carries(key: BaseKey, wanted: number): boolean {
 		let text = keyText(key);
-		return this.#waits.get(text)?.wanted === wanted
+		return this.#waits.get(text)?.wanted === wanted || this.#ending.get(text) === wanted
 			|| [...this.#building.values()].some(held =>
 				keyText(held.key) === text && held.wanted === wanted
 			);
@@ -380,13 +384,21 @@ export class BaseBuilds {
 
 	/**
 	 * A builder took `wait`'s build, under builder lease `lease`, at the default branch's head it read
-	 * while the wait had `pushes` pushes and carried revision `wanted`: a push since may be newer than
-	 * that head, so one more build follows this one. The build carries `wanted` to its end
-	 * (`carried`), when storage stops wanting the base at it.
+	 * while the wait had `read.pushes` pushes and carried revision `read.wanted`, none for a build no
+	 * push asked for: a push since may be newer than that head, so one more build follows this one.
+	 * The build carries `read.wanted` to its end (`carried`), when storage stops wanting the base at it.
 	 */
-	take(wait: BaseWait, lease: string, pushes = wait.pushes ?? 0, wanted = wait.wanted) {
+	take(
+		wait: BaseWait,
+		lease: string,
+		read: { pushes: number; wanted: number | undefined } = {
+			pushes: wait.pushes ?? 0,
+			wanted: wait.wanted,
+		},
+	) {
 		let text = keyText(wait.key);
-		if ((wait.pushes ?? 0) !== (pushes ?? 0)) this.#again.add(text);
+		let wanted = read.wanted;
+		if ((wait.pushes ?? 0) !== read.pushes || wait.wanted !== wanted) this.#again.add(text);
 		this.#waits.delete(text);
 		// Counted from when it starts, however long it waited for a builder.
 		this.#started.set(text, this.now());
@@ -398,19 +410,26 @@ export class BaseBuilds {
 		});
 	}
 
-	/** A builder read back after a restart holds builder `lease`'s build. */
+	/** A builder read back after a restart holds builder `lease`'s build, at the revision it is for. */
 	restore(lease: BuilderLeaseRecord) {
 		if (this.#building.has(lease.id)) return;
 		this.#building.set(lease.id, {
 			key: { repositoryId: lease.repositoryId, os: lease.os, image: lease.image },
 			repository: { owner: lease.repositoryOwner, name: lease.repositoryName },
 			documents: new Set(),
+			...lease.wantedRevision === undefined ? {} : { wanted: lease.wantedRevision },
 		});
 	}
 
 	/** The revision storage wanted that builder lease `lease`'s build carries (`fulfilBase`), if any. */
 	carried(lease: string): number | undefined {
 		return this.#building.get(lease)?.wanted;
+	}
+
+	/** Storage no longer wants `key`'s base at revision `wanted`, or couldn't be told so. */
+	fulfilled(key: BaseKey, wanted: number) {
+		let text = keyText(key);
+		if (this.#ending.get(text) === wanted) this.#ending.delete(text);
 	}
 
 	/** What builder lease `lease` builds, if a builder holds it. */
@@ -429,10 +448,27 @@ export class BaseBuilds {
 		if (!held) return [];
 		this.#building.delete(lease);
 		let text = keyText(held.key);
+		// Carried on until storage stops wanting the base at it (`fulfilled`), so it isn't asked again.
+		if (how !== "lost" && held.wanted !== undefined) {
+			this.#ending.set(text, held.wanted);
+			this.#done.set(text, held.wanted);
+		}
 		let again = this.#again.delete(text);
 		if (how === "lost") {
+			// It waits again, as of the latest revision storage wants, as it reads the head afresh, unless
+			// a build here already ended at that one.
+			let latest = this.#wanted.get(text);
+			let wanted = latest !== undefined && (held.wanted === undefined || latest > held.wanted)
+					&& latest !== this.#done.get(text)
+				? latest
+				: held.wanted;
 			if (!this.#waits.has(text)) {
-				this.#waits.set(text, { ...held, at: this.now() });
+				let { wanted: _carried, ...rest } = held;
+				this.#waits.set(text, {
+					...rest,
+					at: this.now(),
+					...wanted === undefined ? {} : { wanted },
+				});
 			}
 			return [];
 		}

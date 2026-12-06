@@ -4,7 +4,7 @@ import { contractId as id, openedStorage, testLease, userAndChannel } from "./co
 import { StorageError } from "./errors";
 
 import type { StorageFactory } from "./contract-support";
-import type { BaseAsk, CreateMachine } from "./model";
+import type { BaseAsk, BuilderLeaseRecord, CreateMachine } from "./model";
 import type { StorageAdapter } from "./port";
 
 function bytes(length: number, fill = Math.floor(Math.random() * 256)): Uint8Array {
@@ -968,7 +968,8 @@ export function machineContract(name: string, factory: StorageFactory) {
 				let first = await helped();
 				let keyless = await helped(true);
 				let runner = await helped();
-				let built = builderOf(first.id);
+				// With the revision of the wanted base its build is for, which a later writer reads back.
+				let built: BuilderLeaseRecord = { ...builderOf(first.id), wantedRevision: 12 };
 				// Only a pool machine whose helper key is bound, and only once, as a builder or a runner.
 				expect(
 					await storage.machines.leaseBuilder(
@@ -1324,7 +1325,7 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
-		it("keeps a push once, for a repository whose bases a Planner asked for, and wants its bases built until a builder takes them", async () => {
+		it("keeps a push once, for a repository whose bases a Planner asked for, and wants its bases built until a build at their revision ends", async () => {
 			let storage = await openedStorage(factory);
 			try {
 				let lease = await testLease(storage);
@@ -1376,8 +1377,8 @@ export function machineContract(name: string, factory: StorageFactory) {
 					repositoryName: "score",
 				});
 				expect(wanted!.sinceStartMs).toBeUndefined();
-				// A later take moves the revision on: a builder that took a build at the earlier revision
-				// leaves the base wanted; one at this revision doesn't.
+				// A later take moves the revision on: a build at the earlier revision that ends leaves the base
+				// wanted; one at this revision doesn't.
 				expect(await storage.machines.basePushed(push("b", "c", 5, 25), at(0))).toBe("recorded");
 				await storage.machines.takeBasePushes(lease, at(32), at(0), at(0));
 				let [moved] = await ours();

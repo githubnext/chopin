@@ -556,6 +556,8 @@ export type BuilderLeaseRecord = {
 	keyId: string;
 	leasedAt: Date;
 	expiresAt: Date;
+	/** The revision of the wanted base a push asked for that its build is for (`WantedBase`). */
+	wantedRevision?: number;
 };
 /**
  * A repository's base, as a builder's helper signed it: a plain clone (`clone-only`, where the

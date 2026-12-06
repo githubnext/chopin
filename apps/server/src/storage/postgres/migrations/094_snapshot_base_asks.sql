@@ -46,3 +46,7 @@ CREATE TABLE snapshot_base_wanted (
 -- When each builder lease was written, by the store's own clock, which spaces the builds pushes ask
 -- for whichever process's clock wrote `leased_at`.
 ALTER TABLE builder_leases ADD COLUMN started_at timestamptz NOT NULL DEFAULT now();
+
+-- The wanted revision a builder lease's build is for (`snapshot_base_wanted.revision`), if a push
+-- asked for it: a writer that reads the lease back knows which revision ends with it.
+ALTER TABLE builder_leases ADD COLUMN wanted_revision bigint;

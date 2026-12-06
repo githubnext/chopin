@@ -295,7 +295,7 @@ describe("the base builds Chopin wants", () => {
 		expect(wanted.waiting().map(wait => wait.repository.name)).toEqual(["renamed"]);
 		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ base: fresh, building: true });
 		let wait = wanted.waiting()[0]!;
-		wanted.take(wait, "lease-1", wait.pushes);
+		wanted.take(wait, "lease-1");
 		// A push while it builds may come after the commit it builds: one more build follows it, no
 		// sooner than 15 minutes after this one started.
 		wanted.rebuild(KEY, REPOSITORY);
@@ -306,7 +306,7 @@ describe("the base builds Chopin wants", () => {
 		clock.now += BASE_PUSH_EVERY_MS;
 		expect(wanted.waiting().map(wait => [wait.key, [...wait.documents]])).toEqual([[KEY, []]]);
 		let next = wanted.waiting()[0]!;
-		wanted.take(next, "lease-2", next.pushes);
+		wanted.take(next, "lease-2");
 		wanted.ended("lease-2", "recorded");
 		clock.now += BASE_PUSH_EVERY_MS;
 		expect(wanted.waiting()).toEqual([]);
@@ -318,7 +318,7 @@ describe("the base builds Chopin wants", () => {
 		// No builder is free for 40 minutes.
 		clock.now += 40 * 60_000;
 		let late = wanted.waiting()[0]!;
-		wanted.take(late, "lease-1", late.pushes);
+		wanted.take(late, "lease-1");
 		wanted.rebuild(KEY, REPOSITORY);
 		clock.now += 60_000;
 		wanted.ended("lease-1", "recorded");
@@ -365,22 +365,90 @@ describe("the base builds Chopin wants", () => {
 		expect(wanted.waiting().map(value => value.wanted)).toEqual([7]);
 		// Taken, its build carries the revision.
 		let next = wanted.waiting()[0]!;
-		wanted.take(next, "lease-1", next.pushes);
+		wanted.take(next, "lease-1");
 		expect(wanted.carries(KEY, 7)).toBe(true);
 	});
 
-	test("carries the revision storage wanted from the wait to its build's end, and back to a wait when its machine is lost", async () => {
+	test("carries the revision it read from the wait to its build's end, and waits again as of the latest when its machine is lost", async () => {
 		let { wanted } = builds();
 		wanted.rebuild(KEY, REPOSITORY, undefined, 3);
 		let wait = wanted.waiting()[0]!;
 		// A later revision during the head read: the build is for the one it read.
 		let read = wait.wanted;
 		wanted.rebuild(KEY, REPOSITORY, undefined, 4);
-		wanted.take(wait, "lease-1", wait.pushes, read);
+		wanted.take(wait, "lease-1", { pushes: 1, wanted: read });
 		expect(wanted.carried("lease-1")).toBe(3);
 		wanted.ended("lease-1", "lost");
-		expect(wanted.waiting().map(value => value.wanted)).toEqual([3]);
-		expect(wanted.carries(KEY, 3)).toBe(true);
+		// It reads the head afresh: as of the latest revision.
+		expect(wanted.waiting().map(value => value.wanted)).toEqual([4]);
+		expect(wanted.carries(KEY, 4)).toBe(true);
+	});
+
+	test("builds once more after a build no push asked for when the first push came during its head read", async () => {
+		let { wanted, clock } = builds();
+		await wanted.request(KEY, REPOSITORY, "doc-1");
+		let wait = wanted.waiting()[0]!;
+		let read = { pushes: wait.pushes ?? 0, wanted: wait.wanted };
+		expect(read.wanted).toBeUndefined();
+		wanted.rebuild(KEY, REPOSITORY, undefined, 5);
+		wanted.take(wait, "lease-1", read);
+		// The build read the head before the push: it isn't for revision 5.
+		expect(wanted.carried("lease-1")).toBeUndefined();
+		wanted.ended("lease-1", "recorded");
+		clock.now += BASE_PUSH_EVERY_MS;
+		expect(wanted.waiting().map(value => value.wanted)).toEqual([5]);
+	});
+
+	test("waits again as of the latest revision when the machine of a build at an earlier one is lost", async () => {
+		let { wanted } = builds();
+		wanted.rebuild(KEY, REPOSITORY, undefined, 8);
+		wanted.take(wanted.waiting()[0]!, "lease-1");
+		wanted.rebuild(KEY, REPOSITORY, undefined, 9);
+		wanted.ended("lease-1", "lost");
+		expect(wanted.waiting().map(value => value.wanted)).toEqual([9]);
+	});
+
+	test("waits again with no revision when the machine of a Planner's build is lost after a build here ended at the latest", async () => {
+		let { wanted } = builds();
+		wanted.rebuild(KEY, REPOSITORY, undefined, 6);
+		wanted.take(wanted.waiting()[0]!, "lease-1");
+		wanted.ended("lease-1", "recorded");
+		// Storage is still told the base is built at 6 when a Planner asks for another build.
+		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ building: true });
+		wanted.take(wanted.waiting()[0]!, "lease-2");
+		wanted.ended("lease-2", "lost");
+		expect(wanted.waiting().map(value => value.wanted)).toEqual([undefined]);
+	});
+
+	test("restores a builder read back after a restart at the revision its build is for", () => {
+		let { wanted } = builds();
+		wanted.restore({
+			id: "lease-1",
+			machineId: "machine-0",
+			baseId: crypto.randomUUID(),
+			repositoryId: KEY.repositoryId,
+			repositoryOwner: REPOSITORY.owner,
+			repositoryName: REPOSITORY.name,
+			commit: "a".repeat(40),
+			os: KEY.os,
+			image: KEY.image,
+			keyId: "0123456789abcdef",
+			leasedAt: new Date(NOW),
+			expiresAt: new Date(NOW + 60 * 60_000),
+			wantedRevision: 4,
+		});
+		expect(wanted.carried("lease-1")).toBe(4);
+		expect(wanted.carries(KEY, 4)).toBe(true);
+	});
+
+	test("keeps an ended build's revision until storage stops wanting it, so it isn't asked for again meanwhile", async () => {
+		let { wanted } = builds();
+		wanted.rebuild(KEY, REPOSITORY, undefined, 7);
+		wanted.take(wanted.waiting()[0]!, "lease-1");
+		wanted.ended("lease-1", "recorded");
+		expect(wanted.carries(KEY, 7)).toBe(true);
+		wanted.fulfilled(KEY, 7);
+		expect(wanted.carries(KEY, 7)).toBe(false);
 	});
 
 	test("follows a build with one more when a push came while its builder read the head it builds", async () => {
@@ -388,9 +456,9 @@ describe("the base builds Chopin wants", () => {
 		wanted.rebuild(KEY, REPOSITORY);
 		let wait = wanted.waiting()[0]!;
 		// The builder reads the default branch's head, then a push arrives before it takes the build.
-		let pushes = wait.pushes;
+		let pushes = wait.pushes ?? 0;
 		wanted.rebuild(KEY, REPOSITORY);
-		wanted.take(wait, "lease-1", pushes);
+		wanted.take(wait, "lease-1", { pushes, wanted: wait.wanted });
 		wanted.ended("lease-1", "recorded");
 		clock.now += BASE_PUSH_EVERY_MS;
 		expect(wanted.waiting()).toHaveLength(1);
@@ -408,7 +476,7 @@ describe("the base builds Chopin wants", () => {
 		clock.now += BASE_PUSH_EVERY_MS;
 		expect(wanted.waiting()).toHaveLength(1);
 		let wait = wanted.waiting()[0]!;
-		wanted.take(wait, "lease-2", wait.pushes);
+		wanted.take(wait, "lease-2");
 		wanted.rebuild(KEY, REPOSITORY);
 		wanted.ended("lease-2", "none");
 		clock.now += BASE_PUSH_EVERY_MS;
