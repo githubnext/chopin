@@ -227,6 +227,37 @@ export function startingRefusal(failure?: Session.PlannerStartFailure, waiting?:
 	return refusal("still-starting");
 }
 
+/**
+ * How long a Planner request (`@chopin`, a comment to the Planner, `invoke_planner`, a saved answer
+ * handed to the Planner) may take, from when it began, before it is answered while the document's
+ * Planner is still on its way: a machine is starting it, or it is coming back after a cut. Past
+ * this it is refused as still starting (`still-starting`). Well under the 30 s an MCP client
+ * commonly gives a call, so the refusal reaches a caller who would otherwise give up first and hear
+ * nothing, as every request on a document did after a crash whose Planner never came back.
+ */
+export const PLANNER_ANSWER_MS = 20_000;
+
+/** What is left of a Planner request's `PLANNER_ANSWER_MS` (or `ms`), begun at `since` (`performance.now()`). */
+export function answerBy(since: number, ms = PLANNER_ANSWER_MS): () => number {
+	return () => since + ms - performance.now();
+}
+
+/**
+ * Waits for the document's Planner as a Planner request does, never past what `left` allows: `ask`
+ * asks for it and says whether a machine is starting it, handed `left` for any wait of its own;
+ * then, if one is, waits in what is left for it to attach.
+ */
+export async function untilAnswer(
+	attachments: Pick<PlannerAttachments, "attachedWithin">,
+	channelId: string,
+	ask: (left: () => number) => Promise<boolean>,
+	left: () => number,
+): Promise<void> {
+	if (!await ask(left)) return;
+	let ms = left();
+	if (ms > 0) await attachments.attachedWithin(channelId, ms);
+}
+
 export function forbiddenMessage(repository: string): string {
 	return `Connecting to this document needs push or administration access to ${repository}.`;
 }
@@ -411,16 +442,18 @@ export class PlannerAttachments {
 
 	/**
 	 * Waits, while the document's Planner is in its hand-over window, until it is no longer waited
-	 * for there: its client resumed, its window ran out, or its hold ended; whether a client is
-	 * attached then. Returns at once outside a window.
+	 * for there: its client resumed, its window ran out, or its hold ended, or `withinMs` passed;
+	 * whether a client is attached then. Returns at once outside a window.
 	 */
-	resumed(channelId: string): Promise<boolean> {
+	resumed(channelId: string, withinMs = Infinity): Promise<boolean> {
 		let hold = this.#holds.get(channelId);
-		if (!hold || !this.#inWindow(hold)) return Promise.resolve(this.attached(channelId));
+		if (!hold || !this.#inWindow(hold) || withinMs <= 0) {
+			return Promise.resolve(this.attached(channelId));
+		}
 		return this.#until(
 			channelId,
 			() => this.attached(channelId) || !this.reconnecting(channelId),
-			hold.handoverUntil!.getTime() - this.#auth.clock().getTime(),
+			Math.min(hold.handoverUntil!.getTime() - this.#auth.clock().getTime(), withinMs),
 		);
 	}
 
