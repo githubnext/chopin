@@ -46,7 +46,7 @@ Complete these prerequisites before enabling snapshot pairing:
    The output is a 43-character public key. If you installed a copy of the key in step 2, delete the working copy with `rm pool-signing.pem`.
 
 4. Put only that public key in the pool image.
-5. After you deploy compatible pool images, set `SNAPSHOT_IMAGES=on`.
+5. After you deploy pool images whose helper registers a key, and that report their version as an `image:` label (see [Set up bases](pool-image-bases.md#set-up-bases)), set `SNAPSHOT_IMAGES=on`.
 6. Confirm that each server slot returns `snapshotImages: true` and `snapshotImagesOs: ["linux"]` from `GET /api/connector/version`.
 
 Before the connector tries to pair, follow [Scaler registration](#scaler-registration).

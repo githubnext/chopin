@@ -158,6 +158,8 @@ Replace the following:
 - `PLANNER_COMMAND`: the command that runs a document's Planner, such as the program `PLANNER_PACKAGE` installs.
 - `PLANNER_PACKAGE`: the npm package that installs that program.
 
+With snapshot images on, also add `--capability image:IMAGE_VERSION`, where `IMAGE_VERSION` is a version that's new for each image you build. Chopin builds each repository's base per pool image. See [Set up bases](pool-image-bases.md#set-up-bases).
+
 Every option `chopin init` takes is in [Commands and environment](#commands-and-environment).
 
 ### 3. Boot and join the pool

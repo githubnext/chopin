@@ -2432,8 +2432,11 @@ async function builderPool(
 	});
 	/** The scaler's token, which registers each machine's VM, revoked by `close`. */
 	let controller: { id: string; token: string } | undefined;
-	/** A machine, connected as made at `cores`, the pool's Linux size unless said. */
-	let builder = async (name: string, vmId: string, image = IMAGE, cores = 8) => {
+	/**
+	 * A machine, connected as made at `cores`, the pool's Linux size unless said, from pool image
+	 * `image`, or naming none (`null`).
+	 */
+	let builder = async (name: string, vmId: string, image: string | null = IMAGE, cores = 8) => {
 		controller ??= await scaler(context);
 		let { machine, token } = await snapshotMachine(
 			context,
@@ -2458,7 +2461,9 @@ async function builderPool(
 			token,
 			{
 				...CURRENT,
-				[CONNECTOR_CAPABILITIES_HEADER]: `os:linux,arch:x64,size:${cores},image:${image}`,
+				[CONNECTOR_CAPABILITIES_HEADER]: `os:linux,arch:x64,size:${cores}${
+					image === null ? "" : `,image:${image}`
+				}`,
 			},
 		);
 		expect(opened.status).toBe(200);
@@ -3007,6 +3012,46 @@ test("base builds are off without snapshot images, and for a pool machine with n
 			.toBe(403);
 	});
 });
+
+test("a pool machine that names no pool image while bases are built is logged once, with the label it needs and where to add it", () =>
+	withImds(async fixture => {
+		let { context, builder, close } = await builderPool(fixture);
+		let logged = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			let { machine, token } = await builder("vm-plain", crypto.randomUUID(), null);
+			await builder("vm-imaged", crypto.randomUUID());
+			// It connects again, and its Planner asks for a base: nothing more is logged.
+			let again = await context.request(
+				"/api/connector/connections",
+				{ label: "vm-plain", checkouts: [] },
+				undefined,
+				token,
+				{ ...CURRENT, [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
+			);
+			expect(again.status).toBe(200);
+			expect(await context.runtime.requestBase(machine.id, context.documentId)).toBeUndefined();
+			let said = logged.mock.calls.map(call => String(call[0])).filter(line =>
+				line.includes("image:")
+			);
+			expect(said).toEqual([
+				`chopin: pool machine vm-plain (${machine.id}) reports no \`image:\` label, so it builds no `
+				+ "repository base and its Planners start from a plain clone. Add "
+				+ "`--capability image:VERSION` to the `chopin init` that builds its pool image, where "
+				+ "VERSION is the image's version.",
+			]);
+			// One that names two images is told to keep its own and drop the other.
+			let { machine: twice } = await builder("vm-twice", crypto.randomUUID(), `${IMAGE},image:old`);
+			expect(logged.mock.calls.map(call => String(call[0])).at(-1)).toBe(
+				`chopin: pool machine vm-twice (${twice.id}) reports 2 \`image:\` labels, so it builds no `
+					+ "repository base and its Planners start from a plain clone. Keep only its pool "
+					+ "image's own label, `--capability image:VERSION` in the `chopin init` that builds the "
+					+ "image, where VERSION is the image's version, and remove the others.",
+			);
+		} finally {
+			logged.mockRestore();
+			await close();
+		}
+	}));
 
 test("a builder read back after a restart is still a builder, holding its lease", () =>
 	withImds(async fixture => {

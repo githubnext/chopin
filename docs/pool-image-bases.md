@@ -1,19 +1,63 @@
 # Build repository bases on pool builders
 
-If you operate an Azure pool with snapshot images or implement a pool connector, use this guide to see how Chopin builds a repository's base on a pool machine and records it. A base is a clone of a repository with its setup done. A Planner's files on a pool machine start from it.
+If you operate an Azure pool with snapshot images, use this guide to set up repository bases and confirm that Chopin builds them. A base is a clone of a repository with its setup done. A Planner's files on a pool machine start from it.
 
-This guide covers when Chopin asks for a base, the builder that makes it, the two connector requests, and what Chopin records. It doesn't cover how a connector runs a repository's setup, or how a Planner restores its files from a base.
+This guide covers setting up bases, when Chopin builds one, the builders that build it, a setup that fails, and the storage bases take. If you implement a pool connector, see [Connector reference](#connector-reference) for the requests and what Chopin records. This guide doesn't cover how a connector runs a repository's setup, or how a Planner restores its files from a base.
 
 ## Before you begin
 
-Chopin builds bases only when all of these hold:
+Make sure that all of these hold:
 
 - `SNAPSHOT_IMAGES=on`, with pairing set up as [Pair Azure pool machines for snapshot images](pool-image-pairing.md) describes.
 - `SNAPSHOT_STORE_URL` names the snapshot store. See [Planner snapshot store](self-hosting.md#planner-snapshot-store-snapshot_store_url).
-- Each pool VM reports the pool image it was made from as one capability label, `image:NAME`, beside its OS and size labels, where `NAME` is the image's version. For example, a VM made from image version `2026.1205.1345` reports `image:2026.1205.1345`.
 - The GitHub App for Chopin is installed on the repository, so Chopin can read the commit to build and hand the builder a credential to clone it.
+- You have a pool status token (`chopin_ps_…`) to read `GET /api/pool/machines` and `GET /api/pool/demand`. See [Server configuration and pool API](chopin-cli.md#server-configuration-and-pool-api).
+- `curl` and `jq` are installed where you run the checks, and `CHOPIN_URL` is set there to your Chopin server's origin, such as `https://chopin.example`.
 
-A pool machine without an `image:` label isn't leased as a builder, and its Planners get no base. They start from a plain clone, as they do with snapshot images off. The `image:` label describes the machine only: never add it to a document's needs.
+## Set up bases
+
+Chopin builds and uses bases per OS and pool image, so each pool VM must report the image it was made from. To label your pool image and confirm that bases build, follow these steps:
+
+1. In your pool image's build, add the image's version as a capability to the `chopin init` command:
+
+   ```sh
+   CHOPIN_URL=https://CHOPIN_HOST chopin init --agent atomic \
+     --capability image:IMAGE_VERSION
+   ```
+
+   Replace `CHOPIN_HOST` with your Chopin server's host, and `IMAGE_VERSION` with a version that's new for each image you build, such as `2026.1205.1345`. Keep your other `chopin init` options. Every VM made from the image reports `image:IMAGE_VERSION` when it connects at boot, beside the size label its boot adds.
+
+2. Deploy the image to your pool.
+
+3. Confirm that each pool VM reports one `image:` label. Run this command:
+
+   ```sh
+   curl -sS -H "Authorization: Bearer STATUS_TOKEN" \
+     "$CHOPIN_URL/api/pool/machines" | jq '.[] | {label, capabilities}'
+   ```
+
+   Replace `STATUS_TOKEN` with your pool status token. Each VM's `capabilities` include `"image:IMAGE_VERSION"` once.
+
+   A VM that reports no `image:` label, or more than one, builds no base, and its Planners start from a plain clone. Chopin logs each such VM once, with the fix. For a VM with no label, the log says:
+
+   ```text
+   chopin: pool machine MACHINE_NAME (MACHINE_ID) reports no `image:` label, so it builds no repository base and its Planners start from a plain clone. Add `--capability image:VERSION` to the `chopin init` that builds its pool image, where VERSION is the image's version.
+   ```
+
+   `MACHINE_NAME` and `MACHINE_ID` are the VM's name and ID, as `GET /api/pool/machines` lists them.
+
+4. Open a document on a repository, and send a message to its Planner. The first Planner of a repository on a new image asks for the repository's base.
+
+5. Confirm that Chopin built the base. Run this command until a machine shows `"closeWhy": "built"`:
+
+   ```sh
+   curl -sS -H "Authorization: Bearer STATUS_TOKEN" \
+     "$CHOPIN_URL/api/pool/demand" | jq '.machines[] | select(.builder)'
+   ```
+
+   While the base builds, one machine shows `"leased": true` and `"builder": true`. After Chopin records the base, the same machine shows `"closeWhy": "built"`. The next Planner of that repository on that image starts from the base.
+
+If no machine becomes a builder, check the conditions in [Builders](#builders). If the builder closes with another `closeWhy`, see [Builders in the pool's demand](#builders-in-the-pools-demand).
 
 ## When Chopin builds a base
 
@@ -38,7 +82,46 @@ A builder works differently from a document's runner:
 
 The pool's scaler replaces a spent builder as it replaces any spent VM.
 
-## Connector protocol
+## Builders in the pool's demand
+
+`GET /api/pool/demand` shows a builder as `"leased": true` with `"builder": true`. After its build ends, it shows one of these as its `closeWhy`:
+
+- `built`: the build ended with its base recorded.
+- `start-deadline`: the connector reported a build that made no base.
+- `max-life`: the lease ended before the build did.
+- `gone`: its machine was lost or revoked.
+
+A base build waiting for a builder appears in `unplaceable`, while some pool machine of its image is still in the pool. Its `needs` are its OS label, the pool's default labels, and the pool's size for that OS. When a spare can build it, the spare takes it instead, and the scaler adds no VM for it.
+
+## When a repository's setup fails
+
+A builder clones the repository, then runs its setup. When the setup fails or doesn't finish in time, Chopin records the plain clone instead (`"kind": "clone-only"`), and a base with its setup done is `"kind": "blueprint"`. The current base is the last one recorded with its setup (`"kind": "blueprint"`), or the last plain clone if no base has its setup. When a plain clone becomes the current base, Chopin posts one line in the Chat of each document whose Planner waited for that build:
+
+> Chopin couldn't prepare this repository: step 2 of its setup failed (exit 1). New sessions start from a plain clone of the repository until its setup is fixed.
+
+When the setup didn't finish in time, the line says so instead:
+
+> Chopin couldn't prepare this repository: its setup didn't finish in time. New sessions start from a plain clone of the repository until its setup is fixed.
+
+The setup's fix belongs in the repository. Chopin builds the base again when a Planner asks for it 24 hours or more after the plain clone was recorded.
+
+Whether the setup did its work is still the setup's own report: a setup that reports success without doing its work produces a base without setup, for that repository only, until the next successful build replaces it.
+
+## Storage that bases take
+
+Chopin keeps every base it records. It never changes or deletes one, and the snapshot store's sweep doesn't remove bases that a newer base replaced. Each rebuild adds one base, at most one a day for each repository, OS, and pool image that Planners use, so the store grows as bases are rebuilt and as you deploy new pool images. Each base adds about the size of its compact image, which the base's descriptor in the store gives as `compactBytes`.
+
+Don't delete bases from the store yourself: a Planner's saved files may still start from one that a newer base replaced.
+
+## Trust boundary
+
+A builder's labels (`os:`, `size:`, and `image:`) are what its connector reports, as for every pool machine. If someone takes over a pool machine's connector, they can report other labels and take a waiting build of another pool image or OS. It still builds only a repository that Chopin queued, with that repository's own setup, and Chopin records the base only for exactly what its signed lease names. The repository's sandboxed setup can't change the labels.
+
+## Connector reference
+
+This section is for connector implementers. It lists the requests a builder makes and what Chopin checks before it records a base.
+
+### Requests
 
 A server that builds bases answers `"baseBuilds": true` from `GET /api/connector/version`. Without it, don't ask for a build. The connector asks for a build with its machine token, then reports how the build ended. Both requests need the connector's usual protocol headers.
 
@@ -53,7 +136,7 @@ A builder that asks again while it holds its lease gets the same job, with the s
 
 A builder's connector keeps its connection to Chopin open while it builds, as every pool machine does, by polling for work: a builder takes none. A builder whose machine's connection ends is lost, and its build with it.
 
-### The job
+#### The job
 
 The `200` answer to step 1 holds these fields:
 
@@ -81,7 +164,7 @@ The signed `builder-lease` holds these fields, besides `purpose` and `expiresAt`
 | `os`          | `linux` or `windows`.                              |
 | `environment` | The pool image the base is for.                    |
 
-### The report
+#### The report
 
 Report a base after its files are in the store under the job's prefix. The report holds these fields:
 
@@ -99,7 +182,7 @@ The `200` answer is `{ "base": { "id", "kind", "contentId", "rawSha256", "compac
 
 Report `{ "lease", "failed": true }` when the build made no base, for example when the helper refused to create its image.
 
-## What Chopin records
+### What Chopin records
 
 Chopin records a base only when all of these hold:
 
@@ -120,19 +203,9 @@ Chopin can't compute the helper's `digest` itself: the helper computes it from t
 
 Chopin records one base per builder lease, even when two server slots receive the same report. A base is never changed or deleted after Chopin records it. After Chopin records the base, or the connector reports a failed build, the builder is spent.
 
-A base's kind comes from which checkpoint the helper attested: the first is a plain clone (`"kind": "clone-only"`), and the second has the repository's setup done (`"kind": "blueprint"`). So a clean clone can't be labeled as a working setup. The current base is the last one recorded with its setup (`"kind": "blueprint"`), or the last plain clone if no base has its setup. When a plain clone becomes the current base, Chopin posts one line in the Chat of each document whose Planner waited for that build:
+### Refusals
 
-> Chopin couldn't prepare this repository: step 2 of its setup failed (exit 1). New sessions start from a plain clone of the repository until its setup is fixed.
-
-When the setup didn't finish in time, the line says so instead:
-
-> Chopin couldn't prepare this repository: its setup didn't finish in time. New sessions start from a plain clone of the repository until its setup is fixed.
-
-The setup's fix belongs in the repository. Chopin builds the base again when a Planner asks for it 24 hours or more after the plain clone was recorded.
-
-Whether the setup did its work is still the setup's own report: a setup that reports success without doing its work produces a base without setup, for that repository only, until the next successful build replaces it.
-
-Each refusal names its reason:
+Each refusal names its reason in `error`:
 
 | Status | `error`                      | Meaning                                                                                                                                       |
 | ------ | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -144,21 +217,6 @@ Each refusal names its reason:
 | `409`  | `run-unknown`                | The machine holds no such builder lease: it has ended, or a base was recorded for it and the report isn't the one recorded.                   |
 | `400`  | `invalid-request`            | The request isn't one of the shapes this guide describes.                                                                                     |
 | `503`  | `snapshot-store-unavailable` | Chopin can't reach the snapshot store. Try again later.                                                                                       |
-
-## Builders in the pool's demand
-
-`GET /api/pool/demand` shows a builder as `"leased": true` with `"builder": true`. After its build ends, it shows one of these as its `closeWhy`:
-
-- `built`: the build ended with its base recorded.
-- `start-deadline`: the connector reported a build that made no base.
-- `max-life`: the lease ended before the build did.
-- `gone`: its machine was lost or revoked.
-
-A base build waiting for a builder appears in `unplaceable`, while some pool machine of its image is still in the pool. Its `needs` are its OS label, the pool's default labels, and the pool's size for that OS. When a spare can build it, the spare takes it instead, and the scaler adds no VM for it.
-
-## Trust boundary
-
-A builder's labels (`os:`, `size:`, and `image:`) are what its connector reports, as for every pool machine. If someone takes over a pool machine's connector, they can report other labels and take a waiting build of another pool image or OS. It still builds only a repository that Chopin queued, with that repository's own setup, and Chopin records the base only for exactly what its signed lease names. The repository's sandboxed setup can't change the labels.
 
 ## What's next
 
