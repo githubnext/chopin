@@ -199,6 +199,21 @@ test("the proxy refuses to start with any of the server's secrets, or without it
 	expect(() => proxySettings({ ...base, GIT_PROXY_SERVER: "chopin:8787" })).toThrow(
 		"GIT_PROXY_SERVER",
 	);
+	// An address with credentials, a query or a fragment, which a log line would repeat, is refused.
+	for (
+		let address of [
+			"http://user:pass@chopin:8787",
+			"http://chopin:8787/?token=x",
+			"http://chopin:8787/#x",
+			"ftp://chopin:8787",
+		]
+	) {
+		expect(() => proxySettings({ ...base, GIT_PROXY_SERVER: address })).toThrow("GIT_PROXY_SERVER");
+		expect(() => proxySettings({ ...base, GIT_PROXY_SIGNER: address })).toThrow("GIT_PROXY_SIGNER");
+	}
+	expect(proxySettings({ ...base, GIT_PROXY_SIGNER: "http://signer:8789" }).signer).toBe(
+		"http://signer:8789",
+	);
 	expect(() => proxySettings({ ...base, APP_ORIGIN: "https://chopin.example/path" })).toThrow(
 		"APP_ORIGIN",
 	);
@@ -230,6 +245,14 @@ test("the proxy's first read of its keys says what to change when the server won
 	await expect(readGitKeys(new InternalClient({ base: at, secret: SECRET }), at)).rejects.toThrow(
 		`can't reach Chopin's server at ${at} (GIT_PROXY_SERVER)`,
 	);
+	// What it says repeats only the address's scheme, host and port, and no error's own words.
+	let given = `http://user:sekret@${new URL(at).host}/base?token=sekret`;
+	let said = await readGitKeys(new InternalClient({ base: given, secret: SECRET }), given).then(
+		() => "",
+		(error: Error) => error.message,
+	);
+	expect(said).toStartWith(`can't reach Chopin's server at ${at} (GIT_PROXY_SERVER): `);
+	expect(said).not.toContain("sekret");
 });
 
 test("a key whose ID doesn't match it is refused", () => {
