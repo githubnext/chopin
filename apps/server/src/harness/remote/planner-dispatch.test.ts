@@ -11,7 +11,6 @@ import {
 import { AGENT_FEATURES, AGENT_VERSION, LINK_CLOSE } from "@chopin/agent-link";
 import {
 	CONNECTOR_CAPABILITIES_HEADER,
-	SNAPSHOT_FORK_CAPABILITY,
 	CONNECTOR_DRAINING_HEADER,
 	CONNECTOR_GUESTS_HEADER,
 	CONNECTOR_PLANNER_COMMAND_HEADER,
@@ -21,6 +20,7 @@ import {
 	CONNECTOR_VERSION_HEADER,
 	POOL_CHOICE,
 	resourcesHeaders,
+	SNAPSHOT_FORK_CAPABILITY,
 } from "@chopin/protocol/connector";
 
 import { Machines } from "../../auth/machines";
@@ -4055,6 +4055,28 @@ describe("the pool", () => {
 			409,
 			"snapshot-fork-unsupported",
 		]);
+		// The pool went back to an image whose engine can't fork: the Planner is told, never left waiting.
+		let rolledBack = await forkable();
+		expect(await rolledBack.runtime.startFork(rolledBack.fork, rolledBack.channel.id, 1))
+			.toBeUndefined();
+		let plain = await rolledBack.machine("plain", {
+			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8,image:test-image" },
+		});
+		await rolledBack.visit(rolledBack.fork);
+		expect((await rolledBack.second.poll([])).planners).toEqual([
+			expect.objectContaining({ id: rolledBack.channel.id }),
+		]);
+		expect((await plain.poll([])).planners).toEqual([
+			expect.objectContaining({ id: rolledBack.fork }),
+		]);
+		let stuck = await rolledBack.grant(plain, rolledBack.fork);
+		let said =
+			"No pool machine can start this Planner from the saved point it was made from now. Ask your Chopin operator to update the pool machines' image, or reset the Planner to start again from the repository's base.";
+		expect([stuck.status, await stuck.json()]).toEqual([409, {
+			error: "snapshot-fork-unavailable",
+			message: said,
+		}]);
+		expect(rolledBack.notices).toContainEqual([rolledBack.fork, said]);
 		let encrypted = await forkable({
 			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(3)),
 		});
