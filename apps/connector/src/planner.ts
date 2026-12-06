@@ -54,7 +54,7 @@ import {
 import { atMost, background, later } from "./background";
 import { errorLine, redacted, shownText } from "./terminal-text";
 import { type LaunchLines, launchLines } from "./launch-lines";
-import { PlannerImage, PlannerSnapshotBlocked } from "./planner-image";
+import { PlannerImage, PlannerSnapshotBlocked, scannedSecrets } from "./planner-image";
 import type { HostSnapshotPaths } from "./snapshot-engine";
 import { startSnapshotService } from "./snapshot-service";
 
@@ -803,15 +803,20 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 							saveSignal,
 						);
 						if (answer.kind !== "image") return { saved: false, reason: "store-unavailable" };
-						return snapshot.image.save(answer.grant, input, captured, [
-							credential.token,
-							planner,
-							...tokens?.secrets() ?? [],
-							...mcp?.secrets() ?? [],
-							...github?.secrets() ?? [],
-							...store?.secrets() ?? [],
-							...values,
-						], saveSignal);
+						return snapshot.image.save(
+							answer.grant,
+							input,
+							captured,
+							scannedSecrets([
+								credential.token,
+								planner,
+								...tokens?.secrets() ?? [],
+								...mcp?.secrets() ?? [],
+								...github?.secrets() ?? [],
+								...store?.secrets() ?? [],
+							], options.env ?? {}),
+							saveSignal,
+						);
 					},
 				});
 				// Guests reach the service only while this launch runs.
