@@ -2265,6 +2265,41 @@ describe("the pool", () => {
 		});
 	}
 
+	it("asks for its repository's base when a Planner wakes before one is recorded", async () => {
+		let world = await dispatchServer({
+			app: teamApp().app,
+			operators: ["member"],
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: fakeSnapshotStore(),
+			snapshotBase: false,
+		});
+		let { machine, channel, visit, send } = world;
+		await visit();
+		let runner = await machine("pool-first", { headers: CONNECTOR });
+		expect(await runner.poll([])).toMatchObject({
+			kind: "planners",
+			planners: [{ id: channel.id }],
+		});
+		let planner = await runner.credential();
+		let wake = await send("/api/connector/snapshot-store", {
+			bearer: runner.token,
+			headers: CONNECTOR,
+			body: { planner },
+		});
+		expect(wake.status).toBe(503);
+		expect(wake.headers.get("retry-after")).toBe("30");
+		expect((await wake.json()).error).toBe("snapshot-base-unavailable");
+		// The build of its base waits for a builder of its OS and pool image, as the scaler sees it.
+		let demand = await (await send("/api/pool/demand", { login: "member" })).json();
+		expect(demand.unplaceable).toEqual([
+			expect.objectContaining({
+				count: 1,
+				reason: "no-capable-connected",
+				needs: expect.arrayContaining(["os:linux"]),
+			}),
+		]);
+	});
+
 	it("keeps a legacy unsaved turn unsaved and gives the existing notice on loss", async () => {
 		let { first, visit, channel, server, storage, notices, skew } = await pooled(undefined, {
 			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
