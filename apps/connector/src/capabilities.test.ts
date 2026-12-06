@@ -4,6 +4,7 @@ import {
 	checkPoolSize,
 	machineCapabilities,
 	ownCapabilities,
+	poolSize,
 } from "./capabilities";
 
 test("a machine names its own OS and architecture, and each capability given once", () => {
@@ -37,6 +38,11 @@ test("a pool machine names exactly one size it was made for", () => {
 	expect(() => checkPoolSize(["size:8", "size:16"])).toThrow("it was given size:8, size:16");
 	for (let label of ["size:0", "size:08", "size:big"]) {
 		expect(() => checkPoolSize([label]), label).toThrow(`it was given ${label}`);
+	}
+	// The cores it names, only where it names exactly one well-formed size.
+	expect(poolSize(["os:linux", "size:8"])).toBe(8);
+	for (let given of [["os:linux"], ["size:8", "size:16"], ["size:08"], ["size:0"]]) {
+		expect(poolSize(given), given.join(",")).toBeUndefined();
 	}
 });
 
