@@ -21,6 +21,15 @@ const RESEND_MS = 2_000;
  * frame a word, which the server's intake would refuse by closing the socket.
  */
 const MERGE_BYTES = 64 * 1024;
+/**
+ * How much of a backlog is unacknowledged at once after a reconnect, and how fast it goes, as the
+ * provider sends it (`WINDOW_FRAMES`, `WINDOW_BYTES` and `REPLAY_MS` in
+ * packages/editor/src/provider.ts): the server holds a socket's frames until the document has
+ * opened, and closes a socket with more than 256 frames or 16 MiB of them waiting.
+ */
+const WINDOW_FRAMES = 64;
+const WINDOW_BYTES = 4 * 1024 * 1024;
+const REPLAY_MS = 16;
 
 export type Attempt = {
 	/** When the attempt started, after the loss. */
@@ -97,6 +106,11 @@ export class EditorClient {
 	readonly #carries = new Map<string, string[]>();
 	readonly #sentAt = new Map<string, number>();
 	readonly #firstSentAt = new Map<string, number>();
+	/** Outbox entries not sent since the last open, in order, waiting for room in the window. */
+	#queue: string[] = [];
+	#pumping: ReturnType<typeof setTimeout> | undefined;
+	/** Updates sent since the last open, in order, that may still wait in the server's intake. */
+	#intake: Array<{ id: string; bytes: number }> = [];
 	#socket: WebSocket | undefined;
 	#epoch: string | undefined;
 	#synced = false;
@@ -159,6 +173,12 @@ export class EditorClient {
 		void loop();
 	}
 
+	/** Pastes a block of `bytes` characters into this client's paragraph and deletes it again. */
+	pasteAndDelete(bytes: number): void {
+		let letter = String.fromCharCode(97 + (this.#counter % 26));
+		this.#peer.pasteAndDelete(this.marker, ` ${letter.repeat(bytes)}`);
+	}
+
 	stopTyping(): void {
 		this.#typing = false;
 	}
@@ -191,6 +211,7 @@ export class EditorClient {
 		this.#stopped = true;
 		this.#typing = false;
 		for (let timer of this.#timers) clearInterval(timer);
+		clearTimeout(this.#pumping);
 		for (let waiting of this.#pending.values()) waiting.reject(new Lost("stopped"));
 		this.#pending.clear();
 		this.#socket?.close(1000);
@@ -403,7 +424,9 @@ export class EditorClient {
 		await this.#peer.receive(decode(String(reply.update)));
 		this.#synced = true;
 		if (loss) loss.reopenedAt = performance.now();
-		for (let id of this.#merge([...this.#outbox.keys()])) this.#send(id);
+		this.#intake = [];
+		this.#queue = this.#merge([...this.#outbox.keys()]);
+		this.#pump();
 		for (let release of this.#waiting.splice(0)) release();
 	}
 
@@ -411,6 +434,7 @@ export class EditorClient {
 		let update = this.#outbox.get(id);
 		let socket = this.#socket;
 		if (!update || !this.#epoch || !socket || socket.readyState !== WebSocket.OPEN) return;
+		this.#intake.push({ id, bytes: update.byteLength });
 		socket.send(JSON.stringify({
 			kind: "plan:update",
 			ts: Math.floor(Date.now() / 1000),
@@ -427,10 +451,49 @@ export class EditorClient {
 
 	#resend(): void {
 		if (!this.#synced) return;
+		let queued = new Set(this.#queue);
 		let overdue = [...this.#outbox.keys()].filter(id =>
-			performance.now() - (this.#sentAt.get(id) ?? 0) > RESEND_MS
+			!queued.has(id) && performance.now() - (this.#sentAt.get(id) ?? 0) > RESEND_MS
 		);
-		for (let id of this.#merge(overdue)) this.#send(id);
+		for (let id of this.#merge(overdue)) {
+			if (this.#room(this.#outbox.get(id)!.byteLength)) this.#send(id);
+		}
+	}
+
+	/**
+	 * Sends the backlog's next entry if the window has room, and comes back for the one after it,
+	 * at most one per `REPLAY_MS`, as the provider's `#pump` does.
+	 */
+	#pump(): void {
+		clearTimeout(this.#pumping);
+		this.#pumping = undefined;
+		let next = this.#queue[0];
+		if (next === undefined || !this.#synced) return;
+		if (!this.#fits(this.#outbox.get(next)!.byteLength)) return;
+		this.#queue.shift();
+		if (this.#queue.length > 0) this.#pumping = setTimeout(() => this.#pump(), REPLAY_MS);
+		this.#send(next);
+	}
+
+	/** Whether what is sent and not yet acknowledged stays within the window with `bytes` more. */
+	#fits(bytes: number): boolean {
+		let queued = new Set(this.#queue);
+		let frames = 0;
+		let held = 0;
+		for (let [id, update] of this.#outbox) {
+			if (queued.has(id)) continue;
+			frames++;
+			held += update.byteLength;
+		}
+		return frames === 0 || (frames < WINDOW_FRAMES && held + bytes <= WINDOW_BYTES);
+	}
+
+	/** Whether an update sent again stays within the window with what may still wait in the intake. */
+	#room(bytes: number): boolean {
+		let held = 0;
+		for (let sent of this.#intake) held += sent.bytes;
+		return this.#intake.length === 0
+			|| (this.#intake.length < WINDOW_FRAMES && held + bytes <= WINDOW_BYTES);
 	}
 
 	/**
@@ -485,6 +548,11 @@ export class EditorClient {
 		switch (frame.kind) {
 			case "plan:ack": {
 				let id = String(frame.id);
+				// Let in, and so was every update sent before it: the intake takes them in order.
+				let letIn = this.#intake.findIndex(sent => sent.id === id);
+				if (letIn >= 0) this.#intake.splice(0, letIn + 1);
+				let queued = this.#queue.indexOf(id);
+				if (queued >= 0) this.#queue.splice(queued, 1);
 				if (this.#outbox.delete(id)) {
 					let words = this.#carries.get(id) ?? [id];
 					this.#carries.delete(id);
@@ -501,6 +569,8 @@ export class EditorClient {
 						this.#firstSentAt.delete(word);
 					}
 				}
+				// The window has room for more of the backlog.
+				if (!this.#pumping) this.#pump();
 				break;
 			}
 			case "plan:update":

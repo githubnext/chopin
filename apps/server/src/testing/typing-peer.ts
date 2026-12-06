@@ -14,6 +14,8 @@ export type TypingPeer = {
 	receive(update: Uint8Array): Promise<void>;
 	/** Appends ` token` to the paragraph that starts with `marker`. */
 	type(marker: string, token: string): void;
+	/** Pastes `text` at the end of the paragraph that starts with `marker`, then deletes it again. */
+	pasteAndDelete(marker: string, text: string): void;
 	/** The text of the paragraph that starts with `marker`. */
 	text(marker: string): string | undefined;
 	/** Called with each update the peer's own edits make, as a browser's provider is. */
@@ -49,6 +51,20 @@ export function typingPeer(): TypingPeer {
 				if (!text) throw new Error(`no paragraph starts with ${marker}`);
 				text.setTextContent(`${text.getTextContent()} ${token}`);
 			}, { discrete: true });
+		},
+		pasteAndDelete(marker, pasted) {
+			for (
+				let step of [
+					(before: string) => `${before}${pasted}`,
+					(after: string) => after.slice(0, -pasted.length),
+				]
+			) {
+				client.editor.update(() => {
+					let text = paragraph(marker);
+					if (!text) throw new Error(`no paragraph starts with ${marker}`);
+					text.setTextContent(step(text.getTextContent()));
+				}, { discrete: true });
+			}
 		},
 		text(marker) {
 			return client.editor.getEditorState().read(() => paragraph(marker)?.getTextContent());
