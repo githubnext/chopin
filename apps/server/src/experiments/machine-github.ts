@@ -8,6 +8,7 @@ import { fail } from "./service";
 
 import { MachineError, sameToken } from "../auth/machines";
 import type { Machines } from "../auth/machines";
+import { wallOffset } from "./issued-tokens";
 import type { IssuedTokens } from "./issued-tokens";
 import type { MachineMay } from "./machine-may";
 import { SignerRefusal } from "../github/app-signer";
@@ -87,8 +88,13 @@ export type LaunchGitHub = {
 		userId: string,
 		since: number,
 	) => Promise<{ machine: StoredMachine; refused: boolean; pending?: boolean }>;
-	/** The time now, in ms, on the clock refusals and ends are recorded by. */
+	/** The time now, in ms, on this process's clock, which the tokens it keeps are timed on (`issued`). */
 	now?: () => number;
+	/**
+	 * The time now, in ms, on the clock GitHub's refusals are recorded on (`Sessions.stamp`), which
+	 * `lastRead` asks about refusals since; `now` without it.
+	 */
+	stamp?: () => Promise<number>;
 	/**
 	 * Who a document's Planner on a machine runs for now, as Chopin placed it there; refuses a
 	 * document that isn't in `repository`.
@@ -318,8 +324,11 @@ export async function launchGitHubToken(
 	}
 	// The token rests on the person's admission as checked here: it is kept as minted at this point,
 	// so an end of theirs that GitHub sent after it revokes it, and an end of theirs this process
-	// hears from here on refuses it.
+	// hears from here on refuses it. A refusal recorded since is asked about on the clock refusals
+	// are recorded on; the token is kept timed on this process's clock, with how that clock stood.
+	let refusedSince = deps.stamp ? await deps.stamp() : undefined;
 	let vouchedAt = (deps.now ?? Date.now)();
+	let vouchedOffset = wallOffset();
 	let vouched = deps.people?.mark(starterId);
 	if (deps.admitted) {
 		refuseUnadmitted(await deps.admitted(starter), login, `a token for ${repository}`);
@@ -360,6 +369,7 @@ export async function launchGitHubToken(
 		...(!run ? { requester: starterId } : {}),
 		user: starterId,
 		issuedAt: vouchedAt,
+		wallOffset: vouchedOffset,
 	});
 	try {
 		if (!await app.canPush(minted.token, owner, name, starter.login)) cannotPush();
@@ -395,7 +405,7 @@ export async function launchGitHubToken(
 		// refused the person since their admission was checked, wherever Chopin heard it, though they
 		// signed in again since, nor be asked again whether it refused them (pending).
 		let last = deps.lastRead
-			? await deps.lastRead(machine.id, starterId, vouchedAt)
+			? await deps.lastRead(machine.id, starterId, refusedSince ?? vouchedAt)
 			: { machine: await deps.machines.current(machine.id), refused: false };
 		if (!sameToken(last.machine, machine.tokenHash)) throw new MachineError("machine-revoked");
 		if (last.refused) refuseUnadmitted("refused", login, `a token for ${repository}`);

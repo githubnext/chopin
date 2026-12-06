@@ -62,6 +62,11 @@ const PENDING_REFUSAL_MS = 24 * 60 * 60_000;
 /** How long GitHub is left before it is asked again about a pending refusal, then at most. */
 const PENDING_FIRST_WAIT_MS = 5 * 60_000;
 const PENDING_MAX_WAIT_MS = 60 * 60_000;
+/**
+ * How often, at most, admission checks read the database's clock to say when GitHub last took a
+ * login (`#admitted`), counting on from it on the monotonic clock between.
+ */
+const ADMITTED_STAMP_MS = 30_000;
 
 /**
  * What GitHub says of a person's authorization, asked about their logins (`#askGitHub`): refused,
@@ -528,6 +533,13 @@ export class Sessions {
 	#rechecking: Promise<void> | undefined;
 	/** Where GitHub couldn't say about a pending refusal: how often in a row, and not before when again. */
 	readonly #pendingWaits = new Map<string, { failures: number; retryAt: number }>();
+	/**
+	 * The refusals' clock as this process last read it (`stamp`), and its monotonic clock just before
+	 * it asked: counting on from it, that clock reads no earlier than the database's.
+	 */
+	#read: { database: number; monotonic: number } | undefined;
+	/** When an admission check last asked to read the refusals' clock (`#admitted`), monotonic. */
+	#admissionRead = -Infinity;
 	/** The people whose pending refusal is being recorded as one (`settlePending`). */
 	readonly #agingOut = new Set<string>();
 	/**
@@ -585,9 +597,35 @@ export class Sessions {
 	}
 
 	/**
+	 * Now on the clock GitHub's refusals are ordered by: the database's, which every process sharing
+	 * it reads alike, whatever its own clock says or however it steps; this process's clock where
+	 * storage is kept in it. A refusal, a pending refusal's ask, a sign-in's exchange, GitHub taking a
+	 * token, and when a login was made, last taken or authorized are each stamped on it, so which came
+	 * first never rests on two processes' clocks agreeing. Lifetimes stay on this process's clock.
+	 */
+	async stamp(): Promise<Date> {
+		if (!this.#storage.now) return this.#clock();
+		let asked = performance.now();
+		let database = await this.#storage.now();
+		this.#read = { database: database.getTime(), monotonic: asked };
+		return database;
+	}
+
+	/**
+	 * `at`, a time on the refusals' clock (`stamp`), as this process's clock reads it now: what was
+	 * minted here, timed on this process's clock, by then. This process's clock is read after the
+	 * database's, so the time errs late by the read, ending more rather than less.
+	 */
+	async onThisClock(at: Date): Promise<Date> {
+		if (!this.#storage.now) return at;
+		let database = (await this.#storage.now()).getTime();
+		return new Date(at.getTime() + this.#clock().getTime() - database);
+	}
+
+	/**
 	 * A new login of `userId` on `grant`, which GitHub gave by `authorizedAt`: when its code began
-	 * to be exchanged, or now. A refusal of theirs Chopin recorded since then stands, and this login
-	 * is never made, even where a newer sign-in cleared that refusal first: it is refused
+	 * to be exchanged (`stamp`), or now. A refusal of theirs Chopin recorded since then stands, and
+	 * this login is never made, even where a newer sign-in cleared that refusal first: it is refused
 	 * (`AuthorizationEnded`) before anything holds it, so they sign in again.
 	 */
 	async issue(
@@ -597,15 +635,18 @@ export class Sessions {
 	): Promise<IssuedSession> {
 		let id = crypto.randomUUID();
 		let secret = random(SECRET_BYTES);
-		let createdAt = this.#clock();
-		let expiresAt = new Date(createdAt.getTime() + SESSION_TTL_MS);
+		let now = this.#clock();
+		let expiresAt = new Date(now.getTime() + SESSION_TTL_MS);
 		let user = await this.#storage.users.get(userId);
 		if (!user) throw new Error("cannot create a session for a missing user");
+		// Made, taken by GitHub, and authorized unless it was before, as of now on the refusals' clock.
+		let stamped = await this.stamp();
 		// Signing in is GitHub authorizing them anew.
-		await this.#storage.githubRefusals.signedIn(userId, authorizedAt ?? createdAt);
-		let session = { id, userId, expiresAt, createdAt };
-		let current = this.#fromGrant(session, user, hash(secret), grant, 1, createdAt);
-		if (authorizedAt) current.authorizedAt = new Date(authorizedAt);
+		await this.#storage.githubRefusals.signedIn(userId, authorizedAt ?? stamped);
+		let session = { id, userId, expiresAt, createdAt: stamped };
+		let current = this.#fromGrant(session, user, hash(secret), grant, 1, now);
+		current.validAt = new Date(stamped);
+		current.authorizedAt = new Date(authorizedAt ?? stamped);
 		let credentials = this.#key ? await this.#encrypt(current) : undefined;
 		let stored = { ...session, ...(credentials ? { credentials } : {}) };
 		// GitHub refused them at or after this sign-in's authorization was given, as a newer sign-in
@@ -907,6 +948,38 @@ export class Sessions {
 	}
 
 	/**
+	 * Now on the refusals' clock (`stamp`), where storage keeps one, which the logins restored are
+	 * taken as made no later than (`#unseal`). With `refusals`, every time GitHub's refusals keep that
+	 * is later than it is moved back to it first (`GitHubRefusalStore.clampFuture`): a process whose
+	 * clock ran ahead recorded it before each was taken on that clock, and moved back, it is no later
+	 * than any recorded from now on. The log says how many were moved. Where storage can't say,
+	 * nothing is moved, as before.
+	 */
+	async #clampAhead(refusals: boolean): Promise<Date | undefined> {
+		if (!this.#storage.now) return undefined;
+		try {
+			let now = await this.stamp();
+			if (refusals) {
+				let moved = await this.#storage.githubRefusals.clampFuture(now);
+				if (moved > 0) {
+					console.info(
+						`[sessions] moved the GitHub refusal times of ${moved} ${
+							moved === 1 ? "person" : "people"
+						}, recorded ahead of the database's clock, back to it`,
+					);
+				}
+			}
+			return now;
+		} catch (error) {
+			console.warn(
+				"[sessions] could not move times recorded ahead of the database's clock back to it -",
+				error instanceof Error ? error.message : String(error),
+			);
+			return undefined;
+		}
+	}
+
+	/**
 	 * Restore every login storage keeps sealed and unexpired, without its browser, as a process takes
 	 * the writer lease: its people's Planners and background work keep running on their own sign-ins
 	 * across a deploy, until each login is signed out of, expires or is refused, as a GitHub App's
@@ -916,6 +989,7 @@ export class Sessions {
 	 */
 	async restoreSealed(only?: ReadonlySet<string>): Promise<number> {
 		if (!this.#key) return 0;
+		let clampTo = await this.#clampAhead(!only);
 		let read = this.#everywhereCount;
 		// Oldest first, so `forUser` finds each person's newest login first, as a browser's would be.
 		let sealed = (await this.#storage.sessions.sealed(this.#clock())).toReversed()
@@ -961,6 +1035,7 @@ export class Sessions {
 					false,
 					{ last: await lastRefused(stored.userId) },
 					read,
+					clampTo,
 				);
 			} catch (error) {
 				// Key Vault couldn't open it now, or, as it is tried again, storage couldn't say what it
@@ -1001,6 +1076,18 @@ export class Sessions {
 				stored.userId,
 				stored.id,
 				unavailable.has(stored.id) || (!cutoffs && !!only?.has(stored.id)),
+			);
+		}
+		// Those made ahead of the database's clock, moved back as they were opened (`#unseal`).
+		let ahead =
+			opened.filter(current =>
+				current && current.session.createdAt < kept.get(current.session.id)!.createdAt
+			).length;
+		if (ahead > 0) {
+			console.info(
+				`[sessions] moved ${ahead} sign-in${
+					ahead === 1 ? "" : "s"
+				}, made ahead of the database's clock, back to it`,
 			);
 		}
 		let restored: string[] = [];
@@ -1138,6 +1225,8 @@ export class Sessions {
 		refused: { last?: Date } | undefined,
 		/** `#everywhereCount` as `stored` was read. */
 		read: number,
+		/** Now on the refusals' clock (`stamp`), as this process takes the writer lease. */
+		clampTo?: Date,
 	): Promise<MemorySession | undefined> {
 		let id = stored.id;
 		if (!stored.credentials) return undefined;
@@ -1190,6 +1279,19 @@ export class Sessions {
 					: session.createdAt.getTime(),
 			),
 		};
+		// Made or authorized later than the refusals' clock reads as this process takes the writer
+		// lease: a process whose clock ran ahead made it, before its times were taken on that clock. It
+		// is taken, and stored, as made and authorized now, so no time recorded from now on is earlier.
+		let ahead = !!clampTo && (session.createdAt > clampTo || current.authorizedAt > clampTo);
+		if (ahead) {
+			let now = clampTo!.getTime();
+			current.session = {
+				...session,
+				createdAt: new Date(Math.min(session.createdAt.getTime(), now)),
+			};
+			current.validAt = new Date(current.session.createdAt);
+			current.authorizedAt = new Date(Math.min(current.authorizedAt.getTime(), now));
+		}
 		// GitHub refused an authorization of theirs given by then: whatever lifted that refusal since
 		// is a newer authorization, which this login doesn't rest on, so no process takes it back.
 		let lastRefused = refused
@@ -1197,16 +1299,24 @@ export class Sessions {
 			: await this.#storage.githubRefusals.lastRefusedAt(session.userId);
 		if (lastRefused && lastRefused >= current.authorizedAt) return undefined;
 		if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) return undefined;
-		if (moved) {
-			// Stored again under the current origin as the next revision: one concurrent move wins,
-			// and a loser reads whatever the winner stored.
+		if (moved || ahead) {
+			// Stored again under the current origin, and as made when it now is, as the next revision:
+			// one concurrent write wins, and a loser reads whatever the winner stored.
 			let next = { ...current, revision: current.revision + 1 };
-			if (!await this.#storage.sessions.rotate(id, current.revision, await this.#encrypt(next))) {
+			if (
+				!await this.#storage.sessions.rotate(
+					id,
+					current.revision,
+					await this.#encrypt(next),
+					undefined,
+					ahead ? next.session.createdAt : undefined,
+				)
+			) {
 				return retry && !this.#endedSince(session.userId, read)
 					? this.#restore(id, proof, false)
 					: undefined;
 			}
-			if (!this.#migrated) {
+			if (moved && !this.#migrated) {
 				this.#migrated = true;
 				console.info("[sessions] moved a browser session's stored credentials to APP_ORIGIN");
 			}
@@ -1676,11 +1786,33 @@ export class Sessions {
 				await this.#revokeExact(fresh, "not-admitted");
 				return undefined;
 			}
-			fresh.validAt = this.#clock();
+			await this.#admitted(fresh);
 		}
 		if (this.#sessions.get(fresh.session.id) !== fresh) return undefined;
 		this.#unvetted.delete(fresh.session.id);
 		return fresh;
+	}
+
+	/**
+	 * GitHub took `current`'s token in an admission check it just passed: it was last taken as of
+	 * now, on the refusals' clock (`stamp`). So a request doesn't wait on storage each time, the
+	 * database's clock is read for admission checks at most once in `ADMITTED_STAMP_MS`, failing or
+	 * not, and counted on from on this process's monotonic clock between, which errs late. Never read,
+	 * it stays as it was.
+	 */
+	async #admitted(current: MemorySession): Promise<void> {
+		if (!this.#storage.now) {
+			current.validAt = this.#clock();
+			return;
+		}
+		if (performance.now() - this.#admissionRead >= ADMITTED_STAMP_MS) {
+			this.#admissionRead = performance.now();
+			await this.stamp().catch(() => undefined);
+		}
+		let read = this.#read;
+		if (!read) return;
+		let now = new Date(read.database + performance.now() - read.monotonic);
+		if (now > current.validAt) current.validAt = now;
 	}
 
 	async #fresh(current: MemorySession): Promise<MemorySession | undefined> {
@@ -1768,17 +1900,17 @@ export class Sessions {
 		try {
 			// Ready to seal before GitHub is asked: once GitHub has rotated the refresh token, only
 			// local work is left, so no Key Vault outage can lose the new one. Where Key Vault fails
-			// here, GitHub was asked nothing, and the login stays as it is. Every check below is made
-			// after it, right before GitHub is asked.
+			// here, GitHub was asked nothing, and the login stays as it is. So is the time GitHub is asked,
+			// on the refusals' clock (`stamp`), which what it answers is evidence from. Every check below
+			// is made after them, right before GitHub is asked.
 			let sealing = this.#key ? await this.#sealer!.prepare() : undefined;
+			let askedAt = await this.stamp();
 			await this.#options.beforeRefresh?.(id, current.revision);
 			if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
 			// GitHub isn't asked while this person's pending refusal is being recorded (`settlePending`).
 			if (this.#agingOut.has(current.session.userId)) {
 				throw new GitHubTokenError("GitHub's answer about this person is being recorded", 503);
 			}
-			// What GitHub answers is evidence from when it was asked, however late the answer arrives.
-			let askedAt = this.#clock();
 			let grant = await whileStill("github-refresh", {
 				// Storage still keeps the revision this login is at: no other process rotated it.
 				stored: async () =>
@@ -1821,6 +1953,8 @@ export class Sessions {
 				refreshedAt,
 			);
 			replacement.authorizedAt = current.authorizedAt;
+			// What GitHub answers is evidence from when it was asked, however late the answer arrives.
+			replacement.validAt = new Date(askedAt);
 			if (this.#key) {
 				try {
 					let saved = await this.#storage.sessions.rotate(
@@ -2109,9 +2243,9 @@ export class Sessions {
 		let pinned: MemorySession[] = [];
 		try {
 			await this.#decide(userId, async () => {
+				let askedAt = await this.stamp();
 				if (this.#sessions.get(id) !== current) return { verdict: undefined };
-				let askedAt = this.#clock();
-				let verdict = await this.#askGitHub(userId, current);
+				let verdict = await this.#askGitHub(userId, askedAt, current);
 				// Until GitHub says, nothing more is minted on their word: that is recorded before the login
 				// ends, or nothing changes and a later call asks again.
 				if ("unsure" in verdict) await this.#pend(userId, askedAt, verdict.unsure);
@@ -2207,9 +2341,10 @@ export class Sessions {
 	 * latest GitHub took any of those logins, which the refusal covers. Where GitHub or storage can't
 	 * say within `REFUSAL_CHECK_MS`, a token is too near its end or being refreshed to ask about, more
 	 * are left once GitHub was asked about `REFUSAL_CHECKS` of them, or there is no login to ask about,
-	 * GitHub is unsure.
+	 * GitHub is unsure. Standing is as of `askedAt`, on the refusals' clock (`stamp`), read before
+	 * GitHub is asked about any of them.
 	 */
-	async #askGitHub(userId: string, refused?: MemorySession): Promise<Verdict> {
+	async #askGitHub(userId: string, askedAt: Date, refused?: MemorySession): Promise<Verdict> {
 		let others = Array.from(this.#sessions.values()).filter(other =>
 			other !== refused && other.session.userId === userId && !other.source
 			&& this.isLive(other.session.id)
@@ -2247,10 +2382,9 @@ export class Sessions {
 			let latest = this.#sessions.get(id);
 			// One that ended meanwhile is no longer a sign-in of theirs.
 			if (!latest || !this.isLive(id)) continue;
-			let askedAt = this.#clock();
 			if (
 				this.#refreshes.has(id)
-				|| latest.accessExpiresAt.getTime() <= askedAt.getTime() + REFRESH_EARLY_MS
+				|| latest.accessExpiresAt.getTime() <= this.#clock().getTime() + REFRESH_EARLY_MS
 			) {
 				skipped ??= "refreshing";
 				continue;
@@ -2297,8 +2431,9 @@ export class Sessions {
 
 	/** `settlePending` for one person, whose refusal has been pending since `since`. */
 	async #settlePendingOf(userId: string, since: Date): Promise<void> {
+		// Its age is on the clock it began on, the refusals' (`stamp`); its waits on this process's.
+		let unconfirmed = (await this.stamp()).getTime() - since.getTime() >= PENDING_REFUSAL_MS;
 		let now = this.#clock().getTime();
-		let unconfirmed = now - since.getTime() >= PENDING_REFUSAL_MS;
 		let waited = this.#pendingWaits.get(userId);
 		if (!unconfirmed && waited && waited.retryAt > now) return;
 		let pinned: MemorySession[] = [];
@@ -2309,7 +2444,7 @@ export class Sessions {
 				// way answers first.
 				if (unconfirmed) this.#agingOut.add(userId);
 				let verdict: Verdict = !unconfirmed
-					? await this.#askGitHub(userId)
+					? await this.#askGitHub(userId, await this.stamp())
 					: this.#refreshingAny(userId)
 					? { unsure: "refresh-under-way" }
 					: { refused: since, evidence: [] };
@@ -2324,14 +2459,19 @@ export class Sessions {
 					if (pinned.length < verdict.evidence.length) return { verdict: { unsure: "changed" } };
 					// Recorded in place of the pending refusal listed, if it is still pending, as the writer;
 					// then their logins from before end here, recording nothing again.
-					let at = this.#clock();
+					let at = await this.stamp();
 					let recorded = await this.#storage.githubRefusals.refusePending(
 						userId,
 						since,
 						at,
 						this.#fence(),
 					);
-					return { verdict, ...(recorded ? { ending: this.revokedAtGitHub(userId, at) } : {}) };
+					// What was minted here on their word by now ends: tokens are timed on this process's clock.
+					let before = this.#clock();
+					return {
+						verdict,
+						...(recorded ? { ending: this.revokedAtGitHub(userId, before) } : {}),
+					};
 				}
 				if ("stands" in verdict) await this.#settle(userId, verdict.stands);
 				return { verdict };
@@ -2586,7 +2726,7 @@ export class Sessions {
 		// storage can't record it, nothing more happens here, and the next writer decides.
 		if (because === "refused") {
 			let refused = !current.source && await this.#storage.githubRefusals
-				.refuse(userId, this.#clock(), current.validAt, this.#fence());
+				.refuse(userId, await this.stamp(), current.validAt, this.#fence());
 			if (!refused) because = undefined;
 		}
 		await this.#deleteRegistry(
@@ -2677,10 +2817,10 @@ export class Sessions {
 	/**
 	 * Ends the browser logins of `userId` held here that GitHub's refusal of them, recorded by another
 	 * process and found standing at `before`, covers: as if this process had learned it, without
-	 * recording it again, and with only what was minted on their word by `before` ending with it.
-	 * Storage decides, as it deletes them (`sessions.deleteRefusedOf`): a login they signed in with
-	 * after the refusal was recorded, or after `notAfter` where it is given, or any once a sign-in
-	 * ended the refusal, stays; one storage holds that a process keeps no more ends here too. As the
+	 * recording it again, and with only what was minted here on their word by `before`, on this
+	 * process's clock, ending with it. Storage decides, as it deletes them (`sessions.deleteRefusedOf`):
+	 * a login they signed in with after the refusal was recorded, or after `notAfter` (on the
+	 * refusals' clock, `stamp`) where it is given, or any once a sign-in ended the refusal, stays; one storage holds that a process keeps no more ends here too. As the
 	 * writer.
 	 */
 	async revokedAtGitHub(userId: string, before: Date, notAfter?: Date): Promise<void> {

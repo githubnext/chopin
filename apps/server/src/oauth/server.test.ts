@@ -25,6 +25,7 @@ import type { ExchangeAnswer, ExchangeAsked } from "./exchange";
 import type { JWK } from "jose";
 import type { AuthConfig } from "../auth/config";
 import type { DocumentFetching } from "./client-document";
+import type { StorageAdapter } from "../storage/port";
 import type {
 	GitHub,
 	GitHubTokenGrant,
@@ -545,6 +546,33 @@ describe("Chopin's OAuth authorization server for /mcp", () => {
 		let again = await handle(path, { headers: { cookie } });
 		expect(again.status).toBe(302);
 		expect(again.headers.get("location")).toStartWith("https://github.test/authorize");
+	});
+
+	it("takes a sign-in made just now as fresh, and one 11 minutes old as not, though this process's clock is 11 minutes off the database's", async () => {
+		for (let skew of [-11 * 60_000, 11 * 60_000]) {
+			let storage = new MemoryStorage();
+			// The database's clock, `skew` off this process's.
+			let processClock: { now: Date } | undefined;
+			let adapter: StorageAdapter = storage;
+			adapter.now = async () => new Date((processClock?.now ?? new Date()).getTime() + skew);
+			let { register, signIn, consent, authorizePath, handle, clock } = setup(
+				CONFIG,
+				undefined,
+				storage,
+			);
+			processClock = clock;
+			let clientId = await register();
+			let path = authorizePath(clientId, {}, await challengeOf(VERIFIER));
+			let { cookie } = await signIn(path);
+			expect({ skew, fields: Object.keys(await consent(path, cookie)) }).toMatchObject({
+				skew,
+				fields: expect.arrayContaining(["consent"]),
+			});
+			clock.advance(11 * 60_000);
+			let again = await handle(path, { headers: { cookie } });
+			expect({ skew, status: again.status }).toEqual({ skew, status: 302 });
+			expect(again.headers.get("location")).toStartWith("https://github.test/authorize");
+		}
 	});
 
 	it("refuses consent when GitHub returns another account than the person signed in", async () => {

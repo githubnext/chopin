@@ -946,7 +946,7 @@ export class PostgresStorage implements StorageAdapter {
 			`;
 				return !!found;
 			}),
-		rotate: (id, expectedRevision, credentials, lease) =>
+		rotate: (id, expectedRevision, credentials, lease, createdAt) =>
 			this.#run("rotate session credentials", async () => {
 				if (credentials.revision !== expectedRevision + 1) {
 					throw conflict("invalid credential revision");
@@ -970,7 +970,8 @@ export class PostgresStorage implements StorageAdapter {
 							END,
 							held_revision = CASE
 								WHEN signed_out_at IS NOT NULL THEN ${credentials.revision}::bigint
-							END
+							END,
+							created_at = COALESCE(${createdAt ?? null}::timestamptz, created_at)
 						WHERE id = ${id}
 							AND COALESCE(credential_revision, held_revision) = ${expectedRevision}
 						RETURNING id

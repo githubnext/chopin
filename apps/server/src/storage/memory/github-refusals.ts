@@ -202,6 +202,35 @@ export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 		this.deps.endGrants(userId, at);
 		return true;
 	}
+	async clampFuture(now: Date) {
+		let at = (time: Date | undefined) => time && (time > now ? new Date(now) : time);
+		let moved = 0;
+		for (let [userId, person] of this.#people) {
+			let { refusedAt, signedInAt, pending, confirmedAt } = person;
+			let last = this.#lastRefused.get(userId);
+			if (
+				![refusedAt, signedInAt, pending?.since, confirmedAt, last].some(time => time && time > now)
+			) {
+				continue;
+			}
+			moved++;
+			this.#people.set(userId, {
+				...person,
+				...(refusedAt ? { refusedAt: at(refusedAt)! } : {}),
+				...(signedInAt ? { signedInAt: at(signedInAt)! } : {}),
+				...(pending ? { pending: { ...pending, since: at(pending.since)! } } : {}),
+				...(confirmedAt ? { confirmedAt: at(confirmedAt)! } : {}),
+			});
+			if (last) this.#lastRefused.set(userId, at(last)!);
+		}
+		for (let [userId, last] of this.#lastRefused) {
+			if (last > now && !this.#people.has(userId)) {
+				this.#lastRefused.set(userId, new Date(now));
+				moved++;
+			}
+		}
+		return moved;
+	}
 	async pendingPeople() {
 		return [...this.#people]
 			.flatMap(([userId, { pending }]) =>

@@ -6048,6 +6048,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						endedSince: (userId, mark) => (endings.get(userId) ?? 0) !== mark,
 					},
 					now: () => auth.clock().getTime(),
+					stamp: async () => (await auth.sessions.stamp()).getTime(),
 					lastRead: async (machineId, userId, since) => {
 						// One read: the machine's token, and a refusal with the sign-in that lifts it, can't
 						// change between two.

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import { GitHubAppClient } from "../github/app";
 import { fileAppKey } from "../github/app-key";
@@ -63,15 +63,31 @@ test("a person Chopin no longer vouches for has every token minted on their word
 	expect(revoked.sort()).toEqual(["ghs_guest", "ghs_run"]);
 });
 
-test("a person ended as of a time has the tokens minted on their word by then revoked, and keeps those minted after", async () => {
+test("a person ended as of a time has the tokens minted on their word by then, or within a second after, revoked, and keeps those minted later", async () => {
 	let { tokens, revoked } = registry();
-	tokens.add({ token: "ghs_before", expiresAt: hour(), machineId: "M_1", run: "A", user: "bob" });
-	let endedAt = new Date();
-	await Bun.sleep(5);
-	tokens.add({ token: "ghs_after", expiresAt: hour(), machineId: "M_1", run: "B", user: "bob" });
-	tokens.userEnded("bob", endedAt);
-	await Bun.sleep(10);
-	expect(revoked).toEqual(["ghs_before"]);
+	let wall = Date.now();
+	let monotonic = 1_000;
+	let now = spyOn(Date, "now").mockImplementation(() => wall);
+	let elapsed = spyOn(performance, "now").mockImplementation(() => monotonic);
+	let later = (ms: number) => {
+		wall += ms;
+		monotonic += ms;
+	};
+	try {
+		tokens.add({ token: "ghs_before", expiresAt: hour(), machineId: "M_1", run: "A", user: "bob" });
+		let endedAt = new Date(wall);
+		later(1_000);
+		tokens.add({ token: "ghs_second", expiresAt: hour(), machineId: "M_1", run: "B", user: "bob" });
+		later(1);
+		tokens.add({ token: "ghs_after", expiresAt: hour(), machineId: "M_1", run: "C", user: "bob" });
+		tokens.userEnded("bob", endedAt);
+		await Bun.sleep(10);
+		expect(revoked.sort()).toEqual(["ghs_before", "ghs_second"]);
+		expect(tokens.kept("ghs_after")).toBe(true);
+	} finally {
+		now.mockRestore();
+		elapsed.mockRestore();
+	}
 });
 
 test("a revoked machine's tokens are all revoked, its Planner's too", async () => {
@@ -252,4 +268,32 @@ test("a watch notes an end that would revoke a token for what it watches, revoke
 	expect(other.ended()).toBe(false);
 	await Bun.sleep(10);
 	expect(revoked).toEqual([]);
+});
+
+test("a person ended as of a time has revoked, too, a token kept before this process's wall clock stepped back, which can't be told minted after it", async () => {
+	let { tokens, revoked } = registry();
+	let wall = Date.parse("2026-09-01T09:00:30.000Z");
+	let monotonic = 1_000;
+	let now = spyOn(Date, "now").mockImplementation(() => wall);
+	let elapsed = spyOn(performance, "now").mockImplementation(() => monotonic);
+	let later = (ms: number, step = 0) => {
+		monotonic += ms;
+		wall += ms + step;
+	};
+	try {
+		tokens.add({ token: "ghs_before", expiresAt: wall + 3_600_000, machineId: "M_1", user: "bob" });
+		// Ten seconds on, the wall clock steps back a minute; five more, and the person is refused.
+		later(10_000, -60_000);
+		later(5_000);
+		let refusedAt = new Date(wall);
+		later(5_000);
+		tokens.add({ token: "ghs_after", expiresAt: wall + 3_600_000, machineId: "M_1", user: "bob" });
+		tokens.userEnded("bob", refusedAt);
+		await Bun.sleep(10);
+		expect(revoked).toEqual(["ghs_before"]);
+		expect(tokens.kept("ghs_after")).toBe(true);
+	} finally {
+		now.mockRestore();
+		elapsed.mockRestore();
+	}
 });

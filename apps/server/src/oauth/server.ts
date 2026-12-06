@@ -615,7 +615,9 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 			throw err;
 		});
 		if (!authenticated) return { fresh: false };
-		let age = clock().getTime() - authenticated.session.createdAt.getTime();
+		// A login is made on the clock GitHub's refusals are ordered by (`Sessions.stamp`), the
+		// database's, as `storedNow` reads it.
+		let age = (await storedNow()).getTime() - authenticated.session.createdAt.getTime();
 		return { authenticated, fresh: age >= 0 && age <= FRESH_SIGN_IN_MS };
 	}
 

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { ExperimentError } from "@chopin/experiment";
 
 import { AppSigner, SignerRefusal } from "../github/app-signer";
@@ -620,6 +620,7 @@ describe("an App installation token for a launch on a machine", () => {
 			document: "D_1",
 			user: "alice",
 			issuedAt: expect.any(Number),
+			wallOffset: expect.any(Number),
 		}]);
 		expect(revoked).toEqual(["ghs_1"]);
 	});
@@ -717,6 +718,7 @@ describe("an App installation token for a launch on a machine", () => {
 			requester: "alice",
 			user: "alice",
 			issuedAt: expect.any(Number),
+			wallOffset: expect.any(Number),
 		}]);
 	});
 
@@ -996,6 +998,81 @@ describe("an App installation token for a launch on a machine", () => {
 		expect(await ask(NOW.getTime() - 1)).toBe(true);
 		// Asked about refusals since the admission check, by the clock refusals are recorded on.
 		expect(asked).toEqual([NOW.getTime()]);
+	});
+
+	it("asks about refusals since its person's admission was checked on the clock refusals are recorded on, not this process's", async () => {
+		let github = app();
+		let { value } = deps(github, { run: { kind: "build", starter: "alice" } });
+		let asked: number[] = [];
+		// This process's clock runs a minute ahead of the clock refusals are recorded on, and GitHub's
+		// refusal of alice is recorded ten seconds after her admission is checked.
+		let refusedAt = NOW.getTime() + 10_000;
+		let out = await launchGitHubToken(
+			{
+				...value,
+				now: () => NOW.getTime() + 60_000,
+				stamp: async () => NOW.getTime(),
+				admitted: async () => "admitted" as const,
+				lastRead: async (_machineId, _userId, since) => {
+					asked.push(since);
+					return { machine: MACHINE, refused: refusedAt >= since };
+				},
+			},
+			MACHINE,
+			{ repository: "octo-org/score", purpose: "run", run: "run-1", document: "D_1" },
+		).then(grant => "token" in grant, () => false);
+		expect(asked).toEqual([NOW.getTime()]);
+		expect(out).toBe(false);
+	});
+
+	it("is kept with how this process's clock stood as its person's admission was checked, so a refusal revokes it though the clock stepped back while it was minted", async () => {
+		let github = app();
+		let { value } = deps(github, { run: { kind: "build", starter: "alice" } });
+		let started: string[] = [];
+		let registry = issuedTokens({
+			revoke: async token => void started.push(token),
+			live: async () => true,
+		});
+		let wall = NOW.getTime();
+		let monotonic = 1_000;
+		let now = spyOn(Date, "now").mockImplementation(() => wall);
+		let elapsed = spyOn(performance, "now").mockImplementation(() => monotonic);
+		try {
+			let error = await refused(launchGitHubToken(
+				{
+					...value,
+					now: () => Date.now(),
+					admitted: async () => "admitted" as const,
+					// This process's wall clock steps back a minute while the token is minted, then GitHub's
+					// refusal of alice is heard: after her admission was checked.
+					signer: {
+						mint: async (...args) => {
+							monotonic += 5_000;
+							wall += 5_000 - 60_000;
+							return { ...await value.signer!.mint(...args), expiresAt: wall + 3_600_000 };
+						},
+					},
+					app: {
+						...github,
+						canPush: async (...args) => {
+							monotonic += 1_000;
+							wall += 1_000;
+							registry.userEnded("alice", new Date(wall));
+							return await github.canPush(...args);
+						},
+					},
+					issued: registry,
+				},
+				MACHINE,
+				{ repository: "octo-org/score", purpose: "run", run: "run-1", document: "D_1" },
+			));
+			expect(error.code).toBe("run-unknown");
+			await Bun.sleep(5);
+			expect(started).toEqual(["ghs_1"]);
+		} finally {
+			now.mockRestore();
+			elapsed.mockRestore();
+		}
 	});
 
 	it("is kept as minted when its person's admission was checked, so a refusal sent after that check revokes it", async () => {

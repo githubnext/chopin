@@ -280,6 +280,18 @@ A refusal recorded by one Chopin process ends the person's sign-ins on every oth
 
 A sign-in lifts a recorded refusal only when its GitHub code exchange began after the refusal was recorded; one that began earlier, or in the same millisecond, is refused with a page asking to sign in again.
 
+Which came first is decided on PostgreSQL's clock, which every Chopin process reads alike. Chopin stamps these times on it:
+
+- when a sign-in's code exchange began;
+- when a refusal, or a pending refusal, was recorded or asked about;
+- when GitHub last took a sign-in's token (its sign-in, a refresh, or an admission check).
+
+A Chopin process whose own clock runs ahead, falls behind or steps back can't reorder them. A few details:
+
+- **Admission checks** read PostgreSQL's clock at most every 30 seconds. Between reads, the process counts on from the last one on its monotonic clock, which no clock step moves.
+- **Pool App tokens.** A refusal revokes the ones minted by its time, or up to a second after it, read on the clock of the process that minted them. A token minted before that process's clock stepped is revoked too, since its mint time can't be compared any more.
+- **Times recorded before this ordering.** When a server takes the writer lease, it moves back to PostgreSQL's clock every refusal time, pending refusal, sign-in and confirmation time later than that clock, and the made and authorized time of every sign-in it restores (each re-saved, so every server reads it so). Its log says how many it moved. A process whose clock ran ahead recorded such a time; moved back, it is no later than any time recorded afterwards.
+
 Chopin decides for one sign-in of a person at a time. When two of a person's sign-ins are refused together, the second decision finds the first sign-in already ended, so it has no other sign-in to ask about, and records the refusal. A recorded refusal covers every sign-in GitHub refused in the decisions that led to it, so a newer sign-in that ended alone doesn't keep it from being recorded. Checks count against the App's client-credential rate limit of 5,000 requests per hour (15,000 for an App owned by a GitHub Enterprise Cloud organization). Chopin checks only when GitHub refuses a refresh, and then three tokens at most.
 
 A graceful restart rarely leaves a spent refresh token behind: the stopping process waits up to 20 seconds for refreshes already under way to save GitHub's answer before it hands over, and logs the sign-ins whose refresh hadn't (see [Zero-downtime deploys](zero-downtime-deploys.md)). A refresh that finishes after that can still save its tokens before the process exits, and the next process takes them when it reloads that sign-in. Once the next process has decided to end that sign-in, it first moves the sign-in's stored revision on, so a late save is refused rather than saved and then deleted. An answer that is never saved leaves the next process a spent refresh token, as described in this section. One case remains. If a process crashes while it refreshes every sign-in a person has (usually their only one), the next process can't tell that from a revocation. It records a refusal although GitHub refused nobody, and the person must sign in again. This check doesn't wait for GitHub's [`github_app_authorization`](https://docs.github.com/en/webhooks/webhook-events-and-payloads#github_app_authorization) webhook, which reports a revoked authorization directly where it's set up (see [End sign-ins when someone revokes the App](#end-sign-ins-when-someone-revokes-the-app)): it records the refusal either way.

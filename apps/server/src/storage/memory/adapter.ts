@@ -569,7 +569,7 @@ export class MemoryStorage implements StorageAdapter {
 			[...this.#sessions.values()].some(value =>
 				value.userId === userId && value.expiresAt > now && !value.signedOutAt
 			),
-		rotate: async (id, expectedRevision, credentials, lease) => {
+		rotate: async (id, expectedRevision, credentials, lease, createdAt) => {
 			if (lease) {
 				try {
 					this.#assertLease(lease);
@@ -582,7 +582,14 @@ export class MemoryStorage implements StorageAdapter {
 			if (credentials.revision !== expectedRevision + 1) {
 				throw conflict("invalid credential revision");
 			}
-			this.#sessions.set(id, session({ ...current, credentials }));
+			this.#sessions.set(
+				id,
+				session({
+					...current,
+					credentials,
+					...(createdAt ? { createdAt: new Date(createdAt) } : {}),
+				}),
+			);
 			return true;
 		},
 		delete: async (id, lease, now) => {
