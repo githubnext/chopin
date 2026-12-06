@@ -7,7 +7,7 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 
 import {
 	MACHINE_STORE_ADAPTER,
@@ -76,12 +76,31 @@ export function storageSettings(url: string, passwordFile: string) {
 
 export type AdapterInstaller = (root: string, signal?: AbortSignal) => Promise<void>;
 
-export const npmInstall: AdapterInstaller = async (root, signal) => {
-	let npm = Bun.which("npm");
+/**
+ * What runs npm: npm itself, or, where npm is a Windows .cmd shim, Node on npm's own entry point
+ * beside it. Bun hands a .cmd file no argument holding a cmd.exe special character, and the
+ * adapter's range in `STORE_ADAPTER_SPEC` holds one (`^`); Node takes the argument as given.
+ */
+export function npmCommand(
+	platform: NodeJS.Platform = process.platform,
+	which: (command: string) => string | null = command => Bun.which(command),
+	exists: (path: string) => boolean = existsSync,
+): string[] {
+	let npm = which("npm");
 	if (!npm) throw new Error("npm isn't on this machine's PATH");
+	if (platform !== "win32" || !/\.(cmd|bat)$/i.test(npm)) return [npm];
+	let cli = win32.join(win32.dirname(npm), "node_modules", "npm", "bin", "npm-cli.js");
+	if (!exists(cli)) throw new Error(`npm here is the shim ${npm}, with no ${cli} beside it`);
+	let beside = win32.join(win32.dirname(npm), "node.exe");
+	let node = exists(beside) ? beside : which("node");
+	if (!node) throw new Error(`npm here is the shim ${npm}, and node isn't on this machine's PATH`);
+	return [node, cli];
+}
+
+export const npmInstall: AdapterInstaller = async (root, signal) => {
 	let child = Bun.spawn(
 		[
-			npm,
+			...npmCommand(),
 			"install",
 			STORE_ADAPTER_SPEC,
 			"--prefix",
