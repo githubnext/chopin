@@ -688,7 +688,8 @@ export class SnapshotStore {
 	 * What a document collection keeps, by name under the document's prefix: each kept generation's
 	 * manifest and every object it names, and the current chain's head file, the manifest it names and
 	 * that manifest's objects. None where a kept generation's manifest is missing or isn't the one
-	 * recorded: then the collection keeps everything.
+	 * recorded, or where the head's manifest is there but can't be read: then the collection keeps
+	 * everything.
 	 */
 	async #kept(segments: string[], begun: DocumentCollection): Promise<Set<string> | undefined> {
 		// What each recorded generation's own manifest names: a part of a generation saved under
@@ -730,11 +731,14 @@ export class SnapshotStore {
 			this.#unreadable.keyUnavailable.push(segments[1]!);
 			return undefined;
 		}
-		for (
-			let name of (text === undefined ? undefined : manifestNames(text.toString("utf8"))) ?? []
-		) {
-			keep.add(manifest.stored(name));
+		// A head's manifest that is there but can't be read names objects nobody can tell: kept, all.
+		if (text === undefined) return keep;
+		let names = text.length ? manifestNames(text.toString("utf8")) : undefined;
+		if (!names) {
+			if (this.options.documentKey) this.#unreadable.unopened.push(segments[1]!);
+			return undefined;
 		}
+		for (let name of names) keep.add(manifest.stored(name));
 		return keep;
 	}
 
