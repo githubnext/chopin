@@ -647,6 +647,8 @@ async function setup(
 		router = new Router();
 		let current = registerExperimentRoutes(router, auth, {
 			lease: () => context.lease,
+			// The test's clock, which also times its runners' waits: only the test moves it.
+			monotonic: () => context.now.getTime(),
 			changed: () => {},
 			context: async () => ({ source: "# Launcher plan", revision: 0 }),
 			implementations: () => implementations,

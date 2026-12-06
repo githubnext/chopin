@@ -325,8 +325,8 @@ describe("PoolRunner walks through the real server", () => {
 								env.advance(
 									Math.max(
 										1_000,
-										(x.startingSince ?? env.now()) + POOL_RUNNER_START_DEADLINE_MS - env.now()
-											+ 1_000,
+										(x.startingSince ?? env.monotonic()) + POOL_RUNNER_START_DEADLINE_MS
+											- env.monotonic() + 1_000,
 									),
 								);
 								await settle();
@@ -574,7 +574,7 @@ describe("PoolRunner walks through the real server", () => {
 								const idle = env.runtime.runnerState(vms[r!].id).idleSince;
 								if (
 									prev.pstate.d1 === "dirty" && prev.at.p1 === r && idle !== undefined
-									&& env.now() - idle >= POOL_RUNNER_UNSAVED_MS
+									&& env.monotonic() - idle >= POOL_RUNNER_UNSAVED_MS
 								) dropped = env.notices.length;
 								// A message for its Planner arrives before any settle (a turn asked: the link's turnHeld).
 								if (a.at.p1 === r && a.st.p1 === "running") {

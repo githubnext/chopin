@@ -301,7 +301,8 @@ const BASE_REFRESH_CHECK_MS = 60 * 60_000;
 type Options = {
 	/**
 	 * This process's monotonic clock, in milliseconds, for when base builds may start or be asked
-	 * again (`BaseBuilds`); `performance.now()` unless a test gives another.
+	 * again (`BaseBuilds`) and for each pool runner's waits (`runner-machine.ts`);
+	 * `performance.now()` unless a test gives another.
 	 */
 	monotonic?: () => number;
 	/** GitHub's pull request endpoints for `/mcp`'s pull request tools; GitHub's own unless a test gives another. */
@@ -1038,7 +1039,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let runnerStates: Map<string, RunnerState> | undefined;
 	let poolRunnersRead: Promise<void> | undefined;
-	/** This process's monotonic clock, in milliseconds: what decides when to look again. */
+	/**
+	 * This process's monotonic clock, in milliseconds: what decides when to look again, and what
+	 * times every runner's waits (`step`'s `mono`).
+	 */
 	let monotonic = options.monotonic ?? (() => performance.now());
 	/**
 	 * The base builds this process wants (`pool-bases.ts`), with snapshot images on and a snapshot
@@ -1165,7 +1169,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			connected: connections.machine(machine.id).length > 0,
 			...plannerSavedOf(machine),
 			plannerKnown: machine.plannerTurn !== undefined,
-		}, auth.clock().getTime());
+		}, monotonic());
 	}
 	/**
 	 * Pool machines whose lease write may have landed though admission didn't hear it did: it failed
@@ -1401,7 +1405,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	): Promise<RunnerEffect[] | false> {
 		let from = runnerOf(machineId);
 		let now = auth.clock();
-		let { state, effects } = step(from, event, now.getTime(), options.poolRunnerReleaseMs);
+		let { state, effects } = step(
+			from,
+			event,
+			now.getTime(),
+			options.poolRunnerReleaseMs,
+			monotonic(),
+		);
 		let snapshotLossDocument: string | undefined;
 		// What storage must hold first: the step is committed only once it does.
 		for (let effect of effects) {

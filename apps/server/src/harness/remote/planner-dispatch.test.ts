@@ -271,6 +271,8 @@ async function dispatchServer(
 			} as never,
 			{
 				lease: () => lease,
+				// The server's clock as this harness moves it, which also times its runners' waits.
+				monotonic: () => clock().getTime(),
 				changed: () => {},
 				context: async () => ({ source: "# Context", revision: 0 }),
 				...runsPlanners ? { planners } : {},

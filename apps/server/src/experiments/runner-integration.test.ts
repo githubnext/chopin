@@ -2948,6 +2948,25 @@ describe("a runner's release, against its document going unused", () => {
 		},
 		60_000,
 	);
+
+	it(
+		"a step of the wall clock back doesn't keep an idle runner past its release time",
+		async () => {
+			let env = await poolServer();
+			try {
+				let m1 = await attached(env);
+				// The wall clock steps 2 hours back, with no time passing.
+				env.stepWall(-2 * 60 * 60_000);
+				for (let i = 0; i < POOL_RUNNER_RELEASE_MS / 15_000 + 4; i++) {
+					await quarter(env, "demand-first");
+				}
+				expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
 });
 
 describe("an unused document's Planner with files it hasn't saved", () => {
@@ -3079,6 +3098,50 @@ describe("an unused document's Planner with files it hasn't saved", () => {
 			}
 		},
 		120_000,
+	);
+
+	it(
+		"a step of the wall clock longer than its bound doesn't cut it short: it stays for 4 hours of time",
+		async () => {
+			let env = await poolServer();
+			try {
+				let { m1 } = await unsaved(env);
+				// The wall clock jumps 5 hours ahead, with no time passing.
+				env.stepWall(5 * 60 * 60_000);
+				await pass(env, POOL_RUNNER_UNSAVED_MS - 60_000);
+				expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", saved: false });
+				expect(env.notices).toEqual([]);
+				await pass(env, 120_000);
+				expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
+				expect(env.notices).toHaveLength(1);
+			} finally {
+				await env.cleanup();
+			}
+		},
+		120_000,
+	);
+
+	it(
+		"its bound counts from its attaching again after a restart, as nothing of the time before is kept",
+		async () => {
+			let env = await poolServer();
+			try {
+				let { m1 } = await unsaved(env);
+				await pass(env, 3 * 60 * 60_000);
+				await env.restart("crash");
+				await m1.reconnect();
+				await m1.poll([env.channel.id]);
+				let next = await m1.backend(AGENT_FEATURES.portableIdle);
+				await next.next("attached");
+				await pass(env, POOL_RUNNER_UNSAVED_MS - 60_000);
+				expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", saved: false });
+				await pass(env, 120_000);
+				expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
+			} finally {
+				await env.cleanup();
+			}
+		},
+		240_000,
 	);
 
 	it(
