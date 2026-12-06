@@ -17,7 +17,13 @@ import { implementationConnector } from "../tasks/connector";
 import { restore as restoreGraph } from "../tasks/graphs";
 import { implementationGraphs } from "../tasks/plan-graphs";
 import { buildHolds, builtAfter } from "../tasks/build-holds";
-import { createBuildStarter, NO_TASKS } from "../tasks/start-build";
+import {
+	BUILD_ACTIVE,
+	BUILD_CANCELLED,
+	createBuildStarter,
+	DOCUMENT_CHANGED,
+	NO_TASKS,
+} from "../tasks/start-build";
 import { openPlan } from "../testing/plan";
 import { hosted } from "./hosted";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
@@ -876,6 +882,97 @@ describe("MCP build_plan and shared build starter", () => {
 		expect(await held.outcome).toEqual({ kind: "ended", reason: "The plan is a draft: Hold on" });
 		expect(other.ctx.notices).toEqual(["member draft"]);
 		expect(other.ctx.opened.plan.builds).toHaveLength(0);
+	});
+
+	it("tells a caller that takes it why a drafted one-click Build didn't start, for each reason, queueing nothing", async () => {
+		/** A one-click Build drafting for alice; `meanwhile` changes the document before its draft ends. */
+		let drafted = async (
+			meanwhile: (ctx: Awaited<ReturnType<typeof setupBuildFixture>>) => Promise<void> | void,
+			end: (draft: PromiseWithResolvers<string | void>) => void = draft => draft.resolve(),
+			options: Parameters<typeof setupBuildFixture>[0] = {},
+		) => {
+			let draft = Promise.withResolvers<string | void>();
+			let ctx = await setupBuildFixture({
+				...options,
+				draftBuild: async ({ planRevision }) => ({
+					kind: "drafting",
+					planRevision,
+					ended: draft.promise,
+				}),
+			});
+			let outcome = Promise.withResolvers<DraftedBuild>();
+			let result = await ctx.starter.startPlanBuild({
+				channel: ctx.channel,
+				repository: {
+					id: ctx.channel.repositoryId,
+					owner: ctx.channel.repositoryOwner,
+					name: ctx.channel.repositoryName,
+					defaultBranch: "main",
+				},
+				user: { id: "U_alice", login: "alice" },
+				settled: outcome.resolve,
+			});
+			expect(result).toMatchObject({ status: "drafting" });
+			await meanwhile(ctx);
+			end(draft);
+			return { outcome: await outcome.promise, plan: ctx.opened.plan };
+		};
+		let tasks = (ctx: Awaited<ReturnType<typeof setupBuildFixture>>) =>
+			ctx.draftGraph(ctx.opened.plan.revision);
+		let cases: Array<[string, Awaited<ReturnType<typeof drafted>>, string]> = [
+			[
+				"cancelled",
+				await drafted(async ctx => {
+					await tasks(ctx);
+					ctx.opened.plan.buildRequested = undefined;
+				}),
+				BUILD_CANCELLED,
+			],
+			[
+				"someone else's now",
+				await drafted(async ctx => {
+					await tasks(ctx);
+					ctx.opened.plan.buildRequested = { by: "U_bob", revision: ctx.opened.plan.revision };
+				}),
+				BUILD_CANCELLED,
+			],
+			[
+				"another build running",
+				await drafted(async ctx => {
+					await tasks(ctx);
+					ctx.opened.plan.builds = [{ id: "running", state: "running" } as never];
+				}),
+				BUILD_ACTIVE,
+			],
+			[
+				"the document changed",
+				await drafted(async ctx => {
+					await tasks(ctx);
+					let request = ctx.opened.plan.buildRequested!;
+					ctx.opened.plan.buildRequested = { ...request, revision: request.revision + 1 };
+				}),
+				DOCUMENT_CHANGED,
+			],
+			[
+				"the draft failed",
+				await drafted(() => {}, draft => draft.resolve("The model provider refused it.")),
+				"chopin couldn’t draft the tasks: the model provider refused it",
+			],
+			[
+				"the draft broke",
+				await drafted(() => {}, draft => draft.reject(new Error("lost"))),
+				NO_TASKS,
+			],
+			[
+				"no machine to take it",
+				await drafted(tasks, undefined, { connectAgent: false }),
+				"no machine can take this document’s build. Ask whoever runs this Chopin server to add runners",
+			],
+		];
+		for (let [why, { outcome, plan }, reason] of cases) {
+			expect({ why, outcome, builds: plan.builds.filter(build => build.id !== "running").length })
+				.toEqual({ why, outcome: { kind: "ended", reason }, builds: 0 });
+		}
 	});
 
 	it("asks a caller that takes it whether the person may still start the build, just before it queues", async () => {

@@ -161,5 +161,67 @@ export function buildHoldContract(name: string, factory: StorageFactory) {
 				await storage.close();
 			}
 		});
+
+		test("keeps no press for a document that doesn't exist, and forgets a deleted document's press", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let missing = crypto.randomUUID();
+				await expect(storage.buildHolds.hold(lease, press(missing, "missing"))).rejects.toThrow();
+				expect(await storage.buildHolds.get(missing)).toBeUndefined();
+				expect(await storage.buildHolds.drafting(lease, missing, "missing", at(5))).toBe(false);
+				await storage.buildHolds.hold(lease, press(channelId, "first"));
+				expect(await storage.channels.delete({ id: channelId, lease })).toHaveLength(1);
+				expect(await storage.buildHolds.get(channelId)).toBeUndefined();
+				expect(
+					(await storage.buildHolds.live()).filter(hold => hold.channelId === channelId),
+				).toEqual([]);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("gives each read its own copy, so changing one changes nothing kept", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let kept = await storage.buildHolds.hold(lease, press(channelId, "first"));
+				kept.planRevision = 9;
+				let read = (await storage.buildHolds.get(channelId))!;
+				expect(read.planRevision).toBe(4);
+				read.repository.name = "changed";
+				expect((await storage.buildHolds.get(channelId))!.repository.name).toBe("score");
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("names presses made at the same moment in order of their documents", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { userId, channelId, repositoryId, lease } = await userAndChannel(storage);
+				let other = (await storage.channels.create({
+					repositoryId,
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					createdBy: userId,
+					now: new Date("2026-01-03T03:04:05.000Z"),
+					id: crypto.randomUUID(),
+					title: `Other ${id("c")}`,
+				})).id;
+				let mine = [channelId, other];
+				// Kept last-named first, so only their order puts them right.
+				for (let document of [...mine].sort().reverse()) {
+					await storage.buildHolds.hold(lease, press(document, document, { createdAt: at(15) }));
+				}
+				expect(
+					(await storage.buildHolds.live())
+						.filter(hold => mine.includes(hold.channelId))
+						.map(hold => hold.channelId),
+				).toEqual([...mine].sort());
+			} finally {
+				await storage.close();
+			}
+		});
 	});
 }
