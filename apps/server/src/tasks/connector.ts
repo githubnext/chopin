@@ -60,6 +60,8 @@ export const RESUME_MS = 600_000;
  * within seconds of registering again.
  */
 export const RECONNECTED_MS = 60_000;
+/** How long a heartbeat of a running build keeps it alive (`renew_implementation_build`). */
+const RENEWED_FOR_MS = 60_000;
 /** The states of a build that holds or waits for a slot on its machine. */
 const ACTIVE = new Set(["queued", "starting", "running"]);
 
@@ -602,10 +604,19 @@ export function implementationConnector(
 			}
 			// Its machine may still come back after the restart and carry on with it.
 			if (resuming(build)) return;
-			// Ended only once no heartbeat came for the whole window its connector waits out while
-			// Chopin is out of reach, whatever else its connection says: after a blip, the machine's
-			// first request may come before the heartbeat that renews the build.
-			if (connections.known(build.connectionId) && reachable(build)) return;
+			// Its machine is back on a newer connection, as when its connector stopped and its service
+			// started it again: a connector still running the build renews it there within seconds of
+			// registering, so one that hasn't, a heartbeat's allowance on, started without it.
+			let newest = build.machineId ? connections.newest(build.machineId) : undefined;
+			let since = newest && newest.id !== build.connectionId
+				? connections.openedAt(newest.id)
+				: undefined;
+			let left = since !== undefined && Date.now() >= since + RECONNECTED_MS
+				&& build.expiresAt - RENEWED_FOR_MS < since;
+			// Otherwise ended only once no heartbeat came for the whole window its connector waits out
+			// while Chopin is out of reach, whatever else its connection says: after a blip, the
+			// machine's first request may come before the heartbeat that renews the build.
+			if (!left && connections.known(build.connectionId) && reachable(build)) return;
 			// Say what happened: Chopin restarted since the build's connection opened, the machine is
 			// gone, or its agent went quiet while the machine stayed connected.
 			let error = connected
@@ -1296,7 +1307,7 @@ export function implementationConnector(
 				if (name === "renew_implementation_build") {
 					await reportBuild(plan, connection.owner, connection.id, build.id, {
 						state: build.state as "running" | "starting",
-						expiresAt: Date.now() + 60_000,
+						expiresAt: Date.now() + RENEWED_FOR_MS,
 						progress: args.progress as string | undefined,
 					});
 				} else if (name === "report_implementation_build") {
