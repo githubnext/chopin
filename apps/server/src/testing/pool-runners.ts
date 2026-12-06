@@ -299,10 +299,14 @@ export async function poolServer(opts: {
 			[CONNECTOR_GUESTS_HEADER]: "1",
 			[CONNECTOR_PLANNER_COMMAND_HEADER]: "1",
 			[CONNECTOR_CAPABILITIES_HEADER]: caps,
-			...resources ? resourcesHeaders(resources) : {},
 		};
+		let reported = resources ? resourcesHeaders(resources) : {};
 		// Its connector says it drains (an update, a reimage) on every request while `draining`.
-		let headersNow = () => draining ? { ...base, [CONNECTOR_DRAINING_HEADER]: "1" } : base;
+		let headersNow = () => ({
+			...base,
+			...reported,
+			...draining ? { [CONNECTOR_DRAINING_HEADER]: "1" } : {},
+		});
 		let open = async () => {
 			let res = await req("POST", "/api/connector/connections", {
 				token,
@@ -324,6 +328,10 @@ export async function poolServer(opts: {
 			},
 			setDraining: (value: boolean) => {
 				draining = value;
+			},
+			/** Its connector reports `report` as its resources from its next request on. */
+			setResources: (report: ResourcesReport) => {
+				reported = resourcesHeaders(report);
 			},
 			connect: async () => {
 				conn = await open();

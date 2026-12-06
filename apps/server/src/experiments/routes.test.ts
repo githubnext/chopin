@@ -5781,6 +5781,24 @@ test("only a connector's own requests say what its machine has, and a report sto
 	expect(await stored()).toEqual({ host, applied });
 	expect((await call(opened.token, lowering)).status).toBe(200);
 	expect(await stored()).toEqual({ host, applied: lowered });
+
+	// That it holds its launches under one budget, or what it still holds, changes the report on its
+	// own, both ways; a run token saying either is never heard.
+	let shared = { ...lowered, sharedBudget: true as const };
+	let sharing = { ...CURRENT, ...resourcesHeaders({ host, applied: shared }) };
+	expect((await call(runToken, sharing)).status).toBe(200);
+	expect(await stored()).toEqual({ host, applied: lowered });
+	expect((await call(opened.token, sharing)).status).toBe(200);
+	expect(await stored()).toEqual({ host, applied: shared });
+	let holding = { ...lowered, held: { builds: 1, planners: 0, memoryMib: 4096 } };
+	expect(
+		(await call(opened.token, { ...CURRENT, ...resourcesHeaders({ host, applied: holding }) }))
+			.status,
+	)
+		.toBe(200);
+	expect(await stored()).toEqual({ host, applied: holding });
+	expect((await call(opened.token, lowering)).status).toBe(200);
+	expect(await stored()).toEqual({ host, applied: lowered });
 });
 
 test("only a connector whose agents run in microVMs connects, and why one can't is kept with its machine while it is away", async () => {
