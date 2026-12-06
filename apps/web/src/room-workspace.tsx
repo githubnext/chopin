@@ -143,7 +143,12 @@ import {
 	DocumentVersionView,
 } from "./document-history-panel";
 import { DocumentRename } from "./document-rename";
-import { LostEditsNotice, UNDO_REFUSALS, UndoRefusedNotice } from "./document-status-notices";
+import {
+	LostEditsNotice,
+	SavingPausedNotice,
+	UNDO_REFUSALS,
+	UndoRefusedNotice,
+} from "./document-status-notices";
 import { rememberOpened } from "./documents-sheet-model";
 import { PhoneHeader, PhoneHeaderContent } from "./phone-header";
 import { DocumentSkeleton } from "./phone-skeleton";
@@ -2002,6 +2007,7 @@ export function RoomWorkspace(
 			{!!planState.lost && planState.lost !== lostSeen && (
 				<LostEditsNotice onDismiss={() => setLostSeen(planState.lost ?? 0)} />
 			)}
+			{planState.paused && <SavingPausedNotice />}
 			{/* Apart from PlanStatus, which would announce its end as "Reconnected". */}
 			{planState.refused && <UndoRefusedNotice reason={planState.refused.reason} />}
 			<span aria-atomic="true" aria-live="polite" className="sr-only" role="status">

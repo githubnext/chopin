@@ -141,6 +141,8 @@ When you open a document, the browser verifies permissions over HTTP and opens a
 4. While open, the server rechecks login, allowlist, installation, role, and archive state periodically. Losing write access or archiving switches the tab to read-only; losing read access disconnects it.
 5. When the last participant leaves, the server checkpoints the latest state and closes the in-memory room.
 
+Edits the server hasn't saved yet stay in the tab and are sent again until it saves them. If more than 64 MiB of them are waiting, for example while the database is unavailable, the document stops taking input and shows **Editing paused**. Editing resumes on its own once less than 48 MiB is waiting. Nothing you typed is lost.
+
 On direct loads of a top-level document URL, `apps/web/src/early-room.ts` starts the lookup and `/ws` handshake immediately in parallel with session and sidebar fetches, sending the cached IndexedDB epoch and state vector if present (see [Documents kept in the browser](storage.md#documents-kept-in-the-browser)). The document view adopts that socket and buffered frames on mount; if anything fails or 30 seconds pass unadopted, it closes quietly and reconnects normally.
 
 ## Persisted state per document

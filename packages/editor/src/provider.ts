@@ -25,6 +25,8 @@ type Events = {
 	/** The document now shows the copy kept from an earlier visit, until the server answers. */
 	restored: true;
 	unsaved: boolean;
+	/** Too much is unsaved to take more edits (`PAUSE_BYTES`), or no longer (`RESUME_BYTES`). */
+	paused: boolean;
 	status: { status: string; message?: string };
 	update: unknown;
 	reload: Y.Doc;
@@ -144,6 +146,20 @@ const WINDOW_BYTES = 4 * 1024 * 1024;
  */
 const REPLAY_MS = 16;
 /**
+ * Past this much unsaved, the editor takes no more edits until enough are saved to drop below
+ * `RESUME_BYTES`; nothing already typed is dropped.
+ *
+ * Every unacknowledged edit stays in this tab's memory until the server saves it, and while it can't
+ * nothing else bounds them: pasting a few hundred kilobytes every second, as a load run's editor does,
+ * holds about 11 MB through a 22-second database outage, and an hour of it would hold gigabytes, until
+ * the tab ran out of memory and lost them all. 64 MiB is six times that outage's backlog, so no outage
+ * the server rides out pauses a person typing, and one replay of it, at `WINDOW_BYTES` a round trip,
+ * takes 16 round trips; it is small beside what a tab may use. The lower mark keeps a person at the
+ * limit from being paused and let go with each acknowledgement.
+ */
+const PAUSE_BYTES = 64 * 1024 * 1024;
+const RESUME_BYTES = 48 * 1024 * 1024;
+/**
  * How long the document stays quiet before it is kept for the next visit. Encoding a long
  * document takes a few milliseconds, so it is kept once a burst of typing or of the Planner's
  * edits has settled, not after each.
@@ -171,6 +187,9 @@ export class PlanProvider implements Provider {
 	 * this order (`#replay`), so the server never gets an edit before the ones it builds on.
 	 */
 	readonly #made = new Map<string, number>();
+	/** The bytes of every outbox entry, which `PAUSE_BYTES` limits. */
+	#unsavedBytes = 0;
+	#paused = false;
 	/** Outbox entries waiting for the current send interval to end. */
 	readonly #unsent = new Set<string>();
 	/** Outbox entries already outstanding when the resend timer last fired. */
@@ -239,6 +258,11 @@ export class PlanProvider implements Provider {
 		return this.#outbox.size > 0;
 	}
 
+	/** Whether so much is unsaved that the editor should take no more edits (`PAUSE_BYTES`). */
+	get paused(): boolean {
+		return this.#paused;
+	}
+
 	get epoch(): string | undefined {
 		return this.#epoch;
 	}
@@ -293,6 +317,7 @@ export class PlanProvider implements Provider {
 		let unsent = false;
 		let sends = 0;
 		for (let part of group) {
+			this.#unsavedBytes -= this.#outbox.get(part)!.byteLength;
 			this.#outbox.delete(part);
 			this.#made.delete(part);
 			if (this.#unsent.delete(part)) unsent = true;
@@ -302,8 +327,10 @@ export class PlanProvider implements Provider {
 		}
 		this.#outbox.set(id, merged);
 		this.#made.set(id, made);
+		this.#unsavedBytes += merged.byteLength;
 		if (unsent) this.#unsent.add(id);
 		if (sends > 0) this.#sends.set(id, sends);
+		this.#measure();
 		return id;
 	}
 
@@ -729,8 +756,10 @@ export class PlanProvider implements Provider {
 		let id = `${Date.now().toString(36)}-${made}`;
 		this.#outbox.set(id, update);
 		this.#made.set(id, made);
+		this.#unsavedBytes += update.byteLength;
 		this.#unsent.add(id);
 		if (wasSaved) this.#emit("unsaved", true);
+		this.#measure();
 
 		if (!this.#pacing) this.#flush();
 	};
@@ -884,7 +913,9 @@ export class PlanProvider implements Provider {
 	}
 
 	#settle(id: string): void {
-		if (!this.#outbox.has(id)) return;
+		let update = this.#outbox.get(id);
+		if (!update) return;
+		this.#unsavedBytes -= update.byteLength;
 		this.#outbox.delete(id);
 		this.#made.delete(id);
 		this.#overdue.delete(id);
@@ -899,6 +930,17 @@ export class PlanProvider implements Provider {
 			this.#emit("unsaved", false);
 			this.#holdCache();
 		}
+		this.#measure();
+	}
+
+	/** Pause past `PAUSE_BYTES` unsaved, and resume once below `RESUME_BYTES`. */
+	#measure(): void {
+		let paused = this.#paused
+			? this.#unsavedBytes >= RESUME_BYTES
+			: this.#unsavedBytes > PAUSE_BYTES;
+		if (paused === this.#paused) return;
+		this.#paused = paused;
+		this.#emit("paused", paused);
 	}
 
 	// -- the kept copy -------------------------------------------------------
@@ -984,6 +1026,8 @@ export class PlanProvider implements Provider {
 	#discard(reason: Plan.Reset["reason"], lost = this.#outbox.size > 0): void {
 		this.#outbox.clear();
 		this.#made.clear();
+		this.#unsavedBytes = 0;
+		this.#measure();
 		this.#stopTimers();
 		this.#generation++;
 		this.#epoch = undefined;

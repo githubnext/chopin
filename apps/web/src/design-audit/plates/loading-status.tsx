@@ -3,7 +3,11 @@ import { useId } from "react";
 
 import { DecisionViewControl } from "../../decision-view-control";
 import { DocumentTitleBar } from "../../document-title-bar";
-import { LostEditsNotice, UndoRefusedNotice } from "../../document-status-notices";
+import {
+	LostEditsNotice,
+	SavingPausedNotice,
+	UndoRefusedNotice,
+} from "../../document-status-notices";
 import { ConnectionBannerView } from "../../chat/connection-banner";
 import { connectionStep, INITIAL_MEMORY } from "../../chat/connection-phase";
 import { SurfaceToggle } from "../../workspace";
@@ -26,6 +30,11 @@ let STATUS_SPECIMENS: { label: string; notice?: ReactNode; status: PlanStatusPro
 	{
 		label: "Edits not saved",
 		notice: <LostEditsNotice onDismiss={() => {}} />,
+		status: { connection: "connected", synced: true },
+	},
+	{
+		label: "Editing paused",
+		notice: <SavingPausedNotice />,
 		status: { connection: "connected", synced: true },
 	},
 ];

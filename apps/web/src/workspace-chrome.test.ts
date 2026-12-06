@@ -3,7 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { DocumentTitleBar } from "./document-title-bar";
-import { UndoRefusedNotice } from "./document-status-notices";
+import { SAVING_PAUSED, SavingPausedNotice, UndoRefusedNotice } from "./document-status-notices";
 import { workspaceDestinations } from "./workspace-model";
 import { destinationLabel, WorkspaceViewNavigation } from "./workspace-navigation";
 
@@ -71,4 +71,14 @@ test("the title bar keeps its container, slots and the views bar beneath it", ()
 test("the undo refusal names its reason", () => {
 	expect(renderToStaticMarkup(createElement(UndoRefusedNotice, { reason: "others" })))
 		.toContain("Others have edited this since.");
+});
+
+test("the paused notice says why editing stopped, that it resumes, and that nothing is lost", () => {
+	let markup = renderToStaticMarkup(createElement(SavingPausedNotice));
+	expect(markup).toContain('role="alert"');
+	expect(markup).toContain("Editing paused");
+	expect(SAVING_PAUSED).toBe(
+		"Chopin can't save your changes right now. Editing resumes on its own once your earlier changes are saved; nothing you typed is lost.",
+	);
+	expect(markup).toContain(SAVING_PAUSED.replace("'", "&#x27;"));
 });
