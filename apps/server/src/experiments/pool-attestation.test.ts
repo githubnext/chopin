@@ -3,7 +3,7 @@ import { generateKeyPairSync } from "node:crypto";
 
 import { SignJWT, UnsecuredJWT } from "jose";
 
-import { AttestationRefused, attestedMachine, tenantKeys } from "./pool-attestation";
+import { AttestationRefused, attestedMachine, inScaleSet, tenantKeys } from "./pool-attestation";
 
 import type { KeyObject } from "node:crypto";
 import type { PoolAttestationConfig } from "./pool-attestation";
@@ -276,5 +276,35 @@ describe("a pool machine's attestation", () => {
 		await refused(attestedMachine(CONFIG, keys, await token({}, { kid: "new-key" }), NOW));
 		await refused(attestedMachine(CONFIG, keys, await token({}, { kid: "new-key" }), NOW));
 		expect(reads()).toBe(1);
+	});
+});
+
+describe("the copier set", () => {
+	const SET =
+		"/subscriptions/sub/resourcegroups/pool/providers/microsoft.compute/virtualmachinescalesets/copiers";
+	const VMS = "/subscriptions/sub/resourcegroups/pool/providers/microsoft.compute/virtualmachines";
+	it("takes a virtual machine of that Flexible scale set alone, as it paired, and no near miss", () => {
+		expect(inScaleSet(SET, `${VMS}/copiers_ab12cd34`)).toBe(true);
+		// Resource IDs as they pair are lower-cased; one that isn't is read the same.
+		expect(inScaleSet(SET, `${VMS.replace("pool", "Pool")}/Copiers_AB12CD34`)).toBe(true);
+		for (
+			let id of [
+				// Another scale set whose name begins with the copier set's.
+				`${VMS}/copiers_x_ab12cd34`,
+				`${VMS}/copiersextra_ab12cd34`,
+				`${VMS}/copiers_`,
+				`${VMS}/copiers`,
+				// The same name in another resource group, or another subscription.
+				"/subscriptions/sub/resourcegroups/pool2/providers/microsoft.compute/virtualmachines/copiers_ab12cd34",
+				"/subscriptions/other/resourcegroups/pool/providers/microsoft.compute/virtualmachines/copiers_ab12cd34",
+				// A machine that paired with no VM's identity, or the set itself.
+				`/test/machines/${crypto.randomUUID()}`,
+				SET,
+			]
+		) {
+			expect([id, inScaleSet(SET, id)]).toEqual([id, false]);
+		}
+		expect(inScaleSet(SET, undefined)).toBe(false);
+		expect(inScaleSet(`${VMS}/copiers_ab12cd34`, `${VMS}/copiers_ab12cd34`)).toBe(false);
 	});
 });
