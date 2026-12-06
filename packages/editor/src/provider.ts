@@ -13,7 +13,11 @@
 import { applyAwarenessUpdate, Awareness, encodeAwarenessUpdate } from "y-protocols/awareness";
 import * as Y from "yjs";
 
+import { limits } from "@chopin/dialect";
 import { trackPendingWork } from "@chopin/protocol/pending-work";
+
+import { splitUpdate } from "./split-update";
+
 import type { Plan } from "@chopin/protocol";
 import type { Provider } from "@lexical/yjs";
 import type { EarlyOpen, Transport } from "./transport";
@@ -752,12 +756,15 @@ export class PlanProvider implements Provider {
 		if (origin === this || !this.#connected) return;
 
 		let wasSaved = !this.unsaved;
-		let made = this.#counter++;
-		let id = `${Date.now().toString(36)}-${made}`;
-		this.#outbox.set(id, update);
-		this.#made.set(id, made);
-		this.#unsavedBytes += update.byteLength;
-		this.#unsent.add(id);
+		// One the server would refuse goes as its inserts and then its deletions, in parts it takes.
+		for (let part of splitUpdate(update, limits.MAX_UPDATE_BYTES)) {
+			let made = this.#counter++;
+			let id = `${Date.now().toString(36)}-${made}`;
+			this.#outbox.set(id, part);
+			this.#made.set(id, made);
+			this.#unsavedBytes += part.byteLength;
+			this.#unsent.add(id);
+		}
 		if (wasSaved) this.#emit("unsaved", true);
 		this.#measure();
 

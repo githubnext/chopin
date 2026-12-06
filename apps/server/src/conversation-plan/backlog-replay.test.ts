@@ -8,6 +8,7 @@
 
 import { afterEach, describe, expect, it, jest } from "bun:test";
 import * as Y from "yjs";
+import { limits } from "@chopin/dialect";
 
 import { PlanProvider } from "../../../../packages/editor/src/provider";
 import { inTurn } from "./service-opening";
@@ -32,6 +33,7 @@ function server() {
 	let socket: Intake = {};
 	let opened = Promise.withResolvers<void>();
 	let isOpen = false;
+	let oversized: string[] = [];
 	/** While set, an open is answered only once it resolves. */
 	let answering: PromiseWithResolvers<void> | undefined;
 	let applied = new Map<string, number>();
@@ -65,6 +67,11 @@ function server() {
 			let raw = JSON.stringify({ ...payload, kind, ts: 0, rid: `rid-${sent.length}` });
 			let id = payload.id as string;
 			let update = Buffer.from(payload.update as string, "base64");
+			// The server refuses an update larger than this, for good.
+			if (update.byteLength > limits.MAX_UPDATE_BYTES) {
+				oversized.push(id);
+				return;
+			}
 			let on = connection;
 			let intake = socket;
 			let frame: (typeof sent)[number] = {
@@ -153,6 +160,7 @@ function server() {
 			answering?.resolve();
 			answering = undefined;
 		},
+		oversized,
 		get early() {
 			return early;
 		},
@@ -806,5 +814,46 @@ describe("sending a large backlog again after an outage", () => {
 			expect(room.doc.getText("typed").toString()).toBe(text.toString());
 		},
 		300_000,
+	);
+
+	it(
+		"sends a deletion recorded by more ranges than the server takes in one update in parts, and saves it",
+		async () => {
+			jest.useFakeTimers();
+			let room = server();
+			room.open();
+			let doc = new Y.Doc();
+			let provider = new PlanProvider({ wire: room.transport, doc });
+			await provider.connect();
+			let text = doc.getText("typed");
+			text.insert(0, "x".repeat(400_000));
+			await run(1_000);
+
+			// Every other letter deleted in one update, a range of its own each, as a document typed a letter at
+			// a time in scattered places deletes.
+			let ranges: number[] = [0, 1];
+			let varUint = (n: number) => {
+				while (n > 0x7f) {
+					ranges.push(0x80 | (n & 0x7f));
+					n = Math.floor(n / 0x80);
+				}
+				ranges.push(n);
+			};
+			varUint(doc.clientID);
+			varUint(200_000);
+			for (let clock = 0; clock < 400_000; clock += 2) {
+				varUint(clock);
+				varUint(1);
+			}
+			Y.applyUpdate(doc, Uint8Array.from(ranges), "local");
+			await run(60_000);
+
+			expect(room.oversized).toEqual([]);
+			expect(room.closed).toEqual([]);
+			expect(provider.unsaved).toBe(false);
+			expect(room.doc.getText("typed").toString()).toBe("x".repeat(200_000));
+			expect(Y.encodeStateVector(room.doc)).toEqual(Y.encodeStateVector(doc));
+		},
+		60_000,
 	);
 });
