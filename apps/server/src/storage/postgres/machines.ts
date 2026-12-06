@@ -998,15 +998,18 @@ export class PostgresMachineStore implements MachineStore {
 				}
 				// The row lock above keeps the credential from being withdrawn, not from running out while
 				// the other locks were waited for: its deadline is read again, now that they are held.
-				let credentialLeftMs: number | undefined;
+				let credentialEnds: number | undefined;
 				if (issued) {
+					// Counted from before the database is asked, so its answer's time on the way here is
+					// never added to the credential's.
+					let asked = performance.now();
 					let [live] = await transaction<{ leftMs: number }[]>`
 					SELECT (EXTRACT(EPOCH FROM (expires_at - clock_timestamp())) * 1000)::float8 AS "leftMs"
 					FROM planner_credentials
 					WHERE digest = ${issued.digest} AND expires_at > clock_timestamp()
 				`;
 					if (!live) return undefined;
-					credentialLeftMs = Number(live.leftMs);
+					credentialEnds = asked + Number(live.leftMs);
 				}
 				let next = change({
 					chain,
@@ -1014,7 +1017,7 @@ export class PostgresMachineStore implements MachineStore {
 					machine: current && machine(current),
 					priorLeaseActive,
 					signerRevoked,
-					...(credentialLeftMs === undefined ? {} : { credentialLeftMs }),
+					...(credentialEnds === undefined ? {} : { credentialEnds }),
 				});
 				if (next.state) {
 					let head = next.state.head;

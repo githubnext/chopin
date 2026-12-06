@@ -2810,7 +2810,7 @@ describe("the pool", () => {
 			// Storage's clock reads the credential with 2 ms left, though by this server's it has minutes.
 			let done = await edit(lease, document, machineId, view => {
 				told = true;
-				return change({ ...view, credentialLeftMs: 2 });
+				return change({ ...view, credentialEnds: performance.now() + 2 });
 			}, access);
 			await Bun.sleep(10);
 			return done;

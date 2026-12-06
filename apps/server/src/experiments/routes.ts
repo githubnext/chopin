@@ -6031,17 +6031,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (`planner-${standing.document.plannerResetAt?.getTime() ?? 0}` !== selected.chain) {
 			fail("credential-invalid", "This document's Planner was reset; ask again.");
 		}
-		// When the Planner's credential ends, as storage's clock read it with the wake's locks held,
-		// on this process's monotonic clock: what the last check before the answer reads.
+		// When the Planner's credential ends, as storage's clock read it with the wake's locks held, on
+		// this process's monotonic clock (`SnapshotView.credentialEnds`): what the last check before the
+		// answer reads.
 		let credentialEnds: number | undefined;
 		let wake = await auth.storage.machines.editSnapshots(
 			options.lease(),
 			channel.id,
 			machine.id,
 			view => {
-				credentialEnds = view.credentialLeftMs === undefined
-					? undefined
-					: performance.now() + view.credentialLeftMs;
+				credentialEnds = view.credentialEnds;
 				if (view.chain !== selected.chain) return { result: { kind: "reset" as const } };
 				return view.machine && sameToken(view.machine, machine.tokenHash)
 					? prepareSnapshotWake(view, channel.id, base)
