@@ -487,6 +487,16 @@ test("an operator signs a person out everywhere, ending every sign-in of theirs;
 		refreshToken: "refresh",
 		refreshExpiresIn: 86_400,
 	});
+	// It takes no fields: one sent is refused, and nobody is signed out.
+	let fielded = await send(context, "POST", "/api/operators/people/bob/sign-out-everywhere", {
+		body: { reason: "left" },
+		cookie: context.alice.cookie,
+	});
+	expect([fielded.status, (await fielded.json()).message]).toEqual([
+		400,
+		"The request doesn't fit this route: it has a field this route doesn't take.",
+	]);
+	expect(await context.sessions.forUser("bob")).toBeDefined();
 	let done = await send(context, "POST", "/api/operators/people/bob/sign-out-everywhere", {
 		body: {},
 		cookie: context.alice.cookie,
@@ -684,6 +694,19 @@ test("the scaler's VM mapping refuses a body that isn't JSON, or isn't there, sa
 			message:
 				"resourceId isn't a virtual machine's Azure resource ID: give /subscriptions/SUBSCRIPTION/resourceGroups/GROUP/providers/Microsoft.Compute/virtualMachines/NAME.",
 		}]);
+	// Only a mapping being made says when its VM was made: removing one takes no createdAt.
+	let removing = await vmMapping(
+		context,
+		token,
+		keys.resource("vm-1"),
+		crypto.randomUUID(),
+		"DELETE",
+		new Date().toISOString(),
+	);
+	expect([removing.status, await removing.json()]).toEqual([400, {
+		error: "invalid-request",
+		message: "The request doesn't fit this route: it has a field this route doesn't take.",
+	}]);
 });
 
 test("a pool machine pairs once with an operator's key for its label, owned by nobody, and replaces one of the same label", async () => {
@@ -1356,6 +1379,12 @@ async function checkMappedWindowsRefused(
 		});
 		expect(operatorRefused.status).toBe(403);
 		expect(await operatorRefused.json()).toMatchObject({ error: "scaler-required" });
+		// The scaler fences a Linux VM by its UUID, not by name: os:linux is understood, and refused so.
+		let byName = await send(context, "POST", "/api/pool/attestations/fence", {
+			token: controller.token,
+			body: { resourceId, os: "linux" },
+		});
+		expect(await byName.json()).toMatchObject({ error: "snapshot-uuid-required" });
 		let formerConfig = await setup({ storage: context.storage, lease: context.lease }, {
 			...keys.config,
 			attestation: { ...keys.config.attestation, windowsResources: [] },
@@ -1920,6 +1949,26 @@ test("snapshot pairing refuses an unusable Azure document or challenge without c
 		] as const;
 		for (let [why, envelope, document] of invalid) {
 			expect((await pair(envelope, document)).status, why).toBe(403);
+		}
+		// A proof is the challenge and the document together: either alone says which is missing.
+		for (
+			let [half, missing] of [
+				[{ challenge }, "document"],
+				[{ document: valid }, "challenge"],
+			] as const
+		) {
+			let answer = await context.request(
+				"/api/connector/pairings",
+				{ pool: true, attestation: token, ...half },
+				undefined,
+				undefined,
+				POOL_LINUX,
+			);
+			let said = await answer.json();
+			expect([answer.status, said.error], missing).toEqual([400, "invalid-request"]);
+			expect(said.message, missing).toStartWith(
+				`The request doesn't fit this route: \`${missing}\``,
+			);
 		}
 		let tooOld = await pair(challenge, fixture.document(nonce, new Date(now.getTime() - 180_000)));
 		expect(tooOld.status).toBe(503);
@@ -4436,6 +4485,17 @@ test("only an operator mints a pool scaler token, which reads demand and drains,
 test("a pool status token reads the pool's machines and nothing else, until revoked", async () => {
 	let context = await setup(undefined, { operators: ["alice"] });
 	let { machine } = await context.auth.machines.pairPool("pool-linux-1");
+	// A name of blanks is none.
+	for (let path of ["/api/pool/status-tokens", "/api/pool/scaler-tokens"]) {
+		let blank = await send(context, "POST", path, {
+			body: { name: "   " },
+			cookie: context.alice.cookie,
+		});
+		expect([blank.status, (await blank.json()).message], path).toEqual([
+			400,
+			"The request doesn't fit this route: `name` needs at least 1 character.",
+		]);
+	}
 	let created = await send(context, "POST", "/api/pool/status-tokens", {
 		body: { name: "verify" },
 		cookie: context.alice.cookie,
@@ -4673,11 +4733,39 @@ test("an operator's notice is posted once in each listed document that is still 
 	});
 	expect(refused.status).toBe(403);
 	expect(posted).toHaveLength(1);
+	// Its id is a plain name, start to end, and its text more than blanks.
+	for (
+		let [asked, said] of [
+			[{ ...body, id: "_machines" }, "`id` isn't in the form it takes"],
+			[{ ...body, id: "machines_" }, "`id` isn't in the form it takes"],
+			[{ ...body, text: "   " }, "`text` needs at least 1 character"],
+		] as const
+	) {
+		let answer = await send(context, "POST", "/api/pool/notices", {
+			body: asked,
+			cookie: context.alice.cookie,
+		});
+		expect([answer.status, (await answer.json()).message]).toEqual([
+			400,
+			`The request doesn't fit this route: ${said}.`,
+		]);
+	}
+	expect(posted).toHaveLength(1);
 });
 
 test("an operator revokes a pool machine and sets a person's caps; its token is refused after", async () => {
 	let context = await setup(undefined, { operators: ["alice"] });
 	let { machine, token } = await context.auth.machines.pairPool("pool-linux-1");
+	// It takes no fields: one sent is refused, and the machine stays.
+	let fielded = await send(context, "POST", `/api/pool/machines/${machine.id}/revoke`, {
+		body: { reason: "old image" },
+		cookie: context.alice.cookie,
+	});
+	expect([fielded.status, (await fielded.json()).message]).toEqual([
+		400,
+		"The request doesn't fit this route: it has a field this route doesn't take.",
+	]);
+	expect(await context.storage.machines.pool()).toHaveLength(1);
 	let revoked = await send(context, "POST", `/api/pool/machines/${machine.id}/revoke`, {
 		body: {},
 		cookie: context.alice.cookie,
@@ -5273,6 +5361,50 @@ test("an investigation saved before Chopin checked a failure's words is read bac
 	} finally {
 		warn.mockRestore();
 	}
+});
+
+test("an investigation's run, retry and view state take only their own fields, and say which didn't fit", async () => {
+	let { alice, documentId, request } = await setup(undefined, {
+		app: fakeApp(new Set(["alice", "bob"])).app,
+	});
+	let id = crypto.randomUUID();
+	let base = `/api/documents/${documentId}/experiments/${id}`;
+	await request(
+		`/api/documents/${documentId}/experiments`,
+		{ id, brief: "Measure startup" },
+		alice.cookie,
+	);
+	let refusal = async (path: string, body: unknown) => {
+		let answer = await request(path, body, alice.cookie);
+		return [answer.status, await answer.json()];
+	};
+	let refused = (said: string) => [400, {
+		error: "invalid-request",
+		message: `The request doesn't fit this route: ${said}.`,
+	}];
+	// Run and retry take no fields.
+	for (let path of [`${base}/run`, `${base}/retry`]) {
+		expect(await refusal(path, { now: true }), path).toEqual(
+			refused("it has a field this route doesn't take"),
+		);
+	}
+	// A view's state is its view, at most 64 characters, and its patch, read as a selection's.
+	let patch = { mutationId: crypto.randomUUID(), expected: {}, set: {} };
+	expect(await refusal(`${base}/state`, { view: "v".repeat(65), patch })).toEqual(
+		refused("`view` needs at most 64 characters"),
+	);
+	expect(await refusal(`${base}/state`, { patch })).toEqual(refused("`view` needs a string"));
+	expect(await refusal(`${base}/state`, { view: "main", patch, extra: 1 })).toEqual(
+		refused("it has a field this route doesn't take"),
+	);
+	expect(await refusal(`${base}/state`, { view: "main", patch: {} })).toEqual(
+		refused(
+			"`patch.mutationId` needs a string; `patch.expected` needs an object; `patch.set` needs an object",
+		),
+	);
+	// One that fits gets past the refusal to the investigation, which has no views yet.
+	let fits = await request(`${base}/state`, { view: "v".repeat(64), patch }, alice.cookie);
+	expect([fits.status, (await fits.json()).error]).toEqual([409, "not-ready"]);
 });
 
 test("new investigations start from the default branch's head while retries retain their own source", async () => {
@@ -5953,6 +6085,26 @@ test("a poll that read the machine's token before it was replaced is answered wi
 	let answer = JSON.stringify(await tool(stolen.token, "wait_for_work", {}));
 	expect(answer).not.toContain("B_1");
 	expect(answer).toContain("connection-unavailable");
+});
+
+test("a connection says which coding agent it runs, keeping what it said of its machine, and a word that doesn't fit is refused", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let paired = await context.pairPool();
+	let listed = async () =>
+		(await (await send(context, "GET", "/api/pool/machines", { cookie: context.alice.cookie }))
+			.json())[0];
+	let before = await listed();
+	expect(before.sandbox).not.toBeNull();
+	let said = (body: unknown) =>
+		context.request("/api/connector/agent", body, undefined, paired.token);
+	let refused = await said({ name: "atomic", flavour: "x" });
+	expect([refused.status, (await refused.json()).message]).toEqual([
+		400,
+		"The request doesn't fit this route: it has a field this route doesn't take.",
+	]);
+	expect((await said({ name: "atomic", version: "0.11.0" })).status).toBe(200);
+	// What the connection said of its machine as it connected stays.
+	expect(await listed()).toEqual(before);
 });
 
 test("a revoke whose machine token was replaced after it was read revokes nothing", async () => {
@@ -9561,6 +9713,9 @@ async function storeSetup(origin?: string) {
 test("a pool machine gets no database of its own, only the server its launches' logins name, as every connector the pool runs reads it", async () => {
 	let { auth, request, server } = await storeSetup();
 	let { token } = await auth.machines.pairPool("pool-linux-1");
+	// It takes no fields.
+	let fielded = await request("/api/connector/machine-store", { launch: "l1" }, undefined, token);
+	expect([fielded.status, (await fielded.json()).error]).toEqual([400, "invalid-request"]);
 	let answer = await request("/api/connector/machine-store", {}, undefined, token);
 	expect(answer.status).toBe(200);
 	let said = await answer.json();

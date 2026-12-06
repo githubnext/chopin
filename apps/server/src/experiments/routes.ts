@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { ClientMessageOf } from "@chopin/agent-link";
 import { capabilities, ExperimentError, limits, sourceSchema } from "@chopin/experiment";
 import { publicInvestigation as publicRecord } from "@chopin/experiment/records";
+import { selectionPatchSchema } from "@chopin/experiment/selection";
 import type { Investigation, InvestigationProvenance } from "@chopin/experiment/records";
 import type { HostedAuth } from "../auth/routes";
 import { AdmissionDenied } from "../auth/admission";
@@ -9478,7 +9479,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let { session } = await access(await auth.sessions.authenticate(request), params.id, true);
 		let value = await owned(params.experiment, params.id);
 		let input = fit(
-			z.object({ view: z.string().max(64), patch: z.unknown() }).strict(),
+			z.object({ view: z.string().max(64), patch: selectionPatchSchema }).strict(),
 			await body(request),
 		);
 		return json(
