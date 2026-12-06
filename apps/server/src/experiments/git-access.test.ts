@@ -3,6 +3,7 @@ import { generateKeyPairSync } from "node:crypto";
 
 import { MachineError } from "../auth/machines";
 import { AppInstallationTokens, gitAccess, type GitAccessSources, MintRefusal } from "./git-access";
+import { ProxyInstallationTokens } from "../git-proxy/installation-tokens";
 import { type IssuedTokens, issuedTokens } from "./issued-tokens";
 import { credentialDigest, McpTokens } from "./mcp-token";
 import type { AccessDecision } from "../git-proxy/access";
@@ -346,6 +347,40 @@ describe("an installation token for the git proxy", () => {
 		).toBe("no-grant");
 		expect(calls).toEqual([]);
 		expect(hidden.calls).toEqual([]);
+	});
+
+	it("is minted anew for each ask, so a token GitHub stopped taking is never handed out again", async () => {
+		let minted = 0;
+		let { value, calls } = app({
+			writeToken: async () => {
+				calls.push("token");
+				return { token: `ghs_${++minted}`, expiresAt: NOW + 3_600_000, permissions: {} };
+			},
+		} as Partial<GitHubApp>);
+		let mints = minter(value);
+		// The proxy's own cache, as it runs: it keeps a token for its person, and drops it once GitHub
+		// answers 401, as the proxy does, then asks the server again.
+		let proxy = new ProxyInstallationTokens(
+			{
+				post: async (_path: string, body: unknown) => {
+					let wire = body as { token: string; repositoryId: string };
+					let minted = await mints.mint({
+						gitToken: wire.token,
+						repositoryId: wire.repositoryId,
+						permissions: read,
+					});
+					return { status: 200, body: minted };
+				},
+			} as unknown as ConstructorParameters<typeof ProxyInstallationTokens>[0],
+			() => NOW,
+		);
+		let ask = { gitToken: plannerToken(), repositoryId: "R_kgDOscore", userId: "U_bob" };
+		let first = await proxy.get({ ...ask, permissions: "read" });
+		expect((await proxy.get({ ...ask, permissions: "read" })).token).toBe(first.token);
+		proxy.forget("R_kgDOscore");
+		let second = await proxy.get({ ...ask, permissions: "read" });
+		expect(second.token).not.toBe(first.token);
+		expect(calls.filter(call => call === "token")).toHaveLength(2);
 	});
 
 	it("is refused when its machine may no longer hold the launch's credentials, asked right before minting", async () => {

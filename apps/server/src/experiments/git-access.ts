@@ -208,7 +208,7 @@ export type AppInstallationTokenDeps = {
 	/** The App acting as itself: its installation, and giving back a token handed to no one. */
 	app?: GitHubApp;
 	/** What mints every installation token that a launch is handed or used for: the signer alone. */
-	signer?: Pick<AppSigner, "mint" | "forget">;
+	signer?: Pick<AppSigner, "mint">;
 	/**
 	 * The ends of launches, machines and people this process hears, watched while a token is minted
 	 * (`IssuedTokens.watch`).
@@ -222,10 +222,10 @@ export type AppInstallationTokenDeps = {
  * Installation tokens for exactly the repository of a live git token's launch, minted by the signer
  * as a `git` launch's: `gitAccess` decides the launch and the person's push access first, and the
  * signer mints for the repository's numeric ID, found from its stored node ID, never for a name,
- * within the `git` ceiling, and gives back any token whose answer isn't exactly the one asked for. A
- * token whose launch ended while it was minted is revoked at once, and the signer forgets it so no
- * other launch is handed it: an end stored before the last check, or one this process heard at any
- * point after the first.
+ * within the `git` ceiling, and gives back any token whose answer isn't exactly the one asked for.
+ * Each ask gets a token of its own, which the proxy keeps for its person. A token whose launch ended
+ * while it was minted is revoked at once: an end stored before the last check, or one this process
+ * heard at any point after the first.
  */
 export class AppInstallationTokens implements InstallationTokens {
 	#deps: AppInstallationTokenDeps;
@@ -339,8 +339,7 @@ export class AppInstallationTokens implements InstallationTokens {
 				context.userId,
 			).catch(() => false);
 		if (!stillMay || watch?.ended()) {
-			// The signer shares a `git` token between launches: forgotten first, so none is handed it.
-			signer.forget(id);
+			// Minted for this ask alone (the signer shares no `git` token), so no other launch holds it.
 			await app.revoke(minted.token).catch(() => {});
 			let refusal = after && !after.ok ? after.refusal : undefined;
 			throw new MintRefusal(
