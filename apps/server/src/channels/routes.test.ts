@@ -438,7 +438,9 @@ describe("channel routes", () => {
 		);
 		expect(await refusal({ title: 7 })).toEqual(refused("`title` needs a string"));
 		expect(await refusal({ title: "Bell\u0007" })).toEqual(
-			refused("`title` can't hold control characters"),
+			refused(
+				"`title` can't hold control characters other than tabs and line breaks, or text that isn't valid Unicode",
+			),
 		);
 		expect(await refusal({ title: "Desktop app", parent: "doc-1" })).toEqual(
 			refused("it has a field this route doesn't take"),
@@ -463,6 +465,11 @@ describe("channel routes", () => {
 		expect(await sent(JSON.stringify({ title: "x".repeat(5_000) }))).toEqual(
 			unread("The request body is larger than 4096 bytes."),
 		);
+		// Its bytes as sent are counted: a byte order mark that decoding drops takes one over.
+		let atLimit = JSON.stringify({ title: "" }).length;
+		let filled = `\uFEFF${JSON.stringify({ title: "x".repeat(4_096 - atLimit - 2) })}`;
+		expect(new TextEncoder().encode(filled).length).toBe(4_097);
+		expect(await sent(filled)).toEqual(unread("The request body is larger than 4096 bytes."));
 		// Both fields may be left out: Chopin names it, on the pool's default OS.
 		let defaults = await sent("{}");
 		expect(defaults![0]).toBe(201);
