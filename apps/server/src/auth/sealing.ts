@@ -141,8 +141,14 @@ export class CredentialSealer {
 	readonly #mac: Uint8Array;
 	readonly #context: string;
 	readonly #vault: CredentialVault | undefined;
-	/** Data keys unwrapped by this process, by key ID and wrapped key, each until it expires. */
-	readonly #unwrapped = new Map<string, { key: Promise<CryptoKey>; until: number }>();
+	/**
+	 * Data keys unwrapped by this process, by key ID and wrapped key, each until it expires: on this
+	 * sealer's clock and on the monotonic clock both, so a clock set back keeps none longer.
+	 */
+	readonly #unwrapped = new Map<
+		string,
+		{ key: Promise<CryptoKey>; until: number; steady: number }
+	>();
 	readonly #clock: () => number;
 	#reportedAt = -Infinity;
 
@@ -283,7 +289,7 @@ export class CredentialSealer {
 	async warm(envelope: Uint8Array): Promise<boolean> {
 		if (envelope[0] !== VAULT_VERSION) return false;
 		let parts = this.#verified(envelope);
-		this.#drop(this.#clock());
+		this.#drop();
 		let kept = this.#unwrapped.get(
 			`${parts.keyId}\n${Buffer.from(parts.wrapped).toString("base64")}`,
 		);
@@ -294,7 +300,7 @@ export class CredentialSealer {
 		// One kept for more than half its time is unwrapped again, so a warm-up repeated as often keeps
 		// it. Until Key Vault answers, and if it fails for a while, the one kept serves until its time;
 		// one Key Vault refuses, as for a key version disabled since, goes now.
-		if (kept.until - this.#clock() > UNWRAPPED_FOR_MS / 2) return false;
+		if (this.#left(kept) > UNWRAPPED_FOR_MS / 2) return false;
 		let name = `${parts.keyId}\n${Buffer.from(parts.wrapped).toString("base64")}`;
 		let again = this.#asked(parts.keyId, parts.wrapped);
 		try {
@@ -315,7 +321,7 @@ export class CredentialSealer {
 		let parts = parsed(envelope.subarray(0, envelope.length - MAC_BYTES));
 		let kept = parts
 			&& this.#unwrapped.get(`${parts.keyId}\n${Buffer.from(parts.wrapped).toString("base64")}`);
-		return !!kept && kept.until > this.#clock();
+		return !!kept && this.#left(kept) > 0;
 	}
 
 	/** An envelope in Key Vault's format, if this deployment sealed it, else `StorageError` "corrupt". */
@@ -365,10 +371,9 @@ export class CredentialSealer {
 			);
 		}
 		let name = `${keyId}\n${Buffer.from(wrapped).toString("base64")}`;
-		let now = this.#clock();
-		this.#drop(now);
+		this.#drop();
 		let kept = this.#unwrapped.get(name);
-		if (kept && kept.until > now) {
+		if (kept && this.#left(kept) > 0) {
 			this.#unwrapped.delete(name);
 			this.#unwrapped.set(name, kept);
 			return kept.key;
@@ -414,18 +419,27 @@ export class CredentialSealer {
 		});
 	}
 
+	/** How long `kept` is kept for yet: by whichever of the two clocks has less. */
+	#left(kept: { until: number; steady: number }): number {
+		return Math.min(kept.until - this.#clock(), kept.steady - performance.now());
+	}
+
 	/** Drops every key kept past its time, read again or not. */
-	#drop(now: number) {
-		for (let [name, { until }] of this.#unwrapped) {
-			if (until <= now) this.#unwrapped.delete(name);
+	#drop() {
+		for (let [name, kept] of this.#unwrapped) {
+			if (this.#left(kept) <= 0) this.#unwrapped.delete(name);
 		}
 	}
 
 	/** Keeps a data key for `UNWRAPPED_FOR_MS`, the newest `UNWRAPPED_KEPT` of them. */
 	#keep(name: string, key: Promise<CryptoKey>) {
-		this.#drop(this.#clock());
+		this.#drop();
 		this.#unwrapped.delete(name);
-		this.#unwrapped.set(name, { key, until: this.#clock() + UNWRAPPED_FOR_MS });
+		this.#unwrapped.set(name, {
+			key,
+			until: this.#clock() + UNWRAPPED_FOR_MS,
+			steady: performance.now() + UNWRAPPED_FOR_MS,
+		});
 		while (this.#unwrapped.size > UNWRAPPED_KEPT) {
 			this.#unwrapped.delete(this.#unwrapped.keys().next().value!);
 		}
