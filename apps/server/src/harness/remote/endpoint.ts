@@ -305,13 +305,13 @@ const CREDENTIAL_LOG_MS = 60_000;
 let credentialsRefused = { count: 0, loggedAt: Number.NEGATIVE_INFINITY };
 
 /**
- * Logs, at most once a minute, how many Planner credentials were refused since the last line, so a
- * backend retrying a dead one every second says so without flooding the log. Neither a credential
- * nor its digest is logged.
+ * Logs, at most once a minute of elapsed time (whatever the wall clock is set to meanwhile), how
+ * many Planner credentials were refused since the last line, so a backend retrying a dead one every
+ * second says so without flooding the log. Neither a credential nor its digest is logged.
  */
 function plannerCredentialRefused(): void {
 	credentialsRefused.count++;
-	let now = Date.now();
+	let now = performance.now();
 	if (now - credentialsRefused.loggedAt < CREDENTIAL_LOG_MS) return;
 	console.warn(
 		`[agent] refused ${credentialsRefused.count} Planner link(s) whose credential had expired or `
