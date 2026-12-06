@@ -66,7 +66,7 @@ done
 [[ -n "$source" && -n "$output" && -n "$firmware" ]] || usage
 (( EUID == 0 )) || refuse "run it as root (sudo $0 ...): it creates a network device and gives QEMU and Cloud Hypervisor /dev/kvm."
 [[ -c /dev/kvm ]] || refuse "/dev/kvm is missing. Run it on a machine with hardware virtualization (on Azure, a size that offers nested virtualization)."
-for tool in qemu-system-x86_64 cloud-hypervisor python3 cmp sha256sum ip iconv iptables sysctl timeout setpriv useradd pgrep; do
+for tool in qemu-system-x86_64 cloud-hypervisor python3 cmp sha256sum ip iconv iptables sysctl timeout setpriv useradd pgrep flock; do
   command -v "$tool" >/dev/null || refuse "$tool isn't installed."
 done
 # With IPv6 on, the guest's network device is fenced for it too.
@@ -82,6 +82,9 @@ for file in qga.py network-fence.sh; do
 done
 # shellcheck source-path=SCRIPTDIR source=network-fence.sh
 source "$here/network-fence.sh"
+# One conversion at a time on a machine, from here to the end of its cleanup; its rules carry its own name.
+convert_lock /run/chopin-convert-guest.lock || exit 1
+run_tag="chopin-convert-guest-$$"
 
 # Azure's KMS, as Azure documents it for Windows VMs: its two addresses, which the activation may reach. The image keeps
 # the first as its KMS host, by address, because a guest has no DNS.
@@ -103,8 +106,14 @@ vmm_user=chopin-guest-vmm
 id -u "$vmm_user" >/dev/null 2>&1 ||
   useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$vmm_user" ||
   refuse "couldn't make the user $vmm_user, which QEMU and Cloud Hypervisor run as."
-vmm_uid="$(id -u "$vmm_user")" vmm_gid="$(id -g "$vmm_user")"
-as_vmm=(setpriv --reuid="$vmm_uid" --regid="$vmm_gid" --groups="$(stat -c %g /dev/kvm)" --no-new-privs --inh-caps=-all --bounding-set=-all --)
+vmm_uid="$(id -u "$vmm_user")" vmm_gid="$(id -g "$vmm_user")" kvm_gid="$(stat -c %g /dev/kvm)"
+(( vmm_uid != 0 && vmm_gid != 0 )) ||
+  refuse "$vmm_user has uid $vmm_uid and gid $vmm_gid, but QEMU and Cloud Hypervisor must run unprivileged: remove it (sudo userdel $vmm_user), and the conversion makes it again."
+(( kvm_gid != 0 )) ||
+  refuse "/dev/kvm belongs to group root, which QEMU and Cloud Hypervisor would then run in: give it a group of its own, such as Ubuntu's kvm (sudo chgrp kvm /dev/kvm)."
+as_vmm=(setpriv --reuid="$vmm_uid" --regid="$vmm_gid" --groups="$kvm_gid" --no-new-privs --inh-caps=-all --bounding-set=-all --)
+"${as_vmm[@]}" test -r /dev/kvm -a -w /dev/kvm ||
+  refuse "$vmm_user can't read and write /dev/kvm through its group $kvm_gid: let the group read and write it (sudo chmod g+rw /dev/kvm)."
 
 partial="$output.partial"
 work="$(mktemp -d)"

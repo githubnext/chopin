@@ -12,8 +12,8 @@
 # say, so the owner fence leaves the activation alone.
 #
 # The caller sets, before calling: tap (the device's name), egress (the interface toward Azure's KMS), host_ip and guest_ip (the
-# activation's /30 between this machine and the guest), kms_addresses, ipv6 (1 when this machine has IPv6), and vmm_uid
-# (the VMMs' user).
+# activation's /30 between this machine and the guest), kms_addresses, ipv6 (1 when this machine has IPv6), vmm_uid
+# (the VMMs' user), and run_tag (this conversion's own name for its rules, which it removes and no other).
 # Each function prints what went wrong on stderr and returns non-zero; the caller decides whether that fails the run.
 
 fenced="" granted="" forwarding="" owner_fenced=""
@@ -24,7 +24,7 @@ fence_grant_rules() {
     "FORWARD -i $tap -o $egress -s $guest_ip -d $(IFS=,; echo "${kms_addresses[*]}") -p tcp --dport 1688 -j ACCEPT"
 }
 fence_grant_nat() { echo "POSTROUTING -o $egress -s $guest_ip -p tcp --dport 1688 -j MASQUERADE"; }
-owner_fence_rule() { echo "OUTPUT -m owner --uid-owner $vmm_uid -j DROP"; }
+owner_fence_rule() { echo "OUTPUT -m owner --uid-owner $vmm_uid -m comment --comment $run_tag -j DROP"; }
 
 # Makes the device, turns IPv6 off on it, puts its deny rules in, and only then brings it up.
 fence_up() {
@@ -155,4 +155,12 @@ owner_fence_down() {
     (( found == 1 )) || { echo "convert-guest: $family's rule that keeps user $vmm_uid off the network couldn't be shown removed: $(owner_fence_rule)." >&2; return 1; }
   done
   owner_fenced=""
+}
+
+# Holds lock file $1 for as long as this shell runs, or says another conversion holds it: the VMMs' user is one for
+# every conversion, so two at once could take each other's protection away.
+convert_lock() {
+  exec {convert_lock_fd}>>"$1" || return 1
+  flock -n "$convert_lock_fd" ||
+    { echo "convert-guest: another conversion is running on this machine (it holds $1). Run one at a time." >&2; return 1; }
 }

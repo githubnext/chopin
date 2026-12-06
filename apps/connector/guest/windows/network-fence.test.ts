@@ -84,7 +84,7 @@ async function machine(forwarding = "0") {
 				"-c",
 				`set -euo pipefail
 source "${module}"
-tap=cg7 egress=eth0 host_ip=192.168.249.1 guest_ip=192.168.249.2 kms_addresses=(20.118.99.224 40.83.235.53) ipv6=1 vmm_uid=999
+tap=cg7 egress=eth0 host_ip=192.168.249.1 guest_ip=192.168.249.2 kms_addresses=(20.118.99.224 40.83.235.53) ipv6=1 vmm_uid=999 run_tag=chopin-convert-guest-7
 ${steps}`,
 			],
 			env: { ...process.env, PATH: `${shims}:${process.env.PATH}`, STATE: state },
@@ -215,7 +215,8 @@ fence_down && echo "fence down" || echo "fence kept"`);
 
 	test("the VMMs' user is kept off the network, in IPv4 and IPv6, until a listing shows none of its processes", async () => {
 		let host = await machine();
-		let rule = "OUTPUT -m owner --uid-owner 999 -j DROP\n";
+		let rule =
+			"OUTPUT -m owner --uid-owner 999 -m comment --comment chopin-convert-guest-7 -j DROP\n";
 		host.run(`owner_fence_up`);
 		expect(await host.read("iptables/filter")).toBe(rule);
 		expect(await host.read("ip6tables/filter")).toBe(rule);
@@ -233,6 +234,38 @@ owner_fence_down && echo "fence down" || echo "fence kept"`);
 		expect(result.stdout).toBe("fence down\n");
 		expect(await host.read("iptables/filter")).toBe("");
 		expect(await host.read("ip6tables/filter")).toBe("");
+	});
+
+	test("a conversion removes its own rule for the VMMs' user, and leaves another conversion's or the machine's own", async () => {
+		let host = await machine();
+		let others =
+			"OUTPUT -m owner --uid-owner 999 -m comment --comment chopin-convert-guest-8 -j DROP\n"
+			+ "OUTPUT -m owner --uid-owner 999 -j DROP\n";
+		let result = host.run(`iptables -w -I OUTPUT -m owner --uid-owner 999 -j DROP
+iptables -w -I OUTPUT -m owner --uid-owner 999 -m comment --comment chopin-convert-guest-8 -j DROP
+owner_fence_up; owner_fence_down && echo "fence down"`);
+		expect(result.stdout).toBe("fence down\n");
+		expect(await host.read("iptables/filter")).toBe(others);
+	});
+
+	test("a second conversion on the machine is refused while the first holds the lock, and runs once it has ended", async () => {
+		let host = await machine();
+		let lock = join(await mkdtemp(join(scratch, "lock-")), "convert.lock");
+		let first = Bun.spawn([
+			"bash",
+			"-c",
+			`source "${module}"; convert_lock "${lock}" && echo held && exec sleep 30`,
+		], { stdout: "pipe" });
+		let reader = first.stdout.getReader();
+		expect(new TextDecoder().decode((await reader.read()).value)).toBe("held\n");
+		let second = host.run(`convert_lock "${lock}" && echo "second held" || echo "second refused"`);
+		expect(second.stdout).toBe("second refused\n");
+		expect(second.stderr).toContain(
+			`another conversion is running on this machine (it holds ${lock}). Run one at a time.`,
+		);
+		first.kill();
+		await first.exited;
+		expect(host.run(`convert_lock "${lock}" && echo "second held"`).stdout).toBe("second held\n");
 	});
 
 	test("the VMMs' user's rule counts as still there when it can't be deleted or listed", async () => {
