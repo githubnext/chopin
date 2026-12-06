@@ -65,7 +65,11 @@ export const EXCEPTIONS = {
 	},
 	serverEnvUndocumented: {
 		APPDATA: "an operating system variable",
-		HOME: "an operating system variable",
+		PATH: "an operating system variable: the server looks up `openssl` on it for SNAPSHOT_IMAGES",
+		IDENTITY_ENDPOINT:
+			"set by Azure App Service and Container Apps for a managed identity, never by an operator",
+		IDENTITY_HEADER:
+			"set by Azure App Service and Container Apps for a managed identity, never by an operator",
 		LOCALAPPDATA: "an operating system variable",
 		USERPROFILE: "an operating system variable",
 		XDG_CONFIG_HOME: "an operating system variable, default of CHOPIN_LOCAL_CREDENTIALS_DIR",
