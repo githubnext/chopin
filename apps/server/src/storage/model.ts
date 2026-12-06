@@ -999,6 +999,11 @@ export type CommitChannel = {
 	epoch: string;
 	update?: Uint8Array;
 	sidecar?: JsonValue;
+	/**
+	 * The sidecar's `transcript` is the one storage holds: storage keeps its own and writes the rest of
+	 * the sidecar. A document edit's commit says so, since only Chat's own saves change Chat.
+	 */
+	transcriptKept?: true;
 	/** The sidecar's open-card summary, when its caller computed it; storage computes it if not. */
 	openCards?: OpenCard[];
 	events: EventInput[];

@@ -277,17 +277,24 @@ function validJson(value: unknown): value is JsonValue {
  */
 type SidecarWrite = {
 	transcript: TranscriptRows | undefined;
+	/**
+	 * The sidecar less its transcript, for a commit whose transcript storage holds
+	 * (`CommitChannel.transcriptKept`): none of its Chat is worked out, and its rows stay as they are.
+	 */
+	kept?: string;
 	stored: string;
 	unanswered: number;
 	cards: string;
 	history: HistoryRows;
 };
 
-function sidecarWrite(sidecar: JsonValue, openCards?: OpenCard[]): SidecarWrite {
-	let transcript = transcriptRows(sidecar);
+function sidecarWrite(sidecar: JsonValue, openCards?: OpenCard[], kept = false): SidecarWrite {
+	let core = kept ? transcriptCore(sidecar) : undefined;
+	let transcript = core === undefined ? transcriptRows(sidecar) : undefined;
 	return {
 		transcript,
-		stored: storedSidecar(sidecar, transcript),
+		...(core !== undefined ? { kept: core } : {}),
+		stored: core ?? storedSidecar(sidecar, transcript),
 		unanswered: sidecarUnansweredDecisions(sidecar),
 		cards: JSON.stringify(openCards ?? sidecarOpenCards(sidecar)),
 		history: historyRows(sidecar),
@@ -2613,7 +2620,7 @@ export class PostgresStorage implements StorageAdapter {
 			// Worked out once, before either attempt takes a lock.
 			let written = input.sidecar === undefined
 				? undefined
-				: sidecarWrite(input.sidecar, input.openCards);
+				: sidecarWrite(input.sidecar, input.openCards, !!input.transcriptKept);
 			try {
 				return await this.#commitAs(input, "shared", written);
 			} catch (error) {
@@ -2760,10 +2767,23 @@ export class PostgresStorage implements StorageAdapter {
 				`;
 			}
 			if (written) {
+				// Chat storage holds stays in its rows where they are true now: they are true at this
+				// revision too. Rows behind are written as any save writes them, from the sidecar given.
+				let [rows] = written.kept === undefined ? [] : await transaction<
+					{ revision: Integer | null }[]
+				>`
+					SELECT transcript_revision AS revision FROM channel_state
+					WHERE channel_id = ${input.channelId} AND sidecar_core IS NOT NULL
+				`;
+				let kept = written.kept !== undefined && rows?.revision != null
+					&& integer(rows.revision, "transcript revision") === current;
+				let transcript = written.kept === undefined || kept
+					? written.transcript
+					: transcriptRows(input.sidecar);
 				await transaction`
 					UPDATE channel_state
 					SET
-						sidecar = ${written.stored}::jsonb,
+						sidecar = ${kept ? written.stored : storedSidecar(input.sidecar, transcript)}::jsonb,
 						unanswered_decisions = ${written.unanswered},
 						open_cards = ${written.cards}::text::jsonb,
 						open_cards_revision = ${revision},
@@ -2771,7 +2791,13 @@ export class PostgresStorage implements StorageAdapter {
 					WHERE channel_id = ${input.channelId}
 				`;
 				await writeHistory(transaction, input.channelId, written.history);
-				await writeTranscript(transaction, input.channelId, written.transcript, revision);
+				if (kept) {
+					await transaction`
+						UPDATE channel_state
+						SET sidecar_core = ${written.kept}::jsonb, transcript_revision = ${revision}
+						WHERE channel_id = ${input.channelId}
+					`;
+				} else await writeTranscript(transaction, input.channelId, transcript, revision);
 			} else {
 				// The sidecar is as it was: a summary true at the last revision is true at this one.
 				await transaction`
