@@ -5141,6 +5141,53 @@ test("a machine whose token is replaced while its build's placement is read gets
 	expect(revoked).toEqual([`ghs_${minted.length}`]);
 });
 
+test("a build that stops as usual during the last read of its machine's token gets no token, and the one minted is revoked", async () => {
+	let { app, minted, revoked } = fakeApp(new Set(["bob"]));
+	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let { storage, request, pairRunner, runtime } = await setup(undefined, {
+		app,
+		implementations: () =>
+			({
+				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: async () => {},
+				connected: async () => {},
+			}) as unknown as ImplementationConnector,
+	});
+	await storage.channels.create({
+		id: "D",
+		repositoryId: "repo",
+		repositoryOwner: "org",
+		repositoryName: "repo",
+		title: "D",
+		createdBy: "bob",
+		now: new Date(),
+	});
+	let connection = await pairRunner("D", "bob");
+	builds.set("D build", { repository: "org/repo", starter: "bob", machineId: connection.machine });
+	// The machine's token is read twice once the token is minted, around the build's record; the
+	// build stops as usual during the second read, after its record was found on the machine.
+	let read = storage.machines.get.bind(storage.machines);
+	let reads = 0;
+	storage.machines.get = async id => {
+		if (minted.length && ++reads === 2) {
+			builds.delete("D build");
+			runtime.buildEnded("D", "build");
+		}
+		return await read(id);
+	};
+	let issued = await request(
+		"/api/connector/github-token",
+		{ repository: "org/repo", purpose: "run", run: "build", document: "D" },
+		undefined,
+		connection.machineToken,
+	);
+	expect(reads).toBe(2);
+	expect(await issued.json()).toMatchObject({ error: "run-unknown" });
+	for (let tries = 0; !revoked.length && tries < 100; tries++) await Bun.sleep(5);
+	expect(revoked).toEqual([`ghs_${minted.length}`]);
+});
+
 test("a build whose starter GitHub refuses while its token is minted gets no token, and the one minted is revoked", async () => {
 	let { app, minted, revoked } = fakeApp(new Set(["bob"]));
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
