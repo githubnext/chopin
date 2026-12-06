@@ -314,9 +314,9 @@ export class RepositoryStores {
 			if (!renewed) continue;
 			let login = await this.#login(renewed);
 			// The run moved while this login was made, renewed or opened: it ends again, its own role
-			// alone, and nothing of it is handed out.
+			// at the revision this ask wrote alone, and nothing of it is handed out.
 			if (launch.slot.kind === "run" && !await launch.current?.()) {
-				await this.#serial(renewed.role, () => this.#dropKept(renewed.role));
+				await this.#serial(renewed.role, () => this.#drop(renewed, { exact: true }));
 				throw new MachineStoreRefusal("Chopin no longer runs this launch on this machine");
 			}
 			return login;
@@ -434,14 +434,16 @@ export class RepositoryStores {
 
 	/**
 	 * Marked ending before its role goes, so no launch renews it meanwhile, then forgotten once the
-	 * server has dropped it; a drop that failed is done again by the next sweep.
+	 * server has dropped it; a drop that failed is done again by the next sweep. An `exact` drop ends
+	 * the login only at `record`'s revision, and leaves a later one to whoever wrote it.
 	 */
-	async #drop(record: StoredRepositoryLogin): Promise<void> {
+	async #drop(record: StoredRepositoryLogin, options: { exact?: boolean } = {}): Promise<void> {
 		let storage = this.#options.storage.repositoryLogins;
 		let ending = record;
 		if (record.state !== "dropping") {
 			ending = { ...record, state: "dropping", revision: record.revision + 1 };
 			if (!await storage.put(this.#options.lease(), ending, record.revision)) {
+				if (options.exact) return;
 				let now = await storage.get(record.role);
 				if (!now) return;
 				return await this.#drop(now);
