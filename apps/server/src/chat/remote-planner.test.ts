@@ -656,6 +656,22 @@ test("a request whose asking answers only once its bound is spent ran out, and l
 	expect(answer).toMatchObject({ reason: "still-starting" });
 });
 
+test("a request that ran out waiting for its Planner, which attached meanwhile, is answered by the lookups", async () => {
+	let wait = new RequestWait();
+	await wait.starting(async () => false);
+	let looked = false;
+	let answer = await wait.refusal(
+		{ attached: () => true, unavailable: () => undefined },
+		"doc",
+		async () => {
+			looked = true;
+			return undefined;
+		},
+	);
+	expect(looked).toBe(true);
+	expect(answer).toBeUndefined();
+});
+
 test("a request that did not run out is refused with the reason the lookups give, such as no machine", async () => {
 	let attachments = { attached: () => false, unavailable: () => refusal("reconnecting") };
 	let diagnose = async () => refusal("no-machine");
