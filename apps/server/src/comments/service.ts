@@ -450,7 +450,6 @@ type Admitted =
 async function admit(
 	msg: { to?: unknown },
 	context: Addressed | undefined,
-	handle: string,
 ): Promise<Admitted> {
 	if (msg.to === undefined) return {};
 	if (msg.to !== "planner" || !context) {
@@ -460,7 +459,10 @@ async function admit(
 	let admitted: Wire.Planner | "busy";
 	if (context.root) {
 		try {
-			admitted = await context.root.admission();
+			// Held from here until its turn starts on the root's Chat, as for a note in a root (below).
+			let reserved = await context.root.reserve();
+			if (reserved.reservation) return { planner: "running", reservation: reserved.reservation };
+			admitted = reserved.admitted;
 		} catch (err) {
 			console.error("[comments] could not reach the root document's Chat:", err);
 			return { refused: `${PLANNER_NAME} can't be reached from this document right now.` };
@@ -474,7 +476,7 @@ async function admit(
 		// Held from here until its turn starts: a turn Chopin starts while the note is saved, such as
 		// a background job's, never takes its place once the person is told it runs.
 		if (admitted === "running") {
-			let reservation = Chat.reserveTurn(context, handle);
+			let reservation = Chat.reserveTurn(context);
 			if (reservation) return { planner: admitted, reservation };
 			admitted = "busy";
 		}
@@ -523,7 +525,7 @@ export async function start(
 		return refuse("invalid", err instanceof Error ? err.message : "could not mark that passage");
 	}
 
-	let admitted = await admit(msg, context, ws.data.handle);
+	let admitted = await admit(msg, context);
 	if ("refused" in admitted) {
 		return refuse(msg.to === "planner" ? "busy" : "invalid", admitted.refused, admitted.code);
 	}
@@ -574,7 +576,7 @@ export async function respond(
 	let text = said(msg.text);
 	if (!text) return refuse("invalid", "A comment needs something in it.");
 
-	let admitted = await admit(msg, context, ws.data.handle);
+	let admitted = await admit(msg, context);
 	if ("refused" in admitted) {
 		return refuse(msg.to === "planner" ? "busy" : "invalid", admitted.refused, admitted.code);
 	}
