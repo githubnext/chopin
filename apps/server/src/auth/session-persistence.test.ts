@@ -4274,6 +4274,61 @@ describe("refresh tokens presented to GitHub, across processes", () => {
 		}
 	});
 
+	it("hold what a revocation's refresh gave while storage can't keep it and GitHub can't revoke it, until a pass does both", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let asked: string[] = [];
+		let revoked: string[] = [];
+		let failing = true;
+		let lease = (await storage.leases.acquire("writer", "only", 60_000))!;
+		let sessions = new Sessions(storage, true, clock, {
+			persistence,
+			lease: () => lease,
+			refresh: async refreshToken => {
+				asked.push(refreshToken);
+				return github.refresh(refreshToken);
+			},
+			revokeToken: async token => {
+				if (failing) throw new GitHubError("GitHub didn't revoke the token", 502);
+				revoked.push(token);
+			},
+		});
+		let issued = await sessions.issue("U_test", github.grant("laptop"));
+		let cookie = issued.cookie.split(";", 1)[0]!;
+		let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+		let paused = spyOn(Bun, "sleep").mockImplementation(async () => {});
+		let warned = spyOn(console, "warn").mockImplementation(() => {});
+		let restage = storage.revocationsOwed.restage.bind(storage.revocationsOwed);
+		let keeping = spyOn(storage.revocationsOwed, "restage").mockImplementation(async () => {
+			throw new StorageError("unavailable", "PostgreSQL didn't answer");
+		});
+		try {
+			// Revoked by a refresh as it ends with its access token run out: storage can't keep what
+			// GitHub gave, and GitHub can't revoke it.
+			now = new Date(now.getTime() + grant.accessExpiresIn * 1_000 + 60_000);
+			expect(await sessions.revoke(request)).toBe(issued.id);
+			await sessions.revocations();
+			expect([asked, revoked]).toEqual([["ghr_laptop"], []]);
+			// A pass while both still fail removes nothing.
+			expect(await sessions.revokeOwed()).toBe(0);
+			expect((await storage.revocationsOwed.count()).count).toBe(1);
+			// Once they answer, the next pass keeps it and revokes it, presenting nothing again.
+			keeping.mockImplementation(restage);
+			failing = false;
+			now = new Date(now.getTime() + 2 * 60 * 60_000);
+			expect(await sessions.revokeOwed()).toBe(1);
+			expect([asked, revoked]).toEqual([["ghr_laptop"], ["ghu_rotated_1"]]);
+			expect((await storage.revocationsOwed.count()).count).toBe(0);
+		} finally {
+			keeping.mockRestore();
+			paused.mockRestore();
+			warned.mockRestore();
+		}
+	});
+
 	it("act on no owed revocation as a pass read it, once a grant was kept in its place since", async () => {
 		let storage = new MemoryStorage();
 		let now = new Date("2026-08-13T12:00:00.000Z");
