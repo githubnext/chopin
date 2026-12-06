@@ -82,7 +82,7 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 		now: Date,
 	): Promise<PlannerCredentialStanding | undefined> {
 		let found = this.#credentials.get(hex(digest));
-		if (!found || found.expiresAt <= now) return undefined;
+		if (!found || found.expiresAt <= now || !this.#stands(found)) return undefined;
 		let document = this.deps.document(found.channelId);
 		return {
 			credential: copy(found),

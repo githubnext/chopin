@@ -131,7 +131,7 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 					c.planner_reset_at AS "plannerResetAt"
 				FROM (
 					SELECT ${this.sql.unsafe(COLUMNS)} FROM planner_credentials
-					WHERE digest = ${digest} AND expires_at > ${now}
+					WHERE digest = ${digest} AND expires_at > ${now} AND ${this.sql.unsafe(STANDS)}
 				) pc
 				LEFT JOIN channels c ON c.id = pc."channelId"
 			`;

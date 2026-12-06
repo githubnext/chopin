@@ -919,7 +919,8 @@ export interface PlannerCredentialStore {
 	 * The credential for this digest while it has not expired at `now`, read in one step with what
 	 * it rests on: whether its machine is live with the token `tokenHash`, and its document's archive
 	 * time and last Planner reset (`document` undefined once the document is gone). For handing out
-	 * something that can't be taken back on facts read together.
+	 * something that can't be taken back on facts read together. It leaves out a credential as `find`
+	 * does once its requester was signed out everywhere since it was handed out.
 	 */
 	standing(digest: Uint8Array, tokenHash: Uint8Array, now: Date): Promise<
 		PlannerCredentialStanding | undefined
