@@ -80,6 +80,8 @@ import { RepositoryStores } from "../machine-store/repositories";
 import { fakeAzure, fakeSnapshotStore } from "../snapshot-store/fake-azure.test-fixtures";
 import { SnapshotStore } from "../snapshot-store/store";
 import { storedMachineMay } from "../testing/machine-may";
+import { localWrapper, SnapshotKeys } from "../snapshot-store/data-keys";
+import type { SnapshotKeyWrapper } from "../snapshot-store/data-keys";
 
 function text(value: { result: { content: Array<{ text: string }> } }) {
 	return JSON.parse(value.result.content[0].text);
@@ -170,6 +172,8 @@ async function setup(
 		poolConnectionsMax?: number;
 		/** The secret Chopin's git proxy holds (GIT_PROXY_SECRET); no git proxy unless said. */
 		gitProxy?: { secret: string };
+		/** The key that wraps snapshot keys, with SNAPSHOT_ENCRYPTION=on; off unless said. */
+		snapshotKeyWrapper?: SnapshotKeyWrapper;
 	} = {},
 ) {
 	let storage = shared?.storage ?? new MemoryStorage();
@@ -273,6 +277,7 @@ async function setup(
 		snapshotImages,
 		githubTools,
 		gitProxy,
+		snapshotKeyWrapper,
 		...rest
 	} = extra;
 	let config = {
@@ -334,6 +339,9 @@ async function setup(
 		canMutate: async id => !lock.locked && !lock.documents.has(id),
 		connectorVersion: "0.1.3",
 		monotonic: () => globalThis.performance.now() + clock.offset,
+		...(snapshotKeyWrapper
+			? { snapshotKeys: new SnapshotKeys(snapshotKeyWrapper, storage.machines) }
+			: {}),
 		...rest,
 	});
 	async function request(
@@ -2615,6 +2623,7 @@ async function builderPool(
 		noticeIds?: Array<[string, string, string | undefined]>;
 		plannerNotice?: (documentId: string, text: string, id?: string) => unknown;
 		keys?: KeyGate;
+		snapshotKeyWrapper?: SnapshotKeyWrapper;
 	} = {},
 ) {
 	let written = new Map<string, string>();
@@ -2622,6 +2631,7 @@ async function builderPool(
 	let github = fakeApp();
 	let context = await setup(options.shared, {
 		...keys.config,
+		...(options.snapshotKeyWrapper ? { snapshotKeyWrapper: options.snapshotKeyWrapper } : {}),
 		app: github.app,
 		snapshotStore: baseStore(written, options.keys),
 		plannerNotice: options.plannerNotice ?? ((document, text, id) => {
@@ -2695,6 +2705,26 @@ function attestation(
 	});
 }
 
+test("a builder is handed its repository's snapshot base key with SNAPSHOT_ENCRYPTION=on, and no other repository's", () =>
+	withImds(async fixture => {
+		let wrapper = localWrapper(new Uint8Array(32).fill(4));
+		let { context, builder, close } = await builderPool(fixture, { snapshotKeyWrapper: wrapper });
+		try {
+			let { machine, ask } = await builder("vm-builder", crypto.randomUUID());
+			await context.runtime.requestBase(machine.id, context.documentId);
+			let job = await (await ask("/api/connector/base-build")).json();
+			expect(job.repository.id).toBe("repo");
+			expect(job.encryption).toEqual({ base: { version: 1, key: expect.any(String) } });
+			let keys = new SnapshotKeys(wrapper, context.storage.machines);
+			let lease = context.lease as Parameters<typeof keys.baseKey>[0];
+			let handed = Buffer.from(job.encryption.base.key, "base64url");
+			expect(handed).toEqual(Buffer.from((await keys.baseKey(lease, "repo")).key));
+			expect(handed).not.toEqual(Buffer.from((await keys.baseKey(lease, "other-repo")).key));
+		} finally {
+			await close();
+		}
+	}));
+
 test("a pool machine with a helper key is leased as a builder for a waiting base build, and handed its signed lease and its base's prefix alone", () =>
 	withImds(async fixture => {
 		let { context, keys, builder, github } = await builderPool(fixture);
@@ -2721,6 +2751,8 @@ test("a pool machine with a helper key is leased as a builder for a waiting base
 				url: `https://chopinsnap.blob.core.windows.net/snapshots/repo/_bases/${job.baseId}`,
 			},
 		});
+		// No base key goes out while snapshot encryption is off.
+		expect(job.encryption).toBeUndefined();
 		// Its clone's credential reads that one repository, and lasts no longer than its lease.
 		expect(job.github.token).toBe(`ghs_${github.minted.length}`);
 		expect(github.minted.at(-1)).toEqual({ contents: "read", metadata: "read" });

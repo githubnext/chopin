@@ -78,7 +78,7 @@ import { startExperimentSweeps } from "./experiments/sweep";
 import { PostgresMachineStoreServer } from "./machine-store/server";
 import { RepositoryStores } from "./machine-store/repositories";
 import { SnapshotStore } from "./snapshot-store/store";
-import { SnapshotKeys } from "./snapshot-store/data-keys";
+import { checkSnapshotDeployment, SnapshotKeys } from "./snapshot-store/data-keys";
 import { MachineStores } from "./machine-store/service";
 import { attachmentLimits } from "./attachments/limits";
 import { registerAttachmentRoutes } from "./attachments/routes";
@@ -464,6 +464,8 @@ let machineStores = config.machineStore && machineStoreServer
 let snapshotKeys = config.snapshotKeys
 	? new SnapshotKeys(config.snapshotKeys, storage.machines)
 	: undefined;
+// Keys kept without the deployment ID they are bound to, as after a partial restore: never started.
+if (snapshotKeys) await checkSnapshotDeployment(storage.machines);
 /**
  * Where pool Planners save their files (`SNAPSHOT_STORE_URL`). With encryption on, a document's
  * manifests are read under its disk key, opened for each read or collection that asks.
