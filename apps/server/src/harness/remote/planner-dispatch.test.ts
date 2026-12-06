@@ -1550,6 +1550,72 @@ describe("a document's Planner, placed by the line", () => {
 		).toEqual([]);
 	});
 
+	it("after a restart, waits its full time for the machine that ran it even when storage's clock runs behind this process's", async () => {
+		let { machine, visit, channel, url, restart, skew, storage } = await dispatchServer();
+		// Storage's clock, the database's, ten minutes behind this process's: Planner credentials are
+		// stamped by it, while the wait for a machine to come back is this process's own.
+		(storage as { now?: () => Promise<Date> }).now = async () =>
+			new Date(Date.now() + skew.ms - 10 * 60_000);
+		let laptop = await machine("laptop");
+		let desk = await machine("desk");
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		await laptop.credential();
+		await restart();
+		await desk.reconnect();
+		await visit();
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		// The laptop comes back within the wait: it keeps it, its copy there never ended, and the desk
+		// starts nothing.
+		skew.ms += POOL_RECOVERY_MS - 10_000;
+		await laptop.reconnect();
+		expect(await laptop.poll([], 300)).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		expect(
+			await storage.plannerCredentials.forDocument(
+				laptop.id,
+				channel.id,
+				await (storage as { now?: () => Promise<Date> }).now!(),
+			),
+		)
+			.toHaveLength(1);
+	});
+
+	it("after a restart, waits no longer than its time for a machine that never comes back even when storage's clock runs ahead of this process's", async () => {
+		let { machine, visit, channel, url, restart, skew, storage } = await dispatchServer();
+		(storage as { now?: () => Promise<Date> }).now = async () =>
+			new Date(Date.now() + skew.ms + 10 * 60_000);
+		let laptop = await machine("laptop");
+		let desk = await machine("desk");
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		await laptop.credential();
+		await restart();
+		await desk.reconnect();
+		await visit();
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		// Its time is up by this process's clock: its copy there is ended, and the desk starts it.
+		skew.ms += POOL_RECOVERY_MS + 1_000;
+		expect(await desk.poll([], 300)).toMatchObject({ planners: [{ id: channel.id, url }] });
+		expect(
+			await storage.plannerCredentials.forDocument(
+				laptop.id,
+				channel.id,
+				await (storage as { now?: () => Promise<Date> }).now!(),
+			),
+		)
+			.toEqual([]);
+	});
+
 	it("runs nowhere while no machine can run Planners", async () => {
 		let { machine, visit, choice, channel, runtime } = await dispatchServer();
 		let plain = await machine("plain", { plannerCommand: false });
