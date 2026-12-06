@@ -1,5 +1,5 @@
 import { createHash, createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
-import { answeringWithin } from "../storage/deadline";
+import { answeringWithin, OUTSTANDING_CALLS } from "../storage/deadline";
 import { SCOPE_WORDS } from "@chopin/protocol/connected-apps";
 
 import { AdmissionDenied } from "../auth/admission";
@@ -381,9 +381,14 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 	// A PostgreSQL that stops answering doesn't hold a request: each call answers within the deadline,
 	// or fails as unavailable, which every route answers with 503 and Retry-After.
 	let deadline = dependencies.storageDeadlineMs ?? STORAGE_DEADLINE_MS;
-	let storage = answeringWithin(deadline, "PostgreSQL didn't answer an OAuth request")(
-		dependencies.storage,
-	);
+	// Connections that stay stuck through a long hang are reopened (`StorageAdapter.recycle`).
+	let recycle = dependencies.storage.recycle?.bind(dependencies.storage);
+	let storage = answeringWithin(
+		deadline,
+		"PostgreSQL didn't answer an OAuth request",
+		OUTSTANDING_CALLS,
+		recycle ? { recycle } : undefined,
+	)(dependencies.storage);
 	// The person a token or a page acts for, whose sign-in may be read from PostgreSQL or renewed
 	// at GitHub: within the same time.
 	let sessions = answeringWithin(deadline, "A sign-in an OAuth request needed didn't answer")(

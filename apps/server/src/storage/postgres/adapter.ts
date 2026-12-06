@@ -600,6 +600,30 @@ const FORCE_CLOSE = { timeout: 0.001 };
 
 type LeaseConnection = { sql: SQL; name: string };
 
+/**
+ * A pool whose connections can be replaced while what holds it keeps the same `sql`: each call goes
+ * to the pool open as it is made. `recycle` opens a new pool for calls made from then on, and
+ * closes the old one at once, failing what was under way on it.
+ */
+function recyclable(open: () => SQL): { sql: SQL; recycle(): Promise<void> } {
+	let current = open();
+	let sql = new Proxy(function pool() {} as unknown as SQL, {
+		apply: (_, self, args) => Reflect.apply(current as unknown as Function, self, args),
+		get: (_, key) => {
+			let value = Reflect.get(current, key, current) as unknown;
+			return typeof value === "function" ? value.bind(current) : value;
+		},
+	});
+	return {
+		sql,
+		async recycle() {
+			let old = current;
+			current = open();
+			await old.close(FORCE_CLOSE);
+		},
+	};
+}
+
 function leaseConnection(url: string): LeaseConnection {
 	// A name unique to this connection lets the main pool find and end its session.
 	let name = `chopin-lease-renewal-${crypto.randomUUID()}`;
@@ -621,6 +645,7 @@ function leaseConnection(url: string): LeaseConnection {
 export class PostgresStorage implements StorageAdapter {
 	readonly driver = "postgres";
 	readonly #sql: SQL;
+	readonly #pool: { recycle(): Promise<void> };
 	readonly #aiCutoffs = new AiCutoffs();
 	readonly #url: string;
 	// Renewal has its own connection so a busy pool cannot delay it past the lease.
@@ -628,7 +653,9 @@ export class PostgresStorage implements StorageAdapter {
 
 	constructor(url: string) {
 		this.#url = url;
-		this.#sql = new SQL(url, { connectionTimeout: 10, idleTimeout: 30, max: 10 });
+		let pool = recyclable(() => new SQL(url, { connectionTimeout: 10, idleTimeout: 30, max: 10 }));
+		this.#sql = pool.sql;
+		this.#pool = pool;
 		this.#renewal = leaseConnection(url);
 		this.experiments = new PostgresExperimentStore(
 			this.#sql,
@@ -1406,6 +1433,10 @@ export class PostgresStorage implements StorageAdapter {
 
 	async close(): Promise<void> {
 		await Promise.all([this.#sql.close({ timeout: 5 }), this.#renewal.sql.close({ timeout: 5 })]);
+	}
+
+	recycle(): Promise<void> {
+		return this.#pool.recycle();
 	}
 
 	async #run<T>(action: string, execute: () => Promise<T>): Promise<T> {

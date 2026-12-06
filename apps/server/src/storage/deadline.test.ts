@@ -152,3 +152,107 @@ describe("a hang's end", () => {
 		told.mockRestore();
 	});
 });
+
+describe("a long hang", () => {
+	/**
+	 * A store whose connections all stay stuck until they are reopened: what was under way on them
+	 * then fails, and calls made since answer.
+	 */
+	function stuckConnections() {
+		let pool = 1;
+		let failStuck: (() => void)[] = [];
+		let made: string[] = [];
+		let reopened: number[] = [];
+		let store = {
+			read: (row: number) => {
+				made.push(`${row}@${pool}`);
+				if (pool > 1) return Promise.resolve(row);
+				return new Promise<number>((_, reject) => {
+					failStuck.push(() => reject(new Error("connection closed")));
+				});
+			},
+		};
+		let recycle = async () => {
+			reopened.push(performance.now());
+			pool++;
+			for (let fail of failStuck.splice(0)) fail();
+		};
+		return { store, recycle, made, reopened };
+	}
+
+	it("reopens the connections its calls are made on once it has lasted the bound, and serves again", async () => {
+		let { store, recycle, made, reopened } = stuckConnections();
+		let told = spyOn(console, "error").mockImplementation(() => {});
+		let within = answeringWithin(10, "PostgreSQL didn't answer", 64, {
+			recycle,
+			recycleAfterMs: 100,
+		})(store);
+		let started = performance.now();
+		// Calls keep coming while the hang lasts: each is made or refused, and fails as unavailable.
+		let row = 0;
+		while (!reopened.length && performance.now() - started < 1_000) {
+			expect(await within.read(++row).catch(err => err)).toBeInstanceOf(StorageError);
+			await Bun.sleep(5);
+		}
+		expect(reopened).toHaveLength(1);
+		expect(reopened[0]! - started).toBeGreaterThanOrEqual(100);
+		let lines = told.mock.calls.map(call => String(call[0]));
+		expect(lines[0]).toBe(
+			"chopin: PostgreSQL didn't answer within 0.01 s; answering 503 with Retry-After until it does",
+		);
+		expect(lines.slice(1)).toHaveLength(1);
+		expect(lines[1]).toMatch(
+			/^chopin: PostgreSQL didn't answer for \d+(\.\d)? s; reopening the connections its calls are made on$/,
+		);
+		// The connections reopened, calls are answered again, and the hang is over.
+		await Bun.sleep(1);
+		expect(await within.read(1_000)).toBe(1_000);
+		expect(made.at(-1)).toBe("1000@2");
+		expect(reopened).toHaveLength(1);
+		told.mockRestore();
+	});
+
+	it("reopens them though as many calls as the bound are stuck, when every call is refused unmade", async () => {
+		let { store, recycle, made, reopened } = stuckConnections();
+		let told = spyOn(console, "error").mockImplementation(() => {});
+		let within = answeringWithin(10, "PostgreSQL didn't answer", 2, {
+			recycle,
+			recycleAfterMs: 50,
+		})(store);
+		await Promise.all([within.read(1), within.read(2)].map(call => call.catch(() => {})));
+		// Both stuck: every call is refused without being made, until the bound has passed.
+		expect(await within.read(3).catch(err => err)).toBeInstanceOf(StorageError);
+		expect(reopened).toHaveLength(0);
+		await Bun.sleep(60);
+		expect(await within.read(4).catch(err => err)).toBeInstanceOf(StorageError);
+		expect(reopened).toHaveLength(1);
+		// Reopened, the stuck calls fail, and the next is made on a new connection and answered.
+		await Bun.sleep(1);
+		expect(await within.read(5)).toBe(5);
+		expect(made).toEqual(["1@1", "2@1", "5@2"]);
+		told.mockRestore();
+	});
+
+	it("reopens them again each bound while the hang lasts, and not before", async () => {
+		let reopened: number[] = [];
+		let store = { read: () => new Promise<number>(() => {}) };
+		let told = spyOn(console, "error").mockImplementation(() => {});
+		let within = answeringWithin(10, "PostgreSQL didn't answer", 64, {
+			recycle: async () => {
+				reopened.push(performance.now());
+			},
+			recycleAfterMs: 60,
+		})(store);
+		// The hang begins as the first call passes its deadline.
+		await within.read().catch(() => {});
+		let began = performance.now();
+		while (reopened.length < 3 && performance.now() - began < 2_000) {
+			await within.read().catch(() => {});
+		}
+		expect(reopened).toHaveLength(3);
+		// Each a bound after the hang began, or after the one before.
+		let gaps = reopened.map((at, index) => at - (index ? reopened[index - 1]! : began));
+		for (let gap of gaps) expect(gap).toBeGreaterThanOrEqual(55);
+		told.mockRestore();
+	});
+});
