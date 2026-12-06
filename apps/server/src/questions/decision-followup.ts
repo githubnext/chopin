@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { parse, serialize } from "@chopin/dialect";
+import { serialize } from "@chopin/dialect";
 import type { Effect, JobIntent } from "../conversation-plan/effects";
 import { MAX_EFFECTS } from "../conversation-plan/effects";
 import { decisionGeneration, proseJobTrigger } from "./card-actions";
@@ -46,7 +46,7 @@ export function scopeSnapshot(plan: Plan, id: string) {
 		record.origin === "planner"
 		&& record.followUp?.scope === scope
 	).sort((a, b) => a.id.localeCompare(b.id));
-	let blocks = parse(Room.project(plan.document)).children;
+	let blocks = Room.parsed(plan.document).children;
 	let targets = peers.map(record => {
 		let anchors = record.followUp!.target;
 		if (!anchors.length || anchors.some(anchor => anchor.orphaned)) {

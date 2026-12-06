@@ -1,5 +1,4 @@
 import { ULID } from "@chopin/dialect";
-import { parse } from "@chopin/dialect/parse";
 import * as Question from "@chopin/question";
 import * as room from "../plan/room";
 import * as Service from "../plan/service";
@@ -84,7 +83,7 @@ export async function createInitialCard(
 		if (room.digests(plan.document)[at.index] !== at.digest) {
 			throw new Error(`block ${at.index} has changed; read_plan again.`);
 		}
-		let block = parse(room.project(plan.document)).children[at.index];
+		let block = room.parsed(plan.document).children[at.index];
 		if (!block || block.type === "mdxJsxFlowElement") {
 			throw new Error("place_after must address a prose block");
 		}

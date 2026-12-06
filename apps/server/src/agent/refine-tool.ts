@@ -1,4 +1,3 @@
-import { parse } from "@chopin/dialect/parse";
 import * as room from "../plan/room";
 import * as Service from "../plan/service";
 import * as Questions from "../questions/service";
@@ -65,7 +64,7 @@ export async function refineDecision(
 			if (hashes[at.index] !== at.digest) {
 				throw new Error(`block ${at.index} has changed; read_plan again.`);
 			}
-			let block = parse(room.project(plan.document)).children[at.index];
+			let block = room.parsed(plan.document).children[at.index];
 			if (!block || block.type === "mdxJsxFlowElement") {
 				throw new Error("place_after must address a prose block");
 			}

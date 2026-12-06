@@ -1,5 +1,4 @@
 import * as Anchors from "./anchors";
-import { parse } from "@chopin/dialect";
 import { MERMAID_LANGUAGE, SEECODE_LANGUAGE } from "@chopin/dialect/dialect";
 
 import * as Prose from "./prose";
@@ -94,7 +93,7 @@ export type Sections = Map<string, { [question: string]: Wired.Anchor[] }>;
 
 /** Before a whole-document rewrite, where each of the Planner's own cards could fall back to. */
 export function sections(plan: Plan): Sections {
-	let blocks = parse(room.project(plan.document)).children;
+	let blocks = room.parsed(plan.document).children;
 	let digests = room.digests(plan.document);
 	let out: Sections = new Map();
 	for (let record of plan.records.values()) {
@@ -204,7 +203,7 @@ export function place(plan: Plan, updates: Placement[]): room.Mutation | undefin
 	let records = [...plan.records.values()];
 	let placements: room.QuestionnairePlacement[] = [];
 	let byWidget = new Map(updates.map(update => [update.widget, update]));
-	let blocks = parse(room.project(plan.document)).children;
+	let blocks = room.parsed(plan.document).children;
 	let digests = room.digests(plan.document);
 
 	for (let record of records) {
