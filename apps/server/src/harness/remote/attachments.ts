@@ -83,8 +83,10 @@ export type AttachGrant = {
 	ok: true;
 	/** Lets go of the attachment; `suspended` keeps the link's sessions for the next link to resume. */
 	detach: (suspended?: boolean) => void;
-	/** Takes the sessions the account's earlier link kept while it was disconnected, if any. */
-	claim: () => AgentLink | undefined;
+	/** Takes the sessions the account's earlier link kept while it was disconnected, where it kept any. */
+	claim?: () => AgentLink | undefined;
+	/** Its link said what it takes back of them, and that is answered: it is ready from then. */
+	settled?: () => void;
 	/** The link that dropped with work kept has none left, so its hold runs a grace period. */
 	lapse: () => void;
 	/**
@@ -296,7 +298,10 @@ export class PlannerAttachments {
 	 * says the message wasn't sent.
 	 */
 	unavailable(channelId: string): Refusal | undefined {
-		if (this.reconnecting(channelId)) return refusal("reconnecting");
+		// A returning client is still reconnecting until it has said what it takes back.
+		if (this.reconnecting(channelId) || this.#holds.get(channelId)?.link?.settling) {
+			return refusal("reconnecting");
+		}
 		let { state } = this.status(channelId);
 		if (state === "disconnected" || state === "held") return refusal("offline");
 		return undefined;
@@ -448,12 +453,14 @@ export class PlannerAttachments {
 
 	/**
 	 * Whether a client is attached and its ownership still stands, checked as
-	 * the link's periodic recheck does. A stale attachment is closed and
+	 * the link's periodic recheck does, and it has said what it takes back of
+	 * an earlier link's work (`settling`). A stale attachment is closed and
 	 * released here, so a Planner request never proceeds on it.
 	 */
 	async confirmed(channelId: string): Promise<boolean> {
 		let link = this.#holds.get(channelId)?.link;
-		return link !== undefined && await this.verify(channelId, link);
+		// One whose client hasn't yet said what it takes back of an earlier link's work isn't yet.
+		return link !== undefined && !link.settling && await this.verify(channelId, link);
 	}
 
 	/** The GitHub login holding the document's Planner, attached or within its grace period. */
@@ -607,7 +614,6 @@ export class PlannerAttachments {
 		return {
 			ok: true,
 			detach: () => {},
-			claim: () => undefined,
 			lapse: () => {},
 			// Waiting outside the document's queue, which the window's own end needs.
 			takeover: async names => {
@@ -1046,7 +1052,6 @@ export class PlannerAttachments {
 				return {
 					ok: true,
 					detach: () => {},
-					claim: () => undefined,
 					lapse: () => {},
 					takeover: names => this.#takeover(request, link, earlier, names, ending),
 				};
@@ -1314,16 +1319,26 @@ export class PlannerAttachments {
 		// and answers no resume.
 		if (this.#stopping) link.shutdown();
 		hold.forget = attachLink(hold.channelId, link);
-		this.#changed(hold.channelId);
+		// A link that may take back what an earlier one kept is told attached once it has said what it
+		// takes (`settled`), so what waits for the Planner wakes when it is ready; any other at once.
+		let kept = hold.parked !== undefined;
+		if (!kept) this.#changed(hold.channelId);
 		return {
 			ok: true,
 			detach: suspended => this.#detached(hold, link, suspended),
-			claim: () => {
-				if (hold.link !== link) return undefined;
-				let parked = hold.parked;
-				hold.parked = undefined;
-				return parked;
-			},
+			...kept
+				? {
+					claim: () => {
+						if (hold.link !== link) return undefined;
+						let parked = hold.parked;
+						hold.parked = undefined;
+						return parked;
+					},
+					settled: () => {
+						if (hold.link === link) this.#changed(hold.channelId);
+					},
+				}
+				: {},
 			lapse: () => this.#lapsed(hold, link),
 			keep: () => this.#keepLive(hold, link),
 		};

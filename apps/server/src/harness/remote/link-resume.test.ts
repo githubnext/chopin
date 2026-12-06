@@ -476,6 +476,20 @@ describe("a resumable link that drops", () => {
 		expect(h.planner.suspended).toBe(false);
 	});
 
+	it("says a link that takes a same-account link's work over attached once its resume is answered", async () => {
+		let h = await held({ proxied: true });
+		h.proxy!.hold();
+		let changes: string[] = [];
+		cleanups.push(h.server.attachments.onChange((_, planner) => changes.push(planner.state)));
+		let next = await h.reattach();
+		await next.next("attached");
+		next.send({ type: "resume", sessions: [{ session: h.sessionId, requests: ["ask-1"] }] });
+		await next.next("resumed");
+		await until(() => changes.at(-1) === "attached");
+		expect(h.server.links.at(-1)!.settling).toBe(false);
+		expect(await h.server.attachments.confirmed(h.channel.id)).toBe(true);
+	});
+
 	it("does not take a link over for a resume that names nothing it holds, another first message, or another account", async () => {
 		let h = await held();
 		let nothing = await h.reattach();
@@ -545,6 +559,79 @@ describe("a resumable link that drops", () => {
 		next.send({ type: "resume", sessions: [{ session: h.sessionId, requests: ["ask-1"] }] });
 		await next.next("resumed");
 		expect(changes).toEqual(["disconnected", "attached"]);
+	});
+
+	it("counts its returning client as reconnecting, not attached, until its resume is answered, so no turn starts on what it may take back, and says it is attached then", async () => {
+		let h = await held();
+		// A fresh resumable link, with nothing kept for it, was attached and ready at once.
+		expect(await h.server.attachments.confirmed(h.channel.id)).toBe(true);
+		let changes: string[] = [];
+		cleanups.push(h.server.attachments.onChange((_, planner) => changes.push(planner.state)));
+		await h.drop();
+		let next = await h.reattach();
+		await next.next("attached");
+		expect(h.server.attachments.unavailable(h.channel.id)).toMatchObject({
+			reason: "reconnecting",
+		});
+		expect(await h.server.attachments.confirmed(h.channel.id)).toBe(false);
+		// What waits for the Planner hears nothing yet: it wakes once the Planner is ready.
+		expect(changes).toEqual(["disconnected"]);
+		next.send({ type: "resume", sessions: [{ session: h.sessionId, requests: ["ask-1"] }] });
+		await next.next("resumed");
+		expect(changes).toEqual(["disconnected", "attached"]);
+		expect(h.server.attachments.unavailable(h.channel.id)).toBeUndefined();
+		expect(await h.server.attachments.confirmed(h.channel.id)).toBe(true);
+	});
+
+	it("counts a fresh resumable link, with nothing kept for it, as attached at once", async () => {
+		let { auth, channel } = await linkAuth();
+		let server = linkServer(auth, 300, undefined, LONGEST_GRACE);
+		cleanups.push(server.stop);
+		let raw = await rawLink(server.url, MEMBER_TOKEN, FEATURE);
+		cleanups.push(() => raw.socket.close());
+		raw.send({ type: "attach", version: 1, document: channel.id });
+		await raw.next("attached");
+		expect(server.attachments.unavailable(channel.id)).toBeUndefined();
+		expect(await server.attachments.confirmed(channel.id)).toBe(true);
+		// Its client resumes nothing, as every resumable client's first message does: nothing was kept
+		// for it, so it never settles, before that resume or once it is answered.
+		let link = server.links.at(-1)!;
+		expect(link.settling).toBe(false);
+		raw.send({ type: "resume", sessions: [] });
+		await raw.next("resumed");
+		expect(link.settling).toBe(false);
+		expect(await server.attachments.confirmed(channel.id)).toBe(true);
+	});
+
+	it("says a returning client attached once its first message says it takes nothing back", async () => {
+		let h = await held();
+		let changes: string[] = [];
+		cleanups.push(h.server.attachments.onChange((_, planner) => changes.push(planner.state)));
+		await h.drop();
+		let next = await h.reattach();
+		await next.next("attached");
+		expect(changes).toEqual(["disconnected"]);
+		next.send({ type: "resume", sessions: [] });
+		await next.next("resumed");
+		expect(changes).toEqual(["disconnected", "attached"]);
+		expect(await h.server.attachments.confirmed(h.channel.id)).toBe(true);
+	});
+
+	it("says a returning client attached once its first message is no resume, which takes nothing back", async () => {
+		let h = await held();
+		let changes: string[] = [];
+		cleanups.push(h.server.attachments.onChange((_, planner) => changes.push(planner.state)));
+		await h.drop();
+		let next = await h.reattach();
+		await next.next("attached");
+		expect(changes).toEqual(["disconnected"]);
+		expect(await h.server.attachments.confirmed(h.channel.id)).toBe(false);
+		next.send({ type: "control-result", request: "unknown", ok: true });
+		await until(() => changes.length === 2);
+		expect(changes).toEqual(["disconnected", "attached"]);
+		expect(h.server.attachments.unavailable(h.channel.id)).toBeUndefined();
+		expect(await h.server.attachments.confirmed(h.channel.id)).toBe(true);
+		expect(h.server.links.at(-1)!.settling).toBe(false);
 	});
 
 	it("is still resumable long after the account's grace period would have ended", async () => {

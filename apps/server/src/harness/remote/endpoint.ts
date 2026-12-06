@@ -607,7 +607,8 @@ export function agentLink(
 						ok: true,
 						document,
 						detach: taken.detach,
-						claim: taken.claim,
+						...(taken.claim ? { claim: taken.claim } : {}),
+						...(taken.settled ? { settled: taken.settled } : {}),
 						lapse: taken.lapse,
 						...(taken.keep ? { keep: taken.keep } : {}),
 					};
@@ -620,7 +621,8 @@ export function agentLink(
 			document,
 			...saving,
 			detach: granted.detach,
-			claim: granted.claim,
+			...(granted.claim ? { claim: granted.claim } : {}),
+			...(granted.settled ? { settled: granted.settled } : {}),
 			lapse: granted.lapse,
 			...(granted.keep ? { keep: granted.keep } : {}),
 		};
