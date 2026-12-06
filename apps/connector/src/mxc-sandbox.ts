@@ -5,6 +5,7 @@ import {
 	existsSync,
 	lstatSync,
 	mkdirSync,
+	readFileSync,
 	readlinkSync,
 	realpathSync,
 	statSync,
@@ -12,6 +13,7 @@ import {
 } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import type { Duplex } from "node:stream";
 import type { SandboxReport } from "@chopin/protocol/connector";
 import { startAiRelay } from "./ai-relay";
 import { background } from "./background";
@@ -328,6 +330,7 @@ export type MxcSandboxOptions = {
 		stdin: "pipe" | "ignore",
 		procs?: string,
 		oomScoreAdj?: number,
+		pin?: (pid: number, startTime: string) => Promise<void>,
 	) => ChildProcess;
 	/**
 	 * False for the check `--install-service` makes once its connector stopped, whose launches' folders
@@ -479,6 +482,7 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 						launch.stdin,
 						share?.procs ?? pool.join?.procs,
 						share?.oomScoreAdj,
+						share?.pin?.bind(share),
 					);
 				} catch (error) {
 					endShare();
@@ -549,7 +553,9 @@ export function startLxcExec(
 	stdin: "pipe" | "ignore",
 	procs?: string,
 	oomScoreAdj?: number,
+	pin?: (pid: number, startTime: string) => Promise<void>,
 ) {
+	if (pin && procs) return startPinned(program, args, stdin, procs, pin);
 	let launcher = `${procs ? JOIN_POOL : ""}${oomScoreAdj === undefined ? "" : ENDED_FIRST}`
 		+ 'exec setpriv --pdeathsig KILL -- "$0" "$@"';
 	return spawn(
@@ -564,4 +570,61 @@ export function startLxcExec(
 		],
 		{ stdio: [stdin, "pipe", "pipe"], detached: true },
 	);
+}
+
+/**
+ * Starts a build's lxc-exec as `startLxcExec` does, with the pool image's helper pinning its
+ * out-of-memory score (`LaunchShare.pin`). Its shell runs with no_new_privs and no capabilities, as
+ * the helper requires, joins its share, says so on its fourth file descriptor, and waits there. The
+ * shell's start time is read while the shell waits, so its pid can't have been reused, and the
+ * helper pins it: then the shell goes on, its score 1000 for good. A pin refused, or a shell that
+ * ended meanwhile, closes that descriptor, so the shell starts nothing (exit 125), and the launch
+ * hears why as an `error`.
+ */
+function startPinned(
+	program: string,
+	args: string[],
+	stdin: "pipe" | "ignore",
+	procs: string,
+	pin: (pid: number, startTime: string) => Promise<void>,
+) {
+	let launcher = `${JOIN_POOL}printf r >&3 || exit 125; read -r _ <&3 || exit 125; `
+		+ 'exec 3<&- setpriv --pdeathsig KILL -- "$0" "$@"';
+	let child = spawn(
+		"setpriv",
+		["--no-new-privs", "--", "/bin/sh", "-c", launcher, program, procs, ...args],
+		{ stdio: [stdin, "pipe", "pipe", "pipe"], detached: true },
+	);
+	let gate = child.stdio[3] as Duplex;
+	let asked = false;
+	gate.on("error", () => {});
+	gate.on("data", () => {
+		if (asked) return;
+		asked = true;
+		let pid = child.pid;
+		let startTime: string | undefined;
+		try {
+			if (pid !== undefined && child.exitCode === null && child.signalCode === null) {
+				let stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+				startTime = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+			}
+		} catch { /* It ended. */ }
+		if (pid === undefined || !startTime) {
+			gate.destroy();
+			return;
+		}
+		background(
+			"pin a build's out-of-memory score",
+			pin(pid, startTime).then(
+				() => {
+					gate.end("go\n");
+				},
+				error => {
+					gate.destroy();
+					child.emit("error", error instanceof Error ? error : new Error(String(error)));
+				},
+			),
+		);
+	});
+	return child;
 }

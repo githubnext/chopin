@@ -102,7 +102,7 @@ import {
 } from "./workspace";
 import { background } from "./background";
 import { errorLine, redacted, shownText } from "./terminal-text";
-import { PoolImageReplacement } from "./pool-image-helper";
+import { askImageHelper, PoolImageReplacement } from "./pool-image-helper";
 
 const DEFAULT_URL = "https://chopin.githubnext.com";
 
@@ -706,6 +706,8 @@ export async function connect(
 	 * refused is said once.
 	 */
 	let told = new Set<string>();
+	/** The pool image's helper, where the image has one: `--image-helper`, or CHOPIN_IMAGE_HELPER. */
+	let helperPath = parsed.options.get("image-helper") ?? process.env.CHOPIN_IMAGE_HELPER;
 	let sandbox: Sandbox;
 	let pool: ResourcePool;
 	/** What more there is to say of why nothing holds the machine's agents together, if anything. */
@@ -738,6 +740,19 @@ export async function connect(
 			failed: capFailed,
 			// Said as it changes, once the connector is under way (`sharesChanged` below).
 			sharesChanged: () => sharesChanged?.(),
+			// Where the pool image's helper runs, it pins each build's out-of-memory score, so nothing in
+			// its sandbox can lower it.
+			...helperPath
+				? {
+					pin: async (pid: number, startTime: string) => {
+						await askImageHelper(
+							helperPath,
+							{ op: "pin-oom", pid, startTime },
+							new AbortController().signal,
+						);
+					},
+				}
+				: {},
 		});
 		if ("reason" in cap) uncapped = cap.detail;
 		else closeCap = cap.close;
@@ -966,7 +981,6 @@ export async function connect(
 		// A pool machine pairs only with its VM's attested identity or a pool pairing key.
 		if (!stored && !attestPairing && !poolPairing) poolKey();
 		let audience = attestPairing;
-		let helperPath = parsed.options.get("image-helper") ?? process.env.CHOPIN_IMAGE_HELPER;
 		let snapshot = !installing && plannerCommand.length && report.engine === "mxc"
 			? hostSnapshotPaths(process.env, helperPath)
 			: undefined;

@@ -242,14 +242,61 @@ test.skipIf(process.platform === "win32" || !existsSync("/usr/bin/setpriv"))(
 	},
 );
 
+test.skipIf(process.platform === "win32" || !existsSync("/usr/bin/setpriv"))(
+	"a build's shell the pool image's helper pins joins its share, waits for the pin, then starts its program under no_new_privs; one whose pin is refused starts nothing",
+	async () => {
+		let run = async (pin: (pid: number, startTime: string) => Promise<void>) => {
+			let procs = join(mkdtempSync(join(scratch, "procs-")), "cgroup.procs");
+			writeFileSync(procs, "");
+			let asked: Array<{ pid: number; startTime: string; joined: string }> = [];
+			let child = startLxcExec(
+				"/bin/sh",
+				["-c", "grep NoNewPrivs /proc/self/status"],
+				"ignore",
+				procs,
+				1000,
+				async (pid, startTime) => {
+					asked.push({ pid, startTime, joined: readFileSync(procs, "utf8").trim() });
+					await pin(pid, startTime);
+				},
+			);
+			let out = "";
+			child.stdout!.on("data", chunk => out += String(chunk));
+			child.on("error", () => {});
+			let code = await new Promise(resolve => child.once("close", resolve));
+			return { code, out: out.trim(), asked, pid: child.pid };
+		};
+		let pinned = await run(async () => {});
+		expect(pinned.code).toBe(0);
+		expect(pinned.out).toMatch(/^NoNewPrivs:\s+1$/);
+		// Asked once, for the shell as it waited in its share, with its start time from /proc.
+		expect(pinned.asked).toEqual([{
+			pid: pinned.pid!,
+			startTime: expect.stringMatching(/^\d+$/),
+			joined: String(pinned.pid),
+		}]);
+		let refused = await run(async () => {
+			throw new Error("The pool image helper refused pin-oom (not-allowed).");
+		});
+		expect({ code: refused.code, out: refused.out }).toEqual({ code: 125, out: "" });
+	},
+);
+
 describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 	test("each launch joins its own share of the pool, a build first for the kernel to end, and one the machine ended for memory says so before its exit is heard", async () => {
 		let base = mkdtempSync(join(scratch, "share-"));
 		let started: Array<
-			{ procs?: string; oomScoreAdj?: number; child: ChildProcess & EventEmitter }
+			{
+				procs?: string;
+				oomScoreAdj?: number;
+				pinned?: string;
+				child: ChildProcess & EventEmitter;
+			}
 		> = [];
 		let outOfMemory = new Map<string, boolean>();
 		let ended: string[] = [];
+		/** Whose shells the pool image's helper was asked to pin. */
+		let pinnedBy: string[] = [];
 		let cap: PoolCap = {
 			cpu: true,
 			set() {},
@@ -257,7 +304,9 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 			join: { procs: "/cg/agents/launches/cgroup.procs" },
 			share: kind => ({
 				procs: `/cg/agents/${kind}/cgroup.procs`,
-				...kind === "build" ? { oomScoreAdj: 1000 } : {},
+				...kind === "build"
+					? { oomScoreAdj: 1000, pin: async (pid: number) => void pinnedBy.push(`${kind}:${pid}`) }
+					: {},
 				ended() {
 					ended.push(kind);
 					return { outOfMemory: outOfMemory.get(kind) ?? false };
@@ -278,7 +327,7 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 			lxcExec: "/opt/mxc/lxc-exec",
 			tools: { path: [join(tools, "bin")], reads: [tools], keys: ["k1"] },
 			mxc: { version: "1.1.0", sha256: "abc" },
-			start: (_program, _args, _stdin, procs, oomScoreAdj) => {
+			start: (_program, _args, _stdin, procs, oomScoreAdj, pin) => {
 				let child = Object.assign(new EventEmitter(), {
 					stdout: new PassThrough(),
 					stderr: new PassThrough(),
@@ -286,6 +335,7 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 					pid: 4242,
 				}) as unknown as ChildProcess & EventEmitter;
 				setImmediate(() => child.emit("spawn"));
+				if (pin) void pin(4242, "1");
 				started.push({ ...procs ? { procs } : {}, ...oomScoreAdj ? { oomScoreAdj } : {}, child });
 				return child;
 			},
@@ -306,6 +356,8 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 				{ procs: "/cg/agents/planner/cgroup.procs", oomScoreAdj: undefined },
 				{ procs: "/cg/agents/build/cgroup.procs", oomScoreAdj: 1000 },
 			]);
+			// Only the build's shell is pinned, where its share asks the pool image's helper to.
+			expect(pinnedBy).toEqual(["build:4242"]);
 			// The kernel ends the build's share whole; whoever hears its exit already knows why.
 			outOfMemory.set("build", true);
 			let heard: string[] = [];
