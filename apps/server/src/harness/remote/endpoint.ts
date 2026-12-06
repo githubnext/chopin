@@ -300,24 +300,30 @@ function invalidToken(auth: Pick<AgentAuth, "config" | "oauth">, description: st
 export const PLANNER_CREDENTIAL_REFUSED = "This Planner credential has expired or isn't valid any "
 	+ "more. Read CHOPIN_PLANNER_TOKEN_FILE again and connect with the credential in it.";
 
-/** How often refused Planner credentials are logged, at most, and how many since the last line. */
+/** How often refused Planner credentials are logged, at most. */
 const CREDENTIAL_LOG_MS = 60_000;
-let credentialsRefused = { count: 0, loggedAt: Number.NEGATIVE_INFINITY };
+/** For each process's Planner credentials (`MachinePlanners`), those refused since its last line. */
+const credentialsRefused = new WeakMap<object, { count: number; loggedAt: number }>();
+/** Whose refusals are tallied where no `MachinePlanners` redeems any. */
+const NO_PLANNERS = {};
 
 /**
  * Logs, at most once a minute of elapsed time (whatever the wall clock is set to meanwhile), how
- * many Planner credentials were refused since the last line, so a backend retrying a dead one every
- * second says so without flooding the log. Neither a credential nor its digest is logged.
+ * many Planner credentials `planners` refused since the last line, so a backend retrying a dead one
+ * every second says so without flooding the log. Neither a credential nor its digest is logged.
  */
-function plannerCredentialRefused(): void {
-	credentialsRefused.count++;
+function plannerCredentialRefused(planners: object = NO_PLANNERS): void {
+	let tally = credentialsRefused.get(planners) ?? { count: 0, loggedAt: Number.NEGATIVE_INFINITY };
+	credentialsRefused.set(planners, tally);
+	tally.count++;
 	let now = performance.now();
-	if (now - credentialsRefused.loggedAt < CREDENTIAL_LOG_MS) return;
+	if (now - tally.loggedAt < CREDENTIAL_LOG_MS) return;
 	console.warn(
-		`[agent] refused ${credentialsRefused.count} Planner link(s) whose credential had expired or `
+		`[agent] refused ${tally.count} Planner link(s) whose credential had expired or `
 			+ "wasn't valid: a backend should read CHOPIN_PLANNER_TOKEN_FILE again before it reconnects",
 	);
-	credentialsRefused = { count: 0, loggedAt: now };
+	tally.count = 0;
+	tally.loggedAt = now;
 }
 
 /** When each person was last logged reaching the agent link with a GitHub token, by user id. */
@@ -438,7 +444,7 @@ export async function admitAgent(
 		if (MachinePlanners.claims(token)) {
 			let grant = await planners?.redeem(token);
 			if (!grant) {
-				plannerCredentialRefused();
+				plannerCredentialRefused(planners);
 				return invalidToken(auth, PLANNER_CREDENTIAL_REFUSED);
 			}
 			// A Planner is always its requester's.
