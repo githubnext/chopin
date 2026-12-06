@@ -26,7 +26,7 @@ const CREDENTIAL_CALLS: Record<CredentialPurpose, readonly string[]> = {
 		"#launchTokens.readAiLaunch",
 	],
 	"repository-login": ["server.ensureLogin"],
-	"snapshot-store": ["snapshots.grant"],
+	"snapshot-store": ["snapshots.grant", "snapshots.probe"],
 };
 
 /** Where a read or a call needn't pass `machineMay`, each with why. */
@@ -68,7 +68,7 @@ const EXCUSED = new Map([
 		"whether a pool machine may serve again, for the line and what the pool shows; it hands nothing out",
 	],
 	[
-		'experiments/routes.ts, route("POST", "/api/connector/snapshot-probe"): snapshots.grant',
+		'experiments/routes.ts, route("POST", "/api/connector/snapshot-probe"): snapshots.probe',
 		"a pool machine's credential for its own scratch prefix, which reaches no document's saved files",
 	],
 	[
