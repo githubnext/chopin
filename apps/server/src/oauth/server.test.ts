@@ -1576,6 +1576,31 @@ describe("the edges of Chopin's OAuth endpoints", () => {
 		expect(asked).toHaveLength(3);
 	});
 
+	it("refuses a token type that names no kind of launch credential, before anything is minted", async () => {
+		let { handle, auth } = setup();
+		let minted = 0;
+		auth.oauth!.serveExchange(async () => {
+			minted++;
+			return { refused: { error: "invalid_grant", description: "Not this one" } };
+		}, ["mcp", "ai"]);
+		for (let type of ["constructor", "toString", "__proto__", "hasOwnProperty", "urn:other"]) {
+			let answer = await handle(
+				"/oauth/token",
+				form({
+					grant_type: TOKEN_EXCHANGE,
+					resource: RESOURCE,
+					subject_token: "run-credential",
+					subject_token_type: type,
+					actor_token: "machine-token",
+					actor_token_type: MACHINE_TOKEN_TYPE,
+				}),
+			);
+			expect(answer.status).toBe(400);
+			expect(await answer.json()).toMatchObject({ error: "invalid_request" });
+		}
+		expect(minted).toBe(0);
+	});
+
 	it("publishes the flows it supports, and answers a registration with them and when it was issued", async () => {
 		let { handle } = setup();
 		expect(await (await handle("/.well-known/oauth-authorization-server")).json()).toMatchObject({
