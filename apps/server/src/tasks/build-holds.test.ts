@@ -698,6 +698,20 @@ describe("admitting a Build plan press while the Planner sleeps", () => {
 		]);
 	});
 
+	test("queues nothing for a press kept with no time of its own whose presser is signed out everywhere while its tasks draft", async () => {
+		let w = await world();
+		let signedOut = new Set<string>();
+		w.deps.signedOutEverywhere = async userId => signedOut.has(userId);
+		await w.press("press-1");
+		w.state.attached = true;
+		await w.holds.run(w.channelId);
+		expect(w.starts).toHaveLength(1);
+		expect(await w.starts[0]!.mayQueue!()).toBe(true);
+		// Signed out everywhere while its tasks draft: the draft's build isn't queued for it.
+		signedOut.add("U_ana");
+		expect(await w.starts[0]!.mayQueue!()).toBe(false);
+	});
+
 	test("builds a press kept with no time of its own for a presser never signed out everywhere", async () => {
 		let w = await world();
 		w.deps.signedOutEverywhere = async () => false;
