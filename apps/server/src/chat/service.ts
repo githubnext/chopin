@@ -5059,7 +5059,7 @@ async function repositorySession(
 			|| binding.repository.id !== repository.id
 			|| chat.lifecycle !== lifecycle || chat.openingOwner !== openingOwner
 		) {
-			throw new PlannerOwnerUnavailableError(
+			throw new OwnerChangedWhileOpening(
 				`${PLANNER_NAME}'s owner changed while opening. Try again.`,
 			);
 		}
@@ -5160,7 +5160,7 @@ async function repositorySession(
 			chat.lifecycle !== lifecycle || chat.openingOwner !== openingOwner
 			|| binding.signal.aborted || !await binding.revalidate()
 		) {
-			throw new PlannerOwnerUnavailableError(
+			throw new OwnerChangedWhileOpening(
 				`${PLANNER_NAME}'s session changed while opening. Try again.`,
 			);
 		}
@@ -5246,6 +5246,9 @@ function claimant(context: Room): string | undefined {
 }
 
 class PlannerOwnerUnavailableError extends ChopinTurnError {}
+
+/** The owner, or its binding, changed between the turn's checks while its session opened. */
+class OwnerChangedWhileOpening extends PlannerOwnerUnavailableError {}
 
 /**
  * The channel's Planner owner, claimed for the claimant when it has none.
@@ -5608,27 +5611,44 @@ async function run(
 		// their fresh sessions are told what the room said in their instructions instead.
 		let command = jobTurn || reader ? undefined : commandReference(references);
 		await context.sessionForks?.load?.();
-		let opening = repositorySession(
-			context,
-			claimantSessionId,
-			member?.entryId,
-			references,
-			!!member?.retry,
-			!jobTurn && command === undefined,
-			adopted?.handed.sessionId,
-			turnController.signal,
-		);
-		// A session that opens only after the turn gave up on it is nobody's: it is ended, never left
-		// open beside the next turn's.
-		void opening.then(late => {
-			if (!giveUp.done) return;
-			if (chat.agent === late.session) chat.agent = undefined;
-			late.binding.release();
-			return late.session.destroy();
-		}, () => {}).catch(err =>
-			console.error("[chat] could not end a session that opened late:", err)
-		);
-		let { bootstrap, ...repositoryOpened } = await untilStopped(giveUp, opening);
+		let openSession = () => {
+			let opening = repositorySession(
+				context,
+				claimantSessionId,
+				member?.entryId,
+				references,
+				!!member?.retry,
+				!jobTurn && command === undefined,
+				adopted?.handed.sessionId,
+				turnController.signal,
+			);
+			// A session that opens only after the turn gave up on it is nobody's: it is ended, never left
+			// open beside the next turn's.
+			void opening.then(late => {
+				if (!giveUp.done) return;
+				if (chat.agent === late.session) chat.agent = undefined;
+				late.binding.release();
+				return late.session.destroy();
+			}, () => {}).catch(err =>
+				console.error("[chat] could not end a session that opened late:", err)
+			);
+			return untilStopped(giveUp, opening);
+		};
+		let lifecycle = chat.lifecycle;
+		let sessionOpened: Awaited<ReturnType<typeof openSession>>;
+		try {
+			sessionOpened = await openSession();
+		} catch (err) {
+			// An owner or session that changed while the session opened is a race, not a refusal: it
+			// opens once more, every check made again. Not once the Chat was reset or closed, the turn
+			// was stopped or given up on, or the process began stopping, which opens nothing new.
+			if (
+				!(err instanceof OwnerChangedWhileOpening) || startsHeld || chat.closed
+				|| chat.lifecycle !== lifecycle || turnController.signal.aborted || giveUp.done
+			) throw err;
+			sessionOpened = await openSession();
+		}
+		let { bootstrap, ...repositoryOpened } = sessionOpened;
 		opened = repositoryOpened;
 		// Given once, with the session's first prompt.
 		let withBootstrap = (text: string) => {
