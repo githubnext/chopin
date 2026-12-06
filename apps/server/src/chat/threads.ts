@@ -146,12 +146,18 @@ function buildManagedThread(
 		reconciled.removed.push(entry.id);
 		return [];
 	});
+	// As a Retry's taking out does: a copy of Chat taken after this says it is newer than one with them.
+	if (reconciled.removed.length) topChat.lastSeq = snapshotSeq(topChat) + 1;
 	// What the thread's restore says of a cut reply to a message also sent to Chat, its notice with
 	// Retry, Chat says too, as it would have heard it live.
 	for (let entry of threadChat.entries) {
 		let request = entry.turnFailure?.request;
 		if (request === undefined || !copied.has(request)) continue;
 		if (record.entries.some(value => value.id === entry.id)) continue;
+		// Past both transcripts: whoever was shown Chat's history, which can be ahead of the thread's,
+		// reads it as newer than what they hold.
+		entry.seq = Math.max(snapshotSeq(topChat), snapshotSeq(threadChat), entry.seq ?? 0) + 1;
+		threadChat.lastSeq = entry.seq;
 		entry.fromThread = record.rootId;
 		copied.add(entry.id);
 		appendEntries(topChat, entry);

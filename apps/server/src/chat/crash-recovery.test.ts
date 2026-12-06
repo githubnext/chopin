@@ -728,3 +728,19 @@ test("a restart that cuts a reply once it saved that a change is about to run, b
 	await Bun.sleep(20);
 	expect(next.prompts).toEqual([]);
 });
+
+test("a restart that cuts a machine's Planner's reply that showed only reads never runs it again as at first: the machine may have run calls of its own", async () => {
+	let h = await running(["read_plan"], h => h.context.config.harness = "remote");
+	let request = h.chat.entries[0]!.id;
+	Chat.holdStarts();
+	Chat.interrupt(h.chat, Chat.RESTART_INTERRUPTED);
+	await until(() => !h.chat.busy);
+	await h.context.persist();
+	let next = await killed(h);
+	Chat.holdStarts(false);
+	expect(next.chat.queue).toEqual([]);
+	expect(next.chat.entries.at(-1)?.turnFailure?.request).toBe(request);
+	Chat.resume(next.context);
+	await Bun.sleep(20);
+	expect(next.prompts).toEqual([]);
+});
