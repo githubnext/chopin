@@ -581,6 +581,7 @@ export function describe(config: Config): string {
 					: "this VM's managed identity"
 			})`
 			: "snapshot store: off",
+		config.auth.gitProxy ? "git proxy: on" : "git proxy: off",
 	];
 	// One setting per line, so the log never needs a separator glyph.
 	return [`chopin http://${config.host}:${config.port}`, ...parts.map(part => `  ${part}`)]

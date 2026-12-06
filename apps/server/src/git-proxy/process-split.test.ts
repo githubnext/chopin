@@ -12,7 +12,7 @@ import { RemoteGitAccess } from "./access";
 import { type FakeGitHub, fakeGitHub } from "./fake-github.test-fixtures";
 import { ProxyInstallationTokens } from "./installation-tokens";
 import { InternalClient } from "./internal";
-import { FORBIDDEN_ENV, proxySettings, publicKeysOf } from "./main";
+import { FORBIDDEN_ENV, proxySettings, publicKeysOf, readGitKeys } from "./main";
 import { createGitProxy } from "./server";
 import { GitHubUpstream } from "./upstream";
 import type { StoredMachine } from "../storage/model";
@@ -201,6 +201,34 @@ test("the proxy refuses to start with any of the server's secrets, or without it
 	);
 	expect(() => proxySettings({ ...base, APP_ORIGIN: "https://chopin.example/path" })).toThrow(
 		"APP_ORIGIN",
+	);
+});
+
+test("the proxy's first read of its keys says what to change when the server won't give them", async () => {
+	let base = `http://127.0.0.1:${mainServer.port}`;
+	expect((await readGitKeys(new InternalClient({ base, secret: SECRET }), base)).size).toBe(1);
+	await expect(readGitKeys(new InternalClient({ base, secret: "x".repeat(48) }), base)).rejects
+		.toThrow("GIT_PROXY_SECRET doesn't match the server's");
+	// A server without the git proxy turned on has no such route.
+	let plain = Bun.serve({
+		port: 0,
+		hostname: "127.0.0.1",
+		fetch: () => new Response(null, { status: 404 }),
+	});
+	try {
+		let at = `http://127.0.0.1:${plain.port}`;
+		await expect(readGitKeys(new InternalClient({ base: at, secret: SECRET }), at)).rejects.toThrow(
+			"doesn't serve the git proxy's routes. Set GIT_PROXY=on and GIT_PROXY_SECRET on the server",
+		);
+	} finally {
+		void plain.stop(true);
+	}
+	// Nothing listens there.
+	let gone = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+	let at = `http://127.0.0.1:${gone.port}`;
+	await gone.stop(true);
+	await expect(readGitKeys(new InternalClient({ base: at, secret: SECRET }), at)).rejects.toThrow(
+		`can't reach Chopin's server at ${at} (GIT_PROXY_SERVER)`,
 	);
 });
 
