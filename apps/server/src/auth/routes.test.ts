@@ -781,6 +781,59 @@ describe("hosted authentication routes", () => {
 		expect(await auth.sessions.forUser("U_octocat")).toBeUndefined();
 	});
 
+	it("signs nobody out everywhere when the browser's account isn't the one that confirmed it", async () => {
+		let router = new Router();
+		let storage = new MemoryStorage();
+		let ended: string[] = [];
+		let github = new FakeGitHub();
+		github.user = async token =>
+			token === "ghu_hubot"
+				? { id: "U_hubot", login: "hubot", avatarUrl: "" }
+				: { id: "U_octocat", login: "octocat", avatarUrl: "" };
+		let auth = registerAuthRoutes(router, {
+			config: CONFIG,
+			storage,
+			github,
+			onSessionRevoked: async id => {
+				ended.push(id);
+			},
+		});
+		let now = new Date();
+		await storage.users.put({ id: "U_octocat", login: "octocat", avatarUrl: "", now });
+		await storage.users.put({ id: "U_hubot", login: "hubot", avatarUrl: "", now });
+		let grant = (who: string) => ({
+			accessToken: `ghu_${who}`,
+			accessExpiresIn: 28_800,
+			refreshToken: `ghr_${who}`,
+			refreshExpiresIn: 86_400,
+		});
+		// Octocat confirmed in one tab; another tab signed this browser in as hubot meanwhile.
+		let octocat = await auth.sessions.issue("U_octocat", grant("octocat"));
+		let hubot = await auth.sessions.issue("U_hubot", grant("hubot"));
+		let everywhere = (cookie: string, as: string) =>
+			router.handle(
+				new Request(`https://chopin.test/auth/logout?everywhere=1&as=${as}`, {
+					method: "POST",
+					headers: { origin: "https://chopin.test", cookie: cookie.split(";", 1)[0]! },
+				}),
+			);
+		let refused = await everywhere(hubot.cookie, "U_octocat");
+		expect(refused!.status).toBe(409);
+		expect(await refused!.json()).toEqual({
+			error: "this browser is signed in to another account now, so nobody was signed out",
+		});
+		expect(refused!.headers.get("set-cookie")).toBeNull();
+		expect(ended).toEqual([]);
+		for (let id of [octocat.id, hubot.id]) {
+			expect(await storage.sessions.get(id, new Date())).toBeDefined();
+		}
+		// The account that confirmed it is the browser's: its sign-ins end, and only its.
+		let done = await everywhere(octocat.cookie, "U_octocat");
+		expect(done!.status).toBe(204);
+		expect(ended).toEqual([octocat.id]);
+		expect(await storage.sessions.get(hubot.id, new Date())).toBeDefined();
+	});
+
 	it("redirects to the configured App installation page", async () => {
 		let router = new Router();
 		registerAuthRoutes(router, {

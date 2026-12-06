@@ -341,7 +341,12 @@ export type LogoutOutcome = "signed-out" | "unconfirmed";
  * refused (401), since it can't say whose; after a 503, or `retried`, that is `unconfirmed` instead.
  */
 export async function logout(
-	{ everywhere = false, onWait, retried = false }: {
+	{ as, everywhere = false, onWait, retried = false }: {
+		/**
+		 * Who confirmed signing out everywhere (their user id): a server finding this browser signed
+		 * in to another account by then signs nobody out (409).
+		 */
+		as?: string;
 		everywhere?: boolean;
 		onWait?: (milliseconds: number) => void;
 		/** An earlier sign-out everywhere may have reached a server, as one that failed to answer. */
@@ -350,9 +355,12 @@ export async function logout(
 ): Promise<LogoutOutcome> {
 	let deadline = Date.now() + LOGOUT_WINDOW_MS;
 	for (let attempt = 1;; attempt++) {
-		let result = await fetch(everywhere ? "/auth/logout?everywhere=1" : "/auth/logout", {
-			method: "POST",
-		});
+		let result = await fetch(
+			everywhere
+				? `/auth/logout?everywhere=1${as === undefined ? "" : `&as=${encodeURIComponent(as)}`}`
+				: "/auth/logout",
+			{ method: "POST" },
+		);
 		// Signing out everywhere is done only on a server's own answer that it did (204).
 		if (everywhere ? result.status === 204 : result.ok) return "signed-out";
 		if (everywhere && result.status === 401 && (attempt > 1 || retried)) return "unconfirmed";

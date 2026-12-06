@@ -258,21 +258,24 @@ test("signing out everywhere from one browser ends the person's other browsers a
 	await page.getByRole("menuitem", { name: "Sign out everywhere…" }).click();
 	let dialog = page.getByRole("dialog", { name: "Sign out everywhere?" });
 	await expect(dialog).toContainText(
-		`Every Chopin sign-in of @${handle} ends: in every browser, this one included, and any kept for work still running. Every app you approved is disconnected.`,
+		`This ends every Chopin sign-in of @${handle}: in every browser, this one included, and any kept for work still running. It disconnects every app you approved`,
 	);
 	await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
 	// The first answer comes from a server past its writer lease, as during a takeover: the dialog
 	// says how long it waits, then the next try signs out.
 	let refused = 0;
-	await page.route("**/auth/logout?everywhere=1", async route => {
-		if (refused++ === 0) {
-			await route.fulfill({
-				status: 503,
-				headers: { "retry-after": "1", "content-type": "application/json" },
-				body: JSON.stringify({ error: "storage is unavailable" }),
-			});
-		} else await route.continue();
-	});
+	await page.route(
+		url => url.pathname === "/auth/logout" && url.searchParams.has("everywhere"),
+		async route => {
+			if (refused++ === 0) {
+				await route.fulfill({
+					status: 503,
+					headers: { "retry-after": "1", "content-type": "application/json" },
+					body: JSON.stringify({ error: "storage is unavailable" }),
+				});
+			} else await route.continue();
+		},
+	);
 	await dialog.getByRole("button", { name: "Sign out everywhere" }).click();
 	await expect(dialog.getByRole("status")).toHaveText(
 		"Chopin is restarting. Trying again in 1 second…",
@@ -288,6 +291,34 @@ test("signing out everywhere from one browser ends the person's other browsers a
 	await elsewhere.reload();
 	await expect(elsewhere.getByRole("link", { name: "Continue with GitHub" })).toBeVisible();
 	await expect(elsewhere.getByText("signed out of Chopin everywhere")).toHaveCount(0);
+});
+
+test("signing out everywhere signs nobody out when another tab has signed this browser in to another account since", async ({ baseURL, browser, page }) => {
+	let handle = person();
+	let other = person();
+	await authenticate(page, handle, baseURL!);
+	let elsewhere = await browserFor(browser, handle, baseURL!);
+	await open(page, "/runners");
+	await expect(page.getByRole("heading", { name: "Runners", level: 1 })).toBeFocused();
+	await page.getByRole("complementary", { name: "Projects" }).getByRole("button", { name: handle })
+		.click();
+	await page.getByRole("menuitem", { name: "Sign out everywhere…" }).click();
+	let dialog = page.getByRole("dialog", { name: "Sign out everywhere?" });
+	await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+	// Before it's confirmed, another tab of this browser signs in as someone else.
+	await authenticate(await page.context().newPage(), other, baseURL!);
+	await dialog.getByRole("button", { name: "Sign out everywhere" }).click();
+	await expect(dialog.getByRole("alert")).toHaveText(
+		"This browser is signed in to another account now, so Chopin didn't sign anyone out. Reload the page to see which account it is.",
+	);
+	await expect(dialog.getByRole("link", { name: "Reload" })).toBeVisible();
+	// Neither account was signed out anywhere.
+	expect(await (await page.request.get("/api/session")).json()).toMatchObject({
+		user: { login: other },
+	});
+	expect(await (await elsewhere.request.get("/api/session")).json()).toMatchObject({
+		user: { login: handle },
+	});
 });
 
 test("Connected apps shows an app connected while it's open, within a minute", async ({ baseURL, browser, page }) => {

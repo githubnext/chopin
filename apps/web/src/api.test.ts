@@ -103,6 +103,18 @@ describe("signing out", () => {
 		expect(waits).toEqual([1_000, 1_000]);
 	});
 
+	it("names who confirmed signing out everywhere, so a browser signed in to another account by then signs nobody out", async () => {
+		jest.useFakeTimers();
+		let times = answering(
+			() => new Response(null, { status: 409 }),
+			"/auth/logout?everywhere=1&as=U%20ana",
+		);
+		await expect(settle(Api.logout({ everywhere: true, as: "U ana" }))).rejects.toMatchObject({
+			status: 409,
+		});
+		expect(times).toHaveLength(1);
+	});
+
 	it("refuses to sign out everywhere from a browser whose sign-in already ended, since it can't say whose", async () => {
 		jest.useFakeTimers();
 		let times = answering(

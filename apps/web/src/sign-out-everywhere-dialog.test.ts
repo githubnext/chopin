@@ -17,6 +17,11 @@ describe("signing out everywhere", () => {
 			reached: false,
 		});
 		expect(everywhereFailure(new ApiError("logout failed (403)", 403)).reached).toBe(false);
+		expect(everywhereFailure(new ApiError("logout failed (409)", 409))).toEqual({
+			message:
+				"This browser is signed in to another account now, so Chopin didn't sign anyone out. Reload the page to see which account it is.",
+			reached: false,
+		});
 		// A try that got no answer, or a server's own failure, may have signed out all the same.
 		for (let status of [500, 502, 503, 504]) {
 			expect(everywhereFailure(new ApiError(`logout failed (${status})`, status)).reached).toBe(
