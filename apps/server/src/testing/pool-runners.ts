@@ -200,6 +200,7 @@ export async function poolServer(opts: {
 						if (opts.failWithdrawn?.()) throw new Error("DB down");
 					},
 					endSlot: async () => {},
+					runEnded: async () => {},
 					machineEnded: async (id: string) => {
 						opts.onMachineEndedRepo?.(id);
 					},

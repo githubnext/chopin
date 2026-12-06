@@ -884,6 +884,21 @@ if (!database) {
 				.toBe("retired");
 		});
 
+		test("let a run's login connect until its run ends, and no longer", async () => {
+			let { stores, paired, repository, run } = await setup();
+			let laptop = await paired();
+			let a = repository();
+			let launch = run(laptop, a.id);
+			let login = await stores.open(launch);
+			expect(await connectAs(login.login, login.password, a.database)).toBe(a.database);
+			await stores.runEnded(launch.slot.runId);
+			expect(await refusedCode(connectAs(login.login, login.password, a.database))).not.toBe(
+				"connected",
+			);
+			// Told again, as a run's end can be, it changes nothing more.
+			await stores.runEnded(launch.slot.runId);
+		});
+
 		test("let a launch on a second machine resume an Atomic session a first machine's launch wrote", async () => {
 			let { stores, paired, repository, run, documents } = await setup();
 			let laptop = await paired();
