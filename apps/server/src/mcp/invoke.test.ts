@@ -612,6 +612,18 @@ test("an automatic follow-up that reaches a server on its way out whose Chat has
 	expect(turns.prompts).toEqual([]);
 });
 
+test("an automatic follow-up that reaches a server on its way out with nowhere to keep it is refused, and lets the room go", async () => {
+	let { invoke, released, root, turns } = await routed();
+	await attachRemotePlanner(root.context);
+	Chat.holdStarts();
+	cleanups.push(async () => Chat.holdStarts(false));
+	expect(await invoke(root.channel.id, undefined, { system: true, instruction: FOLLOW_UP }))
+		.toBe("planner-unavailable");
+	expect(released()).toBe(1);
+	expect(turns.prompts).toEqual([]);
+	expect(root.plan.chat.entries).toEqual([]);
+});
+
 test("an automatic follow-up that reaches a server on its way out is kept only when a remote Planner would take it", async () => {
 	let kept: string[] = [];
 	let { invoke, root, turns } = await routed({

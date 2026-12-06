@@ -191,7 +191,8 @@ export async function invokeRouted(
 			// have started now, for a remote Planner, is kept let through, so the server that takes over
 			// delivers it as soon as that Planner can take it: an MCP caller does not ask again. Without
 			// a remote Planner nothing could deliver it later, so it is refused as before.
-			let handedOver = answer === "planner-restarting" && !!context.plannerNotAttached;
+			let handedOver = answer === "planner-restarting" && !!context.plannerNotAttached
+				&& !!route.systemInstructions;
 			if (answer && !handedOver) code = refusalOf(answer);
 			if (
 				(code === "planner-not-attached" || handedOver) && input.system && route.systemInstructions
