@@ -151,6 +151,7 @@ import type {
 	UserProject,
 	UserRecord,
 	WantedBase,
+	WebSession,
 } from "./model";
 import type { ExperimentStore } from "./experiments";
 import type { ResourcesReport } from "@chopin/protocol/connector";
@@ -164,6 +165,80 @@ export interface UserStore {
 	 * until they sign in again, so where two rows carry it the one saved last owns it.
 	 */
 	byLogins(logins: readonly string[]): Promise<UserRecord[]>;
+}
+
+/**
+ * A login's sealed GitHub credentials, kept after its delete until its grant is revoked at GitHub:
+ * every delete of a login that holds credentials owes one, in the same write.
+ */
+export type OwedRevocation = {
+	/** The ended login, as its credentials are sealed for. */
+	session: WebSession;
+	credentials: SessionCredentials;
+	/** The claim of an attempt that presented its refresh token to GitHub (`SessionStore.present`). */
+	presented?: Uint8Array;
+	endedAt: Date;
+	/** How many times revoking it failed so far. */
+	attempts: number;
+};
+
+/** The revocations owed for ended logins (`OwedRevocation`), worked through by the writer. */
+export interface RevocationOwedStore {
+	/** Up to `limit` owed revocations due by `now`, the oldest first. */
+	due(now: Date, limit: number): Promise<OwedRevocation[]>;
+	/**
+	 * Claims, as `SessionStore.present` does, that an attempt to revoke `sessionId`'s grant presents
+	 * its refresh token to GitHub: only while storage owes the `revision` of its credentials the
+	 * attempt read, and records no claim. Under the writer lease; true where it recorded it. When it
+	 * was recorded is storage's clock: `now` for storage kept in one process, the database's own.
+	 */
+	present(
+		sessionId: string,
+		revision: number,
+		claim: Uint8Array,
+		lease: Lease,
+		now: Date,
+	): Promise<boolean>;
+	/** Clears `claim` where it is still exactly what `sessionId` records. */
+	unpresent(sessionId: string, claim: Uint8Array): Promise<void>;
+	/**
+	 * Keeps `credentials`, the grant GitHub gave the attempt that recorded `claim`, sealed in place of
+	 * what was owed, with no claim, before that grant is revoked: a revocation that fails then is tried
+	 * again with it. Only while `claim` is still exactly what is recorded, which only its attempt
+	 * made: so with or without the writer lease, as an attempt keeps what it learned though its
+	 * process has let the lease go meanwhile.
+	 */
+	restage(sessionId: string, claim: Uint8Array, credentials: SessionCredentials): Promise<boolean>;
+	/**
+	 * Takes over `from`, a claim on `sessionId`'s refresh token at `revision` that an attempt made and
+	 * recorded no outcome of, for `to`, a new attempt's: only while `from` is still exactly what is
+	 * recorded, and was recorded at least `olderThanMs` before, both by storage's clock alone, so no
+	 * process's clock decides it. Under the writer lease; true where it took it over.
+	 */
+	reclaim(
+		sessionId: string,
+		revision: number,
+		from: Uint8Array,
+		to: Uint8Array,
+		olderThanMs: number,
+		lease: Lease,
+		now: Date,
+	): Promise<boolean>;
+	/** Puts `sessionId` off until `nextAt`, counting the attempt that failed. Under the writer lease. */
+	failed(sessionId: string, nextAt: Date, lease: Lease): Promise<void>;
+	/**
+	 * What was owed for `sessionId` as `covered` describes it, the `revision` of its credentials with
+	 * `claim` (none where undefined), is revoked, or nothing is left of it to revoke: removed only
+	 * while storage still owes exactly that, so a grant kept in its place since (`restage`), or a
+	 * claim made since, stays owed. Under the writer lease; true where it removed it.
+	 */
+	done(
+		sessionId: string,
+		covered: { revision: number; claim?: Uint8Array },
+		lease: Lease,
+	): Promise<boolean>;
+	/** How many are owed, and since when the oldest. */
+	count(): Promise<{ count: number; oldest?: Date }>;
 }
 
 export interface SessionStore {
@@ -213,6 +288,26 @@ export interface SessionStore {
 	 * unavailable.
 	 */
 	delete(id: string, lease?: Lease, now?: Date): Promise<boolean>;
+	/**
+	 * Claims, for a renewal of login `id` at `revision`, that it presents a refresh token to GitHub:
+	 * `claim` begins with that token's SHA-256 and is unique to the attempt. Recorded before GitHub is
+	 * asked, only while storage keeps that revision and records no claim for it, so a token GitHub may
+	 * have spent is never presented again. Cleared as the next revision is stored (`rotate`). True
+	 * where it recorded it. When it was recorded is storage's clock: `now` for storage kept in one
+	 * process, the database's own; a delete carries it into what is owed.
+	 */
+	present(
+		id: string,
+		revision: number,
+		claim: Uint8Array,
+		lease: Lease | undefined,
+		now: Date,
+	): Promise<boolean>;
+	/**
+	 * Clears `claim` where it is still exactly what login `id` records, for an attempt that asked
+	 * GitHub nothing after all, or that GitHub refused outright.
+	 */
+	unpresent(id: string, claim: Uint8Array): Promise<void>;
 	/**
 	 * Deletes every login of `userId`'s that GitHub's refusal of them covers, begun no later than it
 	 * was recorded, only while that refusal still stands, checked in the same transaction, so a
@@ -1764,6 +1859,7 @@ export interface StorageAdapter {
 	readonly driver: string;
 	readonly users: UserStore;
 	readonly sessions: SessionStore;
+	readonly revocationsOwed: RevocationOwedStore;
 	readonly navigation: NavigationStore;
 	readonly channels: ChannelStore;
 	readonly collaboration: CollaborationStore;

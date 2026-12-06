@@ -140,12 +140,13 @@ export interface GitHub {
 		refreshToken: string;
 	}): Promise<GitHubTokenGrant>;
 	/**
-	 * Revokes a user's token at GitHub with the App's own credentials, so nobody can use it again;
-	 * one GitHub no longer knows is taken as revoked.
+	 * Revokes a user's token at GitHub with the App's own credentials, so nobody can use it again:
+	 * `revoked`, or `unknown` where GitHub no longer knows it, as after an earlier revocation or as
+	 * the token ran out.
 	 */
 	revokeToken?(
 		input: { clientId: string; clientSecret: string; accessToken: string },
-	): Promise<void>;
+	): Promise<"revoked" | "unknown" | void>;
 	/**
 	 * Whether GitHub still knows a user's token, asked with the App's own credentials ("Check a
 	 * token"): false once it doesn't, as after the token was revoked, spent or expired. Throws where
@@ -609,18 +610,26 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 		}, true);
 	}
 
+	/**
+	 * Revokes a user's token: `revoked` where GitHub revoked it, `unknown` where GitHub no longer
+	 * knows it, which a token that ran out also is. Throws where GitHub did neither.
+	 */
 	async revokeToken(input: {
 		clientId: string;
 		clientSecret: string;
 		accessToken: string;
-	}): Promise<void> {
+	}): Promise<"revoked" | "unknown"> {
 		let status = await this.#applicationToken(
 			"DELETE",
 			input,
 			"GitHub token revocation is unavailable",
 		);
-		// 404 or 422: GitHub no longer knows the token, as once it was revoked or has expired.
-		if ((status >= 200 && status < 300) || status === 404 || status === 422) return;
+		if (status >= 200 && status < 300) return "revoked";
+		// 404: GitHub no longer knows the token, as once it was revoked or has expired.
+		if (status === 404) return "unknown";
+		// 422 is GitHub refusing to answer ("Validation failed, or the endpoint has been spammed"), not
+		// proof the token is gone: it is only where GitHub's check then doesn't know it.
+		if (status === 422 && !await this.checkToken(input)) return "unknown";
 		throw new GitHubError("GitHub didn't revoke the token", status >= 500 ? 502 : status);
 	}
 
