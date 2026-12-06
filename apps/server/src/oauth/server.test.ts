@@ -2853,6 +2853,48 @@ describe("Connected apps", () => {
 		expect((await mcp(renewed.access_token, LIST)).status).toBe(401);
 	});
 
+	it("lists, acknowledges and disconnects an app signed in to the agent link, as one at /mcp", async () => {
+		let harness = setup();
+		let clientId = await harness.register();
+		let path = harness.authorizePath(clientId, { resource: AGENT }, await challengeOf(VERIFIER));
+		let { cookie, resume, response } = await harness.signIn(path);
+		let fields = await harness.consent(response.headers.get("location")!, `${cookie}; ${resume}`);
+		let approved = await harness.handle(
+			"/oauth/authorize",
+			form({ ...fields, decision: "approve" }, { cookie, origin: ORIGIN }),
+		);
+		let code = new URL(approved.headers.get("location")!).searchParams.get("code")!;
+		let tokens = (await (await harness.handle(
+			"/oauth/token",
+			form({
+				grant_type: "authorization_code",
+				client_id: clientId,
+				code,
+				code_verifier: VERIFIER,
+				redirect_uri: "http://127.0.0.1:43123/callback",
+				resource: AGENT,
+			}),
+		)).json()) as { access_token: string; refresh_token: string };
+		expect(await harness.auth.oauth!.accept(tokens.access_token, AGENT)).toBeDefined();
+		let [listed, ...more] = await grants(harness.handle, cookie);
+		expect(more).toEqual([]);
+		expect(listed).toMatchObject({ scopes: ["planner:attach"], acknowledged: false });
+		let id = listed!.id as string;
+		let acknowledged = await harness.handle(`/api/oauth/grants/${id}/acknowledge`, {
+			method: "POST",
+			headers: { cookie, origin: ORIGIN },
+		});
+		// The approving session acknowledges nothing; the app is still listed.
+		expect(acknowledged.status).toBe(409);
+		let ended = await harness.handle(`/api/oauth/grants/${id}`, {
+			method: "DELETE",
+			headers: { cookie, origin: ORIGIN },
+		});
+		expect(ended.status).toBe(204);
+		expect(await harness.auth.oauth!.accept(tokens.access_token, AGENT)).toBeUndefined();
+		expect(await grants(harness.handle, cookie)).toEqual([]);
+	});
+
 	it("tells every session of the person about a new app until one of them acknowledges it", async () => {
 		let { register, connect, handle, mcp, signIn, github } = setup();
 		let clientId = await register();

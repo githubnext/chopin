@@ -1690,8 +1690,9 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 	}
 
 	/** Whether `grant` can still act at this Chopin's `/mcp`, as accepting and refreshing decide. */
+	/** A grant that can act for its person now, at `/mcp` or at the agent link. */
 	function acting(grant: OAuthGrantRecord, now: Date): boolean {
-		return standing(grant, now) && grant.resource === resource;
+		return standing(grant, now) && resources.includes(grant.resource);
 	}
 
 	function connectedApp(
