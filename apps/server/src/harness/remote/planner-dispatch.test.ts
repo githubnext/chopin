@@ -2837,6 +2837,49 @@ describe("the pool", () => {
 			.toMatchObject({ generation: 1, digest, helperKeyId: second.helper!.keyId });
 	});
 
+	it("changes nothing for a report of a restore a writer has since replaced, and the replacement stands", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+		});
+		let { second, send, storage, channel } = world;
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		let { grant } = await savePoolImage(world, store.objects);
+		// Two later saved points, recorded as the head moved on.
+		for (let generation of [2, 3]) {
+			await storage.machines.editSnapshots(lease, channel.id, undefined, view => ({
+				result: undefined,
+				state: {
+					...view.state!,
+					head: {
+						...view.state!.head!,
+						generation,
+						snapshotId: `snap-${String(generation).repeat(32)}`,
+					},
+				},
+			}));
+		}
+		let restore = (generation: number) =>
+			send(`/api/channels/${channel.id}/agent/rollback`, { login: "member", body: { generation } });
+		expect((await restore(1)).status).toBe(202);
+		await second.poll([]);
+		let wake = await (await grant(second)).json();
+		expect(wake.rollback).toEqual({ head: 3 });
+		// Restoring saved point 1 is under way when a writer asks for saved point 2 instead.
+		expect((await restore(2)).status).toBe(202);
+		let stale = await send("/api/connector/snapshot-store/rollback", {
+			bearer: second.token,
+			headers: CONNECTOR,
+			body: { planner: await second.credential(), from: 1, generation: 4 },
+		});
+		expect([stale.status, (await stale.json()).error]).toEqual([409, "snapshot-rollback-changed"]);
+		let listed = await (await send(`/api/channels/${channel.id}/agent/saved-points`, {
+			login: "member",
+		})).json();
+		expect([listed.latest, listed.restoring]).toEqual([3, 2]);
+	});
+
 	it("holds a Planner's wake that arrives while its document's saved files are being cleaned, and hands it out once the cleanup ends", async () => {
 		let store = fakeSnapshotStore();
 		let world = await pooled(undefined, {
@@ -2971,12 +3014,12 @@ describe("the pool", () => {
 				...(result === "different files" ? { diff: { chunks: [{ dataKey: "later" }] } } : {}),
 				...(result === "another signed record" ? { attestation } : {}),
 			});
-			let finish = () =>
+			let finish = (from = 1) =>
 				receiver.credential().then(planner =>
 					send("/api/connector/snapshot-store/rollback", {
 						bearer: receiver.token,
 						headers: CONNECTOR,
-						body: { planner, generation: 3 },
+						body: { planner, from, generation: 3 },
 					})
 				);
 			let finished = await finish();
