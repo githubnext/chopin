@@ -328,11 +328,12 @@ export function startingHint(
 	let planner = snapshot.waitingForPlanner;
 	if (snapshot.build.connectionId === POOL_CHOICE && planner) {
 		let shared = "They share one machine, and the Planner starts again the next time you use it";
-		if (planner.unsaved && planner.closesAt) {
+		if (planner.unsaved && planner.closingBy) {
 			return "Starts when this document’s Planner saves the files its last reply left on its "
-				+ "machine. Its next reply may save them: send it a message, or stop the build. "
-				+ `Otherwise they’re dropped at ${clockTime(Date.parse(planner.closesAt), now)}, when `
-				+ "its machine closes, and the build moves to another machine";
+				+ "machine. Its next reply may save them: send it a message now if you need them, or "
+				+ "stop the build. Its machine stops taking work by "
+				+ `${clockTime(Date.parse(planner.closingBy), now)}, or sooner if it’s lost; files still `
+				+ "unsaved when it then closes are dropped, and the build moves to another machine";
 		}
 		return planner.replying
 			? `Starts when this document’s Planner finishes its reply. ${shared}`
