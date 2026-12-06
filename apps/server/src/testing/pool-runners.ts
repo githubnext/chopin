@@ -169,6 +169,7 @@ export async function poolServer(opts: {
 			},
 		} as never);
 		cleanups.push(server.stop);
+		// Each process's routes reach only its own links, as two processes over one database do.
 		let own = server;
 		router = new Router();
 		runtime = registerExperimentRoutes(

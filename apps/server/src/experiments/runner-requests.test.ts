@@ -3,7 +3,7 @@ import { AGENT_FEATURES } from "@chopin/agent-link";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { poolServer } from "../testing/pool-runners";
 import { type LeaseCause, mayLease } from "./lease-cause";
-import { PLANNER_IDLE_MS } from "./routes";
+import { POOL_RUNNER_RELEASE_MS } from "./routes";
 
 const LINUX = "os:linux,arch:x64,size:8";
 const RELEASE_MS = 5 * 60_000;
@@ -92,7 +92,7 @@ test("a waiting message still gets a runner after the document has been idle", a
 			createdAt: new Date(env.now()),
 		});
 		await env.runtime.plannerAsked(doc, "queued-message", "U_member");
-		env.advance(PLANNER_IDLE_MS + 1_000);
+		env.advance(POOL_RUNNER_RELEASE_MS.linux + 1_000);
 		await env.runtime.sweep();
 		let first = await env.connectPool("pool-1", LINUX);
 		let second = await env.connectPool("pool-2", LINUX);
