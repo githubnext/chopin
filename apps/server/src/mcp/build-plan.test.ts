@@ -1227,6 +1227,57 @@ describe("MCP build_plan and shared build starter", () => {
 		expect(await rebuildFor(true)).toMatchObject({ result: { status: "rebuilding" }, asked: 1 });
 	});
 
+	it("stores neither a kept rebuild nor its target when its person is signed out everywhere after the last check, before it is recorded", async () => {
+		let ctx = await setupBuildFixture();
+		await ctx.draftGraph();
+		let started = await ctx.call({ id: ctx.channel.id });
+		let build = (started.result!.structuredContent as { build: { id: string } }).build;
+		ctx.opened.plan.live = {
+			buildId: build.id,
+			user: "U_alice",
+			repositoryId: ctx.channel.repositoryId,
+			checkout: {
+				repository: `${ctx.channel.repositoryOwner}/${ctx.channel.repositoryName}`,
+				branch: "main",
+				commit: HEAD,
+			},
+			baseRevision: ctx.opened.plan.revision,
+			baseSource: Plan.source(ctx.opened.plan),
+			pullRequests: ["https://github.com/octo-org/score/pull/1"],
+		};
+		ctx.opened.plan.builds = ctx.opened.plan.builds.map(value => ({ ...value, state: "failed" }));
+		await Plan.rewrite(
+			ctx.opened.plan,
+			"# Shipping plan\n\nBuild the updated feature.\n",
+			undefined,
+		);
+		await Plan.persistExclusive(ctx.opened.plan, true);
+		let builds = structuredClone(ctx.opened.plan.builds);
+		let revision = (await ctx.storage.channels.get(ctx.channel.id))!.revision;
+		let result = await ctx.starter.startPlanBuild({
+			channel: ctx.channel,
+			repository: {
+				id: ctx.channel.repositoryId,
+				owner: ctx.channel.repositoryOwner,
+				name: ctx.channel.repositoryName,
+				defaultBranch: "main",
+			},
+			user: { id: "U_alice", login: "alice" },
+			rebuild: true,
+			asked: new Date(),
+			signOutGeneration: 0,
+			// The last check passes, and then the sign-out everywhere lands, before the record.
+			mayQueue: async () => {
+				await ctx.sessions.signOutEverywhere("U_alice");
+				return true;
+			},
+		});
+		expect(result).toMatchObject({ status: "refused", code: "build-not-allowed" });
+		expect(ctx.opened.plan.builds).toEqual(builds);
+		expect(ctx.opened.plan.live?.target).toBeUndefined();
+		expect((await ctx.storage.channels.get(ctx.channel.id))!.revision).toBe(revision);
+	});
+
 	it("refuses a build whose reviewed tasks changed since they were read as a revision conflict", async () => {
 		let ctx = await setupBuildFixture();
 		await ctx.draftGraph();

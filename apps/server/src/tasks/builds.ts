@@ -436,7 +436,9 @@ export type RebuildResult =
 	| { kind: "unchanged" }
 	| { kind: "unavailable" }
 	/** A person's Build waits, like Build plan, for accepted comments and required investigations. */
-	| { kind: "blocked"; blockers: string[] };
+	| { kind: "blocked"; blockers: string[] }
+	/** Its person was signed out everywhere since they asked: nothing was stored (`standing`). */
+	| { kind: "not-allowed" };
 
 /** Whether any build or claim is in flight, including rebuilds that leave editing open. */
 export function buildActive(plan: Plan): boolean {
@@ -465,6 +467,12 @@ export async function queueRebuild(
 		asked?: Date;
 		/** Its person's sign-out generation, read with `asked` (`signOutGeneration`). */
 		signOutGeneration?: number;
+		/**
+		 * Recorded only in a commit that reads its person's sign-out everywhere itself
+		 * (`CommitChannel.standing`), as a kept build's is: one written since they asked refuses it
+		 * (`not-allowed`), and neither the rebuild nor its target is stored.
+		 */
+		standing?: boolean;
 	} = {},
 ): Promise<RebuildResult> {
 	await drain(plan);
@@ -532,9 +540,22 @@ export async function queueRebuild(
 			target: { buildId: build.id, revision: plan.revision, source: source(plan) },
 		};
 		try {
-			await persistExclusive(plan, true);
+			await persistExclusive(
+				plan,
+				true,
+				options.standing && options.asked
+					? {
+						userId: owner,
+						since: options.asked,
+						...(options.signOutGeneration === undefined
+							? {}
+							: { generation: options.signOutGeneration }),
+					}
+					: undefined,
+			);
 		} catch (error) {
 			Object.assign(plan, previous);
+			if (error instanceof StandingEnded) return { kind: "not-allowed" };
 			throw error;
 		}
 		announceImplementation(plan);
