@@ -17,24 +17,24 @@
 use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::{Mutex, Once};
+use std::sync::Once;
 
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
 	CloseHandle, GetLastError, LocalFree, ERROR_NONE_MAPPED, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, HANDLE, HLOCAL,
 };
 use windows::Win32::NetworkManagement::NetManagement::{
-	NetApiBufferFree, NetUserGetLocalGroups, LG_INCLUDE_INDIRECT, LOCALGROUP_USERS_INFO_0, MAX_PREFERRED_LENGTH,
+	NetApiBufferFree, NetLocalGroupGetMembers, LOCALGROUP_MEMBERS_INFO_0, MAX_PREFERRED_LENGTH,
 };
 use windows::Win32::Security::Authorization::{
 	ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1,
 	SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-	AdjustTokenPrivileges, GetAce, LookupAccountSidW, LookupPrivilegeValueW, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-	DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-	SECURITY_ATTRIBUTES, SE_PRIVILEGE_ENABLED, SID_NAME_USE, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
-	TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY,
+	AdjustTokenPrivileges, GetAce, ImpersonateSelf, LookupAccountSidW, LookupPrivilegeValueW, RevertToSelf,
+	SecurityImpersonation, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
+	OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_PRIVILEGE_ENABLED, SID_NAME_USE,
+	TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{
 	CreateDirectoryW, CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
@@ -42,8 +42,8 @@ use windows::Win32::Storage::FileSystem::{
 	FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 	READ_CONTROL,
 };
-use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::SystemInformation::{ComputerNameNetBIOS, GetComputerNameExW, GetSystemWindowsDirectoryW};
+use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 use super::sid::{sid_string, AGENT_USERS};
 
@@ -57,10 +57,6 @@ const CHANGES: u32 = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x1_0000 | 0x4_0000 | 0x8
 
 /// What to tell an administrator when the parent folder can't be trusted.
 const FIX: &str = "Run `chopin windows setup --for <the local user chopin runs as>` as an administrator to make it so.";
-
-/// One folder change at a time in this process: the restore privilege, which giving a folder to
-/// another account needs, is on only while one is made.
-static MAKING: Mutex<()> = Mutex::new(());
 
 /// A handle closed when it goes.
 struct Owned(HANDLE);
@@ -255,25 +251,42 @@ fn clear(path: &Path) -> Result<(), String> {
 	removed.map_err(|e| format!("{} couldn't be removed ({e}).", path.display()))
 }
 
-/// The restore privilege on or off, in the helper's token: on only while a folder is given to an
-/// account (`make`).
-fn restore_privilege(on: bool) -> Result<(), String> {
+/// Ends the thread's impersonation of the helper itself when it goes. A thread that can't stop
+/// impersonating would go on acting with the restore privilege on, so the helper stops instead, and
+/// the service manager starts it again.
+struct Reverting;
+impl Drop for Reverting {
+	fn drop(&mut self) {
+		if unsafe { RevertToSelf() }.is_err() {
+			eprintln!("The helper couldn't stop acting with the restore privilege, so it stops.");
+			std::process::abort();
+		}
+	}
+}
+
+/// Runs `work` on this thread with the restore privilege on, which giving a folder to another
+/// account needs: in a copy of the helper's token that this thread alone acts with, dropped when
+/// `work` returns, so no other thread ever has it and the helper's own token never changes.
+fn with_restore_privilege<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+	unsafe { ImpersonateSelf(SecurityImpersonation) }
+		.map_err(|e| format!("The helper couldn't act for itself on one thread ({e})."))?;
+	let _reverting = Reverting;
 	let mut token = HANDLE::default();
 	unsafe {
-		OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token)
-			.map_err(|e| format!("The helper couldn't open its own token ({e})."))?;
+		OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, true, &mut token)
+			.map_err(|e| format!("The helper couldn't open its thread's token ({e})."))?;
 		let token = Owned(token);
 		let mut privileges = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES::default()] };
 		LookupPrivilegeValueW(None, w!("SeRestorePrivilege"), &mut privileges.Privileges[0].Luid)
 			.map_err(|e| format!("Windows has no SeRestorePrivilege ({e})."))?;
-		privileges.Privileges[0].Attributes = if on { SE_PRIVILEGE_ENABLED } else { TOKEN_PRIVILEGES_ATTRIBUTES(0) };
+		privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
 		AdjustTokenPrivileges(token.0, false, Some(&privileges), 0, None, None)
-			.map_err(|e| format!("The helper couldn't change SeRestorePrivilege ({e})."))?;
-		if on && GetLastError() == ERROR_NOT_ALL_ASSIGNED {
+			.map_err(|e| format!("The helper couldn't turn on SeRestorePrivilege ({e})."))?;
+		if GetLastError() == ERROR_NOT_ALL_ASSIGNED {
 			return Err("The helper doesn't hold SeRestorePrivilege, which LocalSystem does.".into());
 		}
 	}
-	Ok(())
+	Ok(work())
 }
 
 /// Makes the folder `path` for the account `sid` alone: owned by it, with the DACL agent-desktop
@@ -289,10 +302,8 @@ fn create(path: &Path, sid: &str) -> Result<(), String> {
 		lpSecurityDescriptor: descriptor.0,
 		bInheritHandle: false.into(),
 	};
-	let _one = MAKING.lock().unwrap_or_else(|e| e.into_inner());
-	restore_privilege(true)?;
-	let made = unsafe { CreateDirectoryW(&HSTRING::from(path.as_os_str()), Some(&attributes)) };
-	let _ = restore_privilege(false);
+	let made =
+		with_restore_privilege(|| unsafe { CreateDirectoryW(&HSTRING::from(path.as_os_str()), Some(&attributes)) })?;
 	made.map_err(|e| format!("Windows wouldn't make {} ({e}).", path.display()))
 }
 
@@ -381,60 +392,76 @@ fn account_name(sid: &str) -> Result<Option<String>, ()> {
 	}
 }
 
-/// Whether the account `sid` is no launch's that may still run: gone, or a launch account (one of
-/// BUILTIN\Agent Users). An account that is anyone else's, or one Windows won't say of, keeps its
-/// folder.
-fn launch_or_gone(sid: &str) -> bool {
-	match account_name(sid) {
-		Ok(None) => true,
-		Ok(Some(account)) => agent_user(&account),
-		Err(()) => false,
-	}
+/// The SID of this machine's own accounts' domain, which every local account's SID starts with:
+/// `S-1-5-21-` and three numbers. A launch account is one of them.
+fn machine_domain() -> Option<String> {
+	let mut size = 0u32;
+	let computer = unsafe {
+		let _ = GetComputerNameExW(ComputerNameNetBIOS, None, &mut size);
+		let mut name = vec![0u16; size.max(1) as usize];
+		GetComputerNameExW(ComputerNameNetBIOS, Some(PWSTR(name.as_mut_ptr())), &mut size).ok()?;
+		String::from_utf16_lossy(&name[..size as usize])
+	};
+	let domain = super::groups::sid_of(&computer)?;
+	(domain.starts_with("S-1-5-21-") && domain.split('-').count() == 7).then_some(domain)
 }
 
-/// Whether the local account named `account` is one of BUILTIN\Agent Users.
-fn agent_user(account: &str) -> bool {
-	let Ok(Some(group)) = account_name(AGENT_USERS) else { return false };
+/// The SIDs of BUILTIN\Agent Users' members, which every account Windows makes for a launch is;
+/// none when Windows won't list them all.
+fn agent_users() -> Option<Vec<String>> {
+	let group = account_name(AGENT_USERS).ok()??;
 	let mut buffer: *mut u8 = std::ptr::null_mut();
 	let (mut read, mut total) = (0u32, 0u32);
 	let status = unsafe {
-		NetUserGetLocalGroups(
+		NetLocalGroupGetMembers(
 			PCWSTR::null(),
-			&HSTRING::from(account),
+			&HSTRING::from(group),
 			0,
-			LG_INCLUDE_INDIRECT,
 			&mut buffer,
 			MAX_PREFERRED_LENGTH,
 			&mut read,
 			&mut total,
+			None,
 		)
 	};
 	if status != 0 || buffer.is_null() {
-		return false;
+		return None;
 	}
-	let groups = unsafe { std::slice::from_raw_parts(buffer as *const LOCALGROUP_USERS_INFO_0, read as usize) };
-	let member =
-		groups.iter().any(|g| unsafe { g.lgrui0_name.to_string() }.is_ok_and(|n| n.eq_ignore_ascii_case(&group)));
+	let members = unsafe { std::slice::from_raw_parts(buffer as *const LOCALGROUP_MEMBERS_INFO_0, read as usize) };
+	let sids: Vec<String> = members.iter().filter_map(|m| sid_string(m.lgrmi0_sid)).collect();
 	let _ = unsafe { NetApiBufferFree(Some(buffer as *const c_void)) };
-	member
+	(read == total && sids.len() == read as usize).then_some(sids)
 }
 
 /// Removes the lock folder of every launch account but those `live` names (by SID), and of every
 /// account that is gone: what a helper that died, or ran before this one, left. Answers the SIDs
 /// whose folders went. Nothing while the parent folder isn't there.
 pub fn sweep(live: &[String]) -> Result<Vec<String>, String> {
-	sweep_in(&parent()?, live, launch_or_gone)
+	// Only this machine's own accounts, by their exact SIDs: one of BUILTIN\Agent Users, or one
+	// Windows says no account has any more. For this machine's own domain, Windows answers from its own
+	// account database, never asking another machine. Any other SID, or one Windows won't say of, stays.
+	let Some(domain) = machine_domain() else { return Ok(Vec::new()) };
+	let launches = agent_users();
+	sweep_in(&parent()?, live, &domain, |sid| {
+		launches.as_ref().is_some_and(|members| members.iter().any(|m| m.eq_ignore_ascii_case(sid)))
+			|| matches!(account_name(sid), Ok(None))
+	})
 }
 
-/// `sweep` in `parent`, `ended` saying of a SID whether its account is gone or a launch's.
-fn sweep_in(parent: &Path, live: &[String], ended: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
+/// `sweep` in `parent`, for the accounts of the machine domain `domain`, `ended` saying of a SID
+/// whether its account is a launch's or gone.
+fn sweep_in(parent: &Path, live: &[String], domain: &str, ended: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
 	let Some(parent) = trusted(parent)? else { return Ok(Vec::new()) };
 	let entries = std::fs::read_dir(&parent).map_err(|e| format!("{} couldn't be listed ({e}).", parent.display()))?;
 	let mut removed = Vec::new();
 	let mut failed = Vec::new();
 	for entry in entries.flatten() {
 		let name = entry.file_name().to_string_lossy().to_string();
-		if !account_sid(&name) || live.iter().any(|sid| sid.eq_ignore_ascii_case(&name)) || !ended(&name) {
+		let local = name
+			.strip_prefix(domain)
+			.and_then(|rest| rest.strip_prefix('-'))
+			.is_some_and(|rid| !rid.is_empty() && rid.bytes().all(|c| c.is_ascii_digit()));
+		if !local || live.iter().any(|sid| sid.eq_ignore_ascii_case(&name)) || !ended(&name) {
 			continue;
 		}
 		match clear(&parent.join(&name)) {
@@ -479,22 +506,21 @@ mod tests {
 		run("cmd.exe", &["/c", "mklink", "/J", &link.to_string_lossy(), &target.to_string_lossy()]);
 	}
 
-	/// Makes `folder` as setup makes the parent: the administrators', SYSTEM's and theirs alone, read by
-	/// everyone, inheriting nothing; with `more` (icacls words) granted on top.
-	fn as_setup_makes_it(folder: &Path, more: &[&str]) {
-		let at = folder.to_string_lossy().to_string();
-		run("icacls.exe", &[&at, "/setowner", "*S-1-5-32-544", "/q"]);
-		let mut words = vec![
-			at.as_str(),
-			"/inheritance:r",
-			"/grant:r",
-			"*S-1-5-18:(OI)(CI)F",
-			"*S-1-5-32-544:(OI)(CI)F",
-			"*S-1-5-32-545:(RX)",
-			"/q",
-		];
-		words.extend_from_slice(more);
-		run("icacls.exe", &words);
+	/// Makes `folder` as setup makes the parent: the Administrators', SYSTEM's and theirs alone, read by
+	/// everyone, inheriting nothing.
+	fn as_setup_makes_it(folder: &Path) {
+		let at = folder.to_string_lossy().replace('\'', "''");
+		run(
+			"powershell.exe",
+			&[
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				&format!(
+					"$a = Get-Acl -LiteralPath '{at}'; $a.SetSecurityDescriptorSddlForm('O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)'); Set-Acl -LiteralPath '{at}' -AclObject $a"
+				),
+			],
+		);
 	}
 
 	/// This process's user's SID, an account's, which the tests give folders to.
@@ -533,7 +559,7 @@ mod tests {
 		// Not there: nothing to make, and no error.
 		assert_eq!(trusted(&parent), Ok(None));
 		std::fs::create_dir(&parent).unwrap();
-		as_setup_makes_it(&parent, &[]);
+		as_setup_makes_it(&parent);
 		assert_eq!(trusted(&parent), Ok(Some(parent.clone())));
 		// One that lets every account add a folder to it is refused, saying how to fix it.
 		run("icacls.exe", &[&parent.to_string_lossy(), "/grant", "*S-1-5-32-545:(AD)", "/q"]);
@@ -542,7 +568,7 @@ mod tests {
 		// So is a junction in its place, however its target is made.
 		let target = scratch.0.join("target");
 		std::fs::create_dir(&target).unwrap();
-		as_setup_makes_it(&target, &[]);
+		as_setup_makes_it(&target);
 		run("cmd.exe", &["/c", "rmdir", "/s", "/q", &parent.to_string_lossy()]);
 		junction(&parent, &target);
 		assert!(trusted(&parent).unwrap_err().contains("is a link"));
@@ -553,7 +579,7 @@ mod tests {
 		let scratch = Scratch::new("make");
 		let parent = scratch.0.join("agent-desktop");
 		std::fs::create_dir(&parent).unwrap();
-		as_setup_makes_it(&parent, &[]);
+		as_setup_makes_it(&parent);
 		let sid = me();
 		let outside = scratch.0.join("outside");
 		std::fs::create_dir(&outside).unwrap();
@@ -592,12 +618,15 @@ mod tests {
 		let scratch = Scratch::new("sweep");
 		let parent = scratch.0.join("agent-desktop");
 		std::fs::create_dir(&parent).unwrap();
-		as_setup_makes_it(&parent, &[]);
-		for name in ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002", "S-1-5-21-1-2-3-1003", "notes"] {
+		as_setup_makes_it(&parent);
+		for name in
+			["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002", "S-1-5-21-1-2-3-1003", "S-1-5-21-9-9-9-1002", "notes"]
+		{
 			std::fs::create_dir(parent.join(name)).unwrap();
 		}
-		// 1001 is live; 1002's account ended; 1003 is a person's.
-		let removed = sweep_in(&parent, &["s-1-5-21-1-2-3-1001".to_string()], |sid| {
+		// 1001 is live; 1002's account ended; 1003 is a person's; another domain's 1002 is never this
+		// machine's, whatever is said of it.
+		let removed = sweep_in(&parent, &["s-1-5-21-1-2-3-1001".to_string()], "S-1-5-21-1-2-3", |sid| {
 			sid.ends_with("-1002") || sid.ends_with("-1001")
 		})
 		.unwrap();
@@ -608,6 +637,6 @@ mod tests {
 			.map(|e| e.file_name().to_string_lossy().to_string())
 			.collect();
 		left.sort();
-		assert_eq!(left, ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1003", "notes"]);
+		assert_eq!(left, ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1003", "S-1-5-21-9-9-9-1002", "notes"]);
 	}
 }
