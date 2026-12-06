@@ -117,8 +117,11 @@ export class MemoryExperimentStore implements ExperimentStore {
 		return at === undefined ? undefined : new Date(at);
 	}
 	async attempt(id: string) {
-		let value = await this.get(id);
-		if (!value) return undefined;
+		// Read in one turn, as PostgreSQL reads it in one statement: no write lands between the record
+		// and its stamp.
+		let stored = this.#records.get(id);
+		if (!stored || !this.options.exists(stored.documentId)) return undefined;
+		let value = restored(stored);
 		let at = this.#attempts.get(id);
 		let generation = this.#attemptGenerations.get(id);
 		let run = this.#attemptRuns.get(id);

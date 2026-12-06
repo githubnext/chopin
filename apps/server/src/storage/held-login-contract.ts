@@ -693,14 +693,22 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 					generation: 7,
 					run: 1,
 				});
-				// Run again with no generation, as by a release that keeps none: none is read for it.
+				// A read under way as it is asked for again reads one Run or the other, never parts of both.
 				await save("failed", 6);
-				await save("requested", 7);
-				await save("queued", 8);
+				let before = await read();
+				let reading = read();
+				await save("requested", 7, { input: input(userId) });
+				await save("queued", 8, {}, 9);
+				let after = await read();
+				expect([before, after]).toContainEqual(await reading);
+				// Run again with no generation, as by a release that keeps none: none is read for it.
+				await save("failed", 9);
+				await save("requested", 10);
+				await save("queued", 11);
 				expect(await read()).toEqual({
-					revision: 8,
-					input: input(other),
-					at: new Date(at(8)),
+					revision: 11,
+					input: input(userId),
+					at: new Date(at(11)),
 					run: 1,
 				});
 			} finally {
