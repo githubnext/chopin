@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 import { credentialFolder } from "./guest-protocol";
-import { GUEST_WORK, within } from "./launch-spec";
+import { FAST_FORWARD_FOLDER, GUEST_WORK, within } from "./launch-spec";
 import { type Launch, SandboxRefused } from "./sandbox";
 
 /**
@@ -27,6 +27,11 @@ export type GuestLaunchPlan = {
 	cwd: string;
 	/** The host token folder whose files are the launch's credentials (see `mirrorCredentials`). */
 	tokens?: string;
+	/**
+	 * A restored Planner's move to its branch's head, which its guest makes before the agent starts:
+	 * from the guest's own repository, never a host git directory.
+	 */
+	fastForward?: { folder: string; head?: string };
 };
 
 /**
@@ -66,23 +71,43 @@ export function guestLaunchPlan(
 	if (launch.repository) refuse("repository", launch.repository.source);
 	if (launch.disk) refuse("disk", launch.disk);
 	if (launch.snapshot) refuse("snapshot", launch.snapshot.exportsDirectory);
-	if (launch.fastForward?.source) refuse("fastForward", launch.fastForward.source);
+	// A move to the branch's head is the guest's own, from its own repository: no host git directory.
+	let fastForward = launch.fastForward;
+	if (fastForward?.source) refuse("fastForward", fastForward.source);
+	if (
+		fastForward
+		&& (!FAST_FORWARD_FOLDER.test(fastForward.folder)
+			|| (fastForward.head !== undefined && !/^[0-9a-f]{40,64}$/.test(fastForward.head)))
+	) {
+		throw new SandboxRefused(
+			"Not run in a guest machine: its move to the branch's head names a folder or a commit it can't use.",
+		);
+	}
 	let cwd = launch.cwd;
 	if (!posix.isAbsolute(cwd) || posix.normalize(cwd) !== cwd || !within(cwd, GUEST_WORK)) {
 		refuse("cwd", cwd);
 	}
-	/** `value`, of `field`, as the guest has it: a mapped folder's path there, or itself. */
-	let inGuest = (field: string, value: string) => {
+	/** One path, of `field`, as the guest has it: a mapped folder's path there, or itself. */
+	let pathInGuest = (field: string, part: string) => {
+		if (!posix.isAbsolute(part)) return part;
+		let path = posix.normalize(part);
 		for (let [host, guest] of mapped) {
-			if (value === host) return guest;
-			if (value.startsWith(`${host}/`)) return posix.join(guest, value.slice(host.length + 1));
+			if (path === host) return guest;
+			if (within(path, host)) return posix.join(guest, posix.relative(host, path));
 		}
 		// Any other folder of the connector's own state directory exists only on the host.
-		for (let part of value.split(":")) {
-			if (posix.isAbsolute(part) && within(part, context.base)) refuse(field, part);
-		}
-		return value;
+		if (within(path, context.base)) refuse(field, part);
+		return part;
 	};
+	/**
+	 * `value`, of `field`, as the guest has it: each path in it, whether alone, in a `:` list, or
+	 * after a `=` as an option's (`--env-file=PATH`), checked and named as the guest has it.
+	 */
+	let inGuest = (field: string, value: string) =>
+		value.split(/([:=])/).map(part =>
+			part === ":" || part === "=" ? part : pathInGuest(field, part)
+		)
+			.join("");
 	let env: Record<string, string> = {};
 	for (let [name, value] of Object.entries(launch.env)) {
 		if (value !== undefined) env[name] = inGuest(`environment's ${name}`, value);
@@ -97,5 +122,13 @@ export function guestLaunchPlan(
 		env,
 		cwd,
 		...tokens ? { tokens } : {},
+		...fastForward
+			? {
+				fastForward: {
+					folder: fastForward.folder,
+					...fastForward.head === undefined ? {} : { head: fastForward.head },
+				},
+			}
+			: {},
 	};
 }

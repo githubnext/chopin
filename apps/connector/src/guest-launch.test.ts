@@ -126,3 +126,58 @@ test("a guest launch's folders never hold one another: home, work, credentials a
 		}
 	}
 });
+
+test("every path in a value is checked: each in a list, one after an option's =, and one that leaves its mapped folder", () => {
+	let refused: Array<[string, Partial<Launch>, string]> = [
+		["a list whose first member is mapped", {
+			env: { NODE_PATH: `${agent}/modules:${base}/elsewhere` },
+		}, `names ${base}/elsewhere`],
+		[
+			"an option's path",
+			{ command: ["node", `--env-file=${base}/elsewhere`] },
+			`names ${base}/elsewhere`,
+		],
+		["a mapped folder left through ..", {
+			env: { CHOPIN_MCP_TOKEN_FILE: `${tokens}/../journal.json` },
+		}, `names ${tokens}/../journal.json`],
+	];
+	for (let [what, given, words] of refused) {
+		expect(() => guestLaunchPlan(planner(given), { launchId: "launch-1", base, tokens }), what)
+			.toThrow(words);
+	}
+	let plan = guestLaunchPlan(
+		planner({
+			command: ["node", `--env-file=${tokens}/env`],
+			env: { NODE_PATH: `${agent}/modules:/opt/chopin/lib` },
+		}),
+		{ launchId: "launch-1", base, tokens },
+	);
+	expect(plan.argv).toEqual(["node", `--env-file=${credentialFolder("launch-1")}/env`]);
+	expect(plan.env.NODE_PATH).toBe(`${GUEST_HOME}/modules:/opt/chopin/lib`);
+});
+
+test("a restored Planner's move to its branch's head is its guest's own, from no host git directory", () => {
+	let folder = ".chopin-fast-forward.abcdefghijklmnop";
+	expect(
+		guestLaunchPlan(planner({ fastForward: { folder, head: "a".repeat(40) } }), {
+			launchId: "launch-1",
+			base,
+			tokens,
+		}).fastForward,
+	)
+		.toEqual({ folder, head: "a".repeat(40) });
+	// Without a head, only the folder an earlier move left is cleaned up, in the guest.
+	expect(
+		guestLaunchPlan(planner({ fastForward: { folder } }), { launchId: "launch-1", base, tokens })
+			.fastForward,
+	)
+		.toEqual({ folder });
+	for (let given of [{ folder: "elsewhere" }, { folder, head: "not-a-commit" }]) {
+		expect(
+			() =>
+				guestLaunchPlan(planner({ fastForward: given }), { launchId: "launch-1", base, tokens }),
+			given.folder,
+		)
+			.toThrow("its move to the branch's head names a folder or a commit it can't use");
+	}
+});

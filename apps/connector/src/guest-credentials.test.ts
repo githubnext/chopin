@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
 	chmodSync,
+	linkSync,
 	mkdirSync,
 	mkdtempSync,
 	rmSync,
@@ -10,7 +11,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { writeOwn } from "./ai-agent";
 import { MAX_CREDENTIAL_BYTES, mirrorCredentials, readCredentials } from "./guest-credentials";
+import { MAX_FILE } from "./guest-protocol";
 import { SandboxRefused } from "./sandbox";
 
 /** A private token folder holding `files`. */
@@ -23,6 +26,17 @@ function tokenFolder(files: Record<string, string> = {}) {
 	}
 	return { root, folder };
 }
+
+test("a credential file may be as large as the launcher's put carries, and no larger", () => {
+	expect(MAX_CREDENTIAL_BYTES).toBe(MAX_FILE);
+	let { root, folder } = tokenFolder();
+	writeFileSync(join(folder, "largest"), Buffer.alloc(MAX_FILE, 1), { mode: 0o600 });
+	try {
+		expect(readCredentials(folder).get("largest")?.length).toBe(MAX_FILE);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
 
 test("a launch's credentials are read from its own token folder, each a regular file, by name", () => {
 	let { root, folder } = tokenFolder({ planner: "p-token", mcp: "m-token" });
@@ -50,14 +64,32 @@ test.skipIf(process.platform === "win32")(
 			}, "isn't a file of its own"],
 			["a folder", folder => mkdirSync(join(folder, "nested")), "isn't a regular file"],
 			[
-				"too large",
-				folder => writeFileSync(join(folder, "big"), Buffer.alloc(MAX_CREDENTIAL_BYTES + 1)),
+				"one byte larger than a put carries",
+				folder => writeFileSync(join(folder, "big"), Buffer.alloc(MAX_FILE + 1)),
 				"is larger than",
 			],
 			[
 				"a bad name",
 				folder => writeFileSync(join(folder, ".hidden"), "x"),
 				"isn't named as a credential file is",
+			],
+			[
+				"a folder named as one being written",
+				folder => mkdirSync(join(folder, "planner.4242.tmp")),
+				"isn't a credential file being written",
+			],
+			[
+				"a file being written under no credential's name",
+				folder => writeFileSync(join(folder, ".x.4242.tmp"), "x"),
+				"isn't a credential file being written",
+			],
+			[
+				"a second name for a file",
+				(folder, root) => {
+					writeFileSync(join(root, "elsewhere"), "secret", { mode: 0o600 });
+					linkSync(join(root, "elsewhere"), join(folder, "planner"));
+				},
+				"isn't a file of the connector's own under this name only",
 			],
 			[
 				"others can read the folder",
@@ -203,5 +235,53 @@ test("a copy that fails, or a token folder that turns into something it can't re
 		})).rejects.toBeInstanceOf(SandboxRefused);
 	} finally {
 		rmSync(unreadable.root, { recursive: true, force: true });
+	}
+});
+
+test("a renewal made while the first copy is under way is copied before the launch starts", async () => {
+	let { root, folder } = tokenFolder({ planner: "p1" });
+	let began = Promise.withResolvers<void>();
+	let release = Promise.withResolvers<void>();
+	let guest = new Map<string, string>();
+	let ears = heard();
+	let inFlight = 0;
+	let most = 0;
+	try {
+		let starting = mirrorCredentials({
+			folder,
+			launch: "launch-1",
+			failed: error => {
+				throw error;
+			},
+			launcher: {
+				async put(_launch, name, data) {
+					inFlight++;
+					most = Math.max(most, inFlight);
+					if (!guest.has(name)) {
+						began.resolve();
+						await release.promise;
+					}
+					guest.set(name, Buffer.from(data).toString());
+					inFlight--;
+				},
+				async remove(_launch, name) {
+					return guest.delete(name);
+				},
+			},
+			...ears,
+		});
+		await began.promise;
+		// Renewed as github-token writes it, and heard, while the first copy waits.
+		writeOwn(join(folder, "planner"), "p2");
+		ears.change();
+		release.resolve();
+		let mirror = await starting;
+		expect(guest.get("planner")).toBe("p2");
+		// One request at a time, the renewal's after the first copy's.
+		expect(most).toBe(1);
+		await mirror.stop();
+	} finally {
+		release.resolve();
+		rmSync(root, { recursive: true, force: true });
 	}
 });
