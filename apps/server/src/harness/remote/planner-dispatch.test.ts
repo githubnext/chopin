@@ -171,8 +171,9 @@ async function dispatchServer(
 	/** Automatic instructions queued for a document's Planner, once per id, as the server keeps them. */
 	let instructions: Array<[string, string]> = [];
 	let instructionIds = new Set<string>();
-	let skew = { ms: 0 };
-	let clock = () => new Date(Date.now() + skew.ms);
+	/** How far the server's clock is moved, and, while `at` is set, the instant it stands still at. */
+	let skew: { ms: number; at?: number } = { ms: 0 };
+	let clock = () => new Date((skew.at ?? Date.now()) + skew.ms);
 	let machines!: Machines;
 	let planners!: MachinePlanners;
 	let stores: RepositoryStores | undefined;
@@ -1614,6 +1615,84 @@ describe("a document's Planner, placed by the line", () => {
 			),
 		)
 			.toEqual([]);
+	});
+
+	it("after a restart, ends the copy on a machine that came back only after its time, even when the pool first hears of it then", async () => {
+		let { machine, visit, channel, url, restart, skew, storage } = await dispatchServer();
+		let laptop = await machine("laptop");
+		let desk = await machine("desk");
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		await laptop.credential();
+		await restart();
+		await desk.reconnect();
+		await visit();
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		// Nothing asks the pool again until the laptop is back, only after its time ran out: it may
+		// have run on unheard meanwhile, so its copy there ends first, as if it hadn't come back.
+		skew.ms += POOL_RECOVERY_MS + 1_000;
+		await laptop.reconnect();
+		await laptop.poll([channel.id], 300);
+		expect(
+			await storage.plannerCredentials.forDocument(
+				laptop.id,
+				channel.id,
+				new Date(),
+			),
+		).toEqual([]);
+	});
+
+	it("after a restart, adopts on a machine that came back within its time even when the pool first hears of it after the time", async () => {
+		let { machine, visit, channel, url, restart, skew, storage } = await dispatchServer();
+		let laptop = await machine("laptop");
+		let desk = await machine("desk");
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		await laptop.credential();
+		await restart();
+		await desk.reconnect();
+		await visit();
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		// The laptop is back within the wait, and the pool next looks only after it: it keeps it.
+		skew.ms += POOL_RECOVERY_MS - 10_000;
+		await laptop.reconnect();
+		skew.ms += 20_000;
+		// It still runs it there: nothing changes for it.
+		expect(await laptop.poll([channel.id], 300)).toEqual({ waiting: true });
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		expect(
+			await storage.plannerCredentials.forDocument(laptop.id, channel.id, new Date()),
+		).toHaveLength(1);
+	});
+
+	it("after a restart, counts a machine back at the very end of its time as late, and ends its copy there", async () => {
+		let { machine, visit, channel, url, restart, skew, storage } = await dispatchServer();
+		let laptop = await machine("laptop");
+		let desk = await machine("desk");
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		await laptop.credential();
+		await restart();
+		// The server's clock stands still from here, so the laptop is back exactly as its wait ends.
+		skew.at = Date.now();
+		await desk.reconnect();
+		await visit();
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		skew.ms += POOL_RECOVERY_MS;
+		await laptop.reconnect();
+		await laptop.poll([channel.id], 300);
+		expect(
+			await storage.plannerCredentials.forDocument(laptop.id, channel.id, new Date()),
+		).toEqual([]);
 	});
 
 	it("runs nowhere while no machine can run Planners", async () => {
