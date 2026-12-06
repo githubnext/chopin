@@ -149,6 +149,8 @@ async function setupBuildFixture(options: {
 } = {}) {
 	/** What Chat was told: a refused one-click Build, and members' plan marks. */
 	let notices: string[] = [];
+	/** Whether the Planner's turn its launch token names still runs. */
+	let turn = { live: true };
 
 	let opened = await openPlan("# Shipping plan\n\nBuild the feature.\n");
 	plansToClose.push(opened.plan);
@@ -331,6 +333,8 @@ async function setupBuildFixture(options: {
 							repository: (owner, name) => github.repository("alice", owner, name),
 							hasCommit: async () => true,
 							allows: () => token === "chopin_mcp_planner",
+							// Made as nobody once the turn it named has ended.
+							...(turn.live ? {} : { unpaid: true as const }),
 						},
 					}
 					: undefined,
@@ -415,6 +419,7 @@ async function setupBuildFixture(options: {
 		draftGraph,
 		pass,
 		stopped,
+		turn,
 	};
 }
 
@@ -460,6 +465,49 @@ describe("MCP build_plan and shared build starter", () => {
 		expect(refused.result?.isError).toBe(true);
 		expect(refused.result?.structuredContent).toMatchObject({ code: "sign-in-required" });
 		expect(ctx.opened.plan.builds).toEqual([]);
+	});
+
+	it("starts no build for a launch whose turn ends while the call reads its document, though its person is still signed in", async () => {
+		let ctx = await setupBuildFixture();
+		await ctx.draftGraph();
+		await ctx.storage.users.put({ id: "U_alice", login: "alice", avatarUrl: "", now: NOW });
+		await ctx.sessions.issue("U_alice", {
+			accessToken: "alice",
+			accessExpiresIn: 28_800,
+			refreshToken: "r",
+			refreshExpiresIn: 15_897_600,
+		});
+		let forUser = ctx.sessions.forUser.bind(ctx.sessions);
+		spyOn(ctx.sessions, "forUser").mockImplementationOnce(async (...args) => {
+			ctx.turn.live = false;
+			return forUser(...args);
+		});
+		let refused = await ctx.call({ id: ctx.channel.id }, "chopin_mcp_planner");
+		expect(refused.result?.isError).toBe(true);
+		expect(refused.result?.structuredContent).toMatchObject({ code: "turn-required" });
+		expect(ctx.opened.plan.builds).toEqual([]);
+	});
+
+	it("starts no orchestrated build for a launch whose person is signed out, as build_plan starts none", async () => {
+		let ctx = await setupBuildFixture();
+		// A document its Planner created from this one.
+		await ctx.storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: ctx.channel.repositoryId,
+			repositoryOwner: ctx.channel.repositoryOwner,
+			repositoryName: ctx.channel.repositoryName,
+			title: "Part",
+			createdBy: ctx.channel.createdBy,
+			createdFrom: ctx.channel.id,
+			now: NOW,
+		});
+		let built = await ctx.tool(
+			"orchestrate",
+			{ id: ctx.channel.id, operation: "build" },
+			"chopin_mcp_planner",
+		);
+		expect(built.result?.isError).toBe(true);
+		expect(built.result?.structuredContent).toMatchObject({ code: "sign-in-required" });
 	});
 
 	it("counts a build_plan call's build from before its caller's sign-in was read: signing them out everywhere then refuses it", async () => {
@@ -1219,7 +1267,8 @@ describe("MCP build_plan and shared build starter", () => {
 			expect(asked).toBe(0);
 			draftEnded.resolve();
 			let settled = await outcome.promise;
-			expect(asked).toBe(1);
+			// Asked just before the build is recorded, and, once one is, again before anyone sees it.
+			expect(asked).toBe(allowed === true ? 2 : 1);
 			return { settled, plan: ctx.opened.plan };
 		};
 		for (let [allowed, kind] of [[false, "not-allowed"], [undefined, "unchecked"]] as const) {
@@ -1252,7 +1301,7 @@ describe("MCP build_plan and shared build starter", () => {
 					return allowed;
 				},
 			});
-			expect(asked).toBe(1);
+			expect(asked).toBe(allowed === true ? 2 : 1);
 			return result;
 		};
 		expect(await start(false)).toMatchObject({ status: "refused", code: "build-not-allowed" });
@@ -1263,6 +1312,26 @@ describe("MCP build_plan and shared build starter", () => {
 		expect(ctx.opened.plan.builds).toHaveLength(0);
 		expect((await start(true)).status).toMatch(/^(started|queued)$/);
 		expect(ctx.opened.plan.builds).toHaveLength(1);
+	});
+
+	it("takes a build back when a caller's mayQueue says no once it is stored, as a person signed out while it was recorded", async () => {
+		let ctx = await setupBuildFixture();
+		await ctx.draftGraph(ctx.opened.plan.revision);
+		let answers = [true, false];
+		let result = await ctx.starter.startPlanBuild({
+			channel: ctx.channel,
+			repository: {
+				id: ctx.channel.repositoryId,
+				owner: ctx.channel.repositoryOwner,
+				name: ctx.channel.repositoryName,
+				defaultBranch: "main",
+			},
+			user: { id: "U_alice", login: "alice" },
+			mayQueue: async () => answers.shift(),
+		});
+		expect(result).toMatchObject({ status: "refused", code: "build-not-allowed" });
+		expect(ctx.opened.plan.builds).toEqual([]);
+		expect(ctx.opened.plan.graph?.versions.at(-1)?.state).not.toBe("approved");
 	});
 
 	it("reads a caller's mayQueue after the checkout lookup, so access lost during it is seen", async () => {

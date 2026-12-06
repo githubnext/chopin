@@ -1038,6 +1038,43 @@ describe("an agent's build request while the Planner sleeps", () => {
 		]);
 	});
 
+	test("is kept with the time it was asked for, and builds nothing once its person was signed out everywhere after that, though a new sign-in is live", async () => {
+		let w = await world();
+		w.state.answer = notAttached;
+		let asked = new Date("2026-03-01T09:59:00.000Z");
+		let signedOutAt = new Map<string, Date>();
+		w.deps.signedOutEverywhere = async (userId, since) => {
+			let at = signedOutAt.get(userId);
+			return at !== undefined && (since === undefined || since.getTime() <= at.getTime());
+		};
+		// Kept a minute after it was asked for, on the database's clock.
+		w.deps.storedNow = async () => new Date(asked.getTime() + 60_000);
+		await w.holds.startOrKeep({ ...request(w), asked }, around(() => 4));
+		await settled();
+		// Its person was signed out everywhere just after it was asked for; its login is still live.
+		signedOutAt.set("U_ana", new Date(asked.getTime() + 1_000));
+		w.state.attached = true;
+		let before = w.starts.length;
+		await w.holds.run(w.channelId);
+		expect(w.starts).toHaveLength(before);
+		expect(w.notices).toEqual([
+			"Build didn’t start: @ana signed out of Chopin, so nothing new starts for them. "
+			+ "They can sign in again and ask again.",
+		]);
+	});
+
+	test("builds from the time it was asked for, not the time it was kept", async () => {
+		let w = await world();
+		w.state.answer = notAttached;
+		let asked = new Date("2026-03-01T09:59:00.000Z");
+		w.deps.storedNow = async () => new Date(asked.getTime() + 60_000);
+		await w.holds.startOrKeep({ ...request(w), asked }, around(() => 4));
+		await settled();
+		w.state.attached = true;
+		await w.holds.run(w.channelId);
+		expect(w.starts.at(-1)?.asked).toEqual(asked);
+	});
+
 	test("isn't kept when its caller signs out everywhere and back in while it is admitted", async () => {
 		let w = await world();
 		w.state.answer = notAttached;
@@ -1180,6 +1217,23 @@ describe("an agent's build request that drafts at once", () => {
 		});
 		expect(w.starts).toHaveLength(2);
 		expect(await w.holds.view(w.channelId)).toMatchObject({ state: "drafting" });
+	});
+
+	test("queues nothing for a followed request once its person is signed out everywhere after it was asked for, though its login is live", async () => {
+		let w = await world();
+		w.state.attached = true;
+		let asked = new Date("2026-03-01T09:59:00.000Z");
+		let signedOutAt = new Map<string, Date>();
+		w.deps.signedOutEverywhere = async (userId, since) => {
+			let at = signedOutAt.get(userId);
+			return at !== undefined && (since === undefined || since.getTime() <= at.getTime());
+		};
+		expect(await w.holds.startOrKeep({ ...request(w), asked }, around(() => 4))).toMatchObject({
+			status: "drafting",
+		});
+		expect(await w.starts.at(-1)!.mayQueue!()).toBe(true);
+		signedOutAt.set("U_ana", new Date(asked.getTime() + 1_000));
+		expect(await w.starts.at(-1)!.mayQueue!()).toBe(false);
 	});
 
 	test("reads as built once its build is queued, even when that comes before it is followed", async () => {

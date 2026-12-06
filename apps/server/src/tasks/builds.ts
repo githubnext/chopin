@@ -285,7 +285,9 @@ type BuildInput = {
 	requireBuildRequestedBy?: string;
 	/**
 	 * Whether the person it is for may still start it, asked inside the plan's lock just before
-	 * the build is recorded: false refuses `build-not-allowed`, unread `build-access-unchecked`.
+	 * the build is recorded: false refuses `build-not-allowed`, unread `build-access-unchecked`. It is
+	 * asked again once the build is stored, still in the lock: false then takes the build back and
+	 * refuses it the same way, so a sign-out written between the read and the record is never missed.
 	 * Only a build kept for a sleeping Planner passes it, as it holds the lock while it reads.
 	 */
 	mayCommit?: () => Promise<boolean | undefined>;
@@ -401,6 +403,15 @@ export async function queueBuild(
 			} catch (error) {
 				Object.assign(plan, previous);
 				throw error;
+			}
+			// Read again once it is stored, before anything here or any machine sees it: a person who
+			// may no longer start it, as one signed out everywhere while it was written, takes it back.
+			if (mayCommit && await mayCommit() === false) {
+				Object.assign(plan, previous);
+				await persistExclusive(plan, true).catch(err =>
+					console.error("chopin: could not take back a build its person may no longer start -", err)
+				);
+				throw new Error("build-not-allowed");
 			}
 			plan.buildRequested = undefined;
 			announceImplementation(plan);

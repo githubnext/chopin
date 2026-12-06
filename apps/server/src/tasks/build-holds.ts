@@ -229,23 +229,25 @@ export function buildHolds(deps: BuildHoldDeps) {
 
 	/**
 	 * For an agent's request: whether the very login its caller asked under is still signed in, so a
-	 * sign-out since, even one followed by a new sign-in, refuses it. For a Build plan press: whether
+	 * sign-out since, even one followed by a new sign-in, refuses it, and, where it was asked for at a
+	 * known time, whether its person was not signed out everywhere since. For a Build plan press: whether
 	 * its presser was not signed out everywhere since they pressed (`asked`), a sign-out still being
 	 * finished included, so its build is never queued after one; an ordinary sign-out of a browser
 	 * leaves it be. A press kept with no time of its own, as an earlier release kept one, counts as
 	 * made before any such sign-out.
 	 */
 	async function stillSignedIn(hold: BuildHold): Promise<boolean> {
+		let asked = hold.options?.asked;
+		let since = asked === undefined ? undefined : new Date(asked);
 		if (!hold.options?.signIn) {
 			if (!deps.signedOutEverywhere) return true;
-			let asked = hold.options?.asked;
-			return !await deps.signedOutEverywhere(
-				hold.userId,
-				asked === undefined ? undefined : new Date(asked),
-			);
+			return !await deps.signedOutEverywhere(hold.userId, since);
 		}
 		let sessionId = hold.options.sessionId;
-		return sessionId !== undefined && await deps.sessionLive(sessionId);
+		if (sessionId === undefined || !await deps.sessionLive(sessionId)) return false;
+		// Nor signed out everywhere since it was asked for, whatever login it is kept on now.
+		return since === undefined || !deps.signedOutEverywhere
+			|| !await deps.signedOutEverywhere(hold.userId, since);
 	}
 
 	/** Why the hold's person may not start its work: signed out, or no longer able to edit. */
@@ -552,14 +554,18 @@ export function buildHolds(deps: BuildHoldDeps) {
 		sessionId?: string;
 	}): Promise<Admission> {
 		// Made as of now on the database's clock, before its login is read again below: the build it
-		// leads to counts from here, so signing its presser out everywhere from here on refuses it.
-		let asked = deps.storedNow ? await deps.storedNow() : deps.now();
-		let generation = await deps.signOutGeneration?.(input.press.userId);
+		// leads to counts from here, so signing its presser out everywhere from here on refuses it. An
+		// agent's request asked for earlier keeps its own time, and the generation read with it.
+		let given = input.press.options?.asked;
+		let asked = given ?? (deps.storedNow ? await deps.storedNow() : deps.now()).toISOString();
+		let generation = given !== undefined
+			? input.press.options?.generation
+			: await deps.signOutGeneration?.(input.press.userId);
 		let press: BuildPress = {
 			...input.press,
 			options: {
 				...input.press.options ?? { retry: true },
-				asked: asked.toISOString(),
+				asked,
 				...(generation === undefined ? {} : { generation }),
 			},
 		};
@@ -647,6 +653,9 @@ export function buildHolds(deps: BuildHoldDeps) {
 					retry: input.retry ?? false,
 					signIn: true,
 					...(sessionId !== undefined ? { sessionId } : {}),
+					// When it was asked for, before its caller was checked again: its build counts from
+					// then, kept or followed, as one started at once does.
+					...(input.asked !== undefined ? { asked: input.asked.toISOString() } : {}),
 				},
 			});
 			// A request whose start drafts is followed as a kept request (`follow`), so its draft is
@@ -663,10 +672,21 @@ export function buildHolds(deps: BuildHoldDeps) {
 					);
 				} else outcome = ended;
 			};
+			// Asked for at a known time: nothing is queued for it once its person was signed out
+			// everywhere since, whether it starts now, drafts first, or is kept.
+			let askedAt = input.asked;
+			let cutoff = askedAt === undefined || !deps.signedOutEverywhere
+				? input.mayQueue
+				: async () => {
+					let theirs = input.mayQueue ? await input.mayQueue() : true;
+					if (theirs !== true) return theirs;
+					return !await deps.signedOutEverywhere!(input.user.id, askedAt);
+				};
+			let started = cutoff ? { ...input, mayQueue: cutoff } : input;
 			let result = await deps.start(
 				live
 					? {
-						...input,
+						...started,
 						settled: ended => {
 							input.settled?.(ended);
 							told(ended);
@@ -676,7 +696,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 							draftId = id;
 						},
 					}
-					: input,
+					: started,
 			);
 			// Kept on the login it was asked under alone: a sign-out while it started leaves it unkept.
 			let wrapped = live;
