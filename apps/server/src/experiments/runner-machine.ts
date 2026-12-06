@@ -611,6 +611,15 @@ export function holds(state: RunnerState, key: string): boolean {
 		&& !spending(state) && !state.gone;
 }
 
+/**
+ * Whether storage's record of a VM may replace its runner here, as a read back of a lease write that
+ * may have landed unheard does: no live runner, not spent, and owing nothing, so nothing it holds
+ * here is lost. A draining or gone spare may: storage holds its drain mark too.
+ */
+export function readableBack(state: RunnerState): boolean {
+	return !live(state) && !spent(state) && state.pending.length === 0;
+}
+
 /** Whether a VM is a spare a document may lease: unleased, not draining, gone or being spent. */
 export function spare(state: RunnerState): boolean {
 	return state.vm === "spare" && !state.draining && !state.gone && state.pending.length === 0;

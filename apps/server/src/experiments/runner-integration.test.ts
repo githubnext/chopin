@@ -847,6 +847,42 @@ describe("a runner decides on what is so now, and every request of it is its own
 		});
 	}
 
+	it("M8f. a lease that landed unheard on a machine drained before its read back is read back with the drain: the machine is the Planner's runner, draining", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await env.connectPool("pool-1");
+			let leaseIn = env.storage.machines.lease.bind(env.storage.machines);
+			let land!: () => void;
+			let landing = new Promise<void>(resolve => land = resolve);
+			let ended: Promise<void> | undefined;
+			env.storage.machines.lease = async (lease, id, runner, now, within) => {
+				// Its transaction had begun: it lands only after admission stopped waiting for it.
+				ended = landing.then(async () => {
+					await leaseIn(lease, id, runner, now);
+				});
+				throw new WriteGivenUp(`cannot lease pool machine within ${within} ms`, ended);
+			};
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			expect(await m1.poll([])).toEqual({ waiting: true });
+			// The lease lands unheard, and the scaler drains the machine, which it takes for a spare,
+			// before the machine is read back.
+			land();
+			await ended;
+			expect(
+				(await env.req("POST", `/api/pool/machines/${m1.id}/drain`, { login: "member", body: {} }))
+					.status,
+			).toBe(204);
+			await m1.poll([]).catch(() => {});
+			await Bun.sleep(50);
+			await env.runtime.connections.locked("pool", async () => {});
+			let state = env.runtime.runnerState(m1.id);
+			expect(state.lease?.document).toBe(env.channel.id);
+			expect(state.draining).toBe(true);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it(
 		"M7. the pool's demand answers within its wait while a settle is held up, and readers queue one settle between them",
 		async () => {
