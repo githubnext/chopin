@@ -326,6 +326,8 @@ export class BaseBuilds {
 		again = false,
 	) {
 		let text = keyText(key);
+		// A read of storage from before a later revision.
+		if (wanted !== undefined && wanted < this.#newest(text)) return;
 		if (sinceStartMs !== undefined) {
 			let started = this.now() - sinceStartMs;
 			if (started > (this.#started.get(text) ?? -Infinity)) this.#started.set(text, started);
@@ -360,15 +362,22 @@ export class BaseBuilds {
 
 	/**
 	 * Whether a wait, a running build, or one that ended carries revision `wanted` of `key`
-	 * (`rebuild`), or storage was told the base is built at it.
+	 * (`rebuild`), storage was told the base is built at it, or it is older than one of those, as
+	 * a read of storage from before a later one is.
 	 */
 	carries(key: BaseKey, wanted: number): boolean {
 		let text = keyText(key);
-		return this.#waits.get(text)?.wanted === wanted || this.#ending.get(text) === wanted
+		return wanted < this.#newest(text) || this.#waits.get(text)?.wanted === wanted
+			|| this.#ending.get(text) === wanted
 			|| this.#told.get(text) === wanted
 			|| [...this.#building.values()].some(held =>
 				keyText(held.key) === text && held.wanted === wanted
 			);
+	}
+
+	/** The newest revision of key `text` storage wanted (`rebuild`) or was told is built, here. */
+	#newest(text: string): number {
+		return Math.max(this.#wanted.get(text) ?? -Infinity, this.#told.get(text) ?? -Infinity);
 	}
 
 	/** When a build a push asks for of key `text` may start: 15 minutes after a builder last took one. */
@@ -429,6 +438,10 @@ export class BaseBuilds {
 	/** A builder read back after a restart holds builder `lease`'s build, at the revision it is for. */
 	restore(lease: BuilderLeaseRecord) {
 		if (this.#building.has(lease.id)) return;
+		let text = keyText(lease);
+		if (lease.wantedRevision !== undefined && lease.wantedRevision > this.#newest(text)) {
+			this.#wanted.set(text, lease.wantedRevision);
+		}
 		this.#building.set(lease.id, {
 			key: { repositoryId: lease.repositoryId, os: lease.os, image: lease.image },
 			repository: { owner: lease.repositoryOwner, name: lease.repositoryName },
