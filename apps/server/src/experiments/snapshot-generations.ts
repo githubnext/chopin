@@ -133,13 +133,23 @@ export function acknowledgeSnapshot(
 		...(next
 			? {
 				state: {
-					...state,
+					...withoutFork(state),
 					head: record(checkpoint, machine.id, now, locator.data!, report.manifestSha256!),
 					issuedTurns: index === -1 ? [] : issued.slice(index + 1),
 				},
 			}
 			: {}),
 	};
+}
+
+/**
+ * A state whose chain recorded its first generation: a fork it started from another document's saved
+ * point ends there, its objects now in this document's own prefix, and is kept only as what it was.
+ */
+function withoutFork(state: SnapshotState): SnapshotState {
+	if (!state.fork) return state;
+	let { fork, ...rest } = state;
+	return { ...rest, forkedFrom: { document: fork.document, generation: fork.record.generation } };
 }
 
 export function storeIssuedSnapshotTurn(
@@ -178,6 +188,12 @@ export type SnapshotWake =
 		 * the generation after `head`, Chopin's latest.
 		 */
 		rollback?: { head: number };
+		/**
+		 * The Planner starts from saved point `generation` of chain `chain` of another document,
+		 * `document`: its disk only, read from that document's files, whose digest the record names at
+		 * this chain's generation 0.
+		 */
+		fork?: { document: string; chain: string; generation: number };
 	}
 	| { kind: "pending" | "revoked" | "changed" | "legacy" | "reset" };
 
@@ -206,15 +222,23 @@ export function prepareSnapshotWake(
 	// A saved point a person asked to restore is what this wake restores, then publishes as the next
 	// generation.
 	let restore = state?.head && state.rollback?.record;
+	// Another document's saved point a fork starts from, until this chain records its first generation:
+	// its disk, at this chain's generation 0.
+	let fork = !state?.head ? state?.fork : undefined;
 	return {
 		result: {
 			kind: "ready",
 			chain,
 			generation: restore?.generation ?? state?.head?.generation ?? 0,
-			digest: restore?.digest ?? state?.head?.digest ?? base.digest,
+			digest: restore?.digest ?? state?.head?.digest ?? fork?.record.digest ?? base.digest,
 			...(restore ? { turn: restore.turn } : state?.head ? { turn: state.head.turn } : {}),
 			helperKeyId: helperKeyId!,
 			...(restore ? { rollback: { head: state!.head!.generation } } : {}),
+			...(fork
+				? {
+					fork: { document: fork.document, chain: fork.chain, generation: fork.record.generation },
+				}
+				: {}),
 		},
 		...(machine.snapshotMode?.chain === chain ? {} : { mode: "image" }),
 		...(state?.machineId === machine.id ? {} : {
@@ -230,6 +254,8 @@ export function prepareSnapshotWake(
 				...(notices?.length ? { notices } : {}),
 				...(state?.head ? { head: state.head } : {}),
 				...(state?.rollback ? { rollback: state.rollback } : {}),
+				...(state?.fork ? { fork: state.fork } : {}),
+				...(state?.forkedFrom ? { forkedFrom: state.forkedFrom } : {}),
 			},
 		}),
 	};

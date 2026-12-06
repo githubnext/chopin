@@ -185,7 +185,10 @@ function pair(cookie: string): string {
 	return cookie.split(";", 1)[0]!;
 }
 
-async function setup(random?: () => number) {
+async function setup(
+	random?: () => number,
+	fork?: Parameters<typeof registerChannelRoutes>[2]["fork"],
+) {
 	let now = new Date("2026-08-13T12:00:00.000Z");
 	let storage = new MemoryStorage();
 	await storage.users.put({ id: "U_octocat", login: "octocat", avatarUrl: "avatar", now });
@@ -297,6 +300,7 @@ async function setup(random?: () => number) {
 		},
 		random,
 		references: new GitHubReferences(referenceSource),
+		...(fork ? { fork } : {}),
 	});
 	return {
 		router,
@@ -400,6 +404,70 @@ describe("channel routes", () => {
 		expect((await storage.collaboration.load(body.channel.id, now))?.channel.id).toBe(
 			body.channel.id,
 		);
+	});
+
+	it("creates a document whose Planner starts from another's saved point, on Linux, or refuses before it is made", async () => {
+		let started: Array<[string, string, number]> = [];
+		let { router, storage, cookie, deleted } = await setup(undefined, {
+			refusal: async source =>
+				source === "refused"
+					? Response.json({ error: "fork-unavailable" }, { status: 409 })
+					: undefined,
+			start: async (document, source, generation) => {
+				started.push([document, source, generation]);
+				return source === "changed"
+					? Response.json({ error: "saved-points-busy" }, { status: 409 })
+					: undefined;
+			},
+		});
+		let create = async (body: Record<string, unknown>) => {
+			let answer = await router.handle(
+				request("/api/repositories/octo-org/score/channels", cookie, {
+					method: "POST",
+					headers: { "content-type": "application/json", origin: "https://chopin.test" },
+					body: JSON.stringify(body),
+				}),
+			);
+			return { status: answer!.status, body: await answer!.json() };
+		};
+		let made = await create({
+			title: "Try it the other way",
+			fork: { document: "source", generation: 2 },
+		});
+		expect(made.status).toBe(201);
+		let id = made.body.channel.id;
+		expect(started).toEqual([[id, "source", 2]]);
+		expect((await storage.channels.get(id))?.needs).toEqual(["os:linux"]);
+		// Refused before anything is made: nothing to take back.
+		expect(await create({ title: "Nope", fork: { document: "refused", generation: 1 } })).toEqual({
+			status: 409,
+			body: { error: "fork-unavailable" },
+		});
+		expect(
+			(await create({
+				title: "On Windows",
+				os: "windows",
+				fork: { document: "source", generation: 1 },
+			}))
+				.body.error,
+		).toBe("fork-unavailable");
+		expect(started).toHaveLength(1);
+		// The source changed between the check and the start: the new document goes again.
+		let raced = await create({ title: "Raced", fork: { document: "changed", generation: 1 } });
+		expect(raced).toEqual({ status: 409, body: { error: "saved-points-busy" } });
+		let racedId = started.at(-1)![0];
+		expect(deleted).toEqual([racedId]);
+		expect(await storage.channels.get(racedId)).toBeUndefined();
+		// A Chopin that keeps no saved points says so.
+		let plain = await setup();
+		let off = await plain.router.handle(
+			request("/api/repositories/octo-org/score/channels", plain.cookie, {
+				method: "POST",
+				headers: { "content-type": "application/json", origin: "https://chopin.test" },
+				body: JSON.stringify({ fork: { document: "source", generation: 1 } }),
+			}),
+		);
+		expect([off!.status, (await off!.json()).error]).toEqual([404, "snapshot-images-off"]);
 	});
 
 	it("creates a document on the OS asked, the pool's default unless it names one, still open to change", async () => {
