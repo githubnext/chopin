@@ -1184,8 +1184,6 @@ export type Chat = {
 	 * is never the one let go.
 	 */
 	machineEnding?: Map<string, Promise<void>>;
-	/** Each message's row writes and deletes under way, by thread and message, in order (`rowTurn`). */
-	rowTurns?: Map<string, Promise<void>>;
 	/**
 	 * Senders whose access could not be read, whose waiting messages are held until `next` (`hold`):
 	 * since when, the current wait between asks, and the timer that asks again.
@@ -2604,7 +2602,7 @@ function lineStore(
 async function saveRow(context: Room, item: Queued): Promise<void> {
 	let line = lineStore(context);
 	let thread = lineThread(context);
-	await rowTurn(context.chat, thread, item.entry, async () => {
+	await rowTurn(context.room, thread, item.entry, async () => {
 		await line?.store.put(line.lease(), rowOf(context.room, thread, item, new Date()));
 		// Its message's row written again is the one to keep: an earlier one that could not be let go
 		// is no longer to be (`forgetRow`), as that would let this one go.
@@ -2618,22 +2616,28 @@ async function saveRow(context: Room, item: Queued): Promise<void> {
 }
 
 /**
- * Runs `step`, a write or delete of one message's row, once the ones asked for it before have
- * ended: a delete under way never lets go a row written after it was asked for.
+ * Each message's row writes and deletes under way in this process, by document, thread and message:
+ * across Chat lifetimes, as a room closes and opens again (`rowTurn`).
+ */
+let rowTurns = new Map<string, Promise<void>>();
+
+/**
+ * Runs `step`, a write or delete of one message's row, once the ones asked for it before in this
+ * process have ended, by any Chat of its document: a delete under way never lets go a row written
+ * after it was asked for.
  */
 async function rowTurn(
-	chat: Chat,
+	room: string,
 	thread: string,
 	entry: string,
 	step: () => Promise<void>,
 ): Promise<void> {
-	let key = JSON.stringify([thread, entry]);
-	let turns = chat.rowTurns ??= new Map();
-	let done = (turns.get(key) ?? Promise.resolve()).then(step);
+	let key = JSON.stringify([room, thread, entry]);
+	let done = (rowTurns.get(key) ?? Promise.resolve()).then(step);
 	let settled = done.then(() => {}, () => {});
-	turns.set(key, settled);
+	rowTurns.set(key, settled);
 	void settled.then(() => {
-		if (turns.get(key) === settled) turns.delete(key);
+		if (rowTurns.get(key) === settled) rowTurns.delete(key);
 	});
 	await done;
 }
@@ -2655,7 +2659,7 @@ async function forgetRow(context: RowContext, entry: string): Promise<void> {
 	let line = lineStore(context);
 	if (!line) return;
 	let thread = lineThread(context);
-	await rowTurn(context.chat, thread, entry, async () => {
+	await rowTurn(context.room, thread, entry, async () => {
 		try {
 			await line.store.delete(line.lease(), context.room, thread, entry);
 		} catch (err) {
@@ -2917,7 +2921,7 @@ export async function endWaitingForMachine(
 	if (chat.closed) return 0;
 	let gone = chat.queue.filter(item => {
 		let entry = chat.entries.find(value => value.id === item.entry);
-		return !!entry?.queued?.machine && entry.queued.position !== undefined && ends(entry);
+		return !!entry?.queued?.machine && ends(entry);
 	});
 	if (gone.length === 0) return 0;
 	for (let item of gone) chat.queue.splice(chat.queue.indexOf(item), 1);
