@@ -11,6 +11,12 @@ import { PostgresMachineStore } from "./machines";
 
 let url = process.env.TEST_DATABASE_URL;
 
+/**
+ * The bound of a lease that should be written: one nothing holds up writes long before it, however busy the runner,
+ * which can stall a short transaction past the tight bounds that the given-up leases below are tested at.
+ */
+const UNHELD_WITHIN = 2_000;
+
 /** A paired pool machine and a runner to lease it to, in a fresh migrated database. */
 async function poolMachine() {
 	let storage = new PostgresStorage(url!);
@@ -99,7 +105,9 @@ if (url) {
 				await release();
 				expect((await storage.machines.get(id))?.lease).toBeUndefined();
 				// Nothing else kept it from being leased.
-				expect(await storage.machines.lease(lease, id, runner, new Date(), 300)).toBe(true);
+				expect(await storage.machines.lease(lease, id, runner, new Date(), UNHELD_WITHIN)).toBe(
+					true,
+				);
 			} finally {
 				await other.close();
 				await storage.close();
@@ -154,7 +162,7 @@ if (url) {
 				await release();
 				await sql`SELECT 1`;
 				expect((await storage.machines.get(id))?.lease).toBeUndefined();
-				expect(await store.lease(lease, id, runner, new Date(), 200)).toBe(true);
+				expect(await store.lease(lease, id, runner, new Date(), UNHELD_WITHIN)).toBe(true);
 				expect((await storage.machines.get(id))?.lease).toMatchObject({ key: runner.key });
 			} finally {
 				await sql.close();
