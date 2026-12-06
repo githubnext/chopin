@@ -1632,6 +1632,22 @@ export const TURN_REQUIRED =
 	+ "so it starts nothing: builds, Planner turns and answers run on the AI accounts of the person "
 	+ "whose turn asks for them. Make it from within a turn.";
 
+/**
+ * What an MCP call is answered when it reached a server standing by to take over that couldn't
+ * serve it in time: a JSON-RPC error a client shows as it is, beside the HTTP 503 and Retry-After.
+ * Its request's id isn't read, so the error names none.
+ */
+export const RESTARTING = JSON.stringify({
+	jsonrpc: "2.0",
+	id: null,
+	error: {
+		code: -32000,
+		message: "Chopin is restarting, and the server taking over isn't serving yet. Nothing in this "
+			+ "request was run. Send it again in a second.",
+		data: { retryAfterSeconds: 1 },
+	},
+});
+
 /** Whether a tool call starts a model or a build, on somebody's AI accounts. */
 function startsWork(tool: { name: string; arguments: Record<string, unknown> }): boolean {
 	if (["build_plan", "invoke_planner", "answer_decision"].includes(tool.name)) return true;

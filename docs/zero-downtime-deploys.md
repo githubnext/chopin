@@ -9,7 +9,7 @@ To achieve zero downtime, run two container slots (`chopin-a` and `chopin-b`) be
 Starting the new slot with `HANDOVER=wait` while the active slot holds `chopin:writer` puts the new slot in **standby**:
 
 - `GET /api/health/live` returns `200 standby`, and `GET /api/health/ready` returns `503`.
-- Static assets serve immediately; other requests wait up to `HANDOVER_HOLD_MS` before returning `503` with `Retry-After: 1`.
+- Static assets serve immediately; other requests wait up to `HANDOVER_HOLD_MS` before returning `503` with `Retry-After: 1`. For a call to `/mcp`, that response's body is a JSON-RPC error saying that Chopin is restarting, that nothing in the request ran, and to send it again.
 - Every 100 ms, standby checks the lease lock-free (`leases.peek`) and claims it after the active slot releases it or it expires.
 - With stored credentials sealed under Key Vault, standby has Key Vault unwrap the keys of the stored sign-ins and their people's AI credentials while it waits, so taking over asks Key Vault less. This is best effort, within limits ([Seal stored credentials under a Key Vault key](self-hosting.md#seal-stored-credentials-under-a-key-vault-key)).
 
