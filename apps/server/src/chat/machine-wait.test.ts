@@ -382,3 +382,43 @@ test("a Retry's own running row stays though its message's old row couldn't be l
 	await Bun.sleep(10);
 	expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([ask.requestId]);
 });
+
+test("a Retry's row written while an old row of its message is still being let go is written after that, and stays", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	let remove = h.line.delete.bind(h.line);
+	let deletes = 0;
+	let deleting = Promise.withResolvers<void>();
+	let deleted = Promise.withResolvers<void>();
+	h.line.delete = async (...args) => {
+		// The first delete, as the message ends, fails; the next, as the line resumes, is held.
+		if (++deletes === 1) throw new Error("the row can't be deleted now");
+		deleting.resolve();
+		await deleted.promise;
+		await remove(...args);
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await Chat.endWaitingForMachine(h.context, DIDNT_START);
+		// The line resumes, and lets the old row go again: that delete is under way.
+		Chat.resume(h.context);
+		await deleting.promise;
+		// The machine is back, and its sender asks again meanwhile.
+		h.context.plannerNotAttached = undefined;
+		let frames: Frame[] = [];
+		let retried = Chat.retry(h.context, speaking("ana", frames), retrying(ask.requestId));
+		await Bun.sleep(10);
+		deleted.resolve();
+		await retried;
+		await until(() => h.prompts.length === 1);
+		expect(frames).toEqual([
+			expect.objectContaining({ kind: "chat:retry", message: ask.requestId }),
+		]);
+		expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([ask.requestId]);
+	} finally {
+		deleted.resolve();
+		logged.mockRestore();
+	}
+});
