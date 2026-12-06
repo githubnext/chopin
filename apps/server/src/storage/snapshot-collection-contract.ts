@@ -266,6 +266,95 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 			}
 		});
 
+		it("starts a document's Planner from another's saved point, which that document's collections keep until the fork saves its own", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { userId, channelId, repositoryId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				expect(await storage.machines.spend(lease, runner.machine.id, new Date())).toBe(true);
+				let document = async (repository = repositoryId) => {
+					let created = id("forked");
+					await storage.channels.create({
+						id: created,
+						repositoryId: repository,
+						repositoryOwner: "octo-org",
+						repositoryName: "score",
+						title: `Fork ${created.slice(-6)}`,
+						createdBy: userId,
+						now: new Date(),
+					});
+					return created;
+				};
+				let fork = await document();
+				let elsewhere = await document(id("other-repository"));
+				// Only a saved point the source's current chain recorded, in the fork's own repository.
+				expect(await storage.machines.startFork(lease, fork, channelId, 2)).toBe("unknown");
+				expect(await storage.machines.startFork(lease, elsewhere, channelId, 1)).toBe("unknown");
+				expect(await storage.machines.startFork(lease, channelId, channelId, 1)).toBe("unknown");
+				expect(await storage.machines.startFork(lease, id("gone"), channelId, 1)).toBeUndefined();
+				// A collection of the source read its roots without the fork, so the fork waits for its end.
+				let begun = await storage.machines.beginDocumentCollection(lease, repositoryId, channelId);
+				if (begun === "busy") throw new Error("the collection didn't begin");
+				expect(await storage.machines.startFork(lease, fork, channelId, 1)).toBe("busy");
+				await storage.machines.endCollection(lease, begun.epoch);
+				expect(await storage.machines.startFork(lease, fork, channelId, 1)).toBe("forked");
+				expect(await storage.machines.startFork(lease, fork, channelId, 1)).toBe("started");
+				// A second fork whose Planner is reset before it saves lets go of the saved point.
+				let abandoned = await document();
+				expect(await storage.machines.startFork(lease, abandoned, channelId, 1)).toBe("forked");
+				await storage.channels.markPlannerReset(abandoned, new Date(Date.now() + 1_000));
+				// The source is reset: its old chain's saved point stays while the fork waits on it.
+				await storage.channels.markPlannerReset(channelId, new Date(Date.now() + 1_000));
+				let kept = {
+					chain: "planner-0",
+					generation: 1,
+					snapshotId: `snap-${"1".repeat(32)}`,
+					manifestSha256: "1".repeat(64),
+				};
+				let roots = async () => {
+					let collection = await storage.machines.beginDocumentCollection(
+						lease,
+						repositoryId,
+						channelId,
+					);
+					if (collection === "busy") throw new Error("the collection didn't begin");
+					await storage.machines.endCollection(lease, collection.epoch);
+					return collection.generations;
+				};
+				expect(await roots()).toEqual([kept]);
+				// The fork's first wake names that saved point's files at its own generation 0.
+				let next = await leasedRunner(storage, lease, userId, fork);
+				let woken = await storage.machines.editSnapshots(
+					lease,
+					fork,
+					next.machine.id,
+					view => prepareSnapshotWake(view, fork, base),
+					{
+						baseSignerId: base.machineId,
+						pinBase: { id: base.id, os: base.os, image: base.image },
+					},
+				);
+				expect(woken).toMatchObject({
+					kind: "ready",
+					chain: "planner-0",
+					generation: 0,
+					digest: "1".repeat(64),
+					fork: { document: channelId, chain: "planner-0", generation: 1 },
+				});
+				// Once the fork saves its own first generation, nothing waits on the source's.
+				expect(await save(storage, lease, fork, next, base, 1)).toBe(true);
+				expect(await roots()).toEqual([]);
+				let forked = await storage.machines.editSnapshots(lease, fork, undefined, view => ({
+					result: view.state,
+				}));
+				expect(forked?.fork).toBeUndefined();
+				expect(forked?.forkedFrom).toEqual({ document: channelId, generation: 1 });
+				expect(forked?.head?.generation).toBe(1);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("keeps an archived document's chain, and nothing of a deleted one", async () => {
 			let storage = await openedStorage(factory);
 			try {

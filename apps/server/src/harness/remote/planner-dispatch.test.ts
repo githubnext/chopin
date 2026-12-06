@@ -11,6 +11,7 @@ import {
 import { AGENT_FEATURES, AGENT_VERSION, LINK_CLOSE } from "@chopin/agent-link";
 import {
 	CONNECTOR_CAPABILITIES_HEADER,
+	SNAPSHOT_FORK_CAPABILITY,
 	CONNECTOR_DRAINING_HEADER,
 	CONNECTOR_GUESTS_HEADER,
 	CONNECTOR_PLANNER_COMMAND_HEADER,
@@ -3678,11 +3679,11 @@ describe("the pool", () => {
 		end: "lost" | "goodbye" = "lost",
 	) {
 		let { first, visit, send, channel, server, storage } = world;
-		let grant = async (machine: typeof first) =>
+		let grant = async (machine: typeof first, document = channel.id) =>
 			send("/api/connector/snapshot-store", {
 				bearer: machine.token,
 				headers: CONNECTOR,
-				body: { planner: await machine.credential() },
+				body: { planner: await machine.credential(document) },
 			});
 		await visit();
 		await first.poll([]);
@@ -3960,6 +3961,113 @@ describe("the pool", () => {
 		});
 		expect(begin.status).toBe(200);
 		expect(await begin.json()).toMatchObject({ fromGeneration: 1, generation: 3 });
+	});
+
+	/**
+	 * A document whose Planner saved point 1 on a pool machine, and a new document of its repository,
+	 * whose Planner no machine has started.
+	 */
+	async function forkable(more: Parameters<typeof pooled>[1] = {}) {
+		let signing = snapshotTestKey();
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing, openssl: "openssl" },
+			snapshotStore: store,
+			...more,
+		});
+		let saved = await savePoolImage(world, store.objects);
+		let fork = crypto.randomUUID();
+		await world.storage.channels.create({
+			id: fork,
+			repositoryId: world.channel.repositoryId,
+			repositoryOwner: world.channel.repositoryOwner,
+			repositoryName: world.channel.repositoryName,
+			title: "Started from a saved point",
+			createdBy: world.channel.createdBy,
+			now: new Date(),
+		});
+		/** A pool machine whose snapshot engine forks, as its connector says. */
+		let forker = (label: string) =>
+			world.machine(label, {
+				headers: {
+					[CONNECTOR_CAPABILITIES_HEADER]:
+						`os:linux,arch:x64,size:8,image:test-image,${SNAPSHOT_FORK_CAPABILITY}`,
+				},
+			});
+		return { ...world, ...saved, signing, fork, forker };
+	}
+
+	it("starts a new document's Planner from another's saved point, its disk only, read through a credential that can't write", async () => {
+		let world = await forkable();
+		let { runtime, channel, fork, grant, digest, base, signing, visit, second } = world;
+		// No pool machine says its engine forks: a fork that couldn't start is never taken.
+		let refused = await runtime.forkRefusal(channel.id, 1, channel.repositoryId);
+		expect([refused?.status, (await refused?.json())?.error]).toEqual([409, "fork-unavailable"]);
+		let forker = await world.forker("forker");
+		expect(await runtime.forkRefusal(channel.id, 1, channel.repositoryId)).toBeUndefined();
+		let unknown = await runtime.forkRefusal(channel.id, 7, channel.repositoryId);
+		expect([unknown?.status, (await unknown?.json())?.error]).toEqual([
+			404,
+			"saved-point-not-found",
+		]);
+		let elsewhere = await runtime.forkRefusal(channel.id, 1, "another-repository");
+		expect([elsewhere?.status, (await elsewhere?.json())?.error]).toEqual([
+			404,
+			"fork-source-not-found",
+		]);
+		expect(await runtime.startFork(fork, channel.id, 1)).toBeUndefined();
+		// The fork's first wake names saved point 1's disk at the new chain's generation 0.
+		await visit(fork);
+		// The source's own Planner, asked for again, goes to the other machine.
+		expect((await second.poll([])).planners).toEqual([expect.objectContaining({ id: channel.id })]);
+		expect((await forker.poll([])).planners).toEqual([expect.objectContaining({ id: fork })]);
+		let answer = await grant(forker, fork);
+		expect(answer.status).toBe(200);
+		let woken = await answer.json();
+		expect(woken.chain).toBe("planner-0");
+		expect(woken.turn).toBeUndefined();
+		expect(woken.rollback).toBeUndefined();
+		expect(woken.base.id).toBe(base.id);
+		expect(
+			verifySigned(woken.record, trustedKeys([signing.publicKey]), "record", Date.now()).fields,
+		).toEqual({ document: fork, generation: 0, digest, helperKeyId: expect.any(String) });
+		expect(woken.fork).toMatchObject({ chain: "planner-0", generation: 1 });
+		expect(woken.fork.url).toBe(
+			`https://chopinsnap.blob.core.windows.net/snapshots/${channel.repositoryId}/${channel.id}`,
+		);
+		// The source's files are read, never written, whatever the machine does with the credential.
+		expect(new URLSearchParams(woken.fork.credential.sas).get("sp")).toBe("r");
+		expect(new URLSearchParams(woken.credential.sas).get("sp")).toBe("rcw");
+		// A fork's first wake never carries a memory record or memory key: memory never crosses documents.
+		expect(JSON.stringify(woken)).not.toMatch(/memory/i);
+	});
+
+	it("gives a fork's first wake only to a machine whose engine forks, and refuses forks of encrypted saved files", async () => {
+		let world = await forkable();
+		let { runtime, channel, fork, grant, visit, second } = world;
+		let forker = await world.forker("forker");
+		expect(await runtime.startFork(fork, channel.id, 1)).toBeUndefined();
+		await visit(fork);
+		expect((await forker.poll([])).planners).toEqual([expect.objectContaining({ id: channel.id })]);
+		expect((await second.poll([])).planners).toEqual([expect.objectContaining({ id: fork })]);
+		let answer = await grant(second, fork);
+		expect([answer.status, (await answer.json()).error]).toEqual([
+			409,
+			"snapshot-fork-unsupported",
+		]);
+		let encrypted = await forkable({
+			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(3)),
+		});
+		await encrypted.forker("forker");
+		let refused = await encrypted.runtime.forkRefusal(
+			encrypted.channel.id,
+			1,
+			encrypted.channel.repositoryId,
+		);
+		expect([refused?.status, (await refused?.json())?.message]).toEqual([
+			409,
+			"Chopin can't start a document from a saved point while snapshot encryption is on: forks of encrypted saved files aren't available yet.",
+		]);
 	});
 
 	it("tells a person that saved points need snapshot images, which are off, and refuses saved point 0", async () => {

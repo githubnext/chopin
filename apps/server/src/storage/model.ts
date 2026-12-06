@@ -620,6 +620,14 @@ export type SnapshotState = {
 	 * can't be restored.
 	 */
 	sealed?: true;
+	/**
+	 * The Planner starts from another document's saved point: `record` is that generation of chain
+	 * `chain` of document `document`, as Chopin recorded it there. Its objects stay in that document's
+	 * prefix until this chain's first save is recorded, which copies them in, and ends the fork.
+	 */
+	fork?: { document: string; chain: string; record: SnapshotGeneration };
+	/** The saved point a fork started this chain from, once its first save was recorded. */
+	forkedFrom?: { document: string; generation: number };
 	loss?: {
 		at: number;
 		turn?: string;
@@ -867,6 +875,8 @@ export type StoredSnapshotKey = {
 	wrapperId: string;
 	wrapped: Uint8Array;
 };
+/** What starting a document's Planner from another document's saved point came to. */
+export type ForkStarted = "forked" | "unknown" | "started" | "busy";
 /** What a document's prefix held when its last collection listed it, after that collection's deletes. */
 export type SnapshotUsage = {
 	document: string;

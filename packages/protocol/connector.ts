@@ -53,6 +53,12 @@ export const POOL_CHOICE = "pool";
  * launch goes only to a machine that has every label its document needs.
  */
 export const CONNECTOR_CAPABILITIES_HEADER = "chopin-connector-capabilities";
+/**
+ * The label a connector adds itself where its snapshot engine starts a Planner from another
+ * document's saved point (`atomic snapshots host fork`): Chopin takes a fork only while a pool
+ * machine says it, and gives a fork's first wake only to one that does.
+ */
+export const SNAPSHOT_FORK_CAPABILITY = "snapshot:fork";
 /** A capability label: a kind and a value, such as `os:windows` or `tool:cuda`. */
 export const CAPABILITY_LABEL = /^[a-z0-9][a-z0-9._-]{0,31}:[a-z0-9][a-z0-9._-]{0,63}$/;
 /** At most this many labels a machine reports, and a document needs. */

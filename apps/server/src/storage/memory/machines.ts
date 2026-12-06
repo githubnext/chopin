@@ -18,6 +18,7 @@ import type {
 	CreateMachine,
 	DocumentCollection,
 	EarlierRunner,
+	ForkStarted,
 	KeptGeneration,
 	Lease,
 	MachineTokens,
@@ -842,6 +843,40 @@ export class MemoryMachineStore implements MachineStore {
 		}
 		this.#memoryKeyImages.set(issue, digest);
 	}
+	async startFork(
+		lease: Lease,
+		document: string,
+		source: string,
+		generation: number,
+	): Promise<ForkStarted | undefined> {
+		this.assertLease(lease);
+		let chain = this.snapshotChain(document);
+		let target = this.documentOf(document);
+		if (!chain || !target) return undefined;
+		let from = this.documentOf(source);
+		if (!from || source === document || from.repositoryId !== target.repositoryId) return "unknown";
+		if (this.#collections.has(document) || this.#collections.has(source)) return "busy";
+		if (this.#snapshotState.has(document) || this.#generations.get(document)?.length) {
+			return "started";
+		}
+		let found = (this.#generations.get(source) ?? []).find(recorded =>
+			recorded.chain === from.chain && recorded.generation === generation
+		);
+		if (!found) return "unknown";
+		let { chain: _, ...record } = structuredClone(found);
+		let kept = this.#snapshotState.get(source);
+		let baseContent = kept?.chain === from.chain && kept.baseId === record.baseId
+			? kept.baseContent
+			: undefined;
+		this.#snapshotState.set(document, {
+			chain,
+			machineId: "",
+			baseId: record.baseId,
+			...(baseContent ? { baseContent: structuredClone(baseContent) } : {}),
+			fork: { document: source, chain: from.chain, record },
+		});
+		return "forked";
+	}
 	async revokeSnapshotSigner(lease: Lease, id: string, now: Date) {
 		this.assertLease(lease);
 		let found = this.#machines.get(id);
@@ -855,7 +890,7 @@ export class MemoryMachineStore implements MachineStore {
 		).map(machine => machine.id);
 		let documents = [...this.#snapshotState].flatMap(([document, state]) =>
 			this.snapshotChain(document) === state.chain
-				&& (state.head || state.loss && !state.loss.settled)
+				&& (state.head || state.fork || state.loss && !state.loss.settled)
 				? [{ document, chain: state.chain }]
 				: []
 		);
@@ -899,6 +934,20 @@ export class MemoryMachineStore implements MachineStore {
 					manifestSha256,
 				}))
 			: [];
+		// What another document's fork waits to copy from this one, whatever this one holds now: a
+		// fork its document's current chain still waits on, until it records its first generation.
+		for (let [forking, state] of this.#snapshotState) {
+			if (state.fork?.document !== document || this.documentOf(forking)?.chain !== state.chain) {
+				continue;
+			}
+			let { chain, record } = state.fork;
+			generations.push({
+				chain,
+				generation: record.generation,
+				snapshotId: record.snapshotId,
+				manifestSha256: record.manifestSha256,
+			});
+		}
 		let epoch = ++this.#collectionEpochs;
 		this.#collections.set(document, {
 			epoch,
