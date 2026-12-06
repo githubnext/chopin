@@ -669,6 +669,68 @@ describe("a runner decides on what is so now, and every request of it is its own
 		}
 	});
 
+	it("M8b. a lease whose commit landed but whose answer was lost is read back before its machine takes anything, and the machine runs the Planner", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await env.connectPool("pool-1");
+			let leaseIn = env.storage.machines.lease.bind(env.storage.machines);
+			let tries = 0;
+			env.storage.machines.lease = async (lease, id, runner, now, within) => {
+				tries++;
+				// It commits, and the connection closes before its answer arrives.
+				expect(await leaseIn(lease, id, runner, now, within)).toBe(true);
+				throw unavailable("cannot lease pool machine: the connection closed");
+			};
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			// Read back as the Planner's runner, the machine takes it without leasing it again.
+			let placed: Array<{ id: string }> | undefined;
+			for (let poll = 0; poll < 3 && !placed?.length; poll++) placed = (await m1.poll([])).planners;
+			expect(placed?.map(planner => planner.id)).toEqual([env.channel.id]);
+			expect(tries).toBe(1);
+			expect(env.runtime.runnerState(m1.id).lease?.document).toBe(env.channel.id);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("M8c. a machine read back slowly holds no other machine's admission, and takes nothing itself until its read back is in", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await env.connectPool("pool-1");
+			let m2 = await env.connectPool("pool-2");
+			let leaseIn = env.storage.machines.lease.bind(env.storage.machines);
+			let failed = false;
+			env.storage.machines.lease = async (lease, id, runner, now, within) => {
+				if (id !== m1.id || failed) return leaseIn(lease, id, runner, now, within);
+				failed = true;
+				// Whether it committed isn't known.
+				throw unavailable("cannot lease pool machine: the connection closed");
+			};
+			let getIn = env.storage.machines.get.bind(env.storage.machines);
+			let open!: () => void;
+			let gate = new Promise<void>(resolve => open = resolve);
+			env.storage.machines.get = async (id: string) => {
+				if (id === m1.id && new Error().stack?.includes("readBack")) await gate;
+				return getIn(id);
+			};
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			expect(await m1.poll([])).toEqual({ waiting: true });
+			await Bun.sleep(POOL_LEASE_WITHIN_MS);
+			// pool-1's read back is held up; pool-2 takes the Planner meanwhile.
+			expect(await m1.poll([])).toEqual({ waiting: true });
+			expect((await m2.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
+				env.channel.id,
+			]);
+			expect(await m1.poll([])).toEqual({ waiting: true });
+			expect(env.runtime.runnerState(m1.id).lease).toBeUndefined();
+			open();
+			await env.runtime.connections.locked("pool", async () => {});
+			expect(env.runtime.runnerState(m1.id).vm).toBe("spare");
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it(
 		"M7. the pool's demand answers within its wait while a settle is held up, and readers queue one settle between them",
 		async () => {
