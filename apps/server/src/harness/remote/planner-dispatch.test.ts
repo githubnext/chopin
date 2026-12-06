@@ -2293,7 +2293,7 @@ describe("the pool", () => {
 			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
 			snapshotStore: fakeSnapshotStore(),
 		});
-		let { first, channel, visit, send, instructions } = world;
+		let { first, second, channel, visit, send, instructions, skew } = world;
 		let built = "b".repeat(40);
 		let head = "c".repeat(40);
 		await visit();
@@ -2324,9 +2324,33 @@ describe("the pool", () => {
 		for (let i = 0; i < 20 && !instructions.length; i++) await Bun.sleep(5);
 		expect(instructions).toEqual([[channel.id, expect.stringContaining(`built at ${built}`)]]);
 		expect(instructions[0]![1]).toContain(`now points at ${head}`);
-		// A later wake from the base is told again.
+		// A grant renewed for the same wake doesn't arm it again.
 		await wake();
 		expect((await status({ state: "ready", baseCommit: built, head })).status).toBe(204);
+		await Bun.sleep(20);
+		expect(instructions).toHaveLength(1);
+		// A later wake on another machine is told again.
+		await first.disconnect();
+		// A runner whose Planner never attached waits 2 minutes for its machine to come back.
+		skew.ms += 2 * 60_000 + 1;
+		await visit();
+		expect(await second.poll([])).toMatchObject({ planners: [{ id: channel.id }] });
+		let secondPlanner = await second.credential();
+		let ask = (path: string, body: object) =>
+			send(path, {
+				bearer: second.token,
+				headers: CONNECTOR,
+				body: { planner: secondPlanner, ...body },
+			});
+		expect((await ask("/api/connector/snapshot-store", {})).status).toBe(200);
+		expect(
+			(await ask("/api/connector/snapshot-store/status", {
+				state: "ready",
+				baseCommit: built,
+				head,
+			}))
+				.status,
+		).toBe(204);
 		for (let i = 0; i < 20 && instructions.length < 2; i++) await Bun.sleep(5);
 		expect(instructions).toHaveLength(2);
 		// Only with both commits, only once ready, and only when they differ.
