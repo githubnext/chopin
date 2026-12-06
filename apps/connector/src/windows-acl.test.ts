@@ -29,6 +29,7 @@ import {
 } from "./windows-acl";
 import { userHome } from "./home";
 import { machineFile, secureState } from "./machine";
+import { windowsPowerShell } from "./windows-elevate";
 import { icaclsFolders } from "./windows-sandbox";
 
 const windows = process.platform === "win32";
@@ -167,14 +168,20 @@ test.skipIf(!windows)("a launch may see its own folder, and nothing in it by tha
 	expect(said).not.toMatch(/BUILTIN\\Users:\(OI\)|BUILTIN\\Users:\(CI\)/);
 });
 
-/** `path`'s owner, group and access as SDDL, as PowerShell reads them. */
+/**
+ * `path`'s owner, group and access as SDDL, as Windows' own PowerShell reads them, with its own
+ * modules: a `PSModulePath` a newer PowerShell set would keep it from loading them.
+ */
 function sddl(path: string) {
-	return execFileSync("powershell.exe", [
+	let env = Object.fromEntries(
+		Object.entries(process.env).filter(([name]) => name.toLowerCase() !== "psmodulepath"),
+	);
+	return execFileSync(windowsPowerShell(), [
 		"-NoProfile",
 		"-NonInteractive",
 		"-Command",
-		`(Get-Acl -LiteralPath '${path}').Sddl`,
-	]).toString().trim();
+		`(Get-Acl -LiteralPath '${path.replaceAll("'", "''")}').Sddl`,
+	], { env }).toString().trim();
 }
 
 test.skipIf(!windows)(
@@ -209,6 +216,11 @@ test.skipIf(!windows)(
 		expect(letEveryoneSee(launches)).toBe(true);
 		expect(sddl(launches)).toBe(`${kept}(A;;LO;;;BU)`);
 		expect(stateEntry(launches)?.reach).toBe("none");
+		// Spelled as an extended-length path, as CHOPIN_HOME may be: the same folder.
+		let spelled = join(parent, "spelled");
+		mkdirSync(spelled);
+		expect(letEveryoneSee(`\\\\?\\${spelled}`)).toBe(true);
+		expect(sddl(spelled)).toContain("(A;;LO;;;BU)");
 		// A link, a folder reached through one on the way, and Windows' own folder are left as they
 		// are, and so are what the link leads to and what is in it.
 		let link = join(parent, "link");

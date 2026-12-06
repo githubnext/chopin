@@ -735,12 +735,19 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 	 * is the connector's user's own, the state folder and the profile's folders it is in among them.
 	 * Node finds where a folder really is by reading the attributes of every folder it is in, which in
 	 * a profile no other account may: a launch's Atomic couldn't read its AI accounts' model lists in
-	 * its state otherwise. From the first folder that isn't the user's own up, nothing changes.
+	 * its state otherwise. From the first folder that isn't the user's own up, nothing changes; one in
+	 * chopin's state that isn't (a link, or another's) refuses the launch, which couldn't run there.
 	 */
 	let showWay = async (path: string) => {
 		if (!under(path, directory)) return;
 		for (let at = dirname(path); dirname(at) !== at; at = dirname(at)) {
-			if (!(await folders.show(at))) return;
+			if (await folders.show(at)) continue;
+			if (under(at, directory)) {
+				throw new Error(
+					`${at}, in chopin's state, is a link or another's, so a launch's programs couldn't find where its folders are.`,
+				);
+			}
+			return;
 		}
 	};
 	let joinPlanner = async (launch: Launch & { disk: string }, session: Session, held: Held) => {

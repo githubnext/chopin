@@ -250,6 +250,8 @@ async function sandboxFor(
 		base?: string;
 		/** Folders whose next lend fails, as one cut short would. */
 		lendFails?: Set<string>;
+		/** Folders of the test's that aren't its user's own: a link, say. */
+		notOwn?: Set<string>;
 		/** The size the pool lets each launch in with, as the real one does; none, as a stand-in. */
 		size?: AgentSize;
 		/** What `wxc-exec` answers a sweep; success unless said. */
@@ -325,7 +327,7 @@ async function sandboxFor(
 			// The test's folders are its user's own, and those it is in another's.
 			async show(folder) {
 				log.push(`show ${folder}`);
-				return folder.startsWith(base);
+				return folder.startsWith(base) && !options.notOwn?.has(folder);
 			},
 		},
 		checkout: async (folder, at) => {
@@ -941,6 +943,29 @@ test("every account may see the folders a launch's own in chopin's state are in,
 	log.length = 0;
 	await ran(sandbox, plannerLaunch(base, join(base, "shop")));
 	expect(shown()).toEqual([]);
+});
+
+test("a launch whose own folders in chopin's state are in one that isn't chopin's user's own is refused, saying which", async () => {
+	let log: Log = [];
+	let base = mkdtempSync(join(tmpdir(), "chopin-windows-sandbox-"));
+	let directory = join(base, "state");
+	let guest = join(directory, "guests", "run-shop-0a1b2c3d4e5f");
+	mkdirSync(guest, { recursive: true });
+	let { sandbox } = await sandboxFor(log, { base, notOwn: new Set([join(directory, "guests")]) });
+	let spawned = sandbox.spawn({
+		kind: "build",
+		command: ["atomic", "acp"],
+		cwd: "C:\\chopin-work",
+		env: {},
+		stdin: "ignore",
+		own: [join(guest, "launch.tokens")],
+	});
+	let said = "";
+	spawned.stderr.on("data", chunk => said += chunk);
+	let code = await new Promise(resolve => spawned.once("close", resolve));
+	expect(code).toBe(1);
+	expect(said).toContain(`${join(directory, "guests")}, in chopin's state, is a link or another's`);
+	expect(log).not.toContain("start A1-B1");
 });
 
 test("a launch with no repository starts in a working directory that is there", async () => {
