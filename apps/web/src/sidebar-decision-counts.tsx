@@ -89,6 +89,14 @@ export default function SidebarDecisionCounts({
 		let back = reply.watched.filter(repositoryId => refused.current.delete(repositoryId));
 		if (back.length > 0) catalogueChanged.current?.();
 	}, [onUnwatched]);
+	// The socket now watches these repositories; what changed in them before it did, it never said.
+	let watching = useCallback((repositoryIds: string[]) => {
+		for (let repositoryId of repositoryIds) {
+			let shown = latestProjects.current.find(value => value.project.repositoryId === repositoryId);
+			if (shown) refreshProject(shown.project);
+		}
+		catalogueChanged.current?.();
+	}, [refreshProject]);
 	let unwatched = useCallback((repositoryIds: string[]) => {
 		// Read again over HTTP, which says what the person may see of them now.
 		for (let repositoryId of repositoryIds) {
@@ -105,6 +113,7 @@ export default function SidebarDecisionCounts({
 		onReconnect,
 		onUnwatched: unwatched,
 		onWatched: watched,
+		onWatching: watching,
 	});
 	useEffect(() => {
 		resync.current = resyncDecisions;
