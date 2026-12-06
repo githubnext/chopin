@@ -222,7 +222,12 @@ export function serveLauncher(
 		launch.ended = how;
 		finished.add(launch.id);
 		for (let stream of STREAMS) launch.child?.[stream]?.destroy();
-		forgetCredentials(folder(launch.id));
+		try {
+			forgetCredentials(folder(launch.id));
+		} catch (error) {
+			// Its forget tries again, and is refused while the folder stays.
+			log(`launch ${launch.id}'s credentials stay: ${(error as NodeJS.ErrnoException).code}`);
+		}
 		log(`launch ${launch.id} ended`);
 		pump(launch);
 	};
@@ -376,15 +381,25 @@ export function serveLauncher(
 				);
 				return { id: request.id, ok: true };
 			case "forget": {
-				// A start still under way settles first, so no process it starts goes untracked.
+				// No start under this id begins from now on, not even one retried after a start that
+				// failed, and a start still under way settles first, so no process goes untracked.
+				finished.add(request.launch);
 				await launches.get(request.launch)?.started?.catch(() => {});
 				let launch = launches.get(request.launch);
 				if (launch && !launch.ended && launch.pid) {
 					throw new Refused("running", `Launch ${request.launch} still runs; signal it first.`);
 				}
 				launches.delete(request.launch);
-				finished.add(request.launch);
-				forgetCredentials(folder(request.launch));
+				try {
+					forgetCredentials(folder(request.launch));
+				} catch (error) {
+					throw new Refused(
+						"failed",
+						`Couldn't remove launch ${request.launch}'s credential folder: ${
+							(error as NodeJS.ErrnoException).code
+						}`,
+					);
+				}
 				return { id: request.id, ok: true };
 			}
 			case "list":
@@ -522,14 +537,16 @@ export function serveLauncher(
 
 /**
  * Removes a launch's credential folder, each file overwritten with zeros first, so the tmpfs pages
- * that held a credential don't keep it once they are freed.
+ * that held a credential don't keep it once they are freed. Throws when the folder is there but
+ * can't be read or removed: only a folder that is gone counts as forgotten.
  */
 function forgetCredentials(into: string) {
 	let names: string[];
 	try {
 		names = readdirSync(into);
-	} catch {
-		return;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
 	}
 	for (let name of names) {
 		let path = join(into, name);
