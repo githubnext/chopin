@@ -478,7 +478,8 @@ test.skipIf(process.platform === "win32")(
 					"This machine couldn't set up its database for agent sessions, so the run didn't start here. Its owner finds why in chopin status.",
 			}),
 		]);
-		// Refused before it cloned anything: no guest folder was made.
+		// Refused before it cloned anything: no clone, and no guest folder.
+		expect(ran.cloned).toEqual([]);
 		expect(await readdir(join(state, "guests")).catch(() => [])).toEqual([]);
 	},
 	60_000,
@@ -599,6 +600,8 @@ test.skipIf(process.platform === "win32")(
 				return kept.failed(failure, secrets);
 			},
 		};
+		let real = machineCheckouts(repos.upstream).checkouts;
+		let clones = 0;
 		let abort = new AbortController();
 		let asked = Date.now();
 		try {
@@ -606,7 +609,12 @@ test.skipIf(process.platform === "win32")(
 				url: `http://127.0.0.1:${chopin.port}`,
 				machine: `chopin_m_${"M".repeat(43)}`,
 				command: [process.execPath, script, log],
-				checkouts: machineCheckouts(repos.upstream).checkouts,
+				checkouts: {
+					guest: async (...args: Parameters<typeof real.guest>) => {
+						clones++;
+						return await real.guest(...args);
+					},
+				},
 				directory: state,
 				output: createOutput(terminal, terminal, {}),
 				signal: abort.signal,
@@ -624,6 +632,8 @@ test.skipIf(process.platform === "win32")(
 			expect(said).toContain(
 				`Can't start the Planner for D_1: This machine couldn't set up the database for agent sessions (${ADAPTER_FAILED}).`,
 			);
+			// Refused before it cloned anything.
+			expect(clones).toBe(0);
 			expect(await Bun.file(log).exists()).toBe(false);
 			// What chopin status, and Chopin's record of the failed start, read as what it printed.
 			for (let deadline = Date.now() + 5_000; !recorded.length;) {
