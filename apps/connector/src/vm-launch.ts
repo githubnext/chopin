@@ -308,16 +308,23 @@ export function spawnInGuest(
 	/** The output lane's connection, paused while a stream holds its high-water mark. */
 	let hearing: GuestLauncher | undefined;
 	let full = new Set<Stream>();
+	let roomWaiters: Array<() => void> = [];
+	/** Settles once no stream holds its high-water mark, or the launch ended. */
+	let room = () => new Promise<void>(resolve => full.size ? roomWaiters.push(resolve) : resolve());
+	done.signal.addEventListener("abort", () => roomWaiters.splice(0).forEach(resolve => resolve()));
 
 	let deliver = (stream: Stream, data: Buffer, offset: number) => {
 		next[stream] = offset + data.length;
-		if (child[stream].write(data) || full.has(stream)) return;
+		if (child[stream].write(data)) return;
 		// What comes next waits in the guest, as much of it as the launcher's tail keeps, until it drains.
-		full.add(stream);
 		hearing?.pause();
+		if (full.has(stream)) return;
+		full.add(stream);
 		child[stream].once("drain", () => {
 			full.delete(stream);
-			if (!full.size) hearing?.resume();
+			if (full.size) return;
+			hearing?.resume();
+			roomWaiters.splice(0).forEach(resolve => resolve());
 		});
 		background("watch a launch whose output waits", watch());
 	};
@@ -360,6 +367,8 @@ export function spawnInGuest(
 				throw error;
 			});
 			lost.catch(() => {});
+			// A connection opened again while a stream holds its high-water mark attaches once it drained.
+			await room();
 			hearing = guest;
 			await guest.attach(launchId, { ...next }, {
 				output: deliver,
@@ -369,7 +378,6 @@ export function spawnInGuest(
 				},
 				exit: how => finished.resolve(how),
 			});
-			if (full.size) guest.pause();
 			progressed();
 			return Promise.race([finished.promise, lost]);
 		});
