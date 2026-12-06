@@ -532,6 +532,51 @@ describe("the base builds Chopin wants", () => {
 		expect(wanted.carries(KEY, 7)).toBe(false);
 	});
 
+	test("spaces a push's build from the later of this process's last start and storage's", async () => {
+		let { wanted, clock } = builds();
+		wanted.rebuild(KEY, REPOSITORY, undefined, 1);
+		wanted.take(wanted.waiting()[0]!, "lease-1");
+		wanted.ended("lease-1", "recorded");
+		clock.now += 60_000;
+		// Storage says the last build started an hour ago: this process's, a minute ago, is later.
+		wanted.rebuild(KEY, REPOSITORY, 60 * 60_000, 2);
+		clock.now += BASE_PUSH_EVERY_MS - 60_000 - 1;
+		expect(wanted.waiting()).toEqual([]);
+		clock.now += 1;
+		expect(wanted.waiting().map(value => value.wanted)).toEqual([2]);
+	});
+
+	test("keeps the latest revision through a push that names none, for a wait and for the build that follows one", async () => {
+		let { wanted, clock } = builds();
+		await wanted.request(KEY, REPOSITORY, "doc-1");
+		// A Planner's wait a push reaches carries the push's revision.
+		wanted.rebuild(KEY, REPOSITORY, undefined, 5);
+		wanted.rebuild(KEY, REPOSITORY);
+		expect(wanted.waiting().map(value => value.wanted)).toEqual([5]);
+		wanted.take(wanted.waiting()[0]!, "lease-1");
+		wanted.rebuild(KEY, REPOSITORY, undefined, 6);
+		wanted.rebuild(KEY, REPOSITORY);
+		wanted.ended("lease-1", "recorded");
+		clock.now += BASE_PUSH_EVERY_MS;
+		expect(wanted.waiting().map(value => value.wanted)).toEqual([6]);
+	});
+
+	test("lets a push of one base wait while another base of the repository builds, and names the build that follows by the push's repository name", async () => {
+		let { wanted, clock } = builds();
+		let windows = { ...KEY, os: "windows" as const };
+		wanted.rebuild(KEY, REPOSITORY, undefined, 1);
+		wanted.take(wanted.waiting()[0]!, "lease-1");
+		wanted.rebuild(windows, REPOSITORY, undefined, 2);
+		expect(wanted.waiting().map(value => value.key)).toEqual([windows]);
+		// Renamed while the Linux base builds: the build that follows clones it by its new name.
+		wanted.rebuild(KEY, { owner: "octo-org", name: "renamed" }, undefined, 3);
+		wanted.ended("lease-1", "recorded");
+		clock.now += BASE_PUSH_EVERY_MS;
+		expect(
+			wanted.waiting().filter(value => value.key.os === "linux").map(value => value.repository),
+		).toEqual([{ owner: "octo-org", name: "renamed" }]);
+	});
+
 	test("follows a build with one more when a push came while its builder read the head it builds", async () => {
 		let { wanted, clock } = builds();
 		wanted.rebuild(KEY, REPOSITORY);

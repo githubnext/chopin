@@ -3080,6 +3080,56 @@ test("a push's build waits its 15 minutes when this process's wall clock steps f
 		expect((await other.ask("/api/connector/base-build")).status).toBe(200);
 	}));
 
+test("a push's build that leaves no base stops wanting its revision, and one whose builder is lost doesn't", () =>
+	withImds(async fixture => {
+		let { context, builder } = await builderPool(fixture);
+		await context.storage.machines.baseAsked(context.lease, {
+			repositoryId: "repo",
+			os: "linux",
+			image: IMAGE,
+			repositoryOwner: "org",
+			repositoryName: "repo",
+			askedAt: new Date(),
+		});
+		let repository = { id: "repo", owner: "org", name: "repo" };
+		let wanted = async () =>
+			(await context.storage.machines.wantedBases(new Date())).filter(value =>
+				value.repositoryId === "repo"
+			);
+		let settled = async (count: number) => {
+			for (let tries = 0; (await wanted()).length !== count && tries < 100; tries++) {
+				await Bun.sleep(5);
+			}
+			return await wanted();
+		};
+		// Lost: still wanted at its revision.
+		expect(await context.runtime.recordBasePush(repository, PUSH)).toBe(1);
+		let [first] = await wanted();
+		let lost = await builder("vm-builder", crypto.randomUUID());
+		expect((await lost.ask("/api/connector/base-build")).status).toBe(200);
+		let revoked = await send(context, "POST", `/api/pool/machines/${lost.machine.id}/revoke`, {
+			body: {},
+			cookie: context.alice.cookie,
+		});
+		expect(revoked.status).toBe(200);
+		for (
+			let tries = 0;
+			context.runtime.runnerState(lost.machine.id)?.closeWhy !== "gone" && tries < 100;
+			tries++
+		) await Bun.sleep(5);
+		await Bun.sleep(5);
+		expect((await wanted()).map(value => value.revision)).toEqual([first!.revision]);
+		// Built again after its 15 minutes, with no base: no longer wanted.
+		let other = await builder("vm-builder-2", crypto.randomUUID());
+		context.clock.offset += 15 * 60_000;
+		let job = await (await other.ask("/api/connector/base-build")).json();
+		expect(
+			(await other.ask("/api/connector/base-build/result", { lease: job.leaseId, failed: true }))
+				.status,
+		).toBe(204);
+		expect(await settled(0)).toEqual([]);
+	}));
+
 test("a push's build whose builder is lost is built again only after its 15 minutes", () =>
 	withImds(async fixture => {
 		let { context, builder } = await builderPool(fixture);
@@ -3112,6 +3162,52 @@ test("a push's build whose builder is lost is built again only after its 15 minu
 		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
 		context.clock.offset += 15 * 60_000;
 		expect((await other.ask("/api/connector/base-build")).status).toBe(200);
+	}));
+
+test("the daily pass runs at most once an hour by this process's monotonic clock, however its wall clock steps", () =>
+	withImds(async fixture => {
+		let { context } = await builderPool(fixture);
+		let read = context.storage.machines.baseAsks.bind(context.storage.machines);
+		let passes = 0;
+		context.storage.machines.baseAsks = async (...args) => {
+			passes++;
+			return await read(...args);
+		};
+		await context.runtime.sweep();
+		expect(passes).toBe(1);
+		context.clock.stepped += 2 * 60 * 60_000;
+		await context.runtime.sweep();
+		expect(passes).toBe(1);
+		context.clock.offset += 60 * 60_000 - 1_000;
+		await context.runtime.sweep();
+		expect(passes).toBe(1);
+		context.clock.offset += 1_000;
+		await context.runtime.sweep();
+		expect(passes).toBe(2);
+	}));
+
+test("a Planner's ask for its base is written at most once an hour by this process's monotonic clock", () =>
+	withImds(async fixture => {
+		let { context, builder } = await builderPool(fixture);
+		let { machine } = await builder("vm-builder", crypto.randomUUID());
+		let write = context.storage.machines.baseAsked.bind(context.storage.machines);
+		let writes = 0;
+		context.storage.machines.baseAsked = async (...args) => {
+			writes++;
+			return await write(...args);
+		};
+		let ask = async () => {
+			await context.runtime.requestBase(machine.id, context.documentId);
+			await Bun.sleep(5);
+		};
+		await ask();
+		expect(writes).toBe(1);
+		context.clock.stepped += 2 * 60 * 60_000;
+		await ask();
+		expect(writes).toBe(1);
+		context.clock.offset += 60 * 60_000;
+		await ask();
+		expect(writes).toBe(2);
 	}));
 
 test("the daily pass builds a base a Planner asked for this week, and none asked for only before then", () =>

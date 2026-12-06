@@ -989,6 +989,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let runnerStates: Map<string, RunnerState> | undefined;
 	let poolRunnersRead: Promise<void> | undefined;
+	/** This process's monotonic clock, in milliseconds: what decides when to look again. */
+	let monotonic = options.monotonic ?? (() => performance.now());
 	/**
 	 * The base builds this process wants (`pool-bases.ts`), with snapshot images on and a snapshot
 	 * store to keep bases in: none otherwise, and no machine is leased as a builder.
@@ -1003,12 +1005,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					BASE_REFRESH_MS,
 					auth.clock(),
 				),
-			options.monotonic ?? (() => performance.now()),
+			monotonic,
 		)
 		: undefined;
 	/**
 	 * When this process last wrote each base's ask (`noteBaseAsk`), so storage gets at most one an
-	 * hour per repository, OS and image; and when the daily pass (`refreshActiveBases`) last ran.
+	 * hour per repository, OS and image; and when the daily pass (`refreshActiveBases`) last ran:
+	 * both on this process's monotonic clock.
 	 */
 	let baseAsksWritten = new Map<string, number>();
 	/** Each wanted base's revision this process asked for last (`takeBasePushes`), by key. */
@@ -6572,17 +6575,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * pass builds it again: once an hour at most per key from this process, without waiting.
 	 */
 	function noteBaseAsk(key: BaseKey, repository: RepositoryName) {
-		let now = auth.clock().getTime();
+		let at = monotonic();
 		let text = `${key.repositoryId}\n${key.os}\n${key.image}`;
 		let written = baseAsksWritten.get(text);
-		if (written !== undefined && now - written < BASE_ASK_WRITE_MS) return;
-		baseAsksWritten.set(text, now);
+		if (written !== undefined && at - written < BASE_ASK_WRITE_MS) return;
+		baseAsksWritten.set(text, at);
 		void (async () => {
 			await auth.storage.machines.baseAsked(options.lease(), {
 				...key,
 				repositoryOwner: repository.owner,
 				repositoryName: repository.name,
-				askedAt: new Date(now),
+				askedAt: auth.clock(),
 			});
 		})().catch(error => {
 			baseAsksWritten.delete(text);
@@ -6677,10 +6680,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	async function refreshActiveBases() {
 		if (!baseBuilds) return;
-		let now = auth.clock().getTime();
-		if (basesRefreshedAt !== undefined && now - basesRefreshedAt < BASE_REFRESH_CHECK_MS) return;
-		basesRefreshedAt = now;
-		let asks = await auth.storage.machines.baseAsks(new Date(now), BASE_ACTIVE_MS);
+		let at = monotonic();
+		if (basesRefreshedAt !== undefined && at - basesRefreshedAt < BASE_REFRESH_CHECK_MS) return;
+		basesRefreshedAt = at;
+		let asks = await auth.storage.machines.baseAsks(auth.clock(), BASE_ACTIVE_MS);
 		let asked = false;
 		for (let ask of asks) {
 			let { building } = await baseBuilds.request(
