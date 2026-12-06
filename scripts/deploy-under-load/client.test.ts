@@ -216,6 +216,8 @@ describe("the load run's editor", () => {
 			await Bun.sleep(200);
 			expect(client.unacknowledged).toBe(0);
 			expect(client.acknowledged).toBe(client.tokens.length);
+			// Each word's wait is from when it was typed, the time it waited for the window included.
+			expect(Math.min(...client.ackMs)).toBeGreaterThanOrEqual(2_900);
 			await Bun.sleep(2_500);
 			// Each went once: what the window held went once there was room, and none went again.
 			let ids = server.updates.map(frame => frame.id);
