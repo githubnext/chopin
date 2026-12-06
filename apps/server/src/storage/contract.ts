@@ -366,10 +366,9 @@ export function storageContract(name: string, factory: Factory): void {
 				let earlier = new Date(now.getTime() - 60_000);
 				let moved = { ...next, ciphertext: new Uint8Array(64).fill(5), revision: 3 };
 				expect(await storage.sessions.rotate(sessionId, 2, moved, undefined, earlier)).toBe(true);
-				expect(await storage.sessions.get(sessionId, now)).toMatchObject({
-					createdAt: earlier,
-					credentials: moved,
-				});
+				let rotated = await storage.sessions.get(sessionId, now);
+				expect(rotated?.createdAt).toEqual(earlier);
+				expect(rotated?.credentials).toEqual(moved);
 				await storage.sessions.delete(sessionId);
 				expect(await storage.sessions.rotate(sessionId, 3, { ...moved, revision: 4 })).toBe(false);
 				expect(await storage.sessions.get(sessionId, now)).toBeUndefined();
