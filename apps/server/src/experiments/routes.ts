@@ -1447,11 +1447,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 								+ `reason=${effect.why} leased=${seconds(effect.leasedMs)}`,
 						);
 						// A build that ended any way but with its base recorded left none. One that ended is no
-						// longer wanted at the revision it read; one whose machine was lost waits again with it.
+						// longer wanted at the revision it read; one whose machine was lost waits again.
 						let lost = effect.why === "gone";
+						let key = baseBuilds?.building(effect.builder);
 						let carried = baseBuilds?.carried(effect.builder);
 						baseBuilds?.ended(effect.builder, lost ? "lost" : "none");
-						if (!lost && carried !== undefined) fulfilWanted(effect.builder, carried);
+						if (!lost && key && carried !== undefined) fulfilWanted(key, carried);
 						break;
 					}
 					console.info(
@@ -6638,15 +6639,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (asked) connections.wakePool();
 	}
 	/**
-	 * Builder lease `id`'s build ended, recorded or not, at revision `wanted` of its base: storage no
-	 * longer wants the base at that revision, but still does at a later one. Not for a lost machine's
-	 * build, which waits again; a writer that stops first leaves the base wanted for the next.
+	 * A build of `key`'s base ended, recorded or not, at revision `wanted`: storage no longer wants
+	 * the base at that revision, but still does at a later one. Not for a lost machine's build, which
+	 * waits again; a writer that stops first leaves the base wanted for the next.
 	 */
-	function fulfilWanted(id: string, wanted: number) {
+	function fulfilWanted(key: BaseKey, wanted: number) {
 		void (async () => {
-			let lease = await auth.storage.machines.builderLease(id);
-			if (!lease) return;
-			let key = { repositoryId: lease.repositoryId, os: lease.os, image: lease.image };
 			try {
 				await auth.storage.machines.fulfilBase(options.lease(), key, wanted);
 			} finally {
@@ -7062,7 +7060,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (recorded === "refused") return { recorded, documents: [] };
 			let carried = baseBuilds!.carried(lease.id);
 			let documents = baseBuilds!.ended(lease.id, "recorded");
-			if (carried !== undefined) fulfilWanted(lease.id, carried);
+			if (carried !== undefined) {
+				fulfilWanted(
+					{ repositoryId: lease.repositoryId, os: lease.os, image: lease.image },
+					carried,
+				);
+			}
 			await runnerEvent(machine.id, { type: "run-ended" });
 			// Only the report that recorded it tells anyone; another for the same lease says what was.
 			return { recorded, documents: recorded === "recorded" ? documents : [] };
