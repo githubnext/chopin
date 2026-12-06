@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { PlannerImage } from "./planner-image";
 import type { SnapshotGrant } from "./snapshot-grant";
@@ -275,6 +276,49 @@ test.skipIf(process.platform !== "linux")(
 			await next.wake(grant, signal, alias);
 			expect(next.fastForwardFolder(false)).toBeUndefined();
 			expect(next.fastForwardFolder(true)).not.toBe(folder);
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"sets a slot up again over what it set up before only after detaching and removing that image itself",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			let setUp = async (image: PlannerImage) =>
+				(await readFile(join(image.cwd, "arguments"), "utf8")).split("\n").filter(line =>
+					/ host (init|restore) /.test(line)
+				);
+			// A slot never set up here: no force.
+			let first = new PlannerImage(f.paths, DOCUMENT);
+			await first.wake(grant, signal, alias);
+			expect(await setUp(first)).toHaveLength(1);
+			expect((await setUp(first))[0]).not.toContain("--force");
+			// Detached and its image removed by this connector: set up again with force, then no longer.
+			await first.detach();
+			let again = new PlannerImage(f.paths, DOCUMENT);
+			await again.wake(grant, signal, alias);
+			expect((await setUp(again))[0]).toContain("--force");
+			expect(existsSync(join(f.paths.staging, `${again.slot}.detached`))).toBe(false);
+			// An image left in the slot that this connector didn't remove: no force, whatever it noted.
+			await again.detach();
+			await writeFile(again.image, "");
+			let left = new PlannerImage(f.paths, DOCUMENT);
+			await left.wake(grant, signal, alias);
+			expect((await setUp(left))[0]).not.toContain("--force");
+			// Another document's note never stands for this one's.
+			await rm(left.image, { force: true });
+			await left.detach();
+			await writeFile(
+				join(f.paths.staging, `${left.slot}.detached`),
+				JSON.stringify({ document: "other" }),
+			);
+			let other = new PlannerImage(f.paths, DOCUMENT);
+			await other.wake(grant, signal, alias);
+			expect((await setUp(other))[0]).not.toContain("--force");
 		} finally {
 			await f.close();
 		}

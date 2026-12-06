@@ -181,6 +181,31 @@ export class PlannerImage {
 		return join(this.paths.slotsDirectory, `${this.slot}.root`);
 	}
 
+	/**
+	 * Where this connector notes that it detached this slot's image and removed it itself: outside
+	 * the slot's own folder, which goes with it, in the connector's private staging folder.
+	 */
+	get #detachedPath() {
+		return join(this.paths.staging, `${this.slot}.detached`);
+	}
+
+	/**
+	 * Whether this slot holds nothing a set-up could lose: this connector detached its image and
+	 * removed it for this document, and no image is there now. The host CLI refuses to set up a slot
+	 * it set up before unless told to (`--force`), as it can't know whether its files were saved.
+	 */
+	#detachedHere() {
+		let note = readOwn(this.#detachedPath);
+		let detached: unknown;
+		try {
+			detached = note === undefined ? undefined : JSON.parse(note);
+		} catch {
+			return false;
+		}
+		return snapshotObject(detached)?.document === this.document
+			&& !lstatSync(this.image, { throwIfNoEntry: false });
+	}
+
 	async #status(signal: AbortSignal) {
 		let state = await askImageHelper(
 			this.paths.helper,
@@ -300,9 +325,18 @@ export class PlannerImage {
 				String(grant.generation),
 				...sameBase,
 			];
+			let force = this.#detachedHere() ? ["--force"] : [];
 			let start = grant.generation === 0
-				? ["host", "init", "--base", grant.base.contentId, "--worktree", this.#worktree]
-				: ["host", "restore", "--into", this.#worktree, "--generation", String(grant.generation)];
+				? ["host", "init", "--base", grant.base.contentId, "--worktree", this.#worktree, ...force]
+				: [
+					"host",
+					"restore",
+					"--into",
+					this.#worktree,
+					"--generation",
+					String(grant.generation),
+					...force,
+				];
 			let mounted = await run([...start, ...selection, "--head-must-be", String(grant.generation)]);
 			let failure = commandError(mounted.value);
 			let recorded = grant.generation;
@@ -348,6 +382,7 @@ export class PlannerImage {
 			};
 			this.#match(grant, await this.#status(signal), ledger);
 			this.#kept(ledger);
+			rmSync(this.#detachedPath, { force: true });
 			return this.#wake = grant.generation === 0 ? { restored: "base" } : {
 				restored: "generation",
 				generation: recorded,
@@ -461,5 +496,6 @@ export class PlannerImage {
 		rmSync(this.cwd, { recursive: true, force: true });
 		this.#ledger = undefined;
 		this.#wake = undefined;
+		writeOwn(this.#detachedPath, JSON.stringify({ document: this.document }));
 	}
 }
