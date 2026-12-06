@@ -435,6 +435,11 @@ test.skipIf(process.platform !== "linux").each(
 		["closed without answering", "", "The pool image helper ended without answering."],
 		["killed mid-request", RESET, "The pool image helper ended without answering."],
 		[
+			"ended mid-reply",
+			'{"ok":true,"op":"private reply text',
+			"The pool image helper ended without answering.",
+		],
+		[
 			"extra reply line",
 			'{"ok":true,"op":"identity-token"}\nprivate reply text\n',
 			"returned an invalid reply",

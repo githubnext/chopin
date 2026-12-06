@@ -154,12 +154,11 @@ export async function askImageHelper(
 	} finally {
 		socket?.destroy();
 	}
-	// The helper ended the connection with no reply, by closing or resetting it, as its service does
-	// when systemd stops or ends it before it answers.
-	if (!size) {
+	// The helper ended the connection before its reply's line was complete, by closing or resetting
+	// it, as its service does when systemd stops or ends it before it answers.
+	if (!complete) {
 		throw helperError(`The pool image helper ended without answering. ${await helperLog(path)}`);
 	}
-	if (!complete) throw malformed();
 	let reply;
 	try {
 		reply = decode(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size)));
