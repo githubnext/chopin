@@ -25,6 +25,7 @@
 #     with every write the guest completed, is where a save becomes durable;
 #   - no file system check of /boot and /boot/efi at boot, which avoids Ubuntu's race between
 #     that check and udev that can stop a boot in emergency mode;
+#   - the hostname on a 127.0.1.1 line of /etc/hosts, so sudo and others resolve it without DNS;
 #   - cloud-init off from the next boot on, so a woken guest doesn't run first-boot setup again.
 set -eu
 
@@ -185,6 +186,11 @@ awk 'BEGIN { OFS = "\t" }
 	{ print }' /etc/fstab > /etc/fstab.chopin
 cat /etc/fstab.chopin > /etc/fstab
 rm -f /etc/fstab.chopin
+
+if ! grep -q '^127\.0\.1\.1[[:space:]]' /etc/hosts; then
+	say "naming the guest's hostname in /etc/hosts"
+	printf '127.0.1.1\t%s\n' "$(hostname)" >> /etc/hosts
+fi
 
 if [ -d /etc/cloud ]; then
 	say "turning cloud-init off from the next boot on"
