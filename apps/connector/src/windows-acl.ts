@@ -607,7 +607,8 @@ export function letEveryoneSee(path: string): boolean {
  * Whether `handle` opens the folder `path` names, by the way it names: Windows follows a link in any
  * folder on the way to the last, so what it opened is where its final path, as Windows resolves it,
  * is `path` in full (its long form, as an 8.3 name would differ), letter for letter: in a folder
- * whose names Windows tells apart by case, a name that differs only in case is another folder.
+ * whose names Windows tells apart by case, a name that differs only in case is another folder. Both
+ * are read as extended-length paths (`\\?\C:\…`), however `path` is spelled.
  */
 function opensAsNamed(handle: number, path: string) {
 	let k = api();
@@ -620,7 +621,8 @@ function opensAsNamed(handle: number, path: string) {
 	// FILE_NAME_NORMALIZED | VOLUME_NAME_DOS: `\\?\C:\…`.
 	let final = k.GetFinalPathNameByHandleW(handle as never, ptr(opened), opened.length, 0);
 	if (!final || final >= opened.length) return false;
-	return text(opened, final) === `\\\\?\\${text(named, long)}`;
+	let asked = text(named, long);
+	return text(opened, final) === (asked.startsWith("\\\\?\\") ? asked : `\\\\?\\${asked}`);
 }
 
 /**
