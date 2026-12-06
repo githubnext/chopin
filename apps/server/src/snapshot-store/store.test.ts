@@ -9,6 +9,7 @@ import type {
 	UnfinishedCollection,
 } from "../storage/model";
 
+import { ENGINE } from "./encrypted-objects.test-fixtures";
 import { fakeAzure as azure } from "./fake-azure.test-fixtures";
 import {
 	SNAPSHOT_SAS_MS,
@@ -601,7 +602,7 @@ describe("what Chopin logs of its snapshot store", () => {
  * managed identity's token. `failing.deletes` answers each delete with that status instead.
  */
 function container(
-	blobs: Record<string, number | { at: number; body: string }>,
+	blobs: Record<string, number | { at: number; body: string | Uint8Array }>,
 	options: { badListing?: string } = {},
 ) {
 	let left = new Map(
@@ -617,7 +618,7 @@ function container(
 	let failing: { deletes: number | false } = { deletes: false };
 	let etag = (name: string) => `"0x${versions.get(name)}"`;
 	/** Writes `name` again, as a SAS still live would: its ETag and time change. */
-	let write = (name: string, at: number, body?: string) => {
+	let write = (name: string, at: number, body?: string | Uint8Array) => {
 		left.set(name, at);
 		if (body !== undefined) bodies.set(name, body);
 		versions.set(name, (versions.get(name) ?? 0) + 1);
@@ -640,7 +641,7 @@ function container(
 			let body = left.has(name) ? bodies.get(name) : undefined;
 			return body === undefined
 				? new Response("<Error><Code>BlobNotFound</Code></Error>", { status: 404 })
-				: new Response(body);
+				: new Response(typeof body === "string" ? body : new Uint8Array(body));
 		}
 		let prefix = parsed.searchParams.get("prefix") ?? "";
 		let delimiter = parsed.searchParams.get("delimiter");
@@ -781,6 +782,31 @@ function unreadable(xml: string): string[] {
 }
 
 describe("what the snapshot store holds", () => {
+	test("reads a document's sealed manifest as it holds it, under the document's data key, and nothing for one another key sealed", async () => {
+		let { fetch: fake } = azure();
+		let sealed = Buffer.from(ENGINE.envelope, "base64");
+		let fetch = async (url: string, init?: RequestInit) => {
+			let path = new URL(url).pathname;
+			if (path === `/snapshots/repo/doc/${ENGINE.manifestKey}`) {
+				return new Response(new Uint8Array(sealed));
+			}
+			if (path === "/snapshots/repo/doc/heads/planner-0.json") {
+				return new Response('{"generation":1}');
+			}
+			return await fake(url, init);
+		};
+		let read = async (key: Uint8Array, name: string) => {
+			let store = new SnapshotStore(config, { fetch, documentKey: async () => key });
+			let get = await store.documentReader("repo", "doc");
+			let answer = await get!(name, 4096);
+			return [answer.status, await answer.text()];
+		};
+		let key = Buffer.from(ENGINE.key, "hex");
+		expect(await read(key, ENGINE.manifestKey)).toEqual([200, ENGINE.manifest]);
+		expect(await read(key, "heads/planner-0.json")).toEqual([200, '{"generation":1}']);
+		expect(await read(new Uint8Array(32).fill(9), ENGINE.manifestKey)).toEqual([200, ""]);
+	});
+
 	test("reads a blob under a prefix, and its size, as Chopin's own identity, telling a missing blob from a missing container", async () => {
 		let asked: Array<{ method: string; url: string; authorization: string | null }> = [];
 		let answers: Record<string, () => Response> = {
@@ -903,6 +929,61 @@ describe("the snapshot store's sweep", () => {
 			);
 			expect([kind, azure.deleted]).toEqual([kind, deleted]);
 		}
+	});
+
+	test("opens a document's sealed manifests with its data key, keeps the objects they name by their keyed names, and keeps everything it can't open", async () => {
+		let unnamed = `data/keyed/ff/ff${"0".repeat(62)}`;
+		let blobs = () => ({
+			"repo/doc/heads/planner-5.json": {
+				at: now,
+				body: JSON.stringify({ manifestKey: ENGINE.manifestKey }),
+			},
+			[`repo/doc/${ENGINE.manifestKey}`]: {
+				at: now,
+				body: new Uint8Array(Buffer.from(ENGINE.envelope, "base64")),
+			},
+			...Object.fromEntries(Object.values(ENGINE.keyed).map(name => [`repo/doc/${name}`, now])),
+			[`repo/doc/${unnamed}`]: now,
+		});
+		let storage = () =>
+			collections({
+				documents: {
+					"repo/doc": {
+						chain: "planner-5",
+						generations: [{
+							chain: "planner-5",
+							generation: 1,
+							snapshotId: ENGINE.manifestKey.slice("manifests/".length, -".json".length),
+							manifestSha256: ENGINE.manifestSha256,
+						}],
+					},
+				},
+			});
+		let asked: string[] = [];
+		let sweep = async (documentKey: (document: string) => Promise<Uint8Array>) => {
+			let azure = container(blobs());
+			let store = new SnapshotStore(config, {
+				fetch: azure.fetch,
+				now: () => now,
+				documentKey: async document => {
+					asked.push(document);
+					return await documentKey(document);
+				},
+			});
+			await store.sweep(...storage().args);
+			return azure.deleted;
+		};
+		expect(await sweep(async () => Buffer.from(ENGINE.key, "hex"))).toEqual([
+			`repo/doc/${unnamed}`,
+		]);
+		expect(asked).toEqual(["doc"]);
+		// Another key opens nothing, and a key that can't be had now leaves it all for later.
+		expect(await sweep(async () => new Uint8Array(32).fill(9))).toEqual([]);
+		expect(
+			await sweep(async () => {
+				throw new Error("Key Vault refused to unwrap a key (403 Forbidden)");
+			}),
+		).toEqual([]);
 	});
 
 	test("deletes chains a reset left and saves never recorded, keeps the current chain's recorded generations and head, and deletes day-old probes", async () => {
