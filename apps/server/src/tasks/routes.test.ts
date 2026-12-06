@@ -2123,8 +2123,9 @@ test("a step of the wall clock after a restart neither ends the window a build's
  */
 function clocksFor(context: Awaited<ReturnType<typeof setup>>) {
 	let wall = clockFor(context);
-	// Whole milliseconds, so an age read off it is exactly what the test moved it by.
-	let base = Math.floor(performance.now());
+	// Whole milliseconds, so an age read off it is exactly what the test moved it by, and days in, so
+	// a time read off it is a difference of two reads, never one read.
+	let base = 10 * 24 * 60 * 60_000;
 	let elapsed = 0;
 	let spy = spyOn(performance, "now").mockImplementation(() => base + elapsed);
 	return {
