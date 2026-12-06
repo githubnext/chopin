@@ -804,9 +804,9 @@ describe("MCP set_document_needs", () => {
 		let { tool, channel, storage } = await setupBuildFixture();
 		let set = (needs: unknown, token?: string) =>
 			tool("set_document_needs", { id: channel.id, needs }, token);
-		expect((await set(["tool:verus", "os:windows", "tool:verus"])).result?.structuredContent)
-			.toEqual({ needs: ["tool:verus", "os:windows"] });
-		expect((await storage.channels.get(channel.id))?.needs).toEqual(["tool:verus", "os:windows"]);
+		expect((await set(["tool:cuda", "os:windows", "tool:cuda"])).result?.structuredContent)
+			.toEqual({ needs: ["tool:cuda", "os:windows"] });
+		expect((await storage.channels.get(channel.id))?.needs).toEqual(["tool:cuda", "os:windows"]);
 		// Its own Planner's launch token, which reaches only its own document.
 		expect((await set([], "chopin_mcp_planner")).result?.structuredContent).toEqual({ needs: [] });
 		expect((await set(["os:linux"], "chopin_mcp_elsewhere")).result).toMatchObject({
@@ -815,7 +815,7 @@ describe("MCP set_document_needs", () => {
 		});
 		expect((await storage.channels.get(channel.id))?.needs ?? []).toEqual([]);
 		// Only capability labels.
-		expect((await set(["Verus"])).result).toMatchObject({
+		expect((await set(["CUDA"])).result).toMatchObject({
 			isError: true,
 			structuredContent: { code: "invalid-needs", message: expect.stringContaining("os:windows") },
 		});
@@ -827,7 +827,7 @@ describe("MCP set_document_needs", () => {
 		let set = (needs: unknown) => tool("set_document_needs", { id: channel.id, needs });
 		await storage.channels.setNeeds({ id: channel.id, needs: ["os:windows"] });
 		await storage.channels.fixOs({ id: channel.id, fallback: ["os:linux"] });
-		for (let needs of [["os:linux"], ["os:linux", "tool:verus"], ["os:windows", "os:linux"]]) {
+		for (let needs of [["os:linux"], ["os:linux", "tool:cuda"], ["os:windows", "os:linux"]]) {
 			expect((await set(needs)).result, needs.join(",")).toMatchObject({
 				isError: true,
 				structuredContent: {
@@ -838,8 +838,8 @@ describe("MCP set_document_needs", () => {
 		}
 		expect((await storage.channels.get(channel.id))?.needs).toEqual(["os:windows"]);
 		// A list naming no OS keeps it; naming its own OS changes nothing of it.
-		expect((await set(["tool:verus"])).result?.structuredContent).toEqual({
-			needs: ["tool:verus", "os:windows"],
+		expect((await set(["tool:cuda"])).result?.structuredContent).toEqual({
+			needs: ["tool:cuda", "os:windows"],
 		});
 		expect((await set(["os:windows"])).result?.structuredContent).toEqual({
 			needs: ["os:windows"],

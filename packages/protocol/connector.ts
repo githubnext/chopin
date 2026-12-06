@@ -46,7 +46,7 @@ export const POOL_CHOICE = "pool";
  * launch goes only to a machine that has every label its document needs.
  */
 export const CONNECTOR_CAPABILITIES_HEADER = "chopin-connector-capabilities";
-/** A capability label: a kind and a value, such as `os:windows` or `tool:verus`. */
+/** A capability label: a kind and a value, such as `os:windows` or `tool:cuda`. */
 export const CAPABILITY_LABEL = /^[a-z0-9][a-z0-9._-]{0,31}:[a-z0-9][a-z0-9._-]{0,63}$/;
 /** At most this many labels a machine reports, and a document needs. */
 export const MACHINE_CAPABILITIES_MAX = 64;

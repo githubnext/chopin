@@ -5718,7 +5718,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	});
 	/**
 	 * A writer sets the capability labels a document needs of a machine that takes a teammate's or
-	 * pool launch of it, such as os:windows or tool:verus; an empty list needs none. With `{ os }`
+	 * pool launch of it, such as os:windows or tool:cuda; an empty list needs none. With `{ os }`
 	 * instead, as the composer's OS menu sends, only its OS changes and the rest are kept. Once its
 	 * Planner has started its OS is fixed: another is refused, `409 os-fixed` (`setNeeds`).
 	 */

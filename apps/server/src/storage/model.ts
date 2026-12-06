@@ -324,7 +324,7 @@ export type StoredMachine = {
 	 */
 	resourceReport?: ResourcesReport;
 	/**
-	 * The capability labels its connector last reported, such as `os:linux` and `tool:verus`; none
+	 * The capability labels its connector last reported, such as `os:linux` and `tool:cuda`; none
 	 * from a connector that reports none.
 	 */
 	capabilities?: string[];
@@ -480,7 +480,7 @@ export type ChannelRecord = {
 	fullWidth?: true;
 	/**
 	 * Capability labels a machine must have to take a teammate's or pool launch of this document,
-	 * such as `os:windows` or `tool:verus`. Absent: none.
+	 * such as `os:windows` or `tool:cuda`. Absent: none.
 	 */
 	needs?: string[];
 	/**

@@ -1691,7 +1691,7 @@ if (url) {
 				needs: sql.array(needs, "text"),
 			});
 			await sql`INSERT INTO channels ${sql(channel("C_default", []))}`;
-			await sql`INSERT INTO channels ${sql(channel("C_windows", ["os:windows", "tool:verus"]))}`;
+			await sql`INSERT INTO channels ${sql(channel("C_windows", ["os:windows", "tool:cuda"]))}`;
 
 			await migrate(sql);
 			await verifyMigrations(sql);
@@ -1703,7 +1703,7 @@ if (url) {
 			expect([...rows]).toEqual([
 				{ id: "C_after", fixed: false, needs: [] },
 				{ id: "C_default", fixed: true, needs: [] },
-				{ id: "C_windows", fixed: true, needs: ["os:windows", "tool:verus"] },
+				{ id: "C_windows", fixed: true, needs: ["os:windows", "tool:cuda"] },
 			]);
 		} finally {
 			await sql.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).simple();

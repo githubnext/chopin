@@ -18,7 +18,7 @@ export function checkedNeeds(asked: readonly string[]): string[] {
 	if (needs.length > DOCUMENT_NEEDS_MAX || needs.some(value => !CAPABILITY_LABEL.test(value))) {
 		fail(
 			"invalid-needs",
-			`A document needs at most ${DOCUMENT_NEEDS_MAX} labels, each like os:windows or tool:verus.`,
+			`A document needs at most ${DOCUMENT_NEEDS_MAX} labels, each like os:windows or tool:cuda.`,
 		);
 	}
 	return needs;

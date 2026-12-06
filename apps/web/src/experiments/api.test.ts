@@ -12,7 +12,7 @@ function answer(status: number, value: unknown) {
 
 test("a refused Run says the server's sentence about the machines that could take it", async () => {
 	let incapable =
-		"No machine has tool:verus. Remove what this document doesn't need from its needs, or ask an "
+		"No machine has tool:cuda. Remove what this document doesn't need from its needs, or ask an "
 		+ "operator for a machine that has it.";
 	answer(409, { error: "no-capable-machine", message: incapable });
 	await expect(experimentRequest("/run", {})).rejects.toThrow(incapable);

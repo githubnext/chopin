@@ -1137,7 +1137,7 @@ const HELP = [
 	"  --capability size:CORES       Required once (except with --prepare). Pool",
 	"                                machine size in CPU cores (positive integer).",
 	"  --capability LABEL            Repeatable. Extra machine capability (for",
-	"                                example, tool:verus). chopin adds OS and",
+	"                                example, tool:cuda). chopin adds OS and",
 	"                                architecture labels (such as os:linux or",
 	"                                os:windows, and arch:x64) automatically and",
 	"                                refuses os:* or arch:* here.",

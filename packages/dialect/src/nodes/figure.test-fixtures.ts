@@ -85,7 +85,7 @@ A reference[^01K0N4V4E7Y6P4MJ5WD8XZF3B2] and <Underline>x</Underline> inline.
 
 | Author(s) | Tags               |
 | --------- | ------------------ |
-| alex      | \`verus\`, \`backend\` |
+| alex      | \`infra\`, \`backend\` |
 
 ## Summary
 

@@ -1,5 +1,5 @@
 /**
- * What a machine has that a launch may need (`os:linux`, `arch:x64`, `tool:verus`): its labels, which
+ * What a machine has that a launch may need (`os:linux`, `arch:x64`, `tool:cuda`): its labels, which
  * Chopin matches against a document's needs before it places a guest or pool launch there. The
  * connector names its OS and architecture itself; its owner or operator adds the rest with
  * `chopin connect --capability <label>`.
@@ -21,7 +21,7 @@ export function checkCapabilities(given: string[]) {
 	for (let label of given) {
 		if (!CAPABILITY_LABEL.test(label)) {
 			throw new Error(
-				`--capability takes a label like tool:verus: a kind and a value, each of lowercase letters, `
+				`--capability takes a label like tool:cuda: a kind and a value, each of lowercase letters, `
 					+ `digits, ".", "_" and "-"; not "${label}".`,
 			);
 		}

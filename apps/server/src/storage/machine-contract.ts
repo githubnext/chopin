@@ -870,24 +870,24 @@ export function machineContract(name: string, factory: StorageFactory) {
 				let input = machine(userId);
 				await storage.machines.create(input);
 				expect((await storage.machines.get(input.id))?.capabilities).toBeUndefined();
-				await storage.machines.reportCapabilities(input.id, ["os:linux", "tool:verus"]);
+				await storage.machines.reportCapabilities(input.id, ["os:linux", "tool:cuda"]);
 				expect((await storage.machines.get(input.id))?.capabilities)
-					.toEqual(["os:linux", "tool:verus"]);
+					.toEqual(["os:linux", "tool:cuda"]);
 				await storage.machines.reportCapabilities(input.id);
 				expect((await storage.machines.get(input.id))?.capabilities).toBeUndefined();
 				expect((await storage.channels.get(channelId))?.needs).toBeUndefined();
 				let set = await storage.channels.setNeeds({
 					id: channelId,
-					needs: ["os:windows", "tool:verus"],
+					needs: ["os:windows", "tool:cuda"],
 				});
 				expect(set.changed).toBe(true);
-				expect(set.channel.needs).toEqual(["os:windows", "tool:verus"]);
+				expect(set.channel.needs).toEqual(["os:windows", "tool:cuda"]);
 				expect((await storage.channels.get(channelId))?.needs).toEqual([
 					"os:windows",
-					"tool:verus",
+					"tool:cuda",
 				]);
 				expect(
-					(await storage.channels.setNeeds({ id: channelId, needs: ["os:windows", "tool:verus"] }))
+					(await storage.channels.setNeeds({ id: channelId, needs: ["os:windows", "tool:cuda"] }))
 						.changed,
 				).toBe(false);
 				await storage.channels.setNeeds({ id: channelId, needs: [] });
@@ -903,23 +903,23 @@ export function machineContract(name: string, factory: StorageFactory) {
 				let { userId, channelId, repositoryId } = await userAndChannel(storage);
 				expect((await storage.channels.get(channelId))?.osFixed).toBeUndefined();
 				// Not fixed: any OS may be set.
-				await storage.channels.setNeeds({ id: channelId, needs: ["tool:verus", "os:windows"] });
-				await storage.channels.setNeeds({ id: channelId, needs: ["tool:verus"] });
+				await storage.channels.setNeeds({ id: channelId, needs: ["tool:cuda", "os:windows"] });
+				await storage.channels.setNeeds({ id: channelId, needs: ["tool:cuda"] });
 				let fixed = await storage.channels.fixOs({ id: channelId, fallback: ["os:linux"] });
 				expect(fixed.changed).toBe(true);
-				expect(fixed.channel).toMatchObject({ needs: ["tool:verus", "os:linux"], osFixed: true });
+				expect(fixed.channel).toMatchObject({ needs: ["tool:cuda", "os:linux"], osFixed: true });
 				expect(await storage.channels.get(channelId)).toMatchObject({
-					needs: ["tool:verus", "os:linux"],
+					needs: ["tool:cuda", "os:linux"],
 					osFixed: true,
 				});
 				// Fixed already: a second fix, even with another fallback, changes nothing.
 				let again = await storage.channels.fixOs({ id: channelId, fallback: ["os:windows"] });
 				expect(again.changed).toBe(false);
-				expect(again.channel.needs).toEqual(["tool:verus", "os:linux"]);
-				for (let needs of [["os:windows"], [], ["tool:verus"], ["os:linux", "os:windows"]]) {
+				expect(again.channel.needs).toEqual(["tool:cuda", "os:linux"]);
+				for (let needs of [["os:windows"], [], ["tool:cuda"], ["os:linux", "os:windows"]]) {
 					let refused = await storage.channels.setNeeds({ id: channelId, needs });
 					expect(refused, needs.join(",")).toMatchObject({ changed: false, refused: "os-fixed" });
-					expect(refused.channel.needs).toEqual(["tool:verus", "os:linux"]);
+					expect(refused.channel.needs).toEqual(["tool:cuda", "os:linux"]);
 				}
 				// Its other needs still change, its OS labels kept in any order.
 				let set = await storage.channels.setNeeds({ id: channelId, needs: ["os:linux"] });

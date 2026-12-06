@@ -116,7 +116,7 @@ Run `chopin connect --prepare` during image build with `CHOPIN_URL` and all agen
 CHOPIN_URL=https://chopin.example chopin connect --prepare \
   --agent atomic \
   --planner-command "my-planner" \
-  --capability tool:verus
+  --capability tool:cuda
 ```
 
 `--prepare` installs MXC, runs the sandbox start check, builds every agent's tools directory, and saves settings without pairing or contacting the server.
@@ -167,7 +167,7 @@ The following table summarizes the `chopin` CLI commands and options:
 | `CHOPIN_POOL_KEY=… chopin connect --name MACHINE_NAME --capability size:CORES --install-service`                                | Pair a pool VM with an operator one-time key, connect, and install the background service.                                                     |
 | `chopin connect … --agent AGENT_ID`                                                                                             | Use a built-in agent (`copilot` or `atomic`), or pass a custom ACP command after `--`.                                                         |
 | `chopin connect … --planner-command COMMAND`                                                                                    | Set the Planner backend command for `HARNESS=remote` servers.                                                                                  |
-| `chopin connect … --capability LABEL`                                                                                           | Advertise a capability label (`size:CORES`, `tool:verus`; repeatable).                                                                         |
+| `chopin connect … --capability LABEL`                                                                                           | Advertise a capability label (`size:CORES`, `tool:cuda`; repeatable).                                                                          |
 | `chopin connect … --env KEY=VALUE`                                                                                              | Pass an extra non-secret environment variable to launches (`PATH` and `CHOPIN_*` forbidden; repeatable).                                       |
 | `chopin connect … --install COMMAND` / `--planner-install COMMAND`                                                              | Build commands for custom agents or Planners (repeatable).                                                                                     |
 | `chopin connect … --install-from DIRECTORY`                                                                                     | Host folder mounted read-only at `/install-from` during tools build.                                                                           |

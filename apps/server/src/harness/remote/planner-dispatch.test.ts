@@ -2166,19 +2166,19 @@ describe("the pool", () => {
 		let credential = await pool.credential();
 		expect((await github(pool)).status).toBe(200);
 		// Its document now needs what this runner lacks: it closes, and its Planner stops there.
-		await storage.channels.setNeeds({ id: channel.id, needs: ["tool:verus"] });
-		let verus = await machine("pool-verus", spare("os:linux,arch:x64,size:8,tool:verus"));
+		await storage.channels.setNeeds({ id: channel.id, needs: ["tool:cuda"] });
+		let cuda = await machine("pool-cuda", spare("os:linux,arch:x64,size:8,tool:cuda"));
 		await visit();
 		expect(JSON.stringify(await pool.poll([channel.id], 300))).not.toContain(`"planners":[{`);
 		// Before the document has another runner, its stopped copy gets nothing, and can't attach again.
-		expect(await runtime.leasedRunner(verus.id)).toBeUndefined();
+		expect(await runtime.leasedRunner(cuda.id)).toBeUndefined();
 		expect((await planner(pool)).status).toBe(409);
 		expect((await github(pool)).status).toBe(409);
 		await expect(rawLink(server.url, credential)).rejects.toThrow("raw link failed");
 		// The document's next Planner leases the one that has what it needs; the old copy still gets
 		// nothing.
 		await visit();
-		expect(await verus.poll([], 300)).toEqual({
+		expect(await cuda.poll([], 300)).toEqual({
 			kind: "planners",
 			planners: [{ id: channel.id, url }],
 		});
@@ -2629,16 +2629,16 @@ describe("the pool", () => {
 		expect(await pool.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		// Its document now needs what this runner lacks: it closes. Its Planner, not running a turn, stops
 		// there, but its copy can't be ended yet, so the runner isn't spent and nothing leases another.
-		await storage.channels.setNeeds({ id: channel.id, needs: ["tool:verus"] });
-		let verus = await machine("pool-verus", spare("os:linux,arch:x64,size:8,tool:verus"));
+		await storage.channels.setNeeds({ id: channel.id, needs: ["tool:cuda"] });
+		let cuda = await machine("pool-cuda", spare("os:linux,arch:x64,size:8,tool:cuda"));
 		await visit();
 		expect(JSON.stringify(await pool.poll([channel.id], 50))).not.toContain(`"planners":[{`);
-		expect(await verus.poll([], 50)).toEqual({ waiting: true });
+		expect(await cuda.poll([], 50)).toEqual({ waiting: true });
 		// Once its copy has ended, it is spent, and the document's Planner leases the one that has it.
 		reachable = true;
 		await pool.poll([], 300);
 		await visit();
-		expect(await verus.poll([], 300)).toEqual({
+		expect(await cuda.poll([], 300)).toEqual({
 			kind: "planners",
 			planners: [{ id: channel.id, url }],
 		});
@@ -2842,7 +2842,7 @@ describe("the pool", () => {
 		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		// Its last turn isn't saved, so it doesn't stop at once when its document's needs change.
 		let link = await ranOneTurn(server, first, channel.id, false);
-		await storage.channels.setNeeds({ id: channel.id, needs: ["tool:verus"] });
+		await storage.channels.setNeeds({ id: channel.id, needs: ["tool:cuda"] });
 		await first.poll([channel.id], 50);
 		expect(runtime.runnerState(first.id)).toMatchObject({ vm: "closing", planner: "idle" });
 		// A turn started on its link itself, as any caller would, is refused there.

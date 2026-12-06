@@ -8,7 +8,7 @@ function refused(error: string, status: number, message?: string) {
 }
 
 test("a refused Build says the server's sentence where it has one", async () => {
-	let needs = "No machine has tool:verus, which this document needs.";
+	let needs = "No machine has tool:cuda, which this document needs.";
 	await expect(refused("no-capable-machine", 409, needs)).rejects.toThrow(needs);
 	let plan =
 		"The plan's commit ddddddd on plans/x isn't in o/r on GitHub. Push it, or rebuild the plan.";
