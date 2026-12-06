@@ -602,7 +602,18 @@ async function startMachine(
 					"vm-stopped",
 					"This guest machine's session has ended, so nothing reaches it.",
 				);
-			if (ended) throw gone();
+			// Still this session's machine: its stop hasn't begun, and its launch is the one written down
+			// as running on the disk (a machine restored from a checkpoint keeps its boot id).
+			let current = () => {
+				let record: ReturnType<VmLaunches["find"]>;
+				try {
+					record = cleanups.find(imageId);
+				} catch {
+					record = undefined;
+				}
+				if (ended || record?.launchId !== launchId || record.state !== "running") throw gone();
+			};
+			current();
 			let another = new GuestLauncher(
 				await helperStream(helper, { op: "vsock", imageId, port: LAUNCHER_PORT }, connectSignal),
 			);
@@ -613,7 +624,7 @@ async function startMachine(
 				connectSignal.throwIfAborted();
 				let answered = await another.hello();
 				connectSignal.throwIfAborted();
-				if (ended) throw gone();
+				current();
 				if (answered.boot !== boot) {
 					throw new VmRefused(
 						"other-boot",
