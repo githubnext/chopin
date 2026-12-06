@@ -364,25 +364,36 @@ export class PlannerAsks {
  */
 export class RequestWait {
 	#ranOut = false;
+	/** Whether it only asked (`asking`), waiting for no attach. */
+	#asked = false;
 
 	async starting(wait: () => Promise<boolean | void>): Promise<void> {
 		this.#ranOut = await wait() === false;
 	}
 
-	/** Asks within what `left` allows (`askWithin`), for a request that waits for no attach. */
+	/**
+	 * Asks within what `left` allows (`askWithin`), for a request that waits for no attach: an
+	 * answer that comes once `left` is spent ran out too.
+	 */
 	async asking(
 		ask: (signal: AbortSignal) => Promise<boolean | undefined>,
 		left: () => number,
 	): Promise<void> {
-		this.#ranOut = await askWithin(ask, left) === undefined;
+		this.#asked = true;
+		this.#ranOut = await askWithin(ask, left) === undefined || left() <= 0;
 	}
 
+	/**
+	 * One that ran out without a Planner attached is answered at once. So is one that only asked,
+	 * even once a link attached: whether that link may serve is for the lookups to confirm, which
+	 * it waits for no longer.
+	 */
 	refusal(
 		attachments: Pick<PlannerAttachments, "attached" | "unavailable">,
 		channelId: string,
 		diagnose: () => Promise<Refusal | undefined>,
 	): Promise<Refusal | undefined> {
-		if (this.#ranOut && !attachments.attached(channelId)) {
+		if (this.#ranOut && (this.#asked || !attachments.attached(channelId))) {
 			return Promise.resolve(attachments.unavailable(channelId) ?? startingRefusal());
 		}
 		return diagnose();
