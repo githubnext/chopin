@@ -22,10 +22,11 @@ export type SnapshotGrant = StorageGrant & {
 	record: SignedImageRecord;
 	recordExpiresAt: number;
 	/**
-	 * With Chopin's snapshot encryption on: the key the document's saved files are sealed under, with
-	 * its version, which the engine reads from a private file for each command that needs it.
+	 * With Chopin's snapshot encryption on: the key the document's saved files are sealed under, and its
+	 * repository's base key, which its base is sealed under, each with its version. The engine reads
+	 * each from a private file for each command that needs it.
 	 */
-	encryption?: { disk: SnapshotKey };
+	encryption?: { disk: SnapshotKey; base: SnapshotKey };
 	base: StorageGrant & {
 		id: string;
 		contentId: string;
@@ -135,7 +136,11 @@ export function snapshotGrant(value: unknown, document: string): SnapshotGrant |
 	// Keys Chopin handed out that can't be read are a grant this connector can't use, never one without.
 	let sealed = data.encryption === undefined ? undefined : snapshotObject(data.encryption);
 	let disk = sealed && readKey(sealed.disk);
-	if (data.encryption !== undefined && !disk) return undefined;
+	let baseKey = sealed && readKey(sealed.base);
+	if (
+		data.encryption !== undefined
+		&& (!disk || !baseKey || Object.keys(sealed!).length !== 2)
+	) return undefined;
 	let rollback = data.rollback === undefined ? undefined : snapshotObject(data.rollback);
 	let head = rollback?.head;
 	if (
@@ -163,7 +168,7 @@ export function snapshotGrant(value: unknown, document: string): SnapshotGrant |
 		...(typeof head === "number" ? { rollback: { head } } : {}),
 		record: wake.envelope,
 		recordExpiresAt: Math.min(wake.expiresAt, adopted.expiresAt),
-		...(disk ? { encryption: { disk } } : {}),
+		...(disk && baseKey ? { encryption: { disk, base: baseKey } } : {}),
 		base: {
 			...baseStore.storage,
 			id,

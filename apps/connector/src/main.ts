@@ -34,7 +34,7 @@ import {
 } from "./machine";
 import { createOutput } from "./output";
 import { commandWords, dispatchedPlanners } from "./planner";
-import { hostSnapshotPaths } from "./snapshot-engine";
+import { hostSnapshotPaths, snapshotKeyFolder } from "./snapshot-engine";
 import { launchGate } from "./launch-gate";
 import { runWork } from "./run";
 import {
@@ -924,9 +924,13 @@ export async function connect(
 		if (!stored && !attestPairing && !poolPairing) poolKey();
 		let audience = attestPairing;
 		let helperPath = parsed.options.get("image-helper") ?? process.env.CHOPIN_IMAGE_HELPER;
-		let snapshot = !installing && plannerCommand.length && report.engine === "mxc"
+		let snapshotTools = !installing && plannerCommand.length && report.engine === "mxc"
 			? hostSnapshotPaths(process.env, helperPath)
 			: undefined;
+		// Where Chopin's keys are handed to the engine: a private folder in memory, emptied of what a
+		// connector stopped part way left there.
+		let keys = snapshotTools && snapshotKeyFolder(process.env);
+		let snapshot = snapshotTools && { ...snapshotTools, ...keys ? { keys } : {} };
 		let machine = stored
 			?? await pair({
 				url,
