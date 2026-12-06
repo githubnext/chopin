@@ -18,6 +18,8 @@
 #   - no swap, so those credentials, which live in memory only, are never paged to the disk;
 #   - no crash dumps (apport off, cores piped to /bin/false, systemd-coredump storing nothing), so
 #     a crashed process's memory, credentials included, never lands on the disk;
+#   - the kernel zeroing every page it frees (init_on_free=1), so a credential a launch held doesn't
+#     linger in free memory, where root in the guest or a memory checkpoint could find it;
 #   - no file system check of /boot and /boot/efi at boot, which avoids Ubuntu's race between
 #     that check and udev that can stop a boot in emergency mode;
 #   - cloud-init off from the next boot on, so a woken guest doesn't run first-boot setup again.
@@ -163,6 +165,14 @@ ProcessSizeMax=0
 EOF
 sysctl -q -p /etc/sysctl.d/90-chopin-no-core-dumps.conf
 rm -rf /var/crash/* /var/lib/systemd/coredump/*
+
+say "zeroing freed memory from the next boot on"
+mkdir -p /etc/default/grub.d
+cat > /etc/default/grub.d/90-chopin.cfg <<'EOF'
+# Chopin: the kernel zeroes every page it frees, so a credential doesn't linger in free memory.
+GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT init_on_free=1"
+EOF
+update-grub
 
 say "skipping the boot-time check of /boot and /boot/efi"
 awk 'BEGIN { OFS = "\t" }

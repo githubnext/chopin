@@ -33,6 +33,7 @@ Run `apps/connector/guest/linux/prepare-guest.sh` once, as root, inside an Ubunt
 
 - Turns swap off and masks `swap.target`, so credentials in `/run/chopin` never reach the disk.
 - Turns crash dumps off: apport is disabled, `kernel.core_pattern` pipes cores to `/bin/false`, and `systemd-coredump` stores nothing, so a crashed process's memory, credentials included, never reaches the disk.
+- Adds `init_on_free=1` to the kernel command line (`/etc/default/grub.d/90-chopin.cfg`), so the kernel zeroes every page it frees and a credential a launch held doesn't linger in free memory.
 - Sets the boot-time check of `/boot` and `/boot/efi` to `0` in `/etc/fstab`, which avoids a race between that check and udev that can stop a boot in emergency mode.
 - Turns cloud-init off from the next boot on.
 
@@ -101,7 +102,7 @@ The launcher handles requests as follows:
 - **`attach`** answers, then sends the launch's output from `from` on, then its end. Attaching again on the same connection replaces the earlier offsets; `GuestLauncher` hands output to the new handlers from that attach's answer on.
 - **`signal`** sends the signal to the launch's whole process group. A launch that has ended is left as it is.
 - **`put`** writes the file `/run/chopin/launches/LAUNCH/NAME`, where `LAUNCH` is the launch ID and `NAME` is the file name. See [Credentials](#credentials).
-- **`forget`** drops an ended launch with its output. The host signals a running launch first.
+- **`forget`** drops an ended launch with its output and its credential folder, each file overwritten with zeros first. The host signals a running launch first.
 - **`identity`** makes the guest the machine of `chain`. See [Guest identity](#guest-identity).
 
 The launcher keeps its launches, and the IDs it has forgotten, in its own process. While it runs, a launch ID is used once: after its launch ends, `start` with that ID answers the ended launch, and after `forget`, `start` and `put` with that ID are refused with `ended`. If the launcher stops, `systemd` ends every launch it started and starts a new launcher, which holds no launches and remembers no IDs: `list` answers none, and `attach` to an earlier launch is refused with `unknown-launch`. `hello`'s boot ID doesn't change when only the launcher restarts.
@@ -137,7 +138,7 @@ Processes that already ran in a restored guest keep the old values they read bef
 
 ## Credentials
 
-`put` writes credentials only into `/run/chopin`, which must be a tmpfs that only root can open; the launcher refuses with `not-tmpfs` otherwise. Each file is written whole: a new file with mode `0600` is renamed over the old one, so a process reading it sees the old file or the new one, never part of either. Each launch's folder has mode `0700`. The host can `put` a launch's credentials before it starts the launch. The launcher removes a launch's folder when the launch ends, and refuses `put` with `ended` for a launch that ended or was forgotten. A folder whose launch never started stays until the host sends `forget`. The launcher logs launch IDs only, never what a launch prints or is given.
+`put` writes credentials only into `/run/chopin`, which must be a tmpfs that only root can open; the launcher refuses with `not-tmpfs` otherwise. Each file is written whole: a new file with mode `0600` is renamed over the old one, so a process reading it sees the old file or the new one, never part of either. Each launch's folder has mode `0700`. The host can `put` a launch's credentials before it starts the launch. The launcher overwrites each of a launch's credential files with zeros and removes the folder when the launch ends, and refuses `put` with `ended` for a launch that ended or was forgotten. A folder whose launch never started stays until the host sends `forget`. The launcher logs launch IDs only, never what a launch prints or is given.
 
 ## Limits
 

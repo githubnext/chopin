@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statfsSync, statSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { GuestAgent, GuestChannelError, GuestLauncher, openVsock } from "./guest-channel";
-import { serveLauncher } from "./guest-launcher";
+import { serveLauncher, sshServer } from "./guest-launcher";
 import { type Ended, MAX_LINE, type Offsets, type Stream, TAIL_BYTES } from "./guest-protocol";
 
 const TMPFS_MAGIC = 0x01021994;
@@ -188,6 +189,21 @@ describe.skipIf(!linux)("the guest launcher", () => {
 		expect(late.refusal).toBe("ended");
 	});
 
+	test("a credential file is overwritten with zeros before it is removed", async () => {
+		let { root, socket } = launcher();
+		let client = await channel(socket);
+		await client.put("held", "planner", new TextEncoder().encode("secret-token"));
+		let file = join(root, "launches", "held", "planner");
+		// A reader that holds the file open sees what the launcher left in its pages.
+		let held = await open(file, "r");
+		cleanups.push(() => held.close());
+		await client.start("held", sh("true"));
+		await hear(client, "held").ended;
+		let left = Buffer.alloc(12);
+		await held.read(left, 0, 12, 0);
+		expect([existsSync(file), left.equals(Buffer.alloc(12))]).toEqual([false, true]);
+	});
+
 	test("a credential is never written outside a tmpfs", async () => {
 		let disk = process.cwd();
 		if (statfsSync(disk).type === TMPFS_MAGIC) return;
@@ -237,6 +253,23 @@ describe.skipIf(!linux)("the guest launcher", () => {
 });
 
 const base64 = (text: string) => Buffer.from(text).toString("base64");
+
+test("identity restarts an SSH server in every state but stopped, even when its unit file is gone", () => {
+	let cases: Array<[string, ReturnType<typeof sshServer>]> = [
+		["LoadState=loaded\nActiveState=active\n", "restart"],
+		["LoadState=loaded\nActiveState=activating\n", "restart"],
+		["LoadState=loaded\nActiveState=deactivating\n", "restart"],
+		["LoadState=loaded\nActiveState=reloading\n", "restart"],
+		["LoadState=not-found\nActiveState=active\n", "restart"],
+		["ActiveState=active\nLoadState=not-found\n", "restart"],
+		["LoadState=loaded\nActiveState=inactive\n", "leave"],
+		["LoadState=loaded\nActiveState=failed\n", "leave"],
+		["LoadState=not-found\nActiveState=inactive\n", "leave"],
+		["", "unknown"],
+		["LoadState=loaded\n", "unknown"],
+	];
+	expect(cases.map(([shown]) => sshServer(shown))).toEqual(cases.map(([, what]) => what));
+});
 
 /** A stand-in guest on a unix socket that answers each connection with `serve`. */
 function fakeGuest(serve: (socket: Socket) => void) {
