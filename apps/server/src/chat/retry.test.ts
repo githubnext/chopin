@@ -193,6 +193,40 @@ test("a reply its machine's dropped connection cut off is run again by its sende
 	expect(h.chat.entries.map(entry => entry.text)).toEqual(["draft it"]);
 });
 
+test("a Retry whose machine goes again while its account is checked starts nothing, and the cut-off reply stays", async () => {
+	let h = recording();
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	await until(() => h.prompts.length > 0);
+	h.emit("assistant.message_delta", { messageId: "m1", deltaContent: "Partial draft." });
+	h.emit("assistant.message", { messageId: "m1" });
+	await until(() => h.chat.entries.some(entry => entry.text === "Partial draft."));
+	h.emitPart({ type: "error", error: new PlannerDisconnectedError() });
+	h.emit("session.idle");
+	await until(() => !h.chat.busy);
+	let before = [...h.chat.entries];
+
+	// The Planner is attached as the Retry is asked, and its machine drops while the account is read.
+	let attached = true;
+	h.context.plannerNotAttached = async () =>
+		attached ? undefined : {
+			reason: "reconnecting",
+			message: "This session's machine is reconnecting, so this message wasn't sent.",
+		};
+	h.context.aiAccount = async () => {
+		attached = false;
+		return undefined;
+	};
+	let frames: Frame[] = [];
+	await Chat.retry(h.context, speaking("ana", frames), retrying(ask.requestId));
+	expect(frames).toEqual([
+		expect.objectContaining({ kind: "session:error", code: "planner-not-attached" }),
+	]);
+	expect(h.chat.entries).toEqual(before);
+	expect(h.chat.busy).toBe(false);
+	expect(h.given).toHaveLength(1);
+});
+
 test("only the sender may retry, only the latest failure, and nothing changes when it is refused", async () => {
 	let h = recording();
 	let ask = await failedTurn(h, "draft it", "503");
