@@ -2904,6 +2904,55 @@ test("a sweep while storage is told a push's build ended asks for no second buil
 		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
 	}));
 
+test("a push's base is no longer wanted once its build is recorded, even when storage can't read the builder's lease then", () =>
+	withImds(async fixture => {
+		let { context, written, builder } = await builderPool(fixture);
+		await context.storage.machines.baseAsked(context.lease, {
+			repositoryId: "repo",
+			os: "linux",
+			image: IMAGE,
+			repositoryOwner: "org",
+			repositoryName: "repo",
+			askedAt: new Date(),
+		});
+		expect(
+			await context.runtime.recordBasePush({ id: "repo", owner: "org", name: "repo" }, PUSH),
+		).toBe(1);
+		let { helper, ask } = await builder("vm-builder", crypto.randomUUID());
+		let job = await (await ask("/api/connector/base-build")).json();
+		// Once the base is recorded, storage doesn't answer a read of a builder lease.
+		let record = context.storage.machines.recordBase.bind(context.storage.machines);
+		let read = context.storage.machines.builderLease.bind(context.storage.machines);
+		let failing = false;
+		context.storage.machines.recordBase = async (...args) => {
+			let recorded = await record(...args);
+			failing = true;
+			return recorded;
+		};
+		context.storage.machines.builderLease = async id => {
+			if (failing) throw new Error("storage didn't answer");
+			return await read(id);
+		};
+		publish(written, job);
+		let answer = await ask("/api/connector/base-build/result", {
+			lease: job.leaseId,
+			attestation: attestation(helper, job),
+			setup: { ok: true },
+			...PUBLISHED,
+		});
+		expect(answer.status).toBe(200);
+		await Bun.sleep(1);
+		failing = false;
+		// The writer stops: the next one finds nothing more to build.
+		let next = await builderPool(fixture, {
+			shared: { storage: context.storage, lease: context.lease },
+		});
+		let other = await next.builder("vm-builder-2", crypto.randomUUID());
+		next.context.clock.offset += 15 * 60_000;
+		await next.context.runtime.sweep();
+		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
+	}));
+
 test("the daily pass builds a base a Planner asked for this week, and none asked for only before then", () =>
 	withImds(async fixture => {
 		let { context, builder } = await builderPool(fixture);
