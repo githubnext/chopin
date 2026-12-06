@@ -250,6 +250,7 @@ import {
 import { sameAttempt } from "../auth/launch-token-read";
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
 import type { AiCredentials } from "../ai/credentials";
+import type { AnsweredCall } from "../mcp";
 import type { HostedCaller } from "../mcp/hosted";
 import type { GitHubApp } from "../github/app";
 import type { GitHubTools } from "../github/as-app";
@@ -5557,16 +5558,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let requester = await auth.storage.users.get(launch.userId);
 		if (!channel || !user || !requester) return undefined;
 		if (await vouched(requester) !== "admitted") return undefined;
-		if (launch.kind === "planner" && paying !== launch.userId) {
-			console.info(
-				`chopin: an MCP call of the Planner of document ${launch.documentId} on machine `
-					+ `${launch.machineId} is made ${
-						paying
-							? `as @${user.login} (${user.id}), whose turn made it`
-							: "as nobody: no live turn's launch names it"
-					}`,
-			);
-		}
+		// A Planner's call made as someone other than its owner, the person whose turn made it or
+		// nobody, is logged once it is answered: what it called and how that ended, never its arguments.
+		let madeAs = launch.kind !== "planner" || paying === launch.userId
+			? undefined
+			: paying
+			? `@${user.login}(${user.id}) reason=their-turn`
+			: "nobody reason=no-live-turn";
 		let documentId = launch.documentId;
 		let credited = paying ? user.id : undefined;
 		let github = tools
@@ -5619,6 +5617,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			user: { id: user.id, login: user.login, avatarUrl: user.avatarUrl },
 			launch: {
 				...(paying ? {} : { unpaid: true as const }),
+				...(madeAs
+					? {
+						answered: (call: AnsweredCall) =>
+							console.info(
+								`chopin: Planner MCP call document=${launch.documentId} machine=${launch.machineId} `
+									+ `as=${madeAs} method=${call.method}${call.tool ? ` tool=${call.tool}` : ""} `
+									+ `outcome=${call.outcome}${call.code ? ` code=${call.code}` : ""}`,
+							),
+					}
+					: {}),
 				...(github ? { github } : {}),
 				repository: async (owner, name) =>
 					options.app && await launchRepository(options.app, owner, name, {

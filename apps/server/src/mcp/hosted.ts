@@ -69,6 +69,7 @@ import type { DecisionFilter, ReadDecisionsResult } from "../questions/read-deci
 import type { settleIntent } from "../conversation-plan/prose-job";
 import type { BuildWaiting, StartPlanBuildInput, StartPlanBuildResult } from "../tasks/start-build";
 import type {
+	AnsweredCall,
 	DocumentSummary,
 	Implementation,
 	ImplementationInput,
@@ -117,6 +118,8 @@ export type HostedCaller = {
 		 * build (`TURN_REQUIRED`), and an edit it makes is credited to nobody.
 		 */
 		unpaid?: true;
+		/** Told how each call made with this launch was answered, for the host's log. */
+		answered?(call: AnsweredCall): void;
 		repository(owner: string, name: string): Promise<GitHubRepository | undefined>;
 		/** Whether the repository on GitHub has the commit, read with the machine's own grant. */
 		hasCommit(owner: string, name: string, sha: string): Promise<boolean>;
@@ -915,6 +918,7 @@ export function hosted(
 			: undefined,
 		...(auth.config.githubTools ? { pullRequests: launchPullRequests() } : {}),
 		unpaid: caller => !!caller.launch?.unpaid,
+		answered: (caller, call) => caller.launch?.answered?.(call),
 		scopes: caller => caller.scopes,
 		async caller(request) {
 			let match = request.headers.get("authorization")?.match(BEARER);

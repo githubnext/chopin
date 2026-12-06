@@ -49,6 +49,7 @@ import type { ImdsVerifier } from "./pool-imds";
 import { azureSubscription, azureVm, imdsFixture } from "./pool-imds.test-fixtures";
 import { createLocalJWKSet, SignJWT } from "jose";
 import type { JWTVerifyGetKey } from "jose";
+import { handler } from "../mcp";
 import { hosted, locateDocument } from "../mcp/hosted";
 import { credentialDigest, McpTokens, RUN_MCP_TOKEN_MS } from "./mcp-token";
 import { registerOAuthRoutes } from "../oauth/server";
@@ -9462,6 +9463,65 @@ test("a Planner's MCP call is made as the person whose live turn launch it carri
 		expect((await caller())?.launch?.unpaid).toBe(true);
 	} finally {
 		detach();
+	}
+});
+
+test("a Planner's MCP call made as nobody is logged once answered: its tool and how it ended, never its token or arguments", async () => {
+	let { documentId, request, pairRunner, runtime, storage, auth } = await setup(undefined, {
+		ai: () =>
+			({ sessionLaunch: async () => undefined, endedLaunches: new EndedLaunches() }) as never,
+	});
+	let connection = await pairRunner(documentId);
+	let credential = "chopin_p_" + "c".repeat(43);
+	await storage.plannerCredentials.put({
+		digest: credentialDigest(credential),
+		machineId: connection.machine,
+		channelId: documentId,
+		expiresAt: new Date(Date.now() + 900_000),
+		requester: "alice",
+	});
+	let minted = await (await request(
+		"/api/connector/mcp-token",
+		{ planner: credential },
+		undefined,
+		connection.machineToken,
+	)).json();
+	let mcp = handler(hosted(auth as never, undefined, { launchCaller: runtime.mcpCaller }));
+	let call = (method: string, params: Record<string, unknown> = {}) =>
+		mcp(
+			new Request("https://chopin.test/mcp", {
+				method: "POST",
+				headers: {
+					authorization: `Bearer ${minted.token}`,
+					"content-type": "application/json",
+					accept: "application/json, text/event-stream",
+				},
+				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+			}),
+		);
+	let said = spyOn(console, "info").mockImplementation(() => {});
+	try {
+		let refused = await (await call("tools/call", {
+			name: "invoke_planner",
+			arguments: { id: documentId, instruction: "Plan the private launch." },
+		})).json();
+		expect(refused.result.structuredContent.code).toBe("turn-required");
+		expect((await (await call("tools/list")).json()).result.tools.length).toBeGreaterThan(0);
+		let lines = said.mock.calls.map(args => args.join(" ")).filter(line =>
+			line.startsWith("chopin: Planner MCP call")
+		);
+		let made = `chopin: Planner MCP call document=${documentId} machine=${connection.machine} `
+			+ "as=nobody reason=no-live-turn";
+		expect(lines).toEqual([
+			`${made} method=tools/call tool=invoke_planner outcome=refused code=turn-required`,
+			`${made} method=tools/list outcome=done`,
+		]);
+		for (let line of said.mock.calls.map(args => args.join(" "))) {
+			expect(line).not.toContain(minted.token);
+			expect(line).not.toContain("private launch");
+		}
+	} finally {
+		said.mockRestore();
 	}
 });
 

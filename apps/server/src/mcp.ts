@@ -346,6 +346,18 @@ export type McpSessions<Caller> = {
 	find(id: string): Promise<{ name: string; version: string } | undefined>;
 };
 
+/**
+ * How the server answered one request, for a host's log: the request's method (one of MCP's, or
+ * `other`), the tool a `tools/call` named when it is one of this server's (else `other`), and how it
+ * ended, with the refusal's code or the JSON-RPC error's. Never the call's arguments or result.
+ */
+export type AnsweredCall = {
+	method: string;
+	tool?: string;
+	outcome: "done" | "refused" | "error";
+	code?: string;
+};
+
 export type McpOptions<Caller> = {
 	/** The host owns authentication; MCP only receives its result. */
 	caller(request: Request): Promise<Caller | undefined> | Caller | undefined;
@@ -359,6 +371,8 @@ export type McpOptions<Caller> = {
 	 * turn): it may read and edit, and is refused every tool that starts a model or a build.
 	 */
 	unpaid?: (caller: Caller) => boolean;
+	/** Told once each request a caller made has been answered, or has failed (`AnsweredCall`). */
+	answered?: (caller: Caller, call: AnsweredCall) => void;
 	/**
 	 * The scopes the caller's token holds, when it holds any: a tool call it doesn't cover is
 	 * answered by `insufficient` before anything runs.
@@ -1387,6 +1401,29 @@ type Reply = {
 	result?: unknown;
 	error?: { code: number; message: string };
 };
+
+const METHODS = new Set(["initialize", "notifications/initialized", "tools/list", "tools/call"]);
+const CODE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+/** A request's method and, for a `tools/call`, its tool: only names this server has. */
+function asked(body: unknown): Pick<AnsweredCall, "method" | "tool"> {
+	let method = record(body)?.method;
+	if (typeof method !== "string" || !METHODS.has(method)) return { method: "other" };
+	if (method !== "tools/call") return { method };
+	let name = record(record(body)?.params)?.name;
+	return { method, tool: TOOLS.some(tool => tool.name === name) ? name as string : "other" };
+}
+
+/** How `result` ended: an error's JSON-RPC code, a refusal's own code when it names one, or done. */
+function answer(result: Reply | undefined): Pick<AnsweredCall, "outcome" | "code"> {
+	if (result?.error) return { outcome: "error", code: String(result.error.code) };
+	let answered = record(result?.result);
+	if (answered?.isError !== true) return { outcome: "done" };
+	let code = record(answered.structuredContent)?.code;
+	return typeof code === "string" && CODE.test(code)
+		? { outcome: "refused", code }
+		: { outcome: "refused" };
+}
 
 function reply(id: unknown, result: unknown): Reply {
 	return { jsonrpc: "2.0", id: id ?? null, result };
@@ -2468,7 +2505,14 @@ export function handler<Caller>(
 		if (lacking) {
 			return options.insufficient?.(request, lacking) ?? new Response("forbidden", { status: 403 });
 		}
-		let result = await dispatch(body, caller, client, created, known !== undefined);
+		let result: Reply | undefined;
+		try {
+			result = await dispatch(body, caller, client, created, known !== undefined);
+		} catch (err) {
+			options.answered?.(caller, { ...asked(body), outcome: "error", code: "thrown" });
+			throw err;
+		}
+		options.answered?.(caller, { ...asked(body), ...answer(result) });
 		return result
 			? Response.json(result, {
 				headers: created.session ? { "mcp-session-id": created.session } : undefined,
