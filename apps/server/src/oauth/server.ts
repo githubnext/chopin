@@ -101,7 +101,9 @@ export type OAuthServer = {
 	readonly agent: { readonly resource: string; readonly metadata: string };
 	/**
 	 * The person a `chopin_at_` bearer names at `resource` (`/mcp` unless named), or undefined when
-	 * it names nobody there: a token issued for the other resource never verifies.
+	 * it names nobody there: a token issued for the other resource never verifies. Throws
+	 * `TokenCheckUnavailable` when storage doesn't answer, and `AuthorizationPending` while GitHub's
+	 * answer about the person is pending.
 	 */
 	accept(token: string, resource?: string): Promise<OAuthPerson | undefined>;
 	/**
@@ -190,6 +192,16 @@ export class AuthorizationPending extends Error {
 	}
 }
 
+/**
+ * Chopin's storage didn't answer while it checked an access token: the token may still be good, so
+ * the app asks again later and keeps it, rather than signing in anew.
+ */
+export class TokenCheckUnavailable extends Error {
+	constructor(options?: ErrorOptions) {
+		super("Chopin couldn't check this sign-in just now. Try again shortly.", options);
+	}
+}
+
 /** What a client that registered no name is called. */
 const UNNAMED_APP = "An unnamed app";
 
@@ -200,6 +212,19 @@ function midSentence(name: string): string {
 
 /** How long a client waits before it asks again while a person's refusal is pending. */
 export const PENDING_RETRY_S = 60;
+
+/** How long an app waits before it asks again while Chopin's storage isn't answering. */
+export const STORAGE_RETRY_S = 5;
+
+/**
+ * The token and revocation endpoints' answer while Chopin's storage isn't answering: nothing was
+ * decided, so the app keeps its tokens and asks again (RFC 7009 section 2.2.1).
+ */
+function storageDown(): Response {
+	let response = oauthError("temporarily_unavailable", "Try again", 503);
+	response.headers.set("retry-after", String(STORAGE_RETRY_S));
+	return response;
+}
 
 /** The token endpoint's answer while the grant's person's refusal is pending: try again later. */
 function pendingAnswer(): Response {
@@ -1742,9 +1767,7 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 					: `Only authorization_code, refresh_token and ${DEVICE_GRANT}`,
 			);
 		} catch (err) {
-			if (err instanceof StorageError) {
-				return oauthError("temporarily_unavailable", "Try again", 503);
-			}
+			if (err instanceof StorageError) return storageDown();
 			throw err;
 		}
 	});
@@ -1886,23 +1909,29 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 		let refreshClaims = tokens.readRefresh(token);
 		let grantId = refreshClaims?.grantId
 			?? resources.map(target => tokens.readAccess(token, target, now)?.grantId).find(Boolean);
-		let grant = grantId ? await storage.oauth.grant(grantId) : undefined;
-		// RFC 7009: an unknown or already ended token is answered as revoked.
-		if (!grant || grant.clientId !== client?.key || grant.endedAt) return json({});
-		if (refreshClaims && grant.dpopJkt) {
-			// A bound grant's refresh token alone ends nothing, as it refreshes nothing. A live
-			// access token still revokes its grant: whoever holds one can act for its hour anyway.
-			let proof = dpop.kind === "valid" ? dpop.proof : undefined;
-			if (proof?.jkt !== grant.dpopJkt) {
-				return oauthError(
-					"invalid_dpop_proof",
-					"This refresh token is bound to a key: send a DPoP proof made with it",
-				);
+		try {
+			let grant = grantId ? await storage.oauth.grant(grantId) : undefined;
+			// RFC 7009: an unknown or already ended token is answered as revoked.
+			if (!grant || grant.clientId !== client?.key || grant.endedAt) return json({});
+			if (refreshClaims && grant.dpopJkt) {
+				// A bound grant's refresh token alone ends nothing, as it refreshes nothing. A live
+				// access token still revokes its grant: whoever holds one can act for its hour anyway.
+				let proof = dpop.kind === "valid" ? dpop.proof : undefined;
+				if (proof?.jkt !== grant.dpopJkt) {
+					return oauthError(
+						"invalid_dpop_proof",
+						"This refresh token is bound to a key: send a DPoP proof made with it",
+					);
+				}
+				let refused = await spend(proof);
+				if (refused) return refused;
 			}
-			let refused = await spend(proof);
-			if (refused) return refused;
+			await storage.oauth.revoke(grant.id, now);
+		} catch (err) {
+			// Answered as revoked, the app would forget a grant that still acts for its person.
+			if (err instanceof StorageError) return storageDown();
+			throw err;
 		}
-		await storage.oauth.revoke(grant.id, now);
 		return json({});
 	});
 
@@ -1936,7 +1965,13 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 		async accept(token, target = resource) {
 			if (!resources.includes(target)) return undefined;
 			let claims = tokens.readAccess(token, target, clock());
-			return claims && await person(claims.grantId, target, claims.scopes);
+			if (!claims) return undefined;
+			try {
+				return await person(claims.grantId, target, claims.scopes);
+			} catch (err) {
+				if (err instanceof StorageError) throw new TokenCheckUnavailable({ cause: err });
+				throw err;
+			}
 		},
 		current: (grantId, target) => person(grantId, target),
 		async signingOut(sessionId) {

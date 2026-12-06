@@ -28,7 +28,12 @@ import {
 } from "@chopin/agent-link";
 
 import { GUEST_PLANNER_OUTDATED } from "../../ai/payer";
-import { AuthorizationPending, PENDING_RETRY_S } from "../../oauth/server";
+import {
+	AuthorizationPending,
+	PENDING_RETRY_S,
+	STORAGE_RETRY_S,
+	TokenCheckUnavailable,
+} from "../../oauth/server";
 import { ATTACH } from "../../oauth/scopes";
 import { claimsAccessToken } from "../../oauth/tokens";
 import { AdmissionDenied } from "../../auth/admission";
@@ -433,6 +438,12 @@ export async function admitAgent(
 			let pending = refusal(503, err.message);
 			pending.headers.set("retry-after", String(PENDING_RETRY_S));
 			return pending;
+		}
+		// The app's token may still be good: it keeps it and attaches again, rather than signing in.
+		if (err instanceof TokenCheckUnavailable) {
+			let unavailable = refusal(503, err.message);
+			unavailable.headers.set("retry-after", String(STORAGE_RETRY_S));
+			return unavailable;
 		}
 		if (err instanceof GitHubError) {
 			if (err.status === 401) return refusal(401, "unauthorized");

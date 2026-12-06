@@ -337,6 +337,38 @@ function held(answer: Response) {
 	return { status: answer.status, retryAfter: answer.headers.get("retry-after") };
 }
 
+/**
+ * Takes PostgreSQL away from the `at`-th call a request makes to the stores OAuth reads (1 is the
+ * first from now on) until `restore`: that call and every later one fail as an unreachable
+ * database's do. Counts the calls either way, so `outage(storage)` counts those a request makes when
+ * nothing fails. A store's own calls to another store are one statement in PostgreSQL, so they pass.
+ */
+function outage(storage: MemoryStorage, at = Infinity) {
+	let calls = 0;
+	let names = ["oauth", "githubRefusals", "sessions", "users"] as const;
+	let held = storage as unknown as Record<string, object>;
+	let real = names.map(name => held[name]!);
+	names.forEach((name, index) => {
+		let store = real[index]!;
+		held[name] = new Proxy(store, {
+			get(target, property) {
+				let value = Reflect.get(target, property, target);
+				if (typeof value !== "function") return value;
+				return (...args: unknown[]) =>
+					++calls >= at
+						? Promise.reject(new StorageError("unavailable", "cannot reach PostgreSQL"))
+						: value.apply(target, args);
+			},
+		});
+	});
+	return {
+		get calls() {
+			return calls;
+		},
+		restore: () => names.forEach((name, index) => (held[name] = real[index]!)),
+	};
+}
+
 const LIST = {
 	jsonrpc: "2.0",
 	id: 1,
@@ -3761,5 +3793,98 @@ describe("apps that name themselves by the URL of their metadata document", () =
 			expect(await response.json()).toMatchObject({ error: "invalid_client" });
 		}
 		expect((await handle("/oauth/token", form(refreshing))).status).toBe(200);
+	});
+});
+
+describe("Chopin's OAuth endpoints while PostgreSQL can't be reached", () => {
+	it("answers a revocation it couldn't record with 503 and Retry-After, wherever storage stops answering, and revokes when asked again", async () => {
+		let kinds = ["refresh token", "access token", "refresh token bound to a key"] as const;
+		for (let kind of kinds) {
+			let started = async () => {
+				let harness = setup();
+				let clientId = await harness.register();
+				let key = await proofKey();
+				let bound = kind === "refresh token bound to a key";
+				let tokens = await harness.connect(
+					clientId,
+					undefined,
+					bound ? { dpop: await proof(key, harness.clock.now) } : {},
+				);
+				let revoke = async () =>
+					harness.handle(
+						"/oauth/revoke",
+						form(
+							{
+								client_id: clientId,
+								token: kind === "access token" ? tokens.access_token : tokens.refresh_token,
+							},
+							bound
+								? { dpop: await proof(key, harness.clock.now, { htu: `${ORIGIN}/oauth/revoke` }) }
+								: {},
+						),
+					);
+				return { ...harness, tokens, revoke };
+			};
+			let counted = await started();
+			let counting = outage(counted.storage);
+			expect((await counted.revoke()).status).toBe(200);
+			counting.restore();
+			expect(counting.calls).toBeGreaterThan(0);
+			for (let at = 1; at <= counting.calls; at++) {
+				let { storage, revoke, mcp, tokens } = await started();
+				let down = outage(storage, at);
+				let answer = await revoke();
+				down.restore();
+				expect([kind, at, held(answer)]).toEqual([kind, at, { status: 503, retryAfter: "5" }]);
+				expect(await answer.json()).toMatchObject({ error: "temporarily_unavailable" });
+				let again = await revoke();
+				expect([kind, at, again.status]).toEqual([kind, at, 200]);
+				expect((await mcp(tokens.access_token, LIST)).status).toBe(401);
+			}
+		}
+	});
+
+	it("answers a refresh it couldn't finish with 503 and Retry-After, wherever storage stops answering, and refreshes when asked again", async () => {
+		let started = async () => {
+			let harness = setup();
+			let clientId = await harness.register();
+			let tokens = await harness.connect(clientId);
+			return { ...harness, refreshed: () => harness.refresh(clientId, tokens.refresh_token) };
+		};
+		let counted = await started();
+		let counting = outage(counted.storage);
+		expect((await counted.refreshed()).status).toBe(200);
+		counting.restore();
+		expect(counting.calls).toBeGreaterThan(0);
+		for (let at = 1; at <= counting.calls; at++) {
+			let { storage, refreshed, mcp } = await started();
+			let down = outage(storage, at);
+			let answer = await refreshed();
+			down.restore();
+			expect([at, held(answer)]).toEqual([at, { status: 503, retryAfter: "5" }]);
+			expect(await answer.json()).toMatchObject({ error: "temporarily_unavailable" });
+			let again = await refreshed();
+			expect([at, again.status]).toEqual([at, 200]);
+			let { access_token } = (await again.json()) as { access_token: string };
+			expect((await mcp(access_token, LIST)).status).toBe(200);
+		}
+	});
+
+	it("asks an app to call /mcp again later when storage stops answering while its token is checked, and lets the call through once it answers", async () => {
+		let tools = { jsonrpc: "2.0", id: 3, method: "tools/list" };
+		let { register, connect, mcp, storage } = setup();
+		let tokens = await connect(await register());
+		let counting = outage(storage);
+		expect((await mcp(tokens.access_token, tools)).status).toBe(200);
+		counting.restore();
+		expect(counting.calls).toBeGreaterThan(0);
+		for (let at = 1; at <= counting.calls; at++) {
+			let down = outage(storage, at);
+			let answer = await mcp(tokens.access_token, tools);
+			down.restore();
+			expect([at, held(answer)]).toEqual([at, { status: 503, retryAfter: "5" }]);
+			expect(answer.headers.get("www-authenticate")).toBeNull();
+			expect((await mcp(tokens.access_token, tools)).status).toBe(200);
+		}
 	});
 });
