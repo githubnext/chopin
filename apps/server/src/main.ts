@@ -3598,6 +3598,15 @@ function cleanSessions(): void {
 					}`,
 				);
 			});
+			// Memory keys no wake can use any more go each pass too, so at most the head's image of a document, and the
+			// images leased runners may still save, can be read: a superseded image, or a runner's unsaved one, can't.
+			await storage.machines.eraseUnresumableMemoryKeys(heldLease()).catch(err => {
+				console.error(
+					`chopin: could not erase unused memory keys: ${
+						err instanceof Error ? err.message : String(err)
+					}`,
+				);
+			});
 			await snapshotStore?.sweep(storage.machines, heldLease)
 				.catch(err => {
 					let line = snapshotStore!.sweepFailed(err);

@@ -904,6 +904,22 @@ export class MemoryMachineStore implements MachineStore {
 		this.#keys.set(key.document, kept);
 		return true;
 	}
+	async eraseUnresumableMemoryKeys(lease: Lease) {
+		this.assertLease(lease);
+		let erased = 0;
+		for (let [document, kept] of this.#keys) {
+			let head = this.#snapshotState.get(document)?.head?.memory?.keyVersion;
+			let keep = kept.filter(key => {
+				if (key.purpose !== "memory" || key.version === head) return true;
+				let runner = this.#memoryWriteKeys.get(`${document}\u0000${key.version}`);
+				let machine = runner === undefined ? undefined : this.#machines.get(runner);
+				return !!machine && !machine.spentAt && !machine.revokedAt;
+			});
+			erased += kept.length - keep.length;
+			this.#keys.set(document, keep);
+		}
+		return erased;
+	}
 	async memoryWriteKeyIssuedTo(document: string, version: number) {
 		return this.#memoryWriteKeys.get(`${document}\u0000${version}`);
 	}

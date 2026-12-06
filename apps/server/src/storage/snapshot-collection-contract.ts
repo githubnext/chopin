@@ -589,5 +589,74 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 				await storage.close();
 			}
 		});
+
+		it("erases every memory key no wake can use: one neither its head's image's nor issued to a runner still leased", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				let key = (version: number) => ({
+					document: channelId,
+					purpose: "memory" as const,
+					version,
+					wrapperId: "local:test",
+					wrapped: new Uint8Array(48).fill(version),
+				});
+				let kept = async () =>
+					(await storage.machines.snapshotKeysToRewrap("none", 1_000))
+						.filter(found => found.document === channelId && found.purpose === "memory")
+						.map(found => found.version)
+						.sort();
+				// Version 1 goes to the leased runner; version 2 to a runner no longer there.
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(1), runner.machine.id)).toBe(
+					true,
+				);
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(2), "M_gone")).toBe(true);
+				expect(await storage.machines.eraseUnresumableMemoryKeys(lease)).toBeGreaterThanOrEqual(1);
+				expect(await kept()).toEqual([1]);
+				// The runner saves its image under version 1 and is spent: the head's image keeps its key.
+				let image: SnapshotMemory = {
+					memory: { digest: "6".repeat(64), bytes: 1 << 30 },
+					state: { digest: "7".repeat(64), bytes: 1 << 20 },
+					config: { digest: "8".repeat(64) },
+					document: channelId,
+					terminal: true,
+					compatibility: {
+						cpuModel: "genoa-turin-1",
+						cpuFeatures: "a".repeat(64),
+						vmm: "b".repeat(64),
+						snapshotFormat: 1,
+						firmware: "c".repeat(64),
+						toolsDisk: null,
+						devices: "f".repeat(64),
+						memoryBytes: 1 << 30,
+					},
+					reseeds: true,
+					authority: { requester: "U_1", repositoryId: "R_1", credentialSet: "planner-v1" },
+					keyVersion: 1,
+				};
+				let head = (generation: number, memory?: SnapshotMemory) =>
+					storage.machines.editSnapshots(lease, channelId, runner.machine.id, ({ state }) => {
+						let { memory: _, ...files } = state!.head!;
+						return {
+							result: true,
+							state: { ...state!, head: { ...files, generation, ...(memory ? { memory } : {}) } },
+						};
+					});
+				expect(await head(2, image)).toBe(true);
+				expect(await storage.machines.spend(lease, runner.machine.id, new Date())).toBe(true);
+				await storage.machines.eraseUnresumableMemoryKeys(lease);
+				expect(await kept()).toEqual([1]);
+				// A newer head without memory: the older image can never be resumed, and its key goes.
+				expect(await head(3)).toBe(true);
+				await storage.machines.eraseUnresumableMemoryKeys(lease);
+				expect(await kept()).toEqual([]);
+				// A writer whose lease was taken over erases nothing.
+				let stale = { ...lease, fencing: lease.fencing - 1 };
+				await expect(storage.machines.eraseUnresumableMemoryKeys(stale)).rejects.toThrow();
+			} finally {
+				await storage.close();
+			}
+		});
 	});
 }

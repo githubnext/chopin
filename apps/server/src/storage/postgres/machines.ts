@@ -1767,6 +1767,31 @@ export class PostgresMachineStore implements MachineStore {
 				throw error;
 			}));
 	}
+	eraseUnresumableMemoryKeys(lease: Lease) {
+		return this.run("erase memory keys no wake can use", () =>
+			this.sql.begin(async transaction => {
+				await this.fence(transaction, lease);
+				// A save that records an image under a version holds its runner's row until it commits, and a spend
+				// waits for it: a version whose runner reads as spent here is already in its head, or never will be.
+				let erased = await transaction<{ version: number }[]>`
+					DELETE FROM snapshot_keys k
+					WHERE k.purpose = 'memory'
+						AND NOT EXISTS (
+							SELECT 1 FROM snapshot_state s
+							WHERE s.document = k.document
+								AND (s.state -> 'head' -> 'memory' ->> 'keyVersion')::int = k.version
+						)
+						AND NOT EXISTS (
+							SELECT 1 FROM snapshot_memory_write_keys w
+							JOIN machines m ON m.id = w.machine_id
+							WHERE w.document = k.document AND w.version = k.version
+								AND m.spent_at IS NULL AND m.revoked_at IS NULL
+						)
+					RETURNING k.version
+				`;
+				return erased.length;
+			}));
+	}
 	memoryWriteKeyIssuedTo(document: string, version: number) {
 		return this.run("read whom a memory write key was issued to", async () => {
 			let [row] = await this.sql<{ machineId: string }[]>`
