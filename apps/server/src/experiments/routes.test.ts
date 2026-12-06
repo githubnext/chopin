@@ -782,7 +782,141 @@ test(
 	10_000,
 );
 
-test("public pairing caps concurrent database lookups without queueing", async () => {
+test("a scaler token revoked while its request waits maps and fences nothing", async () => {
+	let keys = await snapshotPairing();
+	let context = await setup(undefined, keys.config);
+	let revoked = await scaler(context);
+	let live = await scaler(context);
+	let resourceId = keys.resource("revoked-scaler");
+	let vmId = crypto.randomUUID();
+	// The token is live when the route first reads it, and revoked before the write.
+	let read = context.storage.pool.scalerToken.bind(context.storage.pool);
+	let spy = spyOn(context.storage.pool, "scalerToken").mockImplementation(async digest => {
+		let found = await read(digest);
+		if (found?.id === revoked.id) {
+			await context.storage.pool.revokeScalerToken(revoked.id, new Date());
+		}
+		return found;
+	});
+	try {
+		let put = await vmMapping(context, revoked.token, resourceId, vmId);
+		expect(put.status).toBe(401);
+		expect(await context.storage.machines.poolVmCanPair(resourceId)).toBe(false);
+		let removed = await vmMapping(context, revoked.token, resourceId, vmId, "DELETE");
+		expect(removed.status).toBe(401);
+	} finally {
+		spy.mockRestore();
+	}
+	// No fence of the VM's UUID was written: a live scaler still maps it.
+	expect((await vmMapping(context, live.token, resourceId, vmId)).status).toBe(204);
+	expect(await context.storage.machines.poolVmCanPair(resourceId)).toBe(true);
+});
+
+test.skipIf(!process.env.TEST_DATABASE_URL)(
+	"in PostgreSQL a scaler token's revocation that commits first leaves no mapping",
+	async () => {
+		let url = process.env.TEST_DATABASE_URL!;
+		let storage = new PostgresStorage(url);
+		let sql = new SQL(url);
+		try {
+			await storage.migrate();
+			let lease = await storage.leases.acquire(
+				"scaler-revocation-test",
+				crypto.randomUUID(),
+				60_000,
+			);
+			try {
+				let keys = await snapshotPairing();
+				let context = await setup({ storage, lease }, keys.config);
+				let controller = await scaler(context);
+				let resourceId = keys.resource(`revoked-${crypto.randomUUID().slice(0, 8)}`);
+				let revoking = Promise.withResolvers<void>();
+				let commit = Promise.withResolvers<void>();
+				// A revocation holds the token's row, uncommitted, while the mapping request arrives.
+				let revocation = sql.begin(async transaction => {
+					await transaction`UPDATE pool_scaler_tokens SET revoked_at = now() WHERE id = ${controller.id}`;
+					revoking.resolve();
+					await commit.promise;
+				});
+				await revoking.promise;
+				let put = vmMapping(context, controller.token, resourceId, crypto.randomUUID());
+				await Bun.sleep(300);
+				commit.resolve();
+				await revocation;
+				expect((await put).status).toBe(401);
+				let [mapping] = await sql`SELECT 1 FROM pool_vm_mappings WHERE resource_id = ${resourceId}`;
+				expect(mapping).toBeUndefined();
+			} finally {
+				if (lease) await storage.leases.release(lease);
+			}
+		} finally {
+			await Promise.all([storage.close(), sql.close()]);
+		}
+	},
+	15_000,
+);
+
+test.skipIf(!process.env.TEST_DATABASE_URL)(
+	"in PostgreSQL a new VM pairs at a revoked machine's resource ID, which keeps it beside",
+	() =>
+		withImds(async fixture => {
+			let url = process.env.TEST_DATABASE_URL!;
+			let storage = new PostgresStorage(url);
+			let sql = new SQL(url);
+			try {
+				await storage.migrate();
+				let lease = await storage.leases.acquire(
+					"resource-reuse-test",
+					crypto.randomUUID(),
+					60_000,
+				);
+				try {
+					let keys = await snapshotPairing(fixture);
+					let context = await setup({ storage, lease }, keys.config);
+					let controller = await scaler(context);
+					let name = crypto.randomUUID();
+					let firstVm = crypto.randomUUID();
+					let first = await snapshotMachine(
+						context,
+						fixture,
+						keys,
+						name,
+						firstVm,
+						controller.token,
+					);
+					expect(await storage.machines.revokePool(lease!, first.machine!.id, new Date()))
+						.toBe(true);
+					// The scaler removes the old VM's mapping before Azure makes a new VM of that name.
+					let resourceId = keys.resource(name);
+					expect((await vmMapping(context, controller.token, resourceId, firstVm, "DELETE")).status)
+						.toBe(204);
+					let second = await snapshotMachine(
+						context,
+						fixture,
+						keys,
+						name,
+						crypto.randomUUID(),
+						controller.token,
+					);
+					expect((await storage.machines.get(second.machine!.id))?.resourceId).toBe(resourceId);
+					expect((await storage.machines.get(first.machine!.id))?.resourceId).toBeUndefined();
+					let [kept] = await sql<{ superseded: string }[]>`
+						SELECT superseded_resource_id AS superseded FROM machines WHERE id = ${
+						first.machine!.id
+					}
+					`;
+					expect(kept?.superseded).toBe(resourceId);
+				} finally {
+					if (lease) await storage.leases.release(lease);
+				}
+			} finally {
+				await Promise.all([storage.close(), sql.close()]);
+			}
+		}),
+	15_000,
+);
+
+test("public pairing runs at most 2 database lookups at once, without queueing", async () => {
 	let keys = await snapshotPairing();
 	let context = await setup(undefined, keys.config);
 	let resourceId = keys.resource("lookup-capacity");
@@ -790,17 +924,17 @@ test("public pairing caps concurrent database lookups without queueing", async (
 	let held = Promise.withResolvers<boolean>();
 	let lookups = 0;
 	let spy = spyOn(context.storage.machines, "poolVmCanPair").mockImplementation(() => {
-		if (++lookups === 16) entered.resolve();
+		if (++lookups === 2) entered.resolve();
 		return held.promise;
 	});
-	let pending = Array.from({ length: 16 }, () => pairChallenge(context, resourceId));
+	let pending = Array.from({ length: 2 }, () => pairChallenge(context, resourceId));
 	try {
 		await entered.promise;
 		let refused = await pairChallenge(context, resourceId);
 		expect(refused.status).toBe(503);
 		expect(refused.headers.get("retry-after")).toBe("1");
 		expect(await refused.json()).toMatchObject({ error: "attestation-busy" });
-		expect(lookups).toBe(16);
+		expect(lookups).toBe(2);
 		held.reject(new Error("lookup failed"));
 		await Promise.all(pending);
 		spy.mockResolvedValue(true);
@@ -811,6 +945,41 @@ test("public pairing caps concurrent database lookups without queueing", async (
 		spy.mockRestore();
 	}
 });
+
+test(
+	"a public pairing lookup answers busy after 2 seconds and holds its place until it ends",
+	async () => {
+		let keys = await snapshotPairing();
+		let context = await setup(undefined, keys.config);
+		let resourceId = keys.resource("lookup-deadline");
+		let held = Promise.withResolvers<boolean>();
+		let spy = spyOn(context.storage.machines, "poolVmCanPair").mockImplementation(() =>
+			held.promise
+		);
+		try {
+			let started = Date.now();
+			let slow = await Promise.all([
+				pairChallenge(context, resourceId),
+				pairChallenge(context, resourceId),
+			]);
+			expect(Date.now() - started).toBeGreaterThanOrEqual(1_900);
+			for (let answer of slow) {
+				expect(answer.status).toBe(503);
+				expect(await answer.json()).toMatchObject({ error: "attestation-busy" });
+			}
+			// Both lookups still hold their database work, so another is refused at once.
+			let refused = await pairChallenge(context, resourceId);
+			expect(refused.status).toBe(503);
+			held.resolve(true);
+			await Bun.sleep(0);
+			expect((await pairChallenge(context, resourceId)).status).toBe(200);
+		} finally {
+			held.resolve(false);
+			spy.mockRestore();
+		}
+	},
+	10_000,
+);
 
 test("a Windows pool machine pairs without a helper and cannot register an image key when Linux snapshots are on", async () => {
 	let keys = await snapshotPairing();

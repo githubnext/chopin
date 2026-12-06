@@ -216,8 +216,22 @@ export interface MachineStore {
 		now: Date,
 	): Promise<PoolImageReservation>;
 	poolVmCanPair(resourceId: string): Promise<boolean>;
-	registerPoolVm(resourceId: string, vmId: string, createdAt?: Date): Promise<boolean>;
-	removePoolVm(resourceId: string, vmId: string): Promise<boolean>;
+	/**
+	 * Map an Azure VM for pairing, or remove its mapping and fence its UUID, for the scaler whose token
+	 * has this digest. The token is checked in the same write: once its revocation is stored, no
+	 * mapping or fence of its is (`"unauthorized"`).
+	 */
+	registerPoolVm(
+		scaler: Uint8Array,
+		resourceId: string,
+		vmId: string,
+		createdAt?: Date,
+	): Promise<boolean | "unauthorized">;
+	removePoolVm(
+		scaler: Uint8Array,
+		resourceId: string,
+		vmId: string,
+	): Promise<boolean | "unauthorized">;
 	poolImageChallenge(nonce: string, now: Date): Promise<PoolImageChallenge | undefined>;
 	bindPoolImageKey(
 		machine: Pick<StoredMachine, "id" | "tokenHash">,

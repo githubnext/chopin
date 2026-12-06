@@ -18,7 +18,13 @@ const IMDS_SKEW_MS = 2 * 60_000;
 const ISSUE_BURST = 2_000;
 const ISSUE_PER_SECOND = 20;
 const VERIFY_CONCURRENCY = 16;
-const PAIR_LOOKUP_CONCURRENCY = 16;
+/**
+ * Unauthenticated pair-challenge lookups each hold one of the server's 10 database connections, so
+ * at most 2 run at once, leaving the rest to signed-in and machine work, and an answer waits at
+ * most `PAIR_LOOKUP_DEADLINE_MS` for one. A lookup past its deadline keeps its place until it ends.
+ */
+export const PAIR_LOOKUP_CONCURRENCY = 2;
+export const PAIR_LOOKUP_DEADLINE_MS = 2_000;
 const NONCES_PER_PURPOSE = 5_000_000_000;
 const PAIR_ISSUE_BURST = 1_000;
 
@@ -45,10 +51,26 @@ export class PoolImageAdmission {
 	async lookup<T>(work: () => Promise<T>): Promise<T> {
 		if (this.#lookingUp >= PAIR_LOOKUP_CONCURRENCY) throw new PoolImageBusy(503, 1);
 		this.#lookingUp++;
+		let running = (async () => {
+			try {
+				return await work();
+			} finally {
+				this.#lookingUp--;
+			}
+		})();
+		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
-			return await work();
+			let settled = await Promise.race([
+				running.then(value => ({ value }), (error: unknown) => ({ error })),
+				new Promise<undefined>(resolve => {
+					timer = setTimeout(() => resolve(undefined), PAIR_LOOKUP_DEADLINE_MS);
+				}),
+			]);
+			if (!settled) throw new PoolImageBusy(503, 1);
+			if ("error" in settled) throw settled.error;
+			return settled.value;
 		} finally {
-			this.#lookingUp--;
+			clearTimeout(timer);
 		}
 	}
 

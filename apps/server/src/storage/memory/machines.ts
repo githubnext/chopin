@@ -65,6 +65,8 @@ export class MemoryMachineStore implements MachineStore {
 		private assertLease: (lease: Lease) => void,
 		/** Told once a machine is revoked, before its caller hears so. */
 		private revoked: () => void,
+		/** Whether the pool scaler token with this digest is live now. */
+		private scalerLive: (digest: Uint8Array) => boolean = () => false,
 	) {}
 	async create(
 		input: CreateMachine,
@@ -103,6 +105,9 @@ export class MemoryMachineStore implements MachineStore {
 			}
 			mapping.consumed = true;
 			this.#poolVmTombstones.add(mapping.vmId);
+			for (let machine of this.#machines.values()) {
+				if (machine.resourceId === input.resourceId && machine.revokedAt) delete machine.resourceId;
+			}
 		}
 		this.#machines.set(input.id, copy(input));
 		this.#tokens.set(hex(input.tokenHash), input.id);
@@ -178,7 +183,8 @@ export class MemoryMachineStore implements MachineStore {
 		this.#poolImageChallenges.set(challenge.nonce, structuredClone(challenge));
 		return "reserved";
 	}
-	async registerPoolVm(resourceId: string, vmId: string, createdAt?: Date) {
+	async registerPoolVm(scaler: Uint8Array, resourceId: string, vmId: string, createdAt?: Date) {
+		if (!this.scalerLive(scaler)) return "unauthorized" as const;
 		let prior = this.#attestations.get(resourceId);
 		let previous = prior?.machineId ? this.#machines.get(prior.machineId) : undefined;
 		if (
@@ -198,7 +204,8 @@ export class MemoryMachineStore implements MachineStore {
 		if (prior && legacyFence) prior.supersededVmId = vmId;
 		return true;
 	}
-	async removePoolVm(resourceId: string, vmId: string) {
+	async removePoolVm(scaler: Uint8Array, resourceId: string, vmId: string) {
+		if (!this.scalerLive(scaler)) return "unauthorized" as const;
 		let resource = this.#attestations.get(resourceId);
 		if (resource?.machineId && !this.#machines.get(resource.machineId)?.revokedAt) return false;
 		let found = this.#poolVmMappings.get(resourceId);

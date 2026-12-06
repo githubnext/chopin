@@ -1,8 +1,6 @@
 ALTER TABLE machines ADD COLUMN vm_id uuid CHECK (kind = 'pool' OR vm_id IS NULL);
 ALTER TABLE machines ADD COLUMN helper_public_key text CHECK (vm_id IS NOT NULL OR helper_public_key IS NULL);
-ALTER TABLE machines DROP CONSTRAINT machines_resource_id_key;
-CREATE UNIQUE INDEX machines_live_resource_id ON machines (resource_id)
-	WHERE resource_id IS NOT NULL AND revoked_at IS NULL;
+ALTER TABLE machines ADD COLUMN superseded_resource_id text;
 ALTER TABLE pool_attestations ADD COLUMN superseded_vm_id uuid;
 ALTER TABLE pool_attestations ADD COLUMN windows_fenced boolean NOT NULL DEFAULT false;
 
