@@ -159,6 +159,45 @@ describe.skipIf(!linux)("the guest launcher", () => {
 		await hear(client, "quiet").ended;
 	});
 
+	test("a write its process's stdin refuses closes the stdin, and none of its bytes count as written", async () => {
+		let { socket } = launcher();
+		let client = await channel(socket);
+		await client.start("shut", { ...sh("exec 0<&-; echo shut; sleep 5"), stdin: "pipe" });
+		let heard = hear(client, "shut");
+		while (!heard.text("stdout")) await Bun.sleep(10);
+		let refused = await client.input("shut", 0, new Uint8Array(64 * 1024)).catch(error => error);
+		expect(refused.refusal).toBe("no-input");
+		expect((await client.list())[0]!.input).toEqual({ written: 0, closed: true });
+		expect(await client.closeInput("shut", 0)).toEqual({ written: 0, closed: true });
+		await client.signal("shut", "SIGKILL");
+		await heard.ended;
+	});
+
+	test("a write sent again is answered only after the one before it reached the pipe", async () => {
+		let { socket } = launcher();
+		let client = await channel(socket);
+		await client.start("slow", { ...sh("sleep 0.5; wc -c"), stdin: "pipe" });
+		let heard = hear(client, "slow");
+		let piece = new Uint8Array(64 * 1024);
+		let answered: string[] = [];
+		let writes = [0, 1, 2, 3, 4].map(i =>
+			client.input("slow", i * piece.length, piece).then(input => {
+				answered.push(`write ${i}`);
+				return input;
+			})
+		);
+		let again = client.input("slow", 4 * piece.length, piece).then(input => {
+			answered.push("again");
+			return input;
+		});
+		expect(await again).toEqual({ written: 5 * piece.length, closed: false });
+		await Promise.all(writes);
+		expect(answered).toEqual(["write 0", "write 1", "write 2", "write 3", "write 4", "again"]);
+		await client.closeInput("slow", 5 * piece.length);
+		await heard.ended;
+		expect(heard.text("stdout").trim()).toBe(String(5 * piece.length));
+	});
+
 	test("a signal reaches the launch's process group, and its end names the signal", async () => {
 		let { socket } = launcher();
 		let client = await channel(socket);
@@ -179,6 +218,18 @@ describe.skipIf(!linux)("the guest launcher", () => {
 			expect(error.refusal).toBe("spawn-failed");
 		}
 		expect(await client.list()).toEqual([]);
+	});
+
+	test("a forget that comes while its launch is starting waits for the start, and refuses the launch it started", async () => {
+		let { socket } = launcher();
+		let client = await channel(socket);
+		let starting = client.start("raced", sh("exec sleep 30"));
+		let forgot = client.forget("raced").catch(error => error);
+		let started = await starting;
+		expect((await forgot).refusal).toBe("running");
+		expect((await client.list()).map(launch => launch.pid)).toEqual([started.pid]);
+		await client.signal("raced", "SIGKILL");
+		await hear(client, "raced").ended;
 	});
 
 	test("a running launch is not forgotten; an ended one is, with its output, and its id never starts or gets credentials again", async () => {

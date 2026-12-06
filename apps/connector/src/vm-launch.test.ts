@@ -1,11 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, statfsSync } from "node:fs";
-import { connect, type Socket } from "node:net";
+import { connect, createServer, type Socket } from "node:net";
 import { join } from "node:path";
+import type { PassThrough } from "node:stream";
 import { GuestLauncher } from "./guest-channel";
 import { serveLauncher } from "./guest-launcher";
 import type { Spawned } from "./sandbox";
 import { spawnInGuest } from "./vm-launch";
+
+type Message = Record<string, any>;
+/** What the guest answers `request` with in place of `reply`, on its `connection`th connection. */
+type Answer = (request: Message, reply: Message, connection: number) => Message;
 
 const TMPFS_MAGIC = 0x01021994;
 const linux = process.platform === "linux" && existsSync("/dev/shm")
@@ -18,19 +23,65 @@ afterEach(async () => {
 });
 
 /**
- * A real launcher on a unix socket, and a session that opens a new connection to it each time, as a
- * guest machine's does through the pool image helper; `sockets` are the connections it opened.
+ * Passes each connection to `path` on to the launcher at `to`, answering each request as `answer`
+ * says the guest does.
  */
-function guest() {
+function relay(path: string, to: string, answer: Answer) {
+	let connections = 0;
+	let lines = (each: (message: Message) => void) => {
+		let rest = "";
+		return (chunk: Buffer) => {
+			let parts = (rest + chunk.toString()).split("\n");
+			rest = parts.pop()!;
+			for (let part of parts) each(JSON.parse(part));
+		};
+	};
+	let server = createServer(host => {
+		let connection = connections++;
+		let launcher = connect(to);
+		let asked = new Map<number, Message>();
+		let close = () => (host.destroy(), launcher.destroy());
+		host.on("close", close).on("error", close);
+		launcher.on("close", close).on("error", close);
+		host.on(
+			"data",
+			lines(request => {
+				asked.set(request.id, request);
+				launcher.write(`${JSON.stringify(request)}\n`);
+			}),
+		);
+		launcher.on(
+			"data",
+			lines(message => {
+				let request = asked.get(message.id);
+				let sent = request ? answer(request, message, connection) : message;
+				host.write(`${JSON.stringify(sent)}\n`);
+			}),
+		);
+	});
+	server.listen(path);
+	return server;
+}
+
+/**
+ * A real launcher on a unix socket, and a session that opens a new connection to it each time, as a
+ * guest machine's does through the pool image helper; `sockets` are the connections it opened. With
+ * `answer`, each connection passes through a relay that answers as it says; with `holdFirst`, the
+ * first connection takes that many milliseconds to open.
+ */
+function guest(options: { answer?: Answer; holdFirst?: number } = {}) {
 	let root = mkdtempSync("/dev/shm/chopin-guest-launch-");
 	let path = join(root, "launcher.sock");
 	let served = serveLauncher({ socket: path, root });
+	let relayed = options.answer && relay(join(root, "relay.sock"), path, options.answer);
 	let sockets: Socket[] = [];
 	let launchers: GuestLauncher[] = [];
+	let opened = 0;
 	// Undone last first: the connections, then the launcher, then its folder.
 	cleanups.push(
 		() => rmSync(root, { recursive: true, force: true }),
 		() => served.close(),
+		() => relayed?.close(),
 		() => launchers.forEach(launcher => launcher.close()),
 	);
 	return {
@@ -38,7 +89,8 @@ function guest() {
 		sockets,
 		session: {
 			async connectLauncher() {
-				let socket = connect(path);
+				if (options.holdFirst && opened++ === 0) await Bun.sleep(options.holdFirst);
+				let socket = connect(relayed ? join(root, "relay.sock") : path);
 				await new Promise<void>((resolve, reject) =>
 					socket.once("connect", resolve).once("error", reject)
 				);
@@ -137,7 +189,7 @@ describe.skipIf(!linux)("a launch in a guest", () => {
 	test("a launch is forgotten once it ended, with its credential files, whether or not its output was read", async () => {
 		let { session, root } = guest();
 		let child = spawnInGuest(session, "brief", {
-			...sh(`cat ${root}/launches/brief/token; head -c 100000 /dev/zero`),
+			...sh(`cat ${root}/launches/brief/token; head -c 10000 /dev/zero`),
 			files: { token: new TextEncoder().encode("from-the-file") },
 		});
 		// Nothing of its output is read.
@@ -182,11 +234,14 @@ describe.skipIf(!linux)("a launch in a guest", () => {
 		let child = spawnInGuest(session, "shared", sh("sleep 30 & wait"));
 		let seen = watch(child);
 		await new Promise(resolve => child.once("workload", resolve));
-		// The attach and the kill both find the connection broken and open the next one together.
+		// The start's connection, then the output's.
+		while (sockets.length < 2) await Bun.sleep(10);
+		// Both kills find the start's connection broken and open the next one together.
 		sockets[0]!.destroy();
 		child.kill();
+		child.kill();
 		expect(await seen.closed).toEqual({ code: null, signal: "SIGTERM" });
-		expect(sockets.length).toBe(2);
+		expect(sockets.length).toBe(3);
 		await new Promise(resolve => setTimeout(resolve, 50));
 		expect(sockets.every(socket => socket.destroyed)).toBe(true);
 	});
@@ -215,6 +270,127 @@ describe.skipIf(!linux)("a launch in a guest", () => {
 		);
 		await launcherGuest.restart();
 		expect(await exited).toEqual([null, null]);
+	});
+
+	test("output nobody reads holds no more than its high-water mark here, and arrives in order once read", async () => {
+		let { session, root } = guest();
+		let child = spawnInGuest(session, "loud", {
+			...sh("seq 0 199999"),
+			files: { token: new TextEncoder().encode("loud") },
+		});
+		let skipped: Array<[number, number]> = [];
+		child.on("skipped", (_stream, from: number, to: number) => skipped.push([from, to]));
+		await new Promise(resolve => child.once("workload", resolve));
+		// Its process ended in the guest, and its credential files went with it, while nothing was read.
+		while (existsSync(join(root, "launches", "loud"))) await Bun.sleep(20);
+		await Bun.sleep(200);
+		let stdout = child.stdout as PassThrough;
+		expect(stdout.readableLength + stdout.writableLength).toBeLessThanOrEqual(256 * 1024);
+		let seen = watch(child);
+		expect(await seen.closed).toEqual({ code: 0, signal: null });
+		let printed = Buffer.from(Array.from({ length: 200_000 }, (_, i) => `${i}\n`).join(""));
+		let kept: Buffer[] = [];
+		let at = 0;
+		for (let [from, to] of skipped) {
+			kept.push(printed.subarray(at, from));
+			at = to;
+		}
+		kept.push(printed.subarray(at));
+		expect(seen.stdout().equals(Buffer.concat(kept))).toBe(true);
+	});
+
+	test("stdin written before the launch started reaches it once it starts", async () => {
+		let { session } = guest({ holdFirst: 300 });
+		let child = spawnInGuest(session, "early", { ...sh("cat"), stdin: "pipe" });
+		let seen = watch(child);
+		child.stdin!.end("written early\n");
+		expect(await seen.closed).toEqual({ code: 0, signal: null });
+		expect(seen.stdout().toString()).toBe("written early\n");
+	});
+
+	let lies: Array<[string, Answer, boolean]> = [
+		[
+			"doesn't move on",
+			(request, reply) =>
+				request.op === "input"
+					? { ...reply, input: { ...reply.input, written: request.offset } }
+					: reply,
+			false,
+		],
+		[
+			"goes past the bytes sent",
+			(request, reply) =>
+				request.op === "input"
+					? { ...reply, input: { ...reply.input, written: reply.input.written + 1 } }
+					: reply,
+			false,
+		],
+		[
+			"closes before the last byte",
+			(request, reply) =>
+				request.op === "close-input"
+					? { ...reply, input: { written: request.at - 1, closed: true } }
+					: reply,
+			true,
+		],
+	];
+	test.each(lies)(
+		"its stdin fails at once when the guest's answer %s",
+		async (_name, answer, ends) => {
+			let { session } = guest({ answer });
+			let child = spawnInGuest(session, "lied-to", { ...sh("cat"), stdin: "pipe" });
+			let seen = watch(child);
+			let failed = new Promise<Error>(resolve => child.stdin!.once("error", resolve));
+			child.stdin!.write("hello");
+			if (ends) child.stdin!.end();
+			expect((await failed).message).toContain("which no launcher keeping the protocol answers");
+			child.kill("SIGKILL");
+			expect(await seen.closed).toEqual({ code: null, signal: "SIGKILL" });
+		},
+	);
+
+	test("a launch whose start's answer was lost is stopped and forgotten before it ends with exit code 125", async () => {
+		let pid = 0;
+		let { session, root } = guest({
+			answer(request, reply, connection) {
+				if (request.op !== "start" || connection > 0) return reply;
+				pid = reply.launch.pid;
+				return { id: reply.id, ok: true, changed: true };
+			},
+		});
+		let child = spawnInGuest(session, "unanswered", {
+			...sh("exec sleep 30"),
+			files: { token: new TextEncoder().encode("unanswered") },
+		});
+		let seen = watch(child);
+		expect(await seen.closed).toEqual({ code: 125, signal: null });
+		expect(seen.events).toEqual(["exit 125 null", "close 125 null"]);
+		expect(seen.stderr()).toContain("It had started after all, its answer lost, and was stopped.");
+		expect(pid).toBeGreaterThan(0);
+		expect(() => process.kill(pid, 0)).toThrow();
+		expect(existsSync(join(root, "launches", "unanswered"))).toBe(false);
+		expect(await (await session.connectLauncher()).list()).toEqual([]);
+	});
+
+	test("a launch whose start's answer was lost, in a guest that can't confirm it stopped, ends as a lost guest", async () => {
+		let pid = 0;
+		let { session } = guest({
+			answer(request, reply, connection) {
+				if (request.op === "hello" && connection > 0) return { ...reply, version: 2 };
+				if (request.op !== "start") return reply;
+				pid = reply.launch.pid;
+				return { id: reply.id, ok: true, changed: true };
+			},
+		});
+		let child = spawnInGuest(session, "unconfirmed", sh("exec sleep 30"));
+		let seen = watch(child);
+		expect(await seen.closed).toEqual({ code: null, signal: null });
+		expect(seen.events.length).toBe(3);
+		expect(seen.events[0]).toStartWith(
+			"error The guest may still run the launch, or hold its credential files",
+		);
+		expect(seen.events.slice(1)).toEqual(["exit null null", "close null null"]);
+		process.kill(pid, "SIGKILL");
 	});
 
 	test("a launch whose launcher forgot it ends with one error, then exit and close with no code", async () => {
