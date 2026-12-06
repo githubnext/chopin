@@ -7,6 +7,7 @@ import { PassThrough, type Readable, Writable } from "node:stream";
 import type { AgentKind, SandboxReport } from "@chopin/protocol/connector";
 import type { AiRelay } from "./ai-relay";
 import {
+	type FastForward,
 	type GuestRepository,
 	type SupportHost,
 	type Unsupported,
@@ -44,6 +45,8 @@ export type Launch = {
 	/** The folder its work lasts in between its launches, which outlives it (a Planner's). */
 	disk?: string;
 	snapshot?: { exportsDirectory: string; slot: string };
+	/** A restored Planner's branch head, which its guest moves to before the agent starts. */
+	fastForward?: FastForward;
 	/**
 	 * What it is, as `chopin status` names a launch waiting for room in the machine's pool, and the
 	 * refusal of one that waited too long names the agents filling it: "the Planner of <document>".

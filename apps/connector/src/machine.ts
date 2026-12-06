@@ -925,8 +925,16 @@ export async function reportSnapshotStatus(
 	planner: string,
 	state: "restoring" | "store-unavailable" | "base-unavailable" | "ready",
 	signal: AbortSignal,
+	/** With `ready`, a Planner woken from its repository's base whose branch moved on since. */
+	moved?: { baseCommit: string; head: string },
 ) {
-	let answer = await sendSnapshotRequest(url, "status", machine, { planner, state }, signal);
+	let answer = await sendSnapshotRequest(
+		url,
+		"status",
+		machine,
+		{ planner, state, ...moved },
+		signal,
+	);
 	if (answer.status !== 204) {
 		throw new ConnectorError(
 			"snapshot-status-refused",

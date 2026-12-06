@@ -270,6 +270,8 @@ These environment variables configure the `chopin` CLI:
 
 When your Linux pool image sets `CHOPIN_HOST_ATOMIC` and `CHOPIN_SNAPSHOT_ROOT`, the connector runs the host snapshot executable for Planners that receive a signed snapshot grant. Neither setting turns on snapshots at the server. See [Planner snapshot store](self-hosting.md#planner-snapshot-store-snapshot_store_url).
 
+A Planner that starts from its repository's base, rather than from its own saved files, moves to the branch's current commit before its agent starts, when it has no changes of its own. If the branch moved on since the base was built, Chopin tells the Planner, in its next turn, that the repository's setup steps didn't run again for the newer commits.
+
 The connector doesn't start when another user could have placed or changed these tools. Set up the pool image so that:
 
 - The executable is a regular file that root owns and can run, and only root can write.

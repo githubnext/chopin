@@ -142,7 +142,15 @@ export type VmLaunch = {
 	repository?: GuestRepository;
 	/** The folder its work lasts in between its launches (a Planner's). */
 	disk?: string;
+	/** A restored Planner's branch head, which its guest moves to before the agent starts. */
+	fastForward?: FastForward;
 };
+
+/**
+ * The commit a Planner restored from its repository's base moves to, from `source`, the host's git
+ * directory, which its guest reads.
+ */
+export type FastForward = { source: string; head: string };
 
 /**
  * A repository the guest makes of its own, in its own folder: a clone of a host git directory,
@@ -200,6 +208,19 @@ export const PREPARE = [
 	"fi",
 	'[ -z "$CHOPIN_GUEST_BRANCH" ] || git -C "$R" checkout -q -B "$CHOPIN_GUEST_BRANCH" >&2',
 	'cd "$R"; unset CHOPIN_GUEST_REPOSITORY CHOPIN_GUEST_SOURCE CHOPIN_GUEST_DISSOCIATE CHOPIN_GUEST_ORIGIN CHOPIN_GUEST_COMMIT CHOPIN_GUEST_BRANCH',
+	'exec "$@"',
+].join("\n");
+
+/**
+ * What a Planner restored from its repository's base runs before its agent: its restored repository
+ * moves to the branch's head, fetched from the host's git directory, only while it has no changes of
+ * its own and the head follows from it. Anything else leaves it as it is; the agent starts either way.
+ */
+export const FAST_FORWARD = [
+	'H="$CHOPIN_GUEST_HEAD"; S="$CHOPIN_GUEST_SOURCE"; unset CHOPIN_GUEST_HEAD CHOPIN_GUEST_SOURCE',
+	'if changes=$(git status --porcelain 2>/dev/null) && [ -z "$changes" ] \\',
+	' && git fetch -q --no-tags "$S" "$H" >/dev/null 2>&1 && git merge-base --is-ancestor HEAD "$H" 2>/dev/null',
+	'then git merge -q --ff-only "$H" >&2 || :; fi',
 	'exec "$@"',
 ].join("\n");
 
@@ -307,6 +328,12 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 	// A restored launch's working directory is the guest's own, inside its restored work: what the
 	// guest left there, links included, is never followed on the host, nor shared again.
 	let guestCwd = !!snapshot && !repository;
+	let fastForward = launch.fastForward;
+	if (fastForward && (!guestCwd || !/^[0-9a-f]{40,64}$/.test(fastForward.head))) {
+		throw new SandboxRefused(
+			"Not run: only a restored Planner moves to its branch's head, and only to a commit hash.",
+		);
+	}
 	if (
 		snapshot && !repository
 		&& (!posix.isAbsolute(launch.cwd) || posix.normalize(launch.cwd) !== launch.cwd
@@ -336,6 +363,7 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 		...(launch.reads ?? []).map(real),
 		// The git directory a guest repository is cloned from: read whole, never written.
 		...repository ? [real(repository.source)] : [],
+		...fastForward ? [real(fastForward.source)] : [],
 	];
 	// Never written through a folder it writes: what it may only read (its checkout, the git directory
 	// its repository is cloned from, its tokens, a working directory not its own) at or inside a folder
@@ -343,6 +371,7 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 	let readOnly = [
 		...(launch.reads ?? []).map(real),
 		...repository ? [real(repository.source)] : [],
+		...fastForward ? [real(fastForward.source)] : [],
 		...[...owned].filter(path => !writes.includes(path)),
 		...cwdRead.filter(path => !owned.has(path)),
 	];
@@ -412,6 +441,12 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 			...repository.branch ? { CHOPIN_GUEST_BRANCH: repository.branch } : {},
 		});
 	}
+	if (fastForward) {
+		Object.assign(environment, {
+			CHOPIN_GUEST_SOURCE: real(fastForward.source),
+			CHOPIN_GUEST_HEAD: fastForward.head,
+		});
+	}
 	let configs = Number(environment.GIT_CONFIG_COUNT ?? 0) || 0;
 	Object.assign(environment, {
 		...context.image.environment,
@@ -435,7 +470,11 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 		environment,
 		// The tools' directories come first on the guest's PATH: a program by any host path runs as
 		// they installed it.
-		command: repository ? ["/bin/sh", "-c", PREPARE, "chopin-launch", ...command] : command,
+		command: repository
+			? ["/bin/sh", "-c", PREPARE, "chopin-launch", ...command]
+			: fastForward
+			? ["/bin/sh", "-c", FAST_FORWARD, "chopin-launch", ...command]
+			: command,
 		cwd: cwd ? inGuest(cwd, shares, named) ?? cwd : "/",
 	};
 }

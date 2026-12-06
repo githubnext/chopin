@@ -34,7 +34,8 @@ import {
 } from "./guests";
 import { type Sandbox, SandboxRefused, spawnIn } from "./sandbox";
 import { gitSync, repositoryAt } from "./git-host";
-import { guestRepositoryPath } from "./launch-spec";
+import { type FastForward, guestRepositoryPath } from "./launch-spec";
+import type { SnapshotGrant } from "./snapshot-grant";
 import type { LaunchGate } from "./launch-gate";
 import { forgetResetDisk, holdDisk, stampPlannerReset } from "./planner-disks";
 import { managedEnvironment, privateAgentState } from "./ai-agent";
@@ -485,7 +486,7 @@ async function selectPlannerImage(
 			}
 			return refreshed.grant;
 		});
-		return { image, wake };
+		return { image, wake, grant: answer.grant };
 	} catch (error) {
 		if (deadline.aborted && !options.signal.aborted) {
 			throw new PlannerSnapshotBlocked(
@@ -791,6 +792,21 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				// Chopin renewed its credential as another kind of launch, or a guest's for good no more.
 				let ended = tokens?.ended;
 				let store = await sessions;
+				// A Planner woken from its repository's base moves to its branch's head, and Chopin hears how
+				// far the branch moved since the base was built.
+				let fastForward = snapshot?.wake.restored === "base"
+					? baseMoved(snapshot.grant, checkout)
+					: undefined;
+				if (fastForward) {
+					await reportSnapshotStatus(
+						options.url,
+						options.machine,
+						credential.token,
+						"ready",
+						signal,
+						{ baseCommit: fastForward.baseCommit, head: fastForward.head },
+					).catch(() => {});
+				}
 				let snapshotService = snapshot && startSnapshotService({
 					wake: snapshot.wake,
 					async save(input, captured, saveSignal, serviceSecrets) {
@@ -836,7 +852,13 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 							// Never the machine's own store in place of one Chopin refused: then none.
 							agentStore: store,
 							snapshot: snapshot && snapshotService
-								? { image: snapshot.image, service: snapshotService.url }
+								? {
+									image: snapshot.image,
+									service: snapshotService.url,
+									...(fastForward
+										? { fastForward: { source: fastForward.source, head: fastForward.head } }
+										: {}),
+								}
 								: undefined,
 						},
 						credential.token,
@@ -1098,7 +1120,7 @@ async function launch(
 		guest: GuestFolder;
 		/** Hears once that its workload started in its sandbox, or never will (see `LaunchGate`). */
 		booted?: () => void;
-		snapshot?: { image: PlannerImage; service: string };
+		snapshot?: { image: PlannerImage; service: string; fastForward?: FastForward };
 	},
 	token: string,
 	worktree: string,
@@ -1153,6 +1175,7 @@ async function launch(
 						exportsDirectory: options.snapshot.image.paths.exportsDirectory,
 						slot: options.snapshot.image.slot,
 					},
+					...(options.snapshot.fastForward ? { fastForward: options.snapshot.fastForward } : {}),
 				}
 				: plannerGuest(
 					worktree,
@@ -1223,6 +1246,20 @@ async function launch(
  * checkout; its tokens and its agents' state, in its launch's own folder, `launch` (see
  * `guests.ts`). Its disk, `<folder>.disk`, is where its repository lasts between its starts.
  */
+/**
+ * How far a Planner woken from its repository's base is behind its branch: the commit the base was
+ * built from, the head of `checkout`, the host's own checkout of the branch, and its git directory,
+ * which the guest fetches the head from. None when the branch is still where the base was built.
+ */
+export function baseMoved(grant: SnapshotGrant, checkout: string) {
+	let baseCommit = grant.base.commit;
+	if (!baseCommit) return undefined;
+	let source = repositoryAt(checkout)?.commonDir;
+	let head = gitSync(["rev-parse", "--verify", "HEAD"], { cwd: checkout }).stdout?.trim();
+	if (!source || !head || !/^[0-9a-f]{40}$/.test(head) || head === baseCommit) return undefined;
+	return { baseCommit, head, source };
+}
+
 export function plannerGuest(
 	folder: string,
 	checkout: string,

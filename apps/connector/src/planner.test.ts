@@ -10,7 +10,13 @@ import { githubRefusal } from "./told-chopin";
 import { userHome } from "./home";
 import { existsSync } from "node:fs";
 import { createOutput } from "./output";
-import { commandWords, dispatchedPlanners, startFailureReason, stopBackend } from "./planner";
+import {
+	baseMoved,
+	commandWords,
+	dispatchedPlanners,
+	startFailureReason,
+	stopBackend,
+} from "./planner";
 import type { ServiceHost } from "./service";
 import { collectStatus, formatStatus } from "./status";
 import { git, lockWorkspace, plannerDisk, startFailures } from "./workspace";
@@ -2551,4 +2557,40 @@ test.skipIf(process.platform === "win32")(
 		}
 	},
 	30_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"a Planner woken from its base is behind only when the checkout's head isn't the base's commit",
+	async () => {
+		let folder = await mkdtemp(join(tmpdir(), "base-moved-"));
+		try {
+			let env = {
+				...process.env,
+				GIT_CONFIG_GLOBAL: "/dev/null",
+				GIT_CONFIG_NOSYSTEM: "1",
+				GIT_AUTHOR_NAME: "Mona",
+				GIT_AUTHOR_EMAIL: "mona@example.test",
+				GIT_COMMITTER_NAME: "Mona",
+				GIT_COMMITTER_EMAIL: "mona@example.test",
+			};
+			let run = (...args: string[]) =>
+				Bun.spawnSync(["git", ...args], { cwd: folder, env }).stdout.toString().trim();
+			run("init", "-q");
+			run("commit", "-q", "--allow-empty", "-m", "base");
+			let base = run("rev-parse", "HEAD");
+			let grant = (commit?: string) =>
+				({ base: commit ? { commit } : {} }) as unknown as Parameters<typeof baseMoved>[0];
+			expect(baseMoved(grant(base), folder)).toBeUndefined();
+			expect(baseMoved(grant(), folder)).toBeUndefined();
+			run("commit", "-q", "--allow-empty", "-m", "after the base");
+			let head = run("rev-parse", "HEAD");
+			expect(baseMoved(grant(base), folder)).toEqual({
+				baseCommit: base,
+				head,
+				source: await realpath(join(folder, ".git")),
+			});
+		} finally {
+			await rm(folder, { recursive: true, force: true });
+		}
+	},
 );

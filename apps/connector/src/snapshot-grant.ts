@@ -21,6 +21,8 @@ export type SnapshotGrant = StorageGrant & {
 		contentId: string;
 		rawSha256: string;
 		compactSha256: string;
+		/** The repository commit the base was built from, where Chopin knows it. */
+		commit?: string;
 		record: SignedImageRecord;
 	};
 };
@@ -92,7 +94,7 @@ export function snapshotGrant(value: unknown, document: string): SnapshotGrant |
 	if (!data || typeof data.chain !== "string" || !CHAIN.test(data.chain)) return undefined;
 	let base = snapshotObject(data.base);
 	if (!base) return undefined;
-	let { id, contentId, rawSha256, compactSha256 } = base;
+	let { id, contentId, rawSha256, compactSha256, commit } = base;
 	if (
 		typeof id !== "string" || !HELPER_ID.test(id)
 		|| typeof contentId !== "string" || !/^base-[a-f0-9]{32}$/.test(contentId)
@@ -128,6 +130,7 @@ export function snapshotGrant(value: unknown, document: string): SnapshotGrant |
 			contentId,
 			rawSha256,
 			compactSha256,
+			...(typeof commit === "string" && /^[0-9a-f]{40}$/.test(commit) ? { commit } : {}),
 			record: adopted.envelope,
 		},
 	};
