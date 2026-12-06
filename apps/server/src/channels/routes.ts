@@ -322,6 +322,7 @@ export function registerChannelRoutes(
 				document: string,
 				source: string,
 				generation: number,
+				by: string,
 			) => Promise<Response | undefined>;
 		};
 		renameChannel?: (id: string, title: string) => Promise<RenameResult>;
@@ -496,7 +497,12 @@ export function registerChannelRoutes(
 				if (fork) {
 					// The source changed since it was checked: the new document goes again, as it was never
 					// shown.
-					let refused = await options.fork!.start(channel.id, fork.document, fork.generation);
+					let refused = await options.fork!.start(
+						channel.id,
+						fork.document,
+						fork.generation,
+						session.user.id,
+					);
 					if (refused) {
 						await options.onChannelDeleted(channel.id, {
 							id: session.user.id,

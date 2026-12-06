@@ -3243,6 +3243,7 @@ if (shared) {
 				"129_snapshot_memory_write_keys",
 				"130_snapshot_base_keys",
 				"131_machine_deleted",
+				"107_fork_copies",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,
