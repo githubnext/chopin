@@ -343,6 +343,28 @@ test("a build's line links its pull requests and nothing else", () => {
 	expect(markup).toContain(">#12</a> for “A”.");
 });
 
+test("a session's line draws the files it names as code, and nothing in them as a link", () => {
+	let text = "This session let its machine go after 4 hours idle. Files it hadn't saved there were "
+		+ "dropped: `src/@types/a.d.ts`, `[docs](https://example.com/x).md` and 2 more. Saving was off on this "
+		+ "machine.";
+	expect(systemParts(text)).toEqual([
+		"This session let its machine go after 4 hours idle. Files it hadn't saved there were dropped: ",
+		{ code: "src/@types/a.d.ts" },
+		", ",
+		{ code: "[docs](https://example.com/x).md" },
+		" and 2 more. Saving was off on this machine.",
+	]);
+	let markup = renderToStaticMarkup(createElement(Transcript, {
+		entries: [{ id: "n", author: { kind: "system" }, text, ts: 1 }],
+	} as never));
+	expect(markup).toContain(
+		'dropped: <code class="inline-code">src/@types/a.d.ts</code>, <code class="inline-code">'
+			+ "[docs](https://example.com/x).md</code> and 2 more.",
+	);
+	expect(markup).not.toContain("`");
+	expect(markup).not.toContain('href="https://example.com');
+});
+
 function read(id: string): Chat.Activity[] {
 	return [{ id, name: "read_plan", status: "done" }];
 }
