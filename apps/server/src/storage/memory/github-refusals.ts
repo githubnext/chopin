@@ -47,6 +47,10 @@ export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 		let person = this.#people.get(userId);
 		return !!person?.refusedAt || !!person?.pending;
 	}
+	/** Whether a GitHub refusal of the person is pending, read at once. */
+	pendingNow(userId: string): boolean {
+		return !!this.#people.get(userId)?.pending;
+	}
 	/** `refusedAt`, read at once, for a check and a change made in one step. */
 	refusedAtNow(userId: string): Date | undefined {
 		let at = this.#people.get(userId)?.refusedAt;

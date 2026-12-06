@@ -383,6 +383,7 @@ export class MemoryStorage implements StorageAdapter {
 			[...this.#sessions.values()].filter(login => login.userId === userId).map(login => login.id),
 		loginKept: sessionId => this.#sessions.has(sessionId),
 		withheld: userId => this.#githubRefusals.withheldNow(userId),
+		pending: userId => this.#githubRefusals.pendingNow(userId),
 	});
 	readonly oauth: OAuthStore = this.#oauth;
 	readonly #mcpInvocations = new MemoryMcpInvocationStore({
