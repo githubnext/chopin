@@ -695,7 +695,7 @@ export class Wire {
 			...payload,
 			kind,
 			ts: Math.floor(Date.now() / 1000),
-			rid: rid(),
+			rid: typeof payload.rid === "string" ? payload.rid : rid(),
 		}));
 	}
 
