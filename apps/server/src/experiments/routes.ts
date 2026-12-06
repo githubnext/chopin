@@ -7184,6 +7184,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	route("POST", "/api/connector/base-build", async request => {
 		let { machine, helperPublicKey } = await builderMachine(request);
 		z.object({}).strict().parse(await body(request));
+		// Nothing is leased to a builder that can't take its base's key now.
+		let unfit = keysUnfit(request);
+		if (unfit) return unfit;
 		// The build it may take, and the commit it builds, read before it is leased: GitHub isn't
 		// asked under the pool's lock.
 		let offered = await connections.locked("pool", async () => {
