@@ -22,7 +22,7 @@ async function ownDatabase(run: (url: string) => Promise<void>) {
 }
 
 test.skipIf(!url)(
-	"two servers minting the deployment's ID at once keep one, and none is minted where keys are kept without it",
+	"two servers minting the deployment's ID at once keep one, and none is minted where base keys are kept without it",
 	async () => {
 		await ownDatabase(async own => {
 			let one = new PostgresStorage(own);
@@ -30,7 +30,7 @@ test.skipIf(!url)(
 			try {
 				await one.migrate();
 				let { channelId, lease } = await userAndChannel(one);
-				expect(await one.machines.snapshotDeployment()).toEqual({ keys: false });
+				expect(await one.machines.snapshotDeployment()).toEqual({ baseKeys: false });
 				let minted = await Promise.all([
 					one.machines.mintSnapshotDeployment(lease, "deployment-one"),
 					two.machines.mintSnapshotDeployment(lease, "deployment-two"),
@@ -41,7 +41,7 @@ test.skipIf(!url)(
 				expect(await one.machines.mintSnapshotDeployment(lease, "deployment-three")).toBe(
 					minted[0],
 				);
-				// The ID is lost, as after a partial restore, while a document's key is kept.
+				// A database from before base keys keeps documents' keys and no ID: one is minted.
 				await one.machines.addSnapshotKey(lease, {
 					document: channelId,
 					purpose: "disk",
@@ -51,10 +51,22 @@ test.skipIf(!url)(
 				});
 				let admin = new SQL(own);
 				await admin`DELETE FROM snapshot_deployment`;
+				expect(await one.machines.snapshotDeployment()).toEqual({ baseKeys: false });
+				expect(await one.machines.mintSnapshotDeployment(lease, "deployment-four")).toBe(
+					"deployment-four",
+				);
+				// The ID is lost, as after a partial restore, while a base key is kept: none is minted.
+				await one.machines.addSnapshotBaseKey(lease, {
+					repositoryId: "R_one",
+					version: 1,
+					wrapperId: "local:aaaaaaaaaaaaaaaa",
+					wrapped: new Uint8Array([1]),
+				});
+				await admin`DELETE FROM snapshot_deployment`;
 				await admin.close();
-				expect(await one.machines.snapshotDeployment()).toEqual({ keys: true });
-				expect(await one.machines.mintSnapshotDeployment(lease, "deployment-four")).toBeUndefined();
-				expect(await one.machines.snapshotDeployment()).toEqual({ keys: true });
+				expect(await one.machines.snapshotDeployment()).toEqual({ baseKeys: true });
+				expect(await one.machines.mintSnapshotDeployment(lease, "deployment-five")).toBeUndefined();
+				expect(await one.machines.snapshotDeployment()).toEqual({ baseKeys: true });
 			} finally {
 				await Promise.all([one.close(), two.close()]);
 			}
