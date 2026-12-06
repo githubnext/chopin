@@ -4593,6 +4593,33 @@ describe("the pool", () => {
 		expect(said).not.toContain("key");
 	});
 
+	it("hands a copy asked for again nothing once its starter can't be confirmed to read the repository", async () => {
+		let world = await forkable({ snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(6)) });
+		let { fork, storage } = world;
+		let { copier, claim } = await copying(world);
+		// Between the first answer and the copier asking again, the starter is someone Chopin can't
+		// confirm any more, as after they lost the repository.
+		await storage.machines.editSnapshots(
+			(await storage.leases.acquire("writer", "test", 60_000))!,
+			fork,
+			undefined,
+			view => ({
+				result: undefined,
+				state: { ...view.state!, fork: { ...view.state!.fork!, by: "U_gone" } },
+			}),
+		);
+		let again = await claim();
+		let said = await again.text();
+		expect([again.status, JSON.parse(said)]).toEqual([409, {
+			error: "fork-copy-ended",
+			message:
+				"Chopin couldn't confirm that the person who started this fork can still read its repository, so it ended this copy.",
+		}]);
+		expect(said).not.toContain("key");
+		expect(await storage.machines.forkCopies(fork)).toMatchObject([{ outcome: "failed" }]);
+		expect((await storage.machines.get(copier.id))?.spentAt).toBeInstanceOf(Date);
+	});
+
 	it("copies nothing for a fork whose starter Chopin can't confirm still reads the repository, and says so", async () => {
 		let world = await forkable({ snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(6)) });
 		let { runtime, channel, fork, send, notices } = world;
