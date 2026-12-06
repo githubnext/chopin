@@ -182,6 +182,14 @@ describe("the database for agent sessions on the connector", () => {
 		expect(() => npmCommand("win32", which({}), exists([]))).toThrow(
 			"npm isn't on this machine's PATH",
 		);
+		// Node on PATH that is itself a shim, as a version manager's can be, would bring cmd.exe back.
+		expect(() =>
+			npmCommand(
+				"win32",
+				which({ npm: `${nodejs}\\npm.cmd`, node: "C:\\manager\\node.cmd" }),
+				exists([cli]),
+			)
+		).toThrow("node on this machine's PATH is a shim too (C:\\manager\\node.cmd)");
 		// Anywhere npm is a program of its own, it runs as it is.
 		expect(npmCommand("linux", which({ npm: "/usr/bin/npm" }), exists([]))).toEqual([
 			"/usr/bin/npm",
@@ -195,6 +203,8 @@ describe("the database for agent sessions on the connector", () => {
 	test.skipIf(process.platform !== "win32" || process.env.CHOPIN_TEST_WINDOWS_NPM !== "1")(
 		"installs the storage adapter with npm on Windows",
 		async () => {
+			// The machine's npm is the .cmd shim that refused the spec, so this exercises the shim's path.
+			expect(Bun.which("npm") ?? "").toMatch(/\.(cmd|bat)$/i);
 			let root = folder();
 			writeFileSync(join(root, "package.json"), '{"private": true}\n');
 			await npmInstall(root);
