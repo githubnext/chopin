@@ -151,6 +151,12 @@ describe("a sign-out with a Planner turn resting on the login", () => {
 		let taking = new Sessions(storage, true, clock, options());
 		expect(await taking.restoreSealed()).toBe(1);
 		expect(await taking.revoke(request)).toBe(issued.id);
+		// While storage keeps both rests, each turn is served.
+		expect((await leaving.forWork("U_test", document))?.access.token).toBe(grant.accessToken);
+		expect(
+			(await leaving.forWork("U_test", { document: "D_other", session: "S_other" }))?.access.token,
+		)
+			.toBe(grant.accessToken);
 		// The planning turn ends: storage keeps only the other one's rest.
 		let kept = (await storage.sessions.get(issued.id, clock()))!;
 		let ended = kept.rests!.find(rest => rest.work === planning)!;
