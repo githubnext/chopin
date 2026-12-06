@@ -220,15 +220,23 @@ function Keep($p) {
 # then. Every handle must be exactly where its name says. A read-only file's flag, which its other
 # names share, is left as it is.
 function Gone($p) { Privileged { Drop (Handle $p 0x1F00A1) $p } }
+# A file someone else removed while chopin had it open is gone, as Open says of one: an IOException.
+# Windows moves it out of its folder at once and keeps it, delete pending, until its last handle
+# closes: two runs that open an earlier run's setup.lock together, and one removes it first.
+function Lost($h, $p) {
+	$b = [byte[]]::new(24)
+	# FILE_STANDARD_INFO's DeletePending.
+	if ($win32::GetFileInformationByHandleEx($h, 1, $b, 24) -and $b[20]) { throw [IO.IOException]::new("$p is in use, or gone.") }
+}
 function Drop($h, $p) {
 	try {
-		if (-not $p.StartsWith("$dir\", [StringComparison]::OrdinalIgnoreCase) -or (Final $h) -ne $p) { throw "$p isn't chopin's to remove." }
+		if (-not $p.StartsWith("$dir\", [StringComparison]::OrdinalIgnoreCase) -or (Final $h) -ne $p) { Lost $h $p; throw "$p isn't chopin's to remove." }
 		if (((Attributes $h) -band 0x410) -eq 0x10) {
 			Secure $h 'O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
 			foreach ($c in @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $p -Force)) { Drop (Open $h $c.Name 0x1F00A1) "$p\$($c.Name)" }
 		}
 		# FILE_DISPOSITION_FLAG_DELETE, POSIX_SEMANTICS and IGNORE_READONLY_ATTRIBUTE.
-		if (-not $win32::SetFileInformationByHandle($h, 21, [byte[]](0x13, 0, 0, 0), 4)) { throw "Windows wouldn't remove $p." }
+		if (-not $win32::SetFileInformationByHandle($h, 21, [byte[]](0x13, 0, 0, 0), 4)) { Lost $h $p; throw "Windows wouldn't remove $p." }
 	} finally { $h.Dispose() }
 }
 function Say($c, $more) { $o = @{ c = $c }; if ($more) { $o += $more }; $script:r.said += $o }
@@ -351,7 +359,7 @@ try {
 			if (Exists $hold) { Gone $hold }
 			$lock = [IO.FileStream]::new($hold, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]'ReadData, WriteData', [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $only)
 		} catch [IO.IOException], [Management.Automation.ItemNotFoundException] {
-			# Held by another run, or gone as this one looked: wait, then try again.
+			# Held by another run, or gone as this one looked or went to remove it: wait, then try again.
 			if ($i -ge 120) { throw 'Another Chopin setup is running.' }; [Threading.Thread]::Sleep(500)
 		}
 	}
