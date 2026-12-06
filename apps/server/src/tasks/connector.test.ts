@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { Connections } from "../experiments/connections";
 import { implementationConnector } from "./connector";
 import type { BuildRequest } from "@chopin/protocol/implementation";
+import { close } from "../plan/service";
+import { openPlan } from "../testing/plan";
 import type { Plan } from "../plan/service";
 
 let checkout = [{ repository: "org/repo", repositoryId: "repo", commit: "a".repeat(40) }];
@@ -73,4 +75,35 @@ test("a build is on the machine its record names, or that of the live connection
 	expect((await connector.build("doc", "waiting"))?.machineId).toBeUndefined();
 	connections.revoke(laptop.id);
 	expect((await connector.build("doc", "unrecorded"))?.machineId).toBeUndefined();
+});
+
+test("a queued build of a connection an earlier process held waits out the window after a restart, counted from this process's start", async () => {
+	let { plan } = await openPlan("# Plan\n");
+	try {
+		plan.builds = [{
+			id: crypto.randomUUID(),
+			user: "U_test",
+			connectionId: crypto.randomUUID(),
+			machineId: "machine",
+			repositoryId: "R_test",
+			checkout: { repository: "owner/repository", commit: "a".repeat(40) },
+			planRevision: 0,
+			graphVersion: 1,
+			graphRevision: 1,
+			createdAt: new Date().toISOString(),
+			expiresAt: Date.now() + 60_000,
+			state: "queued",
+		}] as BuildRequest[];
+		let connector = implementationConnector(
+			async (_id, action) => await action(plan),
+			new Connections(),
+			async () => "https://chopin.test/doc",
+			async () => true,
+		);
+		connector.track(plan.id);
+		await connector.sweep();
+		expect(plan.builds.at(-1)?.state).toBe("queued");
+	} finally {
+		await close(plan);
+	}
 });

@@ -449,12 +449,41 @@ test("a machine is back after a connection only on a live one it opened later, t
 	expect(connections.backFor("machine", newest.id)).toBeUndefined();
 	// An ended connection is known for an hour after it ended, then forgotten, its order with it.
 	void connections.revoke(build.id);
-	now += 60 * 60_000 - 1;
+	elapsed += 60 * 60_000 - 1;
 	connections.sweep();
+	shared(connections, 1);
 	expect(connections.known(build.id)).toBe(true);
-	expect(connections.backFor("machine", build.id)).toBe(5_000);
-	now += 1;
+	expect(connections.backFor("machine", build.id)).toBe(0);
+	elapsed += 1;
 	connections.sweep();
 	expect(connections.known(build.id)).toBe(false);
 	expect(connections.backFor("machine", build.id)).toBeUndefined();
+});
+
+test("an ended connection is known for its hour on the clock that only moves forward, whatever the wall clock does", () => {
+	let now = 1_000_000_000;
+	let elapsed = 4_000_000;
+	let connections = new Connections(() => now, undefined, undefined, () => elapsed);
+	let previous = shared(connections, 1);
+	void connections.revoke(previous.id);
+	// A second on, the wall clock steps an hour forward.
+	elapsed += 1_000;
+	now += 60 * 60_000 + 1;
+	connections.sweep();
+	expect(connections.known(previous.id)).toBe(true);
+	expect(connections.endedFor(previous.id)).toBe(1_000);
+});
+
+test("a heartbeat that comes in as its connection ends, or as its life runs out, doesn't bring it back", () => {
+	let elapsed = 0;
+	let connections = new Connections(() => 0, undefined, undefined, () => elapsed);
+	let ended = shared(connections, 1);
+	void connections.revoke(ended.id);
+	connections.touch(ended);
+	expect(connections.fresh(ended)).toBe(false);
+	expect(connections.get(ended.id)).toBeUndefined();
+	let lapsed = shared(connections, 1);
+	elapsed += 90_000;
+	connections.touch(lapsed);
+	expect(connections.get(lapsed.id)).toBeUndefined();
 });

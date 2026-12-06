@@ -241,7 +241,7 @@ export class Connections {
 	#runTokens = new Map<string, string>();
 	/** Each run's document, by run id, for the newest runs this process handed out. */
 	#runs = new Map<string, string>();
-	/** When each connection that ended in the last hour ended, by id. */
+	/** When each connection that ended in the last hour ended, by id, on the clock that only moves forward. */
 	#ended = new Map<string, number>();
 	/** When each live connection opened on the clock that only moves forward (`elapsed`). */
 	#openedElapsed = new Map<string, number>();
@@ -548,7 +548,10 @@ export class Connections {
 	}
 	touch(connection: Connection) {
 		connection.expiresAt = this.now() + CONNECTION_MS;
-		this.#heard.set(connection.id, this.elapsed());
+		// One that ended, or whose life ran out, while it was heard stays so.
+		if (this.#connections.get(connection.id) === connection && this.#live(connection)) {
+			this.#heard.set(connection.id, this.elapsed());
+		}
 	}
 	/** How long a connection has left to live unless it is heard from: none once it has ended. */
 	#left(connection: Connection) {
@@ -896,7 +899,7 @@ export class Connections {
 		this.#ownDraining.delete(id);
 		this.#openedElapsed.delete(id);
 		this.#heard.delete(id);
-		if (connection) this.#ended.set(id, this.now());
+		if (connection) this.#ended.set(id, this.elapsed());
 		for (let key of this.#runTokens.keys()) {
 			if (key.startsWith(`${id}:`)) this.#runTokens.delete(key);
 		}
@@ -906,9 +909,13 @@ export class Connections {
 			return this.onEnded?.(connection);
 		}
 	}
-	/** When a connection this process knew ended, within the last hour. */
-	endedAt(id: string) {
-		return this.#ended.get(id);
+	/**
+	 * How long ago a connection this process knew ended, within the last hour, on the clock that only
+	 * moves forward.
+	 */
+	endedFor(id: string) {
+		let at = this.#ended.get(id);
+		return at === undefined ? undefined : this.elapsed() - at;
 	}
 	/**
 	 * The live connection of a machine that opened last, in the order this process opened them,
@@ -951,7 +958,7 @@ export class Connections {
 			void ended.then(forget, forget);
 		}
 		for (let [id, at] of this.#ended) {
-			if (at > this.now() - ENDED_MS) continue;
+			if (at > this.elapsed() - ENDED_MS) continue;
 			this.#ended.delete(id);
 			this.#openOrder.delete(id);
 		}
