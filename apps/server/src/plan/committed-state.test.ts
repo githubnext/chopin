@@ -38,10 +38,21 @@ async function typing() {
 	} as unknown as Socket;
 	let count = 0;
 	/** Sends `change` as a batch from the browser and waits until it is committed or refused. */
+	/** What the browser changes in `change`, as it sends it: the updates its document reports. */
+	let edit = async (change: () => void) => {
+		let updates: Uint8Array[] = [];
+		let take = (update: Uint8Array) => updates.push(update);
+		peer.doc.on("update", take);
+		try {
+			peer.editor.update(change, { discrete: true });
+			await Room.settle();
+		} finally {
+			peer.doc.off("update", take);
+		}
+		return Y.mergeUpdates(updates);
+	};
 	let send = async (change: () => void) => {
-		let before = Y.encodeStateVector(peer.doc);
-		peer.editor.update(change, { discrete: true });
-		await Room.settle();
+		let update = await edit(change);
 		count++;
 		Service.submit(plan, ws, {
 			kind: "plan:update",
@@ -49,7 +60,7 @@ async function typing() {
 			rid: `request-${count}`,
 			id: `update-${count}`,
 			epoch: plan.document.epoch,
-			update: Buffer.from(Y.encodeStateAsUpdate(peer.doc, before)).toString("base64"),
+			update: Buffer.from(update).toString("base64"),
 		});
 		await Service.drain(plan);
 	};
@@ -66,7 +77,7 @@ async function typing() {
 		);
 		await Room.settle();
 	};
-	return { ...context, peer, send, type, catchUp };
+	return { ...context, peer, ws, edit, send, type, catchUp };
 }
 
 describe("the committed state of a document", () => {
@@ -93,8 +104,10 @@ describe("the committed state of a document", () => {
 			let { plan, type, send } = await typing();
 			/** Bytes of what the commit of a batch typing `text` keeps of the document. */
 			let kept = async (text: string) => {
+				let before = plan.persistence.committed.since.length;
 				await type(text);
-				return plan.persistence.committed.since.at(-1)?.byteLength ?? 0;
+				return plan.persistence.committed.since.slice(before)
+					.reduce((sum, change) => sum + change.byteLength, 0);
 			};
 			try {
 				await type("first");
@@ -147,15 +160,23 @@ describe("the committed state of a document", () => {
 			await send(() => {
 				$getRoot().getChildren().find(node => node.getTextContent() === "one")!.remove();
 			});
+			// A change the server's editor made on its own, in no update anybody sent, then an edit.
+			plan.document.editor.update(() => {
+				$getRoot().append($createParagraphNode().append($createTextNode("Unsent.")));
+			}, { discrete: true });
+			await Room.settle();
+			await catchUp();
+			await type("after");
 			// A Chat save.
 			await Service.persist(plan);
-			// A server change.
+			// A server change, published as what it changed.
+			let vector = Y.encodeStateVector(plan.document.doc);
 			plan.document.editor.update(() => {
 				$getRoot().append($createParagraphNode().append($createTextNode("From the server.")));
 			}, { discrete: true });
 			await Room.settle();
 			await Service.publish(plan, server, plan.id, {
-				update: Y.encodeStateAsUpdate(plan.document.doc),
+				update: Y.encodeStateAsUpdate(plan.document.doc, vector),
 				source: Room.project(plan.document),
 			});
 			// An agent's rewrite, committed from a staged copy of the document.
@@ -167,18 +188,51 @@ describe("the committed state of a document", () => {
 			);
 			expect(rewritten.ok).toBe(true);
 			expect(await checkpointed()).toBe(
-				"# Release\n\nFirst paragraph.\n\ntwo\n\nFrom the agent.\n",
+				"# Release\n\nFirst paragraph.\n\ntwo\n\nUnsent.\n\nafter\n\nFrom the agent.\n",
 			);
 			await catchUp();
 			await type("three");
 			expect(await checkpointed()).toBe(
-				"# Release\n\nFirst paragraph.\n\ntwo\n\nFrom the agent.\n\nthree\n",
+				"# Release\n\nFirst paragraph.\n\ntwo\n\nUnsent.\n\nafter\n\nFrom the agent.\n\nthree\n",
 			);
 			expect(Service.source(plan)).toBe(
-				"# Release\n\nFirst paragraph.\n\ntwo\n\nFrom the agent.\n\nthree\n",
+				"# Release\n\nFirst paragraph.\n\ntwo\n\nUnsent.\n\nafter\n\nFrom the agent.\n\nthree\n",
 			);
 		} finally {
 			await Service.close(plan);
+		}
+	}, 20_000);
+
+	it("checkpoints an edit still waiting for an earlier one it builds on", async () => {
+		let { plan, ws, edit, backend, server, channel } = await typing();
+		let reopened: Service.Plan | undefined;
+		let deliver = async (target: Service.Plan, update: Uint8Array, id: string) => {
+			Service.submit(target, ws, {
+				kind: "plan:update",
+				ts: 0,
+				rid: `request-${id}`,
+				id,
+				epoch: target.document.epoch,
+				update: Buffer.from(update).toString("base64"),
+			});
+			await Service.drain(target);
+		};
+		try {
+			let first = await edit(() => {
+				$getRoot().append($createParagraphNode().append($createTextNode("one")));
+			});
+			let second = await edit(() => {
+				$getRoot().append($createParagraphNode().append($createTextNode("two")));
+			});
+			// The second arrives first: it waits in the document for the first, which it builds on.
+			await deliver(plan, second, "second");
+			await Service.settle(plan);
+			await Service.close(plan);
+			reopened = await Service.open(channel.id, backend, server);
+			await deliver(reopened, first, "first");
+			expect(Service.source(reopened)).toBe("# Release\n\nFirst paragraph.\n\none\n\ntwo\n");
+		} finally {
+			await Service.close(reopened ?? plan);
 		}
 	}, 20_000);
 
