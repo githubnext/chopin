@@ -127,6 +127,7 @@ import {
 	attestedBase,
 	BASE_ACTIVE_MS,
 	BASE_DESCRIPTOR_BYTES,
+	BASE_PUSH_EVERY_MS,
 	BASE_REFRESH_MS,
 	BaseBuilds,
 	BaseRefused,
@@ -286,6 +287,11 @@ export type ExperimentRuntime = ReturnType<typeof registerExperimentRoutes>;
 const BASE_ASK_WRITE_MS = 60 * 60_000;
 const BASE_REFRESH_CHECK_MS = 60 * 60_000;
 type Options = {
+	/**
+	 * This process's monotonic clock, in milliseconds, for when base builds may start or be asked
+	 * again (`BaseBuilds`); `performance.now()` unless a test gives another.
+	 */
+	monotonic?: () => number;
 	/** GitHub's pull request endpoints for `/mcp`'s pull request tools; GitHub's own unless a test gives another. */
 	pullRequestApi?: PullRequestApi;
 	/** People's AI credentials, from which a run on a paired machine is handed stand-ins. */
@@ -978,7 +984,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					BASE_REFRESH_MS,
 					auth.clock(),
 				),
-			() => auth.clock().getTime(),
+			options.monotonic ?? (() => performance.now()),
 		)
 		: undefined;
 	/**
@@ -991,9 +997,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	let basesRefreshedAt: number | undefined;
 	/**
 	 * Each builder lease being written to storage as its machine is leased (`persist-lease`), with
-	 * the token its machine asked with, which must still be its own as it is written.
+	 * the token its machine asked with, which must still be its own as it is written, and, for a
+	 * build a push asked for, the spacing storage holds it to by its own clock (`everyMs`).
 	 */
-	let leasingBuilders = new Map<string, { builder: BuilderLeaseRecord; tokenHash: Uint8Array }>();
+	let leasingBuilders = new Map<
+		string,
+		{ builder: BuilderLeaseRecord; tokenHash: Uint8Array; everyMs?: number }
+	>();
 	/**
 	 * When each builder's lease is next read from storage, on this process's monotonic clock: at the
 	 * end storage gave it, and at least every `BUILDER_RECHECK_MS`, so no step of this process's wall
@@ -1245,6 +1255,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						builder,
 						now,
 						leasing.tokenHash,
+						leasing.everyMs,
 					).catch(error => {
 						console.error("chopin: could not lease a pool machine as a builder -", error);
 						return false;
@@ -6728,7 +6739,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			);
 			// The revision it is for, kept with the lease, so a writer that reads it back knows it.
 			if (wanted !== undefined) record.wantedRevision = wanted;
-			leasingBuilders.set(record.id, { builder: record, tokenHash: machine.tokenHash });
+			leasingBuilders.set(record.id, {
+				builder: record,
+				tokenHash: machine.tokenHash,
+				// A build a push asked for: no sooner than 15 minutes after the last, by storage's clock.
+				...wait.notBefore === undefined ? {} : { everyMs: BASE_PUSH_EVERY_MS },
+			});
 			try {
 				await runnerEvent(machine.id, { type: "lease", kind: "builder", builder: record.id });
 			} finally {
@@ -7706,7 +7722,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let key = `${needs.join(",")}\n${reason}`;
 			let group = groups.get(key) ?? { needs, count: 0, oldestWaitMs: 0, reason };
 			group.count++;
-			group.oldestWaitMs = Math.max(group.oldestWaitMs, now - wait.at);
+			group.oldestWaitMs = Math.max(group.oldestWaitMs, baseBuilds!.waitedMs(wait));
 			groups.set(key, group);
 		}
 		return json({

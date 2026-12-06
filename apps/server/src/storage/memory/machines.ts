@@ -380,15 +380,27 @@ export class MemoryMachineStore implements MachineStore {
 		found.lease = { ...runner, at: new Date(now) };
 		return true;
 	}
-	async leaseBuilder(lease: Lease, builder: BuilderLeaseRecord, now: Date, tokenHash: Uint8Array) {
+	async leaseBuilder(
+		lease: Lease,
+		builder: BuilderLeaseRecord,
+		now: Date,
+		tokenHash: Uint8Array,
+		everyMs?: number,
+	) {
 		this.assertLease(lease);
 		let found = this.#machines.get(builder.machineId);
+		let since = everyMs === undefined ? undefined : now.getTime() - everyMs;
 		if (
 			!found || found.revokedAt || found.owner.kind !== "pool" || found.lease || found.builder
 			|| found.spentAt || found.drainingAt || !found.helperPublicKey
 			|| hex(found.tokenHash) !== hex(tokenHash)
 			|| this.#builderLeases.has(builder.id)
-			|| [...this.#builderLeases.values()].some(value => value.baseId === builder.baseId)
+			|| [...this.#builderLeases.values()].some(value =>
+				value.baseId === builder.baseId
+				|| since !== undefined && value.repositoryId === builder.repositoryId
+					&& value.os === builder.os && value.image === builder.image
+					&& value.leasedAt.getTime() > since
+			)
 			|| builder.expiresAt <= builder.leasedAt
 		) return false;
 		// Its lease runs from this storage's clock, the caller's, for as long as it was asked for.

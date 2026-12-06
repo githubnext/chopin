@@ -106,7 +106,7 @@ When the setup didn't finish in time, the line says so instead:
 
 > Chopin couldn't prepare this repository: its setup didn't finish in time. New sessions start from a plain clone of the repository until its setup is fixed.
 
-The setup's fix belongs in the repository. Chopin builds the base again as soon as a push to the default branch changes `.atomic/blueprint.yaml` or a lockfile, with the webhook set up, or once the plain clone is 24 hours old.
+The setup's fix belongs in the repository. Chopin asks for the base again when a push to the default branch changes `.atomic/blueprint.yaml` or a lockfile, with the webhook set up, or when a Planner or the daily pass asks for it once the plain clone is 24 hours old. The build then starts as [When Chopin builds a base](#when-chopin-builds-a-base) describes: for a push, only for a repository a Planner asked for in the last 7 days, and no sooner than 15 minutes after the last build of that base started.
 
 Whether the setup did its work is still the setup's own report: a setup that reports success without doing its work produces a base without setup, for that repository only, until the next successful build replaces it.
 

@@ -283,8 +283,9 @@ async function setup(
 		...(snapshotImages ? { snapshotImages } : {}),
 		...(githubTools ? { githubTools } : {}),
 	};
-	let clock = { offset: 0 };
-	let machines = new Machines(storage, () => new Date(Date.now() + clock.offset), {
+	/** Time moved on (`offset`), and a step of the wall clock alone (`stepped`). */
+	let clock = { offset: 0, stepped: 0 };
+	let machines = new Machines(storage, () => new Date(Date.now() + clock.offset + clock.stepped), {
 		key: durable ? config.encryptionKey : undefined,
 		lease: () => lease,
 		revoked: async id => {
@@ -305,7 +306,7 @@ async function setup(
 			store: storage.allowedTeams,
 			lease: () => lease,
 		}),
-		clock: () => new Date(Date.now() + clock.offset),
+		clock: () => new Date(Date.now() + clock.offset + clock.stepped),
 		machines,
 		oauth: undefined as OAuthServer | undefined,
 	};
@@ -325,6 +326,7 @@ async function setup(
 		context: async () => ({ source: "# Context", revision: 0 }),
 		canMutate: async id => !lock.locked && !lock.documents.has(id),
 		connectorVersion: "0.1.3",
+		monotonic: () => globalThis.performance.now() + clock.offset,
 		...rest,
 	});
 	async function request(
@@ -3044,6 +3046,38 @@ test("a push's base is no longer wanted once its build is recorded, even when st
 		next.context.clock.offset += 15 * 60_000;
 		await next.context.runtime.sweep();
 		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
+	}));
+
+test("a push's build waits its 15 minutes when this process's wall clock steps forward", () =>
+	withImds(async fixture => {
+		let { context, builder } = await builderPool(fixture);
+		await context.storage.machines.baseAsked(context.lease, {
+			repositoryId: "repo",
+			os: "linux",
+			image: IMAGE,
+			repositoryOwner: "org",
+			repositoryName: "repo",
+			askedAt: new Date(),
+		});
+		let repository = { id: "repo", owner: "org", name: "repo" };
+		expect(await context.runtime.recordBasePush(repository, PUSH)).toBe(1);
+		let { ask } = await builder("vm-builder", crypto.randomUUID());
+		let job = await (await ask("/api/connector/base-build")).json();
+		expect(
+			(await ask("/api/connector/base-build/result", { lease: job.leaseId, failed: true })).status,
+		).toBe(204);
+		expect(
+			await context.runtime.recordBasePush(
+				repository,
+				`${"b".repeat(40)}..${"c".repeat(40)}@1765000100`,
+			),
+		).toBe(1);
+		let other = await builder("vm-builder-2", crypto.randomUUID());
+		// The wall clock jumps an hour on: no time passed.
+		context.clock.stepped += 60 * 60_000;
+		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
+		context.clock.offset += 15 * 60_000;
+		expect((await other.ask("/api/connector/base-build")).status).toBe(200);
 	}));
 
 test("the daily pass builds a base a Planner asked for this week, and none asked for only before then", () =>

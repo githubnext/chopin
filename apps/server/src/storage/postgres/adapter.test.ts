@@ -1074,6 +1074,66 @@ if (url) {
 		}
 	});
 
+	it("spaces the builds pushes ask for by the database's clock, however far a process's clock runs ahead", async () => {
+		let storage = new PostgresStorage(url);
+		let sql = new SQL(url);
+		try {
+			await storage.migrate();
+			let suffix = crypto.randomUUID();
+			let userId = `spaced-user-${suffix}`;
+			await storage.users.put({ id: userId, login: "spaced", avatarUrl: "", now: new Date() });
+			let lease = await testLease(storage);
+			let repositoryId = `spaced-repository-${suffix}`;
+			/** A pool machine with a helper key, and a builder lease of the one base for it, at `at`. */
+			let builder = async (at: Date) => {
+				let input = machine(userId, {
+					owner: { kind: "pool" },
+					repositories: [],
+					autoRun: false,
+					vmId: crypto.randomUUID(),
+				});
+				delete input.credentials;
+				await storage.machines.create(input);
+				await sql`UPDATE machines SET helper_public_key = ${"k".repeat(43)} WHERE id = ${input.id}`;
+				let built = {
+					id: crypto.randomUUID(),
+					machineId: input.id,
+					baseId: crypto.randomUUID(),
+					repositoryId,
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					commit: "a".repeat(40),
+					os: "linux" as const,
+					image: "2026.1205.1345",
+					keyId: "0123456789abcdef",
+					leasedAt: at,
+					expiresAt: new Date(at.getTime() + 60 * 60_000),
+				};
+				return { input, built };
+			};
+			let first = await builder(new Date());
+			expect(
+				await storage.machines.leaseBuilder(lease, first.built, new Date(), first.input.tokenHash),
+			).toBe(true);
+			// This process's clock reads a day later: the database's says the last build just started.
+			let later = new Date(Date.now() + 24 * 60 * 60_000);
+			let second = await builder(later);
+			expect(
+				await storage.machines.leaseBuilder(
+					lease,
+					second.built,
+					later,
+					second.input.tokenHash,
+					15 * 60_000,
+				),
+			).toBe(false);
+			expect((await storage.machines.get(second.input.id))?.builder).toBeUndefined();
+		} finally {
+			await storage.close();
+			await sql.close();
+		}
+	});
+
 	it("rechecks a writer lease after waiting for its row lock", async () => {
 		let storage = new PostgresStorage(url);
 		let sql = new SQL(url);

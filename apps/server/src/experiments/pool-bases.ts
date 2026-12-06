@@ -254,6 +254,10 @@ export class BaseBuilds {
 		 * by storage's own clock (`currentBaseDue`).
 		 */
 		private current: (key: BaseKey) => Promise<{ base: SnapshotBase; due: boolean } | undefined>,
+		/**
+		 * This process's monotonic clock, in milliseconds: when a build was asked for, when one may
+		 * start or be asked again. Storage's clock spaces the builds pushes ask for (`leaseBuilder`).
+		 */
 		private now: () => number,
 	) {}
 
@@ -383,6 +387,11 @@ export class BaseBuilds {
 	/** When a build a push asks for of key `text` may start: 15 minutes after a builder last took one. */
 	#nextPush(text: string): number {
 		return Math.max(this.now(), (this.#started.get(text) ?? -Infinity) + BASE_PUSH_EVERY_MS);
+	}
+
+	/** How long `wait` has waited, by this process's clock. */
+	waitedMs(wait: BaseWait): number {
+		return this.now() - wait.at;
 	}
 
 	/** The builds waiting for a builder that may start now, oldest first. */
