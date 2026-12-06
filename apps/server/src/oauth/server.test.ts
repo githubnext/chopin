@@ -8,10 +8,11 @@ import { Router } from "../http/router";
 import { registerMcpRoutes } from "../mcp/routes";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { PostgresStorage } from "../storage/postgres/adapter";
+import { AdmissionDenied } from "../auth/admission";
 import { GitHubError } from "../github/client";
 import { StorageError } from "../storage/errors";
 import { OAUTH_GRANT_IDLE_MS, OAUTH_GRANT_MAX_MS } from "../storage/model";
-import { REFRESH_GRACE_MS } from "./tokens";
+import { CODE_MS, codeHash, DEVICE_GRANT, OAuthTokens, REFRESH_GRACE_MS } from "./tokens";
 import {
 	AI_LAUNCH_CREDENTIAL_TYPE,
 	MACHINE_TOKEN_TYPE,
@@ -2186,10 +2187,14 @@ describe("the edges of Chopin's OAuth endpoints", () => {
 			let { cookie } = await signIn(path);
 			let fields = await consent(path, cookie);
 			let open: ReadableStreamDefaultController<Uint8Array>[] = [];
-			let slow = () =>
-				handle("/oauth/token", {
+			// One of the slow bodies is an approval, which is answered as a page.
+			let slow = (_: unknown, index: number) =>
+				handle(index === 0 ? "/oauth/authorize" : "/oauth/token", {
 					method: "POST",
-					headers: { "content-type": "application/x-www-form-urlencoded" },
+					headers: {
+						"content-type": "application/x-www-form-urlencoded",
+						...(index === 0 ? { cookie, origin: ORIGIN } : {}),
+					},
 					body: new ReadableStream<Uint8Array>({
 						start(controller) {
 							controller.enqueue(new TextEncoder().encode("grant_type="));
@@ -2206,16 +2211,35 @@ describe("the edges of Chopin's OAuth endpoints", () => {
 				"/oauth/token",
 				form({ grant_type: "refresh_token", client_id: "x" }),
 			);
-			expect(busy.status).toBe(503);
+			expect(await errorOf(busy)).toEqual({
+				status: 503,
+				error: "temporarily_unavailable",
+				description: "Too many requests at once; try again",
+			});
 			expect(busy.headers.get("retry-after")).toBe("1");
 			let approving = await handle(
 				"/oauth/authorize",
 				form({ ...fields, decision: "approve" }, { cookie, origin: ORIGIN }),
 			);
-			expect(approving.status).toBe(503);
 			expect(approving.headers.get("retry-after")).toBe("1");
-			expect(await approving.text()).toContain("Try approving again in a moment.");
-			for (let answer of await Promise.all(waiting)) expect(answer.status).toBe(408);
+			expect(await pageOf(approving)).toEqual({
+				status: 503,
+				title: "Chopin is busy",
+				detail: "Try approving again in a moment.",
+			});
+			let [approval, ...tokens] = await Promise.all(waiting);
+			expect(await pageOf(approval!)).toEqual({
+				status: 408,
+				title: "This approval can't be read",
+				detail: "It took too long to arrive. Start again from the app.",
+			});
+			for (let answer of tokens) {
+				expect(await errorOf(answer)).toEqual({
+					status: 408,
+					error: "invalid_request",
+					description: "The body took too long to arrive",
+				});
+			}
 			let after = await handle(
 				"/oauth/token",
 				form({ grant_type: "refresh_token", client_id: "x" }),
@@ -4247,3 +4271,979 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
 		});
 	},
 );
+
+/** A refusal page's heading and text, as a person reads them. */
+async function pageOf(response: Response) {
+	let html = await response.text();
+	let unescape = (text: string) =>
+		text.replaceAll("&#39;", "'").replaceAll("&quot;", '"').replaceAll("&lt;", "<")
+			.replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+	let found = /<h1>(.*?)<\/h1><p>(.*?)<\/p>/s.exec(html);
+	return {
+		status: response.status,
+		title: found ? unescape(found[1]!) : undefined,
+		detail: found ? unescape(found[2]!) : undefined,
+	};
+}
+
+/** An OAuth error answer's status, code and words. */
+async function errorOf(response: Response) {
+	let body = (await response.json()) as { error?: string; error_description?: string };
+	return { status: response.status, error: body.error, description: body.error_description };
+}
+
+describe("the metadata, registration and bodies of Chopin's OAuth server, to the letter", () => {
+	it("serves its metadata documents to any page, cached five minutes and never sniffed", async () => {
+		let { handle } = setup();
+		for (
+			let path of [
+				"/.well-known/oauth-protected-resource/mcp",
+				"/.well-known/oauth-protected-resource",
+				"/.well-known/oauth-protected-resource/api/v1/agent",
+				"/.well-known/oauth-authorization-server",
+			]
+		) {
+			let response = await handle(path);
+			expect([
+				path,
+				response.headers.get("access-control-allow-origin"),
+				response.headers.get("cache-control"),
+				response.headers.get("x-content-type-options"),
+			]).toEqual([path, "*", "public, max-age=300", "nosniff"]);
+		}
+		// Without token exchange served, the grant types are the three a person's app uses.
+		let server = (await (await handle("/.well-known/oauth-authorization-server")).json()) as {
+			grant_types_supported: string[];
+		};
+		expect(server.grant_types_supported).toEqual([
+			"authorization_code",
+			"refresh_token",
+			DEVICE_GRANT,
+		]);
+	});
+
+	it("answers in JSON that is never stored or sniffed", async () => {
+		let { handle } = setup();
+		let answer = await handle(
+			"/oauth/token",
+			form({ grant_type: "refresh_token", client_id: "nobody" }),
+		);
+		expect([
+			answer.headers.get("cache-control"),
+			answer.headers.get("pragma"),
+			answer.headers.get("x-content-type-options"),
+		]).toEqual(["no-store", "no-cache", "nosniff"]);
+		expect(await errorOf(answer)).toEqual({
+			status: 401,
+			error: "invalid_client",
+			description: "Unknown client_id",
+		});
+	});
+
+	it("says why it refuses each registration it refuses", async () => {
+		let { handle } = setup();
+		let long = `https://app.example/${"a".repeat(300)}`;
+		let five = Array.from({ length: 5 }, (_, n) => `http://127.0.0.1/${n}`);
+		for (
+			let [body, expected] of [
+				["{", ["invalid_client_metadata", "The body must be a JSON object"]],
+				["[]", ["invalid_client_metadata", "The body must be a JSON object"]],
+				["null", ["invalid_client_metadata", "The body must be a JSON object"]],
+				[
+					JSON.stringify({ redirect_uris: [REDIRECT], grant_types: ["implicit"] }),
+					[
+						"invalid_client_metadata",
+						`grant_types may hold only authorization_code, refresh_token and ${DEVICE_GRANT}`,
+					],
+				],
+				[
+					JSON.stringify({ grant_types: ["refresh_token"] }),
+					[
+						"invalid_client_metadata",
+						`grant_types must hold authorization_code or ${DEVICE_GRANT}`,
+					],
+				],
+				[
+					JSON.stringify({ redirect_uris: [] }),
+					["invalid_redirect_uri", "redirect_uris must list one to four URIs"],
+				],
+				[
+					JSON.stringify({ redirect_uris: five }),
+					["invalid_redirect_uri", "redirect_uris must list one to four URIs"],
+				],
+				[
+					JSON.stringify({ redirect_uris: ["not-a-url"] }),
+					["invalid_redirect_uri", "not-a-url isn't a URL"],
+				],
+				// The URI is cut to 200 characters in the answer.
+				[
+					JSON.stringify({ redirect_uris: [long] }),
+					["invalid_redirect_uri", `${long.slice(0, 200)} is too long`],
+				],
+				[
+					JSON.stringify({ grant_types: [DEVICE_GRANT], redirect_uris: [REDIRECT] }),
+					[
+						"invalid_redirect_uri",
+						"A client using only the device grant registers no redirect_uris",
+					],
+				],
+				[
+					JSON.stringify({ redirect_uris: [REDIRECT], response_types: ["token"] }),
+					["invalid_client_metadata", "response_types may hold only code"],
+				],
+				[
+					JSON.stringify({ grant_types: [DEVICE_GRANT], response_types: ["code"] }),
+					[
+						"invalid_client_metadata",
+						"A client using only the device grant registers no response_types",
+					],
+				],
+			] as [string, [string, string]][]
+		) {
+			let answer = await registration(handle, body);
+			expect([body.slice(0, 60), await errorOf(answer)]).toEqual([body.slice(0, 60), {
+				status: 400,
+				error: expected[0],
+				description: expected[1],
+			}]);
+		}
+	});
+
+	it("calls an app that registers no name an unnamed app", async () => {
+		let { handle } = setup();
+		let answer = await registration(handle, JSON.stringify({ redirect_uris: [REDIRECT] }));
+		expect(((await answer.json()) as { client_name: string }).client_name).toBe("An unnamed app");
+	});
+
+	it("issues a client ID of up to 1,024 characters, and refuses a registration that needs a longer one", async () => {
+		let { handle } = setup();
+		let lengths = new Map<number, number | string>();
+		let uri = (n: number, length: number) => `https://app.example/${n}`.padEnd(length, "a");
+		// The ID grows with the redirect URIs; find a registration whose ID is 1,024 characters exactly.
+		for (let size = 20; size <= 255; size++) {
+			let answer = await registration(
+				handle,
+				JSON.stringify({ redirect_uris: [uri(1, 170), uri(2, 170), uri(3, 170), uri(4, size)] }),
+			);
+			let body = (await answer.json()) as { client_id?: string; error_description?: string };
+			lengths.set(size, body.client_id?.length ?? body.error_description!);
+		}
+		let values = [...lengths.values()];
+		expect(values).toContain(1_024);
+		expect(values).toContain("The registration is too large; send fewer or shorter redirect URIs");
+		expect(values.filter(value => typeof value === "number" && value > 1_024)).toEqual([]);
+	});
+
+	it("takes registrations again a minute to the millisecond after the 600th, and says why it refused meanwhile", async () => {
+		let { handle, clock } = setup();
+		let register = () => registration(handle, JSON.stringify({ redirect_uris: [REDIRECT] }));
+		for (let index = 0; index < 600; index++) expect((await register()).status).toBe(201);
+		expect(await errorOf(await register())).toEqual({
+			status: 429,
+			error: "temporarily_unavailable",
+			description: "Too many registrations; try again",
+		});
+		clock.advance(60_000);
+		expect((await register()).status).toBe(201);
+	});
+
+	it("reads a body whose declared length is 16 KiB exactly, and refuses bytes that aren't UTF-8", async () => {
+		let { handle } = setup();
+		let body = JSON.stringify({ redirect_uris: [REDIRECT], client_name: "" });
+		let padded = body.replace(
+			'"client_name":""',
+			`"client_name":"${"a".repeat(16 * 1024 - body.length)}"`,
+		);
+		expect(padded.length).toBe(16 * 1024);
+		expect(
+			(await registration(handle, padded, { "content-length": String(16 * 1024) })).status,
+		).toBe(201);
+		let invalid = new Uint8Array([0x7b, 0xff, 0xfe, 0x7d]);
+		let refused = await handle("/oauth/register", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: invalid,
+		});
+		expect(await errorOf(refused)).toEqual({
+			status: 413,
+			error: "invalid_client_metadata",
+			description: "The body is too large or not UTF-8",
+		});
+		let token = await handle("/oauth/token", {
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: new Uint8Array([0x67, 0x3d, 0xff]),
+		});
+		expect(await errorOf(token)).toEqual({
+			status: 413,
+			error: "invalid_request",
+			description: "The body is too large or not UTF-8",
+		});
+	});
+
+	it("reads a form with no body as an empty one", async () => {
+		let { handle } = setup();
+		let answer = await handle("/oauth/token", {
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+		});
+		expect(await errorOf(answer)).toEqual({
+			status: 401,
+			error: "invalid_client",
+			description: "Unknown client_id",
+		});
+	});
+
+	it("takes a form only when its content type is form-encoded from its first character", async () => {
+		let { handle } = setup();
+		for (
+			let type of [
+				"text/plain; x=application/x-www-form-urlencoded",
+				"application/x-www-form-urlencodedx; charset=utf-8",
+				"application/json",
+			]
+		) {
+			let answer = await handle("/oauth/token", {
+				method: "POST",
+				headers: { "content-type": type },
+				body: "grant_type=refresh_token&client_id=nobody",
+			});
+			expect([type, await errorOf(answer)]).toEqual([type, {
+				status: 400,
+				error: "invalid_request",
+				description: "The body must be form-encoded",
+			}]);
+		}
+		let spaced = await handle("/oauth/token", {
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded ; charset=utf-8" },
+			body: "grant_type=refresh_token&client_id=nobody",
+		});
+		expect(spaced.status).toBe(401);
+	});
+});
+
+describe("Chopin's OAuth authorization page, to the letter and at its edges", () => {
+	it("sends the browser back only to a redirect URI the app registered, as typed", async () => {
+		let { register, authorizePath, handle } = setup();
+		let clientId = await register();
+		let challenge = await challengeOf(VERIFIER);
+		for (let redirect of ["http://127.0.0.1:5000/callback x", "http://["]) {
+			let answer = await handle(authorizePath(clientId, { redirect_uri: redirect }, challenge));
+			expect([redirect, await pageOf(answer)]).toEqual([redirect, {
+				status: 400,
+				title: "This sign-in request can't be answered",
+				detail: "The address the app asked Chopin to send you back to isn't one it registered.",
+			}]);
+		}
+		expect(await pageOf(await handle(authorizePath("nobody", {}, challenge)))).toEqual({
+			status: 400,
+			title: "This app isn't registered with Chopin",
+			detail: "Ask the app to connect to Chopin again, so it registers itself first.",
+		});
+	});
+
+	it("refuses a malformed request at the app's redirect URI, saying what is wrong, with nothing stored or referred", async () => {
+		let { register, authorizePath, handle } = setup();
+		let clientId = await register();
+		let challenge = await challengeOf(VERIFIER);
+		let path = authorizePath(clientId, {}, challenge);
+		for (
+			let [asked, error, description] of [
+				[
+					authorizePath(clientId, { state: "\u00e9t\u00e9" }, challenge),
+					"invalid_request",
+					"state is repeated, too long, or not printable ASCII",
+				],
+				[
+					authorizePath(clientId, { response_type: "token" }, challenge),
+					"unsupported_response_type",
+					"Only the authorization code flow is supported",
+				],
+				[
+					authorizePath(clientId, {}, "short"),
+					"invalid_request",
+					"A PKCE code_challenge with the S256 method is required",
+				],
+				[
+					`${path}&resource=${encodeURIComponent(AGENT)}`,
+					"invalid_request",
+					"resource is repeated",
+				],
+				[
+					authorizePath(clientId, { resource: "https://elsewhere.test/mcp" }, challenge),
+					"invalid_target",
+					`The resources are ${RESOURCE} and ${AGENT}`,
+				],
+				[`${path}&scope=documents%3Aread`, "invalid_request", "scope is repeated"],
+			] as [string, string, string][]
+		) {
+			let answer = await handle(asked);
+			let back = new URL(answer.headers.get("location")!);
+			expect([
+				answer.status,
+				back.searchParams.get("error"),
+				back.searchParams.get("error_description"),
+				answer.headers.get("cache-control"),
+				answer.headers.get("referrer-policy"),
+			]).toEqual([303, error, description, "no-store", "no-referrer"]);
+		}
+	});
+
+	it("keeps the request it sends to GitHub in a cookie only for Chopin's pages, for ten minutes, and secure on HTTPS", async () => {
+		for (
+			let [origin, name, secure] of [
+				["https://chopin.test", "__Host-chopin_oauth_resume", "; Secure"],
+				["http://localhost:4000", "chopin_oauth_resume", ""],
+			] as const
+		) {
+			let { register, authorizePath, handle } = setup({ ...CONFIG, origin });
+			let started = await handle(
+				authorizePath(await register(), { resource: `${origin}/mcp` }, await challengeOf(VERIFIER)),
+			);
+			expect(started.status).toBe(302);
+			let set = (started.headers as Headers & { getSetCookie(): string[] }).getSetCookie()
+				.find(value => value.startsWith(`${name}=`))!;
+			expect([origin, set.slice(set.indexOf(";"))]).toEqual([
+				origin,
+				`; Path=/; HttpOnly; SameSite=Lax; Max-Age=600${secure}`,
+			]);
+		}
+	});
+
+	it("comes back from GitHub only to the request this browser kept, for under ten minutes, and forgets it once shown", async () => {
+		let { register, authorizePath, signIn, handle, clock } = setup();
+		let clientId = await register();
+		let challenge = await challengeOf(VERIFIER);
+		let first = await signIn(authorizePath(clientId, {}, challenge));
+		let second = await signIn(authorizePath(clientId, { state: "other" }, challenge));
+		let back = first.response.headers.get("location")!;
+		expect(back).toStartWith("/oauth/authorize?resume=");
+		let expired = {
+			status: 400,
+			title: "This sign-in request has expired",
+			detail:
+				"It waited too long, or another one started in this browser. Start again from the app.",
+		};
+		for (
+			let cookie of [
+				first.cookie,
+				`${first.cookie}; ${first.resume}; ${second.resume}`,
+				`${first.cookie}; ${second.resume}`,
+			]
+		) {
+			expect(await pageOf(await handle(back, { headers: { cookie } }))).toEqual(expired);
+		}
+		expect(await pageOf(await handle(back))).toEqual(expired);
+		// Without a sign-in to go with it, the request isn't sent round again.
+		expect(await pageOf(await handle(back, { headers: { cookie: first.resume } }))).toEqual({
+			status: 400,
+			title: "Chopin couldn't sign you in",
+			detail: "Start again from the app.",
+		});
+		clock.advance(10 * 60_000 - 1);
+		let shown = await handle(back, { headers: { cookie: `${first.cookie}; ${first.resume}` } });
+		expect(shown.status).toBe(200);
+		let cleared = (shown.headers as Headers & { getSetCookie(): string[] }).getSetCookie();
+		expect(cleared).toContain(
+			"__Host-chopin_oauth_resume=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure",
+		);
+		clock.advance(1);
+		expect(
+			await pageOf(await handle(back, { headers: { cookie: `${first.cookie}; ${first.resume}` } })),
+		).toEqual(expired);
+	});
+
+	it("sets no cookie on a consent page reached without a sign-in round", async () => {
+		let { register, authorizePath, signIn, handle } = setup();
+		let path = authorizePath(await register(), {}, await challengeOf(VERIFIER));
+		let { cookie } = await signIn(path);
+		let shown = await handle(path, { headers: { cookie } });
+		expect(shown.status).toBe(200);
+		expect((shown.headers as Headers & { getSetCookie(): string[] }).getSetCookie()).toEqual([]);
+	});
+
+	it("sends a person whose GitHub sign-in GitHub no longer takes through GitHub again", async () => {
+		let { register, authorizePath, signIn, handle, github, auth } = setup();
+		let path = authorizePath(await register(), {}, await challengeOf(VERIFIER));
+		let { cookie } = await signIn(path);
+		let refused = async (): Promise<never> => {
+			throw new GitHubError("Bad credentials", 401);
+		};
+		github.user = refused;
+		github.refresh = refused;
+		auth.admission.invalidate([...github.seen].at(-1)!);
+		let again = await handle(path, { headers: { cookie } });
+		expect(again.status).toBe(302);
+		expect(again.headers.get("location")).toStartWith("https://github.test/authorize");
+	});
+
+	it("sends a person whose sign-in starts after now through GitHub again", async () => {
+		let { register, authorizePath, signIn, handle, clock } = setup();
+		let path = authorizePath(await register(), {}, await challengeOf(VERIFIER));
+		let { cookie } = await signIn(path);
+		clock.advance(-1_000);
+		let again = await handle(path, { headers: { cookie } });
+		expect(again.status).toBe(302);
+		expect(again.headers.get("location")).toStartWith("https://github.test/authorize");
+	});
+
+	it("answers access_denied at the app when GitHub's answer changes after the sign-in was checked: another account, bad credentials, or not admitted", async () => {
+		for (let change of ["another account", "bad credentials", "not admitted"] as const) {
+			let { register, authorizePath, signIn, handle, auth } = setup();
+			let path = authorizePath(await register(), {}, await challengeOf(VERIFIER));
+			let { cookie } = await signIn(path);
+			let checked = auth.admission.user.bind(auth.admission);
+			let calls = 0;
+			// The sign-in's own check passes; the consent page's, just after it, gets the new answer.
+			auth.admission.user = async token => {
+				if (++calls === 1) return checked(token);
+				if (change === "another account") {
+					return { id: "U_mallory", login: "mallory", avatarUrl: "" };
+				}
+				if (change === "bad credentials") throw new GitHubError("Bad credentials", 401);
+				throw new AdmissionDenied();
+			};
+			let denied = await handle(path, { headers: { cookie } });
+			let back = new URL(denied.headers.get("location") ?? "http://none/");
+			expect([
+				change,
+				denied.status,
+				back.searchParams.get("error"),
+				back.searchParams.get("error_description"),
+			]).toEqual([change, 303, "access_denied", "This Chopin doesn't admit your GitHub account"]);
+		}
+	});
+
+	it("names the app, and warns about an address on this computer, in its consent page's exact words", async () => {
+		let { register, authorizePath, signIn, handle } = setup();
+		let path = authorizePath(await register(), {}, await challengeOf(VERIFIER));
+		let { cookie } = await signIn(path);
+		let local = await (await handle(path, { headers: { cookie } })).text();
+		expect(local).toContain("<title>Connect Atomic</title>");
+		expect(local).toContain(
+			'<p class="warn">That address is on this computer: approve only if you just started this from an app you trust here.</p>',
+		);
+		let remote = setup();
+		let response = await remote.handle("/oauth/register", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ client_name: "Remote", redirect_uris: ["https://app.example/cb"] }),
+		});
+		let id = ((await response.json()) as { client_id: string }).client_id;
+		let remotePath = remote.authorizePath(
+			id,
+			{ redirect_uri: "https://app.example/cb" },
+			await challengeOf(VERIFIER),
+		);
+		let signedIn = await remote.signIn(remotePath);
+		let html = await (await remote.handle(remotePath, { headers: { cookie: signedIn.cookie } }))
+			.text();
+		let body = html.slice(html.indexOf("<main>") + 6, html.indexOf("<form"));
+		expect(body).toBe(`<h1>Connect Remote to Chopin?</h1>
+<p>Remote will act as <strong>alice</strong> at ${RESOURCE}. It will be able to:</p>
+<ul><li>Read your documents and their decisions</li><li>Create and edit documents, answer decisions, and set what a document needs</li></ul>
+<p class="muted">Remote is the name the app gave itself. After you approve, Chopin sends you back to app.example.</p>
+
+<p class="muted">You can disconnect it at any time under Connected apps in your Chopin account menu. It also disconnects when you sign out of this browser session, when this sign-in ends early (as when Chopin no longer admits you or GitHub stops taking it), and after 30 days unused or 90 days after you approve, whichever comes first.</p>
+`);
+	});
+});
+
+describe("approving an app on Chopin's consent page, to the letter", () => {
+	/** A person signed in, on the consent page of an app: what its form posts, and how. */
+	async function shown(harness = setup()) {
+		let path = harness.authorizePath(await harness.register(), {}, await challengeOf(VERIFIER));
+		let { cookie } = await harness.signIn(path);
+		let fields = await harness.consent(path, cookie);
+		let post = (
+			values: Record<string, string>,
+			headers: Record<string, string> = { origin: ORIGIN },
+		) => harness.handle("/oauth/authorize", form(values, { cookie, ...headers }));
+		return { ...harness, path, cookie, fields, post };
+	}
+
+	/** The app's redirect: the error and the words it carries. */
+	function deniedAt(answer: Response) {
+		let back = new URL(answer.headers.get("location") ?? "http://none/");
+		return [
+			answer.status,
+			back.searchParams.get("error"),
+			back.searchParams.get("error_description"),
+		];
+	}
+
+	it("takes an approval only from Chopin's own page", async () => {
+		let { fields, post } = await shown();
+		expect(await pageOf(await post({ ...fields, decision: "approve" }, {}))).toEqual({
+			status: 403,
+			title: "This approval didn't come from Chopin's page",
+			detail: "Start again from the app.",
+		});
+	});
+
+	it("says it can't read an approval that isn't a form, or is too large", async () => {
+		let { fields, cookie, handle, post } = await shown();
+		let json = await handle("/oauth/authorize", {
+			method: "POST",
+			headers: { cookie, origin: ORIGIN, "content-type": "application/json" },
+			body: JSON.stringify({ ...fields, decision: "approve" }),
+		});
+		let large = await post({ ...fields, decision: "approve", padding: "p".repeat(17_000) });
+		for (let [answer, status] of [[json, 400], [large, 413]] as const) {
+			expect(await pageOf(answer)).toEqual({
+				status,
+				title: "This approval can't be read",
+				detail: "Start again from the app.",
+			});
+		}
+	});
+
+	it("says an approval from a sign-in more than ten minutes old has expired", async () => {
+		let { fields, post, clock } = await shown();
+		clock.advance(10 * 60_000 + 1);
+		expect(await pageOf(await post({ ...fields, decision: "approve" }))).toEqual({
+			status: 403,
+			title: "This approval has expired",
+			detail:
+				"Approving needs a GitHub sign-in from the last ten minutes. Start again from the app.",
+		});
+	});
+
+	it("tells the app the person declined", async () => {
+		let { fields, post } = await shown();
+		expect(deniedAt(await post({ ...fields, decision: "deny" }))).toEqual([
+			303,
+			"access_denied",
+			"The person declined",
+		]);
+	});
+
+	it("tells the app when Chopin stopped admitting the person between their sign-in's check and the approval", async () => {
+		let harness = await shown();
+		let checked = harness.auth.admission.user.bind(harness.auth.admission);
+		let calls = 0;
+		harness.auth.admission.user = async token => {
+			if (++calls === 1) return checked(token);
+			throw new AdmissionDenied();
+		};
+		expect(deniedAt(await harness.post({ ...harness.fields, decision: "approve" }))).toEqual([
+			303,
+			"access_denied",
+			"This Chopin doesn't admit your GitHub account",
+		]);
+	});
+
+	it("tells the app the sign-in ended before the approval was saved", async () => {
+		let harness = await shown();
+		harness.storage.oauth.approve = async () => false;
+		expect(deniedAt(await harness.post({ ...harness.fields, decision: "approve" }))).toEqual([
+			303,
+			"access_denied",
+			"Your Chopin sign-in ended before the approval was saved",
+		]);
+	});
+
+	it("asks to try again in a minute when GitHub is limited or failing, or storage doesn't answer, and lets every other failure through", async () => {
+		let busy = {
+			status: 503,
+			title: "Chopin can't finish this just now",
+			detail: "GitHub or Chopin's storage didn't answer. Try again in a minute.",
+		};
+		for (
+			let failure of [
+				new GitHubError("Too many requests", 429),
+				new GitHubError("Server error", 500),
+				new GitHubError("Bad gateway", 502),
+				new GitHubError("Unprocessable", 422),
+				new GitHubError("Not found", 404),
+				new Error("boom"),
+			]
+		) {
+			let harness = await shown();
+			let checked = harness.auth.admission.user.bind(harness.auth.admission);
+			let calls = 0;
+			harness.auth.admission.user = async token => {
+				if (++calls === 1) return checked(token);
+				throw failure;
+			};
+			let label = `${failure.name} ${failure instanceof GitHubError ? failure.status : ""}`;
+			let transient = failure instanceof GitHubError && [429, 500, 502].includes(failure.status);
+			if (transient) {
+				let answer = await harness.handle(harness.path, { headers: { cookie: harness.cookie } });
+				expect([label, answer.headers.get("retry-after"), await pageOf(answer)]).toEqual([
+					label,
+					"30",
+					busy,
+				]);
+			} else {
+				await expect(
+					harness.handle(harness.path, { headers: { cookie: harness.cookie } }),
+				).rejects.toBe(failure);
+			}
+		}
+		let harness = await shown();
+		harness.storage.oauth.approve = async () => {
+			throw new StorageError("unavailable", "cannot reach PostgreSQL");
+		};
+		let answer = await harness.post({ ...harness.fields, decision: "approve" });
+		expect([answer.headers.get("retry-after"), await pageOf(answer)]).toEqual(["30", busy]);
+	});
+});
+
+describe("Chopin's token and revocation endpoints, to the letter and at their edges", () => {
+	/** A code a person approved for a new app, not redeemed yet, made for `verifier`. */
+	async function approvedCode(harness = setup(), verifier = VERIFIER) {
+		let clientId = await harness.register();
+		let path = harness.authorizePath(clientId, {}, await challengeOf(verifier));
+		let { cookie } = await harness.signIn(path);
+		let fields = await harness.consent(path, cookie);
+		let approved = await harness.handle(
+			"/oauth/authorize",
+			form({ ...fields, decision: "approve" }, { cookie, origin: ORIGIN }),
+		);
+		let code = new URL(approved.headers.get("location")!).searchParams.get("code")!;
+		let redeem = (values: Record<string, string> = {}, headers: Record<string, string> = {}) =>
+			harness.handle(
+				"/oauth/token",
+				form({
+					grant_type: "authorization_code",
+					client_id: clientId,
+					code,
+					code_verifier: verifier,
+					redirect_uri: "http://127.0.0.1:43123/callback",
+					...values,
+				}, headers),
+			);
+		return { ...harness, clientId, code, cookie, redeem };
+	}
+
+	it("says why it refuses each code it won't redeem", async () => {
+		let { redeem, clientId, handle } = await approvedCode();
+		let missing = await handle(
+			"/oauth/token",
+			form({ grant_type: "authorization_code", client_id: clientId }),
+		);
+		expect(await errorOf(missing)).toEqual({
+			status: 400,
+			error: "invalid_request",
+			description: "code and code_verifier are required",
+		});
+		for (
+			let [values, error, description] of [
+				[
+					{ code: `chopin_ac_${"A".repeat(43)}` },
+					"invalid_grant",
+					"The code is not one this app was given",
+				],
+				[
+					{ redirect_uri: "http://127.0.0.1:43123/elsewhere" },
+					"invalid_grant",
+					"redirect_uri differs from the authorization request's",
+				],
+				[
+					{ resource: AGENT },
+					"invalid_target",
+					"resource differs from the authorization request's",
+				],
+				[
+					{ code_verifier: `${VERIFIER}x` },
+					"invalid_grant",
+					"code_verifier doesn't match the code_challenge",
+				],
+			] as [Record<string, string>, string, string][]
+		) {
+			expect(await errorOf(await redeem(values))).toEqual({ status: 400, error, description });
+		}
+		expect((await redeem()).status).toBe(200);
+	});
+
+	it("takes no verifier longer than 128 characters, even one the challenge was made from", async () => {
+		let long = "v".repeat(129);
+		let { redeem } = await approvedCode(setup(), long);
+		expect(await errorOf(await redeem())).toEqual({
+			status: 400,
+			error: "invalid_grant",
+			description: "code_verifier doesn't match the code_challenge",
+		});
+	});
+
+	it("redeems a code until a minute after its approval, and not at the minute", async () => {
+		let early = await approvedCode();
+		early.clock.advance(CODE_MS - 1);
+		expect((await early.redeem()).status).toBe(200);
+		let late = await approvedCode();
+		late.clock.advance(CODE_MS);
+		expect(await errorOf(await late.redeem())).toEqual({
+			status: 400,
+			error: "invalid_grant",
+			description: "The code has expired",
+		});
+	});
+
+	it("takes no DPoP proof with a code past its minute, so the proof still serves its app's next request", async () => {
+		let late = await approvedCode();
+		let key = await proofKey();
+		late.clock.advance(CODE_MS);
+		let sent = await proof(key, late.clock.now);
+		expect(await errorOf(await late.redeem({}, { dpop: sent }))).toEqual({
+			status: 400,
+			error: "invalid_grant",
+			description: "The code has expired",
+		});
+		let next = await approvedCode(late);
+		expect((await next.redeem({}, { dpop: sent })).status).toBe(200);
+	});
+
+	it("ends the grant a code made when the code comes back, and refuses a code whose grant ended", async () => {
+		let harness = await approvedCode();
+		let first = (await (await harness.redeem()).json()) as { refresh_token: string };
+		expect(await errorOf(await harness.redeem())).toEqual({
+			status: 400,
+			error: "invalid_grant",
+			description: "The code was already used",
+		});
+		expect(await errorOf(await harness.refresh(harness.clientId, first.refresh_token))).toEqual({
+			status: 400,
+			error: "invalid_grant",
+			description: "The grant has ended",
+		});
+		let ended = await approvedCode();
+		let grant = (await ended.storage.oauth.byCode(codeHash(ended.code)))!;
+		await ended.storage.oauth.revoke(grant.id, ended.clock.now);
+		expect(await errorOf(await ended.redeem())).toEqual({
+			status: 400,
+			error: "invalid_grant",
+			description: "The code was already used",
+		});
+	});
+
+	it("gives a code redeemed twice at once to one of the two, then ends its grant", async () => {
+		let harness = await approvedCode();
+		let answers = await Promise.all([harness.redeem(), harness.redeem()]);
+		let statuses = answers.map(answer => answer.status).toSorted();
+		expect(statuses).toEqual([200, 400]);
+		let granted = (await answers.find(answer => answer.status === 200)!.json()) as {
+			refresh_token: string;
+		};
+		expect(await errorOf(answers.find(answer => answer.status === 400)!)).toEqual({
+			status: 400,
+			error: "invalid_grant",
+			description: "The code was already used",
+		});
+		expect((await harness.refresh(harness.clientId, granted.refresh_token)).status).toBe(400);
+	});
+
+	it("says why it refuses each refresh it won't make", async () => {
+		let { register, connect, refresh, handle, storage, clock } = setup();
+		let clientId = await register();
+		let tokens = await connect(clientId);
+		let made = new OAuthTokens(CONFIG.encryptionKey);
+		let [grant] = await storage.oauth.list("U_alice");
+		let unredeemed = await approvedCode();
+		let pendingGrant = (await unredeemed.storage.oauth.byCode(codeHash(unredeemed.code)))!;
+		let ask = (values: Record<string, string>) =>
+			handle("/oauth/token", form({ grant_type: "refresh_token", client_id: clientId, ...values }));
+		for (
+			let [values, error, description] of [
+				[
+					{ refresh_token: "chopin_rt_nonsense" },
+					"invalid_grant",
+					"The refresh token is not one Chopin issued",
+				],
+				[
+					{ refresh_token: made.refresh(crypto.randomUUID(), 1) },
+					"invalid_grant",
+					"The grant has ended",
+				],
+				[
+					{ refresh_token: tokens.refresh_token, resource: AGENT },
+					"invalid_target",
+					`This grant is for ${RESOURCE} only`,
+				],
+				[
+					{ refresh_token: tokens.refresh_token, scope: "documents:read work:start" },
+					"invalid_scope",
+					"A refresh can't add scopes the person didn't approve",
+				],
+			] as [Record<string, string>, string, string][]
+		) {
+			expect([description, await errorOf(await ask(values))]).toEqual([description, {
+				status: 400,
+				error,
+				description,
+			}]);
+		}
+		let repeated = new URLSearchParams([
+			["grant_type", "refresh_token"],
+			["client_id", clientId],
+			["refresh_token", tokens.refresh_token],
+			["scope", "documents:read"],
+			["scope", "documents:write"],
+		]);
+		expect(
+			await errorOf(
+				await handle("/oauth/token", {
+					method: "POST",
+					headers: { "content-type": "application/x-www-form-urlencoded" },
+					body: repeated.toString(),
+				}),
+			),
+		).toEqual({ status: 400, error: "invalid_request", description: "scope is repeated" });
+		// A grant not redeemed yet has no refresh token, so one naming it is no grant's.
+		expect(
+			await errorOf(
+				await unredeemed.handle(
+					"/oauth/token",
+					form({
+						grant_type: "refresh_token",
+						client_id: unredeemed.clientId,
+						refresh_token: made.refresh(pendingGrant.id, 1),
+					}),
+				),
+			),
+		).toEqual({ status: 400, error: "invalid_grant", description: "The grant has ended" });
+		// A token from a generation the grant never reached is refused, and the grant goes on.
+		expect(await errorOf(await ask({ refresh_token: made.refresh(grant!.id, 2) }))).toEqual({
+			status: 400,
+			error: "invalid_grant",
+			description: "The refresh token was already used",
+		});
+		expect((await refresh(clientId, tokens.refresh_token)).status).toBe(200);
+		clock.advance(OAUTH_GRANT_IDLE_MS);
+		expect(await errorOf(await refresh(clientId, made.refresh(grant!.id, 2)))).toEqual({
+			status: 400,
+			error: "invalid_grant",
+			description: "The grant has expired; sign in again",
+		});
+	});
+
+	it("answers a narrower scope in the access token, the scopes in the order Chopin names them", async () => {
+		let { register, connect, handle } = setup();
+		let clientId = await register();
+		let tokens = await connect(clientId);
+		let narrowed = await handle(
+			"/oauth/token",
+			form({
+				grant_type: "refresh_token",
+				client_id: clientId,
+				refresh_token: tokens.refresh_token,
+				scope: "documents:write offline_access documents:read",
+			}),
+		);
+		expect(((await narrowed.json()) as { scope: string }).scope).toBe(
+			"documents:read documents:write",
+		);
+	});
+
+	it("tells an app approved at the address Chopin moved from to connect again here, and ends its grant", async () => {
+		let before = setup();
+		let clientId = await before.register();
+		let tokens = await before.connect(clientId);
+		let moved = setup({ ...CONFIG, origin: "https://moved.test" }, undefined, before.storage);
+		expect(await errorOf(await moved.refresh(clientId, tokens.refresh_token))).toEqual({
+			status: 400,
+			error: "invalid_grant",
+			description: "Chopin is now at https://moved.test; connect again",
+		});
+		expect(await errorOf(await before.refresh(clientId, tokens.refresh_token))).toEqual({
+			status: 400,
+			error: "invalid_grant",
+			description: "The grant has ended",
+		});
+	});
+
+	it("asks the app to try again after three reads that found the grant changing", async () => {
+		let { register, connect, refresh, storage } = setup();
+		let clientId = await register();
+		let tokens = await connect(clientId);
+		expect((await refresh(clientId, tokens.refresh_token)).status).toBe(200);
+		let reads = 0;
+		storage.oauth.standsAt = async () => {
+			reads++;
+			return false;
+		};
+		// The previous token again, inside its grace: each read says the grant moved meanwhile.
+		expect(await errorOf(await refresh(clientId, tokens.refresh_token))).toEqual({
+			status: 503,
+			error: "temporarily_unavailable",
+			description: "The grant is changing; try again",
+		});
+		expect(reads).toBe(3);
+	});
+
+	it("lets a failure other than storage's through the token endpoint, and asks again later for storage's", async () => {
+		let harness = await approvedCode();
+		let boom = new Error("boom");
+		let found = harness.storage.oauth.byCode.bind(harness.storage.oauth);
+		harness.storage.oauth.byCode = async () => {
+			throw boom;
+		};
+		await expect(harness.redeem()).rejects.toBe(boom);
+		harness.storage.oauth.byCode = async () => {
+			throw new StorageError("unavailable", "cannot reach PostgreSQL");
+		};
+		let down = await harness.redeem();
+		expect([down.headers.get("retry-after"), await errorOf(down)]).toEqual(["5", {
+			status: 503,
+			error: "temporarily_unavailable",
+			description: "Try again",
+		}]);
+		harness.storage.oauth.byCode = found;
+		expect((await harness.redeem()).status).toBe(200);
+	});
+
+	it("revokes only what a form names with a token, and answers an unknown app's token as revoked while it goes on", async () => {
+		let { register, connect, refresh, handle } = setup();
+		let clientId = await register();
+		let tokens = await connect(clientId);
+		let json = await handle("/oauth/revoke", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ token: tokens.refresh_token, client_id: clientId }),
+		});
+		expect(await errorOf(json)).toEqual({
+			status: 400,
+			error: "invalid_request",
+			description: "The body must be form-encoded",
+		});
+		expect(await errorOf(await handle("/oauth/revoke", form({ client_id: clientId })))).toEqual({
+			status: 400,
+			error: "invalid_request",
+			description: "token is required",
+		});
+		let unknown = await handle("/oauth/revoke", form({ token: tokens.refresh_token }));
+		expect([unknown.status, await unknown.json()]).toEqual([200, {}]);
+		expect((await refresh(clientId, tokens.refresh_token)).status).toBe(200);
+	});
+
+	it("acts for the grant's person with the token's scopes that the grant holds, and never through another person's sign-in", async () => {
+		let { register, connect, auth, github, storage, clock, signIn, authorizePath } = setup();
+		let tokens = await connect(await register(), "documents:read");
+		let [grant] = await storage.oauth.list("U_alice");
+		let wider = new OAuthTokens(CONFIG.encryptionKey).access(
+			grant!.id,
+			RESOURCE,
+			["work:start", "documents:read"],
+			clock.now,
+		);
+		let person = await auth.oauth!.accept(wider.token);
+		expect([person?.user, person?.scopes]).toEqual([
+			{ id: "U_alice", login: "alice", avatarUrl: "" },
+			["documents:read"],
+		]);
+		github.account = { id: "U_bob", login: "bob", avatarUrl: "" };
+		await signIn(authorizePath(await register(), {}, await challengeOf(VERIFIER)));
+		let bobs = await auth.sessions.forUser("U_bob");
+		expect(bobs?.user.id).toBe("U_bob");
+		auth.sessions.forUser = async () => bobs;
+		expect(await auth.oauth!.accept(tokens.access_token)).toBeUndefined();
+	});
+
+	it("says how many rows each sweep forgot", async () => {
+		let harness = await approvedCode();
+		harness.clock.advance(CODE_MS);
+		expect(await harness.auth.oauth!.sweep()).toBe(1);
+		expect(await harness.auth.oauth!.sweep()).toBe(0);
+	});
+});
