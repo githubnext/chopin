@@ -2229,6 +2229,7 @@ if (url) {
 				"091_investigation_claim",
 				"092_planner_unsaved",
 				"093_planner_system_instruction_tries",
+				"100_runner_lease_fencing",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

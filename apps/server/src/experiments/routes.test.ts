@@ -5505,6 +5505,8 @@ const CONNECTOR_ROUTES = {
 	"POST /api/connector/planner": "probe",
 	"POST /api/connector/planner/kept": "writes nothing, and hands back only which disks may go",
 	"POST /api/connector/planner/failure": "probe",
+	"POST /api/connector/planner/fence":
+		"writes nothing, and hands back only whether the asking runner's own key's earlier runners have ended (`runnerFence`)",
 	"POST /api/connector/mcp-token": "probe",
 	"POST /api/connector/ai-launch": "probe",
 	"POST /api/connector/ai-launch/end": "only ends a launch",
@@ -10074,10 +10076,14 @@ test("a runner woken from saved memory gets the network only once each earlier r
 	let first = await before.pairRunner(document);
 	// The first runner of a key has none before it.
 	expect(await (await fence(before, first.machineToken)).json()).toEqual({ open: true });
-	// Spent by this writer, which handed it no App token: the key's next runner may have the network.
+	// Spent under this writer lease, which handed it no App token: the key's next runner, read by the
+	// server as it starts, may have the network.
 	expect(await before.storage.machines.spend(before.lease, first.machine, new Date())).toBe(true);
 	let second = await before.pairRunner(document, "alice", "pool-linux-2");
-	expect(await (await fence(before, second.machineToken)).json()).toEqual({ open: true });
+	let same = await setup({ storage: before.storage, lease: before.lease }, {
+		implementations: noBuilds,
+	});
+	expect(await (await fence(same, second.machineToken)).json()).toEqual({ open: true });
 	// Once another writer holds the lease, what the first was handed can't be vouched for until a
 	// writer that knew its tokens recorded them ended.
 	expect(await before.storage.leases.release(before.lease)).toBe(true);

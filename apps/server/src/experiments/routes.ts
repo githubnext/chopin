@@ -4746,8 +4746,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			z.object({ document: z.string().min(1).max(256) }).strict(),
 			await body(request),
 		);
+		// The gate every Planner credential passes: a live, unspent pool runner leased for this document.
 		let lease = machine.lease;
-		if (!lease || lease.document !== document || machine.spentAt) fail("not-found");
+		if (!lease || !await machineMay(machine, "planner-credential", document)) fail("not-found");
 		let earlier = await auth.storage.machines.earlierRunners(lease.key, machine.id);
 		return json(runnerFence(earlier, {
 			fencing: options.lease().fencing,
