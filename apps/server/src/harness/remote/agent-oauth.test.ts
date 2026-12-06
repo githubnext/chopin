@@ -313,7 +313,7 @@ describe("the agent link as a protected resource", () => {
 		expect(server.links).toEqual([]);
 	});
 
-	it("logs refused Planner credentials at most once a minute, with how many, and never the credential", async () => {
+	it("logs refused Planner credentials at most once a minute of elapsed time, with how many, and never the credential", async () => {
 		let planners = { redeem: async () => undefined } as unknown as MachinePlanners;
 		let { server } = await setup({ planners });
 		let credential = `chopin_p_${"y".repeat(43)}`;
@@ -323,24 +323,30 @@ describe("the agent link as a protected resource", () => {
 		});
 		let refusedLines = () =>
 			lines.filter(line => line.includes("Planner link(s) whose credential"));
-		// Well past any line an earlier test logged.
-		let start = Date.now() + 60 * 60_000;
-		setSystemTime(new Date(start));
+		let refuse = () => upgradeRequest(server.url, { authorization: `Bearer ${credential}` });
+		// Elapsed time, well past any line an earlier test logged.
+		let elapsed = 1e12;
+		let monotonic = spyOn(performance, "now").mockImplementation(() => elapsed);
+		let wall = Date.now();
 		try {
 			// A backend retrying a dead credential: three attempts within the minute, one line.
-			for (let attempt = 0; attempt < 3; attempt++) {
-				await upgradeRequest(server.url, { authorization: `Bearer ${credential}` });
-			}
+			for (let attempt = 0; attempt < 3; attempt++) await refuse();
 			expect(refusedLines()).toHaveLength(1);
 			expect(refusedLines()[0]).toContain("refused 1 Planner link(s)");
-			// A minute on, the next refusal says how many came since.
-			setSystemTime(new Date(start + 61_000));
-			await upgradeRequest(server.url, { authorization: `Bearer ${credential}` });
+			// The wall clock jumps two minutes ahead, though no time passed: still no second line.
+			setSystemTime(new Date(wall + 2 * 60_000));
+			await refuse();
+			expect(refusedLines()).toHaveLength(1);
+			// A minute on, though the wall clock was set back an hour, the next one says how many came since.
+			setSystemTime(new Date(wall - 60 * 60_000));
+			elapsed += 61_000;
+			await refuse();
 			expect(refusedLines()).toHaveLength(2);
-			expect(refusedLines()[1]).toContain("refused 3 Planner link(s)");
+			expect(refusedLines()[1]).toContain("refused 4 Planner link(s)");
 			expect(lines.join("\n")).not.toContain(credential);
 		} finally {
 			setSystemTime();
+			monotonic.mockRestore();
 			warn.mockRestore();
 		}
 	});
