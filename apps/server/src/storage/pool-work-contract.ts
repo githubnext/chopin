@@ -6,7 +6,10 @@ import { runnerKey } from "../experiments/runner-key";
 import { contractId as id, openedStorage, testLease, userAndChannel } from "./contract-support";
 import { machine, owner } from "./machine-contract";
 
+import { StorageError } from "./errors";
+
 import type { StorageFactory } from "./contract-support";
+import type { PlannerHeldSession } from "./model";
 import type { StorageAdapter } from "./port";
 
 const AT = new Date("2026-01-04T05:06:07.891Z");
@@ -108,7 +111,8 @@ async function busy(storage: StorageAdapter) {
 		`credential:${channelId}:${prefix(credential)}`,
 		`launch:${launch}:openai:${prefix(placeholder)}`,
 		`investigation:${draft.id}@2026-01-04T05:06:07.891000`,
-		`hold:${channelId}:4:${lease.fencing}`,
+		// Its sessions, none, as PostgreSQL writes them ("[]"), hashed.
+		`hold:${channelId}:4:${lease.fencing}:4f53cda18c2baa0c`,
 		`build:${channelId}:build-running`,
 		`lease:${channelId}@2026-01-04T05:06:07.891000`,
 	].sort();
@@ -116,6 +120,7 @@ async function busy(storage: StorageAdapter) {
 	return {
 		machineId,
 		channelId,
+		userId,
 		lease,
 		work,
 		active,
@@ -187,6 +192,81 @@ export function poolWorkContract(name: string, factory: StorageFactory) {
 						true,
 					),
 				).toEqual({ revoked: false, reason: "not-found" });
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a link hold that gains work at the same generation and writer lease is another instance, so the work read before it no longer matches", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { machineId, channelId, userId, lease } = await busy(storage);
+				let hold = (sessions: PlannerHeldSession[]) =>
+					storage.plannerHolds.put(lease, {
+						channelId,
+						userId,
+						login: "octocat",
+						generation: 4,
+						sessions,
+						suspendedAt: AT,
+						machineId,
+						machine: "pool-linux-1",
+					});
+				let holdOf = async () =>
+					(await storage.machines.poolWork(machineId))!.work.find(item => item.startsWith("hold:"));
+				let session = { id: "session-1", waiting: ["request-1"], owed: [], stops: [] };
+				await hold([session]);
+				// The sessions as PostgreSQL writes them from jsonb, hashed:
+				// [{"id": "session-1", "owed": [], "stops": [], "waiting": ["request-1"]}]
+				expect(await holdOf()).toBe(`hold:${channelId}:4:${lease.fencing}:d5e1d30117e1d292`);
+				let seen = (await storage.machines.poolWork(machineId))!;
+				// The session takes up an AI launch: the same hold, generation and writer lease.
+				await hold([{ ...session, aiLaunchId: "launch-2" }]);
+				expect(await holdOf()).toBe(`hold:${channelId}:4:${lease.fencing}:6cdb668ab33e38f1`);
+				let now = new Date("2026-01-04T05:07:00.000Z");
+				let refused = await storage.machines.revokePoolIfWork(
+					await testLease(storage),
+					machineId,
+					now,
+					seen.workHash,
+					false,
+				);
+				expect(refused.revoked).toBe(false);
+				expect((await storage.machines.get(machineId))?.revokedAt).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("no link hold is written for a machine once it is revoked", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { machineId, channelId, userId, lease, workHash } = await busy(storage);
+				let now = new Date("2026-01-04T05:07:00.000Z");
+				expect(
+					(await storage.machines.revokePoolIfWork(
+						await testLease(storage),
+						machineId,
+						now,
+						workHash,
+						false,
+					))
+						.revoked,
+				).toBe(true);
+				let before = await storage.plannerHolds.get(channelId);
+				let refused = await storage.plannerHolds.put(lease, {
+					channelId,
+					userId,
+					login: "octocat",
+					generation: 5,
+					sessions: [],
+					suspendedAt: now,
+					machineId,
+					machine: "pool-linux-1",
+				}).then(() => undefined, (error: unknown) => error);
+				expect(refused).toBeInstanceOf(StorageError);
+				expect((refused as StorageError).failure).toBe("conflict");
+				expect(await storage.plannerHolds.get(channelId)).toEqual(before);
 			} finally {
 				await storage.close();
 			}

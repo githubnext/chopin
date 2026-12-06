@@ -1433,7 +1433,8 @@ export class PostgresMachineStore implements MachineStore {
 				FROM experiments x
 				WHERE (CASE WHEN jsonb_typeof(x.claim) = 'string' THEN (x.claim #>> '{}')::jsonb ELSE x.claim END)
 					->> 'machineId' = ${id}
-			UNION ALL SELECT 'hold:' || h.channel_id || ':' || h.generation || ':' || h.fencing, true
+			UNION ALL SELECT 'hold:' || h.channel_id || ':' || h.generation || ':' || h.fencing || ':'
+				|| substr(encode(sha256(convert_to(h.sessions::text, 'UTF8')), 'hex'), 1, 16), true
 				FROM planner_link_holds h WHERE h.machine_id = ${id}
 			UNION ALL SELECT 'build:' || c.id || ':' || (b.build ->> 'id'),
 				b.build ->> 'state' IN ('queued', 'starting', 'running')
