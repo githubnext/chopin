@@ -54,7 +54,6 @@ import {
 import {
 	answerBy,
 	askOnce,
-	askWithin,
 	notAttachedRefusal,
 	PlannerAsks,
 	PlannerAttachments,
@@ -1878,6 +1877,7 @@ async function holdBuildPress(
 	holds: BuildHolds,
 ): Promise<void> {
 	let opened = room.plan!;
+	let wait = new RequestWait();
 	let admitted = await holds.admit({
 		press: {
 			channelId: room.id,
@@ -1895,16 +1895,19 @@ async function holdBuildPress(
 		},
 		current: () => opened.revision,
 		// The press is kept within a Planner request's bound however long asking takes, which goes
-		// on by itself (`askWithin`).
+		// on by itself; one that ran out is not held up again by the lookups that word a refusal.
 		ask: async () => {
 			await afterPlannerRequest(requested =>
-				askWithin(
+				wait.asking(
 					signal => askPlanner(room.id, "build", ws.data.principalId, requested, signal),
 					answerBy(requested.since ?? performance.now()),
 				)
 			);
 		},
-		refusal: async () => await chat(room, ws).plannerNotAttached?.(),
+		refusal: async () => {
+			let diagnose = async () => await chat(room, ws).plannerNotAttached?.();
+			return plannerAttachments ? wait.refusal(plannerAttachments, room.id, diagnose) : diagnose();
+		},
 		sessionId: ws.data.sessionId,
 	});
 	if (admitted.kind === "stale") {

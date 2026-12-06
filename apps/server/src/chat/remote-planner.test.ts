@@ -609,6 +609,42 @@ test("a request whose bound is already spent still asks for its Planner, and wai
 	).toBe(false);
 	expect(performance.now() - start).toBeLessThan(50);
 	expect(started).toBe(1);
+	// Ran out too when asking says no machine is starting it: nothing more is looked up for it.
+	expect(
+		await untilAnswer(
+			room.server.attachments,
+			room.channel.id,
+			signal => asks.ask("doc", async () => false, signal),
+			answerBy(performance.now() - 500, 200),
+		),
+	).toBe(false);
+});
+
+test("an ask that fails answers its requests at once, as if no machine were starting the Planner", async () => {
+	let room = await remoteRoom();
+	let asks = new PlannerAsks();
+	let start = performance.now();
+	expect(
+		await untilAnswer(
+			room.server.attachments,
+			room.channel.id,
+			signal =>
+				asks.ask("doc", async () => {
+					throw new Error("the database is not there");
+				}, signal),
+			answerBy(performance.now(), 10_000),
+		),
+	).toBe(true);
+	expect(performance.now() - start).toBeLessThan(1_000);
+});
+
+test("a request that did not run out is refused with the reason the lookups give, such as no machine", async () => {
+	let wait = new RequestWait();
+	await wait.starting(async () => true);
+	let attachments = { attached: () => false, unavailable: () => refusal("reconnecting") };
+	expect(await wait.refusal(attachments, "doc", async () => refusal("no-machine"))).toMatchObject({
+		reason: "no-machine",
+	});
 });
 
 test("an explicit Retry, or another person's request, is asked on its own instead of joining another's", async () => {
@@ -633,31 +669,6 @@ test("an explicit Retry, or another person's request, is asked on its own instea
 	]);
 	held.resolve(true);
 	expect(await Promise.all(pending)).toEqual([true, true, true, true]);
-});
-
-test("a Planner request waits for a Planner coming back in its hand-over window no longer than its bound", async () => {
-	let room = await remoteRoom();
-	let { channel, context, server } = room;
-	let member = await attach(server.url, channel.id, scriptedPlanner().handlers);
-	cleanups.push(() => member.detach());
-	// The cut froze the hold with a window far longer than the bound; the machine never comes back.
-	let rows = server.attachments.freeze(60_000);
-	let next = new PlannerAttachments(context.auth as never, GRACE_MS, {
-		machineMay: holdsMachineMay(context.auth.storage),
-	});
-	cleanups.push(() => next.close());
-	await next.restore(rows.map(row => ({ ...row, fencing: 1 })));
-	expect(next.reconnecting(channel.id)).toBe(true);
-
-	let start = performance.now();
-	expect(await next.resumed(channel.id, 150)).toBe(false);
-	let waited = performance.now() - start;
-	expect(waited).toBeGreaterThanOrEqual(130);
-	expect(waited).toBeLessThan(1_000);
-	// Its bound already spent, it does not wait at all.
-	start = performance.now();
-	expect(await next.resumed(channel.id, 0)).toBe(false);
-	expect(performance.now() - start).toBeLessThan(50);
 });
 
 test("saving a decision the Planner left open starts one turn on the attached Planner carrying the answer", async () => {

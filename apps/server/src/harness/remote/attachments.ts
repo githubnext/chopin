@@ -357,15 +357,24 @@ export class PlannerAsks {
 }
 
 /**
- * Whether one Planner request's wait for the Planner ran out (`starting`), so its refusal is worded
- * at once from what this process holds, still starting or reconnecting, instead of waiting again on
- * the lookups that would word it (`diagnose`) and that may be what ran it out.
+ * Whether one Planner request's wait for the Planner ran out (`starting`, or its asking, `asking`),
+ * so its refusal is worded at once from what this process holds, still starting or reconnecting,
+ * instead of waiting again on the lookups that would word it (`diagnose`) and that may be what ran
+ * it out.
  */
 export class RequestWait {
 	#ranOut = false;
 
 	async starting(wait: () => Promise<boolean | void>): Promise<void> {
 		this.#ranOut = await wait() === false;
+	}
+
+	/** Asks within what `left` allows (`askWithin`), for a request that waits for no attach. */
+	async asking(
+		ask: (signal: AbortSignal) => Promise<boolean | undefined>,
+		left: () => number,
+	): Promise<void> {
+		this.#ranOut = await askWithin(ask, left) === undefined;
 	}
 
 	refusal(
@@ -564,18 +573,16 @@ export class PlannerAttachments {
 
 	/**
 	 * Waits, while the document's Planner is in its hand-over window, until it is no longer waited
-	 * for there: its client resumed, its window ran out, or its hold ended, or `withinMs` passed;
-	 * whether a client is attached then. Returns at once outside a window.
+	 * for there: its client resumed, its window ran out, or its hold ended; whether a client is
+	 * attached then. Returns at once outside a window.
 	 */
-	resumed(channelId: string, withinMs = Infinity): Promise<boolean> {
+	resumed(channelId: string): Promise<boolean> {
 		let hold = this.#holds.get(channelId);
-		if (!hold || !this.#inWindow(hold) || withinMs <= 0) {
-			return Promise.resolve(this.attached(channelId));
-		}
+		if (!hold || !this.#inWindow(hold)) return Promise.resolve(this.attached(channelId));
 		return this.#until(
 			channelId,
 			() => this.attached(channelId) || !this.reconnecting(channelId),
-			Math.min(hold.handoverUntil!.getTime() - this.#auth.clock().getTime(), withinMs),
+			hold.handoverUntil!.getTime() - this.#auth.clock().getTime(),
 		);
 	}
 
