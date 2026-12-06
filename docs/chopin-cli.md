@@ -268,7 +268,7 @@ These environment variables configure the `chopin` CLI:
 - **`CHOPIN_POOL_RESOURCE_ID`:** Full Azure VM resource ID for snapshot pairing when you omit `--pool-resource-id`. No default.
 - **`CHOPIN_IMAGE_HELPER`:** Unix socket path for the privileged helper when you omit `--image-helper`. No default.
 - **`CHOPIN_HOST_ATOMIC`:** Absolute path to the pool image's pinned host snapshot executable. No default.
-- **`CHOPIN_GUEST_VMS`:** Each guest virtual machine's size on a Linux pool machine, as `<cpus>:<memoryMiB>` in whole numbers, such as `4:8192`. When it is set, the connector asks the image helper (`CHOPIN_IMAGE_HELPER`) at start whether it can start guest machines, and then builds repository bases in them instead of on the host. A guest larger than the machine's size label, its runners' memory budget, or the size the helper starts guests with is refused, never made smaller. When the setting is set but can't be used, or the helper's check fails, the machine builds no bases at all rather than building them on the host. The connector says at start whether guest machines are on and, if not, why. Whatever the setting says, a Linux pool machine's connector first stops, through the image helper, every guest machine an earlier start recorded and didn't confirm down, and builds no bases, on the host or in guests, until each is confirmed down. It tries again every minute and says when that is over. The record is `vm-launches` in the connector's folder; if it is anything but a private folder of the connector's own (a link, or a folder others can write), nothing in it is read or stopped, and the machine builds no bases until it is fixed. Agents keep their sandbox for now. No default: without it, no guest machine is started.
+- **`CHOPIN_GUEST_VMS`:** Each guest virtual machine's size on a Linux pool machine, as `<cpus>:<memoryMiB>` in whole numbers, such as `4:8192`. Set it to build repository bases in guest machines; see [Guest machines on a pool machine](#guest-machines-on-a-pool-machine). No default: without it, the connector starts no guest machine.
 - **`CHOPIN_SNAPSHOT_ROOT`:** Absolute path to the pool image's snapshot data disk. Its `images`, `base`, `staging`, `slots`, and `exports` directories hold image data, cache, temporary files, mount points, and guest shares. The host snapshot executable downloads a base into `images` only when that folder and every folder above it are owned by root or the pool user and no other user can rename entries in them. Give `images` mode `0755` or `0700`. No default.
 
 When your Linux pool image sets `CHOPIN_HOST_ATOMIC` and `CHOPIN_SNAPSHOT_ROOT`, the connector runs the host snapshot executable for Planners that receive a signed snapshot grant. Neither setting turns on snapshots at the server. See [Planner snapshot store](self-hosting.md#planner-snapshot-store-snapshot_store_url).
@@ -284,7 +284,25 @@ The connector doesn't start when another user could have placed or changed these
 - Each path is a real path, not a link.
 - Each path is on a local ext4, XFS, Btrfs, or tmpfs filesystem. The connector refuses NFS, SMB, FUSE, and overlayfs, where owners and modes don't say who can change a file.
 
-Key files in `CHOPIN_HOME` include `machine.json` (`0600` machine token), `config.json` (`0600` saved connect and prepared settings), `chopin.log`, `*.lock`, `mxc/` (pinned MXC, Linux tools, and launch folders), `guests/` (`0700` per-launch clones, tokens, and state, swept at exit and startup), `git/`, and `agent-store/`.
+Key files in `CHOPIN_HOME` include `machine.json` (`0600` machine token), `config.json` (`0600` saved connect and prepared settings), `chopin.log`, `*.lock`, `mxc/` (pinned MXC, Linux tools, and launch folders), `guests/` (`0700` per-launch clones, tokens, and state, swept at exit and startup), `vm-launches/` (`0700` record of a Linux pool machine's guest machines), `git/`, and `agent-store/`.
+
+#### Guest machines on a pool machine
+
+When your Linux pool image sets `CHOPIN_GUEST_VMS`, the connector builds repository bases in guest virtual machines that the image helper (`CHOPIN_IMAGE_HELPER`) starts, instead of on the host. Agents keep their sandbox.
+
+At start, before it takes any work, the connector:
+
+1. Stops, through the image helper, every guest machine that an earlier start recorded and didn't confirm down. It does this whether or not `CHOPIN_GUEST_VMS` is set.
+2. Checks the size against the machine's `size:<cores>` label and its runners' CPU and memory budget.
+3. Asks the image helper whether it can start guest machines of that size.
+
+The connector then says whether guest machines are on and, if they are off, why. To confirm, read the connector's log for the line that starts with `Guest VMs:`.
+
+- A size over any bound is refused, never made smaller.
+- When the setting is set but can't be used, or the helper's check fails, the machine builds no bases at all, rather than building them on the host.
+- While a guest machine that an earlier start left isn't confirmed down, the machine builds no bases, on the host or in guests. The connector waits up to a minute for this at start, then tries again every minute for as long as it runs, and says when each is down.
+- Before each base build, the connector checks the size against the runners' budget as it is then. While the budget is smaller, no base build starts.
+- The record is the `vm-launches` folder in the connector's state folder. If it is a link, or a folder that another user can write, the connector reads and stops nothing it names, and builds no bases until you make it a folder that only the connector's user can write (mode `0700`).
 
 ### `chopin status --json`
 

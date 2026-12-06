@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { join } from "node:path";
 import { writeOwn } from "./ai-agent";
@@ -384,7 +384,19 @@ export function vmCleanups(folder: string) {
 		prepare() {
 			mkdirSync(folder, { recursive: true, mode: 0o700 });
 			trusted();
-			readdirSync(folder);
+			// A start writes its launch here before it asks for a machine: one that couldn't, as on a
+			// folder or a mount that is read-only, fails now, by writing a file as a start would.
+			let probe = join(folder, `.write-check-${process.pid}`);
+			try {
+				rmSync(probe, { force: true });
+				writeFileSync(probe, "", { mode: 0o600, flag: "wx" });
+				rmSync(probe, { force: true });
+			} catch {
+				throw new VmRefused(
+					"launch-unrecorded",
+					"The connector can't write its guest machine record, so no guest machine starts.",
+				);
+			}
 		},
 		/**
 		 * Every image whose record still owes a cleanup, or can't be read as a launch: what a guest
@@ -408,8 +420,10 @@ export function vmCleanups(folder: string) {
 		 * Runs every cleanup owed through `helper`; a confirmed one is forgotten, the rest kept. A record
 		 * folder that isn't there yet owes none; one that can't be read throws.
 		 */
-		async settle(helper: string) {
+		async settle(helper: string, signal?: AbortSignal) {
 			for (let imageId of images()) {
+				// A connector that is stopping leaves the rest for its next start.
+				if (signal?.aborted) return;
 				// One this connector is starting or settling right now is left to that work.
 				if (turns.has(imageId)) continue;
 				await serial(imageId, async () => {
@@ -421,7 +435,14 @@ export function vmCleanups(folder: string) {
 						return;
 					}
 					if (!launch) return;
-					await stopMachine(helper, imageId, launch).then(() => clear(imageId, launch), () => {});
+					let bound = AbortSignal.timeout(SHUTDOWN_MS + 30_000);
+					await stopMachine(
+						helper,
+						imageId,
+						launch,
+						signal ? AbortSignal.any([signal, bound]) : bound,
+					)
+						.then(() => clear(imageId, launch), () => {});
 				});
 			}
 		},
@@ -450,7 +471,10 @@ export async function openGuestMachines(options: {
 	helper: string;
 	cpus: number;
 	memoryMiB: number;
-	/** The record of `folder` this connector already keeps, so one record knows every session it holds. */
+	/**
+	 * The record of `folder` this connector already keeps, so one record knows every session it holds;
+	 * its keeper settles what it owes, on its own cadence.
+	 */
 	launches?: VmLaunches;
 }): Promise<GuestMachines> {
 	// The one helper, as given: what the caller's options say later changes nothing.
@@ -458,7 +482,8 @@ export async function openGuestMachines(options: {
 	let launches = options.launches ?? vmCleanups(folder);
 	// A record no start could write fails here, before any work is taken, not at the first start.
 	launches.prepare();
-	await launches.settle(opened);
+	// A record the caller keeps is settled by the caller, on its own cadence.
+	if (!options.launches) await launches.settle(opened);
 	let start = createStartVm(launches);
 	return {
 		startVm: async (helper, request, signal) => {
