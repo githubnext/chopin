@@ -16,7 +16,7 @@ use windows::Win32::System::Registry::{
 
 use super::STATE_KEY;
 use crate::helper::{Group, Record, Store};
-use crate::jobs::{is_job_name, Job, Pool, Share};
+use crate::jobs::{is_job_name, Job, Kind, Pool, Share};
 use crate::request::{agent_name, chopin_app_id};
 
 struct OwnedKey(HKEY);
@@ -198,6 +198,7 @@ fn record_values(record: &Record) -> Vec<(&'static str, String)> {
 		("Deleting", flag(record.deleting)),
 		("EndpointsUndone", flag(record.endpoints_undone)),
 		("NamespaceDeleted", flag(record.namespace_deleted)),
+		("OutOfMemory", flag(record.out_of_memory)),
 	];
 	if let Some(compartment) = record.compartment {
 		values.push(("Compartment", compartment.to_string()));
@@ -212,6 +213,9 @@ fn record_values(record: &Record) -> Vec<(&'static str, String)> {
 		values.push(("Job", job.name.clone()));
 		values.push(("JobMemoryMib", job.share.memory_mib.to_string()));
 		values.push(("JobCpus", job.share.cpus.to_string()));
+		if let Some(kind) = job.kind {
+			values.push(("JobKind", kind.name().to_string()));
+		}
 	}
 	values
 }
@@ -290,7 +294,9 @@ impl Store for RegistryStore {
 				let namespace_deleted = text("NamespaceDeleted").is_some_and(|v| v == "1");
 				let job = match (text("Job"), number("JobMemoryMib"), number("JobCpus")) {
 					(Some(name), Some(memory_mib), Some(cpus)) if is_job_name(&name) => {
-						Some(Job { name, share: Share { memory_mib, cpus } })
+						// One of a kind the helper doesn't know is of none: never ended as a build.
+						let kind = text("JobKind").as_deref().and_then(Kind::parse);
+						Some(Job { name, share: Share { memory_mib, cpus }, kind })
 					}
 					_ => None,
 				};
@@ -303,6 +309,7 @@ impl Store for RegistryStore {
 					session: number("Session")?,
 					sid,
 					ended: text("Ended"),
+					out_of_memory: text("OutOfMemory").is_some_and(|v| v == "1"),
 					compartment,
 					attached,
 					deleting,
@@ -392,7 +399,8 @@ impl Store for RegistryStore {
 				let number = |value: &str| {
 					read_registry_text(self.root, &key, value).ok().flatten().and_then(|v| v.parse::<u32>().ok())
 				};
-				let pool = Pool { memory_mib: number("MemoryMib")?, cpus: number("Cpus") };
+				let shared = read_registry_text(self.root, &key, "Shared").ok().flatten().is_some_and(|v| v == "1");
+				let pool = Pool { memory_mib: number("MemoryMib")?, cpus: number("Cpus"), shared };
 				Some((app, pool))
 			})
 			.collect()
@@ -402,7 +410,10 @@ impl Store for RegistryStore {
 		let key = format!("{}\\{app_id}", self.pools_key());
 		// Changed in place, never gone for a moment: a pool's processors left out are the machine's, so
 		// those of one told before go.
-		let mut values = vec![("MemoryMib", pool.memory_mib.to_string())];
+		let mut values = vec![
+			("MemoryMib", pool.memory_mib.to_string()),
+			("Shared", if pool.shared { "1" } else { "0" }.to_string()),
+		];
 		if let Some(cpus) = pool.cpus {
 			values.push(("Cpus", cpus.to_string()));
 		}
@@ -539,6 +550,7 @@ mod tests {
 			sid: Some("S-1-5-21-1-2-3-1006".into()),
 			compartment: Some(2),
 			ended: None,
+			out_of_memory: false,
 			attached: false,
 			deleting: false,
 			endpoints_undone: true,
@@ -563,6 +575,16 @@ mod tests {
 		assert!(store.update_if_match("E3-M6", "ns-alpha", &record).unwrap());
 		assert_eq!(store.records(), vec![record.clone()]);
 
+		// A launch's job, what it is, and its end for memory are read back as written.
+		record.job = Some(Job {
+			name: "Global\\chopin-launch-0123456789abcdef0011223344556677".into(),
+			share: Share { memory_mib: 4096, cpus: 2 },
+			kind: Some(Kind::Build),
+		});
+		record.out_of_memory = true;
+		assert!(store.update_if_match("E3-M6", "ns-alpha", &record).unwrap());
+		assert_eq!(store.records(), vec![record.clone()]);
+
 		// After removal, update_if_match must return false and NEVER recreate the key.
 		store.remove("E3-M6");
 		assert!(store.records().is_empty());
@@ -574,10 +596,15 @@ mod tests {
 	fn a_pool_is_kept_and_changed_in_place_its_processors_gone_when_it_names_none() {
 		let (_guard, store) = test_store("pools");
 		let app = "chopin-0a1b2c3d";
-		store.save_pool(app, Pool { memory_mib: 6144, cpus: Some(4) }).unwrap();
-		assert_eq!(store.pools(), [(app.to_string(), Pool { memory_mib: 6144, cpus: Some(4) })]);
-		store.save_pool(app, Pool { memory_mib: 8192, cpus: None }).unwrap();
-		assert_eq!(store.pools(), [(app.to_string(), Pool { memory_mib: 8192, cpus: None })]);
+		let pool = |memory_mib, cpus, shared| Pool { memory_mib, cpus, shared };
+		store.save_pool(app, pool(6144, Some(4), false)).unwrap();
+		assert_eq!(store.pools(), [(app.to_string(), pool(6144, Some(4), false))]);
+		store.save_pool(app, pool(8192, None, true)).unwrap();
+		assert_eq!(store.pools(), [(app.to_string(), pool(8192, None, true))]);
+		// A pool kept by a helper that didn't know of a shared budget doesn't share one.
+		let key = HSTRING::from(format!("{}\\Pools\\{app}", store.base));
+		assert_eq!(unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &HSTRING::from("Shared")) }, ERROR_SUCCESS);
+		assert_eq!(store.pools(), [(app.to_string(), pool(8192, None, false))]);
 		// Only a Chopin's app id is read back as a pool.
 		create_and_write(HKEY_CURRENT_USER, &format!("{}\\Pools\\other", store.base), &[("MemoryMib", "1".into())])
 			.unwrap();
