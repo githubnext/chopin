@@ -49,11 +49,6 @@ const AUTHORIZATION_CHECK_MS = 3_000;
 export const REST_QUIET_MS = 2 * 60_000;
 /** How often an ended login's token is tried to be revoked at GitHub, the wait growing fourfold. */
 const REVOKE_ATTEMPTS = 5;
-/**
- * How close to its expiry an access token GitHub says it no longer knows may have run out rather
- * than been revoked, which ends nothing of its grant.
- */
-const REVOKE_EXPIRY_MARGIN_MS = 60_000;
 const REVOKE_BACKOFF_MS = 250;
 /**
  * How many of a person's other logins GitHub is asked about at most, newest first, when it refuses
@@ -441,11 +436,6 @@ type OwedGrant = {
  * to it was lost, the grant is let go of, unresolved.
  */
 type Orphan = { owed: OwedGrant; ending?: Promise<boolean>; presented?: GitHubTokenGrant };
-
-/** When `owed.grant`'s access token runs out. */
-function expiryOf(owed: OwedGrant): Date {
-	return new Date(owed.askedAt.getTime() + owed.grant.accessExpiresIn * 1_000);
-}
 
 /** How many owed revocations a pass of `revokeOwed` works through, at most. */
 const OWED_AT_ONCE = 20;
@@ -2999,22 +2989,20 @@ export class Sessions {
 		this.#revokingHere.add(id);
 		this.#tracked(current.user.login, async () => {
 			try {
-				if (current.accessExpiresAt > this.#clock()) {
-					// Where it ran out as it was revoked, what is owed is left to the sweep, by its refresh
-					// token.
-					if (await this.#revoked(current.accessToken, current.accessExpiresAt)) {
-						await this.#owedDone(id, covered);
-					}
+				// While this process's clock says its access token serves, that is revoked first. Only
+				// GitHub answering that it revoked it ends the grant: no clock decides that a grant ended.
+				if (current.accessExpiresAt > this.#clock() && await this.#revoked(current.accessToken)) {
+					await this.#owedDone(id, covered);
 					return;
 				}
-				// Its access token has run out: its refresh token is what is left, unless a renewal
-				// presented it to GitHub, here or anywhere storage recorded it. Then GitHub spent it, and
-				// the grant it gave is that renewal's to revoke; or refused it; or its answer was lost: it
-				// isn't presented again.
+				// Its access token has run out, or GitHub doesn't know it: its refresh token is what is
+				// left, however near its end any clock puts it, unless a renewal presented it to GitHub,
+				// here or anywhere storage recorded it. Then GitHub spent it, and the grant it gave is that
+				// renewal's to revoke; or refused it; or its answer was lost: it isn't presented again.
 				await renewing;
 				if (presented) return;
-				// Nothing left that GitHub would take.
-				if (because === "refused" || current.refreshExpiresAt <= this.#clock()) {
+				// GitHub refused their authorization: nothing is left that GitHub would take.
+				if (because === "refused") {
 					await this.#owedDone(id, covered);
 					return;
 				}
@@ -3169,7 +3157,7 @@ export class Sessions {
 			// before). Past that, nothing recorded its outcome, and it is never taken for done: the
 			// claim is taken over and the token presented, which GitHub refuses where that attempt
 			// spent it, and answers with a grant to revoke where it didn't.
-			if (tokens && refresh && tokens.refreshExpiresAt > now) {
+			if (tokens && refresh) {
 				return this.#refreshToRevoke(
 					owed.session,
 					owed.credentials.secretHash,
@@ -3179,31 +3167,39 @@ export class Sessions {
 					owed.presented,
 				);
 			}
-		} else if (tokens && tokens.accessExpiresAt > now) {
-			// Where it ran out as it was revoked, it stays owed, for a pass to revoke by its refresh token.
-			if (!await this.#revoked(tokens.accessToken, tokens.accessExpiresAt)) return false;
-		} else if (tokens && refresh && tokens.refreshExpiresAt > now) {
-			return this.#refreshToRevoke(
-				owed.session,
-				owed.credentials.secretHash,
-				owed.credentials.revision,
-				tokens,
-				lease,
-			);
+		} else if (tokens) {
+			// No clock decides that a grant ended, as each process's runs apart from the one that
+			// stamped these tokens' lifetimes. While this one's says the access token serves, that is
+			// revoked first, and GitHub answering that it revoked it ends the grant. Otherwise, as GitHub
+			// doesn't know it or it has run out, the refresh token is presented in the same pass, however
+			// near its end any clock puts it: GitHub refusing it, or the grant GitHub gives for it being
+			// revoked, ends the grant.
+			if (tokens.accessExpiresAt > now && await this.#revoked(tokens.accessToken)) {
+				return this.#storage.revocationsOwed.done(id, covered, lease);
+			}
+			if (refresh) {
+				return this.#refreshToRevoke(
+					owed.session,
+					owed.credentials.secretHash,
+					owed.credentials.revision,
+					tokens,
+					lease,
+				);
+			}
 		}
-		// Revoked, or nothing left that GitHub would take: its tokens run out, or one it gave, or
-		// sealed so this deployment can't open it.
+		// Nothing left here to present: sealed so this deployment can't open it, or no refresh here.
 		return this.#storage.revocationsOwed.done(id, covered, lease);
 	}
 
 	/**
-	 * Revokes an ended login's grant by its refresh token, as its access token has run out: the token
-	 * presented once, claimed in what storage owes first, while storage still owes the `revision` of
-	 * its credentials read; what GitHub gives kept there, sealed, before it is revoked, so a revocation
-	 * that fails is tried again with it rather than lost. Then nothing is owed for it any more, unless
-	 * storage owes something else since. True once revoked, or GitHub refused the token outright;
-	 * false where it is left owed: storage owes another revision or a claim already, or GitHub was
-	 * asked nothing. Throws where GitHub or storage failed, the claim kept.
+	 * Revokes an ended login's grant by its refresh token, as its access token has run out or GitHub
+	 * doesn't know it: the token presented once, whatever any clock says of its age, claimed in what
+	 * storage owes first, while storage still owes the `revision` of its credentials read; what
+	 * GitHub gives kept there, sealed, before it is revoked, so a revocation that fails is tried
+	 * again with it rather than lost. Then nothing is owed for it any more, unless storage owes
+	 * something else since. True once revoked, or GitHub refused the token outright; false where it
+	 * is left owed: storage owes another revision or a claim already, or GitHub was asked nothing.
+	 * Throws where GitHub or storage failed, the claim kept.
 	 */
 	async #refreshToRevoke(
 		session: WebSession,
@@ -3257,7 +3253,7 @@ export class Sessions {
 					if (takeover) {
 						this.#tookOver(id, "GitHub refused its refresh token, as that attempt spent it");
 						if (tokens.accessExpiresAt > this.#clock()) {
-							await this.#revoked(tokens.accessToken, tokens.accessExpiresAt).catch(() => false);
+							await this.#revoked(tokens.accessToken).catch(() => false);
 						}
 					}
 					await this.#storage.revocationsOwed.done(id, { revision, claim }, lease);
@@ -3296,7 +3292,7 @@ export class Sessions {
 		}
 		let ended = kept === "failed"
 			? await this.#holdUnkept(owed)()
-			: await this.#revoked(owed.grant.accessToken, expiryOf(owed));
+			: await this.#revoked(owed.grant.accessToken);
 		if (!ended) return false;
 		await this.#storage.revocationsOwed.done(
 			id,
@@ -3317,11 +3313,12 @@ export class Sessions {
 
 	/**
 	 * Ends `owed.grant` from here, which no other process holds: its claim was taken over, or nothing
-	 * is owed for its login any more. Revoked by its access token while that serves; once that has run
-	 * out, by its refresh token, which only this process holds, presented once. Where GitHub fails
-	 * before that token goes, it stays held, and is tried again later, waiting longer each time, and at
-	 * each pass of `revokeOwed`. Where GitHub's answer to that token was lost, it is let go of with its
-	 * tokens, unresolved and told: nothing here holds it after, and nothing presents it again.
+	 * is owed for its login any more. Revoked by its access token; where GitHub doesn't answer that
+	 * it revoked that, by its refresh token, which only this process holds, presented once. Where
+	 * GitHub fails before that token goes, it stays held, and is tried again later, waiting longer
+	 * each time, and at each pass of `revokeOwed`. Where GitHub's answer to that token was lost, it
+	 * is let go of with its tokens, unresolved and told: nothing here holds it after, and nothing
+	 * presents it again.
 	 */
 	#endOrphan(
 		owed: OwedGrant,
@@ -3357,18 +3354,17 @@ export class Sessions {
 	}
 
 	/**
-	 * Ends `orphan.owed.grant` at GitHub: its access token revoked while it serves; once that has run
-	 * out, its refresh token, which only this process holds, presented once, marked as it goes, and
-	 * what that gives revoked in its place. True once ended, or nothing is left that GitHub would take;
+	 * Ends `orphan.owed.grant` at GitHub: its access token revoked; where GitHub doesn't answer that
+	 * it revoked that, its refresh token, which only this process holds, presented once, marked as it
+	 * goes, and what that gives revoked in its place. True once ended, or GitHub refused that token;
 	 * false where GitHub's answer to that refresh token was lost, which is told. Throws where GitHub
 	 * failed before that token went.
 	 */
 	async #endGrant(orphan: Orphan): Promise<boolean> {
 		let { owed } = orphan;
-		if (await this.#revoked(owed.grant.accessToken, expiryOf(owed))) return true;
+		if (await this.#revoked(owed.grant.accessToken)) return true;
 		let refresh = this.#options.refresh;
-		let refreshExpiresAt = owed.askedAt.getTime() + owed.grant.refreshExpiresIn * 1_000;
-		if (!refresh || refreshExpiresAt <= this.#clock().getTime()) return true;
+		if (!refresh) return true;
 		let askedAt = this.#clock();
 		let grant: GitHubTokenGrant | typeof SUPERSEDED;
 		orphan.presented = owed.grant;
@@ -3397,7 +3393,7 @@ export class Sessions {
 		// Held from here in its place, until it is revoked.
 		owed.grant = grant;
 		owed.askedAt = askedAt;
-		return this.#revoked(grant.accessToken, expiryOf(owed));
+		return this.#revoked(grant.accessToken);
 	}
 
 	/**
@@ -3447,7 +3443,7 @@ export class Sessions {
 		this.#unkept.set(id, held);
 		return async () => {
 			try {
-				let ended = await this.#revoked(owed.grant.accessToken, expiryOf(owed));
+				let ended = await this.#revoked(owed.grant.accessToken);
 				if (ended && this.#unkept.get(id) === held) this.#unkept.delete(id);
 				return ended;
 			} finally {
@@ -3523,15 +3519,16 @@ export class Sessions {
 		this.#revoking.add(task);
 	}
 
-	/** Revokes `token` at GitHub, tried again as GitHub fails. */
-	async #revoked(token: string, expiresAt?: Date): Promise<boolean> {
+	/**
+	 * Revokes access token `token` at GitHub, tried again as GitHub fails. True only where GitHub
+	 * answers that it revoked it. GitHub no longer knowing it proves nothing of its grant: the token
+	 * may have run out, or been revoked, while its refresh token still works. Whatever any process's
+	 * clock says of when it runs out, the grant is then ended by its refresh token.
+	 */
+	async #revoked(token: string): Promise<boolean> {
 		for (let attempt = 1;; attempt++) {
 			try {
-				let answer = await this.#options.revokeToken!(token);
-				// GitHub no longer knowing a token that may have run out by then proves nothing of its
-				// grant, whose refresh token may still work.
-				return answer !== "unknown" || !expiresAt
-					|| this.#clock().getTime() < expiresAt.getTime() - REVOKE_EXPIRY_MARGIN_MS;
+				return await this.#options.revokeToken!(token) !== "unknown";
 			} catch (error) {
 				if (attempt >= REVOKE_ATTEMPTS) throw error;
 				await Bun.sleep(REVOKE_BACKOFF_MS * 4 ** (attempt - 1));
