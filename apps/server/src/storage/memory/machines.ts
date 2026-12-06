@@ -20,7 +20,7 @@ import type {
 	PoolKeyChallenge,
 	StoredMachine,
 } from "../model";
-import type { MachineStore } from "../port";
+import type { MachineStore, MachineWithRefusal } from "../port";
 
 function copy(value: StoredMachine): StoredMachine {
 	return structuredClone(value);
@@ -68,7 +68,7 @@ export class MemoryMachineStore implements MachineStore {
 		/** Whether the pool scaler token with this digest is live now. */
 		private scalerLive: (digest: Uint8Array) => boolean = () => false,
 		/** GitHub's refusal of a person, as `GitHubRefusalStore.refusal` reads it, read at once. */
-		private refusal: (userId: string) => { refusedAt?: Date; lastRefusedAt?: Date } = () => ({}),
+		private refusal: (userId: string) => Omit<MachineWithRefusal, "machine"> = () => ({}),
 	) {}
 	async create(
 		input: CreateMachine,
@@ -265,7 +265,7 @@ export class MemoryMachineStore implements MachineStore {
 		let found = this.#machines.get(id);
 		return found && copy(found);
 	}
-	async getWithRefusal(id: string, userId: string) {
+	async getWithRefusal(id: string, userId: string): Promise<MachineWithRefusal> {
 		let found = this.#machines.get(id);
 		return found ? { machine: copy(found), ...this.refusal(userId) } : {};
 	}

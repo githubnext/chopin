@@ -939,7 +939,7 @@ describe("an App installation token for a launch on a machine", () => {
 	});
 
 	it("goes to no one, and is revoked at once, when its last read finds the machine's token replaced or its person refused since admission", async () => {
-		for (let found of ["token replaced", "refused, then signed in again"] as const) {
+		for (let found of ["token replaced", "refused, then signed in again", "pending"] as const) {
 			let github = app();
 			let { value } = deps(github, { run: { kind: "build", starter: "alice" } });
 			let revoked: string[] = [];
@@ -956,6 +956,8 @@ describe("an App installation token for a launch on a machine", () => {
 								machine: { ...MACHINE, tokenIssuedAt: NOW, tokenHash: new Uint8Array(32) },
 								refused: false,
 							}
+							: found === "pending"
+							? { machine: MACHINE, refused: false, pending: true }
 							: { machine: MACHINE, refused: true },
 					issued: { kept: () => true, add: () => {}, revoke: token => void revoked.push(token) },
 				},
@@ -963,7 +965,11 @@ describe("an App installation token for a launch on a machine", () => {
 				{ repository: "octo-org/score", purpose: "run", run: "run-1", document: "D_1" },
 			).then(() => undefined, (caught: unknown) => caught as { code: string });
 			expect(error?.code, found).toBe(
-				found === "token replaced" ? "machine-revoked" : "starter-cannot-push",
+				found === "token replaced"
+					? "machine-revoked"
+					: found === "pending"
+					? "unavailable"
+					: "starter-cannot-push",
 			);
 			expect(revoked, found).toEqual(["ghs_1"]);
 		}

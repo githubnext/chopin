@@ -492,21 +492,30 @@ export class PostgresMachineStore implements MachineStore {
 		return this.run("read a machine and GitHub's refusal of a person", async () => {
 			// One statement, one snapshot: the refusal as of the same moment as the machine. A row
 			// refused before last_refused_at existed keeps that time in refused_at alone.
-			let [row] = await this.sql<
-				(MachineRow & { refusedAt: Date | string | null; lastRefusedAt: Date | string | null })[]
-			>`
+			type Refusal = {
+				refusedAt: Date | string | null;
+				lastRefusedAt: Date | string | null;
+				pendingSince: Date | string | null;
+				pendingCause: string | null;
+			};
+			let [row] = await this.sql<(MachineRow & Refusal)[]>`
 				SELECT ${this.sql.unsafe(COLUMNS)},
 					(SELECT refused_at FROM github_refusals WHERE user_id = ${userId}) AS "refusedAt",
 					(SELECT COALESCE(last_refused_at, refused_at) FROM github_refusals
-						WHERE user_id = ${userId}) AS "lastRefusedAt"
+						WHERE user_id = ${userId}) AS "lastRefusedAt",
+					(SELECT pending_since FROM github_refusals WHERE user_id = ${userId}) AS "pendingSince",
+					(SELECT pending_cause FROM github_refusals WHERE user_id = ${userId}) AS "pendingCause"
 				FROM machines WHERE id = ${id}
 			`;
 			if (!row) return {};
-			let { refusedAt, lastRefusedAt, ...stored } = row;
+			let { refusedAt, lastRefusedAt, pendingSince, pendingCause, ...stored } = row;
 			return {
 				machine: machine(stored),
 				...(refusedAt ? { refusedAt: new Date(refusedAt) } : {}),
 				...(lastRefusedAt ? { lastRefusedAt: new Date(lastRefusedAt) } : {}),
+				...(pendingSince
+					? { pending: { since: new Date(pendingSince), cause: pendingCause ?? "" } }
+					: {}),
 			};
 		});
 	}

@@ -4,7 +4,7 @@ import { MACHINE_TOKEN_ISSUE_MS, MACHINE_TOKEN_PENDING_MS } from "@chopin/protoc
 
 import { machineUser } from "../storage/model";
 import type { Lease, PoolImageChallengeUse, StoredMachine } from "../storage/model";
-import type { StorageAdapter } from "../storage/port";
+import type { MachineWithRefusal, StorageAdapter } from "../storage/port";
 
 /** Contact is recorded at most this often, so a polling connector does not write on every call. */
 const SEEN_MS = 60_000;
@@ -265,7 +265,7 @@ export class Machines {
 	async currentWithRefusal(
 		id: string,
 		userId: string,
-	): Promise<{ machine: StoredMachine; refusedAt?: Date; lastRefusedAt?: Date }> {
+	): Promise<Omit<MachineWithRefusal, "machine"> & { machine: StoredMachine }> {
 		let { machine, ...refusal } = await this.#storage.machines.getWithRefusal(id, userId);
 		return { machine: this.#live(machine), ...refusal };
 	}

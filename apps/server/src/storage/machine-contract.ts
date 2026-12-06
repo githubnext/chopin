@@ -108,6 +108,14 @@ export function machineContract(name: string, factory: StorageFactory) {
 					machine: structuredClone(input),
 					lastRefusedAt: refused,
 				});
+				// A refusal Chopin can't confirm is read with them, pending.
+				let asked = new Date(refused.getTime() + 120_000);
+				await storage.githubRefusals.pend(userId, asked, "GitHub didn't answer");
+				expect(await storage.machines.getWithRefusal(input.id, userId)).toEqual({
+					machine: structuredClone(input),
+					lastRefusedAt: refused,
+					pending: { since: asked, cause: "GitHub didn't answer" },
+				});
 				let replaced = await replacedToken(storage, input.id);
 				expect((await storage.machines.getWithRefusal(input.id, userId)).machine?.tokenHash)
 					.toEqual(replaced);

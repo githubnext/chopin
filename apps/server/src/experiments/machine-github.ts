@@ -76,15 +76,15 @@ export type LaunchGitHub = {
 	people?: { mark(userId: string): number; endedSince(userId: string, mark: number): boolean };
 	/**
 	 * The machine as storage has it now, and whether GitHub's refusal of a person's authorization of
-	 * Chopin stands or came at or after `since` (ms), even if they signed in again since: read
-	 * together in one step, as both were at one moment, wherever the refusal was heard. Throws
-	 * `machine-revoked` for a machine revoked or gone. Without it, the machine alone is read.
+	 * Chopin stands or came at or after `since` (ms), even if they signed in again since, or is
+	 * pending: read together in one step, as both were at one moment, wherever the refusal was heard.
+	 * Throws `machine-revoked` for a machine revoked or gone. Without it, the machine alone is read.
 	 */
 	lastRead?: (
 		machineId: string,
 		userId: string,
 		since: number,
-	) => Promise<{ machine: StoredMachine; refused: boolean }>;
+	) => Promise<{ machine: StoredMachine; refused: boolean; pending?: boolean }>;
 	/** The time now, in ms, on the clock refusals and ends are recorded by. */
 	now?: () => number;
 	/**
@@ -391,12 +391,13 @@ export async function launchGitHubToken(
 		// The last read takes the machine's token and GitHub's refusal of the person together, as they
 		// were at one moment: the token must still be the one asked with, and GitHub must not have
 		// refused the person since their admission was checked, wherever Chopin heard it, though they
-		// signed in again since.
+		// signed in again since, nor be asked again whether it refused them (pending).
 		let last = deps.lastRead
 			? await deps.lastRead(machine.id, starterId, vouchedAt)
 			: { machine: await deps.machines.current(machine.id), refused: false };
 		if (!sameToken(last.machine, machine.tokenHash)) throw new MachineError("machine-revoked");
 		if (last.refused) refuseUnadmitted("refused", login, `a token for ${repository}`);
+		if (last.pending) refuseUnadmitted("pending", login, `a token for ${repository}`);
 		// Last, with nothing awaited from here until the token goes out: an end this process heard
 		// meanwhile, of the run, of the Planner on this machine, of the machine or its token, or of its
 		// person, took the token from those kept or marked the run ended, and the token goes out to no
