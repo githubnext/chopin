@@ -290,7 +290,10 @@ export class PostgresAiPlaceholderStore implements AiPlaceholderStore {
 							${value.channelId ?? null},
 							${value.channelId === undefined ? null : value.generation ?? null},
 							${value.owner ?? null}, ${value.account ?? null}, ${value.expiresAt},
-							${value.createdAt ?? null}
+							-- Handed out no later than the database's clock says, which signing the person out
+							-- everywhere is stamped on (signedOutSince), whatever this process's clock says.
+							CASE WHEN ${value.createdAt ?? null}::timestamptz IS NULL THEN NULL
+								ELSE LEAST(${value.createdAt ?? null}::timestamptz, clock_timestamp()) END
 						)
 					`;
 				}

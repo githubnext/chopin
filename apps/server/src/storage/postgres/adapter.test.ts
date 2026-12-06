@@ -6,8 +6,10 @@ import { join } from "node:path";
 import { documentSlug } from "../../channels/slug";
 import { storageContract } from "../contract";
 import { ResearchProjectionConflict } from "../model";
-import type { JsonValue } from "../model";
+import type { AiPlaceholder, JsonValue } from "../model";
 import { contractId, testLease, userAndChannel } from "../contract-support";
+import { signedOutSince } from "../../auth/session";
+import type { Investigation } from "@chopin/experiment/records";
 import { machine } from "../machine-contract";
 import { PostgresStorage } from "./adapter";
 import { PostgresPlannerModelChoiceStore } from "./planner-model-choices";
@@ -1298,6 +1300,91 @@ if (url) {
 		} finally {
 			release.resolve();
 			await Promise.allSettled(blockers);
+			await storage.close();
+			await sql.close();
+		}
+	});
+
+	it("refuses, once its person is signed out everywhere, a launch begun before that, though the server that started it runs ahead of the database's clock", async () => {
+		let storage = new PostgresStorage(url);
+		let sql = new SQL(url);
+		try {
+			await storage.migrate();
+			let { userId, channelId, lease } = await userAndChannel(storage);
+			let owner = machine(userId);
+			await storage.machines.create(owner);
+			let databaseNow = async () =>
+				(await sql<{ now: Date }[]>`SELECT clock_timestamp() AS now`)[0]!.now;
+			// A server whose clock is two hours ahead hands out a Planner credential and an AI launch,
+			// and moves an investigation to its attempt, all as of its own clock.
+			let ahead = new Date((await databaseNow()).getTime() + 2 * 60 * 60_000);
+			let expiresAt = new Date(ahead.getTime() + 60 * 60_000);
+			let credential = {
+				digest: crypto.getRandomValues(new Uint8Array(32)),
+				machineId: owner.id,
+				channelId,
+				expiresAt,
+				requester: userId,
+				createdAt: ahead,
+			};
+			expect(await storage.plannerCredentials.put(credential)).toBe(true);
+			let placeholder: AiPlaceholder = {
+				digest: crypto.getRandomValues(new Uint8Array(32)),
+				launchId: contractId("launch"),
+				launchDigest: crypto.getRandomValues(new Uint8Array(32)),
+				userId,
+				provider: "openai",
+				expiresAt,
+				createdAt: ahead,
+			};
+			expect(await storage.aiPlaceholders.put([placeholder])).toBe(true);
+			let investigation: Investigation = {
+				id: crypto.randomUUID(),
+				documentId: channelId,
+				requester: userId,
+				brief: "Measure",
+				revision: 0,
+				state: "requested",
+				generation: 0,
+				expiresAt: 0,
+				createdAt: ahead.getTime(),
+				updatedAt: ahead.getTime(),
+				progress: "",
+				views: {},
+				decisions: [],
+				receipts: {},
+			};
+			expect(await storage.experiments.save(investigation, undefined, lease)).toBe(true);
+			expect(
+				await storage.experiments.save(
+					{ ...investigation, revision: 1, state: "queued" },
+					0,
+					lease,
+				),
+			).toBe(true);
+
+			// Another server, whose clock is right, signs the person out everywhere a moment later.
+			await Bun.sleep(5);
+			await storage.sessions.deleteForUser(userId, await databaseNow(), lease);
+
+			expect(await storage.plannerCredentials.find(credential.digest, ahead)).toBeUndefined();
+			let launch = await storage.aiPlaceholders.find(placeholder.digest, ahead);
+			expect(await signedOutSince(storage, userId, launch!.createdAt)).toBe(true);
+			expect(
+				await signedOutSince(
+					storage,
+					userId,
+					await storage.experiments.attemptAt(investigation.id),
+				),
+			)
+				.toBe(true);
+			// Each was kept as of the database's clock, no later.
+			for (
+				let at of [launch!.createdAt!, (await storage.experiments.attemptAt(investigation.id))!]
+			) {
+				expect(at.getTime()).toBeLessThan(ahead.getTime() - 60 * 60_000);
+			}
+		} finally {
 			await storage.close();
 			await sql.close();
 		}

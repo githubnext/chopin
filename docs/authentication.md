@@ -135,6 +135,7 @@ The following rules govern token lifetime, origin checks, and revocation:
 - **Sign out everywhere:** `POST /auth/logout?everywhere=1` from a signed-in browser, or an operator's `POST /api/operators/people/:login/sign-out-everywhere`, ends the person's access in one write under the writer lease:
   - Every login of the person ends, kept or not, and every app they approved, in any browser session.
   - Chopin stores when it happened. Every launch of theirs that started at or before that time is refused from then on: Planner credentials handed out by then, builds asked for by then, investigation attempts whose Run was asked for by then, AI launches handed out by then, and the tokens exchanged for any of them. A run refused this way gets nothing more from the connector's tools except the report that it stopped or failed. This holds after a restart and after the person signs in again. Work they start after signing in again runs as usual, an earlier investigation's Run or Retry included.
+  - Both times are taken on PostgreSQL's clock, so a Chopin process whose own clock runs ahead or steps back can't let a launch begun before the sign-out outlive it. Each launch's start is kept no later than PostgreSQL's clock at the moment it began.
   - Their Planners' running turns end, and the App tokens minted for their launches are revoked at GitHub.
 
   A browser that isn't signed in gets `401` from `?everywhere=1`.

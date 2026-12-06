@@ -4,6 +4,7 @@ import { openPlan } from "../testing/plan";
 import * as Plan from "../plan/service";
 import { applyPlanState, implementationGraphs } from "./plan-graphs";
 import { pickBuild, queueBuild, reportBuild, restoreBuilds } from "./builds";
+import { signedOutSince } from "../auth/session";
 
 let task = {
 	id: "first",
@@ -24,6 +25,28 @@ async function prepared() {
 	});
 	return context;
 }
+
+test("a build's start is kept no later than the database's clock says, which sign out everywhere is stamped on", async () => {
+	let { plan, backend } = await prepared();
+	// This server's clock runs two hours ahead of the database's.
+	let database = new Date(Date.now() - 2 * 60 * 60_000);
+	backend.storage.now = async () => database;
+	await backend.storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now: database });
+	let build = await queueBuild(plan, {
+		planRevision: 0,
+		graphVersion: 1,
+		graphRevision: 1,
+		user: "U_test",
+		connectionId: "laptop",
+		machineId: "M_laptop",
+		repositoryId: "R_test",
+		checkout,
+	});
+	expect(build.createdAt).toBe(database.toISOString());
+	// Signed out everywhere a minute later by the database's clock: the build began before that.
+	await backend.storage.sessions.deleteForUser("U_test", new Date(database.getTime() + 60_000));
+	expect(await signedOutSince(backend.storage, "U_test", Date.parse(build.createdAt))).toBe(true);
+});
 
 test("approval queues the reviewed graph once and pickup survives reopening", async () => {
 	let { plan, backend, server } = await prepared();

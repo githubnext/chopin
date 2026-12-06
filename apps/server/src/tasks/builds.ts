@@ -93,6 +93,16 @@ let buildSchema = z.object({
 	"invalid rebuild revisions",
 );
 
+/**
+ * Now, as a build's start is kept: no later than the database's clock says, which signing its person
+ * out everywhere is stamped on (`signedOutSince`), whatever this process's clock says.
+ */
+async function startedNow(plan: Plan): Promise<string> {
+	let here = new Date();
+	let stored = await plan.persistence.storage.now?.();
+	return (stored && stored < here ? stored : here).toISOString();
+}
+
 /** Whose connection runs a build: its requester's, or the owner's of the machine the line gave it. */
 export function runner(build: Pick<BuildRequest, "user" | "machineOwner">): string {
 	return build.machineOwner ?? build.user;
@@ -353,7 +363,7 @@ export async function queueBuild(plan: Plan, input: BuildInput): Promise<BuildRe
 			let build: BuildRequest = buildSchema.parse({
 				...buildFields,
 				id,
-				createdAt: new Date().toISOString(),
+				createdAt: await startedNow(plan),
 				expiresAt: Date.now() + BUILD_CLAIM_MS,
 				state: "queued",
 			});
@@ -469,7 +479,7 @@ export async function queueRebuild(
 			targetRevision: plan.revision,
 			graphVersion: original.graphVersion,
 			graphRevision: original.graphRevision,
-			createdAt: new Date().toISOString(),
+			createdAt: await startedNow(plan),
 			expiresAt: Date.now() + BUILD_CLAIM_MS,
 			state: "queued",
 		});
