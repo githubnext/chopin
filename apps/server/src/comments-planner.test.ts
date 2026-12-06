@@ -659,6 +659,23 @@ describe("a note whose turn failed after Chopin accepted it", () => {
 		);
 	});
 
+	it("refuses a retry, and stays failed, when no Planner runs on this server", async () => {
+		let quiet = console.error;
+		console.error = () => {};
+		try {
+			let { ana, context, id, plan, storage, turns } = await failedOnce();
+			let off = { ...context, config: { ...context.config, agent: false } };
+
+			expect(await retry(off, ana, id)).toMatchObject({ ok: false, reason: "invalid" });
+
+			expect(turns).toHaveLength(1);
+			expect(plan.threads.get(id)).toMatchObject({ failed: true });
+			expect(await storedThread(storage, plan, id)).toMatchObject({ failed: true });
+		} finally {
+			console.error = quiet;
+		}
+	});
+
 	it("refuses a retry of a thread whose turn did not fail", async () => {
 		let { context, started } = await opened();
 		let ana = member("ana");

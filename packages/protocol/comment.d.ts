@@ -185,7 +185,8 @@ export declare namespace Comment {
 	/**
 	 * Send the last note sent to the Planner on a thread whose turn failed (`Thread.failed`) to the
 	 * Planner again. Adds no note. Refused, as a new note to the Planner is, while a turn runs or no
-	 * Planner is attached, and as `invalid` for a thread that is not open or whose turn did not fail.
+	 * Planner is attached; refused as `invalid`, leaving the thread failed, for a thread that is not
+	 * open or whose turn did not fail, and where no Planner runs at all (`AGENT=off`).
 	 */
 	export namespace Retry {
 		export type Ask = KIND<"comment:retry"> & { id: string };
@@ -193,7 +194,7 @@ export declare namespace Comment {
 		export type Reply =
 			& KIND<"comment:retry">
 			& { id: string }
-			& ({ ok: true; planner: Planner } | Refused);
+			& ({ ok: true; planner: "running" } | Refused);
 	}
 
 	/** Something said on an open thread. */

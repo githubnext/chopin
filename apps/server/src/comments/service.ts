@@ -767,8 +767,10 @@ async function keepFailed(context: Addressed, id: string): Promise<void> {
 /**
  * Send the last note sent to the Planner on a thread whose turn failed to the Planner again, as
  * that note was: admitted and held for as a new note to the Planner is, and refused as one is,
- * while a turn runs or no Planner is attached. Adds no note. The thread is no longer failed once
- * the retry is accepted, and fails again, kept so, if its turn does.
+ * while a turn runs or no Planner is attached. Unlike a new note, it is refused where no Planner
+ * runs at all, since it would add nothing. Adds no note. The thread stays failed when it is
+ * refused, is no longer failed once the retry is accepted, and fails again, kept so, if its turn
+ * does.
  */
 export async function retry(
 	plan: Plan,
@@ -802,17 +804,25 @@ export async function retry(
 	let admitted = await admit({ to: "planner" }, context);
 	if ("refused" in admitted) return refuse("busy", admitted.refused, admitted.code);
 	let { reservation } = admitted;
+	// A new note is still kept when no Planner runs here; a retry adds no note, so it would do
+	// nothing at all, and the thread stays failed.
+	if (admitted.planner !== "running") {
+		reservation?.release();
+		return refuse(
+			"invalid",
+			`${PLANNER_NAME} isn't running here, so nothing can be sent to it again.`,
+		);
+	}
 	// Read again: the thread may have been resolved, retried or answered meanwhile.
 	let found = failedNote();
-	if (!found || !admitted.planner) {
+	if (!found) {
 		reservation?.release();
 		return refuse("invalid", nothing);
 	}
 	let { record, note } = found;
 	delete record.failed;
-	let planner = admitted.planner;
 	let finish = async () => {
-		reply(ws, msg.rid, { kind: "comment:retry", ts: 0, id: msg.id, ok: true, planner });
+		reply(ws, msg.rid, { kind: "comment:retry", ts: 0, id: msg.id, ok: true, planner: "running" });
 		await send(context, msg.id, note, reservation);
 	};
 	return Service.persist(plan).then(finish, error => {
