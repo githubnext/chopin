@@ -17,7 +17,6 @@ test("says how a backend ended only as an exit code or a signal it knows", () =>
 	}
 	for (
 		let how of [
-			"exit 256",
 			"exit -1",
 			"exit 01",
 			"exit 000",
@@ -31,6 +30,30 @@ test("says how a backend ended only as an exit code or a signal it knows", () =>
 	) {
 		expect({ how, checked: checkedHow(how) }).toEqual({ how, checked: undefined });
 	}
+});
+
+test("keeps a Windows process's whole exit code, with its hex beside it, so a crash's NTSTATUS reads at once", () => {
+	expect(checkedHow("exit 3221225477")).toBe("exit 3221225477 (0xC0000005)");
+	expect(checkedHow("exit 3221226505")).toBe("exit 3221226505 (0xC0000409)");
+	expect(checkedHow("exit 256")).toBe("exit 256 (0x00000100)");
+	expect(checkedHow("exit 4294967295")).toBe("exit 4294967295 (0xFFFFFFFF)");
+	// Told again, as the server checks what a connector already checked, it stays as it is.
+	expect(checkedHow("exit 3221225477 (0xC0000005)")).toBe("exit 3221225477 (0xC0000005)");
+	for (
+		let how of [
+			"exit 4294967296",
+			"exit 18446744073709551615",
+			"exit 3221225477 (0xC0000006)",
+			"exit 3221225477 (0xc0000005)",
+			"exit 255 (0x000000FF)",
+			"exit 3221225477 (0xC0000005) sk-proj-abcdefghijklmnop0123",
+		]
+	) {
+		expect({ how, checked: checkedHow(how) }).toEqual({ how, checked: undefined });
+	}
+	expect(startFailureSaid("other", checkedHow("exit 3221225477"))).toBe(
+		"It stopped before it connected (exit 3221225477 (0xC0000005)). The machine's log has the details",
+	);
 });
 
 test("tells a failed start's kind from how it ended and the line it printed", () => {

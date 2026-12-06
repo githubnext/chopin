@@ -2283,6 +2283,32 @@ describe("why a session starts again, or waits, as a code", () => {
 		}
 	});
 
+	it("tells a Windows backend's whole exit code, its NTSTATUS in hex beside it", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+			for (let attempts of [1, 2]) {
+				expect(
+					(await env.req("POST", "/api/connector/planner/failure", {
+						token: m1.token,
+						body: { document: doc, failure: { attempts, how: "exit 3221225477", at: 1 } },
+					})).status,
+				).toBe(200);
+			}
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.notices.at(-1)?.[1]).toBe(
+				"This session stopped before it connected to its machine, so it moved to another one. "
+					+ "It stopped before it connected (exit 3221225477 (0xC0000005)). The machine's log has the details.",
+			);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("says a document waits for a VM of its size when the pool has VMs of its OS made at another", async () => {
 		let env = await poolServer();
 		try {
