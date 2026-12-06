@@ -445,7 +445,7 @@ describe("channel routes", () => {
 			),
 		);
 		expect(await refusal({ title: "Desktop app", parent: "doc-1" })).toEqual(
-			refused("it has a field this route doesn't take"),
+			refused("it has a field this route doesn't take (it takes only `title` and `os`)"),
 		);
 		expect(await refusal(["Desktop app"])).toEqual(refused("the body needs an object"));
 		// A body that isn't there, isn't JSON or is too large says that, not what an object needs.
@@ -577,7 +577,8 @@ describe("channel routes", () => {
 		// A parent is a field top-level creation doesn't take: it is refused, and nothing is made.
 		expect([forged!.status, await forged!.json()]).toEqual([400, {
 			error: "invalid-request",
-			message: "The request doesn't fit this route: it has a field this route doesn't take.",
+			message:
+				"The request doesn't fit this route: it has a field this route doesn't take (it takes only `title` and `os`).",
 		}]);
 		let after = await router.handle(request("/api/repositories/octo-org/score/channels", cookie));
 		expect(

@@ -494,7 +494,7 @@ test("an operator signs a person out everywhere, ending every sign-in of theirs;
 	});
 	expect([fielded.status, (await fielded.json()).message]).toEqual([
 		400,
-		"The request doesn't fit this route: it has a field this route doesn't take.",
+		"The request doesn't fit this route: it has a field this route doesn't take (it takes no fields).",
 	]);
 	expect(await context.sessions.forUser("bob")).toBeDefined();
 	let done = await send(context, "POST", "/api/operators/people/bob/sign-out-everywhere", {
@@ -591,7 +591,7 @@ test("only an operator mints a pool pairing key, signed in or with their own Git
 	expect(said.error).toBe("invalid-request");
 	expect(said.message).toBe(
 		"The request doesn't fit this route: `name` needs a string; it has a field this route doesn't "
-			+ "take.",
+			+ "take (it takes only `name`).",
 	);
 	// Nothing sent is quoted back, a field it doesn't take included: one may hold a secret.
 	let keyed = await send(context, "POST", "/api/pool/scaler-tokens", {
@@ -705,7 +705,8 @@ test("the scaler's VM mapping refuses a body that isn't JSON, or isn't there, sa
 	);
 	expect([removing.status, await removing.json()]).toEqual([400, {
 		error: "invalid-request",
-		message: "The request doesn't fit this route: it has a field this route doesn't take.",
+		message:
+			"The request doesn't fit this route: it has a field this route doesn't take (it takes only `resourceId` and `vmId`).",
 	}]);
 });
 
@@ -4763,7 +4764,7 @@ test("an operator revokes a pool machine and sets a person's caps; its token is 
 	});
 	expect([fielded.status, (await fielded.json()).message]).toEqual([
 		400,
-		"The request doesn't fit this route: it has a field this route doesn't take.",
+		"The request doesn't fit this route: it has a field this route doesn't take (it takes no fields).",
 	]);
 	expect(await context.storage.machines.pool()).toHaveLength(1);
 	let revoked = await send(context, "POST", `/api/pool/machines/${machine.id}/revoke`, {
@@ -5385,7 +5386,7 @@ test("an investigation's run, retry and view state take only their own fields, a
 	// Run and retry take no fields.
 	for (let path of [`${base}/run`, `${base}/retry`]) {
 		expect(await refusal(path, { now: true }), path).toEqual(
-			refused("it has a field this route doesn't take"),
+			refused("it has a field this route doesn't take (it takes no fields)"),
 		);
 	}
 	// A view's state is its view, at most 64 characters, and its patch, read as a selection's.
@@ -5395,7 +5396,7 @@ test("an investigation's run, retry and view state take only their own fields, a
 	);
 	expect(await refusal(`${base}/state`, { patch })).toEqual(refused("`view` needs a string"));
 	expect(await refusal(`${base}/state`, { view: "main", patch, extra: 1 })).toEqual(
-		refused("it has a field this route doesn't take"),
+		refused("it has a field this route doesn't take (it takes only `view` and `patch`)"),
 	);
 	expect(await refusal(`${base}/state`, { view: "main", patch: {} })).toEqual(
 		refused(
@@ -6100,7 +6101,7 @@ test("a connection says which coding agent it runs, keeping what it said of its 
 	let refused = await said({ name: "atomic", flavour: "x" });
 	expect([refused.status, (await refused.json()).message]).toEqual([
 		400,
-		"The request doesn't fit this route: it has a field this route doesn't take.",
+		"The request doesn't fit this route: it has a field this route doesn't take (it takes only `name` and `version`).",
 	]);
 	expect((await said({ name: "atomic", version: "0.11.0" })).status).toBe(200);
 	// What the connection said of its machine as it connected stays.

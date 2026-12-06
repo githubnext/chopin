@@ -76,11 +76,11 @@ A pool status or scaler token used on an operator-only endpoint answers `403 ope
 A request whose body isn't JSON, or whose fields don't fit the endpoint, answers `400` with `{ "error": "invalid-request", "message" }`. The `message` says up to three things that didn't fit, for example:
 
 ```text
-The request doesn't fit this route: `name` needs a string; it has a field this route doesn't take.
+The request doesn't fit this route: `name` needs a string; it has a field this route doesn't take (it takes only `name`).
 ```
 
 - A field the endpoint declares is named in backticks, with what it needs. Any other field, such as a key you chose in a map, is "a field".
-- A field the endpoint doesn't take is never named: the message says the body has one.
+- A field the endpoint doesn't take is never named: the message says the body has one, and names the fields the endpoint does take.
 - An endpoint that takes more than one form of body says what didn't fit in the one form whose fields the body names. If the body names the fields of none of its forms, or of several, the message lists the forms, for example `` the body needs one of these forms: `{ needs }` or `{ os }` ``.
 - The message never quotes a value the request sent.
 

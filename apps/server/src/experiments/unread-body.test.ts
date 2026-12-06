@@ -100,7 +100,7 @@ describe("what a field that doesn't fit needs", () => {
 			"a field the route doesn't take",
 			name,
 			{ name: "a", extra: 1 },
-			"it has a field this route doesn't take",
+			"it has a field this route doesn't take (it takes only `name`)",
 		],
 		["a body that isn't an object", name, [], "the body needs an object"],
 		[
@@ -168,7 +168,7 @@ describe("what a field that doesn't fit needs", () => {
 				z.object({ c: z.string() }).strict(),
 			]),
 			{ a: { b: "x", other: 1 } },
-			"it has a field this route doesn't take",
+			"`a` has a field it doesn't take (it takes only `b`)",
 		],
 		[
 			"a body naming one form's fields, which fails that form's own check",
@@ -393,6 +393,46 @@ describe("unions the schema reads", () => {
 			refused(`the body needs one of these forms: \`{ ${"k".repeat(183)} }\` or \`{ b }\``),
 		);
 		expect(told(named(184), {})).toBe(refused("the body doesn't fit any form it takes"));
+	});
+});
+
+describe("a field the route doesn't take", () => {
+	test("is never named, and the fields the route does take are", () => {
+		let said = told(z.object({ title: z.string(), os: z.string() }).strict(), {
+			title: "t",
+			os: "linux",
+			chopin_sc_secret: "x",
+		})!;
+		expect(said).toBe(
+			refused("it has a field this route doesn't take (it takes only `title` and `os`)"),
+		);
+		expect(said).not.toContain("secret");
+	});
+	test("in a route that takes none says so", () => {
+		expect(told(z.object({}).strict(), { reason: "x" })).toBe(
+			refused("it has a field this route doesn't take (it takes no fields)"),
+		);
+	});
+	test("in a field of the body names that field and what it takes", () => {
+		let schema = z.object({
+			patch: z.object({ a: z.string(), b: z.string(), c: z.string() }).strict(),
+		});
+		expect(told(schema, { patch: { a: "", b: "", c: "", d: "" } })).toBe(
+			refused("`patch` has a field it doesn't take (it takes only `a`, `b`, and `c`)"),
+		);
+	});
+	test("under a key the request chose names neither, and with too many fields to say, lists none", () => {
+		expect(
+			told(z.record(z.string(), z.object({ a: z.string() }).strict()), { mine: { a: "", b: "" } }),
+		)
+			.toBe(refused("it has a field this route doesn't take"));
+		let wide = z.object(
+			Object.fromEntries(
+				Array.from({ length: 20 }, (_, n) => [`aFieldWithALongName${n}`, z.string().optional()]),
+			),
+		).strict();
+		expect(told(wide, { other: 1 })).toContain("it has a field this route doesn't take");
+		expect(told(wide, { other: 1 })).not.toContain("it takes");
 	});
 });
 
