@@ -130,6 +130,8 @@ export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 		let { pending, ...person } = this.#people.get(userId) ?? {};
 		if (!pending || pending.since.getTime() !== since.getTime()) return false;
 		this.#people.set(userId, { ...person, refusedAt: new Date(at) });
+		let last = this.#lastRefused.get(userId);
+		if (!last || last < at) this.#lastRefused.set(userId, new Date(at));
 		this.deps.endGrants(userId, at);
 		return true;
 	}

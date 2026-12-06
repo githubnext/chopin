@@ -212,7 +212,8 @@ export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 					let refused = await transaction<{ userId: string }[]>`
 					WITH refused AS (
 						UPDATE github_refusals
-						SET refused_at = ${at}, pending_since = NULL, pending_cause = NULL
+						SET refused_at = ${at}, pending_since = NULL, pending_cause = NULL,
+							last_refused_at = GREATEST(COALESCE(last_refused_at, refused_at), ${at})
 						WHERE user_id = ${userId} AND pending_since = ${since}
 						RETURNING user_id
 					), ended AS (
