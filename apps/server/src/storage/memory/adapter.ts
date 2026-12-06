@@ -66,12 +66,14 @@ import type {
 	JsonValue,
 	Lease,
 	LeasePeek,
+	LoginRest,
 	PublishChannelDescription,
 	PublishChannelDescriptionResult,
 	RecordNavigationVisit,
 	RenameChannel,
 	RenameResult,
 	ReplaceChannel,
+	RestTurn,
 	SaveCheckpoint,
 	StoredChannel,
 	StoredEvent,
@@ -146,6 +148,11 @@ function session(value: StoredWebSession): StoredWebSession {
 			}
 			: {}),
 	};
+}
+
+/** A rest's key on its login: one per work and agent session. */
+function restKey(work: string, turn: RestTurn): string {
+	return `${work}\u0000${turn.session}`;
 }
 
 function project(value: UserProject): UserProject {
@@ -337,6 +344,7 @@ export class MemoryStorage implements StorageAdapter {
 				...(reset ? { plannerResetAt: new Date(reset) } : {}),
 			};
 		},
+		signedOutEverywhereAt: userId => this.#everywhere.get(userId),
 	});
 	readonly plannerCredentials: PlannerCredentialStore = this.#plannerCredentials;
 	readonly machineDatabases: MachineDatabaseStore = new MemoryMachineDatabaseStore({
@@ -401,7 +409,7 @@ export class MemoryStorage implements StorageAdapter {
 		userExists: id => this.#users.has(id),
 		loginLive: (sessionId, userId, at) => {
 			let login = this.#sessions.get(sessionId);
-			return !!login && login.userId === userId && login.expiresAt > at;
+			return !!login && login.userId === userId && login.expiresAt > at && !login.signedOutAt;
 		},
 		logins: userId =>
 			[...this.#sessions.values()].filter(login => login.userId === userId).map(login => login.id),
@@ -470,7 +478,9 @@ export class MemoryStorage implements StorageAdapter {
 		},
 		get: (id, now) => {
 			let found = this.#sessions.get(id);
-			return Promise.resolve(found && found.expiresAt > now ? session(found) : undefined);
+			return Promise.resolve(
+				found && found.expiresAt > now ? this.#withRests(session(found)) : undefined,
+			);
 		},
 		sealed: async now => {
 			let found: StoredWebSession[] = [];
@@ -480,7 +490,8 @@ export class MemoryStorage implements StorageAdapter {
 				if (await this.githubRefusals.refusedAt(value.userId)) continue;
 				found.push(value);
 			}
-			return found.toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).map(session);
+			return found.toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+				.map(value => this.#withRests(session(value)));
 		},
 		sealedOf: async (userId, now, limit) =>
 			[...this.#sessions.values()]
@@ -505,19 +516,8 @@ export class MemoryStorage implements StorageAdapter {
 			return true;
 		},
 		delete: async (id, lease) => {
-			if (lease) {
-				try {
-					this.#assertLease(lease);
-				} catch (err) {
-					throw unavailable("a sign-out needs the writer lease", err);
-				}
-			}
-			let deleted = this.#sessions.delete(id);
-			if (deleted) {
-				this.#expireOwners(new Set([id]), new Date());
-				this.#plannerHolds.deleteSessions([id]);
-			}
-			return deleted;
+			this.#signOutLease(lease);
+			return this.#deleteSessions([id]).length > 0;
 		},
 		deleteRefusedOf: async (userId, held, { lease, notAfter } = {}) => {
 			if (lease) {
@@ -534,53 +534,134 @@ export class MemoryStorage implements StorageAdapter {
 			let deleted = [...this.#sessions.values()]
 				.filter(stored => stored.userId === userId && covers(stored.createdAt))
 				.map(stored => stored.id);
-			for (let id of deleted) this.#sessions.delete(id);
-			if (deleted.length > 0) {
-				this.#expireOwners(new Set(deleted), new Date());
-				this.#plannerHolds.deleteSessions(deleted);
-			}
+			this.#deleteSessions(deleted);
 			let absent = held.filter(id => !deleted.includes(id) && !this.#sessions.has(id));
 			return { deleted, absent };
 		},
 		deleteExpired: now => {
-			let expired = new Set<string>();
-			for (let [id, value] of this.#sessions) {
-				if (value.expiresAt <= now) {
-					this.#sessions.delete(id);
-					expired.add(id);
+			let expired = [...this.#sessions].filter(([, value]) => value.expiresAt <= now)
+				.map(([id]) => id);
+			return Promise.resolve(this.#deleteSessions(expired, now).length);
+		},
+		rest: async (id, work, turn, now, lease) => {
+			this.#signOutLease(lease);
+			let login = this.#sessions.get(id);
+			if (!login || login.expiresAt <= now || login.signedOutAt) return { ended: [] };
+			// The agent session's earlier turns are over: their rests go, with any held login they leave.
+			let emptied: string[] = [];
+			for (let [other, rests] of this.#rests) {
+				for (let [key, rest] of rests) {
+					if (rest.turn.session === turn.session && rest.turn.turn !== turn.turn) rests.delete(key);
 				}
+				if (rests.size > 0) continue;
+				this.#rests.delete(other);
+				if (this.#sessions.get(other)?.signedOutAt) emptied.push(other);
 			}
-			this.#expireOwners(expired, now);
-			this.#plannerHolds.deleteSessions(expired);
-			return Promise.resolve(expired.size);
+			let ended = this.#deleteSessions(emptied, now);
+			let restId = crypto.randomUUID();
+			let rests = this.#rests.get(id) ?? new Map<string, LoginRest>();
+			this.#rests.set(id, rests.set(restKey(work, turn), { work, restId, turn: { ...turn } }));
+			return { restId, ended };
+		},
+		unrest: async (id, restId, lease) => {
+			this.#signOutLease(lease);
+			let rests = this.#rests.get(id);
+			let found = [...rests ?? []].find(([, rest]) => rest.restId === restId);
+			if (!rests || !found) return false;
+			rests.delete(found[0]);
+			if (rests.size > 0) return false;
+			this.#rests.delete(id);
+			if (!this.#sessions.get(id)?.signedOutAt) return false;
+			return this.#deleteSessions([id]).length > 0;
+		},
+		signOut: async (id, now, lease) => {
+			this.#signOutLease(lease);
+			let login = this.#sessions.get(id);
+			if (!login) return { outcome: "missing" };
+			// The apps it approved are disconnected in the same write, whichever way it goes.
+			await this.#oauth.signOut(id, now);
+			let rests = this.#restsOf(id);
+			if (rests.length === 0) {
+				this.#deleteSessions([id], now);
+				return { outcome: "deleted" };
+			}
+			this.#sessions.set(id, session({ ...login, signedOutAt: now }));
+			return { outcome: "held", rests, signedOutAt: new Date(now) };
+		},
+		deleteForUser: async (userId, now, lease) => {
+			this.#signOutLease(lease);
+			let latest = this.#everywhere.get(userId);
+			if (!latest || latest < now) this.#everywhere.set(userId, new Date(now));
+			this.#oauth.endFor(userId, now);
+			let ids = [...this.#sessions].filter(([, value]) => value.userId === userId)
+				.map(([id]) => id);
+			return this.#deleteSessions(ids, now);
+		},
+		signedOutEverywhereAt: async userId => {
+			let at = this.#everywhere.get(userId);
+			return at && new Date(at);
 		},
 		reset: async (now, held, ttlMs) => {
 			this.#assertLease(held);
 			// A document whose Planner hold names a login this reset keeps stays owned by it.
+			let kept = (sessionId: string) => {
+				let value = this.#sessions.get(sessionId);
+				return value?.credentials !== undefined && value.expiresAt > now
+					&& (!value.signedOutAt || this.#restsOf(sessionId).length > 0);
+			};
 			this.#expireOwners(
 				new Set(this.#sessions.keys()),
 				now,
-				(channelId, sessionId) => {
-					let kept = this.#sessions.get(sessionId);
-					return this.#plannerHolds.holds(channelId, sessionId)
-						&& kept?.credentials !== undefined && kept.expiresAt > now;
-				},
+				(channelId, sessionId) => this.#plannerHolds.holds(channelId, sessionId) && kept(sessionId),
 			);
-			let deleted = 0;
-			let removed: string[] = [];
-			for (let [id, value] of this.#sessions) {
-				if (!value.credentials || value.expiresAt <= now) {
-					this.#sessions.delete(id);
-					removed.push(id);
-					deleted++;
-				}
+			let removed = [...this.#sessions.keys()].filter(id => !kept(id));
+			for (let id of removed) {
+				this.#sessions.delete(id);
+				this.#rests.delete(id);
 			}
 			this.#plannerHolds.deleteSessions(removed);
 			let renewed = await this.#renew(held, ttlMs);
 			if (!renewed) throw conflict(`storage lease ${held.name} is no longer held`);
-			return { deleted, lease: renewed };
+			return { deleted: removed.length, lease: renewed };
 		},
 	};
+
+	/** The work resting on each login, by its id, then by the work and its agent session. */
+	#rests = new Map<string, Map<string, LoginRest>>();
+	/** When each person was last signed out everywhere. */
+	#everywhere = new Map<string, Date>();
+
+	#restsOf(id: string): LoginRest[] {
+		return [...this.#rests.get(id)?.values() ?? []]
+			.toSorted((a, b) => restKey(a.work, a.turn).localeCompare(restKey(b.work, b.turn)))
+			.map(rest => ({ ...rest, turn: { ...rest.turn } }));
+	}
+
+	#withRests(value: StoredWebSession): StoredWebSession {
+		let rests = this.#restsOf(value.id);
+		return rests.length ? { ...value, rests } : value;
+	}
+
+	/** What a sign-out, or a rest of work on a login, needs: the writer lease, where one is given. */
+	#signOutLease(lease: Lease | undefined): void {
+		if (!lease) return;
+		try {
+			this.#assertLease(lease);
+		} catch (err) {
+			throw unavailable("a sign-out needs the writer lease", err);
+		}
+	}
+
+	/** Deletes these logins, their rests and the Planner ownership they held; returns those deleted. */
+	#deleteSessions(ids: readonly string[], now = new Date()): string[] {
+		let deleted = ids.filter(id => this.#sessions.delete(id));
+		for (let id of ids) this.#rests.delete(id);
+		if (deleted.length) {
+			this.#expireOwners(new Set(deleted), now);
+			this.#plannerHolds.deleteSessions(deleted);
+		}
+		return deleted;
+	}
 
 	readonly navigation: NavigationStore = {
 		snapshot: userId => {

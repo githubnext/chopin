@@ -1,0 +1,417 @@
+import { describe, expect, test } from "bun:test";
+
+import { contractId as id, openedStorage, testLease } from "./contract-support";
+
+import type { StorageFactory } from "./contract-support";
+import type { OAuthGrantRecord, RestTurn } from "./model";
+import type { StorageAdapter } from "./port";
+
+const NOW = new Date("2026-01-03T03:00:00.000Z");
+const LATER = new Date("2026-01-03T03:10:00.000Z");
+
+async function person(storage: StorageAdapter): Promise<string> {
+	let userId = id("user");
+	await storage.users.put({ id: userId, login: userId, avatarUrl: "", now: NOW });
+	return userId;
+}
+
+async function login(storage: StorageAdapter, userId: string): Promise<string> {
+	let sessionId = id("session");
+	await storage.sessions.create({
+		id: sessionId,
+		userId,
+		createdAt: NOW,
+		expiresAt: new Date(NOW.getTime() + 24 * 60 * 60_000),
+		credentials: {
+			secretHash: new Uint8Array(32).fill(1),
+			ciphertext: new Uint8Array(64).fill(2),
+			revision: 1,
+		},
+	});
+	return sessionId;
+}
+
+/** A turn of an agent session. */
+function turnOf(session = id("agent")): RestTurn {
+	return { session, turn: id("turn") };
+}
+
+/** An app's approval in a login: stored, or refused as the login can't approve. */
+async function approve(
+	storage: StorageAdapter,
+	userId: string,
+	sessionId: string,
+): Promise<{ stored: boolean; grant: OAuthGrantRecord }> {
+	let clientId = id("chopin_ci");
+	let grant: OAuthGrantRecord = {
+		id: crypto.randomUUID(),
+		userId,
+		clientId,
+		resource: "https://chopin.example/mcp",
+		scopes: ["documents:read"],
+		sessionId,
+		createdAt: NOW,
+		codeHash: crypto.getRandomValues(new Uint8Array(32)),
+		codeChallenge: "challenge",
+		redirectUri: "",
+		codeExpiresAt: new Date(NOW.getTime() + 60_000),
+		generation: 0,
+		usedAt: NOW,
+	};
+	let client = {
+		id: clientId,
+		name: "Example app",
+		redirectUris: ["http://127.0.0.1/callback"],
+		createdAt: NOW,
+		usedAt: NOW,
+	};
+	let stored = await storage.oauth.approve(grant, client);
+	if (stored) expect(await storage.oauth.redeem(grant.id, NOW)).toBe(true);
+	return { stored, grant };
+}
+
+/** An app the login approved, its code redeemed. */
+async function approved(
+	storage: StorageAdapter,
+	userId: string,
+	sessionId: string,
+): Promise<OAuthGrantRecord> {
+	let { stored, grant } = await approve(storage, userId, sessionId);
+	expect(stored).toBe(true);
+	return grant;
+}
+
+export function heldLoginContract(name: string, factory: StorageFactory) {
+	describe(`${name} held logins`, () => {
+		test("a sign-out of a login nothing rests on deletes it", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let sessionId = await login(storage, await person(storage));
+				expect(await storage.sessions.signOut(sessionId, LATER, lease)).toEqual({
+					outcome: "deleted",
+				});
+				expect(await storage.sessions.get(sessionId, LATER)).toBeUndefined();
+				expect(await storage.sessions.signOut(sessionId, LATER, lease)).toEqual({
+					outcome: "missing",
+				});
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a sign-out of a login a turn rests on keeps it, without its cookie, and it takes no new rest", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let sessionId = await login(storage, await person(storage));
+				let work = id("planner");
+				let turn = turnOf();
+				let { restId } = await storage.sessions.rest(sessionId, work, turn, NOW, lease);
+				expect(restId).toBeString();
+				let rests = [{ work, restId: restId!, turn }];
+				expect(await storage.sessions.signOut(sessionId, LATER, lease)).toEqual({
+					outcome: "held",
+					rests,
+					signedOutAt: LATER,
+				});
+				let kept = await storage.sessions.get(sessionId, LATER);
+				expect(kept?.signedOutAt).toEqual(LATER);
+				expect(kept?.rests).toEqual(rests);
+				// Its credentials are still there for the turn, as they were.
+				expect(kept?.credentials).toEqual({
+					secretHash: new Uint8Array(32).fill(1),
+					ciphertext: new Uint8Array(64).fill(2),
+					revision: 1,
+				});
+				expect((await storage.sessions.sealed(LATER)).find(value => value.id === sessionId))
+					.toMatchObject({ signedOutAt: LATER, rests });
+				// Held: no new turn rests on it, not even the same session's next one.
+				expect(
+					await storage.sessions.rest(sessionId, id("planner"), turnOf(), LATER, lease),
+				).toEqual({ ended: [] });
+				expect(
+					await storage.sessions.rest(sessionId, work, turnOf(turn.session), LATER, lease),
+				).toEqual({ ended: [] });
+				expect((await storage.sessions.get(sessionId, LATER))?.rests).toEqual(rests);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a held login's GitHub tokens can still be renewed for the turn resting on it", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let sessionId = await login(storage, await person(storage));
+				await storage.sessions.rest(sessionId, id("planner"), turnOf(), NOW, lease);
+				await storage.sessions.signOut(sessionId, LATER, lease);
+				let renewed = {
+					secretHash: new Uint8Array(32).fill(3),
+					ciphertext: new Uint8Array(64).fill(4),
+					revision: 2,
+				};
+				expect(await storage.sessions.rotate(sessionId, 1, renewed, lease)).toBe(true);
+				// A second renewal from the same revision loses.
+				expect(await storage.sessions.rotate(sessionId, 1, { ...renewed, revision: 2 }, lease))
+					.toBe(false);
+				let kept = await storage.sessions.get(sessionId, LATER);
+				expect(kept?.credentials).toEqual(renewed);
+				expect(kept?.signedOutAt).toEqual(LATER);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a held login goes once its last rest is removed, and only by the write that rest was", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let sessionId = await login(storage, await person(storage));
+				let [first, second] = [id("planner"), id("planner")];
+				let [planner, job] = [turnOf(), turnOf()];
+				let earlier = await storage.sessions.rest(sessionId, first, planner, NOW, lease);
+				let current = await storage.sessions.rest(sessionId, first, planner, NOW, lease);
+				let other = await storage.sessions.rest(sessionId, second, job, NOW, lease);
+				expect(current.restId).not.toBe(earlier.restId);
+				// A removal read before the newer write of the same rest removes nothing.
+				expect(await storage.sessions.unrest(sessionId, earlier.restId!, lease)).toBe(false);
+				expect((await storage.sessions.signOut(sessionId, LATER, lease)).outcome).toBe("held");
+				expect(await storage.sessions.unrest(sessionId, earlier.restId!, lease)).toBe(false);
+				expect(await storage.sessions.unrest(sessionId, current.restId!, lease)).toBe(false);
+				expect((await storage.sessions.get(sessionId, LATER))?.rests).toEqual([
+					{ work: second, restId: other.restId!, turn: job },
+				]);
+				expect(await storage.sessions.unrest(sessionId, other.restId!, lease)).toBe(true);
+				expect(await storage.sessions.get(sessionId, LATER)).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a login with its cookie stays when its last rest is removed", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let sessionId = await login(storage, await person(storage));
+				let { restId } = await storage.sessions.rest(
+					sessionId,
+					id("planner"),
+					turnOf(),
+					NOW,
+					lease,
+				);
+				expect(await storage.sessions.unrest(sessionId, restId!, lease)).toBe(false);
+				let kept = await storage.sessions.get(sessionId, LATER);
+				expect(kept?.signedOutAt).toBeUndefined();
+				expect((await storage.sessions.signOut(sessionId, LATER, lease)).outcome).toBe("deleted");
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a turn's rest lets go of its session's earlier turns on any login, and no other session's", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let userId = await person(storage);
+				let [leaving, staying] = [await login(storage, userId), await login(storage, userId)];
+				let work = id("planner");
+				// Two agent sessions of one document rest on one login: the Planner's and a job's.
+				let [planner, job] = [turnOf(), turnOf()];
+				await storage.sessions.rest(leaving, work, planner, NOW, lease);
+				let jobs = await storage.sessions.rest(leaving, work, job, NOW, lease);
+				let signedOut = await storage.sessions.signOut(leaving, LATER, lease);
+				expect(signedOut.outcome === "held" && signedOut.rests.length).toBe(2);
+				// The Planner's next turn rests on the other login: the held one keeps the job's turn.
+				let next = await storage.sessions.rest(
+					staying,
+					work,
+					turnOf(planner.session),
+					LATER,
+					lease,
+				);
+				expect(next.ended).toEqual([]);
+				expect((await storage.sessions.get(leaving, LATER))?.rests).toEqual([
+					{ work, restId: jobs.restId!, turn: job },
+				]);
+				// Then the job's next turn, of another work: the held login goes in the same write.
+				let last = await storage.sessions.rest(
+					staying,
+					id("payer"),
+					turnOf(job.session),
+					LATER,
+					lease,
+				);
+				expect(last.ended).toEqual([leaving]);
+				expect(await storage.sessions.get(leaving, LATER)).toBeUndefined();
+				expect((await storage.sessions.get(staying, LATER))?.rests).toHaveLength(2);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("two turns of one agent session resting at once on two logins leave only one of them resting", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let userId = await person(storage);
+				let [first, second] = [await login(storage, userId), await login(storage, userId)];
+				let session = id("agent");
+				let work = id("planner");
+				for (let round = 0; round < 5; round++) {
+					await Promise.all([
+						storage.sessions.rest(first, work, turnOf(session), NOW, lease),
+						storage.sessions.rest(second, work, turnOf(session), NOW, lease),
+					]);
+					let resting = [
+						...(await storage.sessions.get(first, NOW))?.rests ?? [],
+						...(await storage.sessions.get(second, NOW))?.rests ?? [],
+					].filter(rest => rest.turn.session === session);
+					expect(resting).toHaveLength(1);
+				}
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("an expired login takes no rest", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let sessionId = await login(storage, await person(storage));
+				let afterExpiry = new Date(NOW.getTime() + 25 * 60 * 60_000);
+				expect(
+					await storage.sessions.rest(sessionId, id("planner"), turnOf(), afterExpiry, lease),
+				).toEqual({ ended: [] });
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a sign-out ends the apps that login approved in the same write, held or deleted, and it approves none again", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let userId = await person(storage);
+				let [held, deleted, other] = [
+					await login(storage, userId),
+					await login(storage, userId),
+					await login(storage, userId),
+				];
+				let [heldGrant, deletedGrant, otherGrant] = [
+					await approved(storage, userId, held),
+					await approved(storage, userId, deleted),
+					await approved(storage, userId, other),
+				];
+				let work = id("planner");
+				let turn = turnOf();
+				await storage.sessions.rest(held, work, turn, NOW, lease);
+				expect((await storage.sessions.signOut(held, LATER, lease)).outcome).toBe("held");
+				expect((await storage.sessions.signOut(deleted, LATER, lease)).outcome).toBe("deleted");
+				expect((await storage.oauth.grant(heldGrant.id))?.endedAt).toEqual(LATER);
+				expect((await storage.oauth.grant(deletedGrant.id))?.endedAt).toEqual(LATER);
+				expect((await storage.oauth.grant(otherGrant.id))?.endedAt).toBeUndefined();
+				// The turn resting on the held login is still there for it.
+				expect((await storage.sessions.get(held, LATER))?.rests?.map(rest => rest.turn))
+					.toEqual([turn]);
+				let late = await approved(storage, userId, other);
+				expect((await approve(storage, userId, held)).stored).toBe(false);
+				expect((await storage.oauth.list(userId)).map(grant => grant.id).toSorted())
+					.toEqual([otherGrant.id, late.id].toSorted());
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("signing out everywhere deletes every login of the person, ends their apps, and keeps when", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let userId = await person(storage);
+				let [held, plain] = [await login(storage, userId), await login(storage, userId)];
+				let strangerId = await person(storage);
+				let stranger = await login(storage, strangerId);
+				let grants = [
+					await approved(storage, userId, held),
+					await approved(storage, userId, plain),
+				];
+				let strangers = await approved(storage, strangerId, stranger);
+				await storage.sessions.rest(held, id("planner"), turnOf(), NOW, lease);
+				expect((await storage.sessions.signOut(held, NOW, lease)).outcome).toBe("held");
+				expect(await storage.sessions.signedOutEverywhereAt(userId)).toBeUndefined();
+				expect((await storage.sessions.deleteForUser(userId, LATER, lease)).toSorted())
+					.toEqual([held, plain].toSorted());
+				expect(await storage.sessions.get(held, LATER)).toBeUndefined();
+				expect(await storage.sessions.get(plain, LATER)).toBeUndefined();
+				expect(await storage.sessions.get(stranger, LATER)).toBeDefined();
+				for (let grant of grants) {
+					expect((await storage.oauth.grant(grant.id))?.endedAt).toBeDefined();
+				}
+				expect((await storage.oauth.grant(strangers.id))?.endedAt).toBeUndefined();
+				expect(await storage.sessions.signedOutEverywhereAt(userId)).toEqual(LATER);
+				expect(await storage.sessions.signedOutEverywhereAt(strangerId)).toBeUndefined();
+				// A later one moves the time on; one that reads an earlier clock never moves it back.
+				let latest = new Date(LATER.getTime() + 60_000);
+				await storage.sessions.deleteForUser(userId, latest, lease);
+				await storage.sessions.deleteForUser(userId, NOW, lease);
+				expect(await storage.sessions.signedOutEverywhereAt(userId)).toEqual(latest);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a sign-out, a rest and signing out everywhere change nothing once their lease has passed", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await person(storage);
+				let sessionId = await login(storage, userId);
+				let name = id("writer");
+				let first = (await storage.leases.acquire(name, "leaving", 60_000))!;
+				let { restId } = await storage.sessions.rest(
+					sessionId,
+					id("planner"),
+					turnOf(),
+					NOW,
+					first,
+				);
+				expect(await storage.leases.release(first)).toBe(true);
+				let next = (await storage.leases.acquire(name, "taking", 60_000))!;
+				let unavailable = { failure: "unavailable" };
+				await expect(storage.sessions.signOut(sessionId, LATER, first)).rejects
+					.toMatchObject(unavailable);
+				await expect(storage.sessions.rest(sessionId, id("planner"), turnOf(), LATER, first))
+					.rejects.toMatchObject(unavailable);
+				await expect(storage.sessions.unrest(sessionId, restId!, first)).rejects
+					.toMatchObject(unavailable);
+				await expect(storage.sessions.deleteForUser(userId, LATER, first)).rejects
+					.toMatchObject(unavailable);
+				expect(await storage.sessions.signedOutEverywhereAt(userId)).toBeUndefined();
+				expect((await storage.sessions.get(sessionId, LATER))?.signedOutAt).toBeUndefined();
+				expect((await storage.sessions.signOut(sessionId, LATER, next)).outcome).toBe("held");
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a writer taking over keeps a held login while a turn rests on it", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let sessionId = await login(storage, await person(storage));
+				let work = id("planner");
+				let turn = turnOf();
+				let { restId } = await storage.sessions.rest(sessionId, work, turn, NOW, lease);
+				await storage.sessions.signOut(sessionId, LATER, lease);
+				let reset = await storage.sessions.reset(LATER, lease, 60_000);
+				expect((await storage.sessions.get(sessionId, LATER))?.rests).toEqual([
+					{ work, restId: restId!, turn },
+				]);
+				expect(await storage.sessions.unrest(sessionId, restId!, reset.lease)).toBe(true);
+				expect(await storage.sessions.get(sessionId, LATER)).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+	});
+}

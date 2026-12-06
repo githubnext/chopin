@@ -9,6 +9,8 @@ import type { GitHubTokenGrant } from "../github/client";
 import type { StorageAdapter } from "../storage/port";
 import type {
 	Lease,
+	LoginRest,
+	RestTurn,
 	SessionCredentials,
 	StoredWebSession,
 	UserRecord,
@@ -29,6 +31,12 @@ const SIGN_OUT_READS = 3;
  */
 const AUTHORIZATION_CHECKS = 3;
 const AUTHORIZATION_CHECK_MS = 3_000;
+/**
+ * How long work resting on a login must be seen not running, by this process's own looks, before
+ * its rest goes (`sweep`): a pool runner's recovery time, so a Planner whose link drops and comes
+ * back within it keeps its login, and longer than the gap between a turn ending and its save.
+ */
+export const REST_QUIET_MS = 2 * 60_000;
 /** How often an ended login's token is tried to be revoked at GitHub, the wait growing fourfold. */
 const REVOKE_ATTEMPTS = 5;
 const REVOKE_BACKOFF_MS = 250;
@@ -99,6 +107,48 @@ async function within<T>(
 /** A sign-in storage keeps that this deployment can't open: what it rests on can't be told. */
 function unreadable(): StorageError {
 	return new StorageError("unavailable", "a sign-in storage keeps can't be read");
+}
+
+/** What a document's Planner's work rests on a login as: the sign-in it runs on, or its payer's. */
+const WORK_PREFIXES = ["planner:", "payer:"] as const;
+
+/** The work a document's Planner's turns are, resting on the login they run on (`Sessions.rest`). */
+export function plannerWork(channelId: string): string {
+	return `${WORK_PREFIXES[0]}${channelId}`;
+}
+
+/**
+ * The work a document's Planner's turn is for the person who caused it, resting on their own login,
+ * whose GitHub sign-in may pay for its model calls (`Sessions.rest`).
+ */
+export function payerWork(channelId: string): string {
+	return `${WORK_PREFIXES[1]}${channelId}`;
+}
+
+/** The document a Planner's work (`plannerWork`, `payerWork`) is of; none for any other work. */
+export function workDocument(work: string): string | undefined {
+	let prefix = WORK_PREFIXES.find(candidate => work.startsWith(candidate));
+	return prefix ? work.slice(prefix.length) : undefined;
+}
+
+function copyRest(rest: LoginRest): LoginRest {
+	return { ...rest, turn: { ...rest.turn } };
+}
+
+/**
+ * Whether `userId` was signed out everywhere at or after `startedAt`, when a launch of theirs began
+ * (`SessionStore.deleteForUser`): that launch is refused for good, after a restart and after they
+ * sign in again. One begun at the very time of the sign-out is refused too, and one whose start
+ * isn't known counts as begun before any.
+ */
+export async function signedOutSince(
+	storage: Pick<StorageAdapter, "sessions">,
+	userId: string,
+	startedAt: Date | number | undefined,
+): Promise<boolean> {
+	let at = await storage.sessions.signedOutEverywhereAt(userId);
+	if (!at) return false;
+	return startedAt === undefined || new Date(startedAt).getTime() <= at.getTime();
 }
 
 /** A sign-out or sign-in only the writer can make last, refused as unavailable so it is asked again. */
@@ -199,12 +249,18 @@ type MemorySession = {
 export type DelegatedSource = (rejected?: string) => Promise<{ token: string; expiresAt: Date }>;
 
 /**
- * Whose login ended, and why when it wasn't their doing or its time: GitHub refused their
+ * Whose login ended, and why when it wasn't its browser's sign-out or its time: GitHub refused their
  * authorization (`refused`, a refreshed token answered with 401 or a refresh token GitHub ended),
- * or Chopin no longer admits them (`not-admitted`). `before`: where the refusal was recorded
- * elsewhere and found here at that time, only what was minted on their word by then ends with it.
+ * Chopin no longer admits them (`not-admitted`), or they, or an operator, signed them out
+ * everywhere (`everywhere`). Each ends every login of theirs and what rests on them. `before`: where
+ * the refusal was recorded elsewhere and found here at that time, only what was minted on their word
+ * by then ends with it.
  */
-export type SessionEnd = { userId: string; because?: "refused" | "not-admitted"; before?: Date };
+export type SessionEnd = {
+	userId: string;
+	because?: "refused" | "not-admitted" | "everywhere";
+	before?: Date;
+};
 
 type SessionOptions = {
 	persistence?: {
@@ -239,6 +295,17 @@ type SessionOptions = {
 	lease?: () => Lease;
 	beforeRefresh?: (sessionId: string, revision: number) => Promise<void>;
 	onRevoked?: (sessionId: string, ended?: SessionEnd) => Promise<void>;
+	/**
+	 * A browser signed out of a login while `works` rested on it: the login is kept, without its
+	 * cookie, only for them (`rest`), and ends once none is left. What else rests on the login ends now.
+	 */
+	onSignedOut?: (sessionId: string, works: readonly string[]) => Promise<void>;
+	/**
+	 * Whether the turn a rest was written for still runs, or its files aren't saved: what keeps a login
+	 * signed out of serving it (`forWork`), and its rest from going (`sweep`). Without it, every
+	 * rest's turn counts as running.
+	 */
+	workRunning?: (rest: LoginRest) => boolean;
 	invalidate?: (accessToken: string) => void;
 	persist?: (sessionId: string, grant: GitHubTokenGrant, revision: number) => Promise<void>;
 	cookieSuffix?: string;
@@ -432,6 +499,22 @@ export class Sessions {
 	readonly #pendingWaits = new Map<string, { failures: number; retryAt: number }>();
 	/** The people whose pending refusal is being recorded as one (`settlePending`). */
 	readonly #agingOut = new Set<string>();
+	/**
+	 * Logins whose browser signed out while work rested on them (`revoke`), by when: kept, without
+	 * their cookie, only for that work, which no new work joins.
+	 */
+	readonly #held = new Map<string, Date>();
+	/** Sign-outs under way here, or owed, whose login no browser request uses meanwhile. */
+	readonly #signingOut = new Set<string>();
+	/**
+	 * Sign-outs whose write failed while this process held the writer lease: its clean-up makes them
+	 * (`cleanupExpired`), as the browser's own retry would.
+	 */
+	readonly #owedSignOuts = new Set<string>();
+	/** The turns resting on each login (`rest`), each with the id of its latest write. */
+	readonly #rests = new Map<string, LoginRest[]>();
+	/** Since when this process has seen each rest's turn not running (`sweep`), by its write. */
+	readonly #quiet = new Map<string, number>();
 	#refreshing = true;
 	#migrated = false;
 	readonly cookieName: string;
@@ -666,8 +749,11 @@ export class Sessions {
 			!current
 			|| current.session.expiresAt <= this.#clock()
 			|| !equal(hash(parsed.secret), current.secretHash)
+			|| !this.#browsed(current.session.id)
 		) return undefined;
-		return this.#resolve(current);
+		let resolved = await this.#resolve(current);
+		// Its browser may have signed out while it was checked: no browser request uses it then.
+		return resolved && this.#browsed(resolved.session.id) ? resolved : undefined;
 	}
 
 	/**
@@ -688,6 +774,19 @@ export class Sessions {
 		return stored?.credentials && equal(hash(parsed.secret), stored.credentials.secretHash)
 			? parsed.id
 			: undefined;
+	}
+
+	/** Whether a browser still reaches the login: it hasn't signed out of it, nor begun to. */
+	#browsed(id: string): boolean {
+		return !this.#held.has(id) && !this.#signingOut.has(id);
+	}
+
+	/**
+	 * Whether the login's browser signed out of it while work rested on it: it is kept, without its
+	 * cookie, only for that work (`forWork`), and ends once none is left.
+	 */
+	held(id: string): boolean {
+		return this.#held.has(id);
 	}
 
 	#aad(
@@ -748,6 +847,8 @@ export class Sessions {
 	async #restore(id: string, proof: Uint8Array, retry = true): Promise<MemorySession | undefined> {
 		let stored = await this.#storage.sessions.get(id, this.#clock());
 		if (!stored?.credentials || !equal(proof, stored.credentials.secretHash)) return undefined;
+		// Its browser signed out of it: only the work resting on it uses it, never a cookie.
+		if (stored.signedOutAt) return undefined;
 		return this.#unseal(stored, proof, retry);
 	}
 
@@ -779,6 +880,7 @@ export class Sessions {
 			return found;
 		};
 		let opened: (MemorySession | undefined)[] = [];
+		let kept = new Map(sealed.map(stored => [stored.id, stored]));
 		// Each login is opened whole or not at all: one that can't be opened is left to its browser,
 		// and every other is still restored, checked again and told.
 		await atMost(RESTORE_AT_ONCE, sealed, async (stored, index) => {
@@ -825,12 +927,19 @@ export class Sessions {
 			// In the order storage gave, oldest first, whatever order they were opened in.
 			this.#sessions.delete(current.session.id);
 			this.#sessions.set(current.session.id, current);
+			let stored = kept.get(id);
+			if (stored?.rests?.length) this.#rests.set(id, stored.rests.map(copyRest));
+			if (stored?.signedOutAt) this.#held.set(id, new Date(stored.signedOutAt));
 			restored.push(current.session.id);
 			if (this.#options.authorize) this.#unvetted.add(current.session.id);
 			console.info(
-				`[sessions] restored @${current.user.login}'s sign-in ${
-					current.session.id.slice(0, 8)
-				}… from storage, without its browser, for their Planners and background work`,
+				this.#held.has(id)
+					? `[sessions] restored @${current.user.login}'s signed-out sign-in ${
+						id.slice(0, 8)
+					}… from storage, for the work still resting on it`
+					: `[sessions] restored @${current.user.login}'s sign-in ${
+						id.slice(0, 8)
+					}… from storage, without its browser, for their Planners and background work`,
 			);
 		}
 		// Its person's admission is checked again, as their browser's next call would, before it
@@ -1011,11 +1120,160 @@ export class Sessions {
 	/** An MCP handoff may borrow an existing login to claim ownership, never the caller's bearer. */
 	async forUser(userId: string): Promise<AuthenticatedSession | undefined> {
 		for (let current of [...this.#sessions.values()].toReversed()) {
-			if (current.session.userId !== userId || current.source) continue;
+			if (
+				current.session.userId !== userId || current.source || !this.#browsed(current.session.id)
+			) continue;
 			let resolved = await this.resolve(current.session.id);
+			// Its browser may have signed out while it was checked: then it starts nothing new.
+			if (resolved && this.#browsed(resolved.session.id)) return resolved;
+		}
+		return undefined;
+	}
+
+	/**
+	 * The login a document's Planner's work runs on for `userId`: a live one of theirs (`forUser`),
+	 * else one whose browser signed out while a turn of that work rested on it, only while that very
+	 * turn still runs (`SessionOptions.workRunning`). With `session`, only a turn of that agent
+	 * session, the one an AI launch was handed to; without, only the Planner's own turns.
+	 */
+	async forWork(
+		userId: string,
+		work: { document: string; session?: string },
+	): Promise<AuthenticatedSession | undefined> {
+		let live = await this.forUser(userId);
+		if (live) return live;
+		let serves = (rest: LoginRest) =>
+			workDocument(rest.work) === work.document
+			&& (work.session === undefined
+				? rest.work === plannerWork(work.document)
+				: rest.turn.session === work.session)
+			&& (this.#options.workRunning?.(rest) ?? true);
+		for (let id of [...this.#held.keys(), ...this.#signingOut]) {
+			let current = this.#sessions.get(id);
+			if (current?.session.userId !== userId || !this.#rests.get(id)?.some(serves)) continue;
+			let resolved = await this.resolve(id);
 			if (resolved) return resolved;
 		}
 		return undefined;
+	}
+
+	/**
+	 * Records that `work` rests on login `id` for `turn`, as that turn of an agent session starts:
+	 * only while a browser still reaches the login, checked in the same write. The agent session's
+	 * earlier turns are over, so their rests go, on any login, with a signed-out login they leave with
+	 * nothing. False where it can't rest there, as on a login signed out of; past the writer lease,
+	 * unavailable.
+	 */
+	async rest(id: string, work: string, turn: RestTurn): Promise<boolean> {
+		if (!this.#sessions.has(id) || !this.#browsed(id) || this.#pendingDeletes.has(id)) {
+			return false;
+		}
+		let rested = await this.#storage.sessions.rest(id, work, turn, this.#clock(), this.#fence());
+		for (let ended of rested.ended) await this.#endStored(ended);
+		if (!rested.restId) return false;
+		for (let [other, rests] of this.#rests) {
+			let left = rests.filter(rest =>
+				rest.turn.session !== turn.session
+				|| rest.turn.turn === turn.turn && !(other === id && rest.work === work)
+			);
+			if (left.length) this.#rests.set(other, left);
+			else this.#rests.delete(other);
+		}
+		this.#rests.set(id, [
+			...this.#rests.get(id) ?? [],
+			{ work, restId: rested.restId, turn: { ...turn } },
+		]);
+		return true;
+	}
+
+	/**
+	 * Removes each rest whose turn `running` (by default `SessionOptions.workRunning`) has said isn't
+	 * running at every look of this process's for `REST_QUIET_MS`, counted from its first such look
+	 * here, never from storage: a login signed out of goes once nothing rests on it. Only the writer
+	 * removes any; its caller looks only once this process holds every Planner and handed-over turn a
+	 * restart brought back.
+	 */
+	async sweep(
+		running: (rest: LoginRest) => boolean = this.#options.workRunning ?? (() => true),
+	): Promise<void> {
+		if (this.#options.writer?.() === false) return;
+		let now = this.#clock().getTime();
+		let seen = new Set<string>();
+		for (let [id, rests] of this.#rests) {
+			for (let rest of rests) {
+				let key = `${id}\u0000${rest.restId}`;
+				seen.add(key);
+				if (running(rest)) {
+					this.#quiet.delete(key);
+					continue;
+				}
+				let since = this.#quiet.get(key);
+				if (since === undefined) {
+					this.#quiet.set(key, now);
+					continue;
+				}
+				if (now - since < REST_QUIET_MS) continue;
+				let deleted: boolean;
+				try {
+					deleted = await this.#storage.sessions.unrest(id, rest.restId, this.#fence());
+				} catch (error) {
+					if (this.#options.writer?.() === false) return;
+					throw error;
+				}
+				this.#quiet.delete(key);
+				let left = this.#rests.get(id)?.filter(other => other.restId !== rest.restId);
+				if (left?.length) this.#rests.set(id, left);
+				else this.#rests.delete(id);
+				if (deleted) await this.#endStored(id);
+			}
+		}
+		for (let key of this.#quiet.keys()) if (!seen.has(key)) this.#quiet.delete(key);
+	}
+
+	/**
+	 * Signs `userId` out everywhere: every login of theirs ends at once, held or not, and with each
+	 * what rests on it (`SessionEnd` `everywhere`). Past the writer lease, unavailable. Returns how
+	 * many ended.
+	 */
+	async signOutEverywhere(userId: string): Promise<number> {
+		let fence = this.#fence();
+		let stored = await this.#storage.sessions.deleteForUser(userId, this.#clock(), fence);
+		let ids = new Set(stored);
+		for (let current of this.#sessions.values()) {
+			if (current.session.userId === userId) ids.add(current.session.id);
+		}
+		// Storage keeps none of them now: each ends here too, whatever ending another one says.
+		for (let id of ids) {
+			await this.#endStored(id, { userId, because: "everywhere" }).catch(error =>
+				console.error(
+					`[sessions] a sign-in ${id.slice(0, 8)}… signed out everywhere ended with an error -`,
+					error instanceof Error ? error.message : String(error),
+				)
+			);
+		}
+		return ids.size;
+	}
+
+	/**
+	 * A login storage no longer keeps ends here too, its GitHub token revoked at GitHub and what
+	 * rests on it told (`onRevoked`).
+	 */
+	async #endStored(id: string, ended?: SessionEnd): Promise<void> {
+		let current = this.#sessions.get(id);
+		if (current) {
+			await this.#revokeExact(current, ended?.because, true);
+			return;
+		}
+		this.#forget(id);
+		await this.#deleteRegistry(id, ended, true);
+	}
+
+	/** Forgets what this process kept of a login besides its credentials: its sign-out and its rests. */
+	#forget(id: string): void {
+		this.#held.delete(id);
+		this.#signingOut.delete(id);
+		this.#owedSignOuts.delete(id);
+		this.#rests.delete(id);
 	}
 
 	/**
@@ -1032,6 +1290,7 @@ export class Sessions {
 		for (let current of this.#sessions.values()) {
 			if (
 				current.session.userId !== userId || current.source || !this.isLive(current.session.id)
+				|| !this.#browsed(current.session.id)
 				|| !(usable(current.accessExpiresAt) || usable(current.refreshExpiresAt))
 			) continue;
 			if (!this.#unvetted.has(current.session.id)) return true;
@@ -1853,9 +2112,14 @@ export class Sessions {
 		return this.#revokeExact(current, because);
 	}
 
+	/**
+	 * Ends a login this process holds: in storage too, unless `stored`, where storage no longer keeps
+	 * it already.
+	 */
 	async #revokeExact(
 		current: MemorySession,
 		because?: SessionEnd["because"],
+		stored = false,
 	): Promise<Rejection> {
 		let id = current.session.id;
 		let active = this.#sessions.get(id);
@@ -1863,9 +2127,10 @@ export class Sessions {
 		this.#sessions.delete(id);
 		this.#unvetted.delete(id);
 		this.#vetWaits.delete(id);
+		this.#forget(id);
 		// Past its lease, a process only lets go of what it held: whether the login ended, and what
 		// ending it means at GitHub and in storage, is the next writer's to say.
-		if (this.#options.writer?.() === false) {
+		if (!stored && this.#options.writer?.() === false) {
 			this.#options.invalidate?.(current.accessToken);
 			return "released";
 		}
@@ -1883,7 +2148,7 @@ export class Sessions {
 				.refuse(userId, this.#clock(), current.validAt, this.#fence());
 			if (!refused) because = undefined;
 		}
-		await this.#deleteRegistry(id, { userId, ...(because ? { because } : {}) });
+		await this.#deleteRegistry(id, { userId, ...(because ? { because } : {}) }, stored);
 		// Their other sign-ins here hold the same authorization GitHub refused: they end too.
 		if (because === "refused") {
 			// A copy: a sign-in made meanwhile is a new authorization, and isn't ended.
@@ -1983,6 +2248,7 @@ export class Sessions {
 		this.#sessions.delete(id);
 		this.#unvetted.delete(id);
 		this.#vetWaits.delete(id);
+		this.#forget(id);
 		this.#revokeAtGitHub(held, "refused");
 		this.#options.invalidate?.(held.accessToken);
 		return held;
@@ -2042,7 +2308,8 @@ export class Sessions {
 		while (this.#revoking.size) await Promise.all(this.#revoking);
 	}
 
-	#deleteRegistry(id: string, ended?: SessionEnd): Promise<boolean> {
+	/** Tells what rests on a login that it ended, and deletes it from storage unless `stored` did. */
+	#deleteRegistry(id: string, ended?: SessionEnd, stored = false): Promise<boolean> {
 		let existing = this.#revocations.get(id);
 		if (existing) return existing;
 		this.#pendingDeletes.add(id);
@@ -2055,7 +2322,7 @@ export class Sessions {
 			}
 			let deleted: boolean;
 			try {
-				deleted = await this.#storage.sessions.delete(id, this.#fence());
+				deleted = stored || await this.#storage.sessions.delete(id, this.#fence());
 				this.#pendingDeletes.delete(id);
 			} catch (err) {
 				this.#pendingDeletes.add(id);
@@ -2072,11 +2339,13 @@ export class Sessions {
 	}
 
 	/**
-	 * Signs the browser's login out for good: resolves with its id only once storage no longer keeps
-	 * it, so no later writer restores it, and with undefined only where storage keeps no login with
-	 * this cookie's secret. Past the writer lease, as the sign-out starts or by the time its delete
-	 * would commit, it is refused as unavailable. A login that changed, was let go of, or began to be
-	 * deleted here while it was read is read again, at most `SIGN_OUT_READS` times.
+	 * Signs the browser out of its login for good, in one write: the login is deleted, or, while work
+	 * rests on it, kept without its cookie for that work alone (`held`), which no new work joins.
+	 * Resolves with its id only once storage keeps it so, so no later writer restores it for the
+	 * browser, and with undefined only where storage keeps no login with this cookie's secret. Past
+	 * the writer lease, as the sign-out starts or by the time its write would commit, it is refused as
+	 * unavailable. A login that changed, was let go of, or began to be deleted here while it was read
+	 * is read again, at most `SIGN_OUT_READS` times.
 	 */
 	async revoke(request: Request): Promise<string | undefined> {
 		let parsed = this.#parse(request);
@@ -2097,11 +2366,54 @@ export class Sessions {
 				continue;
 			}
 			if (!equal(hash(parsed.secret), current.secretHash)) return undefined;
-			let ended = await this.#revokeExact(current);
-			if (ended === "revoked") return current.session.id;
+			// Signed out of already, its work still resting on it.
+			if (this.#held.has(parsed.id)) return parsed.id;
+			let ended = await this.#signOutExact(current);
+			if (ended === "revoked" || ended === "held") return current.session.id;
 			if (ended === "released") throw pastLease();
 		}
 		throw new StorageError("unavailable", "the login kept changing while it was signed out of");
+	}
+
+	/**
+	 * A browser's sign-out of a login this process holds, in one write (`SessionStore.signOut`): kept
+	 * without its cookie while work rests on it (`held`), what else rests on it ending now
+	 * (`onSignedOut`); else ended as `#revokeExact` ends one.
+	 */
+	async #signOutExact(current: MemorySession): Promise<Rejection | "held"> {
+		let id = current.session.id;
+		if (this.#sessions.get(id) !== current) return this.#sessions.has(id) ? "changed" : "missing";
+		let fence = this.#fence();
+		// From here no browser uses it: the sign-out stands whether its write is made now or later.
+		this.#signingOut.add(id);
+		let signedOut;
+		try {
+			signedOut = await this.#storage.sessions.signOut(id, this.#clock(), fence);
+		} catch (err) {
+			// Still the writer: its clean-up makes it, as the browser's retry would. Past the lease, the
+			// browser's retry at the next writer does.
+			if (this.#options.writer?.() !== false) this.#owedSignOuts.add(id);
+			throw err;
+		}
+		this.#owedSignOuts.delete(id);
+		if (signedOut.outcome !== "held") {
+			let active = this.#sessions.get(id);
+			if (active) return this.#revokeExact(active, undefined, true);
+			this.#forget(id);
+			await this.#deleteRegistry(id, undefined, true);
+			return "revoked";
+		}
+		this.#signingOut.delete(id);
+		if (!this.#sessions.has(id)) return "missing";
+		this.#held.set(id, signedOut.signedOutAt);
+		this.#rests.set(id, signedOut.rests.map(copyRest));
+		console.info(
+			`[sessions] @${current.user.login} signed out of sign-in ${id.slice(0, 8)}…; it is kept for ${
+				signedOut.rests.length === 1 ? "the work" : `${signedOut.rests.length} pieces of work`
+			} still resting on it`,
+		);
+		await this.#options.onSignedOut?.(id, signedOut.rests.map(rest => rest.work));
+		return "held";
 	}
 
 	/** Whether storage keeps a login under this cookie's id and secret. */
@@ -2123,6 +2435,15 @@ export class Sessions {
 		let removed = 0;
 		let past = () => this.#options.writer?.() === false;
 		try {
+			for (let id of this.#owedSignOuts) {
+				if (past()) return removed;
+				let current = this.#sessions.get(id);
+				if (!current) {
+					this.#owedSignOuts.delete(id);
+					continue;
+				}
+				await this.#signOutExact(current);
+			}
 			for (let id of this.#pendingDeletes) {
 				await this.#storage.sessions.delete(id, this.#fence());
 				this.#pendingDeletes.delete(id);

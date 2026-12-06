@@ -237,6 +237,39 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 			}
 		});
 
+		test("never reads again a credential handed out at or before its requester was signed out everywhere", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, machineId, credential, userId } = await paired(storage);
+				let lease = await testLease(storage);
+				let before = credential(later(900), { requester: userId, createdAt: later(-1) });
+				let atTheTime = credential(later(900), { requester: userId, createdAt: AT });
+				let untimed = credential(later(900), { requester: userId });
+				let after = credential(later(900), { requester: userId, createdAt: later(1) });
+				let own = credential(later(900), { createdAt: later(-1) });
+				for (let stored of [before, atTheTime, untimed, after, own]) {
+					await storage.plannerCredentials.put(stored);
+				}
+				expect(await storage.plannerCredentials.find(before.digest, AT)).toEqual(before);
+				await storage.sessions.deleteForUser(userId, AT, lease);
+				for (let gone of [before, atTheTime, untimed]) {
+					expect(await storage.plannerCredentials.find(gone.digest, AT)).toBeUndefined();
+				}
+				expect(await storage.plannerCredentials.find(after.digest, AT)).toEqual(after);
+				expect(await storage.plannerCredentials.find(own.digest, AT)).toEqual(own);
+				let listed = await storage.plannerCredentials.forDocument(machineId, channelId, AT);
+				expect(listed.map(value => value.createdAt?.getTime()).toSorted()).toEqual(
+					[later(-1).getTime(), later(1).getTime()],
+				);
+				let live = (await storage.plannerCredentials.live(AT)).filter(value =>
+					value.machineId === machineId
+				);
+				expect(live).toHaveLength(2);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("lists a machine's unexpired credentials for one document, and no other's", async () => {
 			let storage = await openedStorage(factory);
 			try {

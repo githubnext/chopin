@@ -167,18 +167,18 @@ describe("hosted login sessions", () => {
 		expect(calls).toBe(0);
 	});
 
-	it("retries a failed token-free registry deletion during cleanup", async () => {
+	it("makes a sign-out whose write failed during cleanup", async () => {
 		let storage = new MemoryStorage();
 		let now = new Date("2026-08-13T12:00:00.000Z");
 		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
-		let originalDelete = storage.sessions.delete;
+		let originalSignOut = storage.sessions.signOut;
 		let fail = true;
-		storage.sessions.delete = async id => {
+		storage.sessions.signOut = async (id, at, lease) => {
 			if (fail) {
 				fail = false;
 				throw new Error("temporary storage failure");
 			}
-			return originalDelete(id);
+			return originalSignOut(id, at, lease);
 		};
 		let sessions = new Sessions(storage, false, () => now);
 		let issued = await sessions.issue("U_test", grant("ghu_secret"));

@@ -199,12 +199,59 @@ if (url) {
 				"credential_ciphertext",
 				"credential_revision",
 				"expires_at",
+				"held_ciphertext",
+				"held_revision",
+				"held_secret_hash",
 				"id",
 				"secret_hash",
+				"signed_out_at",
 				"user_id",
 			]);
 		} finally {
 			await sql.close();
+		}
+	});
+
+	it("keeps a held login's credentials out of the columns an earlier release reads, so it never restores it", async () => {
+		let storage = new PostgresStorage(url);
+		await storage.migrate();
+		let sql = new SQL(url);
+		try {
+			let { userId } = await userAndChannel(storage);
+			let lease = await testLease(storage);
+			let id = contractId("held");
+			let now = new Date("2026-01-03T03:00:00.000Z");
+			await storage.sessions.create({
+				id,
+				userId,
+				createdAt: now,
+				expiresAt: new Date(now.getTime() + 60 * 60_000),
+				credentials: {
+					secretHash: new Uint8Array(32).fill(1),
+					ciphertext: new Uint8Array(64).fill(2),
+					revision: 1,
+				},
+			});
+			await storage.sessions.rest(id, "planner:D", { session: "S", turn: "T" }, now, lease);
+			expect((await storage.sessions.signOut(id, now, lease)).outcome).toBe("held");
+			let [row] = await sql<Record<string, unknown>[]>`
+				SELECT secret_hash, credential_ciphertext, credential_revision, held_revision
+				FROM web_sessions WHERE id = ${id}
+			`;
+			expect(row).toMatchObject({
+				secret_hash: null,
+				credential_ciphertext: null,
+				credential_revision: null,
+			});
+			expect(Number(row!.held_revision)).toBe(1);
+			// What an earlier release's takeover deletes: a login without credentials.
+			let [old] = await sql<{ id: string }[]>`
+				SELECT id FROM web_sessions WHERE id = ${id} AND credential_ciphertext IS NULL
+			`;
+			expect(old?.id).toBe(id);
+		} finally {
+			await sql.close();
+			await storage.close();
 		}
 	});
 
@@ -1904,6 +1951,7 @@ if (url) {
 				"087_document_refs",
 				"088_oauth_device_requests",
 				"089_github_refusals_last",
+				"090_held_logins",
 				"091_investigation_claim",
 				"092_planner_unsaved",
 			]);

@@ -61,7 +61,10 @@ export class MemoryOAuthStore implements OAuthStore {
 	constructor(
 		private deps: {
 			userExists: (id: string) => boolean;
-			/** Whether the login is stored, of this person, and unexpired at `at`. */
+			/**
+			 * Whether the login is stored, of this person, unexpired at `at`, and still has its cookie
+			 * (no browser signed out of it while work rested on it).
+			 */
 			loginLive: (sessionId: string, userId: string, at: Date) => boolean;
 			/** Every stored login of the person. */
 			logins: (userId: string) => string[];

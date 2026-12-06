@@ -6,9 +6,11 @@
  * with it instead of a GitHub bearer. The person whose request placed the
  * Planner there holds the document's Planner through a login delegated from
  * their own live sign-in here. No machine holds a GitHub authorization of its
- * own, and a person's own machine runs no Planner. Their signing out, or losing
- * admission, ends that login, as revoking the machine does, which closes its
- * links at once.
+ * own, and a person's own machine runs no Planner. A turn running when they
+ * sign out of the browser finishes on that sign-in (`Sessions.forWork`), and
+ * then the Planner ends with it. Signing out everywhere, losing admission or
+ * GitHub refusing them ends that login at once, as revoking the machine does,
+ * which closes its links.
  */
 
 import { createHash, randomBytes } from "node:crypto";
@@ -54,8 +56,8 @@ export type MachinePlannerAuth =
  */
 export type MachineGrant = { machine: StoredMachine; channelId: string; requester: string };
 
-/** Who a machine's Planner is held by: its requester. */
-type Holder = Pick<MachineGrant, "machine" | "requester">;
+/** Who a machine's Planner is held by: its requester, and for which document where known. */
+type Holder = Pick<MachineGrant, "machine" | "requester"> & { channelId?: string };
 
 type Delegations = {
 	logins: Map<string, Promise<string>>;
@@ -131,6 +133,7 @@ export class MachinePlanners {
 			expiresAt: new Date(expiresAt),
 			requester,
 			machineTokenHash: machine.tokenHash,
+			createdAt: new Date(now),
 		});
 		if (!stored) throw new MachineError("machine-revoked");
 		return { token, expiresAt };
@@ -187,7 +190,7 @@ export class MachinePlanners {
 		if (!await this.#machineMay(stored, "planner-link", holder.channelId, person)) {
 			throw new MachineError("machine-revoked");
 		}
-		await this.#signIn(person);
+		await this.#signIn(person, undefined, holder.channelId);
 		return stored;
 	}
 
@@ -220,10 +223,16 @@ export class MachinePlanners {
 
 	/**
 	 * The GitHub token of `userId`'s own live sign-in here, renewed through that sign-in when it is
-	 * `rejected`; a terminal refusal when they have none, which ends what rests on it.
+	 * `rejected`; a terminal refusal when they have none, which ends what rests on it. For the
+	 * Planner of `channelId`, a sign-in they signed out of while its turn rested on it serves that
+	 * turn until it ends (`Sessions.forWork`).
 	 */
-	async #signIn(userId: string, rejected?: string): Promise<{ token: string; expiresAt: Date }> {
-		let live = await this.#auth.sessions.forUser(userId);
+	async #signIn(
+		userId: string,
+		rejected?: string,
+		channelId?: string,
+	): Promise<{ token: string; expiresAt: Date }> {
+		let live = await this.#login(userId, channelId);
 		if (!live) {
 			let user = await this.#auth.storage.users.get(userId);
 			throw new GitHubTokenError(
@@ -240,10 +249,17 @@ export class MachinePlanners {
 		return { token: renewed.value, expiresAt: renewed.authenticated.access.expiresAt };
 	}
 
+	/** The sign-in `userId`'s Planner of `channelId` runs on (`#signIn`). */
+	#login(userId: string, channelId: string | undefined) {
+		return channelId === undefined
+			? this.#auth.sessions.forUser(userId)
+			: this.#auth.sessions.forWork(userId, { document: channelId });
+	}
+
 	/** One idempotent GitHub read as whoever holds the machine's Planner, with their own sign-in. */
 	async #use<T>(holder: Holder, operation: (token: string) => Promise<T>): Promise<T> {
 		let person = holder.requester;
-		let live = await this.#auth.sessions.forUser(person);
+		let live = await this.#login(person, holder.channelId);
 		if (!live) {
 			let user = await this.#auth.storage.users.get(person);
 			throw new GitHubTokenError(
@@ -331,7 +347,7 @@ export class MachinePlanners {
 			break;
 		}
 		let scope = group;
-		let created = this.#delegate(scope, requester).then(async id => {
+		let created = this.#delegate(scope, requester, holder.channelId).then(async id => {
 			try {
 				await this.#currentMachine(machine);
 				if (this.#delegations.get(key) !== scope) throw new MachineError("machine-revoked");
@@ -348,10 +364,10 @@ export class MachinePlanners {
 		return created;
 	}
 
-	async #delegate(group: Delegations, requester: string): Promise<string> {
+	async #delegate(group: Delegations, requester: string, channelId?: string): Promise<string> {
 		let id = await this.#auth.sessions.delegate(
 			requester,
-			rejected => this.#signIn(requester, rejected),
+			rejected => this.#signIn(requester, rejected, channelId),
 		);
 		group.delegated.add(id);
 		return id;
@@ -392,6 +408,16 @@ export class MachinePlanners {
 			console.error("[agent] ending a machine's Planner login failed:", error);
 		}
 	}
+}
+
+/**
+ * Why a Planner's new turn doesn't start: the person it runs on signed out of Chopin, so only the
+ * work that was running then finishes on their sign-in, and where they sign in again to start new
+ * work (`origin`, the server's configured one).
+ */
+export function signedOutOfNewWork(login: string, origin: string): string {
+	return `@${login} signed out of Chopin, so their Planner starts no new turn. `
+		+ `They can sign in again at ${origin} to start new work.`;
 }
 
 /**

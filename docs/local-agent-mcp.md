@@ -284,7 +284,7 @@ Refusal codes: `idempotency-conflict`, `unknown-decision`, `implementation-activ
 
 Success statuses: `started`, `queued` (with `position` and `machine: "Chopin pool"`), `already-building`, `drafting`, or `rebuilding`. Plans marked draft return `not-ready` with `blockers`; missing pushed plan commits return `plan-source-unavailable`.
 
-Refusal codes: `child-document`, `implementation-active`, `revision-conflict`, `open-decisions`, `not-ready`, `graph-required`, `graph-stale`, `retry-required`, `already-built`, `nothing-to-build`, `no-workspace`, `no-capable-machine`, `plan-source-unavailable`, `planner-not-attached`, `planner-unavailable`, `document-archived`, `repository-forbidden`, `document-unavailable`.
+Refusal codes: `child-document`, `implementation-active`, `revision-conflict`, `open-decisions`, `not-ready`, `graph-required`, `graph-stale`, `retry-required`, `already-built`, `nothing-to-build`, `no-workspace`, `no-capable-machine`, `plan-source-unavailable`, `planner-not-attached`, `planner-unavailable`, `document-archived`, `repository-forbidden`, `document-unavailable`, `sign-in-required` (a launch, such as a Planner turn still finishing after its person signed out of the browser, asked for a build; the person signs in again to start new work).
 
 ## Marking the plan draft or ready with `set_plan_state`
 

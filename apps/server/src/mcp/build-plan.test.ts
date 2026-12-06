@@ -303,6 +303,7 @@ async function setupBuildFixture(options: {
 		opened,
 		channel,
 		storage,
+		sessions: auth.sessions,
 		github,
 		connections,
 		line,
@@ -506,6 +507,29 @@ describe("MCP build_plan and shared build starter", () => {
 		let otherUser = await ctx.call({ id: ctx.channel.id }, "bob");
 		expect(otherUser.result?.isError).toBe(true);
 		expect(otherUser.result?.structuredContent).toMatchObject({ code: "implementation-active" });
+	});
+
+	it("starts no build a launch asks for while its person is signed out, as a turn still finishing on a sign-in they left would ask", async () => {
+		let ctx = await setupBuildFixture();
+		await ctx.draftGraph();
+		let refused = await ctx.call({ id: ctx.channel.id }, "chopin_mcp_planner");
+		expect(refused.result?.isError).toBe(true);
+		expect(refused.result?.structuredContent).toMatchObject({
+			code: "sign-in-required",
+			message: "@alice signed out of Chopin, so no new build starts for them. "
+				+ "They can sign in again to start new work.",
+		});
+		expect(ctx.opened.plan.graph?.versions.at(-1)?.state).not.toBe("approved");
+		// Signed in again, the same launch's request starts it.
+		await ctx.storage.users.put({ id: "U_alice", login: "alice", avatarUrl: "", now: NOW });
+		await ctx.sessions.issue("U_alice", {
+			accessToken: "alice",
+			accessExpiresIn: 28_800,
+			refreshToken: "r",
+			refreshExpiresIn: 15_897_600,
+		});
+		let started = await ctx.call({ id: ctx.channel.id }, "chopin_mcp_planner");
+		expect(started.result?.structuredContent).toMatchObject({ status: "started" });
 	});
 
 	it("queues the build in the pool's line, saying where, while others wait ahead of it", async () => {

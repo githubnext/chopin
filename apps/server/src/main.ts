@@ -59,6 +59,7 @@ import { refusal, refusalWords } from "@chopin/protocol/reasons";
 import type { Refusal } from "@chopin/protocol/reasons";
 import type { PlannerAttachment } from "./harness/remote/attachments";
 import { MachinePlanners, PLANNER_CREDENTIAL_KEPT_MS } from "./harness/remote/machine-planners";
+import { plannerWorkRunning, restTurn } from "./harness/remote/turn-rests";
 import { attachedLink } from "./harness/remote/registry";
 import { documentUrl } from "./channels/document-url";
 import { ActiveOwnerBindings } from "./agent/active-owner";
@@ -77,6 +78,7 @@ import { openaiTranscriber } from "./transcription/openai";
 import { registerTranscriptionRoutes } from "./transcription/routes";
 import type { ExperimentRuntime } from "./experiments/routes";
 import type { MachineMay } from "./experiments/machine-may";
+import { workDocument } from "./auth/session";
 import type { SessionEnd } from "./auth/session";
 import type { Instruction, ServerInstructionDeps } from "./chat/server-instruction";
 import { fingerprint } from "./experiments/service";
@@ -273,6 +275,7 @@ import type {
 	ChannelRecord,
 	JsonValue,
 	Lease,
+	LoginRest,
 	PendingSystemInstruction,
 	PlannerLinkHold,
 } from "./storage/model";
@@ -325,6 +328,8 @@ const SESSION_CLEANUP_MS = 5 * 60_000;
 const REFUSAL_RECHECK_MS = 15_000;
 /** How often the writer asks GitHub again about the people whose refusal is pending. */
 const PENDING_SWEEP_MS = 5 * 60_000;
+/** How often this process looks whether the work resting on each login still runs (`sweepRests`). */
+const REST_SWEEP_MS = 15_000;
 const ACCESS_RECHECK_MS = 60_000;
 const RESEARCH_RECOVERY_RETRY_MS = 10_000;
 /** How long `@chopin` and `invoke_planner` wait for a Planner a machine is starting. */
@@ -365,6 +370,8 @@ let refusalRecheck: ReturnType<typeof setInterval> | undefined;
 let pendingSweep: ReturnType<typeof setInterval> | undefined;
 let settlingPending: Promise<void> | undefined;
 let recheckingRefusals: Promise<void> | undefined;
+let restSweep: ReturnType<typeof setInterval> | undefined;
+let sweepingRests: Promise<void> | undefined;
 let cleaningSessions: Promise<void> | undefined;
 let aiCredentials: AiCredentials | undefined;
 /**
@@ -3101,6 +3108,17 @@ function listen(): Server<SocketData> {
 						// On a pool runner that closes, its Planner takes no new turn, whoever asks.
 						// A turn's start, and whether it is saved, are stored with its runner (`runnerTurnStart`).
 						turnHeld: async (channelId, start) => {
+							let rested = await restTurn(
+								plannerAttachments,
+								hostedAuth.sessions,
+								config.auth.origin,
+								channelId,
+								start,
+							).catch(error => {
+								console.error("chopin: could not record the login a turn runs on -", error);
+								return refusalWords("turn-unrecorded");
+							});
+							if (rested) return rested;
 							let said = await experiments?.runnerTurnStart(channelId, start);
 							return said === "held"
 								? refusalWords("runner-moving")
@@ -3252,6 +3270,7 @@ function drain(graceful: boolean): Promise<void> {
 		if (researchRecoveryTimer) clearTimeout(researchRecoveryTimer);
 		let expiring = experiments?.connections.stopExpiring();
 		let sweeping = stopExperimentSweeps?.(expiring) ?? expiring;
+		if (restSweep) clearInterval(restSweep);
 		if (sessionCleanup) clearInterval(sessionCleanup);
 		if (refusalRecheck) clearInterval(refusalRecheck);
 		if (pendingSweep) clearInterval(pendingSweep);
@@ -3476,9 +3495,13 @@ function plannerDocuments(): NewDocumentDeps {
 	return {
 		channel: id => storage.channels.get(id),
 		deleting: id => deletingChannels.has(id) || archivingChannels.has(id),
+		// New work a person asks for needs a sign-in a browser still reaches: a turn still running on
+		// one they signed out of finishes, and starts nothing new.
 		login: async (userId, sessionId) => {
+			let live = await hostedAuth.sessions.forUser(userId);
+			if (!live) return undefined;
 			let own = sessionId ? await hostedAuth.sessions.resolve(sessionId) : undefined;
-			return own?.user.id === userId ? own : hostedAuth.sessions.forUser(userId);
+			return own?.user.id === userId && !hostedAuth.sessions.held(own.session.id) ? own : live;
 		},
 		repository: async (login, owner, name) =>
 			(await hostedAuth.sessions.use(
@@ -4326,8 +4349,9 @@ async function sessionRevoked(sessionId: string, ended?: SessionEnd): Promise<vo
 	// A link on a grant this login approved, or on any grant of a person whose grants all ended,
 	// reads its grant again now.
 	grantedLinks.ended(sessionId, ended?.because ? ended.userId : undefined);
-	// GitHub refused their authorization, or Chopin no longer admits them: what was minted on their
-	// word for work on machines ends with it, as signing out alone does not.
+	// GitHub refused their authorization, Chopin no longer admits them, or they were signed out
+	// everywhere: what was minted on their word for work on machines ends with it, and so do the
+	// Planners their sign-ins hold on machines, as a browser's sign-out alone does not.
 	if (ended?.because) experiments?.userEnded(ended.userId, ended.before);
 	let jobs = jobRunner?.ownerRevoked(sessionId);
 	ownerBindings?.revokeSession(sessionId);
@@ -4335,8 +4359,44 @@ async function sessionRevoked(sessionId: string, ended?: SessionEnd): Promise<vo
 		resetOpenAgents(() => true, sessionId),
 		jobs,
 		plannerAttachments?.sessionRevoked(sessionId),
-		machinePlanners?.signInEnded(sessionId),
+		ended?.because ? machinePlanners?.signInEnded(sessionId) : undefined,
 	]);
+}
+
+/**
+ * A browser signed out of a login while documents' Planner turns (`works`) rested on it: the login
+ * is kept for them alone, until they end and save. Its browser's sockets close, and everything else
+ * resting on it ends now, as a sign-out ends it.
+ */
+async function sessionSignedOut(sessionId: string, works: readonly string[]): Promise<void> {
+	sessionSockets.revoke(sessionId);
+	let resting = new Set(works.map(workDocument).filter(channelId => channelId !== undefined));
+	let jobs = jobRunner?.ownerRevoked(sessionId, resting);
+	ownerBindings?.revokeSession(sessionId, resting);
+	await Promise.all([
+		resetOpenAgents(room => !resting.has(room.id), sessionId),
+		jobs,
+		plannerAttachments?.sessionRevoked(sessionId, resting),
+	]);
+}
+
+/** Whether the turn a rest on a login was written for still runs (`plannerWorkRunning`). */
+function workRunning(rest: LoginRest): boolean {
+	return plannerWorkRunning(
+		plannerAttachments,
+		(channelId, turn) => !!experiments?.runnerUnsaved(channelId, turn),
+		rest,
+	);
+}
+
+/** Removes the rests of turns no longer running, one sweep at a time (`Sessions.sweep`). */
+function sweepRests(): void {
+	if (sweepingRests) return;
+	sweepingRests = hostedAuth.sessions.sweep().catch(error => {
+		console.error("chopin: could not remove work that stopped resting on its login -", error);
+	}).finally(() => {
+		sweepingRests = undefined;
+	});
 }
 
 async function credentialsWillRotate(sessionId: string, revision: number): Promise<void> {
@@ -4370,6 +4430,8 @@ let hostedAuth = registerAuthRoutes(router, {
 	...(githubApp ? { app: githubApp } : {}),
 	agent: config.agent,
 	onSessionRevoked: sessionRevoked,
+	onSignedOut: sessionSignedOut,
+	workRunning,
 	onCredentialsWillRotate: credentialsWillRotate,
 	lease: heldLease,
 	writer: () => writerLease.holds(),
@@ -5247,7 +5309,13 @@ try {
 	// asked for meanwhile waits in line, and those found join it by when they were asked for.
 	experiments!.connections.recovering();
 	server = listening ??= listen();
-	if (!draining) stopExperimentSweeps = startExperimentSweeps(() => experiments!.sweep(), SWEEP_MS);
+	if (!draining) {
+		stopExperimentSweeps = startExperimentSweeps(() => experiments!.sweep(), SWEEP_MS);
+		// Only now, with every Planner hold and handed-over turn a restart brought back rebuilt, does
+		// anything judge whether work resting on a login still runs, counted from this process's looks.
+		restSweep = setInterval(sweepRests, REST_SWEEP_MS);
+		restSweep.unref();
+	}
 	jobRunner.start();
 	// Ready is decided here, once, from state the process already holds, so a check never
 	// runs a query: the lease, a finished start, a transaction that completes and the client.
@@ -5324,6 +5392,7 @@ try {
 	if (sessionCleanup) clearInterval(sessionCleanup);
 	if (refusalRecheck) clearInterval(refusalRecheck);
 	if (pendingSweep) clearInterval(pendingSweep);
+	if (restSweep) clearInterval(restSweep);
 	await sweeping;
 	let stoppingLease = writerLease.stop();
 	await cleaningSessions;

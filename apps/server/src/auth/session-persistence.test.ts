@@ -1834,7 +1834,7 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
 	});
 
-	it("answers a sign-out unavailable when the writer lease passes while its end is recorded, and the next writer, which restored the login meanwhile, ends it on the retry", async () => {
+	it("answers a sign-out unavailable when the writer lease passes before its write commits, and the next writer, which restored the login meanwhile, ends it on the retry", async () => {
 		// Whether this process's own clock sees the lease pass, or only storage does.
 		for (let noticed of [true, false]) {
 			let { storage, issued, request, clock } = await fixture();
@@ -1845,16 +1845,19 @@ describe("encrypted hosted sessions", () => {
 				persistence,
 				writer: () => writer,
 				lease: () => first,
-				// Recording the sign-out takes long enough that the next writer takes the lease and
-				// restores what storage keeps.
-				onRevoked: async () => {
-					writer = !noticed;
-					expect(await storage.leases.release(first)).toBe(true);
-					let next = (await storage.leases.acquire("writer", "taking", 60_000))!;
-					taking = new Sessions(storage, true, clock, { persistence, lease: () => next });
-					expect(await taking.restoreSealed()).toBe(1);
-				},
 			});
+			// The sign-out's write waits long enough that the next writer takes the lease and restores
+			// what storage keeps.
+			let signOut = storage.sessions.signOut.bind(storage.sessions);
+			storage.sessions.signOut = async (id, now, lease) => {
+				writer = !noticed;
+				expect(await storage.leases.release(first)).toBe(true);
+				let next = (await storage.leases.acquire("writer", "taking", 60_000))!;
+				taking = new Sessions(storage, true, clock, { persistence, lease: () => next });
+				expect(await taking.restoreSealed()).toBe(1);
+				storage.sessions.signOut = signOut;
+				return signOut(id, now, lease);
+			};
 			await expect(leaving.revoke(request)).rejects.toMatchObject({ failure: "unavailable" });
 			expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
 			expect(taking!.signedIn("U_test")).toBe(true);
@@ -1943,16 +1946,16 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
 	});
 
-	it("leaves the deletes it couldn't make to the next writer as it cleans up past the writer lease", async () => {
+	it("leaves the sign-outs it couldn't make to the next writer as it cleans up past the writer lease", async () => {
 		let { storage, issued, request, clock } = await fixture();
 		let writer = true;
 		let leaving = new Sessions(storage, true, clock, { persistence, writer: () => writer });
-		let remove = storage.sessions.delete.bind(storage.sessions);
-		storage.sessions.delete = async () => {
+		let signOut = storage.sessions.signOut.bind(storage.sessions);
+		storage.sessions.signOut = async () => {
 			throw new Error("database unavailable");
 		};
 		await expect(leaving.revoke(request)).rejects.toThrow("database unavailable");
-		storage.sessions.delete = remove;
+		storage.sessions.signOut = signOut;
 		writer = false;
 		expect(await leaving.cleanupExpired()).toBe(0);
 		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
@@ -1970,17 +1973,17 @@ describe("encrypted hosted sessions", () => {
 		});
 		let writer = true;
 		let leaving = new Sessions(storage, true, clock, { persistence, writer: () => writer });
-		let remove = storage.sessions.delete.bind(storage.sessions);
-		storage.sessions.delete = async () => {
+		let signOut = storage.sessions.signOut.bind(storage.sessions);
+		storage.sessions.signOut = async () => {
 			throw new Error("database unavailable");
 		};
 		for (let signingOut of [request, otherRequest]) {
 			await expect(leaving.revoke(signingOut)).rejects.toThrow("database unavailable");
 		}
-		// The lease passes while the first of them is deleted.
-		storage.sessions.delete = async (id, lease) => {
+		// The lease passes while the first of them is made.
+		storage.sessions.signOut = async (id, now, lease) => {
 			writer = false;
-			return remove(id, lease);
+			return signOut(id, now, lease);
 		};
 		expect(await leaving.cleanupExpired()).toBe(0);
 		expect(await storage.sessions.sealed(clock())).toHaveLength(1);
@@ -2225,13 +2228,13 @@ describe("encrypted hosted sessions", () => {
 
 	it("blocks restoration after a failed logout write until durable deletion succeeds", async () => {
 		let { storage, sessions, request, clock } = await fixture();
-		let remove = storage.sessions.delete;
-		storage.sessions.delete = async () => {
+		let signOut = storage.sessions.signOut;
+		storage.sessions.signOut = async () => {
 			throw new Error("database unavailable");
 		};
 		await expect(sessions.revoke(request)).rejects.toThrow("database unavailable");
 		expect(await sessions.authenticate(request)).toBeUndefined();
-		storage.sessions.delete = remove;
+		storage.sessions.signOut = signOut;
 		await sessions.revoke(request);
 		expect(await new Sessions(storage, true, clock, { persistence }).authenticate(request))
 			.toBeUndefined();

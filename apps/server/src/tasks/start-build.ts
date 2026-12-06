@@ -62,7 +62,8 @@ export type BuildPlanRefusalCode =
 	| "no-capable-machine"
 	| "plan-source-unavailable"
 	| "planner-not-attached"
-	| "planner-unavailable";
+	| "planner-unavailable"
+	| "sign-in-required";
 
 export type StartPlanBuildInput = {
 	channel: ChannelRecord;

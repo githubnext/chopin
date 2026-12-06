@@ -8,7 +8,7 @@ import {
 
 import { sameToken } from "../auth/machines";
 import { McpTokens } from "../experiments/mcp-token";
-import { decrypted, encrypted, imported } from "../auth/session";
+import { decrypted, encrypted, imported, signedOutSince } from "../auth/session";
 import { WriterLeaseLost } from "../storage/errors";
 import {
 	COPILOT_ANSWER_MS,
@@ -391,7 +391,9 @@ export type AiCredentialsOptions = {
 	 * The current GitHub token of the person a launch runs for, which Chopin renews; undefined when
 	 * Chopin holds no live sign-in of theirs to read it from.
 	 */
-	githubToken: (launch: Pick<AiPlaceholder, "userId" | "machineId">) => Promise<string | undefined>;
+	githubToken: (
+		launch: Pick<AiPlaceholder, "userId" | "machineId" | "channelId" | "owner">,
+	) => Promise<string | undefined>;
 	/**
 	 * Asks Copilot's model API what it takes for a GitHub token, and whether the account can use
 	 * Copilot (see `copilotTokenCheck`).
@@ -1320,6 +1322,7 @@ export class AiCredentials {
 			...(input.owner ? { owner: input.owner } : {}),
 			account: grant.account,
 			expiresAt: input.expiresAt,
+			createdAt: this.#clock(),
 		}));
 	}
 
@@ -1903,11 +1906,6 @@ export class AiCredentials {
 	}
 
 	/**
-	 * Whether a launch is live: its machine still may hold it (`machineMay`: not revoked, and a pool
-	 * machine still its document's runner) under the token it was asked with, its document not
-	 * archived, and what it is for (its run or session) not ended.
-	 */
-	/**
 	 * The digest of the launch credential `launchToken` stands for: the credential itself
 	 * (`chopin_launch_…`), or a model relay token this deployment minted for it (`chopin_ai2_…`),
 	 * with that token's claims. Undefined for anything else.
@@ -1934,12 +1932,20 @@ export class AiCredentials {
 		return { until: Math.min(launch, named.claims?.expiresAt ?? launch) };
 	}
 
+	/**
+	 * Whether a launch is live: its machine still may hold it (`machineMay`: not revoked, and a pool
+	 * machine still its document's runner) under the token it was asked with, its document not
+	 * archived, what it is for (its run or session) not ended, and its person not signed out
+	 * everywhere at or after it was handed out (`signedOutSince`).
+	 */
 	async #launchLive(placeholder: AiPlaceholder): Promise<boolean> {
-		let [machine, channel, owned] = await Promise.all([
+		let [machine, channel, owned, cut] = await Promise.all([
 			placeholder.machineId ? this.#storage.machines.get(placeholder.machineId) : undefined,
 			placeholder.channelId ? this.#storage.channels.get(placeholder.channelId) : undefined,
 			placeholder.owner ? this.#ownerLive(placeholder) : true,
+			signedOutSince(this.#storage, placeholder.userId, placeholder.createdAt),
 		]);
+		if (cut) return false;
 		if (
 			placeholder.machineId
 			&& (!machine || !sameToken(machine, placeholder.machineTokenHash)
@@ -2137,7 +2143,7 @@ export class AiCredentials {
 
 	async #launchToken(
 		record: AiCredentialRecord,
-		launch: Pick<AiPlaceholder, "userId" | "machineId">,
+		launch: Pick<AiPlaceholder, "userId" | "machineId" | "channelId" | "owner">,
 	): Promise<string | undefined> {
 		if (record.kind !== "github-sign-in") return this.#secret(record);
 		return this.#githubToken(launch).catch(() => undefined);

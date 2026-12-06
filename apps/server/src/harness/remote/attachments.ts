@@ -302,6 +302,39 @@ export class PlannerAttachments {
 	}
 
 	/**
+	 * Who the document's Planner runs for and on which login: the account, the login it attached
+	 * through (a machine's own delegated one, on a paired machine), and the machine. Only for the
+	 * server's own bookkeeping.
+	 */
+	owner(
+		channelId: string,
+	): { userId: string; login: string; ownerSessionId: string; machineId?: string } | undefined {
+		let hold = this.#holds.get(channelId);
+		if (!hold) return undefined;
+		return {
+			userId: hold.userId,
+			login: hold.login,
+			ownerSessionId: hold.ownerSessionId,
+			...(hold.machineId !== undefined ? { machineId: hold.machineId } : {}),
+		};
+	}
+
+	/**
+	 * Whether `turn` of the document's Planner, the turn that rests on a login (`Sessions.rest`), still
+	 * runs: its attached client is starting or running it, it asked a question still open, or the
+	 * client hasn't said its files are saved (`AgentLink.runs`); or the hold waits in its hand-over
+	 * window for its client to come back, which may be running it. A hold whose link dropped outside
+	 * that window runs nothing, and neither does any other turn.
+	 */
+	working(channelId: string, turn: { session: string; turn: string }): boolean {
+		let hold = this.#holds.get(channelId);
+		if (!hold) return false;
+		let link = hold.link;
+		if (link) return link.runs(turn);
+		return this.#inWindow(hold);
+	}
+
+	/**
 	 * Whether the client attached to the document is mid-work: replying or asking. A disconnected
 	 * client's kept work is mid-work, as nothing says it ended.
 	 */
@@ -590,8 +623,12 @@ export class PlannerAttachments {
 		) await new Promise(resolve => setTimeout(resolve, LOGIN_POLL_MS));
 	}
 
-	/** The browser login ended: every document it owns through an attachment is released. */
-	async sessionRevoked(sessionId: string): Promise<void> {
+	/**
+	 * The browser login ended: every document it owns through an attachment is released, and nothing
+	 * attaching through it now attaches. A browser that signed out of it while documents' Planner
+	 * turns rested on it (`resting`) keeps those documents held until that work ends.
+	 */
+	async sessionRevoked(sessionId: string, resting?: ReadonlySet<string>): Promise<void> {
 		let origin = this.#auth.config.origin;
 		for (let pending of this.#pending.values()) {
 			if (!pending.sessionIds.has(sessionId)) continue;
@@ -601,7 +638,9 @@ export class PlannerAttachments {
 				? signInEndedRefusal(origin, pending.login)
 				: signInRefusal(origin, pending.login);
 		}
-		let held = [...this.#holds.values()].filter(hold => hold.ownerSessionId === sessionId);
+		let held = [...this.#holds.values()].filter(hold =>
+			hold.ownerSessionId === sessionId && !resting?.has(hold.channelId)
+		);
 		for (let hold of held) this.#invalidate(hold, endedRefusal(origin, hold));
 		await Promise.all(held.map(hold => this.#release(hold)));
 	}

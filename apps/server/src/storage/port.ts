@@ -113,11 +113,14 @@ import type {
 	ResearchWorkspaceSummary,
 	ResetInitialResearchAttempt,
 	ResetInitialResearchAttemptResult,
+	Rested,
+	RestTurn,
 	ResumeBackgroundJob,
 	SaveCheckpoint,
 	SaveDecisionAnswer,
 	SessionCredentials,
 	SettleBackgroundJob,
+	SignedOut,
 	StagedChatAttachments,
 	StartResearchWorkspace,
 	StartResearchWorkspaceResult,
@@ -203,8 +206,41 @@ export interface SessionStore {
 	): Promise<{ deleted: string[]; absent: string[] }>;
 	deleteExpired(now: Date): Promise<number>;
 	/**
-	 * Release all Planner owners; retain only unexpired sessions with encrypted credentials. A
-	 * document whose persisted Planner hold names a retained session keeps that owner.
+	 * Records that `work` rests on login `id` for `turn` of an agent session, in one write that first
+	 * checks the login is unexpired at `now` and still has its cookie (it isn't held), with the login
+	 * read under a lock that a sign-out of it waits on. Every rest of the same agent session's other
+	 * turns, on any login, goes in the same write, with any held login it leaves with no rest
+	 * (`ended`): a session runs one turn at a time. A login keeps one rest of a `work` per agent
+	 * session. Each write of a rest gets a new id (`restId`). Rests of one agent session are written
+	 * one at a time. With `lease`, only while it is held; otherwise unavailable.
+	 */
+	rest(id: string, work: string, turn: RestTurn, now: Date, lease?: Lease): Promise<Rested>;
+	/**
+	 * Removes the rest on login `id` that the write `restId` made, only while it is still that write;
+	 * a held login left with no rest is deleted in the same write. True where the login was deleted.
+	 * With `lease`, only while it is held.
+	 */
+	unrest(id: string, restId: string, lease?: Lease): Promise<boolean>;
+	/**
+	 * A browser's sign-out of login `id`, in one write: kept, without its cookie, while work rests
+	 * on it (`held`, from `now`), else deleted as `delete` does. Either way, in the same write, every
+	 * OAuth grant the login approved ends and it approves none again. With `lease`, only while it is
+	 * held, checked in the same write; once it has passed, nothing changes and it throws unavailable.
+	 */
+	signOut(id: string, now: Date, lease?: Lease): Promise<SignedOut>;
+	/**
+	 * Signs `userId` out everywhere at `now`, in one write: deletes every login of theirs, held or
+	 * not, ends every OAuth grant of theirs, and keeps `now` as the time every launch of theirs that
+	 * started at or before it is refused (`signedOutEverywhereAt`). Returns the deleted logins' ids.
+	 * With `lease`, only while it is held.
+	 */
+	deleteForUser(userId: string, now: Date, lease?: Lease): Promise<string[]>;
+	/** When `userId` was last signed out everywhere (`deleteForUser`), if ever. */
+	signedOutEverywhereAt(userId: string): Promise<Date | undefined>;
+	/**
+	 * Release all Planner owners; retain only unexpired sessions with encrypted credentials, and of
+	 * the held ones only those some work still rests on. A document whose persisted Planner hold
+	 * names a retained session keeps that owner.
 	 */
 	reset(
 		now: Date,
@@ -869,7 +905,11 @@ export interface PlannerCredentialStore {
 	 * that is still the live machine's token, checked in the same write; false when it stored nothing.
 	 */
 	put(credential: PlannerCredential): Promise<boolean>;
-	/** The credential for this digest while it has not expired at `now`. */
+	/**
+	 * The credential for this digest while it has not expired at `now`. Each read here leaves out a
+	 * credential whose requester was signed out everywhere at or after it was handed out
+	 * (`SessionStore.deleteForUser`), and one without a `createdAt` once its requester ever was.
+	 */
 	find(digest: Uint8Array, now: Date): Promise<PlannerCredential | undefined>;
 	/**
 	 * The credential for this digest while it has not expired at `now`, read in one step with what

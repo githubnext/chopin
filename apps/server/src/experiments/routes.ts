@@ -9,6 +9,7 @@ import { MachineCutoffError, MachineError, sameToken } from "../auth/machines";
 import type { StartBreaker, StartBreakerChange, StartBreakerEvent } from "./start-breaker";
 import { machineUser } from "../storage/model";
 import type { ChannelRecord, StoredMachine } from "../storage/model";
+import { signedOutSince } from "../auth/session";
 import type { AuthenticatedSession } from "../auth/session";
 import type { Router } from "../http/router";
 import { canonical as canonicalReport } from "../mcp/create";
@@ -4197,6 +4198,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			console.error(`chopin: could not end the builds of machine ${machineId} -`, error)
 		);
 	});
+	/**
+	 * A run on a machine Chopin still has, as its credentials need it: a build, investigation or
+	 * prototype still under way. None once its starter was signed out everywhere at or after it
+	 * began (`signedOutSince`): every credential of a run asks here, so each is refused from then on.
+	 */
 	async function launchRun(
 		id: string,
 		document: string | undefined,
@@ -4206,13 +4212,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (!["queued", "running", "publishing"].includes(investigation.state)) return undefined;
 			let repository = investigation.input?.source.repository;
 			if (!repository) return undefined;
+			let starter = investigation.input?.authorizer ?? investigation.requester;
+			if (await signedOutSince(auth.storage, starter, investigation.createdAt)) return undefined;
 			let held = investigation.connectionId
 				? connections.get(investigation.connectionId)
 				: undefined;
 			return {
 				kind: investigation.spike ? "spike" : "investigation",
 				repository,
-				starter: investigation.input?.authorizer ?? investigation.requester,
+				starter,
 				...(investigation.claim
 					? await claimedMachine(investigation).then(machineId => machineId ? { machineId } : {})
 					: held
@@ -4228,8 +4236,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!options.implementations) return undefined;
 		let implementations = options.implementations();
 		if (!implementations) fail("unavailable", "Chopin is starting. Try again in a moment.");
-		let build = await implementations.build(document, id);
-		return build && { kind: "build", ...build, documentId: document };
+		let found = await implementations.build(document, id);
+		if (!found) return undefined;
+		let { startedAt, ...build } = found;
+		if (await signedOutSince(auth.storage, build.starter, startedAt)) return undefined;
+		return { kind: "build", ...build, documentId: document };
 	}
 	/** Signs launches' MCP tokens; see `mcp-token.ts`. Every deployment has the key it needs. */
 	let mcpTokens: McpTokens | undefined;
@@ -4756,6 +4767,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * machine for it say (a connector renews them while the Planner runs), else as its placement
 	 * says. Nobody when neither names anyone, as once Chopin withdrew it: a renewal racing that gets
 	 * no token. Credentials naming two people are a move between them, asked about again in a moment.
+	 * Credentials handed out before their requester was signed out everywhere count for nothing
+	 * (`PlannerCredentialStore`), and nor does a placement for a person who ever was: their Planner
+	 * runs again only on credentials handed out since.
 	 */
 	async function plannerHolder(
 		machineId: string,
@@ -4779,7 +4793,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			fail("unavailable", "This document's Planner is moving between people on this machine.");
 		}
 		let requester = live.length ? live[0]!.requester : plannerRequester(machineId, channel);
-		return requester === undefined ? { kind: "none" } : { kind: "guest", requester };
+		if (requester === undefined) return { kind: "none" };
+		if (!live.length && await auth.storage.sessions.signedOutEverywhereAt(requester)) {
+			return { kind: "none" };
+		}
+		return { kind: "guest", requester };
 	}
 	/**
 	 * Whether Chopin still admits the person a launch is for. A sign-in of theirs here is rechecked
@@ -6131,6 +6149,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		);
 		return json({ startBreaker: breakerView(startBreaker) });
 	});
+	/**
+	 * An operator signs a person out everywhere, by their GitHub login: every Chopin sign-in of theirs
+	 * ends at once, signed out of in a browser or not, with every Planner and launch resting on them.
+	 */
+	route("POST", "/api/operators/people/:login/sign-out-everywhere", async (request, params) => {
+		let who = await operator(request);
+		z.object({}).strict().parse(await body(request));
+		let [person] = await auth.storage.users.byLogins([params.login]);
+		if (!person) fail("not-found");
+		let ended = await auth.sessions.signOutEverywhere(person.id);
+		console.info(
+			`chopin: ${who.login} signed @${person.login} out everywhere, ending ${ended} sign-in(s)`,
+		);
+		return json({ signedOut: person.login, ended });
+	});
 	/** An operator sets how many Planners and runs one person may have at once on the pool. */
 	route("PUT", "/api/pool/caps/:userId", async (request, params) => {
 		await operator(request);
@@ -6599,6 +6632,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let { [session]: _saved, ...jobs } = from.jobs;
 			return { ...from, jobs };
 		});
+	}
+	/**
+	 * Whether files `turn` of a document's Planner left on its pool runner aren't known saved yet: it
+	 * is the Planner's own turn begun last there and its client hasn't said it is saved, or a
+	 * background job's turn whose files are pending. Only on the runner leased for the document now,
+	 * never on one spent.
+	 */
+	function runnerUnsaved(documentId: string, turn: { session: string; turn: string }): boolean {
+		for (let [machineId, record] of plannerTurns) {
+			let runner = runnerOf(machineId);
+			if (spent(runner) || runnerDocument(runner) !== documentId) continue;
+			if (record.n > 0 && record.turn === turn.turn && record.saved !== true) return true;
+			if (record.jobs[turn.session] === turn.turn) return true;
+		}
+		return false;
 	}
 	/**
 	 * What a client said of its files, on the document's runner, as `change` makes the runner's
@@ -7788,6 +7836,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		runnerFlushed,
 		runnerJobFlushed,
 		runnerSaving,
+		runnerUnsaved,
 		runnerState,
 		/** Storage's runners read, as before anything is admitted: `runnerState` holds them after. */
 		runnersRead: () => readPoolRunners(),

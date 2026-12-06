@@ -12,6 +12,7 @@ function copy(value: PlannerCredential): PlannerCredential {
 		...value,
 		digest: new Uint8Array(value.digest),
 		expiresAt: new Date(value.expiresAt),
+		...value.createdAt ? { createdAt: new Date(value.createdAt) } : {},
 		...value.machineTokenHash ? { machineTokenHash: new Uint8Array(value.machineTokenHash) } : {},
 	};
 }
@@ -28,8 +29,20 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 			userExists: (id: string) => boolean;
 			/** A document's archive time and last Planner reset; undefined once it is gone. */
 			document: (id: string) => { archivedAt?: Date; plannerResetAt?: Date } | undefined;
+			/** When the person was last signed out everywhere, if ever. */
+			signedOutEverywhereAt: (userId: string) => Date | undefined;
 		},
 	) {}
+
+	/**
+	 * Whether a credential stands: its requester wasn't signed out everywhere at or after it was
+	 * handed out. One without a time counts as handed out before any such sign-out.
+	 */
+	#stands(value: PlannerCredential): boolean {
+		if (value.requester === undefined) return true;
+		let at = this.deps.signedOutEverywhereAt(value.requester);
+		return !at || !!value.createdAt && value.createdAt > at;
+	}
 	async put(credential: PlannerCredential) {
 		if (!this.deps.machineExists(credential.machineId)) {
 			throw missing(`machine ${credential.machineId} does not exist`);
@@ -51,7 +64,7 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 	}
 	async find(digest: Uint8Array, now: Date) {
 		let found = this.#credentials.get(hex(digest));
-		return found && found.expiresAt > now ? copy(found) : undefined;
+		return found && found.expiresAt > now && this.#stands(found) ? copy(found) : undefined;
 	}
 	async standing(
 		digest: Uint8Array,
@@ -71,11 +84,14 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 		return [...this.#credentials.values()]
 			.filter(value =>
 				value.machineId === machineId && value.channelId === channelId && value.expiresAt > now
+				&& this.#stands(value)
 			)
 			.map(copy);
 	}
 	async live(now: Date) {
-		return [...this.#credentials.values()].filter(value => value.expiresAt > now).map(copy);
+		return [...this.#credentials.values()]
+			.filter(value => value.expiresAt > now && this.#stands(value))
+			.map(copy);
 	}
 	async delete(digest: Uint8Array) {
 		return this.#credentials.delete(hex(digest));

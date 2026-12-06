@@ -1332,6 +1332,16 @@ export function hosted(
 									now: auth.clock(),
 								});
 								let session = await auth.sessions.forUser(caller.user.id);
+								// A build is new work: a launch whose person signed out, such as a Planner turn
+								// still finishing on that sign-in, starts none.
+								if (caller.launch && !session) {
+									return {
+										status: "refused",
+										code: "sign-in-required",
+										message: `@${caller.user.login} signed out of Chopin, so no new build starts `
+											+ "for them. They can sign in again to start new work.",
+									};
+								}
 								return callbacks.startBuild!({
 									channel,
 									repository: {

@@ -18,6 +18,7 @@ import { documentRefContract } from "./document-ref-contract";
 import { githubRevocationContract } from "./github-revocation-contract";
 import { githubRefusalContract } from "./github-refusal-contract";
 import { oauthContract } from "./oauth-contract";
+import { heldLoginContract } from "./held-login-contract";
 import { copilotAnswerContract } from "./copilot-answer-contract";
 import { chatThreadContract } from "./chat-thread-contract";
 import { plannerCredentialContract } from "./planner-credential-contract";
@@ -88,6 +89,7 @@ export function storageContract(name: string, factory: Factory): void {
 	githubRefusalContract(name, factory);
 	documentRefContract(name, factory);
 	githubRevocationContract(name, factory);
+	heldLoginContract(name, factory);
 	aiUsageContract(name, factory);
 	deferredTurnContract(name, factory);
 	waitingChatContract(name, factory);

@@ -31,6 +31,7 @@ import { Sessions } from "../auth/session";
 import { GitHubError } from "../github/client";
 import { attachLink } from "../harness/remote/registry";
 import type { AgentLink } from "../harness/remote/link";
+import type { PlannerAttachments } from "../harness/remote/attachments";
 import type { GitHub, GitHubTeamIds } from "../github/client";
 import { Router } from "../http/router";
 import { MemoryStorage } from "../storage/memory/adapter";
@@ -159,6 +160,8 @@ async function setup(
 		githubTools?: true;
 		/** GitHub's pull request endpoints for those tools; GitHub's own unless said. */
 		pullRequestApi?: PullRequestApi;
+		/** Where the server's attached Planners are held; none unless said. */
+		attachments?: () => PlannerAttachments | undefined;
 	} = {},
 ) {
 	let storage = shared?.storage ?? new MemoryStorage();
@@ -457,6 +460,41 @@ async function send(
 		}),
 	))!;
 }
+
+test("an operator signs a person out everywhere, ending every sign-in of theirs; nobody else can", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let refused = await send(context, "POST", "/api/operators/people/alice/sign-out-everywhere", {
+		body: {},
+		cookie: context.bob.cookie,
+	});
+	expect(refused.status).toBe(403);
+	expect((await refused.json()).error).toBe("operator-required");
+	expect(await context.sessions.forUser("alice")).toBeDefined();
+	let other = await context.sessions.issue("bob", {
+		accessToken: "token",
+		accessExpiresIn: 28_800,
+		refreshToken: "refresh",
+		refreshExpiresIn: 86_400,
+	});
+	let done = await send(context, "POST", "/api/operators/people/bob/sign-out-everywhere", {
+		body: {},
+		cookie: context.alice.cookie,
+	});
+	expect(done.status).toBe(200);
+	expect(await done.json()).toEqual({ signedOut: "bob", ended: 2 });
+	expect(await context.sessions.forUser("bob")).toBeUndefined();
+	expect(await context.storage.sessions.get(other.id, new Date())).toBeUndefined();
+	// Their browser is signed out with them.
+	let browser = new Request("https://chopin.test/", {
+		headers: { cookie: context.bob.cookie.split(";")[0]! },
+	});
+	expect(await context.sessions.authenticate(browser)).toBeUndefined();
+	let unknown = await send(context, "POST", "/api/operators/people/nobody/sign-out-everywhere", {
+		body: {},
+		cookie: context.alice.cookie,
+	});
+	expect(unknown.status).toBe(404);
+});
 
 test("only an operator mints a pool pairing key, signed in or with their own GitHub token", async () => {
 	let context = await setup(undefined, { operators: ["alice"] });
@@ -5616,7 +5654,7 @@ async function bobsRunOnPool(world: Awaited<ReturnType<typeof setup>>) {
 	let claim = text(await tool(connection.token, "claim_experiment", { id }));
 	let machine = (path: string, body: unknown) =>
 		request(path, body, undefined, connection.machineToken).then(response => response.json());
-	return { id, claim, machine };
+	return { id, claim, machine, connection };
 }
 
 test("a run's MCP calls get the pull request tools for its document's repository only where GITHUB_TOOLS is on", async () => {
@@ -5863,6 +5901,87 @@ test("no token is minted for a person whose authorization GitHub revoked, until 
 		}
 	}
 	expect(rows).toBe(60);
+});
+
+/**
+ * Signing out everywhere ends every run its person started before it, for good: bob's investigation
+ * on a pool machine gets no GitHub token, MCP token or MCP call again, after he signs in again and
+ * after a restart, while one he starts after signing in again gets them.
+ */
+test("a run begun before its person signed out everywhere gets nothing again, after a new sign-in or a restart", async () => {
+	const MINTS = ["GitHub token", "MCP token", "MCP call"] as const;
+	for (let mint of MINTS) {
+		let { app } = fakeApp(new Set(["bob"]));
+		let world = await setup(undefined, { app });
+		let { id, claim, machine, connection } = await bobsRunOnPool(world);
+		let early = await machine("/api/connector/mcp-token", { run: claim.runToken });
+		let minted = async (server: typeof world, run: { id: string; runToken: string }) => {
+			let ask = (path: string, body: unknown) =>
+				server.request(path, body, undefined, connection.machineToken)
+					.then(response => response.json());
+			if (mint === "GitHub token") {
+				let answer = await ask("/api/connector/github-token", {
+					repository: "org/repo",
+					purpose: "run",
+					run: run.id,
+				});
+				return typeof answer.token === "string";
+			}
+			if (mint === "MCP token") {
+				return typeof (await ask("/api/connector/mcp-token", { run: run.runToken })).token
+					=== "string";
+			}
+			let token = run.id === id
+				? early.token
+				: (await ask("/api/connector/mcp-token", { run: run.runToken })).token;
+			return await server.runtime.mcpCaller(token) !== undefined;
+		};
+		let before = { id, runToken: claim.runToken };
+		expect({ mint, minted: await minted(world, before) }).toEqual({ mint, minted: true });
+
+		expect(await world.sessions.signOutEverywhere("bob")).toBe(1);
+		expect({ mint, minted: await minted(world, before) }).toEqual({ mint, minted: false });
+		await Bun.sleep(2);
+		let again = await world.sessions.issue("bob", {
+			accessToken: "token",
+			accessExpiresIn: 3600,
+			refreshToken: "refresh",
+			refreshExpiresIn: 7200,
+		});
+		expect({ mint, minted: await minted(world, before) }).toEqual({ mint, minted: false });
+		// A run he starts once signed in again is his to run.
+		let later = crypto.randomUUID();
+		let cookie = again.cookie.split(";", 1)[0]!;
+		let next = await world.pairPool();
+		// On another document, as the first still runs on the pool for this one.
+		let elsewhere = await world.document();
+		let created = await world.request(`/api/documents/${elsewhere}/experiments`, {
+			id: later,
+			brief: "Measure again",
+		}, cookie);
+		expect(created.status).toBe(200);
+		await world.request(`/api/documents/${elsewhere}/experiments/${later}/run`, {}, cookie);
+		expect(text(await world.tool(next.token, "wait_for_experiment", {}))).toEqual({ id: later });
+		let claimed = text(await world.tool(next.token, "claim_experiment", { id: later }));
+		let afterward = async () => {
+			let ask = (path: string, body: unknown) =>
+				world.request(path, body, undefined, next.machineToken).then(response => response.json());
+			if (mint === "GitHub token") {
+				return typeof (await ask("/api/connector/github-token", {
+					repository: "org/repo",
+					purpose: "run",
+					run: later,
+				})).token === "string";
+			}
+			let token = (await ask("/api/connector/mcp-token", { run: claimed.runToken })).token;
+			if (mint === "MCP token") return typeof token === "string";
+			return await world.runtime.mcpCaller(token) !== undefined;
+		};
+		expect({ mint, minted: await afterward() }).toEqual({ mint, minted: true });
+		// A restart reads it again from storage.
+		let restarted = await setup({ storage: world.storage, lease: world.lease }, { app });
+		expect({ mint, minted: await minted(restarted, before) }).toEqual({ mint, minted: false });
+	}
 });
 
 /** Whether GitHub was asked to revoke each of `tokens`, waiting a little for it. */
@@ -6750,6 +6869,60 @@ test("a build's credential gets a token for Chopin's tools only on the machine i
 	expect((await minted.json()).token).toStartWith("chopin_mcp2_");
 });
 
+test("a build begun before its person signed out everywhere gets no token for Chopin's tools again, and one begun after does", async () => {
+	let builds = new Map<
+		string,
+		{ repository: string; starter: string; machineId?: string; startedAt?: number }
+	>();
+	let implementations = () =>
+		({
+			build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+			going: async () => [],
+			place: async () => {},
+			connected: async () => {},
+		}) as unknown as ImplementationConnector;
+	let { documentId, pairRunner, runtime, request, sessions } = await setup(undefined, {
+		implementations,
+	});
+	let connection = await pairRunner(documentId, "bob");
+	let build = (startedAt?: number) => {
+		let id = crypto.randomUUID();
+		builds.set(`${documentId} ${id}`, {
+			repository: "org/repo",
+			starter: "bob",
+			machineId: connection.machine,
+			...(startedAt === undefined ? {} : { startedAt }),
+		});
+		return runtime.connections.runToken(
+			connection.connection.id,
+			documentId,
+			id,
+			1,
+			"implementation",
+		);
+	};
+	let mint = async (runToken: string) => {
+		let answer = await request(
+			"/api/connector/mcp-token",
+			{ run: runToken },
+			undefined,
+			connection.machineToken,
+		);
+		return answer.status === 200 ? "minted" : (await answer.json()).error;
+	};
+	let earlier = build(Date.now() - 1_000);
+	// One recorded before builds kept when they began counts as begun before.
+	let untimed = build();
+	expect(await mint(earlier)).toBe("minted");
+	expect(await mint(untimed)).toBe("minted");
+	await sessions.signOutEverywhere("bob");
+	await Bun.sleep(2);
+	let later = build(Date.now());
+	expect(await mint(earlier)).toBe("run-unknown");
+	expect(await mint(untimed)).toBe("run-unknown");
+	expect(await mint(later)).toBe("minted");
+});
+
 test("a launch's token reaches Chopin's tools until its machine token is replaced, and its token for another audience never does", async () => {
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
 	let { documentId, request, pairRunner, runtime, auth, clock } = await setup(undefined, {
@@ -7523,6 +7696,89 @@ test("a retried investigation gets a new login to its repository's database, and
 	expect(server.admits(after.login, after.password, database, new Date())).toBe(true);
 });
 
+test("a pool machine's Planner whose credential was handed out before its person signed out everywhere gets nothing again, and one handed out after does", async () => {
+	let { auth, documentId, request, storage, lease, ask, runtime, sessions } =
+		await repositoryStoreSetup();
+	let { machine, token } = await auth.machines.pairPool("pool-linux-1");
+	expect(
+		await storage.machines.lease(lease, machine.id, {
+			key: runnerKey(documentId, "alice"),
+			document: documentId,
+			userId: "alice",
+		}, new Date()),
+	).toBe(true);
+	let credential = async (createdAt: Date) => {
+		let value = "chopin_p_" + crypto.randomUUID().replaceAll("-", "").padEnd(43, "q");
+		await storage.plannerCredentials.put({
+			digest: credentialDigest(value),
+			machineId: machine.id,
+			channelId: documentId,
+			expiresAt: new Date(Date.now() + 900_000),
+			requester: "alice",
+			createdAt,
+		});
+		return value;
+	};
+	let mcp = async (planner: string) => {
+		let answer = await request("/api/connector/mcp-token", { planner }, undefined, token);
+		return answer.status === 200 ? (await answer.json()).token as string : undefined;
+	};
+	let github = async () =>
+		(await (await request(
+			"/api/connector/github-token",
+			{ repository: "org/repo", purpose: "planner", document: documentId },
+			undefined,
+			token,
+		)).json()) as { token?: string; error?: string };
+	let earlier = await credential(new Date(Date.now() - 1_000));
+	let mcpToken = await mcp(earlier);
+	expect(mcpToken).toStartWith("chopin_mcp2_");
+	expect(await runtime.mcpCaller(mcpToken!)).toBeDefined();
+	expect((await ask(token, { planner: earlier })).status).toBe(200);
+	expect((await github()).token).toStartWith("ghs_");
+
+	await sessions.signOutEverywhere("alice");
+	await Bun.sleep(2);
+	expect(await runtime.mcpCaller(mcpToken!)).toBeUndefined();
+	expect(await mcp(earlier)).toBeUndefined();
+	expect((await ask(token, { planner: earlier })).status).not.toBe(200);
+	// Nor a GitHub token for it.
+	expect((await github()).error).toBe("run-unknown");
+
+	let later = await credential(new Date());
+	expect(await mcp(later)).toStartWith("chopin_mcp2_");
+	expect((await ask(token, { planner: later })).status).toBe(200);
+	expect((await github()).token).toStartWith("ghs_");
+});
+
+test("a Planner held for a person who signed out everywhere gets no GitHub token through its hold alone", async () => {
+	let held: { machineId: string; userId: string } | undefined;
+	let { app } = fakeApp();
+	let { auth, documentId, request, storage, lease, sessions } = await setup(undefined, {
+		app,
+		attachments: () => ({ holding: () => held }) as unknown as PlannerAttachments,
+	});
+	let { machine, token } = await auth.machines.pairPool("pool-linux-1");
+	expect(
+		await storage.machines.lease(lease, machine.id, {
+			key: runnerKey(documentId, "alice"),
+			document: documentId,
+			userId: "alice",
+		}, new Date()),
+	).toBe(true);
+	held = { machineId: machine.id, userId: "alice" };
+	let github = async () =>
+		(await (await request(
+			"/api/connector/github-token",
+			{ repository: "org/repo", purpose: "planner", document: documentId },
+			undefined,
+			token,
+		)).json()) as { token?: string; error?: string };
+	expect((await github()).token).toStartWith("ghs_");
+	await sessions.signOutEverywhere("alice");
+	expect((await github()).error).toBe("run-unknown");
+});
+
 test("a launch gets a login of its own to its repository's database, shown its own credential", async () => {
 	let { documentId, document, pairRunner, planner, ask, end, server } =
 		await repositoryStoreSetup();
@@ -7885,6 +8141,29 @@ test("a launch's credential and its machine's token are exchanged at /oauth/toke
 	})).json();
 	expect(brief.expires_in).toBeLessThanOrEqual(600);
 	expect(tokens.read(brief.access_token, Date.now(), "mcp")?.expiresAt).toBe(shorter.getTime());
+});
+
+test("a token exchanged for a run begun before its person signed out everywhere reaches nothing, and none is exchanged for it again", async () => {
+	let { exchange, connection, runToken, runtime, auth, sessions } = await buildOnRunner();
+	let asked = {
+		resource: "https://chopin.test/mcp",
+		subject_token: runToken,
+		subject_token_type: RUN_CREDENTIAL_TYPE,
+		actor_token: connection.machineToken,
+		actor_token_type: MACHINE_TOKEN_TYPE,
+	};
+	let body = await (await exchange(asked)).json();
+	let adapter = hosted(auth as never, undefined, { launchCaller: runtime.mcpCaller });
+	let caller = (token: string) =>
+		adapter.caller(
+			new Request("https://chopin.test/mcp", { headers: { authorization: `Bearer ${token}` } }),
+		);
+	expect((await caller(body.access_token))?.user).toMatchObject({ id: "bob" });
+	await sessions.signOutEverywhere("bob");
+	expect(await caller(body.access_token)).toBeUndefined();
+	let again = await exchange(asked);
+	expect(again.status).toBe(400);
+	expect(await again.json()).toMatchObject({ error: "invalid_grant" });
 });
 
 test("a credential that runs out while its token is made gets no token, at /oauth/token or at /api/connector/mcp-token", async () => {

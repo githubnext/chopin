@@ -150,10 +150,16 @@ export class ActiveOwnerBindings {
 		}
 	}
 
-	revokeSession(sessionId: string): void {
-		this.#revokedSessions.add(sessionId);
+	/**
+	 * The login ended: every binding through it ends, and none is made again. A browser that signed
+	 * out of it while documents' Planner turns rested on it (`resting`) ends only the others' now.
+	 */
+	revokeSession(sessionId: string, resting?: ReadonlySet<string>): void {
+		if (!resting) this.#revokedSessions.add(sessionId);
 		for (let state of this.#states) {
-			if (state.ownerSessionId === sessionId) this.#abort(state, "session-revoked");
+			if (state.ownerSessionId === sessionId && !resting?.has(state.channelId)) {
+				this.#abort(state, "session-revoked");
+			}
 		}
 	}
 
