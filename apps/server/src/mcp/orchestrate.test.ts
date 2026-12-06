@@ -177,7 +177,6 @@ describe("MCP orchestrate tool end-to-end", () => {
 			label: "Chopin pool",
 			checkouts: [],
 			anyRepository: true,
-			expiresAt: Number.MAX_SAFE_INTEGER,
 			about: { guests: true },
 		};
 

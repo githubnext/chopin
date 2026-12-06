@@ -512,3 +512,11 @@ test("a heartbeat that comes in as its connection ends, or as its life runs out,
 	let live = shared(connections, 1);
 	expect(connections.touch(live)).toBe(true);
 });
+
+test("revoking a connection this process never knew leaves it unknown, with no end to count from", () => {
+	let connections = new Connections();
+	let id = crypto.randomUUID();
+	void connections.revoke(id);
+	expect(connections.known(id)).toBe(false);
+	expect(connections.endedFor(id)).toBeUndefined();
+});

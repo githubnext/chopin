@@ -193,7 +193,6 @@ async function setupBuildFixture(options: {
 		label: "Chopin pool",
 		checkouts: [],
 		anyRepository: true,
-		expiresAt: Number.MAX_SAFE_INTEGER,
 		about: { guests: true },
 	};
 	let line = {

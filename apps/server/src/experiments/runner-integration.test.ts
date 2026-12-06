@@ -3611,8 +3611,9 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 			await m1.reconnect();
 			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([doc]);
-			// The old connection times out after the new one opened: nothing is lost.
-			old.expiresAt = 0;
+			// The old connection ends after the new one opened, as when its time runs out: nothing is
+			// lost.
+			await env.runtime.connections.revoke(old.id);
 			await env.runtime.sweep();
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", connected: true });
 			expect(env.runtime.runnerState(m1.id).gone).toBeUndefined();
