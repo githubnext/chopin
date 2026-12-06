@@ -3639,6 +3639,11 @@ describe("apps that name themselves by the URL of their metadata document", () =
 		let shaped = await handle(authorizePath("https://editor.example:8443/client.json"));
 		expect(shaped.status).toBe(400);
 		expect(shaped.headers.get("location")).toBeNull();
+		// A web address over plain HTTP is no client ID Chopin reads, and the page says why.
+		let plain = await handle(authorizePath("http://editor.example/client.json"));
+		expect(plain.status).toBe(400);
+		expect(plain.headers.get("location")).toBeNull();
+		expect(await plain.text()).toContain("A client ID that is a web address must use HTTPS.");
 	});
 
 	it("approves only a redirect URI its document lists now, and each code keeps its own", async () => {
