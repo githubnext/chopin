@@ -215,6 +215,7 @@ const UNSAVED_WHY: Record<string, string> = {
 	"save-failed": "Saving failed on its machine.",
 	"capture-timed-out": "Saving took too long.",
 	"save-timed-out": "Saving took too long.",
+	"turn-not-issued": "Its machine asked to save for a reply Chopin never sent.",
 };
 const UNSAVED_WHY_GENERIC = "Chopin couldn't confirm they were saved.";
 /** The things a machine names that are the work itself, never why it wasn't saved. */

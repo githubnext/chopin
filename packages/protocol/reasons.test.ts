@@ -219,6 +219,9 @@ describe("a notice that a session's files were dropped", () => {
 		expect(why("head-missing")).toBe("This session's last save was missing from the store.");
 		expect(why("save-unchanged")).toBe("Its machine's save didn't cover the last reply.");
 		expect(why("save-timed-out")).toBe("Saving took too long.");
+		expect(why("turn-not-issued")).toBe(
+			"Its machine asked to save for a reply Chopin never sent.",
+		);
 		expect(why("credential-in-image")).toBe(
 			"A save would have held a credential, so its machine refused it.",
 		);
@@ -244,6 +247,7 @@ describe("a notice that a session's files were dropped", () => {
 				"checkpoint-not-confirmed",
 				"save-failed",
 				"capture-timed-out",
+				"turn-not-issued",
 				"save-timed-out",
 			]
 		) {
