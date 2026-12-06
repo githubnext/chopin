@@ -684,3 +684,29 @@ test("a catalog read authenticated with a model relay token is served only while
 	expect(await stepping.credentials.forLaunch(other.grants[0]!.placeholder, brief, () => "served"))
 		.toEqual({ refused: "launch-ended" });
 });
+
+test("no launch is made on the word of a person whose GitHub refusal is pending or recorded, and one is again once it ends", async () => {
+	let { storage, credentials, launch } = await world();
+	await credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+	let stored = 0;
+	let put = storage.aiPlaceholders.put.bind(storage.aiPlaceholders);
+	storage.aiPlaceholders.put = async (...args) => {
+		stored++;
+		return put(...args);
+	};
+	let at = new Date();
+	await storage.githubRefusals.pend("U_mona", at, "check-failed");
+	await expect(launch()).rejects.toMatchObject({
+		name: "AiCredentialError",
+		status: 503,
+		message: expect.stringContaining("GitHub hasn't confirmed this person's sign-in yet"),
+	});
+	expect(stored).toBe(0);
+	await storage.githubRefusals.settle("U_mona", new Date(at.getTime() + 1));
+	expect((await launch()).grants.map(grant => grant.provider)).toEqual(["openai"]);
+
+	expect(await storage.githubRefusals.refuse("U_mona", new Date(), new Date())).toBe(true);
+	stored = 0;
+	await expect(launch()).rejects.toMatchObject({ status: 403 });
+	expect(stored).toBe(0);
+});
