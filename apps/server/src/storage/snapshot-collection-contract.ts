@@ -1,0 +1,379 @@
+import { describe, expect, it } from "bun:test";
+import { generateKeyPairSync, randomInt } from "node:crypto";
+
+import { signer } from "../experiments/pool-signed";
+import { runnerKey } from "../experiments/runner-key";
+import {
+	acknowledgeSnapshot,
+	markSnapshotLoss,
+	prepareSnapshotWake,
+	storeIssuedSnapshotTurn,
+} from "../experiments/snapshot-generations";
+import { contractId as id, openedStorage, userAndChannel } from "./contract-support";
+import { machine } from "./machine-contract";
+
+import type { StorageFactory } from "./contract-support";
+import type { Lease, SnapshotBase } from "./model";
+import type { StorageAdapter } from "./port";
+
+/** A pool machine whose helper key is bound, with the key that signs its checkpoints. */
+export async function helper(storage: StorageAdapter, userId: string) {
+	let key = signer(
+		generateKeyPairSync("ed25519").privateKey.export({ format: "pem", type: "pkcs8" }).toString(),
+	);
+	let input = machine(userId, {
+		owner: { kind: "pool" },
+		repositories: [],
+		autoRun: false,
+		vmId: crypto.randomUUID(),
+	});
+	delete input.credentials;
+	await storage.machines.create(input);
+	let now = new Date();
+	let challenge = {
+		nonce: String(randomInt(5_000_000_000, 10_000_000_000)),
+		purpose: "register-key" as const,
+		machineId: input.id,
+		payload: id("payload"),
+		issuedAt: now,
+		expiresAt: new Date(now.getTime() + 60_000),
+	};
+	expect(await storage.machines.reservePoolImageChallenge(challenge, now)).toBe("reserved");
+	expect(
+		await storage.machines.bindPoolImageKey(input, input.vmId!, key.publicKey, {
+			...challenge,
+			documentExpiresAt: challenge.expiresAt,
+		}, now),
+	).toBe(true);
+	return { machine: input, key };
+}
+
+/** A builder lease of `machineId` for a base of `repositoryId`. */
+function builderOf(machineId: string, repositoryId: string) {
+	let at = new Date();
+	return {
+		id: crypto.randomUUID(),
+		machineId,
+		baseId: crypto.randomUUID(),
+		repositoryId,
+		repositoryOwner: "octo-org",
+		repositoryName: "score",
+		commit: "a".repeat(40),
+		os: "linux" as const,
+		image: "2026.1205.1345",
+		keyId: "0123456789abcdef",
+		leasedAt: at,
+		expiresAt: new Date(at.getTime() + 60 * 60_000),
+	};
+}
+
+/** Builds and records a base of `repositoryId` on a new builder, as its helper signed it. */
+export async function recordedBase(
+	storage: StorageAdapter,
+	lease: Lease,
+	userId: string,
+	repositoryId: string,
+): Promise<SnapshotBase> {
+	let { machine: built } = await helper(storage, userId);
+	let builder = builderOf(built.id, repositoryId);
+	expect(await storage.machines.leaseBuilder(lease, builder, new Date(), built.tokenHash)).toBe(
+		true,
+	);
+	let base: SnapshotBase = {
+		id: builder.baseId,
+		builderLease: builder.id,
+		repositoryId,
+		os: "linux",
+		image: builder.image,
+		kind: "blueprint",
+		digest: "b".repeat(64),
+		contentId: `base-${"a".repeat(32)}`,
+		rawSha256: "1".repeat(64),
+		compactSha256: "2".repeat(64),
+		machineId: built.id,
+		keyId: builder.keyId,
+		recordedAt: new Date(),
+	};
+	expect(await storage.machines.recordBase(lease, base, new Date(), built.tokenHash)).toBe(
+		"recorded",
+	);
+	expect(await storage.machines.spend(lease, built.id, new Date())).toBe(true);
+	return base;
+}
+
+export function snapshotCollectionContract(name: string, factory: StorageFactory) {
+	describe(`${name} snapshot collections`, () => {
+		/** A document, its repository's base, and a runner of it that has woken with that base. */
+		async function wokenDocument(storage: StorageAdapter) {
+			let { userId, channelId, repositoryId, lease } = await userAndChannel(storage);
+			let base = await recordedBase(storage, lease, userId, repositoryId);
+			let runner = await leasedRunner(storage, lease, userId, channelId);
+			expect(await wake(storage, lease, channelId, runner.machine.id, base)).toBe("ready");
+			return { userId, channelId, repositoryId, lease, base, runner };
+		}
+		async function leasedRunner(
+			storage: StorageAdapter,
+			lease: Lease,
+			userId: string,
+			channelId: string,
+		) {
+			let runner = await helper(storage, userId);
+			expect(
+				await storage.machines.lease(lease, runner.machine.id, {
+					key: runnerKey(channelId, userId),
+					document: channelId,
+					userId,
+				}, new Date()),
+			).toBe(true);
+			return runner;
+		}
+		async function wake(
+			storage: StorageAdapter,
+			lease: Lease,
+			channelId: string,
+			machineId: string,
+			base: SnapshotBase,
+		) {
+			let woken = await storage.machines.editSnapshots(
+				lease,
+				channelId,
+				machineId,
+				view => prepareSnapshotWake(view, channelId, base),
+				{ baseSignerId: base.machineId, pinBase: { id: base.id, os: base.os, image: base.image } },
+			);
+			return woken?.kind;
+		}
+		/** Its runner saves turn `turn` as `generation`, as the helper signed it: whether it was recorded. */
+		async function save(
+			storage: StorageAdapter,
+			lease: Lease,
+			channelId: string,
+			runner: Awaited<ReturnType<typeof helper>>,
+			base: SnapshotBase,
+			generation: number,
+		) {
+			let turn = `turn-${generation}`;
+			let at = Date.now();
+			let current = (await storage.machines.get(runner.machine.id))!.plannerTurn;
+			expect(
+				await storage.machines.plannerRecord(lease, runner.machine.id, {
+					plannerTurn: (current ?? 0) + 1,
+					plannerTurnId: turn,
+				}, current),
+			).toBe(true);
+			await storage.machines.editSnapshots(
+				lease,
+				channelId,
+				runner.machine.id,
+				view => storeIssuedSnapshotTurn(view, channelId, { turn }),
+			);
+			let digest = String(generation).repeat(64);
+			let attestation = runner.key.sign("checkpoint", at + 60_000, {
+				document: channelId,
+				chain: "planner-0",
+				generation,
+				baseId: base.id,
+				digest,
+				turn,
+			});
+			return await storage.machines.editSnapshots(
+				lease,
+				channelId,
+				runner.machine.id,
+				view =>
+					acknowledgeSnapshot(view, channelId, {
+						turn,
+						generation,
+						attestation,
+						snapshot: `snap-${String(generation).repeat(32)}`,
+						manifestSha256: digest,
+					}, at),
+			);
+		}
+
+		it("begins a document's collection only once no runner lease of it lives and no loss of it waits, keeping its current chain's generations", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, repositoryId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				// The runner's lease lives: its next save may name what a collection would delete.
+				expect(await storage.machines.beginDocumentCollection(lease, repositoryId, channelId)).toBe(
+					"busy",
+				);
+				// Lost mid-turn, its last save may still be adopted, so nothing goes until that settles.
+				expect(
+					await storage.machines.plannerRecord(lease, runner.machine.id, {
+						plannerTurn: 2,
+						plannerTurnId: "turn-2",
+					}, 1),
+				).toBe(true);
+				expect(await storage.machines.spend(lease, runner.machine.id, new Date())).toBe(true);
+				expect(
+					await storage.machines.editSnapshots(
+						lease,
+						channelId,
+						runner.machine.id,
+						view => markSnapshotLoss(view, Date.now()),
+					),
+				).toBe(true);
+				expect(await storage.machines.beginDocumentCollection(lease, repositoryId, channelId)).toBe(
+					"busy",
+				);
+				await storage.machines.editSnapshots(lease, channelId, undefined, view => ({
+					result: undefined,
+					state: { ...view.state!, loss: { ...view.state!.loss!, settled: true } },
+				}));
+				let begun = await storage.machines.beginDocumentCollection(lease, repositoryId, channelId);
+				expect(begun).toEqual({
+					epoch: expect.any(Number),
+					chain: "planner-0",
+					generations: [{
+						chain: "planner-0",
+						generation: 1,
+						snapshotId: `snap-${"1".repeat(32)}`,
+						manifestSha256: "1".repeat(64),
+					}],
+				});
+				// One collection of a document at a time.
+				expect(await storage.machines.beginDocumentCollection(lease, repositoryId, channelId)).toBe(
+					"busy",
+				);
+				// A prefix under another repository by this document's id isn't its to judge.
+				expect(await storage.machines.beginDocumentCollection(lease, id("other"), channelId)).toBe(
+					"busy",
+				);
+				if (begun !== "busy") await storage.machines.endCollection(lease, begun.epoch);
+				// After a reset, only the new chain is kept, and it has recorded nothing yet.
+				await storage.channels.markPlannerReset(channelId, new Date(Date.now() + 1_000));
+				let reset = await storage.machines.beginDocumentCollection(lease, repositoryId, channelId);
+				expect(reset !== "busy" && reset.chain).toMatch(/^planner-[1-9]\d*$/);
+				expect(reset !== "busy" && reset.generations).toEqual([]);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps an archived document's chain, and nothing of a deleted one", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, repositoryId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				expect(await storage.machines.spend(lease, runner.machine.id, new Date())).toBe(true);
+				await storage.channels.archive({ id: channelId, now: new Date(), lease });
+				let archived = await storage.machines.beginDocumentCollection(
+					lease,
+					repositoryId,
+					channelId,
+				);
+				expect(archived !== "busy" && archived.generations.map(kept => kept.generation)).toEqual([
+					1,
+				]);
+				if (archived !== "busy") await storage.machines.endCollection(lease, archived.epoch);
+				await storage.channels.delete({ id: channelId, lease });
+				expect(await storage.machines.beginDocumentCollection(lease, repositoryId, channelId))
+					.toEqual({ epoch: expect.any(Number), generations: [] });
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("holds back a document's wakes and saves while its collection is under way, and lets them through once it ends", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { userId, channelId, repositoryId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				expect(await storage.machines.spend(lease, runner.machine.id, new Date())).toBe(true);
+				let begun = await storage.machines.beginDocumentCollection(lease, repositoryId, channelId);
+				if (begun === "busy") throw new Error("the collection didn't begin");
+				// A runner leased while it runs gets no credential to write with until it ends.
+				let next = await leasedRunner(storage, lease, userId, channelId);
+				expect(await wake(storage, lease, channelId, next.machine.id, base)).toBe("pending");
+				// Its plan is written once, before anything is deleted, and is what a restart finishes.
+				let plan = [{ name: `${repositoryId}/${channelId}/manifests/snap-x.json`, etag: '"0x1"' }];
+				expect(await storage.machines.planCollection(lease, begun.epoch, plan)).toBe(true);
+				expect(await storage.machines.planCollection(lease, begun.epoch, [])).toBe(false);
+				expect(await storage.machines.unfinishedCollections()).toContainEqual({
+					epoch: begun.epoch,
+					scope: { kind: "document", repositoryId, document: channelId },
+					plan,
+				});
+				await storage.machines.endCollection(lease, begun.epoch);
+				expect(
+					(await storage.machines.unfinishedCollections()).some(found =>
+						found.epoch === begun.epoch
+					),
+				).toBe(false);
+				expect(await storage.machines.planCollection(lease, begun.epoch, plan)).toBe(false);
+				expect(await wake(storage, lease, channelId, next.machine.id, base)).toBe("ready");
+				expect(await save(storage, lease, channelId, next, base, 2)).toBe(true);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("collects a repository's bases only while no builder of it is open, keeping each that is current, pinned or named, and holds back builders and pins meanwhile", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { userId, channelId, repositoryId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				// A newer base: the first is no longer current, but the chain is pinned to it.
+				let newer = await recordedBase(storage, lease, userId, repositoryId);
+				// A build under way: its base's folder may be half written.
+				let { machine: building } = await helper(storage, userId);
+				let open = builderOf(building.id, repositoryId);
+				expect(await storage.machines.leaseBuilder(lease, open, new Date(), building.tokenHash))
+					.toBe(
+						true,
+					);
+				expect(await storage.machines.beginBasesCollection(lease, repositoryId)).toBe("busy");
+				expect(await storage.machines.spend(lease, building.id, new Date())).toBe(true);
+				let begun = await storage.machines.beginBasesCollection(lease, repositoryId);
+				if (begun === "busy") throw new Error("the collection didn't begin");
+				expect(begun.bases.sort()).toEqual([base.id, newer.id].sort());
+				expect(await storage.machines.beginBasesCollection(lease, repositoryId)).toBe("busy");
+				// No builder is leased, no base recorded and no new chain pinned until it ends.
+				let { machine: later } = await helper(storage, userId);
+				let held = builderOf(later.id, repositoryId);
+				expect(await storage.machines.leaseBuilder(lease, held, new Date(), later.tokenHash)).toBe(
+					false,
+				);
+				await storage.channels.markPlannerReset(channelId, new Date(Date.now() + 1_000));
+				expect(await storage.machines.spend(lease, runner.machine.id, new Date())).toBe(true);
+				let next = await leasedRunner(storage, lease, userId, channelId);
+				expect(await wake(storage, lease, channelId, next.machine.id, newer)).toBe("pending");
+				await storage.machines.endCollection(lease, begun.epoch);
+				// A new chain is pinned only to the current base.
+				expect(await wake(storage, lease, channelId, next.machine.id, base)).toBe("pending");
+				expect(await wake(storage, lease, channelId, next.machine.id, newer)).toBe("ready");
+				expect(await storage.machines.leaseBuilder(lease, held, new Date(), later.tokenHash)).toBe(
+					true,
+				);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps what each document's last collection found, the newest collection's word winning", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, repositoryId, lease } = await userAndChannel(storage);
+				let usage = { document: channelId, repositoryId, bytes: 10, objects: 2 };
+				await storage.machines.recordSnapshotUsage(lease, 5, usage);
+				await storage.machines.recordSnapshotUsage(lease, 4, { ...usage, bytes: 99 });
+				let found = await storage.machines.snapshotUsage();
+				expect(found.find(kept => kept.document === channelId)).toEqual(usage);
+				await storage.machines.recordSnapshotUsage(lease, 6, { ...usage, bytes: 7 });
+				expect(
+					(await storage.machines.snapshotUsage()).find(kept => kept.document === channelId)?.bytes,
+				).toBe(7);
+				// A deleted document's saved files are no one's to count.
+				await storage.channels.delete({ id: channelId, lease });
+				expect(
+					(await storage.machines.snapshotUsage()).some(kept => kept.document === channelId),
+				).toBe(false);
+			} finally {
+				await storage.close();
+			}
+		});
+	});
+}

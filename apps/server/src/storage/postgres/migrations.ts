@@ -348,6 +348,9 @@ const MIGRATIONS = [{
 }, {
 	id: "119_builder_lease_too_large",
 	path: join(import.meta.dir, "migrations/119_builder_lease_too_large.sql"),
+}, {
+	id: "099_snapshot_collections",
+	path: join(import.meta.dir, "migrations/099_snapshot_collections.sql"),
 }] satisfies Migration[];
 
 /** Navigation shipped as 002 before document slugs claimed that number on main. */

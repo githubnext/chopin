@@ -4772,6 +4772,64 @@ test("a pool status token reads the pool's machines and nothing else, until revo
 	expect((await send(context, "GET", "/api/pool/machines", { token })).status).toBe(401);
 });
 
+test("an operator or a pool status token reads what each document's saved files take, the largest first, and nobody else does", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let lease = await context.storage.leases.acquire("chopin:writer", "test", 60_000);
+	let channels = await Promise.all(["big", "small"].map(async title => {
+		let channel = { id: crypto.randomUUID(), repositoryId: "R_score" };
+		await context.storage.channels.create({
+			...channel,
+			repositoryOwner: "octo-org",
+			repositoryName: "score",
+			title,
+			createdBy: "alice",
+			now: new Date(),
+		});
+		return channel;
+	}));
+	await context.storage.machines.recordSnapshotUsage(lease!, 1, {
+		document: channels[1]!.id,
+		repositoryId: channels[1]!.repositoryId,
+		bytes: 2_048,
+		objects: 3,
+	});
+	await context.storage.machines.recordSnapshotUsage(lease!, 2, {
+		document: channels[0]!.id,
+		repositoryId: channels[0]!.repositoryId,
+		bytes: 5_000_000,
+		objects: 40,
+	});
+	let created = await send(context, "POST", "/api/pool/status-tokens", {
+		body: { name: "storage" },
+		cookie: context.alice.cookie,
+	});
+	let { token } = await created.json();
+	for (let asked of [{ token }, { cookie: context.alice.cookie }]) {
+		let read = await send(context, "GET", "/api/pool/snapshot-storage", asked);
+		expect([read.status, await read.json()]).toEqual([200, {
+			bytes: 5_002_048,
+			documents: [
+				{
+					document: channels[0]!.id,
+					repository: channels[0]!.repositoryId,
+					bytes: 5_000_000,
+					objects: 40,
+				},
+				{
+					document: channels[1]!.id,
+					repository: channels[1]!.repositoryId,
+					bytes: 2_048,
+					objects: 3,
+				},
+			],
+		}]);
+	}
+	expect(
+		(await send(context, "GET", "/api/pool/snapshot-storage", { cookie: context.bob.cookie }))
+			.status,
+	).toBe(403);
+});
+
 test("a pool machine's probe credential reaches only its own scratch prefix, and a person's machine gets none", async () => {
 	let context = await setup(undefined, { snapshotStore: fakeSnapshotStore() });
 	let paired = await context.pairPool();
