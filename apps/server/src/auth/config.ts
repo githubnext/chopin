@@ -9,6 +9,7 @@ import { type Signer, signer } from "../experiments/pool-signed";
 import { userHome } from "../home";
 
 import type { CredentialVault } from "./sealing";
+import type { KeyVaultKeyId } from "../azure/key-vault";
 import type { KeyObject } from "node:crypto";
 import type { PoolAttestationConfig } from "../experiments/pool-attestation";
 import type { AppKey } from "../github/app-key";
@@ -245,11 +246,33 @@ export function credentialVault(
 		...(options.fetch ? { fetch: options.fetch } : {}),
 	});
 	let key = new KeyVaultKey(
-		keyVaultKeyId(vault, "CREDENTIAL_KEY_VAULT_KEY"),
+		credentialKeyVaultKey(vault),
 		token,
 		options.fetch ? { fetch: options.fetch } : {},
 	);
 	return { key, seal };
+}
+
+/**
+ * CREDENTIAL_KEY_VAULT_KEY's key, without a version: Chopin seals under the key's newest version, so
+ * a new version rotates it. A version would pin every new seal to itself, and rotate nothing.
+ */
+function credentialKeyVaultKey(value: string): KeyVaultKeyId {
+	let example = "https://VAULT.vault.azure.net/keys/NAME";
+	let id: KeyVaultKeyId;
+	try {
+		id = keyVaultKeyId(value, "CREDENTIAL_KEY_VAULT_KEY");
+	} catch {
+		throw new Error(
+			`CREDENTIAL_KEY_VAULT_KEY must be a Key Vault key identifier without a version, such as ${example}`,
+		);
+	}
+	if (id.version) {
+		throw new Error(
+			`CREDENTIAL_KEY_VAULT_KEY names a version of its key: drop the /VERSION part, as in ${example}. Chopin seals under the key's newest version, so creating a new version rotates it.`,
+		);
+	}
+	return id;
 }
 
 /**

@@ -247,7 +247,12 @@ describe("CREDENTIAL_KEY_VAULT_KEY and CREDENTIAL_SEAL", () => {
 				],
 				[
 					{ CREDENTIAL_KEY_VAULT_KEY: "https://example.com/keys/credentials" },
-					"CREDENTIAL_KEY_VAULT_KEY must be a Key Vault key identifier, such as https://<vault>.vault.azure.net/keys/<name>/<version>",
+					"CREDENTIAL_KEY_VAULT_KEY must be a Key Vault key identifier without a version, such as https://VAULT.vault.azure.net/keys/NAME",
+				],
+				// A version would pin every new seal to itself, so a new version would rotate nothing.
+				[
+					{ CREDENTIAL_KEY_VAULT_KEY: `${KEY}/${"a".repeat(32)}` },
+					"CREDENTIAL_KEY_VAULT_KEY names a version of its key: drop the /VERSION part, as in https://VAULT.vault.azure.net/keys/NAME. Chopin seals under the key's newest version, so creating a new version rotates it.",
 				],
 			] as [Record<string, string>, string][]
 		) {
