@@ -7,7 +7,7 @@ import {
 	publicEncrypt,
 } from "node:crypto";
 
-import { KeyVaultKey, keyVaultKeyId } from "../azure/key-vault";
+import { KeyVaultError, KeyVaultKey, keyVaultKeyId } from "../azure/key-vault";
 import { StorageError } from "../storage/errors";
 import {
 	CredentialKeyUnavailable,
@@ -41,6 +41,10 @@ function vault() {
 		let used = operation ? version! : state.current;
 		state.calls.push(`${url.hostname} ${operation ?? version} ${used}`);
 		if (!state.up) return Response.json({ error: { code: "Forbidden" } }, { status: 403 });
+		// The key allows RSA-OAEP-256 only, as the docs create it.
+		if (body.alg !== "RSA-OAEP-256") {
+			return Response.json({ error: { code: "BadParameter" } }, { status: 400 });
+		}
 		let pair = versions.get(used)!;
 		let value = Buffer.from(body.value, "base64url");
 		let padding = { padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" };
@@ -228,8 +232,17 @@ describe("stored credentials sealed under Key Vault", () => {
 			copy[at]! ^= 1;
 			return copy;
 		});
+		// Too short to hold a MAC, or with lengths that don't add up.
+		let lying = new Uint8Array(genuine);
+		new DataView(lying.buffer).setUint16(1, 60_000);
+		let malformed = [
+			Uint8Array.of(2),
+			Uint8Array.of(2, ...new Uint8Array(31)),
+			Uint8Array.of(2, ...new Uint8Array(32)),
+			lying,
+		];
 		let calls = state.calls.length;
-		for (let envelope of [forged, ...tampered]) {
+		for (let envelope of [forged, ...tampered, ...malformed]) {
 			let refused = await failure(sealer.open("row-1", envelope));
 			expect(refused).toBeInstanceOf(StorageError);
 			expect((refused as StorageError).failure).toBe("corrupt");
@@ -274,6 +287,34 @@ describe("stored credentials sealed under Key Vault", () => {
 		now += UNWRAPPED_FOR_MS;
 		state.up = false;
 		expect(await failure(opener.open("row-1", sealed))).toBeInstanceOf(CredentialKeyUnavailable);
+	});
+
+	it("wipe each raw data key from memory once Key Vault has wrapped or unwrapped it", async () => {
+		let { key } = vault();
+		let raw: Uint8Array[] = [];
+		let wrap = key.wrap.bind(key);
+		let unwrap = key.unwrap.bind(key);
+		key.wrap = async (algorithm, dataKey) => {
+			raw.push(dataKey);
+			return wrap(algorithm, dataKey);
+		};
+		key.unwrap = async (algorithm, wrapped, keyId) => {
+			let opened = await unwrap(algorithm, wrapped, keyId);
+			raw.push(opened.value);
+			return opened;
+		};
+		let sealed = await new CredentialSealer(SECRET, CONTEXT, { key, seal: "key-vault" }).seal(
+			"row-1",
+			{ secret: "one" },
+		);
+		expect(
+			await new CredentialSealer(SECRET, CONTEXT, { key, seal: "key-vault" }).open("row-1", sealed),
+		)
+			.toEqual({ secret: "one" });
+		expect(raw.map(bytes => [bytes.length, bytes.every(byte => byte === 0)])).toEqual([
+			[32, true],
+			[32, true],
+		]);
 	});
 
 	it("make the Key Vault call before sealing, so a prepared seal finishes with Key Vault down", async () => {
@@ -335,6 +376,11 @@ describe("stored credentials sealed under Key Vault", () => {
 			expect(String((err as Error).message)).not.toContain("one");
 		}
 		expect((refused[0] as Error).message).toContain("HTTP 403");
+		// Key Vault's own answer stays with each, for whoever handles it.
+		expect([(refused[0] as Error).cause, (refused[1] as Error).cause]).toEqual([
+			expect.any(KeyVaultError),
+			expect.any(KeyVaultError),
+		]);
 		expect((refused[2] as Error).message).toBe(
 			`A stored credential is sealed under the Key Vault key ${KEY}/${V1}, but CREDENTIAL_KEY_VAULT_KEY isn't set. Set it to that key to open it.`,
 		);
