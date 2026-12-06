@@ -262,14 +262,71 @@ const MIGRATIONS = [{
 	id: "078_oauth",
 	path: join(import.meta.dir, "migrations/078_oauth.sql"),
 }, {
+	id: "079_oauth_grant_acknowledged",
+	path: join(import.meta.dir, "migrations/079_oauth_grant_acknowledged.sql"),
+}, {
 	id: "080_snapshot_pairing",
 	path: join(import.meta.dir, "migrations/080_snapshot_pairing.sql"),
+}, {
+	id: "081_snapshot_generations",
+	path: join(import.meta.dir, "migrations/081_snapshot_generations.sql"),
+}, {
+	id: "082_github_revocations",
+	path: join(import.meta.dir, "migrations/082_github_revocations.sql"),
+}, {
+	id: "083_oauth_dpop",
+	path: join(import.meta.dir, "migrations/083_oauth_dpop.sql"),
+}, {
+	id: "084_snapshot_builders",
+	path: join(import.meta.dir, "migrations/084_snapshot_builders.sql"),
+}, {
+	id: "085_github_refusal_pending",
+	path: join(import.meta.dir, "migrations/085_github_refusal_pending.sql"),
+}, {
+	id: "086_planner_system_instructions",
+	path: join(import.meta.dir, "migrations/086_planner_system_instructions.sql"),
 }, {
 	id: "087_document_refs",
 	path: join(import.meta.dir, "migrations/087_document_refs.sql"),
 }, {
+	id: "088_oauth_device_requests",
+	path: join(import.meta.dir, "migrations/088_oauth_device_requests.sql"),
+}, {
 	id: "089_github_refusals_last",
 	path: join(import.meta.dir, "migrations/089_github_refusals_last.sql"),
+}, {
+	id: "090_held_logins",
+	path: join(import.meta.dir, "migrations/090_held_logins.sql"),
+}, {
+	id: "091_investigation_claim",
+	path: join(import.meta.dir, "migrations/091_investigation_claim.sql"),
+}, {
+	id: "092_planner_unsaved",
+	path: join(import.meta.dir, "migrations/092_planner_unsaved.sql"),
+}, {
+	id: "093_planner_system_instruction_tries",
+	path: join(import.meta.dir, "migrations/093_planner_system_instruction_tries.sql"),
+}, {
+	id: "094_snapshot_base_asks",
+	path: join(import.meta.dir, "migrations/094_snapshot_base_asks.sql"),
+}, {
+	id: "095_build_holds",
+	path: join(import.meta.dir, "migrations/095_build_holds.sql"),
+}, {
+	id: "096_build_hold_options",
+	path: join(import.meta.dir, "migrations/096_build_hold_options.sql"),
+}, {
+	id: "097_revocations_owed",
+	path: join(import.meta.dir, "migrations/097_revocations_owed.sql"),
+}, {
+	id: "100_runner_lease_fencing",
+	path: join(import.meta.dir, "migrations/100_runner_lease_fencing.sql"),
+}, {
+	id: "103_document_version_authors",
+	path: join(import.meta.dir, "migrations/103_document_version_authors.sql"),
+}, {
+	id: "109_signed_out_everywhere_pending",
+	path: join(import.meta.dir, "migrations/109_signed_out_everywhere_pending.sql"),
 }] satisfies Migration[];
 
 /** Navigation shipped as 002 before document slugs claimed that number on main. */
