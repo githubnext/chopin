@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { stateDirectory } from "./workspace";
+import { nullFile } from "./null-file";
 
 /**
  * Every git command the connector runs itself, on the host and outside any sandbox, against a
@@ -48,10 +49,10 @@ import { stateDirectory } from "./workspace";
  * what an agent might have written elsewhere from being found.
  */
 export const HOST_GIT_CONFIG: Array<[string, string]> = [
-	["core.hooksPath", "/dev/null"],
+	["core.hooksPath", nullFile()],
 	["core.fsmonitor", "false"],
 	["core.sshCommand", ""],
-	["core.attributesFile", "/dev/null"],
+	["core.attributesFile", nullFile()],
 	["protocol.ext.allow", "never"],
 	["protocol.file.allow", "never"],
 ];

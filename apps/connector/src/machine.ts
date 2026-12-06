@@ -67,6 +67,7 @@ import {
 } from "./pool-image-helper";
 import { snapshotGrant, type SnapshotGrantResult } from "./snapshot-grant";
 import { readSnapshotJson, snapshotObject } from "./snapshot-json";
+import { nullFile } from "./null-file";
 
 /**
  * How people run this connector: the installed `chopin` binary, or the downloaded script, which
@@ -74,7 +75,7 @@ import { readSnapshotJson, snapshotObject } from "./snapshot-json";
  */
 export const SELF = Bun.isStandaloneExecutable
 	? "chopin"
-	: "bun --no-env-file --config=/dev/null connector.js";
+	: `bun --no-env-file --config=${nullFile()} connector.js`;
 
 /**
  * How a pool machine Chopin no longer takes comes back: its first boot paired it once, and it never
