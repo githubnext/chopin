@@ -1276,18 +1276,20 @@ test("a machine token Chopin refuses at the exchange is a refusal, not a Chopin 
 	]);
 });
 
-test("metadata a Chopin answers that isn't metadata is read again next time", async () => {
+test("metadata a Chopin answers that isn't metadata, or whose list of grants isn't one, is read again next time", async () => {
 	let metadata = [
 		new Response("<html>starting</html>", { headers: { "content-type": "text/html" } }),
 		Response.json(["authorization_code"]),
+		Response.json({ grant_types_supported: TOKEN_EXCHANGE }),
+		Response.json({ grant_types_supported: [TOKEN_EXCHANGE, 7] }),
 		TAKES_EXCHANGE.clone(),
 	];
 	let { url, asked } = exchangingChopin({ metadata: () => metadata.shift()!, exchange: EXCHANGED });
-	for (let expected of ["chopin_mcp2_route", "chopin_mcp2_route", "chopin_mcp2_exchanged"]) {
+	for (let expected of [...Array(4).fill("chopin_mcp2_route"), "chopin_mcp2_exchanged"]) {
 		expect((await machineMcpToken(url, MACHINE_TOKEN, { run: "run-credential" })).token)
 			.toBe(expected);
 	}
-	expect(asked.filter(item => item.path.startsWith("/.well-known")).length).toBe(3);
+	expect(asked.filter(item => item.path.startsWith("/.well-known")).length).toBe(5);
 });
 
 test("launches that ask at once share one read of a Chopin's metadata", async () => {
@@ -1362,7 +1364,11 @@ test("a metadata read that began before a rollback was learned doesn't undo what
 	let c = machineMcpToken(url, MACHINE_TOKEN, { run: "run-c" });
 	await metadataAnswered.opened;
 	second.open();
-	await Promise.all([b, c]);
+	await b;
+	// The launch that waited on the older read goes by what was learned since: the route.
+	let cut = asked.length;
+	expect((await c).token).toBe("chopin_mcp2_route");
+	expect(asked.slice(cut).map(item => item.path)).toEqual(["/api/connector/mcp-token"]);
 	asked.length = 0;
 	expect((await machineMcpToken(url, MACHINE_TOKEN, { run: "run-d" })).token)
 		.toBe("chopin_mcp2_route");
