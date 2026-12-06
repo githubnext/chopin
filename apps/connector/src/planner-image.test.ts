@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PlannerImage } from "./planner-image";
+import { PlannerImage, scannedSecrets } from "./planner-image";
 import type { SnapshotGrant } from "./snapshot-grant";
 
 const DOCUMENT = "planner-document";
@@ -252,3 +252,15 @@ test.skipIf(process.platform !== "linux")(
 		}
 	},
 );
+
+test("a save scans for the launch's credentials and for --env values long enough to be one", () => {
+	let scanned = scannedSecrets(["planner-credential", "ghs_launchtoken"], {
+		ATOMIC_ACP_HEADLESS: "1",
+		LOG_LEVEL: "debug",
+		DATABASE_PASSWORD: "sixteen-byte-pw!",
+		SHORT_SECRET: "fifteen-byte-pw",
+	});
+	expect(scanned).toEqual(["planner-credential", "ghs_launchtoken", "sixteen-byte-pw!"]);
+	// Bytes, not characters: four four-byte characters are 16 bytes.
+	expect(scannedSecrets([], { EMOJI: "\u{1F511}".repeat(4) })).toEqual(["\u{1F511}".repeat(4)]);
+});
