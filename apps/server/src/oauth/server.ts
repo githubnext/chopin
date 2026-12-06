@@ -217,8 +217,8 @@ export const PENDING_RETRY_S = 60;
 export const STORAGE_RETRY_S = 5;
 
 /**
- * The token and revocation endpoints' answer while Chopin's storage isn't answering: nothing was
- * decided, so the app keeps its tokens and asks again (RFC 7009 section 2.2.1).
+ * The token and revocation endpoints' answer while Chopin's storage isn't answering: the outcome
+ * isn't known, so the app keeps its tokens and asks again (RFC 7009 section 2.2.1).
  */
 function storageDown(): Response {
 	let response = oauthError("temporarily_unavailable", "Try again", 503);
@@ -1110,6 +1110,9 @@ ${
 			return oauthError("invalid_grant", "The code was already used");
 		}
 		if (grant.codeExpiresAt <= now) return oauthError("invalid_grant", "The code has expired");
+		// Before the code is spent: a write failing after it would leave the app a code that ends its
+		// grant when it asks again.
+		await storage.oauth.useClient(clientId, now);
 		// With a DPoP proof, the grant is bound to its key for life (RFC 9449 section 5).
 		let redeemed = await storage.oauth.redeem(grant.id, now, proof?.jkt);
 		// Nothing is minted while GitHub's answer about the person is pending, and nothing changes:
@@ -1119,7 +1122,6 @@ ${
 			await storage.oauth.revoke(grant.id, now);
 			return oauthError("invalid_grant", "The code was already used");
 		}
-		await storage.oauth.useClient(clientId, now);
 		return issued(grant, 1, now);
 	}
 
@@ -1679,6 +1681,8 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 				await storage.oauth.revoke(grant.id, now);
 				return oauthError("invalid_grant", "The device code was already used");
 			}
+			// Before the code is spent, as for an authorization code.
+			await storage.oauth.useClient(client.key, now);
 			let redeemed = await storage.oauth.redeem(grant.id, now, proof?.jkt);
 			// While GitHub's answer about the person is pending, nothing is minted and nothing changes:
 			// the device polls again.
@@ -1687,7 +1691,6 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 				await storage.oauth.revoke(grant.id, now);
 				return oauthError("invalid_grant", "The device code was already used");
 			}
-			await storage.oauth.useClient(client.key, now);
 			return issued(grant, 1, now);
 		}
 		if (waiting.expiresAt <= now) {
@@ -1928,7 +1931,7 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 			}
 			await storage.oauth.revoke(grant.id, now);
 		} catch (err) {
-			// Answered as revoked, the app would forget a grant that still acts for its person.
+			// Answered as revoked, the app would forget a grant that may still act for its person.
 			if (err instanceof StorageError) return storageDown();
 			throw err;
 		}
