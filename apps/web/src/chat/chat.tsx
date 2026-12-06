@@ -357,6 +357,18 @@ function restoreDraft(room: string, handle: string): ComposerDraft {
 	}
 }
 
+/**
+ * Whether the composer offers a document's saved points: to a writer, while it isn't archived, once
+ * its Planner has started on Linux, the one OS whose Planners keep saved points.
+ */
+export function offersSavedPoints(
+	runner: { os: RunnerOs; fixed: boolean } | undefined,
+	readonly: boolean | undefined,
+	archived: boolean | undefined,
+) {
+	return !!runner?.fixed && runner.os === "linux" && !readonly && !archived;
+}
+
 export function Chat(
 	{
 		active = true,
@@ -1893,7 +1905,7 @@ export function Chat(
 					}
 					: undefined}
 				light={light}
-				savedPoints={runner?.fixed && runner.os === "linux" && !readonly && !archived
+				savedPoints={offersSavedPoints(runner, readonly, archived)
 					? { document: room, disabled: connectionNotice !== "none" }
 					: undefined}
 				chopin={agent ? { disabled: !draftable || sending, onAsk: askChopin } : undefined}
