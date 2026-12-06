@@ -856,10 +856,11 @@ function recoveryOf(context: Room, entry: MemberEntry): Recovery["kind"] | undef
  * Sends the person's message whose reply a restart cut off back to wait in line, at the place it
  * was sent, with a record that the next process picks it up once (`Recovery`): its row first, then
  * its entry, which the turn's own save commits with the cut's notice (`notice`). Not when a restart
- * already sent it back once, when its line is closed, or when it cannot be picked up safely. Says
- * whether it did.
+ * already sent it back once, when its line is closed, or when it cannot be picked up safely. One
+ * whose prompt never went out (`unsent`) changed nothing, on any harness, and runs again as at
+ * first. Says whether it did.
  */
-async function requeueCut(context: Room, notice: string): Promise<boolean> {
+async function requeueCut(context: Room, notice: string, unsent = false): Promise<boolean> {
 	let { chat, room, server } = context;
 	let request = chat.activeRequest;
 	if (!request || chat.lineClosed) return false;
@@ -867,7 +868,8 @@ async function requeueCut(context: Room, notice: string): Promise<boolean> {
 	if (!entry || entry.author.kind !== "member" || (entry.recovery?.attempts ?? 0) >= 1) {
 		return false;
 	}
-	let kind = recoveryOf(context, entry);
+	// A turn that sent nothing changed nothing, whatever its harness: it runs again as at first.
+	let kind = unsent ? "retry" : recoveryOf(context, entry);
 	if (!kind) return false;
 	let item: Queued = {
 		entry: entry.id,
@@ -885,6 +887,7 @@ async function requeueCut(context: Room, notice: string): Promise<boolean> {
 		console.error("[chat] could not send a message a restart cut off back to wait in line:", err);
 		return false;
 	}
+	if (unsent) delete entry.turnWrote;
 	let since = entry.turnRunning
 		?? (chat.turn && chat.turn.entryOffset > 0
 			? chat.entries[chat.turn.entryOffset - 1]?.id
@@ -5850,6 +5853,10 @@ async function run(
 				console.error("[chat] could not give back an unsent turn's thread notes:", error)
 			);
 		}
+		// A turn whose owner or session could not be had because this process began stopping as it
+		// opened sent nothing: the restart cut it off before it began, as it cuts a running turn.
+		let cut = chat.restartCut
+			|| (startsHeld && !sendStarted && err instanceof PlannerOwnerUnavailableError);
 		// A job that gave way to a person's turn did not fail: it runs again later.
 		if (!jobTurn?.preempted) console.error("[chat] turn failed:", loggedFailure(err));
 		// A stop the room asked for is not a failure; an interruption is.
@@ -5857,7 +5864,7 @@ async function run(
 		turnController.abort();
 		if (jobTurn) {
 			// A restart's cut takes nothing from the job: it runs again later, its attempts unspent.
-			outcome = chat.restartCut && startsHeld && !chat.closed
+			outcome = cut && startsHeld && !chat.closed
 				? PREEMPTED
 				: chat.closed
 				? { status: "failed", reason: DOCUMENT_CLOSED }
@@ -5888,8 +5895,8 @@ async function run(
 			let notice = ulid();
 			// A person's message a restart cut off waits in line again, in the same commit as the notice,
 			// for the next process to pick up; one that cannot says so, and offers Retry.
-			let requeued = chat.restartCut && startsHeld && member && !member.orchestrated
-				&& await requeueCut(context, notice);
+			let requeued = cut && startsHeld && member && !member.orchestrated
+				&& await requeueCut(context, notice, !sendStarted && !adopted);
 			if (requeued) {
 				let { request: _request, ...waits } = failure;
 				failure = waits;
