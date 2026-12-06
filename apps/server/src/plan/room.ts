@@ -336,6 +336,27 @@ function withoutPositions<T>(value: T): T {
 	return value;
 }
 
+/**
+ * Letters, digits and the single spaces between words: text the writer leaves as it is and the
+ * parser reads back as one text node, so a paragraph of only this needs neither.
+ */
+const PLAIN_WORDS = /^[A-Za-z0-9](?:[A-Za-z0-9 ]*[A-Za-z0-9])?$/;
+
+/** The words of a paragraph that is one unformatted run of plain words. Must run inside a read. */
+function $plainWords(node: LexicalNode | null): string | undefined {
+	if (
+		!$isParagraphNode(node) || node.getChildrenSize() !== 1 || node.getFormatType() !== ""
+		|| node.getIndent() !== 0
+	) return undefined;
+	let text = node.getFirstChild();
+	if (
+		!$isTextNode(text) || text.getType() !== "text" || text.getFormat() !== 0
+		|| text.getStyle() !== "" || text.getDetail() !== 0
+	) return undefined;
+	let value = text.getTextContent();
+	return PLAIN_WORDS.test(value) ? value : undefined;
+}
+
 /** A block written as a document of its own, less its last line ending; undefined if not one block. */
 function written(node: RootContent): string | undefined {
 	let value = serialize({ type: "root", children: [node] });
@@ -447,9 +468,20 @@ function blockwise(state: EditorState, tracked: Changes): Converted | undefined 
 		}
 	}
 	let indices = keys.flatMap((key, index) => tracked.blocks.has(key) ? [index] : []);
-	let replaced: Array<{ index: number; text: string; node: RootContent }> = [];
+	let replaced: Array<{ index: number; text: string; node: RootContent; digest?: string }> = [];
 	for (let index of indices) {
 		if (!blocks[index]!.plain) return undefined;
+		// Typing words into a paragraph of words: written and parsed as they are, without either.
+		let words = state.read(() => $plainWords($getNodeByKey(keys[index]!)));
+		if (words !== undefined) {
+			replaced.push({
+				index,
+				text: words,
+				node: { type: "paragraph", children: [{ type: "text", value: words }] },
+				digest: digest(`${words}\n`),
+			});
+			continue;
+		}
 		let exported: Root | undefined;
 		let failure: unknown;
 		state.read(() => {
@@ -500,7 +532,8 @@ function blockwise(state: EditorState, tracked: Changes): Converted | undefined 
 	let digests = last.digests && [...last.digests];
 	if (digests) {
 		for (let item of replaced) {
-			digests[item.index] = digest(serialize({ type: "root", children: [item.node] }));
+			digests[item.index] = item.digest
+				?? digest(serialize({ type: "root", children: [item.node] }));
 		}
 	}
 	return {
