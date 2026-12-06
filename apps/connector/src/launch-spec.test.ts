@@ -121,6 +121,27 @@ describe("what a launch's sandbox is given", () => {
 		).toThrow(SandboxRefused);
 	});
 
+	test("a working directory inside the restored work is the guest's own, never followed out through a link on the host", () => {
+		let snapshot = {
+			work: "/srv/pool/exports/planner.work",
+			home: "/srv/pool/exports/planner.home",
+		};
+		let cwd = `${snapshot.work}/repo`;
+		// The guest left a link there to a folder of the host's.
+		let spec = vmSpec({ ...launch, repository: undefined, cwd }, {
+			...CONTEXT,
+			snapshot,
+			real: path => path === cwd ? "/srv/private" : path,
+		});
+		expect(spec.cwd).toBe(cwd);
+		expect(spec.shares).toEqual([
+			{ host: `${run}.agent`, guest: `${run}.agent`, mode: "rw" },
+			{ host: snapshot.work, guest: snapshot.work, mode: "rw" },
+			{ host: snapshot.home, guest: snapshot.home, mode: "rw" },
+			{ host: `${run}.tokens`, guest: `${run}.tokens`, mode: "ro" },
+		]);
+	});
+
 	test("a guest writes nothing outside chopin's state directory", () => {
 		expect(() => vmSpec({ ...launch, writable: ["/home/mona/src/app"] }, CONTEXT)).toThrow(
 			SandboxRefused,
