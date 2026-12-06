@@ -783,7 +783,14 @@ async function endAdopting(context: Room, adopting: Adopting, why: HandedTurnEnd
 	forgetHandedTurn(handed);
 	if (chat.closed) return adopting.done.resolve();
 	// A turn kept as it ran whose end was saved is never waited on (`endedTurn`): this one's end
-	// wasn't, so it is ended and said why, however little of its reply was saved.
+	// wasn't, so it is ended and said why, however little of its reply was saved. One that answered
+	// no message and wrote nothing, in a transcript with nothing to mark, left nothing to say it of.
+	let rebuild = half.rebuild;
+	if (rebuild && !half.request && rebuiltEntries(chat.entries, rebuild.afterSeq).length === 0) {
+		adopting.done.resolve();
+		await drain(context, { job: false, outcome: undefined });
+		return;
+	}
 	for (let call of handed.held.decided) {
 		let activity = tool(chat, call.call);
 		if (activity?.status === "running") publish(context, decidedRow(activity, call));
@@ -1409,8 +1416,9 @@ function rebuiltEntries(entries: readonly Wire.Entry[], afterSeq: number): strin
 
 /**
  * Marks the end of the armed turn `armed` as saved with the reply: on the message it answered, or
- * else on its last entry. Written by the save that keeps the reply whole, so a process that takes
- * over after that save finds the turn ended and does not take it back.
+ * else on its last entry, or, for a turn that answered none and wrote nothing, on the transcript's
+ * last entry. Written by the save that keeps the reply whole, so a process that takes over after
+ * that save finds the turn ended and does not take it back.
  */
 function markEnded(chat: Chat, armed: { turn: string; afterSeq: number }, request?: string): void {
 	let entries = chat.entries;
@@ -1419,6 +1427,7 @@ function markEnded(chat: Chat, armed: { turn: string; afterSeq: number }, reques
 		: entries.findLastIndex(entry =>
 			entry.author.kind === "agent" && entry.seq !== undefined && entry.seq > armed.afterSeq
 		);
+	if (at < 0 && request === undefined) at = entries.length - 1;
 	if (at < 0) return;
 	entries[at] = { ...entries[at]!, endedTurn: armed.turn } as MemberEntry;
 }
