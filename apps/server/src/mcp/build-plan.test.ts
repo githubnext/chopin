@@ -1122,6 +1122,34 @@ describe("MCP build_plan and shared build starter", () => {
 		expect(ctx.opened.plan.builds).toHaveLength(1);
 	});
 
+	it("names to its caller only a draft it started, never one it joined", async () => {
+		for (let joined of [false, true]) {
+			let ctx = await setupBuildFixture({
+				draftBuild: async ({ planRevision }) => ({
+					kind: "drafting",
+					planRevision,
+					draftId: "draft-1",
+					...(joined ? { joined: true } : {}),
+					ended: new Promise(() => {}),
+				}),
+			});
+			let named: string[] = [];
+			let result = await ctx.starter.startPlanBuild({
+				channel: ctx.channel,
+				repository: {
+					id: ctx.channel.repositoryId,
+					owner: ctx.channel.repositoryOwner,
+					name: ctx.channel.repositoryName,
+					defaultBranch: "main",
+				},
+				user: { id: "U_alice", login: "alice" },
+				drafting: id => void named.push(id),
+			});
+			expect(result).toMatchObject({ status: "drafting" });
+			expect(named).toEqual(joined ? [] : ["draft-1"]);
+		}
+	});
+
 	it("never queues two active builds if a manual build races post-draft auto-queue", async () => {
 		let draftEnded = Promise.withResolvers<void>();
 		let ctx = await setupBuildFixture({
