@@ -607,9 +607,9 @@ export class SnapshotStore {
 		// A head, or the manifest it names, that is there but can't be read whole or as one names
 		// objects nobody can tell: everything is kept. Only one that isn't there names nothing more.
 		let head = await this.#readWhole(segments, headKey, HEAD_BYTES);
-		if (head === TOO_LARGE) return undefined;
-		let manifestKey = head === undefined ? undefined : headManifest(head);
-		if (manifestKey === undefined) return keep;
+		if (head === undefined) return keep;
+		let manifestKey = head === TOO_LARGE ? undefined : headManifest(head);
+		if (manifestKey === undefined) return undefined;
 		keep.add(manifestKey);
 		let text = await this.#readWhole(segments, manifestKey, MANIFEST_BYTES);
 		if (text === undefined) return keep;
@@ -1164,20 +1164,20 @@ function manifestNames(text: string): string[] | undefined {
 		return undefined;
 	}
 	if (typeof manifest !== "object" || manifest === null) return undefined;
-	let { blobs, diff } = manifest as { blobs?: unknown; diff?: { chunks?: unknown } };
-	let names: string[] = [];
-	if (blobs !== undefined) {
-		if (!Array.isArray(blobs) || !blobs.every(name => typeof name === "string")) return undefined;
-		names.push(...blobs);
-	}
-	let chunks = diff?.chunks;
-	if (chunks !== undefined) {
-		if (!Array.isArray(chunks)) return undefined;
-		for (let chunk of chunks as unknown[]) {
-			let dataKey = (chunk as { dataKey?: unknown } | null)?.dataKey;
-			if (typeof dataKey !== "string") return undefined;
-			names.push(dataKey);
-		}
+	// The engine's manifest always lists `blobs` and `diff.chunks`, empty or not: one without them isn't
+	// a manifest of no names, but one this can't read.
+	let { blobs, diff } = manifest as { blobs?: unknown; diff?: { chunks?: unknown } | null };
+	if (typeof diff !== "object" || diff === null) return undefined;
+	let chunks = diff.chunks;
+	if (
+		!Array.isArray(blobs) || !blobs.every(name => typeof name === "string")
+		|| !Array.isArray(chunks)
+	) return undefined;
+	let names: string[] = [...blobs];
+	for (let chunk of chunks as unknown[]) {
+		let dataKey = (chunk as { dataKey?: unknown } | null)?.dataKey;
+		if (typeof dataKey !== "string") return undefined;
+		names.push(dataKey);
 	}
 	// A name that isn't a plain path under the document's own prefix, as another document's would
 	// be, can't be judged here: the collection keeps everything.
@@ -1188,7 +1188,7 @@ function manifestNames(text: string): string[] | undefined {
 		: undefined;
 }
 
-/** The manifest a chain's head file names (`manifests/ID.json`), or none for a head that names none. */
+/** The manifest a chain's head file names (`manifests/ID.json`), or none for a head that isn't one. */
 function headManifest(text: string): string | undefined {
 	try {
 		let key = (JSON.parse(text) as { manifestKey?: unknown } | null)?.manifestKey;

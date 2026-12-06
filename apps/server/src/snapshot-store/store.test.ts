@@ -841,23 +841,55 @@ describe("the snapshot store's sweep", () => {
 	let now = Date.parse("2026-12-05T12:00:00Z");
 	let hour = 60 * 60_000;
 
-	test("keeps everything where the head's manifest is there but can't be read whole, or isn't a manifest", async () => {
+	test("keeps everything where the current head, or the manifest it names, is there but can't be read whole or isn't one, and only then", async () => {
 		let named = data("n");
-		// Past the 1 MiB a manifest may be, and a body that names nothing as a manifest would.
-		for (let body of ["x".repeat(1024 * 1024 + 65_536), "not a manifest"]) {
+		let head = JSON.stringify({ manifestKey: "manifests/snap-head.json" });
+		let cases: Array<[string, string | undefined, string | undefined, string[]]> = [
+			// The head: malformed, of another shape, and not there at all, which names nothing.
+			["malformed head", "{", undefined, []],
+			["head of another shape", JSON.stringify({ generation: 1 }), undefined, []],
+			[
+				"head past its cap",
+				JSON.stringify({ manifestKey: "manifests/snap-head.json", pad: "x".repeat(8_192) }),
+				undefined,
+				[],
+			],
+			[
+				"head naming outside manifests/",
+				JSON.stringify({ manifestKey: "data/sha256/n/n.json" }),
+				undefined,
+				[],
+			],
+			["no head", undefined, undefined, [`repo/doc/${named}`]],
+			// The manifest it names: past the 1 MiB a manifest may be, malformed, of another shape, and one
+			// that names no data at all, which is a manifest all the same.
+			["manifest too large", head, "x".repeat(1024 * 1024 + 65_536), []],
+			["malformed manifest", head, "not a manifest", []],
+			["empty object", head, "{}", []],
+			[
+				"manifest without its names",
+				head,
+				JSON.stringify({ version: 3, snapshotId: "snap-head" }),
+				[],
+			],
+			["manifest without its chunks", head, JSON.stringify({ version: 3, blobs: [] }), []],
+			["manifest naming nothing", head, manifest("snap-head", []).body, [`repo/doc/${named}`]],
+		];
+		for (let [kind, headBody, manifestBody, deleted] of cases) {
 			let azure = container({
-				"repo/doc/heads/planner-5.json": {
-					at: now,
-					body: JSON.stringify({ manifestKey: "manifests/snap-head.json" }),
-				},
-				"repo/doc/manifests/snap-head.json": { at: now, body },
+				...headBody === undefined
+					? {}
+					: { "repo/doc/heads/planner-5.json": { at: now, body: headBody } },
+				...manifestBody === undefined
+					? {}
+					: { "repo/doc/manifests/snap-head.json": { at: now, body: manifestBody } },
 				[`repo/doc/${named}`]: now,
 			});
 			let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
 			await store.sweep(
 				...collections({ documents: { "repo/doc": { chain: "planner-5", generations: [] } } }).args,
 			);
-			expect([body.length, azure.deleted]).toEqual([body.length, []]);
+			expect([kind, azure.deleted]).toEqual([kind, deleted]);
 		}
 	});
 
