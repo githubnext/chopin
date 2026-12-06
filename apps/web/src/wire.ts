@@ -344,6 +344,11 @@ export class Wire {
 		return this.#socket?.readyState === WebSocket.OPEN;
 	}
 
+	/** Which connection this is: it changes as each new socket starts, before it opens. */
+	get generation(): number {
+		return this.#connectionGeneration;
+	}
+
 	/**
 	 * The server's clock now, in milliseconds, as the open connection's `session:hello` set it:
 	 * its `now` is taken as the server's time when the hello arrived, so this is never ahead of the

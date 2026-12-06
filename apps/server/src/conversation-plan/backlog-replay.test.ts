@@ -31,9 +31,14 @@ function server() {
 	let handlers = new Map<string, Set<(frame: never) => void>>();
 	let socket: Intake = {};
 	let opened = Promise.withResolvers<void>();
+	let isOpen = false;
+	/** While set, an open is answered only once it resolves. */
+	let answering: PromiseWithResolvers<void> | undefined;
 	let applied = new Map<string, number>();
 	let sent: Array<{ id: string; bytes: number; connection: number }> = [];
 	let closed: number[] = [];
+	/** Updates the server's copy couldn't integrate when they came, for want of one they build on. */
+	let early = 0;
 	let connection = 0;
 	let up = true;
 
@@ -44,6 +49,9 @@ function server() {
 	let transport: Transport = {
 		get connected() {
 			return up;
+		},
+		get generation() {
+			return connection;
 		},
 		on<T>(kind: string, handler: (frame: T) => void): Unsubscribe {
 			let set = handlers.get(kind) ?? new Set();
@@ -64,6 +72,7 @@ function server() {
 				return on === connection && up ? true : undefined;
 			}, async () => {
 				Y.applyUpdate(doc, update);
+				if (doc.store.pendingStructs || doc.store.pendingDs) early++;
 				applied.set(id, (applied.get(id) ?? 0) + 1);
 				emit("plan:ack", { kind: "plan:ack", id });
 			});
@@ -74,9 +83,12 @@ function server() {
 				}
 			});
 		},
-		ask<T>(kind: string): Promise<T> {
-			if (!up) return Promise.reject(new Error("not connected"));
-			if (kind !== "plan:open") return Promise.resolve(undefined as T);
+		async ask<T>(kind: string): Promise<T> {
+			if (!up) throw new Error("not connected");
+			if (kind !== "plan:open") return undefined as T;
+			let on = connection;
+			await answering?.promise;
+			if (!up || on !== connection) throw new Error("not connected");
 			let reply: Plan.Open.Reply = {
 				kind: "plan:open",
 				ts: 0,
@@ -89,7 +101,7 @@ function server() {
 				prose: [],
 				limits: { source: 1_000_000, update: 1_000_000, depth: 20 },
 			};
-			return Promise.resolve(reply as T);
+			return reply as T;
 		},
 	};
 
@@ -107,11 +119,40 @@ function server() {
 		reconnect() {
 			connection++;
 			socket = {};
+			isOpen = false;
 			opened = Promise.withResolvers<void>();
 			up = true;
 		},
 		open() {
+			isOpen = true;
 			opened.resolve();
+		},
+		/** The database stops answering while the connection stays up: nothing more is let in until `open`. */
+		stall() {
+			if (!isOpen) return;
+			isOpen = false;
+			opened = Promise.withResolvers<void>();
+		},
+		/** Opens asked from now on wait for `answerOpen`. */
+		holdOpen() {
+			answering = Promise.withResolvers<void>();
+		},
+		answerOpen() {
+			answering?.resolve();
+			answering = undefined;
+		},
+		get early() {
+			return early;
+		},
+		/** Bytes of updates sent on this connection and not yet applied, each update counted once. */
+		unacknowledged() {
+			let waiting = new Map<string, number>();
+			for (let frame of sent) {
+				if (frame.connection === connection && !applied.has(frame.id)) {
+					waiting.set(frame.id, frame.bytes);
+				}
+			}
+			return [...waiting.values()].reduce((sum, bytes) => sum + bytes, 0);
 		},
 	};
 }
@@ -127,6 +168,19 @@ function pasteChurn(doc: Y.Doc, times: number, tick: () => void) {
 	}
 	text.insert(0, "kept after the outage");
 	tick();
+}
+
+/** Seeded runs of the order test, each a different mix of typing, pastes, stalls, drops and reopens. */
+const SEEDS = 12;
+
+/** A seeded source of numbers in [0, 1) (mulberry32), so a failing run can be run again. */
+function random(seed: number): () => number {
+	return () => {
+		seed = (seed + 0x6d2b79f5) | 0;
+		let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
 }
 
 /** Let timers run for `ms` of fake time, a step at a time, with the promises they settle in between. */
@@ -272,7 +326,6 @@ describe("sending a large backlog again after an outage", () => {
 			}
 			// Past several resend intervals, with the intake full of the edits.
 			await run(10_000);
-			let before = room.sent.length;
 
 			room.open();
 			await run(1_000);
@@ -281,7 +334,296 @@ describe("sending a large backlog again after an outage", () => {
 			expect(provider.unsaved).toBe(false);
 			expect(room.doc.getText("typed").toString()).toBe("x".repeat(70));
 			await run(60_000);
-			expect(room.sent.length).toBe(before);
+			// Each went once: the ones the window held went once there was room, and none went again.
+			let ids = room.sent.map(frame => frame.id);
+			expect(new Set(ids).size).toBe(ids.length);
+		},
+		60_000,
+	);
+
+	it(
+		"never has more than 4 MiB unacknowledged, nor a 4429, from an editor pasting through a 22 s outage while connected",
+		async () => {
+			jest.useFakeTimers();
+			let room = server();
+			room.open();
+			let doc = new Y.Doc();
+			let provider = new PlanProvider({ wire: room.transport, doc });
+			await provider.connect();
+
+			// 200 KiB pasted and deleted every 400 ms for 30 s; the database stops answering 2 s in, for 22 s.
+			let text = doc.getText("typed");
+			let most = 0;
+			for (let step = 0; step < 75; step++) {
+				if (step === 5) room.stall();
+				if (step === 60) room.open();
+				text.insert(0, String.fromCharCode(97 + (step % 26)).repeat(200 * 1024));
+				text.delete(0, text.length);
+				for (let tick = 0; tick < 40; tick++) {
+					await run(10);
+					most = Math.max(most, room.unacknowledged());
+				}
+			}
+			text.insert(0, "kept after the outage");
+			await run(60_000);
+
+			expect(room.closed).toEqual([]);
+			expect(most).toBeLessThanOrEqual(4 * 1024 * 1024);
+			expect(provider.unsaved).toBe(false);
+			expect(room.doc.getText("typed").toString()).toBe("kept after the outage");
+			expect(Y.encodeStateVector(room.doc)).toEqual(Y.encodeStateVector(doc));
+		},
+		120_000,
+	);
+
+	it(
+		"sends what is typed while a backlog waits after that backlog, so the server never gets an edit before the one it builds on",
+		async () => {
+			jest.useFakeTimers();
+			let room = server();
+			room.open();
+			let doc = new Y.Doc();
+			let provider = new PlanProvider({ wire: room.transport, doc });
+			await provider.connect();
+
+			room.drop();
+			pasteChurn(doc, 100, () => jest.advanceTimersByTime(20));
+
+			// Back to a room still opening: the backlog fills the window, and an edit typed after the backlog's last line,
+			// which builds on it, waits behind it.
+			room.reconnect();
+			await provider.resume();
+			await run(500);
+			let text = doc.getText("typed");
+			text.insert(text.length, "!");
+			await run(500);
+			room.open();
+			await run(60_000);
+
+			expect(room.closed).toEqual([]);
+			expect(provider.unsaved).toBe(false);
+			expect(room.early).toBe(0);
+			expect(room.doc.getText("typed").toString()).toBe("kept after the outage!");
+			expect(Y.encodeStateVector(room.doc)).toEqual(Y.encodeStateVector(doc));
+		},
+		60_000,
+	);
+
+	it(
+		"keeps edits in the order they were made through stalls, drops and reopens, so the server never gets one before the one it builds on",
+		async () => {
+			jest.useFakeTimers();
+			for (let seed = 1; seed <= SEEDS; seed++) {
+				let next = random(seed);
+				let room = server();
+				room.open();
+				let doc = new Y.Doc();
+				let provider = new PlanProvider({ wire: room.transport, doc });
+				await provider.connect();
+				let text = doc.getText("typed");
+				let type = () => text.insert(text.length, "x".repeat(1 + Math.floor(next() * 20)));
+				let down = false;
+				for (let step = 0; step < 40; step++) {
+					let pick = next();
+					if (pick < 0.3) type();
+					else if (pick < 0.45) text.insert(0, "p".repeat(200 * 1024));
+					else if (pick < 0.55) text.delete(0, Math.min(text.length, 200 * 1024));
+					else if (pick < 0.65) room.stall();
+					else if (pick < 0.75) room.open();
+					else if (pick < 0.85 && !down) {
+						room.drop();
+						down = true;
+					} else if (down) {
+						room.reconnect();
+						down = false;
+						// Typed between the connection coming back and the document opening on it.
+						if (next() < 0.5) type();
+						await provider.resume();
+					}
+					await run(10 + Math.floor(next() * 3_000));
+				}
+				if (down) {
+					room.reconnect();
+					await provider.resume();
+				}
+				room.open();
+				await run(120_000);
+
+				expect({ seed, early: room.early }).toEqual({ seed, early: 0 });
+				expect(room.closed).toEqual([]);
+				expect(provider.unsaved).toBe(false);
+				expect(Y.encodeStateVector(room.doc)).toEqual(Y.encodeStateVector(doc));
+				provider.disconnect();
+			}
+		},
+		600_000,
+	);
+
+	it(
+		"holds what is typed while the document opens again, and sends it after what the open sends",
+		async () => {
+			jest.useFakeTimers();
+			let room = server();
+			room.open();
+			let doc = new Y.Doc();
+			let provider = new PlanProvider({ wire: room.transport, doc });
+			await provider.connect();
+			let text = doc.getText("typed");
+
+			// Edits the server doesn't let in before the connection drops.
+			room.stall();
+			for (let i = 0; i < 10; i++) {
+				text.insert(text.length, `word${i} `);
+				await run(20);
+			}
+			room.drop();
+
+			// Back, and the document opening again: an edit typed meanwhile builds on the ones above.
+			room.reconnect();
+			room.holdOpen();
+			let resuming = provider.resume();
+			await run(50);
+			text.insert(text.length, "!");
+			await run(500);
+			room.answerOpen();
+			await resuming;
+			room.open();
+			await run(60_000);
+
+			expect(room.closed).toEqual([]);
+			expect(room.early).toBe(0);
+			expect(provider.unsaved).toBe(false);
+			expect(room.doc.getText("typed").toString()).toBe(text.toString());
+		},
+		60_000,
+	);
+
+	it(
+		"sends none of the rest of a backlog cut off by a drop before the open sends what went first",
+		async () => {
+			jest.useFakeTimers();
+			let room = server();
+			room.open();
+			let doc = new Y.Doc();
+			let provider = new PlanProvider({ wire: room.transport, doc });
+			await provider.connect();
+			let text = doc.getText("typed");
+
+			// A backlog of 30 KiB edits typed while away, opened again on a connection whose room stalls.
+			room.stall();
+			room.drop();
+			for (let i = 0; i < 30; i++) {
+				text.insert(text.length, String.fromCharCode(97 + (i % 26)).repeat(30 * 1024));
+			}
+			room.reconnect();
+			await provider.resume();
+			// Part of it is sent, a frame each `REPLAY_MS`, when the connection drops again.
+			await run(50);
+			room.drop();
+			room.reconnect();
+			room.holdOpen();
+			let resuming = provider.resume();
+			await run(50);
+			text.insert(text.length, "!");
+			await run(500);
+			room.answerOpen();
+			await resuming;
+			room.open();
+			await run(60_000);
+
+			expect(room.closed).toEqual([]);
+			expect(room.early).toBe(0);
+			expect(provider.unsaved).toBe(false);
+			expect(room.doc.getText("typed").toString()).toBe(text.toString());
+		},
+		60_000,
+	);
+
+	it(
+		"keeps what is typed while the connection is down behind what waited for the window",
+		async () => {
+			jest.useFakeTimers();
+			let room = server();
+			room.open();
+			let doc = new Y.Doc();
+			let provider = new PlanProvider({ wire: room.transport, doc });
+			await provider.connect();
+			let text = doc.getText("typed");
+			text.insert(0, "base");
+			await run(100);
+
+			// Pastes the server doesn't let in fill the window, each deleted with a word typed after it, and
+			// the rest wait for room.
+			room.stall();
+			let words = "";
+			for (let i = 0; i < 30; i++) {
+				text.insert(text.length, String.fromCharCode(97 + (i % 26)).repeat(200 * 1024));
+				await run(20);
+				text.delete(4 + words.length, text.length - 4 - words.length);
+				text.insert(text.length, `w${i}`);
+				words += `w${i}`;
+				await run(20);
+			}
+			text.insert(text.length, "Z");
+			await run(20);
+			// Typed while the connection is down, after what waits: it builds on it.
+			room.drop();
+			text.insert(text.length, "!");
+			await run(20);
+			room.reconnect();
+			await provider.resume();
+			room.open();
+			await run(60_000);
+
+			expect(room.closed).toEqual([]);
+			expect(room.early).toBe(0);
+			expect(provider.unsaved).toBe(false);
+			expect(room.doc.getText("typed").toString()).toBe(`base${words}Z!`);
+		},
+		60_000,
+	);
+
+	it(
+		"sends nothing on a new connection, not even what is overdue, before its open sends the backlog again",
+		async () => {
+			jest.useFakeTimers();
+			let room = server();
+			room.open();
+			let doc = new Y.Doc();
+			let provider = new PlanProvider({ wire: room.transport, doc });
+			await provider.connect();
+			let text = doc.getText("typed");
+
+			// Pastes and words the server doesn't let in before the connection drops: most of the window.
+			room.stall();
+			let words = "";
+			for (let i = 0; i < 19; i++) {
+				text.insert(text.length, String.fromCharCode(97 + (i % 26)).repeat(200 * 1024));
+				await run(20);
+				text.delete(words.length, text.length - words.length);
+				text.insert(text.length, `w${i}`);
+				words += `w${i}`;
+				await run(20);
+			}
+			room.drop();
+
+			// Back, with the document's open slow to answer, past several resend intervals.
+			room.reconnect();
+			room.holdOpen();
+			let resuming = provider.resume();
+			await run(10_000);
+			let connection = room.transport.generation;
+			expect(room.sent.filter(frame => frame.connection === connection)).toEqual([]);
+
+			room.answerOpen();
+			await resuming;
+			room.open();
+			await run(60_000);
+
+			expect(room.closed).toEqual([]);
+			expect(room.early).toBe(0);
+			expect(provider.unsaved).toBe(false);
+			expect(room.doc.getText("typed").toString()).toBe(words);
 		},
 		60_000,
 	);

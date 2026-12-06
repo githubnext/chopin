@@ -31,6 +31,13 @@ export type Transport = {
 	 */
 	readonly restarting?: boolean;
 	/**
+	 * Which connection this is: a number that changes each time a new one starts. What was sent on
+	 * an earlier one is gone with it, and what is sent on a new one before the document's open has
+	 * sent its backlog again would arrive ahead of that backlog. Absent, as in a test, the
+	 * connection is taken to be the same one throughout.
+	 */
+	readonly generation?: number;
+	/**
 	 * The document's open, if the connection asked it before this provider existed (as the page does
 	 * at start): handed out once, and only on the connection that asked it.
 	 */
