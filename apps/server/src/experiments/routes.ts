@@ -7919,7 +7919,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 }
 
 /**
- * Why a request's body was refused, in words a caller can act on: the fields that didn't parse and
+ * Why a request was refused, in words a caller can act on: the fields that didn't parse and
  * what each needed (up to three, as Zod words them, never a value sent), or that it wasn't JSON.
  */
 function unreadBody(error: unknown) {
@@ -7928,5 +7928,5 @@ function unreadBody(error: unknown) {
 	let issues = error.issues.slice(0, 3).map(issue =>
 		`${issue.path.length ? `${issue.path.join(".")}: ` : ""}${issue.message}`
 	);
-	return `The request body doesn't fit this route: ${issues.join("; ")}.`.slice(0, 400);
+	return `The request doesn't fit this route: ${issues.join("; ")}.`.slice(0, 400);
 }
