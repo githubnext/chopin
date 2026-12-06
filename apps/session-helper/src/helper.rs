@@ -951,6 +951,23 @@ impl<P: Platform, S: Store> Helper<P, S> {
 					return Err("This Planner's builds hold the memory it needs, and they haven't gone yet; try again in a moment.".into());
 				}
 			}
+			// Where Windows didn't say what every job commits, no limit moves on a guess: a pass keeps the
+			// limits each job has, and a launch joining waits for a whole reading, or is refused.
+			if !read.iter().all(Option::is_some) {
+				let Some((job, _)) = joining else { return Ok(()) };
+				let started = Instant::now();
+				while !read.iter().all(Option::is_some) && started.elapsed() < JOINING_WAIT {
+					std::thread::sleep(Duration::from_millis(20));
+					read = raw(&members);
+				}
+				if !read.iter().all(Option::is_some) {
+					return Err(format!(
+						"Windows wouldn't say what this pool's launches use, so {} can't be given its share yet; try again in a moment.",
+						job.name
+					));
+				}
+				used = counted(&members, &read);
+			}
 		}
 		let jobs: Vec<&Job> = members.iter().filter_map(|r| r.job.as_ref()).collect();
 		let new: Vec<Limits> = if pool.shared {
@@ -3206,6 +3223,8 @@ mod tests {
 		helper.memory_event("job2", MemoryEvent::Notice);
 		assert!(ended_calls(&fake).is_empty());
 		assert!((&memory).records().iter().all(|r| r.ended.is_none()));
+		// Nor is any limit moved on that guess: each job keeps the limit it has.
+		assert!(fake.lock().calls.is_empty(), "{:?}", fake.lock().calls);
 	}
 
 	#[test]
