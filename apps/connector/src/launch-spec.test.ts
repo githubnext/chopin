@@ -7,6 +7,7 @@ import { managedEnvironment, privateAgentState } from "./ai-agent";
 import { githubPaths } from "./github-token";
 import {
 	type AgentImage,
+	FAST_FORWARD,
 	hostLoopbackInGuest,
 	PREPARE,
 	SandboxRefused,
@@ -548,5 +549,134 @@ describe.skipIf(process.platform === "win32")("a Planner's clone", () => {
 		expect(windows.remotes).toContain("refs/remotes/origin/pushed");
 		expect(windows.remotes).not.toContain("refs/remotes/origin/local-only");
 		expect(windows.unpushed).toBe("never pushed");
+	});
+});
+
+describe.skipIf(process.platform === "win32")("a restored repository's branch head", () => {
+	let scratch = mkdtempSync(join(tmpdir(), "chopin-fast-forward-"));
+	afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+	let env = {
+		...process.env,
+		GIT_CONFIG_GLOBAL: "/dev/null",
+		GIT_CONFIG_NOSYSTEM: "1",
+		GIT_AUTHOR_NAME: "Mona",
+		GIT_AUTHOR_EMAIL: "mona@example.test",
+		GIT_COMMITTER_NAME: "Mona",
+		GIT_COMMITTER_EMAIL: "mona@example.test",
+	};
+	let git = (cwd: string, ...args: string[]) => {
+		let done = spawnSync("git", args, { cwd, env, encoding: "utf8" });
+		if (done.status !== 0) throw new Error(`git ${args.join(" ")}: ${done.stderr}`);
+		return done.stdout.trim();
+	};
+	/** The base's clone of a repository, and the host's checkout two commits further on. */
+	let restored = (name: string) => {
+		let host = join(scratch, name, "host");
+		mkdirSync(host, { recursive: true });
+		git(host, "init", "-q", "-b", "main");
+		git(host, "commit", "-q", "--allow-empty", "-m", "base");
+		let work = join(scratch, name, "work");
+		git(scratch, "clone", "-q", host, work);
+		git(host, "commit", "-q", "--allow-empty", "-m", "after the base");
+		git(host, "commit", "-q", "--allow-empty", "-m", "head");
+		return {
+			host,
+			work,
+			base: git(work, "rev-parse", "HEAD"),
+			head: git(host, "rev-parse", "HEAD"),
+		};
+	};
+	let start = (work: string, source: string, head: string) =>
+		spawnSync("/bin/sh", [
+			"-c",
+			FAST_FORWARD,
+			"chopin-launch",
+			"sh",
+			"-c",
+			"echo ran $CHOPIN_GUEST_HEAD",
+		], {
+			cwd: work,
+			env: { ...env, CHOPIN_GUEST_SOURCE: join(source, ".git"), CHOPIN_GUEST_HEAD: head },
+			encoding: "utf8",
+		});
+
+	test("moves a clean restored repository to the branch's head, then starts the agent", () => {
+		let { host, work, head } = restored("clean");
+		let done = start(work, host, head);
+		expect({ status: done.status, stdout: done.stdout }).toEqual({ status: 0, stdout: "ran\n" });
+		expect(git(work, "rev-parse", "HEAD")).toBe(head);
+	});
+
+	test("leaves a restored repository with changes, or one that went its own way, as it is", () => {
+		let dirty = restored("dirty");
+		writeFileSync(join(dirty.work, "notes.txt"), "mine");
+		let done = start(dirty.work, dirty.host, dirty.head);
+		expect({ status: done.status, stdout: done.stdout }).toEqual({ status: 0, stdout: "ran\n" });
+		expect(git(dirty.work, "rev-parse", "HEAD")).toBe(dirty.base);
+
+		let apart = restored("apart");
+		git(apart.work, "commit", "-q", "--allow-empty", "-m", "its own");
+		let own = git(apart.work, "rev-parse", "HEAD");
+		expect(start(apart.work, apart.host, apart.head).status).toBe(0);
+		expect(git(apart.work, "rev-parse", "HEAD")).toBe(own);
+
+		// A head the source doesn't have changes nothing either; the agent still starts.
+		let missing = restored("missing");
+		let done2 = start(missing.work, missing.host, "f".repeat(40));
+		expect({ status: done2.status, stdout: done2.stdout }).toEqual({ status: 0, stdout: "ran\n" });
+		expect(git(missing.work, "rev-parse", "HEAD")).toBe(missing.base);
+	});
+});
+
+describe("a restored Planner whose branch moved on", () => {
+	let run = `${BASE}/runs/planner-1`;
+	let launch: VmLaunch = {
+		command: ["/home/mona/.local/bin/planner"],
+		cwd: "/work/app",
+		env: {},
+		own: [`${run}.tokens`, `${run}.agent`],
+		agentHome: `${run}.agent`,
+	};
+	let snapshot = { work: "/srv/pool/exports/planner.work", home: "/srv/pool/exports/planner.home" };
+	let cwd = `${snapshot.work}/app`;
+	let head = "c".repeat(40);
+
+	test("reads the host's git directory and moves to its head before the agent starts", () => {
+		let spec = vmSpec(
+			{
+				...launch,
+				repository: undefined,
+				cwd,
+				fastForward: { source: "/home/mona/src/app/.git", head },
+			},
+			{ ...CONTEXT, snapshot },
+		);
+		expect(spec.command.slice(0, 4)).toEqual(["/bin/sh", "-c", FAST_FORWARD, "chopin-launch"]);
+		expect(spec.environment).toMatchObject({
+			CHOPIN_GUEST_SOURCE: "/home/mona/src/app/.git",
+			CHOPIN_GUEST_HEAD: head,
+		});
+		expect(spec.shares).toContainEqual({
+			host: "/home/mona/src/app/.git",
+			guest: "/home/mona/src/app/.git",
+			mode: "ro",
+		});
+	});
+
+	test("is refused a head that isn't a commit hash, or a fast-forward outside a restored launch", () => {
+		expect(() =>
+			vmSpec(
+				{
+					...launch,
+					repository: undefined,
+					cwd,
+					fastForward: { source: "/home/mona/src/app/.git", head: "main; rm" },
+				},
+				{ ...CONTEXT, snapshot },
+			)
+		).toThrow(SandboxRefused);
+		expect(() =>
+			vmSpec({ ...launch, fastForward: { source: "/home/mona/src/app/.git", head } }, CONTEXT)
+		).toThrow(SandboxRefused);
 	});
 });
