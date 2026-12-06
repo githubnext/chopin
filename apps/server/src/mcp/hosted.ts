@@ -80,6 +80,7 @@ import type {
 	SetDocumentNeedsInput,
 	SetPlanStateInput,
 } from "../mcp";
+import { TURN_REQUIRED } from "../mcp";
 import type { CreateDocumentInput } from "./create";
 import type { UpdateClient, UpdateDocumentInput } from "./update";
 import type { LifecycleArguments } from "./lifecycle";
@@ -108,11 +109,12 @@ export type HostedCaller = {
 	 */
 	scopes?: readonly string[];
 	/**
-	 * Reads the caller's credential again, as the call's start read it: false once it stands no
-	 * more (its grant or launch ended, as signing its person out everywhere ends them). None for a
-	 * credential Chopin can't end, a person's own GitHub token.
+	 * Reads the caller's credential again, as the call's start read it: `ended` once it stands no
+	 * more for this person (its grant or launch ended, as signing them out everywhere ends them),
+	 * `nobody` once a Planner's call would be made as nobody (the turn it named ended), so it may
+	 * only read. None for a credential Chopin can't end, a person's own GitHub token.
 	 */
-	standing?: () => Promise<boolean>;
+	standing?: () => Promise<"standing" | "ended" | "nobody">;
 	/**
 	 * A launch's MCP token: the documents it may reach, in one repository, and how that
 	 * repository's access is read (with the machine's own grant) instead of `oauthToken`.
@@ -947,8 +949,12 @@ export function hosted(
 				return caller && {
 					...caller,
 					signal: request.signal,
-					standing: async () =>
-						(await callbacks.launchCaller?.(oauthToken, sessionLaunch))?.user.id === caller.user.id,
+					standing: async () => {
+						let again = await callbacks.launchCaller?.(oauthToken, sessionLaunch);
+						if (!again) return "ended";
+						if (again.launch?.unpaid) return "nobody";
+						return again.user.id === caller.user.id ? "standing" : "ended";
+					},
 				};
 			}
 			// A token Chopin issued for `/mcp` names a person through their grant. Their GitHub reads use
@@ -962,7 +968,9 @@ export function hosted(
 					signal: request.signal,
 					standing: async () =>
 						(await auth.oauth?.current(person.grantId, auth.oauth.resource))?.user.id
-							=== person.user.id,
+								=== person.user.id
+							? "standing"
+							: "ended",
 				};
 			}
 			// A GitHub App installation token reaches GitHub only, never Chopin's tools; a launch's own
@@ -1393,7 +1401,11 @@ export function hosted(
 								// still finishing on that sign-in, starts none.
 								if (caller.launch && !session) return signedOutBuild(caller);
 								// The caller's grant or launch, the last thing read before the build is asked for.
-								if (caller.standing && !await caller.standing()) return signedOutBuild(caller);
+								let standing = await caller.standing?.();
+								if (standing === "ended") return signedOutBuild(caller);
+								if (standing === "nobody") {
+									return { status: "refused", code: "turn-required", message: TURN_REQUIRED };
+								}
 								return callbacks.startBuild!({
 									channel,
 									repository: {
@@ -1691,13 +1703,18 @@ export function hosted(
 								...(callbacks.startBuild ? { startBuild: callbacks.startBuild } : {}),
 								// A build's start, read before its caller is authorized (`authorize`).
 								now: storedNow,
-								authorize: async () => {
+								authorize: async (_source, purpose) => {
 									if (!canWrite) return { ok: false, reason: "repository-forbidden" };
 									let session = await auth.sessions.forUser(caller.user.id);
-									// The caller's grant or launch, read again after anything this call read before it.
-									if (caller.standing && !await caller.standing()) {
+									// A build is new work: a launch whose person signed out, such as a Planner turn
+									// still finishing on that sign-in, starts none, as `build_plan` starts none.
+									if (purpose === "build" && caller.launch && !session) {
 										return { ok: false, reason: "sign-in-required" };
 									}
+									// The caller's grant or launch, read again after anything this call read before it.
+									let standing = await caller.standing?.();
+									if (standing === "ended") return { ok: false, reason: "sign-in-required" };
+									if (standing === "nobody") return { ok: false, reason: "turn-required" };
 									return {
 										ok: true,
 										user: caller.user,

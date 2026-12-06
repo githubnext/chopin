@@ -70,6 +70,8 @@ export type BuildPlanRefusalCode =
 	| "planner-not-attached"
 	| "planner-unavailable"
 	| "sign-in-required"
+	/** A Planner's call no longer made in a turn Chopin can name a person for (`TURN_REQUIRED`). */
+	| "turn-required"
 	/** The caller's `mayQueue` said the person may not start it. */
 	| "build-not-allowed"
 	/** The caller's `mayQueue` couldn't read whether the person may start it just then. */

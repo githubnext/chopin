@@ -115,6 +115,10 @@ async function keptPresses(context: Awaited<ReturnType<typeof setup>>, ahead: nu
 	adapter.now = async () => new Date(database += 1_000);
 	let attached = false;
 	let notices: string[] = [];
+	/** Told after each read of the presser's sign-out everywhere once the build has started. */
+	let hooks: { readAfterStart?: (count: number) => Promise<void> } = {};
+	let started = false;
+	let reads = 0;
 	let holds = buildHolds({
 		store: context.storage.buildHolds,
 		lease: () => context.lease,
@@ -125,9 +129,16 @@ async function keptPresses(context: Awaited<ReturnType<typeof setup>>, ahead: nu
 		writes: async () => true,
 		sessionLive: async sessionId => context.auth.sessions.isLive(sessionId),
 		// As the server asks it.
-		signedOutEverywhere: (userId, asked) => signedOutSince(context.storage, userId, asked),
+		signedOutEverywhere: async (userId, asked) => {
+			let signedOut = await signedOutSince(context.storage, userId, asked);
+			if (started) await hooks.readAfterStart?.(++reads);
+			return signedOut;
+		},
 		channel: id => context.storage.channels.get(id),
-		start: input => context.implementations.startPlanBuild(input),
+		start: input => {
+			started = true;
+			return context.implementations.startPlanBuild(input);
+		},
 		built: async () => false,
 		forget: async () => "forgotten",
 		busy: () => undefined,
@@ -169,6 +180,7 @@ async function keptPresses(context: Awaited<ReturnType<typeof setup>>, ahead: nu
 			return context.plan.builds.at(-1)!;
 		},
 		notices,
+		hooks,
 	};
 }
 
@@ -180,6 +192,28 @@ test("a Build plan press kept while the Planner slept, whose presser was then si
 		let kept = await keptPresses(context, -10 * 60_000);
 		expect(await kept.press()).toMatchObject({ kind: "held" });
 		await context.auth.sessions.signOutEverywhere("U_test");
+		expect(await kept.attach()).toBeUndefined();
+		expect(context.plan.builds).toEqual([]);
+		expect(kept.notices).toEqual([
+			"This build didn't start because you signed out everywhere after pressing Build. "
+			+ "Press Build again to start it.",
+		]);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a Build plan press kept while the Planner slept starts no build when its presser is signed out everywhere after the last check before it is recorded", async () => {
+	let context = await setup();
+	try {
+		await paired(context);
+		let kept = await keptPresses(context, 0);
+		expect(await kept.press()).toMatchObject({ kind: "held" });
+		// The second read once its build started is the last before the build is recorded: the
+		// sign-out lands just after it, before the record.
+		kept.hooks.readAfterStart = async count => {
+			if (count === 2) await context.auth.sessions.signOutEverywhere("U_test");
+		};
 		expect(await kept.attach()).toBeUndefined();
 		expect(context.plan.builds).toEqual([]);
 		expect(kept.notices).toEqual([

@@ -440,7 +440,7 @@ export type OrchestrateWriteAuthority =
 		repository: GitHubRepository;
 		session?: AuthenticatedSession;
 	}
-	| { ok: false; reason: "sign-in-required" | "repository-forbidden" };
+	| { ok: false; reason: "sign-in-required" | "repository-forbidden" | "turn-required" };
 
 export type OrchestrateAnswerInput = {
 	channel: ChannelRecord;
@@ -479,8 +479,9 @@ export type OrchestrateDeps = NewDocumentDeps & {
 	/**
 	 * Optional caller write authorization override (used by MCP callers authenticated via bearer or
 	 * launch token rather than a browser login). Defaults to `deps.login` + `deps.repository`.
+	 * `build` when what it authorizes starts builds, which are new work.
 	 */
-	authorize?: (source: ChannelRecord) => Promise<OrchestrateWriteAuthority>;
+	authorize?: (source: ChannelRecord, purpose?: "build") => Promise<OrchestrateWriteAuthority>;
 	/**
 	 * Optional document creation override (used by MCP callers creating via bearer token without
 	 * requiring a browser login). Defaults to `createNewDocument(deps, ...)`.
@@ -591,6 +592,8 @@ const REFUSALS: Record<string, string> = {
 	"sign-in-required": "The person who asked has no live Chopin login in a browser, so their "
 		+ "access can't be checked. Ask them to open Chopin and try again.",
 	"repository-forbidden": "The person who asked can't write to this repository.",
+	"turn-required": "This call is no longer made in a Planner turn Chopin can name a person for, so "
+		+ "it can only read. Make it from within a turn.",
 	"document-unavailable": "This document is archived, deleted or closing.",
 	"nothing-created": "No document was created from this one.",
 	"target-not-created": "The target is not one of the documents this one created, or it was "
@@ -697,8 +700,9 @@ async function authorizeWrite(
 	deps: OrchestrateDeps,
 	request: OrchestrateRequest,
 	source: ChannelRecord,
+	purpose?: "build",
 ): Promise<OrchestrateWriteAuthority> {
-	if (deps.authorize) return deps.authorize(source);
+	if (deps.authorize) return deps.authorize(source, purpose);
 	let { creator } = request;
 	let login = await deps.login(creator.userId, creator.claimantSessionId);
 	if (!login || login.user.id !== creator.userId) {
@@ -989,7 +993,7 @@ async function buildTargets(
 	// Asked for as of now, before the caller is authorized: signing them out everywhere from then
 	// on refuses the builds.
 	let asked = await deps.now?.();
-	let auth = await authorizeWrite(deps, request, source);
+	let auth = await authorizeWrite(deps, request, source, "build");
 	if (!auth.ok) return refused(auth.reason);
 	let hosted: HostedRepository = {
 		id: auth.repository.id,
