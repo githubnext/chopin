@@ -4597,10 +4597,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			},
 		);
 	}
-	/** The `/mcp` caller an MCP token names, while its launch and its machine are live. */
+	/**
+	 * The `/mcp` caller an MCP token names, while its launch and its machine are live. `tools`
+	 * false leaves out its pull request tools, as when the caller is only being checked again.
+	 */
 	async function mcpCaller(
 		token: string,
 		sessionLaunch?: string,
+		tools = true,
 	): Promise<HostedCaller | undefined> {
 		if (!auth.machines.durable) return undefined;
 		let launch = await liveMcpLaunch(mcpSources, token);
@@ -4649,12 +4653,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			);
 		}
 		let documentId = launch.documentId;
-		let github = await launchGitHubTools(
-			launch,
-			channel,
-			paying ? user : undefined,
-			async () => !!await liveMcpLaunch(mcpSources, token),
-		);
+		let credited = paying ? user.id : undefined;
+		let github = tools
+			? await launchGitHubTools(launch, channel, paying ? user : undefined, async () => {
+				// Checked again as at the call: the launch, its machine's token, the turn whose person
+				// is credited, Chopin vouching for its requester, and the document still in use.
+				let again = await mcpCaller(token, sessionLaunch, false);
+				let now = await auth.storage.channels.get(channel.id);
+				return !!again && !!now && !now.archivedAt && now.repositoryId === channel.repositoryId
+					&& (again.launch?.unpaid ? undefined : again.user.id) === credited;
+			})
+			: undefined;
 		return {
 			oauthToken: "",
 			user: { id: user.id, login: user.login, avatarUrl: user.avatarUrl },
