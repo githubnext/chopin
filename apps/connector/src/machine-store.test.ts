@@ -31,8 +31,11 @@ import {
 	GuestStoreUnavailable,
 	LaunchStore,
 	launchStore,
+	npmCommand,
+	npmInstall,
 	provideMachineStore,
 	storageSettings,
+	STORE_ADAPTER_RANGE,
 	STORE_ADAPTER_SPEC,
 	storeAdapter,
 	storeFolder,
@@ -119,6 +122,12 @@ afterEach(async () => {
 	for (let store of stores.splice(0)) await store.stop();
 });
 
+/** A PATH lookup that finds `found`'s commands alone. */
+const which = (found: Record<string, string>) => (command: string) => found[command] ?? null;
+
+/** A file check that finds `paths` alone. */
+const exists = (paths: string[]) => (path: string) => paths.includes(path);
+
 describe("the database for agent sessions on the connector", () => {
 	test("refuses settings whose URL holds a password, in words that never repeat it", () => {
 		for (
@@ -139,6 +148,71 @@ describe("the database for agent sessions on the connector", () => {
 			expect(error?.message).not.toContain("leaked");
 		}
 	});
+
+	test("runs npm on Windows as Node on npm's own entry point, never its .cmd shim, so the adapter's range reaches npm as given", () => {
+		let nodejs = "C:\\Program Files\\nodejs";
+		let cli = `${nodejs}\\node_modules\\npm\\bin\\npm-cli.js`;
+		// Node's own install keeps node.exe beside npm.cmd.
+		let command = npmCommand(
+			"win32",
+			which({ npm: `${nodejs}\\npm.cmd` }),
+			exists([cli, `${nodejs}\\node.exe`]),
+		);
+		expect(command).toEqual([`${nodejs}\\node.exe`, cli]);
+		expect([...command, "install", STORE_ADAPTER_SPEC].some(part => /\.(cmd|bat)$/i.test(part)))
+			.toBe(false);
+		expect(STORE_ADAPTER_SPEC).toContain("^");
+		// npm installed in a global prefix of its own keeps the same layout, with Node elsewhere on PATH.
+		let prefix = "C:\\Users\\someone\\AppData\\Roaming\\npm";
+		expect(
+			npmCommand(
+				"win32",
+				which({ npm: `${prefix}\\npm.CMD`, node: "C:\\node\\node.exe" }),
+				exists([`${prefix}\\node_modules\\npm\\bin\\npm-cli.js`]),
+			),
+		)
+			.toEqual(["C:\\node\\node.exe", `${prefix}\\node_modules\\npm\\bin\\npm-cli.js`]);
+		// What can't run npm without the shim says so.
+		expect(() => npmCommand("win32", which({ npm: `${nodejs}\\npm.cmd` }), exists([]))).toThrow(
+			`with no ${cli} beside it`,
+		);
+		expect(() => npmCommand("win32", which({ npm: `${nodejs}\\npm.cmd` }), exists([cli]))).toThrow(
+			"node isn't on this machine's PATH",
+		);
+		expect(() => npmCommand("win32", which({}), exists([]))).toThrow(
+			"npm isn't on this machine's PATH",
+		);
+		// Anywhere npm is a program of its own, it runs as it is.
+		expect(npmCommand("linux", which({ npm: "/usr/bin/npm" }), exists([]))).toEqual([
+			"/usr/bin/npm",
+		]);
+		expect(npmCommand("win32", which({ npm: "C:\\tools\\npm.exe" }), exists([]))).toEqual([
+			"C:\\tools\\npm.exe",
+		]);
+	});
+
+	// A real install from the registry, on a Windows machine with Node's npm: the shim refused it.
+	test.skipIf(process.platform !== "win32" || process.env.CHOPIN_TEST_WINDOWS_NPM !== "1")(
+		"installs the storage adapter with npm on Windows",
+		async () => {
+			let root = folder();
+			writeFileSync(join(root, "package.json"), '{"private": true}\n');
+			await npmInstall(root);
+			let manifest = join(
+				root,
+				"node_modules",
+				...MACHINE_STORE_ADAPTER.split("/"),
+				"package.json",
+			);
+			expect(
+				Bun.semver.satisfies(
+					JSON.parse(readFileSync(manifest, "utf8")).version,
+					STORE_ADAPTER_RANGE,
+				),
+			).toBe(true);
+		},
+		240_000,
+	);
 
 	test("installs the storage adapter once and reuses it", async () => {
 		let directory = folder();

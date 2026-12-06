@@ -706,6 +706,14 @@ jobs:
       - name: Windows pool pairing
         run: bun test apps/connector/src/pool-image-pairing.test.ts
 
+      # npm here is a .cmd shim, which Bun hands no argument holding a cmd.exe special character:
+      # the agent-session storage adapter installs from the registry through npm's own entry point,
+      # its range (^) as given.
+      - name: The agent-session storage adapter installs with npm
+        run: bun test --timeout 300000 --test-name-pattern "installs the storage adapter with npm on Windows" apps/connector/src/machine-store.test.ts
+        env:
+          CHOPIN_TEST_WINDOWS_NPM: "1"
+
       - name: Windows tools directories, folders and the helper's pipe (NTFS, ACLs, PowerShell 5.1)
         run: bun test --timeout 60000 apps/connector/src/windows-tools.test.ts apps/connector/src/windows-pipe.test.ts apps/connector/src/windows-acl.test.ts
 
