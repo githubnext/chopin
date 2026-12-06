@@ -70,6 +70,28 @@ export const LIMITED_CODES = new Set([
 /** The longest a connector's own backoff waits after a refusal for a connection limit. */
 export const LIMITED_CAP_MS = 60_000;
 
+/**
+ * When a connector may connect again, after Chopin asked it to wait: `hold` sets a wait every way
+ * of connecting waits out, as long as any set before it; `waited` resolves once every wait set,
+ * including one set while it waited, is over.
+ */
+export function connectHold(sleep: (ms: number) => Promise<void>) {
+	let held: Promise<void> | undefined;
+	return {
+		hold(ms: number) {
+			let until = sleep(ms);
+			let before = held;
+			held = before ? Promise.all([before, until]).then(() => {}) : until;
+			return held;
+		},
+		async waited() {
+			for (let current = held; current; current = held === current ? undefined : held) {
+				await current;
+			}
+		},
+	};
+}
+
 /** Wait `ms`, or less when `signal` aborts first. */
 export function delay(ms: number, signal: AbortSignal) {
 	return new Promise<void>(resolve => {

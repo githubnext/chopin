@@ -15,6 +15,7 @@ import {
 	backoff,
 	cancelled,
 	CONNECT_TIMEOUT_MS,
+	connectHold,
 	delay,
 	FORGET_MS,
 	HEALTHY_MS,
@@ -239,7 +240,7 @@ export async function serveWork(options: {
 	 * The wait Chopin asked for when it refused a connection at a limit, which every way of
 	 * connecting waits out first: the loop here, and a run's call that connects again by itself.
 	 */
-	let held: Promise<void> | undefined;
+	let held = connectHold(ms => sleep(ms, signal));
 	/** Whether any connection has been up, so a failure is a drop rather than a failed start. */
 	let connected = false;
 	let current: Api | undefined;
@@ -332,7 +333,7 @@ export async function serveWork(options: {
 	// fails after the time limit, so the backoff advances instead of waiting out the outage. A
 	// connection that opens after its attempt gave up is closed unused.
 	let open = async (outer?: AbortSignal) => {
-		if (held) await held;
+		await held.waited();
 		let timeout = new AbortController();
 		let timer = later(
 			"give up connecting",
@@ -357,19 +358,12 @@ export async function serveWork(options: {
 		} catch (error) {
 			// Chopin said when to connect again: no way of connecting tries sooner.
 			if (error instanceof ConnectorError && error.retryAfterMs !== undefined) {
-				hold(Math.min(error.retryAfterMs, RETRY_AFTER_MOST_MS));
+				void held.hold(Math.min(error.retryAfterMs, RETRY_AFTER_MOST_MS));
 			}
 			throw error;
 		} finally {
 			clearTimeout(timer);
 		}
-	};
-	/** Holds every way of connecting for `ms`, as long as any hold set before it. */
-	let hold = (ms: number) => {
-		let until = sleep(ms, signal);
-		let before = held;
-		held = before ? Promise.all([before, until]).then(() => {}) : until;
-		return held;
 	};
 	// A call that fails transiently drops its connection, so a run's next report connects anew,
 	// as the token of a connection the server forgot is refused for good. A call Ctrl-C cut short
@@ -507,7 +501,7 @@ export async function serveWork(options: {
 				if (failures <= ANNOUNCED) output.reconnecting(wait);
 				else if (failures === ANNOUNCED + 1) output.stillReconnecting();
 			}
-			if (wait && limited) await hold(wait);
+			if (wait && limited) await held.hold(wait);
 			else if (wait) await sleep(wait, signal);
 		}
 	}
