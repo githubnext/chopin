@@ -2218,6 +2218,15 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 						expect((await vmMapping(b, controller, legacyResource, newVm, "PUT", invalid)).status)
 							.toBe(400);
 					}
+					// A mapping that doesn't fit says what, as every route does.
+					expect(await (await vmMapping(b, controller, legacyResource, "not-a-vm-id")).json())
+						.toEqual({
+							error: "invalid-request",
+							message: "The request doesn't fit this route: vmId isn't in the form it takes.",
+						});
+					expect(
+						(await (await vmMapping(b, controller, "/subscriptions/x", newVm)).json()).message,
+					).toStartWith("resourceId isn't a virtual machine's Azure resource ID");
 					let later = new Date().toISOString().replace("Z", "+00:00");
 					expect((await vmMapping(b, controller, legacyResource, newVm, "PUT", later)).status).toBe(
 						204,
@@ -2381,7 +2390,9 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 	for (let odd of odds) {
 		let refused = await fence(odd);
 		expect(refused.status, odd).toBe(400);
-		expect((await refused.json()).error, odd).toBe("invalid-request");
+		let said = await refused.json() as { error: string; message: string };
+		expect(said.error, odd).toBe("invalid-request");
+		expect(said.message, odd).toStartWith("resourceId isn't a virtual machine's Azure resource ID");
 	}
 	expect((await fence(unpaired.toUpperCase())).status).toBe(204);
 	expect((await fence(unpaired)).status).toBe(204);
