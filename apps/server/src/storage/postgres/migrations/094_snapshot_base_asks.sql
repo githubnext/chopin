@@ -13,11 +13,12 @@ CREATE TABLE snapshot_base_asks (
 CREATE INDEX snapshot_base_asks_asked_at ON snapshot_base_asks (asked_at);
 
 -- Pushes that changed what a repository's bases are made from, as the GitHub App's webhook
--- delivered them to any process, by the commits they moved the default branch from and to (from
--- the signed body): each is kept once, and the writer takes each once to build from.
+-- delivered them to any process, by the commits they moved the default branch from and to and the
+-- time GitHub gives the push (from the signed body): each is kept once, and the writer takes each
+-- once to build from.
 CREATE TABLE snapshot_base_pushes (
 	repository_id text NOT NULL,
-	push text NOT NULL CHECK (push ~ '^[0-9a-f]{40}\.\.[0-9a-f]{40}$'),
+	push text NOT NULL CHECK (push ~ '^[0-9a-f]{40}\.\.[0-9a-f]{40}@[0-9]{1,15}$'),
 	repository_owner text NOT NULL,
 	repository_name text NOT NULL,
 	received_at timestamptz NOT NULL,
@@ -25,3 +26,21 @@ CREATE TABLE snapshot_base_pushes (
 	PRIMARY KEY (repository_id, push)
 );
 CREATE INDEX snapshot_base_pushes_untaken ON snapshot_base_pushes (received_at) WHERE taken_at IS NULL;
+
+-- The bases a taken push asks the writer to build again, one row per repository, OS and image, with
+-- the store's time of the latest push it took (`wanted_at`). A row stays until a builder lease is
+-- written for a build that read the repository after that push (`fulfilBase`), so a writer that stops
+-- first leaves it for the next.
+CREATE TABLE snapshot_base_wanted (
+	repository_id text NOT NULL,
+	os text NOT NULL CHECK (os IN ('linux', 'windows')),
+	image text NOT NULL,
+	repository_owner text NOT NULL,
+	repository_name text NOT NULL,
+	wanted_at timestamptz NOT NULL,
+	PRIMARY KEY (repository_id, os, image)
+);
+
+-- When each builder lease was written, by the store's own clock, which spaces the builds pushes ask
+-- for whichever process's clock wrote `leased_at`.
+ALTER TABLE builder_leases ADD COLUMN started_at timestamptz NOT NULL DEFAULT now();

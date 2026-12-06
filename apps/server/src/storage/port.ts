@@ -150,6 +150,7 @@ import type {
 	UserNavigationSnapshot,
 	UserProject,
 	UserRecord,
+	WantedBase,
 } from "./model";
 import type { ExperimentStore } from "./experiments";
 import type { ResourcesReport } from "@chopin/protocol/connector";
@@ -510,15 +511,27 @@ export interface MachineStore {
 	 */
 	basePushed(push: BasePush, since: Date): Promise<"recorded" | "duplicate" | "unasked">;
 	/**
-	 * The pushes kept and not taken yet, oldest first, each taken once, under `lease` at `now`; taken
-	 * pushes older than `forgetBefore` are forgotten.
+	 * Under `lease`, in one write: each push kept and not taken yet is taken once, and asks for each
+	 * base of its repository a Planner asked for at or after `since` to be built again
+	 * (`wantedBases`), at the store's time, or `now` where it has no clock of its own. Taken pushes
+	 * older than `forgetBefore` are forgotten. Resolves with how many pushes it took.
 	 */
-	takeBasePushes(lease: Lease, now: Date, forgetBefore: Date): Promise<BasePush[]>;
+	takeBasePushes(lease: Lease, now: Date, since: Date, forgetBefore: Date): Promise<number>;
 	/**
-	 * When a builder lease of each of `repositoryId`'s OS and pool image was last written: when its
-	 * last build started, on any process.
+	 * The bases taken pushes ask to be built again, until `fulfilBase`, with how long ago their last
+	 * builds started by the store's clock (`now` where it has none).
 	 */
-	baseStarts(repositoryId: string): Promise<Array<{ os: PoolOs; image: string; startedAt: Date }>>;
+	wantedBases(now: Date): Promise<WantedBase[]>;
+	/**
+	 * Under `lease`, a builder lease was written for a build of `key` that read its repository after
+	 * the push of `wantedAt` (as `wantedBases` gave it): the base is no longer wanted for it, or any
+	 * push before. A later push keeps it wanted.
+	 */
+	fulfilBase(
+		lease: Lease,
+		key: { repositoryId: string; os: PoolOs; image: string },
+		wantedAt: Date,
+	): Promise<void>;
 	/** Spend a pool machine at `now`: true only for the call that spent it. Spent is final. */
 	spend(lease: Lease, id: string, now: Date): Promise<boolean>;
 	/**

@@ -602,6 +602,20 @@ export type BasePush = {
 	repositoryName: string;
 	receivedAt: Date;
 };
+/**
+ * A base a taken push asks the writer to build again: its key, the repository's name, the store's
+ * time of the latest push it took (`wantedAt`), and how long ago, by the store's clock, its last build
+ * started, if one did (`sinceStartMs`).
+ */
+export type WantedBase = {
+	repositoryId: string;
+	os: PoolOs;
+	image: string;
+	repositoryOwner: string;
+	repositoryName: string;
+	wantedAt: Date;
+	sinceStartMs?: number;
+};
 /** A Planner's last ask for a repository's base on one OS and pool image, and the repository's name then. */
 export type BaseAsk = {
 	repositoryId: string;

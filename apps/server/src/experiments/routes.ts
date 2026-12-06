@@ -1005,6 +1005,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * hour per repository, OS and image; and when the daily pass (`refreshActiveBases`) last ran.
 	 */
 	let baseAsksWritten = new Map<string, number>();
+	/** Each wanted base's push this process asked for (`takeBasePushes`), by key. */
+	let wantedSeen = new Map<string, number>();
 	let basesRefreshedAt: number | undefined;
 	/**
 	 * Each builder lease being written to storage as its machine is leased (`persist-lease`), with
@@ -6598,34 +6600,33 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return 1;
 	}
 	/**
-	 * On the writer: each push kept and not taken yet builds again each base of its repository a
-	 * Planner asked for in the last 7 days (`BaseBuilds.rebuild`), no sooner than 15 minutes after
-	 * that base's last build started on any process. Each push is taken once.
+	 * On the writer: each push kept and not taken yet is taken, in the write that has storage want
+	 * each base of its repository a Planner asked for in the last 7 days built again; then each
+	 * wanted base this process hasn't asked for since storage last wanted it is (`BaseBuilds.rebuild`),
+	 * no sooner than 15 minutes after its last build started by storage's clock. A wanted base stays
+	 * wanted until a builder takes its build (`fulfilBase`), so a writer that stops first leaves it to
+	 * the next.
 	 */
 	async function takeBasePushes() {
 		if (!baseBuilds) return;
 		let now = auth.clock();
-		let pushes = await auth.storage.machines.takeBasePushes(
-			options.lease(),
-			now,
-			new Date(now.getTime() - BASE_ACTIVE_MS),
-		);
 		let since = new Date(now.getTime() - BASE_ACTIVE_MS);
-		for (let push of pushes) {
-			let [asks, starts] = await Promise.all([
-				auth.storage.machines.baseAsks(since, push.repositoryId),
-				auth.storage.machines.baseStarts(push.repositoryId),
-			]);
-			for (let ask of asks) {
-				let started = starts.find(start => start.os === ask.os && start.image === ask.image);
-				baseBuilds.rebuild(
-					{ repositoryId: ask.repositoryId, os: ask.os, image: ask.image },
-					{ owner: push.repositoryOwner, name: push.repositoryName },
-					started?.startedAt,
-				);
-			}
+		await auth.storage.machines.takeBasePushes(options.lease(), now, since, since);
+		let asked = false;
+		for (let wanted of await auth.storage.machines.wantedBases(now)) {
+			let key = { repositoryId: wanted.repositoryId, os: wanted.os, image: wanted.image };
+			let text = `${key.repositoryId}\n${key.os}\n${key.image}`;
+			if (wantedSeen.get(text) === wanted.wantedAt.getTime()) continue;
+			wantedSeen.set(text, wanted.wantedAt.getTime());
+			baseBuilds.rebuild(
+				key,
+				{ owner: wanted.repositoryOwner, name: wanted.repositoryName },
+				wanted.sinceStartMs,
+				wanted.wantedAt,
+			);
+			asked = true;
 		}
-		if (pushes.length) connections.wakePool();
+		if (asked) connections.wakePool();
 	}
 	/**
 	 * Once an hour at most: each base a Planner asked for in the last 7 days is built again once it is
@@ -6827,6 +6828,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		});
 		// A push while the head is read may come after it: its build follows this one (`take`).
 		let pushes = offered?.pushes ?? 0;
+		let wanted = offered?.wanted;
 		let commit = offered && await baseCommit(offered);
 		if (offered && !commit) baseBuilds!.unbuildable(offered, pushes);
 		let lease = await connections.locked("pool", async () => {
@@ -6854,6 +6856,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 			if (builderOf(runnerOf(machine.id)) !== record.id) return undefined;
 			baseBuilds!.take(wait, record.id, pushes);
+			// Built from a head read after that push: no longer wanted for it. A writer that stops before
+			// this leaves the base wanted, built once more by the next.
+			if (wanted) {
+				await auth.storage.machines.fulfilBase(options.lease(), wait.key, wanted).catch(error =>
+					console.error("chopin: could not record a wanted base as built -", error)
+				);
+			}
 			// As storage keeps it, its times those of the step that leased it.
 			let leased = await auth.storage.machines.builderLease(record.id);
 			if (!leased) return undefined;

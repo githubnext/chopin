@@ -143,9 +143,9 @@ export const PUSH_COMMITS_LISTED = 2048;
 export type BasePush = {
 	repository: { id: string; owner: string; name: string };
 	/**
-	 * The push, by the commits the branch pointed at before and after it (`before..after`), from the
-	 * signed body: the same push delivered again has the same, and a push back to an earlier commit
-	 * doesn't.
+	 * The push, by the commits the branch pointed at before and after it and the time GitHub gives it
+	 * (`before..after@pushed_at`), from the signed body: the same push delivered again has the same,
+	 * and a push back to an earlier commit, or the same change pushed again later, doesn't.
 	 */
 	push: string;
 	/** Whether it changes what the repository's bases are made from, as far as the delivery says. */
@@ -176,13 +176,15 @@ export function basePush(body: Uint8Array): BasePush | undefined {
 		|| typeof after !== "string" || !COMMIT.test(after) || !repository
 		|| typeof repository !== "object"
 	) return undefined;
-	let { node_id: id, name, owner, default_branch: branch } = repository as Record<string, unknown>;
+	let { node_id: id, name, owner, default_branch: branch, pushed_at: pushedAt } =
+		repository as Record<string, unknown>;
 	let login = owner && typeof owner === "object" ? (owner as { login?: unknown }).login : undefined;
 	if (
 		typeof id !== "string" || !id || typeof name !== "string" || !name || typeof login !== "string"
-		|| !login || typeof branch !== "string" || !branch
+		|| !login || typeof branch !== "string" || !branch || typeof pushedAt !== "number"
+		|| !Number.isSafeInteger(pushedAt) || pushedAt < 0
 	) return undefined;
-	let found = { repository: { id, owner: login, name }, push: `${before}..${after}` };
+	let found = { repository: { id, owner: login, name }, push: `${before}..${after}@${pushedAt}` };
 	if (deleted === true || ref !== `refs/heads/${branch}`) return { ...found, changesBase: false };
 	if (
 		forced === true || created === true || !Array.isArray(commits)

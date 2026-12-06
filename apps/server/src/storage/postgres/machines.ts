@@ -984,7 +984,7 @@ export class PostgresMachineStore implements MachineStore {
 			return found ? "duplicate" as const : "unasked" as const;
 		});
 	}
-	takeBasePushes(lease: Lease, now: Date, forgetBefore: Date) {
+	takeBasePushes(lease: Lease, _now: Date, since: Date, forgetBefore: Date) {
 		return this.run("take the pushes kept for bases", () =>
 			this.sql.begin(async transaction => {
 				await this.fence(transaction, lease);
@@ -992,28 +992,72 @@ export class PostgresMachineStore implements MachineStore {
 					DELETE FROM snapshot_base_pushes
 					WHERE taken_at IS NOT NULL AND received_at < ${forgetBefore}
 				`;
-				let rows = await transaction<
-					(Omit<BasePush, "receivedAt"> & { receivedAt: Date | string })[]
-				>`
-					UPDATE snapshot_base_pushes SET taken_at = ${now}
+				let taken = await transaction<{ repositoryId: string; owner: string; name: string }[]>`
+					UPDATE snapshot_base_pushes SET taken_at = now()
 					WHERE taken_at IS NULL
-					RETURNING repository_id AS "repositoryId", push, repository_owner AS "repositoryOwner",
-						repository_name AS "repositoryName", received_at AS "receivedAt"
+					RETURNING repository_id AS "repositoryId", repository_owner AS owner, repository_name AS name
 				`;
-				return rows
-					.map(row => ({ ...row, receivedAt: new Date(row.receivedAt) }))
-					.toSorted((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime());
+				// Each push's repository's bases asked for, wanted at the store's time, in this write: a
+				// push is taken only with what it asks for. Kept to the millisecond, as a caller hands the
+				// time back (`fulfilBase`).
+				for (let push of taken) {
+					await transaction`
+						INSERT INTO snapshot_base_wanted
+							(repository_id, os, image, repository_owner, repository_name, wanted_at)
+						SELECT repository_id, os, image, ${push.owner}, ${push.name},
+							date_trunc('milliseconds', now())
+						FROM snapshot_base_asks
+						WHERE repository_id = ${push.repositoryId} AND asked_at >= ${since}
+						ON CONFLICT (repository_id, os, image) DO UPDATE
+						SET repository_owner = EXCLUDED.repository_owner,
+							repository_name = EXCLUDED.repository_name, wanted_at = EXCLUDED.wanted_at
+					`;
+				}
+				return taken.length;
 			}));
 	}
-	baseStarts(repositoryId: string) {
-		return this.run("read when bases' builds started", async () => {
-			let rows = await this.sql<{ os: PoolOs; image: string; startedAt: Date | string }[]>`
-				SELECT os, image, max(leased_at) AS "startedAt" FROM builder_leases
-				WHERE repository_id = ${repositoryId}
-				GROUP BY os, image
+	wantedBases(_now: Date) {
+		return this.run("read the bases pushes want built", async () => {
+			let rows = await this.sql<{
+				repositoryId: string;
+				os: PoolOs;
+				image: string;
+				repositoryOwner: string;
+				repositoryName: string;
+				wantedAt: Date | string;
+				sinceStartMs: number | string | null;
+			}[]>`
+				SELECT w.repository_id AS "repositoryId", w.os, w.image,
+					w.repository_owner AS "repositoryOwner", w.repository_name AS "repositoryName",
+					w.wanted_at AS "wantedAt",
+					(SELECT floor(extract(epoch FROM now() - max(l.started_at)) * 1000)
+						FROM builder_leases l
+						WHERE l.repository_id = w.repository_id AND l.os = w.os AND l.image = w.image
+					) AS "sinceStartMs"
+				FROM snapshot_base_wanted w
+				ORDER BY w.wanted_at
 			`;
-			return rows.map(row => ({ ...row, startedAt: new Date(row.startedAt) }));
+			return rows.map(({ sinceStartMs, ...row }) => ({
+				...row,
+				wantedAt: new Date(row.wantedAt),
+				...sinceStartMs === null ? {} : { sinceStartMs: Number(sinceStartMs) },
+			}));
 		});
+	}
+	fulfilBase(
+		lease: Lease,
+		key: { repositoryId: string; os: PoolOs; image: string },
+		wantedAt: Date,
+	) {
+		return this.run("mark a wanted base built", () =>
+			this.sql.begin(async transaction => {
+				await this.fence(transaction, lease);
+				await transaction`
+					DELETE FROM snapshot_base_wanted
+					WHERE repository_id = ${key.repositoryId} AND os = ${key.os} AND image = ${key.image}
+						AND wanted_at <= ${wantedAt}
+				`;
+			}));
 	}
 	currentBase(repositoryId: string, os: PoolOs, image: string) {
 		return this.run("read a repository's base", async () => {
