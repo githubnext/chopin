@@ -3,6 +3,7 @@ import { background, every, later } from "./background";
 import { errorCode } from "./machine";
 import { imageHelperReply } from "./pool-image-helper";
 import {
+	type GuestEgress,
 	type GuestMachines,
 	openGuestMachines,
 	vmCleanups,
@@ -270,6 +271,8 @@ export async function poolGuests(options: {
 	open?: typeof openGuestMachines;
 	every?: Every;
 	later?: (what: string, ms: number, run: () => void) => () => void;
+	/** Where each guest machine's own proxy lets it go. */
+	egress?: GuestEgress;
 }): Promise<PoolGuests> {
 	let { log, helper } = options;
 	let folder = join(options.directory, "vm-launches");
@@ -346,6 +349,7 @@ export async function poolGuests(options: {
 			cpus: size.cpus,
 			memoryMiB: size.memoryMiB,
 			launches,
+			...options.egress ? { egress: options.egress } : {},
 		});
 	} catch (error) {
 		return off(`the guest machine record couldn't be opened: ${(error as Error).message}`);

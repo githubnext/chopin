@@ -6,6 +6,7 @@ import { GuestAgent, GuestChannelError, GuestLauncher } from "./guest-channel";
 import { credentialFolder, GUEST_AGENT_PORT, LAUNCHER_PORT } from "./guest-protocol";
 import { later } from "./background";
 import { imageHelperReply } from "./pool-image-helper";
+import { launchSecrets, type Proxy, PROXY_USER, startProxy } from "./sandbox-proxy";
 
 /**
  * A guest virtual machine the connector runs on a pool machine, as the base builder sees it: started
@@ -49,6 +50,15 @@ export type GuestLaunches = {
 	forget(launch: string): Promise<void>;
 };
 
+/**
+ * What a guest machine may reach: the allow list its own proxy on the host serves (the sandbox's
+ * list and the store's host, never anything the guest names), and who hears what it refuses.
+ */
+export type GuestEgress = {
+	hosts: readonly string[];
+	refused?: (host: string, port: number, why: string) => void;
+};
+
 /** A running guest machine. */
 export type VmSession = {
 	/** The pool machine's guest slot the machine runs in. */
@@ -57,8 +67,14 @@ export type VmSession = {
 	restored?: boolean;
 	/** The guest's agent, for what only it does: its file systems' freeze, its clock, its shutdown. */
 	agent?: GuestAgent;
-	/** The only address the guest reaches the network through: `http://HOST:PORT`. */
+	/**
+	 * The only address the guest reaches the network through: `http://HOST:PORT`, with its proxy's
+	 * credentials (`http://chopin:SECRET@HOST:PORT`) where the connector serves that proxy, which a
+	 * launch gets only in its environment.
+	 */
 	proxy: string;
+	/** What a save of the machine's disk must never hold: its proxy's secret, where it has one. */
+	secrets?: readonly string[];
 	launcher: GuestLaunches;
 	/** Where, in the guest, the launcher keeps credential file `name` of `launch`. */
 	credentialFile(launch: string, name: string): string;
@@ -454,6 +470,35 @@ export function vmCleanups(folder: string) {
 /** How far a launch written down in `vmCleanups` got. */
 type LaunchState = "starting" | "running" | "stopping";
 
+/** How long a relay into a guest is asked for again while the helper can't open one yet. */
+const RELAY_RETRY_MS = 30_000;
+
+/**
+ * `helperStream`, asked for again, waiting a little longer each time, while the helper says it can't
+ * open the relay now: it carries as many as it may already (`busy`), or the guest's port takes no
+ * connection yet (`guest-refused`, as before its launcher listens); for at most `RELAY_RETRY_MS`.
+ */
+async function relayStream(
+	helper: string,
+	request: Parameters<typeof helperStream>[1],
+	signal: AbortSignal,
+) {
+	let started = performance.now();
+	for (let wait = 250;; wait = Math.min(wait * 2, 4_000)) {
+		try {
+			return await helperStream(helper, request, signal);
+		} catch (error) {
+			let again = error instanceof VmRefused
+				&& (error.code === "busy" || error.code === "guest-refused") && !signal.aborted
+				&& performance.now() - started + wait <= RELAY_RETRY_MS;
+			if (!again) throw error;
+			await new Promise<void>(resolve =>
+				later("ask again for a relay into a guest machine", wait, () => resolve())
+			);
+		}
+	}
+}
+
 /** A launch id or image id as the helper takes it. */
 const LAUNCH_ID = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -478,6 +523,8 @@ export async function openGuestMachines(options: {
 	 * its keeper settles what it owes, on its own cadence.
 	 */
 	launches?: VmLaunches;
+	/** Where each machine's own proxy lets it go; without it, the connector serves no proxy. */
+	egress?: GuestEgress;
 }): Promise<GuestMachines> {
 	// The one helper, as given: what the caller's options say later changes nothing.
 	let { folder, helper: opened, cpus, memoryMiB } = options;
@@ -486,7 +533,7 @@ export async function openGuestMachines(options: {
 	launches.prepare();
 	// A record the caller keeps is settled by the caller, on its own cadence.
 	if (!options.launches) await launches.settle(opened);
-	let start = createStartVm(launches);
+	let start = createStartVm(launches, options.egress);
 	return {
 		startVm: async (helper, request, signal) => {
 			if (helper !== opened) {
@@ -507,9 +554,12 @@ export async function openGuestMachines(options: {
  * launch written down in `launches` throughout. A refusal throws `VmRefused` with the helper's code;
  * a boot that timed out is tried once more. Starts of one image take turns.
  */
-export function createStartVm(launches: VmLaunches): StartVm {
+export function createStartVm(launches: VmLaunches, egress?: GuestEgress): StartVm {
 	return (helper, request, signal) =>
-		launches.serial(request.imageId, () => startMachine(helper, request, signal, launches));
+		launches.serial(
+			request.imageId,
+			() => startMachine(helper, request, signal, launches, egress),
+		);
 }
 
 async function startMachine(
@@ -517,6 +567,7 @@ async function startMachine(
 	request: StartVmRequest,
 	signal: AbortSignal,
 	cleanups: VmLaunches,
+	egress?: GuestEgress,
 ): Promise<VmSession> {
 	let { imageId, launchId } = request;
 	if (!LAUNCH_ID.test(imageId) || !LAUNCH_ID.test(launchId)) {
@@ -642,17 +693,49 @@ async function startMachine(
 			new VmRefused("malformed", "The pool image helper's answer to start-vm can't be used."),
 		);
 	}
+	let reached: string = proxy;
+	// The machine's own proxy, on the address its slot's rules let it reach and nowhere else, served
+	// only to requests that name its secret; it goes when the machine does.
+	let served: Proxy | undefined;
+	let secrets = launchSecrets();
+	let secret = egress ? secrets.issue() : undefined;
+	let unserve = async () => {
+		if (secret) secrets.end(secret);
+		await served?.close().catch(() => {});
+	};
+	if (egress) {
+		let address = new URL(reached);
+		try {
+			served = await startProxy({
+				hosts: egress.hosts,
+				launches: secrets,
+				secretIn: "authorization",
+				listen: { host: address.hostname, port: Number(address.port) },
+				...egress.refused ? { refused: egress.refused } : {},
+			});
+		} catch (error) {
+			throw await undo(
+				new VmRefused(
+					"proxy-unavailable",
+					"The connector couldn't serve the guest machine's proxy on its address.",
+					undefined,
+					{ cause: error },
+				),
+			);
+		}
+		reached = `http://${PROXY_USER}:${secret}@${address.host}`;
+	}
 	let launcher: GuestLauncher | undefined;
 	let agent: GuestAgent | undefined;
 	let boot: string | undefined;
 	try {
 		launcher = new GuestLauncher(
-			await helperStream(helper, { op: "vsock", imageId, port: LAUNCHER_PORT, launchId }, signal),
+			await relayStream(helper, { op: "vsock", imageId, port: LAUNCHER_PORT, launchId }, signal),
 		);
 		// Which boot of the guest answered: any later connection must reach this one.
 		({ boot } = await launcher.hello());
 		agent = await GuestAgent.open(
-			await helperStream(
+			await relayStream(
 				helper,
 				{ op: "vsock", imageId, port: GUEST_AGENT_PORT, launchId },
 				signal,
@@ -661,6 +744,7 @@ async function startMachine(
 	} catch (error) {
 		launcher?.close();
 		agent?.close();
+		await unserve();
 		throw await undo(
 			error instanceof VmRefused || error instanceof GuestChannelError
 				? error
@@ -674,6 +758,7 @@ async function startMachine(
 	} catch (error) {
 		launcher.close();
 		agent.close();
+		await unserve();
 		throw await undo(unrecorded(error));
 	}
 	cleanups.hold(imageId, launchId);
@@ -683,7 +768,8 @@ async function startMachine(
 	let ended = false;
 	return {
 		slot,
-		proxy,
+		proxy: reached,
+		...secret ? { secrets: [secret] } : {},
 		restored: reply.restored === true,
 		launcher,
 		agent,
@@ -709,7 +795,7 @@ async function startMachine(
 			};
 			current();
 			let another = new GuestLauncher(
-				await helperStream(
+				await relayStream(
 					helper,
 					{ op: "vsock", imageId, port: LAUNCHER_PORT, launchId },
 					connectSignal,
@@ -752,6 +838,8 @@ async function startMachine(
 					try {
 						cleanups.move(imageId, launchId, "stopping");
 					} catch {}
+					// A machine being stopped reaches nothing more.
+					await unserve();
 					// The guest's own shutdown, unless the caller can't wait for it.
 					if (!stopSignal.aborted) {
 						await Promise.race([

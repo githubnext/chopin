@@ -76,7 +76,13 @@ import { poolGuests } from "./guest-vms";
 import type { SupportHost } from "./launch-spec";
 import { machineStores, provideMachineStore, storeReport } from "./machine-store";
 import type { MachineStoreOutcome } from "./machine-store";
-import { HOST_NAME, loopbackName, type SandboxSettings, validHostEntry } from "./sandbox-policy";
+import {
+	allowedHosts,
+	HOST_NAME,
+	loopbackName,
+	type SandboxSettings,
+	validHostEntry,
+} from "./sandbox-policy";
 import {
 	CONNECTOR_CAPABILITIES_HEADER,
 	CONNECTOR_GUESTS_HEADER,
@@ -1050,6 +1056,9 @@ export async function connect(
 		});
 		sayStore(output, store);
 		if (store.state === "ready") sandbox.allow?.(store.store.host);
+		// What a guest machine's own proxy lets it reach: the sandbox's list and the store's host.
+		let guestHosts = allowedHosts(url, sandboxSettings.hosts);
+		if (store.state === "ready") guestHosts.push(store.store.host);
 		// A store this machine couldn't set up is asked for again as launches start (see `machineStores`).
 		let machineStore = machineStores(
 			store,
@@ -1057,6 +1066,7 @@ export async function connect(
 			{
 				ready: found => {
 					sandbox.allow?.(found.host);
+					if (!guestHosts.includes(found.host)) guestHosts.push(found.host);
 					sayStore(output, { state: "ready", store: found });
 				},
 			},
@@ -1073,6 +1083,11 @@ export async function connect(
 				limits: () => pool.limits(),
 				log: { say: line => output.say(line), error: line => output.error(line) },
 				signal: abort.signal,
+				egress: {
+					hosts: guestHosts,
+					refused: (host, port, why) =>
+						output.say(output.style.dim(`  ${shownText(refusalWords(host, port, why))}`)),
+				},
 			})
 			: { buildsOnHost: true, ready: () => true, stop: () => Promise.resolve() };
 		stopGuests = endGuests;

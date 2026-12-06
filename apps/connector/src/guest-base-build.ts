@@ -74,8 +74,10 @@ export function guestEnv(session: Pick<VmSession, "proxy">): Record<string, stri
 		LANG: "C.UTF-8",
 		HTTPS_PROXY: proxy,
 		HTTP_PROXY: proxy,
+		ALL_PROXY: proxy,
 		https_proxy: proxy,
 		http_proxy: proxy,
+		all_proxy: proxy,
 		NO_PROXY: GUEST_NO_PROXY,
 		no_proxy: GUEST_NO_PROXY,
 	};
@@ -346,7 +348,8 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 				throw new Error("The repository wasn't checked out in the guest.");
 			}
 		},
-		checkpoint: signal => steps.checkpoint(signal, [job.clone.token]),
+		// Nothing the guest was handed is saved with its base: its clone token, its proxy's secret.
+		checkpoint: signal => steps.checkpoint(signal, [job.clone.token, ...session?.secrets ?? []]),
 		async setup(signal): Promise<BaseSetup> {
 			let vm = running();
 			let result = await inGuest(vm, launch("setup"), {
