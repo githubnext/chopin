@@ -15,10 +15,13 @@
 # and it keeps its old computer name (its NetBIOS name) until it next boots. The machine SID never changes: Windows outside a domain
 # doesn't use it to tell machines apart, so don't join a Planner's guest to a domain.
 #
-# The chain is recorded last, so a guest stopped halfway does it all again at its next wake.
+# The old chain's record is removed first and the new one is recorded last, so a guest stopped or failing halfway does it
+# all again at its next wake.
 #
 # Prints one JSON line, with the fingerprint of each SSH host key, for the host to pin:
 #   {"changed":true,"restarting":false,"sshHostKeys":["ssh-ed25519 SHA256:..."]}
+# "restarting":true means Windows restarts within 5 seconds: wait for the agent to answer after the restart and run the
+# script again, until it answers "restarting":false. Only then is the new computer name in use.
 # Exit codes: 0 done; 2 refused (a chain or name of the wrong form; nothing changed); 1 failed.
 param(
 	[Parameter(Mandatory = $true)][string]$Chain,
@@ -50,6 +53,16 @@ function Get-HostKeys {
 	})
 }
 
+# Asks Windows to restart in 5 seconds, so the host reads the answer first. A restart already asked for counts.
+function Request-Restart {
+	& shutdown.exe /r /t 5 /f /d p:4:1 /c 'new chain identity' 2>&1 | Out-Null
+	# 1190: a shutdown is already scheduled.
+	if ($LASTEXITCODE -notin 0, 1190) {
+		[Console]::Error.WriteLine("identity: shutdown.exe /r exited $LASTEXITCODE, so Windows isn't restarting.")
+		exit 1
+	}
+}
+
 function Write-Result([bool]$Changed, [bool]$Restarting) {
 	ConvertTo-Json -Compress -InputObject ([ordered]@{ changed = $Changed; restarting = $Restarting; sshHostKeys = [string[]](Get-HostKeys) })
 }
@@ -57,11 +70,25 @@ function Write-Result([bool]$Changed, [bool]$Restarting) {
 $Key = 'HKLM:\SOFTWARE\Chopin\Guest'
 $Recorded = (Get-ItemProperty -LiteralPath $Key -Name Chain -ErrorAction SilentlyContinue).Chain
 if ($Recorded -ceq $Chain) {
+	# After a cold boot, the chain's computer name applies only after the restart; until then the answer says the
+	# restart is still to come, so the host waits for it instead of letting the network out.
+	$Staged = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName').ComputerName
+	if ($ColdBoot -and $env:COMPUTERNAME -ne $Staged) {
+		Request-Restart
+		Write-Result $false $true
+		exit 0
+	}
 	Write-Result $false $false
 	exit 0
 }
 
 try {
+	# The old chain's record goes first, so a guest stopped or failing halfway belongs to no chain, and its next wake
+	# does everything again, whichever chain it wakes for.
+	if ($Recorded) {
+		Remove-ItemProperty -LiteralPath $Key -Name Chain
+		[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE').Flush()
+	}
 	# New SSH host keys, as sshd makes them when it first starts.
 	$Sshd = Get-Service -Name sshd -ErrorAction SilentlyContinue
 	if ($Sshd) { Stop-Service -Name sshd -Force }
@@ -97,8 +124,7 @@ try {
 	exit 1
 }
 if ($ColdBoot) {
-	# The restart waits 5 seconds, so the host reads this answer before Windows goes down.
-	& shutdown.exe /r /t 5 /f /d p:4:1 /c 'new chain identity'
+	Request-Restart
 	Write-Result $true $true
 	exit 0
 }

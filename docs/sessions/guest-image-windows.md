@@ -29,9 +29,10 @@ You need the following:
 
 - A Windows machine whose disk you turn into the image, booting from an NVMe disk with UEFI. On Azure, create the virtual machine with `az vm create --disk-controller-type NVMe --security-type Standard`.
 - All the files in `apps/connector/guest/windows/`, from the same commit.
-- The virtio-win guest tools installer, `virtio-win-guest-tools.exe`, of the virtio-win release you use, and its SHA-256. Host the file yourself: the preparation refuses any other bytes.
-- A Linux machine with hardware virtualization (`/dev/kvm`), with QEMU and OVMF (Ubuntu packages `qemu-system-x86` and `ovmf`), Cloud Hypervisor and its `CLOUDHV.fd` firmware, Python 3, and util-linux. On Azure, use a size that offers nested virtualization, such as `Standard_D8ads_v6`.
+- The virtio-win guest tools installer, `virtio-win-guest-tools.exe`, of the virtio-win release you use, and its SHA-256. Download it with `curl` and host it yourself: the preparation refuses any other bytes, and the download site may answer PowerShell's `Invoke-WebRequest` with a web page instead of the file. virtio-win 0.1.302 is tested.
+- A Linux machine with hardware virtualization (`/dev/kvm`) and root access, with QEMU and OVMF (Ubuntu packages `qemu-system-x86` and `ovmf`), Cloud Hypervisor and its `CLOUDHV.fd` firmware, Python 3, and util-linux. Cloud Hypervisor v55.0 (its `cloud-hypervisor-static` release file) with the `CLOUDHV.fd` of the cloud-hypervisor/edk2 releases is tested. On Azure, use a size that offers nested virtualization, such as `Standard_D8ads_v6`.
 - About 150 GB free on that machine, on XFS with `reflink=1` or on btrfs, so the copies share their blocks.
+- To take the disk from Azure: the Azure CLI (`az`) signed in to the subscription, and AzCopy (`azcopy`) on the Linux machine.
 
 ## Prepare the Windows machine
 
@@ -107,12 +108,13 @@ Boot a copy of the image, never the image itself: the image is read-only, and ea
 
 ```bash
 cp --reflink=always windows-guest.img planner.img
-cloud-hypervisor --firmware CLOUDHV.fd --disk path=planner.img,image_type=raw,direct=off \
+sudo mkdir -p /run/planner
+sudo cloud-hypervisor --firmware CLOUDHV.fd --disk path=planner.img,image_type=raw,direct=off \
   --cpus boot=8,kvm_hyperv=on --memory size=16G --net tap=TAP_NAME --rng src=/dev/urandom \
   --serial socket=/run/planner/agent.sock --console off
 ```
 
-Replace `TAP_NAME` with the tap device of the guest's network. Keep these settings:
+Replace `TAP_NAME` with the tap device of the guest's network; Cloud Hypervisor creates it when it doesn't exist. The command runs as root because it opens `/dev/kvm` and the tap device, and the agent's socket it makes is root's. Keep these settings:
 
 - `kvm_hyperv=on`: Windows needs Cloud Hypervisor's Hyper-V enlightenments.
 - `direct=off`: on XFS, a file that shares blocks with a reflink copy takes direct I/O only in 4 KiB units. With `direct=on`, Cloud Hypervisor then gives the guest 4 KiB sectors, and the firmware can't read the disk's partition table, which uses 512-byte sectors.
@@ -121,8 +123,8 @@ Replace `TAP_NAME` with the tap device of the guest's network. Keep these settin
 To talk to the guest agent, use `qga.py` from the same folder. For example, to wait until the agent answers and then read the Windows version:
 
 ```bash
-python3 qga.py /run/planner/agent.sock wait 300
-python3 qga.py /run/planner/agent.sock call guest-get-osinfo
+sudo python3 qga.py /run/planner/agent.sock wait 300
+sudo python3 qga.py /run/planner/agent.sock call guest-get-osinfo
 ```
 
 Each connection first sends the byte 0xFF, which makes the agent drop any request a previous client left half-written, then `guest-sync-delimited` with a new random id. It ignores everything before the reply with that id, because Cloud Hypervisor hands a new client what the guest wrote while no client was connected. Each later request carries its own id, and only the reply with that id answers it.
@@ -147,10 +149,10 @@ Replace `CHAIN` with the chain's id (1 to 64 letters, digits, `-`, or `_`) and `
 ```
 
 - **Same chain as last time:** nothing changes, and the script prints `"changed":false` and the same fingerprints as before.
-- **Another chain, cold boot:** the first wake of a chain from the image, and a fork into another document, which always starts from its copied disk and carries no running programs. Pass `-ColdBoot`. The guest gets new SSH host keys, a new MachineGuid and Windows Update client ID, and the host name `NAME`, then restarts once, so the new computer name applies before any network. Wait for the agent again and run the script once more: it answers `"changed":false`.
+- **Another chain, cold boot:** the first wake of a chain from the image, and a fork into another document, which always starts from its copied disk and carries no running programs. Pass `-ColdBoot`. The guest gets new SSH host keys, a new MachineGuid and Windows Update client ID, and the host name `NAME`, then restarts within 5 seconds, so the new computer name applies before any network. While the answer says `"restarting":true`, wait for the agent to answer again and run the script again with the same arguments. It answers `"restarting":true` until the restart has happened, and `"changed":false,"restarting":false` after it.
 - **Another chain, restored from memory:** a document starts a new chain from its own memory checkpoint. The host does that only from a sleep checkpoint that was never restored before. The guest gets the same new identity without a restart, and its running programs keep going. Its DNS host name is `NAME` at once, and its computer name becomes `NAME` at its next boot.
 
-The script records the chain last, so a guest stopped halfway does it all again at its next wake. It exits 2 when `CHAIN` or `NAME` has the wrong form, and changes nothing then.
+The script removes the old chain's record first and records the new chain last, so a guest stopped or failing halfway does it all again at its next wake. It exits 2 when `CHAIN` or `NAME` has the wrong form, and changes nothing then. It exits 1 when a step fails, such as a restart Windows refuses: run it again.
 
 The machine's security identifier (SID) never changes. Windows outside a domain doesn't use the machine SID to tell machines apart, so don't join a Planner's guest to a domain.
 
