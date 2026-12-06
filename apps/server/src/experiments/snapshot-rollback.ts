@@ -3,6 +3,7 @@ import type { RollbackCandidate } from "../snapshot-store/checkpoint-head";
 import type {
 	SnapshotChange,
 	SnapshotGeneration,
+	SnapshotRecordChange,
 	SnapshotState,
 	SnapshotView,
 } from "../storage/model";
@@ -68,7 +69,7 @@ export function finishRollback(
 	expected: SnapshotState,
 	read: RollbackCandidate,
 	now: number,
-): SnapshotChange<"recorded" | "unreachable" | "skipped" | "changed"> {
+): SnapshotRecordChange<"recorded" | "unreachable" | "skipped" | "changed"> {
 	let { state, chain, signerRevoked, collecting } = view;
 	let intent = state?.rollback;
 	if (
@@ -92,12 +93,15 @@ export function finishRollback(
 			},
 		};
 	}
+	// The restored saved point starts from its files: its memory image, if any, never comes with it, so no later
+	// wake resumes processes from before the restore.
+	let { memory: _memory, ...restored } = intent.record;
 	return {
 		result: "recorded",
 		state: {
 			...rest,
 			head: {
-				...intent.record,
+				...restored,
 				generation: read.generation,
 				aliasedFrom: intent.record.generation,
 				snapshotId: read.snapshotId,

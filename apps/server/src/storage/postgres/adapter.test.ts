@@ -2293,6 +2293,7 @@ if (url) {
 				"095_build_holds",
 				"096_build_hold_options",
 				"099_snapshot_collections",
+				"101_snapshot_memory",
 				"102_snapshot_keys",
 			]);
 			expect([

@@ -1,14 +1,19 @@
 import type { UnsavedThing } from "@chopin/protocol/reasons";
 import { snapshotId, type StoreCheckpointHead } from "../snapshot-store/checkpoint-head";
 import type {
+	PlannerAuthority,
 	PlannerRecord,
+	RestoreCompatibility,
 	SnapshotBase,
 	SnapshotChange,
 	SnapshotGeneration,
+	SnapshotMemory,
+	SnapshotRecordChange,
 	SnapshotState,
 	SnapshotView,
 } from "../storage/model";
 import { machineMayOf } from "./machine-may";
+import { type DiskBootReason, memoryResume } from "./memory-resume";
 import { trustedKeys } from "./pool-signed";
 import { type Checkpoint, verifyCheckpoint } from "./snapshot-checkpoint";
 
@@ -49,7 +54,7 @@ export function acknowledgeSnapshot(
 		omitted?: UnsavedThing[];
 	},
 	now: number,
-): SnapshotChange<boolean> {
+): SnapshotRecordChange<boolean> {
 	let { generation, turn, session, flushed = true } = report;
 	if (
 		!machine || !machineMayOf(machine, document) || machine.plannerTurn === undefined
@@ -178,14 +183,28 @@ type Wake =
 		 * the generation after `head`, Chopin's latest.
 		 */
 		rollback?: { head: number };
+		/**
+		 * For a runner that asked to resume memory: the image it resumes, consumed by this wake's own
+		 * write, or why it boots the saved disk.
+		 */
+		memory?:
+			| { resume: "memory"; image: SnapshotMemory; signer: string }
+			| { resume: "disk"; reason: DiskBootReason };
 	}
 	| { kind: "pending" | "revoked" | "changed" | "legacy" | "reset" };
 
+/**
+ * What a waking runner restores. `memory`, from a runner that can resume memory: how its virtual
+ * machine is built and whom its Planner acts for now. A memory image resumes only as `memoryResume`
+ * decides, never for a rollback (a restored saved point starts from its files), and only where this
+ * wake's own write consumes it: once, ever.
+ */
 export function prepareSnapshotWake(
 	{ chain, state, machine, priorLeaseActive, signerRevoked, collecting, basePinnable }:
 		SnapshotView,
 	document: string,
 	base: SnapshotWakeBase,
+	memory?: { runner: RestoreCompatibility; authority: PlannerAuthority | undefined },
 ): SnapshotChange<Wake> {
 	if (signerRevoked || machine?.snapshotSignerRevokedAt) return { result: { kind: "revoked" } };
 	if (
@@ -206,16 +225,47 @@ export function prepareSnapshotWake(
 	// A saved point a person asked to restore is what this wake restores, then publishes as the next
 	// generation.
 	let restore = state?.head && state.rollback?.record;
+	let decision = memory === undefined
+		? undefined
+		: restore
+		? { resume: "disk" as const, reason: { code: "rollback" as const } }
+		: memoryResume({
+			document,
+			head: state?.head,
+			runner: memory.runner,
+			authority: memory.authority,
+			quarantinedMachines: new Set(),
+			retiredKeyVersions: new Set(),
+		});
+	let image = decision?.resume === "memory" ? state!.head!.memory! : undefined;
+	let ready: Wake = {
+		kind: "ready",
+		chain,
+		generation: restore?.generation ?? state?.head?.generation ?? 0,
+		digest: restore?.digest ?? state?.head?.digest ?? base.digest,
+		...(restore ? { turn: restore.turn } : state?.head ? { turn: state.head.turn } : {}),
+		helperKeyId: helperKeyId!,
+		...(restore ? { rollback: { head: state!.head!.generation } } : {}),
+		...(decision?.resume === "disk" ? { memory: decision } : {}),
+	};
 	return {
-		result: {
-			kind: "ready",
-			chain,
-			generation: restore?.generation ?? state?.head?.generation ?? 0,
-			digest: restore?.digest ?? state?.head?.digest ?? base.digest,
-			...(restore ? { turn: restore.turn } : state?.head ? { turn: state.head.turn } : {}),
-			helperKeyId: helperKeyId!,
-			...(restore ? { rollback: { head: state!.head!.generation } } : {}),
-		},
+		result: ready,
+		// The image is consumed in the wake's own write, before its key goes anywhere: the wake resumes
+		// it only where that write made the consumption.
+		...(image
+			? {
+				consume: {
+					digest: image.memory.digest,
+					machineId: machine.id,
+					consumed: (made: boolean): Wake => ({
+						...ready,
+						memory: made
+							? { resume: "memory", image, signer: state!.head!.signerMachineId }
+							: { resume: "disk", reason: { code: "consumed" } },
+					}),
+				},
+			}
+			: {}),
 		...(machine.snapshotMode?.chain === chain ? {} : { mode: "image" }),
 		...(state?.machineId === machine.id ? {} : {
 			state: {
@@ -268,7 +318,7 @@ export function resolveSnapshotLoss(
 	expected: SnapshotState,
 	read: StoreCheckpointHead,
 	now: number,
-): SnapshotChange<"adopted" | "skipped" | "pending" | "changed"> {
+): SnapshotRecordChange<"adopted" | "skipped" | "pending" | "changed"> {
 	let lost = state?.loss;
 	if (
 		!state || !lost || lost.settled || state.chain !== chain || chain !== expected.chain

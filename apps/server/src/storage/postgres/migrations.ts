@@ -319,6 +319,9 @@ const MIGRATIONS = [{
 	id: "099_snapshot_collections",
 	path: join(import.meta.dir, "migrations/099_snapshot_collections.sql"),
 }, {
+	id: "101_snapshot_memory",
+	path: join(import.meta.dir, "migrations/101_snapshot_memory.sql"),
+}, {
 	id: "102_snapshot_keys",
 	path: join(import.meta.dir, "migrations/102_snapshot_keys.sql"),
 }] satisfies Migration[];

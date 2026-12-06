@@ -2,6 +2,7 @@ import type { AliasCandidate } from "../snapshot-store/checkpoint-head";
 import type {
 	SnapshotChange,
 	SnapshotGeneration,
+	SnapshotRecordChange,
 	SnapshotState,
 	SnapshotView,
 } from "../storage/model";
@@ -62,7 +63,7 @@ export function finishSnapshotAlias(
 	read: AliasCandidate,
 	now: number,
 	fromMachine?: string,
-): SnapshotChange<"recorded" | "prior" | "unreachable" | "skipped" | "changed"> {
+): SnapshotRecordChange<"recorded" | "prior" | "unreachable" | "skipped" | "changed"> {
 	let { state, chain, signerRevoked } = view;
 	let intent = state?.alias;
 	if (
@@ -77,12 +78,15 @@ export function finishSnapshotAlias(
 	if (read.kind === "prior" || read.kind === "unreachable") return { result: read.kind };
 	let { alias: _, ...rest } = state;
 	if (read.kind === "candidate") {
+		// An alias records the head's files again under a new generation, never its memory image: that belongs
+		// to the generation whose checkpoint the helper signed with it.
+		let { memory: _memory, ...files } = state.head;
 		return {
 			result: "recorded",
 			state: {
 				...rest,
 				head: {
-					...state.head,
+					...files,
 					generation: intent.generation,
 					aliasedFrom: intent.fromGeneration,
 					snapshotId: read.snapshotId,
