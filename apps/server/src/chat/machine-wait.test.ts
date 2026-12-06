@@ -531,3 +531,31 @@ test("a closed Chat lets no row go as it is resumed, though one of its rows coul
 		logged.mockRestore();
 	}
 });
+
+test("a Retry sent while its message's end is being saved, which then fails, changes nothing: the message still waits with its row, as last saved", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	let saved = structuredClone(h.chat.entries);
+	let saving = Promise.withResolvers<void>();
+	h.context.persist = () => saving.promise;
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	let ending = Chat.endWaitingForMachine(h.context, DIDNT_START);
+	try {
+		h.context.plannerNotAttached = undefined;
+		let frames: Frame[] = [];
+		let retried = Chat.retry(h.context, speaking("ana", frames), retrying(ask.requestId));
+		await Bun.sleep(10);
+		saving.reject(new Error("the transcript can't be written"));
+		await ending;
+		await retried;
+		expect(frames.at(-1)).toMatchObject({ kind: "session:error" });
+		expect(h.prompts).toEqual([]);
+		// The next process finds it waiting, with its row, as last saved.
+		let restored = Chat.restore(saved, false, await h.line.list("room"));
+		expect(restored.queue.map(item => item.entry)).toEqual([ask.requestId]);
+	} finally {
+		logged.mockRestore();
+	}
+});
