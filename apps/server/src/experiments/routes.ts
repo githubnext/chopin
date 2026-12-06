@@ -8545,6 +8545,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	route("POST", "/api/connector/fork-copy", async request => {
 		let { machine, helperPublicKey } = await copierMachine(request);
 		fit(z.object({}).strict(), await body(request));
+		// Nothing is leased to a copier that can't take its keys now.
+		let unfit = keysUnfit(request);
+		if (unfit) return unfit;
 		await expireForkCopies();
 		let open = await auth.storage.machines.openCopy(machine.id);
 		if (open && !(open.leftMs > 0)) return await copyEnded(open, "expired");
