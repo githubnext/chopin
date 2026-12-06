@@ -879,7 +879,7 @@ export async function requestSnapshotGrant(
 
 async function sendSnapshotRequest(
 	url: string,
-	endpoint: "alias" | "status",
+	endpoint: "alias" | "rollback" | "status",
 	machine: string,
 	body: Record<string, unknown>,
 	signal: AbortSignal,
@@ -931,6 +931,19 @@ export function snapshotAlias(url: string, machine: string, planner: string) {
 				throw new ConnectorError(
 					"snapshot-alias-refused",
 					"Chopin didn't confirm the restored generation.",
+				);
+			}
+		},
+		/** Tells Chopin the saved point a person asked to restore is published as `generation`. */
+		async restored(generation: number, signal: AbortSignal) {
+			let answer = await sendSnapshotRequest(url, "rollback", machine, {
+				planner,
+				generation,
+			}, signal);
+			if (answer.status !== 200 || answer.value?.generation !== generation) {
+				throw new ConnectorError(
+					"snapshot-rollback-refused",
+					"Chopin didn't confirm the restored saved point.",
 				);
 			}
 		},

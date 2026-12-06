@@ -55,6 +55,9 @@ const alias = {
 	finish: async () => {
 		throw new Error("unexpected alias finish");
 	},
+	restored: async () => {
+		throw new Error("unexpected restore report");
+	},
 };
 
 /** The value the engine was given after `flag`. */
@@ -154,6 +157,17 @@ restore)
   else
     printf '{"chain":"planner-0","generation":%s}\n' "$g"
   fi ;;
+rollback)
+  g=$(printf '%s\n' "$@" | sed -n '/^--generation$/{n;p;}')
+  h=$(printf '%s\n' "$@" | sed -n '/^--head-must-be$/{n;p;}')
+  # One save Chopin never accepted is the store's head: the first ask names the head before it.
+  if [ -e ../unacknowledged ] && [ "$h" = "$(cat ../unacknowledged)" ]; then
+    printf '{"type":"result","error":{"code":"chain-conflict","conflict":"head-advanced","headGeneration":%s}}\n' "$((h + 1))"
+    exit 1
+  fi
+  s=$(basename "$PWD")
+  printf '{"attached":true,"document":"${DOCUMENT}","slot":"%s","generation":%s,"chain":"planner-0","root":true,"work":true,"home":true}' "$s" "$g" > fake-attached
+  printf '{"chain":"planner-0","generation":%s}\n' "$((h + 1))" ;;
 save)
   if [ -e refuse ]; then
     printf '{"type":"result","saved":false,"error":{"code":"unreachable"}}\n'
@@ -477,6 +491,92 @@ test.skipIf(process.platform !== "linux")(
 			await other.wake(grant, signal, alias);
 			expect((await setUp(other)).at(-1)).not.toContain("--force");
 			expect(await readFile(other.image, "utf8")).toBe("its own");
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+for (let unacknowledged of [false, true]) {
+	test.skipIf(process.platform !== "linux")(
+		`restores a saved point a person asked for after Chopin's newest head${
+			unacknowledged ? ", past one save Chopin never accepted," : ""
+		} and tells Chopin what it published`,
+		async () => {
+			let f = await fixture();
+			try {
+				if (unacknowledged) await writeFile(join(f.paths.staging, "unacknowledged"), "3");
+				let signal = new AbortController().signal;
+				let told: number[] = [];
+				let image = new PlannerImage(f.paths, DOCUMENT);
+				let published = unacknowledged ? 5 : 4;
+				expect(
+					await image.wake(
+						{ ...grant, generation: 1, turn: "turn-1", rollback: { head: 3 } },
+						signal,
+						{ ...alias, restored: async generation => void told.push(generation) },
+					),
+				).toEqual({ restored: "generation", generation: published, turn: "turn-1" });
+				expect(told).toEqual([published]);
+				let slot = "planner-e1fa26257c8853cda735ab942ab46ad0be00c4aa786d4524";
+				let { images, slotsDirectory, staging } = f.paths;
+				let base = ["--expect-raw-sha256", DIGEST, "--expect-compact-sha256", DIGEST];
+				let rollback = (head: number) =>
+					[
+						"snapshots host rollback --into",
+						`${slotsDirectory}/${slot}.root`,
+						"--generation 1 --image",
+						`${images}/${slot}.img`,
+						"--expect",
+						`${staging}/${slot}/record.json`,
+						"--expect-generation 1 --expect-base",
+						CONTENT,
+						...base,
+						`--head-must-be ${head} --json`,
+					].join(" ");
+				let lines = (await readFile(join(image.cwd, "arguments"), "utf8")).trim().split("\n");
+				expect(lines).toEqual([
+					[
+						"snapshots host fetch",
+						CONTENT,
+						...base,
+						"--output",
+						`${images}/pool-base.img`,
+						"--json",
+					]
+						.join(" "),
+					rollback(3),
+					...unacknowledged ? [rollback(4)] : [],
+				]);
+				// The image it holds is the saved point it restored, and Chopin's newest is what it published.
+				let held = JSON.parse(await readFile(join(image.cwd, "mounted.json"), "utf8"));
+				expect(held).toMatchObject({ attached: 1, generation: published, turn: "turn-1" });
+			} finally {
+				await f.close();
+			}
+		},
+	);
+}
+
+test.skipIf(process.platform !== "linux")(
+	"a restore Chopin doesn't confirm leaves the Planner unstarted",
+	async () => {
+		let f = await fixture();
+		try {
+			let image = new PlannerImage(f.paths, DOCUMENT);
+			await expect(
+				image.wake(
+					{ ...grant, generation: 1, rollback: { head: 3 } },
+					new AbortController().signal,
+					{
+						...alias,
+						restored: async () => {
+							throw new Error("Chopin didn't confirm the restored saved point.");
+						},
+					},
+				),
+			).rejects.toThrow("didn't confirm the restored saved point");
+			expect(existsSync(join(image.cwd, "mounted.json"))).toBe(false);
 		} finally {
 			await f.close();
 		}
