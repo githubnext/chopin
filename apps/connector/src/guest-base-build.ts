@@ -73,7 +73,9 @@ export function guestEnv(session: Pick<VmSession, "proxy">): Record<string, stri
 /**
  * Runs one step in the guest as `launch`, waits for its end, and forgets it, which removes the
  * launch's credential files. Answers its exit code and the start of its stdout. When `signal`
- * aborts, the step's process group is killed first.
+ * aborts, the step's process group is killed first. A step whose start failed is never killed here,
+ * even if the launcher started it before its answer was lost: only a guest that is stopped when the
+ * build ends, as a base build's is, may run steps this way.
  */
 export async function runInGuest(
 	launcher: GuestLaunches,
