@@ -74,7 +74,7 @@ The Docker grace period covers the full stop: background work, the Planner turn 
 
 Never run bare `docker compose up --detach`, which recreates both slots at once. Always target only the idle slot:
 
-1. Build the new image with `--build-arg PREVIOUS_IMAGE=RUNNING_IMAGE` so open browser tabs can keep loading prior JavaScript chunks (replace `RUNNING_IMAGE` with the image tag serving traffic).
+1. Build the new image with `--build-arg PREVIOUS_IMAGE=RUNNING_IMAGE` so open browser tabs can keep loading prior JavaScript chunks. Replace `RUNNING_IMAGE` with the tag of the image serving traffic, such as `chopin:one`; BuildKit doesn't take an image ID there.
 2. Pull the updated images for both slots:
 
    ```bash

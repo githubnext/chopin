@@ -158,13 +158,30 @@ When `DECISIONS_MODEL` is unset, Chopin picks `typesafe/jev-latest` if `JEV_API_
 
 ## Deploy the Docker image
 
-The `Dockerfile` builds frontend and server into one container running as user `bun` (UID `1000`) and runs pending migrations on startup. Pass the running image as `PREVIOUS_IMAGE` so open browser tabs keep loading previous JS/CSS chunks across upgrades (kept up to 2 prior builds or 30 days):
+The `Dockerfile` builds frontend and server into one container running as user `bun` (UID `1000`) and runs pending migrations on startup. On an upgrade, the build copies the previous JS/CSS chunks from the image the `chopin` container runs, so open browser tabs keep loading them (up to 2 prior builds or 30 days). Pass that image as `PREVIOUS_IMAGE` by a tag, such as `chopin:previous`: BuildKit doesn't take an image ID there. On a first deploy, leave `PREVIOUS_IMAGE` empty.
+
+To build the image, run these commands from the repository root. They work for a first deploy and for an upgrade:
 
 ```bash
-docker build --build-arg PREVIOUS_IMAGE="$(docker inspect --format '{{.Image}}' chopin)" --tag chopin:next .
+previous=
+if running=$(docker container inspect --format '{{.Image}}' chopin 2>/dev/null); then
+  docker tag "$running" chopin:previous
+  previous=chopin:previous
+fi
+docker build --build-arg PREVIOUS_IMAGE="$previous" --tag chopin:next .
+```
+
+To start it, replacing the running `chopin` container on an upgrade, run:
+
+```bash
+if docker container inspect chopin >/dev/null 2>&1; then
+  docker stop --timeout 60 chopin && docker rm chopin
+fi
 docker run --detach --name chopin --restart unless-stopped \
   --env-file /etc/chopin/chopin.env --publish 127.0.0.1:8787:8787 chopin:next
 ```
+
+Once the new container has started, confirm that `curl -fsS http://127.0.0.1:8787/api/health/ready` prints `ready`. The stop gives the old container up to 60 seconds to finish its work. For an upgrade with no gap between the two, see [Zero-downtime deploys](zero-downtime-deploys.md).
 
 Configure your reverse proxy (Caddy/Nginx) to terminate TLS at `APP_ORIGIN` (root `/`), forward `Host`, `Origin`, `Authorization`, `Sec-WebSocket-Protocol`, and `Sec-WebSocket-Extensions`, proxy WebSockets on `/ws`, `/ws/sidebar`, and `/api/v1/agent`, and preserve Chopin's `x-chopin-refusal: 1` header.
 
