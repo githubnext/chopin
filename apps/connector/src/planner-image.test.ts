@@ -1,5 +1,15 @@
 import { expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+	chmod,
+	lstat,
+	mkdir,
+	mkdtemp,
+	readFile,
+	rm,
+	stat,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { existsSync } from "node:fs";
@@ -416,6 +426,27 @@ test.skipIf(process.platform !== "linux")(
 			await next.wake(grant, signal, alias);
 			expect((await setUp(next)).at(-1)).not.toContain("--force");
 			expect(await readFile(next.image, "utf8")).toBe("kept");
+			// A note that names no image file, for a path holding a link or a folder: kept, not forced.
+			for (let note of [{ document: DOCUMENT }, { document: DOCUMENT, image: null }]) {
+				await rm(next.image);
+				await next.detach();
+				await writeFile(join(f.paths.staging, `${next.slot}.detached`), JSON.stringify(note));
+				await symlink(join(f.paths.staging, "elsewhere"), next.image);
+				let linked = new PlannerImage(f.paths, DOCUMENT);
+				await linked.wake(grant, signal, alias);
+				expect((await setUp(linked)).at(-1), JSON.stringify(note)).not.toContain("--force");
+				expect((await lstat(linked.image)).isSymbolicLink(), JSON.stringify(note)).toBe(true);
+				await rm(linked.image);
+				await mkdir(linked.image);
+				await linked.detach().catch(() => {});
+				await writeFile(join(f.paths.staging, `${linked.slot}.detached`), JSON.stringify(note));
+				let folder = new PlannerImage(f.paths, DOCUMENT);
+				await folder.wake(grant, signal, alias);
+				expect((await setUp(folder)).at(-1), JSON.stringify(note)).not.toContain("--force");
+				expect((await lstat(folder.image)).isDirectory(), JSON.stringify(note)).toBe(true);
+				await rm(folder.image, { recursive: true });
+				await writeFile(folder.image, "kept");
+			}
 			// Another document's note never stands for this one's, nor removes its image.
 			await rm(next.image);
 			await next.detach();
