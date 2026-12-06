@@ -255,7 +255,11 @@ type Persistence = Backend & {
 	checkpointTimer: ReturnType<typeof setTimeout> | undefined;
 	committedEpoch: string;
 	committedSource: string;
-	committedDocument: Uint8Array;
+	/**
+	 * The document as committed: its last Yjs state written out whole, what each commit since changed
+	 * in it, and the state vector of the last, which the next change is taken from.
+	 */
+	committed: { base: Uint8Array; since: Uint8Array[]; vector: Uint8Array };
 	committedSidecar: JsonValue;
 	/** The revision and sequence this process last wrote a checkpoint for. */
 	checkpointed?: { revision: number; sequence: number };
@@ -284,7 +288,13 @@ type Captured = {
 	epoch: string;
 	source: string;
 	sourceHash: string;
-	document: Uint8Array;
+	/**
+	 * The document's Yjs state: whole where the caller stores it whole (`capture`'s `whole`), and
+	 * otherwise what changed in it since the last commit (`changed`), with its state vector now.
+	 */
+	document?: Uint8Array;
+	changed?: Uint8Array;
+	vector: Uint8Array;
 	sidecar: JsonValue;
 	/** `sidecarKey` of `sidecar`. */
 	sidecarText: string;
@@ -562,6 +572,7 @@ function capture(
 	projected?: string,
 	opening = false,
 	kept?: ChatPart,
+	whole = false,
 ): Captured {
 	// Saving a Chat that has not been read yet would store it empty.
 	if (plan.transcriptPending) throw new Error(`${plan.id}'s Chat is still being read`);
@@ -583,7 +594,13 @@ function capture(
 		epoch: plan.document.epoch,
 		source,
 		sourceHash: sourceHash(source),
-		document: Y.encodeStateAsUpdate(plan.document.doc),
+		// Written out whole only where a caller stores it whole, or the document is not the one last
+		// committed. A commit keeps what changed since the last one, everything the live document holds
+		// that it didn't: never the whole history again.
+		...(whole || plan.persistence?.committedEpoch !== plan.document.epoch
+			? { document: Y.encodeStateAsUpdate(plan.document.doc) }
+			: { changed: Y.encodeStateAsUpdate(plan.document.doc, plan.persistence.committed.vector) }),
+		vector: Y.encodeStateVector(plan.document.doc),
 		sidecar: sidecar.value,
 		sidecarText: sidecar.text,
 		chat: sidecar.chat,
@@ -1297,7 +1314,11 @@ async function commitHosted(
 		durable.storedChat = captured.chat;
 		durable.committedEpoch = captured.epoch;
 		durable.committedSource = captured.source;
-		durable.committedDocument = captured.document;
+		if (captured.changed) durable.committed.since.push(captured.changed);
+		else if (captured.document) {
+			durable.committed = { base: captured.document, since: [], vector: captured.vector };
+		}
+		durable.committed.vector = captured.vector;
 		durable.committedSidecar = captured.sidecar;
 		if (result.channel && result.channel.title !== durable.committedTitle) {
 			durable.committedTitle = result.channel.title;
@@ -1307,9 +1328,6 @@ async function commitHosted(
 		// A living document's sync status flips only here, between rebuilds.
 		if (plan.live && wasInSync !== (captured.source === plan.live.baseSource)) {
 			announceImplementation(plan);
-		}
-		if (plan.document.epoch === captured.epoch) {
-			plan.document.checkpoint = new Uint8Array(captured.document);
 		}
 		if (update && sourceChanged && notifyDocumentPersisted && durable.onDocumentPersisted) {
 			try {
@@ -1490,6 +1508,28 @@ export function tellRepositoryUnanswered(
 	});
 }
 
+/**
+ * The committed document's Yjs state, written out once from its last state and the updates committed
+ * since, and kept so until the next commit adds to it: what a checkpoint stores and a refused batch
+ * is rebuilt from. Written out from a document of its own, so what the updates deleted is let go.
+ */
+function committedDocument(durable: Persistence): Uint8Array {
+	let { base, since } = durable.committed;
+	if (since.length === 0) return base;
+	let doc = new Y.Doc();
+	try {
+		Y.applyUpdate(doc, Y.mergeUpdates([base, ...since]));
+		durable.committed = {
+			base: Y.encodeStateAsUpdate(doc),
+			since: [],
+			vector: durable.committed.vector,
+		};
+	} finally {
+		doc.destroy();
+	}
+	return durable.committed.base;
+}
+
 /** A checkpoint of what is committed, unless this process already wrote one of exactly that. */
 async function checkpointIfStale(plan: Plan): Promise<void> {
 	let { checkpointed, revision, sequence } = plan.persistence;
@@ -1518,14 +1558,14 @@ async function checkpointHosted(plan: Plan): Promise<void> {
 				epoch: durable.committedEpoch,
 				source: durable.committedSource,
 				sourceHash: sourceHash(durable.committedSource),
-				document: durable.committedDocument,
+				document: committedDocument(durable),
 				sidecar: durable.committedSidecar,
 				createdAt,
 			}));
 		durable.checkpointed = written;
 		durable.journalFrom = written.sequence;
 		if (durable.sequence === written.sequence) durable.uncheckpointedSince = undefined;
-		plan.document.checkpoint = new Uint8Array(durable.committedDocument);
+		plan.document.checkpoint = new Uint8Array(committedDocument(durable));
 	} catch (err) {
 		durable.fatal(err);
 		throw err;
@@ -1534,6 +1574,8 @@ async function checkpointHosted(plan: Plan): Promise<void> {
 
 async function replaceHosted(plan: Plan, operationId: string, captured: Captured): Promise<void> {
 	let durable = plan.persistence;
+	let document = captured.document;
+	if (!document) throw new Error("a replacement stores the whole document: capture it whole");
 	try {
 		let openCards = sidecarOpenCards(captured.sidecar);
 		let retried = false;
@@ -1552,7 +1594,7 @@ async function replaceHosted(plan: Plan, operationId: string, captured: Captured
 				...(captured.title !== undefined ? { title: captured.title } : {}),
 				source: captured.source,
 				sourceHash: sourceHash(captured.source),
-				document: captured.document,
+				document,
 				sidecar: captured.sidecar,
 				openCards,
 				now,
@@ -1571,14 +1613,14 @@ async function replaceHosted(plan: Plan, operationId: string, captured: Captured
 		durable.storedChat = captured.chat;
 		durable.committedEpoch = captured.epoch;
 		durable.committedSource = captured.source;
-		durable.committedDocument = captured.document;
+		durable.committed = { base: document, since: [], vector: captured.vector };
 		durable.committedSidecar = captured.sidecar;
 		if (result.channel && result.channel.title !== durable.committedTitle) {
 			durable.committedTitle = result.channel.title;
 			durable.pendingChannel = result.channel;
 		}
 		announceUnanswered(plan, openCards);
-		plan.document.checkpoint = new Uint8Array(captured.document);
+		plan.document.checkpoint = new Uint8Array(document);
 		// The replacement is stored whole, so nothing before it is left to replay.
 		durable.journalFrom = durable.sequence;
 		durable.uncheckpointedSince = undefined;
@@ -2098,7 +2140,7 @@ export async function open(
 	};
 	let persisted = (projected: string) => {
 		// Chat as storage holds it: what restoring it changed is saved by Chat's next save.
-		let committed = capture(plan, undefined, projected, true, storedChat);
+		let committed = capture(plan, undefined, projected, true, storedChat, true);
 		plan.persistence = {
 			...stored,
 			committedUnanswered: sidecarUnansweredDecisions(committed.sidecar),
@@ -2107,7 +2149,7 @@ export async function open(
 			...(storedChat ? { storedChat } : {}),
 			committedEpoch: committed.epoch,
 			committedSource: committed.source,
-			committedDocument: committed.document,
+			committed: { base: committed.document!, since: [], vector: committed.vector },
 			committedSidecar: committed.sidecar,
 		};
 		if (interruptedJobs) {
@@ -2132,7 +2174,7 @@ export async function open(
 			await replaceHosted(
 				plan,
 				`title-init:${crypto.randomUUID()}`,
-				capture(plan, undefined, opening.normalized?.source ?? source),
+				capture(plan, undefined, opening.normalized?.source ?? source, false, undefined, true),
 			);
 			announceTitle(plan);
 		} else if (needsInitialCheckpoint) await checkpointHosted(plan);
@@ -2164,7 +2206,7 @@ export async function open(
 				lastSidecar: "",
 				committedEpoch: document.epoch,
 				committedSource: source,
-				committedDocument: new Uint8Array(),
+				committed: { base: new Uint8Array(), since: [], vector: new Uint8Array() },
 				committedSidecar: null,
 			};
 			ready(plan);
@@ -2305,6 +2347,10 @@ async function rejectBatch(plan: Plan, batch: Queued[], issues: string[]): Promi
 		}
 	}
 
+	// Rebuilt from what was committed: the refused batch is already in the live document.
+	if (plan.persistence.committedEpoch === plan.document.epoch) {
+		plan.document.checkpoint = new Uint8Array(committedDocument(plan.persistence));
+	}
 	let rebuilt = await room.rebuild(plan.document);
 	plan.document = rebuilt;
 	// Cursors describe positions in a history that no longer exists. The
@@ -2327,7 +2373,11 @@ async function rejectBatch(plan: Plan, batch: Queued[], issues: string[]): Promi
 	} catch (err) {
 		console.error("[plan] could not carry anchors onto the rebuilt document:", err);
 	}
-	await replaceHosted(plan, `epoch:${rebuilt.epoch}`, capture(plan));
+	await replaceHosted(
+		plan,
+		`epoch:${rebuilt.epoch}`,
+		capture(plan, undefined, undefined, false, undefined, true),
+	);
 
 	broadcast(plan.server, plan.id, {
 		kind: "plan:reset",
