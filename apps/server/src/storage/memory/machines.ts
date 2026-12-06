@@ -728,9 +728,12 @@ export class MemoryMachineStore implements MachineStore {
 			this.#consumedMemory.set(consume.digest, { document, machineId: consume.machineId });
 			// The image's key goes with its consumption.
 			let kept = this.#keys.get(document) ?? [];
-			let at = kept.findIndex(key =>
-				key.purpose === "memory" && key.version === consume.keyVersion
-			);
+			// Only the version issued to the runner that saved the image.
+			let issuedToSigner =
+				this.#memoryWriteKeys.get(`${document}\u0000${consume.keyVersion}`) === consume.signer;
+			let at = issuedToSigner
+				? kept.findIndex(key => key.purpose === "memory" && key.version === consume.keyVersion)
+				: -1;
 			let [key] = at === -1 ? [] : kept.splice(at, 1);
 			return consume.consumed(true, key && structuredClone(key));
 		}
@@ -895,8 +898,11 @@ export class MemoryMachineStore implements MachineStore {
 		if (!this.documentOf(key.document)) return false;
 		let issue = `${key.document}\u0000${key.version}`;
 		let kept = this.#keys.get(key.document) ?? [];
+		let hasOne = [...this.#memoryWriteKeys].some(([found, runner]) =>
+			runner === machineId && found.startsWith(`${key.document}\u0000`)
+		);
 		if (
-			this.#memoryWriteKeys.has(issue)
+			hasOne || this.#memoryWriteKeys.has(issue)
 			|| kept.some(found => found.purpose === "memory" && found.version === key.version)
 		) return false;
 		this.#memoryWriteKeys.set(issue, machineId);
@@ -904,11 +910,26 @@ export class MemoryMachineStore implements MachineStore {
 		this.#keys.set(key.document, kept);
 		return true;
 	}
+	async memoryWriteKeyOf(document: string, machineId: string) {
+		for (let [issue, runner] of this.#memoryWriteKeys) {
+			if (runner !== machineId || !issue.startsWith(`${document}\u0000`)) continue;
+			let version = Number(issue.slice(document.length + 1));
+			let key = (this.#keys.get(document) ?? []).find(found =>
+				found.purpose === "memory" && found.version === version
+			);
+			return key && structuredClone(key);
+		}
+		return undefined;
+	}
 	async eraseUnresumableMemoryKeys(lease: Lease) {
 		this.assertLease(lease);
 		let erased = 0;
 		for (let [document, kept] of this.#keys) {
-			let head = this.#snapshotState.get(document)?.head?.memory?.keyVersion;
+			// Only the current chain's head: a reset leaves the old chain's image for no wake.
+			let state = this.#snapshotState.get(document);
+			let head = state?.chain === this.documentOf(document)?.chain
+				? state?.head?.memory?.keyVersion
+				: undefined;
 			let keep = kept.filter(key => {
 				if (key.purpose !== "memory" || key.version === head) return true;
 				let runner = this.#memoryWriteKeys.get(`${document}\u0000${key.version}`);

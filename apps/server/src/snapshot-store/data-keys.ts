@@ -245,6 +245,7 @@ export class SnapshotKeys {
 			| "rewrapSnapshotKey"
 			| "nextMemoryKeyVersion"
 			| "issueMemoryWriteKey"
+			| "memoryWriteKeyOf"
 		>,
 	) {}
 
@@ -281,9 +282,10 @@ export class SnapshotKeys {
 	}
 
 	/**
-	 * A fresh version of `document`'s memory key, issued to the runner `machineId` as its lease's write key:
-	 * the key its one sleep checkpoint is encrypted with. No version is issued twice, nor ever again once
-	 * its image was resumed and its key deleted.
+	 * The version of `document`'s memory key issued to the runner `machineId` as its lease's write key: the key
+	 * its one sleep checkpoint is encrypted with. A runner's first wake gets a fresh version and every later
+	 * wake of its lease the same one; no version is issued twice, nor ever again once its image was resumed and
+	 * its key deleted.
 	 */
 	async memoryWriteKey(
 		lease: Lease,
@@ -291,6 +293,8 @@ export class SnapshotKeys {
 		machineId: string,
 	): Promise<SnapshotDataKey> {
 		for (let attempt = 0; attempt < 5; attempt++) {
+			let issued = await this.store.memoryWriteKeyOf(document, machineId);
+			if (issued) return this.open(issued);
 			let version = await this.store.nextMemoryKeyVersion(document);
 			let fresh = new Uint8Array(randomBytes(DATA_KEY_BYTES));
 			let { wrapperId, wrapped } = await this.wrapper.wrap(

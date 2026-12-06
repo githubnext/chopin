@@ -183,6 +183,8 @@ type KeyRow = Omit<StoredSnapshotKey, "wrapped"> & { wrapped: Uint8Array | Buffe
 /** A memory key version kept already, which rolls back its issue. */
 class IssueConflict extends Error {}
 const KEY_COLUMNS = `document, purpose, version, wrapper_id AS "wrapperId", wrapped`;
+/** `KEY_COLUMNS` of `snapshot_keys k`. */
+const K_KEY_COLUMNS = `k.document, k.purpose, k.version, k.wrapper_id AS "wrapperId", k.wrapped`;
 function snapshotKey(row: KeyRow): StoredSnapshotKey {
 	return { ...row, wrapped: new Uint8Array(row.wrapped) };
 }
@@ -1383,9 +1385,13 @@ export class PostgresMachineStore implements MachineStore {
 					if (made.length === 0) return consume.consumed(false);
 					// The image's key goes with its consumption: kept nowhere once this write commits.
 					let [key] = await transaction<KeyRow[]>`
-					DELETE FROM snapshot_keys
-					WHERE document = ${document} AND purpose = 'memory' AND version = ${consume.keyVersion}
-					RETURNING ${transaction.unsafe(KEY_COLUMNS)}
+					DELETE FROM snapshot_keys k
+					WHERE k.document = ${document} AND k.purpose = 'memory' AND k.version = ${consume.keyVersion}
+						AND EXISTS (
+							SELECT 1 FROM snapshot_memory_write_keys w
+							WHERE w.document = k.document AND w.version = k.version AND w.machine_id = ${consume.signer}
+						)
+					RETURNING ${transaction.unsafe(K_KEY_COLUMNS)}
 				`;
 					return consume.consumed(true, key && snapshotKey(key));
 				}
@@ -1749,7 +1755,7 @@ export class PostgresMachineStore implements MachineStore {
 					INSERT INTO snapshot_memory_write_keys (document, version, machine_id)
 					SELECT ${key.document}, ${key.version}, ${machineId}
 					WHERE EXISTS (SELECT 1 FROM channels WHERE id = ${key.document})
-					ON CONFLICT (document, version) DO NOTHING
+					ON CONFLICT DO NOTHING
 					RETURNING version
 				`;
 				if (issued.length === 0) return false;
@@ -1778,8 +1784,12 @@ export class PostgresMachineStore implements MachineStore {
 					WHERE k.purpose = 'memory'
 						AND NOT EXISTS (
 							SELECT 1 FROM snapshot_state s
+							JOIN channels c ON c.id = s.document
 							WHERE s.document = k.document
 								AND (s.state -> 'head' -> 'memory' ->> 'keyVersion')::int = k.version
+								-- Only the current chain's head: a reset leaves the old chain's image for no wake.
+								AND s.state ->> 'chain' = 'planner-'
+									|| COALESCE(floor(extract(epoch FROM c.planner_reset_at) * 1000)::bigint, 0)
 						)
 						AND NOT EXISTS (
 							SELECT 1 FROM snapshot_memory_write_keys w
@@ -1791,6 +1801,17 @@ export class PostgresMachineStore implements MachineStore {
 				`;
 				return erased.length;
 			}));
+	}
+	memoryWriteKeyOf(document: string, machineId: string) {
+		return this.run("read a runner's memory write key", async () => {
+			let [row] = await this.sql<KeyRow[]>`
+				SELECT ${this.sql.unsafe(K_KEY_COLUMNS)}
+				FROM snapshot_memory_write_keys w
+				JOIN snapshot_keys k ON k.document = w.document AND k.purpose = 'memory' AND k.version = w.version
+				WHERE w.document = ${document} AND w.machine_id = ${machineId}
+			`;
+			return row && snapshotKey(row);
+		});
 	}
 	memoryWriteKeyIssuedTo(document: string, version: number) {
 		return this.run("read whom a memory write key was issued to", async () => {

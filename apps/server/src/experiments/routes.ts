@@ -6381,7 +6381,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// machine, its lease and its Planner's credential, and handed out with the answer alone. An image
 		// consumed whose key can't be handed out, or that a later check refuses, stays consumed: the next
 		// wake boots the disk, never the image again.
-		let memory = await memoryKey(channel.id, wake.memory);
 		// A runner that can save memory gets its lease's own memory key version, for its one sleep checkpoint.
 		let writeKey: SnapshotDataKey | undefined;
 		if (runner && options.snapshotKeys) {
@@ -6395,6 +6394,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					return undefined;
 				});
 		}
+		// After every other wait, the image's key opened and its signer read again: nothing is awaited between them and
+		// the checks below.
+		let memory = await memoryKey(channel.id, wake.memory);
 		// A runner this server found gone or let go of meanwhile gives nothing more: its state here is
 		// read again, with no wait, as `machineMay` reads it.
 		if (

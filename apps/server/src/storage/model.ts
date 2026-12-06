@@ -637,6 +637,8 @@ export type SnapshotChange<T> = {
 		 * `consumed` as it was kept, to be opened once; none where no key of that version is kept.
 		 */
 		keyVersion: number;
+		/** The runner that saved the image: its key is handed over only if that version was issued to it. */
+		signer: string;
 		consumed: (made: boolean, key?: StoredSnapshotKey) => T;
 	};
 };

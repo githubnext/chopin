@@ -309,6 +309,7 @@ export function prepareSnapshotWake(
 					digest: image.memory.digest,
 					machineId: machine.id,
 					keyVersion: image.keyVersion,
+					signer: state!.head!.signerMachineId,
 					consumed: (made: boolean, key?: StoredSnapshotKey): Wake => ({
 						...ready,
 						memory: !made

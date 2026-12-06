@@ -3253,13 +3253,11 @@ describe("the pool", () => {
 			},
 		});
 		// A retry of the same wake, or any later one: the image is consumed, so the disk boots.
-		let versions = new Set([first.memory.writeKey.version]);
 		for (let again of [await wake(), await wake()]) {
 			expect(again.memory).toMatchObject({ resume: "disk", reason: { code: "consumed" } });
 			expect(again.memory).not.toHaveProperty("key");
-			// Each lease writes under a version no other lease has.
-			expect(versions.has(again.memory.writeKey.version)).toBe(false);
-			versions.add(again.memory.writeKey.version);
+			// Every wake of the lease gets the lease's one write key, the same each time.
+			expect(again.memory.writeKey).toEqual(first.memory.writeKey);
 			expect(again).toHaveProperty("encryption.disk");
 			let fields = verifySigned(
 				again.record,
@@ -3428,6 +3426,7 @@ describe("the pool", () => {
 					digest: "6".repeat(64),
 					machineId: "M_x",
 					keyVersion: 1,
+					signer: "M_x",
 					consumed: made => made ? "consumed" : "consumed before",
 				},
 			})),
@@ -3476,10 +3475,47 @@ describe("the pool", () => {
 					digest: "6".repeat(64),
 					machineId: "M_x",
 					keyVersion: 1,
+					signer: "M_x",
 					consumed: made => made ? "consumed" : "consumed before",
 				},
 			})),
 		).toBe("consumed before");
+	});
+
+	it("resumes nothing whose signing machine was revoked while the waking runner's write key was issued", async () => {
+		let store = fakeSnapshotStore();
+		let local = localWrapper(new Uint8Array(32).fill(7));
+		let wrapping: (() => Promise<void>) | undefined;
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: {
+				...local,
+				wrap: async (key, context) => {
+					if (context.includes("\0memory\0")) await wrapping?.();
+					return local.wrap(key, context);
+				},
+			},
+		});
+		let { first, second, send } = world;
+		await savePoolImage(world, store.objects);
+		await second.poll([]);
+		await withMemory(world);
+		wrapping = async () => {
+			wrapping = undefined;
+			// The write key's issue is the wake's last wait but the image's own key: a revocation in it still counts.
+			expect(
+				(await send(`/api/pool/machines/${first.id}/revoke`, { login: "member", body: {} })).status,
+			).toBe(
+				200,
+			);
+		};
+		let answer = await (await send("/api/connector/snapshot-store", {
+			bearer: second.token,
+			headers: CONNECTOR,
+			body: { planner: await second.credential(), runner: MEMORY_RUNNER },
+		})).json();
+		expect(answer.memory).toMatchObject({ resume: "disk", reason: { code: "quarantined" } });
 	});
 
 	it("boots the disk for a rollback, whose saved point starts from its files, and consumes nothing", async () => {
@@ -3513,6 +3549,7 @@ describe("the pool", () => {
 					digest: "6".repeat(64),
 					machineId: "M_x",
 					keyVersion: 1,
+					signer: "M_x",
 					consumed: made => made ? "consumed" : "consumed before",
 				},
 			})),

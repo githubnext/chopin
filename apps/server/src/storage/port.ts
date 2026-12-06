@@ -630,11 +630,14 @@ export interface MachineStore {
 	nextMemoryKeyVersion(document: string): Promise<number>;
 	/**
 	 * Keep the memory key `key` and record, under `lease`, that its version was issued to `machineId` as a
-	 * wake's write key: true only where neither was kept before, so no version is issued twice.
+	 * wake's write key: true only where neither was kept before and `machineId` has no version of
+	 * `document`'s yet, so no version is issued twice and a runner has one.
 	 */
 	issueMemoryWriteKey(lease: Lease, key: StoredSnapshotKey, machineId: string): Promise<boolean>;
 	/** The runner `document`'s memory key `version` was issued to, if it was. */
 	memoryWriteKeyIssuedTo(document: string, version: number): Promise<string | undefined>;
+	/** The memory key version issued to `machineId` for `document`, as kept, if one was and is still kept. */
+	memoryWriteKeyOf(document: string, machineId: string): Promise<StoredSnapshotKey | undefined>;
 	/**
 	 * Delete, under `lease`, every memory key version no wake could still use: one that is neither the key of the
 	 * memory image its document's head was saved with, nor issued to a runner still leased (unspent, unrevoked), which
