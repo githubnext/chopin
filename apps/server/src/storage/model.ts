@@ -473,6 +473,79 @@ export type PlannerRecord =
 /** What a pool machine is leased as: one document's runner. */
 export type MachineLease = { key: string; document: string; userId: string; at: Date };
 
+/**
+ * What must be identical on the runner that saved a memory image and the runner that resumes it: the
+ * virtual machine the image describes, down to its CPU features and devices.
+ */
+export type RestoreCompatibility = {
+	/**
+	 * The CPU model the guest was given: the name of the pinned CPU profile every pool host gives its
+	 * guests. None until a profile is pinned: an image whose CPU isn't known never resumes.
+	 */
+	cpuModel: string | null;
+	/** The SHA-256 of the CPUID and MSR values the guest was given, as the profile set them; none without one. */
+	cpuFeatures: string | null;
+	/** The SHA-256 of the virtual machine monitor's binary. */
+	vmm: string;
+	/** The version of the monitor's snapshot format. */
+	snapshotFormat: number;
+	/** The SHA-256 of the guest firmware. */
+	firmware: string;
+	/** The digest of the read-only tools disk attached to the guest; none without one. */
+	toolsDisk: string | null;
+	/** The SHA-256 of the helper's canonical launch spec of the guest (its devices, CPUs, memory, firmware). */
+	devices: string;
+	/** The guest's memory size, in bytes. */
+	memoryBytes: number;
+};
+
+/**
+ * Whom a Planner acts for, as Chopin recorded it with a memory image: compared at a wake, besides the
+ * live checks every Planner launch passes again (repository access, admission, sign-in, archive).
+ */
+export type PlannerAuthority = {
+	/** The person the runner was leased for (`MachineLease.userId`), whose sign-in its launches rest on. */
+	requester: string;
+	/** The document's repository, as Chopin records it (`ChannelRecord.repositoryId`). */
+	repositoryId: string;
+	/** The version of the set of credential kinds a Planner launch is handed. */
+	credentialSet: string;
+};
+
+/**
+ * The memory image a generation was saved with, as Chopin recorded it from the signed checkpoint: what a
+ * wake checks before it resumes the Planner's processes from it instead of booting its disk.
+ */
+export type SnapshotMemory = {
+	/** The guest's memory file: its digest (the same scheme as a disk's) and size. */
+	memory: { digest: string; bytes: number };
+	/** The monitor's saved vCPU and device state: its digest and size. */
+	state: { digest: string; bytes: number };
+	/** The monitor's configuration as it wrote it: compared at a wake, never trusted. */
+	config: { digest: string };
+	/** The generation the memory was restored from before this checkpoint; none for a chain's first. */
+	parent?: number;
+	/**
+	 * The document the helper's signed checkpoint named, copied as signed when the generation was
+	 * recorded and never derived from a later lease: a wake for another document's lease boots the disk.
+	 */
+	document: string;
+	/**
+	 * Whether the helper signed the checkpoint as terminal: taken as the VM slept, which then stopped
+	 * without running again. A turn-end checkpoint's VM ran on after it, so its memory never restores.
+	 */
+	terminal: boolean;
+	compatibility: RestoreCompatibility;
+	/**
+	 * Whether the guest's launcher said, when it was saved, that its VM Generation ID driver is bound, so
+	 * it reseeds its random generator on a restore: the guest's own claim, recorded by Chopin.
+	 */
+	reseeds: boolean;
+	authority: PlannerAuthority;
+	/** The version of the document's memory key the image is encrypted with. */
+	keyVersion: number;
+};
+
 export type SnapshotGeneration = {
 	generation: number;
 	baseId: string;
@@ -486,6 +559,8 @@ export type SnapshotGeneration = {
 	/** The SHA-256 of the generation's manifest as Chopin accepted it. */
 	manifestSha256: string;
 	aliasedFrom?: number;
+	/** The memory image saved with it; none for a disk-only save. A rollback carries its generation's. */
+	memory?: SnapshotMemory;
 };
 
 export type SnapshotAlias = {
@@ -547,7 +622,17 @@ export type SnapshotChange<T> = {
 	state?: SnapshotState;
 	planner?: PlannerRecord;
 	mode?: "image" | "legacy";
+	/**
+	 * Consume, in this change's own write under its writer's fence, the memory image whose memory file
+	 * has `digest`, for a wake on `machineId`. The edit then resolves with `consumed(true)` only where
+	 * this change made the consumption, and `consumed(false)` where the image was consumed before, in
+	 * place of `result`. An image is consumed once, ever, whichever generation names it.
+	 */
+	consume?: { digest: string; machineId: string; consumed: (made: boolean) => T };
 };
+
+/** A change to a document's snapshot records that consumes no memory image. */
+export type SnapshotRecordChange<T> = Omit<SnapshotChange<T>, "consume">;
 
 /**
  * A pool machine's lease to build one repository's base, for one OS and one pool image: the base's

@@ -2,6 +2,7 @@ import type { AliasCandidate } from "../snapshot-store/checkpoint-head";
 import type {
 	SnapshotChange,
 	SnapshotGeneration,
+	SnapshotRecordChange,
 	SnapshotState,
 	SnapshotView,
 } from "../storage/model";
@@ -62,7 +63,7 @@ export function finishSnapshotAlias(
 	read: AliasCandidate,
 	now: number,
 	fromMachine?: string,
-): SnapshotChange<"recorded" | "prior" | "unreachable" | "skipped" | "changed"> {
+): SnapshotRecordChange<"recorded" | "prior" | "unreachable" | "skipped" | "changed"> {
 	let { state, chain, signerRevoked } = view;
 	let intent = state?.alias;
 	if (

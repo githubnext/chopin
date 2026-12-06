@@ -97,6 +97,8 @@ export class MemoryMachineStore implements MachineStore {
 	#usage = new Map<string, SnapshotUsage & { epoch: number }>();
 	/** Each document's snapshot data keys, wrapped. */
 	#keys = new Map<string, StoredSnapshotKey[]>();
+	/** Memory images consumed, by their memory file's digest: kept whatever generations are deleted. */
+	#consumedMemory = new Map<string, { document: string; machineId: string }>();
 	#builderLeases = new Map<string, BuilderLeaseRecord>();
 	/** Each base recorded, by id, in the order recorded. */
 	#bases = new Map<string, SnapshotBase>();
@@ -717,6 +719,14 @@ export class MemoryMachineStore implements MachineStore {
 		}
 		if (current && next.planner) {
 			await this.plannerRecord(lease, current.id, next.planner, current.plannerTurn);
+		}
+		let consume = next.consume;
+		if (consume) {
+			let made = !this.#consumedMemory.has(consume.digest);
+			if (made) {
+				this.#consumedMemory.set(consume.digest, { document, machineId: consume.machineId });
+			}
+			return consume.consumed(made);
 		}
 		return next.result;
 	}

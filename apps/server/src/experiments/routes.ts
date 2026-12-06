@@ -15,6 +15,7 @@ import type {
 	ChannelRecord,
 	RepositoryLoginSlot,
 	SnapshotBase,
+	SnapshotMemory,
 	SnapshotState,
 	StoredMachine,
 } from "../storage/model";
@@ -138,7 +139,13 @@ import {
 	signBuilderLease,
 } from "./pool-bases";
 import type { BaseKey, BaseWait, RepositoryName } from "./pool-bases";
-import { checkpointFingerprint, signBaseRecord, signWakeRecord } from "./snapshot-checkpoint";
+import {
+	type AttestedMemory,
+	checkpointFingerprint,
+	signBaseRecord,
+	signWakeRecord,
+} from "./snapshot-checkpoint";
+import { type DiskBootReason, PLANNER_CREDENTIAL_SET, restoreCompatibility } from "./memory-resume";
 import { beginSnapshotAlias, canPublishAlias, finishSnapshotAlias } from "./snapshot-alias";
 import {
 	readAliasCandidate,
@@ -6171,8 +6178,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			!sameToken(await machineRefusal(() => auth.machines.current(machine.id)), machine.tokenHash)
 		) fail("machine-revoked");
 		if (!images) fail("not-found", SNAPSHOT_IMAGES_OFF);
-		let { planner } = fit(
-			z.object({ planner: z.string().min(1).max(1024) }).strict(),
+		// `runner`: how the waking runner's virtual machine is built, from a connector that can resume
+		// memory. Without it the wake boots the saved disk, and the answer says nothing of memory.
+		let { planner, runner } = fit(
+			z.object({
+				planner: z.string().min(1).max(1024),
+				runner: restoreCompatibility.optional(),
+			}).strict(),
 			await body(request),
 		);
 		let held = () => snapshotPlanner(machine, planner);
@@ -6297,8 +6309,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			view => {
 				credentialEnds = view.credentialEnds;
 				if (view.chain !== selected.chain) return { result: { kind: "reset" as const } };
+				// A runner that said how it is built asks to resume memory: an image resumes only where this
+				// write consumes it.
 				return view.machine && sameToken(view.machine, machine.tokenHash)
-					? prepareSnapshotWake(view, channel.id, base)
+					? prepareSnapshotWake(
+						view,
+						channel.id,
+						base,
+						runner && {
+							runner,
+							authority: now.issued.requester === undefined ? undefined : {
+								requester: now.issued.requester,
+								repositoryId: channel.repositoryId,
+								credentialSet: PLANNER_CREDENTIAL_SET,
+							},
+						},
+					)
 					: { result: { kind: "changed" as const } };
 			},
 			// Withdrawn between that check and this write: no wake is recorded or handed out. The write
@@ -6350,6 +6376,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				return unavailable;
 			}
 		}
+		// The memory image this wake consumed, with its key: opened here, after every check of the
+		// machine, its lease and its Planner's credential, and handed out with the answer alone. An image
+		// consumed whose key can't be handed out, or that a later check refuses, stays consumed: the next
+		// wake boots the disk, never the image again.
+		let memory = await memoryKey(channel.id, wake.memory);
 		// A runner this server found gone or let go of meanwhile gives nothing more: its state here is
 		// read again, with no wait, as `machineMay` reads it.
 		if (
@@ -6386,11 +6417,27 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					},
 				}
 				: {}),
+			// Memory, only to a runner that said how it is built: the image's key only where this wake
+			// consumed it, and otherwise why the saved disk boots instead.
+			...(memory === undefined
+				? {}
+				: memory.resume === "memory"
+				? {
+					memory: {
+						resume: "memory",
+						key: {
+							version: memory.key.version,
+							key: Buffer.from(memory.key.key).toString("base64url"),
+						},
+					},
+				}
+				: { memory: { resume: "disk", reason: memory.reason } }),
 			record: signWakeRecord(
 				images.signing,
 				{ document: channel.id, ...wake },
 				wake.helperKeyId,
 				time,
+				memory?.resume === "memory" ? memory.attested : undefined,
 			),
 			base: {
 				...baseGrant,
@@ -6407,6 +6454,51 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			},
 		});
 	});
+	/**
+	 * The key of the memory image a wake consumed, with what the helper attested of it, or why the wake
+	 * boots the saved disk: none for a runner that didn't ask to resume memory.
+	 */
+	async function memoryKey(
+		documentId: string,
+		decided: { resume: "memory"; image: SnapshotMemory } | {
+			resume: "disk";
+			reason: DiskBootReason;
+		} | undefined,
+	): Promise<
+		| { resume: "memory"; key: SnapshotDataKey; attested: AttestedMemory }
+		| { resume: "disk"; reason: DiskBootReason }
+		| undefined
+	> {
+		if (decided?.resume !== "memory") return decided;
+		let { image } = decided;
+		let key: SnapshotDataKey | undefined;
+		try {
+			key = await options.snapshotKeys?.key(options.lease(), documentId, "memory");
+		} catch (error) {
+			console.error(
+				`chopin: could not open the memory key of document ${documentId}: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+			);
+		}
+		if (!key) return { resume: "disk", reason: { code: "keys-unavailable" } };
+		if (key.version !== image.keyVersion) {
+			return { resume: "disk", reason: { code: "key-retired" } };
+		}
+		return {
+			resume: "memory",
+			key,
+			attested: {
+				document: image.document,
+				terminal: image.terminal,
+				parent: image.parent ?? null,
+				memory: image.memory,
+				state: image.state,
+				config: image.config,
+				compat: image.compatibility,
+			},
+		};
+	}
 	async function snapshotPlanner(machine: StoredMachine, planner: string) {
 		let issued = await mcpSources.plannerCredential(credentialDigest(planner));
 		if (
