@@ -261,12 +261,13 @@ export const CONNECTOR_BUILDS_HEADER = "chopin-connector-builds";
  */
 export const CONNECTOR_HELD_HEADER = "chopin-connector-held";
 /**
- * `1` when the connector holds a pool runner's launches together under its one memory limit, with
- * no share of their own: its document's Planner keeps a floor of memory, and when memory runs out
- * a build or investigation is ended first, and whole. Chopin then admits that document's builds and
- * investigations beside its Planner by build slots alone. Sent with its limits; a connector from
- * before, or one that couldn't give each launch its own share of the pool, sends none, and Chopin
- * admits by the sizes of what runs there.
+ * `1` when the connector holds a pool runner's launches together under its one memory limit, each
+ * in a share of its own: the kernel reclaims its document's Planner's memory last, and when memory
+ * runs out ends a build or investigation first, and whole, unless that launch lowered its own
+ * out-of-memory score. Chopin then admits that document's builds and investigations beside its
+ * Planner by build slots alone. Sent with its limits; a connector from before, or one that couldn't
+ * give each launch its own share of the pool, sends none, and Chopin admits by the sizes of what
+ * runs there.
  */
 export const CONNECTOR_SHARED_BUDGET_HEADER = "chopin-connector-shared-budget";
 

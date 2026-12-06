@@ -2151,9 +2151,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * there (`held`) and what Chopin started there by itself: an investigation runs alone; a build
 	 * takes one of its build slots; and every launch takes its agent's memory and the reserve beside
 	 * it within the machine's memory limit. A connector that holds a runner's launches under one
-	 * budget (`sharedBudget`: its Planner keeps a floor, and a build or investigation is ended first
-	 * when memory runs out) has them share its memory limit instead: there it runs one Planner and
-	 * its build slots, whatever their sizes. The connector's own admission still decides last.
+	 * budget (`sharedBudget`: its Planner's memory is reclaimed last, and a build or investigation is
+	 * ended first when memory runs out, unless it lowered its own out-of-memory score; only its
+	 * document's launches run there) has them share its memory limit instead: there it runs one
+	 * Planner and its build slots, whatever their sizes. The connector's own admission still decides
+	 * last.
 	 */
 	function poolRoom(machineId: string, item: PoolItem, placed: readonly PoolItem[]) {
 		// Until a starting process has put back the builds an earlier one left in the line, no build
