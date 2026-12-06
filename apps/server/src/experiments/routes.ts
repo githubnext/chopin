@@ -3351,20 +3351,44 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let saidGoodbye = new Set<string>();
 	/**
+	 * The settle of the pool queued on the line's lock that hasn't begun (`settleAfterAsked`): whoever
+	 * asks meanwhile waits for it instead of queuing another.
+	 */
+	let queuedSettle: Promise<void> | undefined;
+	/**
+	 * A settle of the pool that begins after this was asked: the one queued on the line's lock that
+	 * hasn't begun, or a new one. A settle reads storage for every item in the line, so machines that
+	 * poll at once, as all of them do after a deploy, share one instead of queuing one each, and a
+	 * Planner's turn that starts meanwhile waits behind one settle, not one for every poll.
+	 */
+	function settleAfterAsked(): Promise<void> {
+		if (!queuedSettle) {
+			queuedSettle = connections.locked("pool", () => {
+				// Begun: whoever asks from now on needs one that begins after it.
+				queuedSettle = undefined;
+				return settlePool();
+			});
+			// Whoever waits for it hears its failure; a reader that stopped waiting doesn't need to.
+			queuedSettle.catch(error => console.error("chopin: could not settle the pool -", error));
+		}
+		return queuedSettle;
+	}
+	/**
 	 * Admit to a machine what it can take now from the line, one item at a time under the line's
 	 * lock, each bound to it in storage before the next is admitted: a build or an investigation
-	 * moves from the line to this connection. What no longer waits is let go. One whose runner storage
-	 * didn't lease in time waits again at its place, and admission stops there, letting the line's
-	 * lock go: the machine's next poll tries again. One whose lease storage refused waits again at its
-	 * place too. A machine whose lease write may have landed, or whose lease storage refused, takes
-	 * nothing until it is read back (`readBack`).
+	 * moves from the line to this connection. What no longer waits was let go first, by a settle that
+	 * began after this was asked, which machines polling at once share (`settleAfterAsked`). One
+	 * whose runner storage didn't lease in time waits again at its place, and admission stops there,
+	 * letting the line's lock go: the machine's next poll tries again. One whose lease storage refused
+	 * waits again at its place too. A machine whose lease write may have landed, or whose lease storage
+	 * refused, takes nothing until it is read back (`readBack`).
 	 */
 	async function admitPool(connection: Connection): Promise<boolean> {
 		// One whose lease write may have landed is read back, even while it drains.
 		readBackDone(connection.machineId);
 		// A machine that drains takes nothing new, but what it let go of still ends there now.
 		if (connection.about?.draining) {
-			await connections.locked("pool", () => settlePool());
+			await settleAfterAsked();
 			return false;
 		}
 		await knowReach(connection);
@@ -3376,8 +3400,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			),
 		);
 		let admitted = false;
+		await settleAfterAsked();
 		await connections.locked("pool", async () => {
-			await settlePool();
 			await givenBack(connection);
 			if (!readBackDone(connection.machineId)) return;
 			let busy = false;
@@ -7624,27 +7648,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return new Response(null, { status: 204 });
 	});
 	/**
-	 * The settle readers of the pool wait for: queued on the line's lock and not begun, so a reader
-	 * that comes meanwhile waits for it instead of queuing another.
-	 */
-	let readersSettle: Promise<void> | undefined;
-	/**
 	 * Settle the pool for a reader, waiting `POOL_READ_SETTLE_MS` at most: past that, the reader
 	 * answers from what the server knows then, and the settle goes on. The settle it waits for began
-	 * after it asked, as it joins only one that hasn't begun. A settle that fails within the wait
-	 * fails the reader, as before.
+	 * after it asked, as it joins only one that hasn't begun (`settleAfterAsked`). A settle that fails
+	 * within the wait fails the reader, as before.
 	 */
 	async function settleForReaders() {
-		if (!readersSettle) {
-			readersSettle = connections.locked("pool", () => {
-				readersSettle = undefined;
-				return settlePool();
-			});
-			readersSettle.catch(error => console.error("chopin: could not settle the pool -", error));
-		}
+		let settle = settleAfterAsked();
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		await Promise.race([
-			readersSettle,
+			settle,
 			new Promise<void>(resolve => timer = setTimeout(resolve, POOL_READ_SETTLE_MS)),
 		]).finally(() => clearTimeout(timer));
 	}
