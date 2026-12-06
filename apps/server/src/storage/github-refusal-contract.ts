@@ -195,6 +195,25 @@ export function githubRefusalContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("a refusal recorded from a pending one is when GitHub last refused them, past an earlier refusal, once they sign in again too", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let id = `U_${crypto.randomUUID()}`;
+				await storage.users.put({ id, login: id, avatarUrl: "", now: SIGNED_IN });
+				let refusals = storage.githubRefusals;
+				expect(await refusals.refuse(id, AT, SIGNED_IN)).toBe(true);
+				await refusals.signedIn(id, SIGNED_IN_AGAIN);
+				let since = new Date(SIGNED_IN_AGAIN.getTime() + 1);
+				await refusals.pend(id, since, "GitHub didn't answer");
+				expect(await refusals.refusePending(id, since, LATER)).toBe(true);
+				expect(await refusals.refusal(id)).toEqual({ refusedAt: LATER, lastRefusedAt: LATER });
+				await refusals.signedIn(id, new Date(LATER.getTime() + 1));
+				expect(await refusals.refusal(id)).toEqual({ lastRefusedAt: LATER });
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("records and ends a pending refusal only while the lease is held", async () => {
 			let storage = await openedStorage(factory);
 			try {
