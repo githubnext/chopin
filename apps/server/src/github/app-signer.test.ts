@@ -282,4 +282,24 @@ describe("tokens that can write", () => {
 		walk(root);
 		expect(callers).toEqual(["github/app-signer.ts"]);
 	});
+
+	it("are asked of GitHub in one place in the server, which checks every answer", () => {
+		let root = join(import.meta.dir, "..");
+		let asks: string[] = [];
+		let walk = (dir: string) => {
+			for (let entry of readdirSync(dir)) {
+				let path = join(dir, entry);
+				if (statSync(path).isDirectory()) walk(path);
+				else if (
+					path.endsWith(".ts") && !path.endsWith(".test.ts") && !path.includes(".test-fixtures")
+				) {
+					let count = readFileSync(path, "utf8").split("/access_tokens").length - 1;
+					for (let n = 0; n < count; n++) asks.push(relative(root, path));
+				}
+			}
+		};
+		walk(root);
+		// GitHubAppClient's one private mint, which every token, read or write, goes through.
+		expect(asks).toEqual(["github/app.ts"]);
+	});
 });
