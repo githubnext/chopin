@@ -101,15 +101,21 @@ async function fixture() {
 		paths.engine,
 		`#!/bin/sh
 set -eu
-printf '%s\n' "$2" >> commands
 printf '%s\n' "$*" >> arguments
+# The host commands, as the host snapshot CLI has them: anything else is a usage error.
+if [ "$1" != snapshots ] || [ "$2" != host ]; then
+  printf '{"type":"result","error":{"code":"usage"}}\n'
+  exit 2
+fi
+shift
+printf '%s\n' "$2" >> commands
 prev=
 for arg; do
   if [ "$prev" = "--scan-secrets-file" ]; then cp "$arg" scanned.json; fi
   prev=$arg
 done
 case "$2" in
-base) printf '{"base":{}}\n' ;;
+fetch) printf '{"base":{}}\n' ;;
 init)
   if [ -e ../refuse-init ]; then
     printf '{"saved":false,"error":{"code":"not-mounted","message":"/srv/private/path"}}\n'
@@ -161,16 +167,19 @@ test.skipIf(process.platform !== "linux")(
 				saved: true,
 				generation: 1,
 			});
-			let [, init, save] = (await readFile(join(image.cwd, "arguments"), "utf8")).trim().split("\n")
+			let lines = (await readFile(join(image.cwd, "arguments"), "utf8")).trim().split("\n");
+			// Every call is one of the host snapshot CLI's host commands.
+			expect(lines.every(line => line.startsWith("snapshots host "))).toBe(true);
+			let [, init, save] = lines
 				.map(line => line.split(" "));
-			expect(init![1]).toBe("init");
+			expect(init![2]).toBe("init");
 			expect(after(init!, "--expect-base")).toBe(CONTENT);
 			expect(after(init!, "--expect-raw-sha256")).toBe(DIGEST);
 			expect(after(init!, "--expect-compact-sha256")).toBe(DIGEST);
 			expect(after(init!, "--head-must-be")).toBe("0");
 			// The helper's base ID names a checkpoint's base, which only a save makes.
 			expect(init).not.toContain("--helper-base-id");
-			expect(save![1]).toBe("save");
+			expect(save![2]).toBe("save");
 			expect(after(save!, "--head-must-be")).toBe("0");
 			expect(after(save!, "--helper-base-id")).toBe("pool-base");
 		} finally {
@@ -206,7 +215,7 @@ for (
 					generation: 1,
 				});
 				let saves = (await readFile(join(image.cwd, "arguments"), "utf8")).trim().split("\n")
-					.map(line => line.split(" ")).filter(args => args[1] === "save");
+					.map(line => line.split(" ")).filter(args => args[2] === "save");
 				expect(saves.map(args => after(args, "--head-must-be"))).toEqual(["0", "0"]);
 			} finally {
 				await f.close();
@@ -232,7 +241,7 @@ test.skipIf(process.platform !== "linux")(
 			await expect(readFile(join(first.cwd, "store.json"))).rejects.toThrow();
 			let restarted = new PlannerImage(f.paths, DOCUMENT);
 			expect(await restarted.wake(grant, signal, alias)).toEqual({ restored: "base" });
-			expect(await readFile(join(restarted.cwd, "commands"), "utf8")).toBe("base\ninit\nsave\n");
+			expect(await readFile(join(restarted.cwd, "commands"), "utf8")).toBe("fetch\ninit\nsave\n");
 			expect(f.helperRequests).not.toContain("detach");
 			await restarted.detach();
 			expect(f.helperRequests).toContain("detach");
@@ -254,7 +263,7 @@ test.skipIf(process.platform !== "linux")(
 			await expect(restarted.wake({ ...grant, generation: 2 }, signal, alias)).rejects.toThrow(
 				"image stays attached",
 			);
-			expect(await readFile(join(restarted.cwd, "commands"), "utf8")).toBe("base\ninit\n");
+			expect(await readFile(join(restarted.cwd, "commands"), "utf8")).toBe("fetch\ninit\n");
 			expect(f.helperRequests).not.toContain("detach");
 		} finally {
 			await f.close();
@@ -295,7 +304,7 @@ test.skipIf(process.platform !== "linux")(
 			let input = { session: "session", turn: "first-turn", kind: "turn" } as const;
 			expect(await image.save(grant, input, () => {}, ["1234567", "launch-token-1"], signal))
 				.toEqual({ saved: false, reason: "save-failed" });
-			expect(await readFile(join(image.cwd, "commands"), "utf8")).toBe("base\ninit\n");
+			expect(await readFile(join(image.cwd, "commands"), "utf8")).toBe("fetch\ninit\n");
 		} finally {
 			await f.close();
 		}

@@ -242,7 +242,7 @@ export class PlannerImage {
 			answer.code === 0 && snapshotObject(answer.value);
 		try {
 			let fetched = await run([
-				"base",
+				"host",
 				"fetch",
 				grant.base.contentId,
 				"--expect-raw-sha256",
@@ -283,8 +283,8 @@ export class PlannerImage {
 				...sameBase,
 			];
 			let start = grant.generation === 0
-				? ["init", "--base", grant.base.contentId, "--worktree", this.#worktree]
-				: ["restore", "--into", this.#worktree, "--generation", String(grant.generation)];
+				? ["host", "init", "--base", grant.base.contentId, "--worktree", this.#worktree]
+				: ["host", "restore", "--into", this.#worktree, "--generation", String(grant.generation)];
 			let mounted = await run([...start, ...selection, "--head-must-be", String(grant.generation)]);
 			let failure = commandError(mounted.value);
 			let recorded = grant.generation;
@@ -378,6 +378,7 @@ export class PlannerImage {
 				captured,
 				env,
 				args: [
+					"host",
 					"save",
 					"--worktree",
 					this.#worktree,
