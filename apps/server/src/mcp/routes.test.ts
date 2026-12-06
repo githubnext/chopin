@@ -6,7 +6,7 @@ import { Admission } from "../auth/admission";
 import { Router } from "../http/router";
 import { GitHubError } from "../github/client";
 import { MemoryStorage } from "../storage/memory/adapter";
-import { StorageUnreachable } from "../storage/errors";
+import { conflict, StorageUnreachable } from "../storage/errors";
 import { registerMcpRoutes } from "./routes";
 
 import type { HostedAuth } from "../auth/routes";
@@ -129,14 +129,18 @@ function setup(
  * `storage`, which refuses every call at once while `refused.now`, as PostgreSQL's connections are
  * refused or reset while it fails over.
  */
-function refusing(storage: MemoryStorage): { storage: MemoryStorage; refused: { now: boolean } } {
-	let refused = { now: false };
-	let refuse = () => {
-		throw new StorageUnreachable(
+function refusing(
+	storage: MemoryStorage,
+	failure: () => Error = () =>
+		new StorageUnreachable(
 			"PostgreSQL refused the connection",
 			"connection refused",
 			new Error("connect ECONNREFUSED"),
-		);
+		),
+): { storage: MemoryStorage; refused: { now: boolean } } {
+	let refused = { now: false };
+	let refuse = () => {
+		throw failure();
 	};
 	let wrapped = new Proxy(storage, {
 		get(target, property, receiver) {
@@ -273,8 +277,21 @@ describe("the hosted MCP route", () => {
 				error: { code: -32000, data: { retryAfterSeconds: 5 } },
 			});
 			expect(answer.error.message).toContain("couldn't complete this request");
+			expect(answer.error.message).toContain("Send it again in a few seconds");
+			expect(answer.error.message).toContain("part or all of its change");
 			expect(JSON.stringify(answer)).not.toContain("ECONNREFUSED");
 		}
+	});
+
+	it("still answers a storage failure other than unavailable 500, with nothing to send again", async () => {
+		let { storage, refused } = refusing(new MemoryStorage(), () => conflict("revision changed"));
+		let { router } = setup({}, storage);
+		refused.now = true;
+		let response = await router.handle(request("POST", listDocuments()));
+		expect(response?.status).toBe(500);
+		expect(response?.headers.get("retry-after")).toBeNull();
+		expect(await response?.text()).toBe("MCP request failed");
+		expectProtected(response);
 	});
 
 	it("distinguishes denied and temporarily unverifiable organization admission", async () => {
