@@ -407,7 +407,8 @@ export interface MachineStore {
 	 * the builder lease itself: true only for the call that leased it, false for anything else. A
 	 * machine leased so is never leased again, as a runner or a builder. The lease runs from storage's
 	 * own clock as it writes (the database's; `now` only for storage with no clock of its own), for as
-	 * long as `builder` says, and `builderLease` reads it back as stored.
+	 * long as `builder` says (none for a length that isn't positive), and `builderLease` reads it back
+	 * as stored.
 	 */
 	leaseBuilder(
 		lease: Lease,

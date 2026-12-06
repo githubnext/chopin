@@ -994,6 +994,17 @@ export function machineContract(name: string, factory: StorageFactory) {
 					expiresAt: expect.any(Date),
 				});
 				expect(written.expiresAt.getTime() - written.leasedAt.getTime()).toBe(60 * 60_000);
+				// A lease of no length leases nothing, however its times read.
+				let hollow = builderOf((await helped()).id);
+				expect(
+					await storage.machines.leaseBuilder(
+						lease,
+						{ ...hollow, expiresAt: hollow.leasedAt },
+						at,
+						tokens.get(hollow.machineId)!,
+					),
+				).toBe(false);
+				expect((await storage.machines.get(hollow.machineId))?.builder).toBeUndefined();
 				expect(Math.abs(written.leasedAt.getTime() - Date.now())).toBeLessThan(60_000);
 				expect((await storage.machines.get(first.id))?.builder).toEqual({
 					id: built.id,
