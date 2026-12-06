@@ -74,6 +74,7 @@ function deletedDocuments(): [SnapshotCollections, () => Lease] {
 		endCollection: async () => {},
 		unfinishedCollections: async () => [],
 		recordSnapshotUsage: async () => {},
+		memoryImages: async () => [],
 	}, () => ({ name: "writer", owner: "test", fencing: 1, expiresAt: new Date(0) })];
 }
 

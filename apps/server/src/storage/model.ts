@@ -837,6 +837,8 @@ export type DocumentCollection = {
 	epoch: number;
 	chain?: string;
 	generations: KeptGeneration[];
+	/** The memory key version the current chain's head image was saved under, where it has one. */
+	memoryKeyVersion?: number;
 };
 /** A bases collection begun: its `epoch`, and the ids of the bases it keeps. */
 export type BasesCollection = { epoch: number; bases: string[] };

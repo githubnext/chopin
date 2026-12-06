@@ -904,7 +904,13 @@ export class MemoryMachineStore implements MachineStore {
 			epoch,
 			scope: { kind: "document", repositoryId, document },
 		});
-		return { epoch, ...(chain ? { chain } : {}), generations };
+		let memory = chain && state?.chain === chain ? state.head?.memory : undefined;
+		return {
+			epoch,
+			...(chain ? { chain } : {}),
+			generations,
+			...(memory ? { memoryKeyVersion: memory.keyVersion } : {}),
+		};
 	}
 	async beginBasesCollection(
 		lease: Lease,

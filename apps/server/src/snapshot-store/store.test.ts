@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import type {
 	CollectionItem,
 	KeptGeneration,
+	MemoryImage,
 	SnapshotUsage,
 	UnfinishedCollection,
 } from "../storage/model";
@@ -682,7 +683,12 @@ function container(
  */
 function collections(
 	options: {
-		documents?: Record<string, { chain: string; generations?: KeptGeneration[] }>;
+		documents?: Record<
+			string,
+			{ chain: string; generations?: KeptGeneration[]; memoryKeyVersion?: number }
+		>;
+		/** The memory images Chopin issued for each document, by its id. */
+		memory?: Record<string, MemoryImage[]>;
 		busy?: string[];
 		bases?: Record<string, string[]>;
 		unfinished?: UnfinishedCollection[];
@@ -704,6 +710,9 @@ function collections(
 				epoch,
 				...(found ? { chain: found.chain } : {}),
 				generations: found?.generations ?? [],
+				...(found?.memoryKeyVersion === undefined
+					? {}
+					: { memoryKeyVersion: found.memoryKeyVersion }),
 			};
 		},
 		async beginBasesCollection(_lease, repositoryId) {
@@ -728,6 +737,9 @@ function collections(
 		},
 		async recordSnapshotUsage(_lease, _epoch, recorded) {
 			usage.push(recorded);
+		},
+		async memoryImages(document) {
+			return options.memory?.[document] ?? [];
 		},
 	};
 	return { fake, plans, ended, usage, args: [fake, writer] as const };
@@ -965,6 +977,80 @@ describe("the snapshot store's sweep", () => {
 		expect(storage.ended).toEqual(["repo/gone"]);
 		expect(storage.usage).toEqual([]);
 	});
+
+	/** Memory image `n`'s id, and its manifest and first chunk under document `doc` of `repo`. */
+	let memoryId = (n: number) => `mem-${String(n).repeat(32)}`;
+	let memoryImage = (n: number) => ({
+		[`repo/doc/memory/${memoryId(n)}/manifest.json`]: now,
+		[`repo/doc/memory/${memoryId(n)}/chunks/000000`]: now,
+	});
+	let issued = (n: number, more: Partial<MemoryImage> = {}): MemoryImage => ({
+		snapshotId: memoryId(n),
+		keyVersion: n,
+		image: `digest-${n}`,
+		erased: false,
+		consumed: false,
+		...more,
+	});
+
+	test("deletes every memory image no wake can resume, keeping the head's while it can, and anything under memory/ Chopin never issued", async () => {
+		let azure = container({
+			...memoryImage(1),
+			...memoryImage(2),
+			...memoryImage(3),
+			...memoryImage(4),
+			...memoryImage(5),
+			// Not an image's object as the engine names one, and an image Chopin never issued.
+			"repo/doc/memory/notes.txt": now,
+			[`repo/doc/memory/${memoryId(6)}/manifest.json`]: now,
+		});
+		let storage = collections({
+			documents: { "repo/doc": { chain: "planner-5", memoryKeyVersion: 4 } },
+			memory: {
+				doc: [
+					// Resumed, so consumed and its key gone; its key erased; issued, with no image recorded.
+					issued(1, { erased: true, consumed: true }),
+					issued(2, { erased: true }),
+					issued(3, { image: null }),
+					// The head's, which a wake can still resume; and one whose key is kept but isn't the head's.
+					issued(4),
+					issued(5),
+				],
+			},
+		});
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+		expect(await store.sweep(...storage.args)).toBe(8);
+		expect(azure.deleted.sort()).toEqual(
+			[1, 2, 3, 5].flatMap(n => Object.keys(memoryImage(n))).sort(),
+		);
+		expect(storage.plans.get("repo/doc")?.map(item => item.name).sort()).toEqual(
+			azure.deleted.sort(),
+		);
+	});
+
+	for (
+		let [why, head] of [
+			["a wake consumed it", issued(4, { consumed: true })],
+			["its key is gone", issued(4, { erased: true })],
+		] as const
+	) {
+		test(`deletes the head's memory image too once ${why}, and every image of a head that has none`, async () => {
+			let azure = container({ ...memoryImage(4) });
+			let storage = collections({
+				documents: { "repo/doc": { chain: "planner-5", memoryKeyVersion: 4 } },
+				memory: { doc: [head] },
+			});
+			let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+			expect(await store.sweep(...storage.args)).toBe(2);
+			let headless = container({ ...memoryImage(4) });
+			let none = collections({
+				documents: { "repo/doc": { chain: "planner-5" } },
+				memory: { doc: [issued(4)] },
+			});
+			let again = new SnapshotStore(config, { fetch: headless.fetch, now: () => now });
+			expect(await again.sweep(...none.args)).toBe(2);
+		});
+	}
 
 	test("deletes nothing of a document that can't be collected now, as while its runner lease lives", async () => {
 		let azure = container({ "repo/doc/manifests/a.json": now, [`repo/doc/${data("a")}`]: now });
