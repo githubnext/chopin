@@ -272,7 +272,7 @@ describe("the hosted MCP route", () => {
 				id: null,
 				error: { code: -32000, data: { retryAfterSeconds: 5 } },
 			});
-			expect(answer.error.message).toContain("database");
+			expect(answer.error.message).toContain("couldn't complete this request");
 			expect(JSON.stringify(answer)).not.toContain("ECONNREFUSED");
 		}
 	});
