@@ -77,17 +77,15 @@ test("a queued build's card has the light while the machine is on its way, and t
 	expect(card("ready", "running", undefined, false)).toBe("off");
 });
 
-test("only a taken Save of a card chopin asked asks for the machine", () => {
-	let origins = ["planner", "conversation", "human", undefined] as const;
-	expect(origins.map(origin => savedAnswerAsks({ ok: true }, origin))).toEqual([
+test("only a taken Save the server says the Planner acts on in a turn of its own asks for the machine", () => {
+	let turns = [true, false, undefined] as const;
+	expect(turns.map(plannerTurn => savedAnswerAsks({ ok: true, plannerTurn }))).toEqual([
 		true,
-		false,
 		false,
 		false,
 	]);
 	// A stale, invalid or already resolved Save is refused, and asks for nothing.
-	expect(origins.map(origin => savedAnswerAsks({ ok: false }, origin))).toEqual([
-		false,
+	expect(turns.map(plannerTurn => savedAnswerAsks({ ok: false, plannerTurn }))).toEqual([
 		false,
 		false,
 		false,

@@ -606,6 +606,9 @@ export async function submit(
 				ok: true,
 				answers: claimed.answers,
 				resolver: ws.data.handle,
+				// The same handoff decision `publishDecisionNotifications` makes as it notifies.
+				plannerTurn: !!onPlannerAnswer
+					&& plannerToActOn(plan.records.get(msg.id)!, claimed.claim.entry),
 			}),
 	);
 }
