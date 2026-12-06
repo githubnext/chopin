@@ -80,12 +80,16 @@ function launcher(log: string[], steps: Record<string, Step> = {}) {
 	return { fake, started, put };
 }
 
+/** The secret of a guest machine's own proxy, which a save of its base must never hold. */
+const PROXY_SECRET = "proxy-secret-0123456789";
+
 /** A running guest machine; its first `stopFailures` stops aren't confirmed. */
 function session(log: string[], launches: GuestLaunches, stopFailures = 0): VmSession {
 	let stops = 0;
 	return {
 		slot: 0,
-		proxy: "http://172.29.0.1:3128",
+		proxy: `http://chopin:${PROXY_SECRET}@172.29.0.1:3128`,
+		secrets: [PROXY_SECRET],
 		launcher: launches,
 		credentialFile: (launch, name) => `/run/chopin/launches/${launch}/${name}`,
 		async connectLauncher() {
@@ -298,7 +302,8 @@ test("a setup that succeeds trims, flushes and stops the guest before the prepar
 	expect(at(`forget ${id("trim")}`)).toBeLessThan(at("stop"));
 	expect(at("stop")).toBeLessThan(at("checkpoint 2"));
 	expect(at("upload 2")).toBeGreaterThan(at("checkpoint 2"));
-	expect(secrets).toEqual([[TOKEN], [TOKEN]]);
+	// Neither the clone's token nor the proxy's secret is saved with the base.
+	expect(secrets).toEqual([[TOKEN, PROXY_SECRET], [TOKEN, PROXY_SECRET]]);
 	let reported = JSON.parse(log.find(entry => entry.startsWith("report "))!.slice(7));
 	expect(reported).toMatchObject({
 		lease: LEASE,
@@ -527,8 +532,10 @@ test("a guest step's environment reaches the network only through the proxy", ()
 		LANG: "C.UTF-8",
 		HTTPS_PROXY: "http://172.29.0.5:3128",
 		HTTP_PROXY: "http://172.29.0.5:3128",
+		ALL_PROXY: "http://172.29.0.5:3128",
 		https_proxy: "http://172.29.0.5:3128",
 		http_proxy: "http://172.29.0.5:3128",
+		all_proxy: "http://172.29.0.5:3128",
 		NO_PROXY: GUEST_NO_PROXY,
 		no_proxy: GUEST_NO_PROXY,
 	});
@@ -624,7 +631,8 @@ test("each guest step runs as it's written: the clone with the token's helper an
 
 	expect(await build(built)).toBe("reported");
 
-	let env = guestEnv({ proxy: "http://172.29.0.1:3128" });
+	// The session's proxy, with its secret, is each step's way out.
+	let env = guestEnv({ proxy: `http://chopin:${PROXY_SECRET}@172.29.0.1:3128` });
 	let clone = guest.started.get(id("clone"))!;
 	expect(clone.argv).toEqual([
 		"sh",

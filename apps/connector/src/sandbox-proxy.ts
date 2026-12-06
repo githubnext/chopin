@@ -32,6 +32,16 @@ export type ProxyOptions = {
 	 * later connector's proxy, whatever port that one listens on.
 	 */
 	launches?: LaunchSecrets;
+	/**
+	 * How a connection names its launch's secret: its first line, as the sandbox's relay writes it
+	 * (`line`, the default); or, where nothing relays, as standard proxy authentication on each
+	 * request (`authorization`: `Proxy-Authorization: Basic base64("chopin:<secret>")`, which a client
+	 * sends for a proxy URL of `http://chopin:<secret>@HOST:PORT`). A request without a live secret
+	 * there is answered 407 and closed, and the header never goes on to a destination.
+	 */
+	secretIn?: "line" | "authorization";
+	/** Where it listens: the host's loopback on a port of its own unless said. */
+	listen?: { host: string; port: number };
 	/** Hears each connection it refuses, once per host and port, with why. */
 	refused?: (host: string, port: number, why: string) => void;
 	/** Resolves a name; for tests. */
@@ -107,6 +117,21 @@ export function launchSecrets(): LaunchSecrets {
 			return true;
 		},
 	};
+}
+
+/** The user a proxy URL names beside a launch's secret (`http://chopin:<secret>@HOST:PORT`). */
+export const PROXY_USER = "chopin";
+
+/** The launch secret a request's `Proxy-Authorization: Basic …` header names, or none. */
+function proxySecret(headers: string[]) {
+	let found = headers.filter(header => /^proxy-authorization:/i.test(header));
+	if (found.length !== 1) return undefined;
+	let match = /^proxy-authorization:\s*basic\s+([A-Za-z0-9+/=]{1,1024})\s*$/i.exec(found[0]!);
+	if (!match) return undefined;
+	let decoded = Buffer.from(match[1]!, "base64").toString("utf8");
+	let colon = decoded.indexOf(":");
+	if (colon < 0 || decoded.slice(0, colon) !== PROXY_USER) return undefined;
+	return decoded.slice(colon + 1);
 }
 
 /**
@@ -290,7 +315,7 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 		let onData = (chunk: Buffer) => background("relay a launch's request", relay(chunk));
 		let relay = async (chunk: Buffer) => {
 			buffered = Buffer.concat([buffered, chunk]);
-			if (launches && secret === undefined) {
+			if (launches && secret === undefined && options.secretIn !== "authorization") {
 				let newline = buffered.subarray(0, LAUNCH_LINE_LIMIT).indexOf(0x0a);
 				if (newline < 0) {
 					if (buffered.length >= LAUNCH_LINE_LIMIT) drop();
@@ -307,14 +332,27 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 				if (buffered.length > HEAD_LIMIT) drop();
 				return;
 			}
+			let head = buffered.subarray(0, end).toString("latin1");
+			let rest = buffered.subarray(end + HEAD_END.length);
+			let [line = "", ...headers] = head.split("\r\n");
+			if (launches && options.secretIn === "authorization") {
+				// The launch's secret, as proxy authentication: held with the connection, or refused.
+				let given = proxySecret(headers);
+				if (given === undefined || !launches.hold(given, client)) {
+					clearTimeout(waiting);
+					client.off("data", onData);
+					client.end(
+						'HTTP/1.1 407 Proxy Authentication Required\r\nproxy-authenticate: Basic realm="chopin"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n',
+					);
+					return;
+				}
+				secret = given;
+			}
 			// A launch that ended while its request came is not served it.
 			if (launches && !launches.live(secret!)) return drop();
 			clearTimeout(waiting);
 			client.off("data", onData);
 			client.pause();
-			let head = buffered.subarray(0, end).toString("latin1");
-			let rest = buffered.subarray(end + HEAD_END.length);
-			let [line = "", ...headers] = head.split("\r\n");
 			let [method = "", target = ""] = line.split(" ");
 			let host: string;
 			let port: number;
@@ -385,13 +423,14 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 		client.on("data", onData);
 	};
 	let server: Server = createServer(serve);
+	let listen = options.listen ?? { host: "127.0.0.1", port: 0 };
 	await new Promise<void>((done, fail) => {
 		server.once("error", fail);
-		server.listen(0, "127.0.0.1", () => done());
+		server.listen(listen.port, listen.host, () => done());
 	});
 	let port = (server.address() as { port: number }).port;
 	return {
-		url: `http://127.0.0.1:${port}`,
+		url: `http://${listen.host.includes(":") ? `[${listen.host}]` : listen.host}:${port}`,
 		port,
 		close: () =>
 			new Promise<void>(done => {

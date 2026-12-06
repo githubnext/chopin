@@ -321,6 +321,7 @@ At start, before it takes any work, the connector:
 
 The connector then says whether guest machines are on and, if they are off, why. To confirm, read the connector's log for the line that starts with `Guest VMs:`.
 
+- A guest machine reaches the network only through its own proxy. The connector serves that proxy on the address its slot's rules allow, with a secret of the machine's own that it hands to each step only in the step's environment. The proxy reaches only the hosts agents may reach and the machine's store, and it closes when the machine stops.
 - A size over any bound is refused, never made smaller.
 - When the setting is set but can't be used, or the helper's check fails, the machine builds no bases at all, rather than building them on the host.
 - While a guest machine that an earlier start left isn't confirmed down, the machine builds no bases, on the host or in guests. The connector waits up to a minute for this at start, then tries again every minute for as long as it runs, and says when each is down. It stops trying, and ends any stop under way, before it lets go of its state folder.

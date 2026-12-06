@@ -64,6 +64,8 @@ function helper(
 	answers: Array<Record<string, unknown> | "lost">,
 	stops: Array<Record<string, unknown>> = [],
 	onStart?: () => void,
+	/** What each relay asked for is answered first, until none is left. */
+	relays: Array<Record<string, unknown>> = [],
 ) {
 	let root = mkdtempSync("/dev/shm/chopin-vm-session-");
 	let launcherSocket = join(root, "launcher.sock");
@@ -89,6 +91,8 @@ function helper(
 				else socket.end(`${JSON.stringify(answer)}\n`);
 			} else if (request.op === "stop-vm") {
 				socket.end(`${JSON.stringify(stops.shift() ?? { ok: true, op: "stop-vm" })}\n`);
+			} else if (request.op === "vsock" && relays.length) {
+				socket.end(`${JSON.stringify(relays.shift())}\n`);
 			} else if (request.op === "vsock" && request.launchId !== running) {
 				let code = typeof request.launchId !== "string" ? "malformed" : "other-launch";
 				socket.end(`${JSON.stringify({ ok: false, op: "vsock", code })}\n`);
@@ -897,5 +901,117 @@ describe.skipIf(!linux)("a launch's own connection to its guest's launcher", () 
 		await session.stop(AbortSignal.abort());
 		release();
 		expect(((await racing) as VmRefused).code).toBe("vm-stopped");
+	});
+});
+
+/** A port free on `host` now. */
+async function freePort(host: string) {
+	let server = createServer().listen(0, host);
+	await new Promise<void>(resolve => server.once("listening", () => resolve()));
+	let { port } = server.address() as { port: number };
+	await new Promise<void>(resolve => server.close(() => resolve()));
+	return port;
+}
+
+/** What connecting to `host:port` and sending `head` gets back, once the far end closes or answers. */
+function through(host: string, port: number, head: string) {
+	return new Promise<string>(resolve => {
+		let socket = connect(port, host);
+		let said = "";
+		socket.on("connect", () => socket.write(head));
+		socket.on("data", chunk => {
+			said += chunk.toString("latin1");
+			if (said.includes("\r\n\r\n")) socket.destroy();
+		});
+		socket.on("error", error => resolve((error as NodeJS.ErrnoException).code ?? "error"));
+		socket.on("close", () => resolve(said));
+	});
+}
+
+describe.skipIf(!linux)("a guest machine's own proxy", () => {
+	test("serves only requests naming its secret, only on its slot's address, and goes with the machine", async () => {
+		let echo = createServer(socket => socket.on("data", data => socket.end(`echo:${data}`)))
+			.listen(0, "127.0.0.1");
+		cleanups.push(() => new Promise<void>(resolve => echo.close(() => resolve())));
+		await new Promise<void>(resolve => echo.once("listening", () => resolve()));
+		let echoPort = (echo.address() as { port: number }).port;
+		let port = await freePort("127.0.0.2");
+		let { path } = helper([{ ...started, proxy: `http://127.0.0.2:${port}` }]);
+		let session = await createStartVm(vmCleanups(recordFolder()), {
+			hosts: [`127.0.0.1:${echoPort}`],
+		})(
+			path,
+			request,
+			new AbortController().signal,
+		);
+		let secret = session.secrets![0]!;
+		expect(session.proxy).toBe(`http://chopin:${secret}@127.0.0.2:${port}`);
+		let connectTo = `CONNECT host.chopin.internal:${echoPort} HTTP/1.1\r\nhost: x\r\n`;
+		let auth = `proxy-authorization: Basic ${
+			Buffer.from(`chopin:${secret}`).toString("base64")
+		}\r\n`;
+		expect(await through("127.0.0.2", port, `${connectTo}${auth}\r\n`)).toStartWith(
+			"HTTP/1.1 200 Connection Established",
+		);
+		expect(await through("127.0.0.2", port, `${connectTo}\r\n`)).toStartWith(
+			"HTTP/1.1 407 Proxy Authentication Required",
+		);
+		// Only on its slot's address.
+		expect(await through("127.0.0.3", port, `${connectTo}${auth}\r\n`)).toBe("ECONNREFUSED");
+		await session.stop(new AbortController().signal);
+		expect(await through("127.0.0.2", port, `${connectTo}${auth}\r\n`)).toBe("ECONNREFUSED");
+	});
+
+	test("a proxy that can't listen takes the machine down, and a start that fails after it closes it", async () => {
+		// Its address is taken: the start goes no further, and its machine is taken down.
+		let port = await freePort("127.0.0.2");
+		let taken = createServer().listen(port, "127.0.0.2");
+		await new Promise<void>(resolve => taken.once("listening", () => resolve()));
+		cleanups.push(() => new Promise<void>(resolve => taken.close(() => resolve())));
+		let blocked = helper([{ ...started, proxy: `http://127.0.0.2:${port}` }]);
+		let error = await createStartVm(vmCleanups(recordFolder()), { hosts: [] })(
+			blocked.path,
+			request,
+			new AbortController().signal,
+		).catch(e => e);
+		expect((error as VmRefused).code).toBe("proxy-unavailable");
+		expect(blocked.asked.map(item => item.op)).toEqual(["start-vm", "stop-vm"]);
+		// It can't be written down as running: the proxy it started is closed with the machine.
+		let other = await freePort("127.0.0.2");
+		let later = helper([{ ...started, proxy: `http://127.0.0.2:${other}` }]);
+		let failed = await createStartVm(failingMove(recordFolder(), "running"), { hosts: [] })(
+			later.path,
+			request,
+			new AbortController().signal,
+		).catch(e => e);
+		expect((failed as VmRefused).code).toBe("launch-unrecorded");
+		expect(later.asked.at(-1)?.op).toBe("stop-vm");
+		expect(await through("127.0.0.2", other, "CONNECT x:1 HTTP/1.1\r\n\r\n")).toBe("ECONNREFUSED");
+	});
+});
+
+describe.skipIf(!linux)("a relay into a guest machine", () => {
+	test("is asked for again while the helper can't open one yet, and not for anything else", async () => {
+		let busy = { ok: false, op: "vsock", code: "busy" };
+		let refused = { ok: false, op: "vsock", code: "guest-refused" };
+		let { path, asked } = helper([started], [], undefined, [refused, busy]);
+		let session = await startVm(path, request, new AbortController().signal);
+		// The launcher's relay, asked three times; then the agent's.
+		expect(asked.filter(item => item.op === "vsock").map(item => item.port)).toEqual([
+			1002,
+			1002,
+			1002,
+			1001,
+		]);
+		await session.stop(new AbortController().signal);
+		// A refusal of another kind ends the start at once.
+		let other = helper([started], [], undefined, [{
+			ok: false,
+			op: "vsock",
+			code: "other-launch",
+		}]);
+		let error = await startVm(other.path, request, new AbortController().signal).catch(e => e);
+		expect((error as VmRefused).code).toBe("other-launch");
+		expect(other.asked.filter(item => item.op === "vsock")).toHaveLength(1);
 	});
 });

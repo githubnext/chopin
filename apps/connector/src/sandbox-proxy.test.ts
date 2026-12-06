@@ -7,6 +7,7 @@ import {
 	metadataAddress,
 	privateAddress,
 	type Proxy,
+	PROXY_USER,
 	proxyRoute,
 	startProxy,
 } from "./sandbox-proxy";
@@ -41,7 +42,7 @@ function listener(name: string) {
  */
 function ask(proxy: Proxy, head: string | string[], after?: string): Promise<string> {
 	return new Promise((done, fail) => {
-		let socket = connect(proxy.port, "127.0.0.1");
+		let socket = connect(proxy.port, new URL(proxy.url).hostname);
 		let said = "";
 		socket.setEncoding("latin1");
 		socket.on("connect", async () => {
@@ -706,4 +707,94 @@ test("a launch's secret is unguessable and live until it ends", () => {
 	expect(launches.live(one)).toBe(false);
 	expect(launches.live(two)).toBe(true);
 	expect(launches.live("")).toBe(false);
+});
+
+/** `Proxy-Authorization` naming `secret` as a guest's client sends it, for `user`. */
+function authorization(secret: string, user = PROXY_USER) {
+	return `proxy-authorization: Basic ${Buffer.from(`${user}:${secret}`).toString("base64")}\r\n`;
+}
+
+test.skipIf(process.platform !== "linux")(
+	"a guest machine's proxy listens only where it is told, and serves only requests naming a live launch's secret as proxy authentication",
+	async () => {
+		let port = listener("echo");
+		let launches = launchSecrets();
+		let proxy = await startProxy({
+			hosts: [`127.0.0.1:${port}`],
+			launches,
+			secretIn: "authorization",
+			listen: { host: "127.0.0.2", port: 0 },
+		});
+		proxies.push(proxy);
+		expect(proxy.url).toBe(`http://127.0.0.2:${proxy.port}`);
+		// Not on the host's loopback, nor anywhere else it wasn't told.
+		let elsewhere = await new Promise<string>(done => {
+			// An address nothing else in this test run listens on: one there is the proxy's, bound too wide.
+			let socket = connect(proxy.port, "127.0.0.3");
+			socket.on("connect", () => {
+				socket.destroy();
+				done("connected");
+			});
+			socket.on("error", error => done((error as NodeJS.ErrnoException).code ?? "error"));
+		});
+		expect(elsewhere).toBe("ECONNREFUSED");
+		let secret = launches.issue();
+		let connectTo =
+			`CONNECT host.chopin.internal:${port} HTTP/1.1\r\nhost: host.chopin.internal:${port}\r\n`;
+		let tunnelled = await ask(proxy, `${connectTo}${authorization(secret)}\r\n`, "hello");
+		expect(tunnelled).toContain("HTTP/1.1 200 Connection Established");
+		expect(tunnelled).toContain("echo:hello");
+		// Without it, as another user, with a secret it never issued, or one that ended: 407 and closed.
+		let refused =
+			'HTTP/1.1 407 Proxy Authentication Required\r\nproxy-authenticate: Basic realm="chopin"';
+		expect(await ask(proxy, `${connectTo}\r\n`)).toStartWith(refused);
+		expect(await ask(proxy, `${connectTo}${authorization(secret, "someone")}\r\n`)).toStartWith(
+			refused,
+		);
+		expect(await ask(proxy, `${connectTo}${authorization(launchSecrets().issue())}\r\n`))
+			.toStartWith(refused);
+		expect(await ask(proxy, `GET http://host.chopin.internal:${port}/ HTTP/1.1\r\nhost: x\r\n\r\n`))
+			.toStartWith(refused);
+		// A tunnel of a launch that ends is closed as it ends.
+		let open = connect(proxy.port, "127.0.0.2");
+		let closed = new Promise<void>(done => open.on("close", () => done()));
+		open.on("error", () => {});
+		let established = new Promise<void>(done => open.on("data", () => done()));
+		open.write(`${connectTo}${authorization(secret)}\r\n`);
+		await established;
+		launches.end(secret);
+		await closed;
+		expect(await ask(proxy, `${connectTo}${authorization(secret)}\r\n`)).toStartWith(refused);
+	},
+);
+
+test("a plain request's proxy authentication never reaches its destination", async () => {
+	let heard = "";
+	let upstream = createServer(socket => {
+		socket.on("data", data => {
+			heard += data.toString("latin1");
+			if (heard.includes("\r\n\r\n")) socket.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
+		});
+	}).listen(0, "127.0.0.1");
+	servers.push(upstream);
+	let port = (upstream.address() as { port: number }).port;
+	let launches = launchSecrets();
+	let proxy = await startProxy({
+		hosts: [`127.0.0.1:${port}`],
+		launches,
+		secretIn: "authorization",
+	});
+	proxies.push(proxy);
+	let secret = launches.issue();
+	let answer = await ask(
+		proxy,
+		`GET http://host.chopin.internal:${port}/x HTTP/1.1\r\nhost: x\r\n${
+			authorization(secret)
+		}proxy-connection: keep-alive\r\n\r\n`,
+	);
+	expect(answer).toContain("HTTP/1.1 200 OK");
+	expect(heard).toStartWith("GET /x HTTP/1.1\r\n");
+	expect(heard.toLowerCase()).not.toContain("proxy-authorization");
+	expect(heard.toLowerCase()).not.toContain("proxy-connection");
+	expect(heard).not.toContain(secret);
 });
