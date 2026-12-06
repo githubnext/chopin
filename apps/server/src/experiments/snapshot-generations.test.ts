@@ -241,3 +241,231 @@ test("what a Planner said it couldn't save is replaced by its latest turn's word
 	}, now);
 	expect(late.planner?.plannerUnsaved ?? aFile).toEqual(aFile);
 });
+
+test("a save is taken only from the document's own machine, on its current chain, with its Planner's turn on record", () => {
+	let report = {
+		turn: "first-turn",
+		generation: 1,
+		attestation,
+		snapshot: snapshotId,
+		manifestSha256,
+	};
+	expect(acknowledgeSnapshot(issued, "doc", report, now).result).toBe(true);
+	let { plannerTurn: _, ...noTurn } = vm;
+	for (
+		let [why, changed] of [
+			["no machine", { ...issued, machine: undefined }],
+			["another document's runner", {
+				...issued,
+				machine: {
+					...vm,
+					lease: {
+						key: runnerKey("other", "alice"),
+						document: "other",
+						userId: "alice",
+						at: new Date(now),
+					},
+				},
+			}],
+			["no Planner turn on record", { ...issued, machine: noTurn }],
+			["launched for another chain", {
+				...issued,
+				machine: { ...vm, snapshotMode: { chain: "planner-1", kind: "image" as const } },
+			}],
+		] as const
+	) {
+		expect(acknowledgeSnapshot(changed as SnapshotView, "doc", report, now), why).toEqual({
+			result: false,
+		});
+	}
+});
+
+test("an image save is refused, with nothing marked unsaved, while its machine's key or the chain's record doesn't let it publish", () => {
+	let report = {
+		turn: "first-turn",
+		generation: 1,
+		attestation,
+		snapshot: snapshotId,
+		manifestSha256,
+	};
+	let { helperPublicKey: _, ...keyless } = vm;
+	for (
+		let [why, changed] of [
+			["no helper key", { ...issued, machine: keyless }],
+			["its signer revoked", {
+				...issued,
+				machine: { ...vm, snapshotSignerRevokedAt: new Date(now) },
+			}],
+			["the record is another machine's", {
+				...issued,
+				state: { ...issued.state!, machineId: "other" },
+			}],
+			["the record is another chain's", {
+				...issued,
+				state: { ...issued.state!, chain: "planner-1" },
+			}],
+			["a loss being settled", { ...issued, state: { ...issued.state!, loss: { at: now } } }],
+			["an alias being published", {
+				...issued,
+				state: {
+					...issued.state!,
+					alias: {
+						fromGeneration: 1,
+						generation: 3,
+						machineId: "current",
+						contentHash: "c".repeat(64),
+					},
+				},
+			}],
+			["an alias blocked", { ...issued, state: { ...issued.state!, aliasBlocked: true as const } }],
+		] as const
+	) {
+		expect(acknowledgeSnapshot(changed as SnapshotView, "doc", report, now), why).toEqual({
+			result: false,
+		});
+	}
+});
+
+test("a saved head keeps only the turns Chopin gave after the one it saved", () => {
+	let given: SnapshotView = {
+		...view,
+		state: {
+			...state,
+			issuedTurns: [{ turn: "zero-turn" }, { turn: "first-turn" }, { turn: "third-turn" }],
+		},
+	};
+	let saved = acknowledgeSnapshot(given, "doc", {
+		turn: "first-turn",
+		generation: 1,
+		attestation,
+		snapshot: snapshotId,
+		manifestSha256,
+	}, now);
+	expect(saved.state?.issuedTurns).toEqual([{ turn: "third-turn" }]);
+});
+
+test("the recorded head reported again is saved only as it was: same generation, signer, turn and files", () => {
+	let report = {
+		turn: "first-turn",
+		generation: 1,
+		attestation,
+		snapshot: snapshotId,
+		manifestSha256,
+	};
+	let recorded: SnapshotView = {
+		...view,
+		state: acknowledgeSnapshot(issued, "doc", report, now).state,
+	};
+	expect(acknowledgeSnapshot(recorded, "doc", report, now).result).toBe(true);
+	let otherFiles = helper.sign("checkpoint", now + 60_000, {
+		document: "doc",
+		chain: "planner-0",
+		baseId: "base",
+		generation: 1,
+		digest: "e".repeat(64),
+		turn: "first-turn",
+	});
+	expect(acknowledgeSnapshot(recorded, "doc", { ...report, attestation: otherFiles }, now))
+		.toMatchObject({ result: false, planner: { plannerSaved: false } });
+	let otherSigner = {
+		...recorded,
+		state: { ...recorded.state!, head: { ...recorded.state!.head!, signerMachineId: "other" } },
+	};
+	expect(acknowledgeSnapshot(otherSigner, "doc", report, now))
+		.toMatchObject({ result: false, planner: { plannerSaved: false } });
+	let otherTurn = {
+		...recorded,
+		state: { ...recorded.state!, head: { ...recorded.state!.head!, turn: "zero-turn" } },
+	};
+	expect(acknowledgeSnapshot(otherTurn, "doc", report, now))
+		.toMatchObject({ result: false, planner: { plannerSaved: false } });
+	// Neither an older generation nor one past the next is taken.
+	expect(acknowledgeSnapshot(recorded, "doc", { ...report, generation: 3 }, now))
+		.toMatchObject({ result: false, planner: { plannerSaved: false } });
+});
+
+test("a job's save clears only that job's turn, and leaves the Planner's own saved state as it was", () => {
+	let jobView: SnapshotView = {
+		...view,
+		machine: { ...vm, plannerSaved: false, plannerJobs: { job: "job-turn", other: "other-turn" } },
+		state: { ...state, issuedTurns: [{ turn: "job-turn", session: "job" }] },
+	};
+	let jobAttestation = helper.sign("checkpoint", now + 60_000, {
+		document: "doc",
+		chain: "planner-0",
+		baseId: "base",
+		generation: 1,
+		digest: "d".repeat(64),
+		turn: "job-turn",
+	});
+	let saved = acknowledgeSnapshot(jobView, "doc", {
+		turn: "job-turn",
+		session: "job",
+		generation: 1,
+		attestation: jobAttestation,
+		snapshot: snapshotId,
+		manifestSha256,
+	}, now);
+	expect(saved.result).toBe(true);
+	expect(saved.planner).toMatchObject({
+		plannerSaved: false,
+		plannerJobs: { other: "other-turn" },
+	});
+	expect(saved.planner?.plannerJobs).not.toHaveProperty("job");
+	expect(saved.state?.head).toMatchObject({ generation: 1, turn: "job-turn" });
+	// A job's unsaved turn marks nothing of the Planner unsaved.
+	expect(
+		acknowledgeSnapshot(jobView, "doc", { turn: "job-turn", session: "job", flushed: false }, now),
+	)
+		.toEqual({ result: false });
+});
+
+test("on a machine that saves no images, a flushed turn is saved by the Planner's or a job's own word", () => {
+	let plain: SnapshotView = {
+		...view,
+		machine: {
+			...vm,
+			snapshotMode: { chain: "planner-0", kind: "legacy" },
+			plannerSaved: false,
+			plannerUnsaved: [{ reason: "uncommitted", path: "a.ts", bytes: 12 }],
+			plannerJobs: { job: "job-turn" },
+		},
+	};
+	let own = acknowledgeSnapshot(plain, "doc", { turn: "first-turn" }, now);
+	expect(own.result).toBe(true);
+	expect(own.planner).toMatchObject({ plannerSaved: true, plannerJobs: { job: "job-turn" } });
+	expect(own.planner).not.toHaveProperty("plannerUnsaved");
+	expect(own.state).toBeUndefined();
+	let job = acknowledgeSnapshot(plain, "doc", { turn: "job-turn", session: "job" }, now);
+	expect(job.result).toBe(true);
+	expect(job.planner).toMatchObject({ plannerSaved: false, plannerJobs: {} });
+	// Not its latest turn: nothing is taken.
+	expect(acknowledgeSnapshot(plain, "doc", { turn: "older-turn" }, now)).toEqual({ result: false });
+});
+
+test("a late report of a turn Chopin gave saves it as the next head, though it isn't the Planner's latest", () => {
+	let later: SnapshotView = {
+		...view,
+		machine: { ...vm, plannerTurnId: "second-turn" },
+		state: { ...state, issuedTurns: [{ turn: "first-turn" }, { turn: "second-turn" }] },
+	};
+	let report = {
+		turn: "first-turn",
+		generation: 1,
+		attestation,
+		snapshot: snapshotId,
+		manifestSha256,
+		late: true as const,
+	};
+	let saved = acknowledgeSnapshot(later, "doc", report, now);
+	expect(saved.result).toBe(true);
+	expect(saved.state?.head).toMatchObject({ generation: 1, turn: "first-turn" });
+	expect(saved.state?.issuedTurns).toEqual([{ turn: "second-turn" }]);
+	// Not the Planner's latest: its own saved state isn't touched.
+	expect(saved.planner).toBeUndefined();
+	// A late report of a turn Chopin never gave is not taken.
+	let { issuedTurns: _, ...ungiven } = later.state!;
+	expect(acknowledgeSnapshot({ ...later, state: ungiven }, "doc", report, now)).toEqual({
+		result: false,
+	});
+});
