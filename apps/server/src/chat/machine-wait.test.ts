@@ -149,9 +149,10 @@ test("a message ends the same way once it has waited an hour for its machine, an
 	await Chat.send(h.context, speaking("ana"), ask);
 	let sent = entryOf(h, ask.requestId).ts * 1000;
 	let entry = entryOf(h, ask.requestId);
-	expect(Chat.machineWaitOver(entry, sent + Chat.MACHINE_WAIT_MS - 1)).toBe(false);
-	expect(Chat.machineWaitOver(entry, sent + Chat.MACHINE_WAIT_MS)).toBe(true);
-	let at = sent + Chat.MACHINE_WAIT_MS - 1;
+	let hour = 60 * 60 * 1000;
+	expect(Chat.machineWaitOver(entry, sent + hour - 1)).toBe(false);
+	expect(Chat.machineWaitOver(entry, sent + hour)).toBe(true);
+	let at = sent + hour - 1;
 	expect(await Chat.endWaitingForMachine(h.context, DIDNT_START, e => Chat.machineWaitOver(e, at)))
 		.toBe(0);
 	expect(h.chat.queue.map(item => item.entry)).toEqual([ask.requestId]);
@@ -312,7 +313,7 @@ test("a message past its hour never starts, though the Planner attaches before a
 	let ask = member("@chopin draft it");
 	await Chat.send(h.context, speaking("ana"), ask);
 	// Restored an hour on, as after a restart: nothing has ended it yet.
-	entryOf(h, ask.requestId).ts -= Chat.MACHINE_WAIT_MS / 1000;
+	entryOf(h, ask.requestId).ts -= 60 * 60;
 	let next = await reopened(h);
 	attach(next);
 	await until(() => next.chat.queue.length === 0);
@@ -417,6 +418,45 @@ test("a Retry's row written while an old row of its message is still being let g
 			expect.objectContaining({ kind: "chat:retry", message: ask.requestId }),
 		]);
 		expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([ask.requestId]);
+	} finally {
+		deleted.resolve();
+		logged.mockRestore();
+	}
+});
+
+test("a Retry in a Chat opened again for its document waits for a delete of its message's old row the Chat before it started", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	let remove = h.line.delete.bind(h.line);
+	let deletes = 0;
+	let deleting = Promise.withResolvers<void>();
+	let deleted = Promise.withResolvers<void>();
+	h.line.delete = async (...args) => {
+		if (++deletes === 1) throw new Error("the row can't be deleted now");
+		deleting.resolve();
+		await deleted.promise;
+		await remove(...args);
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await Chat.endWaitingForMachine(h.context, DIDNT_START);
+		Chat.resume(h.context);
+		await deleting.promise;
+		// The room closes and opens again, as an idle one does, while that delete is under way.
+		let next = await reopened(h);
+		next.context.steers = () => false;
+		let frames: Frame[] = [];
+		let retried = Chat.retry(next.context, speaking("ana", frames), retrying(ask.requestId));
+		await Bun.sleep(10);
+		deleted.resolve();
+		await retried;
+		await until(() => next.prompts.length === 1);
+		expect(frames).toEqual([
+			expect.objectContaining({ kind: "chat:retry", message: ask.requestId }),
+		]);
+		expect([...next.line.rows.values()].map(row => row.entryId)).toEqual([ask.requestId]);
 	} finally {
 		deleted.resolve();
 		logged.mockRestore();

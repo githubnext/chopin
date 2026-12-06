@@ -437,12 +437,17 @@ describe("where a message stands in line", () => {
 		});
 	});
 
-	it("says Sent, starting the machine, while it waits for its session's machine, never a place in line", () => {
+	it("says Sent, starting the machine, while it waits for its session's machine, never a place in line, and when it started once it has", () => {
 		expect(queuedLabel({ rev: 1, position: 1, machine: true }, 100, time, day)).toEqual({
 			state: "Sent",
 			detail: "starting the machine",
 			edited: false,
 			spoken: "Sent, waiting while this session's machine starts",
+		});
+		expect(queuedLabel({ rev: 2, position: 1, machine: true, edited: 150 }, 100, time, day))
+			.toMatchObject({ state: "Sent", detail: "starting the machine", edited: true });
+		expect(queuedLabel({ rev: 3, machine: true, started: 200 }, 100, time, day)).toMatchObject({
+			state: "Started t200",
 		});
 	});
 
