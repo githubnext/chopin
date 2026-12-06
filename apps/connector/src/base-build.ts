@@ -33,18 +33,19 @@ type BuildOutcome = "reported" | "failed" | "stopped" | "unconfirmed";
 
 export async function runBaseBuild(options: {
 	leaseId: string;
-	expiresAt: number;
+	/** When the lease ends, on this process's monotonic clock (`performance.now()`). */
+	deadline: number;
 	runtime: BaseBuildRuntime;
 	signal: AbortSignal;
 }): Promise<BuildOutcome> {
-	let { expiresAt, leaseId: lease, runtime } = options;
-	let remaining = expiresAt - Date.now();
+	let { deadline: expiresAt, leaseId: lease, runtime } = options;
+	let remaining = expiresAt - performance.now();
 	if (!Number.isFinite(remaining) || remaining <= 0 || options.signal.aborted) return "stopped";
 	let signal = AbortSignal.any([
 		options.signal,
 		AbortSignal.timeout(Math.min(remaining, MAX_LEASE_MS)),
 	]);
-	let active = () => !signal.aborted && Date.now() < expiresAt;
+	let active = () => !signal.aborted && performance.now() < expiresAt;
 	let checkLease = () => {
 		if (!active()) throw new Error("The base build lease has ended.");
 	};
@@ -103,13 +104,13 @@ async function setupBeforeUpload(
 	lease: AbortSignal,
 	deadline: number,
 ): Promise<BaseSetup> {
-	let remaining = deadline - Date.now();
+	let remaining = deadline - performance.now();
 	if (remaining <= 0) return { ok: false, timedOut: true };
 	let timeout = AbortSignal.timeout(Math.min(remaining, MAX_LEASE_MS));
 	let signal = AbortSignal.any([lease, timeout]);
 	try {
 		let result = await runtime.setup(signal);
-		if (!timeout.aborted && Date.now() < deadline) return result;
+		if (!timeout.aborted && performance.now() < deadline) return result;
 	} catch (error) {
 		if (!timeout.aborted || lease.aborted) throw error;
 	}
