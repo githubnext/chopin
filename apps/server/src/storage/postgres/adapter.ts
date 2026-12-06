@@ -2556,10 +2556,10 @@ export class PostgresStorage implements StorageAdapter {
 	}
 
 	#checkpoint(input: SaveCheckpoint): Promise<void> {
-		// Worked out before the transaction takes its locks.
-		let core = transcriptCore(input.sidecar);
-		return this.#run("checkpoint channel", () =>
-			this.#sql.begin(async transaction => {
+		return this.#run("checkpoint channel", () => {
+			// Worked out before the transaction takes its locks.
+			let core = transcriptCore(input.sidecar);
+			return this.#sql.begin(async transaction => {
 				// Beside other documents' writes: it reads and writes only its channel's rows, locked first.
 				await this.#assertLease(transaction, input.lease, "shared");
 				let [locked] = await transaction<ChannelLockRow[]>`
@@ -2617,7 +2617,8 @@ export class PostgresStorage implements StorageAdapter {
 				DELETE FROM channel_updates
 				WHERE channel_id = ${input.channelId} AND sequence <= ${input.throughSequence}
 			`;
-			}));
+			});
+		});
 	}
 
 	/**
@@ -2720,10 +2721,10 @@ export class PostgresStorage implements StorageAdapter {
 	}
 
 	#replace(input: ReplaceChannel): Promise<CommitResult> {
-		// Worked out before the transaction takes its locks.
-		let written = sidecarWrite(input.sidecar, input.openCards);
-		return this.#run("replace channel", () =>
-			this.#sql.begin(async transaction => {
+		return this.#run("replace channel", () => {
+			// Worked out before the transaction takes its locks.
+			let written = sidecarWrite(input.sidecar, input.openCards);
+			return this.#sql.begin(async transaction => {
 				await this.#assertLease(transaction, input.lease);
 				let [locked] = await transaction<ChannelLockRow[]>`
 					SELECT revision, next_sequence AS "nextSequence", archived_at AS "archivedAt"
@@ -2807,7 +2808,8 @@ export class PostgresStorage implements StorageAdapter {
 					? await this.#commitTitle(transaction, input)
 					: undefined;
 				return { revision, sequence, repeated: false, ...(saved ? { channel: saved } : {}) };
-			}));
+			});
+		});
 	}
 
 	#peek(name: string): Promise<LeasePeek | undefined> {

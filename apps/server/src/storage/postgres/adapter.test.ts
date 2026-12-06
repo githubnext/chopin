@@ -145,6 +145,46 @@ function card(id: string, status: string) {
 
 if (url) {
 	storageContract("postgres", () => new PostgresStorage(url));
+	it("fails a checkpoint or replacement whose sidecar can't be written as a rejected promise", async () => {
+		let storage = new PostgresStorage(url);
+		await storage.migrate();
+		try {
+			let { channelId, lease } = await userAndChannel(storage);
+			// A value JSON can't write: the sidecar's rows are worked out before the transaction.
+			let sidecar = { transcript: [], count: 1n } as unknown as JsonValue;
+			let checkpoint = storage.collaboration.checkpoint({
+				channelId,
+				lease,
+				expectedRevision: 0,
+				generation: crypto.randomUUID(),
+				revision: 0,
+				throughSequence: 0,
+				epoch: "epoch",
+				source: "# Plan\n",
+				sourceHash: "sha256:plan",
+				document: new Uint8Array([1]),
+				sidecar,
+				createdAt: new Date(),
+			});
+			await expect(checkpoint).rejects.toThrow();
+			let replace = storage.collaboration.replace({
+				channelId,
+				lease,
+				expectedRevision: 0,
+				operationId: crypto.randomUUID(),
+				generation: crypto.randomUUID(),
+				epoch: "epoch",
+				source: "# Plan\n",
+				sourceHash: "sha256:plan",
+				document: new Uint8Array([1]),
+				sidecar,
+				now: new Date(),
+			});
+			await expect(replace).rejects.toThrow();
+		} finally {
+			await storage.close();
+		}
+	});
 	it("counts a refusal recorded before GitHub's last refusal was kept, also once a sign-in lifts it", async () => {
 		let storage = new PostgresStorage(url);
 		await storage.migrate();
