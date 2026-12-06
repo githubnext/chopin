@@ -164,6 +164,11 @@ export type AttachOutcome =
 		detach?: (suspended?: boolean) => void;
 		/** Takes the sessions an earlier link of this document's Planner kept, if any. */
 		claim?: () => AgentLink | undefined;
+		/**
+		 * Told once the link has said what it takes back of what `claim` holds, and that is answered
+		 * (`settling`): the document's Planner is ready from then.
+		 */
+		settled?: () => void;
 		/** A suspended link has nothing left to keep: its ownership runs the ordinary grace period. */
 		lapse?: () => void;
 		/**
@@ -2436,6 +2441,8 @@ export class AgentLink {
 	#successor: AgentLink | undefined;
 	/** Takes the sessions an earlier link kept; present until the client's first message. */
 	#claim: (() => AgentLink | undefined) | undefined;
+	/** Told once it no longer settles (`settling`), where its grant asks. */
+	#settled: (() => void) | undefined;
 	/** Whether the client's first message, where `resume` belongs, has come. */
 	#resumed = false;
 	/** Whether the server or the client chose to end this link, rather than the network failing. */
@@ -3442,6 +3449,14 @@ export class AgentLink {
 		let earlier = this.#claim?.();
 		this.#claim = undefined;
 		earlier?.terminate();
+		if (!this.#resuming) this.#settle();
+	}
+
+	/** It no longer settles: its grant hears so, once. */
+	#settle(): void {
+		let settled = this.#settled;
+		this.#settled = undefined;
+		settled?.();
 	}
 
 	/**
@@ -3548,6 +3563,8 @@ export class AgentLink {
 		let waiting = this.#resuming;
 		this.#resuming = undefined;
 		this.#heldBytes = 0;
+		// Ready now: what waited for the document's Planner may go, before the client's next frames.
+		this.#settle();
 		for (let later of waiting ?? []) this.#admit(later);
 	}
 
@@ -3928,7 +3945,11 @@ export class AgentLink {
 		// Only a client that offered the feature can take back what an earlier link kept.
 		if (outcome.claim && this.#options.features?.includes(AGENT_FEATURES.resumableSessions)) {
 			this.#claim = outcome.claim;
-		} else outcome.claim?.()?.terminate();
+			this.#settled = outcome.settled;
+		} else {
+			outcome.claim?.()?.terminate();
+			outcome.settled?.();
+		}
 		if (this.#stopping) return;
 		this.#watch = setInterval(
 			() => void this.#recheckAttached(),
