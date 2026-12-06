@@ -729,6 +729,11 @@
 .composer-os-menu .composer-saved-point {
 	justify-content: flex-start;
 }
+/* Names of one width, so each row's time starts in the same column. */
+.composer-saved-point-name {
+	min-inline-size: 15ch;
+	font-variant-numeric: tabular-nums;
+}
 .composer-saved-point-time,
 .composer-saved-point-detail {
 	padding-inline-start: var(--menu-item-padding-inline-normal);
