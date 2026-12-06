@@ -2189,6 +2189,50 @@ describe("a thread's messages waiting in line", () => {
 		});
 	}
 
+	test("under Atomic, a thread's reply a restart cut off after a change goes on, given its message again", async () => {
+		let w = await buildWorld({ HARNESS: "atomic", MODEL: "stub/model" }, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let hold = Promise.withResolvers<void>();
+		w.setEmitExtra(() => hold.promise);
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: crypto.randomUUID(),
+			to: "planner",
+			thread: rootId,
+			text: "@chopin switch the store",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() => thread.busy && w.prompts.length === 1);
+		await thread.beforeWrite!();
+		Chat.holdStarts();
+		Chat.interrupt(thread, Chat.RESTART_INTERRUPTED);
+		hold.resolve();
+		await settle(() => !thread.busy);
+		await Plan.persist(w.plan);
+		let rows = await w.storage.chatQueue.list(w.channel.id);
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+		Chat.holdStarts(false);
+		w.setEmitExtra(undefined);
+		await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: fresh }));
+		await settle(() => w.prompts.length === 2);
+		let prompt = w.prompts[1]!.prompt;
+		expect(prompt).toContain("Chopin restarted while you were answering @alice's message");
+		expect(prompt).toContain("switch the store");
+		await settle(() => !fresh.childChats!.get(rootId)!.busy);
+		await Chat.close(fresh);
+	});
+
 	test("a thread's reply a restart cut off after it saved that a change is about to run is not run again: the thread offers Retry", async () => {
 		let w = await buildWorld({}, { steers: () => false });
 		let alice = w.makeSocket("alice", "U_alice");
