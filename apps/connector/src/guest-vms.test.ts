@@ -4,7 +4,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Every, guestVmsSetting, poolGuests, type VmCheck, vmCheck } from "./guest-vms";
-import { type GuestMachines, vmCleanups } from "./vm-session";
+import { type GuestMachines, vmCleanups, VmRefused } from "./vm-session";
 
 test("a guest VM setting is <cpus>:<memoryMiB> in whole numbers; anything else names the variable and its form", () => {
 	expect(guestVmsSetting(undefined)).toBeUndefined();
@@ -117,9 +117,11 @@ function decide(
 test("guest VMs are on only when the image sets them, within the machine's budget and the helper's bounds, and the helper's check passes", async () => {
 	let on = decide({ value: "4:8192" });
 	let decided = await on.deciding;
-	expect({ guests: decided.guests, buildsOnHost: decided.buildsOnHost }).toEqual({
-		guests: on.machines,
-		buildsOnHost: false,
+	expect(decided.buildsOnHost).toBe(false);
+	// The guest machines opened, each start checked against the budget first.
+	expect({ cpus: decided.guests?.cpus, memoryMiB: decided.guests?.memoryMiB }).toEqual({
+		cpus: on.machines.cpus,
+		memoryMiB: on.machines.memoryMiB,
 	});
 	expect(decided.ready()).toBe(true);
 	expect(on.opened).toEqual([{
@@ -534,3 +536,95 @@ test.skipIf(process.platform === "win32")(
 		}
 	},
 );
+
+test("with no helper and nothing recorded, base builds aren't held", async () => {
+	for (let recorded of [false, true]) {
+		let directory = recorded ? leftRunning({}) : mkdtempSync(join(tmpdir(), "chopin-guest-none-"));
+		try {
+			let started = starting(directory, undefined);
+			let decided = await started.deciding;
+			expect(decided.ready(), String(recorded)).toBe(true);
+			expect(started.errors, String(recorded)).toEqual([]);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	}
+});
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"a record folder the connector can write but not read turns guest machines off at start",
+	async () => {
+		let directory = leftRunning({});
+		chmodSync(join(directory, "vm-launches"), 0o300);
+		try {
+			let started = starting(directory, "/run/helper.sock", { setting: "4:8192", check: ready });
+			let decided = await started.deciding;
+			expect(decided.guests).toBeUndefined();
+			expect(decided.ready()).toBe(false);
+			expect(started.said.at(-1)).toStartWith(
+				"Guest VMs: off (the guest machine record couldn't be opened: ",
+			);
+		} finally {
+			chmodSync(join(directory, "vm-launches"), 0o700);
+			rmSync(directory, { recursive: true, force: true });
+		}
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"ending the guest machines' recovery stops a stop under way and tries nothing more, before the connector lets go of its folder",
+	async () => {
+		let directory = leftRunning({ "base-1": "launch-1" });
+		// A helper that never answers a stop.
+		let helper = helperAnswering(() => undefined);
+		try {
+			let started = starting(directory, helper.path);
+			await until(() => helper.asked.length === 1);
+			started.clock.ring();
+			let decided = await started.deciding;
+			// Still waiting for its stop; ending it ends that wait, and the minute's retry with it.
+			await decided.stop();
+			expect(started.clock.repeating()).toBe(0);
+			started.clock.tick();
+			expect(helper.asked).toHaveLength(1);
+		} finally {
+			await helper.close();
+			rmSync(directory, { recursive: true, force: true });
+		}
+	},
+);
+
+test("a guest machine whose size no longer fits the runner budget as it starts doesn't start", async () => {
+	let started: unknown[] = [];
+	let machines: GuestMachines = {
+		startVm: async (...given) => {
+			started.push(given);
+			throw new Error("unused");
+		},
+		cpus: 4,
+		memoryMiB: 8192,
+	};
+	let budget = { cpus: 8, memoryMib: 32_768 };
+	let decided = await poolGuests({
+		env: { CHOPIN_GUEST_VMS: "4:8192" },
+		directory: "/state",
+		helper: "/run/helper.sock",
+		size: 8,
+		limits: () => budget,
+		log: { say: () => {}, error: () => {} },
+		signal: new AbortController().signal,
+		...timers(),
+		check: async () => ready,
+		open: async () => machines,
+	});
+	expect(decided.ready()).toBe(true);
+	// The job was claimed; the budget drops before its guest machine starts.
+	budget.memoryMib = 4096;
+	let error = await decided.guests!.startVm(
+		"/run/helper.sock",
+		{ imageId: "base-1", cpus: 4, memoryMiB: 8192, tap: true, launchId: "launch-1" },
+		new AbortController().signal,
+	).catch(e => e);
+	expect((error as VmRefused).code).toBe("over-budget");
+	expect(started).toEqual([]);
+});
