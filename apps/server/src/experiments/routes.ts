@@ -2328,6 +2328,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * document's people are told, as for a pool machine lost (`poolItemLost`).
 	 */
 	function movePoolPlanner(item: PoolItem, machineId: string) {
+		console.info(
+			`chopin-debug: move Planner ${item.documentId} off ${machineId} connections=${
+				connections.machine(machineId).length
+			} `
+				+ `runner=${JSON.stringify(runnerStates?.get(machineId) ?? null).slice(0, 400)} `
+				+ `holding=${JSON.stringify(options.attachments?.()?.holding(item.documentId) ?? null)} `
+				+ `saidGoodbye=${saidGoodbye.has(machineId)} at ${
+					new Error().stack?.split("\n").slice(2, 5).map(l => l.trim()).join(" < ")
+				}`,
+		);
 		if (!connections.machine(machineId).length) lostUnsaved(item.documentId);
 		poolQueue.release(item.id);
 		poolIdle.delete(item.id);
@@ -2540,6 +2550,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * with it, once, however many machines it is then lost on before it attaches again.
 	 */
 	function lostUnsaved(documentId: string, unsaved = false) {
+		console.info(
+			`chopin-debug: lostUnsaved ${documentId} unsaved=${unsaved} at ${
+				new Error().stack?.split("\n").slice(2, 5).map(l => l.trim()).join(" < ")
+			}`,
+		);
 		let attachments = options.attachments?.();
 		if (!unsaved && !attachments?.unsaved(documentId)) return;
 		attachments?.forgetUnsaved(documentId);
@@ -3452,6 +3467,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await claimPool();
 		// What ends on a machine counts as its last work: it has been idle since then.
 		let release = (item: PoolItem) => {
+			console.info(
+				`chopin-debug: release ${item.id} from ${poolQueue.machineOf(item.id) ?? "line"}`,
+			);
 			let machineId = poolQueue.machineOf(item.id);
 			if (machineId !== undefined) poolIdleSince.delete(machineId);
 			poolQueue.release(item.id);
@@ -3623,7 +3641,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (farewell && runnerDocument(runner) !== undefined && !nothingStarted(runner)) {
 				await runnerEvent(machineId, { type: "runs-lost" });
 			}
-			return mayWait(machineId);
+			let waits = mayWait(machineId);
+			console.info(
+				`chopin-debug: waitedFor ${machineId} farewell=${farewell} waits=${waits} `
+					+ `runner=${JSON.stringify(runnerOf(machineId)).slice(0, 400)}`,
+			);
+			return waits;
 		});
 	}
 	/** Whether a pool machine is waited for now, as its runner last heard (`waitedFor`). */
