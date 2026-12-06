@@ -81,8 +81,16 @@ export function issuedTokens(options: {
 	/** What tokens about to be handed out are for, each noting whether it ended meanwhile (`watch`). */
 	let watched = new Set<{ item: TokenFor; ended: boolean }>();
 	let retryMs = options.retryMs ?? RETRY_MS;
+	/** Forgets the unconfirmed tokens received an hour and the margin ago, by the monotonic clock. */
+	let reap = () => {
+		let now = performance.now();
+		for (let [item, received] of unconfirmed) {
+			if (now - received >= TOKEN_LIFE_MS + TOKEN_ELAPSED_MARGIN_MS) unconfirmed.delete(item);
+		}
+	};
 	let prune = () => {
 		for (let [token, item] of held) if (item.expiresAt <= Date.now()) held.delete(token);
+		reap();
 	};
 	let revoking = async (item: IssuedToken) => {
 		held.delete(item.token);
@@ -140,13 +148,9 @@ export function issuedTokens(options: {
 		 * monotonic clock. Only what this process minted: a token another process minted isn't known.
 		 */
 		settled(machineId: string): boolean {
-			let now = performance.now();
-			let settled = true;
-			for (let [item, received] of unconfirmed) {
-				if (now - received >= TOKEN_LIFE_MS + TOKEN_ELAPSED_MARGIN_MS) unconfirmed.delete(item);
-				else if (item.machineId === machineId) settled = false;
-			}
-			return settled;
+			reap();
+			for (let item of unconfirmed.keys()) if (item.machineId === machineId) return false;
+			return true;
 		},
 		/** Resolves once `settled(machineId)`, asking again at most every `pollMs`. */
 		async whenSettled(machineId: string, pollMs = 5_000): Promise<void> {
