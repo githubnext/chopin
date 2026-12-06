@@ -187,7 +187,7 @@ All Git pushes and pull requests use Chopin's GitHub App bot (`APP_SLUG[bot]`, w
 | `chopin status [--json]`                                                                                                        | Shows the server, pairing, connector, service, sandbox, capabilities, and log path.                                                                                                |
 | `chopin windows setup --for LOCAL_USER`                                                                                         | On Windows, once, from an elevated shell: installs the session helper and checkout projection for `LOCAL_USER`, turns on HNS and ProjFS, and refuses NTLM sign-ins to file shares. |
 | `chopin version`                                                                                                                | Prints the version.                                                                                                                                                                |
-| `chopin help`                                                                                                                   | Prints the help. `--help` or `-h` after any command does the same.                                                                                                                 |
+| `chopin help`                                                                                                                   | Prints the help for every command. `--help` or `-h` after a command prints that command's own help.                                                                                |
 
 `chopin init` and `chopin connect` take the same options for what the machine runs:
 
