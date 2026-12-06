@@ -12,18 +12,29 @@ import type { Locator, Page } from "@playwright/test";
  */
 async function cursorOver(page: Page, target: Locator): Promise<string> {
 	await target.scrollIntoViewIfNeeded();
-	let box = (await target.boundingBox())!;
-	let x = box.x + box.width / 2;
-	let y = box.y + box.height / 2;
-	await page.mouse.move(x, y);
-	let hit = await target.evaluate((element, [x, y]) => {
-		let under = document.elementFromPoint(x!, y!);
-		return {
-			cursor: under ? getComputedStyle(under).cursor : "",
-			inside: !!under && (element === under || element.contains(under)),
-			under: under ? `${under.tagName.toLowerCase()}.${under.className}` : "nothing",
-		};
-	}, [x, y]);
+	// A jump brings near rows the browser skipped while they were far (Chat's are
+	// `content-visibility: auto`). They are laid out a frame later, and the page's scroll anchoring
+	// can then move the control. Until the control's centre stays where the pointer was put, point
+	// again.
+	let hit = { cursor: "", inside: false, moved: true, under: "nothing" };
+	await expect.poll(async () => {
+		let box = (await target.boundingBox())!;
+		let x = box.x + box.width / 2;
+		let y = box.y + box.height / 2;
+		await page.mouse.move(x, y);
+		hit = await target.evaluate((element, [x, y]) => {
+			let now = element.getBoundingClientRect();
+			let under = document.elementFromPoint(x!, y!);
+			return {
+				cursor: under ? getComputedStyle(under).cursor : "",
+				inside: !!under && (element === under || element.contains(under)),
+				moved: Math.abs(now.left + now.width / 2 - x!) >= 1
+					|| Math.abs(now.top + now.height / 2 - y!) >= 1,
+				under: under ? `${under.tagName.toLowerCase()}.${under.className}` : "nothing",
+			};
+		}, [x, y]);
+		return hit.moved;
+	}, { message: "the control moves away from wherever the pointer is put" }).toBe(false);
 	expect(hit.inside, `the pointer finds ${hit.under}, not the control`).toBe(true);
 	return hit.cursor;
 }
