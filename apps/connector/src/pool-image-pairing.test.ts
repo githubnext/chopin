@@ -682,7 +682,15 @@ test.skipIf(process.platform !== "linux")(
 test.skipIf(process.platform !== "linux")(
 	"a pairing conflict after a gateway's error stops the boot for replacement without a second proof",
 	async () => {
-		for (let [status, said] of [[502, ""], [503, ""], [504, ""], [503, "unavailable"]] as const) {
+		let replies: Array<[number, unknown]> = [
+			[502, ""],
+			[503, ""],
+			[504, ""],
+			[503, "unavailable"],
+			// Not the string Chopin sends: a list that would read as one of its codes as text.
+			[503, ["attestation-clock"]],
+		];
+		for (let [status, said] of replies) {
 			let attempts = 0;
 			let image = await poolImage({
 				connectTimeoutMs: 14_000,

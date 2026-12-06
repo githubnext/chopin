@@ -792,6 +792,10 @@ const BEFORE_PAIRING = new Set([
 	"attestation-busy",
 	"attestation-not-registered",
 ]);
+/** One of those, as Chopin sends it: a string, never a value that only reads like one as text. */
+function isBeforePairing(error: unknown) {
+	return typeof error === "string" && BEFORE_PAIRING.has(error);
+}
 
 function retryImageReply(endpoint: ImageRetryEndpoint, status: number, error: unknown) {
 	if (endpoint === "pairings") {
@@ -837,7 +841,7 @@ async function retryImagePost(
 			if (
 				endpoint === "pairings"
 				&& (response.status === 502 || response.status === 504
-					|| response.status === 503 && !BEFORE_PAIRING.has(String(response.value?.error)))
+					|| response.status === 503 && !isBeforePairing(response.value?.error))
 			) lostAnswer = true;
 			failure = undefined;
 			retryAfter = imageRetryAfter(response.retryAfter);
