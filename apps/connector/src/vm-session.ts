@@ -119,6 +119,8 @@ export const GUEST_TOOLS = {
 const SHUTDOWN_MS = 20_000;
 /** The longest first line the helper answers a stream request with. */
 const MAX_STREAM_ANSWER = 4 * 1024;
+/** How long the helper has to answer a stream request's first line. */
+const STREAM_ANSWER_MS = 10_000;
 
 /**
  * A stream into the guest machine `imageId` through the pool image helper: its vsock `port` (the
@@ -131,15 +133,23 @@ export function helperStream(
 	helper: string,
 	request: { op: "vsock"; imageId: string; port: number } | { op: "console"; imageId: string },
 	signal: AbortSignal,
+	answerMs = STREAM_ANSWER_MS,
 ): Promise<Socket> {
 	return new Promise((resolve, reject) => {
 		signal.throwIfAborted();
 		let socket = createConnection({ path: helper });
 		let answer = Buffer.alloc(0);
 		let done = false;
+		// Only the helper's first line has a deadline; the stream it then carries has none.
+		let late = setTimeout(
+			() =>
+				fail(new VmRefused("timeout", "The pool image helper didn't answer the stream request.")),
+			answerMs,
+		);
 		let fail = (error: Error) => {
 			if (done) return;
 			done = true;
+			clearTimeout(late);
 			signal.removeEventListener("abort", stop);
 			socket.destroy();
 			reject(error);
@@ -165,12 +175,10 @@ export function helperStream(
 		let reading = (chunk: Buffer) => {
 			answer = Buffer.concat([answer, chunk]);
 			let newline = answer.indexOf(0x0a);
-			if (newline === -1) {
-				if (answer.length > MAX_STREAM_ANSWER) {
-					fail(new VmRefused("malformed", "The pool image helper's answer is too long."));
-				}
-				return;
+			if ((newline === -1 ? answer.length : newline) > MAX_STREAM_ANSWER) {
+				return fail(new VmRefused("malformed", "The pool image helper's answer is too long."));
 			}
+			if (newline === -1) return;
 			let reply: Record<string, unknown> | undefined;
 			try {
 				reply = JSON.parse(answer.subarray(0, newline).toString("utf8"));
@@ -182,6 +190,7 @@ export function helperStream(
 				return fail(new VmRefused(code, `The pool image helper refused ${request.op} (${code}).`));
 			}
 			done = true;
+			clearTimeout(late);
 			signal.removeEventListener("abort", stop);
 			socket.off("data", reading);
 			socket.removeAllListeners("error");
@@ -200,7 +209,7 @@ export function helperStream(
  * A refusal throws `VmRefused` with the helper's code; a boot that timed out is tried once more.
  */
 export const startVm: StartVm = async (helper, request, signal) => {
-	let { imageId } = request;
+	let { imageId, launchId } = request;
 	let ask = () =>
 		imageHelperReply(helper, {
 			op: "start-vm",
@@ -208,23 +217,35 @@ export const startVm: StartVm = async (helper, request, signal) => {
 			cpus: request.cpus,
 			memoryMiB: request.memoryMiB,
 			tap: request.tap,
-			launchId: request.launchId,
-			...request.fenced ? { fenced: true } : {},
+			os: "linux",
+			launchId,
+			fenced: request.fenced === true,
 			...request.memory === false ? { memory: false } : {},
 		}, signal);
-	let reply = await ask();
-	if (reply.ok === false && reply.code === "boot-timeout") reply = await ask();
-	if (reply.ok !== true) {
+	/** Takes down the machine this start may have started, and only it, whatever the caller's signal. */
+	let undo = () => stopMachine(helper, imageId, launchId).catch(() => {});
+	let reply: Record<string, unknown>;
+	try {
+		reply = await ask();
+		if (reply.ok === false && reply.op === "start-vm" && reply.code === "boot-timeout") {
+			reply = await ask();
+		}
+	} catch (error) {
+		// No answer, or one cut short: the helper may have started the machine all the same.
+		await undo();
+		throw error;
+	}
+	if (reply.ok === false && reply.op === "start-vm") {
 		let code = typeof reply.code === "string" ? reply.code : "malformed";
 		throw new VmRefused(code, `The pool image helper didn't start the guest machine (${code}).`);
 	}
 	let { slot, proxy } = reply;
-	// Any other yes may have started a machine this connector can't use: it is taken down.
+	// Any other answer may have started a machine this connector can't use: it is taken down.
 	if (
-		reply.op !== "start-vm" || typeof slot !== "number" || !Number.isSafeInteger(slot) || slot < 0
-		|| typeof proxy !== "string" || !/^http:\/\/[0-9.]+:[0-9]{1,5}$/.test(proxy)
+		reply.ok !== true || reply.op !== "start-vm" || typeof slot !== "number"
+		|| !Number.isSafeInteger(slot) || slot < 0 || typeof proxy !== "string" || !proxyAddress(proxy)
 	) {
-		await stopMachine(helper, imageId);
+		await undo();
 		throw new VmRefused("malformed", "The pool image helper's answer to start-vm can't be used.");
 	}
 	let launcher: GuestLauncher | undefined;
@@ -240,12 +261,13 @@ export const startVm: StartVm = async (helper, request, signal) => {
 	} catch (error) {
 		launcher?.close();
 		agent?.close();
-		await stopMachine(helper, imageId);
+		await undo();
 		throw error instanceof VmRefused || error instanceof GuestChannelError
 			? error
 			: new VmRefused("guest-unreachable", "The guest machine's launcher didn't answer.");
 	}
 	let stopping: Promise<void> | undefined;
+	let stopped = false;
 	return {
 		slot,
 		proxy,
@@ -254,28 +276,64 @@ export const startVm: StartVm = async (helper, request, signal) => {
 		agent,
 		credentialFile: (launch, name) => `${CREDENTIALS_ROOT}/${launch}/${name}`,
 		tools: GUEST_TOOLS,
-		stop: () =>
-			stopping ??= (async () => {
-				await agent!.execute("guest-shutdown", undefined, { timeoutMs: SHUTDOWN_MS }).catch(
-					() => {},
-				);
-				launcher!.close();
-				agent!.close();
-				await stopMachine(helper, imageId);
-			})(),
+		// One stop at a time; once it confirmed the machine down, stopping again does nothing, and a
+		// stop that failed may be tried again.
+		stop: stopSignal => {
+			if (stopped) return Promise.resolve();
+			return stopping ??= (async () => {
+				try {
+					// The guest's own shutdown, unless the caller can't wait for it.
+					if (!stopSignal.aborted) {
+						await Promise.race([
+							agent!.execute("guest-shutdown", undefined, { timeoutMs: SHUTDOWN_MS }),
+							new Promise((_, reject) =>
+								stopSignal.addEventListener("abort", () => reject(stopSignal.reason), {
+									once: true,
+								})
+							),
+						]).catch(() => {});
+					}
+					launcher!.close();
+					agent!.close();
+					await stopMachine(helper, imageId, launchId);
+					stopped = true;
+				} finally {
+					stopping = undefined;
+				}
+			})();
+		},
 	};
 };
 
-/** Has the helper take machine `imageId` down; one already down is no error. */
-async function stopMachine(helper: string, imageId: string) {
+/** `http://A.B.C.D:PORT`, an IPv4 address and a port the guest can reach, or nothing else. */
+function proxyAddress(proxy: string) {
+	let match = /^http:\/\/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{1,5})$/.exec(proxy);
+	if (!match) return false;
+	let [, ...parts] = match;
+	let port = Number(parts.pop());
+	return parts.every(part => Number(part) <= 255 && String(Number(part)) === part) && port >= 1
+		&& port <= 65_535;
+}
+
+/**
+ * Has the helper take machine `imageId` down, only where it runs as `launchId`: a stop answered for
+ * it, or its own refusal that no such machine runs (`not-running`), confirms it down. Anything else,
+ * a stop for another launch included (`other-launch`), throws: the machine may still write its disk.
+ */
+async function stopMachine(helper: string, imageId: string, launchId: string) {
 	let reply = await imageHelperReply(
 		helper,
-		{ op: "stop-vm", imageId },
+		{ op: "stop-vm", imageId, launchId },
 		AbortSignal.timeout(SHUTDOWN_MS + 30_000),
 	).catch(() => undefined);
-	if (reply?.ok === true || reply?.code === "not-running") return;
+	if (
+		reply?.op === "stop-vm"
+		&& (reply.ok === true || reply.ok === false && reply.code === "not-running")
+	) {
+		return;
+	}
 	throw new VmRefused(
-		typeof reply?.code === "string" ? reply.code : "helper-unreachable",
+		reply?.op === "stop-vm" && typeof reply.code === "string" ? reply.code : "helper-unreachable",
 		"The pool image helper didn't take the guest machine down.",
 	);
 }
