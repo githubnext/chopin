@@ -1,5 +1,5 @@
 import { expect, jest, test } from "bun:test";
-import { HOST_SANDBOX } from "./testing/host-sandbox";
+import { HOST_SANDBOX, hostSandbox } from "./testing/host-sandbox";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -381,6 +381,52 @@ test.skipIf(process.platform === "win32")(
 		}).catch(error => error);
 		expect(failed).toBeInstanceOf(Error);
 		expect(starts).toEqual([NO_CREDENTIALS]);
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"an agent in a Windows session that ends before its session reports its whole exit code, which the session helper's launcher names last",
+	async () => {
+		let options = {
+			cwd: process.cwd(),
+			prompt: "Investigate",
+			mcpServers: [],
+			signal: new AbortController().signal,
+			onUpdate: () => {},
+			permission: async () => undefined,
+			// Bun keeps only the low byte, 5; the helper names 0xC0000005 last on stderr.
+			command: [
+				"/bin/sh",
+				"-c",
+				"echo 'agent: it crashed' >&2; echo 'chopin-session-helper: exit 3221225477' >&2; exit 5",
+			],
+		};
+		let windows: unknown[] = [];
+		await runAgent({
+			sandbox: hostSandbox({ report: { engine: "windows" } }),
+			...options,
+			onStart: (failure?: AgentFailure) => void windows.push(seen(failure)),
+		}).catch(() => {});
+		expect(windows).toEqual([{
+			how: "exit 3221225477 (0xC0000005)",
+			stderr: "agent: it crashed",
+			lines: [{ source: "backend", text: "agent: it crashed" }],
+		}]);
+		// Outside a Windows session no launcher names a code: the line is the program's own.
+		let elsewhere: unknown[] = [];
+		await runAgent({
+			sandbox: HOST_SANDBOX,
+			...options,
+			onStart: (failure?: AgentFailure) => void elsewhere.push(seen(failure)),
+		}).catch(() => {});
+		expect(elsewhere).toEqual([{
+			how: "exit 5",
+			stderr: "agent: it crashed",
+			lines: [
+				{ source: "backend", text: "agent: it crashed" },
+				{ source: "backend", text: "chopin-session-helper: exit 3221225477" },
+			],
+		}]);
 	},
 );
 
