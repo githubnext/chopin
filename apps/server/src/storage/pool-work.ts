@@ -74,7 +74,25 @@ export function jsonbText(value: unknown): string {
 			entries.map(([, key, item]) => `${JSON.stringify(key)}: ${jsonbText(item)}`).join(", ")
 		}}`;
 	}
+	if (typeof value === "number" && Number.isFinite(value)) return plainNumber(value);
 	return JSON.stringify(value);
+}
+
+/**
+ * A number as PostgreSQL's numeric writes the one `JSON.stringify` wrote: without an exponent, so
+ * `1e-7` reads `0.0000001` and `1e+21` reads `1000000000000000000000`.
+ */
+function plainNumber(value: number): string {
+	let written = JSON.stringify(value);
+	let match = /^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(written);
+	if (!match) return written;
+	let [, sign, lead, rest = "", power] = match;
+	let digits = lead! + rest;
+	// Where the decimal point falls in `digits`.
+	let point = 1 + Number(power);
+	if (point <= 0) return `${sign}0.${"0".repeat(-point)}${digits}`;
+	if (point >= digits.length) return `${sign}${digits}${"0".repeat(point - digits.length)}`;
+	return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`;
 }
 
 /** The first 16 hex digits of the SHA-256 of a digest's bytes, which names it in an inventory. */
