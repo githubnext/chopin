@@ -710,3 +710,28 @@ test("no launch is made on the word of a person whose GitHub refusal is pending 
 	await expect(launch()).rejects.toMatchObject({ status: 403 });
 	expect(stored).toBe(0);
 });
+
+test("a refusal recorded while a launch is prepared stops it before it is handed out, and an earlier launch goes on", async () => {
+	let { storage, credentials, launch, upstream } = await world();
+	await credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+	let proxy = aiProxy({ credentials, upstreams: { openai: upstream.url } });
+	let first = await launch();
+	let put = storage.aiPlaceholders.put.bind(storage.aiPlaceholders);
+	let stored: Uint8Array[] = [];
+	storage.aiPlaceholders.put = async rows => {
+		stored.push(...rows.map(row => row.launchDigest));
+		return put(rows);
+	};
+	// The next launch is paused once its placeholders are being stored, before its last reads.
+	let held = pause(storage.aiPlaceholders, "put");
+	let second = launch();
+	await held.reached;
+	await storage.githubRefusals.pend("U_mona", new Date(), "check-failed");
+	held.release();
+	await expect(second).rejects.toMatchObject({ name: "AiCredentialError", status: 503 });
+	expect(stored.length).toBeGreaterThan(0);
+	for (let digest of stored) {
+		expect(await storage.aiPlaceholders.findLaunch(digest, new Date())).toBeUndefined();
+	}
+	expect((await ask(proxy, first, "openai")).status).toBe(200);
+});
