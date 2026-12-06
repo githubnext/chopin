@@ -9,6 +9,7 @@ import {
 	reasonOf,
 	refusal,
 	REFUSALS,
+	refusalWhy,
 	RUN_REASONS,
 	START_REASONS,
 } from "./reasons";
@@ -326,5 +327,16 @@ describe("a notice that a session's files were dropped", () => {
 		expect(Array.from(shown)).toHaveLength(DROPPED_PATH_CHARS);
 		expect(shown).toBe(`${"a".repeat(DROPPED_PATH_CHARS - 2)}😀…`);
 		expect(shown.isWellFormed()).toBe(true);
+	});
+});
+
+describe("a refusal's why alone", () => {
+	test("is its words up to what follows the why", () => {
+		expect(refusalWhy(refusal("still-starting"))).toBe("This session is still starting");
+	});
+
+	test("is all of its words when they don't say the message wasn't sent, as a machine's own may not", () => {
+		let words = "Its machine is being replaced";
+		expect(refusalWhy({ reason: "cant-start", message: words })).toBe(words);
 	});
 });

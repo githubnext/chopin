@@ -293,6 +293,22 @@ test("a message whose running row can't be kept, killed at the instant before it
 	expect(await endsOneOfTwoWays(next, message, 0)).toBe("stands");
 });
 
+test("a message whose running row can't be kept as it is sent has it written as its turn starts, once the store takes it again", async () => {
+	let h = recorded();
+	// The line's store refuses the message's row once, as it is sent, then takes it again.
+	let put = h.line.put.bind(h.line);
+	let puts = 0;
+	h.line.put = async (...args) => {
+		if (++puts === 1) throw new Error("the row can't be written now");
+		return await put(...args);
+	};
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	await until(() => h.prompts.length === 1);
+	expect(puts).toBe(2);
+	expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([ask.requestId]);
+});
+
 test("a person's MCP instruction whose running row can't be kept, killed at the instant before its turn starts, isn't left unanswered with nothing to say so", async () => {
 	let h = recorded();
 	let put = h.line.put;
