@@ -4139,6 +4139,142 @@ describe("revocations owed for ended sign-ins", () => {
 		expect((await storage.revocationsOwed.count()).count).toBe(0);
 	});
 
+	it("ends a grant GitHub no longer knows the access token of by its refresh token, though the sweeping writer's clock runs 10 minutes behind and calls that token unexpired", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		let behind = () => new Date(now.getTime() - 10 * 60_000);
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let asked: string[] = [];
+		let revoked: string[] = [];
+		let expiresAt = now.getTime() + grant.accessExpiresIn * 1_000;
+		let options = {
+			refresh: async (refreshToken: string) => {
+				asked.push(refreshToken);
+				return github.refresh(refreshToken);
+			},
+			// GitHub no longer knows the access token once it has run out, by GitHub's own clock.
+			revokeToken: async (token: string) => {
+				if (token === "ghu_laptop" && now.getTime() >= expiresAt) return "unknown" as const;
+				revoked.push(token);
+			},
+			revoked,
+		};
+		let leaving = await writerOf(storage, clock, options);
+		let issued = await leaving.issue("U_test", github.grant("laptop"));
+		let cookie = issued.cookie.split(";", 1)[0]!;
+		let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+		// Five minutes after its access token ran out, the browser signs out as the writer drains.
+		now = new Date(expiresAt + 5 * 60_000);
+		leaving.stopRefreshing();
+		expect(await leaving.revoke(request)).toBe(issued.id);
+		await leaving.revocations();
+		expect(revoked).toEqual([]);
+		// The next writer's clock runs 10 minutes behind: to it the access token has 5 minutes left.
+		// GitHub doesn't know it, which proves nothing: the grant is ended by its refresh token.
+		let next = await writerOf(storage, behind, options);
+		expect(await next.revokeOwed()).toBe(1);
+		expect(asked).toEqual(["ghr_laptop"]);
+		expect(revoked).toEqual(["ghu_rotated_1"]);
+		expect((await storage.revocationsOwed.count()).count).toBe(0);
+		// GitHub takes the refresh token from nobody else.
+		expect(
+			await github.refresh("ghr_laptop").then(() => 200, (error: GitHubTokenError) => error.status),
+		)
+			.toBe(401);
+	});
+
+	it("presents a refresh token the sweeping writer's clock, 10 minutes ahead, calls run out, and revokes what GitHub gives for it", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		let ahead = () => new Date(now.getTime() + 10 * 60_000);
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let asked: string[] = [];
+		let revoked: string[] = [];
+		let options = {
+			refresh: async (refreshToken: string) => {
+				asked.push(refreshToken);
+				return github.refresh(refreshToken);
+			},
+			revoked,
+		};
+		let leaving = await writerOf(storage, clock, options);
+		// A grant whose refresh token runs out an hour after its access token.
+		let given = { ...github.grant("laptop"), refreshExpiresIn: grant.accessExpiresIn + 60 * 60 };
+		let issued = await leaving.issue("U_test", given);
+		let cookie = issued.cookie.split(";", 1)[0]!;
+		let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+		// Five minutes before its refresh token runs out, the browser signs out as the writer drains.
+		now = new Date(now.getTime() + (given.refreshExpiresIn - 5 * 60) * 1_000);
+		leaving.stopRefreshing();
+		expect(await leaving.revoke(request)).toBe(issued.id);
+		await leaving.revocations();
+		// To the next writer, its clock 10 minutes ahead, that token ran out 5 minutes ago: it is
+		// presented still, and GitHub, for which it has 5 minutes left, answers with a grant to revoke.
+		let next = await writerOf(storage, ahead, options);
+		expect(await next.revokeOwed()).toBe(1);
+		expect(asked).toEqual(["ghr_laptop"]);
+		expect(revoked).toEqual(["ghu_rotated_1"]);
+		expect((await storage.revocationsOwed.count()).count).toBe(0);
+	});
+
+	it("ends a grant whose access token GitHub already revoked, and answers it no longer knows, by its refresh token, which GitHub then refuses or answers", async () => {
+		for (let refusing of [true, false]) {
+			let storage = new MemoryStorage();
+			let now = new Date("2026-08-13T12:00:00.000Z");
+			let clock = () => now;
+			await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+			let github = new GitHubTokens();
+			let asked: string[] = [];
+			let revoked: string[] = [];
+			let gone = new Set<string>();
+			let writer = await writerOf(storage, clock, {
+				refresh: async (refreshToken: string) => {
+					asked.push(refreshToken);
+					return github.refresh(refreshToken);
+				},
+				// GitHub revokes the access token the first time it is asked, and that answer is lost.
+				// Where `refusing`, revoking it ended the grant's refresh token too.
+				revokeToken: async (token: string) => {
+					if (gone.has(token)) return "unknown" as const;
+					gone.add(token);
+					if (token !== "ghu_laptop") {
+						revoked.push(token);
+						return;
+					}
+					if (refusing) github.revokeAuthorization();
+					throw new GitHubError("socket hang up", 502);
+				},
+				revoked,
+			});
+			let issued = await writer.issue("U_test", github.grant("laptop"));
+			let cookie = issued.cookie.split(";", 1)[0]!;
+			let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+			let paused = spyOn(Bun, "sleep").mockImplementation(async () => {});
+			let warned = spyOn(console, "warn").mockImplementation(() => {});
+			try {
+				// An hour in, with seven hours left on the access token, the browser signs out.
+				now = new Date(now.getTime() + 60 * 60_000);
+				expect(await writer.revoke(request)).toBe(issued.id);
+				await writer.revocations();
+				// GitHub answering that it doesn't know the token proves nothing: the same pass ends the
+				// grant by its refresh token.
+				expect({ refusing, asked, revoked }).toEqual({
+					refusing,
+					asked: ["ghr_laptop"],
+					revoked: refusing ? [] : ["ghu_rotated_1"],
+				});
+				expect((await storage.revocationsOwed.count()).count).toBe(0);
+			} finally {
+				paused.mockRestore();
+				warned.mockRestore();
+			}
+		}
+	});
+
 	it("keeps a claim it took over but asked GitHub nothing for, as it drained meanwhile, so the next writer waits again and presents the token", async () => {
 		let storage = new MemoryStorage();
 		let now = new Date("2026-08-13T12:00:00.000Z");
@@ -4627,7 +4763,7 @@ describe("refresh tokens presented to GitHub, across processes", () => {
 		}
 	});
 
-	it("stay owed where GitHub no longer knows an access token that ran out as it was revoked, and are revoked by the refresh token", async () => {
+	it("are revoked by the refresh token in the same pass where GitHub no longer knows an access token that ran out as it was revoked", async () => {
 		let storage = new MemoryStorage();
 		let now = new Date("2026-08-13T12:00:00.000Z");
 		let clock = () => now;
@@ -4661,9 +4797,8 @@ describe("refresh tokens presented to GitHub, across processes", () => {
 		now = new Date(now.getTime() + grant.accessExpiresIn * 1_000 - 60_000);
 		expect(await sessions.revoke(request)).toBe(issued.id);
 		await sessions.revocations();
-		expect((await storage.revocationsOwed.count()).count).toBe(1);
-		// A pass revokes it by its refresh token: what that gives is revoked.
-		expect(await sessions.revokeOwed()).toBe(1);
+		// GitHub not knowing it proves nothing: the same pass revokes it by its refresh token, and
+		// what that gives is revoked.
 		expect([asked, revoked]).toEqual([["ghr_laptop"], ["ghu_rotated_1"]]);
 		expect((await storage.revocationsOwed.count()).count).toBe(0);
 	});
