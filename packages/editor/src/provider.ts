@@ -188,6 +188,12 @@ export class PlanProvider implements Provider {
 	/** Backlog entries not sent since the last open, in order, waiting for room in the window. */
 	#queue: string[] = [];
 	#pumping: ReturnType<typeof setTimeout> | undefined;
+	/**
+	 * Updates sent since the last open, in order, that may still wait in the server's intake. The
+	 * intake lets a socket's frames in in the order they came, so an acknowledgement says that update
+	 * was let in, and so was every one sent before it.
+	 */
+	#waiting: Array<{ id: string; bytes: number }> = [];
 
 	#epoch: string | undefined;
 	/** The copy kept from an earlier visit, taken but not yet applied. */
@@ -354,7 +360,10 @@ export class PlanProvider implements Provider {
 		// built and this handler being attached would otherwise be lost.
 		this.#offs.push(
 			this.#wire.on<Plan.Update>("plan:update", event => this.#remote(event)),
-			this.#wire.on<Plan.Ack>("plan:ack", event => this.#settle(event.id)),
+			this.#wire.on<Plan.Ack>("plan:ack", event => {
+				this.#letIn(event.id);
+				this.#settle(event.id);
+			}),
 			this.#wire.on<Plan.Awareness>("plan:awareness", event => this.#presence(event)),
 			this.#wire.on<Plan.Reset>("plan:reset", event => this.#reset(event)),
 			// Refused outright rather than dropped: repeating it changes nothing.
@@ -631,6 +640,7 @@ export class PlanProvider implements Provider {
 		this.#unsent.clear();
 		this.#sends.clear();
 		this.#resendDelay = RESEND_MS;
+		this.#waiting = [];
 		this.#queue = this.#merge([...this.#outbox.keys()]);
 		this.#pump();
 	}
@@ -670,6 +680,27 @@ export class PlanProvider implements Provider {
 			held += update.byteLength;
 		}
 		return frames === 0 || (frames < WINDOW_FRAMES && held + bytes <= WINDOW_BYTES);
+	}
+
+	/**
+	 * Whether an update of `bytes` sent again may join what may still wait in the server's intake
+	 * (`#waiting`) within `WINDOW_FRAMES` and `WINDOW_BYTES`. The intake counts every copy, and while
+	 * the document is still opening nothing leaves it, so a resend then only adds to it.
+	 */
+	#room(bytes: number): boolean {
+		let held = 0;
+		for (let sent of this.#waiting) held += sent.bytes;
+		return this.#waiting.length === 0
+			|| (this.#waiting.length < WINDOW_FRAMES && held + bytes <= WINDOW_BYTES);
+	}
+
+	/**
+	 * The server let the update `id` in, and every one sent before it. Its earliest copy still
+	 * waiting: a later one, sent again, may still wait behind it.
+	 */
+	#letIn(id: string): void {
+		let first = this.#waiting.findIndex(sent => sent.id === id);
+		if (first >= 0) this.#waiting.splice(0, first + 1);
 	}
 
 	#local = (update: Uint8Array, origin: unknown): void => {
@@ -719,9 +750,18 @@ export class PlanProvider implements Provider {
 			this.#overdue.has(id) && !this.#unsent.has(id) && !queued.has(id)
 			&& (this.#sends.get(id) ?? 0) < MAX_SENDS
 		);
-		if (overdue.length > 0) {
+		let sent = false;
+		for (let id of this.#merge(overdue)) {
+			// Not while the intake may be full of what it copies: the next interval asks again.
+			if (!this.#room(this.#outbox.get(id)!.byteLength)) continue;
+			this.#send(id);
+			sent = true;
+		}
+		if (sent) {
+			// Backs off: the next interval is the doubled one, not the one the sends above armed.
 			this.#resendDelay = Math.min(this.#resendDelay * 2, MAX_RESEND_MS);
-			for (let id of this.#merge(overdue)) this.#send(id);
+			clearTimeout(this.#resending);
+			this.#resending = undefined;
 		}
 		this.#overdue = new Set(this.#outbox.keys());
 		let waiting = [...this.#outbox.keys()].some(id => (this.#sends.get(id) ?? 0) < MAX_SENDS);
@@ -753,6 +793,7 @@ export class PlanProvider implements Provider {
 		this.#caching = undefined;
 		this.#pumping = undefined;
 		this.#queue = [];
+		this.#waiting = [];
 		this.#unsent.clear();
 		this.#overdue.clear();
 		this.#sends.clear();
@@ -770,6 +811,8 @@ export class PlanProvider implements Provider {
 	#send(id: string): void {
 		let update = this.#outbox.get(id);
 		if (!this.#epoch || !update) return;
+		// Before sending, as its acknowledgement may come back before `send` does.
+		this.#waiting.push({ id, bytes: update.byteLength });
 		this.#wire.send("plan:update", { epoch: this.#epoch, id, update: encode(update) });
 		this.#sends.set(id, (this.#sends.get(id) ?? 0) + 1);
 		this.#armResend();
