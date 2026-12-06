@@ -671,7 +671,8 @@ export function machineStores(
 	ask: () => Promise<MachineStoreOutcome>,
 	options: { ready?: (store: AgentStore) => void; retryMs?: number; now?: () => number } = {},
 ) {
-	let now = options.now ?? Date.now;
+	// A clock that never steps back, so a clock set back never holds a retry off.
+	let now = options.now ?? (() => performance.now());
 	let latest = first;
 	let asked = now();
 	let asking: Promise<void> | undefined;

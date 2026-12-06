@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { AGENTS } from "@chopin/protocol/agents";
 import { MACHINE_STORE_ADAPTER } from "@chopin/protocol/machine-store";
 import {
 	POOL_STORE_ANSWER,
@@ -284,6 +285,22 @@ describe("the database for agent sessions on the connector", () => {
 		expect(STORE_ADAPTER_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
 		expect(Bun.semver.satisfies(STORE_ADAPTER_VERSION, STORE_ADAPTER_RANGE)).toBe(true);
 		expect(STORE_ADAPTER_SPEC).not.toMatch(/[\^~<>=|&%!"'()*\s]/);
+	});
+
+	test("the adapter is the release of the Atomic a machine's agents run and Chopin's own database was made by, so an upgrade moves them together", () => {
+		// The Atomic the built-in Atomic agent's image installs, on Linux and on Windows.
+		let atomic = AGENTS.find(agent => agent.id === "atomic")!;
+		let named = [...atomic.image, ...atomic.imageInstall ?? [], ...atomic.imageInstallWindows ?? []]
+			.flatMap(text =>
+				[...text.matchAll(/(?:\batomic@|--ref )(\d+\.\d+\.\d+)/g)].map(match => match[1])
+			);
+		expect(named.length).toBeGreaterThan(2);
+		expect(new Set(named)).toEqual(new Set([STORE_ADAPTER_VERSION]));
+		// Chopin's own Atomic and its storage adapter, which made the schema of the database it offers.
+		let harness = JSON.parse(readFileSync(join(import.meta.dir, "../../../package.json"), "utf8"))
+			.workspaces.catalogs.harness;
+		expect(harness["@bastani/atomic"]).toBe(STORE_ADAPTER_VERSION);
+		expect(harness[MACHINE_STORE_ADAPTER]).toBe(STORE_ADAPTER_VERSION);
 	});
 
 	test("installs the storage adapter once and reuses it", async () => {
