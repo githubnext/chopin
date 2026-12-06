@@ -142,6 +142,19 @@ function watch(child: Spawned) {
 	};
 }
 
+/** What `seq 0 <count - 1>` prints, without the byte ranges in `skipped`. */
+function seqWithout(count: number, skipped: Array<[number, number]>) {
+	let printed = Buffer.from(Array.from({ length: count }, (_, i) => `${i}\n`).join(""));
+	let kept: Buffer[] = [];
+	let at = 0;
+	for (let [from, to] of skipped) {
+		kept.push(printed.subarray(at, from));
+		at = to;
+	}
+	kept.push(printed.subarray(at));
+	return Buffer.concat(kept);
+}
+
 describe.skipIf(!linux)("a launch in a guest", () => {
 	test("its output arrives whole and in order when the host's connection breaks mid-way, and workload comes once", async () => {
 		let { session, sockets } = guest();
@@ -288,16 +301,31 @@ describe.skipIf(!linux)("a launch in a guest", () => {
 		expect(stdout.readableLength + stdout.writableLength).toBeLessThanOrEqual(256 * 1024);
 		let seen = watch(child);
 		expect(await seen.closed).toEqual({ code: 0, signal: null });
-		let printed = Buffer.from(Array.from({ length: 200_000 }, (_, i) => `${i}\n`).join(""));
-		let kept: Buffer[] = [];
-		let at = 0;
-		for (let [from, to] of skipped) {
-			kept.push(printed.subarray(at, from));
-			at = to;
-		}
-		kept.push(printed.subarray(at));
-		expect(seen.stdout().equals(Buffer.concat(kept))).toBe(true);
+		expect(seen.stdout().equals(seqWithout(200_000, skipped))).toBe(true);
 	});
+
+	test(
+		"output nobody reads holds no more here however often its connection breaks, and arrives in order once read",
+		async () => {
+			let { session, sockets } = guest();
+			let child = spawnInGuest(session, "broken", sh("seq 0 199999"));
+			let skipped: Array<[number, number]> = [];
+			child.on("skipped", (_stream, from: number, to: number) => skipped.push([from, to]));
+			let stdout = child.stdout as PassThrough;
+			let held = () => stdout.readableLength + stdout.writableLength;
+			await new Promise(resolve => child.once("exit", resolve));
+			let before = held();
+			for (let i = 0; i < 3; i++) {
+				sockets.at(-1)!.destroy();
+				await Bun.sleep(1_200);
+				expect(held()).toBe(before);
+			}
+			let seen = watch(child);
+			expect(await seen.closed).toEqual({ code: 0, signal: null });
+			expect(seen.stdout().equals(seqWithout(200_000, skipped))).toBe(true);
+		},
+		15_000,
+	);
 
 	test("a launch whose output nobody reads still says it exited once its process ended, and closes once its output is read", async () => {
 		let { session, root } = guest();
