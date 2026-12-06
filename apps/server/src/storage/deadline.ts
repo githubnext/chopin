@@ -25,8 +25,9 @@ export const OUTSTANDING_CALLS = 64;
  * PostgreSQL answers again, until it answers or its deadline passes; any other fails as unavailable
  * at once, without being made. At most `outstanding` calls are under way at once, each until it
  * answers, late ones included: no more than that can wait behind a hang to land once PostgreSQL
- * answers. While that many are stuck, every call fails as unavailable until some answer, or the
- * process ends: a hang longer than the writer lease ends it anyway.
+ * answers. While that many are stuck, every call fails as unavailable until some answer: a hang of
+ * PostgreSQL ends the writer lease, and the process, anyway, but connections stuck while the lease's
+ * own answers stay so until the process is restarted.
  */
 export function answeringWithin(
 	ms: number,
