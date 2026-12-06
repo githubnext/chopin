@@ -73,8 +73,10 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 	async renew(lease: Lease, hold: RefHold & { now: Date; until: Date }) {
 		this.deps.assertLease(lease);
 		let held = this.#holds.get(key(hold));
+		// Judged by this store's own clock too: a caller's time read before a stall says nothing.
+		let now = Math.max(hold.now.getTime(), Date.now());
 		if (
-			!held || held.holder !== hold.holder || held.resolved || held.until <= hold.now
+			!held || held.holder !== hold.holder || held.resolved || held.until.getTime() <= now
 			|| held.documentId !== hold.documentId || held.operation !== hold.operation
 			|| held.epoch !== hold.epoch
 		) return false;

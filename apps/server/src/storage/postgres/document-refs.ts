@@ -142,9 +142,13 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 			this.sql.begin(async sql => {
 				await this.fence(sql, lease);
 				let held = await this.#hold(sql, hold);
+				// Judged by the database's own clock too, as the row is locked: a caller's time read
+				// before its request waited says nothing.
+				let [{ at }] = await sql<{ at: Date }[]>`SELECT clock_timestamp() AS at`;
+				let now = Math.max(hold.now.getTime(), new Date(at).getTime());
 				if (
 					!held || held.holder !== hold.holder || held.resolved
-					|| new Date(held.until) <= hold.now || held.documentId !== hold.documentId
+					|| new Date(held.until).getTime() <= now || held.documentId !== hold.documentId
 					|| held.operation !== hold.operation || held.epoch !== hold.epoch
 				) return false;
 				await sql`
