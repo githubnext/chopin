@@ -477,6 +477,24 @@ describe("the base builds Chopin wants", () => {
 		expect(wanted.carries(KEY, 8)).toBe(false);
 	});
 
+	test("ignores a revision older than one it was asked for or told is built, and keeps asking for the same one", async () => {
+		let { wanted } = builds();
+		wanted.rebuild(KEY, REPOSITORY, undefined, 9);
+		// A read from before revision 9 comes back late.
+		expect(wanted.carries(KEY, 8)).toBe(true);
+		wanted.rebuild(KEY, REPOSITORY, undefined, 8);
+		expect(wanted.waiting().map(value => value.wanted)).toEqual([9]);
+		expect(wanted.carries(KEY, 9)).toBe(true);
+		wanted.take(wanted.waiting()[0]!, "lease-1");
+		wanted.ended("lease-1", "recorded");
+		wanted.fulfilled(KEY, 9, true);
+		expect(wanted.carries(KEY, 8)).toBe(true);
+		wanted.rebuild(KEY, REPOSITORY, undefined, 8);
+		expect(wanted.waiting()).toEqual([]);
+		// A later revision is asked for.
+		expect(wanted.carries(KEY, 10)).toBe(false);
+	});
+
 	test("asks again for an ended build's revision when storage couldn't be told it is built", async () => {
 		let { wanted } = builds();
 		wanted.rebuild(KEY, REPOSITORY, undefined, 7);

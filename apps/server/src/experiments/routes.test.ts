@@ -2948,6 +2948,52 @@ test("a sweep whose read of the wanted bases comes back after a push's build was
 		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
 	}));
 
+test("a sweep whose read comes back after a later push was taken builds for the later push", () =>
+	withImds(async fixture => {
+		let { context, builder } = await builderPool(fixture);
+		await context.storage.machines.baseAsked(context.lease, {
+			repositoryId: "repo",
+			os: "linux",
+			image: IMAGE,
+			repositoryOwner: "org",
+			repositoryName: "repo",
+			askedAt: new Date(),
+		});
+		// The first push's read of the wanted bases comes back after the second push's.
+		let read = context.storage.machines.wantedBases.bind(context.storage.machines);
+		let held: PromiseWithResolvers<void> | undefined = Promise.withResolvers<void>();
+		let reading = Promise.withResolvers<void>();
+		context.storage.machines.wantedBases = async (...args) => {
+			let rows = await read(...args);
+			let late = held;
+			held = undefined;
+			if (late) {
+				reading.resolve();
+				await late.promise;
+			}
+			return rows;
+		};
+		let late = held;
+		let first = context.runtime.recordBasePush({ id: "repo", owner: "org", name: "repo" }, PUSH);
+		await reading.promise;
+		expect(
+			await context.runtime.recordBasePush(
+				{ id: "repo", owner: "org", name: "repo" },
+				`${"b".repeat(40)}..${"c".repeat(40)}@1765000100`,
+			),
+		).toBe(1);
+		late.resolve();
+		expect(await first).toBe(1);
+		let { ask } = await builder("vm-builder", crypto.randomUUID());
+		let job = await (await ask("/api/connector/base-build")).json();
+		let [latest] = (await context.storage.machines.wantedBases(new Date())).filter(value =>
+			value.repositoryId === "repo"
+		);
+		expect((await context.storage.machines.builderLease(job.leaseId))?.wantedRevision).toBe(
+			latest!.revision,
+		);
+	}));
+
 test("a push's base is no longer wanted once its build is recorded, even when storage can't read the builder's lease then", () =>
 	withImds(async fixture => {
 		let { context, written, builder } = await builderPool(fixture);
