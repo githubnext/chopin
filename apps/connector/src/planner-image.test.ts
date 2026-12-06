@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PlannerImage, scannedSecrets } from "./planner-image";
+import { PlannerImage } from "./planner-image";
 import type { SnapshotGrant } from "./snapshot-grant";
 
 const DOCUMENT = "planner-document";
@@ -258,22 +258,8 @@ test.skipIf(process.platform !== "linux")(
 	},
 );
 
-test("a save scans for the launch's credentials and for --env values long enough to be one", () => {
-	let scanned = scannedSecrets(["planner-credential", "ghs_launchtoken"], {
-		ATOMIC_ACP_HEADLESS: "1",
-		LOG_LEVEL: "debug",
-		DATABASE_PASSWORD: "sixteen-byte-pw!",
-		SHORT_SECRET: "fifteen-byte-pw",
-	});
-	expect(scanned).toEqual(["planner-credential", "ghs_launchtoken", "sixteen-byte-pw!"]);
-	// The engine scans nothing shorter than 8 bytes: an empty or short credential isn't passed on.
-	expect(scannedSecrets(["", "1234567", "12345678"], {})).toEqual(["12345678"]);
-	// Bytes, not characters: four four-byte characters are 16 bytes.
-	expect(scannedSecrets([], { EMOJI: "\u{1F511}".repeat(4) })).toEqual(["\u{1F511}".repeat(4)]);
-});
-
 test.skipIf(process.platform !== "linux")(
-	"a save never asks the engine to scan for a value shorter than 8 bytes",
+	"a save scans for every credential it holds, and an empty one is none",
 	async () => {
 		let f = await fixture();
 		try {
@@ -281,13 +267,31 @@ test.skipIf(process.platform !== "linux")(
 			let image = new PlannerImage(f.paths, DOCUMENT);
 			await image.wake(grant, signal, alias);
 			let input = { session: "session", turn: "first-turn", kind: "turn" } as const;
-			await image.save(grant, input, () => {}, ["", "1234567", "launch-token-1"], signal);
+			await image.save(grant, input, () => {}, ["", "launch-token-1"], signal);
 			let { values } = JSON.parse(await readFile(join(image.cwd, "scanned.json"), "utf8")) as {
 				values: string[];
 			};
 			expect(values.toSorted()).toEqual(
 				["base-storage-secret", "document-storage-secret", "launch-token-1"].toSorted(),
 			);
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a save refuses, before the engine runs, a credential too short for the engine to scan for",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			let image = new PlannerImage(f.paths, DOCUMENT);
+			await image.wake(grant, signal, alias);
+			let input = { session: "session", turn: "first-turn", kind: "turn" } as const;
+			expect(await image.save(grant, input, () => {}, ["1234567", "launch-token-1"], signal))
+				.toEqual({ saved: false, reason: "save-failed" });
+			expect(await readFile(join(image.cwd, "commands"), "utf8")).toBe("base\ninit\n");
 		} finally {
 			await f.close();
 		}
