@@ -37,6 +37,10 @@ const NEEDS: Readonly<Record<string, readonly string[]>> = {
 	invoke_planner: [START],
 	build_plan: [START],
 	start_implementation: [START],
+	// The pull request tools act for launches alone: a person's own grant can't use them, whatever
+	// its scopes. The two that write are still counted as writes here.
+	open_pull_request: [WRITE],
+	update_pull_request: [WRITE],
 };
 
 /** Whether a tool reports or drives an implementation's lifecycle, which only a build does. */
