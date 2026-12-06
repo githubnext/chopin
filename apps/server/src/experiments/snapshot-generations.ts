@@ -235,7 +235,7 @@ export type SnapshotWakeBase = Pick<
 	"id" | "repositoryId" | "digest" | "machineId" | "contentId" | "rawSha256" | "compactSha256"
 >;
 
-type Wake =
+export type SnapshotWake =
 	| {
 		kind: "ready";
 		chain: string;
@@ -281,7 +281,7 @@ export function prepareSnapshotWake(
 	document: string,
 	base: SnapshotWakeBase,
 	memory?: { runner: RestoreCompatibility; authority: PlannerAuthority | undefined },
-): SnapshotChange<Wake> {
+): SnapshotChange<SnapshotWake> {
 	if (signerRevoked) return { result: { kind: "revoked" } };
 	if (machine?.snapshotSignerRevokedAt) return { result: { kind: "runner-revoked" } };
 	if (

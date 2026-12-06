@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 
 import type {
@@ -970,20 +970,45 @@ describe("the snapshot store's sweep", () => {
 					return await documentKey(document);
 				},
 			});
-			await store.sweep(...storage().args);
-			return azure.deleted;
+			let warned: string[] = [];
+			let warn = spyOn(console, "warn").mockImplementation((line: unknown) => {
+				warned.push(String(line));
+			});
+			try {
+				await store.sweep(...storage().args);
+			} finally {
+				warn.mockRestore();
+			}
+			let { measuredAt, ...unreadable } = store.unreadable()!;
+			expect(measuredAt).toBe(now);
+			return { deleted: azure.deleted, unreadable, warned };
 		};
-		expect(await sweep(async () => Buffer.from(ENGINE.key, "hex"))).toEqual([
-			`repo/doc/${unnamed}`,
-		]);
+		expect(await sweep(async () => Buffer.from(ENGINE.key, "hex"))).toEqual({
+			deleted: [`repo/doc/${unnamed}`],
+			unreadable: { keyUnavailable: [], unopened: [] },
+			warned: [],
+		});
 		expect(asked).toEqual(["doc"]);
-		// Another key opens nothing, and a key that can't be had now leaves it all for later.
-		expect(await sweep(async () => new Uint8Array(32).fill(9))).toEqual([]);
+		// Another key opens nothing, and a key that can't be had now leaves it all for later: each is
+		// counted, by the document's ID alone, and said once.
+		expect(await sweep(async () => new Uint8Array(32).fill(9))).toEqual({
+			deleted: [],
+			unreadable: { keyUnavailable: [], unopened: ["doc"] },
+			warned: [
+				"chopin: the snapshot store's cleanup kept every saved file of 1 document it couldn't read: 0 documents whose data key it couldn't open now, 1 document with a manifest their data key doesn't open (doc)",
+			],
+		});
 		expect(
 			await sweep(async () => {
 				throw new Error("Key Vault refused to unwrap a key (403 Forbidden)");
 			}),
-		).toEqual([]);
+		).toEqual({
+			deleted: [],
+			unreadable: { keyUnavailable: ["doc"], unopened: [] },
+			warned: [
+				"chopin: the snapshot store's cleanup kept every saved file of 1 document it couldn't read: 1 document whose data key it couldn't open now (doc), 0 documents with a manifest their data key doesn't open",
+			],
+		});
 	});
 
 	test("deletes chains a reset left and saves never recorded, keeps the current chain's recorded generations and head, and deletes day-old probes", async () => {
