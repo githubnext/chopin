@@ -3052,6 +3052,64 @@ describe("the pool", () => {
 			.toMatchObject({ generation: 1, digest, helperKeyId: second.helper!.keyId });
 	});
 
+	it("begins a restore alias for a Planner credential storage's clock holds live, though this process's clock has passed its end", async () => {
+		let signing = snapshotTestKey();
+		let azure = fakeAzure();
+		let objects = new Map<string, string>();
+		let store = new SnapshotStore({
+			url: "https://chopinsnap.blob.core.windows.net/snapshots",
+			account: "chopinsnap",
+			container: "snapshots",
+		}, {
+			fetch: async (url, init) => {
+				if (url.startsWith("http://") || url.includes("comp=userdelegationkey")) {
+					return azure.fetch(url, init);
+				}
+				let name = new URL(url).pathname.split("/").slice(-2).join("/");
+				let value = objects.get(name);
+				return new Response(value, { status: value === undefined ? 404 : 200 });
+			},
+		});
+		let world = await pooled(undefined, {
+			snapshotImages: { signing, openssl: "openssl" },
+			snapshotStore: store,
+		});
+		let { second, send, storage, skew } = world;
+		// Storage's own clock, the database's that every process shares: real time.
+		(storage as { now?: () => Promise<Date> }).now = async () => new Date();
+		let { grant, chain, source } = await savePoolImage(world, objects);
+		let save = (manifest: typeof source) => {
+			let text = JSON.stringify(manifest);
+			let key = `manifests/${manifest.snapshotId}.json`;
+			objects.set(key, text);
+			objects.set(
+				`heads/${chain}.json`,
+				JSON.stringify({
+					version: 1,
+					generation: manifest.generation,
+					snapshotId: manifest.snapshotId,
+					manifestKey: key,
+					manifestSha256: createHash("sha256").update(text).digest("hex"),
+				}),
+			);
+		};
+		save(source);
+		save({ ...source, generation: 2, snapshotId: "snap-" + "b".repeat(32) });
+		await second.poll([]);
+		expect((await grant(second)).status).toBe(200);
+		// A credential handed out now lasts 15 minutes by storage's clock. This process's clock then
+		// runs two hours ahead: past the credential's end by its own reckoning, not by storage's.
+		let planner = await second.credential();
+		skew.ms = 2 * 60 * 60_000;
+		let begin = await send("/api/connector/snapshot-store/alias", {
+			bearer: second.token,
+			headers: CONNECTOR,
+			body: { planner, action: "begin" },
+		});
+		expect(begin.status).toBe(200);
+		expect(await begin.json()).toMatchObject({ fromGeneration: 1, generation: 3 });
+	});
+
 	it("blocks a wake after the operator revokes the helper that signed its saved files", async () => {
 		let signing = snapshotTestKey();
 		let store = fakeSnapshotStore();
