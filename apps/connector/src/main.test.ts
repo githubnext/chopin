@@ -377,6 +377,54 @@ test("init stages a pool machine's image with the settings given, and pairs noth
 		);
 		expect(said.requests).toEqual([]);
 	}
+	// One image serves every pool size: a size given to init is refused, not saved, so no boot at
+	// another size meets two.
+	let sized = await connect("nothing", ["init", "--capability", "size:8", "--", "agent"]);
+	expect(sized.code).toBe(2);
+	expect(sized.stderr).toStartWith(
+		`${SELF} init takes no --capability size:CORES, as one image serves every size: give it to ${SELF} connect at boot.\n`,
+	);
+	expect(sized.requests).toEqual([]);
+	expect(existsSync(join(sized.directory, "config.json"))).toBe(false);
+});
+
+test("words wrong on their own are refused before the state folder is made or touched", async () => {
+	let said = "";
+	let write = process.stderr.write.bind(process.stderr);
+	process.stderr.write = ((chunk: string | Uint8Array) => {
+		said += String(chunk);
+		return true;
+	}) as typeof process.stderr.write;
+	let before = process.env.CHOPIN_HOME;
+	try {
+		let { host, calls } = recordingHost(await mkdtemp(join(scratch, "home-")));
+		for (
+			let argv of [
+				["init", "--pool"],
+				["init", "--name", "m1", "--agent", "atomic"],
+				["init", "--capability", "size:8", "--agent", "atomic"],
+				["connect", "--prepare"],
+				["connect", "atomic"],
+				["connect", "--agent", "claude-code"],
+				["status", "extra"],
+			]
+		) {
+			let state = join(scratch, `never-made-${argv.join("-")}`);
+			process.env.CHOPIN_HOME = state;
+			said = "";
+			process.exitCode = 0;
+			await runCli(argv, { host });
+			expect(process.exitCode, argv.join(" ")).toBe(2);
+			expect(said, argv.join(" ")).toEndWith(`${HINT}\n`);
+			expect(existsSync(state), argv.join(" ")).toBe(false);
+		}
+		expect(calls).toEqual([]);
+	} finally {
+		process.stderr.write = write;
+		process.exitCode = 0;
+		if (before === undefined) delete process.env.CHOPIN_HOME;
+		else process.env.CHOPIN_HOME = before;
+	}
 });
 
 test("a prepared image's machine boots on the settings saved, takes none of its own, and starts nothing when another chopin or install folder is there", async () => {

@@ -150,12 +150,18 @@ async function securedState(injected: Injected) {
 	return directory;
 }
 
-/** `status [--json]`: this machine's chopin, pairing, connectors, service and log. */
-async function statusCommand(args: string[], injected: Injected = {}) {
+/** `status`'s words, refused when they alone are wrong. */
+function statusArguments(args: string[]) {
 	let parsed = parseArgs(args, { flags: ["json"] });
 	if (parsed.positional.length || parsed.rest) {
 		throw new UsageError(`${SELF} status takes only --json.`);
 	}
+	return parsed;
+}
+
+/** `status [--json]`: this machine's chopin, pairing, connectors, service and log. */
+async function statusCommand(args: string[], injected: Injected = {}) {
+	let parsed = statusArguments(args);
 	let directory = stateDirectory();
 	let chosen = await chosenServer();
 	let report = await collectStatus({
@@ -433,14 +439,11 @@ async function checkPrepared(record: PreparedPool, installFrom: string | undefin
 }
 
 /**
- * `chopin connect`, which pairs this machine and runs Chopin's work; or, with `mode` "init",
- * `chopin init`, which stages a pool machine's image with the same settings and pairs nothing.
+ * What `init` or `connect` is given, refused here when its words alone are wrong, before the state
+ * folder is touched: an option it doesn't take, a word before `--`, a built-in agent there is none
+ * of, and for `init`, what only a boot's `connect` takes.
  */
-export async function connect(
-	args: string[],
-	injected: Injected = {},
-	mode: "connect" | "init" = "connect",
-) {
+function connectArguments(args: string[], mode: "connect" | "init") {
 	let parsed = parseArgs(args, {
 		flags: ["service", "install-service"],
 		options: ["planner-command", "name", "agent", "install-from", "attest", "attest-client-id"],
@@ -454,6 +457,30 @@ export async function connect(
 			} before --. ${NAME_AN_AGENT}`,
 		);
 	}
+	if (mode === "init") {
+		refusePrepareWith(parsed);
+		// One image serves every pool size: the size comes as each machine boots.
+		if (parsed.lists.get("capability")?.some(label => label.startsWith("size:"))) {
+			throw new UsageError(
+				`${SELF} init takes no --capability size:CORES, as one image serves every size: give it to ${SELF} connect at boot.`,
+			);
+		}
+	}
+	let agent = parsed.options.get("agent");
+	if (agent !== undefined) builtInAgent(agent);
+	return parsed;
+}
+
+/**
+ * `chopin connect`, which pairs this machine and runs Chopin's work; or, with `mode` "init",
+ * `chopin init`, which stages a pool machine's image with the same settings and pairs nothing.
+ */
+export async function connect(
+	args: string[],
+	injected: Injected = {},
+	mode: "connect" | "init" = "connect",
+) {
+	let parsed = connectArguments(args, mode);
 	let service = parsed.flags.has("service");
 	let directory = stateDirectory();
 	let config = await readConfig(directory);
@@ -463,7 +490,6 @@ export async function connect(
 	 * with the settings given, and nothing is paired or installed (see `preparedRecord`).
 	 */
 	let preparing = mode === "init";
-	if (preparing) refusePrepareWith(parsed);
 	/**
 	 * The settings a prepared image's boot runs on (`connect --attest … --install-service`, given
 	 * no settings of its own): what `init` saved. A boot given settings is refused, so the image
@@ -678,7 +704,8 @@ export async function connect(
 	} catch (error) {
 		await release?.();
 		if (error instanceof MachineUnsupported) {
-			let paired = await machineToken(directory, url);
+			// `init` stages an image and asks Chopin nothing, even on a machine paired before.
+			let paired = preparing ? undefined : await machineToken(directory, url);
 			if (paired) await reportCapability(url, paired, error.support).catch(() => {});
 			// The service would be started again at once, and tell Chopin again: it says so once and
 			// waits to be stopped.
@@ -1239,6 +1266,8 @@ const HELP = [
 /** One of `chopin`'s commands (`COMMANDS`). */
 type Command = {
 	run: (args: string[], injected: Injected) => Promise<void>;
+	/** Refuses its words when they alone are wrong, before anything is read or written. */
+	check?: (args: string[]) => unknown;
 	/** Its subcommands, each a word after it. */
 	subcommands?: readonly string[];
 	/**
@@ -1250,9 +1279,13 @@ type Command = {
 
 /** Every command `chopin` takes, by its name, and what each does with the state folder. */
 export const COMMANDS: Record<string, Command> = {
-	init: { run: (args, injected) => connect(args, injected, "init"), state: true },
-	connect: { run: connect, state: true },
-	status: { run: statusCommand, state: true },
+	init: {
+		run: (args, injected) => connect(args, injected, "init"),
+		check: args => connectArguments(args, "init"),
+		state: true,
+	},
+	connect: { run: connect, check: args => connectArguments(args, "connect"), state: true },
+	status: { run: statusCommand, check: statusArguments, state: true },
 	windows: {
 		// It sets this machine up, elevated, with nothing to stand in for it: never from a test.
 		run: async args => {
@@ -1322,6 +1355,8 @@ export async function runCli(argv: string[], injected: Injected = {}) {
 			console.log(HELP);
 			return;
 		}
+		// Words wrong on their own are refused before the state folder is touched.
+		command.check?.(args);
 		// The state folder it names is made private, and what it keeps checked, before the command
 		// reads or writes anything there, whichever command and subcommand it is.
 		if (command.state === true) await securedState(injected);

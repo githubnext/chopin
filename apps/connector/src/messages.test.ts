@@ -35,6 +35,10 @@ async function connect(
 		key?: string;
 		/** A Linux machine of this architecture (see `chopin-on-host.ts`). */
 		arch?: string;
+		/** The command it runs: `connect` by default, or `init`. */
+		command?: "connect" | "init";
+		/** Readies its state folder for the stand-in Chopin at `url` before it starts. */
+		before?: (home: string, url: string) => Promise<void>;
 	} = {},
 ) {
 	let requests: string[] = [];
@@ -53,10 +57,11 @@ async function connect(
 	});
 	let home = await mkdtemp(join(scratch, "home-"));
 	let url = options.url ?? `http://127.0.0.1:${chopin.port}`;
+	await options.before?.(home, url);
 	let child = Bun.spawn([
 		process.execPath,
 		join(import.meta.dir, "testing", "chopin-on-host.ts"),
-		"connect",
+		options.command ?? "connect",
 		...(options.args ?? ["--capability", "size:8", "--", "agent"]),
 	], {
 		// Outside any checkout, as a pool machine's service runs.
@@ -156,6 +161,22 @@ test("each case leaves the key unsent unless pairing itself refused it", async (
 	expect(unknown.requests).toEqual([]);
 	let unsupported = await connect({ arch: "arm64" });
 	expect(unsupported.requests).toEqual([]);
+	// `init` on a machine paired before, which can't run Chopin's work, asks Chopin nothing either:
+	// it doesn't report what the machine supports, as connect does.
+	let paired = await connect({
+		command: "init",
+		args: ["--agent", "atomic"],
+		arch: "arm64",
+		before: async (home, url) => {
+			await writeFile(
+				join(home, "machine.json"),
+				JSON.stringify({ servers: { [url]: { token: MACHINE, label: "pool-1", pool: true } } }),
+			);
+		},
+	});
+	expect(paired.code).toBe(1);
+	expect(paired.output).toContain("can't run Chopin's work");
+	expect(paired.requests).toEqual([]);
 	let unkeyed = await connect({ key: "" });
 	expect(unkeyed.requests).toEqual([]);
 });
