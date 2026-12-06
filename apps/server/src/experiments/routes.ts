@@ -193,7 +193,15 @@ import { exchangeRefusal } from "./token-exchange";
 import type { ExchangeAnswer, ExchangeAsked } from "../oauth/exchange";
 import type { AccessDecision } from "../git-proxy/access";
 import { AiCredentialError } from "../ai/credentials";
-import { AiLaunchRefused, endLaunch, handOut, RUN_AI_LAUNCH_MS } from "../ai/launches";
+import {
+	AiLaunchRefused,
+	endLaunch,
+	handOut,
+	ownedRun,
+	RUN_AI_LAUNCH_MS,
+	runOwner,
+} from "../ai/launches";
+import { sameAttempt } from "../auth/launch-token-read";
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
 import type { AiCredentials } from "../ai/credentials";
 import type { HostedCaller } from "../mcp/hosted";
@@ -1720,6 +1728,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		() => auth.clock().getTime(),
 		runEnded,
 	);
+	/**
+	 * Whether a run on a machine still runs: a build, investigation or prototype Chopin still has on
+	 * its document, and, given what was handed out for one attempt of it (`said`), at that attempt
+	 * (`sameAttempt`). Its AI launch ends with it.
+	 */
+	async function runLive(
+		runId: string,
+		documentId: string | undefined,
+		said?: { attempt?: number },
+	) {
+		let run = await launchRun(runId, documentId);
+		return run !== undefined && (said === undefined || sameAttempt(said.attempt, run.attempt));
+	}
 	/** Image hashes each spike run uploaded; a run may only cite its own screenshots. */
 	let uploads = new Map<string, Set<string>>();
 	function browser(session: AuthenticatedSession): Caller {
@@ -4552,7 +4573,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				machineTokenHash: machine.tokenHash,
 				channelId: live.documentId,
 				expiresAt: new Date(expiresAt),
-				owner: `run:${live.runId}`,
+				owner: runOwner(live.runId, live.attempt),
 			});
 		} catch (error) {
 			// GitHub refused the run's person: nothing more of theirs is launched until they sign in.
@@ -5163,10 +5184,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			};
 		}
 		let live = await liveRun(mcpSources, machine, asked.run, "repository-login");
-		// A credential of an earlier attempt of a run that started again gets nothing of the next one's.
-		if (mcpSources.runCredential(asked.run)?.attempt !== live.attempt) {
-			fail("run-unknown", "Chopin has no such run on this machine now.");
-		}
 		let channel = await auth.storage.channels.get(live.documentId);
 		if (!channel) fail("run-unknown", "Chopin has no such run on this machine now.");
 		return {
@@ -7954,12 +7971,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		userEnded,
 		/** The GitHub identity of a person a launch token was last issued for, to credit them. */
 		identity: (userId: string) => identities.get(userId),
+		runLive,
 		/**
-		 * Whether a run on a machine still runs: a build, investigation or prototype Chopin still has
-		 * on its document. Its AI launch ends with it.
+		 * Whether the run a launch's owner names (`runOwner`) still runs at the attempt the launch was
+		 * handed out for; false for a malformed one.
 		 */
-		runLive: async (runId: string, documentId: string | undefined) =>
-			(await launchRun(runId, documentId)) !== undefined,
+		ownerRunLive: async (owner: string, documentId: string | undefined) => {
+			let run = ownedRun(owner);
+			return run !== undefined && await runLive(run.runId, documentId, run);
+		},
 		/** The pool's line, as builds wait in it and run on pool machines (`tasks`). */
 		pool: {
 			/** A build asked for on the pool waits in its line: its place there. */

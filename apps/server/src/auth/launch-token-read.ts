@@ -37,12 +37,47 @@ export type LaunchClaims =
 		machineId: string;
 		documentId: string;
 		runId: string;
+		/**
+		 * The attempt of the run it was minted for, as an investigation starts again under its ID
+		 * when retried (see `runClaim`). None for a build's, and for one minted before attempts were
+		 * named, which is the run's first attempt's (`sameAttempt`).
+		 */
+		attempt?: number;
 		/** Who it acts as: the person who started the run. */
 		userId: string;
 		expiresAt: number;
 		/** The hash of the machine token it was minted with, in base64url. */
 		machineToken: string;
 	};
+
+/**
+ * The run a token's `runId` claim names, `<run ID>` or `<run ID>#<attempt>`, and the attempt of it,
+ * counted from 1: the one reading of the claim. Undefined for a malformed one, never read as a
+ * first attempt. A server from before attempts were named finds no run by the whole value, so it
+ * refuses a token that names one rather than honor it for another attempt.
+ */
+export function runClaim(value: string): { runId: string; attempt?: number } | undefined {
+	let match = /^([^#]+)(?:#([1-9][0-9]{0,14}))?$/.exec(value);
+	if (!match) return undefined;
+	let [, runId, attempt] = match;
+	return attempt === undefined ? { runId: runId! } : { runId: runId!, attempt: Number(attempt) };
+}
+
+/** The `runId` claim `runClaim` reads back as `runId` and `attempt`. */
+export function runClaimValue(runId: string, attempt?: number): string {
+	return attempt === undefined ? runId : `${runId}#${attempt}`;
+}
+
+/**
+ * Whether what was minted for attempt `said` of a run is honored while the run is at attempt `now`:
+ * only for that attempt. A build's, like the build, has none. One that names none, minted before
+ * attempts were named, stands for the run's first attempt alone, so it keeps working through a
+ * deploy and never after a retry.
+ */
+export function sameAttempt(said: number | undefined, now: number | undefined): boolean {
+	if (now === undefined) return said === undefined;
+	return (said ?? 1) === now;
+}
 
 /** A v2 key's ID: 16 hex digits (see `signingKeyId`). */
 export const KEY_ID_LENGTH = 16;
@@ -138,8 +173,9 @@ export function readLaunchToken(
 	if (kind === "planner" && text(credential)) {
 		return { kind, machineId, documentId, credential, userId, expiresAt, machineToken };
 	}
-	if (kind === "run" && text(runId)) {
-		return { kind, machineId, documentId, runId, userId, expiresAt, machineToken };
+	let run = kind === "run" && text(runId) ? runClaim(runId) : undefined;
+	if (kind === "run" && run) {
+		return { kind, machineId, documentId, ...run, userId, expiresAt, machineToken };
 	}
 	return undefined;
 }

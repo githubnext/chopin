@@ -36,6 +36,9 @@ import {
 	type Audience,
 	AUDIENCES,
 	readLaunchToken,
+	runClaim,
+	runClaimValue,
+	sameAttempt,
 	signedClaims,
 	signedTag,
 	text,
@@ -78,6 +81,11 @@ export type McpLaunch =
 		machineId: string;
 		documentId: string;
 		runId: string;
+		/**
+		 * The attempt of the run it was minted for (an investigation's); the token's `runId` claim
+		 * names it with the run (`runClaim`). None for a build's, or one minted before attempts were.
+		 */
+		attempt?: number;
 		/** Who it acts as: the person who started the run. */
 		userId: string;
 		expiresAt: number;
@@ -179,7 +187,9 @@ export class McpTokens {
 			kind: launch.kind,
 			machineId,
 			documentId,
-			...launch.kind === "planner" ? { credential: launch.credential } : { runId: launch.runId },
+			...launch.kind === "planner"
+				? { credential: launch.credential }
+				: { runId: runClaimValue(launch.runId, launch.attempt) },
 			userId,
 			expiresAt,
 			machineToken,
@@ -266,9 +276,8 @@ export class McpTokens {
 		if (kind === "planner") {
 			return { kind, machineId, documentId, credential: which, userId, expiresAt, ...bound };
 		}
-		if (kind === "run") {
-			return { kind, machineId, documentId, runId: which, userId, expiresAt, ...bound };
-		}
+		let run = kind === "run" ? runClaim(which) : undefined;
+		if (run) return { kind: "run", machineId, documentId, ...run, userId, expiresAt, ...bound };
 		return undefined;
 	}
 }
@@ -364,7 +373,8 @@ export async function mintMcpToken(
  *
  * Given `starter`, whom an earlier check found the run acts for, the machine's gate is asked first
  * and the run's own record read last: a run that moves or ends while the machine is read is refused.
- * `attempt`, read with the run, is how many times the run started under its ID.
+ * `attempt`, read with the run, is how many times the run started under its ID: a credential issued
+ * for another attempt than the run's now is refused.
  */
 export async function liveRun(
 	sources: Pick<McpTokenSources, "runCredential" | "run" | "machineMay">,
@@ -382,10 +392,12 @@ export async function liveRun(
 		&& !await sources.machineMay(machine.id, purpose, named.documentId, starter)
 	) fail("run-unknown", "Chopin has no such run on this machine now.");
 	let run = await sources.run(named.runId, named.documentId);
+	// A credential of an earlier attempt of a run that started again under its ID gets nothing of
+	// the next one's.
 	if (
 		!run || run.machineId !== machine.id
 		|| (run.documentId !== undefined && run.documentId !== named.documentId)
-		|| (starter !== undefined && run.starter !== starter)
+		|| (starter !== undefined && run.starter !== starter) || named.attempt !== run.attempt
 	) fail("run-unknown", "Chopin has no such run on this machine now.");
 	if (
 		starter === undefined
@@ -402,7 +414,7 @@ export async function liveRun(
 /**
  * The launch an MCP token names, while that launch is live: its Planner credential still stored
  * and unexpired, or its run still Chopin's on that machine, as the run's record names it, which
- * may still hold it. Undefined otherwise.
+ * may still hold it, at the attempt the token was minted for. Undefined otherwise.
  */
 export async function liveMcpLaunch(
 	sources: Omit<McpTokenSources, "runCredential">,
@@ -427,6 +439,7 @@ export async function liveMcpLaunch(
 	let run = await sources.run(launch.runId, launch.documentId);
 	return run && run.starter === launch.userId && run.machineId === launch.machineId
 			&& (run.documentId === undefined || run.documentId === launch.documentId)
+			&& sameAttempt(launch.attempt, run.attempt)
 		? launch
 		: undefined;
 }

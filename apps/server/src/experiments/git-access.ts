@@ -5,6 +5,7 @@
  * over internal routes; a signer in this process asks `gitAccess` directly.
  */
 
+import { sameAttempt } from "../auth/launch-token-read";
 import { MachineError, sameToken } from "../auth/machines";
 import type { McpTokens } from "./mcp-token";
 import type { Machines } from "../auth/machines";
@@ -32,9 +33,12 @@ export type GitAccessSources = {
 	plannerCredential(digest: Uint8Array): Promise<
 		{ machineId: string; channelId: string; expiresAt: Date; requester?: string } | undefined
 	>;
-	/** The run as Chopin has it while it is live: who started it and the machine it went to. */
+	/**
+	 * The run as Chopin has it while it is live: who started it, the machine it went to, and how many
+	 * times it started under its ID, when it can start again.
+	 */
 	run(id: string, documentId: string): Promise<
-		{ starter: string; documentId?: string; machineId?: string } | undefined
+		{ starter: string; documentId?: string; machineId?: string; attempt?: number } | undefined
 	>;
 	channel(id: string): Promise<
 		Pick<
@@ -126,10 +130,12 @@ export async function gitAccess(sources: GitAccessSources, token: string): Promi
 	} else {
 		let run = await sources.run(claims.runId, documentId);
 		// The machine and document the run's record names now, exactly: a run with no machine on
-		// record, as one back in the queue, reaches nothing.
+		// record, as one back in the queue, reaches nothing; nor does a run started again under its
+		// ID since the token was minted.
 		if (
 			!run || run.starter !== userId || run.machineId !== machineId
 			|| (run.documentId !== undefined && run.documentId !== documentId)
+			|| !sameAttempt(claims.attempt, run.attempt)
 		) return refused(403, "launch-ended", ENDED);
 	}
 	let channel = await sources.channel(documentId);

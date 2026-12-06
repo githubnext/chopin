@@ -18,7 +18,7 @@ import {
 	CopilotUnavailable,
 } from "./copilot";
 import { EndedLaunches } from "./ended-launches";
-import { catalogOnly } from "./launches";
+import { catalogOnly, ownedRun } from "./launches";
 import { AI_UPSTREAMS } from "./proxy";
 import {
 	beginSignIn,
@@ -1535,14 +1535,18 @@ export class AiCredentials {
 	}
 
 	/**
-	 * Ends every launch `owner` holds (`run:<id>`) that was handed out on `machineId`, as a run taken
-	 * from that machine does before it may start anywhere again: the same run's launch on the machine
-	 * it went to since is left alone. Rejects when storage can't end one now, which this process
-	 * admits nothing more for meanwhile. Returns how many it ended.
+	 * Ends every launch `owner` holds (`run:<id>`, of any attempt of the run: `runOwner`) that was
+	 * handed out on `machineId`, as a run taken from that machine does before it may start anywhere
+	 * again: the same run's launch on the machine it went to since is left alone. Rejects when
+	 * storage can't end one now, which this process admits nothing more for meanwhile. Returns how
+	 * many it ended.
 	 */
 	async endOwnedBy(owner: string, machineId: string): Promise<number> {
+		let run = ownedRun(owner)?.runId;
+		let owns = (other: string | undefined) =>
+			run === undefined ? other === owner : ownedRun(other)?.runId === run;
 		let owned = await this.#storage.aiPlaceholders.owned(this.#clock());
-		let ending = owned.filter(launch => launch.owner === owner && launch.machineId === machineId);
+		let ending = owned.filter(launch => owns(launch.owner) && launch.machineId === machineId);
 		let ended = await Promise.allSettled(ending.map(launch => this.end(launch.launchId)));
 		let refused = ended.find(result => result.status === "rejected");
 		if (refused) throw refused.reason;

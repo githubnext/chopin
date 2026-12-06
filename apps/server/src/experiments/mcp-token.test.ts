@@ -419,6 +419,69 @@ describe("a launch's v2 token", () => {
 	});
 });
 
+describe("a run's MCP token, as the run starts again under its ID", () => {
+	let tokens = new McpTokens(KEY, ORIGIN);
+	/** B_1 at `attempt`, an investigation's, on M_1 for U_alice. */
+	let at = (attempt: number | undefined) =>
+		sources({
+			run: async id =>
+				id === "B_1"
+					? {
+						starter: "U_alice",
+						documentId: "D_1",
+						machineId: "M_1",
+						...(attempt === undefined ? {} : { attempt }),
+					}
+					: undefined,
+			runCredential: token =>
+				token.startsWith("run-credential-")
+					? {
+						runId: "B_1",
+						documentId: "D_1",
+						machineId: "M_1",
+						attempt: Number(token.slice("run-credential-".length)),
+					}
+					: undefined,
+		}).value;
+
+	it("is minted for the run's attempt, which its run claim names with the run, and nothing else changes", async () => {
+		let minted = await mintMcpToken(at(2), MACHINE, { run: "run-credential-2" });
+		let claims = JSON.parse(Buffer.from(minted.token.slice(HEAD), "base64url").toString());
+		expect(Object.keys(claims).sort()).toEqual(
+			["aud", "documentId", "expiresAt", "kind", "machineId", "machineToken", "runId", "userId"],
+		);
+		expect(claims.runId).toBe("B_1#2");
+		expect(tokens.read(minted.token, NOW, "mcp")).toEqual({ ...RUN, attempt: 2 });
+		expect(await liveMcpLaunch(at(2), minted.token)).toEqual({ ...RUN, attempt: 2 });
+	});
+
+	it("is not minted from a credential of another attempt than the run's", async () => {
+		for (let attempt of [1, 3]) {
+			let error = await refused(mintMcpToken(at(2), MACHINE, { run: `run-credential-${attempt}` }));
+			expect(error.code).toBe("run-unknown");
+		}
+	});
+
+	it("is honored only at its attempt, and one minted before attempts were named only at the first", async () => {
+		let second = tokens.mint({ ...RUN, attempt: 2 }, "mcp");
+		expect(await liveMcpLaunch(at(2), second)).toBeDefined();
+		expect(await liveMcpLaunch(at(3), second)).toBeUndefined();
+		expect(await liveMcpLaunch(at(1), second)).toBeUndefined();
+		// A build's, which never starts again, names none and is honored as before.
+		expect(await liveMcpLaunch(at(undefined), RUN_V2)).toEqual(RUN);
+		expect(await liveMcpLaunch(at(undefined), second)).toBeUndefined();
+		expect(await liveMcpLaunch(at(1), RUN_V2)).toEqual(RUN);
+		expect(await liveMcpLaunch(at(2), RUN_V2)).toBeUndefined();
+	});
+
+	it("names no run when its run claim's attempt is malformed", () => {
+		for (let runId of ["B_1#", "B_1#0", "B_1#x", "B_1#-1", "B_1#1#2"]) {
+			expect(tokens.read(signed({ aud: "https://chopin.test/mcp", ...RUN, runId }), NOW, "mcp"))
+				.toBeUndefined();
+		}
+	});
+});
+
 describe("an AI launch's model relay token", () => {
 	let tokens = new McpTokens(KEY, ORIGIN);
 	const LAUNCH = {
