@@ -31,6 +31,13 @@ export const BASE_RETRY_MS = 60 * 60_000;
  * to build it again: a repository nobody works in stops being built.
  */
 export const BASE_ACTIVE_MS = 7 * 24 * 60 * 60_000;
+/**
+ * The least time between two builds of a repository, OS and image that pushes ask for: pushes in
+ * between are built together by the next, so no repository's pushes take the pool's spare machines.
+ */
+export const BASE_PUSH_EVERY_MS = 15 * 60_000;
+/** How many of a repository's push heads are remembered, so a push delivered again builds nothing. */
+const PUSH_HEADS_KEPT = 64;
 
 /** A helper's digest of an image: the lowercase hex of a SHA-256. */
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -117,6 +124,10 @@ export type BaseWait = {
 	repository: RepositoryName;
 	at: number;
 	documents: Set<string>;
+	/** Not taken before then: a build a push asked for, `BASE_PUSH_EVERY_MS` after the last. */
+	notBefore?: number;
+	/** Counts the pushes that asked for it, so one during a builder's read of the head is seen. */
+	pushes?: number;
 };
 
 function keyText(key: BaseKey) {
@@ -218,6 +229,10 @@ export class BaseBuilds {
 	#failed = new Map<string, number>();
 	/** Keys whose build running now started before a change asked for another (`rebuild`). */
 	#again = new Set<string>();
+	/** Each repository's push heads already acted on, newest last (`rebuild`). */
+	#heads = new Map<string, string[]>();
+	/** When the last build a push asked for may start, by key. */
+	#pushDue = new Map<string, number>();
 
 	constructor(
 		/**
@@ -280,31 +295,49 @@ export class BaseBuilds {
 	 * builder reads the default branch's head as it takes it; a build running now is followed by one
 	 * more. The current base serves meanwhile.
 	 */
-	rebuild(key: BaseKey, repository: RepositoryName) {
+	rebuild(key: BaseKey, repository: RepositoryName, head: string): boolean {
 		let text = keyText(key);
+		// The same push delivered again, or replayed, builds nothing more.
+		let heads = this.#heads.get(text) ?? [];
+		if (heads.includes(head)) return false;
+		this.#heads.set(text, [...heads, head].slice(-PUSH_HEADS_KEPT));
 		this.#failed.delete(text);
 		let waiting = this.#waits.get(text);
 		if (waiting) {
 			waiting.repository = { ...repository };
-			return;
+			waiting.pushes = (waiting.pushes ?? 0) + 1;
+			return true;
 		}
 		let held = [...this.#building.values()].find(value => keyText(value.key) === text);
 		if (held) {
 			held.repository = { ...repository };
 			this.#again.add(text);
-			return;
+			return true;
 		}
 		this.#waits.set(text, {
 			key: { ...key },
 			repository: { ...repository },
 			at: this.now(),
 			documents: new Set(),
+			notBefore: this.#nextPush(text),
+			pushes: 1,
 		});
+		return true;
 	}
 
-	/** The builds waiting for a builder, oldest first. */
+	/** When the next build a push asks for of key `text` may start, counted as asked from then. */
+	#nextPush(text: string): number {
+		let due = Math.max(this.now(), (this.#pushDue.get(text) ?? -Infinity) + BASE_PUSH_EVERY_MS);
+		this.#pushDue.set(text, due);
+		return due;
+	}
+
+	/** The builds waiting for a builder that may start now, oldest first. */
 	waiting(): BaseWait[] {
-		return [...this.#waits.values()].toSorted((a, b) => a.at - b.at);
+		let now = this.now();
+		return [...this.#waits.values()]
+			.filter(wait => (wait.notBefore ?? 0) <= now)
+			.toSorted((a, b) => a.at - b.at);
 	}
 
 	/**
@@ -318,9 +351,15 @@ export class BaseBuilds {
 		this.#failed.set(text, this.now());
 	}
 
-	/** A builder took `wait`'s build, under builder lease `lease`. */
-	take(wait: BaseWait, lease: string) {
-		this.#waits.delete(keyText(wait.key));
+	/**
+	 * A builder took `wait`'s build, under builder lease `lease`, at the default branch's head it read
+	 * while the wait had `pushes` pushes: a push since may be newer than that head, so one more build
+	 * follows this one.
+	 */
+	take(wait: BaseWait, lease: string, pushes = wait.pushes ?? 0) {
+		let text = keyText(wait.key);
+		if ((wait.pushes ?? 0) !== (pushes ?? 0)) this.#again.add(text);
+		this.#waits.delete(text);
 		this.#building.set(lease, {
 			key: wait.key,
 			repository: wait.repository,
@@ -371,6 +410,8 @@ export class BaseBuilds {
 				repository: held.repository,
 				at: this.now(),
 				documents: new Set(),
+				notBefore: this.#nextPush(text),
+				pushes: 1,
 			});
 		}
 		return [...held.documents];

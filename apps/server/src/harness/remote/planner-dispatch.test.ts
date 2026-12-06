@@ -2336,6 +2336,42 @@ describe("the pool", () => {
 		]);
 	});
 
+	it("records a waking Planner's ask for its base, so a push to its repository builds the base again", async () => {
+		let world = await dispatchServer({
+			app: teamApp().app,
+			operators: ["member"],
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: fakeSnapshotStore(),
+			snapshotBase: false,
+		});
+		let { machine, channel, visit, send, auth } = world;
+		await visit();
+		let runner = await machine("pool-first", { headers: CONNECTOR });
+		await runner.poll([]);
+		let wake = await send("/api/connector/snapshot-store", {
+			bearer: runner.token,
+			headers: CONNECTOR,
+			body: { planner: await runner.credential() },
+		});
+		expect(wake.status).toBe(503);
+		let asks = () => auth.storage.machines.baseAsks(new Date(0), channel.repositoryId);
+		for (let tries = 0; (await asks()).length === 0 && tries < 100; tries++) await Bun.sleep(5);
+		expect(await asks()).toEqual([
+			expect.objectContaining({
+				repositoryId: channel.repositoryId,
+				os: "linux",
+				repositoryOwner: "octo-org",
+				repositoryName: "score",
+			}),
+		]);
+		expect(
+			await world.runtime!.rebuildBases(
+				{ id: channel.repositoryId, owner: "octo-org", name: "score" },
+				"1".repeat(40),
+			),
+		).toBe(1);
+	});
+
 	it("keeps a legacy unsaved turn unsaved and gives the existing notice on loss", async () => {
 		let { first, visit, channel, server, storage, notices, skew } = await pooled(undefined, {
 			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },

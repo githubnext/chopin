@@ -2666,13 +2666,55 @@ test("a push builds again the bases a repository's Planners asked for this week,
 		}]);
 		expect((await ask("/api/connector/base-build")).status).toBe(200);
 		// A push while that build runs asks for one more, after it: never a second at once.
-		expect(await context.runtime.rebuildBases({ id: "repo", owner: "org", name: "repo" })).toBe(1);
+		expect(
+			await context.runtime.rebuildBases(
+				{ id: "repo", owner: "org", name: "repo" },
+				"1".repeat(40),
+			),
+		).toBe(1);
 		let other = await builder("vm-builder-2", crypto.randomUUID());
 		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
 		// No Planner asked for this one's bases: a push builds nothing.
-		expect(await context.runtime.rebuildBases({ id: "repo-2", owner: "org", name: "repo-2" }))
-			.toBe(0);
+		expect(
+			await context.runtime.rebuildBases(
+				{ id: "repo-2", owner: "org", name: "repo-2" },
+				"1".repeat(40),
+			),
+		).toBe(0);
 		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
+	}));
+
+test("a push while a builder reads the head it builds is built by one more build after it", () =>
+	withImds(async fixture => {
+		let { context, builder } = await builderPool(fixture);
+		let { machine, ask } = await builder("vm-builder", crypto.randomUUID());
+		await context.runtime.requestBase(machine.id, context.documentId);
+		let asks = async () => await context.storage.machines.baseAsks(new Date(0), "repo");
+		for (let tries = 0; (await asks()).length === 0 && tries < 100; tries++) await Bun.sleep(5);
+		// The push lands between the builder's read of the default branch's head and its lease.
+		let read = context.auth.github.branchHead!;
+		let pushed = false;
+		context.auth.github.branchHead = async (...args) => {
+			let head = await read(...args);
+			if (!pushed) {
+				pushed = true;
+				await context.runtime.rebuildBases(
+					{ id: "repo", owner: "org", name: "repo" },
+					"2".repeat(40),
+				);
+			}
+			return head;
+		};
+		let job = await (await ask("/api/connector/base-build")).json();
+		expect(job.commit).toBe("c".repeat(40));
+		expect(pushed).toBe(true);
+		// Its build ends with no base, and the push's build follows it.
+		let other = await builder("vm-builder-2", crypto.randomUUID());
+		expect(
+			(await ask("/api/connector/base-build/result", { lease: job.leaseId, failed: true })).status,
+		).toBe(204);
+		let next = await other.ask("/api/connector/base-build");
+		expect([next.status, next.status === 200 ? "" : await next.text()]).toEqual([200, ""]);
 	}));
 
 test("the daily pass builds a base a Planner asked for this week, and none asked for only before then", () =>
