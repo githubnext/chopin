@@ -336,7 +336,7 @@ So a pool launch's document-scoped credential rests on the person's **login**, w
 - **No new turns.** A held login admits no new turn, whoever asks.
 - **A teammate's message** moves the Planner to that teammate once the running work ends, as an idle Planner moves today ([Moving an idle Planner](agent-connection.md#moving-an-idle-planner)). So teammates' turns can't extend a held login.
 - **When the work ends,** the held login is deleted once the work, and its save, end. The Planner then follows the idle rule as any Planner does: its runner releases after 30 idle minutes, and the next message moves it, as a signed-in person's Planner.
-- **A build the running turn asks for** is a new launch, so a held login refuses it with "sign in again to start new work".
+- **A build the running turn asks for** is a new launch, so a held login refuses it with "sign in again at APP_ORIGIN to start new work".
 
 | Event                                                                                              | Planner, build or investigation                                                                                                                                                                                                                  | Running turn            |
 | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------- |
@@ -374,7 +374,7 @@ New work after a sign-out, such as a new Planner or a new turn asked for by that
   - "ends once Chopin learns that GitHub refused its requester's authorization, by webhook or at the next refresh";
   - "a held login admits no new turn, and a teammate's message moves the Planner to the teammate";
   - "a held login is deleted when the work it was kept for, and its save, end";
-  - "a build the running turn asks for on a held login is refused with 'sign in again to start new work'";
+  - "a build the running turn asks for on a held login is refused with 'sign in again at APP_ORIGIN to start new work'";
   - "a start that races a sign-out is refused, or rests on a login that still has its cookie, never on a deleted one";
   - "a deploy between a sign-out and its end keeps no cookie-less login without running work";
   - "a sign-out revokes the grants that session approved, and only those".
