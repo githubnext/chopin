@@ -355,7 +355,7 @@ const PLANNER_HELD =
 	/^This session's machine stepped away\. Your work is kept until \d{1,2}:\d{2}[^.]*\.$/;
 const PLANNER_OFFLINE = "This session's machine is offline. Your work is kept.";
 
-test("a machine whose link dropped under a reply with no work to keep is held for a while: a screen reader is told it stepped away, nothing is drawn of it, the failed reply says so with Retry, and Retry asks again as it was once the machine is back", async ({ page }) => {
+test("a machine whose link dropped under a reply with no work to keep is held for a while: a screen reader is told it stepped away, nothing is drawn of it, Chat says the reply stopped, and once the machine is back the failed reply offers Retry, which asks again as it was", async ({ page }) => {
 	test.setTimeout(150_000);
 	let room = await remoteServer();
 	let hold = Promise.withResolvers<void>();
@@ -395,24 +395,24 @@ test("a machine whose link dropped under a reply with no work to keep is held fo
 		await planner.client.resumption;
 
 		// Nothing the machine does was kept for it, so it is held through a grace period: a screen
-		// reader is told, and Chat draws nothing of the machine. The reply's failure is its own banner.
+		// reader is told, and Chat draws nothing of the machine. Chat says the reply stopped, and
+		// offers no Retry while the machine is away.
 		await expect(phaseVoice(page)).toHaveText(PLANNER_HELD);
 		await expect(connectionBanner(page)).toHaveCount(0);
 		let failedLine = chat(page).locator("[data-chat-system]").getByText(
-			"The machine disconnected during the turn.",
+			"This session's machine disconnected during this reply. Whoever sent the message can retry it once the machine is back.",
 			{ exact: true },
 		);
 		let failure = failureBanner(page);
-		await expect(failure).toHaveAttribute("data-kind", "error");
-		await expect(failedLine).toHaveCount(0);
+		await expect(failedLine).toBeVisible();
+		await expect(failure).toHaveCount(0);
 
-		// The machine's client is back, and the failure is told, as it was.
+		// The machine's client is back: the failed reply's banner takes the line's place, with Retry.
 		let back = await machine(room);
 		await expect(connectionBanner(page)).toHaveCount(0);
-		await expect(failure).toHaveAttribute("data-kind", "error");
-		await expect(failure).toContainText("Couldn't finish the reply.");
-		await expect(failure.locator(".composer-notice-line")).toHaveText(
-			"The machine disconnected during the turn.",
+		await expect(failure).toHaveAttribute("data-kind", "dropped");
+		await expect(failure).toContainText(
+			"The reply stopped because this session's machine disconnected.",
 		);
 		await expect(failedLine).toHaveCount(0);
 		await expect(allBanners(page)).toHaveCount(1);
@@ -469,7 +469,7 @@ test("a machine whose link dropped under a reply with a question open is disconn
 		await expect(allBanners(page)).toHaveCount(0);
 		await expect(
 			chat(page).getByText(
-				"The machine's connection dropped during this reply. Its open questions are kept; ask again once it has reconnected.",
+				"This session's machine disconnected during this reply. Its open questions are kept, and whoever sent the message can retry it once the machine is back.",
 				{ exact: true },
 			),
 		).toHaveCount(1);
@@ -777,14 +777,14 @@ test("Retry runs the same message's turn again about the child document it was a
 		let back = await machine(room);
 		await expect(connectionBanner(page)).toHaveCount(0, { timeout: 30_000 });
 		let failure = failureBanner(page);
-		await expect(failure).toHaveAttribute("data-kind", "error");
+		await expect(failure).toHaveAttribute("data-kind", "dropped");
 
 		// The child is closed before Retry is pressed: the turn is asked again from where it was
 		// asked, not from where the page is now.
 		await page.goto(`${ORIGIN}${roomPath(room)}`);
 		await ready(page);
 		await expect(surface).toHaveCount(0);
-		await expect(failure).toHaveAttribute("data-kind", "error");
+		await expect(failure).toHaveAttribute("data-kind", "dropped");
 		let first = sent[0]!.references![0]!;
 		expect(first).toEqual({
 			kind: "document",

@@ -97,8 +97,30 @@ test("a timed-out, unreachable or tool-failed reply can be asked again; a refuse
 	expect(failureView({ kind: "refused" })).toMatchObject({ retry: false });
 });
 
-test("a machine whose connection dropped under the reply is the connection's to tell, never a failure", () => {
-	expect(failureView({ kind: "dropped" })).toBeUndefined();
+test("a reply cut off as its machine's connection dropped is the connection's to tell while the machine is away, and asked again once it is back", () => {
+	let now = Date.UTC(2026, 0, 1);
+	expect(failureView({ kind: "dropped" }, now)).toBeUndefined();
+	expect(failureView({ kind: "dropped" }, now, true)).toEqual({
+		kind: "dropped",
+		title: "The reply stopped because this session's machine disconnected.",
+		retry: true,
+	});
+	expect(INTERNAL_IN_STATUS.test(failureView({ kind: "dropped" }, now, true)!.title)).toBe(false);
+	let entries = [ASK, failed("f", { kind: "dropped", request: "ask" })];
+	// While the Planner starts, is held, is away, failed to start, or has no machine, nothing is told.
+	for (let place of [undefined, "starting", "held", "away", "failed", "none"] as const) {
+		expect({ place, banner: failureBanner(entries, undefined, "mona", now, place) }).toEqual({
+			place,
+			banner: undefined,
+		});
+	}
+	expect(failureBanner(entries, undefined, "mona", now, "attached")).toMatchObject({
+		entry: "f",
+		retry: true,
+		request: "ask",
+	});
+	// Only the one who asked runs it again.
+	expect(failureBanner(entries, undefined, "ada", now, "attached")).toMatchObject({ retry: false });
 });
 
 test("the banner is the latest failed reply, until anyone moves on or a reply is running", () => {

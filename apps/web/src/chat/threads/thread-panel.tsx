@@ -72,6 +72,7 @@ import type { PointerOption } from "../mention-sources";
 import type { MentionCandidate } from "../mentions";
 import type { ComposerDraft, ReferenceTarget, SendFailure } from "../references";
 import type { RetryRefusal } from "../failure";
+import type { PlannerPlace } from "../model-picker-state";
 import type { TranscriptDecisions } from "../transcript";
 import type { ComposerModel } from "../use-model-choice";
 import type { ThreadViewState } from "./thread-model";
@@ -87,6 +88,11 @@ export type ThreadPanelProps = {
 	alone?: boolean;
 	offline: boolean;
 	connected: boolean;
+	/**
+	 * Where the document's Planner is, as the room last said: once it is attached again, a reply its
+	 * machine's dropped connection cut off may be asked again.
+	 */
+	plannerPlace?: PlannerPlace;
 	readonly: boolean;
 	archived: boolean;
 	handle: string;
@@ -118,6 +124,7 @@ export function ThreadPanel(
 		alone,
 		offline,
 		connected,
+		plannerPlace,
 		readonly,
 		archived,
 		handle,
@@ -456,7 +463,13 @@ export function ThreadPanel(
 	// A failed reply in the thread is told, and run again, as in Chat: by its sender's Retry, held
 	// while the wait its model's provider asked for lasts and free as that wait ends.
 	let now = useNowUntil(failureWait(view.transcript.entries));
-	let failed = failureBanner(view.transcript.entries, view.transcript.turn, handle, now);
+	let failed = failureBanner(
+		view.transcript.entries,
+		view.transcript.turn,
+		handle,
+		now,
+		plannerPlace,
+	);
 	// One's own message waiting in this thread's line: changed or taken out in the thread, and one
 	// that may not have been read sent again as a new reply to Chopin.
 	let queue = useMemo(() =>

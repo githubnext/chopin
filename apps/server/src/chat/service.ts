@@ -128,7 +128,7 @@ import { MAX_MESSAGE_BYTES } from "./limits";
 import { actor, alone, contributed } from "./initiative";
 import { checkPlannerReply, publishPlannerReplies } from "./reply-policy";
 import { withSessionContext } from "./session-context";
-import { isPlannerDisconnectedError } from "../harness/remote/link";
+import { isPlannerDisconnectedError, PlannerLinkClosedError } from "../harness/remote/link";
 import {
 	failureEntry,
 	type FailureLine,
@@ -1107,6 +1107,13 @@ export type Chat = {
 	/** Rows whose entry no longer waits, let go once the Chat is resumed. */
 	staleRows?: Pick<ChatQueueRow, "thread" | "entryId">[];
 	/**
+	 * Who sent each member message whose turn started in this process, by account (its verified
+	 * GitHub user ID): only that account may Retry the message's reply, whatever login another holds
+	 * later. Kept only here, as nothing private rides on an entry: after a restart, a reply that
+	 * failed before it can't be retried.
+	 */
+	senders?: Map<string, string>;
+	/**
 	 * Senders whose access could not be read, whose waiting messages are held until `next` (`hold`):
 	 * since when, the current wait between asks, and the timer that asks again.
 	 */
@@ -1576,6 +1583,12 @@ export function restore(
 	// that says it waits with no row does not; a row whose entry no longer waits is let go then, but
 	// for the row of a turn held open here, which goes as that turn ends.
 	let line = fromEntries(restored, rows, thread);
+	// Who sent the message whose reply failed last, from the row a process that a restart cut off
+	// kept for it, so its Retry knows the account.
+	let failedFor = restored.findLast(entry => !!entry.turnFailure)?.turnFailure?.request;
+	let failedRow = failedFor === undefined
+		? undefined
+		: rows.find(row => row.thread === thread && row.entryId === failedFor);
 	if (adoptedRequest !== undefined) {
 		line.stale = line.stale.filter(row => row.entryId !== adoptedRequest);
 	}
@@ -1592,6 +1605,7 @@ export function restore(
 		entries: restored,
 		queue: line.queue,
 		...(line.stale.length ? { staleRows: line.stale } : {}),
+		...(failedRow ? { senders: new Map([[failedRow.entryId, failedRow.userId]]) } : {}),
 		waiting: [],
 		sending: Promise.resolve(),
 		pendingSends: 0,
@@ -1607,6 +1621,9 @@ export function restore(
 	if (adopting) {
 		// Busy, so nothing in line starts beside it, until its client takes it back or it ends.
 		chat.adopting = { handed: handed!, chat: half!, done: Promise.withResolvers<void>() };
+		// Who sent the message it answers, which its Retry asks should it end here.
+		let asked = half!.request;
+		if (asked) chat.senders = new Map([[asked.entryId, asked.userId]]);
 		chat.busy = true;
 		chat.turn = { ...half!.turn };
 		if (half!.writing) chat.writing = half!.writing;
@@ -1634,6 +1651,9 @@ export function restore(
 					...(crashed.row?.focus ? { focus: crashed.row.focus } : {}),
 				}
 				: undefined);
+		// Who sent it, which its Retry asks: from the process before, or the row its turn kept.
+		let sender = half?.request?.userId ?? crashed?.row?.userId;
+		if (request && sender) chat.senders = new Map([[request.entryId, sender]]);
 		appendEntries(
 			chat,
 			failureEntry(
@@ -3897,8 +3917,20 @@ async function processRetry(
 	let { chat, room, server } = context;
 	if (chat.closed) return refuseClosed(ws, rid);
 	if (!context.config.agent) return fail(ws, rid, `${PLANNER_NAME} is not running here`);
-	let found = retryTarget(ownEntries(context), message, ws.data.handle);
+	let found = retryTarget(ownEntries(context), message);
 	if ("refusal" in found) return fail(ws, rid, found.refusal);
+	// Its sender by account, never by login alone: another account may hold that login now.
+	let sender = chat.senders?.get(message);
+	if (sender === undefined) {
+		return fail(
+			ws,
+			rid,
+			"Chopin restarted since this reply failed, so it can't be retried. Send the message again.",
+		);
+	}
+	if (sender !== ws.data.principalId) {
+		return fail(ws, rid, "only the person who sent the message can retry its reply");
+	}
 	let unattached = await context.plannerNotAttached?.();
 	if (unattached) {
 		return fail(ws, rid, unattached.message, "planner-not-attached", unattached.reason);
@@ -3917,6 +3949,12 @@ async function processRetry(
 		if (!child) return fail(ws, rid, "the open child document is unavailable");
 		focus = { channelId: child.id, title: child.title };
 	}
+	// Asked again after what was awaited: the machine may have gone meanwhile, and a Retry takes the
+	// failed reply out only for a turn that can start.
+	unattached = await context.plannerNotAttached?.();
+	if (unattached) {
+		return fail(ws, rid, unattached.message, "planner-not-attached", unattached.reason);
+	}
 	if (chat.closed) return refuseClosed(ws, rid);
 	if (chat.busy || chat.starting) return fail(ws, rid, `${PLANNER_NAME} is already replying`);
 	if (lineAhead(chat) || chat.lining) {
@@ -3929,7 +3967,7 @@ async function processRetry(
 	// A process that is stopping starts no turn, and says nothing: the browser may ask the next one.
 	if (startsHeld) return refuseClosed(ws, rid);
 	// Read again: the transcript may have moved on while the machine and the child were checked.
-	let target = retryTarget(ownEntries(context), message, ws.data.handle);
+	let target = retryTarget(ownEntries(context), message);
 	if ("refusal" in target) return fail(ws, rid, target.refusal);
 	let { request, removed } = target;
 	chat.busy = true;
@@ -3952,15 +3990,12 @@ async function processRetry(
 		)
 		: undefined;
 	let marked = row && await keepRow(context, row) ? retried : undefined;
-	let before = chat.entries;
-	takeOut(chat, removed);
-	turn.entryOffset = chat.entries.length;
-	if (marked) markEntry(context, marked);
-	try {
-		await context.persist();
-	} catch {
-		let added = chat.entries.filter(entry => !before.includes(entry));
-		chat.entries = [...before, ...added];
+	/** Lets go of the Retry: the failed reply stays, or comes back, and nothing starts. */
+	let undo = (before?: Wire.Entry[]) => {
+		if (before) {
+			let added = chat.entries.filter(entry => !before.includes(entry));
+			chat.entries = [...before, ...added];
+		}
 		if (marked) {
 			delete marked.turnRunning;
 			delete marked.turnWrote;
@@ -3969,8 +4004,51 @@ async function processRetry(
 		chat.busy = false;
 		chat.turn = undefined;
 		state(chat, server, room);
+	};
+	/**
+	 * Why the Retry can't go on after what it awaited, if it can't: its Planner no longer attached,
+	 * its Chat closed, or this process stopping, which starts no turn.
+	 */
+	let stopped = async (): Promise<(() => void) | undefined> => {
+		let gone: Awaited<ReturnType<NonNullable<Room["plannerNotAttached"]>>>;
+		try {
+			gone = await context.plannerNotAttached?.();
+		} catch (err) {
+			console.error("[chat] could not tell whether the Planner is attached for a Retry:", err);
+			return () => fail(ws, rid, "could not retry the reply", PASSING);
+		}
+		if (gone) return () => fail(ws, rid, gone.message, "planner-not-attached", gone.reason);
+		if (chat.closed || startsHeld) return () => refuseClosed(ws, rid);
+		return undefined;
+	};
+	// Asked again once the row is saved, last before the failed reply is taken out: the machine may
+	// have gone meanwhile.
+	let refusal = await stopped();
+	if (refusal) {
+		undo();
+		return refusal();
+	}
+	let before = chat.entries;
+	takeOut(chat, removed);
+	turn.entryOffset = chat.entries.length;
+	if (marked) markEntry(context, marked);
+	try {
+		await context.persist();
+	} catch {
+		undo(before);
 		return fail(ws, rid, "could not retry the reply", PASSING);
 	}
+	// A process that started to stop while that was saved starts no turn, and says nothing: the
+	// message, saved as running with its row, is the next process's to pick up (`restore`), as one
+	// cut off as it ran.
+	if (startsHeld || chat.closed) {
+		chat.busy = false;
+		chat.turn = undefined;
+		state(chat, server, room);
+		return refuseClosed(ws, rid);
+	}
+	// From here it goes on as a message sent now does: a machine that goes while that was saved ends
+	// the turn it starts as dropped, with a Retry of its own.
 	reply(ws, rid, { kind: "chat:retry", ts: 0, message });
 	if (chat.closed) return;
 	broadcast(server, room, { kind: "chat:removed", ts: 0, ids: removed });
@@ -5165,6 +5243,9 @@ async function repositorySession(
 				&& (code === "no-ai-account" || code === "no-payer" || code === "planner-outdated"
 					|| code === "planner-restoring")
 			) throw cause;
+			// Its machine went before the turn could start there: the turn ends as dropped, as one its
+			// link closed under does.
+			if (isPlannerDisconnectedError(cause)) throw cause;
 			throw new Error(`Chopin's session is unavailable (${result.error.kind})`);
 		}
 		opened = result.value;
@@ -5441,6 +5522,9 @@ async function run(
 		adopted?.done.resolve();
 		return;
 	}
+	// Whose message this turn answers, by account, which only may Retry it: every member turn starts
+	// here, sent, from the line, taken back from the process before, or retried.
+	if (member) (chat.senders ??= new Map()).set(member.entryId, member.userId);
 	let thread = about?.thread;
 	// Where this turn's own messages begin, so its last word can be found again. A turn taken back
 	// from the process before began where its first entry is.
@@ -5454,6 +5538,11 @@ async function run(
 	let failed = false;
 	// What Chat said when the turn failed, which a draft's listeners hear.
 	let failedWords: string | undefined;
+	/**
+	 * The message a restart cut this turn off from, offered Retry rather than sent back: its row is
+	 * kept, so the next process knows which account sent it (`restore`).
+	 */
+	let cutForRetry: string | undefined;
 	// The turn a failure notice names, kept past `finally`, which clears the live fields.
 	let began: { request?: string; focus?: string } = {};
 	let skipped = false;
@@ -5908,15 +5997,24 @@ async function run(
 			if (requeued) {
 				let { request: _request, ...waits } = failure;
 				failure = waits;
-			}
+			} else if (chat.restartCut && startsHeld) cutForRetry = failure.request;
 			let text = requeued
 				? chopinWords(
 					`A restart interrupted this reply, so @${handle}'s message waits to be answered again.`,
 				)
 				: dropped
 				? chopinWords(
-					"The machine's connection dropped during this reply. Its open questions are kept; "
-						+ "ask again once it has reconnected.",
+					// A link closed for good took what it had open with it; one kept for its client keeps it.
+					// Only a reply a member's message asked for can be run again (`failure.request`).
+					err instanceof PlannerLinkClosedError
+						? failure.request
+							? "This session's machine disconnected during this reply. Whoever sent the message "
+								+ "can retry it once the machine is back."
+							: "This session's machine disconnected during this reply."
+						: failure.request
+						? "This session's machine disconnected during this reply. Its open questions are kept, "
+							+ "and whoever sent the message can retry it once the machine is back."
+						: "This session's machine disconnected during this reply. Its open questions are kept.",
 				)
 				: failure.kind === "tool"
 				? TOOL_UNAVAILABLE
@@ -6092,9 +6190,10 @@ async function run(
 		}
 		// Its row goes only once the turn's end is saved: until then, what was saved still says the
 		// turn runs, and a process that takes over needs the row to send its message back.
-		if (marked && ended && !handedOver && !waitsInLine(marked, lineThread(context))) {
-			await forgetRow(context, marked.id);
-		}
+		if (
+			marked && ended && !handedOver && !waitsInLine(marked, lineThread(context))
+			&& marked.id !== cutForRetry
+		) await forgetRow(context, marked.id);
 		if (jobTurn) {
 			if (chat.closed) outcome = { status: "failed", reason: DOCUMENT_CLOSED };
 			else if (persistenceError) {

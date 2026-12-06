@@ -2798,7 +2798,11 @@ describe("Agent connection background workers", () => {
 			maxAiCredits: 1,
 			aborted: new Promise<never>(() => {}),
 			openSandbox: async () => sandboxSession,
-		})).rejects.toThrow("No machine is connected to this document.");
+		})).rejects.toMatchObject({
+			message: "No machine is connected to this document.",
+			// Its machine's link is gone, which Chat tells as a dropped turn's.
+			disconnected: true,
+		});
 	});
 });
 
