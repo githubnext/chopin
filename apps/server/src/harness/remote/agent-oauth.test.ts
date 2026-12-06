@@ -34,7 +34,7 @@ function grants(delayMs = 0) {
 		[NO_SCOPE_TOKEN, { grantId: "G_unscoped", resource: AGENT, scopes: [] as string[] }],
 	]);
 	let ended = new Set<string>();
-	let state = { githubToken: MEMBER_TOKEN, userId: "U_member", accepted: 0, read: 0 };
+	let state = { githubToken: MEMBER_TOKEN, userId: "U_member", accepted: 0, read: 0, delayMs };
 	let person = (grantId: string, scopes: string[]): OAuthPerson => ({
 		grantId,
 		sessionId: "S_approved",
@@ -54,7 +54,7 @@ function grants(delayMs = 0) {
 		},
 		async current(grantId, resource) {
 			state.read++;
-			if (delayMs) await Bun.sleep(delayMs);
+			if (state.delayMs) await Bun.sleep(state.delayMs);
 			let found = [...issued.values()].find(value => value.grantId === grantId);
 			if (!found || found.resource !== resource || ended.has(grantId)) return undefined;
 			return person(grantId, found.scopes);
@@ -81,6 +81,7 @@ async function setup(
 		catalogChanged?: () => void;
 		gateTimeoutMs?: number;
 		pendingTimeoutMs?: number;
+		authorityTimeoutMs?: number;
 	} = {},
 ) {
 	let base = await linkAuth();
@@ -97,6 +98,9 @@ async function setup(
 		...(options.pendingTimeoutMs === undefined
 			? {}
 			: { pendingTimeoutMs: options.pendingTimeoutMs }),
+		...(options.authorityTimeoutMs === undefined
+			? {}
+			: { options: { authorityTimeoutMs: options.authorityTimeoutMs } }),
 	});
 	stops.push(() => server.stop());
 	return { ...base, ...issued, server, granted };
@@ -123,6 +127,93 @@ async function holding(
 }
 
 const RESUME = { type: "resume", sessions: [{ session: "planner-session", requests: [] }] };
+
+/**
+ * Counts the grant reads `oauth` answers and, at the read numbered `at`, acts as a test asks: the
+ * grant ends first, or the read waits for `release`, or never answers. A check that also asks
+ * admission reads the grant twice, before and after.
+ */
+function readsOf(oauth: OAuthServer, ended: Set<string>) {
+	let current = oauth.current.bind(oauth);
+	let count = 0;
+	let plans = new Map<number, "end" | "hang" | Promise<unknown>>();
+	oauth.current = async (grantId, resource) => {
+		let plan = plans.get(++count);
+		if (plan === "end") ended.add(grantId);
+		else if (plan === "hang") await new Promise(() => {});
+		else if (plan) await plan;
+		return await current(grantId, resource);
+	};
+	return {
+		get count() {
+			return count;
+		},
+		at(read: number, plan: "end" | "hang" | Promise<unknown>) {
+			plans.set(read, plan);
+		},
+	};
+}
+
+/** Waits, briefly, until `condition` holds. */
+async function until(condition: () => boolean) {
+	for (let tries = 0; !condition(); tries++) {
+		if (tries > 200) throw new Error("condition never held");
+		await Bun.sleep(10);
+	}
+}
+
+/** A promise a test settles when it chooses. */
+function gate() {
+	let open!: () => void;
+	let opened = new Promise<void>(resolve => (open = resolve));
+	return { open, opened };
+}
+
+/**
+ * A session on the server's newest link, as its client `raw`, with a question it asked still open:
+ * what a link that drops keeps for its client to resume.
+ */
+async function asking(
+	server: Awaited<ReturnType<typeof setup>>["server"],
+	raw: Awaited<ReturnType<typeof rawLink>>,
+	channelId: string,
+) {
+	let link = server.links.at(-1)!;
+	let started = raw.next("start").then(start => {
+		raw.send({ type: "started", session: start.session });
+	});
+	// Members see the question and nobody answers it: it waits as long as the test runs.
+	let unanswered = (...args: unknown[]) =>
+		new Promise((_, reject) => {
+			let { signal } = args.at(-1) as { signal: AbortSignal };
+			signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+		});
+	await link.startSession("planner-session", {
+		channelId,
+		isolated: false,
+		humanInput: () =>
+			({
+				confirm: unanswered,
+				select: unanswered,
+				input: unanswered,
+				editor: unanswered,
+				questionnaire: unanswered,
+			}) as never,
+	});
+	await started;
+	raw.send({
+		type: "input-request",
+		request: "ask-1",
+		session: "planner-session",
+		input: { method: "confirm", title: "Trust the toolchain?", message: "Its checks pass." },
+	});
+	await until(() => link.waiting);
+}
+
+const RESUME_ASKING = {
+	type: "resume",
+	sessions: [{ session: "planner-session", requests: ["ask-1"] }],
+};
 
 describe("the agent link as a protected resource", () => {
 	it("challenges a request with no token with its own resource metadata and scope", async () => {
@@ -232,19 +323,15 @@ describe("the agent link as a protected resource", () => {
 
 	it("attaches nothing when the grant ends while the attach waits for the document", async () => {
 		let { server, channel, ended, oauth } = await setup({ revalidateEveryMs: 60 * 60_000 });
-		// An attach reads the grant before its lookups, after them, and in the document's queue last
-		// before it takes the Planner: the grant ends at that last read.
-		let current = oauth.current.bind(oauth);
-		let reads = 0;
-		oauth.current = async (grantId, resource) => {
-			if (++reads === 3) ended.add("G_agent");
-			return await current(grantId, resource);
-		};
+		// An attach checks the grant before its lookups (reads 1 and 2), after them (3 and 4), and in
+		// the document's queue last before it takes the Planner (5 and 6): the grant ends at read 5.
+		let reads = readsOf(oauth, ended);
+		reads.at(5, "end");
 		let raw = await rawLink(server.url, AGENT_TOKEN);
 		raw.send({ type: "attach", version: AGENT_VERSION, document: channel.id });
 		expect(await raw.next("refused")).toMatchObject({ code: "access-revoked" });
 		await raw.closed;
-		expect(reads).toBe(3);
+		expect(reads.count).toBe(5);
 		expect(server.links).toEqual([]);
 		expect(server.attachments.attached(channel.id)).toBe(false);
 	});
@@ -254,32 +341,28 @@ describe("the agent link as a protected resource", () => {
 		let first = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
 		await holding(server, first, channel.id);
 		let second = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
-		// A takeover reads the grant as it starts, and again in the document's queue, last before it
-		// closes the earlier link: the grant ends between the two.
-		let current = oauth.current.bind(oauth);
-		let reads = 0;
-		oauth.current = async (grantId, resource) => {
-			if (++reads === 2) ended.add("G_agent");
-			return await current(grantId, resource);
-		};
+		// A takeover checks the grant as it starts (reads 1 and 2), and again in the document's queue
+		// (3 and 4), last before it closes the earlier link: the grant ends between the two checks.
+		let reads = readsOf(oauth, ended);
+		reads.at(3, "end");
 		second.send(RESUME);
 		expect(await second.next("refused")).toMatchObject({ code: "access-revoked" });
 		await second.closed;
-		expect(reads).toBe(2);
+		expect(reads.count).toBe(3);
 		expect(server.links).toHaveLength(1);
 		expect(first.socket.readyState).toBe(WebSocket.OPEN);
 		first.socket.close();
 	});
 
 	it("takes nothing back on a resume whose grant can't be read in time", async () => {
-		let { server, channel } = await setup({
+		let { server, channel, state } = await setup({
 			revalidateEveryMs: 60 * 60_000,
-			checkMs: 150,
 			gateTimeoutMs: 50,
 		});
 		let first = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
 		await holding(server, first, channel.id);
 		let second = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		state.delayMs = 150;
 		second.send(RESUME);
 		// The takeover's own reads take their time; the resume's check of the grant may not.
 		expect(await second.next("refused")).toMatchObject({ code: "unavailable" });
@@ -289,10 +372,11 @@ describe("the agent link as a protected resource", () => {
 	});
 
 	it("ends a link whose frames pile up behind its takeover, taking none of them and displacing nothing", async () => {
-		let { server, channel } = await setup({ revalidateEveryMs: 60 * 60_000, checkMs: 400 });
+		let { server, channel, state } = await setup({ revalidateEveryMs: 60 * 60_000 });
 		let first = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
 		await holding(server, first, channel.id);
 		let second = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		state.delayMs = 400;
 		second.send(RESUME);
 		for (let frame = 0; frame < 300; frame++) {
 			second.send({ type: "input-cancel", request: `cancel-${frame}` });
@@ -307,14 +391,14 @@ describe("the agent link as a protected resource", () => {
 	});
 
 	it("ends a link whose takeover takes too long, and the takeover, decided later, displaces nothing", async () => {
-		let { server, channel } = await setup({
+		let { server, channel, state } = await setup({
 			revalidateEveryMs: 60 * 60_000,
-			checkMs: 200,
 			pendingTimeoutMs: 50,
 		});
 		let first = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
 		await holding(server, first, channel.id);
 		let second = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		state.delayMs = 200;
 		second.send(RESUME);
 		expect(await second.next("refused")).toMatchObject({ code: "unavailable" });
 		await second.closed;
@@ -322,6 +406,94 @@ describe("the agent link as a protected resource", () => {
 		expect(first.socket.readyState).toBe(WebSocket.OPEN);
 		expect(server.links).toHaveLength(1);
 		first.socket.close();
+	});
+
+	it("attaches nothing when the grant ends while the person's admission is checked in the document's queue", async () => {
+		let { server, channel, ended, auth, oauth } = await setup({ revalidateEveryMs: 60 * 60_000 });
+		let admission = auth.admission;
+		let reads = readsOf(oauth, ended);
+		// Admission is asked by each attach check and by the document's lookup, the fourth time in the
+		// document's queue: the grant ends while it is.
+		let user = admission.user.bind(admission);
+		let asked = 0;
+		admission.user = async (token: string) => {
+			if (++asked === 4) ended.add("G_agent");
+			return await user(token);
+		};
+		let raw = await rawLink(server.url, AGENT_TOKEN);
+		raw.send({ type: "attach", version: AGENT_VERSION, document: channel.id });
+		expect(await raw.next("refused")).toMatchObject({ code: "access-revoked" });
+		await raw.closed;
+		expect(asked).toBe(4);
+		// Refused by the grant read after that admission check: the sixth read, the last.
+		expect(reads.count).toBe(6);
+		expect(server.attachments.attached(channel.id)).toBe(false);
+	});
+
+	it("lets the document's next attach through when one's check of the grant in its queue never answers", async () => {
+		let { server, channel, oauth, ended } = await setup({
+			revalidateEveryMs: 60 * 60_000,
+			authorityTimeoutMs: 100,
+		});
+		let reads = readsOf(oauth, ended);
+		reads.at(5, "hang");
+		let stuck = await rawLink(server.url, AGENT_TOKEN);
+		stuck.send({ type: "attach", version: AGENT_VERSION, document: channel.id });
+		expect(await stuck.next("refused")).toMatchObject({ code: "unavailable" });
+		let next = await attached(server.url, AGENT_TOKEN, channel.id);
+		expect(server.attachments.attached(channel.id)).toBe(true);
+		next.socket.close();
+	});
+
+	it("keeps what a client sent after its resume behind it while the resume checks the grant", async () => {
+		let { server, channel, oauth, ended } = await setup({ revalidateEveryMs: 60 * 60_000 });
+		let first = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		await asking(server, first, channel.id);
+		let second = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		// The takeover checks the grant twice (reads 1 to 4) and once more before it binds (5 and 6);
+		// the resume's own check, read 7, waits.
+		let reads = readsOf(oauth, ended);
+		let held = gate();
+		reads.at(7, held.opened);
+		second.send(RESUME_ASKING);
+		// A frame after the resume: taken before the resume settled, it would let the earlier link's
+		// work go.
+		second.send({ type: "input-cancel", request: "nothing" });
+		await until(() => reads.count >= 7);
+		held.open();
+		expect(await second.next("resumed")).toMatchObject({
+			sessions: [{ session: "planner-session", requests: ["ask-1"] }],
+		});
+		first.socket.close();
+		second.socket.close();
+	});
+
+	it("leaves the earlier link's work for its client when a takeover runs past its deadline after closing that link", async () => {
+		let { server, channel, oauth, ended } = await setup({
+			revalidateEveryMs: 60 * 60_000,
+			pendingTimeoutMs: 300,
+		});
+		let first = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		await asking(server, first, channel.id);
+		let second = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		// The check before the takeover binds (read 5) waits past the deadline, after the earlier link
+		// was closed.
+		let reads = readsOf(oauth, ended);
+		let held = gate();
+		reads.at(5, held.opened);
+		second.send(RESUME_ASKING);
+		expect(await second.next("refused")).toMatchObject({ code: "unavailable" });
+		held.open();
+		await until(() => reads.count >= 6);
+		await Bun.sleep(50);
+		// The client comes back once more, and takes back what the earlier link ran.
+		let third = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		third.send(RESUME_ASKING);
+		expect(await third.next("resumed")).toMatchObject({
+			sessions: [{ session: "planner-session", requests: ["ask-1"] }],
+		});
+		first.socket.close();
+		third.socket.close();
 	});
 
 	it("runs no host tool a turn asks for once the grant has ended mid-turn", async () => {
@@ -416,8 +588,9 @@ describe("the agent link as a protected resource", () => {
 	});
 
 	it("ends a link whose frames pile up behind a slow check, taking none of them", async () => {
-		let { server, channel } = await setup({ revalidateEveryMs: 60 * 60_000, checkMs: 1_000 });
+		let { server, channel, state } = await setup({ revalidateEveryMs: 60 * 60_000 });
 		let raw = await attached(server.url, AGENT_TOKEN, channel.id);
+		state.delayMs = 1_000;
 		raw.send({
 			type: "input-request",
 			request: "ask-1",
@@ -433,12 +606,12 @@ describe("the agent link as a protected resource", () => {
 	});
 
 	it("lets nothing through when a check of the grant takes too long", async () => {
-		let { server, channel } = await setup({
+		let { server, channel, state } = await setup({
 			revalidateEveryMs: 60 * 60_000,
-			checkMs: 1_000,
 			gateTimeoutMs: 50,
 		});
 		let raw = await attached(server.url, AGENT_TOKEN, channel.id);
+		state.delayMs = 1_000;
 		raw.send({
 			type: "input-request",
 			request: "ask-1",

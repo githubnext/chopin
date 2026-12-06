@@ -1677,6 +1677,9 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 		if (!grant || grant.resource !== target || !standing(grant, now)) return undefined;
 		let held = await login(grant.userId);
 		if (!held || held.user.id !== grant.userId) return undefined;
+		// The grant again, the last thing read: one revoked while the login was found doesn't pass.
+		let still = await storage.oauth.grant(grantId);
+		if (!still || still.userId !== grant.userId || !standing(still, clock())) return undefined;
 		return {
 			grantId: grant.id,
 			sessionId: grant.sessionId,

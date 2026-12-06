@@ -127,7 +127,27 @@ export type PlannerAttachmentOptions = {
 	 * (`MachineMay`): a hold rebuilt on a machine that may no longer hold its Planner is stale.
 	 */
 	machineMay: MachineMay;
+	/** How long a request's `authority` may hold the document's queue (`AUTHORITY_TIMEOUT_MS`). */
+	authorityTimeoutMs?: number;
 };
+
+/**
+ * How long a request's own authority may take to answer inside the document's queue, which waits
+ * behind it, before the request is refused as unavailable.
+ */
+const AUTHORITY_TIMEOUT_MS = 10_000;
+
+/** A request whose authority couldn't be read in time, or whose link ended while it waited. */
+const AUTHORITY_UNAVAILABLE = {
+	ok: false,
+	code: "unavailable",
+	message: "Chopin couldn't check this connection's sign-in in time.",
+} as const;
+const LINK_ENDED = {
+	ok: false,
+	code: "unavailable",
+	message: "The connection ended before it took the document.",
+} as const;
 
 /** What a document's members are told about its Planner: only the holder's login and state. */
 export type PlannerAttachment = Session.PlannerAttachment;
@@ -999,6 +1019,27 @@ export class PlannerAttachments {
 	}
 
 	/**
+	 * The request's own authority, asked in the document's queue and given at most
+	 * `authorityTimeoutMs`, so a read that doesn't answer refuses this request rather than holding
+	 * up the document's next one.
+	 */
+	async #authority(request: AttachRequest): Promise<AttachRefusal | undefined> {
+		if (!request.authority) return undefined;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let late = new Promise<AttachRefusal>(resolve => {
+			timer = setTimeout(
+				() => resolve(AUTHORITY_UNAVAILABLE),
+				this.#options.authorityTimeoutMs ?? AUTHORITY_TIMEOUT_MS,
+			);
+		});
+		try {
+			return await Promise.race([request.authority(), late]);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	/**
 	 * A resume that names a session `earlier` holds shows its client left that link: it is closed
 	 * as the unexpected drop it is, its work parked, and this link attaches and takes it. Any
 	 * other first message, or another link already holding the document, is refused as before.
@@ -1011,16 +1052,10 @@ export class PlannerAttachments {
 		ending: number,
 	): Promise<AttachGrant | AttachRefusal> {
 		return this.#serialized(request.channelId, async () => {
-			let refused = await request.authority?.();
+			let refused = await this.#authority(request);
 			if (refused) return refused;
 			// A link that ended while its takeover waited, as at its deadline, displaces nothing.
-			if (!link.attached) {
-				return {
-					ok: false,
-					code: "unavailable",
-					message: "The connection ended before it took the document back.",
-				};
-			}
+			if (link.ended) return LINK_ENDED;
 			// The document archived, or was deleted, while this link waited for its first message.
 			if ((this.#endings.get(request.channelId) ?? 0) !== ending) return documentEndedRefusal();
 			let current = this.#holds.get(request.channelId);
@@ -1064,6 +1099,12 @@ export class PlannerAttachments {
 			held && !returning
 			&& (request.login ? held.ownerSessionId !== request.login : held.machine !== undefined)
 		) {
+			// Another's hold, and the work it parked, end only for a request whose authority stands.
+			if (this.#holds.get(channelId) === held) {
+				let refused = await this.#authority(request);
+				if (pending.invalidated) return pending.invalidated;
+				if (refused) return refused;
+			}
 			if (this.#holds.get(channelId) === held) {
 				this.#drop(held);
 				await this.#release(held);
@@ -1089,14 +1130,18 @@ export class PlannerAttachments {
 		if (held && this.#holds.get(channelId) === held) {
 			let stored = await this.#auth.storage.channels.readAgent(channelId, now);
 			let live = await this.#auth.sessions.resolve(held.ownerSessionId);
-			let refused = live ? await request.authority?.() : undefined;
+			let refused = live ? await this.#authority(request) : undefined;
 			if (pending.invalidated) return pending.invalidated;
 			if (refused) return refused;
 			if (
 				live && this.#holds.get(channelId) === held
 				&& stored?.agent?.ownerSessionId === held.ownerSessionId
 				&& stored.agent.generation === held.generation
-			) return this.#bind(held, link);
+			) {
+				// A link that ended while this waited takes nothing: the hold, and what it parked, stay.
+				if (link.ended) return LINK_ENDED;
+				return this.#bind(held, link);
+			}
 			this.#drop(held);
 			if (!live) await this.#release(held);
 		}
@@ -1129,12 +1174,12 @@ export class PlannerAttachments {
 			?? (live ? undefined : endedRefusal(this.#auth.config.origin, hold, false));
 		if (!refusal) {
 			try {
-				refusal = await request.authority?.();
+				refusal = await this.#authority(request);
 			} catch (error) {
 				await this.#release(hold);
 				throw error;
 			}
-			refusal ??= pending.invalidated;
+			refusal ??= pending.invalidated ?? (link.ended ? LINK_ENDED : undefined);
 		}
 		if (refusal) {
 			await this.#release(hold);

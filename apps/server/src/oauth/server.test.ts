@@ -1539,6 +1539,22 @@ describe("what Chopin's OAuth server holds an app to", () => {
 		expect(await storage.oauth.list("U_alice")).toEqual([]);
 	});
 
+	it("refuses a token whose grant ends while its person's login is found", async () => {
+		let harness = setup();
+		let tokens = await harness.connect(await harness.register());
+		let person = await harness.auth.oauth!.accept(tokens.access_token);
+		expect(person?.user.login).toBe("alice");
+		// The login is found after the grant is read; the grant ends meanwhile.
+		let refusals = harness.storage.githubRefusals;
+		let refusedAt = refusals.refusedAt.bind(refusals);
+		refusals.refusedAt = async (userId: string) => {
+			await harness.storage.oauth.revoke(person!.grantId, harness.clock.now);
+			return await refusedAt(userId);
+		};
+		expect(await harness.auth.oauth!.accept(tokens.access_token)).toBeUndefined();
+		expect(await harness.auth.oauth!.current(person!.grantId, RESOURCE)).toBeUndefined();
+	});
+
 	it("ends a grant by its access token too, and answers another client's or an unknown token as revoked without ending anything", async () => {
 		let { register, connect, handle, mcp, refresh } = setup();
 		let clientId = await register();

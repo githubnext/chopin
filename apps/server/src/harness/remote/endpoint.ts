@@ -467,7 +467,12 @@ export function agentLink(
 			return false;
 		}
 		caller.oauthToken = person.githubToken;
-		if (admitted) await auth.admission.user(caller.oauthToken);
+		if (!admitted) return true;
+		await auth.admission.user(caller.oauthToken);
+		// The grant again after admission's wait, read last: one revoked meanwhile doesn't pass.
+		let still = await auth.oauth?.current(grant.id, agentResource!);
+		if (!still || still.user.id !== caller.user.id || !still.scopes.includes(ATTACH)) return false;
+		caller.oauthToken = still.githubToken;
 		return true;
 	}
 	/** An attach, or a takeover, by a caller whose grant ended: refused, nothing taken. */
