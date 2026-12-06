@@ -39,36 +39,64 @@ const POOL_MACHINE = {
 
 export type Machine = {
 	credential(document: string): Promise<string | undefined>;
+	/**
+	 * A credential renewed for a backend that runs: asked as `credential` is, but tallied in
+	 * `renewals` instead of the run's calls, as one not answered during a hand-over is asked again.
+	 */
+	renewCredential(document: string): Promise<string | undefined>;
 	reconnect(): Promise<void>;
 	poll(planners: string[]): Promise<{ kind?: string; planners?: Array<{ id: string }> }>;
 	disconnect(): Promise<unknown>;
 };
 
+/** How a backend's Planner credential was kept: renewals answered, asked again, and run out first. */
+export type CredentialReport = { renewed: number; retried: number; lapses: number };
+
 /**
- * A backend's Planner credential, renewed from its machine 5 minutes before each would end, as the
+ * A backend's Planner credential, renewed (`issue`) 5 minutes before each would end, as the
  * connector renews the one it writes for a Planner (`CHOPIN_PLANNER_TOKEN_FILE`): a credential
- * opens links for `PLANNER_CREDENTIAL_MS` only, and a backend resumes after a restart however
- * long it has run. A renewal that isn't answered keeps the one it has and is asked again soon.
+ * opens links for `PLANNER_CREDENTIAL_MS` only, and a backend resumes after a restart however long
+ * it has run. A renewal that isn't answered, as one asked during a hand-over, keeps the one it has
+ * and is asked again soon; it counts as `retried`, and only a credential that runs out before a
+ * renewal is answered counts as a lapse.
  */
 export function renewedCredential(
-	machine: Pick<Machine, "credential">,
-	document: string,
+	issue: () => Promise<string | undefined>,
 	first: string,
-	options: { everyMs?: number; retryMs?: number } = {},
-): { current(): string; stop(): void } {
-	let { everyMs = PLANNER_CREDENTIAL_MS - 5 * 60_000, retryMs = 30_000 } = options;
+	options: { everyMs?: number; retryMs?: number; lifeMs?: number } = {},
+): { current(): string; report(): CredentialReport; stop(): void } {
+	let {
+		lifeMs = PLANNER_CREDENTIAL_MS,
+		everyMs = lifeMs - 5 * 60_000,
+		retryMs = 30_000,
+	} = options;
 	let current = first;
+	let issuedAt = performance.now();
+	let lapsed = false;
+	let report: CredentialReport = { renewed: 0, retried: 0, lapses: 0 };
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let stopped = false;
 	let renew = async () => {
-		let renewed = await machine.credential(document).catch(() => undefined);
+		let renewed = await issue().catch(() => undefined);
 		if (stopped) return;
-		if (renewed) current = renewed;
+		if (renewed) {
+			current = renewed;
+			issuedAt = performance.now();
+			lapsed = false;
+			report.renewed++;
+		} else {
+			report.retried++;
+			if (!lapsed && performance.now() - issuedAt >= lifeMs) {
+				lapsed = true;
+				report.lapses++;
+			}
+		}
 		timer = setTimeout(renew, renewed ? everyMs : retryMs);
 	};
 	timer = setTimeout(renew, everyMs);
 	return {
 		current: () => current,
+		report: () => ({ ...report }),
 		stop() {
 			stopped = true;
 			clearTimeout(timer);
@@ -96,6 +124,8 @@ export async function pairMachine(
 	cookie: string,
 	label: string,
 	calls: Calls,
+	/** Where its backends' renewals are tallied, apart from `calls`. */
+	renewals: Calls = new Calls(),
 ): Promise<Machine> {
 	let key = await mintPoolKey(origin, cookie, label);
 	let post = (
@@ -104,8 +134,9 @@ export async function pairMachine(
 		body: unknown,
 		extra: Record<string, string> = {},
 		expected: number[] = [],
+		tally: Calls = calls,
 	) =>
-		calls.fetch(what, new URL(path, origin).href, {
+		tally.fetch(what, new URL(path, origin).href, {
 			method: "POST",
 			headers: {
 				"content-type": "application/json",
@@ -135,6 +166,18 @@ export async function pairMachine(
 			let issued = await post("planner credential", "/api/connector/planner", { document }, {
 				authorization: `Bearer ${paired.token}`,
 			});
+			if (!issued?.ok) return undefined;
+			return ((await issued.json()) as { token: string }).token;
+		},
+		renewCredential: async document => {
+			let issued = await post(
+				"planner credential renewal",
+				"/api/connector/planner",
+				{ document },
+				{ authorization: `Bearer ${paired.token}` },
+				[],
+				renewals,
+			);
 			if (!issued?.ok) return undefined;
 			return ((await issued.json()) as { token: string }).token;
 		},
