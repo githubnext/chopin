@@ -271,7 +271,13 @@ import type { DocumentSummaryInput } from "./jobs/document-summary";
 import type { JobDefinition } from "./jobs/registry";
 import type { InvestigationPlacement } from "./plan/room";
 import { type LeaseCause, mayLease } from "./experiments/lease-cause";
-import { focusReport, inView, TypingWakes, typingWakes } from "./experiments/view-activity";
+import {
+	focusReport,
+	inView,
+	TypingWakes,
+	typingWakes,
+	viewNow,
+} from "./experiments/view-activity";
 import type {
 	ChannelRecord,
 	JsonValue,
@@ -2086,7 +2092,7 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 
 		case "session:focus": {
 			// In view with focus: a runner the document has stays awake. Taken once a while per socket.
-			if (focusReport(ws.data, Date.now())) await experiments?.plannerFocused(room.id);
+			if (focusReport(ws.data, viewNow())) await experiments?.plannerFocused(room.id);
 			return;
 		}
 
@@ -2683,7 +2689,7 @@ async function typingWake(room: Rooms.Room, ws: Socket): Promise<void> {
 			reconnecting: plannerAttachments.reconnecting(room.id),
 		},
 	);
-	if (!wakes || !typingWakesTaken.take(room.id, Date.now())) return;
+	if (!wakes || !typingWakesTaken.take(room.id, viewNow())) return;
 	await experiments.plannerAsked(room.id, "composer-typing", ws.data.principalId).catch(err =>
 		console.error("chopin: could not wake a Planner for someone typing -", err)
 	);
@@ -4525,7 +4531,7 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 	documentFocused: id =>
 		Rooms.all().some(room =>
 			(room.id === id || room.parentChannelId === id)
-			&& Array.from(room.members.values()).some(member => inView(member.data.focusedAt, Date.now()))
+			&& Array.from(room.members.values()).some(member => inView(member.data.focusedAt, viewNow()))
 		),
 	plannerStatus: announcePlanner,
 	runnerChanged: announceRunner,
