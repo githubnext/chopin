@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { baseCheckpoint } from "./base-builder";
+import { baseCheckpoint, baseEngineArgs } from "./base-builder";
 
 const attestation = { v: 1, keyId: "c".repeat(16), payload: "base", signature: "A".repeat(86) };
 
@@ -29,4 +29,17 @@ test("a base checkpoint without a handle, an attestation or a known position is 
 	) {
 		expect(baseCheckpoint(answer)).toBeUndefined();
 	}
+});
+
+test("a base build calls the host snapshot CLI's host commands through the helper", () => {
+	expect(baseEngineArgs(["checkpoint", "--image", "/srv/images/b.img"], "/run/pool/images.sock"))
+		.toEqual([
+			"host",
+			"checkpoint",
+			"--image",
+			"/srv/images/b.img",
+			"--mount-helper",
+			"/run/pool/images.sock",
+			"--json",
+		]);
 });
