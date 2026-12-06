@@ -14,6 +14,7 @@ import {
 	POOL_RUNNER_START_DEADLINE_MS,
 	POOL_RUNNER_UNSAVED_MS,
 	restore,
+	RUN_COPY,
 	spareRunner,
 	step,
 } from "./runner-machine";
@@ -87,7 +88,7 @@ describe("a pool runner", () => {
 		expect(back.state).toMatchObject({ vm: "closing", closeWhy: "start-deadline" });
 	});
 
-	test("is waited for once its connector said goodbye as its machine's last connection ended, while what began there is its Planner alone: never a build, a silent connection, nor once gone", () => {
+	test("is waited for once its connector said goodbye as its machine's last connection ended, while no build or investigation is there: never a silent connection, nor once gone", () => {
 		let attached = run([
 			[0, { ...LEASE, kind: "planner" }],
 			[1, { type: "planner-attached", saved: true }],
@@ -127,6 +128,31 @@ describe("a pool runner", () => {
 		// One where nothing began is waited for however its connection ended.
 		let leased = run([[0, { ...LEASE, kind: "planner" }], [1, { type: "disconnected" }]]).state;
 		expect(awaitsConnection(leased, false)).toBe(true);
+	});
+
+	test("whose connector said goodbye with builds there, ends only those: each copy owed and the line told, its Planner kept, then waited for", () => {
+		let state = run([
+			[0, { ...LEASE, kind: "planner" }],
+			[1, { type: "planner-attached", saved: true }],
+			[2, { type: "adopt", kind: "run" }],
+			[3, { type: "run-started" }],
+			[4, { type: "disconnected" }],
+		]).state;
+		expect(state.runs).toBe(1);
+		expect(awaitsConnection(state, true)).toBe(false);
+		let lost = step(state, { type: "runs-lost" }, 5);
+		expect(lost.effects).toEqual([
+			{ type: "requeue-or-report", kind: "run" },
+			{ type: "end-run-copy", withdraw: RUN_COPY },
+		]);
+		expect(lost.state).toMatchObject({ vm: "open", planner: "idle", runs: 0 });
+		expect(lost.state.gone).toBeUndefined();
+		expect(awaitsConnection(lost.state, true)).toBe(true);
+		// Never once gone, nor while connected.
+		let gone = run([[5 + POOL_RUNNER_RECOVERY_MS, { type: "tick" }]], state).state;
+		expect(step(gone, { type: "runs-lost" }, 6 + POOL_RUNNER_RECOVERY_MS).effects).toEqual([]);
+		let connected = run([[5, { type: "connected" }]], state).state;
+		expect(step(connected, { type: "runs-lost" }, 6).effects).toEqual([]);
 	});
 
 	test("holds what its Planner hasn't saved while its record says so: a turn running or ended unsaved, or read back unsaved after a restart", () => {

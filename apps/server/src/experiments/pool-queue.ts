@@ -206,10 +206,14 @@ export class PoolQueue {
 	/**
 	 * A pool machine is gone (its connection expired, or it was revoked): every item admitted there
 	 * and not released leaves it, with the turn it took, for the caller to put back in line, where
-	 * it goes ahead of what was asked for after it, or to report.
+	 * it goes ahead of what was asked for after it, or to report. With `kind`, only the items of that
+	 * kind leave, as a machine whose connector stopped loses the builds and investigations that ran
+	 * under it while its Planner waits for its next connection.
 	 */
-	machineLost(machineId: string): PoolItem[] {
-		let lost = [...this.#admitted.values()].filter(value => value.machineId === machineId);
+	machineLost(machineId: string, kind?: PoolItem["kind"]): PoolItem[] {
+		let lost = [...this.#admitted.values()].filter(value =>
+			value.machineId === machineId && (kind === undefined || value.item.kind === kind)
+		);
 		for (let { item, turn } of lost) {
 			this.#admitted.delete(item.id);
 			if (turn) this.#turns[item.kind].undo(item.userId, turn);

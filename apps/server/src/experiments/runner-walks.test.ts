@@ -669,7 +669,7 @@ describe("PoolRunner walks through the real server", () => {
 										login: "member",
 										body: {},
 									});
-								} else await vms[r!].disconnect();
+								} else await vms[r!].lose();
 								break;
 							case "Forget":
 								delete vms[r!];

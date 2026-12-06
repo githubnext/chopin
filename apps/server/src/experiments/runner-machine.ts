@@ -95,8 +95,8 @@ export type RunnerState = {
 	quietSince?: number;
 	/**
 	 * A launch of its document began here (`RunnerFacts.claimed`): once its machine's last connection
-	 * ends, it is waited for only where its connector said goodbye and what began there is its
-	 * Planner alone (`awaitsConnection`).
+	 * ends, it is waited for only where its connector said goodbye, its builds and investigations
+	 * running there ended first (`runs-lost`, `awaitsConnection`).
 	 */
 	claimed?: true;
 	/** When its Planner last attached here, which the server's log of its close says. */
@@ -199,6 +199,13 @@ export type RunnerEvent =
 	/** Its Planner left it another way (moved, or yielded): whoever moved it ends its copy here. */
 	| { type: "planner-left" }
 	| { type: "gone"; why: Gone }
+	/**
+	 * Its connector stopped, saying goodbye, while the VM stays: the builds and investigations there
+	 * ran under its process and ended with it, so each goes back in line or ends saying so, as a lost
+	 * machine's do, once its copy there ends. Its Planner waits for the next connection
+	 * (`awaitsConnection`).
+	 */
+	| { type: "runs-lost" }
 	/** The scaler or an operator asks to drain it: never a document's runner. */
 	| { type: "drain-requested" }
 	/** ... to lift the drain: only from a spare made at its OS's size now (`currentSize`). */
@@ -349,7 +356,8 @@ export type RunnerEffect =
 	}
 	/** Its document's Planner started there: it attached. */
 	| { type: "planner-started"; document?: string }
-	| { type: "requeue-or-report" }
+	/** What the line admitted there leaves it, to go back in line or be reported: only runs, with `kind`. */
+	| { type: "requeue-or-report"; kind?: "run" }
 	/** The Planner its connector reports is adopted there, as its lease says the runner is its. */
 	| { type: "adopt-reported"; lease: RunnerLease }
 	| { type: "released"; document?: string }
@@ -547,14 +555,23 @@ export function nothingStarted(state: RunnerState): boolean {
  * goodbye as it ended it (`farewell`), as it does as it stops, and what began there is its Planner
  * alone. A connector's restart (`systemctl --user restart chopin`) ends its Planner with its process
  * but leaves the VM, and the image its files are on, where they were: its next connection starts
- * the Planner again there, on those files. A connection that went silent may be a VM lost, so is
- * not waited for then, nor is a build or investigation that began there, which ends with its
- * connector's process, nor a runner gone or being spent.
+ * the Planner again there, on those files. A build or investigation there ends with its
+ * connector's process, so it goes back in line or ends saying so first, as a lost machine's do
+ * (`plannerAwaits`). A connection that went silent may be a VM lost, so is not waited for then, nor
+ * is a runner gone or being spent.
  */
 export function awaitsConnection(state: RunnerState, farewell: boolean): boolean {
 	if (nothingStarted(state)) return true;
-	return farewell && live(state) && !state.connected && !state.gone && !spending(state)
-		&& state.runs === 0;
+	return farewell && plannerAwaits(state) && state.runs === 0;
+}
+
+/**
+ * Whether a VM whose connector said goodbye as its machine's last connection ended keeps its
+ * Planner waited for once the builds and investigations there have ended (`awaitsConnection`):
+ * live, away, not gone, nor being spent.
+ */
+export function plannerAwaits(state: RunnerState): boolean {
+	return live(state) && !state.connected && !state.gone && !spending(state);
 }
 
 /**
@@ -1085,6 +1102,11 @@ export function step(
 			for (; state.runs > 0; state.runs--) owe({ type: "end-run-copy", withdraw: RUN_COPY });
 			effects.push({ type: "announce" });
 			spend();
+			break;
+		case "runs-lost":
+			if (!plannerAwaits(state) || state.runs === 0) break;
+			effects.push({ type: "requeue-or-report", kind: "run" });
+			for (; state.runs > 0; state.runs--) owe({ type: "end-run-copy", withdraw: RUN_COPY });
 			break;
 		case "drain-requested":
 			if (live(state)) effects.push({ type: "answer", status: 409, error: "machine-leased" });

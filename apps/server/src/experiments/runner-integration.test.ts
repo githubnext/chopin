@@ -2774,6 +2774,33 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 		}
 	});
 
+	it("a connector that crashes and starts again before its old connection times out keeps its runner: the Planner starts again there", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let { m1, link } = await idleUnsaved(env);
+			// It crashes, saying nothing: its Planner's process ends with it, its old connection lingers.
+			link.socket.close();
+			await Bun.sleep(30);
+			env.advance(5_000);
+			let old = env.runtime.connections.newest(m1.id)!;
+			await m1.reconnect();
+			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+			// The old connection times out after the new one opened: nothing is lost.
+			old.expiresAt = 0;
+			await env.runtime.sweep();
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", connected: true });
+			expect(env.runtime.runnerState(m1.id).gone).toBeUndefined();
+			let again = await m1.backend(AGENT_FEATURES.portableIdle);
+			await again.next("attached");
+			await m1.poll([doc]);
+			expect(env.notices.map(([, text]) => text)).not.toContain(DROPPED);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("a connection that goes silent, its connector saying nothing, may be a VM lost: it is lost at once, as before", async () => {
 		let env = await poolServer();
 		try {
@@ -2787,26 +2814,65 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 		}
 	});
 
-	it("a build running there ends with its connector's process: the machine is lost at once, as before", async () => {
+	/** A build of the runner's document admitted there and running. */
+	async function buildRunning(
+		env: Awaited<ReturnType<typeof poolServer>>,
+		vm: { pollWork: () => Promise<unknown>; id: string },
+	) {
+		env.builds.set("b1", { state: "queued", connectionId: POOL_CHOICE });
+		await env.runtime.pool.asked({
+			id: "b1",
+			user: "U_member",
+			repositoryId: env.channel.repositoryId,
+			createdAt: new Date(env.now()).toISOString(),
+		} as never, env.channel.id);
+		await vm.pollWork();
+		expect(env.builds.get("b1")!.connectionId).not.toBe(POOL_CHOICE);
+		env.builds.set("b1", { ...env.builds.get("b1")!, state: "running" });
+		await env.req("GET", "/api/pool/demand", { login: "member" });
+		expect(env.runtime.runnerState(vm.id)).toMatchObject({ vm: "open", runs: 1 });
+	}
+
+	it("mid-build: the build ends as a lost machine's does, the runner keeps waiting for its Planner, and nothing unsaved is dropped", async () => {
 		let env = await poolServer();
 		try {
 			let doc = env.channel.id;
-			env.builds.set("b1", { state: "queued", connectionId: POOL_CHOICE });
-			await env.runtime.pool.asked({
-				id: "b1",
-				user: "U_member",
-				repositoryId: env.channel.repositoryId,
-				createdAt: new Date(env.now()).toISOString(),
-			} as never, doc);
-			let m1 = await env.connectPool("pool-1");
-			await m1.pollWork();
-			expect(env.builds.get("b1")!.connectionId).not.toBe(POOL_CHOICE);
-			env.builds.set("b1", { ...env.builds.get("b1")!, state: "running" });
+			let { m1, link } = await idleUnsaved(env);
+			await buildRunning(env, m1);
+			await connectorStops(m1, link);
+			// The build ran under the connector's process: it is reported, as its machine lost.
+			expect(env.builds.get("b1")!.state).toBe("lost");
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "open",
+				connected: false,
+				runs: 0,
+				saved: false,
+			});
+			expect(env.runtime.runnerState(m1.id).gone).toBeUndefined();
+			env.advance(5_000);
+			await m1.reconnect();
+			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+			let again = await m1.backend(AGENT_FEATURES.portableIdle);
+			await again.next("attached");
+			await m1.poll([doc]);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
-			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", runs: 1 });
-			await m1.disconnect();
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", connected: true });
+			expect(env.notices.map(([, text]) => text)).not.toContain(DROPPED);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("mid-build, its connection gone silent: the machine is lost at once, as before", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await env.connectPool("pool-1");
+			await buildRunning(env, m1);
+			await m1.lose();
 			await Bun.sleep(30);
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ closeWhy: "gone", gone: "lost" });
+			expect(env.builds.get("b1")!.state).toBe("lost");
 		} finally {
 			await env.cleanup();
 		}
