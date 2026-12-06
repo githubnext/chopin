@@ -35,7 +35,8 @@ function server() {
 	/** While set, an open is answered only once it resolves. */
 	let answering: PromiseWithResolvers<void> | undefined;
 	let applied = new Map<string, number>();
-	let sent: Array<{ id: string; bytes: number; connection: number; in?: boolean }> = [];
+	let sent: Array<{ id: string; bytes: number; connection: number; rid: string; in?: boolean }> =
+		[];
 	let closed: number[] = [];
 	/** Updates the server's copy couldn't integrate when they came, for want of one they build on. */
 	let early = 0;
@@ -66,7 +67,12 @@ function server() {
 			let update = Buffer.from(payload.update as string, "base64");
 			let on = connection;
 			let intake = socket;
-			let frame: (typeof sent)[number] = { id, bytes: update.byteLength, connection: on };
+			let frame: (typeof sent)[number] = {
+				id,
+				bytes: update.byteLength,
+				connection: on,
+				rid: payload.rid as string,
+			};
 			sent.push(frame);
 			let admitted = inTurn(intake, raw.length, async () => {
 				await opened.promise;
@@ -134,6 +140,10 @@ function server() {
 			if (!isOpen) return;
 			isOpen = false;
 			opened = Promise.withResolvers<void>();
+		},
+		/** A build starts: the server refuses the update sent as `rid` outright, as it refuses every one. */
+		refuse(rid: string) {
+			emit("session:error", { kind: "session:error", message: "implementation is active", rid });
 		},
 		/** Opens asked from now on wait for `answerOpen`. */
 		holdOpen() {
@@ -712,5 +722,46 @@ describe("sending a large backlog again after an outage", () => {
 			expect(room.doc.getText("typed").toString()).toBe(text.toString());
 		},
 		120_000,
+	);
+
+	it(
+		"doesn't try again after a build's refusal on a new connection before its open answers",
+		async () => {
+			jest.useFakeTimers();
+			let room = server();
+			room.open();
+			let doc = new Y.Doc();
+			let provider = new PlanProvider({ wire: room.transport, doc });
+			await provider.connect();
+			let text = doc.getText("typed");
+
+			// Edits the server holds; a build refuses the first, and the connection drops.
+			room.stall();
+			for (let i = 0; i < 5; i++) {
+				text.insert(text.length, `word${i} `);
+				await run(20);
+			}
+			room.refuse(room.sent[0]!.rid);
+			room.drop();
+
+			// Back, with the open slow to answer past the time the refusal would be tried again.
+			room.reconnect();
+			room.holdOpen();
+			let resuming = provider.resume();
+			await run(5_000);
+			let connection = room.transport.generation;
+			expect(room.sent.filter(frame => frame.connection === connection)).toEqual([]);
+
+			room.answerOpen();
+			await resuming;
+			room.open();
+			await run(60_000);
+
+			expect(room.closed).toEqual([]);
+			expect(room.early).toBe(0);
+			expect(provider.unsaved).toBe(false);
+			expect(room.doc.getText("typed").toString()).toBe(text.toString());
+		},
+		60_000,
 	);
 });
