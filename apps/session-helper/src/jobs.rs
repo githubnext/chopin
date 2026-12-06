@@ -226,13 +226,18 @@ pub fn shared_limits(cap: u64, members: &[Member]) -> Vec<(u64, Option<u64>)> {
 	let planners: u64 = members.iter().filter(|m| planner(m)).map(|m| m.used).sum();
 	let margin = planner_margin(cap);
 	let room = cap.saturating_sub((planners + margin).max(planner_floor(cap)));
-	let wanted: Vec<(u64, u64)> = members
+	// One ended grows no more: it is held to what it uses, never to nothing, which Windows refuses; the
+	// live ones share the rest of the room.
+	let held = |m: &Member| m.used.max(AT_LIMIT);
+	let ended: u64 = members.iter().filter(|m| !planner(m) && m.ended).map(held).sum();
+	let wanted: Vec<(u64, u64)> =
+		members.iter().filter(|m| !planner(m) && !m.ended).map(|m| (cap.max(m.used), m.used)).collect();
+	let mut live = memory_limits(room.saturating_sub(ended), &wanted).into_iter();
+	let build_limits: Vec<u64> = members
 		.iter()
 		.filter(|m| !planner(m))
-		// One ended grows no more: it is held to what it uses, never to nothing, which Windows refuses.
-		.map(|m| (if m.ended { m.used.max(AT_LIMIT) } else { cap.max(m.used) }, m.used))
+		.map(|m| if m.ended { held(m) } else { live.next().unwrap_or(m.used) })
 		.collect();
-	let build_limits = memory_limits(room, &wanted);
 	// What the builds' limits leave, shared out evenly where there is more than one Planner, as while
 	// one is ending and another starts, so they never take the same room twice.
 	let count = members.iter().filter(|m| planner(m)).count().max(1) as u64;
@@ -543,6 +548,9 @@ mod tests {
 		assert_eq!(victims(cap, &[planner(GIB), build(26 * GIB)]), [1]);
 		let gone = Member { kind: Some(Kind::Build), used: 0, ended: true };
 		assert_eq!(shared_limits(cap, &[planner(GIB), gone])[0], (cap - AT_LIMIT, None));
+		// An ended build is held to 1 MiB at least, even where the live builds would take all the room.
+		let limits = shared_limits(cap, &[planner(GIB), gone, build(20 * GIB)]);
+		assert_eq!((limits[1], limits[2].0), ((AT_LIMIT, None), 24 * GIB - AT_LIMIT));
 		assert_eq!(victims(cap, &[build(27 * GIB)]), Vec::<usize>::new());
 		// An ended build isn't counted, and a launch of no kind is never ended.
 		let ended = Member { kind: Some(Kind::Build), used: 20 * GIB, ended: true };
