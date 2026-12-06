@@ -114,8 +114,9 @@ export type HostedCaller = {
 	launch?: {
 		/**
 		 * A Planner's call made outside any live turn of its session (`AI_LAUNCH_HEADER` names no live
-		 * launch of one): it is made as nobody, so it reads, and starts nothing that runs a model or a
-		 * build (`TURN_REQUIRED`), and an edit it makes is credited to nobody.
+		 * launch of one): it is made as nobody, so it only reads, and every tool that changes a
+		 * document or starts work is refused (`TURN_REQUIRED`), but a client's own writes
+		 * (`CLIENT_WRITES` in `mcp.ts`).
 		 */
 		unpaid?: true;
 		/** Told of each call made with this launch, for the host's log (`CallReport`). */
@@ -1237,7 +1238,7 @@ export function hosted(
 										? { description: channel.description.value }
 										: {}),
 								},
-							}), caller.launch?.unpaid ? null : caller.user.id);
+							}), caller.user.id);
 							if (!outcome.ok) {
 								if (outcome.reason === "stale") {
 									return { kind: "revision-conflict" as const, revision: outcome.revision };

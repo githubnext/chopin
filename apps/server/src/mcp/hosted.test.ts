@@ -2135,6 +2135,53 @@ describe("the hosted MCP adapter", () => {
 		expect(await code(await call(restarted, start, session))).toBe("session-required");
 	});
 
+	it("leaves a document as it was for a Planner's update made in no turn, and rewrites it for the same call in one", async () => {
+		let context = setup();
+		context.github.repositoryValue.permissions.push = true;
+		let opened = await plan(context);
+		await Service.close(opened.plan);
+		let adapter = hosted(context.auth, { lease: () => opened.lease });
+		// A call made in no live turn is the Planner credential's, made as nobody.
+		let mcp = handler({
+			...adapter,
+			caller: async request => {
+				let caller = await adapter.caller(request);
+				return caller && request.headers.has("x-in-turn")
+					? caller
+					: caller && { ...caller, launch: { unpaid: true } as never };
+			},
+		});
+		let update = (inTurn: boolean, revision: number, key: string) =>
+			mcp(
+				new Request("https://chopin.test/mcp", {
+					method: "POST",
+					headers: { authorization: "Bearer allowed", ...(inTurn ? { "x-in-turn": "1" } : {}) },
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						id: 1,
+						method: "tools/call",
+						params: {
+							name: "update_document",
+							arguments: {
+								id: opened.channel.id,
+								revision,
+								plan: `# Revised\n\nBy ${key}.\n`,
+								idempotencyKey: key,
+							},
+						},
+					}),
+				}),
+			);
+		// The document is at revision 1: a change made as nobody would move it on.
+		expect(await code(await update(false, 1, "nobody"))).toBe("turn-required");
+		let made = (await (await update(true, 1, "allowed")).json()).result;
+		expect(made.isError).toBeUndefined();
+		expect(made.structuredContent).toMatchObject({
+			revision: 2,
+			source: "# Revised\n\nBy allowed.\n",
+		});
+	});
+
 	it("records where a revision's files were pushed, once checked on GitHub, and keeps it", async () => {
 		let context = setup();
 		context.github.repositoryValue.permissions.push = true;

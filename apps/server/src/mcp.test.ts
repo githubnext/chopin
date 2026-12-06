@@ -871,36 +871,46 @@ describe("what a request came to, for the host's log", () => {
 });
 
 describe("a call made as nobody", () => {
-	it("starts no model and no build, and still reads and edits, as a sub-agent with the Planner's token alone does", async () => {
-		let started: string[] = [];
+	/**
+	 * A handler offering every tool, whose host records each method a call reached: a Planner's call
+	 * made in no live turn is `nobody`'s, any other is `octocat`'s.
+	 */
+	function everyTool() {
+		let ran: string[] = [];
+		let host = (name: string) =>
+			new Proxy({}, {
+				get: (_target, method) =>
+					method === "then" ? undefined : async () => {
+						ran.push(`${name}.${String(method)}`);
+						return { kind: "unavailable" };
+					},
+			}) as never;
 		let mcp = handler<string>({
 			caller: request => request.headers.get("authorization")!.slice("Bearer ".length),
 			unpaid: caller => caller === "nobody",
 			documents: {
-				list: async () => [{ id: document.id, title: document.title }],
-				read: async (_caller, id) => id === document.id ? document : undefined,
+				list:
+					async () => (ran.push("documents.list"), [{ id: document.id, title: document.title }]),
+				read: async (
+					_caller,
+					id,
+				) => (ran.push("documents.read"), id === document.id ? document : undefined),
 			},
-			update: {
-				update: async (_caller, input) => (started.push("update_document"), {
-					kind: "updated" as const,
-					document: { ...document, source: input.plan, revision: input.revision + 1 },
-				}),
-			},
-			buildPlan: {
-				build: async () => (started.push("build_plan"), { status: "started" }) as never,
-			},
-			invoke: {
-				invoke: async () => (started.push("invoke_planner"), { kind: "invoked" }) as never,
-			},
-			answerDecision: {
-				answer: async () => (started.push("answer_decision"), { kind: "answered" }) as never,
-			},
-			orchestrate: {
-				orchestrate: async (_caller, input) =>
-					(
-						started.push(`orchestrate ${input.arguments.operation}`), { ok: true }
-					) as never,
-			},
+			create: host("create"),
+			update: host("update"),
+			rename: host("rename"),
+			archive: host("archive"),
+			restore: host("restore"),
+			invoke: host("invoke"),
+			answerDecision: host("answerDecision"),
+			buildPlan: host("buildPlan"),
+			orchestrate: host("orchestrate"),
+			upload: host("upload"),
+			planSources: host("planSources"),
+			planStates: host("planStates"),
+			documentNeeds: host("documentNeeds"),
+			implementations: host("implementations"),
+			pullRequests: host("pullRequests"),
 		});
 		let call = async (as: string, name: string, arguments_: Record<string, unknown>) =>
 			((await json(
@@ -910,24 +920,69 @@ describe("a call made as nobody", () => {
 					method: "tools/call",
 					params: { name, arguments: arguments_ },
 				}, { headers: { authorization: `Bearer ${as}` } })),
-			)).result as { structuredContent?: { code?: string; [key: string]: unknown } })
-				.structuredContent;
-		let calls: Array<[string, Record<string, unknown>]> = [
-			["build_plan", { id: document.id }],
-			["invoke_planner", { id: document.id, instruction: "Plan it." }],
-			[
-				"answer_decision",
-				{ id: document.id, decisionId: "d", revision: 1, idempotencyKey: "k", text: "Yes" },
-			],
-			["orchestrate", { id: document.id, operation: "build" }],
-			["orchestrate", { id: document.id, operation: "instruct", instruction: "Plan it." }],
-			["orchestrate", { id: document.id, operation: "answer", target: "t", text: "Yes" }],
-		];
-		for (let [name, arguments_] of calls) {
-			expect((await call("nobody", name, arguments_))?.code).toBe("turn-required");
+			)).result as { structuredContent?: { code?: string; [key: string]: unknown } } | undefined)
+				?.structuredContent;
+		let listed = async () =>
+			((await json(
+				await mcp(request({ jsonrpc: "2.0", id: 1, method: "tools/list" }, {
+					headers: { authorization: "Bearer nobody" },
+				})),
+			)).result as { tools: Array<{ name: string }> }).tools.map(tool => tool.name);
+		return { ran, call, listed };
+	}
+
+	const WRITES = [
+		"answer_decision",
+		"archive_document",
+		"block_task",
+		"build_plan",
+		"complete_task",
+		"create_document",
+		"invoke_planner",
+		"open_pull_request",
+		"rename_document",
+		"report_pr",
+		"report_verification",
+		"request_revision",
+		"restore_document",
+		"set_document_needs",
+		"set_plan_state",
+		"start_implementation",
+		"start_task",
+		"update_document",
+		"update_pull_request",
+	];
+	/** A client's own writes in a turn, which a client may not yet send the turn's launch with. */
+	const CLIENT_WRITES = ["record_plan_source", "upload_image"];
+	const READS = [
+		"list_documents",
+		"read_branch_rules",
+		"read_document",
+		"read_implementation",
+		"read_pull_request",
+	];
+
+	it("only reads, and makes a client's own writes: every other tool that writes or starts work is refused before its host runs", async () => {
+		let { ran, call, listed } = everyTool();
+		// Every tool offered is one or the other, so a new one is a choice this test makes.
+		expect((await listed()).filter(name => name !== "orchestrate").toSorted()).toEqual(
+			[...WRITES, ...CLIENT_WRITES, ...READS].toSorted(),
+		);
+		for (let name of WRITES) {
+			expect({ name, code: (await call("nobody", name, { id: document.id }))?.code }).toEqual({
+				name,
+				code: "turn-required",
+			});
 		}
-		expect(started).toEqual([]);
-		// Reads, and an edit (credited to nobody by the host), go through.
+		for (let operation of ["open", "answer", "instruct", "build", "index"]) {
+			expect({
+				operation,
+				code: (await call("nobody", "orchestrate", { id: document.id, operation }))?.code,
+			}).toEqual({ operation, code: "turn-required" });
+		}
+		expect(ran).toEqual([]);
+
+		// What reads still answers.
 		expect(await call("nobody", "list_documents", { repository: "githubnext/chopin" })).toEqual({
 			documents: [{ id: document.id, title: document.title }],
 		});
@@ -936,14 +991,45 @@ describe("a call made as nobody", () => {
 		});
 		await call("nobody", "orchestrate", { id: document.id, operation: "list" });
 		await call("nobody", "orchestrate", { id: document.id, operation: "read", target: "t" });
-		await call("nobody", "update_document", {
+		await call("nobody", "orchestrate", { id: document.id, operation: "decisions" });
+		await call("nobody", "read_pull_request", { pullNumber: 1 });
+		await call("nobody", "read_branch_rules", { branch: "main" });
+		expect(ran.filter(method => method.startsWith("orchestrate."))).toHaveLength(3);
+		expect(ran).toContain("documents.list");
+		expect(ran).toContain("documents.read");
+		expect(ran.filter(method => method.startsWith("pullRequests."))).toHaveLength(2);
+
+		// A client's own writes still reach the host.
+		await call("nobody", "upload_image", {
+			id: document.id,
+			data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]).toString(
+				"base64",
+			),
+			mimeType: "image/png",
+		});
+		await call("nobody", "record_plan_source", {
 			id: document.id,
 			revision: 4,
-			plan: "# Revised\n\nUpdated prose.\n",
-			idempotencyKey: "update-plan-1",
+			branch: "plans/release",
+			commit: "c".repeat(40),
 		});
-		expect(started).toEqual(["orchestrate list", "orchestrate read", "update_document"]);
-		await call("octocat", "build_plan", { id: document.id });
-		expect(started.at(-1)).toBe("build_plan");
+		expect(ran.filter(method => method.startsWith("upload."))).toHaveLength(1);
+		expect(ran.filter(method => method.startsWith("planSources."))).toHaveLength(1);
+	});
+
+	it("is the turn's person's: the same writes go through for a caller in a turn", async () => {
+		let { ran, call } = everyTool();
+		for (let name of ["update_document", "upload_image", "record_plan_source", "set_plan_state"]) {
+			expect((await call("octocat", name, { id: document.id }))?.code).not.toBe("turn-required");
+		}
+		expect(
+			await call("octocat", "update_document", {
+				id: document.id,
+				revision: 4,
+				plan: "# Revised\n\nUpdated prose.\n",
+				idempotencyKey: "update-plan-1",
+			}),
+		).not.toMatchObject({ code: "turn-required" });
+		expect(ran).toContain("update.update");
 	});
 });

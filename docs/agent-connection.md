@@ -159,7 +159,7 @@ With `ai-credentials` and `turn-launches` (required on pool runners), Chopin sen
 
 - Call each provider's `baseUrl` with `placeholder` in its authentication header and `launch` in `x-chopin-launch` (never exposed to sandboxed tools).
 - Per session, apply every earlier `start`, `fork`, or `ai` grant before running `turn`; stop any lingering work if `payer` changes or `providers` empties. Same-payer renewals keep a 2-minute grace window.
-- Honor explicit `turn.model` verbatim, and attach `x-chopin-launch` to every `/mcp` call during a session (`turn-required` otherwise).
+- Honor explicit `turn.model` verbatim, and attach `x-chopin-launch` to every `/mcp` call made in a session's turn, the client's own calls included (such as an image it uploads for the turn). A call without a live launch only reads, uploads images and records plan sources (`upload_image`, `record_plan_source`): every other tool that changes a document or starts work answers `turn-required`.
 - Probe `GET /api/v1/ai/launch` (`live` or `ended`) to distinguish ended launches from upstream `401` responses (see [Credential proxy and usage](hosted-agent.md#credential-proxy-and-usage)).
 
 #### When the person's accounts change
@@ -249,4 +249,4 @@ A move doesn't carry the following local state:
 
 ### Plan sources
 
-Backends that commit plan source files in `CHOPIN_WORKTREE` push the branch and call Model Context Protocol (MCP) `record_plan_source` (`id`, `revision`, `branch`, and 40-character `commit` SHA) using `CHOPIN_MCP_TOKEN_FILE`. Chopin verifies the commit on GitHub, keeps the newest 20 revisions, and starts builds at or after `revision` from that commit. Mark readiness with `set_plan_state` (see [Mark the plan draft or ready](mcp-tools.md#mark-the-plan-draft-or-ready-with-set_plan_state)).
+Backends that commit plan source files in `CHOPIN_WORKTREE` push the branch and call Model Context Protocol (MCP) `record_plan_source` (`id`, `revision`, `branch`, and 40-character `commit` SHA) using `CHOPIN_MCP_TOKEN_FILE`, from within the turn and with its launch in `x-chopin-launch` on `turn-launches` clients. Chopin verifies the commit on GitHub, keeps the newest 20 revisions, and starts builds at or after `revision` from that commit. Mark readiness with `set_plan_state` (see [Mark the plan draft or ready](mcp-tools.md#mark-the-plan-draft-or-ready-with-set_plan_state)).

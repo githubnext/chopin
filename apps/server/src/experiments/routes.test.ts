@@ -7,7 +7,7 @@ import {
 	READ_BY_0_0_67,
 	REPOSITORY_STORE_ANSWER,
 } from "@chopin/protocol/machine-store.test-fixtures";
-import { createHmac, generateKeyPairSync, sign } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, sign } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9871,6 +9871,103 @@ test("a Planner's MCP call made as nobody is logged: a tool call as it starts, e
 	} finally {
 		said.mockRestore();
 	}
+});
+
+test("a Planner's write is made in the live turn its launch names, and an edit is refused once that launch ended or when none is named", async () => {
+	let sessions = new Map<string, SessionLaunch>();
+	let credentials = {
+		sessionLaunch: async (token: string) => sessions.get(token),
+		endedLaunches: new EndedLaunches(),
+	} as unknown as AiCredentials;
+	let { documentId, request, pairRunner, runtime, storage, auth } = await setup(undefined, {
+		ai: () => credentials,
+		app: fakeApp(new Set(["alice", "bob"])).app,
+	});
+	let connection = await pairRunner(documentId);
+	let credential = "chopin_p_" + "c".repeat(43);
+	await storage.plannerCredentials.put({
+		digest: credentialDigest(credential),
+		machineId: connection.machine,
+		channelId: documentId,
+		expiresAt: new Date(Date.now() + 900_000),
+		requester: "alice",
+	});
+	let minted = await (await request(
+		"/api/connector/mcp-token",
+		{ planner: credential },
+		undefined,
+		connection.machineToken,
+	)).json();
+	let mcp = handler(hosted(auth as never, undefined, { launchCaller: runtime.mcpCaller }));
+	let call = async (name: string, arguments_: Record<string, unknown>, launch?: string) =>
+		((await (await mcp(
+			new Request("https://chopin.test/mcp", {
+				method: "POST",
+				headers: {
+					authorization: `Bearer ${minted.token}`,
+					"content-type": "application/json",
+					...(launch ? { "x-chopin-launch": launch } : {}),
+				},
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: { name, arguments: arguments_ },
+				}),
+			}),
+		)).json()) as { result: { structuredContent: Record<string, unknown> } }).result
+			.structuredContent;
+	sessions.set("chopin_launch_bob", {
+		launchId: "launch-bob",
+		expiresAt: Date.now() + 3_600_000,
+		userId: "bob",
+		sessionId: "session-1",
+		machineId: connection.machine,
+		channelId: documentId,
+	});
+	let image = (byte: number) => ({
+		id: documentId,
+		data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, byte])
+			.toString("base64"),
+		mimeType: "image/png",
+	});
+	let sha256 = (byte: number) =>
+		createHash("sha256")
+			.update(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, byte]))
+			.digest("hex");
+
+	// In Bob's turn, as a Planner's picture is uploaded: the image is Bob's.
+	expect(await call("upload_image", image(1), "chopin_launch_bob")).toMatchObject({
+		path: `/images/${sha256(1)}.png`,
+	});
+	expect((await storage.images.get(documentId, sha256(1)))?.uploadedBy).toBe("bob");
+
+	// Naming no launch, or another session's that isn't live: the document isn't changed.
+	for (let launch of [undefined, "chopin_launch_ended"]) {
+		expect(
+			await call("update_document", {
+				id: documentId,
+				revision: 1,
+				plan: "# Plan\n\nBy nobody.\n",
+				idempotencyKey: "nobody-1",
+			}, launch),
+		).toMatchObject({ code: "turn-required" });
+	}
+	// Bob's launch ended as his turn did: a late edit of that turn is refused too.
+	sessions.delete("chopin_launch_bob");
+	expect(
+		await call("update_document", {
+			id: documentId,
+			revision: 1,
+			plan: "# Plan\n\nLate.\n",
+			idempotencyKey: "late-1",
+		}, "chopin_launch_bob"),
+	).toMatchObject({ code: "turn-required" });
+	// A picture the client uploads itself naming no launch, as a client may not yet: the requester's.
+	expect(await call("upload_image", image(2))).toMatchObject({ path: `/images/${sha256(2)}.png` });
+	expect((await storage.images.get(documentId, sha256(2)))?.uploadedBy).toBe("alice");
+	// Reading still works for a call made in no turn.
+	expect(await call("read_document", { id: documentId })).toMatchObject({ id: documentId });
 });
 
 async function storeSetup(origin?: string) {
