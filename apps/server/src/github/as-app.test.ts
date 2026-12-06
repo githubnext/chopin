@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { NOTE_MARKER } from "./attribution";
+import { GitHubError } from "./client";
 import { GitHubRefusal } from "./pull-requests";
 import type { PullRequestView } from "./pull-requests";
 import { DOCUMENT, DOCUMENT_URL, FORK_ID, MONA, OTHER, world } from "./as-app.test-fixtures";
@@ -723,6 +724,28 @@ describe("read_pull_request and read_branch_rules read the launch's repository",
 		}]);
 		let read = github.minted.at(-1)!.permissions;
 		expect(Object.values(read).every(level => level === "read")).toBe(true);
+	});
+
+	test("a token GitHub no longer accepts is minted anew on the next call", async () => {
+		let github = world();
+		github.outside.recreate("people/change", "p1");
+		let number = github.outside.open("people/change");
+		let read = () => github.tools({ person: undefined, launch: { kind: "planner" } });
+		done(await read().readPullRequest({ pullNumber: number }));
+		let first = github.minted.length;
+		// Shared across calls while GitHub takes it.
+		done(await read().readPullRequest({ pullNumber: number }));
+		expect(github.minted.length).toBe(first);
+		let get = github.api.get.bind(github.api);
+		github.api.get = async () => {
+			throw new GitHubError("Bad credentials", 401);
+		};
+		expect(await read().readPullRequest({ pullNumber: number })).toMatchObject({
+			code: "github-unavailable",
+		});
+		github.api.get = get;
+		done(await read().readPullRequest({ pullNumber: number }));
+		expect(github.minted.length).toBe(first + 1);
 	});
 
 	test("what the App can't read is said to be unavailable, with the permission to grant", async () => {

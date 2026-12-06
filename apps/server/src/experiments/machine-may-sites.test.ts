@@ -60,10 +60,6 @@ const EXCUSED = new Map([
 		"a read Chopin makes itself, of whether a message's sender may still write; it reaches no machine",
 	],
 	[
-		"github/as-app.ts, token(): app.token",
-		"a read-only lookup of the launch's repository number, for a launch's pull request tools, asked for only after the launch's MCP token passed machineMay and revoked at once; it reaches no machine",
-	],
-	[
 		"experiments/launch-reader.ts, repositoryReader(): app.token",
 		"a read Chopin makes itself, of the repository a launch is in; it reaches no machine",
 	],

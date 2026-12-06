@@ -225,7 +225,7 @@ The tools take the same argument names as GitHub's own MCP server. `owner` and `
 ### Before you begin
 
 - Set `GITHUB_APP_ID` and the App's private key ([Set it up](#set-it-up)). Chopin refuses to start with `GITHUB_TOOLS=on` without them.
-- Grant the App **Pull requests: Read and write** and **Contents: Read** on the repository. For `read_pull_request` to report checks, also grant **Checks**, **Commit statuses**, and **Actions** read access; without one, the tool reports that part as unavailable and names the permission.
+- Grant the App **Pull requests: Read and write** and **Contents: Read** on the repository. The tools' tokens are minted by Chopin's one signer, for the repository the document was made for, by GitHub's number for it, and stay on Chopin's server. For `read_pull_request` to report checks, also grant **Checks**, **Commit statuses**, and **Actions** read access; without one, the tool reports that part as unavailable and names the permission.
 - Run Chopin's git proxy. A branch counts as a document's only after the proxy records the document's push to it, so without the proxy `open_pull_request` refuses every branch.
 
 ### Which branches and pull requests are the document's

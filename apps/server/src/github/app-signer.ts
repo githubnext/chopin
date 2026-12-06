@@ -172,6 +172,16 @@ export class AppSigner {
 		return entry.token;
 	}
 
+	/**
+	 * Forgets every token shared for the repository Chopin records as `repositoryId` (its node ID),
+	 * as when GitHub stopped accepting one: the next launch's is minted anew.
+	 */
+	forget(repositoryId: string): void {
+		for (let key of this.#held.keys()) {
+			if (key.startsWith(`${repositoryId}\n`)) this.#held.delete(key);
+		}
+	}
+
 	async #mint(
 		repository: SignerRepository,
 		permissions: AppPermissions,

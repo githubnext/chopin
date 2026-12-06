@@ -211,7 +211,7 @@ import { connectorSchemas } from "./mcp-schema";
 import type { Lease } from "../storage/model";
 import { createHash, randomBytes } from "node:crypto";
 import { GitHubError } from "../github/client";
-import { AppTokens, githubAsApp, storedPullRequestRefs } from "../github/as-app";
+import { githubAsApp, storedPullRequestRefs } from "../github/as-app";
 import { GitHubPullRequestApi } from "../github/pull-requests";
 import { imagePath } from "../images/format";
 import { MAX_IMAGE_REQUEST_BYTES, prepareImage } from "../mcp/image";
@@ -4530,7 +4530,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return json({ ended: await credentials.endHeld(launch, machine.id) });
 	});
 	let pullRequestApi = options.pullRequestApi ?? new GitHubPullRequestApi();
-	let appToolTokens = new AppTokens(() => auth.clock().getTime());
 	/**
 	 * The pull request tools of a launch's `/mcp` calls, acting through `githubAsApp` in its
 	 * document's repository and crediting `person`: none unless GITHUB_TOOLS is on and the server
@@ -4544,7 +4543,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		live: () => Promise<boolean>,
 	): Promise<GitHubTools | undefined> {
 		let app = options.app;
-		if (!auth.config.githubTools || !app) return undefined;
+		if (!auth.config.githubTools || !app || !signer) return undefined;
 		// A run Chopin can't read now only reads: its writes wait until it can say which run it is.
 		let run = launch.kind === "run"
 			? await launchRun(launch.runId, launch.documentId).catch(() => undefined)
@@ -4555,7 +4554,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				api: pullRequestApi,
 				refs: storedPullRequestRefs(auth.storage.documentRefs, options.lease, auth.clock),
 				bot: `${auth.config.appSlug}[bot]`,
-				tokens: appToolTokens,
+				signer,
 				clock: () => auth.clock().getTime(),
 				live,
 			},

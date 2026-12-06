@@ -11,8 +11,10 @@ import { randomUUID } from "node:crypto";
 import { requestedByNote, withNote } from "./attribution";
 import { GitHubError } from "./client";
 import { GitHubRefusal, REQUEST_TIMEOUT_MS } from "./pull-requests";
+import { SignerRefusal } from "./app-signer";
 
-import type { AppPermissions, GitHubApp, InstallationToken } from "./app";
+import type { AppPermissions, GitHubApp } from "./app";
+import type { AppSigner } from "./app-signer";
 import type { Lease } from "../storage/model";
 import type { DocumentRefStore } from "../storage/port";
 import type {
@@ -152,7 +154,8 @@ export type GitHubAsAppDeps = {
 	refs: PullRequestRefs;
 	/** The App's bot login, `<slug>[bot]`, never asked to review its own pull request. */
 	bot: string;
-	tokens: AppTokens;
+	/** What mints the tools' tokens, as `mcp` launches', for the document's recorded repository. */
+	signer: Pick<AppSigner, "mint" | "forget">;
 	log?: (line: string) => void;
 };
 
@@ -257,51 +260,6 @@ export const BRANCH_HOLD_MS = 60_000;
  * clocks that disagree a little, so the write ends, answered or abandoned, while the hold lasts.
  */
 export const DISPATCH_MARGIN_MS = REQUEST_TIMEOUT_MS + 10_000;
-/** A token is used until this long before it expires, then a fresh one is minted. */
-const TOKEN_MARGIN_MS = 5 * 60_000;
-
-/**
- * Installation tokens the server keeps and reuses, one per installation, repository (by GitHub's
- * number for it) and set of permissions, until shortly before each expires. None of them leaves
- * the server.
- */
-export class AppTokens {
-	readonly #clock: () => number;
-	readonly #held = new Map<string, { repository: number; token: Promise<InstallationToken> }>();
-
-	constructor(clock: () => number = Date.now) {
-		this.#clock = clock;
-	}
-
-	async token(
-		mint: (permissions: AppPermissions) => Promise<InstallationToken>,
-		installation: string,
-		repository: number,
-		permissions: AppPermissions,
-	): Promise<string> {
-		let key = JSON.stringify([installation, repository, Object.entries(permissions).sort()]);
-		let held = this.#held.get(key);
-		if (held) {
-			let known = await held.token.catch(() => undefined);
-			if (known && known.expiresAt - TOKEN_MARGIN_MS > this.#clock()) return known.token;
-			if (this.#held.get(key) === held) this.#held.delete(key);
-		}
-		let entry = { repository, token: mint(permissions) };
-		this.#held.set(key, entry);
-		entry.token.catch(() => {
-			if (this.#held.get(key) === entry) this.#held.delete(key);
-		});
-		return (await entry.token).token;
-	}
-
-	/** Forgets every token kept for repository `repository`, as when GitHub stopped accepting one. */
-	forget(repository: number): void {
-		for (let [key, held] of this.#held) {
-			if (held.repository === repository) this.#held.delete(key);
-		}
-	}
-}
-
 /** A branch name a pull request can name: one ref under `refs/heads/`, as `git check-ref-format` allows. */
 export function isBranchName(name: string): boolean {
 	return name.length > 0 && name.length <= 255 && !name.startsWith("refs/")
@@ -347,28 +305,17 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 			`chopin: ${tool} for ${who} on machine ${actor.machineId} in ${full}, document `
 				+ `${actor.documentId}, for ${actor.person?.login ?? "nobody"}: ${what}`,
 		);
-	/** GitHub's number for the launch's repository, once its node ID was matched; per call. */
-	let numbered: number | undefined;
-
 	/**
-	 * The token for `permissions`, with what the installation grants of `extra`, read-only. It reaches
-	 * only the repository whose node ID is the document's: GitHub's number for it is read first, so a
-	 * repository renamed, or another made under its old name, is refused rather than reached.
+	 * The token for `permissions`, with what the installation grants of `extra`, read-only, minted by
+	 * the signer as an `mcp` launch's for the repository the document was made for, by GitHub's
+	 * number for its node ID. The name it is reached by must still be that repository's: one
+	 * renamed, or another made under its old name, is refused rather than reached.
 	 */
 	async function token(
 		permissions: AppPermissions,
 		extra: readonly string[] = [],
-	): Promise<{ token: string; granted: Record<string, string>; id: number } | ToolRefusal> {
-		let app = deps.app;
-		let mintFor = app.repositoryToken?.bind(app);
-		if (!mintFor) {
-			return refused(
-				"tools-unavailable",
-				"This Chopin can't mint a token for one repository by its number, so its pull request "
-					+ "tools are off.",
-			);
-		}
-		let installation = await app.installation(repository.owner, repository.name);
+	): Promise<{ token: string; granted: Record<string, string> } | ToolRefusal> {
+		let installation = await deps.app.installation(repository.owner, repository.name);
 		if (!installation || installation.suspended) {
 			return refused(
 				"app-not-installed",
@@ -388,38 +335,32 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 				}. A repository admin grants it in the App's installation settings.`,
 			);
 		}
-		if (numbered === undefined) {
-			let lookup = await app.token(installation.id, repository.name, RULES);
-			let found;
-			try {
-				found = await deps.api.repository(lookup.token, repository);
-			} finally {
-				await app.revoke(lookup.token).catch(() => {});
-			}
-			if (found?.nodeId !== actor.repository.id) {
-				return refused(
-					"repository-moved",
-					`${full} on GitHub is no longer this document's repository: it was renamed, moved or `
-						+ "replaced. Chopin acts only in the repository the document was made for.",
-				);
-			}
-			numbered = found.id;
-		}
 		let wanted: AppPermissions = { ...permissions };
 		for (let name of extra) {
 			if (granted[name] === "read" || granted[name] === "write") wanted[name] = "read";
 		}
-		let id = numbered;
-		return {
-			token: await deps.tokens.token(
-				asked => mintFor(installation.id, id, asked),
-				installation.id,
-				id,
-				wanted,
-			),
-			granted,
-			id,
-		};
+		let moved = () =>
+			refused(
+				"repository-moved",
+				`${full} on GitHub is no longer this document's repository: it was renamed, moved or `
+					+ "replaced. Chopin acts only in the repository the document was made for.",
+			);
+		let minted;
+		try {
+			minted = await deps.signer.mint({ kind: "mcp", repository: actor.repository }, wanted);
+		} catch (error) {
+			if (!(error instanceof SignerRefusal)) throw error;
+			if (error.reason === "repository-not-found") return moved();
+			if (error.reason === "app-not-installed") {
+				return refused("app-not-installed", `${error.message} A repository admin installs it.`);
+			}
+			return refused("app-cannot-write", error.message);
+		}
+		// The token reaches only the recorded repository; the name the tools call GitHub by must
+		// still lead there.
+		let found = await deps.api.repository(minted.token, repository);
+		if (found?.nodeId !== actor.repository.id) return moved();
+		return { token: minted.token, granted };
 	}
 
 	/** What a write needs before it is made: a person to credit, a launch that writes, push access. */
@@ -474,7 +415,7 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 				);
 			}
 			if (error instanceof GitHubError) {
-				if (error.status === 401 && numbered !== undefined) deps.tokens.forget(numbered);
+				if (error.status === 401) deps.signer.forget(actor.repository.id);
 				return refused(
 					"github-unavailable",
 					error.status === 429 || error.status >= 500
