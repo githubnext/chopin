@@ -550,10 +550,19 @@ test("only an operator mints a pool pairing key, signed in or with their own Git
 	let said = await misnamed.json() as { error: string; message: string };
 	expect(said.error).toBe("invalid-request");
 	expect(said.message).toBe(
-		"The request doesn't fit this route: name: Invalid input: expected string, received "
-			+ 'undefined; Unrecognized key: "label".',
+		"The request doesn't fit this route: name is missing or has the wrong type; it has a field "
+			+ "this route doesn't take.",
 	);
-	expect(said.message).not.toContain("scaler-secret-label");
+	// Nothing sent is quoted back, a field it doesn't take included: one may hold a secret.
+	let keyed = await send(context, "POST", "/api/pool/scaler-tokens", {
+		body: { name: "scaler-1", "chopin_pk_not-a-field": "scaler-secret-value" },
+		cookie: context.alice.cookie,
+	});
+	let keyedSaid = JSON.stringify(await keyed.json());
+	expect(keyed.status).toBe(400);
+	for (let sent of ["scaler-secret-label", "chopin_pk_not-a-field", "scaler-secret-value"]) {
+		expect(said.message + keyedSaid).not.toContain(sent);
+	}
 	let unread = (await context.router.handle(
 		new Request("https://chopin.test/api/pool/status-tokens", {
 			method: "POST",
