@@ -4,7 +4,7 @@ import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { poolServer } from "../testing/pool-runners";
 import { type LeaseCause, mayLease } from "./lease-cause";
 import { PLANNER_IDLE_MS } from "./routes";
-import { POOL_RUNNER_START_DEADLINE_MS } from "./runner-machine";
+import { POOL_RUNNER_RECOVERY_MS, POOL_RUNNER_START_DEADLINE_MS } from "./runner-machine";
 import { FOCUS_KEEPALIVE_MS, TYPING_WAKE_EXPIRY_MS } from "./view-activity";
 
 const LINUX = "os:linux,arch:x64,size:8";
@@ -224,6 +224,27 @@ test("a typing wake past its five minutes leases no runner, even before the swee
 		let spare = await env.connectPool("pool-1", LINUX);
 		expect(await spare.poll([])).toEqual({ waiting: true });
 		expect(env.runtime.runnerState(spare.id).lease).toBeUndefined();
+	} finally {
+		await env.cleanup();
+	}
+});
+
+test("a wake typing started takes one machine: one lost before its Planner attached isn't replaced", async () => {
+	let env = await poolServer();
+	try {
+		let doc = env.channel.id;
+		let first = await env.connectPool("pool-1", LINUX);
+		await env.runtime.plannerAsked(doc, "composer-typing", "U_member");
+		expect((await first.poll([])).planners).toHaveLength(1);
+		// The machine goes away before its Planner attaches, and stays away.
+		await first.disconnect();
+		env.advance(POOL_RUNNER_RECOVERY_MS + 1_000);
+		await env.req("GET", "/api/pool/demand", { login: "member" });
+		let second = await env.connectPool("pool-2", LINUX);
+		expect(await second.poll([])).toEqual({ waiting: true });
+		expect(env.runtime.runnerState(second.id).lease).toBeUndefined();
+		await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+		expect((await second.poll([])).planners).toHaveLength(1);
 	} finally {
 		await env.cleanup();
 	}
