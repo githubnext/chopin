@@ -14,6 +14,7 @@ let network = globalThis.fetch;
 
 const repositories = [
 	{
+		id: 1001,
 		node_id: "R_score",
 		owner: { login: "octo-org", avatar_url: "https://example.invalid/octo-org.png" },
 		name: "score",
@@ -24,6 +25,7 @@ const repositories = [
 		permissions: { pull: true, push: true, admin: false },
 	},
 	{
+		id: 1002,
 		node_id: "R_notes",
 		owner: { login: "octocat", avatar_url: "https://example.invalid/octocat.png" },
 		name: "notes",
@@ -34,6 +36,7 @@ const repositories = [
 		permissions: { pull: true, push: false, admin: false },
 	},
 	...Array.from({ length: 12 }, (_, index) => ({
+		id: 1101 + index,
 		node_id: `R_archive_${index + 1}`,
 		owner: { login: "octo-org", avatar_url: "https://example.invalid/octo-org.png" },
 		name: `archive-${index + 1}`,
@@ -139,9 +142,13 @@ const MODEL_CATALOG = {
 	},
 };
 
+/** GitHub's numbers for a test's own projects start here, past every fixed repository's. */
+const OWN_NUMBERS = 2 ** 32;
+
 function ownRepository(key: string, push = true) {
 	let name = `own-${key}`;
 	return {
+		id: OWN_NUMBERS + Number.parseInt(key, 16),
 		node_id: `R_${name}`,
 		owner: { login: "octo-org", avatar_url: "https://example.invalid/octo-org.png" },
 		name,
@@ -482,7 +489,20 @@ globalThis.fetch = Object.assign(fake, { preconnect: network.preconnect });
 /** The e2e App's id, with the key playwright.config.ts gives the servers. */
 const APP_ID = 4242;
 const BOT = { login: "chopin-e2e[bot]", id: 4_242_000, node_id: "BOT_chopin_e2e" };
+const INSTALLED_PERMISSIONS = { contents: "write", pull_requests: "write", metadata: "read" };
 let mintedTokens = 0;
+
+/** An octo-org repository, which the App's installation covers, by its name or GitHub's number. */
+function installedRepository(named: unknown) {
+	if (typeof named === "number" && named >= OWN_NUMBERS && named < OWN_NUMBERS + 2 ** 32) {
+		return ownRepository((named - OWN_NUMBERS).toString(16).padStart(8, "0"));
+	}
+	let key = typeof named === "string" ? /^own-([0-9a-f]{8})$/.exec(named)?.[1] : undefined;
+	if (key) return ownRepository(key);
+	return repositories.find(value =>
+		value.owner.login === "octo-org" && (value.name === named || value.id === named)
+	);
+}
 
 /**
  * GitHub as Chopin's GitHub App sees it: the App (by its JWT) finds its installation on an
@@ -501,31 +521,42 @@ async function asTheApp(url: URL, authorization: string, init?: RequestInit) {
 		}
 		let installed = /^\/repos\/octo-org\/[\w.-]+\/installation$/.test(url.pathname);
 		if (installed) {
-			return json({
-				id: 101,
-				suspended_at: null,
-				permissions: { contents: "write", pull_requests: "write", metadata: "read" },
-			});
+			return json({ id: 101, suspended_at: null, permissions: INSTALLED_PERMISSIONS });
 		}
 		if (url.pathname === "/app/installations/101/access_tokens" && init?.method === "POST") {
-			let asked = JSON.parse(String(init.body ?? "{}")) as { permissions?: unknown };
+			let asked = JSON.parse(String(init.body ?? "{}")) as {
+				permissions?: Record<string, string>;
+				repositories?: unknown[];
+				repository_ids?: unknown[];
+			};
+			// As GitHub answers: the repositories asked for, by name or by number, each one the
+			// installation covers, and `metadata: read` added to whatever permissions were asked.
+			let named = [...asked.repositories ?? [], ...asked.repository_ids ?? []];
+			let found = named.map(installedRepository);
+			if (found.some(value => !value)) {
+				return json({
+					message:
+						"There is at least one repository that does not exist or is not accessible to the "
+						+ "parent installation.",
+				}, { status: 422 });
+			}
 			return json({
 				token: `ghs_e2e_app_${++mintedTokens}`,
 				expires_at: new Date(Date.now() + 3_600_000).toISOString(),
-				permissions: asked.permissions ?? {},
+				permissions: { metadata: "read", ...asked.permissions ?? INSTALLED_PERMISSIONS },
+				repository_selection: "selected",
+				...(named.length > 0 ? { repositories: found } : {}),
 			}, { status: 201 });
 		}
 		return json({ message: "Not Found" }, { status: 404 });
 	}
 	if (!/^Bearer ghs_e2e_app_\d+$/.test(authorization)) return undefined;
 	if (url.pathname === "/installation/token") return new Response(null, { status: 204 });
-	// What a read-only token reads for a teammate's launch: the repository, and its commits.
+	// What a read-only token reads for a teammate's launch, or for GitHub's number of a repository:
+	// the repository, and its commits.
 	let repository = /^\/repos\/octo-org\/([\w.-]+)$/.exec(url.pathname)?.[1];
 	if (repository) {
-		let key = /^own-([0-9a-f]{8})$/.exec(repository)?.[1];
-		let found = key
-			? ownRepository(key)
-			: repositories.find(value => value.owner.login === "octo-org" && value.name === repository);
+		let found = installedRepository(repository);
 		return found ? json(found) : json({ message: "Not Found" }, { status: 404 });
 	}
 	if (url.pathname === "/repos/octo-org/score/commits/main") return json({ sha: FIXTURE_HEAD });
