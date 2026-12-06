@@ -856,7 +856,13 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 									image: snapshot.image,
 									service: snapshotService.url,
 									...(fastForward
-										? { fastForward: { source: fastForward.source, head: fastForward.head } }
+										? {
+											fastForward: {
+												source: fastForward.source,
+												head: fastForward.head,
+												folder: snapshot.image.fastForwardFolder(),
+											},
+										}
 										: {}),
 								}
 								: undefined,

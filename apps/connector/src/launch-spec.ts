@@ -148,9 +148,13 @@ export type VmLaunch = {
 
 /**
  * The commit a Planner restored from its repository's base moves to, from `source`, the host's git
- * directory, which its guest reads.
+ * directory, which its guest reads. `folder` names the one folder beside the restored repository the
+ * move may make and remove (`FAST_FORWARD_FOLDER`): the name its image keeps on the host.
  */
-export type FastForward = { source: string; head: string };
+export type FastForward = { source: string; head: string; folder: string };
+
+/** A fast-forward's folder: a name the host chose at random, which no folder of the person's has. */
+export const FAST_FORWARD_FOLDER = /^\.chopin-fast-forward\.[A-Za-z0-9_-]{16}$/;
 
 /**
  * A repository the guest makes of its own, in its own folder: a clone of a host git directory,
@@ -216,13 +220,16 @@ export const PREPARE = [
  * moves to the branch's head, fetched from the host's git directory, only while it has no changes of
  * its own and the head follows from it. Anything else leaves it as it is; the agent starts either way.
  *
- * The move never happens in place. The script copies the repository beside it, its files as hard
- * links (`cp -a -l`, which only reads the repository), moves the copy to the head, and checks that
+ * The move never happens in place. The script copies the repository into the folder beside it that
+ * the launch names (`CHOPIN_GUEST_STAGING`, see `FastForward`), its files as hard links (`cp -a -l`,
+ * which only reads the repository), moves the copy to the head, and checks that
  * the copy's branch, index and files all name the head. Only then does the copy take the
  * repository's place, in one step: `renameat2` with `RENAME_EXCHANGE` (through `perl`) swaps the
  * two folders, so the repository's path always holds one whole repository, whenever the script
  * stops. The swapped-out repository, or a copy that failed a step, is then removed, and the agent
- * starts in the repository's path. Git replaces a file by removing its name and writing a new one,
+ * starts in the repository's path. What a stopped script left in that folder is removed at the next
+ * start, before anything can save it; nothing else beside the repository is ever removed, and the
+ * folder is never the repository itself. Git replaces a file by removing its name and writing a new one,
  * the branch file is replaced by renaming, and the fetch keeps what it gets as a new pack, asking
  * only for what the restored commit lacks, so no file the repository shares with the copy is ever
  * written, nor its time changed.
@@ -243,14 +250,18 @@ export const PREPARE = [
  * is.
  */
 export const FAST_FORWARD = [
-	'H="$CHOPIN_GUEST_HEAD"; S="$CHOPIN_GUEST_SOURCE"; unset CHOPIN_GUEST_HEAD CHOPIN_GUEST_SOURCE',
+	'H="$CHOPIN_GUEST_HEAD"; S="$CHOPIN_GUEST_SOURCE"; K="$CHOPIN_GUEST_STAGING"; unset CHOPIN_GUEST_HEAD CHOPIN_GUEST_SOURCE CHOPIN_GUEST_STAGING',
 	'W=$(pwd -P); D="$W/.git"; T=$(mktemp -d 2>/dev/null) || exec "$@"',
 	'g() { env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_DIR="$T" GIT_WORK_TREE="$N" GIT_OBJECT_DIRECTORY="$N/.git/objects" GIT_INDEX_FILE="$N/.git/index" git -c safe.directory=\'*\' -c core.bare=false -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false -c fetch.unpackLimit=1 -c submodule.recurse=false -c protocol.allow=never -c protocol.file.allow=always "$@"; }',
 	'plain() { p="$1"; set -f; IFS=/; for part in $2; do p="$p/$part"; if [ -L "$p" ]; then unset IFS; set +f; return 1; fi; done; unset IFS; set +f; }',
 	'clean() { changes=$(g status --porcelain 2>/dev/null) && [ -z "$changes" ]; }',
 	'fresh() { while IFS= read -r a; do plain "$N" "$a" && [ ! -e "$N/$a" ] || return 1; done < "$T/added"; }',
 	'rn() { perl -e \'require "syscall.ph"; syscall(&SYS_renameat2, -100, $ARGV[0], -100, $ARGV[1], 0 + $ARGV[2]) == 0 or exit 1\' -- "$1" "$2" "$3"; }',
-	"c=; ref=HEAD; X=; N=",
+	'c=; ref=HEAD; N=; X="$(dirname "$W")/$K"',
+	'case "$K" in */*) K=;; .chopin-fast-forward.?*) ;; *) K=;; esac',
+	'if [ -n "$K" ] && [ "$X" != "$W" ] && [ -d "$X" ] && [ ! -L "$X" ]; then',
+	' find "$X" -type d ! -perm -u=rwx -exec chmod u+rwx {} \\; 2>/dev/null; rm -rf "$X"',
+	"fi",
 	'if [ -d "$D" ] && [ ! -L "$D" ] && [ -d "$D/objects" ] && [ ! -L "$D/objects" ] && [ ! -e "$D/objects/info/alternates" ] \\',
 	' && [ ! -e "$D/objects/info/http-alternates" ] && [ ! -e "$D/commondir" ] && [ ! -e "$D/reftable" ] \\',
 	' && [ -f "$D/index" ] && [ ! -L "$D/index" ] && [ -f "$D/HEAD" ] && [ ! -L "$D/HEAD" ] \\',
@@ -265,7 +276,7 @@ export const FAST_FORWARD = [
 	" esac",
 	"fi",
 	`if expr "$c" : '[0-9a-f]\\{40\\}$' >/dev/null && [ "\${#c}" -eq 40 ] && [ "$c" != "$H" ] \\`,
-	' && X=$(mktemp -d "$(dirname "$W")/.chopin-fast-forward.XXXXXX" 2>/dev/null) && N="$X/new" \\',
+	' && [ -n "$K" ] && [ "$X" != "$W" ] && mkdir -m 0700 "$X" 2>/dev/null && N="$X/new" \\',
 	' && cp -a -l "$W" "$N" 2>/dev/null && mkdir -p "$T/refs/heads" "$T/objects" \\',
 	' && printf \'[core]\\n\\trepositoryformatversion = 0\\n\' > "$T/config" && printf \'%s\\n\' "$c" > "$T/HEAD" \\',
 	' && printf \'%s\\n\' "$c" > "$T/refs/heads/base" \\',
@@ -284,10 +295,10 @@ export const FAST_FORWARD = [
 	' rn "$N" "$W" 2',
 	"fi",
 	'rm -rf "$T"',
-	'if [ -n "$X" ] && [ -d "$N" ] && [ ! -L "$N" ]; then',
+	'if [ -n "$N" ] && [ -d "$N" ] && [ ! -L "$N" ]; then',
 	' find "$N" -type d ! -perm -u=rwx -exec chmod u+rwx {} \\; 2>/dev/null; rm -rf "$N"',
 	"fi",
-	'[ -z "$X" ] || rmdir "$X" 2>/dev/null',
+	'[ -z "$N" ] || rmdir "$X" 2>/dev/null',
 	'cd "$W" && exec "$@"',
 ].join("\n");
 
@@ -396,9 +407,13 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 	// guest left there, links included, is never followed on the host, nor shared again.
 	let guestCwd = !!snapshot && !repository;
 	let fastForward = launch.fastForward;
-	if (fastForward && (!guestCwd || !/^[0-9a-f]{40,64}$/.test(fastForward.head))) {
+	if (
+		fastForward
+		&& (!guestCwd || !/^[0-9a-f]{40,64}$/.test(fastForward.head)
+			|| !FAST_FORWARD_FOLDER.test(fastForward.folder))
+	) {
 		throw new SandboxRefused(
-			"Not run: only a restored Planner moves to its branch's head, and only to a commit hash.",
+			"Not run: only a restored Planner moves to its branch's head, and only to a commit hash, through a folder its image named.",
 		);
 	}
 	if (
@@ -512,6 +527,7 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 		Object.assign(environment, {
 			CHOPIN_GUEST_SOURCE: real(fastForward.source),
 			CHOPIN_GUEST_HEAD: fastForward.head,
+			CHOPIN_GUEST_STAGING: fastForward.folder,
 		});
 	}
 	let configs = Number(environment.GIT_CONFIG_COUNT ?? 0) || 0;

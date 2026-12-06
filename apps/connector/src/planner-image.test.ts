@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -245,6 +245,31 @@ test.skipIf(process.platform !== "linux")(
 			expect(f.helperRequests).not.toContain("detach");
 			await restarted.detach();
 			expect(f.helperRequests).toContain("detach");
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"names one folder for a held image's fast-forward, kept from its guest across restarts, and forgets it when detached",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			let first = new PlannerImage(f.paths, DOCUMENT);
+			await first.wake(grant, signal, alias);
+			let folder = first.fastForwardFolder();
+			expect(folder).toMatch(/^\.chopin-fast-forward\.[A-Za-z0-9_-]{16}$/);
+			let restarted = new PlannerImage(f.paths, DOCUMENT);
+			await restarted.wake(grant, signal, alias);
+			expect(restarted.fastForwardFolder()).toBe(folder);
+			// Only in the image's own private folder, never in what its guest shares.
+			expect((await stat(join(restarted.cwd, "fast-forward"))).mode & 0o077).toBe(0);
+			await restarted.detach();
+			let next = new PlannerImage(f.paths, DOCUMENT);
+			await next.wake(grant, signal, alias);
+			expect(next.fastForwardFolder()).not.toBe(folder);
 		} finally {
 			await f.close();
 		}
