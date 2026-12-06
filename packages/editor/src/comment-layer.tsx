@@ -1100,6 +1100,7 @@ export function CommentLayer({ store }: { store: ThreadStore }) {
 				onFocus={() => hover(view.thread.id)}
 				onReply={(text, to) => store.reply(view.thread.id, text, to)}
 				onResolve={() => resolve(view.thread.id)}
+				onRetry={() => store.retry(view.thread.id)}
 				onTyping={writing => store.announce(view.thread.id, writing)}
 				sheet={sheet}
 				view={view}

@@ -228,7 +228,7 @@
 				1
 			]
 		],
-		"sourceHash": "efae82defb7cbe9e7b855a7d94fefcc425c54f9dab83e726efc2474d619a7be4"
+		"sourceHash": "5465f1d999e6b43088dc3699f94298d677736446817cd061c6867887690014b0"
 	},
 	{
 		"file": "packages/editor/src/comment-layer.tsx",
@@ -256,7 +256,7 @@
 				1
 			]
 		],
-		"sourceHash": "efae82defb7cbe9e7b855a7d94fefcc425c54f9dab83e726efc2474d619a7be4"
+		"sourceHash": "5465f1d999e6b43088dc3699f94298d677736446817cd061c6867887690014b0"
 	},
 	{
 		"file": "packages/editor/src/table/rails.tsx",

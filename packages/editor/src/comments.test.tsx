@@ -30,6 +30,7 @@ function render(value: ThreadView, canEdit: boolean): string {
 			onFocus={() => {}}
 			onReply={() => {}}
 			onResolve={() => {}}
+			onRetry={() => {}}
 			onTyping={() => {}}
 			view={value}
 			writing={["cy"]}
@@ -244,6 +245,26 @@ describe("Sending to Chopin", () => {
 		expect(render({ ...view(), planner: "failed" }, true)).toContain("chopin couldn&#x27;t reply");
 		expect(render({ ...view(), planner: "off" }, true)).toContain("chopin isn&#x27;t running");
 		expect(render(view(), true)).not.toContain("chopin is working");
+	});
+});
+
+describe("a thread whose turn failed", () => {
+	it("offers Retry to writers, and only says it couldn't reply otherwise", () => {
+		let editable = render({ ...view(), planner: "failed" }, true);
+		let readOnly = render({ ...view(), planner: "failed" }, false);
+
+		expect(editable).toContain("chopin couldn&#x27;t reply");
+		expect(editable).toContain(">Retry</button>");
+		expect(readOnly).toContain("chopin couldn&#x27;t reply");
+		expect(readOnly).not.toContain(">Retry</button>");
+	});
+
+	it("offers no Retry while Chopin works, or after it stopped or finished", () => {
+		for (let planner of ["working", "stopped", "off", undefined] as const) {
+			expect(render({ ...view(), ...(planner ? { planner } : {}) }, true)).not.toContain(
+				">Retry</button>",
+			);
+		}
 	});
 });
 
