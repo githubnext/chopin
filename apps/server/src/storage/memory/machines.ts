@@ -32,10 +32,12 @@ import type {
 	SnapshotBase,
 	SnapshotChange,
 	SnapshotGeneration,
+	SnapshotKeyPurpose,
 	SnapshotState,
 	SnapshotUsage,
 	SnapshotView,
 	StoredMachine,
+	StoredSnapshotKey,
 	UnfinishedCollection,
 	WantedBase,
 } from "../model";
@@ -93,6 +95,8 @@ export class MemoryMachineStore implements MachineStore {
 	>();
 	#collectionEpochs = 0;
 	#usage = new Map<string, SnapshotUsage & { epoch: number }>();
+	/** Each document's snapshot data keys, wrapped. */
+	#keys = new Map<string, StoredSnapshotKey[]>();
 	#builderLeases = new Map<string, BuilderLeaseRecord>();
 	/** Each base recorded, by id, in the order recorded. */
 	#bases = new Map<string, SnapshotBase>();
@@ -744,6 +748,7 @@ export class MemoryMachineStore implements MachineStore {
 	forgetSnapshotState(document: string) {
 		this.#snapshotState.delete(document);
 		this.#generations.delete(document);
+		this.#keys.delete(document);
 	}
 	async beginDocumentCollection(
 		lease: Lease,
@@ -847,6 +852,41 @@ export class MemoryMachineStore implements MachineStore {
 			.filter(recorded => recorded.chain === chain)
 			.map(({ chain: _, ...recorded }) => structuredClone(recorded));
 		return { chain, generations };
+	}
+	async snapshotKey(document: string, purpose: SnapshotKeyPurpose) {
+		let found = (this.#keys.get(document) ?? []).filter(key => key.purpose === purpose)
+			.sort((a, b) => b.version - a.version)[0];
+		return found && structuredClone(found);
+	}
+	async addSnapshotKey(lease: Lease, key: StoredSnapshotKey) {
+		this.assertLease(lease);
+		if (!this.documentOf(key.document)) return undefined;
+		let kept = this.#keys.get(key.document) ?? [];
+		if (!kept.some(found => found.purpose === key.purpose && found.version === key.version)) {
+			kept.push(structuredClone(key));
+		}
+		this.#keys.set(key.document, kept);
+		return this.snapshotKey(key.document, key.purpose);
+	}
+	async snapshotKeysToRewrap(wrapperId: string, limit: number) {
+		return [...this.#keys.values()].flat().filter(key => key.wrapperId !== wrapperId)
+			.slice(0, limit).map(key => structuredClone(key));
+	}
+	async rewrapSnapshotKey(
+		lease: Lease,
+		key: StoredSnapshotKey,
+		next: { wrapperId: string; wrapped: Uint8Array },
+	) {
+		this.assertLease(lease);
+		let found = this.#keys.get(key.document)?.find(kept =>
+			kept.purpose === key.purpose && kept.version === key.version
+			&& kept.wrapperId === key.wrapperId
+			&& Buffer.from(kept.wrapped).equals(Buffer.from(key.wrapped))
+		);
+		if (!found) return false;
+		found.wrapperId = next.wrapperId;
+		found.wrapped = new Uint8Array(next.wrapped);
+		return true;
 	}
 	async snapshotUsage(): Promise<SnapshotUsage[]> {
 		return [...this.#usage.values()]

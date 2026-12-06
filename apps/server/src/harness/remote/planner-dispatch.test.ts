@@ -46,6 +46,12 @@ import { MachinePlanners } from "./machine-planners";
 import { RepositoryStores } from "../../machine-store/repositories";
 import { fakeAzure, fakeSnapshotStore } from "../../snapshot-store/fake-azure.test-fixtures";
 import { SnapshotStore } from "../../snapshot-store/store";
+import {
+	localWrapper,
+	snapshotKeyContext,
+	SnapshotKeys,
+	type SnapshotKeyWrapper,
+} from "../../snapshot-store/data-keys";
 import { FakeMachineStoreServer } from "../../machine-store/fake-server.test-fixtures";
 import { AiCredentials } from "../../ai/credentials";
 import { CATALOG_OWNER } from "../../ai/launches";
@@ -117,6 +123,7 @@ async function dispatchServer(
 		revalidateMs,
 		encryptionKey,
 		snapshotStore,
+		snapshotKeyWrapper,
 		snapshotImages,
 		snapshotHelper = true,
 		snapshotBase = true,
@@ -144,6 +151,8 @@ async function dispatchServer(
 		encryptionKey?: Uint8Array;
 		/** Where pool Planners keep their saved files (SNAPSHOT_STORE_URL). */
 		snapshotStore?: SnapshotStore;
+		/** What wraps documents' snapshot data keys (SNAPSHOT_ENCRYPTION=on). */
+		snapshotKeyWrapper?: SnapshotKeyWrapper;
 		snapshotImages?: AuthConfig["snapshotImages"];
 		snapshotHelper?: boolean;
 		snapshotBase?: boolean;
@@ -255,6 +264,9 @@ async function dispatchServer(
 				...repositoryStores ? { repositoryStores: repositoryStores as RepositoryStores } : {},
 				...stores ? { repositoryStores: stores } : {},
 				...snapshotStore ? { snapshotStore } : {},
+				...snapshotKeyWrapper
+					? { snapshotKeys: new SnapshotKeys(snapshotKeyWrapper, storage.machines) }
+					: {},
 				attachments: () => server.attachments,
 				documentFocused: id => open.has(id),
 				plannerStatus: id => announced.push(id),
@@ -3108,6 +3120,39 @@ describe("the pool", () => {
 		let blocked = await grant(second);
 		expect(blocked.status).toBe(409);
 		expect((await blocked.json()).error).toBe("snapshot-signer-revoked");
+	});
+
+	it("hands a wake its document's disk key with SNAPSHOT_ENCRYPTION=on, the same key each wake, and no other document's", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(7)),
+		});
+		let { first, send, storage, channel } = world;
+		await world.visit();
+		await first.poll([]);
+		let wake = async (machine: typeof first) =>
+			(await send("/api/connector/snapshot-store", {
+				bearer: machine.token,
+				headers: CONNECTOR,
+				body: { planner: await machine.credential() },
+			})).json();
+		let answer = await wake(first);
+		expect(answer.encryption).toEqual({ disk: { version: 1, key: expect.any(String) } });
+		let key = Buffer.from(answer.encryption.disk.key, "base64url");
+		expect(key).toHaveLength(32);
+		expect((await wake(first)).encryption.disk.key).toBe(answer.encryption.disk.key);
+		// Storage keeps it only wrapped, and bound to this document.
+		let kept = (await storage.machines.snapshotKey(channel.id, "disk"))!;
+		expect(Buffer.from(kept.wrapped).includes(key)).toBe(false);
+		await expect(
+			localWrapper(new Uint8Array(32).fill(7)).unwrap(
+				kept.wrapped,
+				kept.wrapperId,
+				snapshotKeyContext("other-document", "disk", 1),
+			),
+		).rejects.toThrow("isn't this document's");
 	});
 
 	it("hands out no wake whose Planner credential storage's clock says is ending, whatever this server's clock says", async () => {

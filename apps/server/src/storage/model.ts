@@ -675,6 +675,19 @@ export type UnfinishedCollection = {
 	scope: CollectionScope;
 	plan?: CollectionItem[];
 };
+/** What a document's snapshot data key encrypts: its disk generations, or its memory images. */
+export type SnapshotKeyPurpose = "disk" | "memory";
+/**
+ * A document's snapshot data key for one purpose, as storage keeps it: only wrapped, under the
+ * wrapping key `wrapperId` names, for its document, purpose and version.
+ */
+export type StoredSnapshotKey = {
+	document: string;
+	purpose: SnapshotKeyPurpose;
+	version: number;
+	wrapperId: string;
+	wrapped: Uint8Array;
+};
 /** What a document's prefix held when its last collection listed it, after that collection's deletes. */
 export type SnapshotUsage = {
 	document: string;
