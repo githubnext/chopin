@@ -3080,6 +3080,40 @@ test("a push's build waits its 15 minutes when this process's wall clock steps f
 		expect((await other.ask("/api/connector/base-build")).status).toBe(200);
 	}));
 
+test("a push's build whose builder is lost is built again only after its 15 minutes", () =>
+	withImds(async fixture => {
+		let { context, builder } = await builderPool(fixture);
+		await context.storage.machines.baseAsked(context.lease, {
+			repositoryId: "repo",
+			os: "linux",
+			image: IMAGE,
+			repositoryOwner: "org",
+			repositoryName: "repo",
+			askedAt: new Date(),
+		});
+		expect(
+			await context.runtime.recordBasePush({ id: "repo", owner: "org", name: "repo" }, PUSH),
+		).toBe(1);
+		let { machine, ask } = await builder("vm-builder", crypto.randomUUID());
+		expect((await ask("/api/connector/base-build")).status).toBe(200);
+		let other = await builder("vm-builder-2", crypto.randomUUID());
+		// Its machine is revoked: the build is lost, and waits again.
+		let revoked = await send(context, "POST", `/api/pool/machines/${machine.id}/revoke`, {
+			body: {},
+			cookie: context.alice.cookie,
+		});
+		expect(revoked.status).toBe(200);
+		for (
+			let tries = 0;
+			context.runtime.runnerState(machine.id)?.closeWhy !== "gone" && tries < 100;
+			tries++
+		) await Bun.sleep(5);
+		expect(context.runtime.runnerState(machine.id)).toMatchObject({ closeWhy: "gone" });
+		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
+		context.clock.offset += 15 * 60_000;
+		expect((await other.ask("/api/connector/base-build")).status).toBe(200);
+	}));
+
 test("the daily pass builds a base a Planner asked for this week, and none asked for only before then", () =>
 	withImds(async fixture => {
 		let { context, builder } = await builderPool(fixture);
