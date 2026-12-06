@@ -389,4 +389,94 @@ describe("converting a document after an edit", () => {
 			document.doc.destroy();
 		}
 	}, 20_000);
+
+	it("writes and parses nothing for a word typed into a paragraph of plain words", async () => {
+		let { document, client, edit } = await editing("# Title\n\ned0 w1x w2x\n\ned1 w3x\n");
+		try {
+			let type = (word: string) =>
+				edit(() => {
+					let text = $getRoot().getChildren().find($isParagraphNode)!.getFirstChild();
+					if (!$isTextNode(text)) throw new Error("expected text");
+					text.setTextContent(`${text.getTextContent()} ${word}`);
+				});
+			await type("w4x");
+			room.digests(document);
+			let parsedBy = spyOn(dialect, "parse");
+			let writtenBy = spyOn(dialect, "serialize");
+			try {
+				expect((await type("w5x")).ok).toBe(true);
+				room.digests(document);
+				expect(parsedBy).not.toHaveBeenCalled();
+				expect(writtenBy).not.toHaveBeenCalled();
+			} finally {
+				parsedBy.mockRestore();
+				writtenBy.mockRestore();
+			}
+			let expected = await fresh(document);
+			expect(room.project(document)).toBe(expected.source);
+			expect(room.parsed(document)).toEqual(expected.tree);
+			expect(room.digests(document)).toEqual(expected.digests);
+		} finally {
+			client.doc.destroy();
+			document.doc.destroy();
+		}
+	}, 20_000);
+
+	it(
+		"converts typing in paragraphs of words exactly as converting the whole document does",
+		async () => {
+			// Words, and now and then something that isn't one: a mark, a space at an end, two spaces.
+			const TYPED = [
+				"w1x",
+				"abc",
+				"Zed",
+				"42",
+				"x",
+				"a.b",
+				"*",
+				"www.example.com",
+				" ",
+				"  ",
+				"1.",
+			];
+			for (let seed = 1; seed <= 8; seed++) {
+				let next = random(seed);
+				let pick = <T>(items: readonly T[]) => items[Math.floor(next() * items.length)]!;
+				let { document, client, edit } = await editing(
+					"# Title\n\ned0 w0x\n\ned1\n\nAnother one.\n",
+				);
+				try {
+					for (let step = 0; step < 40; step++) {
+						let roll = next();
+						let outcome = await edit(() => {
+							let paragraphs = $getRoot().getChildren().filter($isParagraphNode);
+							let text = pick(paragraphs).getFirstChild();
+							if (!$isTextNode(text)) return;
+							let value = text.getTextContent();
+							if (roll < 0.7) text.setTextContent(`${value} ${pick(TYPED)}`);
+							else if (roll < 0.85) {
+								text.setTextContent(value.slice(0, Math.max(1, value.length - 3)));
+							} else text.setTextContent(`${pick(TYPED)}${value}`);
+						});
+						if (!outcome.ok) continue;
+						let expected = await fresh(document);
+						let label = `seed ${seed}, step ${step}`;
+						expect({ label, source: room.project(document) }).toEqual({
+							label,
+							source: expected.source,
+						});
+						expect({ label, tree: room.parsed(document) }).toEqual({ label, tree: expected.tree });
+						expect({ label, digests: room.digests(document) }).toEqual({
+							label,
+							digests: expected.digests,
+						});
+					}
+				} finally {
+					client.doc.destroy();
+					document.doc.destroy();
+				}
+			}
+		},
+		120_000,
+	);
 });
