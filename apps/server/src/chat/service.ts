@@ -2633,6 +2633,15 @@ const PREEMPTED: JobOutcome = {
 };
 
 /**
+ * What a job reports whose turn found its Planner's machine away before its prompt went out: it goes
+ * back to wait, unchanged, and runs once a Planner is attached again (`ownerAvailable` wakes it).
+ */
+const WAITS_FOR_MACHINE: JobOutcome = {
+	status: "preempted",
+	reason: chopinWords("The Planner's machine was away, so the job waits for it."),
+};
+
+/**
  * Whether what holds the Chat is a background job, running or being handed the Chat, which a
  * person's message to the Planner goes ahead of. A turn a person started, or one Chopin started
  * for something a person did (a Build, a comment, a follow-up), is never one.
@@ -6534,8 +6543,15 @@ async function run(
 		let cut = chat.restartCut
 			|| (startsHeld && !sendStarted && err instanceof PlannerOwnerUnavailableError);
 		unsent = cut && startsHeld && !sendStarted && !jobTurn && !member;
-		// A job that gave way to a person's turn did not fail: it runs again later.
-		if (!jobTurn?.preempted) console.error("[chat] turn failed:", loggedFailure(err));
+		// A job whose turn found its machine away before its prompt went out ran nothing: it waits for
+		// the machine.
+		let machineAway = !!jobTurn && !sendStarted && !chat.interruption && !chat.closed
+			&& isPlannerDisconnectedError(err);
+		// A job that gave way to a person's turn, or to its machine being away, did not fail: it runs
+		// again later.
+		if (!jobTurn?.preempted && !machineAway) {
+			console.error("[chat] turn failed:", loggedFailure(err));
+		}
 		// A stop the room asked for is not a failure; an interruption is.
 		failed = !turnController.signal.aborted || !!chat.interruption;
 		turnController.abort();
@@ -6543,6 +6559,8 @@ async function run(
 			// A restart's cut takes nothing from the job: it runs again later, its attempts unspent.
 			outcome = cut && startsHeld && !chat.closed
 				? PREEMPTED
+				: machineAway
+				? WAITS_FOR_MACHINE
 				: chat.closed
 				? { status: "failed", reason: DOCUMENT_CLOSED }
 				: {

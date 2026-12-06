@@ -898,7 +898,7 @@ class RemoteSession {
 			: { type: "start" as const, session: this.id, mode, ...chosen };
 		if (!this.#port.send(message)) {
 			this.#releaseAi();
-			throw new Error("The agent connection is closed.");
+			throw new PlannerLinkClosedError("The agent connection is closed.");
 		}
 		try {
 			await within(
@@ -1648,7 +1648,7 @@ class RemoteSession {
 		// A session the cut keeps for its client keeps its launch, which the hold names.
 		let held = this.planner.stopping === true && this.#port.kept(this.id);
 		this.planner.suspended = false;
-		this.#started.reject(new Error("The agent connection closed."));
+		this.#started.reject(new PlannerLinkClosedError("The agent connection closed."));
 		let turn = this.#current;
 		if (turn) {
 			this.#finish(
@@ -3018,7 +3018,10 @@ export class AgentLink {
 
 	/** Opens a Planner session on the client; throws when it cannot. */
 	async startSession(sessionId: string, planner: RemotePlanner): Promise<HarnessV1Session> {
-		if (this.#state !== "attached") throw new Error("The agent connection is not attached.");
+		// Its machine went, or isn't back yet: as when no link is attached at all (`attachedTarget`).
+		if (this.#state !== "attached") {
+			throw new PlannerLinkClosedError("No machine is connected to this document.");
+		}
 		let taken = this.#sessions.get(sessionId);
 		// The session whose turn the client resumed from a hand-over: Chat's Planner takes it as it is,
 		// without starting it again.
@@ -3050,7 +3053,9 @@ export class AgentLink {
 				) {
 					await this.#pause(this.#options.sessionHeldRetryMs ?? SESSION_HELD_RETRY_MS);
 					if (this.#stopping) throw new Error("Chopin is restarting.");
-					if (this.#state !== "attached") throw new Error("The agent connection is closed.");
+					if (this.#state !== "attached") {
+						throw new PlannerLinkClosedError("The agent connection is closed.");
+					}
 					await this.#recheck();
 					tried = await attempt();
 				}
@@ -3103,7 +3108,9 @@ export class AgentLink {
 			);
 			throw new Error("The machine can no longer act for this document.");
 		}
-		if (this.#state !== "attached") throw new Error("The agent connection closed.");
+		if (this.#state !== "attached") {
+			throw new PlannerLinkClosedError("The agent connection closed.");
+		}
 	}
 
 	/**
