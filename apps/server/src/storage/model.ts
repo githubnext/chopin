@@ -472,6 +472,8 @@ export type StoredMachine = {
 	builder?: { id: string; at: Date };
 	/** When this pool machine was spent: it admits nothing again, ever. */
 	spentAt?: Date;
+	/** When the pool scaler said this machine's VM is gone, once Azure confirmed it. */
+	deletedAt?: Date;
 	/**
 	 * Whether the Planner a pool machine runs as its document's runner has its own last turn saved
 	 * (true) or ended it not saved (false): none while that isn't known, from a turn's start until its
