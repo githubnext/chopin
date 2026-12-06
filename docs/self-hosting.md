@@ -665,11 +665,81 @@ SELECT get_byte(credential_ciphertext, 0) AS envelope FROM web_sessions ORDER BY
 
 `2` means your sign-in is sealed under the Key Vault key; `1` means it is sealed with `SESSION_ENCRYPTION_KEY`.
 
-To stop sealing new credentials under the key, set `CREDENTIAL_SEAL=local` and deploy. Credentials sealed under the key keep opening. Keep `CREDENTIAL_KEY_VAULT_KEY` set, and the key and each of its versions enabled, while any stored credential is sealed under it: a process opening such a credential for the first time needs both.
+To stop sealing new credentials under the key, set `CREDENTIAL_SEAL=local` and deploy. Credentials sealed under the key keep opening. Keep `CREDENTIAL_KEY_VAULT_KEY` set, and the key and each of its versions enabled, while any stored credential is sealed under it: a process opening such a credential for the first time needs both. To disable a version or unset the key, retire it first (see [Retire a key version or the key](#retire-a-key-version-or-the-key)).
 
 A process reuses the key of each credential it opened or sealed for up to 10 minutes, and drops expired keys the next time it asks Key Vault for one. A process waiting to take over (`HANDOVER=wait`) has Key Vault unwrap the keys of the stored sign-ins and of their people's AI credentials while it waits, a few at a time, and unwraps them again every 5 minutes. This is best effort. A key Key Vault couldn't unwrap in time, or one beyond the 512 of each kind a process keeps, is unwrapped as the process takes over. The waiting process opens no credential before it takes over, and asks Key Vault nothing for credentials sealed with `SESSION_ENCRYPTION_KEY`. Disabling a key version stops new unwraps at once. A process that already holds a key under that version, a waiting one included, can still open credentials with it for up to 10 minutes. To cut them off sooner, restart all of Chopin's processes, including any waiting to take over.
 
 When Key Vault doesn't answer, refuses, or `CREDENTIAL_KEY_VAULT_KEY` isn't set for a credential sealed under the key, Chopin doesn't treat the credential as missing. It deletes nothing, and the same sign-in works again after Key Vault answers. Until then, a request that needs that credential, or that would store a new one, fails: sign-in and AI account requests answer `503` ("Chopin can't open stored sign-ins now"), and so does a launch's model request (`credential-unavailable`). A person whose sign-in can't be opened can see Chopin as signed out in the browser, and signing in again fails the same way, so ask them to wait rather than sign in again. Chopin asks Key Vault before it asks GitHub or an AI provider to renew a token, so a sign-in due for renewal keeps its current token until Key Vault answers, and a renewed token is never lost. The server logs what Key Vault answered, including its own cause (such as `ForbiddenByFirewall` or a disabled key version), and the change that fixes it, at most once a minute for each kind of credential. A credential the same process already opened keeps working meanwhile, for up to 10 minutes. The writer keeps trying to open the sign-ins it couldn't open when it started, one try at a time and no more often than every 30 seconds, while it goes on ending the sign-ins it holds. After one opens, a sign-in kept after its person signed out, for a Planner turn that has ended since, is deleted and revoked at GitHub after the same quiet time as any other.
+
+#### Retire a key version or the key
+
+Retire a form before you disable a version of the Key Vault key, or before you unset `CREDENTIAL_KEY_VAULT_KEY`. A form is what a stored credential is sealed under: one version of the key, or `SESSION_ENCRYPTION_KEY` alone. Retiring it confirms that no stored credential is sealed under it, and that none can be from then on, so no credential stops opening when the version or the key goes.
+
+Before you begin:
+
+- Stop every earlier release of Chopin, and make sure its deployment can't start it again. An earlier release's renewal isn't held back by a retirement, and could lose the token it renews.
+- Make sure new credentials are sealed under another form:
+  - To retire one version, create a newer version of the key: run `az keyvault key create` again with the same name, as in step 1 of [Seal stored credentials under a Key Vault key](#seal-stored-credentials-under-a-key-vault-key). New credentials are sealed under the newest version.
+  - To retire every version before you unset the key, set `CREDENTIAL_SEAL=local` and deploy.
+  - To retire `SESSION_ENCRYPTION_KEY` alone, set `CREDENTIAL_SEAL=key-vault` and deploy.
+- Know the form to retire:
+  - one version: `kv:` and the version's key identifier exactly as Key Vault gives it, such as `kv:https://VAULT.vault.azure.net/keys/chopin-credentials/VERSION`. The census lists the forms in use, and `retire` warns before it begins if nothing is sealed under the version you name, which may mean the form is mistyped;
+  - every version of the key: `'kv:*'`, quoted so the shell doesn't expand it;
+  - `SESSION_ENCRYPTION_KEY` alone: `local`.
+
+The `credentials` command reads only `STORAGE_DRIVER` and `DATABASE_URL`, like `bun run migrate`, and never opens a credential. Run it from the source tree, or in the running container as `docker exec chopin bun run credentials`.
+
+To retire a form:
+
+1. Begin the retirement and fence the form:
+
+   ```bash
+   bun run credentials retire FORM
+   ```
+
+   Replace `FORM` with the form. The command records the retirement, so that no earlier release's session can claim a sign-in's refresh token from then on, then fences the form, so that storage refuses any new value sealed under it. It then prints the census: what still keeps the form from being retired, each item with the step that clears it, the oldest first. If an earlier release's claim is still open, the command doesn't fence the form yet, and says so instead.
+2. Do the step printed beside each item:
+
+   | Item                                                              | Step                                                                                                                                                                              |
+   | ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | Values still sealed under the form                                | Wait until they're moved, then run the census again.                                                                                                                              |
+   | A custody record that is waiting for Key Vault or still under way | Wait for Key Vault to answer, then run the census again.                                                                                                                          |
+   | A custody record whose outcome is unknown                         | Once its process is gone, run `bun run credentials acknowledge ATTEMPT`. Its sign-in, or AI account, may need a new sign-in.                                                      |
+   | A claim by an earlier release                                     | Stop every earlier release so none can start again, then run `bun run credentials quiesced`. Or, once that process is gone, run `bun run credentials acknowledge-legacy SESSION`. |
+   | A connection from an earlier release or another process           | Stop that process. If it's gone, end the connection with `SELECT pg_terminate_backend(PID)`.                                                                                      |
+   | Values whose bytes name no form                                   | Inspect those rows. The census doesn't certify while any is left.                                                                                                                 |
+
+   The census names each attempt, sign-in, row and process ID to use.
+
+   If Key Vault doesn't answer during a retirement, a renewal the fence refused is held in its process's memory, at most 32 per process (`/api/health/credentials` shows `heldForKeyVault`), and the census waits for it: wait for Key Vault, then run the census again.
+3. Run the census again, and repeat step 2 until it's certified:
+
+   ```bash
+   bun run credentials census FORM
+   ```
+
+   If `retire` stopped before the fence, run `bun run credentials retire FORM` again instead.
+4. Once the census says `Certified`, disable the version or unset the key:
+
+   - **One version:** disable it in Key Vault:
+
+     ```bash
+     az keyvault key set-attributes --vault-name VAULT --name chopin-credentials --version VERSION --enabled false
+     ```
+
+   - **Every version:** remove `CREDENTIAL_KEY_VAULT_KEY` and deploy.
+
+To confirm, run the census once more: it still says `Certified`, and the command exits `0`. The command's exit status says how it went:
+
+| Status | Meaning                                                                           |
+| ------ | --------------------------------------------------------------------------------- |
+| `0`    | Done. For `census` and `retire`, the form is certified.                           |
+| `1`    | Storage failed. The message says how.                                             |
+| `2`    | Something listed blocks it: do the step beside it, then run the command again.    |
+| `3`    | Nothing to acknowledge: no such custody record, or no open claim on that sign-in. |
+| `64`   | The command or its form isn't one it takes. The message says what to type.        |
+
+To give up a retirement before you disable anything, run `bun run credentials unretire FORM`. It lifts the fence, and new values may be sealed under the form again.
 
 ### Backups and upgrades
 
