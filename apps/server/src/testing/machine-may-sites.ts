@@ -174,6 +174,9 @@ export function machineSites(
 				(parent?.type === "CallExpression" || parent?.type === "OptionalCallExpression")
 				&& key === "arguments"
 			) {
+				// One handed to `whileStill` runs as the last step of the function that hands it over: it
+				// is that function's (`external-calls.ts`).
+				if (source(parent.callee as Node) === "whileStill") return undefined;
 				let words = (parent.arguments as Node[]).filter(value => value.type === "StringLiteral");
 				if (!words.length) return undefined;
 				let call = `${source(parent.callee as Node)}(${words.map(source).join(", ")})`;

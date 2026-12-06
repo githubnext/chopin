@@ -5846,6 +5846,7 @@ test("the logins' sweep ends a retried run's database login of an earlier attemp
 	let runtime: Awaited<ReturnType<typeof setup>>["runtime"] | undefined;
 	// Whether a login is still its run's, asked of the server as `main.ts` asks it.
 	let repositoryStores = new RepositoryStores({
+		writer: () => true,
 		storage,
 		lease: () => lease,
 		machineMay: storedMachineMay(storage.machines),

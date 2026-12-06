@@ -164,6 +164,51 @@ describe("a sign-out with a Planner turn resting on the login", () => {
 			.toBe(grant.accessToken);
 	});
 
+	it("serves a turn nothing when this process stops being the writer while renewing and storage removed that turn's rest", async () => {
+		let { storage, issued, request, clock, options, advance } = await fixture();
+		let writing = true;
+		let ended = "";
+		let renewing: Sessions = new Sessions(
+			storage,
+			true,
+			clock,
+			options({
+				writer: () => writing,
+				refresh: async () => grant,
+				// The next writer takes over while this one renews, and the planning turn's rest ends.
+				beforeRefresh: async () => {
+					writing = false;
+					await storage.sessions.unrest(issued.id, ended);
+				},
+			}),
+		);
+		expect(await renewing.restoreSealed()).toBe(1);
+		expect(await renewing.rest(issued.id, planning, turn)).toBe(true);
+		expect(await renewing.rest(issued.id, other, { session: "S_other", turn: "T_9" })).toBe(true);
+		expect(await renewing.revoke(request)).toBe(issued.id);
+		ended =
+			(await storage.sessions.get(issued.id, clock()))!.rests!.find(rest => rest.work === planning)!
+				.restId;
+		advance(grant.accessExpiresIn * 1_000 - 60_000);
+		expect(await renewing.forWork("U_test", document)).toBeUndefined();
+		expect(
+			(await renewing.forWork("U_test", { document: "D_other", session: "S_other" }))?.access.token,
+		)
+			.toBe(grant.accessToken);
+	});
+
+	it("changes nothing on a second sign-out at a process that hasn't opened the held login", async () => {
+		let { sessions, storage, issued, request, clock, options } = await fixture();
+		expect(await sessions.rest(issued.id, planning, turn)).toBe(true);
+		expect(await sessions.revoke(request)).toBe(issued.id);
+		// Another process, which never opened the login (as when Key Vault couldn't when it started).
+		let other = new Sessions(storage, true, clock, options());
+		expect(await other.revoke(request)).toBe(issued.id);
+		let kept = await storage.sessions.get(issued.id, clock());
+		expect(kept?.signedOutAt).toEqual(clock());
+		expect(kept?.rests?.map(rest => rest.work)).toEqual([planning]);
+	});
+
 	it("deletes the login, and revokes its token at GitHub, once its turn has been seen not running for the quiet time", async () => {
 		let { storage, sessions, issued, request, clock, advance, revoked, ended } = await fixture();
 		await sessions.rest(issued.id, planning, turn);
