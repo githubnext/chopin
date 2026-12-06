@@ -82,6 +82,8 @@ type Dependencies = {
 	onGitHubRevoked?: (userId: string, before: Date) => void;
 	/** How the authorization server fetches the metadata documents apps name themselves by. */
 	clientDocuments?: DocumentFetching;
+	/** How long OAuth waits on PostgreSQL before it answers 503 (`registerOAuthRoutes`). */
+	oauthStorageDeadlineMs?: number;
 };
 
 export type HostedAuth = {
@@ -402,6 +404,9 @@ export function registerAuthRoutes(
 			admission,
 			clock,
 			...(dependencies.clientDocuments ? { clientDocuments: dependencies.clientDocuments } : {}),
+			...(dependencies.oauthStorageDeadlineMs
+				? { storageDeadlineMs: dependencies.oauthStorageDeadlineMs }
+				: {}),
 			signIn: async (path, expectedUser) => {
 				let issued = await attempts.issue(path, expectedUser);
 				let location = github.authorize({

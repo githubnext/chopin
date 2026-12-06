@@ -5605,7 +5605,10 @@ cleanSessions();
 sessionCleanup = setInterval(cleanSessions, SESSION_CLEANUP_MS);
 refusalRecheck = setInterval(() => {
 	recheckingRefusals ??= hostedAuth.sessions.recheckRefusals().catch(err => {
-		console.error("chopin: could not read again which people GitHub refused -", err);
+		console.error(
+			"chopin: could not read again which people GitHub refused -",
+			err instanceof Error ? err.message : String(err),
+		);
 	}).finally(() => {
 		recheckingRefusals = undefined;
 	});

@@ -1,4 +1,5 @@
 import { createHash, createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
+import { answeringWithin } from "../storage/deadline";
 import { SCOPE_WORDS } from "@chopin/protocol/connected-apps";
 
 import { AdmissionDenied } from "../auth/admission";
@@ -78,6 +79,8 @@ type Dependencies = {
 	signIn: (returnPath: string, expectedUser?: string) => Promise<Response>;
 	/** How apps that name themselves by URL are fetched; over the network by default. */
 	clientDocuments?: DocumentFetching;
+	/** How long a call to storage may wait before it answers 503: `STORAGE_DEADLINE_MS` by default. */
+	storageDeadlineMs?: number;
 };
 
 /** The person a Chopin access token names, while its grant, their login and admission stand. */
@@ -215,6 +218,12 @@ export const PENDING_RETRY_S = 60;
 
 /** How long an app waits before it asks again while Chopin's storage isn't answering. */
 export const STORAGE_RETRY_S = 5;
+
+/**
+ * How long a call to storage that OAuth makes may wait: one PostgreSQL hasn't answered by then
+ * fails as unavailable, so the request answers 503 rather than hanging.
+ */
+export const STORAGE_DEADLINE_MS = 3_000;
 
 /**
  * The token and revocation endpoints' answer while Chopin's storage isn't answering: the outcome
@@ -368,7 +377,15 @@ function parameters(authorization: Authorization): Map<string, string> {
 
 /** Register Chopin's OAuth authorization server and `/mcp`'s protected resource metadata. */
 export function registerOAuthRoutes(router: Router, dependencies: Dependencies): OAuthServer {
-	let { config, storage, sessions, clock } = dependencies;
+	let { config, clock } = dependencies;
+	// A PostgreSQL that stops answering doesn't hold a request: each call answers within the deadline,
+	// or fails as unavailable, which every route answers with 503 and Retry-After.
+	let answering = answeringWithin(
+		dependencies.storageDeadlineMs ?? STORAGE_DEADLINE_MS,
+		"PostgreSQL didn't answer an OAuth request",
+	);
+	let storage = answering(dependencies.storage);
+	let sessions = answering(dependencies.sessions);
 	let origin = config.origin;
 	let resource = `${origin}/mcp`;
 	let resourceMetadata = `${origin}/.well-known/oauth-protected-resource/mcp`;
