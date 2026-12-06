@@ -213,6 +213,18 @@ export class PostgresOAuthStore implements OAuthStore {
 		});
 	}
 
+	grantNow(id: string) {
+		return this.run("read an OAuth grant and the database's clock", async () => {
+			let [row] = await this.sql<(GrantRow & { now: Date | string })[]>`
+				SELECT clock_timestamp() AS now, found.*
+				FROM (${this.#grants()} WHERE id = ${id}) AS found
+			`;
+			if (!row) return undefined;
+			let { now, ...found } = row;
+			return { grant: grant(found), now: new Date(now) };
+		});
+	}
+
 	byCode(codeHash: Uint8Array) {
 		return this.run("read an OAuth grant by its code", async () => {
 			let [row] = await this.sql<GrantRow[]>`${this.#grants()} WHERE code_hash = ${codeHash}`;

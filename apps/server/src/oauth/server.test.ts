@@ -3965,9 +3965,20 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
 			let sql = new SQL(url);
 			let skewed = setup(CONFIG, undefined, storage, new Date(Date.now() + skew));
 			let right = setup(CONFIG, undefined, storage, new Date());
+			// A person of their own, so what earlier cases stored for others isn't theirs.
+			let login = `p${crypto.randomUUID().slice(0, 8)}`;
+			skewed.github.account = right.github.account = { id: `U_${login}`, login, avatarUrl: "" };
 			return {
 				skewed,
 				right,
+				/** Moves `clientId`'s grants' approval back `ms` alone, as if they were approved that much earlier. */
+				async approvedEarlier(clientId: string, ms: number) {
+					let key = createHash("sha256").update(clientId).digest("base64url");
+					await sql`
+						UPDATE oauth_grants SET created_at = created_at - ${`${ms} milliseconds`}::interval
+						WHERE client_id = ${key}
+					`;
+				},
 				/** The database's clock moves `ms` on for `clientId`'s rows: their times move back that much. */
 				async elapse(clientId: string, ms: number) {
 					let by = `${ms} milliseconds`;
@@ -3992,6 +4003,46 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
 				},
 			};
 		}
+
+		it("ends a grant's use at /mcp and in Connected apps after 30 days unused or 90 days on the database's clock, at a process behind", async () => {
+			let world = await processes(-SKEW);
+			try {
+				let { skewed } = world;
+				let idle = await skewed.register();
+				let tokens = await skewed.connect(idle);
+				let listed = async () =>
+					((await (await skewed.handle("/api/oauth/grants", { headers: { cookie: tokens.cookie } }))
+						.json()) as { grants: unknown[] }).grants.length;
+				expect([(await skewed.mcp(tokens.access_token, LIST)).status, await listed()])
+					.toEqual([200, 1]);
+				await world.elapse(idle, OAUTH_GRANT_IDLE_MS + 60_000);
+				expect([(await skewed.mcp(tokens.access_token, LIST)).status, await listed()])
+					.toEqual([401, 0]);
+
+				let old = await skewed.register();
+				let kept = await skewed.connect(old);
+				await world.approvedEarlier(old, OAUTH_GRANT_MAX_MS + 60_000);
+				expect((await skewed.mcp(kept.access_token, LIST)).status).toBe(401);
+			} finally {
+				await world.close();
+			}
+		});
+
+		it("serves at /mcp a token a process ahead refreshed a minute before the grant's 90 days end on the database's clock", async () => {
+			let world = await processes(SKEW);
+			try {
+				let { skewed } = world;
+				let clientId = await skewed.register();
+				let tokens = await skewed.connect(clientId);
+				await world.approvedEarlier(clientId, OAUTH_GRANT_MAX_MS - 60_000);
+				let refreshed = await skewed.refresh(clientId, tokens.refresh_token);
+				expect(refreshed.status).toBe(200);
+				let access = ((await refreshed.json()) as { access_token: string }).access_token;
+				expect((await skewed.mcp(access, LIST)).status).toBe(200);
+			} finally {
+				await world.close();
+			}
+		});
 
 		it("ends the grant on a previous refresh token 65 seconds after a process ahead rotated it", async () => {
 			let world = await processes(SKEW);

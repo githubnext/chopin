@@ -179,6 +179,24 @@ export function oauthContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("reads a grant with the time on the store's clock: the database's, or else the caller's", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let alice = await person(storage);
+				let grant = await connected(storage, alice);
+				expect(await storage.oauth.grantNow(crypto.randomUUID(), AT)).toBeUndefined();
+				let before = await storage.now?.();
+				let read = await storage.oauth.grantNow(grant.id, AT);
+				let after = await storage.now?.();
+				expect(read?.grant).toEqual(await storage.oauth.grant(grant.id));
+				if (before && after) {
+					expect(read!.now >= before && read!.now <= after).toBe(true);
+				} else expect(read?.now).toEqual(AT);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("moves a grant's generation only from the one a caller read", async () => {
 			let storage = await openedStorage(factory);
 			try {

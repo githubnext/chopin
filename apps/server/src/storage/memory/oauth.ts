@@ -110,6 +110,10 @@ export class MemoryOAuthStore implements OAuthStore {
 		let found = this.#grants.get(id);
 		return found && grant(found);
 	}
+	async grantNow(id: string, at: Date) {
+		let found = this.#grants.get(id);
+		return found && { grant: grant(found), now: new Date(at) };
+	}
 	async byCode(codeHash: Uint8Array) {
 		for (let found of this.#grants.values()) {
 			if (same(found.codeHash, codeHash)) return grant(found);
