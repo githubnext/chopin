@@ -25,7 +25,7 @@
 	# While no slot is ready, as when the serving one stops at its writer lease's deadline in a
 	# database outage before the other is, Caddy answers 503 once lb_try_duration has passed, having
 	# sent the request nowhere. Say when to ask again, and on the OAuth token and revoke routes give
-	# RFC 6749's temporarily_unavailable error, as Chopin's own 503 does. Caddy's 502 or 504 can come
+	# Chopin's temporarily_unavailable JSON, as its own 503 does. Caddy's 502 or 504 can come
 	# after a slot read the request, so it is left as it is, and so is any status Chopin sends.
 	handle_errors 503 {
 		header Retry-After 5
