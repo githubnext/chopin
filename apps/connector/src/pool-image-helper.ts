@@ -24,8 +24,8 @@ export function plainCode(code: unknown) {
 	return typeof code === "string" && /^[a-z][a-z0-9-]{0,63}$/.test(code) ? code : "unknown";
 }
 
-function helperError(message: string) {
-	return new ConnectorError("pool-image-helper", message);
+function helperError(message: string, code = "pool-image-helper") {
+	return new ConnectorError(code, message);
 }
 
 export function imageHelperPath(path: string | undefined) {
@@ -150,6 +150,9 @@ export async function askImageHelper(
 		throw malformed();
 	}
 	if (reply?.ok === false) {
+		if (request.op === "detach" && reply.code === "not-attached") {
+			throw helperError("The pool image is already detached.", "pool-image-not-attached");
+		}
 		if (reply.code === "paired") throw new PoolImageReplacement("paired");
 		if (reply.code === "imds-unavailable") {
 			throw helperError(

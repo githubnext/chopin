@@ -943,6 +943,54 @@ export async function reportSnapshotStatus(
 	}
 }
 
+export async function serverBuildsBases(url: string, signal: AbortSignal) {
+	let response = await imageRequest(url, "version", signal);
+	return response.ok && response.value?.snapshotImages === true
+		&& response.value?.baseBuilds === true;
+}
+
+export async function baseBuildRequest(
+	url: string,
+	machine: string,
+	path: "base-build" | "base-build/result",
+	body: unknown,
+	signal: AbortSignal,
+) {
+	let deadline = AbortSignal.any([signal, AbortSignal.timeout(IMAGE_REQUEST_MS)]);
+	let response = await postResponse(
+		`${url}/api/connector/${path}`,
+		JSON.stringify(body),
+		machine,
+		deadline,
+		undefined,
+		"error",
+	);
+	let value = snapshotObject(await readSnapshotJson(response.body, IMAGE_REPLY_BYTES, deadline));
+	deadline.throwIfAborted();
+	if (response.status === 204) return undefined;
+	if (!response.ok) {
+		if (
+			path === "base-build" && (response.status === 404
+				|| response.status === 403 && value?.error === "attestation-required")
+		) return undefined;
+		let code = value?.error === CONNECTOR_UPDATE_REQUIRED || value?.error === "machine-revoked"
+			? value.error
+			: `http-${response.status}`;
+		throw new ConnectorError(
+			code,
+			`Chopin refused the base build request (HTTP ${response.status}).`,
+			response.status,
+		);
+	}
+	if (!value) {
+		throw new ConnectorError(
+			"base-build-reply-invalid",
+			"Chopin returned an invalid base build reply. Check the server and connector releases.",
+		);
+	}
+	return value;
+}
+
 function imageChallengeTimeLeft(expiresAt: number) {
 	let deadline = performance.now() + expiresAt - Date.now();
 	return () => Math.min(expiresAt - Date.now(), deadline - performance.now());
