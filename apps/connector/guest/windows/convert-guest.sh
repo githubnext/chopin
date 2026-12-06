@@ -16,8 +16,8 @@
 #      Windows binds the viostor and NetKVM drivers the guest tools staged. At this boot, the first-boot task
 #      prepare-guest.ps1 registered makes viostor a boot driver (Start=0), because Cloud Hypervisor gives the guest its
 #      disk as a virtio disk, finishes the image, and shuts Windows down;
-#   3. boots it under Cloud Hypervisor, with the devices a Planner's guest has, so Windows installs them once here and
-#      not at every Planner's first boot, and checks it through the guest agent on COM1: the agent answers, a VSS
+#   3. boots it under Cloud Hypervisor, with the devices a Planner's guest has, in the same PCI slots and with the same
+#      system disk serial, so Windows installs them once here and not at every Planner's first boot, and checks it through the guest agent on COM1: the agent answers, a VSS
 #      freeze and thaw cover the same volumes, TRIM runs, the agent refuses commands outside its list, identity.ps1 is
 #      installed and no chain is recorded, the page file is on C: and encrypted, nothing else writes
 #      memory or script text to the disk (no hibernation file, crash dump, error-report dump or PowerShell script block
@@ -27,8 +27,10 @@
 #      host Azure KMS's first address, so every guest starts activated and renews there with no DNS. It removes the SSH
 #      host keys sshd made at this boot. Windows shuts down;
 #   4. writes the image again in order, with a hole for each aligned 1 MiB of zeros, so it has few extents and reflink
-#      copies of it are fast, and writes OUTPUT (read-only), OUTPUT.sha256 and OUTPUT.json.
-# The QEMU boot gets no network, and the Cloud Hypervisor boot none but the activation's: the adapters are there for
+#      copies of it are fast;
+#   5. boots a new copy of the image as a Planner's VM boots it, with no network, and checks that Windows is activated,
+#      then writes OUTPUT (read-only), OUTPUT.sha256 and OUTPUT.json.
+# The QEMU boot gets no network, and the Cloud Hypervisor boots none but the activation's: the adapters are there for
 # Windows to bind its drivers.
 #
 # Exit codes: 0 converted; 1 refused (a wrong argument or a missing tool: the message names the fix); 2 a boot or a
@@ -76,6 +78,8 @@ qga="$here/qga.py"
 # Azure's KMS, as Azure documents it for Windows VMs: its two addresses, which the activation may reach. The image keeps
 # the first as its KMS host, by address, because a guest has no DNS.
 kms_addresses=(20.118.99.224 40.83.235.53)
+# The system disk's serial, which a Planner's VM gives it too (see step 3).
+disk_serial=chopin-system
 # The activation's link between the host and the guest, which nothing else on this machine may use.
 host_ip=192.168.249.1 guest_ip=192.168.249.2
 [[ -z "$(ip -o -4 addr show to "$host_ip/30")" ]] ||
@@ -87,6 +91,7 @@ partial="$output.partial"
 work="$(mktemp -d)"
 tap="cg$$"
 vmm=""
+copy=""
 forwarding=""
 # What the guest may reach through its network device: Azure's KMS on TCP 1688, once the activation turns forwarding on,
 # and nothing else, not this machine's own services nor Azure's instance metadata service, which hands out its tokens.
@@ -110,6 +115,7 @@ cleanup() {
     sysctl -qw net.ipv4.ip_forward="$forwarding" || true
   fi
   ip link delete "$tap" 2>/dev/null || true
+  [[ -z "$copy" ]] || rm -f "$copy"
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -165,7 +171,9 @@ vmm=""
 
 # 3. The Cloud Hypervisor boot that installs the guest's devices once, and the checks. Each device has the PCI slot a
 # Planner's VM gives it (disk 1, network adapter 2, random number generator 3), so Windows keeps the adapters it installs
-# here: one in another slot is a new device to Windows.
+# here: one in another slot is a new device to Windows. The disk has the serial a Planner's VM gives it too: Windows ties
+# its activation to the hardware, the system disk's serial among it, and Cloud Hypervisor otherwise makes the serial from
+# the image file, which differs for every copy.
 say "booting under Cloud Hypervisor"
 ip tuntap add "$tap" mode tap
 forwarding="$(sysctl -n net.ipv4.ip_forward)"
@@ -176,7 +184,7 @@ done
 # shellcheck disable=SC2086
 iptables -w -t nat -I $kms_nat
 ip link set "$tap" up
-cloud-hypervisor --firmware "$firmware" --disk path="$partial",image_type=raw,direct=off,pci_device_id=1 \
+cloud-hypervisor --firmware "$firmware" --disk path="$partial",image_type=raw,direct=off,pci_device_id=1,serial="$disk_serial" \
   --cpus boot="$cpus",kvm_hyperv=on --memory size="$memory" --net tap="$tap",pci_device_id=2 --rng src=/dev/urandom,pci_device_id=3 \
   --serial socket="$work/agent.sock" --console off > "$work/ch.log" 2>&1 &
 vmm=$!
@@ -248,6 +256,8 @@ for check in "${activation[@]}"; do
   guest_ps "$work/agent.sock" "if (${check%% ~~ *}) { exit 0 } else { exit 1 }" > /dev/null || bad+=("${check#* ~~ }")
 done
 (( ${#bad[@]} == 0 )) || fail "$(IFS=';'; echo "${bad[*]}")."
+ip addr flush dev "$tap"
+sysctl -qw net.ipv4.ip_forward="$forwarding"
 say "Windows activated against Azure's KMS, which it renews against at ${kms_addresses[0]}:1688"
 guest_ps "$work/agent.sock" 'Stop-Service sshd; Get-ChildItem C:\ProgramData\ssh -Filter "ssh_host_*" | Remove-Item -Force' ||
   fail "couldn't remove the SSH host keys sshd made at this boot."
@@ -258,7 +268,7 @@ vmm=""
 # 4. The image is written again, in order, with a hole for each aligned 1 MiB of zeros. The guest's boots wrote the
 # copy in small pieces, and freeing every zero block of it leaves thousands of extents, which every reflink copy of the
 # image pays for (each FICLONE walks them). Written in order, the same bytes take tens to hundreds of extents for 1-3 %
-# more room. Then the image is fixed and named by its SHA-256.
+# more room.
 say "writing the image in order"
 python3 - "$partial" "$partial.compact" <<'PY'
 import os, sys
@@ -288,6 +298,36 @@ os.fsync(dst)
 PY
 cmp -s "$partial" "$partial.compact" || fail "the image written in order doesn't read the same as $partial."
 mv "$partial.compact" "$partial"
+
+# 5. A copy of the image that no boot has seen, booted as a Planner's VM boots it but with no way out, must come up
+# activated: so every Planner's guest starts activated, whatever file its copy is.
+say "checking that a new copy of the image boots activated with no network"
+# The copy goes beside the image, where a reflink copy takes no time or room. Now and then a boot under Cloud Hypervisor
+# spins without reaching the agent, so a copy whose agent doesn't answer in 300 s is booted once more, as Planners' VMs are.
+copy="$partial.copy"
+for attempt in 1 2; do
+  rm -f "$copy" "$work/copy.sock"
+  cp --reflink=auto --sparse=always "$partial" "$copy"
+  cloud-hypervisor --firmware "$firmware" --disk path="$copy",image_type=raw,direct=off,pci_device_id=1,serial="$disk_serial" \
+    --cpus boot="$cpus",kvm_hyperv=on --memory size="$memory" --net tap="$tap",pci_device_id=2 --rng src=/dev/urandom,pci_device_id=3 \
+    --serial socket="$work/copy.sock" --console off > "$work/copy.log" 2>&1 &
+  vmm=$!
+  python3 "$qga" "$work/copy.sock" wait 300 && break
+  kill "$vmm" 2>/dev/null || true
+  wait "$vmm" 2>/dev/null || true
+  vmm=""
+  (( attempt < 2 )) || { cat "$work/copy.log" >&2; fail "the guest agent of a new copy of the image didn't answer on COM1 within 300 s, twice."; }
+  say "a new copy's agent didn't answer within 300 s; booting it again"
+done
+guest_ps "$work/copy.sock" "if ($licensed) { exit 0 } else { exit 1 }" > /dev/null ||
+  fail "a new copy of the image boots unactivated: Windows doesn't keep its activation on a Planner's hardware."
+python3 "$qga" "$work/copy.sock" shutdown
+wait_exit "$vmm" 300
+vmm=""
+rm -f "$copy"
+copy=""
+
+# The image is fixed and named by its SHA-256.
 chmod 0444 "$partial"
 digest="$(sha256sum "$partial" | cut -d' ' -f1)"
 mv "$partial" "$output"
