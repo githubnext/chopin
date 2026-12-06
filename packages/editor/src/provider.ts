@@ -100,17 +100,6 @@ export type PlanProviderOptions = {
 };
 
 /**
- * Bounds the unacknowledged outbox.
- *
- * Past either of these the connection has been down long enough that holding
- * every keystroke separately is wasteful. Yjs updates merge losslessly, so the
- * backlog is collapsed into one rather than trimmed: nothing is dropped, and
- * what is eventually replayed is the same document either way.
- */
-const MAX_OUTBOX_BYTES = 2 * 1024 * 1024;
-const MAX_OUTBOX_ITEMS = 1_000;
-
-/**
  * Pacing for outgoing updates.
  *
  * The server takes at most 200 updates a second from one socket and drops the
@@ -177,7 +166,11 @@ export class PlanProvider implements Provider {
 
 	/** Updates sent but not yet acknowledged, replayed after a reconnect. */
 	readonly #outbox = new Map<string, Uint8Array>();
-	#outboxBytes = 0;
+	/**
+	 * When each outbox entry's first edit was made, as a count of edits: an open sends the outbox in
+	 * this order (`#replay`), so the server never gets an edit before the ones it builds on.
+	 */
+	readonly #made = new Map<string, number>();
 	/** Outbox entries waiting for the current send interval to end. */
 	readonly #unsent = new Set<string>();
 	/** Outbox entries already outstanding when the resend timer last fired. */
@@ -205,6 +198,8 @@ export class PlanProvider implements Provider {
 	 * before the ones it builds on.
 	 */
 	#replayedOn: number | undefined;
+	/** The server refused an update outright (`#park`): the queue waits for the next open. */
+	#parked = false;
 
 	#epoch: string | undefined;
 	/** The copy kept from an earlier visit, taken but not yet applied. */
@@ -242,33 +237,6 @@ export class PlanProvider implements Provider {
 	}
 
 	/**
-	 * True while the backlog has grown past the point of holding it item by item. What waits to be
-	 * sent again after an open is merged already, so it doesn't count.
-	 */
-	get saturated(): boolean {
-		let queued = 0;
-		for (let id of this.#queue) queued += this.#outbox.get(id)?.byteLength ?? 0;
-		return this.#outboxBytes - queued >= MAX_OUTBOX_BYTES
-			|| this.#outbox.size - this.#queue.length >= MAX_OUTBOX_ITEMS;
-	}
-
-	/**
-	 * Collapse the backlog into a single update.
-	 *
-	 * Only while the connection is down: nothing is acknowledged then, and the
-	 * next open sends it all again. The merged update carries a fresh id: the
-	 * ones it replaces will never be acknowledged, because they were never
-	 * received. What waits to be sent again after an open is merged already
-	 * and keeps its place, and what this interval made is left to `#flush`:
-	 * it comes after what waits, so merged with anything before that it
-	 * would go ahead of it.
-	 */
-	#coalesce(): void {
-		let queued = new Set(this.#queue);
-		this.#merge([...this.#outbox.keys()].filter(id => !queued.has(id) && !this.#unsent.has(id)));
-	}
-
-	/**
 	 * Replace outbox entries with as few merged ones as stay under
 	 * `MERGE_BYTES`, and return the ids that now hold them.
 	 *
@@ -278,6 +246,11 @@ export class PlanProvider implements Provider {
 	 */
 	#merge(ids: string[]): string[] {
 		return this.#group(ids).map(group => this.#combine(group));
+	}
+
+	/** `ids` in the order their edits were made (`#made`). */
+	#inOrder(ids: Iterable<string>): string[] {
+		return [...ids].sort((a, b) => this.#made.get(a)! - this.#made.get(b)!);
 	}
 
 	/** Split `ids` into runs that stay under `MERGE_BYTES` together, changing nothing yet. */
@@ -302,31 +275,26 @@ export class PlanProvider implements Provider {
 	/**
 	 * Replace the outbox entries `group` with one merged entry, and return the id that holds it.
 	 *
-	 * The merged entry takes its first part's place, so the outbox stays in the order the edits
-	 * were made, which is the order an open sends it in (`#replay`): an edit sent before the one it
-	 * builds on waits at the server, unseen by anyone, until that one comes.
+	 * The merged entry is as old as its first part (`#made`), so it goes where that part would in
+	 * the order an open sends the outbox (`#replay`).
 	 */
 	#combine(group: string[]): string {
 		if (group.length === 1) return group[0]!;
 		let merged = Y.mergeUpdates(group.map(id => this.#outbox.get(id)!));
 		let id = `merged-${this.#counter++}`;
+		let made = Math.min(...group.map(part => this.#made.get(part)!));
 		let unsent = false;
 		let sends = 0;
 		for (let part of group) {
-			this.#outboxBytes -= this.#outbox.get(part)!.byteLength;
+			this.#outbox.delete(part);
+			this.#made.delete(part);
 			if (this.#unsent.delete(part)) unsent = true;
 			this.#overdue.delete(part);
 			sends = Math.max(sends, this.#sends.get(part) ?? 0);
 			this.#sends.delete(part);
 		}
-		let parts = new Set(group);
-		let entries = [...this.#outbox];
-		this.#outbox.clear();
-		for (let [key, update] of entries) {
-			if (key === group[0]) this.#outbox.set(id, merged);
-			else if (!parts.has(key)) this.#outbox.set(key, update);
-		}
-		this.#outboxBytes += merged.byteLength;
+		this.#outbox.set(id, merged);
+		this.#made.set(id, made);
 		if (unsent) this.#unsent.add(id);
 		if (sends > 0) this.#sends.set(id, sends);
 		return id;
@@ -669,11 +637,12 @@ export class PlanProvider implements Provider {
 	 */
 	#replay(): void {
 		this.#replayedOn = this.#wire.generation;
+		this.#parked = false;
 		this.#unsent.clear();
 		this.#sends.clear();
 		this.#resendDelay = RESEND_MS;
 		this.#waiting = [];
-		this.#queue = this.#merge([...this.#outbox.keys()]);
+		this.#queue = this.#merge(this.#inOrder(this.#outbox.keys()));
 		this.#pump();
 	}
 
@@ -689,7 +658,7 @@ export class PlanProvider implements Provider {
 		clearTimeout(this.#pumping);
 		this.#pumping = undefined;
 		let next = this.#queue[0];
-		if (next === undefined || !this.#epoch || this.#behind()) return;
+		if (next === undefined || !this.#epoch || this.#parked || this.#behind()) return;
 		if (!this.#room(this.#outbox.get(next)!.byteLength)) return;
 		this.#queue.shift();
 		this.#overdue.delete(next);
@@ -730,13 +699,11 @@ export class PlanProvider implements Provider {
 		if (origin === this || !this.#connected) return;
 
 		let wasSaved = !this.unsaved;
-		let id = `${Date.now().toString(36)}-${this.#counter++}`;
+		let made = this.#counter++;
+		let id = `${Date.now().toString(36)}-${made}`;
 		this.#outbox.set(id, update);
-		this.#outboxBytes += update.byteLength;
+		this.#made.set(id, made);
 		this.#unsent.add(id);
-		// Collapsed only while the connection is down. On a live one the rest is on its way, and a
-		// keystroke merged into it would carry it all again, up to 64 KiB a keystroke.
-		if (this.saturated && this.#wire.connected !== true) this.#coalesce();
 		if (wasSaved) this.#emit("unsaved", true);
 
 		if (!this.#pacing) this.#flush();
@@ -745,7 +712,7 @@ export class PlanProvider implements Provider {
 	/** Send what this interval produced, and hold anything newer until it ends. */
 	#flush(): void {
 		if (!this.#epoch || this.#unsent.size === 0) return;
-		for (let id of this.#merge([...this.#unsent])) this.#release(id);
+		for (let id of this.#merge(this.#inOrder(this.#unsent))) this.#release(id);
 		this.#unsent.clear();
 		this.#pacing = setTimeout(() => {
 			this.#pacing = undefined;
@@ -793,7 +760,7 @@ export class PlanProvider implements Provider {
 			return;
 		}
 		let queued = new Set(this.#queue);
-		let overdue = [...this.#outbox.keys()].filter(id =>
+		let overdue = this.#inOrder(this.#outbox.keys()).filter(id =>
 			this.#overdue.has(id) && !this.#unsent.has(id) && !queued.has(id)
 			&& (this.#sends.get(id) ?? 0) < MAX_SENDS
 		);
@@ -822,14 +789,16 @@ export class PlanProvider implements Provider {
 	}
 
 	/**
-	 * Stop resending what is outstanding now, and send no more of the backlog. The next open still
-	 * replays it.
+	 * Stop resending what is outstanding now, and send no more of the queue until the next open,
+	 * which sends it all again, in order. The queue keeps its place, so what is typed meanwhile
+	 * waits behind it rather than going ahead of what it builds on.
 	 */
 	#park(): void {
+		let queued = new Set(this.#queue);
 		for (let id of this.#outbox.keys()) {
-			if (!this.#unsent.has(id)) this.#sends.set(id, MAX_SENDS);
+			if (!this.#unsent.has(id) && !queued.has(id)) this.#sends.set(id, MAX_SENDS);
 		}
-		this.#queue = [];
+		this.#parked = true;
 	}
 
 	#stopTimers(): void {
@@ -868,10 +837,9 @@ export class PlanProvider implements Provider {
 	}
 
 	#settle(id: string): void {
-		let update = this.#outbox.get(id);
-		if (!update) return;
+		if (!this.#outbox.has(id)) return;
 		this.#outbox.delete(id);
-		this.#outboxBytes -= update.byteLength;
+		this.#made.delete(id);
 		this.#overdue.delete(id);
 		this.#sends.delete(id);
 		// Sent before an open queued it again, and acknowledged since.
@@ -969,9 +937,9 @@ export class PlanProvider implements Provider {
 
 	#discard(reason: Plan.Reset["reason"], lost = this.#outbox.size > 0): void {
 		this.#outbox.clear();
+		this.#made.clear();
 		this.#stopTimers();
 		this.#generation++;
-		this.#outboxBytes = 0;
 		this.#epoch = undefined;
 		this.#copy = undefined;
 		this.#cachedEpoch = undefined;

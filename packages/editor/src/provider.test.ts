@@ -751,6 +751,33 @@ describe("delivering local edits", () => {
 		expect(room.received.slice(before)).toHaveLength(0);
 	});
 
+	it("sends nothing ahead of what waits in the queue after the server refuses an edit outright", async () => {
+		jest.useFakeTimers();
+		let room = server(() => true);
+		let doc = new Y.Doc();
+		let provider = new PlanProvider({ wire: room.transport, doc });
+		await provider.connect();
+		let text = doc.getText("typed");
+		// More edits than the window holds, none acknowledged: 64 go, and the rest wait in the queue.
+		for (let i = 0; i < 70; i++) {
+			text.insert(text.length, "x");
+			jest.advanceTimersByTime(20);
+		}
+		expect(room.received).toHaveLength(64);
+
+		// A build starts and the server refuses an edit outright; then one sent earlier is acknowledged.
+		room.transport.emit("session:error", {
+			kind: "session:error",
+			message: "implementation is active",
+		});
+		room.transport.emit("plan:ack", { kind: "plan:ack", id: room.received[0]!.id });
+		text.insert(text.length, "!");
+		jest.advanceTimersByTime(100);
+
+		expect(room.received).toHaveLength(64);
+		expect(provider.unsaved).toBe(true);
+	});
+
 	it("sends each keystroke within one send interval while acknowledgements flow, as before", async () => {
 		jest.useFakeTimers();
 		// Each acknowledged 80 ms after it was sent.
