@@ -6971,7 +6971,7 @@ test("the slots of a machine are shared by its connections, and a build is on on
 	// where it runs until it moves.
 	connections.revoke(older.id);
 	expect(connections.heldBy(newer.id)).toEqual(["a", "b"]);
-	expect(connections.endedAt(older.id)).toBe(0);
+	expect(connections.endedFor(older.id)).toBeDefined();
 	expect(connections.take(older.id, "d", 5)).toBeUndefined();
 	connections.release("a");
 	expect(connections.heldBy(newer.id)).toEqual(["b", "c"]);

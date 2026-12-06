@@ -507,8 +507,11 @@ export function implementationConnector(
 				return;
 			}
 			if (connections.get(from)) return;
-			let gone = connections.endedAt(from) ?? (connections.known(from) ? Date.now() : started);
-			if (Date.now() < gone + resumeMs) {
+			// How long its connection has been gone, on the clock that only moves forward: since it
+			// ended, or, for one an earlier process held, since this one started.
+			let gone = connections.endedFor(from)
+				?? (connections.known(from) ? 0 : performance.now() - started);
+			if (gone < resumeMs) {
 				await renewQueued(plan, build.id);
 				return;
 			}

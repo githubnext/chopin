@@ -2822,7 +2822,7 @@ for (let eager of [false, true]) {
 				let connection = connections.newest(next.id)!;
 				elapsed += 91_000;
 				await env.connectPool("pool-3");
-				expect(connections.endedAt(connection.id)).toBeUndefined();
+				expect(connections.endedFor(connection.id)).toBeUndefined();
 			}
 			resume.resolve();
 			await sweeping;
