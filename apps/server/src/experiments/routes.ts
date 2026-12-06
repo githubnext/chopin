@@ -5935,10 +5935,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let image = imagesOnMachine.length === 1
 			? imagesOnMachine[0]?.slice("image:".length)
 			: undefined;
+		// A chain not pinned yet starts from the repository's current base, and asking for it also
+		// asks for a build where none is current or it is a day old (`requestBase`).
 		let base = pinned
 			? await auth.storage.machines.base(pinned)
 			: os.ok && image
-			? await auth.storage.machines.currentBase(channel.repositoryId, os.labels.os, image)
+			? (await requestBase(machine.id, channel.id))?.base
 			: undefined;
 		if (!base || base.repositoryId !== channel.repositoryId || !os.ok || base.os !== os.labels.os) {
 			if (pinned) {
@@ -5950,10 +5952,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					"Chopin can't find this Planner's saved starting image. Reset the Planner to start again from the repository's base.",
 				);
 			}
-			return json({
+			let unavailable = json({
 				error: "snapshot-base-unavailable",
-				message: "Chopin has no saved base for this Planner.",
+				message: "Chopin has no base of this repository for this machine's pool image yet. It "
+					+ "asked a builder for one; ask again shortly.",
 			}, 503);
+			unavailable.headers.set("retry-after", "30");
+			return unavailable;
 		}
 		let correlation = snapshotCorrelation(machine.id, channel.id);
 		let grants = await Promise.all([
