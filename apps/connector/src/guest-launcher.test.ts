@@ -146,7 +146,7 @@ describe.skipIf(!linux)("the guest launcher", () => {
 		expect(await client.list()).toEqual([]);
 	});
 
-	test("a running launch is not forgotten; an ended one is, with its output, and gets no credentials after", async () => {
+	test("a running launch is not forgotten; an ended one is, with its output, and its id never starts or gets credentials again", async () => {
 		let { root, socket } = launcher();
 		let client = await channel(socket);
 		await client.start("brief", sh("sleep 0.3"));
@@ -161,6 +161,9 @@ describe.skipIf(!linux)("the guest launcher", () => {
 			error => error,
 		);
 		expect(late.refusal).toBe("ended");
+		let restarted = await client.start("brief", sh("sleep 0.3")).catch(error => error);
+		expect(restarted.refusal).toBe("ended");
+		expect(await client.list()).toEqual([]);
 		expect(existsSync(join(root, "launches", "brief"))).toBe(false);
 	});
 

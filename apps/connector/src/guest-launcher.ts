@@ -206,6 +206,12 @@ export function serveLauncher(
 
 	let start = async (request: Extract<Request, { op: "start" }>): Promise<Reply> => {
 		let launch = launches.get(request.launch);
+		if (!launch && finished.has(request.launch)) {
+			throw new Refused(
+				"ended",
+				`Launch ${request.launch} was forgotten; start it under a new id.`,
+			);
+		}
 		if (launch) {
 			try {
 				await launch.started;
