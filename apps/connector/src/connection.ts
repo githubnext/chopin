@@ -237,8 +237,10 @@ export async function serveWork(options: {
 	/** Since when every failure has been a `forgotten` refusal. */
 	let forgottenSince: number | undefined;
 	/**
-	 * The wait Chopin asked for when it refused a connection at a limit, which every way of
-	 * connecting waits out first: the loop here, and a run's call that connects again by itself.
+	 * The wait a refused connection's `Retry-After` asked for, set where the refusal comes back
+	 * (`open`), which every way of connecting waits out first: the loop here, and a run's call that
+	 * connects again by itself. The loop's own backoff needs no hold: while runs go on, the loop
+	 * leaves connecting again to their calls.
 	 */
 	let held = connectHold(ms => sleep(ms, signal));
 	/** Whether any connection has been up, so a failure is a drop rather than a failed start. */
@@ -504,8 +506,7 @@ export async function serveWork(options: {
 				if (failures <= ANNOUNCED) output.reconnecting(wait);
 				else if (failures === ANNOUNCED + 1) output.stillReconnecting();
 			}
-			if (wait && limited) await held.hold(wait);
-			else if (wait) await sleep(wait, signal);
+			if (wait) await sleep(wait, signal);
 		}
 	}
 	await ended();

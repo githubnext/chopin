@@ -324,3 +324,47 @@ test("a person's machine that connects again and again is never slowed for it", 
 		void connections.revoke(connections.all().at(-1)!.id);
 	}
 });
+
+test("what a process keeps of pool machines' opens is only those of the last minute, however many machines connected", () => {
+	let now = 0;
+	let connections = new Connections(() => now, undefined, undefined, () => now);
+	for (let index = 0; index < 50; index++) {
+		poolConnect(connections, `pool-${index}`);
+		void connections.revoke(connections.all().at(-1)!.id);
+	}
+	expect(connections.poolOpenRecord()).toEqual({ machines: 50, opens: 50 });
+	// A minute on, to the millisecond, the next open finds them all gone from its window.
+	now = POOL_OPEN_WINDOW_MS;
+	poolConnect(connections, "pool-50");
+	expect(connections.poolOpenRecord()).toEqual({ machines: 1, opens: 1 });
+	// A machine keeps only its opens of the last minute too: three now, one half a minute on, and
+	// one a minute on, which leaves the last two.
+	for (let index = 0; index < 2; index++) {
+		void connections.revoke(connections.all().at(-1)!.id);
+		poolConnect(connections, "pool-50");
+	}
+	now += POOL_OPEN_WINDOW_MS / 2;
+	void connections.revoke(connections.all().at(-1)!.id);
+	poolConnect(connections, "pool-50");
+	now += POOL_OPEN_WINDOW_MS / 2;
+	void connections.revoke(connections.all().at(-1)!.id);
+	poolConnect(connections, "pool-50");
+	expect(connections.poolOpenRecord()).toEqual({ machines: 1, opens: 2 });
+});
+
+test("a pool machine refused before it ever opened leaves nothing kept once its minute is up", () => {
+	let now = 0;
+	let connections = new Connections(() => now, undefined, 32, () => now);
+	for (let index = 0; index < 32; index++) poolConnect(connections, `pool-${index}`);
+	expect(poolRefusal(connections, "pool-late")).toMatchObject({ code: "pool-connections-full" });
+	now = POOL_OPEN_WINDOW_MS;
+	void connections.revoke(connections.all()[0]!.id);
+	poolConnect(connections, "pool-0");
+	expect(connections.poolOpenRecord()).toEqual({ machines: 1, opens: 1 });
+});
+
+test("a person's machine's opens aren't kept with the pool's", () => {
+	let connections = new Connections(() => 0, undefined, undefined, () => 0);
+	for (let index = 0; index < 5; index++) personConnect(connections, `alice-${index}`);
+	expect(connections.poolOpenRecord()).toEqual({ machines: 0, opens: 0 });
+});
