@@ -24,11 +24,12 @@ import {
 	type MxcRequest,
 	mxcRequest,
 	NESTED_USERNS_PROBE,
+	startLxcExec,
 } from "./mxc-sandbox";
 import { openMachineSandbox } from "./machine-sandbox";
 import { GUEST_WORK, type VmSpec } from "./launch-spec";
 import { createOutput } from "./output";
-import { resourcePool } from "./resources";
+import { type PoolCap, resourcePool } from "./resources";
 import { machineReport, MachineUnsupported } from "./sandbox";
 import { systemLxcExec } from "./windows-mxc";
 
@@ -221,7 +222,107 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
+test.skipIf(process.platform === "win32" || !existsSync("/usr/bin/setpriv"))(
+	"a launch's shell joins its share of the pool and raises its oom_score_adj before it starts its program, which inherits it",
+	async () => {
+		let procs = join(mkdtempSync(join(scratch, "procs-")), "cgroup.procs");
+		writeFileSync(procs, "");
+		let child = startLxcExec(
+			"/bin/sh",
+			["-c", "cat /proc/self/oom_score_adj"],
+			"ignore",
+			procs,
+			1000,
+		);
+		let out = "";
+		child.stdout!.on("data", chunk => out += String(chunk));
+		let code = await new Promise(resolve => child.once("close", resolve));
+		expect({ code, adj: out.trim() }).toEqual({ code: 0, adj: "1000" });
+		expect(readFileSync(procs, "utf8").trim()).toBe(String(child.pid));
+	},
+);
+
 describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
+	test("each launch joins its own share of the pool, a build first for the kernel to end, and one the machine ended for memory says so before its exit is heard", async () => {
+		let base = mkdtempSync(join(scratch, "share-"));
+		let started: Array<
+			{ procs?: string; oomScoreAdj?: number; child: ChildProcess & EventEmitter }
+		> = [];
+		let outOfMemory = new Map<string, boolean>();
+		let ended: string[] = [];
+		let cap: PoolCap = {
+			cpu: true,
+			set() {},
+			used: () => undefined,
+			join: { procs: "/cg/agents/launches/cgroup.procs" },
+			share: kind => ({
+				procs: `/cg/agents/${kind}/cgroup.procs`,
+				...kind === "build" ? { oomScoreAdj: 1000 } : {},
+				ended() {
+					ended.push(kind);
+					return { outOfMemory: outOfMemory.get(kind) ?? false };
+				},
+			}),
+			shared: () => true,
+		};
+		let tools = join(base, "mxc", "tools", "k1");
+		mkdirSync(join(tools, "bin"), { recursive: true });
+		let made = await createMxcSandbox({
+			directory: base,
+			server: "https://chopin.example",
+			pool: resourcePool({
+				host: { processors: 8, memoryMib: 32_768, multiVcpu: true },
+				available: () => 32 * 1024 ** 3,
+				cap,
+			}),
+			lxcExec: "/opt/mxc/lxc-exec",
+			tools: { path: [join(tools, "bin")], reads: [tools], keys: ["k1"] },
+			mxc: { version: "1.1.0", sha256: "abc" },
+			start: (_program, _args, _stdin, procs, oomScoreAdj) => {
+				let child = Object.assign(new EventEmitter(), {
+					stdout: new PassThrough(),
+					stderr: new PassThrough(),
+					stdin: null,
+					pid: 4242,
+				}) as unknown as ChildProcess & EventEmitter;
+				setImmediate(() => child.emit("spawn"));
+				started.push({ ...procs ? { procs } : {}, ...oomScoreAdj ? { oomScoreAdj } : {}, child });
+				return child;
+			},
+		});
+		try {
+			let spawnOf = (kind: "planner" | "build") =>
+				made.spawn({
+					command: ["sh", "-c", "true"],
+					cwd: `${GUEST_WORK}/app`,
+					env: {},
+					stdin: "ignore",
+					kind,
+					repository: { source: "/usr/share", path: `${GUEST_WORK}/app` },
+				});
+			let planner = spawnOf("planner");
+			let build = spawnOf("build");
+			expect(started.map(({ procs, oomScoreAdj }) => ({ procs, oomScoreAdj }))).toEqual([
+				{ procs: "/cg/agents/planner/cgroup.procs", oomScoreAdj: undefined },
+				{ procs: "/cg/agents/build/cgroup.procs", oomScoreAdj: 1000 },
+			]);
+			// The kernel ends the build's share whole; whoever hears its exit already knows why.
+			outOfMemory.set("build", true);
+			let heard: string[] = [];
+			build.once("out-of-memory", () => heard.push("out-of-memory"));
+			build.once("exit", () => heard.push("exit"));
+			started[1]!.child.emit("exit", null, "SIGKILL");
+			expect(heard).toEqual(["out-of-memory", "exit"]);
+			// The Planner's ends as it does, saying nothing.
+			planner.once("out-of-memory", () => heard.push("planner out-of-memory"));
+			started[0]!.child.emit("exit", 0, null);
+			expect(heard).toEqual(["out-of-memory", "exit"]);
+			expect(ended).toEqual(["build", "planner"]);
+			for (let { child } of started) child.emit("close", 0, null);
+		} finally {
+			await made.close();
+		}
+	});
 	/** A started lxc-exec as the sandbox sees one: it reads its request, then ends when told. */
 	function fakeStart(seen: Array<{ request: MxcRequest; procs?: string }>) {
 		let children: Array<ChildProcess & EventEmitter> = [];

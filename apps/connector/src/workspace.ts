@@ -438,8 +438,16 @@ export function waitingLaunches(directory: string, root: string) {
 	};
 }
 
-/** How many builds a connector runs at once, and whether its owner saved that count. */
-export type BuildsAtOnce = { count: number; saved: boolean };
+/**
+ * How many builds a connector runs at once, and whether its owner saved that count; and, where its
+ * machine gives each launch a share of its own of the pool, whether every launch has one now, and
+ * why not while one hasn't.
+ */
+export type BuildsAtOnce = {
+	count: number;
+	saved: boolean;
+	shares?: { own: boolean; why?: string };
+};
 
 /**
  * How many builds a connector runs at once (see `resourcePool`), kept for `chopin status` in a file
@@ -572,7 +580,20 @@ export async function connectors(
 			...(Array.isArray(failures) && failures.length ? { failures } : {}),
 			...(Array.isArray(waiting) && waiting.length ? { waiting: waiting as WaitingLaunch[] } : {}),
 			...(Number.isSafeInteger(builds?.count) && typeof builds?.saved === "boolean"
-				? { builds: { count: builds.count!, saved: builds.saved } }
+				? {
+					builds: {
+						count: builds.count!,
+						saved: builds.saved,
+						...typeof builds.shares?.own === "boolean"
+							? {
+								shares: {
+									own: builds.shares.own,
+									...typeof builds.shares.why === "string" ? { why: builds.shares.why } : {},
+								},
+							}
+							: {},
+					},
+				}
 				: {}),
 			...(held.pool === true ? { pool: true } : {}),
 		});

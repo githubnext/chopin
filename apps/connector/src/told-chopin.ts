@@ -6,7 +6,7 @@
  */
 
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
-import { agentTimedOut, NO_ROOM_RUN } from "@chopin/protocol/agent-failure";
+import { agentTimedOut, NO_ROOM_RUN, OUT_OF_MEMORY_RUN } from "@chopin/protocol/agent-failure";
 import { RUN_REASONS } from "@chopin/protocol/reasons";
 
 declare const TOLD: unique symbol;
@@ -25,6 +25,8 @@ export const AI_ACCOUNT_UNCHECKED = sentence(AI_ACCOUNT_UNCHECKED_RUN);
 
 /** The machine's pool had no room for the run's agent in time: Chopin puts a build back in its line. */
 export const NO_ROOM = sentence(NO_ROOM_RUN);
+/** Its machine's memory ran out while it ran, and the machine ended it (`OutOfMemory`). */
+export const OUT_OF_MEMORY = sentence(OUT_OF_MEMORY_RUN);
 
 /** A person's Ctrl-C at the connector's terminal. */
 export const STOPPED = sentence("Stopped from the connector terminal.");

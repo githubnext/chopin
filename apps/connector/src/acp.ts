@@ -12,7 +12,7 @@ import type { FailureFacts } from "@chopin/protocol/agent-failure";
 import { buildLevel, buildModel, modelWords } from "./build-model";
 import { PROCESSES, stopBackend } from "./planner";
 import type { GuestRepository } from "./launch-spec";
-import { type NoRoom, type Sandbox, spawnIn } from "./sandbox";
+import { type NoRoom, type OutOfMemory, type Sandbox, spawnIn } from "./sandbox";
 import { type LaunchLines, launchLines } from "./launch-lines";
 import { mxcError, mxcWords } from "./mxc-error";
 import { shownText } from "./terminal-text";
@@ -192,6 +192,9 @@ function startAgent(
 	/** Set once the machine's pool had no room for it in time, so it never started. */
 	let noRoom: NoRoom | undefined;
 	child.once("no-room", (error: NoRoom) => noRoom = error);
+	/** Set once its machine ended it because the pool's memory ran out, before its exit is heard. */
+	let outOfMemory: OutOfMemory | undefined;
+	child.once("out-of-memory", (error: OutOfMemory) => outOfMemory = error);
 	let ended: string | undefined;
 	let exited = new Promise(resolve => {
 		child.once("error", error => resolve(ended ??= error.message));
@@ -223,6 +226,8 @@ function startAgent(
 		booted,
 		/** Why it never started, where the machine's pool had no room for it in time. */
 		noRoom: () => noRoom,
+		/** Why it ended, where its machine ended it because the pool's memory ran out. */
+		outOfMemory: () => outOfMemory,
 		kill,
 		async failure(error: unknown): Promise<AgentFailure> {
 			// Its exit, and the rest of its stderr, may come just after the failure they caused. A
@@ -508,8 +513,9 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 		if (!sessionId && !options.signal.aborted && options.onStart) {
 			options.onStart(await agent.failure(error));
 		}
-		// A pool with no room for it in time is said so, not as an agent's failure.
-		throw agent.noRoom() ?? agentFailure(error, Date.now());
+		// A pool with no room for it in time, or whose memory ran out under it, is said so, not as an
+		// agent's failure.
+		throw agent.outOfMemory() ?? agent.noRoom() ?? agentFailure(error, Date.now());
 	} finally {
 		finished = true;
 		options.signal.removeEventListener("abort", cancel);

@@ -147,6 +147,10 @@ describe("the reasons people are given", () => {
 				"The document changed before your local agent started. Propose a retry.",
 				"document-changed",
 			],
+			[
+				"Ran out of memory: its machine's memory was full, so chopin stopped it. Start it again; if it runs out again, ask whoever runs this Chopin server for larger runners.",
+				"out-of-memory",
+			],
 		];
 		for (let [text, code] of stored) expect({ text, code: reasonOf(text) }).toEqual({ text, code });
 		expect(LEGACY.map(([, code]) => code).toSorted()).toEqual(

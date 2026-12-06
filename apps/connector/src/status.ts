@@ -78,7 +78,7 @@ export type StatusReport = {
 		 * How many builds it runs at once, `count`, and whether its owner `saved` that count in
 		 * Chopin or it is Auto, as many as the machine's limits hold side by side.
 		 */
-		builds?: { count: number; saved: boolean };
+		builds?: { count: number; saved: boolean; shares?: { own: boolean; why?: string } };
 		/** It is a pool machine's connector, which the server owns. */
 		pool?: true;
 	}>;
@@ -324,6 +324,15 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 								? `Runs up to ${item.builds.count} builds at once`
 								: "Runs one build at a time"
 						} (${item.builds.saved ? "as saved in Chopin" : "Auto"})`,
+						...item.builds.shares
+							? [
+								item.builds.shares.own
+									? "  Each launch has its own share of the machine's memory: a Planner keeps a floor, and a build is stopped first if it runs out"
+									: `  Launches have no share of their own in the machine's memory now, so a build isn't stopped before its Planner if it runs out: ${
+										item.builds.shares.why ?? "chopin couldn't give them one"
+									}`,
+							]
+							: [],
 					]
 					: []),
 				"  A pool machine: it runs the work Chopin places here, for anyone it lets in",
