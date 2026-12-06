@@ -56,7 +56,7 @@ function builder(setup: Awaited<ReturnType<BaseBuildRuntime["setup"]>>) {
 }
 
 function run(runtime: BaseBuildRuntime, signal = new AbortController().signal) {
-	return runBaseBuild({ leaseId, expiresAt: Date.now() + 60 * 60_000, runtime, signal });
+	return runBaseBuild({ leaseId, deadline: performance.now() + 60 * 60_000, runtime, signal });
 }
 
 test("failed repository setup publishes only the clean checkout and its attestation", async () => {
@@ -104,7 +104,7 @@ test("setup does not start when the lease has only the upload reserve left", asy
 	let { runtime, events, reports } = builder({ ok: true });
 	await expect(runBaseBuild({
 		leaseId,
-		expiresAt: Date.now() + 60_000,
+		deadline: performance.now() + 60_000,
 		runtime,
 		signal: new AbortController().signal,
 	})).resolves.toBe("reported");
@@ -128,7 +128,7 @@ test("a running setup gets stopped before the clean checkpoint is uploaded", asy
 	try {
 		await expect(runBaseBuild({
 			leaseId,
-			expiresAt: Date.now() + 15 * 60_000 + 100,
+			deadline: performance.now() + 15 * 60_000 + 100,
 			runtime,
 			signal: new AbortController().signal,
 		})).resolves.toBe("reported");

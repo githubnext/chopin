@@ -18,6 +18,8 @@ const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
 const COMMIT = /^[0-9a-f]{40}$/;
 const GIB = 1024 ** 3;
 const CLEANUP_MS = 75_000;
+/** The longest builder lease Chopin gives. */
+const BUILDER_LEASE_MS = 60 * 60_000;
 
 function validPart(value: unknown): value is string {
 	return typeof value === "string" && /^[A-Za-z0-9_.-]+$/.test(value) && !/^\.+$/.test(value);
@@ -31,7 +33,13 @@ function date(value: unknown) {
 		: NaN;
 }
 
-function jobOf(value: unknown, expectedImage: string) {
+/**
+ * A base build job Chopin sent, or none when it is unusable. Its lease's end is read only from how
+ * long Chopin said the lease has left as it answered (`expiresInMs`), counted from `receivedAt` on
+ * this process's monotonic clock, never from this machine's clock: so are its clone and store
+ * credentials' ends, by Chopin's own times for them.
+ */
+export function jobOf(value: unknown, expectedImage: string, receivedAt = performance.now()) {
 	let job = snapshotObject(value);
 	let lease = snapshotObject(job?.lease);
 	let repository = snapshotObject(job?.repository);
@@ -46,7 +54,11 @@ function jobOf(value: unknown, expectedImage: string) {
 	let expiresAt = date(job.expiresAt);
 	let storeExpiry = date(credential.expiresAt);
 	let cloneExpiry = date(github.expiresAt);
-	let now = Date.now();
+	let { expiresInMs } = job;
+	// Chopin's clock as it answered, from which its other times are read.
+	let answeredAt = expiresAt - (expiresInMs as number);
+	let cloneLeft = cloneExpiry - answeredAt;
+	let storeLeft = storeExpiry - answeredAt;
 	if (
 		typeof leaseId !== "string" || !UUID.test(leaseId) || typeof baseId !== "string"
 		|| !UUID.test(baseId)
@@ -54,10 +66,11 @@ function jobOf(value: unknown, expectedImage: string) {
 		|| image !== expectedImage
 		|| typeof id !== "string" || !SEGMENT.test(id) || !validPart(owner) || !validPart(name)
 		|| typeof token !== "string" || !/^[!-~]+$/.test(token)
-		|| !(cloneExpiry > now && cloneExpiry <= expiresAt)
+		|| typeof expiresInMs !== "number" || !Number.isSafeInteger(expiresInMs) || expiresInMs <= 0
+		|| expiresInMs > BUILDER_LEASE_MS || !Number.isFinite(expiresAt)
+		|| !(cloneLeft > 0 && cloneExpiry <= expiresAt)
 		|| credential.type !== "azure-sas" || typeof sas !== "string" || !sas
-		|| !(storeExpiry > now && storeExpiry <= expiresAt)
-		|| !(expiresAt > now && expiresAt - now <= 60 * 60_000)
+		|| !(storeLeft > 0 && storeExpiry <= expiresAt)
 		|| typeof store.url !== "string" || typeof store.host !== "string"
 	) return;
 	let url = URL.parse(store.url);
@@ -73,12 +86,14 @@ function jobOf(value: unknown, expectedImage: string) {
 		baseId,
 		commit,
 		expiresAt,
+		deadline: receivedAt + expiresInMs,
 		repository: `${owner}/${name}`,
 		repositoryId: id,
-		clone: { token, expiresAt: cloneExpiry },
+		clone: { token, deadline: receivedAt + cloneLeft },
 		store: {
 			url: url.href,
 			credential: { type: "azure-sas", sas, expiresAt: new Date(storeExpiry).toISOString() },
+			deadline: receivedAt + storeLeft,
 		},
 	};
 }
@@ -166,10 +181,11 @@ export function poolBaseBuilder(options: PoolBuilderOptions) {
 		if (!answer) return;
 		let job = jobOf(answer, image);
 		if (!job) {
-			return async () => {
+			return async (signal: AbortSignal) => {
 				output.error(
 					"Chopin sent an unusable base build job. Check the server and pool connector releases.",
 				);
+				await refuseBaseBuild(url, machine, answer, signal);
 			};
 		}
 		return (signal: AbortSignal) =>
@@ -226,7 +242,7 @@ async function runPoolBase(
 		reportBase(url, machine, job.baseId, result, signal);
 	let outcome = await runBaseBuild({
 		leaseId: job.leaseId,
-		expiresAt: job.expiresAt,
+		deadline: job.deadline,
 		signal,
 		runtime: {
 			async mount(signal) {
@@ -249,7 +265,7 @@ async function runPoolBase(
 				let source;
 				await writeFile(path, `${job.clone.token}\n`, { mode: 0o600, flag: "wx" });
 				try {
-					let cloneDeadline = job.clone.expiresAt - Date.now();
+					let cloneDeadline = job.clone.deadline - performance.now();
 					if (cloneDeadline <= 0) throw new Error("Chopin's checkout credential expired.");
 					source = await cloneBaseSource(
 						job.repository,
@@ -294,7 +310,7 @@ async function runPoolBase(
 					async upload(signal) {
 						let grant = await renew(signal);
 						if (!scratch) throw new Error("The base build's private folder isn't available.");
-						let credentialTime = Date.parse(grant.credential.expiresAt) - Date.now();
+						let credentialTime = grant.deadline - performance.now();
 						if (credentialTime <= 0) throw new Error("Chopin's upload credential expired.");
 						let path = join(scratch, "store.json");
 						await writeFile(path, JSON.stringify(grant.credential), { mode: 0o600, flag: "wx" });
@@ -381,6 +397,21 @@ async function runPoolBase(
 			"This machine couldn't confirm its base build result with Chopin. Check the server's pool logs.",
 		);
 	}
+}
+
+/**
+ * A base build job this builder can't use is reported failed, once, by its lease, so Chopin ends
+ * the build and spends the machine as it would a build that failed, rather than losing it.
+ */
+export async function refuseBaseBuild(
+	url: string,
+	machine: string,
+	answer: unknown,
+	signal: AbortSignal,
+) {
+	let lease = snapshotObject(answer)?.leaseId;
+	if (typeof lease !== "string" || !UUID.test(lease)) return;
+	await reportBase(url, machine, "", { lease, failed: true }, signal).catch(() => {});
 }
 
 async function reportBase(
