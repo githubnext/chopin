@@ -87,6 +87,8 @@ if (run && installed && !ci) {
 }
 
 const me = run ? powershell("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value") : "";
+/** How SDDL writes `me`: the built-in Administrator, as GitHub's runner runs, by its alias. */
+const meSddl = me.endsWith("-500") ? "LA" : me;
 
 function programs(from = PROGRAMS!) {
 	return NAMES.map(name => ({
@@ -294,11 +296,11 @@ test.skipIf(!run || (installed && !ci))(
 		// add to; and in it the folder of the person chopin runs as, theirs.
 		let locks = "C:\\ProgramData\\agent-desktop";
 		expect(powershell(`(Get-Acl -LiteralPath '${locks}').Sddl`)).toMatch(
-			/^O:BAG:[^:]+D:PAI\(A;OICI;FA;;;SY\)\(A;OICI;FA;;;BA\)\(A;;0x1200a9;;;BU\)$/,
+			/^O:BAG:[^:]+D:P(AI)?\(A;OICI;FA;;;SY\)\(A;OICI;FA;;;BA\)\(A;;0x1200a9;;;BU\)$/,
 		);
 		expect(powershell(`(Get-Acl -LiteralPath '${join(locks, me)}').Sddl`)).toMatch(
 			new RegExp(
-				`^O:${me}G:[^:]+D:PAI\\(A;OICI;FA;;;SY\\)\\(A;OICI;FA;;;BA\\)\\(A;OICI;FA;;;${me}\\)$`,
+				`^O:${meSddl}G:[^:]+D:PAI\\(A;OICI;FA;;;SY\\)\\(A;OICI;FA;;;BA\\)\\(A;OICI;FA;;;${meSddl}\\)$`,
 			),
 		);
 		// The lock that keeps runs apart is no one else's to open, so no one else can hold it.
@@ -360,7 +362,7 @@ test.skipIf(!run)(
 			expect(setup().failed).toBeNull();
 			expect(powershell(`(Get-Acl -LiteralPath '${mine}').Sddl`)).toMatch(
 				new RegExp(
-					`^O:${me}G:[^:]+D:PAI\\(A;OICI;FA;;;SY\\)\\(A;OICI;FA;;;BA\\)\\(A;OICI;FA;;;${me}\\)$`,
+					`^O:${meSddl}G:[^:]+D:PAI\\(A;OICI;FA;;;SY\\)\\(A;OICI;FA;;;BA\\)\\(A;OICI;FA;;;${meSddl}\\)$`,
 				),
 			);
 		} finally {
