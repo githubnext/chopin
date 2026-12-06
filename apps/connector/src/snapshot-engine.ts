@@ -1,5 +1,5 @@
 import { constants, lstatSync, realpathSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { background, later } from "./background";
 import { readSnapshotJson, snapshotObject } from "./snapshot-json";
 
@@ -16,9 +16,47 @@ export type HostSnapshotPaths = {
 	exportsDirectory: string;
 };
 
+/** What the connector reads of this machine's files to decide who could have placed them. */
+export type PathFacts = {
+	lstat(path: string): {
+		uid: number;
+		mode: number;
+		isFile(): boolean;
+		isDirectory(): boolean;
+		isSocket(): boolean;
+	};
+	realpath(path: string): string;
+	/** The connector's own user. */
+	uid: number;
+};
+
+const HOST_FACTS: PathFacts = {
+	lstat: path => lstatSync(path),
+	realpath: path => realpathSync(path),
+	get uid() {
+		return process.getuid!();
+	},
+};
+
+/** Only root can change `path` and every folder above it. */
+function rootsOnly(path: string, facts: PathFacts) {
+	for (let folder = path;; folder = dirname(folder)) {
+		let entry = facts.lstat(folder);
+		if (!entry.isDirectory() || entry.uid !== 0 || (entry.mode & 0o022) !== 0) return false;
+		if (dirname(folder) === folder) return true;
+	}
+}
+
+/**
+ * The pool image's snapshot tools, used only where nobody but root could have placed them: the
+ * engine, the snapshot disk and the helper's socket, each at its real path in folders only root can
+ * change, and the socket closed to other users. The connector keeps its credential files in the
+ * disk's `staging`, a folder only its own user may enter.
+ */
 export function hostSnapshotPaths(
 	env: NodeJS.ProcessEnv,
 	helper = env.CHOPIN_IMAGE_HELPER,
+	facts = HOST_FACTS,
 ): HostSnapshotPaths | undefined {
 	let { CHOPIN_HOST_ATOMIC: engine, CHOPIN_SNAPSHOT_ROOT: root } = env;
 	if (process.platform !== "linux" || (!engine && !root)) return undefined;
@@ -27,14 +65,19 @@ export function hostSnapshotPaths(
 	if (!engine || !root || !helper || ![engine, root, helper].every(isAbsolute)) {
 		throw new Error(message);
 	}
+	let staging = join(root, "staging");
 	try {
-		let binary = lstatSync(engine);
-		let disk = lstatSync(root);
+		let binary = facts.lstat(engine);
+		let socket = facts.lstat(helper);
+		let scratch = facts.lstat(staging);
 		if (
-			!binary.isFile() || binary.uid !== 0 || (binary.mode & 0o022) !== 0
-			|| (binary.mode & constants.S_IXUSR) === 0
-			|| !disk.isDirectory() || disk.uid !== 0 || (disk.mode & 0o022) !== 0
-			|| realpathSync(engine) !== resolve(engine) || realpathSync(root) !== resolve(root)
+			![engine, root, helper, staging].every(path => facts.realpath(path) === resolve(path))
+			|| !binary.isFile() || binary.uid !== 0 || (binary.mode & 0o022) !== 0
+			|| (binary.mode & constants.S_IXUSR) === 0 || !rootsOnly(dirname(engine), facts)
+			|| !rootsOnly(root, facts)
+			|| !socket.isSocket() || socket.uid !== 0 || (socket.mode & 0o007) !== 0
+			|| !rootsOnly(dirname(helper), facts)
+			|| !scratch.isDirectory() || scratch.uid !== facts.uid || (scratch.mode & 0o777) !== 0o700
 		) throw new Error(message);
 	} catch {
 		throw new Error(message);
@@ -44,7 +87,7 @@ export function hostSnapshotPaths(
 		helper,
 		images: join(root, "images"),
 		baseCache: join(root, "base"),
-		staging: join(root, "staging"),
+		staging,
 		slotsDirectory: join(root, "slots"),
 		exportsDirectory: join(root, "exports"),
 	};
