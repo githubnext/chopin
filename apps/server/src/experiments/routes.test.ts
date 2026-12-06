@@ -2756,7 +2756,8 @@ test("a push builds again the bases a repository's Planners asked for this week,
 		let { machine, ask } = await builder("vm-builder", crypto.randomUUID());
 		// A Planner's ask is remembered, with the repository's name then.
 		await context.runtime.requestBase(machine.id, context.documentId);
-		let asks = async () => await context.storage.machines.baseAsks(new Date(0), "repo");
+		let asks = async () =>
+			await context.storage.machines.baseAsks(new Date(), 7 * 24 * 60 * 60_000, "repo");
 		for (let tries = 0; (await asks()).length === 0 && tries < 100; tries++) await Bun.sleep(5);
 		expect(await asks()).toEqual([{
 			repositoryId: "repo",
@@ -2789,7 +2790,8 @@ test("a push while a builder reads the head it builds is built by one more build
 		let { context, builder } = await builderPool(fixture);
 		let { machine, ask } = await builder("vm-builder", crypto.randomUUID());
 		await context.runtime.requestBase(machine.id, context.documentId);
-		let asks = async () => await context.storage.machines.baseAsks(new Date(0), "repo");
+		let asks = async () =>
+			await context.storage.machines.baseAsks(new Date(), 7 * 24 * 60 * 60_000, "repo");
 		for (let tries = 0; (await asks()).length === 0 && tries < 100; tries++) await Bun.sleep(5);
 		// The push lands between the builder's read of the default branch's head and its lease.
 		let read = context.auth.github.branchHead!;
@@ -2822,7 +2824,8 @@ test("a first push while a builder reads the head for a Planner's build is still
 		let { context, written, builder } = await builderPool(fixture);
 		let { machine, helper, ask } = await builder("vm-builder", crypto.randomUUID());
 		await context.runtime.requestBase(machine.id, context.documentId);
-		let asks = async () => await context.storage.machines.baseAsks(new Date(0), "repo");
+		let asks = async () =>
+			await context.storage.machines.baseAsks(new Date(), 7 * 24 * 60 * 60_000, "repo");
 		for (let tries = 0; (await asks()).length === 0 && tries < 100; tries++) await Bun.sleep(5);
 		// The repository's first push lands between the builder's read of the head and its lease.
 		let read = context.auth.github.branchHead!;

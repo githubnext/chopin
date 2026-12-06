@@ -1026,6 +1026,54 @@ if (url) {
 		}
 	});
 
+	it("judges Planner asks and pushes by the database's clock, whatever time a process's clock reads", async () => {
+		let storage = new PostgresStorage(url);
+		let sql = new SQL(url);
+		try {
+			await storage.migrate();
+			let lease = await testLease(storage);
+			let day = 24 * 60 * 60_000;
+			let repositoryId = contractId("repository");
+			let ask = {
+				repositoryId,
+				os: "linux" as const,
+				image: "chopin-pool-1",
+				repositoryOwner: "octo-org",
+				repositoryName: "score",
+			};
+			// One process's clock runs three days ahead, and the next process's three days behind.
+			await storage.machines.baseAsked(lease, { ...ask, askedAt: new Date(Date.now() + 3 * day) });
+			await storage.machines.baseAsked(lease, {
+				...ask,
+				repositoryName: "score-renamed",
+				askedAt: new Date(Date.now() - 3 * day),
+			});
+			let ours = async () => await storage.machines.baseAsks(new Date(0), 7 * day, repositoryId);
+			let [kept] = await ours();
+			// The later ask, at the database's time.
+			expect(kept?.repositoryName).toBe("score-renamed");
+			expect(Math.abs(kept!.askedAt.getTime() - Date.now())).toBeLessThan(60 * 60_000);
+			// Asked 8 days ago by the database's clock: not within the week, however a process's reads.
+			await sql`
+				UPDATE snapshot_base_asks SET asked_at = clock_timestamp() - interval '8 days'
+				WHERE repository_id = ${repositoryId}
+			`;
+			expect(await ours()).toEqual([]);
+			expect(
+				await storage.machines.basePushed({
+					repositoryId,
+					push: `${"a".repeat(40)}..${"b".repeat(40)}@1`,
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					receivedAt: new Date(Date.now() - 3 * day),
+				}, 7 * day),
+			).toBe("unasked");
+		} finally {
+			await storage.close();
+			await sql.close();
+		}
+	});
+
 	it("rechecks a writer lease after waiting for its row lock", async () => {
 		let storage = new PostgresStorage(url);
 		let sql = new SQL(url);
