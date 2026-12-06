@@ -2448,10 +2448,28 @@ describe("a login sealed under Key Vault", () => {
 				expect(await first.revoke(request)).toBe(issued.id);
 				return { id: issued.id, end: () => running.delete(work) };
 			};
-			/** The writer's rest sweeps, a while apart, as it runs them. */
-			let sweeps = async (next: Sessions, count: number) => {
+			// The tries each writer's sweep makes at the logins Key Vault couldn't open as it started.
+			let reopens = new WeakMap<Sessions, Promise<number>[]>();
+			/**
+			 * The writer's rest sweeps, a while apart, as it runs them: each, unless `settle` is false,
+			 * once the try it made at the logins Key Vault couldn't open (`restoreSealed`) has settled,
+			 * however long Key Vault took. A sweep doesn't wait on that try itself.
+			 */
+			let sweeps = async (next: Sessions, count: number, settle = true) => {
+				let started = reopens.get(next);
+				if (!started) {
+					let tries: Promise<number>[] = started = [];
+					reopens.set(next, tries);
+					let restore = next.restoreSealed.bind(next);
+					next.restoreSealed = only => {
+						let reopening = restore(only);
+						tries.push(reopening);
+						return reopening;
+					};
+				}
 				for (let step = 0; step < count; step++) {
 					await next.sweep();
+					if (settle) await Promise.allSettled(started.splice(0));
 					await Bun.sleep(1);
 					now = new Date(now.getTime() + REST_QUIET_MS / 2);
 				}
@@ -2533,7 +2551,7 @@ describe("a login sealed under Key Vault", () => {
 			};
 			vaulted.end();
 			local.end();
-			await sweeps(next, 6);
+			await sweeps(next, 6, false);
 			expect([await stored(local.id), await stored(vaulted.id)]).toEqual([false, true]);
 			expect(revoked).toEqual(["ghu_local"]);
 			// Once Key Vault answers, the other ends too.
