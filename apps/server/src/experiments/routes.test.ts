@@ -2809,6 +2809,65 @@ test("the current pool machine's report resumes that investigation after a serve
 	});
 });
 
+test("an investigation's agent keeps using its credential after a restart, before its machine reports again", async () => {
+	let { app, original, machine, id, claim } = await startedInvestigation();
+	expect(await original.storage.leases.release(original.lease)).toBe(true);
+	let next = await setup({ storage: original.storage, lease: undefined }, { app });
+	await next.runtime.restoreInvestigations();
+	let { connection } = await (await next.openPool(machine.machineToken)).json();
+	// No report from the machine yet: the agent's own call moves the run to the machine's connection.
+	expect(
+		error(await next.tool(claim.runToken, "submit_investigation_result", { result: performance })),
+	).toBe("");
+	expect(await next.storage.experiments.get(id)).toMatchObject({
+		connectionId: connection.id,
+		generation: 1,
+	});
+});
+
+test("a claim gives run authority after a restart only under its machine's token and within its recovery window", async () => {
+	for (let ended of ["token replaced", "window passed"] as const) {
+		let { app, original, machine, id, claim } = await startedInvestigation();
+		expect(await original.storage.leases.release(original.lease)).toBe(true);
+		let next = await setup({ storage: original.storage, lease: undefined }, { app });
+		await next.runtime.restoreInvestigations();
+		let runToken = (machineToken: string) =>
+			next.request(
+				"/api/connector/github-token",
+				{ repository: "org/repo", purpose: "run", run: id },
+				undefined,
+				machineToken,
+			);
+		// Under the token it claimed with, within the window, the machine still gets its run's token.
+		expect((await runToken(machine.machineToken)).status).toBe(200);
+		let asking = machine.machineToken;
+		if (ended === "token replaced") {
+			// A machine may ask for a new token once 30 seconds have passed since its last.
+			next.clock.offset = 30_000;
+			let { token } = await (await next.request(
+				"/api/connector/machine/token",
+				{},
+				undefined,
+				machine.machineToken,
+			)).json();
+			asking = token;
+		} else {
+			next.clock.offset = 10 * 60_000;
+		}
+		let refused = await runToken(asking);
+		expect(refused.status).not.toBe(200);
+		expect((await refused.json()).error).toBe("run-unknown");
+		// The agent's credential isn't taken back either.
+		let read = await next.tool(claim.runToken, "read_investigation", {}) as {
+			result?: { isError?: boolean };
+			error?: string;
+		};
+		expect(read.result === undefined || read.result.isError === true).toBe(true);
+		// The run stays with the connection that claimed it: nothing moved it.
+		expect((await next.storage.experiments.get(id))?.connectionId).toBe(machine.connection.id);
+	}
+});
+
 test("a departing server cannot move an investigation after another writer takes the lease", async () => {
 	let { original, machine, id } = await startedInvestigation();
 	let { token } = await (await original.openPool(machine.machineToken)).json();

@@ -2971,6 +2971,71 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				&& (value.state === "running" || value.state === "publishing")
 				&& value.expiresAt > auth.clock().getTime();
 	}
+	/**
+	 * Move attempt `generation` of investigation `id` to `connection`, its machine's newest, after a
+	 * restart: only where the claim names that machine under the token it holds now, the machine may
+	 * still run the document's work, and the run is still running within its recovery window. Its
+	 * run credential is then accepted again, on that connection.
+	 */
+	function moveInvestigation(id: string, generation: number, connection: Connection) {
+		return connections.admitting(connection.machineId, async () => {
+			let value = await service.store.get(id);
+			if (value?.connectionId === connection.id) return value;
+			if (
+				value?.claim?.machineId !== connection.machineId || !connection.tokenHash
+				|| connections.newest(connection.machineId)?.id !== connection.id
+				|| !await machineMay(
+					connection.machineId,
+					"mcp-token",
+					value.documentId,
+					requesterOf(value),
+				)
+			) fail("connection-forbidden");
+			let resumed = await service.reconnect(id, connection.id, generation, {
+				machineId: connection.machineId,
+				tokenHash: Buffer.from(connection.tokenHash).toString("hex"),
+			}, mayReconnectInvestigation);
+			connections.runToken(connection.id, resumed.documentId, id, generation);
+			return resumed;
+		});
+	}
+	/**
+	 * An investigation's run credential from before a restart, once its machine is back: its run
+	 * moves to that machine's newest connection, as the machine's own report would move it, and the
+	 * credential is accepted there. Otherwise, it stays unknown here.
+	 */
+	async function resumeInvestigationCredential(token: string) {
+		let run = !connections.holds(token) ? connections.durableInvestigation(token) : undefined;
+		if (!run) return;
+		let value = await service.store.get(run.id);
+		if (
+			!value?.claim || value.documentId !== run.documentId || value.generation !== run.generation
+		) {
+			return;
+		}
+		let connection = connections.newest(value.claim.machineId);
+		if (!connection) return;
+		await moveInvestigation(run.id, run.generation, connection).catch((error: unknown) => {
+			if (!(error instanceof ExperimentError)) throw error;
+		});
+	}
+	/**
+	 * The machine a stored claim gives run authority to: its machine, only while that machine still
+	 * holds the token the claim was made under and the run is live there, or still within its
+	 * recovery window after a restart.
+	 */
+	async function claimedMachine(value: StoredInvestigation): Promise<string | undefined> {
+		let claim = value.claim;
+		if (!claim) return undefined;
+		// Live on a connection of its machine: that connection ends if the machine's token is replaced.
+		let held = value.connectionId === undefined ? undefined : connections.get(value.connectionId);
+		if (held) return held.machineId === claim.machineId ? claim.machineId : undefined;
+		if (!resumingInvestigation(value)) return undefined;
+		let machine = await auth.storage.machines.get(claim.machineId);
+		return machine && sameToken(machine, Buffer.from(claim.tokenHash, "hex"))
+			? claim.machineId
+			: undefined;
+	}
 	async function restoreInvestigations() {
 		await readPoolRunners();
 		let held = new Set<string>();
@@ -4048,7 +4113,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				repository,
 				starter: investigation.input?.authorizer ?? investigation.requester,
 				...(investigation.claim
-					? { machineId: investigation.claim.machineId }
+					? await claimedMachine(investigation).then(machineId => machineId ? { machineId } : {})
 					: held
 					? { machineId: held.machineId }
 					: {}),
@@ -4113,6 +4178,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			z.object({ planner: credential }).strict(),
 			z.object({ run: credential }).strict(),
 		]).parse(await body(request));
+		if ("run" in from) await resumeInvestigationCredential(from.run);
 		let minted = await mintMcpToken(mcpSources, machine, from);
 		await auth.machines.seen(machine);
 		return json(await stillLive(request, minted));
@@ -4151,6 +4217,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			compatible(asked.request, auth.config.origin, recommended);
 			microvmsOnly(asked.request, auth.config.origin, recommended);
 			let machine = await machineOf(asked.request, asked.actorToken);
+			if ("run" in asked.subject) await resumeInvestigationCredential(asked.subject.run);
 			let minted = "aiLaunch" in asked.subject
 				? await aiLaunchToken(machine, asked.subject.aiLaunch)
 				: await mintMcpToken(mcpSources, machine, asked.subject);
@@ -6350,6 +6417,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// now holds its build, once its machine has come back.
 		let durable = !connections.holds(token) ? connections.durableRun(token) : undefined;
 		if (durable) await options.implementations?.()?.adopt(token, durable);
+		await resumeInvestigationCredential(token);
 		let found = connections.lookup(token);
 		// Read before the machine is, so a poll that then waits hears of a save it didn't read.
 		let wakes = connections.machineWakes(found.connection.machineId);
@@ -6866,26 +6934,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					current?.claim && current.connectionId !== connection.id && !grant.run
 					&& ["renew_experiment", "complete_experiment", "fail_experiment"].includes(name)
 				) {
-					current = await connections.admitting(connection.machineId, async () => {
-						let value = await service.store.get(id);
-						if (value?.connectionId === connection.id) return value;
-						if (
-							value?.claim?.machineId !== connection.machineId || !connection.tokenHash
-							|| connections.newest(connection.machineId)?.id !== connection.id
-							|| !await machineMay(
-								connection.machineId,
-								"mcp-token",
-								value.documentId,
-								requesterOf(value),
-							)
-						) fail("connection-forbidden");
-						let resumed = await service.reconnect(id, connection.id, generation, {
-							machineId: connection.machineId,
-							tokenHash: Buffer.from(connection.tokenHash).toString("hex"),
-						}, mayReconnectInvestigation);
-						connections.runToken(connection.id, resumed.documentId, id, generation);
-						return resumed;
-					});
+					current = await moveInvestigation(id, generation, connection);
 				}
 				if (
 					!current || current.connectionId !== connection.id
