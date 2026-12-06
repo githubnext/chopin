@@ -106,9 +106,9 @@ The proxy reads these environment variables:
 | -------------------- | -------------------- | --------------------------------------------------------------------------------------------------------- |
 | `GIT_PROXY`          | required             | Must be `on`.                                                                                             |
 | `APP_ORIGIN`         | required             | Chopin's public origin, the same value the server has. A git token is valid for `APP_ORIGIN` plus `/git`. |
-| `GIT_PROXY_SERVER`   | required             | The HTTP address the proxy reaches Chopin's server at.                                                    |
+| `GIT_PROXY_SERVER`   | required             | The HTTP address the proxy reaches Chopin's server at, with no user name, password, query, or fragment.   |
 | `GIT_PROXY_SECRET`   | required             | The secret the server also has, at least 32 characters.                                                   |
-| `GIT_PROXY_SIGNER`   | `GIT_PROXY_SERVER`   | The address that mints installation tokens, if a separate signer runs.                                    |
+| `GIT_PROXY_SIGNER`   | `GIT_PROXY_SERVER`   | The address that mints installation tokens, if a separate signer runs, in the same form.                  |
 | `GIT_PROXY_HOST`     | `127.0.0.1`          | The address the proxy listens on. Set `0.0.0.0` in a container.                                           |
 | `GIT_PROXY_PORT`     | `8788`               | The port the proxy listens on.                                                                            |
 | `GIT_PROXY_DRAIN_MS` | `300000` (5 minutes) | How long the proxy keeps serving requests it accepted after it gets `SIGTERM`.                            |

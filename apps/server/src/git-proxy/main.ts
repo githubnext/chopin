@@ -38,6 +38,23 @@ export type ProxySettings = {
 	drainMs: number;
 };
 
+/**
+ * `value` if it is an `http:` or `https:` address with no user name, password, query or fragment,
+ * which is all a log line may repeat of it.
+ */
+function plainAddress(value: string | undefined): string | undefined {
+	if (!value) return undefined;
+	let url;
+	try {
+		url = new URL(value);
+	} catch {
+		return undefined;
+	}
+	if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+	if (url.username || url.password || url.search || url.hash) return undefined;
+	return value;
+}
+
 /** The proxy's settings from `env`, or an error that names what to set. */
 export function proxySettings(env: Record<string, string | undefined>): ProxySettings {
 	if (env.GIT_PROXY !== "on") {
@@ -54,11 +71,18 @@ export function proxySettings(env: Record<string, string | undefined>): ProxySet
 	if (!origin || new URL(origin).origin !== origin) {
 		throw new Error("Set APP_ORIGIN to Chopin's public origin, as its server has it.");
 	}
-	let server = env.GIT_PROXY_SERVER;
-	if (!server || !/^https?:\/\//.test(server)) {
+	let server = plainAddress(env.GIT_PROXY_SERVER);
+	if (!server) {
 		throw new Error(
 			"Set GIT_PROXY_SERVER to the address the proxy reaches Chopin's server at, such as "
-				+ "http://chopin:8787.",
+				+ "http://chopin:8787, with no user name, password, query or fragment.",
+		);
+	}
+	let signer = env.GIT_PROXY_SIGNER ? plainAddress(env.GIT_PROXY_SIGNER) : server;
+	if (!signer) {
+		throw new Error(
+			"Set GIT_PROXY_SIGNER to the signer's address, such as http://signer:8789, with no user "
+				+ "name, password, query or fragment.",
 		);
 	}
 	let secret = env.GIT_PROXY_SECRET ?? "";
@@ -79,7 +103,7 @@ export function proxySettings(env: Record<string, string | undefined>): ProxySet
 	return {
 		origin,
 		server,
-		signer: env.GIT_PROXY_SIGNER || server,
+		signer,
 		secret,
 		host: env.GIT_PROXY_HOST ?? "127.0.0.1",
 		port,
@@ -112,32 +136,42 @@ export async function readGitKeys(
 	server: InternalClient,
 	base: string,
 ): Promise<Map<string, KeyObject>> {
+	// Only the address's scheme, host and port, whatever else it holds.
+	let at = URL.canParse(base) ? new URL(base).origin : "GIT_PROXY_SERVER";
 	let answer;
 	try {
 		answer = await server.get("/api/internal/git/keys");
 	} catch (error) {
-		throw new Error(
-			`can't reach Chopin's server at ${base} (GIT_PROXY_SERVER): ${
-				error instanceof Error ? error.message : String(error)
-			}`,
-		);
+		throw new Error(`can't reach Chopin's server at ${at} (GIT_PROXY_SERVER): ${transport(error)}`);
 	}
 	if (answer.status === 404) {
 		throw new Error(
-			`Chopin's server at ${base} (GIT_PROXY_SERVER) doesn't serve the git proxy's routes. Set `
+			`Chopin's server at ${at} (GIT_PROXY_SERVER) doesn't serve the git proxy's routes. Set `
 				+ "GIT_PROXY=on and GIT_PROXY_SECRET on the server, and restart it.",
 		);
 	}
 	if (answer.status === 403) {
 		throw new Error(
-			`Chopin's server at ${base} refused the git proxy: GIT_PROXY_SECRET doesn't match the `
+			`Chopin's server at ${at} refused the git proxy: GIT_PROXY_SECRET doesn't match the `
 				+ "server's.",
 		);
 	}
 	if (answer.status !== 200) {
-		throw new Error(`Chopin's server at ${base} answered ${answer.status} for the git keys`);
+		throw new Error(`Chopin's server at ${at} answered ${answer.status} for the git keys`);
 	}
 	return publicKeysOf(answer.body);
+}
+
+/**
+ * Why a request didn't reach its address, in words a log may hold: a system error's code, such as
+ * `ConnectionRefused`, else that it took too long or that the connection failed. Never the error's
+ * own message, which can repeat the address it was given.
+ */
+function transport(error: unknown): string {
+	let code = (error as { code?: unknown } | undefined)?.code;
+	if (typeof code === "string" && /^[A-Za-z_]{1,40}$/.test(code)) return code;
+	if (error instanceof Error && error.name === "TimeoutError") return "it took too long to answer";
+	return "the connection failed";
 }
 
 async function main() {
