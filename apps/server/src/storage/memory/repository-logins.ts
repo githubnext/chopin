@@ -52,8 +52,7 @@ export class MemoryRepositoryLoginStore implements RepositoryLoginStore {
 		if (!kept || kept.revision !== revision) return false;
 		let other = this.#slot(record.key);
 		if (other && other.role !== record.role) throw conflict(`slot ${record.key} has another login`);
-		this.deps.admit?.(record.ciphertext, [kept.ciphertext]);
-		this.#records.set(record.role, copy(record));
+		this.#records.set(record.role, copy({ ...record, ciphertext: kept.ciphertext }));
 		return true;
 	}
 	async delete(lease: Lease, role: string, revision: number) {

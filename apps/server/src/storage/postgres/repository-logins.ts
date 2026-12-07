@@ -98,7 +98,6 @@ export class PostgresRepositoryLoginStore implements RepositoryLoginStore {
 						machine_id = ${input.machineId},
 						slot_key = ${input.key},
 						slot = ${JSON.stringify(input.slot)}::text::jsonb,
-						ciphertext = ${input.ciphertext},
 						revision = ${input.revision},
 						state = ${input.state},
 						expires_at = ${input.expiresAt}

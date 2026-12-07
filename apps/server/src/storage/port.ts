@@ -1554,8 +1554,11 @@ export interface RepositoryLoginStore {
 	get(role: string): Promise<StoredRepositoryLogin | undefined>;
 	bySlot(key: string): Promise<StoredRepositoryLogin | undefined>;
 	/**
-	 * Replaces the login kept at `revision` (its role kept) with `record`, a later revision; false
-	 * when it changed meanwhile or is gone. A conflict for a slot another login keeps.
+	 * Replaces the login kept at `revision` (its role kept) with `record`, a later revision, but for
+	 * its sealed password, which stays as storage keeps it: a launch's password never changes in
+	 * place, and the job that moves stored credentials may have sealed it afresh meanwhile
+	 * (`CredentialFormStore.move`). False when it changed meanwhile or is gone. A conflict for a slot
+	 * another login keeps.
 	 */
 	put(lease: Lease, record: StoredRepositoryLogin, revision: number): Promise<boolean>;
 	/** False when it isn't kept at `revision`. */
