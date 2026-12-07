@@ -7,8 +7,28 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentInfo, agentUses, checkAgent, GITHUB_TOOLS, parseHostedUses, RELAY_GIT } from "./acp";
 import { startAiRelay, useGitProxyPush } from "./ai-relay";
+import { MachineError } from "../../server/src/auth/machines";
+import { gitAccess, type GitAccessSources } from "../../server/src/experiments/git-access";
+import { registerGitProxyRoutes } from "../../server/src/experiments/git-routes";
+import { sweepStaleStagingRefs } from "../../server/src/experiments/git-staging-sweep";
+import { credentialDigest, McpTokens } from "../../server/src/experiments/mcp-token";
+import { RemoteGitAccess } from "../../server/src/git-proxy/access";
+import { fakeGitHub } from "../../server/src/git-proxy/fake-github.test-fixtures";
+import { ProxyInstallationTokens } from "../../server/src/git-proxy/installation-tokens";
+import { InternalClient } from "../../server/src/git-proxy/internal";
+import { publicKeysOf } from "../../server/src/git-proxy/main";
+import { PushLimits } from "../../server/src/git-proxy/push-limits";
+import { createReceivePackHandlers } from "../../server/src/git-proxy/receive-pack";
+import { RemoteDocumentRefs } from "../../server/src/git-proxy/refs-client";
+import { createGitProxy } from "../../server/src/git-proxy/server";
+import { GitHubUpstream } from "../../server/src/git-proxy/upstream";
+import { RestGitHubPushApi } from "../../server/src/git-proxy/workflows";
+import { storedPullRequestRefs } from "../../server/src/github/as-app";
+import { Router } from "../../server/src/http/router";
 import { handler as mcpHandler } from "../../server/src/mcp";
 import { launchPullRequests } from "../../server/src/mcp/hosted";
+import { MemoryStorage } from "../../server/src/storage/memory/adapter";
+import type { StoredMachine } from "../../server/src/storage/model";
 import {
 	DOCUMENT,
 	FORK_ID,
@@ -1650,12 +1670,58 @@ test(
 	"phase 5 activation: proxy-backed push records branch ownership and opens/reads/updates a draft PR via /mcp with zero App tokens, while keeping compatibility and fail-closed guards",
 	async () => {
 		let gitRoot = await scratch("chopin-p5-e2e-git-");
-		let { bare, commit } = await seedBareRepo(gitRoot, "org/repo.git");
+		let { commit } = await seedBareRepo(gitRoot, "org/repo.git");
 		let upstream = await startGitHttpServer(gitRoot, FULL_TOKEN);
 		let gitTokenValue = `chopin_git_${"G".repeat(43)}`;
 		let mcpTokenValue = `chopin_mcp_${"C".repeat(43)}`;
+
+		// Real production git-proxy + receive-pack + internal git routes + MemoryStorage document_refs.
+		let proxySecret = "p".repeat(48);
+		let opKey = new Uint8Array(32).fill(9);
+		let machineTokenHash = new Uint8Array(32).fill(4);
+		let github = fakeGitHub();
+		let prodRepo = "org/repo";
+		github.repository(REPOSITORY.id, prodRepo, 2);
+		let prodCommit = github.rev(prodRepo, "refs/heads/main")!;
+		// External branch pushed directly to GitHub (bypassing Chopin's proxy) must never be owned.
+		github.push(prodRepo, 1, { branch: "outside-branch" });
+		let storage = new MemoryStorage();
+		let lease = (await storage.leases.acquire("writer", "p5-e2e", 60_000))!;
+		await storage.users.put({ id: MONA.id, login: MONA.login, avatarUrl: "", now: new Date() });
+		for (let docId of [DOCUMENT, "doc-p5-planner"]) {
+			await storage.channels.create({
+				id: docId,
+				repositoryId: REPOSITORY.id,
+				repositoryOwner: "org",
+				repositoryName: "repo",
+				title: `Plan ${docId}`,
+				createdBy: MONA.id,
+				now: new Date(),
+			});
+		}
+
 		let gh = githubWorld();
 		let forkPr = gh.outside.open("chopin/p5-e2e", FORK_ID, "forksha1");
+		let prodRefs = storedPullRequestRefs(storage.documentRefs, () => lease, () => new Date());
+		let prodActorRepo = { id: REPOSITORY.id, owner: "org", name: "repo" };
+		let prodTools = gh.tools(
+			{ repository: prodActorRepo },
+			{
+				refs: prodRefs,
+				clock: () => Date.now(),
+				api: {
+					...gh.api,
+					branchTip: async (_token, _repo, branch) => github.rev(prodRepo, `refs/heads/${branch}`),
+					descends: async (_token, _repo, ancestor, sha) =>
+						ancestor === sha || await gh.api.descends(_token, _repo, ancestor, sha),
+					open: async (token, repo, input) => {
+						let sha = github.rev(prodRepo, `refs/heads/${input.head}`);
+						if (sha) gh.branches.set(input.head, sha);
+						return gh.api.open(token, repo, input);
+					},
+				},
+			},
+		);
 		let mcpEndpoint = mcpHandler({
 			documents: { list: async () => [], read: async () => undefined },
 			pullRequests: launchPullRequests(),
@@ -1667,23 +1733,28 @@ test(
 					launch: {
 						repository: async () => ({
 							id: REPOSITORY.id,
-							owner: REPOSITORY.owner,
-							name: REPOSITORY.name,
-							fullName: `${REPOSITORY.owner}/${REPOSITORY.name}`,
+							owner: "org",
+							name: "repo",
+							fullName: prodRepo,
 							private: true,
-							url: `https://github.com/${REPOSITORY.owner}/${REPOSITORY.name}`,
+							url: `https://github.com/${prodRepo}`,
 							defaultBranch: "main",
 							permissions: { pull: true, push: true, admin: false },
 						}),
 						hasCommit: async () => false,
 						allows: () => true,
-						github: gh.tools(),
+						github: prodTools,
 					},
 				};
 			},
 		});
 
 		let seenProxyAuth: string[] = [];
+		let issuedGitTokens = new Set<string>();
+		let proxyPort = 0;
+		let mintGitToken: (kind: "run" | "planner") => string = () => {
+			throw new Error("git proxy not initialized");
+		};
 		let chopinOn = fakeChopin({
 			gitRelay: true,
 			gitPush: true,
@@ -1693,8 +1764,13 @@ test(
 					return (async () => {
 						let params = Object.fromEntries(new URLSearchParams(await request.text()).entries());
 						if (params.resource?.endsWith("/git")) {
+							let kind: "run" | "planner" = params.subject_token_type?.includes("planner")
+								? "planner"
+								: "run";
+							let issued = mintGitToken(kind);
+							issuedGitTokens.add(issued);
 							return Response.json({
-								access_token: gitTokenValue,
+								access_token: issued,
 								token_type: "Bearer",
 								expires_in: 3600,
 								identity: BOT,
@@ -1713,32 +1789,167 @@ test(
 					return (async () => {
 						let url = new URL(request.url);
 						seenProxyAuth.push(request.headers.get("authorization") ?? "");
-						let suffix = url.pathname.slice("/git/org/repo/".length) + url.search;
-						let forwardedHeaders = new Headers();
-						for (let name of ["content-type", "content-encoding", "accept", "git-protocol"]) {
-							let v = request.headers.get(name);
-							if (v) forwardedHeaders.set(name, v);
-						}
-						forwardedHeaders.set(
-							"authorization",
-							`Basic ${Buffer.from(`x-access-token:${FULL_TOKEN}`).toString("base64")}`,
+						let forwardedHeaders = new Headers(request.headers);
+						forwardedHeaders.delete("host");
+						return await fetch(
+							`http://127.0.0.1:${proxyPort}${url.pathname}${url.search}`,
+							{
+								method: request.method,
+								headers: forwardedHeaders,
+								...(request.method === "POST" ? { body: await request.arrayBuffer() } : {}),
+							},
 						);
-						let res = await fetch(`${upstream.origin}/org/repo.git/${suffix}`, {
-							method: request.method,
-							headers: forwardedHeaders,
-							...(request.method === "POST" ? { body: await request.arrayBuffer() } : {}),
-						});
-						// Mirror the git proxy recording pushed branch ownership in document_refs.
-						if (suffix === "git-receive-pack" && res.ok) {
-							let sha = runGit(bare, ["rev-parse", "refs/heads/chopin/p5-e2e"]);
-							if (sha) gh.push(DOCUMENT, "chopin/p5-e2e", sha);
-						}
-						return res;
 					})();
 				}
 				return undefined;
 			},
 		});
+
+		let gitTokens = new McpTokens(new Uint8Array(32).fill(5), chopinOn.url);
+		mintGitToken = kind =>
+			kind === "planner"
+				? gitTokens.mint(
+					{
+						kind: "planner",
+						machineId: "M_1",
+						documentId: "doc-p5-planner",
+						credential: Buffer.from(credentialDigest("chopin_p_live")).toString("base64url"),
+						userId: MONA.id,
+						expiresAt: Date.now() + 900_000,
+						machineToken: Buffer.from(machineTokenHash).toString("base64url"),
+					},
+					"git",
+				)
+				: gitTokens.mint(
+					{
+						kind: "run",
+						runId: "build-p5-e2e-123",
+						machineId: "M_1",
+						documentId: DOCUMENT,
+						userId: MONA.id,
+						expiresAt: Date.now() + 900_000,
+						machineToken: Buffer.from(machineTokenHash).toString("base64url"),
+					},
+					"git",
+				);
+
+		let sources: GitAccessSources = {
+			tokens: gitTokens,
+			now: () => Date.now(),
+			machines: {
+				async current(id) {
+					if (id !== "M_1") throw new MachineError("machine-revoked");
+					return {
+						id,
+						tokenHash: machineTokenHash,
+						tokenIssuedAt: new Date(),
+					} as StoredMachine;
+				},
+			},
+			machineMay: async () => true,
+			plannerCredential: async () => ({
+				machineId: "M_1",
+				channelId: "doc-p5-planner",
+				expiresAt: new Date(Date.now() + 900_000),
+				requester: MONA.id,
+			}),
+			run: async (_runId, documentId) => ({
+				kind: "build",
+				starter: MONA.id,
+				documentId,
+				machineId: "M_1",
+			}),
+			workflowEdits: () => false,
+			channel: id => storage.channels.get(id),
+			user: async id => ({ id, login: MONA.login }),
+			admitted: async () => "admitted",
+			role: async () => "push",
+		};
+		let internalRouter = new Router();
+		registerGitProxyRoutes(internalRouter, {
+			secret: proxySecret,
+			keys: () => gitTokens.publicKeys("git"),
+			access: tok => gitAccess(sources, tok),
+			installations: {
+				async mint() {
+					return { token: github.token, expiresAt: Date.now() + 3_600_000 };
+				},
+			},
+			refs: {
+				store: storage.documentRefs,
+				lease: () => lease,
+				now: async () => new Date(),
+				operationKey: opKey,
+				sweep: opts =>
+					sweepStaleStagingRefs(
+						{
+							refs: storage.documentRefs,
+							lease: () => lease,
+							now: async () => new Date(),
+							deleteRemote: async staged => {
+								let api = new RestGitHubPushApi({ apiBase: github.origin });
+								await api.deleteStagingRef(prodRepo, staged.ref, github.token);
+								return "deleted";
+							},
+						},
+						opts,
+					),
+			},
+		});
+		let mainServer = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: async request =>
+				(await internalRouter.handle(request)) ?? new Response("not found", { status: 404 }),
+		});
+		let internalClient = new InternalClient({
+			base: `http://127.0.0.1:${mainServer.port}`,
+			secret: proxySecret,
+		});
+		let proxyKeys = publicKeysOf((await internalClient.get("/api/internal/git/keys")).body);
+		let proxyAccess = new RemoteGitAccess(internalClient);
+		let proxyTokens = new ProxyInstallationTokens(internalClient);
+		let proxyUpstream = new GitHubUpstream({ gitBase: github.origin, apiBase: github.origin });
+		let proxyRefs = new RemoteDocumentRefs(internalClient);
+		let pushApi = new RestGitHubPushApi({ apiBase: github.origin });
+		let receivePack = createReceivePackHandlers({
+			access: proxyAccess,
+			tokens: proxyTokens,
+			upstream: proxyUpstream,
+			refs: proxyRefs,
+			api: pushApi,
+			pushLimits: new PushLimits(),
+			log: () => {},
+		});
+		let prodProxy = createGitProxy({
+			origin: chopinOn.url,
+			keys: () => proxyKeys,
+			access: proxyAccess,
+			tokens: proxyTokens,
+			upstream: proxyUpstream,
+			write: receivePack,
+			log: () => {},
+		});
+		let proxyServer = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: req => prodProxy.fetch(req),
+		});
+		proxyPort = proxyServer.port!;
+		stops.push(async () => {
+			void proxyServer.stop(true);
+			void mainServer.stop(true);
+			github.stop();
+			await storage.close();
+		});
+
+		// Confirm ownership is absent before the agent pushes through the real git-proxy receive-pack.
+		expect(
+			await storage.documentRefs.owner({
+				repositoryId: REPOSITORY.id,
+				ref: "refs/heads/chopin/p5-e2e",
+			}),
+		).toBeUndefined();
 
 		let stateOn = await scratch("chopin-p5-e2e-run-");
 		let captureOn = join(stateOn, "captured.json");
@@ -1808,6 +2019,12 @@ let app = new AgentApp()
 				title: "Phase 5 E2E",
 				body: "<!-- task:t1 -->\\nv1\\n<!-- /task:t1 -->",
 			});
+			let outsideRefused = await callMcp("open_pull_request", {
+				head: "outside-branch",
+				base: "main",
+				title: "Should fail",
+				body: "pushed outside proxy",
+			});
 			let readOwn = await callMcp("read_pull_request", { pullNumber: (opened.structuredContent as { number: number }).number });
 			let updatedBody = (readOwn.structuredContent as { body: string }).body.replace("v1", "v2");
 			let updated = await callMcp("update_pull_request", {
@@ -1816,7 +2033,7 @@ let app = new AgentApp()
 			});
 			let readAfter = await callMcp("read_pull_request", { pullNumber: (opened.structuredContent as { number: number }).number });
 			let readFork = await callMcp("read_pull_request", { pullNumber: Number(process.env.P5_FORK_PR!) });
-			mcpResults = { opened, readOwn, updated, readAfter, readFork };
+			mcpResults = { opened, outsideRefused, readOwn, updated, readAfter, readFork };
 		}
 		writeFileSync(outFile, JSON.stringify({ env: process.env, files, prompt: promptText, mcpResults }));
 		return { stopReason: "end_turn" as const };
@@ -1836,7 +2053,7 @@ app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.
 				build: {
 					id: "build-p5-e2e-123",
 					repositoryId: REPOSITORY.id,
-					checkout: { repository: "org/repo", commit },
+					checkout: { repository: prodRepo, commit: prodCommit },
 				},
 				title: "Phase 5 E2E run",
 				runToken: `chopin_r_${"R".repeat(36)}`,
@@ -1848,7 +2065,7 @@ app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.
 				command: [process.execPath, agentScript],
 				uses: [RELAY_GIT, GITHUB_TOOLS],
 				env: { P5_CAPTURE: captureOn, P5_E2E_URL: chopinOn.url, P5_FORK_PR: String(forkPr) },
-				gitRedirectBase: upstream.origin,
+				gitRedirectBase: github.origin,
 				revokeGitHub: async () => {},
 				checkouts: checkouts(),
 				directory: stateOn,
@@ -1868,6 +2085,10 @@ app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.
 					isError?: boolean;
 					structuredContent: { number: number; draft: boolean; recorded: boolean };
 				};
+				outsideRefused: {
+					isError?: boolean;
+					structuredContent: { code: string };
+				};
 				readOwn: { structuredContent: { headInRepository: boolean; body: string } };
 				updated: { isError?: boolean };
 				readAfter: { structuredContent: { body: string } };
@@ -1876,7 +2097,12 @@ app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.
 		};
 		// Zero /api/connector/github-token calls — neither sandbox nor relay minted a GitHub App token!
 		expect(chopinOn.tokenRequests).toEqual([]);
-		expect(seenProxyAuth.every(auth => auth === `Bearer ${gitTokenValue}`)).toBe(true);
+		expect(seenProxyAuth.length).toBeGreaterThan(0);
+		expect(
+			seenProxyAuth.every(auth =>
+				auth.startsWith("Bearer ") && issuedGitTokens.has(auth.slice("Bearer ".length))
+			),
+		).toBe(true);
 		expect(runOn.env.CHOPIN_GITHUB_TOOLS).toBe("1");
 		expect(runOn.env.CHOPIN_GITHUB_TOKEN_FILE).toBeUndefined();
 		expect(runOn.env.CHOPIN_GITHUB_TOKEN).toBeUndefined();
@@ -1888,19 +2114,37 @@ app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.
 		expect(runOn.env.CHOPIN_STARTER_LOGIN).toBe(STARTER.login);
 		expect(JSON.stringify(runOn.env)).not.toContain(FULL_TOKEN);
 		expect(JSON.stringify(runOn.env)).not.toContain(NARROW_TOKEN);
-		expect(JSON.stringify(runOn.env)).not.toContain(gitTokenValue);
+		for (let issued of issuedGitTokens) expect(JSON.stringify(runOn.env)).not.toContain(issued);
 		expect(Object.keys(runOn.files).some(p => p.endsWith("/github") || p.includes("/gh/"))).toBe(
 			false,
 		);
 		expect(runOn.prompt).toContain("open_pull_request");
 		expect(runOn.prompt).toContain("Do not run gh");
 		expect(runOn.prompt).not.toContain("gh pr");
-		// Real end-to-end push -> document_refs -> open_pull_request -> read_pull_request -> update_pull_request succeeded!
+		// Production receive-pack recorded branch ownership in MemoryStorage.documentRefs, and /mcp read it!
+		let pushedSha = github.rev(prodRepo, "refs/heads/chopin/p5-e2e");
+		expect(pushedSha).toBeDefined();
+		expect(
+			await storage.documentRefs.owner({
+				repositoryId: REPOSITORY.id,
+				ref: "refs/heads/chopin/p5-e2e",
+			}),
+		).toMatchObject({ documentId: DOCUMENT, sha: pushedSha, epoch: 1 });
 		expect(runOn.mcpResults.opened.isError).toBeUndefined();
 		expect(runOn.mcpResults.opened.structuredContent).toMatchObject({
 			draft: true,
 			recorded: true,
 		});
+		expect(
+			await storage.documentRefs.pullRequestBranch({
+				documentId: DOCUMENT,
+				repositoryId: REPOSITORY.id,
+				pullRequest: runOn.mcpResults.opened.structuredContent.number,
+			}),
+		).toEqual({ ref: "refs/heads/chopin/p5-e2e" });
+		// A branch pushed outside Chopin's git proxy has no document_refs owner and is refused.
+		expect(runOn.mcpResults.outsideRefused.isError).toBe(true);
+		expect(runOn.mcpResults.outsideRefused.structuredContent.code).toBe("branch-not-owned");
 		expect(runOn.mcpResults.readOwn.structuredContent.headInRepository).toBe(true);
 		expect(runOn.mcpResults.readOwn.structuredContent.body).toContain("<!-- task:t1 -->");
 		expect(runOn.mcpResults.updated.isError).toBeUndefined();
@@ -1964,7 +2208,7 @@ process.exit(0);
 			machine: MACHINE,
 			command: [process.execPath, plannerScript],
 			plannerUses: [RELAY_GIT, GITHUB_TOOLS],
-			gitRedirectBase: upstream.origin,
+			gitRedirectBase: github.origin,
 			revokeGitHub: async () => {},
 			checkouts: checkouts(),
 			directory: plannerState,
@@ -2003,9 +2247,14 @@ process.exit(0);
 		expect(plannerOut.env.CHOPIN_STARTER_LOGIN).toBe(STARTER.login);
 		expect(Object.keys(plannerOut.files).some(p => p.endsWith("/github") || p.includes("/gh/")))
 			.toBe(false);
-		expect(runGit(bare, ["show", "refs/heads/chopin/p5-planner:p5-planner.txt"])).toBe(
-			"pushed from active p5 planner\n",
-		);
+		let plannerSha = github.rev(prodRepo, "refs/heads/chopin/p5-planner");
+		expect(plannerSha).toBeDefined();
+		let plannerOwner = await storage.documentRefs.owner({
+			repositoryId: REPOSITORY.id,
+			ref: "refs/heads/chopin/p5-planner",
+		});
+		expect(plannerOwner).toMatchObject({ documentId: "doc-p5-planner", sha: plannerSha });
+		expect(plannerOwner?.epoch).toBeGreaterThan(0);
 
 		// 3. Compatibility: githubTools=false (flag off) keeps narrowed App token + gh prompt.
 		let chopinOff = fakeChopin({

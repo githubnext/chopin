@@ -106,7 +106,8 @@ function openDecisionLines(
 			? githubTools
 				? "Make every pull request you push to or open end with its pullRequestSection, unchanged,"
 					+ " in its body (read the existing body with `read_pull_request` and update it with"
-					+ " `update_pull_request`), replacing an earlier copy of it."
+					+ " `update_pull_request`, placing the section before `<!-- chopin:requested-by -->` so"
+					+ " Chopin's attribution footer stays last), replacing an earlier copy of it."
 				: "Make every pull request you push to or open end with its pullRequestSection, unchanged,"
 					+ " in its body (`gh pr edit`), replacing an earlier copy of it."
 			: "Put its pullRequestSection, unchanged, at the end of the body of every pull request you open,"
