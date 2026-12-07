@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { createHash } from "node:crypto";
 
 import { ActiveOwnerBindings } from "../agent/active-owner";
 import { AdmissionDenied } from "../auth/admission";
@@ -1193,6 +1194,10 @@ describe("the reference client across a deploy", () => {
 
 const ARMED = `${OFFER}, turn-reattach`;
 
+/** A 1x1 PNG, as base64. */
+const PNG =
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
 /** What an armed reply says when its row can't record how a write that ran, or may have, came out. */
 const UNCERTAIN =
 	"Chopin couldn't save how far this reply got, so it stopped the reply. A change it "
@@ -2173,6 +2178,131 @@ async function savedEndMarks(linked: Linked, first: Process, raw: Raw) {
 		return ended ? [[entry.text, ended]] : [];
 	});
 }
+
+describe("a remote turn armed as it started, a call of which a process refused as unavailable", () => {
+	it("is answered the refusal, running nothing, by a process after a second kill that offers the call's tool", async () => {
+		let a = await armed();
+		// Killed before its client sent any of the turn.
+		await a.first.kill();
+		a.raw.socket.close();
+		await until(() => !a.first.context.chat.busy);
+		// The next process takes it back over a link that isn't offered the image tool.
+		let next = await takeOver(a);
+		await next.browserReturns();
+		let raw = await resume(
+			a,
+			next,
+			undefined,
+			MEMBER_TOKEN,
+			"resumable-sessions, restart-notice, turn-handover, turn-reattach",
+		);
+		expect((await raw.next("resumed")).turns).toEqual([{
+			session: a.session,
+			turn: a.turn,
+			after: 0,
+		}]);
+		let image = { data: PNG, mimeType: "image/png", alt: "A diagram." };
+		let client = frames(raw, a.session, a.turn, 1);
+		client.tools();
+		client.call("call-image", "upload_plan_image", image);
+		let refused = await result(raw, "call-image");
+		expect(refused).toMatchObject({ isError: true });
+		expect(JSON.stringify(refused.output)).toContain("not available");
+		// Killed in turn, before anything else of the turn was kept.
+		await next.kill();
+		raw.socket.close();
+		await until(() => !next.context.chat.busy);
+
+		let third = await takeOver({ linked: a.linked }, { name: "third" });
+		await third.browserReturns();
+		let back = await resume(a, third, undefined, MEMBER_TOKEN, ARMED);
+		expect((await back.next("resumed")).turns).toEqual([{
+			session: a.session,
+			turn: a.turn,
+			after: 0,
+		}]);
+		let again = frames(back, a.session, a.turn, 1);
+		again.tools();
+		again.call("call-image", "upload_plan_image", image);
+		expect(await result(back, "call-image")).toEqual(refused);
+		// Nothing was stored.
+		let sha256 = createHash("sha256").update(Buffer.from(PNG, "base64")).digest("hex");
+		expect(await a.linked.storage.images.channels(sha256)).toEqual([]);
+	});
+
+	it("stops, telling its client nothing of the refusal, when its row can't record that it refused a call", async () => {
+		let failing = false;
+		let a = await armed({ failHoldWrites: () => failing });
+		failing = true;
+		a.client.tools();
+		a.client.call("call-nope", "no_such_tool", {});
+		expect(await a.raw.next("abort")).toMatchObject({ session: a.session, turn: a.turn });
+		await taken(a.raw, a.session);
+		expect(
+			a.raw.messages.some(message =>
+				message.type === "host-tool-result" && message.toolCallId === "call-nope"
+			),
+		).toBe(false);
+	});
+
+	it("keeps in its row, under the call's own id, how it answered a write the killed process began, whose tool it doesn't offer", async () => {
+		let stuck = Promise.withResolvers<void>();
+		let a = await armed({
+			// The write's outcome never reaches storage before the process is killed.
+			holdWrite: hold =>
+				hold.sessions.some(session =>
+						session.turn?.decided.some(call => call.toolCallId === "call-image")
+					)
+					? stuck.promise
+					: undefined,
+		});
+		let image = { data: PNG, mimeType: "image/png", alt: "A diagram." };
+		a.client.tools();
+		a.client.call("call-image", "upload_plan_image", image);
+		let sha256 = createHash("sha256").update(Buffer.from(PNG, "base64")).digest("hex");
+		await until(async () => (await a.linked.storage.images.channels(sha256)).length === 1);
+		await a.first.kill();
+		a.raw.socket.close();
+		stuck.resolve();
+		await until(() => !a.first.context.chat.busy);
+		// The next process takes it back over a link that isn't offered the image tool.
+		let next = await takeOver(a);
+		await next.browserReturns();
+		let raw = await resume(
+			a,
+			next,
+			undefined,
+			MEMBER_TOKEN,
+			"resumable-sessions, restart-notice, turn-handover, turn-reattach",
+		);
+		await raw.next("resumed");
+		let client = frames(raw, a.session, a.turn, 1);
+		client.tools();
+		client.call("call-image", "upload_plan_image", image);
+		let unknown = await result(raw, "call-image");
+		expect(JSON.stringify(unknown.output)).toContain("isn't known");
+		let row = await a.linked.storage.plannerHolds.get(a.linked.channel.id);
+		let held = row?.sessions.find(session => session.id === a.session)?.turn;
+		expect(held?.decided).toEqual([{
+			toolCallId: "call-image",
+			call: "call-image",
+			toolName: "upload_plan_image",
+			output: unknown.output,
+			isError: true,
+		}]);
+	});
+});
+
+describe("a remote turn a deploy hands over, never taken back after a kill", () => {
+	it("keeps no writes as unasked in its row", async () => {
+		let d = await deploy();
+		let { rows } = await cut(d);
+		let held = rows[0]!.sessions[0]!.turn!;
+		expect(held.decided.map(call => call.toolCallId)).toEqual(["call-edit"]);
+		expect(held.unasked).toBeUndefined();
+		expect(held.hostIds).toEqual(["call-edit", "call-read"]);
+	});
+});
 
 describe("what a remote turn armed as it started keeps, and how the next process takes it back", () => {
 	it("keeps in its row the message it answers, who sent it and from which sign-in, whose turn it is, and nothing it ran yet", async () => {
