@@ -4,6 +4,8 @@
  * whose token comes from the host's identity endpoint.
  */
 
+import { TwoClockMoment } from "../two-clocks";
+
 type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 const API_VERSION = "7.4";
@@ -120,7 +122,9 @@ export type AzureToken = (resource: string) => Promise<string>;
  * through a VM's instance metadata service. `clientId` (AZURE_CLIENT_ID, as Azure's own SDKs read
  * it) picks a user-assigned identity. Each
  * resource's token is asked for once however many need it, and kept until five minutes before it
- * expires.
+ * expires, counted from when it was asked by both `clock` and `monotonic` (this process's monotonic
+ * clock, `performance.now()` unless a test gives another), so neither a wall clock set back nor a
+ * suspend keeps one Key Vault no longer takes.
  */
 export function managedIdentityToken(
 	options: {
@@ -128,12 +132,18 @@ export function managedIdentityToken(
 		env?: Record<string, string | undefined>;
 		fetch?: Fetch;
 		clock?: () => number;
+		monotonic?: () => number;
 	} = {},
 ): AzureToken {
 	let env = options.env ?? process.env;
 	let fetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
 	let clock = options.clock ?? Date.now;
-	let held = new Map<string, { until: number; token: Promise<string> }>();
+	let monotonic = options.monotonic ?? (() => performance.now());
+	/** Each resource's token: until when on the wall clock, reckoned from `from`, also `asked`. */
+	let held = new Map<
+		string,
+		{ asked: TwoClockMoment; from: number; until: number; token: Promise<string> }
+	>();
 	let ask = async (resource: string): Promise<{ token: string; expiresAt: number }> => {
 		let endpoint = env.IDENTITY_ENDPOINT;
 		let header = env.IDENTITY_HEADER;
@@ -182,11 +192,17 @@ export function managedIdentityToken(
 		return { token, expiresAt: expiresOn * 1000 };
 	};
 	return resource => {
-		let now = clock();
 		let entry = held.get(resource);
-		if (entry && entry.until > now) return entry.token;
+		if (entry && entry.asked.left(entry.until - entry.from) > 0) return entry.token;
+		let moment = new TwoClockMoment(clock, monotonic);
+		let from = clock();
 		let asked = ask(resource);
-		let fresh = { until: Number.POSITIVE_INFINITY, token: asked.then(answer => answer.token) };
+		let fresh = {
+			asked: moment,
+			from,
+			until: Number.POSITIVE_INFINITY,
+			token: asked.then(answer => answer.token),
+		};
 		held.set(resource, fresh);
 		asked.then(
 			answer => {
