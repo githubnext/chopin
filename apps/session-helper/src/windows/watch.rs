@@ -22,7 +22,9 @@ use windows::Win32::System::Services::{
 	CloseServiceHandle, NotifyServiceStatusChangeW, OpenSCManagerW, OpenServiceW, SC_HANDLE, SC_MANAGER_CONNECT,
 	SERVICE_NOTIFY_2W, SERVICE_NOTIFY_RUNNING, SERVICE_NOTIFY_STATUS_CHANGE, SERVICE_QUERY_STATUS,
 };
-use windows::Win32::System::Threading::{OpenProcess, SleepEx, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+use windows::Win32::System::Threading::{
+	OpenProcess, SleepEx, WaitForMultipleObjects, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+};
 
 use super::endpoints::{connected_to, interactive_processes, service_pid};
 use super::Running;
@@ -60,6 +62,28 @@ impl Drop for ScHandle {
 	fn drop(&mut self) {
 		unsafe {
 			let _ = CloseServiceHandle(self.0);
+		}
+	}
+}
+
+/// How long the owner watch waits before it looks again at which owners there are, for one attached since.
+const OWNER_WAIT_MS: u32 = 50;
+
+/// One look of the owner watch: waits up to `OWNER_WAIT_MS` for any watched owner to exit (the first 63 in one wait,
+/// any more looked at after), then ends each launch whose owner has. The owners are held (`Arc`) while they're
+/// waited on, so no handle is closed under the wait.
+fn watch_owners(helper: &Running) {
+	let watched = helper.watched_owners();
+	if watched.is_empty() {
+		std::thread::sleep(Duration::from_millis(OWNER_WAIT_MS as u64));
+		return;
+	}
+	let handles: Vec<HANDLE> =
+		watched.iter().take(63).map(|(_, owner)| HANDLE(owner.handle() as *mut core::ffi::c_void)).collect();
+	let _ = unsafe { WaitForMultipleObjects(&handles, false, OWNER_WAIT_MS) };
+	for (agent, owner) in &watched {
+		if owner.exited() {
+			helper.owner_ended(agent);
 		}
 	}
 }
@@ -177,6 +201,18 @@ pub fn start(helper: Arc<Running>, stop: Arc<AtomicBool>) -> Watchers {
 			Ok(handle) => handles.push(handle),
 			Err(err) => eprintln!("Couldn't start the memory watcher: {err}"),
 		}
+	}
+
+	// The processes that attached launches with endWithOwner: each launch ends the moment its owner exits.
+	let owner_helper = helper.clone();
+	let owner_stop = stop.clone();
+	match std::thread::Builder::new().name("owner-watch".into()).spawn(move || {
+		while !owner_stop.load(Ordering::Acquire) {
+			watch_owners(&owner_helper);
+		}
+	}) {
+		Ok(handle) => handles.push(handle),
+		Err(err) => eprintln!("Couldn't start the owner watcher: {err}"),
 	}
 
 	// What ended launches' accounts left, on a thread of its own: a sweep can take seconds, which

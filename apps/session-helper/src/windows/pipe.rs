@@ -6,6 +6,7 @@
 //! client can never wedge the service or block SCM stop, and `SERVICE_RUNNING` is reported only
 //! after the first pipe instance is created.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PCWSTR};
@@ -19,17 +20,19 @@ use windows::Win32::Storage::FileSystem::{
 	ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-	ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
-	PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+	ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient,
+	PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-	CreateEventW, GetCurrentThread, OpenThreadToken, ResetEvent, WaitForMultipleObjects, INFINITE,
+	CreateEventW, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken, ResetEvent, WaitForMultipleObjects,
+	WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use super::sid::{identifies, token_has_group, token_user, AGENT_USERS};
 use super::Running;
-use crate::request::{parse, Response, REQUEST_LIMIT};
+use crate::helper::Owner;
+use crate::request::{parse, Request, Response, REQUEST_LIMIT};
 
 pub const PIPE: &str = r"\\.\pipe\chopin-session-helper";
 
@@ -84,6 +87,55 @@ fn wait_overlapped(
 			let _ = GetOverlappedResult(pipe, overlapped, &mut transferred, true);
 		}
 		None
+	}
+}
+
+/// The process at the other end of the pipe, held open from the moment its request was read, while it is still
+/// connected: never a process a request names. A launch attached with `endWithOwner` ends when it exits.
+pub struct OwnerProcess(OwnedHandle);
+
+// The handle is the helper's own, to a process it only waits on.
+unsafe impl Send for OwnerProcess {}
+unsafe impl Sync for OwnerProcess {}
+
+impl OwnerProcess {
+	/// The client process of `pipe`, whose user must be `user`, the caller read from its token, and which must not
+	/// have exited.
+	pub fn of_client(pipe: HANDLE, user: &str) -> Result<OwnerProcess, String> {
+		let mut pid = 0u32;
+		unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) }
+			.map_err(|e| format!("The helper couldn't tell which process asked: {e}"))?;
+		let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+			.map_err(|e| format!("The helper couldn't open the process that asked: {e}"))?;
+		let owner = OwnerProcess(OwnedHandle(process));
+		// Read from the handle, never from the id, which may be another process's by now.
+		let mut token = HANDLE::default();
+		let runs_as = unsafe { OpenProcessToken(owner.0 .0, TOKEN_QUERY, &mut token) }.ok().and_then(|()| {
+			let token = OwnedHandle(token);
+			token_user(token.0)
+		});
+		if !runs_as.is_some_and(|sid| sid.eq_ignore_ascii_case(user)) {
+			return Err("The process that asked doesn't run as the person who asked.".into());
+		}
+		if owner.exited() {
+			return Err("The process that asked has already exited.".into());
+		}
+		Ok(owner)
+	}
+
+	/// The process's id, as its handle names it.
+	#[cfg(test)]
+	fn id(&self) -> u32 {
+		unsafe { windows::Win32::System::Threading::GetProcessId(self.0 .0) }
+	}
+}
+
+impl Owner for OwnerProcess {
+	fn exited(&self) -> bool {
+		(unsafe { WaitForSingleObject(self.0 .0, 0) }) == WAIT_OBJECT_0
+	}
+	fn handle(&self) -> usize {
+		self.0 .0 .0 as usize
 	}
 }
 
@@ -307,7 +359,18 @@ fn serve_on<P: crate::helper::Platform, S: crate::helper::Store>(
 						let response = match (caller(pipe), parse(&line)) {
 							(None, _) => Response::refused("not-owner", "The helper couldn't tell who asked."),
 							(_, Err(refused)) => refused,
-							(Some(who), Ok(request)) => helper.handle(&who, request),
+							(Some(who), Ok(request)) => {
+								// The process to end a launch with is the one at the other end, while it is still
+								// connected, and only where the attach asks for it.
+								let owned = matches!(request, Request::Attach { end_with_owner: true, .. });
+								match owned.then(|| OwnerProcess::of_client(pipe, &who)) {
+									Some(Err(why)) => Response::refused("owner-unknown", why),
+									Some(Ok(process)) => {
+										helper.handle_from(&who, Some(Arc::new(process) as Arc<dyn Owner>), request)
+									}
+									None => helper.handle(&who, request),
+								}
+							}
 						};
 						answer(pipe, &response, io_event.0, stop_event, io_timeout);
 					}
@@ -419,10 +482,81 @@ mod tests {
 			Ok(())
 		}
 		fn forget_leftovers(&self, _: &str) {}
+		fn owner_ended(&self) -> Vec<String> {
+			Vec::new()
+		}
+		fn keep_owner_ended(&self, _: &str) -> Result<(), String> {
+			Ok(())
+		}
 	}
 
 	fn current_user_sid() -> String {
 		super::super::sid::process_user(unsafe { GetCurrentProcessId() }).unwrap()
+	}
+
+	#[test]
+	fn the_process_a_launch_ends_with_is_the_pipe_clients_and_its_exit_is_seen() {
+		use std::io::Write as _;
+		use std::process::{Command, Stdio};
+		/// The child, ended however the test ends.
+		struct Ended(std::process::Child);
+		impl Drop for Ended {
+			fn drop(&mut self) {
+				let _ = self.0.kill();
+				let _ = self.0.wait();
+			}
+		}
+		let leaf = format!("chopin-owner-test-{}", std::process::id());
+		let name = format!(r"\\.\pipe\{leaf}");
+		let pipe = unsafe {
+			CreateNamedPipeW(
+				&HSTRING::from(name.as_str()),
+				PIPE_ACCESS_DUPLEX,
+				PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+				1,
+				4096,
+				4096,
+				0,
+				None,
+			)
+		};
+		assert!(!pipe.is_invalid());
+		let pipe = OwnedHandle(pipe);
+		// Another process connects, and stays until told to go.
+		let mut child = Ended(
+			Command::new("powershell.exe")
+				.args([
+					"-NoProfile",
+					"-NonInteractive",
+					"-Command",
+					&format!(
+						"$p = New-Object IO.Pipes.NamedPipeClientStream('.', '{leaf}', 'InOut'); $p.Connect(30000); $null = [Console]::In.ReadLine()"
+					),
+				])
+				.stdin(Stdio::piped())
+				.spawn()
+				.unwrap(),
+		);
+		let (connected, waited) = std::sync::mpsc::channel();
+		let raw = pipe.0 .0 as usize;
+		std::thread::spawn(move || {
+			let _ = unsafe { ConnectNamedPipe(HANDLE(raw as *mut core::ffi::c_void), None) };
+			let _ = connected.send(());
+		});
+		waited.recv_timeout(Duration::from_secs(60)).expect("the child never connected");
+		let me = current_user_sid();
+		let owner = OwnerProcess::of_client(pipe.0, &me).unwrap();
+		assert_eq!(owner.id(), child.0.id(), "the pipe client's process, not this one");
+		assert!(!owner.exited());
+		// A process that doesn't run as the one who asked is refused.
+		assert!(OwnerProcess::of_client(pipe.0, "S-1-5-21-1-2-3-4").is_err());
+		// It exits: the held handle says so.
+		child.0.stdin.take().unwrap().write_all(b"go\n").unwrap();
+		let deadline = Instant::now() + Duration::from_secs(30);
+		while !owner.exited() && Instant::now() < deadline {
+			std::thread::sleep(Duration::from_millis(20));
+		}
+		assert!(owner.exited());
 	}
 
 	#[test]

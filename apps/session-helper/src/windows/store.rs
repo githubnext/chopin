@@ -197,9 +197,13 @@ fn create_and_write(root: HKEY, key: &str, values: &[(&str, String)]) -> Result<
 }
 
 /// The volatile subkey of a session's record that holds what means nothing after a reboot: the
-/// relay's secret. A record read without it, as after a reboot, has no secret, and the helper
-/// only detaches it.
+/// relay's secret, and whether the launch ends with the process that attached it. A record read
+/// without it, as after a reboot, has no secret, and the helper only detaches it.
 pub const THIS_BOOT: &str = "ThisBoot";
+
+/// The volatile key of the accounts, by SID, whose launch ended this boot with the process that
+/// attached it, none of which is attached again (`Store::owner_ended`).
+const OWNER_ENDED: &str = "OwnerEndedThisBoot";
 
 /// Writes `record`'s values that last one boot into the volatile subkey of its open record key
 /// `handle`, made under that handle so a record removed meanwhile is never made again, and drops a
@@ -209,9 +213,16 @@ fn write_this_boot(handle: HKEY, record: &Record) -> Result<(), String> {
 	if record.secret_unreadable {
 		return Ok(());
 	}
+	let mut values = Vec::new();
 	if !record.secret.is_empty() {
+		values.push(("Secret", record.secret.clone()));
+	}
+	if record.end_with_owner {
+		values.push(("EndWithOwner", "1".to_string()));
+	}
+	if !values.is_empty() {
 		let boot = create_key(handle, THIS_BOOT, REG_OPTION_VOLATILE)?;
-		set_values(boot.0, &[("Secret", record.secret.clone())])?;
+		set_values(boot.0, &values)?;
 	}
 	let status = unsafe { RegDeleteValueW(handle, &HSTRING::from("Secret")) };
 	if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
@@ -365,6 +376,12 @@ impl Store for RegistryStore {
 					endpoints_undone,
 					namespace_deleted,
 					job,
+					// Like the secret, for this boot only: a record read without its volatile subkey ended with
+					// the boot, never with an owner the helper still knows.
+					end_with_owner: read_registry_text(self.root, &format!("{key}\\{THIS_BOOT}"), "EndWithOwner")
+						.ok()
+						.flatten()
+						.is_some_and(|v| v == "1"),
 					agent,
 				})
 			})
@@ -510,6 +527,19 @@ impl Store for RegistryStore {
 			delete_key(self.root, &format!("{}\\{sid}", self.leftovers_key()));
 		}
 	}
+
+	fn owner_ended(&self) -> Vec<String> {
+		subkeys(self.root, &format!("{}\\{OWNER_ENDED}", self.base)).into_iter().filter(|sid| launch_sid(sid)).collect()
+	}
+
+	fn keep_owner_ended(&self, sid: &str) -> Result<(), String> {
+		if !launch_sid(sid) {
+			return Err(format!("{sid} isn't a launch's account."));
+		}
+		// Volatile, the key and each account's under it: gone with the boot, as the sessions are.
+		create_key(self.root, &format!("{}\\{OWNER_ENDED}", self.base), REG_OPTION_VOLATILE)?;
+		create_key(self.root, &format!("{}\\{OWNER_ENDED}\\{sid}", self.base), REG_OPTION_VOLATILE).map(drop)
+	}
 }
 
 /// Whether `sid` is an account's, as a launch's is: `S-1-5-21-` and its numbers.
@@ -618,6 +648,7 @@ mod tests {
 			endpoints_undone: true,
 			namespace_deleted: false,
 			job: None,
+			end_with_owner: false,
 		};
 		store.create(&record).unwrap();
 		// Mismatched namespace must not update.
@@ -674,7 +705,54 @@ mod tests {
 			endpoints_undone: false,
 			namespace_deleted: false,
 			job: None,
+			end_with_owner: false,
 		}
+	}
+
+	/// Whether Windows keeps `key` in memory alone: it refuses a key kept on disk under such a key.
+	fn volatile(key: &str) -> bool {
+		let mut child = HKEY::default();
+		let status = unsafe {
+			RegCreateKeyExW(
+				HKEY_CURRENT_USER,
+				&HSTRING::from(format!("{key}\\probe")),
+				None,
+				PCWSTR::null(),
+				REG_OPTION_NON_VOLATILE,
+				KEY_ALL_ACCESS,
+				None,
+				&mut child,
+				None,
+			)
+		};
+		if status == ERROR_SUCCESS {
+			let _ = OwnedKey(child);
+		}
+		status == ERROR_CHILD_MUST_BE_VOLATILE
+	}
+
+	#[test]
+	fn a_launch_that_ends_with_its_owner_is_marked_so_for_this_boot_alone() {
+		let (_guard, store) = test_store("end-with-owner");
+		let mut record = live_record("E3-M6");
+		record.end_with_owner = true;
+		store.create(&record).unwrap();
+		let key = format!("{}\\Records\\E3-M6", store.base);
+		let boot = format!("{key}\\{THIS_BOOT}");
+		assert_eq!(read_registry_text(HKEY_CURRENT_USER, &key, "EndWithOwner").unwrap(), None, "not on disk");
+		assert_eq!(read_registry_text(HKEY_CURRENT_USER, &boot, "EndWithOwner").unwrap().as_deref(), Some("1"));
+		assert!(volatile(&boot));
+		assert_eq!(store.records(), vec![record.clone()]);
+		// A reboot takes the mark with the secret: the record is read as one to detach, ended with the boot.
+		delete_key(HKEY_CURRENT_USER, &boot);
+		assert!(!store.records()[0].end_with_owner);
+		// The accounts whose launch ended with its owner: kept for this boot alone, as launch accounts only.
+		assert!(store.owner_ended().is_empty());
+		store.keep_owner_ended("S-1-5-21-1-2-3-1006").unwrap();
+		store.keep_owner_ended("S-1-5-21-1-2-3-1006").unwrap();
+		assert_eq!(store.owner_ended(), vec!["S-1-5-21-1-2-3-1006".to_string()]);
+		assert!(volatile(&format!("{}\\{OWNER_ENDED}", store.base)));
+		assert!(store.keep_owner_ended("..\\x").is_err());
 	}
 
 	#[test]
