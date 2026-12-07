@@ -315,7 +315,7 @@ export function prepareSnapshotWake(
 			retiredKeyVersions: new Set(),
 		});
 	let image = decision?.resume === "memory" ? state!.head!.memory! : undefined;
-	let ready: Wake = {
+	let ready: SnapshotWake = {
 		kind: "ready",
 		chain,
 		generation: restore?.generation ?? state?.head?.generation ?? 0,
@@ -343,7 +343,7 @@ export function prepareSnapshotWake(
 					machineId: machine.id,
 					keyVersion: image.keyVersion,
 					signer: state!.head!.signerMachineId,
-					consumed: (made: boolean, issued?: IssuedMemoryKey): Wake => ({
+					consumed: (made: boolean, issued?: IssuedMemoryKey): SnapshotWake => ({
 						...ready,
 						memory: !made
 							? { resume: "disk", reason: { code: "consumed" } }
@@ -366,6 +366,8 @@ export function prepareSnapshotWake(
 					compactSha256: base.compactSha256,
 				},
 				...(notices?.length ? { notices } : {}),
+				...(state?.sealed ? { sealed: true as const } : {}),
+				...(state?.aliasBlocked ? { aliasBlocked: true as const } : {}),
 				...(state?.head ? { head: state.head } : {}),
 				...(state?.rollback ? { rollback: state.rollback } : {}),
 			},

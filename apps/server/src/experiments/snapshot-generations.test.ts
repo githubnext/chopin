@@ -640,3 +640,82 @@ test("a save records its memory image only when the helper signed it terminal, w
 		expect(saved.state?.head, why).not.toHaveProperty("memory");
 	}
 });
+
+test("a wake on a new machine keeps every chain-level SnapshotState field and resets every machine-level one", () => {
+	let head = {
+		generation: 2,
+		baseId: "base",
+		digest: "2".repeat(64),
+		turn: "second-turn",
+		signerKeyId: "signer-key",
+		signerMachineId: "old-machine",
+		recordedAt: now - 10_000,
+		attestationFingerprint: "3".repeat(64),
+		snapshotId,
+		manifestSha256,
+	};
+	let full = {
+		chain: "planner-0",
+		machineId: "old-machine",
+		baseId: "base",
+		baseContent: { id: "base-content", rawSha256: "4".repeat(64), compactSha256: "5".repeat(64) },
+		head,
+		alias: {
+			fromGeneration: 1,
+			generation: 3,
+			machineId: "old-machine",
+			contentHash: "6".repeat(64),
+		},
+		aliasBlocked: true as const,
+		issuedTurns: [{ turn: "pending-turn" }],
+		notices: [{ id: "notice-1", text: "kept notice" }],
+		rollback: { record: { ...head, generation: 1 } },
+		sealed: true as const,
+		loss: { at: now - 2_000, settled: true as const },
+	} satisfies Required<SnapshotState>;
+
+	const CHAIN_FIELDS = [
+		"chain",
+		"baseId",
+		"baseContent",
+		"head",
+		"notices",
+		"rollback",
+		"sealed",
+		"aliasBlocked",
+	] as const satisfies readonly (keyof SnapshotState)[];
+	const MACHINE_FIELDS = [
+		"machineId",
+		"issuedTurns",
+		"alias",
+		"loss",
+	] as const satisfies readonly (keyof SnapshotState)[];
+
+	expect(([...CHAIN_FIELDS, ...MACHINE_FIELDS] as string[]).toSorted()).toEqual(
+		Object.keys(full).toSorted(),
+	);
+
+	let woken = prepareSnapshotWake(
+		{ ...view, state: full, machine: { ...vm, id: "next-machine" } },
+		"doc",
+		{
+			id: "base",
+			repositoryId: "repo",
+			digest: "0".repeat(64),
+			machineId: "builder",
+			contentId: full.baseContent.id,
+			rawSha256: full.baseContent.rawSha256,
+			compactSha256: full.baseContent.compactSha256,
+		},
+	);
+	expect(woken.result.kind).toBe("ready");
+	expect(woken.state).toBeDefined();
+	for (let key of CHAIN_FIELDS) {
+		expect(woken.state![key], `chain field ${key}`).toEqual(full[key]);
+	}
+	expect(woken.state!.machineId).toBe("next-machine");
+	for (let key of MACHINE_FIELDS) {
+		if (key === "machineId") continue;
+		expect(woken.state![key], `machine field ${key}`).toBeUndefined();
+	}
+});
