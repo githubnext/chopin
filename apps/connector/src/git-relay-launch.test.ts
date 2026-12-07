@@ -9,7 +9,7 @@ import { agentInfo, agentUses, checkAgent, parseHostedUses, RELAY_GIT } from "./
 import { startAiRelay } from "./ai-relay";
 import { UsageError } from "./args";
 import { checkouts } from "./checkouts";
-import { readConfig } from "./config";
+import { readConfig, updateConfig } from "./config";
 import { githubEnvironment, memoryGitHubToken } from "./github-token";
 import { agentBinaryFingerprint, COMMANDS, createAgentUsesTracker, parsePlannerUses } from "./main";
 import { serverGitRelay } from "./machine";
@@ -172,7 +172,8 @@ function fakeChopin(options: {
 			}
 			if (path === "/api/connector/version") {
 				return Response.json({
-					protocol: [10],
+					protocol: { min: 2, max: 8 },
+					version: "0.0.76",
 					...(options.gitRelay ? { gitRelay: true } : {}),
 				});
 			}
@@ -833,7 +834,7 @@ test("transient /api/connector/version failures retry and fail closed for declar
 			if (new URL(request.url).pathname === "/api/connector/version") {
 				versionCalls++;
 				if (versionCalls < 3) return new Response("busy", { status: 503 });
-				return Response.json({ protocol: [10], gitRelay: true });
+				return Response.json({ protocol: { min: 2, max: 8 }, version: null, gitRelay: true });
 			}
 			return new Response(null, { status: 404 });
 		},
@@ -959,18 +960,25 @@ test("transient /api/connector/version failures retry and fail closed for declar
 	expect(errors.some(line => line.includes("Can't check git relay support"))).toBe(true);
 	expect(tokenAsks).toBe(0);
 
-	// 3. Malformed, unreadable, or non-version HTTP 200 /api/connector/version payloads throw
-	//    (never silently treated as a confirmed older server).
+	// 3. Malformed, unreadable, captive-portal HTML, or non-version HTTP 200 /api/connector/version
+	//    payloads throw (never silently treated as a confirmed older server).
 	for (
-		let badBody of [
-			"not-json",
-			"[]",
-			"{}",
-			JSON.stringify({ ok: true }),
-			JSON.stringify({ protocol: [] }),
-			JSON.stringify({ protocol: ["10"] }),
-			JSON.stringify({ protocol: [10], gitRelay: "yes" }),
-		]
+		let [badBody, contentType] of [
+			["<!doctype html><html><body>Sign in</body></html>", "text/html"],
+			["not-json", "application/json"],
+			["[]", "application/json"],
+			["{}", "application/json"],
+			[JSON.stringify({ ok: true }), "application/json"],
+			[JSON.stringify({ protocol: [] }), "application/json"],
+			[JSON.stringify({ protocol: [10] }), "application/json"],
+			[JSON.stringify({ protocol: { min: 8, max: 2 }, version: null }), "application/json"],
+			[JSON.stringify({ protocol: { min: "2", max: "8" }, version: null }), "application/json"],
+			[JSON.stringify({ protocol: { min: 2, max: 8 }, version: 123 }), "application/json"],
+			[
+				JSON.stringify({ protocol: { min: 2, max: 8 }, version: null, gitRelay: "yes" }),
+				"application/json",
+			],
+		] as const
 	) {
 		let malformed = Bun.serve({
 			hostname: "127.0.0.1",
@@ -978,7 +986,7 @@ test("transient /api/connector/version failures retry and fail closed for declar
 			fetch() {
 				return new Response(badBody, {
 					status: 200,
-					headers: { "content-type": "application/json" },
+					headers: { "content-type": contentType },
 				});
 			},
 		});
@@ -1452,4 +1460,60 @@ test("createAgentUsesTracker discards an in-flight probe when the binary changes
 		uses: [RELAY_GIT],
 		binary: "bin:/agent:200:2",
 	});
+
+	// Binary changes while awaiting readConfig(): re-check after config read discards the stale
+	// cached entry and probes the new binary instead of returning old empty uses.
+	let configRaceDir = await scratch("chopin-p4-configrace-");
+	await updateConfig(configRaceDir, value => {
+		value.agents = {
+			"/agent": { name: "OldAgent", version: "1.0.0", binary: "bin:/agent:100:1" },
+		};
+	});
+	let fpReads = 0;
+	let raceProbes = 0;
+	let raceTracker = createAgentUsesTracker({
+		command: ["/agent"],
+		env: {},
+		directory: configRaceDir,
+		program: "/agent",
+		sandbox: HOST_SANDBOX,
+		url: "http://127.0.0.1:1",
+		getToken: () => undefined,
+		fingerprint: () => (++fpReads === 1 ? "bin:/agent:100:1" : "bin:/agent:200:2"),
+		report: async () => {},
+		probe: async (_cmd, opts) => {
+			raceProbes++;
+			opts.onInfo?.({ name: "NewAgent", version: "2.0.0", uses: [RELAY_GIT] });
+			opts.onUses?.([RELAY_GIT]);
+			return undefined;
+		},
+	});
+	expect(await raceTracker.resolveUses(new AbortController().signal)).toEqual([RELAY_GIT]);
+	expect(raceProbes).toBe(1);
+
+	// Unknown fingerprint (`undefined`) never reuses confirmedProbe across launches: each launch
+	// probes fresh so a non-declaring reply cannot hide a later declaring binary.
+	let unknownDir = await scratch("chopin-p4-unknownfp-");
+	let unknownProbes = 0;
+	let unknownTracker = createAgentUsesTracker({
+		command: ["agent-on-path"],
+		env: {},
+		directory: unknownDir,
+		program: "agent-on-path",
+		sandbox: HOST_SANDBOX,
+		url: "http://127.0.0.1:1",
+		getToken: () => undefined,
+		fingerprint: () => undefined,
+		report: async () => {},
+		probe: async (_cmd, opts) => {
+			let which = ++unknownProbes;
+			let uses = which === 1 ? [] : [RELAY_GIT];
+			opts.onInfo?.({ name: "Agent", version: String(which), ...(uses.length ? { uses } : {}) });
+			opts.onUses?.(uses);
+			return undefined;
+		},
+	});
+	expect(await unknownTracker.resolveUses(new AbortController().signal)).toEqual([]);
+	expect(await unknownTracker.resolveUses(new AbortController().signal)).toEqual([RELAY_GIT]);
+	expect(unknownProbes).toBe(2);
 });

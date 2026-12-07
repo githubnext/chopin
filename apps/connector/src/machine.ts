@@ -1007,6 +1007,13 @@ export async function serverBuildsBases(url: string, signal: AbortSignal) {
 const GIT_RELAY_RETRY_MS = 250;
 const GIT_RELAY_ATTEMPTS = 3;
 
+function isProtocolRange(value: unknown): boolean {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	let { min, max } = value as { min?: unknown; max?: unknown };
+	return typeof min === "number" && Number.isInteger(min) && min > 0
+		&& typeof max === "number" && Number.isInteger(max) && max >= min;
+}
+
 function waitGitRelayRetry(ms: number, signal: AbortSignal): Promise<void> {
 	if (signal.aborted) return Promise.reject(signal.reason);
 	return new Promise((resolve, reject) => {
@@ -1050,10 +1057,10 @@ export async function serverGitRelay(
 		}
 		if (response.ok) {
 			let value = response.value;
-			let protocol = value?.protocol;
+			let version = value?.version;
 			if (
-				!value || !Array.isArray(protocol) || !protocol.length
-				|| !protocol.every(n => typeof n === "number" && Number.isInteger(n) && n > 0)
+				!value || !isProtocolRange(value.protocol)
+				|| (version !== undefined && version !== null && typeof version !== "string")
 			) {
 				throw new Error(
 					`Can't check git relay support at ${url}: invalid server version reply.`,
