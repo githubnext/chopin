@@ -491,13 +491,17 @@ export async function recordedAgentUsers(read = execText): Promise<AgentUser[]> 
  * Nothing is ended on what can't be told: a record whose chopin may still run (its start can't be
  * read) is kept, and while any record can't be read, accounts no record names
  * wait for the next sweep, as it may name one. Accounts of other apps are never touched. Says which
- * accounts it ended: those Windows deprovisioned, or said were gone.
+ * accounts it ended: those Windows deprovisioned, or said were gone. With `complete`, it throws
+ * instead, still holding the lock until it has ended all it could, when it leaves anything that may
+ * still run: a record whose session Windows didn't end, a record of another live process's, a
+ * record it couldn't read, or an account of this app no record names that Windows didn't end.
  */
 export async function sweepSessions(options: {
 	state: string;
 	run: WxcRun;
 	probe?: StartProbe;
 	agentUsers?: () => Promise<AgentUser[]>;
+	complete?: true;
 }) {
 	let { state, run } = options;
 	let probe = answering(options.probe ?? processStart());
@@ -524,9 +528,15 @@ export async function sweepSessions(options: {
 			let { records, unreadable } = readRecords(state);
 			let named = new Set(records.flatMap(record => record.agentUserName ?? []));
 			let ended: string[] = [];
+			/** Sessions it couldn't end, which may still run. */
+			let left = 0;
 			for (let record of records) {
 				let owner = { pid: record.owner, processStart: record.ownerStart, started: record.at };
-				if (await holds(owner, probe)) continue;
+				if (await holds(owner, probe)) {
+					// Another's, which may still run its session.
+					if (record.owner !== process.pid) left++;
+					continue;
+				}
 				// Its account, unless it is gone: Windows may give a deleted account's name, and so
 				// its id, to an account it makes later, which has a SID of its own.
 				let account = record.agentUserSid === undefined
@@ -536,7 +546,10 @@ export async function sweepSessions(options: {
 					);
 				if (account && record.sandboxId) {
 					// One Windows didn't end keeps its record, for the next sweep.
-					if (!await end(record.sandboxId)) continue;
+					if (!await end(record.sandboxId)) {
+						left++;
+						continue;
+					}
 					ended.push(account.name);
 				}
 				rmSync(controlFolder(state, record.id), { recursive: true, force: true });
@@ -546,7 +559,15 @@ export async function sweepSessions(options: {
 				for (let user of users) {
 					if (named.has(user.name)) continue;
 					if (await end(sandboxIdOf(user.name, appId))) ended.push(user.name);
+					else left++;
 				}
+			}
+			if (options.complete && (unreadable || left)) {
+				throw new SessionFailed(
+					unreadable
+						? "A session record couldn't be read, so the sessions it may name weren't ended."
+						: `${left} session(s) left from before may still run.`,
+				);
 			}
 			return ended;
 		} finally {

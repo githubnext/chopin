@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, win32 } from "node:path";
-import { background } from "./background";
+import { background, later } from "./background";
 import type { Forwarder } from "./guest-forwarder";
 import type { LaunchPlatform } from "./guest-launcher";
 import { windowsWorkPath } from "./guest-protocol";
@@ -10,11 +10,12 @@ import { checkOwnFolder, makePrivateFolder } from "./windows-acl";
 import { inJob, type SessionHelper } from "./windows-helper";
 import type { FolderAccess } from "./windows-sandbox";
 import {
-	orphanedSessions,
+	type AgentUser,
 	type Session,
 	sweepSessions,
 	type WindowsSessions,
 	windowsSessions,
+	type WxcRun,
 	wxcRunner,
 } from "./windows-session";
 
@@ -23,6 +24,9 @@ export const WINDOWS_ACCEPTED_ROOT = "C:\\ProgramData\\chopin-guest\\launcher";
 
 /** The folder a Windows guest's launches work in, which every launch's account may change. */
 export const WINDOWS_GUEST_WORK = "C:\\chopin-work";
+
+/** How long after Windows didn't end a launch's session its end is tried again, until it ends. */
+export const END_RETRY_MS = 10_000;
 
 /** The group of the guest's own every launch's account joins, which `WINDOWS_GUEST_WORK` is given to. */
 export const WINDOWS_GUEST_GROUP = "guest-work";
@@ -74,9 +78,11 @@ export type WindowsPlatformOptions = {
 	group?: string;
 	/** Stand-ins, for tests. */
 	sessions?: WindowsSessions;
-	sweep?: () => Promise<unknown>;
+	run?: WxcRun;
+	agentUsers?: () => Promise<AgentUser[]>;
 	boot?: () => string;
 	ledger?: (path: string) => void;
+	retryEndMs?: number;
 };
 
 /** What one launch holds while it runs, to be let go of once, however it ends. */
@@ -86,6 +92,8 @@ type Held = {
 	attached: boolean;
 	/** Settles once its session ended and what the helper gave it was taken back. */
 	ending?: Promise<void>;
+	/** The next try of an end that failed, while one is waiting. */
+	retry?: ReturnType<typeof later>;
 };
 
 /**
@@ -94,23 +102,28 @@ type Held = {
  * guest's work folder) before it signs in. Its only way out is the session helper's relay to the
  * guest's loopback forwarder, which sends its connections on to the host's proxy its start named;
  * a launch started without one reaches nothing. Any signal ends its session, every process of it,
- * and its end lets its session, network and account go. Before the first launch starts, the
- * sessions an earlier launcher of this guest left are ended. It keeps no credentials yet, and the
- * guest's identity is set before it starts.
+ * and its end lets its session, network and account go; a session Windows didn't end is tried again
+ * until it ends. Before the first launch starts, everything an earlier launcher of this guest left is
+ * ended, or nothing starts. It keeps no credentials yet, and the guest's identity is set before it
+ * starts.
  */
 export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform {
 	let { state, helper, forwarder, folders } = options;
 	let sessions = options.sessions ?? windowsSessions({ state, wxcExec: options.wxcExec });
-	let sweep = options.sweep
-		?? (() => sweepSessions({ state, run: wxcRunner(options.wxcExec) }));
+	let run = options.run ?? wxcRunner(options.wxcExec);
 	let work = options.work ?? WINDOWS_GUEST_WORK;
 	let group = options.group ?? WINDOWS_GUEST_GROUP;
 	let held = new Map<string, Held>();
 	/** The work folder, given to the launches' group once, the first time a launch joins it. */
 	let lent: Promise<void> | undefined;
-	/** Ends `id`'s session, then takes back what the helper gave it; once, and again after a failure. */
-	let end = (id: string, launch: Held) =>
+	/**
+	 * Ends `id`'s session, then takes back what the helper gave it, once. One that failed is tried
+	 * again every `END_RETRY_MS` until it ends, whoever asked for it, and sooner when asked again.
+	 */
+	let end = (id: string, launch: Held): Promise<void> =>
 		launch.ending ??= (async () => {
+			clearTimeout(launch.retry);
+			launch.retry = undefined;
 			forwarder.drop(id);
 			await sessions.end(launch.session, async () => {
 				if (!launch.attached) return;
@@ -120,6 +133,15 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 			held.delete(id);
 		})().catch(error => {
 			launch.ending = undefined;
+			launch.retry ??= later(
+				`end launch ${id}'s session again`,
+				options.retryEndMs ?? END_RETRY_MS,
+				() => {
+					launch.retry = undefined;
+					return end(id, launch);
+				},
+			);
+			launch.retry.unref?.();
 			throw error;
 		});
 	return {
@@ -128,14 +150,13 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 		ledger: options.ledger ?? windowsLedger,
 		workPath: windowsWorkPath,
 		async prepare() {
-			await sweep();
-			// One Windows wouldn't end may still run: nothing starts beside it.
-			let left = await orphanedSessions(state);
-			if (left.length) {
-				throw new Error(
-					`Windows didn't end ${left.length} session(s) an earlier launcher left, so no launch starts yet.`,
-				);
-			}
+			// Complete, or nothing starts: a session it left may still run.
+			await sweepSessions({
+				state,
+				run,
+				complete: true,
+				...options.agentUsers ? { agentUsers: options.agentUsers } : {},
+			});
 			await helper.sweep();
 		},
 		async start(request) {
