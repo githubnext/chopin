@@ -27,12 +27,13 @@ use windows::Win32::System::Pipes::{
 	PeekNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-	CreateEventW, GetCurrentThread, OpenThreadToken, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
+	CreateEventW, GetCurrentThread, OpenThreadToken, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+	INFINITE,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use super::{log, OwnedHandle, Settings};
-use crate::gate::{device_shut, is_launcher, is_preamble, PREAMBLE, SERVICE_SID};
+use crate::gate::{device_shut, is_launcher, is_preamble, send_error, SendError, PREAMBLE, SERVICE_SID};
 use crate::offer::{Offer, Pool};
 
 /// The pipe the launcher's lanes connect to.
@@ -304,10 +305,11 @@ impl Ending {
 	}
 }
 
-/// Sends all of `data` to the host's connection, waiting while it can take no more, until the pair or the service
+/// Sends all of `data` to the host's connection, waiting while it has no room for more, until the pair or the service
 /// ends, the launcher's end of `pipe` goes, or the host takes nothing for `STALL`.
 fn send_all(host: Socket, pipe: HANDLE, mut data: &[u8], ending: &Ending, stopping: &AtomicBool) -> bool {
 	let mut moved = Instant::now();
+	let mut wait = Duration::from_millis(1);
 	while !data.is_empty() {
 		if ending.ended(stopping) || moved.elapsed() >= STALL {
 			return false;
@@ -316,12 +318,24 @@ fn send_all(host: Socket, pipe: HANDLE, mut data: &[u8], ending: &Ending, stoppi
 		if sent > 0 {
 			data = &data[sent as usize..];
 			moved = Instant::now();
-		} else if sent < 0 && unsafe { WSAGetLastError() } == WSAEWOULDBLOCK {
-			// The launcher may have gone while the host isn't reading: its end of the pipe says so at once.
-			if !pipe_open(pipe) || socket_ready(host, true).is_none() {
-				return false;
+			wait = Duration::from_millis(1);
+			continue;
+		}
+		let viosock = match send_error(if sent < 0 { unsafe { WSAGetLastError() } } else { 0 }) {
+			SendError::Full { viosock } => viosock,
+			SendError::Failed => return false,
+		};
+		// The launcher may have gone while the host isn't reading: its end of the pipe says so at once.
+		if !pipe_open(pipe) {
+			return false;
+		}
+		if viosock {
+			// No select waits for room on viosock: a while, longer each time, on the pair's end alone.
+			unsafe {
+				WaitForSingleObject(ending.event.0, wait.as_millis() as u32);
 			}
-		} else {
+			wait = (wait * 2).min(SOCKET_WAIT);
+		} else if socket_ready(host, true).is_none() {
 			return false;
 		}
 	}

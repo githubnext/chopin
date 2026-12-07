@@ -70,6 +70,29 @@ pub fn is_preamble(line: &[u8]) -> bool {
 	line == PREAMBLE
 }
 
+/// What a send to the host's connection answers, by its error: the host has no room for more now, to be tried again,
+/// or the connection can't go on. Winsock says no room with `WSAEWOULDBLOCK`; viosock, the VirtIO socket's Winsock
+/// provider, says it with `STATUS_BUFFER_TOO_SMALL` (an NTSTATUS, as `WSAGetLastError` hands it on) once the host's
+/// window is full, and its `select` reports the socket writable all the while.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendError {
+	/// No room now; viosock's own answer, which no `select` waits out.
+	Full {
+		viosock: bool,
+	},
+	Failed,
+}
+
+pub fn send_error(code: i32) -> SendError {
+	const WSAEWOULDBLOCK: i32 = 10035;
+	const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023_u32 as i32;
+	match code {
+		WSAEWOULDBLOCK => SendError::Full { viosock: false },
+		STATUS_BUFFER_TOO_SMALL => SendError::Full { viosock: true },
+		_ => SendError::Failed,
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -136,6 +159,17 @@ mod tests {
 		));
 		assert!(!is_launcher("", launcher, device));
 		assert!(!is_launcher(r"\Device\HarddiskVolume3\x", "relative.exe", device));
+	}
+
+	#[test]
+	fn a_send_the_host_has_no_room_for_is_tried_again_however_viosock_says_it() {
+		assert_eq!(send_error(10035), SendError::Full { viosock: false });
+		// What viosock's send answered on 26H2, measured, once 256 KiB waited for a host that didn't read.
+		assert_eq!(send_error(-1073741789), SendError::Full { viosock: true });
+		// WSAECONNRESET, WSAECONNABORTED, WSAENOTCONN.
+		for failed in [10054, 10053, 10057] {
+			assert_eq!(send_error(failed), SendError::Failed);
+		}
 	}
 
 	#[test]
