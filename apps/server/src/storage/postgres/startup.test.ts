@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import * as Service from "../../plan/service";
+import { freePort } from "../../testing/free-port";
 import { backgroundJob } from "../contract-support";
 import { PostgresStorage } from "./adapter";
 
@@ -118,14 +119,15 @@ if (database) {
 			let setup = new PostgresStorage(database);
 			await setup.migrate();
 			await setup.close();
-			let first = spawn(9071, "ignore", {}, "pipe");
+			let port = freePort();
+			let first = spawn(port, "ignore", {}, "pipe");
 			await started(first);
-			await ready(9071);
-			let session = await fetch("http://127.0.0.1:9071/api/session");
+			await ready(port);
+			let session = await fetch(`http://127.0.0.1:${port}/api/session`);
 			expect(await session.json()).toEqual({ user: null, agent: false });
 			// Started means the lease is held and recovery has finished, for a caller with no login.
 			for (let [path, answer] of [["live", "live"], ["ready", "ready"]]) {
-				let health = await fetch(`http://127.0.0.1:9071/api/health/${path}`);
+				let health = await fetch(`http://127.0.0.1:${port}/api/health/${path}`);
 				expect([health.status, await health.text()]).toEqual([200, answer]);
 			}
 
@@ -175,7 +177,8 @@ if (database) {
 
 			// A running server renews its lease: one started beside it waits out the time the lease
 			// had left, finds it renewed, and is refused, saying until when it's held and what to do.
-			let refused = spawn(9072, "pipe", {}, "pipe");
+			let replacementPort = freePort();
+			let refused = spawn(replacementPort, "pipe", {}, "pipe");
 			expect(await refused.exited).toBe(1);
 			let said = await new Response(refused.stdout as ReadableStream).text();
 			expect(said).toMatch(/waiting up to \d+s for the previous server's writer lease to expire/);
@@ -193,9 +196,9 @@ if (database) {
 
 			first.kill("SIGTERM");
 			expect(await first.exited).toBe(0);
-			let replacement = spawn(9072, "ignore", {}, "pipe");
+			let replacement = spawn(replacementPort, "ignore", {}, "pipe");
 			await started(replacement);
-			await ready(9072);
+			await ready(replacementPort);
 			expect(await storage.sessions.get(sessionId, now)).toBeUndefined();
 			expect(await storage.sessions.get(persistentId, now)).toBeDefined();
 			expect((await storage.collaboration.load(channelId, now))!.agent).toMatchObject({
@@ -220,6 +223,7 @@ if (database) {
 				let held = (await setup.leases.acquire("chopin:writer", "stopped-instance", 8_000))!;
 				await setup.close();
 				let sql = new SQL(database);
+				let port = freePort();
 				let most: number, least: number, waiting: string, child: Subprocess;
 				try {
 					// The stopped server's lease as storage keeps it, to the microsecond: once it expires the started
@@ -237,7 +241,7 @@ if (database) {
 						return Number(row!.seconds);
 					};
 					// Its start held for a second and a half, as a busy runner's can be, before it reads the lease.
-					child = spawn(9079, "ignore", {}, "pipe", heldStart);
+					child = spawn(port, "ignore", {}, "pipe", heldStart);
 					await Bun.sleep(1_500);
 					most = await secondsLeft();
 					let stdin = child.stdin as FileSink;
@@ -264,7 +268,7 @@ if (database) {
 						+ `${held.expiresAt.toISOString()}); if a running server still renews it, this one exits 5 seconds after that`,
 				);
 				await printed(child, "chopin http", waiting);
-				await ready(9079);
+				await ready(port);
 			},
 			30_000,
 		);
@@ -275,18 +279,19 @@ if (database) {
 				let setup = new PostgresStorage(database);
 				await setup.migrate();
 				await setup.close();
-				let first = spawn(9078, "ignore", {}, "pipe");
+				let port = freePort();
+				let first = spawn(port, "ignore", {}, "pipe");
 				await started(first);
-				await ready(9078);
+				await ready(port);
 				first.kill("SIGKILL");
 				await first.exited;
 				await Bun.sleep(5_000);
-				let next = spawn(9078, "ignore", {}, "pipe");
+				let next = spawn(port, "ignore", {}, "pipe");
 				let said = await started(next);
 				expect(said).toMatch(
 					/chopin: waiting up to \d+s for the previous server's writer lease to expire/,
 				);
-				await ready(9078);
+				await ready(port);
 			},
 			60_000,
 		);
@@ -303,7 +308,7 @@ if (database) {
 				return row?.owner;
 			};
 			let before = await held();
-			let child = spawn(9077, "pipe");
+			let child = spawn(freePort(), "pipe");
 			let owner: string | undefined;
 			for (let attempt = 0; attempt < 2_000 && (!owner || owner === before); attempt++) {
 				owner = await held();
@@ -365,7 +370,8 @@ if (database) {
 				let source = (await Service.readStored(stored)).source;
 				return source.split(`<Research id="${workspaceId}" />`).length - 1;
 			};
-			for (let port of [9073, 9074]) {
+			for (let start = 0; start < 2; start++) {
+				let port = freePort();
 				let child = spawn(port, "ignore", {}, "pipe");
 				await started(child);
 				await ready(port);
@@ -456,7 +462,8 @@ if (database) {
 			await storage.leases.release(lease);
 
 			let noticeId = `research-failed:${workspaceId}:${queued.job.id}`;
-			for (let port of [9076, 9077]) {
+			for (let start = 0; start < 2; start++) {
+				let port = freePort();
 				let child = spawn(port, "ignore", {}, "pipe");
 				await started(child);
 				await ready(port);
@@ -558,9 +565,10 @@ if (database) {
 				let source = (await Service.readStored(stored)).source;
 				return source.split(`<Research id="${workspaceId}" />`).length - 1;
 			};
-			let child = spawn(9075, "pipe", { AGENT: "on" }, "pipe");
+			let port = freePort();
+			let child = spawn(port, "pipe", { AGENT: "on" }, "pipe");
 			await started(child);
-			await ready(9075);
+			await ready(port);
 			expect(await countCards()).toBe(0);
 			expect((await storage.research.get(channelId, workspaceId))?.workspace.inlineReference)
 				.toBe("pending");
@@ -608,9 +616,10 @@ if (database) {
 			child.kill("SIGTERM");
 			expect(await child.exited).toBe(0);
 
-			let replacement = spawn(9076, "pipe", { AGENT: "on" }, "pipe");
+			let replacementPort = freePort();
+			let replacement = spawn(replacementPort, "pipe", { AGENT: "on" }, "pipe");
 			await started(replacement);
-			await ready(9076);
+			await ready(replacementPort);
 			expect(await countCards()).toBe(1);
 			expect(await researchJobs()).toHaveLength(1);
 			replacement.kill("SIGTERM");
