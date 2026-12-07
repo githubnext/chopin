@@ -96,12 +96,14 @@ CREATE TABLE credential_legacy_claims (
 
 -- Takes the form lock of `form`, and of every Key Vault form when it is one, shared until the
 -- transaction ends; then, in a statement of its own and so with a snapshot taken after the wait,
--- refuses where `refuse` and the form or its family is fenced. At READ COMMITTED only: a snapshot
--- taken before the wait could miss a fence committed during it.
+-- refuses where `refuse` and the form or its family is fenced. A value that may be refused is
+-- written at READ COMMITTED only: a snapshot taken before the wait could miss a fence committed
+-- during it. A value already stored, moved or copied, may be written at any level: nothing is
+-- decided from the fence for it.
 CREATE FUNCTION credential_form_locked(sealed_as text, refuse boolean) RETURNS void
 LANGUAGE plpgsql AS $$
 BEGIN
-	IF current_setting('transaction_isolation') <> 'read committed' THEN
+	IF refuse AND current_setting('transaction_isolation') <> 'read committed' THEN
 		RAISE EXCEPTION 'a sealed credential is written only at READ COMMITTED'
 			USING ERRCODE = 'CF003';
 	END IF;

@@ -5,7 +5,7 @@ import { contractId as id } from "../contract-support";
 import { credentialFormContract } from "../credential-form-contract";
 import { fenceTagged, PostgresStorage } from "./adapter";
 
-import type { StorageAdapter } from "../port";
+import type { CustodyRecord, StorageAdapter } from "../port";
 
 let url = process.env.TEST_DATABASE_URL;
 const NOW = new Date("2026-01-03T03:00:00.000Z");
@@ -334,9 +334,15 @@ if (url) {
 				await lease`SELECT 1`;
 				expect(await storage.credentialForms.acknowledge(attempt)).toBe("running");
 				await lease.close();
-				let [gone] = (await storage.credentialForms.custody()).filter(found =>
-					found.attempt === attempt
-				);
+				// Its last connection closed: once the database has let that session go, it no longer runs.
+				let gone: CustodyRecord | undefined;
+				for (let tries = 0; tries < 100; tries++) {
+					[gone] = (await storage.credentialForms.custody()).filter(found =>
+						found.attempt === attempt
+					);
+					if (!gone?.running) break;
+					await Bun.sleep(20);
+				}
 				expect(gone?.running).toBe(false);
 				// Not connected doesn't show it stopped: only an operator who confirms it can say so.
 				expect(await storage.credentialForms.acknowledge(attempt)).toBe("unconfirmed");
@@ -376,6 +382,26 @@ if (url) {
 				expect(await storage.credentialForms.acknowledge(attempt, true)).toBe("acknowledged");
 			} finally {
 				await other.close();
+				await storage.close();
+			}
+		});
+
+		test("a login deleted in a REPEATABLE READ transaction still owes its revocation: a copy is written at any level", async () => {
+			let address = await database();
+			let storage = new PostgresStorage(address);
+			await storage.migrate();
+			let sql = new SQL(address, { max: 1, connection: fenceTagged() });
+			try {
+				let sessionId = await login(storage);
+				// As a rollback's maintenance step deletes claimed logins in one snapshot.
+				await sql.begin("isolation level repeatable read", transaction =>
+					transaction`DELETE FROM web_sessions WHERE id = ${sessionId}`);
+				let [owed] = await sql<{ count: number }[]>`
+					SELECT count(*)::int AS count FROM revocations_owed WHERE session_id = ${sessionId}
+				`;
+				expect(owed!.count).toBe(1);
+			} finally {
+				await sql.close();
 				await storage.close();
 			}
 		});
