@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import * as Y from "yjs";
 
 import { StandbyWarmup } from "./standby-warmup";
 import * as Service from "../plan/service";
@@ -160,5 +161,80 @@ describe("standby warmup cache lifecycle", () => {
 		} finally {
 			await warmup.close();
 		}
+	});
+
+	it("seals synchronously on stop() without waiting for a stalled pre-read, and discards its late result", async () => {
+		let context = await openPlan("# Plan\n\nStalled read.\n");
+		await Service.close(context.plan);
+
+		let gate = Promise.withResolvers<void>();
+		let entered = Promise.withResolvers<void>();
+		let origLoad = context.storage.collaboration.load.bind(context.storage.collaboration);
+		let collaboration = {
+			...context.storage.collaboration,
+			load: async (channelId: string, now: Date, lean?: boolean) => {
+				entered.resolve();
+				await gate.promise;
+				return origLoad(channelId, now, lean);
+			},
+		};
+		let storage = new Proxy(context.storage, {
+			get: (target, key) => key === "collaboration" ? collaboration : Reflect.get(target, key),
+		}) as StorageAdapter;
+
+		let warmup = new StandbyWarmup(storage, {
+			clock: () => context.now.getTime(),
+			log: { info: () => {}, warn: () => {} },
+		});
+		let pass = warmup.warmOnce();
+		await entered.promise;
+
+		// stop() returns immediately without awaiting the stalled storage read.
+		warmup.stop();
+		expect(warmup.size).toBe(0);
+		expect(warmup.take(context.channel.id)).toBeUndefined();
+
+		// When the stalled read eventually completes, it discards and destroys its Y.Doc.
+		let destroyed = spyOn(Y.Doc.prototype, "destroy");
+		try {
+			gate.resolve();
+			await pass;
+			expect(destroyed).toHaveBeenCalled();
+			expect(warmup.size).toBe(0);
+			expect(warmup.take(context.channel.id)).toBeUndefined();
+		} finally {
+			destroyed.mockRestore();
+		}
+	});
+
+	it("discards a stalled pre-read that rejects after stop() without throwing", async () => {
+		let context = await openPlan("# Plan\n\nStalled rejection.\n");
+		await Service.close(context.plan);
+
+		let gate = Promise.withResolvers<void>();
+		let entered = Promise.withResolvers<void>();
+		let collaboration = {
+			...context.storage.collaboration,
+			load: async () => {
+				entered.resolve();
+				await gate.promise;
+				throw new Error("connection closed");
+			},
+		};
+		let storage = new Proxy(context.storage, {
+			get: (target, key) => key === "collaboration" ? collaboration : Reflect.get(target, key),
+		}) as StorageAdapter;
+
+		let warmup = new StandbyWarmup(storage, {
+			clock: () => context.now.getTime(),
+			log: { info: () => {}, warn: () => {} },
+		});
+		let pass = warmup.warmOnce();
+		await entered.promise;
+
+		warmup.stop();
+		gate.resolve();
+		expect(await pass).toBe(0);
+		expect(warmup.size).toBe(0);
 	});
 });

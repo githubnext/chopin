@@ -154,7 +154,7 @@ export class StandbyWarmup {
 		if (this.#refreshTimer) clearTimeout(this.#refreshTimer);
 		this.#refreshTimer = undefined;
 		this.#ttlTimer = setTimeout(() => {
-			void this.close();
+			this.stop();
 		}, this.#takeoverTtlMs);
 		this.#ttlTimer.unref?.();
 	}
@@ -171,8 +171,12 @@ export class StandbyWarmup {
 		return entry;
 	}
 
-	/** Stop all work, destroy every unconsumed Yjs document, and wait for in-flight reads to settle. */
-	async close(): Promise<void> {
+	/**
+	 * Synchronously seal the standby cache, clear timers, and destroy every cached Yjs document
+	 * without waiting for any in-flight storage read (which discards and destroys its result if it
+	 * later settles). Safe on drain and startup-failure critical paths.
+	 */
+	stop(): void {
 		this.#phase = "closed";
 		if (this.#refreshTimer) clearTimeout(this.#refreshTimer);
 		this.#refreshTimer = undefined;
@@ -180,6 +184,11 @@ export class StandbyWarmup {
 		this.#ttlTimer = undefined;
 		for (let entry of this.#entries.values()) destroyStandby(entry);
 		this.#entries.clear();
+	}
+
+	/** Stop all work, destroy every unconsumed Yjs document, and wait for in-flight reads to settle. */
+	async close(): Promise<void> {
+		this.stop();
 		await Promise.allSettled(this.#inFlight);
 	}
 
