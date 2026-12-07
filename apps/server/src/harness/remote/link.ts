@@ -556,18 +556,24 @@ function unknownWrites(turn: Turn): { pending?: string[] } {
 }
 
 /**
- * The writes a process before made that the turn's client has not asked for again, for the process
- * it goes to next to answer from `decided` once it does: of a turn run again from its first frame,
- * each its client has not sent again here; of any other, those it was given as such and has not been
- * asked for since.
+ * What a turn handed over without `armed` keeps of the writes a process before made that its client
+ * has not asked for again, for the process it goes to next to answer from `decided` once it does: of
+ * a turn run again from its first frame, each its client has not sent again here; of any other, those
+ * it was given as such and has not been asked for since. Each is among `hostIds` too, so a process of
+ * an earlier release, which doesn't read `unasked`, refuses the call as one made already rather than
+ * run it again.
  */
-function unaskedWrites(turn: Turn): { unasked?: string[] } {
+function unaskedWrites(turn: Turn): { hostIds: string[]; unasked?: string[] } {
 	let replay = turn.replay;
-	if (!replay) return {};
-	let unasked = replay.rebuild
+	let unasked = !replay
+		? []
+		: replay.rebuild
 		? [...replay.decided.keys()].filter(id => !turn.hostIds.has(id))
 		: [...replay.unasked];
-	return unasked.length ? { unasked } : {};
+	return {
+		hostIds: [...new Set([...turn.hostIds, ...unasked])],
+		...(unasked.length ? { unasked } : {}),
+	};
 }
 
 type LinkPart = ClientMessageOf<"part">["part"];
@@ -1180,7 +1186,6 @@ class RemoteSession {
 			withinMs,
 			decided: [...turn.decided],
 			rerun,
-			hostIds: [...turn.hostIds],
 			own: [...turn.own],
 			ownCalls: [...turn.ownCalls],
 			...(turn.inputs.size ? { inputs: [...turn.inputs] } : {}),
@@ -1231,15 +1236,16 @@ class RemoteSession {
 			withinMs,
 			decided: [...turn.decided],
 			rerun: [...turn.rerun ?? []],
-			hostIds: [...turn.hostIds],
 			own: [...turn.own],
 			ownCalls: [...turn.ownCalls],
 			...(turn.inputs.size ? { inputs: [...turn.inputs] } : {}),
 			chat,
-			// Taken back to be run again from its first frame, it goes on so.
-			...(turn.replay?.rebuild ? { armed: true as const } : {}),
 			...unknownWrites(turn),
-			...unaskedWrites(turn),
+			// Taken back to be run again from its first frame, it goes on so, answering each write from
+			// `decided` as its call comes again, as an earlier release does too.
+			...(turn.replay?.rebuild
+				? { armed: true as const, hostIds: [...turn.hostIds] }
+				: unaskedWrites(turn)),
 		};
 		this.#handedOver = { turn, held };
 		this.#finish(turn);
@@ -1802,15 +1808,51 @@ class RemoteSession {
 	}
 
 	#hostCall(turn: Turn, message: ClientMessageOf<"host-tool-call">): void {
-		if (turn.hostIds.has(message.toolCallId) || turn.ownCalls.has(message.toolCallId)) {
-			return this.#repeated(turn, message.toolCallId);
-		}
+		let replay = turn.replay;
+		// A write a process before made that its client hadn't asked for again is among the calls the
+		// turn made (`unaskedWrites`), and is answered once, when it comes.
+		let unasked = !!replay?.unasked.has(message.toolCallId);
+		if (
+			!unasked && (turn.hostIds.has(message.toolCallId) || turn.ownCalls.has(message.toolCallId))
+		) return this.#repeated(turn, message.toolCallId);
 		turn.hostIds.add(message.toolCallId);
-		if (!turn.hostNames.has(message.toolName)) {
-			return this.#refuseHostCall(turn, message, "unavailable");
+		// A write the turn made before it was taken back is answered as it came to, and one it began
+		// whose outcome wasn't kept as not known: never run again, whether or not this turn offers its
+		// tool now.
+		let done = replay?.rebuild || unasked ? replay!.decided.get(message.toolCallId) : undefined;
+		let unknown = !done && !!replay?.pending.has(message.toolCallId);
+		let offered = turn.hostNames.has(message.toolName);
+		if (!done && !unknown && !offered) return this.#refuseHostCall(turn, message, "unavailable");
+		// One whose tool this turn doesn't offer now is answered to its client alone, as a refused one
+		// was: Chat has no row for it to show.
+		let id = offered ? this.#streamed(turn, message) : undefined;
+		if (id !== undefined) {
+			turn.hostCalls.set(id, { name: message.toolName, id: message.toolCallId });
 		}
-		let id = this.#streamed(turn, message);
-		turn.hostCalls.set(id, { name: message.toolName, id: message.toolCallId });
+		if (done) {
+			replay!.unasked.delete(message.toolCallId);
+			return this.#answerKept(turn, id, message, done.output, done.isError === true);
+		}
+		if (unknown) {
+			replay!.pending.delete(message.toolCallId);
+			let output = hostError(WRITE_UNKNOWN);
+			turn.decided.push({
+				toolCallId: message.toolCallId,
+				call: id ?? message.toolCallId,
+				toolName: message.toolName,
+				output,
+				isError: true,
+			});
+			let journal = this.#journal(turn);
+			if (!journal) return this.#answerKept(turn, id, message, output, true);
+			journal.pending.delete(message.toolCallId);
+			return this.#hold(
+				turn,
+				() => this.#keep(),
+				kept => kept ? this.#answerKept(turn, id, message, output, true) : this.#unkept(turn, true),
+			);
+		}
+		if (id === undefined) return;
 		if (READ_TOOLS.has(message.toolName)) {
 			turn.reads.set(id, {
 				toolCallId: message.toolCallId,
@@ -1819,35 +1861,6 @@ class RemoteSession {
 				input: message.input,
 			});
 		} else {
-			// A write the turn made before it was taken back is answered as it came to, never run again.
-			let replay = turn.replay;
-			let done = replay?.rebuild || replay?.unasked.has(message.toolCallId)
-				? replay.decided.get(message.toolCallId)
-				: undefined;
-			if (done) {
-				replay!.unasked.delete(message.toolCallId);
-				return this.#answerKept(turn, id, message, done.output, done.isError === true);
-			}
-			if (replay?.pending.has(message.toolCallId)) {
-				replay.pending.delete(message.toolCallId);
-				let output = hostError(WRITE_UNKNOWN);
-				turn.decided.push({
-					toolCallId: message.toolCallId,
-					call: id,
-					toolName: message.toolName,
-					output,
-					isError: true,
-				});
-				let journal = this.#journal(turn);
-				if (!journal) return this.#answerKept(turn, id, message, output, true);
-				journal.pending.delete(message.toolCallId);
-				return this.#hold(
-					turn,
-					() => this.#keep(),
-					kept =>
-						kept ? this.#answerKept(turn, id, message, output, true) : this.#unkept(turn, true),
-				);
-			}
 			// An armed turn's write runs only once its row says it began, so a process that takes the
 			// turn back after this one is killed never runs it a second time.
 			let journal = this.#journal(turn);
@@ -1906,29 +1919,33 @@ class RemoteSession {
 	 */
 	#answerKept(
 		turn: Turn,
-		id: string,
+		id: string | undefined,
 		message: ClientMessageOf<"host-tool-call">,
 		output: JsonValue,
 		isError: boolean,
 	): void {
 		if (turn.ended) return;
-		turn.hostCalls.delete(id);
-		turn.emit({
-			type: "tool-call",
-			toolCallId: id,
-			toolName: message.toolName,
-			input: message.input,
-			providerExecuted: true,
-			dynamic: true,
-		});
-		turn.emit({
-			type: "tool-result",
-			toolCallId: id,
-			toolName: message.toolName,
-			result: (output ?? null) as NonNullable<unknown>,
-			isError,
-			dynamic: true,
-		});
+		// Shown in Chat as done by its client, under the id Chat knows the call by; one whose tool the
+		// turn doesn't offer (`id` undefined) isn't shown.
+		if (id !== undefined) {
+			turn.hostCalls.delete(id);
+			turn.emit({
+				type: "tool-call",
+				toolCallId: id,
+				toolName: message.toolName,
+				input: message.input,
+				providerExecuted: true,
+				dynamic: true,
+			});
+			turn.emit({
+				type: "tool-result",
+				toolCallId: id,
+				toolName: message.toolName,
+				result: (output ?? null) as NonNullable<unknown>,
+				isError,
+				dynamic: true,
+			});
+		}
 		if (turn.stopped || turn.suspended) return;
 		this.#port.send({
 			type: "host-tool-result",
