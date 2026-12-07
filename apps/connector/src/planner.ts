@@ -25,7 +25,6 @@ import {
 	GitHubRefused,
 	type GitHubToken,
 	githubToken,
-	githubToolsEnvironment,
 	type MemoryGitHubToken,
 	memoryGitHubToken,
 	revokeGitHubToken,
@@ -770,7 +769,6 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				return undefined;
 			});
 		let useGitRelay = false;
-		let useGithubTools = false;
 		let declaresRelayGit = options.plannerUses?.includes(RELAY_GIT) ?? false;
 		let declaresGithubTools = options.plannerUses?.includes(GITHUB_TOOLS) ?? false;
 		if (!handled && declaresGithubTools && !declaresRelayGit) {
@@ -791,7 +789,6 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 					? { gitRelay: await options.gitRelay(signal), githubTools: false, gitPush: false }
 					: await serverHostedCapabilities(options.url, signal);
 				useGitRelay = capabilities.gitRelay;
-				useGithubTools = useGitRelay && declaresGithubTools && capabilities.githubTools;
 			} catch (error) {
 				if (signal.aborted) {
 					await releaseDisk?.();
@@ -807,24 +804,22 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 		if (!handled) {
 			let documentForGrant = credential.document ?? options.id;
 			let revoke = options.revokeGitHub ?? revokeGitHubToken;
-			let asked = useGithubTools
-				? undefined
-				: githubToken({
-					url: options.url,
-					machine: options.machine,
-					repository,
-					purpose: "planner",
-					...(documentForGrant ? { document: documentForGrant } : {}),
-					...(useGitRelay
-						? { uses: [RELAY_GIT], revoke }
-						: options.revokeGitHub
-						? { revoke }
-						: {}),
-					folder: tokenDirectory,
-					...(options.renewGitHubBeforeMs === undefined
-						? {}
-						: { renewBeforeMs: options.renewGitHubBeforeMs }),
-				});
+			let asked = githubToken({
+				url: options.url,
+				machine: options.machine,
+				repository,
+				purpose: "planner",
+				...(documentForGrant ? { document: documentForGrant } : {}),
+				...(useGitRelay
+					? { uses: [RELAY_GIT], revoke }
+					: options.revokeGitHub
+					? { revoke }
+					: {}),
+				folder: tokenDirectory,
+				...(options.renewGitHubBeforeMs === undefined
+					? {}
+					: { renewBeforeMs: options.renewGitHubBeforeMs }),
+			});
 			let askedFull = useGitRelay
 				? memoryGitHubToken({
 					url: options.url,
@@ -838,7 +833,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 						: { renewBeforeMs: options.renewGitHubBeforeMs }),
 				})
 				: undefined;
-			asked?.catch(() => {});
+			asked.catch(() => {});
 			askedFull?.catch(() => {});
 			let openedRelay = askedFull?.then(heldFull => {
 				let relay = options.sandbox.aiRelay?.openGit
@@ -857,16 +852,11 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			// Chopin credentials from. Its clone waits for the token, which cloning takes.
 			let resolved = (openedRelay
 				? openedRelay.then(relay =>
-					options.checkouts.guest(
-						repository,
-						() =>
-							asked ?? Promise.reject(new Error("github-tools launch has no sandbox GitHub token")),
-						own.repo,
-						true,
-						{ baseUrl: relay.hostBaseUrl },
-					)
+					options.checkouts.guest(repository, () => asked, own.repo, true, {
+						baseUrl: relay.hostBaseUrl,
+					})
 				)
-				: options.checkouts.guest(repository, () => asked!, own.repo, true)).then(value =>
+				: options.checkouts.guest(repository, () => asked, own.repo, true)).then(value =>
 					value.root
 				);
 			// Making its disk holds a slot of its own, meanwhile.
@@ -909,16 +899,13 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				await made?.tokens?.stop();
 				await made?.mcp.stop();
 				await stopLaunchStore(await sessions);
-				await asked?.then(value => value.stop()).catch(() => {});
+				await asked.then(value => value.stop()).catch(() => {});
 				await askedFull?.then(value => value.stop()).catch(() => {});
 				await releaseDisk?.();
 			};
 			try {
-				if (useGithubTools) {
-					fullGithub = await askedFull!;
-					await openedRelay;
-				} else if (askedFull) {
-					let [narrowedResult, fullResult] = await Promise.allSettled([asked!, askedFull]);
+				if (askedFull) {
+					let [narrowedResult, fullResult] = await Promise.allSettled([asked, askedFull]);
 					if (narrowedResult.status === "rejected" || fullResult.status === "rejected") {
 						throw narrowedResult.status === "rejected"
 							? narrowedResult.reason
@@ -928,7 +915,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 					fullGithub = fullResult.value;
 					await openedRelay;
 				} else {
-					github = await asked!;
+					github = await asked;
 				}
 			} catch (error) {
 				await abandon();
@@ -960,8 +947,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 					})`,
 				};
 			}
-			let gitReady = Boolean(github || (useGithubTools && fullGithub));
-			let checkout = gitReady
+			let checkout = github
 				? await resolved.catch((error: unknown) => {
 					outcome = { how: error instanceof Error ? error.message : String(error) };
 					return undefined;
@@ -976,7 +962,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 					checkout = undefined;
 				}
 			}
-			if (gitReady && !checkout) await abandon();
+			if (github && !checkout) await abandon();
 			if (checkout && options.gate) {
 				// Its disk first, which gives its own slot back: a launch never holds one slot while it
 				// waits for another.
@@ -1004,7 +990,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				({ mcp, tokens } = await files);
 				await prepared;
 				// A token that lapsed without a renewal stops the backend, which starts again with a new one.
-				let lapsed = github?.expired;
+				let lapsed = github!.expired;
 				let fullLapsed = fullGithub?.expired;
 				// Chopin renewed its credential as another kind of launch, or a guest's for good no more.
 				let ended = tokens?.ended;
@@ -1069,7 +1055,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 							cwd: checkout,
 							signal: AbortSignal.any([
 								signal,
-								...lapsed ? [lapsed] : [],
+								lapsed,
 								...fullLapsed ? [fullLapsed] : [],
 								...ended ? [ended] : [],
 							]),
@@ -1078,14 +1064,6 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 							// Never the machine's own store in place of one Chopin refused: then none.
 							agentStore: store,
 							...(relayedGit ? { gitRelayBaseUrl: relayedGit.baseUrl } : {}),
-							...(useGithubTools && fullGithub && relayedGit
-								? {
-									githubTools: {
-										identity: fullGithub,
-										gitRelayBaseUrl: relayedGit.baseUrl,
-									},
-								}
-								: {}),
 							snapshot: snapshot && snapshotService
 								? {
 									image: snapshot.image,
@@ -1096,7 +1074,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 						},
 						credential.token,
 						worktree,
-						github,
+						github!,
 						repository,
 						tokens,
 						mcp,
@@ -1105,7 +1083,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 					closePort?.();
 					await snapshotService?.close();
 				}
-				if (lapsed?.aborted && !signal.aborted) {
+				if (lapsed.aborted && !signal.aborted) {
 					outcome = { how: (lapsed.reason as Error).message };
 				} else if (fullLapsed?.aborted && !signal.aborted) {
 					outcome = { how: (fullLapsed.reason as Error).message };
@@ -1360,15 +1338,11 @@ async function launch(
 		/** Hears once that its workload started in its sandbox, or never will (see `LaunchGate`). */
 		booted?: () => void;
 		gitRelayBaseUrl?: string;
-		githubTools?: {
-			identity: Pick<GitHubToken, "identity" | "starter">;
-			gitRelayBaseUrl: string;
-		};
 		snapshot?: { image: PlannerImage; service: string; fastForward?: FastForward };
 	},
 	token: string,
 	worktree: string,
-	github: GitHubToken | undefined,
+	github: GitHubToken,
 	repository: string,
 	tokens?: PlannerTokenFile,
 	mcp?: McpTokenFile,
@@ -1381,8 +1355,7 @@ async function launch(
 			command: options.command,
 			env: {
 				// Nothing of the machine's GitHub setup: its own git, gh and agent reach GitHub with
-				// Chopin's token over https, and commit as Chopin's App (see `githubEnvironment`), or
-				// with `CHOPIN_GITHUB_TOOLS=1` and no App token when `github-tools` is active. Its
+				// Chopin's token over https, and commit as Chopin's App (see `githubEnvironment`). Its
 				// agents' state is in a folder of its own, from none of the connector's environment.
 				...plannerEnvironment(
 					worktree,
@@ -1392,23 +1365,13 @@ async function launch(
 					agentFolder(options.guest.slot),
 					{},
 				),
-				...(github
-					? {
-						...githubEnvironment(
-							github,
-							repository,
-							options.gitRelayBaseUrl ? { gitRelayBaseUrl: options.gitRelayBaseUrl } : undefined,
-						),
-						CHOPIN_GITHUB_TOKEN: github.token,
-						CHOPIN_GITHUB_TOKEN_EXPIRES_AT: new Date(github.expiresAt).toISOString(),
-					}
-					: options.githubTools
-					? githubToolsEnvironment(
-						options.githubTools.identity,
-						repository,
-						options.githubTools.gitRelayBaseUrl,
-					)
-					: {}),
+				...githubEnvironment(
+					github,
+					repository,
+					options.gitRelayBaseUrl ? { gitRelayBaseUrl: options.gitRelayBaseUrl } : undefined,
+				),
+				CHOPIN_GITHUB_TOKEN: github.token,
+				CHOPIN_GITHUB_TOKEN_EXPIRES_AT: new Date(github.expiresAt).toISOString(),
 				CHOPIN_URL: options.url,
 				CHOPIN_DOCUMENT: options.document,
 				CHOPIN_PLANNER_TOKEN: token,

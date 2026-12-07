@@ -41,7 +41,6 @@ import {
 	GitHubRefused,
 	type GitHubToken,
 	githubToken,
-	githubToolsEnvironment,
 	type MemoryGitHubToken,
 	memoryGitHubToken,
 	revokeGitHubToken,
@@ -560,28 +559,21 @@ export async function runWork(
 				: { gitRelay: false, githubTools: false, gitPush: false }
 			: { gitRelay: false, githubTools: false, gitPush: false };
 		useGitRelay = declaresRelayGit && capabilities.gitRelay;
-		let useGithubTools = useGitRelay && declaresGithubTools && capabilities.githubTools;
 		if (useGitRelay) {
-			if (useGithubTools) {
-				await makeGuestFolder(guest);
-				await mkdir(tokens, { recursive: true, mode: 0o700 });
-				fullGithub = await fullToken();
-			} else {
-				let narrowedPromise = token();
-				let fullPromise = fullToken();
-				let [narrowedResult, fullResult] = await Promise.allSettled([narrowedPromise, fullPromise]);
-				if (narrowedResult.status === "rejected" || fullResult.status === "rejected") {
-					if (narrowedResult.status === "fulfilled") {
-						await narrowedResult.value.stop().catch(() => {});
-					}
-					if (fullResult.status === "fulfilled") await fullResult.value.stop().catch(() => {});
-					throw narrowedResult.status === "rejected"
-						? narrowedResult.reason
-						: (fullResult as PromiseRejectedResult).reason;
+			let narrowedPromise = token();
+			let fullPromise = fullToken();
+			let [narrowedResult, fullResult] = await Promise.allSettled([narrowedPromise, fullPromise]);
+			if (narrowedResult.status === "rejected" || fullResult.status === "rejected") {
+				if (narrowedResult.status === "fulfilled") {
+					await narrowedResult.value.stop().catch(() => {});
 				}
-				github = narrowedResult.value;
-				fullGithub = fullResult.value;
+				if (fullResult.status === "fulfilled") await fullResult.value.stop().catch(() => {});
+				throw narrowedResult.status === "rejected"
+					? narrowedResult.reason
+					: (fullResult as PromiseRejectedResult).reason;
 			}
+			github = narrowedResult.value;
+			fullGithub = fullResult.value;
 			let relay = options.sandbox.aiRelay?.openGit
 				? options.sandbox.aiRelay
 				: (ownRelay ??= startAiRelay());
@@ -595,15 +587,9 @@ export async function runWork(
 			fullGithub.expired.addEventListener("abort", fullLapsed, { once: true });
 		}
 		let checkout = relayedGit
-			? await options.checkouts.guest(
-				repository,
-				useGithubTools
-					? () => Promise.reject(new Error("github-tools launch has no sandbox GitHub token"))
-					: token,
-				guest.repo,
-				false,
-				{ baseUrl: relayedGit.hostBaseUrl },
-			)
+			? await options.checkouts.guest(repository, token, guest.repo, false, {
+				baseUrl: relayedGit.hostBaseUrl,
+			})
 			: await options.checkouts.guest(repository, token, guest.repo);
 		// Its clone is its own: fetching the run's commit into it takes the run's own token, in this
 		// command's environment and no one else's.
@@ -623,10 +609,8 @@ export async function runWork(
 		let branch = implementation && !rebuild
 			? `chopin/implement-${input.id.slice(0, 8)}`
 			: undefined;
-		if (!useGithubTools) {
-			github = await token();
-			github.expired.addEventListener("abort", lapsed, { once: true });
-		}
+		github = await token();
+		github.expired.addEventListener("abort", lapsed, { once: true });
 		if (options.machine) {
 			mcp = await mcpTokenFile({
 				url: options.url,
@@ -748,9 +732,7 @@ export async function runWork(
 					? managedEnvironment({}, options.env)
 					: withoutGitHub(options.env ?? {})),
 				...agentAi,
-				...(useGithubTools && fullGithub && relayedGit
-					? githubToolsEnvironment(fullGithub, repository, relayedGit.baseUrl)
-					: github
+				...(github
 					? githubEnvironment(
 						github,
 						repository,
@@ -781,9 +763,9 @@ export async function runWork(
 				);
 			},
 			prompt: rebuild
-				? rebuildPrompt(worktrees, { githubTools: useGithubTools })
+				? rebuildPrompt(worktrees)
 				: implementation
-				? implementationPrompt(worktrees, { githubTools: useGithubTools })
+				? implementationPrompt(worktrees)
 				: "Use read_investigation from the Chopin MCP server to read the authorized request. "
 					+ "Perform that investigation using your normal project instructions and tools. "
 					+ "Submit a bounded result with submit_investigation_result, then finish. "
