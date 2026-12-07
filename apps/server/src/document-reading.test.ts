@@ -1,8 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as dialectParse from "@chopin/dialect/parse";
 
 import {
 	characters,
 	documentText,
+	knownBlocks,
 	NOTE_BYTES,
 	type Notes,
 	READ_BYTES,
@@ -233,5 +235,57 @@ test("counts the characters of any text as iterating it does, lone surrogates in
 			() => PIECES[Math.floor(next() * PIECES.length)]!,
 		).join("");
 		expect({ text, count: characters(text) }).toEqual({ text, count: [...text].length });
+	}
+});
+
+test("lists each block beside the lines it starts and ends on", () => {
+	let source = "# Title\n\n- one\n- two\n- three\n\nA paragraph\nover two lines.\n";
+	let listed = documentText({
+		fields: [],
+		source,
+		blocks: [
+			{ index: 0, type: "heading", digest: "d0" },
+			{ index: 1, type: "list", digest: "d1" },
+			{ index: 2, type: "paragraph", digest: "d2" },
+		],
+		next,
+	});
+	expect(listed).toContain(
+		"Blocks starting on lines 1-8 (index type lines digest):\n"
+			+ "0 heading L1-1 d0\n1 list L3-5 d1\n2 paragraph L7-8 d2\n",
+	);
+});
+
+/** A document too large for one result, so its first part comes with its outline. */
+let large = (name: string) =>
+	`# ${name}\n\n${"A line of field notes that fills the document.\n".repeat(500)}`;
+
+test("reads blocks given for the last 16 sources without parsing them, a source given again counting as new", () => {
+	let give = (source: string) =>
+		knownBlocks(
+			source,
+			dialectParse.parse(source).children.map(node => ({
+				start: node.position!.start.line,
+				end: node.position!.end.line,
+				node,
+			})),
+		);
+	let sources = Array.from({ length: 18 }, (_, index) => large(`Notes ${index}`));
+	for (let source of sources.slice(0, 16)) give(source);
+	give(sources[0]!);
+	give(sources[16]!);
+	let parses = spyOn(dialectParse, "parse");
+	try {
+		let parsedFor = (source: string) => {
+			let before = parses.mock.calls.length;
+			let read = reading(text(source));
+			expect(read.outline[0]).toBe(`L1 # ${source.slice(2, source.indexOf("\n"))}`);
+			return parses.mock.calls.length - before;
+		};
+		// The second given went first when one more was given than are kept.
+		expect(sources.slice(0, 17).map(parsedFor)).toEqual([0, 1, ...Array(15).fill(0)]);
+		expect(parsedFor(sources[17]!)).toBe(1);
+	} finally {
+		parses.mockRestore();
 	}
 });
