@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 
 import { keyVaultKeyId } from "../azure/key-vault";
 import { GitHubTokenError } from "../github/client";
@@ -70,7 +70,11 @@ class GitHubTokens {
 		return this.grant(`rotated_${++this.#minted}`);
 	};
 
+	/** Access tokens whose next revocation GitHub fails. */
+	readonly failRevoke = new Set<string>();
+
 	revokeToken = async (accessToken: string): Promise<"revoked"> => {
+		if (this.failRevoke.delete(accessToken)) throw new Error("GitHub didn't answer");
 		this.revoked.push(accessToken);
 		for (let [refresh, access] of this.#live) {
 			if (access === accessToken) this.#live.delete(refresh);
@@ -260,6 +264,53 @@ describe("a renewal's store whose answer was lost", () => {
 		// Stored again, it finds the revision its first store wrote, and its record gone with it.
 		expect((await sessions.resolve(issued.id))?.access.token).toBe("ghu_rotated_1");
 		expect(github.revoked).toEqual([]);
+		expect(await storage.credentialForms.custody()).toEqual([]);
+	});
+});
+
+describe("a renewal whose store storage can't confirm, twice", () => {
+	it("ends its login, though the first store may have gone through: whichever revision storage kept is owed, and every grant is revoked", async () => {
+		let { storage, github, process, advance, clock } = await world();
+		let lease = (await storage.leases.acquire(`writer-${crypto.randomUUID()}`, "owner", 60_000))!;
+		let sessions = process(new KeyVaultHold(), lease);
+		let issued = await sessions.issue("U_test", github.grant("phone"));
+		advance(8 * 60 * 60_000 - 4 * 60_000);
+		let rotate = storage.sessions.rotate.bind(storage.sessions);
+		let calls = 0;
+		storage.sessions.rotate = async (...args) => {
+			// The first store goes through and its answer is lost; storage then stops answering.
+			if (++calls === 1) await rotate(...args);
+			throw new Error("the connection closed before the answer came");
+		};
+		// GitHub fails the new grant's first revocation: it is held, and revoked as it is tried again.
+		github.failRevoke.add("ghu_rotated_1");
+		let warn = spyOn(console, "warn").mockImplementation(() => {});
+		let cookie = (await storage.sessions.get(issued.id, clock()))
+			&& issued.cookie.split(";", 1)[0]!;
+		let request = new Request(`${persistence.origin}/api/session`, {
+			headers: { cookie: cookie! },
+		});
+		try {
+			// Nothing unstored is served: the browser is signed out, and its person signs in again.
+			expect(await sessions.authenticate(request)).toBeUndefined();
+			expect(
+				warn.mock.calls.some(call =>
+					String(call[0]).includes(`renewed sign-in ${issued.id.slice(0, 8)}`)
+					&& String(call[0]).includes("twice")
+				),
+			).toBe(true);
+			storage.sessions.rotate = rotate;
+			await sessions.revocations();
+			expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+			expect(await sessions.authenticate(request)).toBeUndefined();
+			// What the first store kept is owed, and revoked from there; the new grant, refused once by
+			// GitHub, is revoked as it is tried again.
+			expect(await sessions.revokeOwed()).toBe(1);
+			expect(github.revoked).toContain("ghu_rotated_1");
+		} finally {
+			warn.mockRestore();
+		}
+		expect((await storage.revocationsOwed.count()).count).toBe(0);
 		expect(await storage.credentialForms.custody()).toEqual([]);
 	});
 });
