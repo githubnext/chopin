@@ -14,9 +14,14 @@ import { UpstreamError } from "./upstream";
 
 const MAX_API_BYTES = 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 15_000;
+const MAX_RULE_PAGES = 10;
 const OWNER_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$/;
 const REPO_SEGMENT = /^[A-Za-z0-9._-]{1,100}$/;
 const SHA = /^[0-9a-f]{40}$/;
+
+function hasNextPageLink(header: string | null): boolean {
+	return header !== null && /;\s*rel\s*=\s*(?:"next"|next)(?:\s*;|\s*,|\s*$)/i.test(header);
+}
 
 function isValidFullName(fullName: string): boolean {
 	let parts = fullName.split("/");
@@ -226,12 +231,13 @@ export class RestGitHubPushApi implements GitHubPushApi {
 		) {
 			throw new BranchRulesUnavailableError();
 		}
-		let sha = typeof record.commit?.sha === "string" && SHA.test(record.commit.sha)
-			? record.commit.sha
-			: undefined;
+		let sha = record.commit?.sha;
+		if (typeof sha !== "string" || !SHA.test(sha)) {
+			throw new BranchRulesUnavailableError();
+		}
 		return {
 			exists: true,
-			...(sha ? { sha } : {}),
+			sha,
 			protected: record.protected,
 			classicProtection: (record.protection as { enabled: boolean }).enabled,
 		};
@@ -244,7 +250,7 @@ export class RestGitHubPushApi implements GitHubPushApi {
 	): Promise<Array<{ type: string }>> {
 		if (!isValidFullName(fullName)) throw new Error("not a repository name");
 		let out: Array<{ type: string }> = [];
-		for (let page = 1; page <= 10; page++) {
+		for (let page = 1; page <= MAX_RULE_PAGES; page++) {
 			let response: Response;
 			try {
 				response = await this.#request(
@@ -269,16 +275,21 @@ export class RestGitHubPushApi implements GitHubPushApi {
 			}
 			if (!Array.isArray(parsed)) throw new BranchRulesUnavailableError();
 			for (let item of parsed) {
-				if (
-					typeof item === "object" && item !== null
-					&& typeof (item as { type?: unknown }).type === "string"
-				) {
-					out.push({ type: (item as { type: string }).type });
+				if (typeof item !== "object" || item === null || Array.isArray(item)) {
+					throw new BranchRulesUnavailableError();
 				}
+				let type = (item as { type?: unknown }).type;
+				if (typeof type !== "string" || type.length === 0) {
+					throw new BranchRulesUnavailableError();
+				}
+				out.push({ type });
 			}
-			if (parsed.length < 100) break;
+			let hasNext = hasNextPageLink(response.headers.get("link"));
+			if (parsed.length === 0 && hasNext) throw new BranchRulesUnavailableError();
+			if (parsed.length < 100 && !hasNext) return out;
+			if (page === MAX_RULE_PAGES) throw new BranchRulesUnavailableError();
 		}
-		return out;
+		throw new BranchRulesUnavailableError();
 	}
 
 	async #readTree(
@@ -295,22 +306,27 @@ export class RestGitHubPushApi implements GitHubPushApi {
 			truncated?: unknown;
 			tree?: unknown;
 		} | undefined;
-		if (parsed?.truncated === true) {
-			throw new Error("GitHub returned a truncated Git tree");
+		if (parsed?.truncated !== false && parsed?.truncated !== undefined) {
+			throw new Error("GitHub returned a truncated or indeterminate Git tree");
 		}
 		if (!Array.isArray(parsed?.tree)) {
 			throw new Error("GitHub answered Git tree without entries");
 		}
 		let entries: Array<{ path: string; mode: string; type: string; sha: string }> = [];
 		for (let item of parsed.tree) {
-			if (typeof item !== "object" || item === null) continue;
+			if (typeof item !== "object" || item === null || Array.isArray(item)) {
+				throw new Error("GitHub answered Git tree with a malformed entry");
+			}
 			let { path, mode, type, sha } = item as Record<string, unknown>;
 			if (
-				typeof path === "string" && typeof mode === "string" && typeof type === "string"
-				&& typeof sha === "string" && SHA.test(sha)
+				typeof path !== "string" || path.length === 0
+				|| typeof mode !== "string" || mode.length === 0
+				|| typeof type !== "string" || type.length === 0
+				|| typeof sha !== "string" || !SHA.test(sha)
 			) {
-				entries.push({ path, mode, type, sha });
+				throw new Error("GitHub answered Git tree with a malformed entry");
 			}
+			entries.push({ path, mode, type, sha });
 		}
 		return entries;
 	}

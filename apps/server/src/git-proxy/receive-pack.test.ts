@@ -18,6 +18,7 @@ import { ProxyInstallationTokens } from "./installation-tokens";
 import { InternalClient } from "./internal";
 import { publicKeysOf } from "./main";
 import { PushLimits } from "./push-limits";
+import { EMPTY_PACK, encodeReceivePackHeader, joinBytes, ZERO_OID } from "./receive-pack-wire";
 import { createReceivePackHandlers } from "./receive-pack";
 import { RemoteDocumentRefs } from "./refs-client";
 import { createGitProxy } from "./server";
@@ -601,5 +602,466 @@ describe("git proxy receive-pack end-to-end with real git push", () => {
 		let tooBig = await git(["push", "origin", "chopin/too-big"], dir, tokA);
 		expect(tooBig.code).not.toBe(0);
 		expect(tooBig.err).toContain("413");
+	});
+});
+
+function baseContext(
+	overrides: Partial<{
+		launch: { kind: "planner"; credential: string } | { kind: "run"; runId: string };
+		workflowEdits: boolean;
+	}> = {},
+) {
+	return {
+		launch: overrides.launch ?? { kind: "run" as const, runId: "R_reg" },
+		machineId: "M_1",
+		userId: "U_alice",
+		documentId: "D_1",
+		repository: { id: "R_node_1", owner: "octo-org", name: "score" },
+		...(overrides.workflowEdits ? { workflowEdits: true } : {}),
+	};
+}
+
+function stageOkResponse(refs: string[]): Response {
+	let lines = [
+		"000eunpack ok\n",
+		...refs.map(ref => {
+			let line = `ok ${ref}\n`;
+			return (line.length + 4).toString(16).padStart(4, "0") + line;
+		}),
+		"0000",
+	].join("");
+	return new Response(new TextEncoder().encode(lines), {
+		status: 200,
+		headers: { "content-type": "application/x-git-receive-pack-result" },
+	});
+}
+
+describe("git proxy receive-pack revalidation, quota reservation, and deadline regressions", () => {
+	const NEW_SHA1 = "a".repeat(40);
+	const NEW_SHA2 = "b".repeat(40);
+	const OLD_SHA1 = "1".repeat(40);
+	const OLD_SHA2 = "2".repeat(40);
+
+	function pushBody(commands: Array<{ old: string; new: string; ref: string }>): Uint8Array {
+		return joinBytes([
+			encodeReceivePackHeader([], commands, ["report-status", "side-band-64k"]),
+			EMPTY_PACK,
+		]);
+	}
+
+	function pushRequest(body: Uint8Array, token = "tok-live"): Request {
+		return new Request(`https://chopin.example/git/${REPO_NAME}/git-receive-pack`, {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${token}`,
+				"content-type": "application/x-git-receive-pack-request",
+			},
+			body: Buffer.from(body),
+		});
+	}
+
+	it("stops serial PATCH mutations when launch access or hold ends during an earlier PATCH", async () => {
+		for (let mode of ["launch-ended", "hold-lost"] as const) {
+			let live = true;
+			let activeHolds = new Set<string>();
+			let patched: string[] = [];
+			let ctx = baseContext({ workflowEdits: true });
+			let { receivePack } = createReceivePackHandlers({
+				access: {
+					check: async () =>
+						live
+							? { ok: true, context: ctx }
+							: {
+								ok: false,
+								refusal: {
+									status: 403,
+									error: "launch-ended",
+									message: "Chopin no longer runs the launch this git token is for.",
+								},
+							},
+				},
+				tokens: {
+					get: async () => ({
+						token: "ghs_tok",
+						expiresAt: Date.now() + 60_000,
+						workflowEdits: true,
+					}),
+					forget() {},
+				},
+				upstream: {
+					fullName: async () => REPO_NAME,
+					git: async () =>
+						stageOkResponse(["refs/chopin/staging/h/1-0", "refs/chopin/staging/h/1-1"]),
+				} as unknown as GitHubUpstream,
+				refs: {
+					owner: async () => undefined,
+					inPullRequestBranches: async () => true,
+					take: async h => {
+						activeHolds.add(h.ref);
+						return { taken: true, operationToken: `op-${h.ref}` };
+					},
+					renew: async h =>
+						activeHolds.has(h.ref)
+							? { renewed: true, operationToken: `op-${h.ref}-r` }
+							: { renewed: false },
+					release: async h => {
+						activeHolds.delete(h.ref);
+					},
+					created: async () => undefined,
+					updated: async () => true,
+					deleted: async () => {},
+					unknown: async () => {},
+					recordStaging: async ({ index }) => ({
+						ref: `refs/chopin/staging/h/1-${index}`,
+						stagingToken: `st-${index}`,
+					}),
+					deleteStaging: async () => {},
+					sweepStaging: async () => ({ swept: 0, skipped: 0, failed: 0 }),
+				},
+				api: {
+					defaultBranch: async () => "main",
+					branch: async (_r, b) => ({
+						exists: true,
+						sha: b === "pr-1" ? OLD_SHA1 : OLD_SHA2,
+						protected: false,
+						classicProtection: false,
+					}),
+					branchRules: async () => [],
+					workflowsTreeId: async () => null,
+					descends: async () => true,
+					patchRefForceFalse: async (_repo, branch) => {
+						patched.push(branch);
+						if (branch === "pr-1") {
+							if (mode === "launch-ended") live = false;
+							else activeHolds.delete("refs/heads/pr-2");
+						}
+						return { ok: true };
+					},
+					deleteStagingRef: async () => {},
+				},
+				log: () => {},
+			});
+
+			let res = await receivePack(
+				pushRequest(
+					pushBody([
+						{ old: OLD_SHA1, new: NEW_SHA1, ref: "refs/heads/pr-1" },
+						{ old: OLD_SHA2, new: NEW_SHA2, ref: "refs/heads/pr-2" },
+					]),
+				),
+				ctx,
+			);
+			expect(res.status).toBe(200);
+			let text = await res.text();
+			expect(patched).toEqual(["pr-1"]);
+			expect(text).toContain("ok refs/heads/pr-1");
+			expect(text).toContain("ng refs/heads/pr-2");
+			if (mode === "hold-lost") expect(text).toContain("branch hold expired");
+			else expect(text).toContain("no longer runs");
+		}
+	});
+
+	it("rechecks branch protection and default branch after staging before forwarding CAS writes", async () => {
+		let protectedNow = false;
+		let forwarded = 0;
+		let limits = new PushLimits({ maxBranchesPerLaunch: 1 });
+		let ctx = baseContext({ workflowEdits: true });
+		let { receivePack } = createReceivePackHandlers({
+			access: { check: async () => ({ ok: true, context: ctx }) },
+			tokens: {
+				get: async () => ({
+					token: "ghs_tok",
+					expiresAt: Date.now() + 60_000,
+					workflowEdits: true,
+				}),
+				forget() {},
+			},
+			upstream: {
+				fullName: async () => REPO_NAME,
+				git: async () => {
+					forwarded++;
+					// Branch becomes protected while the pack is staging!
+					protectedNow = true;
+					return stageOkResponse(["refs/chopin/staging/h/1-0"]);
+				},
+			} as unknown as GitHubUpstream,
+			refs: {
+				owner: async () => undefined,
+				inPullRequestBranches: async () => false,
+				take: async () => ({ taken: true, operationToken: "op-1" }),
+				renew: async () => ({ renewed: true, operationToken: "op-1-r" }),
+				release: async () => {},
+				created: async () => undefined,
+				updated: async () => true,
+				deleted: async () => {},
+				unknown: async () => {},
+				recordStaging: async () => ({
+					ref: "refs/chopin/staging/h/1-0",
+					stagingToken: "st-0",
+				}),
+				deleteStaging: async () => {},
+				sweepStaging: async () => ({ swept: 0, skipped: 0, failed: 0 }),
+			},
+			api: {
+				defaultBranch: async () => "main",
+				branch: async () => ({
+					exists: false,
+					protected: false,
+					classicProtection: false,
+				}),
+				branchRules: async () => (protectedNow ? [{ type: "pull_request" }] : []),
+				workflowsTreeId: async () => null,
+				descends: async () => true,
+				patchRefForceFalse: async () => ({ ok: true }),
+				deleteStagingRef: async () => {},
+			},
+			pushLimits: limits,
+			log: () => {},
+		});
+
+		let res = await receivePack(
+			pushRequest(pushBody([{ old: ZERO_OID, new: NEW_SHA1, ref: "refs/heads/chopin/mid-prot" }])),
+			ctx,
+		);
+		expect(res.status).toBe(200);
+		let text = await res.text();
+		expect(text).toContain("ng refs/heads/chopin/mid-prot refused: protected");
+		// Only staging reached upstream; the outbound CAS forward was NEVER sent!
+		expect(forwarded).toBe(1);
+		// Refused before forwarding -> branch reservation was cleanly released.
+		expect(limits.branchesRemaining("M_1\nrun\nR_reg")).toBe(1);
+	});
+
+	it("reserves branch creation quota across concurrent pushes and across rotating Planner credentials", async () => {
+		let limits = new PushLimits({ maxBranchesPerLaunch: 1 });
+		let ctx = baseContext({
+			launch: { kind: "planner", credential: "cred-1" },
+			workflowEdits: true,
+		});
+		let atBarrier = 0;
+		let releaseBarrier!: () => void;
+		let barrier = new Promise<void>(resolve => {
+			releaseBarrier = resolve;
+		});
+		let createdOnGitHub: string[] = [];
+
+		let { receivePack } = createReceivePackHandlers({
+			access: { check: async () => ({ ok: true, context: ctx }) },
+			tokens: {
+				get: async () => ({
+					token: "ghs_tok",
+					expiresAt: Date.now() + 60_000,
+					workflowEdits: true,
+				}),
+				forget() {},
+			},
+			upstream: {
+				fullName: async () => REPO_NAME,
+				git: async (
+					_repo: string,
+					_ep: string,
+					_tok: string,
+					init?: { body?: ReadableStream<Uint8Array> },
+				) => {
+					let text = await new Response(init?.body).text();
+					let m = text.match(/refs\/[A-Za-z0-9/._-]+/);
+					let ref = m ? m[0] : "refs/chopin/staging/h/1-0";
+					if (ref.startsWith("refs/heads/")) createdOnGitHub.push(ref);
+					return stageOkResponse([ref]);
+				},
+			} as unknown as GitHubUpstream,
+			refs: {
+				owner: async () => undefined,
+				inPullRequestBranches: async () => false,
+				take: async () => ({ taken: true, operationToken: "op-1" }),
+				renew: async () => ({ renewed: true, operationToken: "op-1-r" }),
+				release: async () => {},
+				created: async () => ({ documentId: "D_1", sha: NEW_SHA1, epoch: 1 }),
+				updated: async () => true,
+				deleted: async () => {},
+				unknown: async () => {},
+				recordStaging: async ({ index }) => ({
+					ref: `refs/chopin/staging/h/1-${index}`,
+					stagingToken: `st-${index}`,
+				}),
+				deleteStaging: async () => {},
+				sweepStaging: async () => ({ swept: 0, skipped: 0, failed: 0 }),
+			},
+			api: {
+				defaultBranch: async () => "main",
+				branch: async () => ({ exists: false, protected: false, classicProtection: false }),
+				branchRules: async () => {
+					if (atBarrier < 2) {
+						atBarrier++;
+						if (atBarrier === 2) releaseBarrier();
+						await barrier;
+					}
+					return [];
+				},
+				workflowsTreeId: async () => null,
+				descends: async () => true,
+				patchRefForceFalse: async () => ({ ok: true }),
+				deleteStagingRef: async () => {},
+			},
+			pushLimits: limits,
+			log: () => {},
+		});
+
+		let [r1, r2] = await Promise.all([
+			receivePack(
+				pushRequest(pushBody([{ old: ZERO_OID, new: NEW_SHA1, ref: "refs/heads/chopin/race-1" }])),
+				ctx,
+			),
+			receivePack(
+				pushRequest(pushBody([{ old: ZERO_OID, new: NEW_SHA2, ref: "refs/heads/chopin/race-2" }])),
+				ctx,
+			),
+		]);
+		let texts = [await r1.text(), await r2.text()];
+		expect(createdOnGitHub.length).toBe(1);
+		expect(texts.filter(t => t.includes("ok refs/heads/")).length).toBe(1);
+		expect(texts.filter(t => t.includes("branch creation limit reached")).length).toBe(1);
+
+		// Rotating the Planner's credential does NOT reset its lifetime branch creation quota.
+		let rotatedCtx = baseContext({
+			launch: { kind: "planner", credential: "cred-2-rotated" },
+			workflowEdits: true,
+		});
+		let r3 = await receivePack(
+			pushRequest(pushBody([{ old: ZERO_OID, new: NEW_SHA1, ref: "refs/heads/chopin/after-rot" }])),
+			rotatedCtx,
+		);
+		expect(await r3.text()).toContain("branch creation limit reached");
+	});
+
+	it("keeps CAS response deadline through report-status consumption and conservatively charges unknown outcomes", async () => {
+		let limits = new PushLimits({ maxBranchesPerLaunch: 1 });
+		let unknowns: string[] = [];
+		let call = 0;
+		let ctx = baseContext({ workflowEdits: true });
+		let { receivePack } = createReceivePackHandlers({
+			access: { check: async () => ({ ok: true, context: ctx }) },
+			tokens: {
+				get: async () => ({
+					token: "ghs_tok",
+					expiresAt: Date.now() + 60_000,
+					workflowEdits: true,
+				}),
+				forget() {},
+			},
+			upstream: {
+				fullName: async () => REPO_NAME,
+				git: async () => {
+					call++;
+					if (call === 1) return stageOkResponse(["refs/chopin/staging/h/1-0"]);
+					// Second call (CAS forward) returns 200 OK headers immediately, then stalls mid-body!
+					return new Response(
+						new ReadableStream<Uint8Array>({
+							start(controller) {
+								controller.enqueue(new TextEncoder().encode("000eunpack ok\n"));
+								// Never closes -> must be aborted by upstreamTotalMs!
+							},
+						}),
+						{
+							status: 200,
+							headers: { "content-type": "application/x-git-receive-pack-result" },
+						},
+					);
+				},
+			} as unknown as GitHubUpstream,
+			refs: {
+				owner: async () => undefined,
+				inPullRequestBranches: async () => false,
+				take: async () => ({ taken: true, operationToken: "op-1" }),
+				renew: async () => ({ renewed: true, operationToken: "op-1-r" }),
+				release: async () => {},
+				created: async () => undefined,
+				updated: async () => true,
+				deleted: async () => {},
+				unknown: async h => {
+					unknowns.push(h.ref);
+				},
+				recordStaging: async () => ({
+					ref: "refs/chopin/staging/h/1-0",
+					stagingToken: "st-0",
+				}),
+				deleteStaging: async () => {},
+				sweepStaging: async () => ({ swept: 0, skipped: 0, failed: 0 }),
+			},
+			api: {
+				defaultBranch: async () => "main",
+				branch: async () => ({ exists: false, protected: false, classicProtection: false }),
+				branchRules: async () => [],
+				workflowsTreeId: async () => null,
+				descends: async () => true,
+				patchRefForceFalse: async () => ({ ok: true }),
+				deleteStagingRef: async () => {},
+			},
+			pushLimits: limits,
+			upstreamHeadersMs: 500,
+			upstreamTotalMs: 80,
+			log: () => {},
+		});
+
+		let res = await receivePack(
+			pushRequest(pushBody([{ old: ZERO_OID, new: NEW_SHA1, ref: "refs/heads/chopin/stalled" }])),
+			ctx,
+		);
+		expect(res.status).toBe(200);
+		expect(await res.text()).toContain("report-status was incomplete");
+		expect(unknowns).toEqual(["refs/heads/chopin/stalled"]);
+		// Unknown outcome keeps the branch creation slot conservatively consumed.
+		expect(limits.branchesRemaining("M_1\nrun\nR_reg")).toBe(0);
+	});
+
+	it("fails closed when an existing default branch omits its commit SHA during workflow verification", async () => {
+		let ctx = baseContext();
+		let { receivePack } = createReceivePackHandlers({
+			access: { check: async () => ({ ok: true, context: ctx }) },
+			tokens: {
+				get: async () => ({ token: "ghs_tok", expiresAt: Date.now() + 60_000 }),
+				forget() {},
+			},
+			upstream: {
+				fullName: async () => REPO_NAME,
+				git: async () => stageOkResponse(["refs/chopin/staging/h/1-0"]),
+			} as unknown as GitHubUpstream,
+			refs: {
+				owner: async () => undefined,
+				inPullRequestBranches: async () => false,
+				take: async () => ({ taken: true, operationToken: "op-1" }),
+				renew: async () => ({ renewed: true, operationToken: "op-1-r" }),
+				release: async () => {},
+				created: async () => undefined,
+				updated: async () => true,
+				deleted: async () => {},
+				unknown: async () => {},
+				recordStaging: async () => ({
+					ref: "refs/chopin/staging/h/1-0",
+					stagingToken: "st-0",
+				}),
+				deleteStaging: async () => {},
+				sweepStaging: async () => ({ swept: 0, skipped: 0, failed: 0 }),
+			},
+			api: {
+				defaultBranch: async () => "main",
+				branch: async (_r, b) =>
+					b === "main"
+						? { exists: true, protected: true, classicProtection: false }
+						: { exists: false, protected: false, classicProtection: false },
+				branchRules: async () => [],
+				workflowsTreeId: async () => null,
+				descends: async () => true,
+				patchRefForceFalse: async () => ({ ok: true }),
+				deleteStagingRef: async () => {},
+			},
+			log: () => {},
+		});
+
+		let res = await receivePack(
+			pushRequest(pushBody([{ old: ZERO_OID, new: NEW_SHA1, ref: "refs/heads/chopin/no-sha" }])),
+			ctx,
+		);
+		expect(res.status).toBe(503);
 	});
 });

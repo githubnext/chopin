@@ -12,6 +12,7 @@ import { RemoteGitAccess } from "./access";
 import { InternalClient } from "./internal";
 import { ProxyInstallationTokens } from "./installation-tokens";
 import { createReceivePackHandlers } from "./receive-pack";
+import { MAX_PUSH_BYTES } from "./receive-pack-wire";
 import { RemoteDocumentRefs } from "./refs-client";
 import { createGitProxy } from "./server";
 import { GitHubUpstream } from "./upstream";
@@ -186,6 +187,23 @@ function transport(error: unknown): string {
 	return "the connection failed";
 }
 
+/** Bun.serve options for the standalone git proxy (supports pushes up to the 2 GiB wire cap). */
+export function proxyServeOptions(
+	settings: Pick<ProxySettings, "host" | "port">,
+	fetch: (request: Request) => Promise<Response>,
+) {
+	return {
+		hostname: settings.host,
+		port: settings.port,
+		// A large fetch can wait on GitHub for a while before its first byte.
+		idleTimeout: 255,
+		// Allow pushes up to the documented 2 GiB wire limit to reach the handler, which enforces
+		// each route's separate raw and decoded limits (64 MiB fetch, 512 MiB gzip push, 2 MiB LFS).
+		maxRequestBodySize: MAX_PUSH_BYTES,
+		fetch,
+	};
+}
+
 async function main() {
 	let settings = proxySettings(process.env);
 	let server = new InternalClient({ base: settings.server, secret: settings.secret });
@@ -231,13 +249,7 @@ async function main() {
 		upstream,
 		write,
 	});
-	let listening = Bun.serve({
-		hostname: settings.host,
-		port: settings.port,
-		// A large fetch can wait on GitHub for a while before its first byte.
-		idleTimeout: 255,
-		fetch: request => proxy.fetch(request),
-	});
+	let listening = Bun.serve(proxyServeOptions(settings, request => proxy.fetch(request)));
 	console.info(`chopin: the git proxy listens on ${settings.host}:${listening.port}`);
 	let stopping = false;
 	async function stop() {
