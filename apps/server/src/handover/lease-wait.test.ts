@@ -374,6 +374,7 @@ test("a notification arriving while peek is in flight is not missed and triggers
 
 test("falls back to polling when setting up the release watcher fails", async () => {
 	let leases = store();
+	let watchFailures: unknown[] = [];
 	leases.value.watch = async () => {
 		throw new Error("listen unavailable");
 	};
@@ -381,8 +382,60 @@ test("falls back to polling when setting up the release watcher fails", async ()
 		...WAIT,
 		pollMs: 15,
 		signal: new AbortController().signal,
+		watchFailed: err => watchFailures.push(err),
 	});
 	await Bun.sleep(40);
 	leases.free();
 	expect(await acquiring).toMatchObject({ owner: "new", fencing: 2 });
+	expect(watchFailures).toHaveLength(1);
+});
+
+test("a stalled release watcher setup never delays the initial peek or lease acquisition", async () => {
+	let leases = store();
+	leases.free();
+	let stopCalled = 0;
+	let resolveWatch = Promise.withResolvers<() => Promise<void>>();
+	leases.value.watch = () => resolveWatch.promise;
+	let started = performance.now();
+	let taken = await acquireWhenFree(leases.value, {
+		...WAIT,
+		pollMs: 5_000,
+		signal: new AbortController().signal,
+	});
+	expect(taken).toMatchObject({ owner: "new", fencing: 2 });
+	expect(performance.now() - started).toBeLessThan(200);
+	// Late watcher resolution after lease acquisition tears itself down cleanly.
+	resolveWatch.resolve(async () => {
+		stopCalled++;
+	});
+	await Bun.sleep(10);
+	expect(stopCalled).toBe(1);
+});
+
+test("a stalled release watcher teardown never blocks returning a newly acquired lease", async () => {
+	let leases = store();
+	let listeners = new Set<() => void>();
+	let teardownStarted = Promise.withResolvers<void>();
+	let releaseTeardown = Promise.withResolvers<void>();
+	leases.value.watch = async (_name, onRelease) => {
+		listeners.add(onRelease);
+		return async () => {
+			teardownStarted.resolve();
+			await releaseTeardown.promise;
+		};
+	};
+	let acquiring = acquireWhenFree(leases.value, {
+		...WAIT,
+		pollMs: 5_000,
+		signal: new AbortController().signal,
+	});
+	await Bun.sleep(30);
+	let releasedAt = performance.now();
+	leases.free();
+	for (let notify of listeners) notify();
+	let taken = await acquiring;
+	expect(taken).toMatchObject({ owner: "new", fencing: 2 });
+	expect(performance.now() - releasedAt).toBeLessThan(200);
+	await teardownStarted.promise;
+	releaseTeardown.resolve();
 });

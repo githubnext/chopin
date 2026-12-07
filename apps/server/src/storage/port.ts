@@ -1657,6 +1657,7 @@ export interface LeaseStore {
 		name: string,
 		onRelease: () => void,
 		signal?: AbortSignal,
+		onDrop?: (error: unknown) => void,
 	): Promise<() => Promise<void>>;
 }
 

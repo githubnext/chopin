@@ -463,6 +463,56 @@ export function plannerHoldContract(name: string, factory: StorageFactory) {
 				).toBe("conflict");
 				expect(await storage.plannerHolds.get(docC)).toBeUndefined();
 				expect((await storage.plannerHolds.get(docA))?.generation).toBe(4);
+
+				// Even when a later duplicate for the same channel names a live machine or browser login,
+				// an earlier entry naming a revoked machine still rejects the batch atomically on both
+				// Memory and PostgreSQL backends.
+				expect(
+					await failure(
+						storage.plannerHolds.putMany(lease, [
+							{
+								channelId: docC,
+								userId,
+								login: "octocat",
+								generation: 1,
+								machineId: revokedMachine.id,
+								machine: "revoked-box",
+								sessions: [],
+								suspendedAt: AT,
+							},
+							{
+								channelId: docC,
+								userId,
+								login: "octocat",
+								generation: 2,
+								machineId: liveMachine.id,
+								machine: "live-box",
+								sessions: [],
+								suspendedAt: AT,
+							},
+						]),
+					),
+				).toBe("conflict");
+				expect(await storage.plannerHolds.get(docC)).toBeUndefined();
+
+				expect(
+					await failure(
+						storage.plannerHolds.putMany(lease, [
+							{
+								channelId: docC,
+								userId,
+								login: "octocat",
+								generation: 1,
+								machineId: revokedMachine.id,
+								machine: "revoked-box",
+								sessions: [],
+								suspendedAt: AT,
+							},
+							hold(docC, userId, sessionId, { generation: 2 }),
+						]),
+					),
+				).toBe("conflict");
+				expect(await storage.plannerHolds.get(docC)).toBeUndefined();
 			} finally {
 				await storage.close();
 			}

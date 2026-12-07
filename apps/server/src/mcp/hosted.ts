@@ -948,6 +948,7 @@ export function hosted(
 				let found = await auth.storage.mcpSessions.find(id);
 				if (!found) return undefined;
 				let now = auth.clock();
+				if (now.getTime() - found.lastSeenAt.getTime() >= MCP_SESSION_IDLE_MS) return undefined;
 				if (now.getTime() - found.lastSeenAt.getTime() >= MCP_SESSION_TOUCH_MS) {
 					await auth.storage.mcpSessions.touch(id, now);
 				}

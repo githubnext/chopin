@@ -119,7 +119,7 @@ The browser cache enforces these bounds and safety rules:
 
 ## Writer lease and migrations
 
-Only one Chopin server process writes to PostgreSQL at a time, enforced by the `chopin:writer` lease, which has a 30-second time to live (TTL) and renews every 10 seconds on a dedicated connection. Each write holds the lease row `FOR KEY SHARE`, so a takeover waits for every write in flight and renewals don't stall behind writes. Standby `HANDOVER=wait` processes listen for advisory `pg_notify` release wakeups (`chopin_writer_lease`) and confirm with lock-free `leases.peek` checks, falling back to polling every 25 ms. A server started without `HANDOVER=wait` while the lease is held waits the time it has left, at most 30 seconds, for a holder that stopped without warning, and exits only if a running server still renews it.
+Only one Chopin server process writes to PostgreSQL at a time, enforced by the `chopin:writer` lease, which has a 30-second time to live (TTL) and renews every 10 seconds on a dedicated connection. Each write holds the lease row `FOR KEY SHARE`, so a takeover waits for every write in flight and renewals don't stall behind writes. Standby `HANDOVER=wait` processes listen on PostgreSQL `NOTIFY` (`chopin_writer_lease`) for immediate wakeups when the active writer releases the lease, while continuing to poll lock-free with `leases.peek` every 100 ms as a backstop for expiry or a dropped listener. A server started without `HANDOVER=wait` while the lease is held waits the time it has left, at most 30 seconds, for a holder that stopped without warning, and exits only if a running server still renews it.
 
 Writes also take the lease's advisory lock:
 
