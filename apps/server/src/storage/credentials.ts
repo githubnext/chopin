@@ -45,12 +45,13 @@ Retire a form stored credentials are sealed under, before you disable a Key Vaul
 unset CREDENTIAL_KEY_VAULT_KEY. Stop every earlier release first, so none can start again.
 
 Commands:
-  census <form>                 Show what keeps <form> from being retired. Changes nothing.
-  retire <form>                 Begin retiring <form> and fence it, then show the census.
-  acknowledge <attempt>         Drop a custody record whose outcome is unknown or whose process is gone.
-  acknowledge-legacy <session>  Drop an earlier release's claims on sign-in <session>, once its process is gone.
-  acknowledge-legacy all        Drop every earlier release's claim, once none runs or can start again.
-  unretire <form>               Give up retiring <form>, and lift its fence.
+  census <form>                      Show what keeps <form> from being retired. Changes nothing.
+  retire <form>                      Begin retiring <form> and fence it, then show the census.
+  acknowledge <attempt> [--stopped]  Drop a custody record whose outcome is unknown. With --stopped,
+                                     drop one whose process you've confirmed has stopped.
+  acknowledge-legacy <session>       Drop an earlier release's claims on sign-in <session>, once its process is gone.
+  acknowledge-legacy all             Drop every earlier release's claim, once none runs or can start again.
+  unretire <form>                    Give up retiring <form>, and lift its fence.
 
 A form is one of:
   kv:https://VAULT.vault.azure.net/keys/NAME/VERSION   one version of the Key Vault key
@@ -67,7 +68,7 @@ Docs: docs/self-hosting.md, "Retire a key version or the key".`;
 
 export type CredentialsCommand =
 	| { command: "census" | "retire" | "unretire"; form: CredentialForm }
-	| { command: "acknowledge"; attempt: string }
+	| { command: "acknowledge"; attempt: string; stopped: boolean }
 	| { command: "acknowledge-legacy"; session: string }
 	| { command: "acknowledge-legacy-all" }
 	| { command: "help" };
@@ -119,7 +120,27 @@ export function parseForm(value: string | undefined): CredentialForm {
 
 /** The command `args` asks for, or `CredentialsUsage` saying what is wrong with them. */
 export function parseCredentialsArgs(args: readonly string[]): CredentialsCommand {
-	let [command, argument, ...rest] = args;
+	let [command, ...after] = args;
+	// One option, `--stopped`, only with `acknowledge`, before or after its attempt.
+	let options: string[] = [];
+	let positional: string[] = [];
+	for (let value of after) (value.startsWith("--") ? options : positional).push(value);
+	let [argument, ...rest] = positional;
+	for (let [index, option] of options.entries()) {
+		if (option !== "--stopped") {
+			throw new CredentialsUsage(
+				`${
+					JSON.stringify(option)
+				} isn't an option. The only option is --stopped, with acknowledge.`,
+			);
+		}
+		if (command !== "acknowledge") {
+			throw new CredentialsUsage(
+				"--stopped goes only with acknowledge, to confirm an attempt's process has stopped.",
+			);
+		}
+		if (options.indexOf(option) !== index) throw new CredentialsUsage("--stopped is given twice.");
+	}
 	let one = (name: string, what: string) => {
 		if (argument === undefined) throw new CredentialsUsage(`${name} needs ${what}.`);
 		if (rest.length) throw new CredentialsUsage(`${name} takes one argument, ${what}.`);
@@ -144,7 +165,7 @@ export function parseCredentialsArgs(args: readonly string[]): CredentialsComman
 					} isn't an attempt's id: copy it from the census, such as 0b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a.`,
 				);
 			}
-			return { command, attempt: argument!.toLowerCase() };
+			return { command, attempt: argument!.toLowerCase(), stopped: options.length > 0 };
 		case "acknowledge-legacy":
 			one(command, "the sign-in's id, as the census names it, or all");
 			// A sign-in's id is a UUID, so it is never the word `all`.
@@ -205,22 +226,29 @@ function custodyLine(record: CustodyRecord): string {
 	let head = `Custody record ${record.attempt}: ${what.attempt}, ${
 		rowName(record.table, record.row)
 	}, under ${record.form}, since ${at(record.createdAt)}`;
-	let acknowledge = `run \`${COMMAND} acknowledge ${record.attempt}\`; ${what.owner}`;
 	if (record.unknownAt) {
-		return `${head}. Its outcome is unknown since ${at(record.unknownAt)}: ${acknowledge}.`;
+		return `${head}. Its outcome is unknown since ${
+			at(record.unknownAt)
+		}: run \`${COMMAND} acknowledge ${record.attempt}\`; ${what.owner}.`;
 	}
-	if (!record.running) {
-		return `${head}. ${
-			processName(record)
-		} is gone, so what it got, if anything, is lost: ${acknowledge}.`;
-	}
+	if (!record.running) return `${head}. ${unconfirmed(record)}; ${what.owner}.`;
 	return `${head}. It is waiting for Key Vault or still under way in ${
 		processName(record, false)
 	}: wait for it to finish, then run the census again.`;
 }
 
+/**
+ * What an operator does for a custody record whose process may have stopped: storage sees only that
+ * none of its connections is open and its writer lease has ended, so they confirm it stopped.
+ */
+function unconfirmed(record: Pick<CustodyRecord, "attempt" | "process">, capital = true): string {
+	return `${
+		processName(record, capital)
+	} has no connection open and its writer lease has ended, which doesn't show it stopped: it may yet store what it got. Once you've confirmed it has stopped and can't start again, run \`${COMMAND} acknowledge ${record.attempt} --stopped\``;
+}
+
 /** The process that wrote a custody record, as its connections name it. */
-function processName(record: CustodyRecord, capital = true): string {
+function processName(record: Pick<CustodyRecord, "process">, capital = true): string {
 	let name = record.process
 		? `process ${JSON.stringify(record.process)}`
 		: "the process that wrote it";
@@ -383,20 +411,26 @@ export async function runCredentials(
 			return certified ? EXIT.done : EXIT.blocked;
 		}
 		case "acknowledge": {
-			// Storage decides in one write: a record whose process is still connected, and whose
-			// outcome isn't unknown, may yet be stored by it, so it isn't the operator's to drop.
-			let answer = await store.acknowledge(command.attempt);
+			// Storage decides in one write: a record whose outcome isn't unknown goes only on the
+			// operator's word that its process stopped, and never while that process may still act.
+			let answer = await store.acknowledge(command.attempt, command.stopped);
 			if (answer === "acknowledged") {
 				print(
 					`Acknowledged ${command.attempt}: its custody record is gone, and what it got, if anything, is lost.`,
 				);
 				return EXIT.done;
 			}
-			if (answer === "running") {
-				let record = (await store.custody()).find(value => value.attempt === command.attempt);
-				let where = record ? processName(record, false) : "the process that wrote it";
+			if (answer === "running" || answer === "unconfirmed") {
+				// Read again for the message alone: which process to wait for, stop or confirm.
+				let record: Pick<CustodyRecord, "attempt" | "process"> = (await store.custody()).find(
+					value => value.attempt === command.attempt,
+				) ?? { attempt: command.attempt };
 				print(
-					`Not acknowledged: ${command.attempt} is still waiting for Key Vault or under way in ${where}, and may yet store what it got. Wait for it to finish, or stop that process, then run the census again.`,
+					answer === "running"
+						? `Not acknowledged: ${command.attempt} may still be under way in ${
+							processName(record, false)
+						}, which has a connection open or still holds its writer lease. Wait for it to finish, or stop that process, then run the census again.`
+						: `Not acknowledged: ${unconfirmed(record, false)}.`,
 				);
 				return EXIT.blocked;
 			}

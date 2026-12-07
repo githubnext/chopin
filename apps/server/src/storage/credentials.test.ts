@@ -106,7 +106,18 @@ describe("the command line", () => {
 		expect(parseCredentialsArgs(["acknowledge", ATTEMPT.toUpperCase()])).toEqual({
 			command: "acknowledge",
 			attempt: ATTEMPT,
+			stopped: false,
 		});
+		// --stopped confirms the attempt's process stopped, before or after the attempt.
+		for (
+			let args of [["acknowledge", ATTEMPT, "--stopped"], ["acknowledge", "--stopped", ATTEMPT]]
+		) {
+			expect(parseCredentialsArgs(args)).toEqual({
+				command: "acknowledge",
+				attempt: ATTEMPT,
+				stopped: true,
+			});
+		}
 		expect(parseCredentialsArgs(["acknowledge-legacy", "s1"])).toEqual({
 			command: "acknowledge-legacy",
 			session: "s1",
@@ -130,6 +141,22 @@ describe("the command line", () => {
 			"\"42\" isn't an attempt's id: copy it from the census, such as 0b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a.",
 		);
 		expect(() => parseCredentialsArgs(["fence", "local"])).toThrow('"fence" isn\'t a command.');
+	});
+
+	test("refuses --stopped on any command but acknowledge, an option it doesn't take, and --stopped twice", () => {
+		for (
+			let args of [["census", "local", "--stopped"], ["acknowledge-legacy", "--stopped", "all"]]
+		) {
+			expect(() => parseCredentialsArgs(args)).toThrow(
+				"--stopped goes only with acknowledge, to confirm an attempt's process has stopped.",
+			);
+		}
+		expect(() => parseCredentialsArgs(["acknowledge", ATTEMPT, "--force"])).toThrow(
+			'"--force" isn\'t an option. The only option is --stopped, with acknowledge.',
+		);
+		expect(() => parseCredentialsArgs(["acknowledge", "--stopped", ATTEMPT, "--stopped"])).toThrow(
+			"--stopped is given twice.",
+		);
 	});
 });
 
@@ -212,7 +239,7 @@ describe("the census", () => {
 			"8 things keep it from being retired:",
 			`- Custody record ${ATTEMPT}: a renewal of a sign-in, web_sessions s1, under ${VERSION}, since 2026-12-06T22:00:00.000Z. It is waiting for Key Vault or still under way in process "chopin fence-v1 4242.ab12": wait for it to finish, then run the census again.`,
 			`- Custody record 1b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a: a renewal of an AI account, user u1, provider openai, under ${VERSION}, since 2026-12-06T22:30:00.000Z. Its outcome is unknown since 2026-12-06T22:31:00.000Z: run \`bun run credentials acknowledge 1b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a\`; that AI account may need connecting again.`,
-			`- Custody record 2b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a: a revocation of a sign-in's grant, web_sessions s5, under ${VERSION}, since 2026-12-06T22:40:00.000Z. Process "chopin fence-v1 1717.cd34" is gone, so what it got, if anything, is lost: run \`bun run credentials acknowledge 2b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a\`; that grant may stay unrevoked until it runs out.`,
+			`- Custody record 2b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a: a revocation of a sign-in's grant, web_sessions s5, under ${VERSION}, since 2026-12-06T22:40:00.000Z. Process "chopin fence-v1 1717.cd34" has no connection open and its writer lease has ended, which doesn't show it stopped: it may yet store what it got. Once you've confirmed it has stopped and can't start again, run \`bun run credentials acknowledge 2b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a --stopped\`; that grant may stay unrevoked until it runs out.`,
 			'- Claim deadbeef by an earlier release (application_name "") on sign-in s2, since 2026-12-06T21:00:00.000Z. An earlier release\'s renewal may still hold a token: stop every earlier release so none can start again, then run `bun run credentials acknowledge-legacy all`; or, once that process is gone, run `bun run credentials acknowledge-legacy s2`.',
 			'- Connection pid 7 from an earlier release or another process (application_name "", client 10.0.0.5, connected 2026-12-06T19:00:00.000Z). Stop that process, or if it\'s gone end the connection with `SELECT pg_terminate_backend(7)`.',
 			'- Connection pid 42 from an earlier release or another process (application_name "psql", connected 2026-12-06T20:00:00.000Z). Stop that process, or if it\'s gone end the connection with `SELECT pg_terminate_backend(42)`.',
@@ -313,13 +340,18 @@ describe("retiring a form", () => {
 });
 
 describe("an operator's acknowledgements", () => {
-	test("drops a custody record whose outcome is unknown or whose process is gone, as storage decides, and exits 4 for one that isn't there", async () => {
+	test("drops a custody record whose outcome is unknown, or with --stopped one whose process stopped, as storage decides, and exits 4 for one that isn't there", async () => {
 		let done = await run(["acknowledge", ATTEMPT], { acknowledge: async () => "acknowledged" });
 		expect(done.status).toBe(EXIT.done);
-		expect(done.asked).toEqual([`acknowledge(${ATTEMPT})`]);
+		expect(done.asked).toEqual([`acknowledge(${ATTEMPT}, false)`]);
 		expect(done.lines).toEqual([
 			`Acknowledged ${ATTEMPT}: its custody record is gone, and what it got, if anything, is lost.`,
 		]);
+		let stopped = await run(["acknowledge", ATTEMPT, "--stopped"], {
+			acknowledge: async () => "acknowledged",
+		});
+		expect(stopped.status).toBe(EXIT.done);
+		expect(stopped.asked).toEqual([`acknowledge(${ATTEMPT}, true)`]);
 		let none = await run(["acknowledge", ATTEMPT], { acknowledge: async () => "none" });
 		expect(none.status).toBe(EXIT.notFound);
 		expect(none.lines).toEqual([
@@ -327,8 +359,8 @@ describe("an operator's acknowledgements", () => {
 		]);
 	});
 
-	test("refuses to drop a custody record whose process is still connected, which may yet store what it got, naming that process, and exits 3", async () => {
-		let live = await run(["acknowledge", ATTEMPT], {
+	test("refuses to drop a custody record whose process may still act, naming that process, even with --stopped, and exits 3", async () => {
+		let live = await run(["acknowledge", ATTEMPT, "--stopped"], {
 			acknowledge: async () => "running",
 			custody: async () => [{
 				attempt: ATTEMPT,
@@ -342,9 +374,29 @@ describe("an operator's acknowledgements", () => {
 			}],
 		});
 		expect(live.status).toBe(EXIT.blocked);
-		expect(live.asked).toEqual([`acknowledge(${ATTEMPT})`, "custody()"]);
+		expect(live.asked).toEqual([`acknowledge(${ATTEMPT}, true)`, "custody()"]);
 		expect(live.lines).toEqual([
-			`Not acknowledged: ${ATTEMPT} is still waiting for Key Vault or under way in process "chopin fence-v1 4242.ab12", and may yet store what it got. Wait for it to finish, or stop that process, then run the census again.`,
+			`Not acknowledged: ${ATTEMPT} may still be under way in process "chopin fence-v1 4242.ab12", which has a connection open or still holds its writer lease. Wait for it to finish, or stop that process, then run the census again.`,
+		]);
+	});
+
+	test("refuses to drop a custody record whose process storage can't see, until the operator confirms it stopped, and exits 3 with the command that does", async () => {
+		let unsure = await run(["acknowledge", ATTEMPT], {
+			acknowledge: async () => "unconfirmed",
+			custody: async () => [{
+				attempt: ATTEMPT,
+				kind: "login-renewal",
+				table: "web_sessions",
+				row: "s1",
+				form: VERSION,
+				createdAt: new Date("2026-12-06T22:00:00.000Z"),
+				process: "chopin fence-v1 1717.cd34",
+				running: false,
+			}],
+		});
+		expect(unsure.status).toBe(EXIT.blocked);
+		expect(unsure.lines).toEqual([
+			`Not acknowledged: process "chopin fence-v1 1717.cd34" has no connection open and its writer lease has ended, which doesn't show it stopped: it may yet store what it got. Once you've confirmed it has stopped and can't start again, run \`bun run credentials acknowledge ${ATTEMPT} --stopped\`.`,
 		]);
 	});
 

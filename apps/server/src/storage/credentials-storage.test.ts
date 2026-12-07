@@ -130,8 +130,11 @@ function procedure(name: string, open: () => Promise<StorageAdapter>) {
 				);
 				expect(retired.text).toContain("It is waiting for Key Vault or still under way in ");
 				expect(retired.text).toContain(": wait for it to finish, then run the census again.");
-				// Not the operator's to drop while its process may yet store what it got.
+				// Not the operator's to drop while its process may yet store what it got, even on their word.
 				expect((await credentials(storage, "acknowledge", attempt)).status).toBe(EXIT.blocked);
+				expect((await credentials(storage, "acknowledge", attempt, "--stopped")).status).toBe(
+					EXIT.blocked,
+				);
 				expect((await credentials(storage, "census", form)).status).toBe(EXIT.blocked);
 				expect(await storage.credentialForms.settle(attempt)).toBe(true);
 				expect((await credentials(storage, "census", form)).status).toBe(EXIT.done);
@@ -272,7 +275,7 @@ if (url) {
 			}
 		});
 
-		test("a custody record whose process is gone is the operator's to acknowledge, though its outcome was never marked unknown", async () => {
+		test("a custody record whose process has no connection open and no writer lease is acknowledged only once the operator confirms it stopped", async () => {
 			let storage = await postgres();
 			let form = version();
 			let attempt = crypto.randomUUID();
@@ -288,20 +291,28 @@ if (url) {
 					INSERT INTO credential_custody (attempt, kind, target_table, target_row, form)
 					VALUES (${attempt}::uuid, 'login-renewal', 'web_sessions', ${sessionId}, ${form})
 				`;
-				let live = await credentials(storage, "acknowledge", attempt);
+				let live = await credentials(storage, "acknowledge", attempt, "--stopped");
 				expect(live).toMatchObject({
 					status: EXIT.blocked,
 					lines: [
-						`Not acknowledged: ${attempt} is still waiting for Key Vault or under way in process "chopin fence-v1 4242.0badcafe", and may yet store what it got. Wait for it to finish, or stop that process, then run the census again.`,
+						`Not acknowledged: ${attempt} may still be under way in process "chopin fence-v1 4242.0badcafe", which has a connection open or still holds its writer lease. Wait for it to finish, or stop that process, then run the census again.`,
 					],
 				});
 				await writer.close();
 				let census = await credentials(storage, "retire", form);
 				expect(census.status).toBe(EXIT.blocked);
 				expect(census.text).toContain(
-					`Process "chopin fence-v1 4242.0badcafe" is gone, so what it got, if anything, is lost: run \`bun run credentials acknowledge ${attempt}\`; that sign-in may need a new sign-in.`,
+					`Process "chopin fence-v1 4242.0badcafe" has no connection open and its writer lease has ended, which doesn't show it stopped: it may yet store what it got. Once you've confirmed it has stopped and can't start again, run \`bun run credentials acknowledge ${attempt} --stopped\`; that sign-in may need a new sign-in.`,
 				);
-				expect((await credentials(storage, "acknowledge", attempt)).status).toBe(EXIT.done);
+				// Without the operator's word that it stopped, it stays.
+				let unsure = await credentials(storage, "acknowledge", attempt);
+				expect(unsure.status).toBe(EXIT.blocked);
+				expect(unsure.text).toContain(
+					`run \`bun run credentials acknowledge ${attempt} --stopped\``,
+				);
+				expect((await credentials(storage, "acknowledge", attempt, "--stopped")).status).toBe(
+					EXIT.done,
+				);
 				expect((await credentials(storage, "census", form)).status).toBe(EXIT.done);
 			} finally {
 				await writer.close().catch(() => {});
