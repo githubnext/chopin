@@ -202,6 +202,17 @@ test("an open that comes after its wait ended, or once its caller gave up, opens
 		...clock(),
 	}).catch(error => error);
 	expect((gaveUp as Error).message).toBe("Given up.");
+	// A caller that gives up as it hears what the wait waits on gets its own reason, even where the
+	// next ask wouldn't fit in the wait anyway.
+	let hearing = new AbortController();
+	let heard = await awaitPlannerFence({
+		ask: async () => ({ open: false, waiting: "earlier-runner-live", retryAfterMs: 60_000 }),
+		until: 30_000,
+		signal: hearing.signal,
+		waiting: () => hearing.abort(new Error("Given up while waiting.")),
+		...clock(),
+	}).catch(error => error);
+	expect((heard as Error).message).toBe("Given up while waiting.");
 	// A wait already over asks nothing.
 	let asked = 0;
 	let over = clock();
