@@ -587,6 +587,53 @@ test("the sweep ends what a dead chopin left, and nothing of a live one's or ano
 	expect(readdirSync(join(base, "windows", "control"))).toEqual([three.id]);
 });
 
+test("a sweep asked to be complete fails, having ended all it could, while it leaves anything that may still run", async () => {
+	let base = state();
+	let refuse = true;
+	let wxc = fakeWxc({
+		answer: operation =>
+			operation === "deprovision" && refuse
+				? {
+					code: 1,
+					stdout: JSON.stringify({ error: { code: "backend_error", message: "busy" } }),
+					stderr: "",
+				}
+				: undefined,
+	});
+	let sessions = windowsSessions({ state: base, wxcExec: "w", probe: probe(), run: wxc.run });
+	let dead = exited();
+	// A dead chopin's recorded session, and an account of this app no record names.
+	let recorded = await sessions.provision();
+	let unnamedOne = await sessions.provision();
+	rewrite(base, recorded, record => ({ ...record, owner: dead, ownerStart: `s${dead}` }));
+	rmSync(join(base, "windows", "sessions", `${unnamedOne.id}.json`));
+	let sweep = () =>
+		sweepSessions({
+			state: base,
+			run: wxc.run,
+			probe: probe(),
+			agentUsers: registry(base, wxc),
+			complete: true,
+		});
+	await expect(sweep()).rejects.toThrow("2 session(s) left from before may still run.");
+	refuse = false;
+	expect((await sweep()).sort()).toEqual(
+		[recorded.agentUserName, unnamedOne.agentUserName].sort(),
+	);
+	expect(wxc.accounts.size).toBe(0);
+	// A record it can't read may name a session that runs.
+	writeFileSync(join(base, "windows", "sessions", "0123456789abcdef.json"), "{");
+	await expect(sweep()).rejects.toThrow("A session record couldn't be read");
+	rmSync(join(base, "windows", "sessions", "0123456789abcdef.json"));
+	expect(await sweep()).toEqual([]);
+	// Nor one another process that still runs holds.
+	let other = await sessions.provision();
+	let alive = running();
+	rewrite(base, other, record => ({ ...record, owner: alive, ownerStart: `s${alive}` }));
+	await expect(sweep()).rejects.toThrow("1 session(s) left from before may still run.");
+	expect(wxc.accounts.has(other.agentUserName)).toBe(true);
+});
+
 test("the sweep ends the session of a chopin whose number another process now has", async () => {
 	let base = state();
 	let wxc = fakeWxc();

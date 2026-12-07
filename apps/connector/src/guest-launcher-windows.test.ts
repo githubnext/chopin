@@ -20,7 +20,13 @@ import type { Ended, Offsets, Stream } from "./guest-protocol";
 import { LAUNCH_LINE } from "./sandbox-proxy";
 import type { SessionHelper } from "./windows-helper";
 import type { FolderAccess } from "./windows-sandbox";
-import type { Session, WindowsSessions } from "./windows-session";
+import {
+	type AgentUser,
+	appIdFor,
+	sandboxIdOf,
+	type Session,
+	type WindowsSessions,
+} from "./windows-session";
 
 type Log = string[];
 
@@ -175,9 +181,13 @@ async function windowsLauncher(
 	options: {
 		accepted?: string;
 		fail?: Failing;
-		sweep?: () => Promise<unknown>;
+		/** Windows' record of the launcher's accounts, which the sweep reads; none unless said. */
+		agentUsers?: () => Promise<AgentUser[]>;
+		/** Whether `wxc-exec` refuses to deprovision a session, as the sweep asks it to. */
+		refuseDeprovision?: () => boolean;
 		/** The launcher's state folder, where a session an earlier launcher left is recorded. */
 		state?: string;
+		retryEndMs?: number;
 	} = {},
 ) {
 	let folder = mkdtempSync(join(tmpdir(), "chopin-windows-launcher-"));
@@ -196,7 +206,19 @@ async function windowsLauncher(
 			forwarder,
 			folders: fakeFolders(log),
 			sessions: fakeSessions(log, options.fail),
-			sweep: options.sweep ?? (async () => log.push("sweep sessions")),
+			agentUsers: options.agentUsers ?? (async () => (log.push("sweep sessions"), [])),
+			run: async args => {
+				let operation = args[args.indexOf("--operation") + 1]!;
+				log.push(`wxc ${operation}`);
+				return operation === "deprovision" && options.refuseDeprovision?.()
+					? {
+						code: 1,
+						stdout: JSON.stringify({ error: { code: "backend_error", message: "busy" } }),
+						stderr: "",
+					}
+					: { code: 0, stdout: JSON.stringify({ result: {} }), stderr: "" };
+			},
+			...options.retryEndMs ? { retryEndMs: options.retryEndMs } : {},
 			boot: () => "7",
 			ledger: path => mkdirSync(path, { recursive: true, mode: 0o700 }),
 		}),
@@ -355,41 +377,60 @@ describe.skipIf(process.platform === "win32")("a Windows guest's launcher", () =
 		]);
 	});
 
-	test("a signal whose stop failed leaves its launch running, and a signal sent again ends it", async () => {
+	test("a session Windows didn't end is tried again until it ends, with no request asking", async () => {
 		let log: Log = [];
-		let { client } = await windowsLauncher(log, { fail: { stops: 1 } });
+		// A signal whose stop Windows refused twice: the launch runs on meanwhile, then ends.
+		let { client } = await windowsLauncher(log, { fail: { stops: 2 }, retryEndMs: 100 });
 		await client.start("planner-1", sh("sleep 30"));
 		let heard = hear(client, "planner-1");
 		await client.signal("planner-1", "SIGTERM");
-		await settle();
+		await settle(50);
 		expect((await client.list())[0]!.ended).toBe(null);
-		await client.signal("planner-1", "SIGTERM");
 		expect((await heard.ended).signal).toBe("SIGKILL");
+		expect(log.filter(line => line === "stop A1").length).toBe(3);
+		// A failed start whose session Windows wouldn't end at once, and whose id no one asks for again.
+		let failing = await windowsLauncher(log, {
+			fail: { step: "start", stops: 1 },
+			retryEndMs: 100,
+		});
+		await failing.client.start("build-2", sh("true")).catch(() => {});
+		await settle(300);
+		expect(log.filter(line => line.endsWith(" A1") && line.startsWith("deprovision")).length)
+			.toBe(2);
 	});
 
 	test("no launch starts while a session an earlier launcher left stays", async () => {
 		let log: Log = [];
 		let state = mkdtempSync(join(tmpdir(), "chopin-windows-state-"));
 		cleanups.push(() => rmSync(state, { recursive: true, force: true }));
-		// What a launcher that died left, which the sweep couldn't end: its owner is long gone.
+		// What a launcher that died left: its owner is long gone, its account still there.
 		let records = join(state, "windows", "sessions");
 		mkdirSync(records, { recursive: true });
-		let left = join(records, "0123456789abcdef.json");
+		let account = { name: "Z9-T5", sid: "S-1-5-21-9-1033", registrationId: appIdFor(state) };
 		writeFileSync(
-			left,
+			join(records, "0123456789abcdef.json"),
 			JSON.stringify({
 				id: "0123456789abcdef",
 				owner: 2_147_483_646,
-				appId: "chopin-guest",
+				appId: appIdFor(state),
 				at: 1,
+				sandboxId: sandboxIdOf(account.name, appIdFor(state)),
+				agentUserName: account.name,
+				agentUserSid: account.sid,
 			}),
 		);
-		let { client } = await windowsLauncher(log, { state });
+		let refusing = true;
+		let { client } = await windowsLauncher(log, {
+			state,
+			agentUsers: async () => [account],
+			refuseDeprovision: () => refusing,
+		});
 		let refused = await client.start("planner-1", sh("true")).catch(error => error);
 		expect(refused.refusal).toBe("spawn-failed");
+		expect(log).toContain("wxc deprovision");
 		expect(log.some(line => line.startsWith("provision"))).toBe(false);
 		// Once a sweep ends it, launches start.
-		rmSync(left);
+		refusing = false;
 		await client.start("planner-1", sh("true"));
 		expect(log).toContain("provision A1");
 	});
@@ -411,13 +452,14 @@ describe.skipIf(process.platform === "win32")("a Windows guest's launcher", () =
 		let sweeps = 0;
 		let listed = Promise.withResolvers<void>();
 		let first = await windowsLauncher(log, {
-			sweep: async () => {
+			agentUsers: async () => {
 				sweeps++;
 				log.push(`sweep sessions ${sweeps}`);
 				if (sweeps === 1) {
 					await listed.promise;
 					throw new Error("Windows couldn't list the agent accounts.");
 				}
+				return [];
 			},
 		});
 		let starting = first.client.start("planner-1", sh("true")).catch(error => error);
