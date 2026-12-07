@@ -1680,6 +1680,61 @@ describe("the hosted MCP adapter", () => {
 		}
 	});
 
+	it("reads a document still opening for get_document from its open, without loading it from storage", async () => {
+		let context = setup();
+		let opened = await plan(context);
+		let adapter = hosted(context.auth, { lease: () => opened.lease });
+		let caller = await adapter.caller(request("Bearer allowed"));
+		if (!caller || !adapter.documents) throw new Error("document adapter unavailable");
+		let loads = spyOn(context.storage.collaboration, "load");
+		let live = Rooms.join(
+			{ data: { room: opened.channel.id, client: "mcp-opening" } } as unknown as Socket,
+		);
+		let open = Promise.withResolvers<Service.Plan>();
+		live.opening = open.promise;
+		try {
+			let reading = adapter.documents.read(caller, opened.channel.id);
+			await Bun.sleep(10);
+			expect(loads).not.toHaveBeenCalled();
+			live.plan = opened.plan;
+			open.resolve(opened.plan);
+			expect(await reading).toMatchObject({
+				id: opened.channel.id,
+				revision: opened.plan.revision,
+			});
+			expect(loads).not.toHaveBeenCalled();
+		} finally {
+			loads.mockRestore();
+			Rooms.forget(live);
+			await Service.close(opened.plan);
+		}
+	});
+
+	it("answers get_document nothing for a caller who lost access to the document while it waited for its open", async () => {
+		let context = setup();
+		let opened = await plan(context);
+		let adapter = hosted(context.auth, { lease: () => opened.lease });
+		let caller = await adapter.caller(request("Bearer allowed"));
+		if (!caller || !adapter.documents) throw new Error("document adapter unavailable");
+		let live = Rooms.join(
+			{ data: { room: opened.channel.id, client: "mcp-opening" } } as unknown as Socket,
+		);
+		let open = Promise.withResolvers<Service.Plan>();
+		live.opening = open.promise;
+		try {
+			let reading = adapter.documents.read(caller, opened.channel.id);
+			await Bun.sleep(10);
+			context.github.accessible = false;
+			live.plan = opened.plan;
+			open.resolve(opened.plan);
+			expect(await reading).toBeUndefined();
+		} finally {
+			context.github.accessible = true;
+			Rooms.forget(live);
+			await Service.close(opened.plan);
+		}
+	});
+
 	it("reads a document from storage when the open it waited for failed", async () => {
 		let context = setup();
 		let opened = await plan(context);

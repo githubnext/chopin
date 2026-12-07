@@ -266,6 +266,9 @@ function document(value: Document): PublicDocument & { url?: string } {
 	};
 }
 
+/** What a read of an open document answers when the document closed before the read reached it. */
+const CLOSED = Symbol("closed");
+
 /** How long a read waits for a document's open in flight before it reads the document from storage. */
 const OPENING_READ_WAIT_MS = 5_000;
 
@@ -678,6 +681,15 @@ export function hosted(
 		directRepositoryFor(auth, caller, owner, name);
 	let locatedChannel = (caller: HostedCaller, locator: string) =>
 		locateDocument(auth, caller, locator);
+	/**
+	 * Whether `caller` still reaches document `id`, asked again after a read waited for its open:
+	 * its repository first, as GitHub can take a while to answer, then, last, its grant or launch.
+	 */
+	let stillReaches = async (caller: HostedCaller, id: string) => {
+		let again = await locatedChannel(caller, id);
+		if (typeof again !== "object" || again.channel.id !== id) return false;
+		return await caller.standing?.() !== "ended";
+	};
 	/** Now on the database's clock, which signing a person out everywhere is stamped on. */
 	let storedNow = async () => auth.storage.now ? await auth.storage.now() : auth.clock();
 	/** What a build answers when its person's sign-in, or the caller's grant or launch, has ended. */
@@ -1098,76 +1110,89 @@ export function hosted(
 					}
 					: undefined;
 
-				let live = Rooms.get(channel.id)?.plan;
-				if (live) {
+				let answer = async (live: Plan.Plan | undefined) => {
+					if (live) {
+						try {
+							let read = await Plan.exclusive(live, async () => {
+								// A document closed meanwhile is read from storage, which its close wrote.
+								if (Rooms.get(channel.id)?.plan !== live || live.persistence.closing) {
+									return CLOSED;
+								}
+								let source = Plan.source(live);
+								// Where its blocks are, from what its conversion parsed, so reading it parses none of it.
+								knownBlocks(source, Room.blockLines(live.document));
+								let planState = planStateView(live.planState, live.revision, false);
+								let base = {
+									...document({
+										id: channel.id,
+										title: channel.title,
+										...(channel.description ? { description: channel.description.value } : {}),
+										creation: live.creation,
+										source,
+										revision: live.revision,
+										archivedAt: channel.archivedAt,
+										url,
+									}),
+									...(planState ? { planState } : {}),
+								};
+								if (!filter) return base;
+								let { decisions, decisionCounts } = readDecisions(
+									live.records,
+									live.questions,
+									live.conversationPlan,
+									filter,
+								);
+								return { ...base, decisions, decisionCounts };
+							});
+							if (read !== CLOSED) return read;
+						} catch {
+							return undefined;
+						}
+					}
+
+					let stored = await Plan.loadStored(auth.storage, channel.id, auth.clock());
+					if (
+						!stored
+						|| stored.channel.id !== channel.id
+						|| stored.channel.repositoryId !== channel.repositoryId
+						|| stored.channel.repositoryOwner !== channel.repositoryOwner
+						|| stored.channel.repositoryName !== channel.repositoryName
+					) return undefined;
 					try {
-						return await Plan.exclusive(live, async () => {
-							let source = Plan.source(live);
-							// Where its blocks are, from what its conversion parsed, so reading it parses none of it.
-							knownBlocks(source, Room.blockLines(live.document));
-							let planState = planStateView(live.planState, live.revision, false);
-							let base = {
-								...document({
-									id: channel.id,
-									title: channel.title,
-									...(channel.description ? { description: channel.description.value } : {}),
-									creation: live.creation,
-									source,
-									revision: live.revision,
-									archivedAt: channel.archivedAt,
-									url,
-								}),
-								...(planState ? { planState } : {}),
-							};
-							if (!filter) return base;
-							let { decisions, decisionCounts } = readDecisions(
-								live.records,
-								live.questions,
-								live.conversationPlan,
-								filter,
-							);
-							return { ...base, decisions, decisionCounts };
-						});
+						let projected = await Plan.readStored(stored);
+						let planState = planStateView(projected.planState, projected.revision, false);
+						let base = {
+							...document({
+								id: channel.id,
+								title: channel.title,
+								...(channel.description ? { description: channel.description.value } : {}),
+								creation: projected.creation,
+								source: projected.source,
+								revision: projected.revision,
+								archivedAt: channel.archivedAt,
+								url,
+							}),
+							...(planState ? { planState } : {}),
+						};
+						if (!filter) return base;
+						let { decisions, decisionCounts } = readDecisions(
+							projected.records ?? [],
+							projected.openQuestions,
+							projected.conversationPlan,
+							filter,
+						);
+						return { ...base, decisions, decisionCounts };
 					} catch {
 						return undefined;
 					}
-				}
-
-				let stored = await Plan.loadStored(auth.storage, channel.id, auth.clock());
-				if (
-					!stored
-					|| stored.channel.id !== channel.id
-					|| stored.channel.repositoryId !== channel.repositoryId
-					|| stored.channel.repositoryOwner !== channel.repositoryOwner
-					|| stored.channel.repositoryName !== channel.repositoryName
-				) return undefined;
-				try {
-					let projected = await Plan.readStored(stored);
-					let planState = planStateView(projected.planState, projected.revision, false);
-					let base = {
-						...document({
-							id: channel.id,
-							title: channel.title,
-							...(channel.description ? { description: channel.description.value } : {}),
-							creation: projected.creation,
-							source: projected.source,
-							revision: projected.revision,
-							archivedAt: channel.archivedAt,
-							url,
-						}),
-						...(planState ? { planState } : {}),
-					};
-					if (!filter) return base;
-					let { decisions, decisionCounts } = readDecisions(
-						projected.records ?? [],
-						projected.openQuestions,
-						projected.conversationPlan,
-						filter,
-					);
-					return { ...base, decisions, decisionCounts };
-				} catch {
-					return undefined;
-				}
+				};
+				let { plan: opened, waited } = await openedPlan(channel.id, caller.signal);
+				if (caller.signal?.aborted) return undefined;
+				let read = await answer(opened);
+				// Whoever asked may have lost access to the document while the read waited for its open.
+				if (waited && !await stillReaches(caller, channel.id)) return undefined;
+				if (caller.signal?.aborted) return undefined;
+				return read;
 			},
 		},
 		rename: {
@@ -1939,14 +1964,7 @@ export function hosted(
 						let buildHeld = await callbacks.heldBuild?.(channel.id);
 						// Whoever asked may have lost access to the document while the read waited for its
 						// open: asked again, last, before anything of it is answered.
-						if (waited) {
-							let again = await locatedChannel(caller, channel.id);
-							if (typeof again !== "object" || again.channel.id !== channel.id) {
-								return "forbidden" as const;
-							}
-							// Last, as GitHub's answer can take a while: a grant or launch ended meanwhile counts.
-							if (await caller.standing?.() === "ended") return "forbidden" as const;
-						}
+						if (waited && !await stillReaches(caller, channel.id)) return "forbidden" as const;
 						if (caller.signal?.aborted) return undefined;
 						if (!buildHeld) return implementation;
 						return implementation
