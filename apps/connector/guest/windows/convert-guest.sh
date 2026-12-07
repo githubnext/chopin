@@ -284,7 +284,12 @@ build="$(guest_ps "$run/agent.sock" '$v = Get-ItemProperty "HKLM:\SOFTWARE\Micro
 frozen="$(python3 "$qga" "$run/agent.sock" call guest-fsfreeze-freeze)" || fail "VSS couldn't freeze the guest's volumes."
 thawed="$(python3 "$qga" "$run/agent.sock" call guest-fsfreeze-thaw)" || fail "the thaw after a freeze of $frozen volumes failed."
 [[ "$frozen" =~ ^[1-9][0-9]*$ && "$thawed" == "$frozen" ]] || fail "VSS froze $frozen volumes and thawed $thawed."
-say "VSS froze and thawed $frozen volumes"
+# A host with a read-only FAT32 tools disk attached freezes C: alone, because VSS refuses that disk's volume.
+frozen="$(python3 "$qga" "$run/agent.sock" call guest-fsfreeze-freeze-list '{"mountpoints":["C:\\"]}')" ||
+  fail "the guest agent couldn't freeze C: alone (guest-fsfreeze-freeze-list): prepare-guest.ps1 allows that command."
+thawed="$(python3 "$qga" "$run/agent.sock" call guest-fsfreeze-thaw)" || fail "the thaw after a freeze of C: alone failed."
+[[ "$frozen" == 1 && "$thawed" == 1 ]] || fail "VSS froze $frozen volumes for C: alone and thawed $thawed."
+say "VSS froze and thawed every volume, and C: alone"
 python3 "$qga" "$run/agent.sock" call guest-fstrim > /dev/null || fail "TRIM through the guest agent failed."
 if python3 "$qga" "$run/agent.sock" call guest-file-open '{"path":"C:\\Windows\\win.ini"}' > /dev/null 2>&1; then
   fail "the guest agent answers guest-file-open, so its list of allowed commands isn't set."

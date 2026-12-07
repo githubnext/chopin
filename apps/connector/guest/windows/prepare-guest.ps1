@@ -85,12 +85,15 @@ $VssProvider = Get-Service -Name 'QEMU Guest Agent VSS Provider' -ErrorAction Si
 if (-not $VssProvider) { Stop-Prepare "the guest tools installed no QEMU Guest Agent VSS Provider, which the agent needs to freeze the disk. Check $Log." }
 
 # The agent on COM1, answering only the commands the host uses. --retry-path keeps it running instead of exiting when
-# it can't open the port. guest-exec and guest-exec-status run identity.ps1 at each wake.
+# it can't open the port. guest-exec and guest-exec-status run identity.ps1 at each wake. guest-fsfreeze-freeze-list
+# freezes C: alone: VSS refuses the volume of a read-only FAT32 tools disk, so with one attached a freeze of every
+# volume fails.
 $AgentKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\QEMU-GA'
 $ImagePath = (Get-ItemProperty -LiteralPath $AgentKey).ImagePath
 if ($ImagePath -notmatch '^\s*"([^"]+qemu-ga\.exe)"') { Stop-Prepare "QEMU-GA's command line is $ImagePath, which doesn't start with the quoted path of qemu-ga.exe." }
 $Commands = 'guest-sync', 'guest-sync-delimited', 'guest-ping', 'guest-info', 'guest-get-osinfo', 'guest-get-time', 'guest-set-time',
-	'guest-fsfreeze-status', 'guest-fsfreeze-freeze', 'guest-fsfreeze-thaw', 'guest-fstrim', 'guest-shutdown', 'guest-exec', 'guest-exec-status'
+	'guest-fsfreeze-status', 'guest-fsfreeze-freeze', 'guest-fsfreeze-freeze-list', 'guest-fsfreeze-thaw', 'guest-fstrim', 'guest-shutdown',
+	'guest-exec', 'guest-exec-status'
 Set-ItemProperty -LiteralPath $AgentKey -Name ImagePath -Value ('"{0}" -d -m isa-serial -p COM1 --retry-path --allow-rpcs={1}' -f $Matches[1], ($Commands -join ','))
 
 # identity.ps1, which the host runs at each wake, where only administrators can change it.
