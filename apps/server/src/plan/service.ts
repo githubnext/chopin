@@ -297,7 +297,6 @@ type Captured = {
 	revision: number;
 	epoch: string;
 	source: string;
-	sourceHash: string;
 	/**
 	 * The document's Yjs state: whole where the caller stores it whole (`capture`'s `whole`), and
 	 * otherwise what changed in it since the last commit (`changed`, none when nothing did), with its
@@ -378,13 +377,15 @@ function captureAnchors(plan: Plan): Captured | undefined {
 		|| plan.conversationPlanJobs !== held.jobs || plan.threads.size !== held.threads.size
 	) return undefined;
 	let threads: JsonValue[] = [];
-	let placed = new Map(held.threads);
+	// Copied only where typing moved a thread: what most batches do is type where none is.
+	let placed: Anchored["threads"] | undefined;
 	for (let [id, record] of plan.threads) {
 		let before = held.threads.get(id);
 		if (before?.record === record) continue;
 		// Typing moves a thread; anything else about it, even written in place since, saves it whole.
 		if (!before || fixed(record) !== before.fixed) return undefined;
 		threads.push(JSON.parse(JSON.stringify(record)) as JsonValue);
+		placed ??= new Map(held.threads);
 		placed.set(id, { record, fixed: before.fixed });
 	}
 	if (restOf(plan) !== held.rest) return undefined;
@@ -396,14 +397,13 @@ function captureAnchors(plan: Plan): Captured | undefined {
 		revision: plan.revision,
 		epoch: plan.document.epoch,
 		source,
-		sourceHash: sourceHash(source),
 		...changedSince(plan),
 		vector: Y.encodeStateVector(plan.document.doc),
 		sidecar: null,
 		sidecarText: "",
 		chat: durable.storedChat ?? chatPart([]),
 		anchors: { threads, revision: plan.revision, documentSeq: plan.document.seq },
-		anchored: { ...held, threads: placed },
+		anchored: placed ? { ...held, threads: placed } : held,
 	};
 }
 
@@ -759,7 +759,6 @@ function capture(
 		revision: plan.revision,
 		epoch: plan.document.epoch,
 		source,
-		sourceHash: sourceHash(source),
 		// Written out whole only where a caller stores it whole, or the document is not the one last
 		// committed. A commit keeps what changed since the last one: never the whole history again.
 		...(whole || plan.persistence?.committedEpoch !== plan.document.epoch
@@ -1273,6 +1272,19 @@ export function sourceHash(source: string): string {
 	return `sha256:${createHash("sha256").update(source).digest("hex")}`;
 }
 
+/**
+ * `target` with its `sourceHash` worked out when first read. A commit tells every document change
+ * to readers that take the hash of only some of them (the last of a history window, a summary when
+ * it runs), and hashing the whole document on every commit costs more as it grows.
+ */
+function hashedWhenRead(target: Omit<DocumentTarget, "sourceHash">): DocumentTarget {
+	let hash: string | undefined;
+	return Object.defineProperty(target, "sourceHash", {
+		enumerable: true,
+		get: () => hash ??= sourceHash(target.source),
+	}) as DocumentTarget;
+}
+
 /** Build the complete revision-zero state published with a newly created channel. */
 export async function initial(
 	source: string,
@@ -1543,18 +1555,17 @@ async function commitHosted(
 			try {
 				// A change nobody says was theirs is nobody's: never guessed from a turn running meanwhile.
 				let cause = durable.editor ?? durable.author ?? durable.cause ?? null;
-				durable.onDocumentPersisted({
+				durable.onDocumentPersisted(hashedWhenRead({
 					channelId: durable.channelId,
 					revision: captured.revision,
 					source: captured.source,
-					sourceHash: captured.sourceHash,
 					...(durable.editor ? { editor: durable.editor, previousSource } : {}),
 					...(durable.editor ?? durable.author
 						? { author: durable.editor ?? durable.author }
 						: {}),
 					...(durable.newSession ? { newSession: true } : {}),
 					cause,
-				});
+				}));
 			} catch (err) {
 				console.warn(`[plan] could not schedule derived work for ${durable.channelId}:`, err);
 			}
@@ -2673,7 +2684,7 @@ async function commit(plan: Plan): Promise<void> {
 	let before = questionsSignature(plan);
 	let previousRecords = new Map(plan.records);
 	let previousThreads = new Map(plan.threads);
-	let settled: Comments.Settled = { removed: [], returned: [] };
+	let settled: Comments.Settled = { removed: [], returned: [], followed: [] };
 	try {
 		Questions.rebase(plan);
 		// A batch that only changed some blocks leaves the threads on others as they were.
@@ -2684,7 +2695,6 @@ async function commit(plan: Plan): Promise<void> {
 				changed: new Set(outcome.changed.map(index => digestsBefore[index]!)),
 			},
 		);
-		let rebased = new Map(plan.threads);
 		settled = Comments.settle(
 			plan,
 			previousThreads,
@@ -2692,7 +2702,7 @@ async function commit(plan: Plan): Promise<void> {
 			blocksBefore,
 		);
 		relationshipsChanged = moved
-			|| [...plan.threads].some(([id, record]) => rebased.get(id) !== record)
+			|| settled.removed.length + settled.returned.length + settled.followed.length > 0
 			|| questionsSignature(plan) !== before;
 	} catch (err) {
 		console.error("[plan] could not carry anchors forward:", err);

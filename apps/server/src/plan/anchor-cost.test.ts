@@ -5,6 +5,7 @@
  */
 
 import { describe, expect, it, spyOn } from "bun:test";
+import * as crypto from "node:crypto";
 import * as lexical from "lexical";
 import { $getRoot, $isParagraphNode, $isTextNode } from "lexical";
 import * as Y from "yjs";
@@ -93,4 +94,37 @@ describe("carrying anchors through an edit", () => {
 		expect(reads[1]).toBe(reads[0]);
 		expect(reads[2]).toBe(reads[0]);
 	}, 30_000);
+});
+
+describe("committing typing", () => {
+	/**
+	 * Hashing the whole document costs more as it grows. A typing commit hashes only what it was
+	 * sent; the document's hash is worked out for whoever reads it, when they do.
+	 */
+	it("hashes less than the document it commits", async () => {
+		let { plan, type, close } = await commented(0);
+		try {
+			await type("first");
+			let hashed = 0;
+			let create = crypto.createHash;
+			let hashes = spyOn(crypto, "createHash").mockImplementation((...args) => {
+				let hash = create(...args);
+				let update = hash.update.bind(hash);
+				hash.update = ((data: string | NodeJS.ArrayBufferView) => {
+					hashed += typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
+					return update(data as string);
+				}) as typeof hash.update;
+				return hash;
+			});
+			try {
+				await type("second");
+			} finally {
+				hashes.mockRestore();
+			}
+			expect(hashed).toBeGreaterThan(0);
+			expect(hashed).toBeLessThan(Service.source(plan).length);
+		} finally {
+			await close();
+		}
+	});
 });

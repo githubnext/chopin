@@ -251,8 +251,11 @@ function names(record: Record, digests: ReadonlySet<string>): boolean {
 		|| !!record.result?.anchors.some(anchor => digests.has(anchor.digest));
 }
 
-/** What one edit did to threads: those it took every word of, and those whose words it brought back. */
-export type Settled = { removed: string[]; returned: string[] };
+/**
+ * What one edit did to threads: those it took every word of, those whose words it brought back, and
+ * those whose words it moved into a block it wrote (`followed`).
+ */
+export type Settled = { removed: string[]; returned: string[]; followed: string[] };
 
 /**
  * Whether an open thread has nothing left in the document.
@@ -290,6 +293,7 @@ export function settle(
 ): Settled {
 	let removed: string[] = [];
 	let returned: string[] = [];
+	let followed: string[] = [];
 
 	for (let [id, record] of plan.threads) {
 		if (record.status === "open" && gone(record)) {
@@ -300,6 +304,7 @@ export function settle(
 				: undefined;
 			if (moved) {
 				plan.threads.set(id, { ...record, passage: moved });
+				followed.push(id);
 				continue;
 			}
 			plan.threads.set(id, {
@@ -327,7 +332,7 @@ export function settle(
 		returned.push(id);
 	}
 
-	return { removed, returned };
+	return { removed, returned, followed };
 }
 
 /** Tell the room what `settle` did, once it is durable. */
