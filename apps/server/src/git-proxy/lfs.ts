@@ -192,12 +192,15 @@ function parseAndSanitizeBatch(
 function leaksInstallationToken(parsedAnswer: unknown, installationToken: string): boolean {
 	if (!installationToken) return false;
 	let serialized = JSON.stringify(parsedAnswer);
-	let decodedUri = serialized;
-	try {
-		decodedUri = decodeURIComponent(serialized);
-	} catch {
-		// keep raw serialized when percent sequences aren't valid UTF-8
-	}
+	// Decode valid percent-encoded UTF-8 sequences independently so an unrelated bare `%` or
+	// invalid escape elsewhere in the JSON cannot disable decoding of an encoded token.
+	let decodedUri = serialized.replace(/(?:%[0-9a-fA-F]{2})+/g, match => {
+		try {
+			return decodeURIComponent(match);
+		} catch {
+			return match;
+		}
+	});
 	let needles = new Set<string>([
 		installationToken,
 		encodeURIComponent(installationToken),
