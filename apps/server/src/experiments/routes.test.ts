@@ -3745,6 +3745,58 @@ test("a setup that doesn't finish in time leaves a plain clone, and its document
 		]]);
 	}));
 
+test("a base the pool image helper found too large to check isn't built again at that commit and image, and each document that waited is told why", () =>
+	withImds(async fixture => {
+		let notices: Array<[string, string]> = [];
+		let { context, builder } = await builderPool(fixture, { notices });
+		let line = "Chopin couldn't build this repository's base at commit ccccccc: its machine image "
+			+ "found it too large to check. New sessions start from a plain clone of the repository until "
+			+ "its default branch moves to another commit or the machine image changes. The log of the "
+			+ "machine that built it has the size and the limit.";
+		let first = await builder("vm-builder", crypto.randomUUID());
+		let next = await builder("vm-builder-2", crypto.randomUUID());
+		let other = await builder("vm-builder-3", crypto.randomUUID(), "2026.1206.0900");
+		await context.runtime.requestBase(first.machine.id, context.documentId);
+		let job = await (await first.ask("/api/connector/base-build")).json();
+		expect(job.commit).toBe("c".repeat(40));
+		// A reason is one of Chopin's own: never words from the machine.
+		expect(
+			(await first.ask("/api/connector/base-build/result", {
+				lease: job.leaseId,
+				failed: true,
+				reason: "the image is 9 GiB",
+			})).status,
+		).toBe(400);
+		expect(
+			(await first.ask("/api/connector/base-build/result", {
+				lease: job.leaseId,
+				failed: true,
+				reason: "too-large",
+			})).status,
+		).toBe(204);
+		expect(notices).toEqual([[context.documentId, line]]);
+		// An hour on, another document's Planner asks: the head is the same commit, so no builder is
+		// leased for it, and that document is told why.
+		context.clock.offset += 60 * 60_000;
+		let second = await context.document();
+		await context.runtime.requestBase(next.machine.id, second);
+		expect((await next.ask("/api/connector/base-build")).status).toBe(204);
+		expect(context.runtime.runnerState(next.machine.id)).toMatchObject({ vm: "spare" });
+		expect(notices).toEqual([[context.documentId, line], [second, line]]);
+		// Another pool image builds that commit again.
+		await context.runtime.requestBase(other.machine.id, second);
+		let rebuilt = await other.ask("/api/connector/base-build");
+		expect(rebuilt.status).toBe(200);
+		expect((await rebuilt.json()).commit).toBe("c".repeat(40));
+		// Once the default branch moves on, the first image builds the new commit.
+		context.clock.offset += 60 * 60_000;
+		context.auth.github.branchHead = async () => "d".repeat(40);
+		await context.runtime.requestBase(next.machine.id, second);
+		let moved = await next.ask("/api/connector/base-build");
+		expect(moved.status).toBe(200);
+		expect((await moved.json()).commit).toBe("d".repeat(40));
+	}));
+
 test("a base build of a repository the App can't read takes no builder, and isn't asked for again within the hour", () =>
 	withImds(async fixture => {
 		let { context, builder } = await builderPool(fixture);

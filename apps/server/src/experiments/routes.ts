@@ -7531,6 +7531,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let wanted = offered?.wanted;
 		let commit = offered && await baseCommit(offered);
 		if (offered && !commit) baseBuilds!.unbuildable(offered, pushes);
+		// A base the pool image helper found too large to check at that commit, on that image, is too
+		// large however often it is built: nothing is built until the default branch moves or the pool
+		// image changes, and the documents that waited on it are told why.
+		if (offered && commit && await auth.storage.machines.baseTooLarge(offered.key, commit)) {
+			let told = baseBuilds!.unbuildable(offered, pushes);
+			let line = NOTICES["base-too-large"](commit.slice(0, 7));
+			for (let documentId of told) options.plannerNotice?.(documentId, line);
+			commit = undefined;
+		}
 		let lease = await connections.locked("pool", async () => {
 			await readPoolRunners();
 			let held = builderOf(runnerOf(machine.id));
@@ -7597,7 +7606,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			rawSha256: z.string().regex(SHA256),
 			compactSha256: z.string().regex(SHA256),
 		}),
-		z.strictObject({ lease: z.uuid(), failed: z.literal(true) }),
+		z.strictObject({
+			lease: z.uuid(),
+			failed: z.literal(true),
+			// Why, where it is one of Chopin's own: never words from the machine.
+			reason: z.literal("too-large").optional(),
+		}),
 	]);
 	/** A recorded base as a builder's report is answered with it. */
 	let baseAnswer = (base: SnapshotBase) =>
@@ -7674,19 +7688,41 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let failed = await connections.locked("pool", async () => {
 				// Accepted in storage first, and only under the token that asked and a lease still open,
 				// which spends the builder there: a token replaced meanwhile ends nothing, and once
-				// spent, a replacement can't bring it back.
+				// spent, a replacement can't bring it back. A base too large to check is kept so with it.
 				if (
 					!await auth.storage.machines.endBuilder(
 						options.lease(),
 						lease.id,
 						auth.clock(),
 						machine.tokenHash,
+						...report.reason ? [report.reason] as const : [],
 					)
-				) return false;
+				) return undefined;
+				// Too large, its build ends here, as one that recorded a base does, so its documents are told.
+				let documents: string[] = [];
+				if (report.reason) {
+					let carried = baseBuilds!.carried(lease.id);
+					documents = baseBuilds!.ended(lease.id, "none");
+					if (carried !== undefined) {
+						fulfilWanted(
+							{ repositoryId: lease.repositoryId, os: lease.os, image: lease.image },
+							carried,
+						);
+					}
+				}
 				await runnerEvent(machine.id, { type: "build-failed" });
-				return true;
+				return documents;
 			});
 			if (!failed) return ended();
+			if (report.reason) {
+				console.info(
+					`chopin: pool base too large to check machine=${machine.id} lease=${lease.id} `
+						+ `repository=${lease.repositoryId} commit=${lease.commit} os=${lease.os} `
+						+ `image=${lease.image}`,
+				);
+				let line = NOTICES["base-too-large"](lease.commit.slice(0, 7));
+				for (let documentId of failed) options.plannerNotice?.(documentId, line);
+			}
 			return new Response(null, { status: 204 });
 		}
 		let { digest, kind, guestBase } = attested(report.attestation, report.setup);

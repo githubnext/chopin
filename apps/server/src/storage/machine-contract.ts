@@ -1366,6 +1366,120 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		it("says a commit's base was too large to check once the builder of a lease at it ends so, until a later lease at it records a base", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await owner(storage);
+				let lease = await testLease(storage);
+				let tokens = new Map<string, Uint8Array>();
+				let key = { repositoryId: id("repository"), os: "linux" as const, image: "2026.1205.1345" };
+				let a = "a".repeat(40);
+				/** A builder lease at `commit`, `ms` after the first, its machine's helper key bound. */
+				let leased = async (commit: string, ms: number, image = key.image) => {
+					let input = machine(userId, {
+						owner: { kind: "pool" },
+						repositories: [],
+						autoRun: false,
+						vmId: crypto.randomUUID(),
+					});
+					delete input.credentials;
+					await storage.machines.create(input);
+					tokens.set(input.id, input.tokenHash);
+					let now = new Date();
+					let nonce = String(5_000_000_000 + Math.floor(Math.random() * 5e9));
+					let challenge = {
+						nonce,
+						purpose: "register-key" as const,
+						machineId: input.id,
+						payload: id("payload"),
+						issuedAt: now,
+						expiresAt: new Date(now.getTime() + 60_000),
+					};
+					expect(await storage.machines.reservePoolImageChallenge(challenge, now)).toBe("reserved");
+					expect(
+						await storage.machines.bindPoolImageKey(input, input.vmId!, "k".repeat(43), {
+							nonce,
+							purpose: "register-key",
+							payload: challenge.payload,
+							expiresAt: challenge.expiresAt,
+							documentExpiresAt: challenge.expiresAt,
+						}, now),
+					).toBe(true);
+					let at = new Date(now.getTime() + ms);
+					let builder: BuilderLeaseRecord = {
+						id: crypto.randomUUID(),
+						machineId: input.id,
+						baseId: crypto.randomUUID(),
+						...key,
+						image,
+						repositoryOwner: "octo-org",
+						repositoryName: "score",
+						commit,
+						keyId: "0123456789abcdef",
+						leasedAt: at,
+						expiresAt: new Date(at.getTime() + 60 * 60_000),
+					};
+					expect(await storage.machines.leaseBuilder(lease, builder, at, input.tokenHash)).toBe(
+						true,
+					);
+					return builder;
+				};
+				let end = (builder: BuilderLeaseRecord, reason?: "too-large", token?: Uint8Array) =>
+					storage.machines.endBuilder(
+						lease,
+						builder.id,
+						new Date(),
+						token ?? tokens.get(builder.machineId)!,
+						...reason ? [reason] as const : [],
+					);
+				expect(await storage.machines.baseTooLarge(key, a)).toBe(false);
+				// A builder that ended with no reason says nothing of it.
+				let plain = await leased(a, 0);
+				expect(await end(plain)).toBe(true);
+				expect(await storage.machines.baseTooLarge(key, a)).toBe(false);
+				// Only the builder that holds its lease, with its machine's token now, says so.
+				let large = await leased(a, 1);
+				expect(await end(large, "too-large", tokens.get(plain.machineId))).toBe(false);
+				expect(await storage.machines.baseTooLarge(key, a)).toBe(false);
+				expect(await end(large, "too-large")).toBe(true);
+				expect(await end(large, "too-large")).toBe(false);
+				expect(await storage.machines.baseTooLarge(key, a)).toBe(true);
+				// Only of that repository, OS, image and commit.
+				expect(await storage.machines.baseTooLarge(key, "b".repeat(40))).toBe(false);
+				expect(await storage.machines.baseTooLarge({ ...key, image: "2026.1206.0900" }, a))
+					.toBe(false);
+				expect(await storage.machines.baseTooLarge({ ...key, os: "windows" }, a)).toBe(false);
+				expect(await storage.machines.baseTooLarge({ ...key, repositoryId: id("repository") }, a))
+					.toBe(false);
+				// A later lease at it that records a base, as one an earlier release made may: it fits now.
+				let fits = await leased(a, 2);
+				expect(await storage.machines.baseTooLarge(key, a)).toBe(true);
+				expect(
+					await storage.machines.recordBase(
+						lease,
+						{
+							id: fits.baseId,
+							builderLease: fits.id,
+							...key,
+							kind: "blueprint",
+							digest: "d".repeat(64),
+							contentId: `base-${"c".repeat(32)}`,
+							rawSha256: "1".repeat(64),
+							compactSha256: "2".repeat(64),
+							machineId: fits.machineId,
+							keyId: fits.keyId,
+							recordedAt: new Date(),
+						},
+						new Date(),
+						tokens.get(fits.machineId)!,
+					),
+				).toBe("recorded");
+				expect(await storage.machines.baseTooLarge(key, a)).toBe(false);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("keeps each base's last ask, the one it takes later, and lists those asked within a time", async () => {
 			let storage = await openedStorage(factory);
 			try {

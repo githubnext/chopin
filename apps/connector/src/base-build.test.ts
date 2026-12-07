@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { type BaseBuildRuntime, runBaseBuild } from "./base-build";
+import { ConnectorError } from "./mcp";
 
 let clean = { signed: "clean checkout" };
 let prepared = { signed: "checkout with setup" };
@@ -202,6 +203,29 @@ test("a checkpoint refusal ends the build without an upload", async () => {
 	await expect(run(runtime)).resolves.toBe("failed");
 	expect(events).toEqual(["mount", "clone", "detach", "report"]);
 	expect(reports).toEqual([{ lease: leaseId, failed: true }]);
+});
+
+test("a checkpoint the pool image helper finds too large to check reports the build as too large, and leaves the helper's words in this machine's log", async () => {
+	let { runtime, events, reports } = builder({ ok: true });
+	let words = "The image's digest would read 41 GiB, more than the 32 GiB the helper checks.";
+	runtime.checkpoint = async () => {
+		throw new ConnectorError("pool-image-too-large", words);
+	};
+	let told: string[] = [];
+	await expect(
+		runBaseBuild({
+			leaseId,
+			deadline: performance.now() + 60 * 60_000,
+			runtime,
+			signal: new AbortController().signal,
+			told: line => told.push(line),
+		}),
+	).resolves.toBe("failed");
+	expect(events).toEqual(["mount", "clone", "detach", "report"]);
+	expect(reports).toEqual([{ lease: leaseId, failed: true, reason: "too-large" }]);
+	expect(told).toEqual([
+		`The pool image helper found this repository's base too large to check: ${words}`,
+	]);
 });
 
 test("a lease already over, or a stop already asked, starts nothing and reports nothing", async () => {

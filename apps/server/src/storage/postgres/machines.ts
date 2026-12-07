@@ -894,7 +894,7 @@ export class PostgresMachineStore implements MachineStore {
 			return row ? Number(row.leftMs) : undefined;
 		});
 	}
-	endBuilder(lease: Lease, id: string, now: Date, tokenHash: Uint8Array) {
+	endBuilder(lease: Lease, id: string, now: Date, tokenHash: Uint8Array, reason?: "too-large") {
 		return this.run("end a builder lease", () =>
 			this.sql.begin(async transaction => {
 				await this.fence(transaction, lease);
@@ -909,8 +909,29 @@ export class PostgresMachineStore implements MachineStore {
 				`;
 				if (!held) return false;
 				await transaction`UPDATE machines SET spent_at = ${now} WHERE id = ${held.id}`;
+				if (reason) {
+					await transaction`UPDATE builder_leases SET ended_reason = ${reason} WHERE id = ${id}`;
+				}
 				return true;
 			}));
+	}
+	baseTooLarge(key: { repositoryId: string; os: PoolOs; image: string }, commit: string) {
+		return this.run("read whether a base was too large to check", async () => {
+			let [row] = await this.sql<{ large: boolean }[]>`
+				SELECT EXISTS (
+					SELECT 1 FROM builder_leases b
+					WHERE b.repository_id = ${key.repositoryId} AND b.os = ${key.os}
+						AND b.image = ${key.image} AND b.commit_sha = ${commit}
+						AND b.ended_reason = 'too-large'
+						AND NOT EXISTS (
+							SELECT 1 FROM builder_leases l JOIN snapshot_bases s ON s.builder_lease_id = l.id
+							WHERE l.repository_id = b.repository_id AND l.os = b.os AND l.image = b.image
+								AND l.commit_sha = b.commit_sha AND l.leased_at > b.leased_at
+						)
+				) AS large
+			`;
+			return !!row?.large;
+		});
 	}
 	recordBase(lease: Lease, recorded: SnapshotBase, _now: Date, tokenHash: Uint8Array) {
 		return this.run(
