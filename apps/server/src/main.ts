@@ -1886,7 +1886,7 @@ async function holdBuildPress(
 	frame: { rid: string; requestId: string; planRevision: number },
 	room: Rooms.Room,
 	holds: BuildHolds,
-	/** When it was pressed and its presser's generation then, read before its sign-in was checked. */
+	/** When it was pressed and its presser's generation then, read before its sign-in was checked again. */
 	pressed?: { asked: string; generation?: number },
 ): Promise<void> {
 	let opened = room.plan!;
@@ -2682,8 +2682,8 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 					return;
 				}
 				// A Build press is made as of now, on the database's clock, before its sign-in is checked
-				// below, as a browser's Build is: one kept counts from here, so signing its presser out
-				// everywhere from here on ends it.
+				// again for the Build below, as a browser's Build is: one kept counts from here, so
+				// signing its presser out everywhere from here on ends it.
 				let pressed = frame.build && buildHoldService
 					? await buildHoldService.pressedAt(ws.data.principalId)
 					: undefined;

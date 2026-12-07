@@ -538,6 +538,18 @@ export function buildHolds(deps: BuildHoldDeps) {
 	}
 
 	/**
+	 * When a press is made, on the database's clock, and its presser's sign-out generation then
+	 * (`BuildHoldOptions.asked`, `generation`): read as the press is handled, before its sign-in is
+	 * checked again for the Build, so the build it leads to counts from before that check and the
+	 * login's last one at admission, and signing its presser out everywhere after it ends the press.
+	 */
+	async function pressedAt(userId: string): Promise<{ asked: string; generation?: number }> {
+		let asked = (deps.storedNow ? await deps.storedNow() : deps.now()).toISOString();
+		let generation = await deps.signOutGeneration?.(userId);
+		return { asked, ...(generation === undefined ? {} : { generation }) };
+	}
+
+	/**
 	 * Admits a press on a document whose Planner isn't attached: what is kept is consent to build
 	 * the revision the presser saw (`press.planRevision`), checked against the document's
 	 * (`current`) before anything waits, and kept as it is, however the document moves on while
@@ -546,18 +558,6 @@ export function buildHolds(deps: BuildHoldDeps) {
 	 * machine for the session, or no agent client on a server without machines) is refused with
 	 * the session's reason.
 	 */
-	/**
-	 * When a press is made, on the database's clock, and its presser's sign-out generation then
-	 * (`BuildHoldOptions.asked`, `generation`): read before its sign-in is checked, so the build it
-	 * leads to counts from before that check, and signing its presser out everywhere after it ends
-	 * the press.
-	 */
-	async function pressedAt(userId: string): Promise<{ asked: string; generation?: number }> {
-		let asked = (deps.storedNow ? await deps.storedNow() : deps.now()).toISOString();
-		let generation = await deps.signOutGeneration?.(userId);
-		return { asked, ...(generation === undefined ? {} : { generation }) };
-	}
-
 	async function admit(input: {
 		press: BuildPress;
 		current: () => number | Promise<number>;
@@ -566,9 +566,9 @@ export function buildHolds(deps: BuildHoldDeps) {
 		/** The Chopin login it was pressed under, read again last, just before it is kept. */
 		sessionId?: string;
 	}): Promise<Admission> {
-		// A press read as it was made (`pressedAt`), before its sign-in was checked, or an agent's
-		// request asked for earlier, keeps its own time and the generation read with it. Else it is
-		// made as of now, before its login is read again below: the build it leads to counts from
+		// A press read as it was handled (`pressedAt`), before its sign-in was checked again, or an
+		// agent's request asked for earlier, keeps its own time and the generation read with it. Else
+		// it is made as of now, before its login is read again below: the build it leads to counts from
 		// here, so signing its presser out everywhere from here on refuses it.
 		let given = input.press.options?.asked;
 		let now = given === undefined ? await pressedAt(input.press.userId) : undefined;
