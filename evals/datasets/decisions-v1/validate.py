@@ -254,23 +254,13 @@ def is_github_url(url):
 	)
 
 
-WINDOWS_RESERVED_STEMS = frozenset(
-	{"CON", "PRN", "AUX", "NUL"}
-	| {f"COM{i}" for i in range(10)}
-	| {f"LPT{i}" for i in range(10)}
-)
-
-
-def is_windows_reserved_name(name):
-	"""True when a filename's stem before the first dot is a reserved Windows device name."""
-	stem = name.split(".", 1)[0].rstrip(" .").upper()
-	return stem in WINDOWS_RESERVED_STEMS
-
-
 def cache_key(url):
 	"""The raw-cache key for a GitHub thread URL, or None for any other URL."""
 	if not is_github_url(url):
 		return None
+	# Owner matches GitHub's alphanumeric/hyphen grammar (no dots), so the stem before the first
+	# dot in `<owner>__<repo>__<kind>__<number>.json` always contains `__` and cannot match a
+	# Windows reserved device name.
 	m = re.fullmatch(
 		r"/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/(issues|pull|discussions)/([0-9]+)/?",
 		urlparse(url).path,
@@ -281,10 +271,7 @@ def cache_key(url):
 	if repo in (".", "..") or repo.endswith("."):
 		return None
 	kind = {"pull": "pr", "issues": "issue", "discussions": "discussion"}[kind]
-	key = f"{owner}__{repo}__{kind}__{number}"
-	if is_windows_reserved_name(f"{key}.json"):
-		return None
-	return key
+	return f"{owner}__{repo}__{kind}__{number}"
 
 
 def source_github_urls(case, case_records):
