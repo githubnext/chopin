@@ -74,7 +74,7 @@ export function copilotAnswerContract(name: string, factory: StorageFactory) {
 			}
 		});
 
-		test("says an answer is still relied on only until its expiry, at a time given or by storage's own clock", async () => {
+		test("says an answer is still relied on only until its expiry, and how long it has left, at a time given or by storage's own clock", async () => {
 			let storage = await openedStorage(factory);
 			try {
 				let lease = await testLease(storage);
@@ -96,15 +96,39 @@ export function copilotAnswerContract(name: string, factory: StorageFactory) {
 					expiresAt: past,
 				});
 				// By storage's own clock, where no time is given.
-				expect(await storage.copilotAnswers.lasting(ahead)).toEqual(lasting);
+				let found = await storage.copilotAnswers.lasting(ahead);
+				expect(found?.answer).toEqual(lasting);
+				expect(found!.left).toBeGreaterThan(59 * 60_000);
+				expect(found!.left).toBeLessThanOrEqual(60 * 60_000);
 				expect(await storage.copilotAnswers.lasting(lapsed)).toBeUndefined();
 				// At the time given, however far it is from storage's clock.
-				expect((await storage.copilotAnswers.lasting(lapsed, new Date(past.getTime() - 1)))?.key)
-					.toBe(lapsed);
+				let then = await storage.copilotAnswers.lasting(lapsed, new Date(past.getTime() - 1_000));
+				expect([then?.answer.key, then?.left]).toEqual([lapsed, 1_000]);
 				expect(await storage.copilotAnswers.lasting(ahead, soon)).toBeUndefined();
 				// Lapsed or not, it is still read whole.
 				expect((await storage.copilotAnswers.get(lapsed))?.expiresAt).toEqual(past);
 				expect(await storage.copilotAnswers.lasting(key())).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("dates an answer's expiry itself, from now by its own clock, when told how long it lasts", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let kept = key();
+				// The writer's own idea of the expiry, an hour off, gives way to storage's.
+				await storage.copilotAnswers.put(lease, {
+					key: kept,
+					access: "access",
+					answeredAt: AT,
+					expiresAt: new Date(Date.now() + 2 * 60 * 60_000),
+				}, 10 * 60_000);
+				let found = await storage.copilotAnswers.lasting(kept);
+				expect(found!.left).toBeGreaterThan(9 * 60_000);
+				expect(found!.left).toBeLessThanOrEqual(10 * 60_000);
+				expect(found!.answer.answeredAt).toEqual(AT);
 			} finally {
 				await storage.close();
 			}

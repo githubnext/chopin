@@ -16,7 +16,7 @@ export class PostgresCopilotAnswerStore implements CopilotAnswerStore {
 		private run: <T>(action: string, execute: () => Promise<T>) => Promise<T>,
 		private fence: (sql: TransactionSQL, lease: Lease) => Promise<void>,
 	) {}
-	put(lease: Lease, answer: CopilotAnswerRecord) {
+	put(lease: Lease, answer: CopilotAnswerRecord, lasts?: number) {
 		let models = answer.models === undefined ? null : JSON.stringify(answer.models);
 		return this.run("keep Copilot's answer about a token", () =>
 			this.sql.begin(async sql => {
@@ -25,7 +25,12 @@ export class PostgresCopilotAnswerStore implements CopilotAnswerStore {
 					INSERT INTO copilot_answers (key, access, models, answered_at, expires_at, fencing)
 					VALUES (
 						${answer.key}, ${answer.access}, ${models}::text::jsonb,
-						${answer.answeredAt}, ${answer.expiresAt}, ${lease.fencing}
+						${answer.answeredAt},
+						COALESCE(
+							clock_timestamp() + ${lasts ?? null}::float8 * interval '1 millisecond',
+							${answer.expiresAt}::timestamptz
+						),
+						${lease.fencing}
 					)
 					ON CONFLICT (key) DO UPDATE SET
 						access = EXCLUDED.access,
@@ -47,12 +52,14 @@ export class PostgresCopilotAnswerStore implements CopilotAnswerStore {
 	}
 	lasting(key: string, at?: Date) {
 		return this.run("read Copilot's answer about a token", async () => {
-			let [row] = await this.sql<Row[]>`
-				SELECT key, access, models, answered_at AS "answeredAt", expires_at AS "expiresAt"
-				FROM copilot_answers
-				WHERE key = ${key} AND expires_at > COALESCE(${at ?? null}::timestamptz, clock_timestamp())
+			let [row] = await this.sql<(Row & { left: number | string })[]>`
+				SELECT key, access, models, answered_at AS "answeredAt", expires_at AS "expiresAt",
+					EXTRACT(EPOCH FROM expires_at - read.now) * 1000 AS "left"
+				FROM copilot_answers,
+					LATERAL (SELECT COALESCE(${at ?? null}::timestamptz, clock_timestamp()) AS now) read
+				WHERE key = ${key} AND expires_at > read.now
 			`;
-			return row && answer(row);
+			return row && { answer: answer(row), left: Number(row.left) };
 		});
 	}
 	delete(lease: Lease, key: string) {

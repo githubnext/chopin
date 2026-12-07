@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setSystemTime } from "bun:test";
 
 import { testLease } from "../storage/contract-support";
 import { MemoryStorage } from "../storage/memory/adapter";
@@ -27,6 +27,8 @@ async function world() {
 		answer: "access" as Answer | ((token: string) => Answer),
 		asked: 0,
 		hold: undefined as Promise<void> | undefined,
+		/** How long Copilot's answer of access lasts. */
+		expiresIn: 30 * 60_000,
 		/** The GitHub token a launch for `userId`, on `machineId` where it runs on one, is asked with. */
 		token: ({ userId, machineId }: { userId: string; machineId?: string }) =>
 			machineId ? `ghu_${machineId}` : `ghu_${userId}`,
@@ -41,7 +43,7 @@ async function world() {
 		if (answer === "refused") throw new CopilotTokenRefused("401");
 		if (answer === "down") throw new CopilotUnavailable("503");
 		if (typeof answer === "object") throw new CopilotUnavailable("429", answer.retryAt);
-		return { token, expiresAt: now.getTime() + 30 * 60_000, raw: true };
+		return { token, expiresAt: now.getTime() + state.expiresIn, raw: true };
 	};
 	let start = () =>
 		new AiCredentials({
@@ -353,15 +355,50 @@ describe("Copilot's answers about a person's GitHub token", () => {
 
 	it("reuse no kept answer that has lapsed by storage's own clock, however far back a restarted process's wall clock is set", async () => {
 		let setting = await world();
-		// Storage keeps time by its own clock, here the real one, not by any process's.
+		// Storage keeps time by its own clock, here the system's, apart from this process's.
 		(setting.storage as { now?: () => Promise<Date> }).now = async () => new Date();
-		setting.advance(Date.now() - 40 * 60_000 - setting.now().getTime());
-		// Kept until a minute short of 30 minutes on: lapsed 11 minutes ago by storage's clock.
-		expect(await given(setting.start(), "U_mona")).toBe("github-copilot");
-		let asked = setting.state.asked;
-		setting.state.answer = "none";
-		setting.advance(-60 * 60_000);
-		expect(await given(setting.start(), "U_mona")).toBe("nothing");
-		expect(setting.state.asked).toBe(asked + 1);
+		let stored = setting.now().getTime();
+		setSystemTime(new Date(stored));
+		try {
+			// Kept a minute short of 30 minutes, by storage's clock.
+			expect(await given(setting.start(), "U_mona")).toBe("github-copilot");
+			let asked = setting.state.asked;
+			setting.state.answer = "none";
+			// Half an hour on by storage's clock, it has lapsed, though a restarted process's clock
+			// is an hour behind.
+			setSystemTime(new Date(stored + 30 * 60_000));
+			setting.advance(-60 * 60_000);
+			expect(await given(setting.start(), "U_mona")).toBe("nothing");
+			expect(setting.state.asked).toBe(asked + 1);
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	it("hold a kept answer no longer than storage says it has left, however slow a restarted process's clock", async () => {
+		let setting = await world();
+		// Storage keeps time by its own clock, here the system's, apart from this process's.
+		(setting.storage as { now?: () => Promise<Date> }).now = async () => new Date();
+		let stored = setting.now().getTime();
+		setSystemTime(new Date(stored));
+		try {
+			// An answer of access for 2 minutes, kept a minute short of that: for 1 minute.
+			setting.state.expiresIn = 2 * 60_000;
+			expect(await given(setting.start(), "U_mona")).toBe("github-copilot");
+			let asked = setting.state.asked;
+			setting.state.answer = "none";
+			// A restarted process whose clock runs an hour behind storage's takes the kept answer.
+			setting.advance(-60 * 60_000);
+			let restarted = setting.start();
+			expect(await given(restarted, "U_mona")).toBe("github-copilot");
+			expect(setting.state.asked).toBe(asked);
+			// Two minutes on, by both: the answer has lapsed in storage, and in what it held of it.
+			setting.advance(2 * 60_000);
+			setSystemTime(new Date(stored + 2 * 60_000));
+			expect(await given(restarted, "U_mona")).toBe("nothing");
+			expect(setting.state.asked).toBe(asked + 1);
+		} finally {
+			setSystemTime();
+		}
 	});
 });
