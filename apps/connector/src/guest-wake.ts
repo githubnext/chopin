@@ -64,21 +64,16 @@ const STORE_ERRORS = new Set([
 	"unreachable",
 	"throttled",
 ]);
-const PRE_COMMIT_REFUSALS = new Set<string>([
+const DEFINITE_HELPER_PRE_COMMIT = new Set<string>([
 	"other-document",
 	"not-terminal",
 	"already-restored",
 	"bad-snapshot",
 	"memory-missing",
-	"not-mounted",
 	"digest-mismatch",
-	"corrupt",
-	"chain-conflict",
-	"config-mismatch",
-	"compat-mismatch",
 	"disk-unverified",
-	"no-memory",
-	...STORE_ERRORS,
+	"image-too-large",
+	"malformed",
 ]);
 
 export type MemoryKeyFacts = {
@@ -335,9 +330,9 @@ function isAlreadyAttached(value: unknown) {
 	return code === "attached" || code === "pool-image-attached";
 }
 
-function isDefinitePreCommitRefusal(value: unknown) {
-	let code = extractHelperCode(value);
-	return code !== undefined && PRE_COMMIT_REFUSALS.has(code);
+function isDefiniteHelperPreCommit(value: unknown) {
+	let err = commandError(value);
+	return typeof err?.helperCode === "string" && DEFINITE_HELPER_PRE_COMMIT.has(err.helperCode);
 }
 
 function acquireSlotOwner(stagingRoot: string, slot: string, writeFile: typeof writeOwn) {
@@ -809,7 +804,7 @@ export async function guestWake(
 	let slotOwner = acquireSlotOwner(options.paths.staging, slot, writeFile);
 	let wakeDir = join(slotStaging, slotOwner.ownerId);
 	let handedToCaller = false;
-	let diskAttachAttempted = false;
+	let attachmentState: "none" | "confirmed" | "uncertain" = "none";
 	let memoryDirOwned = false;
 	let diskImageIdentity: string | undefined;
 	let usedLaunchIds = new Set<string>();
@@ -870,7 +865,6 @@ export async function guestWake(
 		} catch (error) {
 			if (!isNotAttached(error)) throw error;
 		}
-		diskAttachAttempted = false;
 		slotOwner.assertOwned();
 		let afterDetachId = fileIdentity(image);
 		if (
@@ -883,17 +877,25 @@ export async function guestWake(
 				`Guest image for slot ${slot} was replaced during detach; refusing to overwrite it.`,
 			);
 		}
-		// Record confirmed detach before unlinking the image so a subsequent wake can pass --force
-		// over Atomic's persistent chain marker (and finish unlinking only this exact file if cut short).
+		// Record confirmed detach BEFORE clearing attachmentState or unlinking the image, so if writing
+		// `.detached` fails, a stop() retry still runs finalization (getting not-attached) instead of
+		// releasing ownership without proof or leaving the source image behind.
 		writeFile(
 			detachedPath,
 			JSON.stringify({ document: options.document, image: afterDetachId ?? null }),
 		);
 		if (afterDetachId !== undefined) {
 			rmSync(image, { force: true });
+			if (lstatSync(image, { throwIfNoEntry: false })) {
+				throw new GuestWakeError(
+					"detach-incomplete",
+					`Couldn't remove detached guest image for slot ${slot}.`,
+				);
+			}
 			diskImageIdentity = undefined;
 		}
-		return { forceSafe: !lstatSync(image, { throwIfNoEntry: false }) };
+		attachmentState = "none";
+		return { forceSafe: true };
 	};
 
 	try {
@@ -903,7 +905,14 @@ export async function guestWake(
 			{ op: "status", imageId: slot },
 			options.signal,
 		);
-		if (snapshotObject(status)?.attached === true) {
+		let statusObj = snapshotObject(status);
+		if (typeof statusObj?.attached !== "boolean") {
+			throw new GuestWakeError(
+				"snapshot-refused",
+				"The pool image helper returned an invalid status reply.",
+			);
+		}
+		if (statusObj.attached) {
 			throw new GuestWakeError(
 				"slot-attached",
 				`Guest slot ${slot} is already attached in the pool image helper; refusing to detach or replace it.`,
@@ -949,9 +958,12 @@ export async function guestWake(
 				args: string[],
 				baseOnly: boolean,
 				useSignal = options.signal,
+				onDispatch?: () => void,
 			) => {
 				let keys = options.storageKeyArgs ? await options.storageKeyArgs(baseOnly) : undefined;
 				try {
+					useSignal.throwIfAborted();
+					onDispatch?.();
 					return await runEngine({
 						engine: options.paths.engine,
 						cwd: wakeDir,
@@ -964,11 +976,15 @@ export async function guestWake(
 				}
 			};
 
-			let runAttachRestore = async (args: string[], useSignal = options.signal) => {
+			let runAttachRestore = async (
+				args: string[],
+				useSignal = options.signal,
+				onDispatch?: () => void,
+			) => {
 				slotOwner.assertOwned();
 				let beforeImageId = fileIdentity(image);
 				try {
-					return await runWithStorageKeys(args, false, useSignal);
+					return await runWithStorageKeys(args, false, useSignal, onDispatch);
 				} finally {
 					let afterImageId = fileIdentity(image);
 					if (afterImageId !== undefined && afterImageId !== beforeImageId) {
@@ -1120,12 +1136,12 @@ export async function guestWake(
 							}
 						}
 						if (copied.code !== 0 || !snapshotObject(copied.value)) {
+							cleanupFreshImageOnly();
 							throw new GuestWakeError(
 								plainCode(commandError(copied.value)?.code),
 								"Couldn't build the Planner's initial disk image.",
 							);
 						}
-						diskAttachAttempted = true;
 						try {
 							await askHelper(
 								options.paths.helper,
@@ -1135,15 +1151,17 @@ export async function guestWake(
 							);
 						} catch (error) {
 							if (isAlreadyAttached(error)) {
-								diskAttachAttempted = false;
+								attachmentState = "none";
 								cleanupFreshImageOnly();
 								throw new GuestWakeError(
 									"slot-attached",
 									`Guest slot ${slot} is already attached in the pool image helper; refusing to detach or replace it.`,
 								);
 							}
+							attachmentState = "uncertain";
 							throw error;
 						}
+						attachmentState = "confirmed";
 						rmSync(detachedPath, { force: true });
 						return { recorded: 0, skipped: undefined as number | undefined };
 					}
@@ -1162,14 +1180,25 @@ export async function guestWake(
 						String(diskGrant.generation),
 						...sameBase,
 					];
-					diskAttachAttempted = true;
-					let restored = await runAttachRestore([
-						...selection,
-						"--head-must-be",
-						String(diskGrant.generation),
-					]);
+					let dispatched = false;
+					let onDispatch = () => {
+						dispatched = true;
+					};
+					let restored: Awaited<ReturnType<typeof runHostSnapshots>>;
+					try {
+						restored = await runAttachRestore(
+							[...selection, "--head-must-be", String(diskGrant.generation)],
+							options.signal,
+							onDispatch,
+						);
+					} catch (error) {
+						if (dispatched && diskImageIdentity !== undefined) {
+							attachmentState = "uncertain";
+						}
+						throw error;
+					}
 					if (restored.code !== 0 && isAlreadyAttached(restored.value)) {
-						diskAttachAttempted = false;
+						attachmentState = "none";
 						cleanupFreshImageOnly();
 						throw new GuestWakeError(
 							"slot-attached",
@@ -1183,8 +1212,8 @@ export async function guestWake(
 						restored.code !== 0 && failure?.code === "chain-conflict"
 						&& failure.conflict === "head-advanced"
 						&& failure.headGeneration === diskGrant.generation + 1
+						&& diskImageIdentity === undefined
 					) {
-						diskAttachAttempted = false;
 						let begin = await alias.begin(options.signal);
 						if (
 							!begin || begin.fromGeneration !== diskGrant.generation
@@ -1192,15 +1221,26 @@ export async function guestWake(
 						) {
 							throw new GuestWakeError("snapshot-conflict", "Couldn't begin the restore alias.");
 						}
-						diskAttachAttempted = true;
-						restored = await runAttachRestore([
-							...selection,
-							"--head-must-be",
-							String(diskGrant.generation + 1),
-							"--skip-unacknowledged",
-						]);
+						dispatched = false;
+						try {
+							restored = await runAttachRestore(
+								[
+									...selection,
+									"--head-must-be",
+									String(diskGrant.generation + 1),
+									"--skip-unacknowledged",
+								],
+								options.signal,
+								onDispatch,
+							);
+						} catch (error) {
+							if (dispatched && diskImageIdentity !== undefined) {
+								attachmentState = "uncertain";
+							}
+							throw error;
+						}
 						if (restored.code !== 0 && isAlreadyAttached(restored.value)) {
-							diskAttachAttempted = false;
+							attachmentState = "none";
 							cleanupFreshImageOnly();
 							throw new GuestWakeError(
 								"slot-attached",
@@ -1216,8 +1256,13 @@ export async function guestWake(
 							recorded = begin.generation;
 							skipped = diskGrant.generation + 1;
 						} else {
-							if (restored.code !== 0 && isDefinitePreCommitRefusal(restored.value)) {
-								diskAttachAttempted = false;
+							if (
+								dispatched && diskImageIdentity !== undefined
+								&& !isDefiniteHelperPreCommit(restored.value)
+							) {
+								attachmentState = "uncertain";
+							} else {
+								cleanupFreshImageOnly();
 							}
 							throw new GuestWakeError(
 								plainCode(commandError(restored.value)?.code),
@@ -1230,14 +1275,20 @@ export async function guestWake(
 						restored.code !== 0 || !answer || answer.chain !== diskGrant.chain
 						|| answer.generation !== recorded
 					) {
-						if (restored.code !== 0 && isDefinitePreCommitRefusal(restored.value)) {
-							diskAttachAttempted = false;
+						if (
+							dispatched && diskImageIdentity !== undefined
+							&& !isDefiniteHelperPreCommit(restored.value)
+						) {
+							attachmentState = "uncertain";
+						} else {
+							cleanupFreshImageOnly();
 						}
 						throw new GuestWakeError(
 							plainCode(commandError(restored.value)?.code),
 							"Couldn't restore and attach the Planner's disk image.",
 						);
 					}
+					attachmentState = "confirmed";
 					rmSync(detachedPath, { force: true });
 					return { recorded, skipped };
 				};
@@ -1423,7 +1474,7 @@ export async function guestWake(
 								await mirrorStop?.stop().catch(() => {});
 								launcher.close();
 								await stopVmWithRetry(session, sleep, stopSignal);
-								if (diskAttachAttempted) {
+								if (attachmentState === "confirmed") {
 									try {
 										await detachOwnedDisk(stopSignal ?? AbortSignal.timeout(30_000));
 									} catch (error) {
@@ -1452,7 +1503,7 @@ export async function guestWake(
 					memoryAttempted = true;
 					let memoryKey = grant.memory.key;
 					let attachOk = false;
-					let memoryMayBeAttached = false;
+					let memoryDispatched = false;
 					let restoreStartedAt = now();
 					let deadline = AbortSignal.timeout(restoreDeadlineMs);
 					let restoreSignal = AbortSignal.any([options.signal, deadline]);
@@ -1467,8 +1518,6 @@ export async function guestWake(
 						rmSync(memoryDir, { recursive: true, force: true });
 						memoryDirOwned = true;
 						try {
-							memoryMayBeAttached = true;
-							diskAttachAttempted = true;
 							let restored = await withMemoryKeyFile(
 								options.keysFolder,
 								memoryKey,
@@ -1499,11 +1548,13 @@ export async function guestWake(
 											memoryKey.snapshotId,
 										],
 										restoreSignal,
+										() => {
+											memoryDispatched = true;
+										},
 									),
 							);
 							if (restored.code !== 0 && isAlreadyAttached(restored.value)) {
-								memoryMayBeAttached = false;
-								diskAttachAttempted = false;
+								attachmentState = "none";
 								cleanupFreshImageOnly();
 								throw new GuestWakeError(
 									"slot-attached",
@@ -1520,25 +1571,46 @@ export async function guestWake(
 								&& memoryReport?.snapshotId === memoryKey.snapshotId
 							) {
 								attachOk = true;
+								attachmentState = "confirmed";
 								rmSync(detachedPath, { force: true });
+							} else if (
+								memoryDispatched && diskImageIdentity !== undefined
+								&& !isDefiniteHelperPreCommit(restored.value)
+							) {
+								// Helper may have committed our attach or held a prior unowned VM disk: fail closed
+								// instead of issuing a name-only detach or retrying over an unknown helper state.
+								attachmentState = "uncertain";
+								throw new GuestWakeError(
+									"attach-uncertain",
+									`Memory restore for slot ${slot} ended with an unconfirmed helper attachment; refusing to detach or reattach without explicit recovery.`,
+								);
 							} else {
-								if (restored.code !== 0 && isDefinitePreCommitRefusal(restored.value)) {
-									memoryMayBeAttached = false;
-									diskAttachAttempted = false;
-								}
+								cleanupFreshImageOnly();
 								memoryRefusal = deadline.aborted && !options.signal.aborted
 									? "restore-timeout"
 									: mapMemoryRefusal(restored.value, "restore");
 							}
 						} catch (error) {
-							if (error instanceof GuestWakeError && error.code === "slot-attached") throw error;
+							if (
+								error instanceof GuestWakeError
+								&& (error.code === "slot-attached" || error.code === "attach-uncertain")
+							) {
+								throw error;
+							}
 							if (isAlreadyAttached(error)) {
-								memoryMayBeAttached = false;
-								diskAttachAttempted = false;
+								attachmentState = "none";
 								cleanupFreshImageOnly();
 								throw new GuestWakeError(
 									"slot-attached",
 									`Guest slot ${slot} is already attached in the pool image helper; refusing to detach or replace it.`,
+								);
+							}
+							if (memoryDispatched && diskImageIdentity !== undefined) {
+								attachmentState = "uncertain";
+								throw new GuestWakeError(
+									"attach-uncertain",
+									`Memory restore for slot ${slot} failed after staging the guest disk; refusing to detach or reattach without explicit recovery.`,
+									{ cause: error },
 								);
 							}
 							if (options.signal.aborted) throw error;
@@ -1623,8 +1695,8 @@ export async function guestWake(
 						}
 					}
 
-					if (memoryMayBeAttached) {
-						// Detach any attachment the helper may have committed (including lost/late replies) before fallback.
+					if (attachmentState === "confirmed") {
+						// Detach our confirmed memory attachment before falling back to a fresh disk-only attach-disk.
 						await detachOwnedDisk(options.signal);
 					}
 
@@ -1713,7 +1785,7 @@ export async function guestWake(
 	} finally {
 		if (!handedToCaller) {
 			rmSync(wakeDir, { recursive: true, force: true });
-			if (diskAttachAttempted) {
+			if (attachmentState === "confirmed") {
 				if (slotOwner.isOwned()) {
 					try {
 						await detachOwnedDisk(AbortSignal.timeout(30_000));
@@ -1728,6 +1800,8 @@ export async function guestWake(
 				} else {
 					slotOwner.dropMemoryHold();
 				}
+			} else if (attachmentState === "uncertain") {
+				slotOwner.markUnconfirmed();
 			} else {
 				slotOwner.release();
 			}

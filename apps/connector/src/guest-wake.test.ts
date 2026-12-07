@@ -63,6 +63,11 @@ const RUNNER: RestoreCompatibility = {
 	devices: "5".repeat(64),
 	memoryBytes: 8 * 1024 * 1024 * 1024,
 };
+
+function okHelper(_helper: string, req: { op: string }) {
+	if (req.op === "status") return Promise.resolve({ ok: true, op: "status", attached: false });
+	return Promise.resolve({ ok: true });
+}
 // Contains '-' and '_' in base64url (0xfb, 0xff) to verify raw 32-byte staging.
 const RAW_MEMORY_KEY = Buffer.from([
 	0xfb,
@@ -435,6 +440,7 @@ describe("guestWake and guestSave", () => {
 			},
 			askHelper: async (_helper, req) => {
 				events.push(`helper:${req.op}`);
+				if (req.op === "status") return { ok: true, op: "status", attached: false };
 				return { ok: true };
 			},
 			startVm: async (_helper, req) => {
@@ -555,7 +561,7 @@ describe("guestWake and guestSave", () => {
 				}
 				return { code: 0, value: { ok: true } };
 			},
-			askHelper: async () => ({ ok: true }),
+			askHelper: okHelper,
 			startVm: async (_helper, req) => {
 				expect(req.fenced).toBe(true);
 				expect(req.memory).toBeUndefined();
@@ -766,6 +772,7 @@ describe("guestWake and guestSave", () => {
 					return { code: 0, value: { ok: true } };
 				},
 				askHelper: async (_helper, req) => {
+					if (req.op === "status") return { ok: true, op: "status", attached: false };
 					if (req.op === "detach") {
 						detachCalls++;
 						diskAttachedInHelper = false;
@@ -894,7 +901,7 @@ describe("guestWake and guestSave", () => {
 				}
 				return { code: 0, value: { ok: true } };
 			},
-			askHelper: async () => ({ ok: true }),
+			askHelper: okHelper,
 			startVm: async () => vm.session,
 			askFence: async () => ({ open: true }),
 			openEgress: async () => {},
@@ -954,7 +961,7 @@ describe("guestWake and guestSave", () => {
 								},
 							}
 							: { code: 0, value: { ok: true } },
-					askHelper: async () => ({ ok: true }),
+					askHelper: okHelper,
 					startVm: async () => vm.session,
 					mirror: failAt === "mirror"
 						? async () => {
@@ -1079,7 +1086,7 @@ describe("guestWake and guestSave", () => {
 				}
 				return { code: 0, value: { ok: true } };
 			},
-			askHelper: async () => ({ ok: true }),
+			askHelper: okHelper,
 			startVm: async () => vm.session,
 			askFence: async () => ({ open: true }),
 			openEgress: async () => {},
@@ -1203,7 +1210,7 @@ describe("guestWake and guestSave", () => {
 				}
 				return { code: 0, value: { ok: true } };
 			},
-			askHelper: async () => ({ ok: true }),
+			askHelper: okHelper,
 			startVm: async () => vm.session,
 			askFence: async () => ({ open: true }),
 			openEgress: async () => {},
@@ -1282,6 +1289,7 @@ describe("guestWake and guestSave", () => {
 				return { code: 0, value: { ok: true } };
 			},
 			askHelper: async (_helper, req) => {
+				if (req.op === "status") return { ok: true, op: "status", attached: false };
 				if (req.op === "detach") {
 					detachCalls++;
 					helperAttached = false;
@@ -1395,7 +1403,7 @@ describe("guestWake and guestSave", () => {
 				}
 				return { code: 0, value: { ok: true } };
 			},
-			askHelper: async () => ({ ok: true }),
+			askHelper: okHelper,
 			startVm: async () => vm.session,
 			askFence: async () => ({ open: true }),
 			openEgress: async () => {},
@@ -1443,7 +1451,7 @@ describe("guestWake and guestSave", () => {
 					opts.args[1] === "restore"
 						? { code: 1, value: { error: { code: "memory-missing" } } }
 						: { code: 0, value: { ok: true } },
-				askHelper: async () => ({ ok: true }),
+				askHelper: okHelper,
 				startVm: async () => {
 					throw new Error("should not start VM");
 				},
@@ -1513,7 +1521,7 @@ describe("guestWake and guestSave", () => {
 				}
 				return { code: 0, value: { ok: true } };
 			},
-			askHelper: async () => ({ ok: true }),
+			askHelper: okHelper,
 			startVm: async () => vm.session,
 			askFence: async () => ({ open: true }),
 			openEgress: async () => {},
@@ -1589,7 +1597,7 @@ describe("guestWake and guestSave", () => {
 						},
 					}
 					: { code: 0, value: { ok: true } },
-			askHelper: async () => ({ ok: true }),
+			askHelper: okHelper,
 			startVm: async () => session,
 			askFence: async () => ({ open: true }),
 			openEgress: async () => {},
@@ -1652,7 +1660,7 @@ describe("guestWake and guestSave", () => {
 							},
 						}
 						: { code: 0, value: { ok: true } },
-				askHelper: async () => ({ ok: true }),
+				askHelper: okHelper,
 				startVm: async () => vm.session,
 				mirror: async opts => {
 					triggerMirrorFail = opts.failed;
@@ -1742,6 +1750,7 @@ describe("guestWake and guestSave", () => {
 					return { code: 0, value: { ok: true } };
 				},
 				askHelper: async (_helper, req) => {
+					if (req.op === "status") return { ok: true, op: "status", attached: false };
 					if (req.op === "detach") detachCalls++;
 					return { ok: true };
 				},
@@ -1796,7 +1805,7 @@ describe("guestWake and guestSave", () => {
 							},
 						}
 						: { code: 0, value: { ok: true } },
-				askHelper: async () => ({ ok: true }),
+				askHelper: okHelper,
 				startVm: async () => vm.session,
 				askFence: async () => ({ open: true }),
 				openEgress: async (_helper, _imageId, launchId) => {
@@ -1853,7 +1862,7 @@ describe("guestWake and guestSave", () => {
 						},
 					}
 					: { code: 0, value: { ok: true } },
-			askHelper: async () => ({ ok: true }),
+			askHelper: okHelper,
 			startVm: async () => vm.session,
 			askFence: async () => ({ open: true }),
 			openEgress: async () => {},
@@ -1950,7 +1959,7 @@ exit 1
 				signal: new AbortController().signal,
 				facts: f.facts,
 				requestGrant: async () => ({ kind: "image", grant: makeGrant({ generation: 0 }) }),
-				askHelper: async () => ({ ok: true }),
+				askHelper: okHelper,
 				startVm: async () => vm.session,
 				askFence: async () => ({ open: true }),
 				openEgress: async () => {},
@@ -1981,101 +1990,299 @@ exit 1
 		},
 	);
 
-	test("lost memory-restore reply after helper attach commits still detaches before disk fallback", async () => {
+	test("ambiguous memory-restore reply (lost report or Atomic corrupt on malformed helper JSON) fails closed without detaching a prior VM disk or retrying", async () => {
+		for (
+			let mode of [
+				"lost-report-after-commit",
+				"corrupt-malformed-helper-json",
+				"prior-vm-disk-status-false-lost-report",
+			] as const
+		) {
+			let f = makeFixture();
+			let slot = guestSlotId(DOC);
+			let imagePath = join(f.paths.images, `${slot}.img`);
+			let vm = makeFakeVmSession({ restored: false, reseeds: true });
+			let helperAttached: "none" | "prior-vm-disk" | "this-wake" =
+				mode === "prior-vm-disk-status-false-lost-report" ? "prior-vm-disk" : "none";
+			let detachCalls = 0;
+			let diskFallbackCalls = 0;
+
+			let runWake = () =>
+				guestWake({
+					url: "https://chopin.example",
+					machine: "m-token",
+					planner: "p-token",
+					document: DOC,
+					paths: f.paths,
+					keysFolder: f.keysFolder,
+					connectorBase: f.root,
+					tokenDirectory: f.tokenDirectory,
+					cpus: 4,
+					memoryMiB: 8192,
+					runner: RUNNER,
+					signal: new AbortController().signal,
+					facts: f.facts,
+					requestGrant: async (_u, _m, _p, _d, _s, mem) => ({
+						kind: "image",
+						grant: makeGrant({
+							generation: 4,
+							memory: mem?.memoryRefused
+								? { resume: "disk", reason: { code: "consumed" } }
+								: {
+									resume: "memory",
+									key: { version: 1, key: MEMORY_KEY_B64URL, snapshotId: MEM_SNAP_READ },
+								},
+						}),
+					}),
+					runEngine: async opts => {
+						if (opts.args[1] === "restore" && opts.args.includes("--memory-into")) {
+							writeFileSync(imagePath, "staged-memory-disk");
+							if (helperAttached === "none") helperAttached = "this-wake";
+							if (mode === "corrupt-malformed-helper-json") {
+								return {
+									code: 1,
+									value: {
+										error: { code: "corrupt", message: "The mount helper returned invalid JSON." },
+									},
+								};
+							}
+							return { code: 0, value: undefined };
+						}
+						if (opts.args[1] === "restore") {
+							diskFallbackCalls++;
+							return {
+								code: 1,
+								value: {
+									error: {
+										code: "io",
+										helperCode: "attached",
+										message: "The image is attached already.",
+									},
+								},
+							};
+						}
+						return { code: 0, value: { ok: true } };
+					},
+					askHelper: async (_helper, req) => {
+						// Real pool-image-helper status reads only `.attached`, so a prior VM `.disk` answers attached:false.
+						if (req.op === "status") return { ok: true, op: "status", attached: false };
+						if (req.op === "detach") {
+							detachCalls++;
+							helperAttached = "none";
+						}
+						return { ok: true };
+					},
+					startVm: async () => vm.session,
+					askFence: async () => ({ open: true }),
+					openEgress: async () => {},
+				});
+
+			await expect(runWake()).rejects.toMatchObject({ code: "attach-uncertain" });
+			expect(detachCalls, mode).toBe(0);
+			expect(diskFallbackCalls, mode).toBe(0);
+			if (mode === "prior-vm-disk-status-false-lost-report") {
+				expect<string>(helperAttached, mode).toBe("prior-vm-disk");
+			}
+			// Owner stays on disk marked unconfirmed, so a subsequent wake safely refuses without detaching.
+			let ownerRecord = JSON.parse(
+				readFileSync(join(f.paths.staging, `${slot}.owner`), "utf8"),
+			) as { state?: string };
+			expect(ownerRecord.state, mode).toBe("unconfirmed");
+			await expect(runWake()).rejects.toMatchObject({ code: "slot-attachment-unknown" });
+			expect(detachCalls, mode).toBe(0);
+		}
+	});
+
+	test("pre-dispatch failures and malformed status replies never detach a prior VM disk", async () => {
+		for (
+			let mode of ["malformed-status", "pre-dispatch-bad-key", "pre-dispatch-storage-keys"] as const
+		) {
+			let f = makeFixture();
+			let detachCalls = 0;
+			let restoreCalls = 0;
+			let priorVmDiskAttached = true;
+
+			let run = () =>
+				guestWake({
+					url: "https://chopin.example",
+					machine: "m-token",
+					planner: "p-token",
+					document: DOC,
+					paths: f.paths,
+					keysFolder: f.keysFolder,
+					connectorBase: f.root,
+					tokenDirectory: f.tokenDirectory,
+					cpus: 4,
+					memoryMiB: 8192,
+					runner: RUNNER,
+					signal: new AbortController().signal,
+					facts: f.facts,
+					storageKeyArgs: mode === "pre-dispatch-storage-keys"
+						? async baseOnly => {
+							if (!baseOnly) throw new Error("storage key unavailable before dispatch");
+							return { args: [], cleanup: () => {} };
+						}
+						: undefined,
+					requestGrant: async (_u, _m, _p, _d, _s, mem) => ({
+						kind: "image",
+						grant: makeGrant({
+							generation: 4,
+							memory: mem?.memoryRefused
+								? { resume: "disk", reason: { code: "consumed" } }
+								: {
+									resume: "memory",
+									key: {
+										version: 1,
+										key: mode === "pre-dispatch-bad-key"
+											? Buffer.alloc(16, 1).toString("base64url")
+											: MEMORY_KEY_B64URL,
+										snapshotId: MEM_SNAP_READ,
+									},
+								},
+						}),
+					}),
+					runEngine: async opts => {
+						if (opts.args[1] === "restore") {
+							restoreCalls++;
+							return {
+								code: 1,
+								value: {
+									error: {
+										code: "io",
+										helperCode: "attached",
+										message: "The image is attached already.",
+									},
+								},
+							};
+						}
+						return { code: 0, value: { ok: true } };
+					},
+					askHelper: async (_helper, req) => {
+						if (req.op === "status") {
+							return mode === "malformed-status"
+								? { ok: true }
+								: { ok: true, op: "status", attached: false };
+						}
+						if (req.op === "detach") {
+							detachCalls++;
+							priorVmDiskAttached = false;
+						}
+						return { ok: true };
+					},
+					startVm: async () => makeFakeVmSession({ restored: false, reseeds: true }).session,
+					askFence: async () => ({ open: true }),
+					openEgress: async () => {},
+				});
+
+			if (mode === "malformed-status") {
+				await expect(run()).rejects.toMatchObject({ code: "snapshot-refused" });
+				expect(restoreCalls).toBe(0);
+			} else if (mode === "pre-dispatch-bad-key") {
+				await expect(run()).rejects.toMatchObject({ code: "slot-attached" });
+			} else {
+				await expect(run()).rejects.toThrow("storage key unavailable before dispatch");
+				expect(restoreCalls).toBe(0);
+			}
+			expect(detachCalls, mode).toBe(0);
+			expect(priorVmDiskAttached, mode).toBe(true);
+		}
+	});
+
+	test("stop retry completes detach finalization when the first .detached proof write fails", async () => {
 		let f = makeFixture();
 		let slot = guestSlotId(DOC);
 		let imagePath = join(f.paths.images, `${slot}.img`);
-		let vm = makeFakeVmSession({ restored: false, reseeds: true });
+		let detachedPath = join(f.paths.staging, `${slot}.detached`);
 		let helperAttached = false;
+		let engineChainMarker = false;
+		let failNextDetachedWrite = true;
 		let detachCalls = 0;
-		let diskFallbackCalls = 0;
 
-		let wakeSession = await guestWake({
-			url: "https://chopin.example",
-			machine: "m-token",
-			planner: "p-token",
-			document: DOC,
-			paths: f.paths,
-			keysFolder: f.keysFolder,
-			connectorBase: f.root,
-			tokenDirectory: f.tokenDirectory,
-			cpus: 4,
-			memoryMiB: 8192,
-			runner: RUNNER,
-			signal: new AbortController().signal,
-			facts: f.facts,
-			requestGrant: async (_u, _m, _p, _d, _s, mem) => ({
-				kind: "image",
-				grant: makeGrant({
-					generation: 4,
-					memory: mem?.memoryRefused
-						? { resume: "disk", reason: { code: "consumed" } }
-						: {
-							resume: "memory",
-							key: { version: 1, key: MEMORY_KEY_B64URL, snapshotId: MEM_SNAP_READ },
-						},
-				}),
-			}),
-			runEngine: async opts => {
-				if (opts.args[1] === "restore" && opts.args.includes("--memory-into")) {
-					// Helper commits the attachment and image is staged, then the engine report is lost/unusable.
-					writeFileSync(imagePath, "memory-restore-disk");
-					helperAttached = true;
-					return { code: 0, value: undefined };
-				}
-				if (opts.args[1] === "restore") {
-					diskFallbackCalls++;
-					if (helperAttached) {
+		let wake = () =>
+			guestWake({
+				url: "https://chopin.example",
+				machine: "m-token",
+				planner: "p-token",
+				document: DOC,
+				paths: f.paths,
+				keysFolder: f.keysFolder,
+				connectorBase: f.root,
+				tokenDirectory: f.tokenDirectory,
+				cpus: 4,
+				memoryMiB: 8192,
+				signal: new AbortController().signal,
+				facts: f.facts,
+				writeFile: (path, content) => {
+					if (failNextDetachedWrite && path === detachedPath) {
+						failNextDetachedWrite = false;
+						throw new Error("EIO writing .detached");
+					}
+					writeOwn(path, content);
+				},
+				requestGrant: async () => ({ kind: "image", grant: makeGrant({ generation: 2 }) }),
+				runEngine: async opts => {
+					if (opts.args[1] === "restore") {
+						if (engineChainMarker && !opts.args.includes("--force")) {
+							return {
+								code: 1,
+								value: { error: { code: "chain-conflict", message: "needs --force" } },
+							};
+						}
+						writeFileSync(imagePath, "wake-image");
+						helperAttached = true;
+						engineChainMarker = true;
 						return {
-							code: 1,
+							code: 0,
 							value: {
-								error: {
-									code: "io",
-									helperCode: "attached",
-									message: "The image is attached already.",
-								},
+								status: "restored",
+								chain: "planner-0",
+								generation: 2,
+								attachedDisk: { resumesFromMemory: false },
 							},
 						};
 					}
-					expect(existsSync(imagePath)).toBe(false);
-					writeFileSync(imagePath, "disk-fallback-image");
-					helperAttached = true;
-					return {
-						code: 0,
-						value: {
-							status: "restored",
-							chain: "planner-0",
-							generation: 4,
-							attachedDisk: { resumesFromMemory: false },
-						},
-					};
-				}
-				return { code: 0, value: { ok: true } };
-			},
-			askHelper: async (_helper, req) => {
-				if (req.op === "detach") {
-					detachCalls++;
-					if (!helperAttached) {
-						throw new ConnectorError("pool-image-not-attached", "already detached");
+					return { code: 0, value: { ok: true } };
+				},
+				askHelper: async (_helper, req) => {
+					if (req.op === "status") return { ok: true, op: "status", attached: false };
+					if (req.op === "detach") {
+						detachCalls++;
+						if (!helperAttached) {
+							throw new ConnectorError("pool-image-not-attached", "already detached");
+						}
+						helperAttached = false;
 					}
-					helperAttached = false;
-				}
-				return { ok: true };
-			},
-			startVm: async () => vm.session,
-			askFence: async () => ({ open: true }),
-			openEgress: async () => {},
-		});
+					return { ok: true };
+				},
+				startVm: async () => makeFakeVmSession({ restored: false, reseeds: true }).session,
+				askFence: async () => ({ open: true }),
+				openEgress: async () => {},
+			});
 
-		expect("kind" in wakeSession).toBe(false);
-		if ("kind" in wakeSession) throw new Error("unexpected legacy");
-		expect(wakeSession.restoredFromMemory).toBe(false);
+		let session = await wake();
+		expect("kind" in session).toBe(false);
+		if ("kind" in session) throw new Error("unexpected legacy");
+
+		// First stop detaches helper then fails writing .detached: owner and image stay held for retry.
+		await expect(session.stop()).rejects.toThrow("EIO writing .detached");
 		expect(detachCalls).toBe(1);
-		expect(diskFallbackCalls).toBe(1);
-		expect(helperAttached).toBe(true);
-		await wakeSession.stop();
-		expect(detachCalls).toBe(2);
 		expect(helperAttached).toBe(false);
+		expect(existsSync(join(f.paths.staging, `${slot}.owner`))).toBe(true);
+		expect(existsSync(imagePath)).toBe(true);
+		expect(existsSync(detachedPath)).toBe(false);
+
+		// Retry of stop() sees not-attached, writes .detached, removes image, and releases .owner.
+		await session.stop();
+		expect(detachCalls).toBe(2);
+		expect(existsSync(detachedPath)).toBe(true);
+		expect(existsSync(imagePath)).toBe(false);
+		expect(existsSync(join(f.paths.staging, `${slot}.owner`))).toBe(false);
+
+		// Next wake passes --force over Atomic's persistent chain marker and succeeds.
+		let next = await wake();
+		expect("kind" in next).toBe(false);
+		if ("kind" in next) throw new Error("unexpected legacy");
+		await next.stop();
 	});
 
 	test("public stop detaches the owned disk and carries confirmed-detach proof over Atomic's persistent chain marker across disk and memory wakes", async () => {
@@ -2351,6 +2558,7 @@ exit 1
 						return { code: 0, value: { ok: true } };
 					},
 					askHelper: async (_helper, req) => {
+						if (req.op === "status") return { ok: true, op: "status", attached: false };
 						if (req.op === "detach") {
 							detachCalls++;
 							attachedBy = "none";
@@ -2510,7 +2718,7 @@ exit 1
 				},
 				requestGrant: async () => ({ kind: "image", grant: makeGrant({ generation: 2 }) }),
 				runEngine: async () => ({ code: 0, value: { ok: true } }),
-				askHelper: async () => ({ ok: true }),
+				askHelper: okHelper,
 				startVm: async () => makeFakeVmSession({ restored: false, reseeds: true }).session,
 				askFence: async () => ({ open: true }),
 				openEgress: async () => {},
@@ -2609,7 +2817,7 @@ exit 1
 					}
 					return { code: 0, value: { ok: true } };
 				},
-				askHelper: async () => ({ ok: true }),
+				askHelper: okHelper,
 				startVm: async (_helper, req) => {
 					startedIds.push(req.launchId);
 					runningLaunchId = req.launchId;
@@ -2712,7 +2920,7 @@ exit 1
 					}
 					return { code: 0, value: { ok: true } };
 				},
-				askHelper: async () => ({ ok: true }),
+				askHelper: okHelper,
 				startVm: async () => {
 					dupStarts++;
 					return makeFakeVmSession({ restored: true, reseeds: false }).session;
