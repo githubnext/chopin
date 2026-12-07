@@ -52,7 +52,8 @@ import { type AiRelay, type RelayedGit, type RelayedLaunch, startAiRelay } from 
 import { AI_END_MS, keepAiLaunch, type KeptAiLaunch } from "./ai-launch";
 import { agentAiEnvironment, managedEnvironment } from "./ai-agent";
 import { type McpTokenFile, mcpTokenFile } from "./mcp-token";
-import { AgentFailed, AgentTimedOut, RELAY_GIT, runAgent } from "./acp";
+import { AgentFailed, AgentTimedOut, runAgent } from "./acp";
+import { RELAY_GIT } from "./hosted-services";
 import {
 	type ClassifiedReason,
 	type FailureFacts,
@@ -532,14 +533,14 @@ export async function runWork(
 			throw refused;
 		}
 		let declaredUses = typeof options.uses === "function"
-			? await options.uses(abort.signal).catch(() => [])
+			? await options.uses(abort.signal)
 			: options.uses ?? [];
 		let declaresRelayGit = declaredUses.includes(RELAY_GIT);
 		let serverSupportsGitRelay = declaresRelayGit
 			&& (options.gitRelay
-				? await options.gitRelay(abort.signal).catch(() => false)
+				? await options.gitRelay(abort.signal)
 				: options.machine
-				? await serverGitRelay(options.url, abort.signal).catch(() => false)
+				? await serverGitRelay(options.url, abort.signal)
 				: false);
 		useGitRelay = declaresRelayGit && serverSupportsGitRelay;
 		if (useGitRelay) {

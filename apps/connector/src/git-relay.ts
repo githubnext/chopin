@@ -1,3 +1,5 @@
+import { background, later } from "./background";
+
 const OWNER = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
 const NAME = /^[A-Za-z0-9._-]{1,100}$/;
 const GIT_PROTOCOL = /^[A-Za-z0-9=:._,-]{1,256}$/;
@@ -48,6 +50,7 @@ export type HeldGit = {
 	now: () => number;
 	closed: boolean;
 	inFlight: number;
+	abort: AbortController;
 };
 
 export function parseRepositoryName(repository: string): { owner: string; name: string } {
@@ -79,7 +82,16 @@ export function createHeldGit(options: GitRelayOptions): HeldGit {
 		now: options.now ?? Date.now,
 		closed: false,
 		inFlight: 0,
+		abort: new AbortController(),
 	};
+}
+
+/** Closes a launch's git relay state and aborts any transfers still in flight. */
+export function closeHeldGit(held: HeldGit) {
+	if (held.closed) return;
+	held.closed = true;
+	held.token = () => undefined;
+	held.abort.abort();
 }
 
 function plain(status: number, message: string, headers: Record<string, string> = {}): Response {
@@ -172,14 +184,21 @@ function classifyEndpoint(request: Request, url: URL, endpoint: string): Classif
 async function readCappedBytes(
 	body: ReadableStream<Uint8Array> | null,
 	maxBytes: number,
-): Promise<Uint8Array | "too-large"> {
+	launch: AbortSignal,
+): Promise<Uint8Array | "too-large" | "aborted"> {
+	if (launch.aborted) return "aborted";
 	if (!body) return new Uint8Array(0);
 	let reader = body.getReader();
+	let onAbort = () =>
+		background("cancel closed git relay request body", reader.cancel().catch(() => {}));
+	launch.addEventListener("abort", onAbort, { once: true });
 	let chunks: Uint8Array[] = [];
 	let total = 0;
 	try {
 		while (true) {
+			if (launch.aborted) return "aborted";
 			let { done, value } = await reader.read();
+			if (launch.aborted) return "aborted";
 			if (done || !value) break;
 			total += value.byteLength;
 			if (total > maxBytes) {
@@ -188,7 +207,11 @@ async function readCappedBytes(
 			}
 			chunks.push(value);
 		}
+	} catch (error) {
+		if (launch.aborted) return "aborted";
+		throw error;
 	} finally {
+		launch.removeEventListener("abort", onAbort);
 		reader.releaseLock();
 	}
 	let joined = new Uint8Array(total);
@@ -221,19 +244,49 @@ function isRateLimited(response: Response): boolean {
 
 function whenEnded(
 	body: ReadableStream<Uint8Array>,
+	launch: AbortSignal,
 	end: () => void,
 ): ReadableStream<Uint8Array> {
 	let reader = body.getReader();
 	let done = false;
+	let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
 	let finish = () => {
 		if (done) return;
 		done = true;
+		launch.removeEventListener("abort", onClose);
 		end();
 	};
+	let onClose = () => {
+		if (done) return;
+		let reason = new Error("The launch this git relay was opened for has ended.");
+		try {
+			streamController?.error(reason);
+		} catch {}
+		finish();
+		background("cancel closed git relay stream", reader.cancel(reason).catch(() => {}));
+	};
+	if (launch.aborted) {
+		finish();
+		background("cancel closed git relay stream", reader.cancel().catch(() => {}));
+		return new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.error(new Error("The launch this git relay was opened for has ended."));
+			},
+		});
+	}
+	launch.addEventListener("abort", onClose, { once: true });
 	return new ReadableStream<Uint8Array>({
+		start(controller) {
+			streamController = controller;
+		},
 		async pull(controller) {
+			if (launch.aborted) {
+				onClose();
+				return;
+			}
 			try {
 				let step = await reader.read();
+				if (done) return;
 				if (step.done) {
 					controller.close();
 					finish();
@@ -241,7 +294,7 @@ function whenEnded(
 					controller.enqueue(step.value);
 				}
 			} catch (error) {
-				controller.error(error);
+				if (!done) controller.error(error);
 				finish();
 			}
 		},
@@ -252,7 +305,12 @@ function whenEnded(
 	}, { highWaterMark: 0 });
 }
 
-function upstreamBounds(client: AbortSignal, headersMs: number, totalMs: number) {
+function upstreamBounds(
+	client: AbortSignal,
+	launch: AbortSignal,
+	headersMs: number,
+	totalMs: number,
+) {
 	let controller = new AbortController();
 	let reason: { status: number; message: string } | undefined;
 	let stop = (next: { status: number; message: string }) => {
@@ -262,14 +320,20 @@ function upstreamBounds(client: AbortSignal, headersMs: number, totalMs: number)
 	let onClient = () => stop({ status: 499, message: "The client went away." });
 	if (client.aborted) onClient();
 	else client.addEventListener("abort", onClient, { once: true });
-	let headersTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(
-		() => stop({ status: 504, message: "GitHub didn't answer in time. Try again." }),
+	let onLaunch = () =>
+		stop({ status: 403, message: "The launch this git relay was opened for has ended." });
+	if (launch.aborted) onLaunch();
+	else launch.addEventListener("abort", onLaunch, { once: true });
+	let headersTimer: ReturnType<typeof setTimeout> | undefined = later(
+		"time out git relay response headers",
 		headersMs,
+		() => stop({ status: 504, message: "GitHub didn't answer in time. Try again." }),
 	);
 	headersTimer.unref?.();
-	let totalTimer = setTimeout(
-		() => stop({ status: 504, message: "The git request took longer than the relay allows." }),
+	let totalTimer = later(
+		"time out git relay request",
 		totalMs,
+		() => stop({ status: 504, message: "The git request took longer than the relay allows." }),
 	);
 	totalTimer.unref?.();
 	return {
@@ -283,6 +347,7 @@ function upstreamBounds(client: AbortSignal, headersMs: number, totalMs: number)
 			clearTimeout(headersTimer);
 			clearTimeout(totalTimer);
 			client.removeEventListener("abort", onClient);
+			launch.removeEventListener("abort", onLaunch);
 		},
 	};
 }
@@ -391,7 +456,11 @@ export async function handleGitRelayRequest(
 	try {
 		let lfsSerialized: string | undefined;
 		if (classified.kind === "lfs-batch") {
-			let bytes = await readCappedBytes(request.body, held.maxLfsBodyBytes);
+			let bytes = await readCappedBytes(request.body, held.maxLfsBodyBytes, held.abort.signal);
+			if (bytes === "aborted") {
+				release();
+				return plain(403, "The launch this git relay was opened for has ended.");
+			}
 			if (bytes === "too-large") {
 				release();
 				return lfsError(413, "Git LFS batch request is too large.");
@@ -430,7 +499,12 @@ export async function handleGitRelayRequest(
 		headers.authorization = basicAuth(grant.token);
 		let repository = `${held.owner}/${held.name}`;
 		let target = `${held.upstreamBase}/${repository}.git/${classified.upstream}`;
-		let bounds = upstreamBounds(request.signal, held.upstreamHeadersMs, held.upstreamTotalMs);
+		let bounds = upstreamBounds(
+			request.signal,
+			held.abort.signal,
+			held.upstreamHeadersMs,
+			held.upstreamTotalMs,
+		);
 		let response: Response;
 		try {
 			let method = classified.kind === "upload-advert" || classified.kind === "receive-advert"
@@ -458,6 +532,12 @@ export async function handleGitRelayRequest(
 			});
 		}
 		bounds.answered();
+		if (held.closed) {
+			await response.body?.cancel().catch(() => {});
+			bounds.done();
+			release();
+			return plain(403, "The launch this git relay was opened for has ended.");
+		}
 		if (response.status >= 300 && response.status < 400) {
 			await response.body?.cancel().catch(() => {});
 			bounds.done();
@@ -509,7 +589,7 @@ export async function handleGitRelayRequest(
 			return new Response(null, { status: response.status, headers: returned });
 		}
 		return new Response(
-			whenEnded(response.body, () => {
+			whenEnded(response.body, held.abort.signal, () => {
 				bounds.done();
 				release();
 			}),

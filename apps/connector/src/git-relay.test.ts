@@ -552,3 +552,89 @@ test("forwards gzip-encoded git-upload-pack and git-receive-pack bodies and refu
 	expect(bad.status).toBe(415);
 	expect(seen).toHaveLength(1);
 });
+
+test("closing a launch git relay aborts in-flight upstream header waits and mid-stream downloads", async () => {
+	// 1. In-flight while awaiting upstream headers.
+	let headerStarted = Promise.withResolvers<void>();
+	let headerAborted = Promise.withResolvers<void>();
+	let streamChunkSent = Promise.withResolvers<void>();
+	let streamCancelled = Promise.withResolvers<void>();
+	let mode: "hang-headers" | "hang-stream" = "hang-headers";
+	let upstream = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request) {
+			if (mode === "hang-headers") {
+				headerStarted.resolve();
+				return new Promise<Response>(() => {
+					request.signal.addEventListener("abort", () => headerAborted.resolve(), { once: true });
+				});
+			}
+			let body = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(new TextEncoder().encode("0008#ok\n"));
+					streamChunkSent.resolve();
+				},
+				cancel() {
+					streamCancelled.resolve();
+				},
+			});
+			request.signal.addEventListener("abort", () => streamCancelled.resolve(), { once: true });
+			return new Response(body, {
+				status: 200,
+				headers: { "content-type": "application/x-git-upload-pack-advertisement" },
+			});
+		},
+	});
+	stops.push(() => upstream.stop(true));
+	let started = relay();
+
+	// Case A: close while waiting for upstream headers -> 403 promptly and upstream aborted.
+	let r1 = started.openGit!({
+		repository: "octo-org/score",
+		token: () => ({ token: FULL_TOKEN, expiresAt: Date.now() + 3_600_000 }),
+		upstreamBase: `http://127.0.0.1:${upstream.port}`,
+	});
+	let pendingHeader = fetch(`${r1.url}/info/refs?service=git-upload-pack`);
+	await headerStarted.promise;
+	r1.close();
+	let headerAnswer = await pendingHeader;
+	expect(headerAnswer.status).toBe(403);
+	await expect(
+		Promise.race([
+			headerAborted.promise.then(() => "aborted"),
+			Bun.sleep(3_000).then(() => "timeout"),
+		]),
+	).resolves.toBe("aborted");
+
+	// Case B: close mid-stream after upstream headers + first chunk -> client stream ends promptly
+	// and upstream stream is cancelled.
+	mode = "hang-stream";
+	let r2 = started.openGit!({
+		repository: "octo-org/score",
+		token: () => ({ token: FULL_TOKEN, expiresAt: Date.now() + 3_600_000 }),
+		upstreamBase: `http://127.0.0.1:${upstream.port}`,
+	});
+	let streamResp = await fetch(`${r2.url}/info/refs?service=git-upload-pack`);
+	expect(streamResp.status).toBe(200);
+	let reader = streamResp.body!.getReader();
+	let first = await reader.read();
+	expect(first.done).toBe(false);
+	expect(new TextDecoder().decode(first.value)).toBe("0008#ok\n");
+	await streamChunkSent.promise;
+	r2.close();
+	let nextOutcome = await Promise.race([
+		reader.read().then(
+			step => (step.done ? "ended" : "more"),
+			() => "errored",
+		),
+		Bun.sleep(3_000).then(() => "timeout"),
+	]);
+	expect(["ended", "errored"]).toContain(nextOutcome);
+	await expect(
+		Promise.race([
+			streamCancelled.promise.then(() => "cancelled"),
+			Bun.sleep(3_000).then(() => "timeout"),
+		]),
+	).resolves.toBe("cancelled");
+});
