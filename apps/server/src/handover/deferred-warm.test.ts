@@ -68,3 +68,18 @@ test("caps queued keys while deferring and clears without warming on cancel()", 
 	await Bun.sleep(60);
 	expect(warmed).toEqual([]);
 });
+
+test("clears deferring and keeps flushing safe even if a warm callback throws", () => {
+	let seen: string[] = [];
+	let throwing = new DeferredWarm(key => {
+		seen.push(key);
+		if (key === "bad") throw new Error("sync throw");
+	});
+	throwing.defer(100, 10);
+	throwing.request("bad");
+	throwing.request("after");
+	expect(() => throwing.flush()).toThrow("sync throw");
+	// After flush exits, deferring is cleared and new requests run immediately.
+	throwing.request("next");
+	expect(seen).toEqual(["bad", "next"]);
+});

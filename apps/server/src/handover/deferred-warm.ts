@@ -75,15 +75,20 @@ export class DeferredWarm {
 		}
 		let key = next.value;
 		this.#queued.delete(key);
-		this.#warm(key);
-		if (!this.#queued.size) {
-			this.#deferring = false;
-			return;
+		try {
+			this.#warm(key);
+		} finally {
+			if (this.#deferring) {
+				if (!this.#queued.size) {
+					this.#deferring = false;
+				} else if (this.#timer === undefined) {
+					this.#timer = setTimeout(() => {
+						this.#timer = undefined;
+						this.#drainPaced(stepMs);
+					}, stepMs);
+					this.#timer.unref?.();
+				}
+			}
 		}
-		this.#timer = setTimeout(() => {
-			this.#timer = undefined;
-			this.#drainPaced(stepMs);
-		}, stepMs);
-		this.#timer.unref?.();
 	}
 }

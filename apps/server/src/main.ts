@@ -6382,7 +6382,7 @@ try {
 		);
 		// Defer speculative account-model warming off the immediate handover reconnect burst so
 		// reconnect opens and edits get the database pool first; explicit composer reads still run.
-		if (waitedForLease) {
+		if (waitedForLease && !draining) {
 			accountWarm.defer(HANDOVER_MAINTENANCE_DELAY_MS, HANDOVER_ACCOUNT_WARM_STEP_MS);
 		}
 		let held = requests.release();
