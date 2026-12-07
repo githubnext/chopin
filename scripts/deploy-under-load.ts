@@ -351,6 +351,8 @@ export async function run(options: Options): Promise<{ report: Report; passed: b
 			if (backend.errors.length) console.warn(backend.errors.join("\n"));
 		}
 		let finalSlot = await env.serving();
+		// The run's own stop closes every link: none of those is a hand-over's.
+		let stopping = performance.now();
 		let closed = finalSlot ? await env.stop(finalSlot) : null;
 		let sources = await readSources(env.database, documents.map(document => document.id));
 		let edits = documents.flatMap(document =>
@@ -372,7 +374,7 @@ export async function run(options: Options): Promise<{ report: Report; passed: b
 			let gaps = losses.map(loss => (loss.reopenedAt ?? performance.now()) - loss.lostAt);
 			let attempts = losses.flatMap(loss => loss.attempts);
 			// Links come back after the hand-over's own steps have ended: they are its until the next
-			// hand-over is told, or the run ends.
+			// hand-over is told, or the run begins stopping.
 			let returns = plannerReturns(
 				planners!.backends,
 				intervals.map((interval, at) => {
@@ -380,6 +382,7 @@ export async function run(options: Options): Promise<{ report: Report; passed: b
 					return releasedAt === undefined ? interval : { ...interval, releasedAt };
 				}),
 				position,
+				stopping,
 			);
 			let resumes = returns.resumes;
 			let misses = records[position]!.plannerMissLines + returns.missed;

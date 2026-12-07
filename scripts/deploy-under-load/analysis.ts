@@ -27,24 +27,29 @@ export function summarize(values: number[]): Summary {
  * What hand-over `position` brought back of the Planner links: how long after its release (or its
  * start) each link resumed, and how many links it closed came back to none. A link resumes after
  * the hand-over's own steps have ended (`to`), often seconds later, so a hand-over's links are its
- * until the next hand-over is told, or the run ends.
+ * until the next hand-over is told, or, for the last, until the run begins stopping (`end`), whose
+ * own closes are none of its. A link is missed when any close of it in the hand-over has no resume
+ * after it there, however it came back from an earlier one.
  */
 export function plannerReturns(
 	backends: Array<{ closes: Array<{ at: number }>; resumes: Array<{ at: number }> }>,
 	handOvers: Array<{ from: number; to: number; releasedAt?: number }>,
 	position: number,
+	end: number,
 ): { resumes: number[]; missed: number } {
 	let { from } = handOvers[position]!;
 	let released = handOvers[position]!.releasedAt ?? from;
-	let until = handOvers[position + 1]?.from ?? Infinity;
+	let until = handOvers[position + 1]?.from ?? end;
 	let resumes = backends.flatMap(backend =>
 		backend.resumes.filter(resume => resume.at >= released && resume.at < until)
 			.map(resume => resume.at - released)
 	);
 	let missed =
 		backends.filter(backend =>
-			backend.closes.some(close => close.at >= from && close.at < until)
-			&& !backend.resumes.some(resume => resume.at >= from && resume.at < until)
+			backend.closes.some(close =>
+				close.at >= from && close.at < until
+				&& !backend.resumes.some(resume => resume.at > close.at && resume.at < until)
+			)
 		).length;
 	return { resumes, missed };
 }
