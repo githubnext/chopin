@@ -78,7 +78,7 @@ import { startExperimentSweeps } from "./experiments/sweep";
 import { PostgresMachineStoreServer } from "./machine-store/server";
 import { RepositoryStores } from "./machine-store/repositories";
 import { SnapshotStore } from "./snapshot-store/store";
-import { checkSnapshotDeployment, SnapshotKeys } from "./snapshot-store/data-keys";
+import { SnapshotKeys } from "./snapshot-store/data-keys";
 import { MachineStores } from "./machine-store/service";
 import { attachmentLimits } from "./attachments/limits";
 import { registerAttachmentRoutes } from "./attachments/routes";
@@ -5833,9 +5833,6 @@ registerHealthRoutes(router, readiness, () => credentialHold.status());
 
 try {
 	await untilReachable(() => storage.health(), { where: databaseHost(config.storage.url) });
-	// Base keys kept without the deployment ID they are bound to, as after a partial restore: never
-	// started.
-	if (snapshotKeys) await checkSnapshotDeployment(storage.machines);
 } catch (err) {
 	await storage.close().catch(() => {});
 	let reason = err instanceof Error ? err.message : String(err);

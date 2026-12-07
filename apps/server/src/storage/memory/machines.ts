@@ -34,14 +34,12 @@ import type {
 	SnapshotAccess,
 	SnapshotBase,
 	SnapshotChange,
-	SnapshotDeployment,
 	SnapshotGeneration,
 	SnapshotKeyPurpose,
 	SnapshotState,
 	SnapshotUsage,
 	SnapshotView,
 	StoredMachine,
-	StoredSnapshotBaseKey,
 	StoredSnapshotKey,
 	UnfinishedCollection,
 	WantedBase,
@@ -113,10 +111,6 @@ export class MemoryMachineStore implements MachineStore {
 	#memorySnapshotIds = new Map<string, string>();
 	/** By the same key, the ID of the key issued with that version, as the engine reports it. */
 	#memoryKeyIds = new Map<string, string>();
-	/** Each repository's snapshot base keys, by repository ID. */
-	#baseKeys = new Map<string, StoredSnapshotBaseKey[]>();
-	/** The deployment's ID, once minted. */
-	#deployment: string | undefined;
 	#builderLeases = new Map<string, BuilderLeaseRecord>();
 	/** The builder leases whose build ended as the base was too large to check (`endBuilder`). */
 	#tooLarge = new Set<string>();
@@ -1142,49 +1136,6 @@ export class MemoryMachineStore implements MachineStore {
 			this.#keys.set(document, keep);
 		}
 		return erased;
-	}
-	async snapshotDeployment(): Promise<SnapshotDeployment> {
-		if (this.#deployment !== undefined) return { id: this.#deployment };
-		return { baseKeys: this.#baseKeys.size > 0 };
-	}
-	async mintSnapshotDeployment(lease: Lease, id: string) {
-		this.assertLease(lease);
-		// Read and written with no wait between, as two servers' mints are one at a time.
-		if (this.#deployment !== undefined) return this.#deployment;
-		if (this.#baseKeys.size > 0) return undefined;
-		this.#deployment = id;
-		return id;
-	}
-	async snapshotBaseKey(repositoryId: string) {
-		let found =
-			[...this.#baseKeys.get(repositoryId) ?? []].sort((a, b) => b.version - a.version)[0];
-		return found && structuredClone(found);
-	}
-	async addSnapshotBaseKey(lease: Lease, key: StoredSnapshotBaseKey) {
-		this.assertLease(lease);
-		let kept = this.#baseKeys.get(key.repositoryId) ?? [];
-		if (!kept.some(found => found.version === key.version)) kept.push(structuredClone(key));
-		this.#baseKeys.set(key.repositoryId, kept);
-		return (await this.snapshotBaseKey(key.repositoryId))!;
-	}
-	async snapshotBaseKeysToRewrap(wrapperId: string, limit: number) {
-		return [...this.#baseKeys.values()].flat().filter(key => key.wrapperId !== wrapperId)
-			.slice(0, limit).map(key => structuredClone(key));
-	}
-	async rewrapSnapshotBaseKey(
-		lease: Lease,
-		key: StoredSnapshotBaseKey,
-		next: { wrapperId: string; wrapped: Uint8Array },
-	) {
-		this.assertLease(lease);
-		let found = this.#baseKeys.get(key.repositoryId)?.find(kept =>
-			kept.version === key.version && kept.wrapperId === key.wrapperId
-			&& Buffer.from(kept.wrapped).equals(Buffer.from(key.wrapped))
-		);
-		if (!found) return false;
-		found.wrapperId = next.wrapperId;
-		found.wrapped = new Uint8Array(next.wrapped);
-		return true;
 	}
 	async snapshotKeysToRewrap(wrapperId: string, limit: number) {
 		return [...this.#keys.values()].flat().filter(key => key.wrapperId !== wrapperId)

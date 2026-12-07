@@ -4553,16 +4553,7 @@ describe("the pool", () => {
 				body: { planner: await machine.credential() },
 			})).json();
 		let answer = await wake(first);
-		expect(answer.encryption).toEqual({
-			disk: { version: 1, key: expect.any(String) },
-			base: { version: 1, key: expect.any(String) },
-		});
-		// The base key is its repository's, read alone, and never another repository's.
-		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
-		let keys = new SnapshotKeys(localWrapper(new Uint8Array(32).fill(7)), storage.machines);
-		let base = Buffer.from(answer.encryption.base.key, "base64url");
-		expect(base).toEqual(Buffer.from((await keys.baseKey(lease, channel.repositoryId)).key));
-		expect(base).not.toEqual(Buffer.from((await keys.baseKey(lease, "R_another")).key));
+		expect(answer.encryption).toEqual({ disk: { version: 1, key: expect.any(String) } });
 		let key = Buffer.from(answer.encryption.disk.key, "base64url");
 		expect(key).toHaveLength(32);
 		expect((await wake(first)).encryption.disk.key).toBe(answer.encryption.disk.key);

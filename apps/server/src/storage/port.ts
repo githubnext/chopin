@@ -138,7 +138,6 @@ import type {
 	SnapshotAccess,
 	SnapshotBase,
 	SnapshotChange,
-	SnapshotDeployment,
 	SnapshotGeneration,
 	SnapshotKeyPurpose,
 	SnapshotUsage,
@@ -154,7 +153,6 @@ import type {
 	StoredMachineDatabase,
 	StoredPlannerLinkHold,
 	StoredRepositoryLogin,
-	StoredSnapshotBaseKey,
 	StoredSnapshotKey,
 	StoredWebSession,
 	SummarizeDocumentVersion,
@@ -1122,32 +1120,6 @@ export interface MachineStore {
 	rewrapSnapshotKey(
 		lease: Lease,
 		key: StoredSnapshotKey,
-		next: { wrapperId: string; wrapped: Uint8Array },
-	): Promise<boolean>;
-	/** The deployment's ID, or none yet, and then whether any base key is kept all the same. */
-	snapshotDeployment(): Promise<SnapshotDeployment>;
-	/**
-	 * The deployment's ID, minted as `id` under `lease` where none is kept, and the one kept where
-	 * two mint at once. None where none is kept but snapshot keys are: a new ID would leave every
-	 * base key bound to the lost one, so nothing is minted.
-	 */
-	mintSnapshotDeployment(lease: Lease, id: string): Promise<string | undefined>;
-	/** `repositoryId`'s current snapshot base key, wrapped: its newest version. */
-	snapshotBaseKey(repositoryId: string): Promise<StoredSnapshotBaseKey | undefined>;
-	/**
-	 * Keep `key`, written under `lease`, unless that version of the repository's base key is kept
-	 * already: resolves with the one kept, whichever was written first.
-	 */
-	addSnapshotBaseKey(lease: Lease, key: StoredSnapshotBaseKey): Promise<StoredSnapshotBaseKey>;
-	/** Up to `limit` base keys wrapped under any wrapping key but `wrapperId`. */
-	snapshotBaseKeysToRewrap(wrapperId: string, limit: number): Promise<StoredSnapshotBaseKey[]>;
-	/**
-	 * Replace `key`'s wrapping with `next`, under `lease`, only while it is still wrapped as `key`
-	 * says: true only where it was replaced.
-	 */
-	rewrapSnapshotBaseKey(
-		lease: Lease,
-		key: StoredSnapshotBaseKey,
 		next: { wrapperId: string; wrapped: Uint8Array },
 	): Promise<boolean>;
 	/**

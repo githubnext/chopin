@@ -680,19 +680,11 @@ PostgreSQL holds one `chopin:writer` lease (30 s TTL, renewed every 10 s). Stop 
 
 #### Encrypt Planners' saved files
 
-Snapshot encryption is on while a wrapping key, `SNAPSHOT_KEY_VAULT_KEY` or `SNAPSHOT_KEY_FILE`, is set. With it on, Chopin gives each document a random 32-byte data key for its snapshot images, which the snapshot engine encrypts the document's saved files under. Chopin keeps each data key only wrapped, under one wrapping key of its own, and bound to its document, so a wrapped key copied to another document doesn't open. A wake hands the document's key to the pool machine that runs its Planner, only after every check of the machine, its lease and its Planner's credential, and Chopin never logs it. Chopin hands a key, to a Planner or a base's builder, only to a machine whose connector says it keeps keys in memory alone at that moment: swap off, a private folder in memory to hand them to the snapshot engine in, and an engine that reads them from files. Any other gets `409 snapshot-keys-unfit` and no key, and a Planner's wake then waits for a machine that can take its keys. Keep swap off on the pool's machines that take encrypted Planners, as Azure's Linux images have it. Deleting a document deletes its keys, so nothing it saved can be read again.
+Snapshot encryption is on while a wrapping key, `SNAPSHOT_KEY_VAULT_KEY` or `SNAPSHOT_KEY_FILE`, is set. With it on, Chopin gives each document a random 32-byte data key for its snapshot images, which the snapshot engine encrypts the document's saved files under. Chopin keeps each data key only wrapped, under one wrapping key of its own, and bound to its document, so a wrapped key copied to another document doesn't open. A wake hands the document's key to the pool machine that runs its Planner, only after every check of the machine, its lease and its Planner's credential, and Chopin never logs it. Chopin hands a key only to a machine whose connector says it keeps keys in memory alone at that moment: swap off, a private folder in memory to hand them to the snapshot engine in, and an engine that reads them from files. Any other gets `409 snapshot-keys-unfit` and no key, and a Planner's wake then waits for a machine that can take its keys. Keep swap off on the pool's machines that take encrypted Planners, as Azure's Linux images have it. Deleting a document deletes its keys, so nothing it saved can be read again.
 
 The snapshot engine seals each saved point's manifest, the list of what it saved, under the document's key, and stores each piece of its files under a name that says nothing of its contents. To check a save before it records it, and to know what a cleanup may delete, Chopin opens the manifest with the document's key, only for that check or that cleanup, and keeps neither. A cleanup asks Key Vault for each document's key once. A document whose key Chopin can't open at the time, or whose manifests another key sealed, keeps all its files until a later cleanup can open them. Each cleanup logs one line naming those documents by ID, and the storage report, `GET /api/pool/snapshot-storage`, lists them under `unreadable` as `keyUnavailable` and `unopened`, with `measuredAt`.
 
 Turn snapshot images and encryption on together, before Planners save files. A Planner's saved files are sealed, or not, as encryption was when its chain started. After you turn encryption on, a Planner whose files were saved without it can't restore them; after you turn it off, neither can one whose files were sealed. Its wake answers `409 snapshot-encryption-changed`, and Chat says so once. Reset the Planner to start again from the repository's base, or turn encryption back the way it was.
-
-Each repository has a base key too, which its starting images (bases) are sealed under. Chopin hands it to the repository's builder, which makes the base, and to the pool machines that run the repository's Planners, which read it, never to another repository's. It is bound to the repository's ID and to a deployment ID that Chopin makes once, at random, and keeps in its database. Restoring the database restores the deployment ID. A backup of the wrapping key opens nothing without the database, and the database opens nothing without the wrapping key. If the database keeps base keys but its deployment ID is gone, as after a partial restore, Chopin refuses to start and says to restore `snapshot_deployment` from the same backup. Documents' keys aren't bound to the deployment ID, so a database that kept only documents' keys before base keys existed starts, and gets its ID with its next key.
-
-To restore just that table from a custom-format backup (`pg_dump --format=custom`), run this, replacing `BACKUP_FILE` with the backup's path:
-
-```bash
-pg_restore --data-only --table=snapshot_deployment --dbname="$DATABASE_URL" BACKUP_FILE
-```
 
 > [!CAUTION]
 > If you lose the wrapping key, the Key Vault key or the secret's file, no Planner's saved files can be read again. Back it up where you back up `SESSION_ENCRYPTION_KEY`.
@@ -734,16 +726,14 @@ To rotate the wrapping key:
      ```
 
      In Docker, give the new file to UID `1000` again. Set `SNAPSHOT_PREVIOUS_KEY_FILE=/etc/chopin/snapshot-keys/key.previous`, keep `SNAPSHOT_KEY_FILE` as it is, and deploy. Chopin refuses to start if the two files hold the same secret, as they would if the new secret overwrote the old one.
-2. Wait while Chopin rewraps every key under the new one, documents' keys first and then repositories' base keys: up to 500 keys of both kinds together every 5 minutes, in the server that holds the writer lease, so 10,000 keys take about 100 minutes. No key itself changes, so no saved file or base is lost.
-3. Confirm that no key of either kind is left under the old one. Run this query against Chopin's database, such as with `psql "$DATABASE_URL"`:
+2. Wait while Chopin rewraps every key under the new one: up to 500 keys every 5 minutes, in the server that holds the writer lease, so 10,000 keys take about 100 minutes. No data key changes, so no saved file is lost.
+3. Confirm that no key is left under the old one. Run this query against Chopin's database, such as with `psql "$DATABASE_URL"`:
 
    ```sql
-   SELECT wrapper_id, count(*)
-   FROM (SELECT wrapper_id FROM snapshot_keys UNION ALL SELECT wrapper_id FROM snapshot_base_keys) AS keys
-   GROUP BY wrapper_id;
+   SELECT wrapper_id, count(*) FROM snapshot_keys GROUP BY wrapper_id;
    ```
 
-   It shows exactly one row, carrying the new `wrapper_id`: the newest Key Vault key version, or the new secret's `local:` ID. Until it does, a base key may still be under the old one, and retiring the old one would leave every base sealed under it unreadable.
+   It shows exactly one row, carrying the new `wrapper_id`: the newest Key Vault key version, or the new secret's `local:` ID.
 4. Retire the old key:
    - **A Key Vault key:** disable its older versions.
    - **A local secret:** unset `SNAPSHOT_PREVIOUS_KEY_FILE`, deploy, and then delete the old secret: `rm /etc/chopin/snapshot-keys/key.previous`.
