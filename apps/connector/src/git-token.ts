@@ -1,4 +1,4 @@
-import { later } from "./background";
+import { background, later } from "./background";
 import { classifyConnectorError, errorCode, machineGitToken } from "./machine";
 import { renewalDelay, retryDelay, transient } from "./reconnect";
 
@@ -113,7 +113,7 @@ export async function memoryGitToken(options: MemoryGitTokenOptions): Promise<Me
 		timer = later(
 			"renew a git proxy token",
 			Math.min(Math.max(delay, 0), 2 ** 31 - 1),
-			() => void runRenew(),
+			() => runRenew(),
 		);
 		timer.unref?.();
 	};
@@ -193,7 +193,7 @@ export async function memoryGitToken(options: MemoryGitTokenOptions): Promise<Me
 			let now = Date.now();
 			if (now - lastUnauthorized < unauthorizedCooldownMs) return;
 			lastUnauthorized = now;
-			void runRenew();
+			background("renew a git proxy token after 401", () => runRenew());
 		},
 		secrets: () => [...seen],
 		async stop() {

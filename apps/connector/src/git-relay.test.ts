@@ -814,4 +814,38 @@ test("proxyPush mode authenticates with Bearer, triggers onUnauthorized on 401, 
 	expect(limited.status).toBe(429);
 	expect(limited.headers.get("retry-after")).toBe("15");
 	expect(await limited.text()).toContain("push rate limit");
+
+	// An older fetch-only proxy's 403 refusal (if GIT_PROXY_PUSH=on was set too early) passes its
+	// readable text straight through the relay so git displays it instead of falling back.
+	let fetchOnlyUpstream = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request) {
+			let url = new URL(request.url);
+			if (
+				url.searchParams.get("service") === "git-receive-pack"
+				|| url.pathname.endsWith("/git-receive-pack")
+			) {
+				return new Response("Chopin's git proxy doesn't serve pushes yet.\n", {
+					status: 403,
+					headers: { "content-type": "text/plain; charset=utf-8" },
+				});
+			}
+			return new Response("0000", {
+				headers: { "content-type": "application/x-git-upload-pack-advertisement" },
+			});
+		},
+	});
+	stops.push(() => fetchOnlyUpstream.stop(true));
+	let fetchOnlyRelayed = started.openGit!({
+		repository: "octo-org/score",
+		token: () => ({ token: "chopin_git_secret", expiresAt: Date.now() + 3_600_000 }),
+		authScheme: "bearer",
+		proxyPush: true,
+		upstreamBase: `http://127.0.0.1:${fetchOnlyUpstream.port}/git`,
+		redirectBase: "https://github.com",
+	});
+	let refusedAdvert = await fetch(`${fetchOnlyRelayed.url}/info/refs?service=git-receive-pack`);
+	expect(refusedAdvert.status).toBe(403);
+	expect(await refusedAdvert.text()).toBe("Chopin's git proxy doesn't serve pushes yet.\n");
 });

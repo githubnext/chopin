@@ -78,6 +78,13 @@ export type AuthConfig = {
 	 */
 	gitProxy?: { secret: string };
 	/**
+	 * GIT_PROXY_PUSH=on: `GET /api/connector/version` advertises `gitPush: true`, switching
+	 * declaring launch relays to push through Chopin's separate git proxy (`/git/<owner>/<repo>`)
+	 * with an exchanged `APP_ORIGIN/git` token. Off by default; set `on` only after the
+	 * push-capable git proxy is deployed and serving. Needs `GIT_PROXY_SECRET` and the App's key.
+	 */
+	gitProxyPush?: true;
+	/**
 	 * GITHUB_TOOLS=on: `/mcp` offers launches `open_pull_request`, `update_pull_request`,
 	 * `read_pull_request` and `read_branch_rules`, acting as the GitHub App. Off by default.
 	 */
@@ -418,6 +425,28 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 				+ "App. Set them, or set GITHUB_TOOLS=off",
 		);
 	}
+	let proxy = gitProxy(process.env);
+	let gitProxyPush = process.env.GIT_PROXY_PUSH || "off";
+	if (gitProxyPush !== "on" && gitProxyPush !== "off") {
+		throw new Error("GIT_PROXY_PUSH must be on or off");
+	}
+	if (gitProxyPush === "on") {
+		let missing: string[] = [];
+		if (!proxy.gitProxy) missing.push("GIT_PROXY_SECRET");
+		if (!app) {
+			missing.push(
+				"GITHUB_APP_ID and the App's key (GITHUB_APP_KEY_VAULT_KEY, "
+					+ "GITHUB_APP_PRIVATE_KEY_FILE or GITHUB_APP_PRIVATE_KEY)",
+			);
+		}
+		if (missing.length > 0) {
+			throw new Error(
+				`GIT_PROXY_PUSH=on needs ${missing.join(" and ")}: pushes route through Chopin's git `
+					+ "proxy and mint write installation tokens as the App. Set them, or set "
+					+ "GIT_PROXY_PUSH=off",
+			);
+		}
+	}
 	let allowedTeams = teams(process.env.GITHUB_ALLOWED_TEAMS);
 	if (allowedTeams && !app) {
 		throw new Error(
@@ -474,7 +503,8 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 		),
 		...(bearer === "deny" ? { refuseGitHubBearer: true as const } : {}),
 		...(webhookSecret ? { webhookSecret } : {}),
-		...gitProxy(process.env),
+		...proxy,
+		...(gitProxyPush === "on" ? { gitProxyPush: true as const } : {}),
 		...(githubTools === "on" ? { githubTools: true as const } : {}),
 		...(gitRelay === "off" ? { gitRelayOff: true as const } : {}),
 	};

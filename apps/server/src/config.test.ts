@@ -24,8 +24,18 @@ describe("configuration", () => {
 		expect(config.auth.origin).toBe(REQUIRED.APP_ORIGIN);
 		expect(description(config)).toContain("auth: github");
 		expect(description(config)).toContain("storage: postgres");
+		expect(description(config)).toContain("git proxy: off");
+		expect(description(config)).toContain("git proxy pushes: off");
 		expect(description(config)).not.toContain("secret");
 		expect(description(config)).not.toContain(REQUIRED.SESSION_ENCRYPTION_KEY);
+
+		let withPush = configured({
+			...APP,
+			GIT_PROXY_SECRET: "a".repeat(40),
+			GIT_PROXY_PUSH: "on",
+		});
+		expect(description(withPush)).toContain("git proxy: on");
+		expect(description(withPush)).toContain("git proxy pushes: on");
 	});
 
 	it("defaults the built-in adapter to PostgreSQL", () => {

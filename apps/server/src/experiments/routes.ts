@@ -5171,8 +5171,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// GIT_RELAY=off takes it back, and everything that rides on the relay with it.
 			...(relayed ? { gitRelay: true } : {}),
 			// Pushes route through Chopin's separate git proxy (`/git/<owner>/<repo>`) with an
-			// exchanged `ORIGIN/git` token when the proxy is configured and the server can mint.
-			...(relayed && auth.config.gitProxy && options.app && signer
+			// exchanged `ORIGIN/git` token only when explicitly opted in (`GIT_PROXY_PUSH=on`) after
+			// the push-capable proxy is deployed and serving, and the launch git relay is on (`GIT_RELAY`).
+			...(relayed && auth.config.gitProxy && auth.config.gitProxyPush && options.app && signer
 				? { gitPush: true }
 				: {}),
 			// Launches that declare `github-tools` use `/mcp`'s pull request tools instead of a GitHub
