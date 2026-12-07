@@ -1647,25 +1647,46 @@ if (shared) {
 					hour,
 					new Date(Date.now() + skew),
 				);
-				expect(left).toBeGreaterThan(hour - 60_000);
-				expect(left).toBeLessThanOrEqual(hour);
+				expect(left?.leftMs).toBeGreaterThan(hour - 60_000);
+				expect(left?.leftMs).toBeLessThanOrEqual(hour);
 			}
-			// Its lease ran out ten minutes ago with no base: fifty minutes left; two hours ago: none.
+			// Its lease ran out ten minutes ago with no base: fifty minutes left, kept when its machine is
+			// revoked afterwards; two hours ago: none.
 			let expired = await leased();
 			await sql`
 				UPDATE builder_leases SET leased_at = clock_timestamp() - interval '70 minutes',
 					expires_at = clock_timestamp() - interval '10 minutes'
 				WHERE id = ${expired.built.id}
 			`;
-			let left = await storage.machines.baseRetryLeft(expired.key, hour, new Date());
-			expect(left).toBeGreaterThan(50 * 60_000 - 60_000);
-			expect(left).toBeLessThanOrEqual(50 * 60_000);
+			for (let revoked of [false, true]) {
+				if (revoked) {
+					expect(await storage.machines.revokePool(lease, expired.input.id, new Date())).toBe(true);
+				}
+				let left = (await storage.machines.baseRetryLeft(expired.key, hour, new Date()))?.leftMs;
+				expect(left).toBeGreaterThan(50 * 60_000 - 60_000);
+				expect(left).toBeLessThanOrEqual(50 * 60_000);
+				// Its machine spent after it ran out: still a build that ran out.
+				await storage.machines.spend(lease, expired.input.id, new Date());
+			}
 			await sql`
 				UPDATE builder_leases SET leased_at = clock_timestamp() - interval '3 hours',
 					expires_at = clock_timestamp() - interval '2 hours'
 				WHERE id = ${expired.built.id}
 			`;
 			expect(await storage.machines.baseRetryLeft(expired.key, hour, new Date())).toBeUndefined();
+			// Its machine spent, unrevoked, while its lease was open, which has since run out: lost, so asked
+			// for again at once, whatever time the spending process's clock read.
+			let lost = await leased();
+			expect(await storage.machines.spend(lease, lost.input.id, new Date(Date.now() - 24 * hour)))
+				.toBe(
+					true,
+				);
+			await sql`
+				UPDATE builder_leases SET leased_at = clock_timestamp() - interval '70 minutes',
+					expires_at = clock_timestamp() - interval '10 minutes'
+				WHERE id = ${lost.built.id}
+			`;
+			expect(await storage.machines.baseRetryLeft(lost.key, hour, new Date())).toBeUndefined();
 			// Still open: nothing to wait for.
 			let open = await leased();
 			expect(await storage.machines.baseRetryLeft(open.key, hour, new Date())).toBeUndefined();

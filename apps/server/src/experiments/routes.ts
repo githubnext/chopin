@@ -8167,6 +8167,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (baseBuilds.carries(key, wanted.revision)) continue;
 			let again = wantedSeen.get(text) === wanted.revision;
 			wantedSeen.set(text, wanted.revision);
+			// A build at this very revision already left no base, on a writer that stopped before storage
+			// stopped wanting it: it waits out the rest of the hour, as one asked for again here does.
+			let ended = await auth.storage.machines.baseRetryLeft(key, BASE_RETRY_MS, now);
+			if (ended?.wantedRevision === wanted.revision) {
+				baseBuilds.leftNoBase(key, ended.leftMs);
+				again = true;
+			}
 			baseBuilds.rebuild(
 				key,
 				{ owner: wanted.repositoryOwner, name: wanted.repositoryName },

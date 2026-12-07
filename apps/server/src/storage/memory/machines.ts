@@ -126,6 +126,8 @@ export class MemoryMachineStore implements MachineStore {
 	#tooLarge = new Set<string>();
 	/** When each builder lease's build ended with no base, as its builder reported (`endBuilder`). */
 	#builderEnded = new Map<string, Date>();
+	/** Builder leases whose machine was spent or revoked while they were open: lost, not run out. */
+	#builderLost = new Set<string>();
 	/** Each base recorded, by id, in the order recorded. */
 	#bases = new Map<string, SnapshotBase>();
 	#asks = new Map<string, BaseAsk>();
@@ -538,6 +540,18 @@ export class MemoryMachineStore implements MachineStore {
 		if (reason) this.#tooLarge.add(id);
 		return true;
 	}
+	/**
+	 * Machine `id`'s open builder lease, if it holds one with no base and no reported end, was lost:
+	 * the machine is spent or revoked before the lease ran out, at `now`.
+	 */
+	#builderLostWith(id: string, now: Date) {
+		for (let builder of this.#builderLeases.values()) {
+			if (
+				builder.machineId === id && !this.#builderEnded.has(builder.id) && builder.expiresAt > now
+				&& ![...this.#bases.values()].some(base => base.builderLease === builder.id)
+			) this.#builderLost.add(builder.id);
+		}
+	}
 	async baseRetryLeft(
 		key: { repositoryId: string; os: PoolOs; image: string },
 		retryMs: number,
@@ -552,11 +566,15 @@ export class MemoryMachineStore implements MachineStore {
 			return undefined;
 		}
 		let ended = this.#builderEnded.get(newest.id)
-			?? (newest.expiresAt <= now && !this.#machines.get(newest.machineId)?.revokedAt
+			?? (!this.#builderLost.has(newest.id) && newest.expiresAt <= now
 				? newest.expiresAt
 				: undefined);
 		let leftMs = ended && ended.getTime() + retryMs - now.getTime();
-		return leftMs !== undefined && leftMs > 0 ? leftMs : undefined;
+		if (leftMs === undefined || !(leftMs > 0)) return undefined;
+		return {
+			leftMs,
+			...newest.wantedRevision === undefined ? {} : { wantedRevision: newest.wantedRevision },
+		};
 	}
 	async baseTooLarge(key: { repositoryId: string; os: PoolOs; image: string }, commit: string) {
 		let at = [...this.#builderLeases.values()].filter(value =>
@@ -732,6 +750,7 @@ export class MemoryMachineStore implements MachineStore {
 		let found = this.#machines.get(id);
 		if (!found || found.owner.kind !== "pool" || found.spentAt) return false;
 		found.spentAt = new Date(now);
+		this.#builderLostWith(id, now);
 		return true;
 	}
 	async earlierRunners(key: string, exceptId: string) {
@@ -1479,6 +1498,7 @@ export class MemoryMachineStore implements MachineStore {
 	#revoke(found: StoredMachine, now: Date) {
 		delete found.credentials;
 		found.revokedAt = new Date(now);
+		this.#builderLostWith(found.id, now);
 		this.revoked();
 		return true;
 	}

@@ -1041,6 +1041,18 @@ export class PostgresMachineStore implements MachineStore {
 				return true;
 			}));
 	}
+	/**
+	 * Machine `id`'s open builder lease, if it holds one with no base and no reported end, was lost:
+	 * the machine is spent or revoked before the lease ran out, by the database's clock.
+	 */
+	async #builderLost(transaction: TransactionSQL, id: string) {
+		await transaction`
+			UPDATE builder_leases b SET lost_at = clock_timestamp()
+			WHERE b.machine_id = ${id} AND b.lost_at IS NULL AND b.ended_at IS NULL
+				AND b.expires_at > clock_timestamp()
+				AND NOT EXISTS (SELECT 1 FROM snapshot_bases s WHERE s.builder_lease_id = b.id)
+		`;
+	}
 	baseRetryLeft(
 		key: { repositoryId: string; os: PoolOs; image: string },
 		retryMs: number,
@@ -1048,24 +1060,34 @@ export class PostgresMachineStore implements MachineStore {
 	) {
 		return this.run("read a base's wait after a build that left none", async () => {
 			let [row] = await this.sql<
-				{ recorded: boolean; ended: boolean; leftMs: number | string | null }[]
+				{
+					recorded: boolean;
+					ended: boolean;
+					leftMs: number | string | null;
+					wantedRevision: number | string | null;
+				}[]
 			>`
 				SELECT
 					EXISTS (SELECT 1 FROM snapshot_bases s WHERE s.builder_lease_id = b.id) AS recorded,
 					(b.ended_at IS NOT NULL
-						OR (b.expires_at <= statement_timestamp() AND m.revoked_at IS NULL)) AS ended,
+						OR (b.lost_at IS NULL AND b.expires_at <= statement_timestamp())) AS ended,
 					floor(EXTRACT(EPOCH FROM (
 						coalesce(b.ended_at, b.expires_at) + (${retryMs} * interval '1 millisecond')
 							- statement_timestamp()
-					)) * 1000) AS "leftMs"
-				FROM builder_leases b JOIN machines m ON m.id = b.machine_id
+					)) * 1000) AS "leftMs",
+					b.wanted_revision AS "wantedRevision"
+				FROM builder_leases b
 				WHERE b.repository_id = ${key.repositoryId} AND b.os = ${key.os} AND b.image = ${key.image}
 				ORDER BY b.started_at DESC, b.leased_at DESC
 				LIMIT 1
 			`;
 			if (!row || row.recorded || !row.ended) return undefined;
 			let leftMs = Number(row.leftMs);
-			return leftMs > 0 ? leftMs : undefined;
+			if (!(leftMs > 0)) return undefined;
+			return {
+				leftMs,
+				...row.wantedRevision === null ? {} : { wantedRevision: Number(row.wantedRevision) },
+			};
 		});
 	}
 	baseTooLarge(key: { repositoryId: string; os: PoolOs; image: string }, commit: string) {
@@ -1330,6 +1352,7 @@ export class PostgresMachineStore implements MachineStore {
 					WHERE id = ${id} AND kind = 'pool' AND spent_at IS NULL
 					RETURNING id
 				`;
+				if (updated.length) await this.#builderLost(transaction, id);
 				return updated.length > 0;
 			}));
 	}
@@ -2700,6 +2723,7 @@ export class PostgresMachineStore implements MachineStore {
 							ELSE snapshot_signer_revoked_at END
 					WHERE id = ${id}
 				`;
+					await this.#builderLost(transaction, id);
 					return { revoked: true, ...work };
 				}),
 		).finally(() => this.revoked());
@@ -2770,6 +2794,7 @@ export class PostgresMachineStore implements MachineStore {
 				}
 					RETURNING id
 				`;
+				if (updated.length) await this.#builderLost(transaction, id);
 				return updated.length > 0;
 			})).finally(() => this.revoked());
 	}

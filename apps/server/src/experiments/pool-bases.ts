@@ -283,7 +283,7 @@ export class BaseBuilds {
 		 * What is left of `BASE_RETRY_MS` after the newest build of a key ended with no base, by
 		 * storage's own clock (`baseRetryLeft`), on whichever process saw it end; none where none did.
 		 */
-		private retryLeft: (key: BaseKey) => Promise<number | undefined>,
+		private retryLeft: (key: BaseKey) => Promise<{ leftMs: number } | undefined>,
 	) {}
 
 	/**
@@ -300,7 +300,7 @@ export class BaseBuilds {
 	): Promise<{ base?: SnapshotBase; building: boolean }> {
 		let text = keyText(key);
 		let current: { base: SnapshotBase; due: boolean } | undefined;
-		let retryLeft: number | undefined;
+		let retryLeft: { leftMs: number } | undefined;
 		// A build that ends during the read may have recorded a newer base than it read.
 		for (let ends = -1; ends !== (this.#ends.get(text) ?? 0);) {
 			ends = this.#ends.get(text) ?? 0;
@@ -329,7 +329,7 @@ export class BaseBuilds {
 		if (failed !== undefined && now - failed < BASE_RETRY_MS) return answer(false);
 		// Another process saw it leave no base: the rest of the hour, by storage's clock.
 		if (retryLeft !== undefined) {
-			this.#failed.set(text, now - (BASE_RETRY_MS - retryLeft));
+			this.leftNoBase(key, retryLeft.leftMs);
 			return answer(false);
 		}
 		let wait: BaseWait = {
@@ -419,6 +419,16 @@ export class BaseBuilds {
 	/** When a build a push asks for of key `text` may start: 15 minutes after a builder last took one. */
 	#nextPush(text: string): number {
 		return Math.max(this.now(), (this.#started.get(text) ?? -Infinity) + BASE_PUSH_EVERY_MS);
+	}
+
+	/**
+	 * A build of `key` left no base, with `leftMs` of `BASE_RETRY_MS` left after it by storage's clock
+	 * (`baseRetryLeft`): it isn't asked for again here meanwhile, as one that ended here isn't.
+	 */
+	leftNoBase(key: BaseKey, leftMs: number) {
+		let text = keyText(key);
+		let failed = this.now() - (BASE_RETRY_MS - leftMs);
+		if (failed > (this.#failed.get(text) ?? -Infinity)) this.#failed.set(text, failed);
 	}
 
 	/** How long `wait` has waited, by this process's clock. */

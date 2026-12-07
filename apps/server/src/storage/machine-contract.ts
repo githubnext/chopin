@@ -1421,7 +1421,7 @@ export function machineContract(name: string, factory: StorageFactory) {
 					image: value.image,
 				});
 				let hour = 60 * 60_000;
-				let retryLeft = await storage.machines.baseRetryLeft(keyOf(failing), hour, later);
+				let retryLeft = (await storage.machines.baseRetryLeft(keyOf(failing), hour, later))?.leftMs;
 				expect(retryLeft).toBeGreaterThan(hour - 60_000);
 				expect(retryLeft).toBeLessThanOrEqual(hour);
 				expect(await storage.machines.baseRetryLeft(keyOf(failing), 0, later)).toBeUndefined();

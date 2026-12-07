@@ -913,15 +913,18 @@ export interface MachineStore {
 	/**
 	 * What is left, in milliseconds, of the `retryMs` after the newest builder lease of `key` ended with
 	 * no base, by storage's own clock (`now` only for storage with no clock of its own): ended as its
-	 * builder reported (`endBuilder`), or as its lease ran out on a machine that wasn't revoked. None
-	 * where that lease recorded a base, is still open, its machine was revoked first, or the time has
-	 * passed. Whichever process holds the writer lease waits it out before asking for that base again.
+	 * builder reported (`endBuilder`), or as its lease ran out, its machine not spent or revoked while
+	 * it was open: such a machine was lost, and its build is asked for again at once (`spend` and the
+	 * revocations keep that, by the same clock, as they write). With it, the revision of the wanted
+	 * base that build was for, if a push asked for it. None where that lease recorded a base, hasn't
+	 * ended, its machine was lost, or the time has passed. Whichever process holds the writer lease
+	 * waits it out before asking for that base again.
 	 */
 	baseRetryLeft(
 		key: { repositoryId: string; os: PoolOs; image: string },
 		retryMs: number,
 		now: Date,
-	): Promise<number | undefined>;
+	): Promise<{ leftMs: number; wantedRevision?: number } | undefined>;
 	/**
 	 * Whether builders on two distinct attested pool VMs (`vmId`) said `key`'s base at `commit` was
 	 * too large for their pool image helper to check (`endBuilder`), and no builder lease at that
