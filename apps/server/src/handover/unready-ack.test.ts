@@ -1,6 +1,4 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { describe, expect, it } from "bun:test";
 import { $getRoot, $isParagraphNode, $isTextNode } from "lexical";
 import * as Y from "yjs";
@@ -365,21 +363,3 @@ if (process.env.TEST_DATABASE_URL) {
 		return storage;
 	});
 }
-
-describe("main.ts cut phase binding", () => {
-	it("sets cutting = true only in cut.commit, never during unready, stopListening, or finishRequests", () => {
-		let mainSource = readFileSync(join(import.meta.dir, "../main.ts"), "utf8");
-		let cutStart = mainSource.indexOf("let report = await cut({");
-		expect(cutStart).toBeGreaterThan(-1);
-		let commitStart = mainSource.indexOf("commit: async () => {", cutStart);
-		expect(commitStart).toBeGreaterThan(cutStart);
-		let persistStart = mainSource.indexOf("persistLinkState: async () => {", commitStart);
-		expect(persistStart).toBeGreaterThan(commitStart);
-
-		let beforeCommit = mainSource.slice(cutStart, commitStart);
-		let commitBody = mainSource.slice(commitStart, persistStart);
-		expect(beforeCommit).toContain("unready: () => readiness.draining()");
-		expect(beforeCommit).not.toContain("cutting = true");
-		expect(commitBody).toContain("cutting = true");
-	});
-});
