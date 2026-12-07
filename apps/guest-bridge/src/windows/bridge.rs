@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-	GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+	GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_FAILED,
 	WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
@@ -330,9 +330,10 @@ fn send_all(host: Socket, pipe: HANDLE, mut data: &[u8], ending: &Ending, stoppi
 			return false;
 		}
 		if viosock {
-			// No select waits for room on viosock: a while, longer each time, on the pair's end alone.
-			unsafe {
-				WaitForSingleObject(ending.event.0, wait.as_millis() as u32);
+			// No select waits for room on viosock: a while, longer each time, on the pair's end alone; a wait that fails
+			// can't be told from no wait at all, so the pair ends rather than trying at once again.
+			if unsafe { WaitForSingleObject(ending.event.0, wait.as_millis() as u32) } == WAIT_FAILED {
+				return false;
 			}
 			wait = (wait * 2).min(SOCKET_WAIT);
 		} else if socket_ready(host, true).is_none() {
