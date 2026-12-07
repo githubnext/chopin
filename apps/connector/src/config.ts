@@ -74,6 +74,11 @@ export type PoolImage = {
 	imageHelper?: string;
 	/** `--snapshot-image-size`: how large a repository base image built on the host is, in bytes. */
 	snapshotImageBytes?: number;
+	/**
+	 * `--guest-size CPUS:MEMORY_MIB`: each guest virtual machine's size; with it, repository bases are
+	 * built in guest machines the image helper starts (see `poolGuests`).
+	 */
+	guestSize?: { cpus: number; memoryMiB: number };
 };
 
 /** What `init` staged: by which chopin, the MXC program, and the folder the installs read. */

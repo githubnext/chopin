@@ -277,18 +277,19 @@ All Git pushes and pull requests use Chopin's GitHub App bot (`APP_SLUG[bot]`, w
 
 `chopin init` and `chopin connect` take the same options for what the machine runs:
 
-| Option                                           | What it does                                                                                                                                                                        |
-| ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--agent AGENT_ID`                               | Runs a built-in agent: `copilot` or `atomic`. To run another ACP agent, put its command after `--` instead.                                                                         |
-| `--planner-command COMMAND`                      | Sets the command that runs document Planners on the machine, for `HARNESS=remote` servers.                                                                                          |
-| `--capability LABEL`                             | Adds a capability label, such as `tool:cuda`. Repeatable. `chopin connect` also takes the machine's size, `size:CORES`; `chopin init` doesn't, because one image serves every size. |
-| `--env KEY=VALUE`                                | Passes a non-secret environment variable to every launch. Repeatable. `PATH` and `CHOPIN_*` aren't allowed.                                                                         |
-| `--install COMMAND`, `--planner-install COMMAND` | Runs a command that installs a custom agent or Planner into the tools. Repeatable.                                                                                                  |
-| `--install-from DIRECTORY`                       | Lets the install commands read `DIRECTORY` (at `/install-from` on Linux).                                                                                                           |
-| `--sandbox-host HOST`                            | Lets launches reach `HOST`, `*.HOST`, or `HOST:PORT` through the proxy. Repeatable.                                                                                                 |
-| `--image-helper SOCKET`                          | Sets the absolute path of a Linux pool image's privileged helper socket. The VM pairs through it when Chopin has snapshot images on, and snapshots use it.                          |
-| `--snapshot-root DIRECTORY`                      | Sets the absolute path of a Linux pool image's snapshot disk, with the snapshot engine at `DIRECTORY/engine/bin/atomic`. Requires `--image-helper`.                                 |
-| `--snapshot-image-size SIZE`                     | Sets the size of a repository base image built on the machine, in bytes or GiB, such as `64GiB`: at least 1 GiB, in whole 4096-byte blocks. Requires `--snapshot-root`.             |
+| Option                                           | What it does                                                                                                                                                                                                                                   |
+| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--agent AGENT_ID`                               | Runs a built-in agent: `copilot` or `atomic`. To run another ACP agent, put its command after `--` instead.                                                                                                                                    |
+| `--planner-command COMMAND`                      | Sets the command that runs document Planners on the machine, for `HARNESS=remote` servers.                                                                                                                                                     |
+| `--capability LABEL`                             | Adds a capability label, such as `tool:cuda`. Repeatable. `chopin connect` also takes the machine's size, `size:CORES`; `chopin init` doesn't, because one image serves every size.                                                            |
+| `--env KEY=VALUE`                                | Passes a non-secret environment variable to every launch. Repeatable. `PATH` and `CHOPIN_*` aren't allowed.                                                                                                                                    |
+| `--install COMMAND`, `--planner-install COMMAND` | Runs a command that installs a custom agent or Planner into the tools. Repeatable.                                                                                                                                                             |
+| `--install-from DIRECTORY`                       | Lets the install commands read `DIRECTORY` (at `/install-from` on Linux).                                                                                                                                                                      |
+| `--sandbox-host HOST`                            | Lets launches reach `HOST`, `*.HOST`, or `HOST:PORT` through the proxy. Repeatable.                                                                                                                                                            |
+| `--image-helper SOCKET`                          | Sets the absolute path of a Linux pool image's privileged helper socket. The VM pairs through it when Chopin has snapshot images on, and snapshots use it.                                                                                     |
+| `--snapshot-root DIRECTORY`                      | Sets the absolute path of a Linux pool image's snapshot disk, with the snapshot engine at `DIRECTORY/engine/bin/atomic`. Requires `--image-helper`.                                                                                            |
+| `--snapshot-image-size SIZE`                     | Sets the size of a repository base image built on the machine, in bytes or GiB, such as `64GiB`: at least 1 GiB, in whole 4096-byte blocks. Requires `--snapshot-root`.                                                                        |
+| `--guest-size CPUS:MEMORY_MIB`                   | Sets each guest virtual machine's size on a Linux pool machine, such as `4:8192`. With it, repository bases are built in guest machines; see [Guest machines on a pool machine](#guest-machines-on-a-pool-machine). Requires `--image-helper`. |
 
 A machine that `chopin init` staged runs on the settings it saved. At boot, give `chopin connect` only `--name`, `--attest`, `--attest-client-id`, `--pool-resource-id`, `--capability size:CORES`, and `--install-service`.
 
@@ -312,7 +313,6 @@ These environment variables configure the `chopin` CLI:
 - **`CHOPIN_URL`:** Server origin without path (`https://chopin.example`; `http://` only for loopback). Without it, `connect` uses the server saved in `config.json` (by `chopin init` or an earlier `connect`), else Chopin's own. Saved to `config.json` on `connect` and copied into the service on `--install-service`, which runs on that server.
 - **`CHOPIN_HOME`:** Overrides the default state directory (`$XDG_STATE_HOME/chopin/connector` or `~/.local/state/chopin/connector`). On Windows, keep `CHOPIN_HOME` inside the pool user's `%USERPROFILE%`.
 - **`CHOPIN_POOL_KEY`:** One-time `chopin_pk_…` pairing key (read from the environment only, never saved).
-- **`CHOPIN_GUEST_VMS`:** Each guest virtual machine's size on a Linux pool machine, as `<cpus>:<memoryMiB>` in whole numbers, such as `4:8192`. Set it to build repository bases in guest machines; see [Guest machines on a pool machine](#guest-machines-on-a-pool-machine). No default: without it, the connector starts no guest machine.
 
 #### The snapshot disk (`--snapshot-root`)
 
@@ -336,11 +336,11 @@ Key files in `CHOPIN_HOME` include `machine.json` (`0600` machine token), `confi
 
 #### Guest machines on a pool machine
 
-When your Linux pool image sets `CHOPIN_GUEST_VMS`, the connector builds repository bases in guest virtual machines that the image helper (`chopin init --image-helper`) starts, instead of on the host. Agents keep their sandbox.
+When you make your Linux pool image with `chopin init --guest-size CPUS:MEMORY_MIB`, the connector builds repository bases in guest virtual machines of that size, which the image helper (`chopin init --image-helper`) starts, instead of on the host. Agents keep their sandbox. Without `--guest-size`, the connector starts no guest machine.
 
 At start, before it takes any work, the connector:
 
-1. Stops, through the image helper, every guest machine that an earlier start recorded and didn't confirm down. It does this whether or not `CHOPIN_GUEST_VMS` is set.
+1. Stops, through the image helper, every guest machine that an earlier start recorded and didn't confirm down. It does this whether or not the image has a guest size.
 2. Checks the size against the machine's `size:<cores>` label and its runners' CPU and memory budget.
 3. Asks the image helper whether it can start guest machines of that size.
 
@@ -348,7 +348,7 @@ The connector then says whether guest machines are on and, if they are off, why.
 
 - A guest machine reaches the network only through its own proxy. The connector serves that proxy on the address its slot's rules allow, with a secret of the machine's own that it hands to each step only in the step's environment. The proxy reaches only the hosts agents may reach and the machine's store, and it closes when the machine stops. It checks the secret on every connection: HTTPS goes through `CONNECT`, and a plain HTTP request goes on alone, with a body only of the length it states. A chunked body, an upgrade, or another request sent after it on the same connection is refused or dropped, so nothing reaches a host unchecked. A request whose head a host could read differently from the proxy (a lone CR or LF, a folded line, a control character) is refused before any host is reached. A base build's save is scanned for the secret both as it is and in the form clients send it.
 - A size over any bound is refused, never made smaller.
-- When the setting is set but can't be used, or the helper's check fails, the machine builds no bases at all, rather than building them on the host.
+- When the guest size can't be used, or the helper's check fails, the machine builds no bases at all, rather than building them on the host.
 - While a guest machine that an earlier start left isn't confirmed down, the machine builds no bases, on the host or in guests. The connector waits up to a minute for this at start, then tries again every minute for as long as it runs, and says when each is down. It stops trying, and ends any stop under way, before it lets go of its state folder.
 - Before each base build, and again as its guest machine starts, the connector checks the size against the runners' budget as it is then. While the budget is smaller, no base build starts, and a build already taken ends without running.
 - The record is the `vm-launches` folder in the connector's state folder. If it is a link, or a folder that another user can write, the connector reads and stops nothing it names, and builds no bases until you make it a folder that only the connector's user can write (mode `0700`).

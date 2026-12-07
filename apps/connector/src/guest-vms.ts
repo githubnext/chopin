@@ -12,29 +12,47 @@ import {
 } from "./vm-session";
 
 /**
- * Whether a Linux pool machine runs work in guest virtual machines: only where its image sets
- * `CHOPIN_GUEST_VMS=<cpus>:<memoryMiB>`, each guest's size, within the machine's own budget and the
- * bounds the image helper starts guests with, and the helper's VM check passes. No image sets it
- * until guest machines are ready for its work; until then nothing changes.
+ * Whether a Linux pool machine runs work in guest virtual machines: only where its image was made
+ * with `chopin init --guest-size CPUS:MEMORY_MIB`, each guest's size, within the machine's own budget
+ * and the bounds the image helper starts guests with, and the helper's VM check passes. No image is
+ * made with it until guest machines are ready for its work; until then nothing changes.
  */
 
-/** The pool image's setting for guest virtual machines. */
-export const GUEST_VMS = "CHOPIN_GUEST_VMS";
+/** The `chopin init` option that sizes guest virtual machines. */
+export const GUEST_SIZE = "--guest-size";
 
 /** One guest machine's size. */
 export type GuestVmSize = { cpus: number; memoryMiB: number };
 
-/**
- * The guest machine size `value` asks for: none where it isn't set, and an error naming the setting
- * and its form where it is anything but `<cpus>:<memoryMiB>` in whole numbers.
- */
-export function guestVmsSetting(value: string | undefined): GuestVmSize | undefined {
-	if (value === undefined) return undefined;
+/** The largest size the option's words can say: 4 digits of CPUs, 8 of MiB. */
+const MAX_CPUS = 9_999;
+const MAX_MEMORY_MIB = 99_999_999;
+
+/** The size `--guest-size VALUE` asks for: `CPUS:MEMORY_MIB` in whole numbers; undefined for anything else. */
+export function guestSizeArgument(value: string): GuestVmSize | undefined {
 	let match = /^([1-9]\d{0,3}):([1-9]\d{0,7})$/.exec(value);
-	if (!match) {
-		throw new Error(`${GUEST_VMS} must be <cpus>:<memoryMiB> in whole numbers, such as 4:8192.`);
+	return match ? { cpus: Number(match[1]), memoryMiB: Number(match[2]) } : undefined;
+}
+
+/**
+ * The size `init` saved, as config.json holds it: none where none was saved, and an error where what
+ * is there isn't a size the option could have said, as when config.json was changed by hand.
+ */
+export function savedGuestSize(value: unknown): GuestVmSize | undefined {
+	if (value === undefined) return undefined;
+	let { cpus, memoryMiB } = (value && typeof value === "object" ? value : {}) as Record<
+		string,
+		unknown
+	>;
+	if (
+		!whole(cpus) || !whole(memoryMiB) || (cpus as number) > MAX_CPUS
+		|| (memoryMiB as number) > MAX_MEMORY_MIB
+	) {
+		throw new Error(
+			`The saved ${GUEST_SIZE} isn't CPUS:MEMORY_MIB in whole numbers. Make the image again with chopin init ${GUEST_SIZE} CPUS:MEMORY_MIB, such as 4:8192.`,
+		);
 	}
-	return { cpus: Number(match[1]), memoryMiB: Number(match[2]) };
+	return { cpus: cpus as number, memoryMiB: memoryMiB as number };
 }
 
 /**
@@ -251,13 +269,14 @@ export type PoolGuests = {
  * image says, every guest machine its record (`<directory>/vm-launches`) says an earlier start left
  * running is stopped through the helper, and again every minute while one still owes its stop, for as
  * long as the connector runs (`signal`). Then it opens guest machines only where the image sets
- * `CHOPIN_GUEST_VMS` and this machine can give it: a guest larger than the machine's size (`size`) or
+ * a size (`guestSize`, as `init --guest-size` saved it) and this machine can give it: a guest larger than the machine's size (`size`) or
  * its runners' budget (`limits`, as it is at the start and before each build), or than the helper
  * starts, is refused, never made smaller. It says one line of whether guest machines are on, and why
  * not, and an error for a setting it can't use.
  */
 export async function poolGuests(options: {
-	env: Record<string, string | undefined>;
+	/** Each guest's size, as `init --guest-size` saved it in config.json. */
+	guestSize: unknown;
 	directory: string;
 	helper: string | undefined;
 	/** The machine's size in cores, from its `size:<cores>` label. */
@@ -296,35 +315,35 @@ export async function poolGuests(options: {
 		await recovery.stop();
 	};
 	await recovery.start();
-	let buildsOnHost = options.env[GUEST_VMS] === undefined;
+	let buildsOnHost = options.guestSize === undefined;
 	let off = (why: string) => {
 		log.say(`Guest VMs: off (${why}).`);
 		return { buildsOnHost, ready: () => recovery.settled(), stop };
 	};
 	let refused = (error: string) => {
 		log.error(error);
-		return off(`${GUEST_VMS} can't be used`);
+		return off(`${GUEST_SIZE} can't be used`);
 	};
 	let size: GuestVmSize | undefined;
 	try {
-		size = guestVmsSetting(options.env[GUEST_VMS]);
+		size = savedGuestSize(options.guestSize);
 	} catch (error) {
 		return refused((error as Error).message);
 	}
-	if (!size) return off(`${GUEST_VMS} isn't set`);
+	if (!size) return off(`the image was made with no ${GUEST_SIZE}`);
 	if (!helper) {
 		return off("no image helper: make the image again with chopin init --image-helper SOCKET");
 	}
 	if (size.cpus > options.size) {
 		return refused(
-			`${GUEST_VMS} asks for ${size.cpus} CPUs, more than this machine's ${options.size} (size:${options.size}).`,
+			`${GUEST_SIZE} asks for ${size.cpus} CPUs, more than this machine's ${options.size} (size:${options.size}).`,
 		);
 	}
 	let overBudget = (budget: { cpus: number; memoryMib: number }) =>
 		size.cpus > budget.cpus
-			? `${GUEST_VMS} asks for ${size.cpus} CPUs, more than this machine's runner budget of ${budget.cpus} CPUs`
+			? `${GUEST_SIZE} asks for ${size.cpus} CPUs, more than this machine's runner budget of ${budget.cpus} CPUs`
 			: size.memoryMiB > budget.memoryMib
-			? `${GUEST_VMS} asks for ${size.memoryMiB} MiB, more than this machine's runner budget of ${budget.memoryMib} MiB`
+			? `${GUEST_SIZE} asks for ${size.memoryMiB} MiB, more than this machine's runner budget of ${budget.memoryMib} MiB`
 			: undefined;
 	let over = overBudget(options.limits());
 	if (over) return refused(`${over}.`);
@@ -335,12 +354,12 @@ export async function poolGuests(options: {
 	if (!checked.ok) return off(`the image helper's VM check answered ${checked.code}`);
 	if (size.cpus > checked.cpus) {
 		return refused(
-			`${GUEST_VMS} asks for ${size.cpus} CPUs, more than the image helper starts a guest with (${checked.cpus}).`,
+			`${GUEST_SIZE} asks for ${size.cpus} CPUs, more than the image helper starts a guest with (${checked.cpus}).`,
 		);
 	}
 	if (size.memoryMiB > checked.memoryMiB) {
 		return refused(
-			`${GUEST_VMS} asks for ${size.memoryMiB} MiB, more than the image helper starts a guest with (${checked.memoryMiB} MiB).`,
+			`${GUEST_SIZE} asks for ${size.memoryMiB} MiB, more than the image helper starts a guest with (${checked.memoryMiB} MiB).`,
 		);
 	}
 	let machines: GuestMachines;
