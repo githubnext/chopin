@@ -398,6 +398,20 @@ it(
 			],
 			// A link of more formatting than a paragraph links in: Lexical's detection reads it whole
 			// again for each of its nodes.
+			// Links of more formatting than a paragraph links in, one after another.
+			"links of many formatted pieces": [
+				length =>
+					Array.from(
+						{ length: length / 2 },
+						(_, i) =>
+							[
+								"ab",
+								i % 2 ? "bold" : "italic",
+								`https://e.fg/${Math.floor(i / 130)}`,
+							] satisfies Span,
+					),
+				0,
+			],
 			"a link of many formatted pieces": [
 				length =>
 					Array.from(
@@ -537,22 +551,32 @@ it("links at once the addresses in a text node no text follows, by Lexical's rul
 		.toEqual(["q@r.st"]);
 });
 
-it("makes a link of more pieces than a paragraph links in text, with the caret where it was", () => {
-	/** Where the caret is after "x ", a link of 200 pieces and " y" are written with it at `caret`. */
-	let unwrapped = (caret: (link: AutoLinkNode, paragraph: ElementNode) => void) => {
+it("makes each link of more pieces than a paragraph links in text, with the caret where it was", () => {
+	/**
+	 * Where the caret is after "x ", a link of 200 pieces, " y ", another of 150 and " z" are written
+	 * with it put by `caret`.
+	 */
+	let unwrapped = (caret: (links: AutoLinkNode[], paragraph: ElementNode) => void) => {
 		let linking = editor();
 		linking.update(() => {
 			let paragraph = $createParagraphNode();
 			$getRoot().append(paragraph);
+			let pieces = (count: number, url: string) =>
+				Array.from(
+					{ length: count },
+					(_, i) => ["ab", i % 2 ? "bold" : "italic", url] satisfies Span,
+				);
 			append(paragraph, [
 				["x ", ""],
-				...Array.from(
-					{ length: 200 },
-					(_, i) => ["ab", i % 2 ? "bold" : "italic", "https://e.fg"] satisfies Span,
-				),
-				[" y", ""],
+				...pieces(200, "https://e.fg"),
+				[" y ", ""],
+				...pieces(150, "https://h.ij"),
+				[" z", ""],
 			]);
-			caret(paragraph.getChildAtIndex(1) as AutoLinkNode, paragraph);
+			caret(
+				[paragraph.getChildAtIndex(1), paragraph.getChildAtIndex(3)] as AutoLinkNode[],
+				paragraph,
+			);
 		}, { discrete: true });
 		return linking.getEditorState().read(() => {
 			let paragraph = $getRoot().getFirstChild() as ElementNode;
@@ -575,12 +599,17 @@ it("makes a link of more pieces than a paragraph links in text, with the caret w
 		selection.focus.set(key, offset, type);
 		$setSelection(selection);
 	};
-	// In a piece of the link: the same piece. On the link: where it was in the paragraph. On the
-	// paragraph after the link: after its pieces.
-	expect(unwrapped(link => at(link.getChildAtIndex(150)!.getKey(), 1, "text")))
-		.toEqual({ links: 0, children: 202, caret: "text 151:1" });
-	expect(unwrapped(link => at(link.getKey(), 5, "element")))
-		.toEqual({ links: 0, children: 202, caret: "paragraph:6" });
+	let unchanged = { links: 0, children: 353 };
+	// In a piece of a link: the same piece. On a link: where it was in the paragraph. On the
+	// paragraph: as far after the links' pieces as before the links.
+	expect(unwrapped(links => at(links[1]!.getChildAtIndex(100)!.getKey(), 1, "text")))
+		.toEqual({ ...unchanged, caret: "text 302:1" });
+	expect(unwrapped(links => at(links[0]!.getKey(), 5, "element")))
+		.toEqual({ ...unchanged, caret: "paragraph:6" });
+	expect(unwrapped(links => at(links[1]!.getKey(), 10, "element")))
+		.toEqual({ ...unchanged, caret: "paragraph:212" });
 	expect(unwrapped((_, paragraph) => at(paragraph.getKey(), 2, "element")))
-		.toEqual({ links: 0, children: 202, caret: "paragraph:201" });
+		.toEqual({ ...unchanged, caret: "paragraph:201" });
+	expect(unwrapped((_, paragraph) => at(paragraph.getKey(), 4, "element")))
+		.toEqual({ ...unchanged, caret: "paragraph:352" });
 });
