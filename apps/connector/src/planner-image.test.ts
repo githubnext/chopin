@@ -1066,6 +1066,44 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
+	"a refresh that drops or changes a wake's encryption keys refuses before running init or restore",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			let otherKey = new Uint8Array(32).map((_, i) => 200 + i);
+			for (
+				let next of [
+					grant,
+					{
+						...sealed,
+						encryption: { disk: { version: 2, key: KEY }, base: sealed.encryption!.base },
+					},
+					{
+						...sealed,
+						encryption: { disk: sealed.encryption!.disk, base: { version: 1, key: otherKey } },
+					},
+				]
+			) {
+				let image = new PlannerImage(f.paths, DOCUMENT, NO_SWAP);
+				await expect(image.wake(sealed, signal, alias, async () => next)).rejects.toThrow(
+					"Couldn't verify the Planner's image.",
+				);
+			}
+			let lines = (await readFile(
+				join(f.paths.staging, new PlannerImage(f.paths, DOCUMENT).slot, "commands"),
+				"utf8",
+			))
+				.trim()
+				.split("\n");
+			expect(lines.every(line => line === "fetch")).toBe(true);
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
 	"a save its image is too large for says so, and records no new generation",
 	async () => {
 		let f = await fixture();
