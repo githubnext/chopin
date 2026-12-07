@@ -359,9 +359,13 @@ async function watch(page: Page): Promise<void> {
 				this.addEventListener("close", event => {
 					probe.closes.push(event.code);
 					probe.timeline.push(`${at()} close ${event.code}${label}`);
-					if (event.code === 1012) {
-						probe.sockets.push({ at: at(), key, kind: "cut", path, socket });
-					}
+					probe.sockets.push({
+						at: at(),
+						key,
+						kind: event.code === 1012 ? "cut" : "close",
+						path,
+						socket,
+					});
 				});
 				this.addEventListener("message", event => {
 					if (typeof event.data !== "string") return;
