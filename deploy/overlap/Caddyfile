@@ -10,7 +10,9 @@
 
 {$CHOPIN_SITE::8080} {
 	# Pre-connected handover sockets route directly to the incoming standby slot, which holds the
-	# HTTP upgrade in memory until it acquires the writer lease and reaches readiness.
+	# HTTP upgrade in memory until it acquires the writer lease and reaches readiness. During the
+	# 2 s post-ready grace window of an immediate back-to-back deploy, both slots answer 200 and
+	# `lb_policy first` falls back cleanly to `/ws` if the outgoing slot refuses.
 	@handover path /ws/handover
 	handle @handover {
 		reverse_proxy {$CHOPIN_SLOT_A:chopin-a:8787} {$CHOPIN_SLOT_B:chopin-b:8787} {
