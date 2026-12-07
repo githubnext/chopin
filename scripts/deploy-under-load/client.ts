@@ -31,7 +31,7 @@ const WINDOW_FRAMES = 64;
 const WINDOW_BYTES = 4 * 1024 * 1024;
 const REPLAY_MS = 16;
 /** How long after the old socket closes to wait on a pending `/ws/handover` before falling back to `/ws`. */
-const HANDOVER_FALLBACK_MS = 1_000;
+const HANDOVER_FALLBACK_MS = 1_200;
 
 export type Attempt = {
 	/** When the attempt started, after the loss. */
@@ -128,6 +128,7 @@ export class EditorClient {
 	#handover: WebSocket | undefined;
 	#handoverLoss: Loss | undefined;
 	#handoverTimer: ReturnType<typeof setTimeout> | undefined;
+	#handoverWithinMs: number | undefined;
 	#epoch: string | undefined;
 	#synced = false;
 	#stopped = false;
@@ -396,6 +397,10 @@ export class EditorClient {
 			if (kind === "restart" && this.#handover) {
 				this.#handoverLoss = current;
 				clearTimeout(this.#handoverTimer);
+				let told = this.#handoverWithinMs;
+				let boundMs = typeof told === "number" && Number.isFinite(told) && told > 0
+					? Math.min(HANDOVER_FALLBACK_MS, told)
+					: HANDOVER_FALLBACK_MS;
 				this.#handoverTimer = setTimeout(() => {
 					this.#handoverTimer = undefined;
 					if (this.#stopped || this.#socket || !this.#handover) return;
@@ -403,9 +408,10 @@ export class EditorClient {
 					let pendingLoss = this.#handoverLoss;
 					this.#handover = undefined;
 					this.#handoverLoss = undefined;
+					this.#handoverWithinMs = undefined;
 					pending.close(1000);
 					if (pendingLoss) void this.#retry(pendingLoss);
-				}, HANDOVER_FALLBACK_MS);
+				}, boundMs);
 				return;
 			}
 			void this.#retry(current);
@@ -737,6 +743,11 @@ export class EditorClient {
 				this.#announced = true;
 				this.#spread = frame.reconnectSpreadMs;
 				if (frame.early === true && frame.nextPath === "/ws/handover") {
+					let within = frame.reconnectWithinMs;
+					this.#handoverWithinMs =
+						typeof within === "number" && Number.isFinite(within) && within > 0
+							? within
+							: undefined;
 					this.#preConnect();
 				}
 				break;

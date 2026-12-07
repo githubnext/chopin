@@ -1,3 +1,5 @@
+import { PlanProvider } from "@chopin/editor";
+import * as Y from "yjs";
 import { afterEach, describe, expect, it } from "bun:test";
 
 import { Wire } from "./wire";
@@ -84,11 +86,11 @@ function startHandoverServer(options: {
 		requestedUrls,
 		receivedOnPrimary,
 		receivedOnHandover,
-		sendEarly(nextPath: unknown, spread = 0) {
+		sendEarly(nextPath: unknown, spread = 0, reconnectWithinMs = 10_000) {
 			let frame = JSON.stringify({
 				kind: "session:restarting",
 				ts: 0,
-				reconnectWithinMs: 10_000,
+				reconnectWithinMs,
 				reconnectSpreadMs: spread,
 				early: true,
 				nextPath,
@@ -271,12 +273,11 @@ describe("Wire make-before-break dual-socket handover", () => {
 		expect(srv.handoverSockets).toHaveLength(0);
 	});
 
-	it("falls back to ordinary /ws when a speculative /ws/handover socket stalls past handoverFallbackMs after primary closes", async () => {
-		let neverResolves = new Promise<void>(() => {});
-		let srv = startHandoverServer({ holdHandover: () => neverResolves });
+	it("falls back to ordinary /ws within min(RESCUE_AT, reconnectWithinMs) when /ws/handover stalls, and never promotes S2 afterwards", async () => {
+		let releaseLate = Promise.withResolvers<void>();
+		let srv = startHandoverServer({ holdHandover: () => releaseLate.promise });
 		let wire = new Wire({
 			channelId: "019c1234-1234-4123-8123-123456789abc",
-			handoverFallbackMs: 60,
 		});
 		wires.push(wire);
 		await until(
@@ -284,12 +285,13 @@ describe("Wire make-before-break dual-socket handover", () => {
 			"primary open",
 		);
 
-		srv.sendEarly("/ws/handover", 0);
+		// Bound post-close S2 wait by reconnectWithinMs (60 ms < RESCUE_AT 1200 ms).
+		srv.sendEarly("/ws/handover", 0, 60);
 		await until(
 			() => srv.requestedUrls.some(url => url.startsWith("/ws/handover?")),
 			"stalled handover dial reached server",
 		);
-		// Primary closes with 1012 while /ws/handover stays hung -> fallback timer dials /ws cleanly.
+		let closedAt = performance.now();
 		srv.closePrimary(1012);
 		await until(
 			() =>
@@ -297,5 +299,154 @@ describe("Wire make-before-break dual-socket handover", () => {
 				&& wire.status === "connected",
 			"fallback /ws reconnect after handover deadline",
 		);
+		expect(performance.now() - closedAt).toBeLessThan(500);
+		let genOnFallback = wire.generation;
+
+		// Even if the stalled /ws/handover server releases late, S2 is never promoted afterwards.
+		releaseLate.resolve();
+		await Bun.sleep(40);
+		expect(wire.generation).toBe(genOnFallback);
+		wire.send("plan:update", { id: "on-fallback-ws" });
+		await until(
+			() => srv.receivedOnPrimary.some(raw => raw.includes("on-fallback-ws")),
+			"fallback /ws stays active",
+		);
+		expect(srv.receivedOnHandover).toEqual([]);
+	});
+
+	it("re-opens PlanProvider and replays unacknowledged outbox edits on S2-first promotion even when status renders batched as connected", async () => {
+		let emptyDoc = new Y.Doc();
+		let emptyUpdate = Buffer.from(Y.encodeStateAsUpdate(emptyDoc)).toString("base64");
+		emptyDoc.destroy();
+
+		let primaryOpens = 0;
+		let handoverOpens = 0;
+		let handoverUpdates: string[] = [];
+		let primarySockets: ServerWebSocket<{ kind: SocketKind }>[] = [];
+		let server = Bun.serve<{ kind: SocketKind }>({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch(request, self) {
+				let kind: SocketKind = new URL(request.url).pathname === "/ws/handover"
+					? "handover"
+					: "primary";
+				return self.upgrade(request, { data: { kind } })
+					? undefined
+					: new Response("no", { status: 400 });
+			},
+			websocket: {
+				open(ws) {
+					if (ws.data.kind === "primary") primarySockets.push(ws);
+				},
+				message(ws, raw) {
+					let frame = JSON.parse(String(raw)) as {
+						kind: string;
+						rid?: string;
+						id?: string;
+					};
+					if (frame.kind === "plan:open") {
+						if (ws.data.kind === "handover") handoverOpens++;
+						else primaryOpens++;
+						ws.send(JSON.stringify({
+							kind: "plan:open",
+							ts: 0,
+							rid: frame.rid,
+							epoch: "01K0N4TR8K7JGM4R1J7PW4R8YJ",
+							seq: 1,
+							revision: 1,
+							update: emptyUpdate,
+							anchors: [],
+							threads: [],
+							prose: [],
+						}));
+					} else if (frame.kind === "plan:update" && ws.data.kind === "handover") {
+						handoverUpdates.push(frame.id!);
+						ws.send(JSON.stringify({
+							kind: "plan:ack",
+							ts: 0,
+							rid: frame.rid,
+							epoch: "01K0N4TR8K7JGM4R1J7PW4R8YJ",
+							id: frame.id,
+							seq: 2,
+						}));
+					}
+					// Primary deliberately drops plan:update without ack (simulating post-commit window).
+				},
+			},
+		});
+		servers.push(server);
+		globalThis.location = {
+			href: `http://127.0.0.1:${server.port}/`,
+			protocol: "http:",
+		} as Location;
+
+		// Simulate RoomWorkspace's React state batching: synchronous reconnecting -> connected collapses
+		// `status` to "connected" (no change), while `connectionGeneration` increments and triggers
+		// PlanEditor's `useEffect([presence, connection, connectionGeneration]) -> resume(provider)`.
+		let doc = new Y.Doc();
+		let provider: PlanProvider | undefined;
+		let committedStatus: Status = "connecting";
+		let committedGeneration = 0;
+		let pendingStatus: Status = committedStatus;
+		let pendingGeneration = committedGeneration;
+		let flushScheduled = false;
+		let scheduleReactCommit = () => {
+			if (flushScheduled) return;
+			flushScheduled = true;
+			queueMicrotask(() => {
+				flushScheduled = false;
+				let statusChanged = pendingStatus !== committedStatus;
+				let genChanged = pendingGeneration !== committedGeneration;
+				committedStatus = pendingStatus;
+				committedGeneration = pendingGeneration;
+				// Mirrors PlanEditor's useEffect([presence, connection, connectionGeneration]).
+				if ((statusChanged || genChanged) && committedStatus === "connected" && provider) {
+					void provider.resume();
+				}
+			});
+		};
+
+		let wire = new Wire({
+			channelId: "019c1234-1234-4123-8123-123456789abc",
+			onStatus: next => {
+				if (next === "connected") pendingGeneration++;
+				pendingStatus = next;
+				scheduleReactCommit();
+			},
+		});
+		wires.push(wire);
+		provider = new PlanProvider({
+			wire,
+			doc,
+		});
+		try {
+			await provider.connect();
+			await until(() => primaryOpens === 1 && provider!.synced, "initial primary open");
+
+			// Make a local edit that primary drops unacknowledged (sits in PlanProvider's outbox).
+			doc.getText("plan").insert(0, "unsaved-across-handover");
+			await until(() => provider!.unsaved, "edit entered outbox");
+
+			// Trigger S2-first promotion while S1 is still open!
+			for (let ws of primarySockets) {
+				ws.send(JSON.stringify({
+					kind: "session:restarting",
+					ts: 0,
+					reconnectWithinMs: 10_000,
+					reconnectSpreadMs: 0,
+					early: true,
+					nextPath: "/ws/handover",
+				}));
+			}
+			await until(
+				() => handoverOpens === 1 && handoverUpdates.length === 1 && !provider!.unsaved,
+				"S2 opened and replayed outbox despite batched status",
+			);
+			expect<Status>(committedStatus).toBe("connected");
+			expect(committedGeneration).toBe(2);
+		} finally {
+			provider.disconnect();
+			doc.destroy();
+		}
 	});
 });

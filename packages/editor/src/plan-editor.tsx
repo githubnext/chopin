@@ -85,6 +85,8 @@ export type PlanEditorProps = {
 	investigations?: import("./widget-options").InvestigationResources;
 	wire: Transport | undefined;
 	connection?: Connection;
+	/** Increments whenever the underlying socket changes so direct handover promotions re-sync. */
+	connectionGeneration?: number;
 	/** This reader's copy of the document from an earlier visit, which it opens from first. */
 	cache?: DocumentCache;
 	/** How comment threads are presented by the surrounding workspace. */
@@ -199,6 +201,7 @@ export function PlanEditor(
 		className,
 		commentPresentation = "popover",
 		connection,
+		connectionGeneration,
 		disclosureMotion,
 		editMode,
 		formatDock,
@@ -447,7 +450,7 @@ export function PlanEditor(
 	useEffect(() => {
 		if (connection !== undefined && connection !== "connected") return;
 		if (presence) resume(presence);
-	}, [presence, connection]);
+	}, [presence, connection, connectionGeneration]);
 
 	// Locking waits out a blip, and edits made meanwhile wait in the outbox.
 	let offline = useConnectionNotice(
