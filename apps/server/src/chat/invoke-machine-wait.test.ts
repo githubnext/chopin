@@ -280,7 +280,7 @@ test("after a restart, a kept instruction whose caller can't be told about yet i
 	next.context.callerStands = async () => answer;
 	next.context.plannerNotAttached = async () =>
 		asked.length ? refusal("still-starting") : refusal("no-machine");
-	next.context.askPlanner = async userId => void asked.push(userId);
+	next.context.askForWaiting = async item => void asked.push(item.userId);
 	/** Waits for `condition` on promises alone, as the timers are fake meanwhile. */
 	let settled = async (condition: () => boolean) => {
 		for (let turn = 0; turn < 10_000 && !condition(); turn++) await Promise.resolve();
