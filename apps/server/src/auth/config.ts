@@ -60,8 +60,9 @@ export type AuthConfig = {
 	 */
 	workflowRepositories?: ReadonlySet<string>;
 	/**
-	 * MCP_GITHUB_BEARER=deny: `/mcp` refuses a person's GitHub token as its bearer, so only tokens
-	 * Chopin issued for it work. Unset or `allow`: still accepted, and logged as deprecated.
+	 * GITHUB_BEARER=deny: `/mcp` and the agent link refuse a person's GitHub token as their bearer,
+	 * so only tokens Chopin issued, and machines' Planner credentials, work. Unset or `allow`: still
+	 * accepted, and logged as deprecated.
 	 */
 	refuseGitHubBearer?: true;
 	/**
@@ -71,15 +72,9 @@ export type AuthConfig = {
 	 */
 	webhookSecret?: string;
 	/**
-	 * AGENT_GITHUB_BEARER=deny: the agent link refuses a person's GitHub token as its bearer, so only
-	 * tokens Chopin issued for it, and machines' Planner credentials, attach. Unset or `allow`: still
-	 * accepted, and logged as deprecated. Independent of MCP_GITHUB_BEARER, so each retires on its own.
-	 */
-	refuseAgentGitHubBearer?: true;
-	/**
-	 * GIT_PROXY=on with GIT_PROXY_SECRET: the git proxy's process asks this server, with that secret,
-	 * whether a git token names a live launch and for an installation token. None: the internal
-	 * routes it asks don't exist.
+	 * GIT_PROXY_SECRET: the git proxy's process asks this server, with that secret, whether a git
+	 * token names a live launch and for an installation token. None: the internal routes it asks
+	 * don't exist.
 	 */
 	gitProxy?: { secret: string };
 	/**
@@ -362,9 +357,9 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 	if (demo === "on" && mode !== "local") {
 		throw new Error("DEMO_PERSONAS=on requires AUTH_MODE=local on a loopback bind");
 	}
-	let bearer = process.env.MCP_GITHUB_BEARER || "allow";
+	let bearer = process.env.GITHUB_BEARER || "allow";
 	if (bearer !== "allow" && bearer !== "deny") {
-		throw new Error("MCP_GITHUB_BEARER must be allow or deny");
+		throw new Error("GITHUB_BEARER must be allow or deny");
 	}
 	let webhookSecret = process.env.GITHUB_APP_WEBHOOK_SECRET || undefined;
 	if (webhookSecret && mode === "local") {
@@ -379,10 +374,6 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 				+ "characters: generate one with `openssl rand -hex 32`, and give the App the same value "
 				+ "as its Webhook secret",
 		);
-	}
-	let agentBearer = process.env.AGENT_GITHUB_BEARER || "allow";
-	if (agentBearer !== "allow" && agentBearer !== "deny") {
-		throw new Error("AGENT_GITHUB_BEARER must be allow or deny");
 	}
 	let previousOrigins = previous(process.env.PREVIOUS_ORIGINS, appOrigin);
 	let app = appCredentials(process.env);
@@ -454,7 +445,6 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 		),
 		...(bearer === "deny" ? { refuseGitHubBearer: true as const } : {}),
 		...(webhookSecret ? { webhookSecret } : {}),
-		...(agentBearer === "deny" ? { refuseAgentGitHubBearer: true as const } : {}),
 		...gitProxy(process.env),
 		...(githubTools === "on" ? { githubTools: true as const } : {}),
 	};
@@ -529,18 +519,19 @@ function unreadable(error: unknown): string {
 	return code ? `error ${code}` : "unknown error";
 }
 
-/** The git proxy's settings on this server's side: GIT_PROXY, and the secret the two share. */
+/**
+ * The git proxy's settings on this server's side: the secret the two share, GIT_PROXY_SECRET,
+ * whose setting turns the proxy's routes on.
+ */
 export function gitProxy(
 	env: Record<string, string | undefined>,
 ): Pick<AuthConfig, "gitProxy"> {
-	let flag = env.GIT_PROXY || "off";
-	if (flag !== "on" && flag !== "off") throw new Error("GIT_PROXY must be on or off");
-	if (flag === "off") return {};
 	let secret = env.GIT_PROXY_SECRET ?? "";
+	if (!secret) return {};
 	if (secret.length < 32) {
 		throw new Error(
-			"GIT_PROXY=on needs GIT_PROXY_SECRET, a random value of at least 32 characters that the git "
-				+ "proxy is given too (for example `openssl rand -hex 32`)",
+			"GIT_PROXY_SECRET must be a random value of at least 32 characters that the git proxy is "
+				+ "given too (for example `openssl rand -hex 32`)",
 		);
 	}
 	if (secret === env.SESSION_ENCRYPTION_KEY) {

@@ -87,7 +87,6 @@ beforeAll(async () => {
 		fetch: async request => (await router.handle(request)) ?? new Response("no", { status: 404 }),
 	});
 	let settings = proxySettings({
-		GIT_PROXY: "on",
 		APP_ORIGIN: ORIGIN,
 		GIT_PROXY_SERVER: `http://127.0.0.1:${mainServer.port}`,
 		GIT_PROXY_SECRET: SECRET,
@@ -183,7 +182,6 @@ test("a person who loses push access is refused at the next fetch, though their 
 
 test("the proxy refuses to start with any of the server's secrets, or without its own settings", () => {
 	let base = {
-		GIT_PROXY: "on",
 		APP_ORIGIN: ORIGIN,
 		GIT_PROXY_SERVER: "http://chopin:8787",
 		GIT_PROXY_SECRET: SECRET,
@@ -204,7 +202,6 @@ test("the proxy refuses to start with any of the server's secrets, or without it
 			`must not be given ${name}`,
 		);
 	}
-	expect(() => proxySettings({ ...base, GIT_PROXY: "off" })).toThrow("GIT_PROXY=on");
 	expect(() => proxySettings({ ...base, GIT_PROXY_SECRET: "short" })).toThrow("at least 32");
 	expect(() => proxySettings({ ...base, GIT_PROXY_SERVER: "chopin:8787" })).toThrow(
 		"GIT_PROXY_SERVER",
@@ -243,7 +240,7 @@ test("the proxy's first read of its keys says what to change when the server won
 	try {
 		let at = `http://127.0.0.1:${plain.port}`;
 		await expect(readGitKeys(new InternalClient({ base: at, secret: SECRET }), at)).rejects.toThrow(
-			"doesn't serve the git proxy's routes. Set GIT_PROXY=on and GIT_PROXY_SECRET on the server",
+			"doesn't serve the git proxy's routes. Set GIT_PROXY_SECRET on the server",
 		);
 	} finally {
 		void plain.stop(true);

@@ -113,7 +113,7 @@ The app disappears from the list. Its next call to `/mcp` is refused, and so is 
 
 ### Use a GitHub token instead (deprecated)
 
-Chopin still accepts a GitHub token as `/mcp`'s bearer for clients that can't sign in with OAuth, unless the server's operator turned that off with `MCP_GITHUB_BEARER=deny`. Chopin logs each person who still uses it. If your client can't sign in with OAuth, pass the token from your environment, never written in a file. For example, with Codex CLI:
+Chopin still accepts a GitHub token as `/mcp`'s bearer for clients that can't sign in with OAuth, unless the server's operator turned that off with `GITHUB_BEARER=deny`. Chopin logs each person who still uses it. If your client can't sign in with OAuth, pass the token from your environment, never written in a file. For example, with Codex CLI:
 
 ```bash
 codex mcp add chopin --url "${CHOPIN_URL%/}/mcp" --bearer-token-env-var GITHUB_TOKEN

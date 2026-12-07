@@ -1,7 +1,7 @@
 /**
  * The internal routes the git proxy's process asks Chopin's server, with the secret the two share
- * (GIT_PROXY_SECRET) as a bearer. They exist only with GIT_PROXY=on, answer nothing else, and set
- * no cookie:
+ * (GIT_PROXY_SECRET) as a bearer. They exist only while GIT_PROXY_SECRET is set, answer nothing
+ * else, and set no cookie:
  *
  * - `GET /api/internal/git/keys`: the git audience's public keys that verify, by ID.
  * - `POST /api/internal/git/access` `{ token }`: whether a git token names a live launch now, and its
