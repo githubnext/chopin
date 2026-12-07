@@ -22,7 +22,8 @@ import { $createHeadingNode, registry } from "@chopin/dialect";
 import * as room from "../plan/room";
 import * as Service from "../plan/service";
 import * as Comments from "./service";
-import { openPlan } from "../testing/plan";
+import * as Store from "./store";
+import { openPlan, seedOpenThread } from "../testing/plan";
 
 import type { ElementNode, Klass, LexicalNode, RangeSelection, TextFormatType } from "lexical";
 import type { UndoManager } from "yjs";
@@ -67,7 +68,7 @@ function ask<T extends object>(payload: T) {
 }
 
 /** A room with a thread on `quote`, and a browser editing it with undo, as a person does. */
-async function commented(source = SOURCE, quote = QUOTE) {
+async function commented(source = SOURCE, quote = QUOTE, offset = 0) {
 	let fixture = await openPlan(source);
 	opens.push(fixture.plan);
 	let { plan, server } = fixture;
@@ -81,7 +82,7 @@ async function commented(source = SOURCE, quote = QUOTE) {
 			kind: "comment:start" as const,
 			blocks: [1],
 			quote,
-			offset: 0,
+			offset,
 			length: quote.length,
 			text: "60s is too long.",
 		}),
@@ -216,6 +217,23 @@ function link(browser: Document, find: string): void {
 function append(browser: Document, text: string): void {
 	browser.editor.update(() => {
 		$getRoot().append($createParagraphNode().append($createTextNode(text)));
+	}, { discrete: true });
+}
+
+/**
+ * Put `text` before the text node that holds `find`, as a node of its own: Lexical merges the two,
+ * writing the words that were there again into one node.
+ */
+function prefix(browser: Document, find: string, text: string): void {
+	browser.editor.update(() => {
+		for (let block of $getRoot().getChildren()) {
+			if (!$isElementNode(block)) continue;
+			let leaf = block.getAllTextNodes().find(node => node.getTextContent().includes(find));
+			if (!leaf) continue;
+			leaf.insertBefore($createTextNode(text));
+			return;
+		}
+		throw new Error(`no "${find}" in the document`);
 	}, { discrete: true });
 }
 
@@ -459,5 +477,113 @@ describe("a thread whose words stay put while their spans change", () => {
 		expect(Service.source(plan)).toContain("and foo");
 		expect(Service.source(plan)).not.toContain("foo and");
 		expect(plan.threads.get(id)!.status).toBe("resolved");
+	});
+});
+
+/**
+ * Words written again by a batch, whether a merge rewrote them or they were taken out and the same
+ * words typed back. The server cannot tell the two apart: either way the marked words are gone and
+ * equal ones are new. So a thread on them is resolved now, and only recovering its quote on a later
+ * edit opens it again, wherever the quote is then found.
+ */
+describe("a thread whose words a batch wrote again", () => {
+	for (let quote of ["The renderer", QUOTE]) {
+		it(`is resolved when text put before "${quote}" merges with its node, and reopened by the next edit`, async () => {
+			let { plan, broadcasts, id, browser, bo } = await commented(SOURCE, quote);
+
+			await send(plan, bo, browser, () => prefix(browser, quote, "Now "));
+
+			expect(Service.source(plan)).toContain("Now The renderer caches tiles for 60 seconds.");
+			expect(plan.threads.get(id)!.status).toBe("resolved");
+			expect(broadcasts.filter(frame => frame.kind === "comment:resolved")).toHaveLength(1);
+
+			await send(plan, bo, browser, () => append(browser, "Later."));
+
+			expect(plan.threads.get(id)!.status).toBe("open");
+			expect(subjectOf(plan, id)).toEqual(
+				expect.objectContaining({ quote, length: quote.length }),
+			);
+			expect(broadcasts.filter(frame => frame.kind === "comment:reopened")).toHaveLength(1);
+		});
+	}
+
+	it("is resolved when its words are taken out and the same words written later in the batch", async () => {
+		let line = "The cache foo is here and there.";
+		let written = "The cache  is here and foo there.";
+		let { plan, broadcasts, id, browser, bo } = await commented(
+			`# Title\n\n${line}\n`,
+			"foo",
+			line.indexOf("foo"),
+		);
+
+		await send(plan, bo, browser, () => cut(browser, line, written));
+
+		expect(Service.source(plan)).toContain(written);
+		expect(plan.threads.get(id)!.status).toBe("resolved");
+		expect(broadcasts.filter(frame => frame.kind === "comment:resolved")).toHaveLength(1);
+	});
+
+	it("is resolved when its words are taken out of their node and typed back into it", async () => {
+		let { plan, broadcasts, id, browser, bo } = await commented(
+			"# Title\n\nKeep foo here.\n",
+			"foo",
+			5,
+		);
+
+		await send(plan, bo, browser, () => {
+			cut(browser, "foo ");
+			cut(browser, "here", "x foo here");
+		});
+
+		expect(Service.source(plan)).toContain("Keep x foo here.");
+		expect(plan.threads.get(id)!.status).toBe("resolved");
+		expect(broadcasts.filter(frame => frame.kind === "comment:resolved")).toHaveLength(1);
+	});
+
+	it("reopens on the nearer of equal words when the next edit writes one closer to where they were", async () => {
+		let { plan, id, browser, bo } = await commented("# Title\n\nabc foo end.\n", "foo", 4);
+		await send(plan, bo, browser, () => prefix(browser, "abc foo", "Now, after a longer start, "));
+		expect(plan.threads.get(id)!.status).toBe("resolved");
+
+		// The marked words are now at 31; the quote is found nearest to 4, where they were.
+		await send(plan, bo, browser, () => cut(browser, "Now,", "foo Now,"));
+
+		expect(Service.source(plan)).toContain("foo Now, after a longer start, abc foo end.");
+		expect(plan.threads.get(id)!.status).toBe("open");
+		expect(subjectOf(plan, id)).toEqual(expect.objectContaining({ quote: "foo", offset: 0 }));
+	});
+
+	it(`gives the room the next edit frees to an earlier resolved thread, at ${Store.MAX_OPEN} open`, async () => {
+		let source = "# Title\n\nEarlier words go here.\n\nTarget words stay.\n\nOther words.\n";
+		let { plan, id: earlier, browser, bo } = await commented(source, "Earlier words");
+		await send(plan, bo, browser, () => cut(browser, "Earlier words"));
+		expect(plan.threads.get(earlier)!.status).toBe("resolved");
+		let target = seedOpenThread(plan, 2);
+		while (Store.open(plan.threads).length < Store.MAX_OPEN) seedOpenThread(plan, 3);
+
+		// Its words are back, but every place for an open thread is taken.
+		await send(plan, bo, browser, () => cut(browser, " go here.", "Earlier words go here."));
+		expect(plan.threads.get(earlier)!.status).toBe("resolved");
+
+		await send(plan, bo, browser, () => prefix(browser, "Target words", "Now "));
+		expect(plan.threads.get(target)!.status).toBe("resolved");
+		expect(plan.threads.get(earlier)!.status).toBe("resolved");
+
+		await send(plan, bo, browser, () => append(browser, "Later."));
+
+		expect(plan.threads.get(earlier)!.status).toBe("open");
+		expect(plan.threads.get(target)!.status).toBe("resolved");
+		expect(Store.open(plan.threads)).toHaveLength(Store.MAX_OPEN);
+	});
+
+	it("leaves an accepted thread's words as they came when text put before them merges", async () => {
+		let { plan, id, browser, bo } = await commented(SOURCE, "The renderer");
+		plan.threads.set(id, { ...plan.threads.get(id)!, status: "accepted" });
+
+		await send(plan, bo, browser, () => prefix(browser, "The renderer", "Now "));
+
+		// Settling neither resolves nor recovers an accepted thread: its positions are left as they came.
+		expect(plan.threads.get(id)!.status).toBe("accepted");
+		expect(subjectOf(plan, id)).toEqual(expect.objectContaining({ length: 0 }));
 	});
 });
