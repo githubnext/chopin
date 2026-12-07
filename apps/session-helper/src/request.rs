@@ -75,6 +75,10 @@ pub enum Response {
 	Attached {
 		ok: bool,
 		compartment: u32,
+		/// The Windows session the helper recorded for the attach, the one it mapped to the compartment: never looked up
+		/// again to answer.
+		#[serde(rename = "sessionId")]
+		session_id: u32,
 		/// The job the launch's programs join, by the launcher at `launcher`, where it was given a share.
 		#[serde(skip_serializing_if = "Option::is_none")]
 		job: Option<String>,
@@ -499,22 +503,37 @@ mod tests {
 	fn answers_are_one_json_object() {
 		let said = |r: Response| serde_json::to_string(&r).unwrap();
 		assert_eq!(
-			said(Response::Attached { ok: true, compartment: 7, job: None, launcher: None, end_with_owner: false }),
-			r#"{"ok":true,"compartment":7}"#
-		);
-		assert_eq!(
-			said(Response::Attached { ok: true, compartment: 7, job: None, launcher: None, end_with_owner: true }),
-			r#"{"ok":true,"compartment":7,"endWithOwner":true}"#
+			said(Response::Attached {
+				ok: true,
+				compartment: 7,
+				session_id: 3,
+				job: None,
+				launcher: None,
+				end_with_owner: false
+			}),
+			r#"{"ok":true,"compartment":7,"sessionId":3}"#
 		);
 		assert_eq!(
 			said(Response::Attached {
 				ok: true,
 				compartment: 7,
+				session_id: 3,
+				job: None,
+				launcher: None,
+				end_with_owner: true
+			}),
+			r#"{"ok":true,"compartment":7,"sessionId":3,"endWithOwner":true}"#
+		);
+		assert_eq!(
+			said(Response::Attached {
+				ok: true,
+				compartment: 7,
+				session_id: 3,
 				job: Some("Global\\chopin-launch-0".into()),
 				launcher: Some("C:\\h.exe".into()),
 				end_with_owner: false,
 			}),
-			r#"{"ok":true,"compartment":7,"job":"Global\\chopin-launch-0","launcher":"C:\\h.exe"}"#
+			r#"{"ok":true,"compartment":7,"sessionId":3,"job":"Global\\chopin-launch-0","launcher":"C:\\h.exe"}"#
 		);
 		// A pool held as before answers as before; one sharing its budget says so.
 		assert_eq!(

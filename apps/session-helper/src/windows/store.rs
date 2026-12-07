@@ -11,7 +11,9 @@
 //! `RegOpenKeyExW` so a concurrent update can never resurrect a deleted record.
 
 use windows::core::{HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
+use windows::Win32::Foundation::{
+	ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+};
 use windows::Win32::System::Registry::{
 	RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW,
 	RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_CREATE_SUB_KEY,
@@ -378,10 +380,13 @@ impl Store for RegistryStore {
 					job,
 					// Like the secret, for this boot only: a record read without its volatile subkey ended with
 					// the boot, never with an owner the helper still knows.
-					end_with_owner: read_registry_text(self.root, &format!("{key}\\{THIS_BOOT}"), "EndWithOwner")
-						.ok()
-						.flatten()
-						.is_some_and(|v| v == "1"),
+					// One it can't read is taken as marked: ended, never relayed again unwatched.
+					end_with_owner: match read_registry_text(self.root, &format!("{key}\\{THIS_BOOT}"), "EndWithOwner")
+					{
+						Ok(Some(v)) => v == "1",
+						Ok(None) => false,
+						Err(_) => true,
+					},
 					agent,
 				})
 			})
@@ -528,8 +533,43 @@ impl Store for RegistryStore {
 		}
 	}
 
-	fn owner_ended(&self) -> Vec<String> {
-		subkeys(self.root, &format!("{}\\{OWNER_ENDED}", self.base)).into_iter().filter(|sid| launch_sid(sid)).collect()
+	fn owner_ended(&self) -> Result<Vec<String>, String> {
+		let key = format!("{}\\{OWNER_ENDED}", self.base);
+		// None yet is none ended; a key that can't be read is an error, never none.
+		let mut handle = HKEY::default();
+		let status = unsafe { RegOpenKeyExW(self.root, &HSTRING::from(&key), None, KEY_READ, &mut handle) };
+		if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+			return Ok(Vec::new());
+		}
+		if status != ERROR_SUCCESS {
+			return Err(format!("The helper couldn't read {key} ({}).", status.0));
+		}
+		let handle = OwnedKey(handle);
+		let mut names = Vec::new();
+		let mut buf = vec![0u16; 260];
+		loop {
+			let mut length = buf.len() as u32;
+			let status = unsafe {
+				RegEnumKeyExW(
+					handle.0,
+					names.len() as u32,
+					Some(PWSTR(buf.as_mut_ptr())),
+					&mut length,
+					None,
+					None,
+					None,
+					None,
+				)
+			};
+			if status == ERROR_NO_MORE_ITEMS {
+				break;
+			}
+			if status != ERROR_SUCCESS {
+				return Err(format!("The helper couldn't read {key} ({}).", status.0));
+			}
+			names.push(String::from_utf16_lossy(&buf[..length as usize]));
+		}
+		Ok(names.into_iter().filter(|sid| launch_sid(sid)).collect())
 	}
 
 	fn keep_owner_ended(&self, sid: &str) -> Result<(), String> {
@@ -747,10 +787,10 @@ mod tests {
 		delete_key(HKEY_CURRENT_USER, &boot);
 		assert!(!store.records()[0].end_with_owner);
 		// The accounts whose launch ended with its owner: kept for this boot alone, as launch accounts only.
-		assert!(store.owner_ended().is_empty());
+		assert!(store.owner_ended().unwrap().is_empty());
 		store.keep_owner_ended("S-1-5-21-1-2-3-1006").unwrap();
 		store.keep_owner_ended("S-1-5-21-1-2-3-1006").unwrap();
-		assert_eq!(store.owner_ended(), vec!["S-1-5-21-1-2-3-1006".to_string()]);
+		assert_eq!(store.owner_ended().unwrap(), vec!["S-1-5-21-1-2-3-1006".to_string()]);
 		assert!(volatile(&format!("{}\\{OWNER_ENDED}", store.base)));
 		assert!(store.keep_owner_ended("..\\x").is_err());
 	}
@@ -806,6 +846,23 @@ mod tests {
 		assert!(store.update_if_match("E3-M6", "ns-alpha", &detached).unwrap());
 		assert_eq!(read_registry_text(HKEY_CURRENT_USER, &key, "Secret").unwrap(), None);
 		assert_eq!(read_registry_text(HKEY_CURRENT_USER, &boot, "Secret").unwrap(), None);
+	}
+
+	#[test]
+	fn a_mark_that_cant_be_read_is_taken_for_one_that_ends_the_launch() {
+		let (_guard, store) = test_store("unreadable-mark");
+		let record = live_record("E3-M6");
+		store.create(&record).unwrap();
+		assert!(!store.records()[0].end_with_owner);
+		// A value of another type fails the read, as a read error would: never read as no mark.
+		let boot = format!("{}\\Records\\E3-M6\\{THIS_BOOT}", store.base);
+		let handle = create_key(HKEY_CURRENT_USER, &boot, REG_OPTION_VOLATILE).unwrap();
+		let status = unsafe {
+			RegSetValueExW(handle.0, &HSTRING::from("EndWithOwner"), None, REG_DWORD, Some(&1u32.to_le_bytes()))
+		};
+		assert_eq!(status, ERROR_SUCCESS);
+		drop(handle);
+		assert!(store.records()[0].end_with_owner);
 	}
 
 	#[test]

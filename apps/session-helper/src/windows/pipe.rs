@@ -21,7 +21,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Pipes::{
 	ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient,
-	PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+	PeekNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
 	CreateEventW, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken, ResetEvent, WaitForMultipleObjects,
@@ -100,13 +100,15 @@ unsafe impl Sync for OwnerProcess {}
 
 impl OwnerProcess {
 	/// The client process of `pipe`, whose user must be `user`, the caller read from its token, and which must not
-	/// have exited.
-	pub fn of_client(pipe: HANDLE, user: &str) -> Result<OwnerProcess, String> {
+	/// have exited; else the code to refuse with (`owner-unknown`, `owner-gone`) and why.
+	pub fn of_client(pipe: HANDLE, user: &str) -> Result<OwnerProcess, (&'static str, String)> {
+		let unknown = |why: String| ("owner-unknown", why);
+		let gone = || ("owner-gone", "The process that asked has already exited.".to_string());
 		let mut pid = 0u32;
 		unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) }
-			.map_err(|e| format!("The helper couldn't tell which process asked: {e}"))?;
+			.map_err(|e| unknown(format!("The helper couldn't tell which process asked: {e}")))?;
 		let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-			.map_err(|e| format!("The helper couldn't open the process that asked: {e}"))?;
+			.map_err(|e| unknown(format!("The helper couldn't open the process that asked: {e}")))?;
 		let owner = OwnerProcess(OwnedHandle(process));
 		// Read from the handle, never from the id, which may be another process's by now.
 		let mut token = HANDLE::default();
@@ -114,11 +116,16 @@ impl OwnerProcess {
 			let token = OwnedHandle(token);
 			token_user(token.0)
 		});
-		if !runs_as.is_some_and(|sid| sid.eq_ignore_ascii_case(user)) {
-			return Err("The process that asked doesn't run as the person who asked.".into());
-		}
 		if owner.exited() {
-			return Err("The process that asked has already exited.".into());
+			return Err(gone());
+		}
+		if !runs_as.is_some_and(|sid| sid.eq_ignore_ascii_case(user)) {
+			return Err(unknown("The process that asked doesn't run as the person who asked.".into()));
+		}
+		// Still connected after the handle was taken: a client that is there still has the id it had, so the handle
+		// is the client's, never a process that took its id once it exited.
+		if unsafe { PeekNamedPipe(pipe, None, 0, None, None, None) }.is_err() {
+			return Err(gone());
 		}
 		Ok(owner)
 	}
@@ -364,7 +371,7 @@ fn serve_on<P: crate::helper::Platform, S: crate::helper::Store>(
 								// connected, and only where the attach asks for it.
 								let owned = matches!(request, Request::Attach { end_with_owner: true, .. });
 								match owned.then(|| OwnerProcess::of_client(pipe, &who)) {
-									Some(Err(why)) => Response::refused("owner-unknown", why),
+									Some(Err((code, why))) => Response::refused(code, why),
 									Some(Ok(process)) => {
 										helper.handle_from(&who, Some(Arc::new(process) as Arc<dyn Owner>), request)
 									}
@@ -482,8 +489,8 @@ mod tests {
 			Ok(())
 		}
 		fn forget_leftovers(&self, _: &str) {}
-		fn owner_ended(&self) -> Vec<String> {
-			Vec::new()
+		fn owner_ended(&self) -> Result<Vec<String>, String> {
+			Ok(Vec::new())
 		}
 		fn keep_owner_ended(&self, _: &str) -> Result<(), String> {
 			Ok(())
@@ -549,7 +556,7 @@ mod tests {
 		assert_eq!(owner.id(), child.0.id(), "the pipe client's process, not this one");
 		assert!(!owner.exited());
 		// A process that doesn't run as the one who asked is refused.
-		assert!(OwnerProcess::of_client(pipe.0, "S-1-5-21-1-2-3-4").is_err());
+		assert_eq!(OwnerProcess::of_client(pipe.0, "S-1-5-21-1-2-3-4").err().map(|e| e.0), Some("owner-unknown"));
 		// It exits: the held handle says so.
 		child.0.stdin.take().unwrap().write_all(b"go\n").unwrap();
 		let deadline = Instant::now() + Duration::from_secs(30);
@@ -557,6 +564,8 @@ mod tests {
 			std::thread::sleep(Duration::from_millis(20));
 		}
 		assert!(owner.exited());
+		// Asked again now, it has gone: never another process that has its id by now.
+		assert_eq!(OwnerProcess::of_client(pipe.0, &me).err().map(|e| e.0), Some("owner-gone"));
 	}
 
 	#[test]

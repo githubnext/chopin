@@ -79,12 +79,33 @@ fn watch_owners(helper: &Running) {
 		return;
 	}
 	let handles: Vec<HANDLE> =
-		watched.iter().take(63).map(|(_, owner)| HANDLE(owner.handle() as *mut core::ffi::c_void)).collect();
+		watched.iter().take(63).map(|(_, w)| HANDLE(w.owner.handle() as *mut core::ffi::c_void)).collect();
 	let _ = unsafe { WaitForMultipleObjects(&handles, false, OWNER_WAIT_MS) };
-	for (agent, owner) in &watched {
-		if owner.exited() {
-			helper.owner_ended(agent);
+	// Each by the very owner the wait held: a launch attached under the same name since is another's.
+	for (agent, watched) in &watched {
+		if watched.owner.exited() {
+			helper.owner_ended(agent, &watched.owner);
 		}
+	}
+}
+
+/// Which of the owner watch's two threads run: the one that waits on owners, and the one that ends their launches,
+/// whose stops may take seconds that the waits never wait for. The helper offers `endWithOwner` only while both do.
+static OWNER_THREADS: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// Marks one owner-watch thread running for as long as it lives.
+struct OwnerThread<'a>(&'a Running, usize);
+impl<'a> OwnerThread<'a> {
+	fn start(helper: &'a Running, which: usize) -> Self {
+		OWNER_THREADS[which].store(true, Ordering::SeqCst);
+		helper.set_owner_watch(OWNER_THREADS.iter().all(|t| t.load(Ordering::SeqCst)));
+		OwnerThread(helper, which)
+	}
+}
+impl Drop for OwnerThread<'_> {
+	fn drop(&mut self) {
+		OWNER_THREADS[self.1].store(false, Ordering::SeqCst);
+		self.0.set_owner_watch(false);
 	}
 }
 
@@ -207,12 +228,25 @@ pub fn start(helper: Arc<Running>, stop: Arc<AtomicBool>) -> Watchers {
 	let owner_helper = helper.clone();
 	let owner_stop = stop.clone();
 	match std::thread::Builder::new().name("owner-watch".into()).spawn(move || {
+		let _running = OwnerThread::start(&owner_helper, 0);
 		while !owner_stop.load(Ordering::Acquire) {
 			watch_owners(&owner_helper);
 		}
 	}) {
 		Ok(handle) => handles.push(handle),
-		Err(err) => eprintln!("Couldn't start the owner watcher: {err}"),
+		Err(err) => eprintln!("Couldn't start the owner watcher, so no launch is attached with endWithOwner: {err}"),
+	}
+	let end_helper = helper.clone();
+	let end_stop = stop.clone();
+	match std::thread::Builder::new().name("owner-end".into()).spawn(move || {
+		let _running = OwnerThread::start(&end_helper, 1);
+		while !end_stop.load(Ordering::Acquire) {
+			end_helper.end_pending();
+			std::thread::sleep(Duration::from_millis(OWNER_WAIT_MS as u64));
+		}
+	}) {
+		Ok(handle) => handles.push(handle),
+		Err(err) => eprintln!("Couldn't start the owner ender, so no launch is attached with endWithOwner: {err}"),
 	}
 
 	// What ended launches' accounts left, on a thread of its own: a sweep can take seconds, which
