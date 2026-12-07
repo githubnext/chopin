@@ -204,6 +204,13 @@ type MemberEntry = Wire.Entry & {
 	 */
 	turnGiven?: true;
 	/**
+	 * Set, and saved with the message, while its sender's Retry of its failed reply waits in line for
+	 * its machine (`holdRetry`): its turn then runs the message again as a Retry does, in any process,
+	 * and its hour of waiting counts from `since`, in seconds, when the Retry was selected, not from
+	 * when the message was sent. Never sent to a client.
+	 */
+	heldRetry?: { since: number };
+	/**
 	 * The remote turn armed as it ran (`turn-reattach`) whose end was saved with this entry: the
 	 * message it answered, or else its last entry. A process that takes over finds the reply whole
 	 * and does not take the turn back.
@@ -1948,13 +1955,14 @@ export function publicEntry(value: Wire.Entry): Wire.Entry {
 		turnWrote: _wrote,
 		turnGiven: _given,
 		endedTurn: _ended,
+		heldRetry: _held,
 		...entry
 	} = value as MemberEntry;
 	return delivery?.destination === "planner" ? { ...entry, to: "planner" } : entry;
 }
 
 export function storedThreadEntry(value: Wire.Entry): Wire.Entry {
-	let { viaReaction, answeredIntents, recovery, turnRunning, turnWrote, turnGiven } =
+	let { viaReaction, answeredIntents, recovery, turnRunning, turnWrote, turnGiven, heldRetry } =
 		value as MemberEntry;
 	let kept: MemberEntry = publicEntry(value);
 	if (viaReaction) kept.viaReaction = viaReaction;
@@ -1964,6 +1972,7 @@ export function storedThreadEntry(value: Wire.Entry): Wire.Entry {
 	if (turnRunning) kept.turnRunning = turnRunning;
 	if (turnWrote) kept.turnWrote = turnWrote;
 	if (turnGiven) kept.turnGiven = turnGiven;
+	if (heldRetry) kept.heldRetry = { ...heldRetry };
 	return kept;
 }
 
@@ -3076,8 +3085,9 @@ export async function endWaitingForMachine(
 	for (let item of gone) {
 		let entry = chat.entries.find(value => value.id === item.entry)!;
 		leave(entry);
-		let { machine: _machine, retry: _retry, waitingSince: _since, ...queued } = entry.queued!;
+		let { machine: _machine, ...queued } = entry.queued!;
 		entry.queued = queued;
+		delete (entry as MemberEntry).heldRetry;
 		announce(server, room, entry);
 		item.delivered?.("removed");
 		settleItem(item);
@@ -3509,7 +3519,7 @@ export const MACHINE_WAIT_MS = 60 * 60_000;
  */
 export function machineWaitOver(entry: Wire.Entry, at: number): boolean {
 	return !!entry.queued?.machine && entry.queued.position !== undefined
-		&& (entry.queued.waitingSince ?? entry.ts) * 1000 + MACHINE_WAIT_MS <= at;
+		&& ((entry as MemberEntry).heldRetry?.since ?? entry.ts) * 1000 + MACHINE_WAIT_MS <= at;
 }
 
 /**
@@ -4535,12 +4545,13 @@ async function processRetry(
 			console.error("[chat] could not tell whether the Planner is attached for a Retry:", err);
 			return () => fail(ws, rid, "could not retry the reply", PASSING);
 		}
+		// A closing Chat, or a stopping process, holds nothing either.
+		if (chat.closed || startsHeld) return () => refuseClosed(ws, rid);
 		// Its machine is being started again meanwhile: it waits for it, as one selected then does.
 		if (gone && startsMachine(gone)) {
 			return () => holdRetry(context, ws, rid, message, target, focus);
 		}
 		if (gone) return () => refuseRetry(ws, rid, gone);
-		if (chat.closed || startsHeld) return () => refuseClosed(ws, rid);
 		return undefined;
 	};
 	// Asked again once the row is saved, last before the failed reply is taken out: the machine may
@@ -4639,12 +4650,20 @@ async function holdRetry(
 		unline(context);
 		return fail(ws, rid, "could not retry the reply", PASSING);
 	}
+	// A Chat that closed, or a process that began stopping, while that was saved holds nothing: as
+	// for any Retry then, the browser may ask the next one.
+	if (chat.closed || startsHeld) {
+		dropRow(context, item.entry);
+		unline(context);
+		return refuseClosed(ws, rid);
+	}
 	let before = chat.entries;
 	let queued = entry.queued;
 	takeOut(chat, removed);
 	lineUp(context, entry, item);
-	// A Retry, its hour counted from now, not from when its message was sent.
-	entry.queued = { ...entry.queued!, machine: true, retry: true, waitingSince: now() };
+	entry.queued = { ...entry.queued!, machine: true };
+	// A Retry, run as one, its hour counted from now, not from when its message was sent.
+	(entry as MemberEntry).heldRetry = { since: now() };
 	try {
 		await context.persist();
 	} catch {
@@ -4652,6 +4671,7 @@ async function holdRetry(
 		chat.entries = [...before, ...added];
 		if (queued) entry.queued = queued;
 		else delete entry.queued;
+		delete (entry as MemberEntry).heldRetry;
 		dropRow(context, item.entry);
 		unline(context);
 		return fail(ws, rid, "could not retry the reply", PASSING);
@@ -7119,6 +7139,10 @@ async function startQueued(
 			continue;
 		}
 		leave(entry, now());
+		// A Retry that waited for its machine runs as a Retry, and waits no longer (`heldRetry`).
+		let waitedRetry = (entry as MemberEntry).heldRetry;
+		let retried = !!waitedRetry;
+		delete (entry as MemberEntry).heldRetry;
 		// A person's own message keeps its row while its turn runs, and is saved as running with its
 		// start, for a process that dies under it to send it back (`restore`).
 		let rowKept = !item.orchestrated;
@@ -7134,6 +7158,7 @@ async function startQueued(
 			console.error("[chat] could not save that a waiting message started:", err);
 			delete (entry as MemberEntry).turnRunning;
 			delete (entry as MemberEntry).turnWrote;
+			if (waitedRetry) (entry as MemberEntry).heldRetry = waitedRetry;
 			item.delivered?.("kept");
 			settleItem(item);
 			stopAfterPersistenceFailure(chat, server, room);
@@ -7166,7 +7191,7 @@ async function startQueued(
 				...(item.focus ? { focus: item.focus } : {}),
 				...(item.orchestrated ? { orchestrated: item.orchestrated.source } : {}),
 				...(item.delivered ? { delivered: item.delivered } : {}),
-				...(picked.retry || entry.queued?.retry ? { retry: true as const } : {}),
+				...(picked.retry || retried ? { retry: true as const } : {}),
 				...(picked.continued ? { continued: picked.continued } : {}),
 				...(rowKept ? { rowKept: true as const } : {}),
 				...(sentBack ? { sentBack: true as const } : {}),

@@ -1165,3 +1165,56 @@ test("a Retry whose machine is away is refused in words for a Retry, and changes
 	expect(h.chat.entries.at(-1)?.turnFailure).toMatchObject({ request: message });
 	expect(h.chat.queue).toEqual([]);
 });
+
+for (let when of ["as its row is saved to wait", "just before its turn would start"] as const) {
+	test(`a Retry whose process begins stopping ${when} is held by nothing, and its failure stands`, async () => {
+		let h = harness();
+		let message = await failedForMachine(h);
+		// Being started, or attached until the Retry's own row is being written.
+		if (when === "as its row is saved to wait") starting(h);
+		else h.context.plannerNotAttached = undefined;
+		let put = h.line.put.bind(h.line);
+		let writing = Promise.withResolvers<void>();
+		let written = Promise.withResolvers<void>();
+		h.line.put = async (...args) => {
+			writing.resolve();
+			await written.promise;
+			return await put(...args);
+		};
+		let frames: Frame[] = [];
+		let retried = Chat.retry(h.context, speaking("ana", frames), retrying(message));
+		try {
+			await writing.promise;
+			Chat.holdStarts();
+			starting(h);
+			written.resolve();
+			await retried;
+			expect(frames.some(frame => frame.kind === "chat:retry")).toBe(false);
+			expect(h.chat.queue).toEqual([]);
+			expect(h.chat.entries.at(-1)?.turnFailure).toMatchObject({ request: message });
+			await until(() => h.line.rows.size === 0);
+		} finally {
+			written.resolve();
+			await retried;
+			Chat.holdStarts(false);
+		}
+	});
+}
+
+test("what a held Retry keeps for itself is never shown: only that its message waits for the machine", async () => {
+	let h = harness();
+	let message = await failedForMachine(h);
+	starting(h);
+	await Chat.retry(h.context, speaking("ana"), retrying(message));
+	let shown = Chat.publicEntry(entryOf(h, message));
+	expect(Object.keys(shown.queued ?? {}).sort()).toEqual(["machine", "position", "rev"]);
+	expect(shown).not.toHaveProperty("heldRetry");
+	let sent = h.frames
+		.filter(frame => frame.kind === "chat:message")
+		.map(frame => frame.entry as Wire.Entry)
+		.filter(entry => entry.id === message);
+	expect(sent.length).toBeGreaterThan(0);
+	expect(sent.every(entry => !("heldRetry" in entry) && !("retry" in (entry.queued ?? {})))).toBe(
+		true,
+	);
+});
