@@ -152,6 +152,55 @@ if (url) {
 			}
 		});
 
+		test("an AI credential's values written by any release take a new lineage, a move keeps it, and no write sets one of its own", async () => {
+			let address = await database();
+			let storage = new PostgresStorage(address);
+			await storage.migrate();
+			let sql = new SQL(address, { max: 1, connection: fenceTagged() });
+			try {
+				let userId = id("user");
+				await storage.users.put({ id: userId, login: userId, avatarUrl: "", now: NOW });
+				let lineage = async () =>
+					Number(
+						(await sql<{ lineage: string }[]>`
+							SELECT lineage FROM ai_credentials WHERE user_id = ${userId} AND provider = 'claude'
+						`)[0]!.lineage,
+					);
+				// As an earlier release writes it: none of the new columns.
+				await sql`
+					INSERT INTO ai_credentials (user_id, provider, kind, ciphertext, updated_at)
+					VALUES (${userId}, 'claude', 'subscription', ${local()}, ${NOW})
+				`;
+				let first = await lineage();
+				await sql`UPDATE ai_credentials SET tokens = ${local()} WHERE user_id = ${userId}`;
+				let renewed = await lineage();
+				expect(renewed).toBeGreaterThan(first);
+				// Its use, or a lineage of the writer's own, leaves it as it is.
+				await sql`UPDATE ai_credentials SET last_used_at = ${NOW}, lineage = 1 WHERE user_id = ${userId}`;
+				expect(await lineage()).toBe(renewed);
+				// A move keeps it, and is refused where it would change it.
+				await sql.begin(async transaction => {
+					await transaction`SELECT set_config('chopin.move', 'on', true)`;
+					await transaction`UPDATE ai_credentials SET ciphertext = ${local()}, tokens = ${local()} WHERE user_id = ${userId}`;
+				});
+				expect(await lineage()).toBe(renewed);
+				expect(
+					await code(
+						sql.begin(async transaction => {
+							await transaction`SELECT set_config('chopin.move', 'on', true)`;
+							await transaction`UPDATE ai_credentials SET lineage = lineage + 1 WHERE user_id = ${userId}`;
+						}),
+					),
+				).toBe("CF004");
+				// Outside a move, the same write of its values takes a new one.
+				await sql`UPDATE ai_credentials SET ciphertext = ${local()} WHERE user_id = ${userId}`;
+				expect(await lineage()).toBeGreaterThan(renewed);
+			} finally {
+				await sql.close();
+				await storage.close();
+			}
+		});
+
 		test("a sealed value is written only at READ COMMITTED, whose statements see a fence committed meanwhile", async () => {
 			let address = await database();
 			let storage = new PostgresStorage(address);
