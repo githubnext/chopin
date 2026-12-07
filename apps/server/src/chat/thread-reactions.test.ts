@@ -140,7 +140,7 @@ async function world(parts: Parts = answering, destroy: () => Promise<void> = as
 			emoji,
 			on: true,
 		});
-	return { broadcasts, context, plan, prompts, react, reactInChatAs, send, socket, storage };
+	return { broadcasts, context, lease, plan, prompts, react, reactInChatAs, send, socket, storage };
 }
 
 function plannerRoot(w: Awaited<ReturnType<typeof world>>, id = "planner-root") {
@@ -487,6 +487,54 @@ test("❓ on a Chat message whose thread exists adds the answer to that thread",
 	let stored = await w.storage.chatThreads.listThreads(w.context.room);
 	expect(stored).toHaveLength(1);
 	expect(stored[0]!.forkedAt).toBe(forkedAt);
+});
+
+test("❓ on a Chat message whose thread a restart cut a reply in is answered there only once the thread's repair is saved", async () => {
+	let w = await world();
+	let ana = w.socket("ana");
+	let root = plannerRoot(w);
+	await w.send(ana.ws, "Which router?", { thread: root });
+	await w.context.persist();
+	// The next process finds the thread's message still marked running: a restart cut its reply.
+	let record = (await w.storage.chatThreads.listThreads(w.context.room))[0]!;
+	record.entries = record.entries.map(entry =>
+		entry.text === "Which router?"
+			? { ...entry, turnRunning: new Date().toISOString() } as never
+			: entry
+	);
+	await w.storage.chatThreads.putThread(w.lease, record);
+	let failing = true;
+	let put = w.storage.chatThreads.putThread.bind(w.storage.chatThreads);
+	w.storage.chatThreads.putThread = async (...args) => {
+		if (failing) throw new Error("the thread transcript could not be saved");
+		return put(...args);
+	};
+	let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, []);
+	fresh.reactions = createResponder({ delayMs: 1 });
+	cleanups.push(() => Chat.close(fresh));
+	let reopened = Threads.bindTopLevel({ ...w.context, chat: fresh });
+	await Threads.loadLines(reopened);
+	let thread = fresh.childChats!.get(root)!;
+	let asked = w.prompts.length;
+	let ask = (who: string) =>
+		reactInChat(reopened, w.socket(who).ws, {
+			kind: "chat:react",
+			rid: crypto.randomUUID(),
+			ts: 0,
+			id: root,
+			emoji: "\u2753",
+			on: true,
+		});
+
+	await ask("ana");
+	await Bun.sleep(50);
+	expect(w.prompts).toHaveLength(asked);
+	expect(agents(thread)).toEqual([]);
+
+	failing = false;
+	await ask("bo");
+	await until(() => agents(thread).length === 1 && !thread.busy);
+	expect(w.prompts).toHaveLength(asked + 1);
 });
 
 test("a Chat reaction nobody may have answered starts no thread", async () => {
