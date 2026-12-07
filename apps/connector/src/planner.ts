@@ -176,6 +176,11 @@ export function dispatchedPlanners(options: {
 		served: Promise<void>;
 		/** Set while it exited by itself and waits on Chopin's answer: whether to start it again. */
 		exited?: (again: boolean) => void;
+		/**
+		 * Set while it stopped for good (see `held`): only a person's asking for it again starts it, and
+		 * Chopin's naming it unchanged doesn't.
+		 */
+		halted?: (again: boolean) => void;
 		/** Set while it waits out its backoff before starting again: cuts that wait short. */
 		hurry?: () => void;
 		/** A person asked for it again while it waited on Chopin's answer: skip the next backoff. */
@@ -231,7 +236,8 @@ export function dispatchedPlanners(options: {
 		}
 	};
 	return {
-		running: () => [...running].filter(([, backend]) => !backend.exited).map(([id]) => id),
+		running: () =>
+			[...running].filter(([, backend]) => !backend.exited && !backend.halted).map(([id]) => id),
 		leaving: () => [...departing].filter(([, backend]) => backend.yielded).map(([id]) => id),
 		changed: () => changes.signal,
 		assign(
@@ -255,6 +261,8 @@ export function dispatchedPlanners(options: {
 				if (now.has(id)) {
 					if (backend.hurry) backend.hurry();
 					else if (backend.exited) backend.hurried = true;
+					// One that stopped for good starts again only as a person asked.
+					backend.halted?.(true);
 				}
 				backend.exited?.(true);
 			}
@@ -308,6 +316,20 @@ export function dispatchedPlanners(options: {
 							signal.addEventListener("abort", stopped, { once: true });
 							if (signal.aborted) stopped();
 							// The poll no longer names it: Chopin hears so now.
+							else changed();
+						}),
+					held: () =>
+						new Promise<boolean>(resolve => {
+							let answer = (again: boolean) => {
+								backend.halted = undefined;
+								signal.removeEventListener("abort", stopped);
+								resolve(again);
+							};
+							let stopped = () => answer(false);
+							backend.halted = answer;
+							signal.addEventListener("abort", stopped, { once: true });
+							if (signal.aborted) stopped();
+							// The poll no longer names it as running: Chopin hears so now.
 							else changed();
 						}),
 				});
@@ -375,6 +397,12 @@ type ServedPlanner = {
 	 * Without it, a backend that exits is always started again.
 	 */
 	again?: () => Promise<boolean>;
+	/**
+	 * Once it stopped for good, as a start that would fail the same way every time: whether a person
+	 * asked for it again, so it starts again; Chopin's naming it unchanged doesn't. Without it, a
+	 * backend that stopped for good is never started again.
+	 */
+	held?: () => Promise<boolean>;
 	/** Waits out a backoff before starting again, which a person's asking may cut short. */
 	pause?: (ms: number) => Promise<void>;
 	/** Its last launch here, withdrawn and still going: it starts once that has gone. */
@@ -613,8 +641,11 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 					stopped: true,
 					at: Date.now(),
 				});
-				report(reportedAs, { attempts: 1, ...toldChopin(message), at: Date.now() });
-				return;
+				// Chopin is told only that it failed: none of the helper's words reach it.
+				report(reportedAs, { attempts: 1, how: "", reason: "other", at: Date.now() });
+				// Not running, and not started again unless someone asks for it.
+				if (!options.held || !(await options.held())) return;
+				continue;
 			}
 			output.error(`Can't start the Planner for ${shownText(shown)}: ${shownText(message)}`);
 			let storageWait = error instanceof PlannerSnapshotBlocked

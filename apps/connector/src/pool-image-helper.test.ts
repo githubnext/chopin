@@ -66,7 +66,7 @@ test.skipIf(process.platform === "win32")(
 		let said =
 			"The digest of the image planner-1 would read 25.3 GiB of data, more than the 24.0 GiB the helper can check before the connector stops waiting, so it isn't checked.";
 		for (let op of ["attach", "checkpoint", "adopt-base"]) {
-			let helper = await refusingHelper("too-large", said);
+			let helper = await refusingHelper("image-too-large", said);
 			try {
 				let error = await askImageHelper(helper.path, { op }, new AbortController().signal)
 					.catch((error: ConnectorError) => error);
@@ -86,11 +86,12 @@ test.skipIf(process.platform === "win32")(
 				"too large\nsecond line",
 				"x".repeat(301),
 				"",
+				"   ",
 				7,
 				undefined,
 			]
 		) {
-			let helper = await refusingHelper("too-large", message);
+			let helper = await refusingHelper("image-too-large", message);
 			try {
 				let error = await askImageHelper(
 					helper.path,
@@ -101,11 +102,23 @@ test.skipIf(process.platform === "win32")(
 					"pool-image-too-large",
 				);
 				expect((error as ConnectorError).message, JSON.stringify(message)).toBe(
-					"The pool image helper found the image too large to check (too-large). Check the helper's service logs.",
+					"The pool image helper found the image too large to check (image-too-large). Check the helper's service logs.",
 				);
 			} finally {
 				await helper.close();
 			}
+		}
+		// A request or signed object over its length is the helper's generic refusal, not the image's.
+		let helper = await refusingHelper("too-large", "A request is one line of at most 4096 bytes.");
+		try {
+			let error = await askImageHelper(helper.path, { op: "attach" }, new AbortController().signal)
+				.catch((error: ConnectorError) => error);
+			expect((error as ConnectorError).code).toBe("pool-image-helper");
+			expect((error as ConnectorError).message).toBe(
+				"The pool image helper refused attach (too-large). Check the helper's service logs.",
+			);
+		} finally {
+			await helper.close();
 		}
 	},
 );

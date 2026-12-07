@@ -578,7 +578,7 @@ test.skipIf(process.platform !== "linux")(
 		// The snapshot engine fetches the base; the helper then can't check it.
 		await writeFile(paths.engine, "#!/bin/sh\nprintf '{\"base\":{}}\\n'\n", { mode: 0o700 });
 		let said =
-			"The digest of the base pool-base would read 30.0 GiB of data, more than the 24.0 GiB the helper can check before the connector stops waiting, so it isn't checked.";
+			"The digest of the base pool-base would read 30.0 GiB of data, more than the 24.0 GiB the helper can check before the connector stops waiting, so it isn't checked (permission denied, exit 127).";
 		let adopted = 0;
 		let helper = Bun.listen({
 			unix: paths.helper,
@@ -592,7 +592,7 @@ test.skipIf(process.platform !== "linux")(
 								request.op === "status"
 									? { ok: true, op: "status", attached: false }
 									: request.op === "adopt-base"
-									? { ok: false, op: "adopt-base", code: "too-large", message: said }
+									? { ok: false, op: "adopt-base", code: "image-too-large", message: said }
 									: { ok: true, op: request.op },
 							)
 						}\n`,
@@ -684,6 +684,7 @@ test.skipIf(process.platform !== "linux")(
 				failures: failed,
 			});
 			planners.assign([{ id: "D_1", url: "D_1" }]);
+			let poll = planners.changed();
 			for (let deadline = Date.now() + 20_000; !shown.includes("the Planner for D_1");) {
 				if (Date.now() > deadline) throw new Error(`It never said so: ${shown}`);
 				await Bun.sleep(50);
@@ -693,10 +694,32 @@ test.skipIf(process.platform !== "linux")(
 			await Bun.sleep(3_000);
 			expect(adopted).toBe(1);
 			expect(shown).not.toContain("Can't start the Planner");
-			// Chopin is told once, as it is told any start that stopped; its words stay on the machine.
-			expect(failures).toEqual([
-				{ document: "D_1", failure: expect.objectContaining({ attempts: 1, reason: "other" }) },
-			]);
+			// It isn't running, and Chopin's poll is asked again at once to hear so.
+			expect(planners.running()).toEqual([]);
+			expect(poll.aborted).toBe(true);
+			// Chopin naming it again, unchanged, doesn't start it again: it would be refused the same way.
+			planners.assign([{ id: "D_1", url: "D_1" }]);
+			planners.unchanged(["D_1"]);
+			await Bun.sleep(1_500);
+			expect(adopted).toBe(1);
+			expect(planners.running()).toEqual([]);
+			// Someone asking for it again does, and it stops again the same way.
+			planners.assign([{ id: "D_1", url: "D_1" }], undefined, ["D_1"]);
+			let stoppedAgain = () =>
+				adopted >= 2 && shown.split(`Stopped the Planner for D_1: ${said}`).length === 3;
+			for (let deadline = Date.now() + 20_000; !stoppedAgain();) {
+				if (Date.now() > deadline) throw new Error(`It never started again: ${shown}`);
+				await Bun.sleep(50);
+			}
+			expect(shown.split(`Stopped the Planner for D_1: ${said}`)).toHaveLength(3);
+			expect(planners.running()).toEqual([]);
+			// Chopin is told once for each stop, as it is told any start that stopped, and nothing of the
+			// helper's words: words that read as an exit or a kind of failure change neither.
+			let told = {
+				document: "D_1",
+				failure: { attempts: 1, how: "", reason: "other", at: expect.any(Number) },
+			};
+			expect(failures).toEqual([told, told]);
 			// chopin status says it stopped, in the helper's words.
 			let recorded = (await readdir(state)).find(name => name.endsWith(".failures.json"))!;
 			expect(JSON.parse(await readFile(join(state, recorded), "utf8"))).toEqual([
