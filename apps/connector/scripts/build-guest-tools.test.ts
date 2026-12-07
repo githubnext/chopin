@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { CodingAgent } from "@chopin/protocol/agents";
@@ -197,6 +197,34 @@ test.skipIf(!Bun.which("node"))(
 				ok: true,
 				node: expect.stringMatching(/^v\d+\./),
 			});
+			// Anything but `--self-check` alone or one absolute socket path is called wrongly: it says
+			// so and serves nothing, so a mistyped check fails rather than serving where it was run.
+			let cwd = await mkdtemp(join(tmpdir(), "guest-launcher-cwd-"));
+			try {
+				for (
+					let argv of [
+						["--selfcheck"],
+						["--help"],
+						["launcher.sock"],
+						["./launcher.sock"],
+						["--self-check", "extra"],
+						[join(cwd, "a.sock"), join(cwd, "b.sock")],
+					]
+				) {
+					let refused = Bun.spawnSync(
+						[Bun.which("node")!, join(root, "guest", "launcher.mjs"), ...argv],
+						{ cwd, stdout: "pipe", stderr: "pipe", timeout: 30_000 },
+					);
+					expect(refused.exitCode, argv.join(" ")).toBe(2);
+					expect(refused.stderr.toString(), argv.join(" ")).toContain(
+						"launcher.mjs takes one absolute socket path, or --self-check",
+					);
+					expect(refused.stdout.toString(), argv.join(" ")).toBe("");
+				}
+				expect(await readdir(cwd)).toEqual([]);
+			} finally {
+				await rm(cwd, { recursive: true, force: true });
+			}
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
