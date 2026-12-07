@@ -42,7 +42,7 @@ import { rememberCheckout } from "../harness/atomic/workspace";
 import { plannerInstructions } from "../agent/planner";
 import { AI_ACCOUNT_UNCHECKED } from "../ai/account-check";
 import type { AiAccountRefusal } from "../ai/account-check";
-import { refusalWhy } from "@chopin/protocol/reasons";
+import { refusalWhy, retryRefusalWords } from "@chopin/protocol/reasons";
 import type { Refusal, RefusalCode } from "@chopin/protocol/reasons";
 import {
 	aiAccountUncheckedFor,
@@ -4565,10 +4565,10 @@ async function processRetry(
 	let { chat, room, server } = context;
 	let found = await retryable(context, ws, rid, message);
 	if (!found) return;
+	// One whose machine is being started, which a Retry asks for, waits in line for it as a message
+	// sent then does (`holdRetry`); any other refusal says so in a Retry's words.
 	let unattached = await context.plannerNotAttached?.();
-	if (unattached) {
-		return fail(ws, rid, unattached.message, "planner-not-attached", unattached.reason);
-	}
+	if (unattached && !startsMachine(unattached)) return refuseRetry(ws, rid, unattached);
 	let noAccount = await context.aiAccount?.(ws.data.principalId);
 	if (noAccount) return fail(ws, rid, noAccount.message, noAccount.code);
 	let focus: Focus | undefined;
@@ -4584,11 +4584,9 @@ async function processRetry(
 		focus = { channelId: child.id, title: child.title };
 	}
 	// Asked again after what was awaited: the machine may have gone meanwhile, and a Retry takes the
-	// failed reply out only for a turn that can start.
+	// failed reply out only for a turn that can start, or that waits in line for its machine.
 	unattached = await context.plannerNotAttached?.();
-	if (unattached) {
-		return fail(ws, rid, unattached.message, "planner-not-attached", unattached.reason);
-	}
+	if (unattached && !startsMachine(unattached)) return refuseRetry(ws, rid, unattached);
 	if (chat.closed) return refuseClosed(ws, rid);
 	if (chat.busy || chat.starting) return fail(ws, rid, `${PLANNER_NAME} is already replying`);
 	if (lineAhead(chat) || chat.lining) {
@@ -4604,6 +4602,7 @@ async function processRetry(
 	let target = retryTarget(ownEntries(context), message);
 	if ("refusal" in target) return fail(ws, rid, target.refusal);
 	let { request, removed } = target;
+	if (unattached) return holdRetry(context, ws, rid, message, target, focus);
 	chat.busy = true;
 	let turn = begin(chat, request.author.handle, chat.entries.length);
 	chat.turn = turn;
@@ -4651,7 +4650,7 @@ async function processRetry(
 			console.error("[chat] could not tell whether the Planner is attached for a Retry:", err);
 			return () => fail(ws, rid, "could not retry the reply", PASSING);
 		}
-		if (gone) return () => fail(ws, rid, gone.message, "planner-not-attached", gone.reason);
+		if (gone) return () => refuseRetry(ws, rid, gone);
 		if (chat.closed || startsHeld) return () => refuseClosed(ws, rid);
 		return undefined;
 	};
@@ -4709,6 +4708,72 @@ async function processRetry(
 		},
 		request.references,
 	);
+}
+
+/** Refuses a Retry its Planner can't take, saying why in a Retry's words. */
+function refuseRetry(ws: Socket, rid: string, refusal: Refusal): void {
+	fail(ws, rid, retryRefusalWords(refusal), "planner-not-attached", refusal.reason);
+}
+
+/**
+ * Holds a Retry whose machine is being started, which the Retry asked for, as a message sent then
+ * is held (`processSend`): the failed reply is taken back, and the message waits in line for its
+ * machine (`Queued.machine`), saved with its row. It runs once, as a Retry, when the Planner
+ * attaches, or ends failed again, with Retry, if the machine doesn't start (`endWaitingForMachine`).
+ */
+async function holdRetry(
+	context: Room,
+	ws: Socket,
+	rid: string,
+	message: string,
+	{ request, removed }: Pick<RetryTarget, "request" | "removed">,
+	focus: Focus | undefined,
+): Promise<void> {
+	let { chat, room, server } = context;
+	let entry = chat.entries.find(value => value.id === request.id);
+	if (!entry) return fail(ws, rid, "could not retry the reply", PASSING);
+	let item: Queued = {
+		entry: entry.id,
+		handle: request.author.handle,
+		text: request.text,
+		...(request.references?.length ? { references: request.references } : {}),
+		userId: ws.data.principalId,
+		...(context.claimantSessionId ? { sessionId: context.claimantSessionId } : {}),
+		...(focus ? { focus } : {}),
+		retry: true,
+	};
+	// What its turn needs is saved first, so an entry that says it waits always has it; nothing starts
+	// ahead of it meanwhile.
+	chat.lining = (chat.lining ?? 0) + 1;
+	try {
+		await saveRow(context, item);
+	} catch {
+		unline(context);
+		return fail(ws, rid, "could not retry the reply", PASSING);
+	}
+	let before = chat.entries;
+	let queued = entry.queued;
+	takeOut(chat, removed);
+	lineUp(context, entry, item);
+	entry.queued = { ...entry.queued!, machine: true };
+	try {
+		await context.persist();
+	} catch {
+		let added = chat.entries.filter(value => !before.includes(value));
+		chat.entries = [...before, ...added];
+		if (queued) entry.queued = queued;
+		else delete entry.queued;
+		dropRow(context, item.entry);
+		unline(context);
+		return fail(ws, rid, "could not retry the reply", PASSING);
+	}
+	chat.lining = Math.max(0, (chat.lining ?? 1) - 1);
+	reply(ws, rid, { kind: "chat:retry", ts: 0, message });
+	broadcast(server, room, { kind: "chat:removed", ts: 0, ids: removed });
+	// Closing, it waits for the Chat that opens next, which its row and place keep it for.
+	if (chat.closed) return;
+	joinLine(context, item);
+	announce(server, room, entry);
 }
 
 /**
@@ -7298,7 +7363,7 @@ async function startQueued(
 				...(item.focus ? { focus: item.focus } : {}),
 				...(item.orchestrated ? { orchestrated: item.orchestrated.source } : {}),
 				...(item.delivered ? { delivered: item.delivered } : {}),
-				...(picked.retry ? { retry: true as const } : {}),
+				...(picked.retry || item.retry ? { retry: true as const } : {}),
 				...(picked.continued ? { continued: picked.continued } : {}),
 				...(rowKept ? { rowKept: true as const } : {}),
 				...(sentBack ? { sentBack: true as const } : {}),

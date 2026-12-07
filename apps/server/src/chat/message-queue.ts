@@ -66,6 +66,11 @@ export type Queued = Waits & {
 	delivered?: (started: true | LetGo) => void;
 	/** Called once, in this process only, when its turn has ended or it left the line. */
 	settled?: () => void;
+	/**
+	 * A Retry of its message's failed reply, waiting for its machine: in this process only, its turn
+	 * runs the message again as a Retry does. The next process runs it as the message it is.
+	 */
+	retry?: true;
 };
 
 /** The key that orders the line: people's own before orchestrated instructions, then by sending. */

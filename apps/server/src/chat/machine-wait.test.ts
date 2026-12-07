@@ -1027,3 +1027,91 @@ test("a row written and let go as its turn ends leaves nothing kept for it", asy
 	await Bun.sleep(10);
 	expect(h.chat.rowWrites?.size ?? 0).toBe(0);
 });
+
+/** @ana's message, ended failed as its machine didn't start, with Retry for her. */
+async function failedForMachine(h: ReturnType<typeof harness>): Promise<string> {
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	await Chat.endWaitingForMachine(h.context, DIDNT_START);
+	expect(Chat.yoursOf(h.chat, speaking("ana"))).toEqual([ask.requestId]);
+	return ask.requestId;
+}
+
+test("a Retry pressed while its machine starts again waits for it, its failed reply taken back, and runs once as the Planner attaches", async () => {
+	let h = harness();
+	let message = await failedForMachine(h);
+	// The Retry asks for the machine, which is being started now.
+	starting(h);
+	let frames: Frame[] = [];
+	await Chat.retry(h.context, speaking("ana", frames), retrying(message));
+	expect(frames).toEqual([expect.objectContaining({ kind: "chat:retry", message })]);
+	expect(h.chat.entries.some(entry => entry.turnFailure)).toBe(false);
+	expect(entryOf(h, message).queued).toMatchObject({ position: 1, machine: true });
+	expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([message]);
+	expect(h.prompts).toEqual([]);
+	// Its turn runs the message again as a Retry does: nothing of the failed attempt is kept.
+	let prepared: Array<[string | undefined, boolean | undefined]> = [];
+	h.context.sessionForks = {
+		prepareTurn: (entry, retry) => {
+			prepared.push([entry, retry]);
+			return {};
+		},
+		finishTurn: () => {},
+	};
+	attach(h);
+	await until(() => h.prompts.length === 1);
+	await Bun.sleep(10);
+	expect(h.prompts).toEqual(["@ana: draft it"]);
+	expect(prepared).toEqual([[message, true]]);
+});
+
+test("a Retry waiting for its machine, whose machine doesn't start again, ends failed again with Retry for its sender", async () => {
+	let h = harness();
+	let message = await failedForMachine(h);
+	starting(h);
+	await Chat.retry(h.context, speaking("ana"), retrying(message));
+	expect(entryOf(h, message).queued).toMatchObject({ machine: true });
+	h.context.plannerNotAttached = async () => refusal("start-stalled");
+	Chat.resume(h.context);
+	await until(() => h.chat.queue.length === 0);
+	expect(h.chat.entries.at(-1)).toMatchObject({
+		text: "This session didn't start on 2 machines in a row, so @ana's message wasn't answered.",
+		turnFailure: { code: "machine-didnt-start", request: message },
+	});
+	expect(Chat.yoursOf(h.chat, speaking("ana"))).toEqual([message]);
+	expect(h.prompts).toEqual([]);
+});
+
+test("a Retry waiting for its machine waits in the next process after a restart, which runs it once when the Planner attaches", async () => {
+	let h = harness();
+	let message = await failedForMachine(h);
+	starting(h);
+	await Chat.retry(h.context, speaking("ana"), retrying(message));
+	let next = await reopened(h);
+	starting(next);
+	expect(next.chat.queue.map(item => item.entry)).toEqual([message]);
+	attach(next);
+	await until(() => next.prompts.length === 1);
+	await Bun.sleep(10);
+	expect(next.prompts).toEqual(["@ana: draft it"]);
+});
+
+test("a Retry whose machine is away is refused in words for a Retry, and changes nothing", async () => {
+	let h = harness();
+	let message = await failedForMachine(h);
+	h.context.plannerNotAttached = async () => refusal("offline");
+	let frames: Frame[] = [];
+	await Chat.retry(h.context, speaking("ana", frames), retrying(message));
+	expect(frames).toEqual([
+		expect.objectContaining({
+			kind: "session:error",
+			code: "planner-not-attached",
+			reason: "offline",
+			message:
+				"This session's machine is offline, so the reply wasn't retried. Select Retry again once it's back.",
+		}),
+	]);
+	expect(h.chat.entries.at(-1)?.turnFailure).toMatchObject({ request: message });
+	expect(h.chat.queue).toEqual([]);
+});
