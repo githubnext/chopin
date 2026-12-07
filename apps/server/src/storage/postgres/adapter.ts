@@ -498,6 +498,18 @@ async function settled(sql: SQL, attempt: string | undefined): Promise<void> {
 	await sql`DELETE FROM credential_custody WHERE attempt = ${attempt}::uuid`;
 }
 
+/** Removes `attempt`'s record where it stands unmarked: whether it did. */
+async function settledUnmarked(sql: SQL, attempt: string): Promise<boolean> {
+	let removed = await sql`
+		DELETE FROM credential_custody WHERE attempt = ${attempt}::uuid AND unknown_at IS NULL
+		RETURNING attempt
+	`;
+	return removed.length > 0;
+}
+
+/** A write that would store what its attempt let go of, rolled back. */
+class LetGo extends Error {}
+
 function postgresCode(err: unknown): string | undefined {
 	if (!err || typeof err !== "object") return undefined;
 	if ("errno" in err && typeof err.errno === "string") return err.errno;
@@ -1168,7 +1180,9 @@ export class PostgresStorage implements StorageAdapter {
 						RETURNING id
 					`;
 					if (updated.length === 0) return false;
-					await settled(sql, attempt);
+					// What an attempt let go of is never stored after (`CredentialFormStore.unknown`): its record
+					// goes only where it stands unmarked, which waits for a mark under way, or nothing changes.
+					if (attempt && !await settledUnmarked(sql, attempt)) throw new LetGo();
 					return true;
 				};
 				if (!lease && !attempt) return rotate(this.#sql);
@@ -1179,6 +1193,9 @@ export class PostgresStorage implements StorageAdapter {
 						});
 					}
 					return rotate(transaction);
+				}).catch((err: unknown) => {
+					if (err instanceof LetGo) return false;
+					throw err;
 				});
 			}),
 		present: (id, revision, claim, lease, _now, intent) =>

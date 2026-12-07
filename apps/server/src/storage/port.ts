@@ -319,8 +319,12 @@ export interface CredentialFormStore {
 	 * whether that store went through, as only it, in the same write, removes its record.
 	 */
 	standing(attempt: string): Promise<boolean>;
-	/** Marks `attempt`'s record as one whose outcome isn't known: it stays until acknowledged. */
-	unknown(attempt: string): Promise<void>;
+	/**
+	 * Marks `attempt`'s record as one whose outcome isn't known: it stays until acknowledged, and what
+	 * its attempt got is never stored after (`SessionStore.rotate`). Waits for a write under way that
+	 * removes it. True where it stood, and is marked; false where it is gone.
+	 */
+	unknown(attempt: string): Promise<boolean>;
 	/** Every custody record standing, the oldest first. */
 	custody(): Promise<CustodyRecord[]>;
 	/**
@@ -476,7 +480,8 @@ export interface SessionStore {
 	 * it rotates nothing and throws unavailable. With `createdAt`, the login is taken as made then too,
 	 * in the same write: an earlier time than it had, for one a process whose clock ran ahead made.
 	 * Where it replaces them, the custody record of `attempt`, the renewal that got them, goes in the
-	 * same write.
+	 * same write; with `attempt`, it replaces nothing unless that record stands unmarked: one marked
+	 * unknown, or gone, was let go of (`CredentialFormStore.unknown`).
 	 */
 	rotate(
 		id: string,

@@ -704,6 +704,8 @@ export class MemoryStorage implements StorageAdapter {
 			if (credentials.revision !== expectedRevision + 1) {
 				throw conflict("invalid credential revision");
 			}
+			// What an attempt let go of is never stored after (`CredentialFormStore.unknown`).
+			if (attempt && !this.#forms.unmarked(attempt)) return false;
 			this.#forms.admit(credentials.ciphertext, [current.credentials.ciphertext]);
 			let { presented: _, ...next } = current;
 			this.#sessions.set(
