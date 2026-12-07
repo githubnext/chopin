@@ -981,18 +981,19 @@ test.skipIf(process.platform !== "linux")(
 		);
 		expect(unset.code, unset.stderr).toBe(0);
 		expect(unset.stdout).toContain("Guest VMs: off (the image was made with no --guest-size).");
-		// The size init saved is the one checked: here, more CPUs than the machine has.
+		// The size init saved is the one read: here, saved by hand with no snapshot disk, so guests
+		// would build no bases, and none is built on the host either.
 		let saved = await connect(
 			"nothing",
 			["--capability", "size:8"],
 			undefined,
 			{},
-			prepare({ cpus: 64, memoryMiB: 8192 }),
+			prepare({ cpus: 4, memoryMiB: 8192 }),
 		);
 		expect(saved.code, saved.stderr).toBe(0);
 		expect(saved.stdout).toContain("Guest VMs: off (--guest-size can't be used).");
 		expect(saved.stderr).toContain(
-			"--guest-size asks for 64 CPUs, more than this machine's 8 (size:8).",
+			"--guest-size builds bases in guest machines under --snapshot-root DIRECTORY, and this image has none.",
 		);
 		listener.stop(true);
 	},

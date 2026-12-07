@@ -338,6 +338,23 @@ Key files in `CHOPIN_HOME` include `machine.json` (`0600` machine token), `confi
 
 When you make your Linux pool image with `chopin init --guest-size CPUS:MEMORY_MIB`, the connector builds repository bases in guest virtual machines of that size, which the image helper (`chopin init --image-helper`) starts, instead of on the host. Agents keep their sandbox. Without `--guest-size`, the connector starts no guest machine.
 
+To build bases in guest machines, give `chopin init` the snapshot disk, the image helper, and the guest size:
+
+```sh
+CHOPIN_URL=https://CHOPIN_HOST chopin init --agent atomic \
+  --capability image:IMAGE_VERSION \
+  --snapshot-root SNAPSHOT_DISK \
+  --image-helper HELPER_SOCKET \
+  --guest-size 4:8192
+```
+
+Replace the following:
+
+- `CHOPIN_HOST`, `IMAGE_VERSION`, `SNAPSHOT_DISK`, and `HELPER_SOCKET`: as in [Stage the image](#2-stage-the-image-chopin-init).
+- `4:8192`: each guest machine's CPUs and memory in MiB. It must fit within the machine's `size:CORES`, its runners' CPU and memory budget, and the largest guest the image helper starts.
+
+`chopin init` refuses `--guest-size` without `--snapshot-root`, because guest machines build bases under the snapshot disk.
+
 At start, before it takes any work, the connector:
 
 1. Stops, through the image helper, every guest machine that an earlier start recorded and didn't confirm down. It does this whether or not the image has a guest size.

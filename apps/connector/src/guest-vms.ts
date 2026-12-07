@@ -277,6 +277,8 @@ export type PoolGuests = {
 export async function poolGuests(options: {
 	/** Each guest's size, as `init --guest-size` saved it in config.json. */
 	guestSize: unknown;
+	/** The image's snapshot disk (`init --snapshot-root`): guest machines build bases under it, and none without it. */
+	snapshotRoot: string | undefined;
 	directory: string;
 	helper: string | undefined;
 	/** The machine's size in cores, from its `size:<cores>` label. */
@@ -331,6 +333,12 @@ export async function poolGuests(options: {
 		return refused((error as Error).message);
 	}
 	if (!size) return off(`the image was made with no ${GUEST_SIZE}`);
+	// A guest builds the bases a host would, under the same snapshot disk: without one, none is built.
+	if (!options.snapshotRoot) {
+		return refused(
+			`${GUEST_SIZE} builds bases in guest machines under --snapshot-root DIRECTORY, and this image has none. Make the image again with chopin init --snapshot-root DIRECTORY ${GUEST_SIZE} CPUS:MEMORY_MIB.`,
+		);
+	}
 	if (!helper) {
 		return off("no image helper: make the image again with chopin init --image-helper SOCKET");
 	}

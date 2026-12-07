@@ -1164,6 +1164,7 @@ export async function connect(
 				&& capabilities.some(label => label.startsWith("image:"))
 			? await poolGuests({
 				guestSize: image?.guestSize,
+				snapshotRoot: image?.snapshotRoot,
 				directory,
 				helper: helperPath,
 				size: poolSize(capabilities) ?? pool.host.processors,
