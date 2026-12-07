@@ -93,19 +93,25 @@ fn watch_owners(helper: &Running) {
 /// whose stops may take seconds that the waits never wait for. The helper offers `endWithOwner` only while both do.
 static OWNER_THREADS: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
-/// Marks one owner-watch thread running for as long as it lives.
-struct OwnerThread<'a>(&'a Running, usize);
+/// Marks one owner-watch thread running for as long as it lives. One that ends while the service isn't stopping ends
+/// the service too, its launches unwatched otherwise: the service manager starts it again, and a helper that starts
+/// ends every launch attached with endWithOwner (`Helper::recover`). A panic does the same, as the crate aborts on one.
+struct OwnerThread<'a>(&'a Running, usize, &'a AtomicBool);
 impl<'a> OwnerThread<'a> {
-	fn start(helper: &'a Running, which: usize) -> Self {
+	fn start(helper: &'a Running, which: usize, stop: &'a AtomicBool) -> Self {
 		OWNER_THREADS[which].store(true, Ordering::SeqCst);
 		helper.set_owner_watch(OWNER_THREADS.iter().all(|t| t.load(Ordering::SeqCst)));
-		OwnerThread(helper, which)
+		OwnerThread(helper, which, stop)
 	}
 }
 impl Drop for OwnerThread<'_> {
 	fn drop(&mut self) {
 		OWNER_THREADS[self.1].store(false, Ordering::SeqCst);
 		self.0.set_owner_watch(false);
+		if !self.2.load(Ordering::Acquire) {
+			eprintln!("The owner watch ended while the helper wasn't stopping; the helper ends, to start again.");
+			std::process::abort();
+		}
 	}
 }
 
@@ -228,7 +234,7 @@ pub fn start(helper: Arc<Running>, stop: Arc<AtomicBool>) -> Watchers {
 	let owner_helper = helper.clone();
 	let owner_stop = stop.clone();
 	match std::thread::Builder::new().name("owner-watch".into()).spawn(move || {
-		let _running = OwnerThread::start(&owner_helper, 0);
+		let _running = OwnerThread::start(&owner_helper, 0, &owner_stop);
 		while !owner_stop.load(Ordering::Acquire) {
 			watch_owners(&owner_helper);
 		}
@@ -239,7 +245,7 @@ pub fn start(helper: Arc<Running>, stop: Arc<AtomicBool>) -> Watchers {
 	let end_helper = helper.clone();
 	let end_stop = stop.clone();
 	match std::thread::Builder::new().name("owner-end".into()).spawn(move || {
-		let _running = OwnerThread::start(&end_helper, 1);
+		let _running = OwnerThread::start(&end_helper, 1, &end_stop);
 		while !end_stop.load(Ordering::Acquire) {
 			end_helper.end_pending();
 			std::thread::sleep(Duration::from_millis(OWNER_WAIT_MS as u64));
