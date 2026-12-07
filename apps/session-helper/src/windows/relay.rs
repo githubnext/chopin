@@ -27,6 +27,15 @@ use windows::Win32::Networking::WinSock::{
 /// What a launch's connection opens with, before its request (the proxy's `LAUNCH_LINE`).
 pub const LAUNCH_LINE: &str = "chopin-launch ";
 
+/// What the relay asks of the owner, each time before it reaches the proxy and again before it sends anything.
+pub enum OwnerCheck<'a> {
+	/// Whether every listener on 127.0.0.1 at this port in the host's compartment is the owner's, before it connects.
+	Listener(u16),
+	/// Whether the process at the other end of this connection, now connected, is the owner's: a listener can go, and
+	/// another take its port, between the first check and the connection.
+	Peer(&'a TcpStream),
+}
+
 /// The host's own compartment.
 const HOST_COMPARTMENT: u32 = 1;
 
@@ -302,7 +311,7 @@ fn start_loop<F>(
 	poll_count: Option<Arc<AtomicUsize>>,
 ) -> Result<(u16, Relay), String>
 where
-	F: Fn(u16) -> bool + Send + 'static,
+	F: Fn(OwnerCheck<'_>) -> bool + Send + 'static,
 {
 	let stopped = Arc::new(AtomicBool::new(false));
 	let stop = stopped.clone();
@@ -376,7 +385,7 @@ fn run_loop<F>(
 	total_conns: &Arc<AtomicUsize>,
 	poll_count: Option<&AtomicUsize>,
 ) where
-	F: Fn(u16) -> bool,
+	F: Fn(OwnerCheck<'_>) -> bool,
 {
 	let mut conns: Vec<Conn> = Vec::new();
 	let mut fds: Vec<WSAPOLLFD> = Vec::new();
@@ -479,7 +488,7 @@ fn run_loop<F>(
 		let mut conn_i = 0;
 		while conn_i < conns.len() {
 			let (in_rev, out_rev) = revents_by_conn[conn_i];
-			let next = step_conn(&mut conns[conn_i], in_rev, out_rev, launch_line, now, limits);
+			let next = step_conn(&mut conns[conn_i], in_rev, out_rev, launch_line, owner_ok, now, limits);
 			if next == Next::CarryOn {
 				conn_i += 1;
 			} else {
@@ -509,7 +518,7 @@ fn run_loop<F>(
 								continue;
 							}
 							// Re-verify the host proxy listener belongs to the owner on every connection.
-							if !owner_ok(target_port) {
+							if !owner_ok(OwnerCheck::Listener(target_port)) {
 								let _ = inner.shutdown(Shutdown::Both);
 								continue;
 							}
@@ -540,14 +549,18 @@ fn run_loop<F>(
 	drop(listener);
 }
 
-fn step_conn(
+fn step_conn<F>(
 	conn: &mut Conn,
 	in_rev: WSAPOLL_EVENT_FLAGS,
 	out_rev: WSAPOLL_EVENT_FLAGS,
 	launch_line: &[u8],
+	owner_ok: &F,
 	now: Instant,
 	limits: Limits,
-) -> Next {
+) -> Next
+where
+	F: Fn(OwnerCheck<'_>) -> bool,
+{
 	let zero = WSAPOLL_EVENT_FLAGS(0);
 	let err_mask = POLLERR | POLLNVAL;
 	let go_on = |carry: bool| if carry { Next::CarryOn } else { Next::End };
@@ -558,6 +571,11 @@ fn step_conn(
 			}
 			if (out_rev & POLLWRNORM) != zero {
 				if socket_error(&conn.outer) != Some(0) {
+					return Next::End;
+				}
+				// The launch's line, its secret in it, goes only to the owner's process, checked on this very
+				// connection: whatever listened when the relay checked before connecting may have gone since.
+				if !owner_ok(OwnerCheck::Peer(&conn.outer)) {
 					return Next::End;
 				}
 				conn.state = State::Open {
@@ -638,7 +656,18 @@ impl Relays {
 			port,
 			port,
 			line,
-			move |p| super::platform::listener_user(p).as_deref() == Some(owner.as_str()),
+			move |check: OwnerCheck<'_>| {
+				let user = match check {
+					OwnerCheck::Listener(port) => super::platform::listener_user(port),
+					OwnerCheck::Peer(outer) => match (outer.local_addr(), outer.peer_addr()) {
+						(Ok(SocketAddr::V4(local)), Ok(SocketAddr::V4(remote))) => {
+							super::platform::connection_peer_user(local, remote)
+						}
+						_ => None,
+					},
+				};
+				user.as_deref() == Some(owner.as_str())
+			},
 			Limits::default(),
 			self.total_conns.clone(),
 			None,
@@ -792,6 +821,59 @@ mod tests {
 		assert!(matches!(client.read(&mut buf), Ok(0) | Err(_)));
 		stop_relay(relay);
 		assert_eq!(total.load(Ordering::SeqCst), 0);
+	}
+
+	#[test]
+	fn relay_sends_nothing_when_the_connected_peer_is_not_the_owners() {
+		let upstream = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+		let upstream_port = upstream.local_addr().unwrap().port();
+		let server = std::thread::spawn(move || {
+			let (mut conn, _) = upstream.accept().unwrap();
+			conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+			let mut got = Vec::new();
+			let _ = conn.read_to_end(&mut got);
+			got
+		});
+		let total = Arc::new(AtomicUsize::new(0));
+		// The listener passes; the process at the other end of the connection doesn't.
+		let (relay_port, relay) = start_loop(
+			None,
+			0,
+			upstream_port,
+			format!("{LAUNCH_LINE}never-sent\n"),
+			|check: OwnerCheck<'_>| matches!(check, OwnerCheck::Listener(_)),
+			Limits::default(),
+			total.clone(),
+			None,
+		)
+		.unwrap();
+
+		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
+		client.write_all(b"hello proxy").unwrap();
+		client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+		let mut buf = [0u8; 16];
+		assert!(matches!(client.read(&mut buf), Ok(0) | Err(_)));
+		assert!(server.join().unwrap().is_empty(), "the proxy got bytes from a relay whose peer check failed");
+		stop_relay(relay);
+		assert_eq!(total.load(Ordering::SeqCst), 0);
+	}
+
+	#[test]
+	fn the_connected_peer_is_this_process_user_by_the_tcp_table() {
+		let upstream = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+		let client = TcpStream::connect(upstream.local_addr().unwrap()).unwrap();
+		let (accepted, _) = upstream.accept().unwrap();
+		let (SocketAddr::V4(local), SocketAddr::V4(remote)) =
+			(client.local_addr().unwrap(), client.peer_addr().unwrap())
+		else {
+			panic!("not IPv4");
+		};
+		let me = super::super::sid::process_user(std::process::id());
+		assert!(me.is_some());
+		assert_eq!(super::super::platform::connection_peer_user(local, remote), me);
+		// The ends swapped name no connection whose far end is a listener's accepted socket here: the client's end.
+		assert_eq!(super::super::platform::connection_peer_user(remote, local), me);
+		drop(accepted);
 	}
 
 	#[test]

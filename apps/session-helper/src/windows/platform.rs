@@ -10,7 +10,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::NetworkManagement::IpHelper::{
 	GetExtendedTcpTable, GetSessionCompartmentId, SetSessionCompartmentId, MIB_TCPROW_OWNER_PID,
-	MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_LISTENER,
+	MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_LISTEN, TCP_TABLE_CLASS, TCP_TABLE_OWNER_PID_CONNECTIONS,
+	TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows::Win32::NetworkManagement::Ndis::NET_IF_COMPARTMENT_ID;
 use windows::Win32::Networking::WinSock::AF_INET;
@@ -176,26 +177,18 @@ fn is_namespace_not_found(error: &str) -> bool {
 	error.contains("0x803B0011") || error.to_lowercase().contains("not found")
 }
 
-/// The user whose process listens on 127.0.0.1:`port` in the host's own compartment. Dynamically
-/// sizes the TCP table buffer and verifies EVERY listener on `127.0.0.1:<port>` belongs to the
-/// same user (rejecting `SO_REUSEADDR` listeners bound by another local user).
-pub fn listener_user(port: u16) -> Option<String> {
+/// The rows of the calling thread's compartment's IPv4 TCP table of `class`, each with its owning process. The buffer is
+/// sized as Windows asks, up to `MAX_TCP_TABLE_BYTES`.
+fn tcp_rows(class: TCP_TABLE_CLASS) -> Option<Vec<MIB_TCPROW_OWNER_PID>> {
 	let mut size = 0u32;
 	unsafe {
-		let _ = GetExtendedTcpTable(None, &mut size, false, AF_INET.0 as u32, TCP_TABLE_OWNER_PID_LISTENER, 0);
+		let _ = GetExtendedTcpTable(None, &mut size, false, AF_INET.0 as u32, class, 0);
 	}
 	let mut buffer = vec![0u8; (size as usize).saturating_add(4096).max(4096)];
 	loop {
 		let mut cap = buffer.len() as u32;
 		let rc = unsafe {
-			GetExtendedTcpTable(
-				Some(buffer.as_mut_ptr().cast()),
-				&mut cap,
-				false,
-				AF_INET.0 as u32,
-				TCP_TABLE_OWNER_PID_LISTENER,
-				0,
-			)
+			GetExtendedTcpTable(Some(buffer.as_mut_ptr().cast()), &mut cap, false, AF_INET.0 as u32, class, 0)
 		};
 		if rc == ERROR_INSUFFICIENT_BUFFER.0 {
 			let next = (cap as usize).saturating_add(4096).max(buffer.len() * 2);
@@ -213,9 +206,15 @@ pub fn listener_user(port: u16) -> Option<String> {
 	let table = unsafe { &*(buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
 	let rows: &[MIB_TCPROW_OWNER_PID] =
 		unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
+	Some(rows.to_vec())
+}
+
+/// The user whose process listens on 127.0.0.1:`port` in the host's own compartment. Verifies EVERY listener on
+/// `127.0.0.1:<port>` belongs to the same user (rejecting `SO_REUSEADDR` listeners bound by another local user).
+pub fn listener_user(port: u16) -> Option<String> {
 	let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
 	let mut owner: Option<String> = None;
-	for row in rows.iter().filter(|row| {
+	for row in tcp_rows(TCP_TABLE_OWNER_PID_LISTENER)?.iter().filter(|row| {
 		row.dwState == MIB_TCP_STATE_LISTEN.0 as u32
 			&& u16::from_be(row.dwLocalPort as u16) == port
 			&& row.dwLocalAddr == loopback
@@ -228,6 +227,24 @@ pub fn listener_user(port: u16) -> Option<String> {
 		}
 	}
 	owner
+}
+
+/// The user whose process holds the far end of the connection from `local` to `remote`, in the calling thread's
+/// compartment: the one connection whose local end is `remote` and whose remote end is `local`. A connection the far
+/// side hasn't accepted yet is its listener's.
+pub fn connection_peer_user(local: std::net::SocketAddrV4, remote: std::net::SocketAddrV4) -> Option<String> {
+	let address = |a: &std::net::SocketAddrV4| u32::from_ne_bytes(a.ip().octets());
+	let mut rows = tcp_rows(TCP_TABLE_OWNER_PID_CONNECTIONS)?.into_iter().filter(|row| {
+		row.dwLocalAddr == address(&remote)
+			&& u16::from_be(row.dwLocalPort as u16) == remote.port()
+			&& row.dwRemoteAddr == address(&local)
+			&& u16::from_be(row.dwRemotePort as u16) == local.port()
+	});
+	let row = rows.next()?;
+	if rows.next().is_some() {
+		return None;
+	}
+	process_user(row.dwOwningPid)
 }
 
 fn wts_string(session: u32, class: windows::Win32::System::RemoteDesktop::WTS_INFO_CLASS) -> Option<String> {
