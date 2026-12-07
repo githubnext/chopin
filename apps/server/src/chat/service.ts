@@ -95,6 +95,7 @@ import type { ChannelRecord, ChatQueueRow, Lease } from "../storage/model";
 import type { NeedsOutcome } from "../experiments/needs";
 import type { ChatQueueStore } from "../storage/port";
 import type { SignedIn } from "./sender-access";
+import type { WaitingAsked } from "./line-ask";
 import { ChatCommandError, ChatMentionError, ChatReferenceError } from "./references";
 import {
 	createJobQueue,
@@ -2266,11 +2267,11 @@ export type Room = {
 	) => Promise<boolean | undefined>;
 	/**
 	 * Asks for the document's Planner for a message waiting in line, as its sender's request, through
-	 * the gate the line asks through as it resumes (`queued-message`): for an MCP caller's kept
+	 * the gate the line asks through as it resumes (`chat/line-ask.ts`): for an MCP caller's kept
 	 * instruction that finds nothing starting its machine once its caller is known to stand, as after
-	 * a restart that held it before anything asked. Asks nothing for a message the gate refuses.
+	 * a restart that held it before anything asked. Says how the gate ended, which the line acts on.
 	 */
-	askForWaiting?: (item: Queued) => Promise<void>;
+	askForWaiting?: (item: Queued) => Promise<WaitingAsked>;
 	activeOwner?: () => Promise<ActiveOwnerBinding | undefined>;
 	/** Saves the Chat. */
 	persist: (chat?: () => Pick<Chat, "entries" | "initiativePaused">) => Promise<void>;
@@ -7149,13 +7150,33 @@ async function startQueued(
 		}
 		let refused = await context.plannerNotAttached?.();
 		// Its caller stands and nothing is starting its machine, as when a restart held it before
-		// anything asked for one: it asks for its machine itself, as the line does as it resumes.
+		// anything asked for one: it asks for its machine itself, through the line's gate. Where the
+		// gate doesn't ask, that one message is held, let go, or ends its hour, as the gate says, and
+		// nothing else in line ends for a machine nobody asked for.
 		if (refused?.reason === "no-machine" && item.caller && context.askForWaiting) {
-			await context.askForWaiting(item).catch(err =>
-				console.error("[chat] could not ask for a waiting instruction's machine:", err)
-			);
+			let asked = await context.askForWaiting(item).catch(err => {
+				console.error("[chat] could not ask for a waiting instruction's machine:", err);
+				return "unknown" as const;
+			});
 			if (chat.closed) return "closed";
+			if (asked === "gone") continue;
+			if (asked === "unknown") {
+				if (chat.queue.includes(item)) await hold(context, item);
+				continue;
+			}
+			if (asked === "denied" || asked === "ended") {
+				release(context, item.userId);
+				if (chat.queue.includes(item)) {
+					await letGoUnread(context, item, asked === "denied" ? NO_ACCESS : CALLER_ENDED);
+				}
+				continue;
+			}
+			if (asked === "over") {
+				await endWaitingForMachine(context, machineDidntStart(), value => value.id === item.entry);
+				continue;
+			}
 			refused = await context.plannerNotAttached?.();
+			// Asked, and still nothing starts it: the pool has no machine for it.
 		}
 		if (refused) {
 			// What waits for its machine ends once nothing is starting it, or once its hour is up, as

@@ -1520,6 +1520,48 @@ if (url) {
 		}
 	});
 
+	it("keeps a kept MCP instruction's row where no earlier release reads waiting messages, and one message's row in one table alone", async () => {
+		let storage = new PostgresStorage(url);
+		let sql = new SQL(url);
+		try {
+			await storage.migrate();
+			let { channelId, lease } = await userAndChannel(storage);
+			let caller = { asked: "2026-12-07T00:00:00.000Z", generation: 2, grant: "grant-ana" };
+			let row = {
+				channelId,
+				thread: "",
+				entryId: "kept",
+				userId: "U_ana",
+				handle: "ana",
+				sessionId: "login-1",
+				invoked: true,
+				createdAt: new Date(1_700_000_000_000),
+			};
+			await storage.chatQueue.put(lease, { ...row, caller });
+			// What an earlier release reads to find the messages waiting in line: not this one.
+			let earlier = async () =>
+				(await sql<{ entry: string }[]>`
+					SELECT entry_id AS entry FROM chat_queue WHERE channel_id = ${channelId}
+				`).map(value => value.entry);
+			expect(await earlier()).toEqual([]);
+			expect(await storage.chatQueue.list(channelId)).toEqual([{ ...row, caller }]);
+			expect(await storage.chatQueue.channels()).toContain(channelId);
+			// Saved again without a caller, it is an ordinary row, in one table alone.
+			await storage.chatQueue.put(lease, row);
+			expect(await earlier()).toEqual(["kept"]);
+			expect(await storage.chatQueue.list(channelId)).toEqual([row]);
+			await storage.chatQueue.put(lease, { ...row, caller });
+			expect(await earlier()).toEqual([]);
+			expect(await storage.chatQueue.list(channelId)).toHaveLength(1);
+			await storage.chatQueue.delete(lease, channelId, "", "kept");
+			expect(await storage.chatQueue.list(channelId)).toEqual([]);
+			expect(await storage.chatQueue.channels()).not.toContain(channelId);
+		} finally {
+			await storage.close();
+			await sql.close();
+		}
+	});
+
 	it("refuses a launch by its sign-out generation after a release that knows nothing of generations signs its person out everywhere, with an earlier time, and lets one started after it stand", async () => {
 		let storage = new PostgresStorage(url);
 		let sql = new SQL(url);

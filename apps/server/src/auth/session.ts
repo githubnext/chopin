@@ -995,6 +995,14 @@ export class Sessions {
 		return this.#held.has(id);
 	}
 
+	/**
+	 * Whether login `id` is open here and its browser still reaches it: signed in, not expired, not
+	 * ending, not signing out, and not kept only for work resting on it (`held`).
+	 */
+	browsing(id: string): boolean {
+		return this.isLive(id) && this.#browsed(id);
+	}
+
 	#aad(
 		session: WebSession,
 		secretHash: Uint8Array,
