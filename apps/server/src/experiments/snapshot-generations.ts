@@ -265,7 +265,9 @@ type Wake =
 	 * `revoked`: a machine that signed the files it would restore was revoked, so they aren't restored.
 	 * `runner-revoked`: the waking runner's own signature was, though the files are good.
 	 */
-	| { kind: "pending" | "revoked" | "runner-revoked" | "changed" | "legacy" | "reset" };
+	| { kind: "pending" | "revoked" | "runner-revoked" | "changed" | "legacy" | "reset" }
+	/** A refused restore reported for another generation than the wake restores: nothing written or consumed. */
+	| { kind: "stale" };
 
 /**
  * What a waking runner restores. `memory`, from a runner that can resume memory: how its virtual

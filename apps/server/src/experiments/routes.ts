@@ -964,6 +964,26 @@ const SNAPSHOT_IMAGES_OFF = "Snapshot images are off on this Chopin: a document'
 /** What a person's saved points routes say while snapshot images are off: theirs to ask for. */
 const SAVED_POINTS_OFF = "Snapshot images are off on this Chopin, so its Planners keep no saved "
 	+ "points. Ask its operator to set SNAPSHOT_IMAGES=on as well as SNAPSHOT_STORE_URL.";
+/**
+ * Why a connector reports that the memory image a wake consumed wasn't restored: the image helper's refusal of it
+ * (`attach-disk`'s codes), a launch it doesn't match, a restore that failed or didn't answer in time, or an image
+ * that couldn't be fetched or unpacked.
+ */
+const MEMORY_REFUSALS = [
+	"other-document",
+	"not-terminal",
+	"digest-mismatch",
+	"already-restored",
+	"bad-snapshot",
+	"not-found",
+	"state-unavailable",
+	"config-mismatch",
+	"compat-mismatch",
+	"restore-failed",
+	"restore-timeout",
+	"fetch-failed",
+	"apply-failed",
+] as const;
 /** What a route that needs the snapshot store says while snapshots are off. */
 const SNAPSHOTS_OFF = "This Chopin has no snapshot store: SNAPSHOT_STORE_URL is unset, "
 	+ "or its server's log says why it couldn't use it.";
@@ -7022,10 +7042,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!images) fail("not-found", SNAPSHOT_IMAGES_OFF);
 		// `runner`: how the waking runner's virtual machine is built, from a connector that can resume
 		// memory. Without it the wake boots the saved disk, and the answer says nothing of memory.
-		let { planner, runner } = fit(
+		// `memoryRefused`: the memory image an earlier wake of this lease consumed couldn't be restored (the helper
+		// refused it, or its restore failed or didn't answer in time). This wake then resumes no memory: its
+		// record is the generation's disk-only one, which the connector cold-boots, and it must be of that
+		// generation.
+		let { planner, runner, memoryRefused } = fit(
 			z.object({
 				planner: z.string().min(1).max(1024),
 				runner: restoreCompatibility.optional(),
+				memoryRefused: z.strictObject({
+					generation: z.number().int().positive(),
+					code: z.enum(MEMORY_REFUSALS),
+				}).optional(),
 			}).strict(),
 			await body(request),
 		);
@@ -7197,23 +7225,31 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			view => {
 				credentialEnds = view.credentialEnds;
 				if (view.chain !== selected.chain) return { result: { kind: "reset" as const } };
+				if (!view.machine || !sameToken(view.machine, machine.tokenHash)) {
+					return { result: { kind: "changed" as const } };
+				}
 				// A runner that said how it is built asks to resume memory: an image resumes only where this
 				// write consumes it.
-				return view.machine && sameToken(view.machine, machine.tokenHash)
-					? prepareSnapshotWake(
-						view,
-						channel.id,
-						base,
-						runner && {
-							runner,
-							authority: now.issued.requester === undefined ? undefined : {
-								requester: now.issued.requester,
-								repositoryId: channel.repositoryId,
-								credentialSet: PLANNER_CREDENTIAL_SET,
-							},
+				let change = prepareSnapshotWake(
+					view,
+					channel.id,
+					base,
+					runner && {
+						runner,
+						authority: now.issued.requester === undefined ? undefined : {
+							requester: now.issued.requester,
+							repositoryId: channel.repositoryId,
+							credentialSet: PLANNER_CREDENTIAL_SET,
 						},
-					)
-					: { result: { kind: "changed" as const } };
+					},
+				);
+				// A refused restore reported for another generation than this wake restores: nothing is written or
+				// consumed, so the image stays for a wake that asks for it.
+				if (
+					memoryRefused && change.result.kind === "ready"
+					&& change.result.generation !== memoryRefused.generation
+				) return { result: { kind: "stale" as const } };
+				return change;
 			},
 			// Withdrawn between that check and this write: no wake is recorded or handed out. The write
 			// checks the credential under the machine's token as storage holds it, so `route`'s own check
@@ -7230,6 +7266,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (wake?.kind === "legacy") return snapshotLaunchLegacy();
 		if (wake?.kind === "reset") {
 			fail("credential-invalid", "This document's Planner was reset; ask again.");
+		}
+		if (wake?.kind === "stale") {
+			fail(
+				"snapshot-generation-stale",
+				"The generation whose memory wasn't restored isn't the one this wake restores; wake again without memoryRefused.",
+			);
 		}
 		let signerRevoked = () => {
 			snapshotStartWaiters.add(machine.id);
@@ -7258,6 +7300,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					);
 					return undefined;
 				});
+		}
+		// After a refused restore the wake is of the same generation (checked in its write), and resumes nothing: an
+		// image this wake's own write consumed stays consumed, and its key goes nowhere.
+		if (memoryRefused) {
+			console.info(
+				`chopin: the memory image of document ${channel.id} generation ${wake.generation} wasn't restored on machine ${machine.id} (${memoryRefused.code}); its disk boots`,
+			);
+			if (wake.memory?.resume === "memory") {
+				wake = { ...wake, memory: { resume: "disk", reason: { code: "consumed" } } };
+			}
 		}
 		// The memory image this wake consumed, with its key, opened here and handed out with the answer alone. An
 		// image consumed whose key can't be handed out, or that a later check refuses, stays consumed: the next wake
