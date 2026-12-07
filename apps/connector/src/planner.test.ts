@@ -1,4 +1,4 @@
-import { afterAll, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { HOST_SANDBOX, hostSandbox } from "./testing/host-sandbox";
 import { awaitingStart, NoRoom } from "./sandbox";
 import { roomRefusal } from "@chopin/protocol/agent-failure";
@@ -23,6 +23,7 @@ import { collectStatus, formatStatus } from "./status";
 import { git, lockWorkspace, plannerDisk, startFailures } from "./workspace";
 import { guestPlannerSlot } from "./guests";
 import { localCheckouts } from "./testing/local-checkouts";
+import { forgetExchanges } from "./machine";
 import { AgentStore } from "./machine-store";
 import { CONNECTOR_PROTOCOL } from "./version";
 
@@ -47,6 +48,11 @@ function serve(options: {
 }
 
 let scratch = await mkdtemp(join(tmpdir(), "chopin-planner-"));
+// What a Chopin's metadata said of token exchange is kept by its URL, and a later Chopin, in this
+// file or another, can be given the same port: each test starts and ends with nothing learned, as
+// after a restart.
+beforeEach(() => forgetExchanges());
+afterEach(() => forgetExchanges());
 afterAll(() => rm(scratch, { recursive: true, force: true }));
 
 const MACHINE = `chopin_m_${"M".repeat(43)}`;

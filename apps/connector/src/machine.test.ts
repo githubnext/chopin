@@ -43,10 +43,15 @@ const MAIN = join(import.meta.dir, "testing", "chopin-on-host.ts");
 
 let cleanup: Array<() => Promise<unknown> | unknown> = [];
 // What a Chopin's metadata said of token exchange is kept by its URL, and a later Chopin, in this
-// file or another, can be given the same port: each test starts from nothing learned, as after a restart.
+// file or another, can be given the same port: each test starts and ends with nothing learned, as
+// after a restart.
 beforeEach(() => forgetExchanges());
 afterEach(async () => {
-	for (let step of cleanup.splice(0).toReversed()) await step();
+	try {
+		for (let step of cleanup.splice(0).toReversed()) await step();
+	} finally {
+		forgetExchanges();
+	}
 });
 
 async function scratch(prefix: string) {
