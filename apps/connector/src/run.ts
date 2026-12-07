@@ -35,6 +35,7 @@ import {
 } from "./told-chopin";
 import { guestRepositoryPath } from "./launch-spec";
 import type { RunWorktrees } from "./implementation";
+import { type MemoryGitToken, memoryGitToken } from "./git-token";
 import {
 	githubEnvironment,
 	GitHubLapsed,
@@ -384,8 +385,11 @@ export async function runWork(
 	let github: GitHubToken | undefined;
 	let fullIssued: Promise<MemoryGitHubToken> | undefined;
 	let fullGithub: MemoryGitHubToken | undefined;
+	let gitIssued: Promise<MemoryGitToken> | undefined;
+	let gitToken: MemoryGitToken | undefined;
 	let relayedGit: RelayedGit | undefined;
 	let useGitRelay = false;
+	let useGitProxy = false;
 	let tokens = tokenFolder(guest.slot);
 	let repository = input.source.repository;
 	let baseRequest: Omit<GitHubGrantRequest, "uses"> = {
@@ -435,7 +439,7 @@ export async function runWork(
 		abort.abort();
 	};
 	let fullLapsed = () => {
-		let reason: unknown = fullGithub?.expired.reason;
+		let reason: unknown = fullGithub?.expired.reason ?? gitToken?.expired.reason;
 		if (reason instanceof GitHubLapsed) ended ??= reason.told;
 		abort.abort();
 	};
@@ -494,6 +498,7 @@ export async function runWork(
 		claim.runToken,
 		...Object.values(options.env ?? {}),
 		...github?.secrets() ?? [],
+		...gitToken?.secrets() ?? [],
 		...fullGithub?.secrets() ?? [],
 		...mcp?.secrets() ?? [],
 		...memoryMcp?.secrets() ?? [],
@@ -535,12 +540,14 @@ export async function runWork(
 			relayedBridge?.close();
 			github?.expired.removeEventListener("abort", lapsed);
 			fullGithub?.expired.removeEventListener("abort", fullLapsed);
+			gitToken?.expired.removeEventListener("abort", fullLapsed);
 			return Promise.all([
 				ownRelay?.close().catch(() => {}),
 				kept ? kept.stop() : launched && ai ? ai.end(launched.launch).catch(() => {}) : undefined,
 				mcp?.stop().catch(() => {}),
 				memoryMcp?.stop().catch(() => {}),
 				issued?.then(value => value.stop()).catch(() => {}),
+				gitIssued?.then(value => value.stop()).catch(() => {}),
 				fullIssued?.then(value => value.stop()).catch(() => {}),
 				stopLaunchStore(sessions).catch(() => {}),
 			]);
@@ -578,7 +585,45 @@ export async function runWork(
 				: { gitRelay: false, githubTools: false, gitPush: false }
 			: { gitRelay: false, githubTools: false, gitPush: false };
 		useGitRelay = declaresRelayGit && capabilities.gitRelay;
-		if (useGitRelay) {
+		useGitProxy = useGitRelay && capabilities.gitPush;
+		if (useGitProxy) {
+			let narrowedPromise = token();
+			gitIssued = options.machine
+				? memoryGitToken({
+					url: options.url,
+					machine: options.machine,
+					credential: { run: claim.runToken },
+					scheduled: true,
+					...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
+				})
+				: Promise.reject(new GitHubRefused("no-grant", repository));
+			let [narrowedResult, gitResult] = await Promise.allSettled([narrowedPromise, gitIssued]);
+			if (narrowedResult.status === "rejected" || gitResult.status === "rejected") {
+				if (narrowedResult.status === "fulfilled") {
+					await narrowedResult.value.stop().catch(() => {});
+				}
+				if (gitResult.status === "fulfilled") await gitResult.value.stop().catch(() => {});
+				throw narrowedResult.status === "rejected"
+					? narrowedResult.reason
+					: (gitResult as PromiseRejectedResult).reason;
+			}
+			github = narrowedResult.value;
+			gitToken = gitResult.value;
+			let relay = options.sandbox.aiRelay?.openGit
+				? options.sandbox.aiRelay
+				: (ownRelay ??= startAiRelay());
+			let activeGit = gitToken;
+			relayedGit = relay.openGit!({
+				repository,
+				token: () => activeGit.current(),
+				authScheme: "bearer",
+				proxyPush: true,
+				upstreamBase: options.gitUpstreamBase ?? `${options.url.replace(/\/$/, "")}/git`,
+				...(options.gitRedirectBase ? { redirectBase: options.gitRedirectBase } : {}),
+				onUnauthorized: () => activeGit.refreshOnUnauthorized(),
+			});
+			gitToken.expired.addEventListener("abort", fullLapsed, { once: true });
+		} else if (useGitRelay) {
 			let narrowedPromise = token();
 			let fullPromise = fullToken();
 			let [narrowedResult, fullResult] = await Promise.allSettled([narrowedPromise, fullPromise]);

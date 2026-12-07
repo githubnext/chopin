@@ -5170,6 +5170,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// (`/api/connector/github-token`'s `uses`), which a connector asks only where this says so.
 			// GIT_RELAY=off takes it back, and everything that rides on the relay with it.
 			...(relayed ? { gitRelay: true } : {}),
+			// Pushes route through Chopin's separate git proxy (`/git/<owner>/<repo>`) with an
+			// exchanged `ORIGIN/git` token when the proxy is configured and the server can mint.
+			...(relayed && auth.config.gitProxy && options.app && signer
+				? { gitPush: true }
+				: {}),
 			// Launches that declare `github-tools` use `/mcp`'s pull request tools instead of a GitHub
 			// App token (`GITHUB_TOOLS=on`), which a connector withholds only where this says so.
 			...(relayed && auth.config.githubTools && options.app && signer

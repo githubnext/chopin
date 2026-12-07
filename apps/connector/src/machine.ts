@@ -1932,6 +1932,64 @@ async function exchangeMcpToken(
 }
 
 /**
+ * A short-lived Chopin git token (`aud = <origin>/git`) exchanged from a launch's Planner or run
+ * credential at `/oauth/token` (RFC 8693), with the machine's token as `actor_token`. Used by the
+ * connector's launch relay to reach Chopin's separate git proxy without any GitHub App write token
+ * ever existing on the machine.
+ */
+export async function machineGitToken(
+	url: string,
+	token: string,
+	credential: { planner: string } | { run: string },
+	signal?: AbortSignal,
+): Promise<{ token: string; expiresAt: number }> {
+	let [subject, type] = "planner" in credential
+		? [credential.planner, PLANNER_CREDENTIAL_TYPE]
+		: [credential.run, RUN_CREDENTIAL_TYPE];
+	let origin = url.replace(/\/$/, "");
+	let response = await fetch(`${origin}/oauth/token`, {
+		method: "POST",
+		headers: {
+			"content-type": "application/x-www-form-urlencoded",
+			...agentsRun,
+			...reportedHeaders(),
+			...CONNECTOR_HEADERS,
+		},
+		body: new URLSearchParams({
+			grant_type: TOKEN_EXCHANGE,
+			resource: `${origin}/git`,
+			subject_token: subject,
+			subject_token_type: type,
+			actor_token: token,
+			actor_token_type: MACHINE_TOKEN_TYPE,
+		}),
+		// The machine's token is in the body, which a redirect would send on: none is followed.
+		redirect: "error",
+		signal,
+	});
+	let value = await jsonObject(response);
+	if (!response.ok) {
+		let code = typeof value.chopin_error === "string"
+			? value.chopin_error
+			: typeof value.error === "string"
+			? value.error
+			: undefined;
+		throw chopinRefusal(response, {
+			...(code ? { error: code } : {}),
+			...(typeof value.error_description === "string" ? { message: value.error_description } : {}),
+		});
+	}
+	if (
+		typeof value.access_token !== "string" || !value.access_token
+		|| typeof value.expires_in !== "number" || !Number.isFinite(value.expires_in)
+		|| value.expires_in <= 0
+	) {
+		throw new Error("Missing token for Chopin's git proxy.");
+	}
+	return { token: value.access_token, expiresAt: Date.now() + value.expires_in * 1_000 };
+}
+
+/**
  * What Chopin hands one run for the models its agent calls: the launch's own credential and
  * deadline, one stand-in per granted provider, and the providers the person connected that the
  * launch was not given, with why.
