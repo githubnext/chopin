@@ -619,6 +619,8 @@ type UnsavedTokens = {
 	attempt?: string;
 	form?: string;
 	holding?: boolean;
+	/** Its tokens changed since `sealed` was sealed: sealed again before any save. */
+	stale?: boolean;
 	/** The renewal's place under the hold's bound, while that renewal is under way. */
 	place?: HoldPlace;
 };
@@ -2182,6 +2184,7 @@ export class AiCredentials {
 		// seals it again, and no use sends the refused token meanwhile.
 		if (unsaved?.holding) {
 			unsaved.tokens = due;
+			unsaved.stale = true;
 			this.#pairs++;
 			return;
 		}
@@ -2389,6 +2392,19 @@ export class AiCredentials {
 		pending: UnsavedTokens,
 		resealed = false,
 	): Promise<"saved" | "kept" | "lost"> {
+		if (pending.stale) {
+			// Made due in its hold: what is stored is the due pair, whatever form now takes it.
+			try {
+				pending.sealed = await (await this.#sealer.prepare()).seal(
+					aad(current.userId, current.provider),
+					{ tokens: pending.tokens },
+				);
+				pending.stale = false;
+			} catch (err) {
+				if (!(err instanceof CredentialKeyUnavailable)) throw err;
+				return "kept";
+			}
+		}
 		let saved: boolean;
 		try {
 			saved = await this.#storage.aiCredentials.refreshed(
