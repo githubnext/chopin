@@ -426,12 +426,14 @@ test("a message the running turn's machine refused unread, whose place in line c
 	let left = h.saved().find(entry => entry.id === ask.requestId);
 	expect(left?.queued).toBeDefined();
 	expect(left?.queued?.position).toBeUndefined();
-	// Everyone in the room is told it no longer waits.
+	// Everyone in the room was told it waits, then that it no longer does, by Chopin.
 	let shown = h.frames
 		.filter(frame => frame.kind === "chat:message")
 		.map(frame => frame.entry as Wire.Entry)
 		.filter(entry => entry.id === ask.requestId);
+	expect(shown.some(entry => entry.queued?.position === 1)).toBe(true);
 	expect(shown.at(-1)?.queued?.position).toBeUndefined();
+	expect(h.saved().find(entry => entry.text === LINE_UNSAVED)?.author).toEqual({ kind: "system" });
 	// Killed then: the next process has it said, and only the one behind it waits, for a turn of its
 	// own once the turn that was running is sent back.
 	rows();
@@ -504,4 +506,37 @@ test("a message the running turn's machine refuses unread once its Chat is closi
 	let restored = Chat.restore(kept, false, line);
 	expect(restored.queue).toEqual([]);
 	expect(restored.entries.filter(entry => entry.text === LINE_UNSAVED)).toHaveLength(1);
+});
+
+test("a message the running turn's machine refuses unread once its Chat is closing, whose row is saved, waits for the Chat that opens next, and the closed Chat holds its room for nothing", async () => {
+	let h = recorded();
+	let holds = 0;
+	let released = 0;
+	h.context.hold = () => {
+		holds++;
+		return () => released++;
+	};
+	await Chat.send(h.context, speaking("ana"), member("@chopin draft it"));
+	await until(() => h.prompts.length === 1);
+	let answered = Promise.withResolvers<void>();
+	held.push(() => answered.resolve());
+	h.context.chat.agent!.steer = async () => {
+		await answered.promise;
+		throw new SteerUnsent("The turn has ended.");
+	};
+	let ask = member("@chopin keep it short");
+	await Chat.send(h.context, speaking("ana"), ask);
+	let closing = Chat.close(h.chat);
+	await until(() => h.chat.closed);
+	answered.resolve();
+	await closing;
+	// What the close leaves is what the document's last save keeps: it waits there, with its row, and
+	// nothing says it wasn't read.
+	let kept = structuredClone(h.chat.entries);
+	expect(kept.find(entry => entry.id === ask.requestId)?.queued?.position).toBe(1);
+	expect(kept.some(entry => entry.text === LINE_UNSAVED)).toBe(false);
+	let restored = Chat.restore(kept, false, await h.line.list("room"));
+	expect(restored.queue.map(item => item.entry)).toEqual([ask.requestId]);
+	// The closed Chat took no hold on its room for it, so none is left held.
+	expect(released).toBe(holds);
 });
