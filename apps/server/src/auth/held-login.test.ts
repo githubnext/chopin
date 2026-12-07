@@ -498,7 +498,7 @@ describe("what a held login serves", () => {
 		expect(gh.asked).toEqual([]);
 	});
 
-	it("nothing for a turn its session moved on from while another start of the session is still under way, though a later one is refused", async () => {
+	it("nothing for a turn its session moved on from while another start of the session is still under way, nor once that one's answer is lost and a later one is refused", async () => {
 		let { storage, issued, request, clock, options, advance } = await fixture();
 		let gh = github();
 		let sessions = new Sessions(
@@ -528,7 +528,7 @@ describe("what a held login serves", () => {
 			.mockImplementationOnce(async () => ({ ended: [] }));
 		let second = sessions.rest(again.id, planning, { ...turn, turn: "T_2" });
 		await landed.promise;
-		expect(await sessions.rest(again.id, planning, { ...turn, turn: "T_3" })).toBe(false);
+		let third = sessions.rest(again.id, planning, { ...turn, turn: "T_3" });
 		let sent: string[] = [];
 		let call = async (token: string) => {
 			sent.push(token);
@@ -537,9 +537,60 @@ describe("what a held login serves", () => {
 		await expect(sessions.use(served!, call)).rejects.toMatchObject({ status: 401 });
 		gate.resolve();
 		await expect(second).rejects.toMatchObject({ failure: "unavailable" });
+		expect(await third).toBe(false);
 		await expect(sessions.use(served!, call)).rejects.toMatchObject({ status: 401 });
 		expect(sent).toEqual([]);
 		expect(gh.asked).toEqual([]);
+	});
+
+	it("writes a session's next start only once its start before is done, answer and all", async () => {
+		let { storage, issued, request, clock, options, advance } = await fixture();
+		let gh = github();
+		let sessions = new Sessions(
+			storage,
+			true,
+			clock,
+			options({ workRunning: () => true, refresh: gh.refresh }),
+		);
+		expect(await sessions.restoreSealed()).toBe(1);
+		await sessions.rest(issued.id, planning, turn);
+		await sessions.revoke(request);
+		let served = await sessions.forWork("U_test", { ...document, session: "S_planner" });
+		let again = await sessions.issue("U_test", { ...grant, accessToken: "ghu_again" });
+		advance(grant.accessExpiresIn * 1_000);
+		let stored = storage.sessions.rest.bind(storage.sessions);
+		let written: string[] = [];
+		let landed = Promise.withResolvers<void>();
+		let gate = Promise.withResolvers<void>();
+		spyOn(storage.sessions, "rest")
+			.mockImplementationOnce(async (...args) => {
+				written.push(args[2].turn);
+				let rested = await stored(...args);
+				landed.resolve();
+				await gate.promise;
+				return rested;
+			})
+			.mockImplementationOnce(async (...args) => {
+				written.push(args[2].turn);
+				return stored(...args);
+			});
+		let second = sessions.rest(again.id, planning, { ...turn, turn: "T_2" });
+		await landed.promise;
+		let third = sessions.rest(again.id, planning, { ...turn, turn: "T_3" });
+		await Bun.sleep(5);
+		// T_3 waits for T_2's answer, however late it comes.
+		expect(written).toEqual(["T_2"]);
+		let call = async (token: string) => token;
+		await expect(sessions.use(served!, call)).rejects.toMatchObject({ status: 401 });
+		gate.resolve();
+		expect(await second).toBe(true);
+		expect(await third).toBe(true);
+		expect(written).toEqual(["T_2", "T_3"]);
+		// Kept here in the order storage took them: T_3 rests, and the earlier turns serve nothing.
+		await expect(sessions.use(served!, call)).rejects.toMatchObject({ status: 401 });
+		expect((await storage.sessions.get(again.id, clock()))?.rests?.map(rest => rest.turn.turn))
+			.toEqual(["T_3"]);
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
 	});
 
 	it("no browser request, nor new work, that was being checked as its browser signed out", async () => {
