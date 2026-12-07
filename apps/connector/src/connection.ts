@@ -28,13 +28,22 @@ import { forgottenMessage } from "./told-chopin";
 import { background, later } from "./background";
 import { shownText } from "./terminal-text";
 
+/** What a call that depends on its connection knows of it: whether its Chopin takes `held`. */
+export type Connected = { readonly takesHeld?: boolean };
 /** A connection to Chopin; `takesHeld` where its answer said its Planner poll takes `held`. */
-type Api = Awaited<ReturnType<typeof remote>> & { takesHeld?: boolean };
-/**
- * The calls a run makes; they go to whichever connection is current. `takesHeld` says whether that
- * one's Chopin takes `held` in the Planner poll, and no while none is up.
- */
-export type Link = Pick<Api, "call"> & { takesHeld?(): boolean };
+type Api = Awaited<ReturnType<typeof remote>> & Connected;
+/** The calls a run makes; they go to whichever connection is current. */
+export type Link = Pick<Api, "call"> & {
+	/**
+	 * Calls `name` with what `args` makes for the very connection the call goes over, opened first
+	 * where none is up, so what it says fits the Chopin that hears it.
+	 */
+	callOn?(
+		name: string,
+		args: (connection: Connected) => Record<string, unknown>,
+		signal?: AbortSignal,
+	): Promise<unknown>;
+};
 export type WorkKind = "experiment" | "implementation";
 
 /**
@@ -379,33 +388,38 @@ export async function serveWork(options: {
 	// as the token of a connection the server forgot is refused for good. A call Ctrl-C cut short
 	// keeps it, so the stop report and the disconnect that gives back claimed work still go out,
 	// and so does one its caller gave up, as a run ending gives up its heartbeat.
-	let link: Link = {
-		takesHeld: () => current?.takesHeld === true,
-		async call(name, args, callSignal) {
-			let api = current ?? await abandoned(
-				connecting ??= (async () => {
-					try {
-						let value = await open();
-						if (running.size) output.runReconnected();
-						current = value;
-						wake();
-						return value;
-					} finally {
-						connecting = undefined;
-					}
-				})(),
-				callSignal,
-			);
-			try {
-				return await api.call(name, args, callSignal);
-			} catch (error) {
-				if (!signal.aborted && !cancelled(callSignal) && transient(classify(error))) {
-					if (running.size && current === api) output.runConnectionLost(failureCause(error));
-					drop(api);
+	let through = async (
+		name: string,
+		args: (connection: Connected) => Record<string, unknown>,
+		callSignal?: AbortSignal,
+	) => {
+		let api = current ?? await abandoned(
+			connecting ??= (async () => {
+				try {
+					let value = await open();
+					if (running.size) output.runReconnected();
+					current = value;
+					wake();
+					return value;
+				} finally {
+					connecting = undefined;
 				}
-				throw error;
+			})(),
+			callSignal,
+		);
+		try {
+			return await api.call(name, args(api), callSignal);
+		} catch (error) {
+			if (!signal.aborted && !cancelled(callSignal) && transient(classify(error))) {
+				if (running.size && current === api) output.runConnectionLost(failureCause(error));
+				drop(api);
 			}
-		},
+			throw error;
+		}
+	};
+	let link: Link = {
+		call: (name, args, callSignal) => through(name, () => args ?? {}, callSignal),
+		callOn: through,
 	};
 	/** Whether Chopin answered a poll or a claim on the connection made last. */
 	let answered = false;
@@ -705,35 +719,43 @@ async function pollPlanners(
 	},
 ) {
 	let attempt = 0;
-	/** A Chopin refused a poll naming `held`: from then on they're named as running. */
-	let heldRefused = false;
+	/** Connections whose Chopin refused `held` anyway: over them, held Planners are named as running. */
+	let refusing = new WeakSet<Connected>();
 	for (;;) {
 		if (signal.aborted || options.ending()) return;
 		let answer: Partial<PlannerControl>;
 		let asked = planners.running();
-		// Only a Chopin that said it takes them hears which are held; one from before refuses them, and
-		// is told they run, as before.
-		let held = !heldRefused && api.takesHeld?.() ? planners.held?.() ?? [] : [];
 		let leaving = planners.leaving?.() ?? [];
-		let poll: PlannerPoll = {
-			planners: asked.filter(id => !held.includes(id)),
-			...held.length ? { held } : {},
-			...leaving.length ? { leaving } : {},
+		/** What went out, and over which connection, where the link says. */
+		let sent: { held: boolean; on?: Connected } | undefined;
+		// Made for the connection it goes over: only a Chopin that said it takes them hears which are
+		// held; one from before would refuse them, and is told they run, as before.
+		let poll = (connection?: Connected): PlannerPoll => {
+			let held = connection?.takesHeld && !refusing.has(connection) ? planners.held?.() ?? [] : [];
+			sent = { held: held.length > 0, ...connection ? { on: connection } : {} };
+			return {
+				planners: asked.filter(id => !held.includes(id)),
+				...held.length ? { held } : {},
+				...leaving.length ? { leaving } : {},
+			};
 		};
+		let ask = (signal: AbortSignal) =>
+			api.callOn
+				? api.callOn("wait_for_work", poll, signal)
+				: api.call("wait_for_work", poll(), signal);
 		let poke = planners.changed?.();
 		try {
-			answer = await (poke
-				? either(signal, poke, both => api.call("wait_for_work", poll, both))
-				: api.call("wait_for_work", poll, signal)) as Partial<PlannerControl>;
+			answer = await (poke ? either(signal, poke, ask) : ask(signal)) as Partial<PlannerControl>;
 			options.answered();
 			attempt = 0;
 		} catch (error) {
 			if (signal.aborted) return;
 			// What it names changed: asked again at once.
 			if (poke?.aborted) continue;
-			// A connection made again since may have reached a Chopin from before, which refuses `held`.
-			if (held.length && !transient(options.classify(error))) {
-				heldRefused = true;
+			// A Chopin that refuses the field after all, as one from before does: that connection's next
+			// polls name them as running.
+			if (sent?.held && sent.on && refusesHeld(error)) {
+				refusing.add(sent.on);
 				continue;
 			}
 			if (!transient(options.classify(error))) throw error;
@@ -752,6 +774,12 @@ async function pollPlanners(
 			planners.assign(answer.planners, stopped, ids(answer.retry), ids(answer.yielded));
 		} else planners.unchanged?.(asked);
 	}
+}
+
+/** Whether `error` is a Chopin's refusal of the Planner poll's `held`, as a field it doesn't know. */
+function refusesHeld(error: unknown) {
+	return error instanceof ConnectorError && error.code === "invalid-request"
+		&& /unrecognized.key/i.test(error.message) && /\bheld\b/.test(error.message);
 }
 
 /**
