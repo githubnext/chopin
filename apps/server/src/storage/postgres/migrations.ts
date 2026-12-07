@@ -333,6 +333,36 @@ const MIGRATIONS = [{
 }, {
 	id: "112_github_refusals_database_clock",
 	path: join(import.meta.dir, "migrations/112_github_refusals_database_clock.sql"),
+}, {
+	id: "113_chat_queue_caller",
+	path: join(import.meta.dir, "migrations/113_chat_queue_caller.sql"),
+}, {
+	id: "115_credential_forms",
+	path: join(import.meta.dir, "migrations/115_credential_forms.sql"),
+}, {
+	id: "117_channel_threads",
+	path: join(import.meta.dir, "migrations/117_channel_threads.sql"),
+}, {
+	id: "118_snapshot_base_guest",
+	path: join(import.meta.dir, "migrations/118_snapshot_base_guest.sql"),
+}, {
+	id: "119_builder_lease_too_large",
+	path: join(import.meta.dir, "migrations/119_builder_lease_too_large.sql"),
+}, {
+	id: "120_snapshot_collections",
+	path: join(import.meta.dir, "migrations/120_snapshot_collections.sql"),
+}, {
+	id: "126_ai_credential_binding",
+	path: join(import.meta.dir, "migrations/126_ai_credential_binding.sql"),
+}, {
+	id: "127_snapshot_keys",
+	path: join(import.meta.dir, "migrations/127_snapshot_keys.sql"),
+}, {
+	id: "128_snapshot_memory",
+	path: join(import.meta.dir, "migrations/128_snapshot_memory.sql"),
+}, {
+	id: "129_snapshot_memory_write_keys",
+	path: join(import.meta.dir, "migrations/129_snapshot_memory_write_keys.sql"),
 }] satisfies Migration[];
 
 /** Navigation shipped as 002 before document slugs claimed that number on main. */
