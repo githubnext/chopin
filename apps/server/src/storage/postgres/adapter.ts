@@ -777,9 +777,10 @@ export function fenceTagged(name = `chopin fence-v1 ${PROCESS}`): Record<string,
 }
 
 /**
- * `fenceTagged` for the connections of a pool on `url`, unless `url` names an `application_name` of
- * its own: an operator's name stays, and only `chopin.fence` is added, so a retirement's census lists
- * those connections as not this release's, though their claims are.
+ * `fenceTagged` for the connections of a pool on `url`. Where `url` names an `application_name` of
+ * its own, that name follows this process's, so its connections still read as this release's in a
+ * retirement's census and name their process to a custody record, and an operator still finds its
+ * own name: cut, as PostgreSQL keeps 63 bytes of it.
  */
 function poolTagged(url: string): Record<string, string> {
 	let named: string | null = null;
@@ -788,7 +789,9 @@ function poolTagged(url: string): Record<string, string> {
 	} catch {
 		named = null;
 	}
-	return named ? { "chopin.fence": "v1" } : fenceTagged();
+	if (!named) return fenceTagged();
+	let name = Buffer.from(`chopin fence-v1 ${PROCESS} ${named}`);
+	return fenceTagged(name.subarray(0, 63).toString("utf8").replace(/\uFFFD$/, ""));
 }
 
 /**
