@@ -1370,6 +1370,8 @@ export interface ChannelStore {
 	/** Creates a top-level channel or one repository-local, non-recursive child. */
 	create(input: CreateChannel): Promise<ChannelRecord>;
 	get(id: string): Promise<ChannelRecord | undefined>;
+	/** Reads multiple channels by id in one query; missing ids are omitted from the returned map. */
+	getMany(ids: readonly string[]): Promise<Map<string, ChannelRecord>>;
 	/** Unarchived direct children of one channel, oldest first, at most `limit`. */
 	children(parentId: string, limit: number): Promise<ChannelRecord[]>;
 	/** Unarchived documents created from `sourceId` (see `ChannelRecord.createdFrom`), oldest first. */

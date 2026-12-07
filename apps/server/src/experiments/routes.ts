@@ -427,6 +427,8 @@ type MachineWork = { kind: "build" | "investigation" | "planner"; waiting?: numb
 /** What one settle of the pool reads, each once (`settleReads`). */
 type SettleReads = {
 	channel(documentId: string): Promise<ChannelRecord | undefined>;
+	preloadChannels(documentIds: readonly string[]): Promise<void>;
+	livePool(): Promise<Map<string, StoredMachine>>;
 	active(): Promise<StoredInvestigation[]>;
 };
 
@@ -1446,7 +1448,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let connected = connections.machine(machineId).length > 0;
 		let drained = connections.drained(machineId)
 			|| connections.machine(machineId).some(value => value.about?.draining);
-		let revoked = !!(await auth.storage.machines.get(machineId))?.revokedAt;
+		let live = reads ? await reads.livePool() : undefined;
+		let revoked = live
+			? (live.has(machineId) ? false : !!(await auth.storage.machines.get(machineId))?.revokedAt)
+			: !!(await auth.storage.machines.get(machineId))?.revokedAt;
 		if (documentId === undefined) {
 			return {
 				connected,
@@ -3235,6 +3240,25 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return plannerRequester(connection.machineId, channel);
 		};
 		for (let documentId of inUse.keys()) {
+			let currentHolder = options.attachments?.()?.holding(documentId);
+			let heldHere = !!currentHolder?.disconnected
+				&& currentHolder.machineId === connection.machineId;
+			if (!heldHere) {
+				if (
+					currentHolder && (currentHolder.attached || currentHolder.disconnected)
+					&& currentHolder.machineId !== connection.machineId
+				) continue;
+				let itemId = plannerItem(documentId);
+				let admitted = poolQueue.machineOf(itemId);
+				// Already admitted to another machine (`admitPool` -> `settlePool` settles every admitted
+				// item right before `plannerDocuments`), so `defaultMachine` cannot return this machine.
+				if (admitted !== undefined && admitted !== connection.machineId) continue;
+				if (
+					admitted === undefined
+					&& (idleStopping.has(documentId) || poolCopies.has(itemId) || poolUnclaimed.has(itemId)
+						|| !plannerRequests.has(documentId) || stalledSince(documentId) !== undefined)
+				) continue;
+			}
 			let epoch = stopEpochOf(connection.machineId, documentId);
 			let channel = await auth.storage.channels.get(documentId);
 			if (
@@ -4320,6 +4344,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	function settleReads(): SettleReads {
 		let channels = new Map<string, Promise<ChannelRecord | undefined>>();
+		let livePool: Promise<Map<string, StoredMachine>> | undefined;
 		let active: Promise<StoredInvestigation[]> | undefined;
 		return {
 			channel(documentId) {
@@ -4330,6 +4355,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				}
 				return read;
 			},
+			async preloadChannels(documentIds) {
+				let missing = [...new Set(documentIds)].filter(id => !channels.has(id));
+				if (missing.length <= 1) return;
+				let found = await auth.storage.channels.getMany(missing);
+				for (let id of missing) {
+					channels.set(id, Promise.resolve(found.get(id)));
+				}
+			},
+			livePool: () =>
+				livePool ??= auth.storage.machines.pool().then(
+					list => new Map(list.map(item => [item.id, item])),
+				),
 			active: () => active ??= service.store.active(),
 		};
 	}
@@ -4360,6 +4397,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// A Planner that moved waits in line again once its document is asked about.
 			else options.plannerStatus?.(item.documentId);
 		}
+		let settleDocs: string[] = [];
+		for (let item of [...poolQueue.admitted(), ...poolQueue.waiting()]) {
+			if (item.kind === "planner") settleDocs.push(item.documentId);
+		}
+		for (let state of runners().values()) {
+			let doc = runnerDocument(state);
+			if (doc !== undefined) settleDocs.push(doc);
+		}
+		await reads.preloadChannels(settleDocs);
 		for (let item of [...poolQueue.admitted(), ...poolQueue.waiting()]) {
 			if (item.kind === "planner") {
 				let channel = await reads.channel(item.documentId);
@@ -10697,8 +10743,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	async function runnerCovers(machineId: string, documentId: string, reads?: SettleReads) {
 		// The machine's capabilities as they are once the channel is in hand, whichever read it was.
-		let covers = async (channel: ChannelRecord | undefined) => {
+		let covers = async (channel: ChannelRecord | undefined, fresh: boolean) => {
 			let capabilities = connections.newest(machineId)?.about?.capabilities
+				?? (!fresh && reads ? (await reads.livePool()).get(machineId)?.capabilities : undefined)
 				?? (await auth.storage.machines.get(machineId))?.capabilities;
 			return !!channel
 				&& !(capabilities && lacking(capabilities, needsOnPool(channel.needs)).length);
@@ -10706,8 +10753,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// The settle's read says yes for most runners. A no closes the runner, which can't be undone,
 		// and the document's needs may have changed since the settle read them: storage says so first,
 		// then the machine's capabilities, read after it, as a reconnect may have changed them meanwhile.
-		if (reads && await covers(await reads.channel(documentId))) return true;
-		return await covers(await auth.storage.channels.get(documentId));
+		if (reads && await covers(await reads.channel(documentId), false)) return true;
+		return await covers(await auth.storage.channels.get(documentId), true);
 	}
 	/** A pool machine's runner as this process holds it now, for the credential gate. */
 	function runnerState(machineId: string): RunnerState {

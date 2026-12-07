@@ -4133,6 +4133,98 @@ describe("the pool", () => {
 		}
 	});
 
+	it("avoids O(N^2) channel and machine reads when N pool machines poll and settle concurrently, while still detecting revocations and new Planner asks", async () => {
+		let { runtime, storage, machine, channel, send, visit } = await pooled();
+		let n = 8;
+		let docs: string[] = [channel.id];
+		for (let i = 1; i < n; i++) {
+			let docId = crypto.randomUUID();
+			await storage.channels.create({
+				id: docId,
+				repositoryId: channel.repositoryId,
+				repositoryOwner: channel.repositoryOwner,
+				repositoryName: channel.repositoryName,
+				title: `Concurrent doc ${i}`,
+				createdBy: "U_member",
+				now: new Date(),
+			});
+			docs.push(docId);
+		}
+		for (let id of docs) await visit(id);
+		let machines = [];
+		let assigned = new Map<string, string>();
+		for (let i = 0; i < n; i++) {
+			let m = await machine(`pool-burst-${i}`);
+			let res = await m.poll([]);
+			expect(res.kind).toBe("planners");
+			expect(res.planners).toHaveLength(1);
+			machines.push(m);
+			assigned.set(m.id, res.planners[0].id);
+		}
+		// Attach all N backends so every document is live and inUse.
+		let links = await Promise.all(
+			machines.map(m => m.backend(undefined, assigned.get(m.id)!)),
+		);
+		await Promise.all(links.map(link => link.next("attached")));
+
+		// Now poll all N machines again (mirroring post-handover reconnect polls) and count DB reads.
+		let channelGets = spyOn(storage.channels, "get");
+		let channelGetManys = spyOn(storage.channels, "getMany");
+		let machineGets = spyOn(storage.machines, "get");
+		let machinePools = spyOn(storage.machines, "pool");
+		try {
+			// Pass [] (unreported) so every poll returns immediately with its assigned Planner,
+			// exercising both admitPool -> settlePool -> settleRunners and plannerDocuments.
+			let answers = await Promise.all(machines.map(m => m.poll([])));
+			for (let i = 0; i < n; i++) {
+				expect(answers[i]!.kind).toBe("planners");
+				expect(answers[i]!.planners.map((item: { id: string }) => item.id)).toEqual([
+					assigned.get(machines[i]!.id),
+				]);
+			}
+			// O(N) instead of O(N^2): plannerDocuments reads only each machine's own document (<= 2N
+			// across admit + poll), not all N inUse documents per machine (N^2 = 64+ plus N*N settle reads).
+			expect(channelGets.mock.calls.length).toBeLessThanOrEqual(n * 2);
+			expect(channelGetManys.mock.calls.length).toBeGreaterThanOrEqual(1);
+			// settleRunners uses batched machines.pool() rather than N per-machine machines.get() calls:
+			// only per-poll connector auth / runner lookup reads machines.get (<= 3 per machine, far below N^2).
+			expect(machineGets.mock.calls.length).toBeLessThanOrEqual(n * 3);
+			expect(machinePools.mock.calls.length).toBeGreaterThanOrEqual(1);
+		} finally {
+			channelGets.mockRestore();
+			channelGetManys.mockRestore();
+			machineGets.mockRestore();
+			machinePools.mockRestore();
+		}
+
+		// A fresh (N+1)th document asked for afterward is still enqueued and admitted to a spare.
+		let extraDoc = crypto.randomUUID();
+		await storage.channels.create({
+			id: extraDoc,
+			repositoryId: channel.repositoryId,
+			repositoryOwner: channel.repositoryOwner,
+			repositoryName: channel.repositoryName,
+			title: "Extra doc after burst",
+			createdBy: "U_member",
+			now: new Date(),
+		});
+		await visit(extraDoc);
+		let spare = await machine("pool-burst-extra");
+		let picked = await spare.poll([]);
+		expect(picked.kind).toBe("planners");
+		expect(picked.planners.map((item: { id: string }) => item.id)).toEqual([extraDoc]);
+
+		// Revoking one live pool machine is still detected on the next settle via livePool() miss + machines.get().
+		let victim = machines[0]!;
+		expect(
+			(await send(`/api/pool/machines/${victim.id}/revoke`, { login: "member", body: {} })).status,
+		).toBe(200);
+		await machines[1]!.poll([]);
+		expect((await storage.machines.get(victim.id))?.revokedAt).toBeDefined();
+		expect(runtime.runnerState(victim.id)).toMatchObject({ closeWhy: "gone" });
+		expect(runtime.runnerState(victim.id).vm).not.toBe("open");
+	});
+
 	it("refuses a fork's first wake once an operator revokes the machine that signed the saved point it starts from", async () => {
 		let world = await forkable();
 		let { runtime, channel, fork, grant, visit, second, send, first } = world;

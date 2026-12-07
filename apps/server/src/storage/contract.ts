@@ -735,6 +735,17 @@ export function storageContract(name: string, factory: Factory): void {
 
 				expect(child.parentChannelId).toBe(parentChannelId);
 				expect((await storage.channels.get(childId))?.parentChannelId).toBe(parentChannelId);
+				let batch = await storage.channels.getMany([
+					parentChannelId,
+					childId,
+					parentChannelId,
+					"missing",
+				]);
+				expect(batch.size).toBe(2);
+				expect(batch.get(parentChannelId)).toEqual(await storage.channels.get(parentChannelId));
+				expect(batch.get(childId)).toEqual(await storage.channels.get(childId));
+				expect(batch.has("missing")).toBe(false);
+				expect((await storage.channels.getMany([])).size).toBe(0);
 				expect((await storage.channels.list(repositoryId, 20)).channels)
 					.toContainEqual(child);
 				let stored = await storage.collaboration.load(childId, child.createdAt);
