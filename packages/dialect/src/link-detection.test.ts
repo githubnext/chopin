@@ -2,7 +2,7 @@ import { expect, it } from "bun:test";
 import { disableAutoLink$ } from "@mdxeditor/editor";
 import { Realm } from "@mdxeditor/gurx";
 import { createHeadlessEditor } from "@lexical/headless";
-import { $isAutoLinkNode, registerAutoLink } from "@lexical/link";
+import { $createAutoLinkNode, $isAutoLinkNode, registerAutoLink } from "@lexical/link";
 import {
 	$createParagraphNode,
 	$createTextNode,
@@ -12,6 +12,8 @@ import {
 } from "lexical";
 
 import { address, registerLinkDetection } from "./link-detection";
+
+import type { AutoLinkNode } from "@lexical/link";
 import { plugins, registry } from "./registry";
 
 /**
@@ -173,7 +175,7 @@ function lexicalAlone(created: ReturnType<typeof createHeadlessEditor>) {
 	return registerAutoLink(created, { matchers: [address], changeHandlers: [], excludeParents: [] });
 }
 
-type Span = [text: string, format: "" | "bold" | "italic"];
+type Span = [text: string, format: "" | "bold" | "italic", link?: string];
 
 /**
  * What an editor shows once `spans` are written as one paragraph with the caret at `caret` (a span
@@ -261,12 +263,15 @@ function detect(line: string | Span[]): { links: string[]; ms: number } {
 	let spans: Span[] = typeof line === "string" ? [[line, ""]] : line;
 	let start = performance.now();
 	linking.update(() => {
-		$getRoot().append(
-			$createParagraphNode().append(...spans.map(([text, format]) => {
-				let node = $createTextNode(text);
-				return format ? node.toggleFormat(format) : node;
-			})),
-		);
+		let paragraph = $createParagraphNode();
+		let link: AutoLinkNode | undefined;
+		for (let [text, format, url] of spans) {
+			let node = $createTextNode(text);
+			if (format) node.toggleFormat(format);
+			if (url && link?.getURL() !== url) paragraph.append(link = $createAutoLinkNode(url));
+			(url ? link! : paragraph).append(node);
+		}
+		$getRoot().append(paragraph);
 	}, { discrete: true });
 	let ms = performance.now() - start;
 	let links = linking.getEditorState().read(() =>
@@ -319,6 +324,21 @@ it(
 			// Read again from each node in Lexical's detection.
 			"formatting with no space": [
 				length => Array.from({ length: length / 2 }, (_, i) => ["ab", i % 2 ? "bold" : "italic"]),
+				0,
+			],
+			// A link of more formatting than a paragraph links in: Lexical's detection reads it whole
+			// again for each of its nodes.
+			"a link of many formatted pieces": [
+				length =>
+					Array.from(
+						{ length: length / 2 },
+						(_, i) => ["ab", i % 2 ? "bold" : "italic", "https://example.com"] satisfies Span,
+					),
+				0,
+			],
+			// Quotes beside every space and text after them: no space there is one no address crosses.
+			"quotes beside every space, then more text": [
+				length => [['" '.repeat(length / 2), ""], ["end", "bold"]],
 				0,
 			],
 			// Addresses in quotes beside each space and text after them: only Lexical's detection links

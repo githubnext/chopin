@@ -189,6 +189,15 @@ let reading = 0;
 function registerLinkCreation(editor: LexicalEditor): () => void {
 	return editor.registerNodeTransform(TextNode, node => {
 		let parent = node.getParent();
+		// Lexical's detection reads a link whole again for each of its nodes that changed: one of more
+		// than `ONE_AT_A_TIME` nodes is text, as it would be in a paragraph of that many.
+		if ($isAutoLinkNode(parent) && parent.getChildrenSize() > ONE_AT_A_TIME) {
+			// Each moved while first in the link, after the one before: Lexical walks to a node to move it.
+			let after: LexicalNode = parent;
+			for (let child of parent.getChildren()) after = after.insertAfter(child);
+			parent.remove();
+			parent = node.getParent();
+		}
 		let size = parent?.getChildrenSize() ?? 0;
 		skipping = size > ONE_AT_A_TIME;
 		reading = READ;
@@ -247,18 +256,13 @@ function settled(text: string): number {
 	let quotes: number[] = [];
 	for (let i = text.indexOf('"'); i !== -1; i = text.indexOf('"', i + 1)) quotes.push(i);
 	let reach = QUOTED + 2;
-	let clear = (at: number) => {
-		// The first quote at or after `at - reach`, found by halving.
-		let low = 0;
-		let high = quotes.length;
-		while (low < high) {
-			let middle = (low + high) >> 1;
-			if (quotes[middle]! < at - reach) low = middle + 1;
-			else high = middle;
-		}
-		return low === quotes.length || quotes[low]! > at + reach;
-	};
-	for (let i = text.length - 1; i >= 0; i--) if (/\s/.test(text[i]!) && clear(i)) return i;
+	// Back from the end, `near` is the first quote no further back than `reach` from `i`; it only
+	// moves back, so the walk reads each letter and each quote once.
+	let near = quotes.length;
+	for (let i = text.length - 1; i >= 0; i--) {
+		while (near > 0 && quotes[near - 1]! >= i - reach) near--;
+		if (/\s/.test(text[i]!) && (near === quotes.length || quotes[near]! > i + reach)) return i;
+	}
 	return -1;
 }
 
