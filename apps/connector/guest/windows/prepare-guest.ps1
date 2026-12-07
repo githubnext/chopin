@@ -314,6 +314,9 @@ public static class ChopinLaunchProbe {
 "@
 	$Probe = 'chopin-probe-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
 	$Path = Join-Path $env:ProgramData $Probe
+	# A name already taken, by a folder or a file, would make the try mean nothing: Windows answers access denied for a
+	# folder opened as a file. Such a probe fails rather than vouch for anything.
+	foreach ($Item in $Path, "$Path.txt") { if (Test-Path -LiteralPath $Item) { throw "$Item is already there, so the check of C:\ProgramData can't run." } }
 	$Bytes = New-Object byte[] 30
 	[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($Bytes)
 	$Password = [Convert]::ToBase64String($Bytes) + 'Aa1!'
