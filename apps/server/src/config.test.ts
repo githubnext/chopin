@@ -28,6 +28,13 @@ describe("configuration", () => {
 		expect(description(config)).not.toContain(REQUIRED.SESSION_ENCRYPTION_KEY);
 	});
 
+	it("says at startup whether the launch git relay is on", () => {
+		expect(description(configured())).toContain("git relay: on");
+		expect(description(configured({ GIT_RELAY: "off" }))).toContain(
+			"git relay: off (GIT_RELAY=off)",
+		);
+	});
+
 	it("defaults the built-in adapter to PostgreSQL", () => {
 		expect(configured({ STORAGE_DRIVER: undefined }).storage.driver).toBe("postgres");
 	});

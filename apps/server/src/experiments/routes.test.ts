@@ -12638,4 +12638,20 @@ test("GIT_RELAY=off stops /api/connector/version advertising the relay and what 
 	);
 	expect(token.status).toBe(200);
 	expect((await token.json()).permissions).toMatchObject({ contents: "write" });
+	// A launch that started before the switch, and renews as it began, still gets its narrowed token:
+	// the switch changes what connectors are told, not what a token request may ask.
+	let renewed = await off.request(
+		"/api/connector/github-token",
+		{
+			repository: "org/repo",
+			purpose: "run",
+			run: id,
+			document: off.documentId,
+			uses: ["relay-git"],
+		},
+		undefined,
+		connection.machineToken,
+	);
+	expect(renewed.status).toBe(200);
+	expect((await renewed.json()).permissions).toMatchObject({ contents: "read" });
 });
