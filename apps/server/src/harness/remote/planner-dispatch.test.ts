@@ -2427,6 +2427,84 @@ describe("a document's Planner, placed by the line", () => {
 		expect(answer).toEqual({ waiting: true });
 	});
 
+	it("doesn't offer a parked Planner whose document is archived after the poll read its channel", async () => {
+		let dispatch = await dispatchServer();
+		let { machine, visit, channel, restart, storage } = dispatch;
+		let laptop = await machine("laptop");
+		await visit();
+		await laptop.poll([]);
+		let link = await laptop.backend("resumable-sessions");
+		await link.next("attached");
+		let room = await hostInputRoom();
+		cleanups.push(room.close);
+		let planner: RemotePlanner = {
+			channelId: channel.id,
+			isolated: false,
+			humanInput: report => createHumanInput(room.room, report),
+		};
+		let started = link.next("start").then(start => {
+			link.send({ type: "started", session: start.session });
+		});
+		let session = await dispatch.server.links.at(-1)!.startSession("planner-session", planner);
+		cleanups.push(() => session.doDestroy?.());
+		await started;
+		link.send({
+			type: "input-request",
+			request: "ship",
+			session: "planner-session",
+			input: { method: "confirm", title: "Ship?", message: "Now." },
+		});
+		await room.cards(1);
+
+		dispatch.server.attachments.shutdown();
+		let frozen = dispatch.server.attachments.freeze(10_000);
+		await storage.plannerCredentials.deleteExpired(new Date(Date.now() + 86_400_000));
+		await restart();
+		await laptop.reconnect();
+		// Only the restored hold names the machine: nothing placed or told it.
+		expect(await laptop.poll([], 50)).toEqual({ waiting: true });
+		await dispatch.server.attachments.restore(
+			frozen.map(row => ({ ...row, fencing: 1 })),
+		);
+		expect(dispatch.server.attachments.parkedForMachine(laptop.id)).toEqual([channel.id]);
+
+		// The poll reads the channels it may offer, the document still active, and is then slow.
+		let origGetMany = storage.channels.getMany.bind(storage.channels);
+		let release!: () => void;
+		let gate = new Promise<void>(resolve => {
+			release = resolve;
+		});
+		let reached!: () => void;
+		let held = new Promise<void>(resolve => {
+			reached = resolve;
+		});
+		let armed = true;
+		storage.channels.getMany = (async (ids: readonly string[]) => {
+			let read = await origGetMany(ids);
+			if (
+				armed && ids.includes(channel.id) && (new Error().stack ?? "").includes("plannerDocuments")
+			) {
+				armed = false;
+				reached();
+				await gate;
+			}
+			return read;
+		}) as never;
+
+		let polled = laptop.poll([], 200);
+		await held;
+		// The document is archived; its hold ends later, behind the document's other work.
+		await storage.channels.archive({
+			id: channel.id,
+			lease: await testLease(storage),
+			now: new Date(),
+		});
+		dispatch.runtime.documentArchived(channel.id);
+		release();
+		let answer = await polled;
+		expect(answer.planners ?? []).toEqual([]);
+	});
+
 	it("drops a parked Planner whose hold ends during the poll's final connector lookup", async () => {
 		let dispatch = await dispatchServer();
 		let { machine, visit, channel, restart, storage } = dispatch;
