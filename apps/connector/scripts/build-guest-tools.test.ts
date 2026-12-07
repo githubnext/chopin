@@ -23,10 +23,12 @@ import {
 	launcherBundle,
 	pinnedAtomic,
 	plainModes,
+	plainZip,
 } from "./build-guest-tools";
 
 test("the guest tools asset is named for its OS and architecture, and carries the Atomic chopin's agents pin", () => {
 	expect(guestToolsAsset("linux", "x64")).toBe("chopin-guest-tools-linux-x64.tar.gz");
+	expect(guestToolsAsset("windows", "x64")).toBe("chopin-guest-tools-windows-x64.zip");
 	// The version the atomic agent's own image installs, never a range or another package's.
 	expect(pinnedAtomic()).toMatch(/^\d+\.\d+\.\d+$/);
 	let agents = [{
@@ -331,4 +333,41 @@ test.skipIf(!Bun.which("node"))(
 		}
 	},
 	60_000,
+);
+
+test.skipIf(!Bun.which("zip") || !Bun.which("unzip"))(
+	"a Windows asset is a zip of the same bytes for the same files, in name order, with no folder entries and no link",
+	async () => {
+		let root = await mkdtemp(join(tmpdir(), "guest-tools-"));
+		let out = await mkdtemp(join(tmpdir(), "guest-zip-"));
+		try {
+			await mkdir(join(root, "node", "node_modules"), { recursive: true });
+			await writeFile(join(root, "node", "node.exe"), "node");
+			await writeFile(join(root, "chopin.exe"), "chopin");
+			await writeFile(join(root, "node", "node_modules", "a.js"), "a");
+			await plainZip(root, join(out, "one.zip"));
+			// Written again later, with other times on the files: the same bytes.
+			await Bun.sleep(2_100);
+			await writeFile(join(root, "chopin.exe"), "chopin");
+			await plainZip(root, join(out, "two.zip"));
+			expect(Buffer.compare(
+				Buffer.from(await Bun.file(join(out, "one.zip")).arrayBuffer()),
+				Buffer.from(await Bun.file(join(out, "two.zip")).arrayBuffer()),
+			)).toBe(0);
+			let listed = Bun.spawnSync(["unzip", "-Z1", join(out, "one.zip")], { stdout: "pipe" });
+			expect(listed.stdout.toString().trim().split("\n")).toEqual([
+				"chopin.exe",
+				"node/node.exe",
+				"node/node_modules/a.js",
+			]);
+			// A FAT32 disk holds no link, so a Windows asset refuses one, even inside its tools.
+			await symlink("node.exe", join(root, "node", "alias"));
+			await expect(plainZip(root, join(out, "three.zip"))).rejects.toThrow(
+				"which the guest's tools disk can't hold",
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+			await rm(out, { recursive: true, force: true });
+		}
+	},
 );

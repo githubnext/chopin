@@ -150,12 +150,37 @@ jobs:
             }
           ' "$tools/atomic/index.js"
 
+      # What a Windows guest's FAT32 tools disk holds at its root: this release's chopin and standby
+      # purge, and Node for Windows. The pool image build makes the disk from it.
+      - run: >-
+          bun run --cwd apps/connector build:guest-tools windows
+          "$GITHUB_WORKSPACE/apps/connector/dist/chopin-windows-x64.exe"
+          "$GITHUB_WORKSPACE/windows-guest-tools/chopin-standby-purge.exe"
+
+      - name: Check the Windows guest tools hold this release's chopin, standby purge and Node
+        run: |
+          tools="$(mktemp -d)"
+          unzip -q apps/connector/dist/chopin-guest-tools-windows-x64.zip -d "$tools"
+          check() {
+            listed="$(jq -r --arg path "$1" '.files[] | select(.path == $path) | .sha256' "$tools/manifest.json")"
+            actual="$(sha256sum "$tools/$1" | cut -d' ' -f1)"
+            expected="$(sha256sum "$2" | cut -d' ' -f1)"
+            if [ "$listed" != "$expected" ] || [ "$actual" != "$expected" ]; then
+              echo "::error::$1 in the Windows guest tools isn't $2."
+              exit 1
+            fi
+          }
+          check chopin.exe apps/connector/dist/chopin-windows-x64.exe
+          check chopin-standby-purge.exe windows-guest-tools/chopin-standby-purge.exe
+          test -f "$tools/node/node.exe"
+
       - name: Collect the release assets and write checksums.txt
         run: |
           mkdir release
           cp apps/connector/dist/chopin-* apps/connector/install/install.sh apps/connector/install/install.ps1 release/
           cp windows-guest-tools/chopin-standby-purge.exe release/chopin-standby-purge-windows-x64.exe
           test -f release/chopin-guest-tools-linux-x64.tar.gz
+          test -f release/chopin-guest-tools-windows-x64.zip
           cd release
           sha256sum -- * > checksums.txt
           cat checksums.txt
@@ -399,6 +424,7 @@ jobs:
             release/chopin-windows-x64.exe
             release/chopin-standby-purge-windows-x64.exe
             release/chopin-guest-tools-linux-x64.tar.gz
+            release/chopin-guest-tools-windows-x64.zip
 
       - name: Create the GitHub release
         env:
@@ -430,6 +456,7 @@ jobs:
             release/chopin-windows-x64.exe \
             release/chopin-standby-purge-windows-x64.exe \
             release/chopin-guest-tools-linux-x64.tar.gz \
+            release/chopin-guest-tools-windows-x64.zip \
             release/checksums.txt \
             release/install.sh \
             release/install.ps1

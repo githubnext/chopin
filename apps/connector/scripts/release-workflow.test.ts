@@ -46,6 +46,8 @@ let actionlint = Bun.which("actionlint");
 const STANDBY_PURGE = "chopin-standby-purge-windows-x64.exe";
 /** What a Linux guest's tools disk holds, which the pool image build unpacks onto that disk. */
 const GUEST_TOOLS = guestToolsAsset("linux", "x64");
+/** What a Windows guest's FAT32 tools disk holds at its root. */
+const WINDOWS_GUEST_TOOLS = guestToolsAsset("windows", "x64");
 test.skipIf(!actionlint)("passes actionlint", () => {
 	let result = Bun.spawnSync([actionlint!, path], { stdout: "pipe", stderr: "pipe" });
 	expect(result.stdout.toString() + result.stderr.toString()).toBe("");
@@ -141,6 +143,7 @@ describe("the CLI release workflow", () => {
 				...TARGETS.map(target => `release/${binaryName(target)}`),
 				`release/${STANDBY_PURGE}`,
 				`release/${GUEST_TOOLS}`,
+				`release/${WINDOWS_GUEST_TOOLS}`,
 			].join("\n"),
 		);
 		let steps = publish.steps.map(step => step.uses ?? step.run ?? "");
@@ -183,7 +186,16 @@ describe("the CLI release workflow", () => {
 		let create = publish.steps.find(step => step.run?.includes("gh release create"))?.run ?? "";
 		expect(create).toContain('"cli-v$VERSION"');
 		for (let target of TARGETS) expect(create).toContain(`release/${binaryName(target)}`);
-		for (let file of [STANDBY_PURGE, GUEST_TOOLS, "checksums.txt", "install.sh", "install.ps1"]) {
+		for (
+			let file of [
+				STANDBY_PURGE,
+				GUEST_TOOLS,
+				WINDOWS_GUEST_TOOLS,
+				"checksums.txt",
+				"install.sh",
+				"install.ps1",
+			]
+		) {
 			expect(create).toContain(`release/${file}`);
 		}
 	});
@@ -224,6 +236,31 @@ describe("the CLI release workflow", () => {
 		);
 		expect(steps[collect].indexOf(`release/${GUEST_TOOLS}`)).toBeGreaterThan(-1);
 		expect(steps[collect].indexOf(`release/${GUEST_TOOLS}`)).toBeLessThan(
+			steps[collect].indexOf("sha256sum"),
+		);
+	});
+
+	test("builds the Windows guest tools from this release's chopin and standby purge, checks what they hold, and lists them in checksums.txt", () => {
+		let steps = build.steps.map(step => step.run ?? "");
+		let binaries = steps.findIndex(step => step.includes("build:binaries"));
+		let built = steps.findIndex(step =>
+			step.includes("build:guest-tools windows")
+			&& step.includes("apps/connector/dist/chopin-windows-x64.exe")
+			&& step.includes("windows-guest-tools/chopin-standby-purge.exe")
+		);
+		let checked = steps.findIndex(step =>
+			step.includes(`apps/connector/dist/${WINDOWS_GUEST_TOOLS}`) && step.includes("manifest.json")
+		);
+		let collect = steps.findIndex(step => step.includes("checksums.txt"));
+		expect(built).toBeGreaterThan(binaries);
+		expect(checked).toBeGreaterThan(built);
+		expect(collect).toBeGreaterThan(checked);
+		// The archive's chopin and purge are this release's own, byte for byte, by the manifest.
+		for (let name of ["chopin.exe", "chopin-standby-purge.exe", "node/node.exe"]) {
+			expect(steps[checked]).toContain(name);
+		}
+		expect(steps[collect].indexOf(`release/${WINDOWS_GUEST_TOOLS}`)).toBeGreaterThan(-1);
+		expect(steps[collect].indexOf(`release/${WINDOWS_GUEST_TOOLS}`)).toBeLessThan(
 			steps[collect].indexOf("sha256sum"),
 		);
 	});
