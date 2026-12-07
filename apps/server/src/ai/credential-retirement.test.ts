@@ -64,7 +64,7 @@ function claudeTokens() {
 		},
 	});
 	servers.push(server);
-	return { url: `http://127.0.0.1:${server.port}/v1/oauth/token`, control };
+	return { url: `http://127.0.0.1:${server.port}/v1/oauth/token`, control, issued: () => issued };
 }
 
 it("an AI sign-in renewed while its form is retired and Key Vault doesn't answer is held, then stored under the newest version, which settles its custody record", async () => {
@@ -226,5 +226,120 @@ it("an AI renewal storage couldn't take yet keeps its place under the hold's bou
 		warn.mockRestore();
 		for (let place of others) place.release();
 	}
+	expect(await storage.credentialForms.custody()).toEqual([]);
+});
+
+it("an AI pair held for Key Vault whose access token the provider refuses is made due in its hold: no use sends that token again, and it is stored due", async () => {
+	let now = new Date("2026-10-09T12:00:00.000Z");
+	let storage = new MemoryStorage();
+	await storage.users.put({ id: "U_mona", login: "mona", avatarUrl: "avatar", now });
+	let lease = await testLease(storage);
+	let { key, state } = versionedKeys();
+	let claude = claudeTokens();
+	let waiting: (() => void)[] = [];
+	let hold = new KeyVaultHold({
+		wait: () => new Promise<void>(resolve => waiting.push(resolve)),
+		log: () => {},
+	});
+	let step = async () => {
+		for (let tries = 0; waiting.length === 0 && tries < 100; tries++) await Bun.sleep(1);
+		waiting.shift()?.();
+		await Bun.sleep(20);
+	};
+	let credentials = new AiCredentials({
+		storage,
+		machineMay: storedMachineMay(storage.machines),
+		key: new Uint8Array(32).fill(5),
+		vault: { key, seal: "key-vault" },
+		origin: "https://chopin.test",
+		clock: () => now,
+		githubToken: async () => undefined,
+		copilotToken: async () => undefined,
+		signIns: { claude: { token: claude.url } },
+		lease: () => lease,
+		hold,
+	});
+	let started = new URL(credentials.startSignIn("U_mona", "claude").url);
+	await credentials.completeSignIn(
+		"U_mona",
+		"claude",
+		`claude-code#${started.searchParams.get("state")}`,
+	);
+	now = new Date(now.getTime() + 2 * 60 * 60_000);
+	claude.control.beforeAnswer = async () => {
+		claude.control.beforeAnswer = async () => {};
+		state.current = V2;
+		await storage.credentialForms.retire(RETIRED);
+		await storage.credentialForms.fence(RETIRED);
+		state.up = false;
+	};
+	let claudeAccount = async () =>
+		(await credentials.list("U_mona")).find(account => account.provider === "claude");
+	expect((await claudeAccount())?.unchecked).toBeUndefined();
+	expect(hold.status().count).toBe(1);
+	// Claude refuses the renewed access token while the pair is held.
+	await credentials.rejected(
+		(await storage.aiCredentials.get("U_mona", "claude"))!,
+		"claude-access-2",
+	);
+	expect(hold.status().count).toBe(1);
+	// An ordinary use doesn't send it: it asks for a renewal, which waits for Key Vault.
+	expect((await claudeAccount())?.unchecked).toBe(true);
+	state.up = true;
+	await step();
+	expect(hold.status().count).toBe(0);
+	// Stored due: the next use renews it.
+	expect((await claudeAccount())?.unchecked).toBeUndefined();
+	expect(claude.issued()).toBe(3);
+});
+
+it("a stored AI pair only made due isn't held for Key Vault: nothing a provider gave waits on it", async () => {
+	let now = new Date("2026-10-09T12:00:00.000Z");
+	let storage = new MemoryStorage();
+	await storage.users.put({ id: "U_mona", login: "mona", avatarUrl: "avatar", now });
+	let lease = await testLease(storage);
+	let { key } = versionedKeys();
+	let claude = claudeTokens();
+	let hold = new KeyVaultHold({ wait: () => new Promise<void>(() => {}), log: () => {} });
+	let credentials = new AiCredentials({
+		storage,
+		machineMay: storedMachineMay(storage.machines),
+		key: new Uint8Array(32).fill(5),
+		vault: { key, seal: "key-vault" },
+		origin: "https://chopin.test",
+		clock: () => now,
+		githubToken: async () => undefined,
+		copilotToken: async () => undefined,
+		signIns: { claude: { token: claude.url } },
+		lease: () => lease,
+		hold,
+	});
+	let started = new URL(credentials.startSignIn("U_mona", "claude").url);
+	await credentials.completeSignIn(
+		"U_mona",
+		"claude",
+		`claude-code#${started.searchParams.get("state")}`,
+	);
+	// The form new values are sealed under is fenced, and Key Vault stops answering after one more wrap.
+	await storage.credentialForms.retire(RETIRED);
+	await storage.credentialForms.fence(RETIRED);
+	let wrap = key.wrap;
+	let wraps = 0;
+	key.wrap = async (algorithm, dataKey) => {
+		if (++wraps > 1) throw new Error("Key Vault refused");
+		return wrap(algorithm, dataKey);
+	};
+	let warn = spyOn(console, "warn").mockImplementation(() => {});
+	let error = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await credentials.rejected(
+			(await storage.aiCredentials.get("U_mona", "claude"))!,
+			"claude-access-1",
+		);
+	} finally {
+		warn.mockRestore();
+		error.mockRestore();
+	}
+	expect(hold.status().count).toBe(0);
 	expect(await storage.credentialForms.custody()).toEqual([]);
 });

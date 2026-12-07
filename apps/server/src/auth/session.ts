@@ -799,9 +799,10 @@ export class Sessions {
 
 	/**
 	 * Settles `signIn`, whose login wasn't stored. Where GitHub answered its code with an error, it
-	 * gave nothing. Where it gave `grant`, that is revoked, as nothing holds it, and GitHub's
-	 * confirmation settles it. Otherwise, as where GitHub's answer was lost, its custody record stands
-	 * as one whose outcome nobody knows, until an operator acknowledges it.
+	 * gave nothing. Where it gave `grant`, that is revoked in the background, as nothing holds it,
+	 * and GitHub's confirmation settles it (`revocations` waits for it). Otherwise, as where GitHub's
+	 * answer was lost, its custody record stands as one whose outcome nobody knows, until an
+	 * operator acknowledges it.
 	 */
 	async signInLost(
 		signIn: SignIn | undefined,
@@ -820,11 +821,15 @@ export class Sessions {
 			this.#unknownAttempt(signIn.attempt);
 			return;
 		}
-		let revoked = this.#options.revokeToken
-			? await this.#revoked(outcome.grant.accessToken).catch(() => false)
-			: false;
-		if (revoked) this.#settleAttempt(signIn.attempt);
-		else this.#unknownAttempt(signIn.attempt);
+		// In the background, as other revocations are, so the sign-in's answer doesn't wait on GitHub.
+		let { grant } = outcome;
+		this.#tracked("a new sign-in", async () => {
+			let revoked = this.#options.revokeToken
+				? await this.#revoked(grant.accessToken).catch(() => false)
+				: false;
+			if (revoked) this.#settleAttempt(signIn.attempt);
+			else this.#unknownAttempt(signIn.attempt);
+		});
 	}
 
 	/**
