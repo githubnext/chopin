@@ -2443,6 +2443,14 @@ export class Sessions {
 					);
 				}
 				if (saved === "failed") {
+					// Storage confirmed neither store, so the new revision may or may not be there: the login
+					// ends, its revocation owed for whichever revision storage kept, and GitHub's new grant is
+					// revoked as nobody's. Nothing GitHub gave stays live unrecorded.
+					console.warn(
+						`[sessions] storage didn't confirm the renewed sign-in ${
+							id.slice(0, 8)
+						}… (sealed under ${sealing!.form}) twice: it ends, and its new grant is revoked`,
+					);
 					await this.#revokeExact(current);
 					throw new GitHubTokenError("Could not persist refreshed credentials", 503, true);
 				}
