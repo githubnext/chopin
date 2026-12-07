@@ -1547,6 +1547,20 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		Ok((ports, targets))
 	}
 
+	/// Ends `record`'s still-live launch over its secret (`reason`), and notes it in `unrecorded` when
+	/// the store wouldn't keep that end: neither already ended nor gone, it stays live in the store.
+	fn end_over_secret(&self, record: &Record, sid: &str, reason: &str, unrecorded: &mut Vec<String>) {
+		if self.mark_ended(&record.agent, &record.namespace, sid, reason) {
+			return;
+		}
+		let _guard = self.lock();
+		if self.store.records().into_iter().any(|r| {
+			r.agent == record.agent && r.namespace == record.namespace && r.attached && !r.deleting && r.ended.is_none()
+		}) {
+			unrecorded.push(record.agent.clone());
+		}
+	}
+
 	/// Writes `record` again under `self.lock`, as it is in the store now, which moves a secret an
 	/// earlier helper kept in the record itself into the volatile key. True once the store says it no
 	/// longer holds the secret on disk.
@@ -1608,8 +1622,10 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	/// record has no secret, a value that lasts one boot (the registry keeps it in a volatile key), or
 	/// one it can't read, gets no relay and keeps its isolation: it is ended, for its connector to stop
 	/// it, and detached once its session is gone, as a detach of a session still running would lift
-	/// its isolation.
-	pub fn recover(&self) {
+	/// its isolation. Every such end is written to the store before the helper serves: one it can't
+	/// write fails the start, the sessions isolated, for the service manager to start it again.
+	pub fn recover(&self) -> Result<(), String> {
+		let mut unrecorded = Vec::new();
 		let records = {
 			let _guard = self.lock();
 			self.store.records()
@@ -1638,13 +1654,13 @@ impl<P: Platform, S: Store> Helper<P, S> {
 					// No secret this boot, one it can't read, or a launch already ended over its secret:
 					// no relay, its isolation and job kept, ended for its connector to stop it.
 					if record.secret.is_empty() || ended_over_secret(&record) {
-						let _ = self.mark_ended(&record.agent, &record.namespace, &sid, SECRET_GONE);
+						self.end_over_secret(&record, &sid, SECRET_GONE, &mut unrecorded);
 						continue;
 					}
 					// An earlier helper's secret, on disk: moved into the volatile key before any relay,
 					// or the launch is ended, which its status says.
 					if record.secret_on_disk && !self.move_secret_off_disk(&record) {
-						let _ = self.mark_ended(&record.agent, &record.namespace, &sid, SECRET_ON_DISK);
+						self.end_over_secret(&record, &sid, SECRET_ON_DISK, &mut unrecorded);
 						continue;
 					}
 					if adopted.is_err()
@@ -1669,6 +1685,14 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		let gone = pending_gone(&records, &live);
 		if (!live.is_empty() || !gone.is_empty()) && self.platform.enforce_endpoints(&live, &gone).is_ok() {
 			self.settle_gone_locked(&gone);
+		}
+		if unrecorded.is_empty() {
+			Ok(())
+		} else {
+			Err(format!(
+				"The helper couldn't record that it ended {}, so it stops, those sessions isolated with no relay, and starts again to try again.",
+				unrecorded.join(", ")
+			))
 		}
 	}
 }
@@ -2532,7 +2556,7 @@ mod tests {
 			})
 			.unwrap();
 		fake.lock().calls.clear();
-		helper.recover();
+		helper.recover().unwrap();
 		assert_eq!(fake.lock().calls, ["relay 2 :53129 for S-1-5-21-1-2-3-1001", "map 9 -> 1", "delete ns-crashed"]);
 		assert_eq!((&memory).records().len(), 1);
 	}
@@ -2549,7 +2573,7 @@ mod tests {
 		record.secret = String::new();
 		assert!((&memory).update_if_match("E3-M6", &record.namespace.clone(), &record).unwrap());
 		fake.lock().calls.clear();
-		helper.recover();
+		helper.recover().unwrap();
 		// No relay, and no detach while its session runs, which would lift its isolation: ended, for
 		// its connector to stop it.
 		assert_eq!(fake.lock().calls, Vec::<String>::new());
@@ -2562,16 +2586,32 @@ mod tests {
 		let mut readable = now[0].clone();
 		readable.secret = SECRET.into();
 		assert!((&memory).update_if_match("E3-M6", &readable.namespace.clone(), &readable).unwrap());
-		helper.recover();
+		helper.recover().unwrap();
 		assert!(!fake.lock().calls.iter().any(|call| call.starts_with("relay ")), "{:?}", fake.lock().calls);
 		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Refused { code: "attached", .. }));
 		assert!(!fake.lock().calls.iter().any(|call| call.starts_with("relay ")), "{:?}", fake.lock().calls);
 		// Its session gone, as after a reboot, it is detached.
 		fake.lock().sessions.clear();
-		helper.recover();
+		helper.recover().unwrap();
 		let calls = fake.lock().calls.clone();
 		assert!(!calls.iter().any(|call| call.starts_with("relay ")), "{calls:?}");
 		assert!(calls.contains(&"delete ns-0".to_string()), "{calls:?}");
+	}
+
+	#[test]
+	fn on_start_an_end_the_store_wont_keep_fails_the_start() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, attach("E3-M6"));
+		let mut record = (&memory).records().remove(0);
+		record.secret = String::new();
+		assert!((&memory).update_if_match("E3-M6", &record.namespace.clone(), &record).unwrap());
+		memory.1.store(true, std::sync::atomic::Ordering::SeqCst);
+		fake.lock().calls.clear();
+		let failed = helper.recover().unwrap_err();
+		assert!(failed.contains("E3-M6"), "{failed}");
+		assert!(!fake.lock().calls.iter().any(|call| call.starts_with("relay ")), "{:?}", fake.lock().calls);
 	}
 
 	#[test]
@@ -2585,7 +2625,7 @@ mod tests {
 		record.job = Some(Job { name: "job9".into(), share: Share { memory_mib: 4096, cpus: 2 }, kind: None });
 		assert!((&memory).update_if_match("E3-M6", &record.namespace.clone(), &record).unwrap());
 		fake.lock().calls.clear();
-		helper.recover();
+		helper.recover().unwrap();
 		let calls = fake.lock().calls.clone();
 		assert!(calls.iter().any(|call| call.starts_with("adopt job9 for ")), "its job held: {calls:?}");
 		assert!(!calls.iter().any(|call| call.starts_with("relay ")), "{calls:?}");
@@ -2600,15 +2640,16 @@ mod tests {
 		let mut record = (&memory).records().remove(0);
 		record.secret_on_disk = true;
 		(&memory).create(&record).unwrap();
-		// The store can't be written: the secret stays on disk, so no relay starts.
+		// The store can't be written: the secret stays on disk, so no relay starts, and as the end can't
+		// be kept either, the start fails, for the service to stop rather than serve an attach of it.
 		memory.1.store(true, std::sync::atomic::Ordering::SeqCst);
 		fake.lock().calls.clear();
-		helper.recover();
+		assert!(helper.recover().is_err());
 		assert!(!fake.lock().calls.iter().any(|call| call.starts_with("relay ")), "{:?}", fake.lock().calls);
 		// Written, the secret moves into the volatile key, and the relay starts.
 		memory.1.store(false, std::sync::atomic::Ordering::SeqCst);
 		fake.lock().calls.clear();
-		helper.recover();
+		helper.recover().unwrap();
 		assert!(fake.lock().calls.iter().any(|call| call.starts_with("relay ")), "{:?}", fake.lock().calls);
 		assert!(!(&memory).records()[0].secret_on_disk);
 	}
@@ -2625,7 +2666,7 @@ mod tests {
 		assert!((&memory).update_if_match("E3-M6", &record.namespace.clone(), &record).unwrap());
 		fake.lock().calls.clear();
 		fake.lock().endpoints.clear();
-		helper.recover();
+		helper.recover().unwrap();
 		let sid = record.sid.clone().unwrap();
 		assert!(
 			fake.lock().endpoints.iter().any(|line| line.starts_with(&format!("deny [{sid}@"))),
@@ -2659,7 +2700,7 @@ mod tests {
 		// Swept again, as after a restart, its deletion is asked for again (without redundantly
 		// remapping session 4 since Windows already reports it in compartment 1).
 		fake.lock().calls.clear();
-		helper.recover();
+		helper.recover().unwrap();
 		assert_eq!(fake.lock().calls, ["stop relay 2", "delete ns-0"]);
 		// Once background HcnDeleteNamespace finishes, complete_namespace_delete removes the record.
 		helper.complete_namespace_delete("E3-M6", "ns-0");
@@ -3681,7 +3722,7 @@ mod tests {
 		Helper::new(&fake, &memory, OWNER.into()).handle(OWNER, launch("E3-M6", 4096, 2));
 		fake.lock().calls.clear();
 		let again = Helper::new(&fake, &memory, OWNER.into());
-		again.recover();
+		again.recover().unwrap();
 		{
 			let calls = &fake.lock().calls;
 			assert_eq!(calls[0], "adopt job1 for S-1-5-21-1-2-3-1006 at 4096 MiB 1250");
@@ -3699,7 +3740,7 @@ mod tests {
 		// One whose job can't be held again is detached, as one whose relay can't start is.
 		fake.lock().fail_job = true;
 		fake.lock().calls.clear();
-		Helper::new(&fake, &memory, OWNER.into()).recover();
+		Helper::new(&fake, &memory, OWNER.into()).recover().unwrap();
 		assert!(fake.lock().calls.contains(&"close job1".to_string()));
 	}
 
@@ -3718,7 +3759,7 @@ mod tests {
 		helper.job_tick();
 		assert_eq!(fake.lock().calls, ["sweep job1 S-1-5-21-1-2-3-1006@4 ending"], "its job's name is kept");
 		// A helper that started again keeps it, and goes on ending what runs.
-		Helper::new(&fake, &memory, OWNER.into()).recover();
+		Helper::new(&fake, &memory, OWNER.into()).recover().unwrap();
 		assert_eq!((&memory).records().len(), 1);
 		// Once nothing of it runs, the next sweep removes it, and lets go of its job's name.
 		fake.lock().running.clear();
@@ -3758,7 +3799,7 @@ mod tests {
 			})
 			.unwrap();
 		let helper = Helper::new(&fake, &memory, OWNER.into());
-		helper.recover();
+		helper.recover().unwrap();
 		helper.job_tick();
 		assert!((&memory).records().is_empty());
 		assert!(fake.lock().calls.contains(&"release job9".to_string()), "{:?}", fake.lock().calls);
@@ -3799,7 +3840,7 @@ mod tests {
 			s.job_memory.insert("job2".into(), 1024 * MIB);
 		}
 		let again = Helper::new(&fake, &memory, OWNER.into());
-		again.recover();
+		again.recover().unwrap();
 		fake.lock().calls.clear();
 		// Told the pool of 6 GiB again: the first is to rise to 3.5, the second to fall to 2.5. The
 		// second falls first, so they never pass the pool together.
@@ -3952,7 +3993,7 @@ mod tests {
 		fake.lock().job_memory.insert("job1".into(), 1024 * MIB);
 		// Started again, and a launch attaches before the connector says the pool again.
 		let again = Helper::new(&fake, &memory, OWNER.into());
-		again.recover();
+		again.recover().unwrap();
 		fake.lock().calls.clear();
 		again.handle(OWNER, launch("K7-A8", 4096, 2));
 		// Of 6 GiB, 1 used: 5 left, 2.5 to each. The first falls before the second is made.
