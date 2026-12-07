@@ -286,3 +286,81 @@ test("repeated cancelled and expired standby holds drop their waiters immediatel
 	expect(gate.heldCount).toBe(0);
 	expect(gate.release()).toMatchObject({ held: 52, expired: 2, rejectedAtCap: 0 });
 });
+
+test("release() or finish() landing during an async exempt check never strands a request in standby waiters", async () => {
+	// Case 1: release() fires while exempt() is still pending -> request proceeds immediately.
+	let exempt1Started = Promise.withResolvers<void>();
+	let resolveExempt1 = Promise.withResolvers<boolean>();
+	let gate1 = new Requests({
+		holdMs: 20_000,
+		maxHeld: 4,
+		exempt: async () => {
+			exempt1Started.resolve();
+			return resolveExempt1.promise;
+		},
+	});
+	gate1.hold();
+	let ran1 = false;
+	let req1 = gate1.handle(request("/ws/handover"), () => {
+		ran1 = true;
+		return new Response("served");
+	});
+	await exempt1Started.promise;
+	gate1.release();
+	resolveExempt1.resolve(false);
+	let res1 = (await req1)!;
+	expect([res1.status, await res1.text()]).toEqual([200, "served"]);
+	expect(ran1).toBe(true);
+	expect(gate1.heldCount).toBe(0);
+
+	// Case 2: finish() seals while exempt() is still pending -> request is closed without running.
+	let exempt2Started = Promise.withResolvers<void>();
+	let resolveExempt2 = Promise.withResolvers<boolean>();
+	let gate2 = new Requests({
+		holdMs: 20_000,
+		maxHeld: 4,
+		exempt: async () => {
+			exempt2Started.resolve();
+			return resolveExempt2.promise;
+		},
+	});
+	gate2.hold();
+	let ran2 = false;
+	let req2 = gate2.handle(request("/ws/handover"), () => {
+		ran2 = true;
+		return new Response("late");
+	});
+	await exempt2Started.promise;
+	await gate2.finish(0);
+	resolveExempt2.resolve(false);
+	let res2 = (await req2)!;
+	await expect(res2.text()).rejects.toBeUndefined();
+	expect(ran2).toBe(false);
+	expect(gate2.heldCount).toBe(0);
+
+	// Case 3: client aborts while exempt() is pending and release() lands -> still refuses 503 without running.
+	let exempt3Started = Promise.withResolvers<void>();
+	let resolveExempt3 = Promise.withResolvers<boolean>();
+	let gate3 = new Requests({
+		holdMs: 20_000,
+		maxHeld: 4,
+		exempt: async () => {
+			exempt3Started.resolve();
+			return resolveExempt3.promise;
+		},
+	});
+	gate3.hold();
+	let abort3 = new AbortController();
+	let ran3 = false;
+	let req3 = gate3.handle(request("/ws/handover", "GET", abort3.signal), () => {
+		ran3 = true;
+		return new Response("late");
+	});
+	await exempt3Started.promise;
+	abort3.abort();
+	gate3.release();
+	resolveExempt3.resolve(false);
+	let res3 = (await req3)!;
+	expect(res3.status).toBe(503);
+	expect(ran3).toBe(false);
+});

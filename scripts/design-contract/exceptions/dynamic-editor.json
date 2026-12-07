@@ -375,7 +375,7 @@
 				2
 			]
 		],
-		"sourceHash": "0addae12803ff437afb626da2ac046908031feb6ef85635e1d2a70631257744a"
+		"sourceHash": "ff2ebb5cab41f6b269e7ee153378c54a2090279f11d17705d536bc7db3e5d63d"
 	},
 	{
 		"file": "packages/editor/src/collaboration.tsx",

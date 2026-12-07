@@ -607,6 +607,9 @@ export function RoomWorkspace(
 		if (!archivedAt) rememberOpened(safeLocalStorage, userId, repository.id, room);
 	}, [archivedAt, repository.id, room, userId]);
 	let [status, setStatus] = useState<Status>("connecting");
+	// Incremented on every "connected" callback so a direct S1 -> S2 make-before-break promotion
+	// (where React batches reconnecting -> connected into one render) still triggers PlanEditor resume.
+	let [connectionGeneration, setConnectionGeneration] = useState(0);
 	// The room refused this reader before the server's answer arrived.
 	let [refusedRoom, setRefusedRoom] = useState<string>();
 	let [outage, setOutage] = useState<Outage>();
@@ -1555,6 +1558,7 @@ export function RoomWorkspace(
 				if (next === "connected") {
 					conversationStore.reset();
 					cardMeta.listen(undefined);
+					setConnectionGeneration(generation => generation + 1);
 				}
 				if (next === "reconnecting") plannerView = plannerConnectionLost(plannerView);
 				// Refused: this reader may no longer read the document, so its copy goes.
@@ -2040,6 +2044,7 @@ export function RoomWorkspace(
 				commentPlanner={agent && !plannerDetached}
 				commentPresentation={mode === "split" ? "popover" : "sheet"}
 				connection={status === "deleted" ? "closed" : status}
+				connectionGeneration={connectionGeneration}
 				// A copy shown before a refusal goes with it: the editor is built again, without it.
 				key={`${workspaceArchivedAt ? "archived" : "active"}${
 					refusedRoom === room && !arrived ? ":refused" : ""

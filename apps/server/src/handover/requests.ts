@@ -131,10 +131,29 @@ export class Requests {
 		if (this.#sealed) return closedWithoutAnswer();
 		if (this.#holding) {
 			let url = new URL(request.url);
-			if (!await this.#exempt(request, url)) {
-				let refusal = await this.#hold(request);
-				if (refusal) return this.#marked(refusal);
-				if (this.#sealed) return closedWithoutAnswer();
+			let isExempt = await this.#exempt(request, url);
+			if (this.#sealed) return closedWithoutAnswer();
+			if (!isExempt) {
+				// Recheck `#holding` after the async exemption check so a `release()` that landed
+				// while `#exempt` awaited never strands this request in `#waiters` until `holdMs`.
+				if (this.#holding) {
+					let refusal = await this.#hold(request);
+					if (refusal) return this.#marked(refusal);
+					if (this.#sealed) return closedWithoutAnswer();
+				} else if (request.signal.aborted) {
+					let answer = this.#retryLater?.(request, url)
+						?? { contentType: "text/plain; charset=utf-8", body: "standby" };
+					return this.#marked(
+						new Response(answer.body, {
+							status: 503,
+							headers: {
+								"cache-control": "no-store",
+								"content-type": answer.contentType,
+								"retry-after": "1",
+							},
+						}),
+					);
+				}
 			}
 		}
 		let id = this.#next++;

@@ -98,20 +98,12 @@ export type WireCallbacks = {
 	onDeleted?: (by?: string) => void;
 };
 
-/**
- * How long a client waits for a speculative `/ws/handover` socket after the old socket has closed
- * before discarding it and falling back to ordinary `/ws` reconnect.
- */
-const HANDOVER_FALLBACK_MS = 1_000;
-
 export type WireOptions = WireTarget & WireCallbacks & {
 	/**
 	 * Keep every frame that arrives until `release`, for a connection opened before anything that
 	 * listens to it exists (`early-room.ts`).
 	 */
 	held?: boolean;
-	/** Override the post-close `/ws/handover` fallback deadline (defaults to `HANDOVER_FALLBACK_MS`). */
-	handoverFallbackMs?: number;
 };
 
 /**
@@ -146,6 +138,12 @@ const WAKE_GAP = 1000;
  * is shown rather than flashing a notice, and a lock, for a moment past it.
  */
 const RESCUE_AT = 1200;
+/**
+ * How long a client waits for a speculative `/ws/handover` socket after the old socket has closed
+ * before discarding it and falling back to ordinary `/ws` reconnect (bounded by `RESCUE_AT` and
+ * the server's `reconnectWithinMs`).
+ */
+const HANDOVER_FALLBACK_MS = RESCUE_AT;
 /**
  * The longest the probe that asks why a connection was lost may take. A probe that never answers
  * (a network that drops packets rather than refusing them) must not stall the retries, nor keep
@@ -190,6 +188,8 @@ export class Wire {
 	#handover: WebSocket | undefined;
 	/** Fallback deadline after the primary socket closes so a hung `/ws/handover` never blocks `/ws`. */
 	#handoverTimer: ReturnType<typeof setTimeout> | undefined;
+	/** Server's told `reconnectWithinMs` from the early restart notice, bounding post-close S2 wait. */
+	#handoverWithinMs: number | undefined;
 	#listeners = new Map<string, Set<Listener>>();
 	#pending = new Map<string, Pending>();
 	#attempts = 0;
@@ -408,6 +408,7 @@ export class Wire {
 	#clearHandover(): void {
 		clearTimeout(this.#handoverTimer);
 		this.#handoverTimer = undefined;
+		this.#handoverWithinMs = undefined;
 		let pending = this.#handover;
 		this.#handover = undefined;
 		pending?.close();
@@ -471,13 +472,16 @@ export class Wire {
 			this.#set("reconnecting");
 			if (loss === "restart" && this.#handover) {
 				clearTimeout(this.#handoverTimer);
-				let deadlineMs = this.#options.handoverFallbackMs ?? HANDOVER_FALLBACK_MS;
+				let told = this.#handoverWithinMs;
+				let boundMs = typeof told === "number" && Number.isFinite(told) && told > 0
+					? Math.min(HANDOVER_FALLBACK_MS, told)
+					: HANDOVER_FALLBACK_MS;
 				this.#handoverTimer = setTimeout(() => {
 					this.#handoverTimer = undefined;
 					if (this.#disposed || this.#terminal || this.#socket || !this.#handover) return;
 					this.#clearHandover();
-					this.#connect();
-				}, deadlineMs);
+					this.#restart(spread);
+				}, boundMs);
 				return;
 			}
 			if (loss === "restart") this.#restart(spread);
@@ -687,6 +691,10 @@ export class Wire {
 			this.#spread = (frame as { reconnectSpreadMs?: unknown }).reconnectSpreadMs;
 			let next = handoverPath((frame as { nextPath?: unknown }).nextPath);
 			if ((frame as { early?: unknown }).early === true && next) {
+				let within = (frame as { reconnectWithinMs?: unknown }).reconnectWithinMs;
+				this.#handoverWithinMs = typeof within === "number" && Number.isFinite(within) && within > 0
+					? within
+					: undefined;
 				this.#preConnect(next);
 			}
 		}
