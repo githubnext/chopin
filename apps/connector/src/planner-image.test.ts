@@ -77,6 +77,13 @@ async function fixture() {
 			let request = JSON.parse(line) as { op: string; imageId: string };
 			helperRequests.push(request.op);
 			let mounted = join(root, "staging", request.imageId ?? "unmounted", "fake-attached");
+			// One answer to a status of an attached image lost, as a dropped connection loses it.
+			let loseOnce = join(root, "staging", "lose-attached-status");
+			if (request.op === "status" && existsSync(mounted) && existsSync(loseOnce)) {
+				await rm(loseOnce, { force: true });
+				socket.destroy();
+				return;
+			}
 			try {
 				if (request.op === "status") {
 					let raw = await readFile(mounted, "utf8").catch(() => "null");
@@ -160,6 +167,11 @@ restore)
 rollback)
   g=$(printf '%s\n' "$@" | sed -n '/^--generation$/{n;p;}')
   h=$(printf '%s\n' "$@" | sed -n '/^--head-must-be$/{n;p;}')
+  # The store's head where a test says what it is: a head other than the one named refuses.
+  if [ -e ../head ] && [ "$h" != "$(cat ../head)" ]; then
+    printf '{"type":"result","error":{"code":"chain-conflict","conflict":"head-advanced","headGeneration":%s}}\n' "$(cat ../head)"
+    exit 1
+  fi
   # One save Chopin never accepted is the store's head: the first ask names the head before it.
   if [ -e ../unacknowledged ] && [ "$h" = "$(cat ../unacknowledged)" ]; then
     printf '{"type":"result","error":{"code":"chain-conflict","conflict":"head-advanced","headGeneration":%s}}\n' "$((h + 1))"
@@ -603,6 +615,99 @@ test.skipIf(process.platform !== "linux")(
 		}
 	},
 );
+
+test.skipIf(process.platform !== "linux")(
+	"a restore published before the helper's answer was lost is held, and the next wake tells Chopin once the helper says it holds it",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			let restoring = { ...grant, generation: 1, turn: "turn-1", rollback: { head: 3 } };
+			let told: number[] = [];
+			let telling = {
+				...alias,
+				restored: async (generation: number, from: number) => void told.push(generation, from),
+			};
+			// The helper's answer about the image the restore attached is lost once.
+			await writeFile(join(f.paths.staging, "lose-attached-status"), "");
+			let image = new PlannerImage(f.paths, DOCUMENT);
+			await expect(image.wake(restoring, signal, telling)).rejects.toThrow();
+			// Nothing was told or started, but what the engine published is held.
+			expect(told).toEqual([]);
+			expect(JSON.parse(await readFile(join(image.cwd, "mounted.json"), "utf8"))).toMatchObject({
+				attached: 1,
+				generation: 4,
+				rollbackHead: 3,
+			});
+			// The next wake asks the helper again, and tells Chopin only once it says it holds the image.
+			let again = new PlannerImage(f.paths, DOCUMENT);
+			expect(await again.wake(restoring, signal, telling)).toEqual({
+				restored: "generation",
+				generation: 4,
+				turn: "turn-1",
+			});
+			expect(told).toEqual([4, 1]);
+			let lines = (await readFile(join(again.cwd, "arguments"), "utf8")).trim().split("\n");
+			expect(lines.filter(line => line.startsWith("snapshots host rollback"))).toHaveLength(1);
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+for (let refreshed of [true, false]) {
+	test.skipIf(process.platform !== "linux")(
+		`a machine that finds the restore an earlier one published two past Chopin's head tells Chopin and publishes nothing${
+			refreshed ? ", then sets up the image from it" : ", and asks to be woken again"
+		}`,
+		async () => {
+			let f = await fixture();
+			try {
+				let signal = new AbortController().signal;
+				// Chopin's head is 3 and saved point 1 is asked for; an earlier machine published its
+				// restore as 5, past a save Chopin never accepted, and stopped before telling Chopin.
+				await writeFile(join(f.paths.staging, "head"), "5");
+				let restoring = { ...grant, generation: 1, turn: "turn-1", rollback: { head: 3 } };
+				let told: number[] = [];
+				let telling = {
+					...alias,
+					restored: async (generation: number, from: number) => void told.push(generation, from),
+				};
+				let asked = 0;
+				// The first refresh is the wake's own check; the next is Chopin's answer once it recorded 5.
+				let refresh = async () =>
+					asked++ === 0 ? restoring : { ...grant, generation: 5, turn: "turn-1" };
+				// A machine that never held this Planner's image: nothing of the earlier one's is here.
+				let image = new PlannerImage(f.paths, DOCUMENT);
+				if (refreshed) {
+					expect(await image.wake(restoring, signal, telling, refresh)).toEqual({
+						restored: "generation",
+						generation: 5,
+						turn: "turn-1",
+					});
+				} else {
+					await expect(image.wake(restoring, signal, telling)).rejects.toThrow(
+						"Wake the Planner again to start from it.",
+					);
+				}
+				expect(told).toEqual([5, 1]);
+				let lines = (await readFile(join(image.cwd, "arguments"), "utf8")).trim().split("\n");
+				// One ask to restore, which found 5; never a second publication.
+				expect(lines.filter(line => line.startsWith("snapshots host rollback"))).toHaveLength(1);
+				let restores = lines.filter(line => line.startsWith("snapshots host restore"));
+				if (refreshed) {
+					expect(restores.map(line => after(line.split(" "), "--generation"))).toEqual(["5"]);
+					expect(JSON.parse(await readFile(join(image.cwd, "mounted.json"), "utf8")))
+						.toMatchObject({ attached: 5, generation: 5 });
+				} else {
+					expect(restores).toEqual([]);
+				}
+			} finally {
+				await f.close();
+			}
+		},
+	);
+}
 
 test.skipIf(process.platform !== "linux")(
 	"an attached image from forward saves refuses a rollback wake instead of skipping the rollback or reporting a save as one",

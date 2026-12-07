@@ -410,9 +410,26 @@ export class PlannerImage {
 			let failure = commandError(mounted.value);
 			let recorded = grant.generation;
 			let skipped: number | undefined;
-			let advanced = grant.generation > 0 && mounted.code !== 0
-				&& failure?.code === "chain-conflict" && failure.conflict === "head-advanced"
-				&& failure.headGeneration === head + 1;
+			let aheadAt = grant.generation > 0 && mounted.code !== 0 && failure?.code === "chain-conflict"
+					&& failure.conflict === "head-advanced" && typeof failure.headGeneration === "number"
+				? failure.headGeneration
+				: undefined;
+			let advanced = aheadAt === head + 1;
+			if (rollback && aheadAt === head + 2) {
+				// Two past Chopin's head, with this restore asked for: only a restore of it that an earlier
+				// machine published over a save Chopin never accepted, and stopped before telling Chopin.
+				// Chopin checks the store's head holds exactly this saved point before it records it, so it
+				// is settled as it stands and never published again; the image is then set up from it.
+				await alias.restored(aheadAt, grant.generation, signal);
+				let next = refresh ? await refresh() : undefined;
+				if (!next || next.rollback || next.chain !== grant.chain || next.generation !== aheadAt) {
+					throw new PlannerSnapshotBlocked(
+						"snapshot-conflict",
+						`Chopin recorded the restore of saved point ${grant.generation} that an earlier machine published as generation ${aheadAt}. Wake the Planner again to start from it.`,
+					);
+				}
+				return await this.wake(next, signal, alias, refresh);
+			}
 			if (rollback) {
 				// Over one save Chopin never accepted, it is published after that one.
 				if (advanced) {
@@ -424,8 +441,9 @@ export class PlannerImage {
 					!confirmed(mounted) || answer?.chain !== grant.chain || typeof published !== "number"
 					|| published !== head + (advanced ? 2 : 1)
 				) throw problem(mounted.value);
-				// What the image holds is kept before Chopin is told, so a stop or a refusal in between leaves
-				// a held image the next wake knows, which tells Chopin again.
+				// What the image holds is kept as soon as the engine published it, before the helper is asked
+				// whether it holds it: a stop, a refusal or a lost answer in between leaves a held image the
+				// next wake knows, which tells Chopin only once the helper says it holds it.
 				let held: Ledger = {
 					document: this.document,
 					chain: grant.chain,
@@ -435,8 +453,8 @@ export class PlannerImage {
 					rollbackHead: rollback.head,
 					...(grant.turn ? { turn: grant.turn } : {}),
 				};
-				this.#match(grant, await this.#status(signal), held);
 				this.#kept(held);
+				this.#match(grant, await this.#status(signal), held);
 				rmSync(this.#detachedPath, { force: true });
 				await alias.restored(published, grant.generation, signal);
 				recorded = published;
