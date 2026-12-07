@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { hkdfSync } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join, sep } from "node:path";
 
-import { objectKeys, openObject, storedName } from "./encrypted-objects";
+import VECTORS from "./atomic-encryption-vectors.fixture.json";
+import { ENVELOPE_BYTES, objectKeys, openObject, storedName } from "./encrypted-objects";
 import { ENGINE } from "./encrypted-objects.test-fixtures";
 
 describe("objects the snapshot engine stores encrypted", () => {
@@ -38,4 +41,68 @@ describe("objects the snapshot engine stores encrypted", () => {
 			"data/sha256/ff/ab" + "c".repeat(62),
 		);
 	});
+});
+
+/**
+ * The snapshot engine's own encryption functions, at the exact `@bastani/atomic` version Chopin
+ * installs, sealed `atomic-encryption-vectors.fixture.json` (`scripts/snapshot-encryption-vectors.ts`,
+ * from a checkout of that version's tag, with keys made for the vectors alone). Chopin reads them with
+ * its own decoder, as the engine does.
+ */
+describe("objects sealed by the snapshot engine Chopin installs", () => {
+	test("the vectors are the installed engine's", () => {
+		let entry = Bun.resolveSync("@bastani/atomic", import.meta.dir);
+		let root = entry.slice(0, entry.lastIndexOf(`${sep}@bastani${sep}atomic${sep}`))
+			+ join(sep, "@bastani", "atomic");
+		let installed = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
+		expect(
+			installed,
+			`Chopin installs @bastani/atomic ${installed}, but the vectors are ${VECTORS.atomic.version}'s. Check out Atomic's tag ${installed}, install and build it, then run: ${VECTORS.regenerate}`,
+		).toBe(VECTORS.atomic.version);
+	});
+
+	let keys = objectKeys(Buffer.from(VECTORS.keys.dataKey, "hex"));
+
+	test("derive the engine's keys from a document's data key", () => {
+		expect({
+			contentKey: keys.contentKey.toString("hex"),
+			nameKey: keys.nameKey.toString("hex"),
+			keyId: keys.keyId.toString("hex"),
+		}).toEqual({
+			contentKey: VECTORS.keys.contentKey,
+			nameKey: VECTORS.keys.nameKey,
+			keyId: VECTORS.keys.keyId,
+		});
+	});
+
+	test("open a manifest the engine sealed", () => {
+		let envelope = Buffer.from(VECTORS.manifest.envelope, "base64");
+		expect(openObject(VECTORS.manifest.name, envelope, keys)?.toString("utf8")).toBe(
+			VECTORS.manifest.plaintext,
+		);
+	});
+
+	test("name each data object as the engine stores it", () => {
+		let { address, storedName: stored, envelope } = VECTORS.dataObject;
+		expect(storedName(address, keys)).toBe(stored);
+		for (let [name, keyed] of Object.entries(VECTORS.storedNames)) {
+			expect(storedName(name, keys)).toBe(keyed);
+		}
+		// Chopin opens no data object, but its envelope names the same key the manifest's does.
+		let sealed = Buffer.from(envelope, "base64");
+		expect(sealed.length).toBeGreaterThan(ENVELOPE_BYTES);
+		expect(sealed.subarray(8, 16).toString("hex")).toBe(VECTORS.keys.keyId);
+	});
+
+	for (let refusal of VECTORS.refusals) {
+		test(`open nothing the engine refuses: ${refusal.case}`, () => {
+			expect(refusal.engineRefuses).toMatch(/^(corrupt|invalid-setting)$/);
+			let key = refusal.dataKey === "otherDataKey"
+				? VECTORS.keys.otherDataKey
+				: VECTORS.keys.dataKey;
+			let under = objectKeys(Buffer.from(key, "hex"));
+			expect(openObject(refusal.name, Buffer.from(refusal.envelope, "base64"), under))
+				.toBeUndefined();
+		});
+	}
 });
