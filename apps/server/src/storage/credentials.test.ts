@@ -161,6 +161,8 @@ describe("the census", () => {
 					row: "s1",
 					form: VERSION,
 					createdAt: new Date("2026-12-06T22:00:00.000Z"),
+					process: "chopin fence-v1 4242.ab12",
+					running: true,
 				},
 				{
 					attempt: "1b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a",
@@ -170,6 +172,18 @@ describe("the census", () => {
 					form: VERSION,
 					createdAt: new Date("2026-12-06T22:30:00.000Z"),
 					unknownAt: new Date("2026-12-06T22:31:00.000Z"),
+					process: "chopin fence-v1 4242.ab12",
+					running: true,
+				},
+				{
+					attempt: "2b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a",
+					kind: "login-revocation",
+					table: "web_sessions",
+					row: "s5",
+					form: VERSION,
+					createdAt: new Date("2026-12-06T22:40:00.000Z"),
+					process: "chopin fence-v1 1717.cd34",
+					running: false,
 				},
 			],
 			legacyClaims: [{
@@ -195,9 +209,10 @@ describe("the census", () => {
 		}));
 		expect(certified).toBe(false);
 		expect(lines.slice(4)).toEqual([
-			"7 things keep it from being retired:",
-			`- Custody record ${ATTEMPT}: a renewal of a sign-in, web_sessions s1, under ${VERSION}, since 2026-12-06T22:00:00.000Z. It is waiting for Key Vault or still under way: wait for Key Vault to answer, then run the census again.`,
-			`- Custody record 1b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a: a renewal of an AI account, user u1, provider openai, under ${VERSION}, since 2026-12-06T22:30:00.000Z. Its outcome is unknown since 2026-12-06T22:31:00.000Z: once its process is gone, run \`bun run credentials acknowledge 1b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a\`; that AI account may need connecting again.`,
+			"8 things keep it from being retired:",
+			`- Custody record ${ATTEMPT}: a renewal of a sign-in, web_sessions s1, under ${VERSION}, since 2026-12-06T22:00:00.000Z. It is waiting for Key Vault or still under way in process "chopin fence-v1 4242.ab12": wait for it to finish, then run the census again.`,
+			`- Custody record 1b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a: a renewal of an AI account, user u1, provider openai, under ${VERSION}, since 2026-12-06T22:30:00.000Z. Its outcome is unknown since 2026-12-06T22:31:00.000Z: run \`bun run credentials acknowledge 1b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a\`; that AI account may need connecting again.`,
+			`- Custody record 2b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a: a revocation of a sign-in's grant, web_sessions s5, under ${VERSION}, since 2026-12-06T22:40:00.000Z. Process "chopin fence-v1 1717.cd34" is gone, so what it got, if anything, is lost: run \`bun run credentials acknowledge 2b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a\`; that grant may stay unrevoked until it runs out.`,
 			'- Claim deadbeef by an earlier release (application_name "") on sign-in s2, since 2026-12-06T21:00:00.000Z. An earlier release\'s renewal may still hold a token: stop every earlier release so none can start again, then run `bun run credentials acknowledge-legacy all`; or, once that process is gone, run `bun run credentials acknowledge-legacy s2`.',
 			'- Connection pid 7 from an earlier release or another process (application_name "", client 10.0.0.5, connected 2026-12-06T19:00:00.000Z). Stop that process, or if it\'s gone end the connection with `SELECT pg_terminate_backend(7)`.',
 			'- Connection pid 42 from an earlier release or another process (application_name "psql", connected 2026-12-06T20:00:00.000Z). Stop that process, or if it\'s gone end the connection with `SELECT pg_terminate_backend(42)`.',
@@ -207,7 +222,7 @@ describe("the census", () => {
 		]);
 	});
 
-	test("exits 2 while anything blocks it", async () => {
+	test("exits 3 while anything blocks it", async () => {
 		let result = await run(["census", "kv:*"], {
 			census: async () =>
 				census({
@@ -258,7 +273,7 @@ describe("retiring a form", () => {
 			.toBeUndefined();
 	});
 
-	test("stops before the census while earlier releases' claims keep the fence from being set, and exits 2", async () => {
+	test("stops before the census while earlier releases' claims keep the fence from being set, and exits 3", async () => {
 		let result = await run(["retire", "kv:*"], {
 			census: async () => census({ form: "kv:*", fencedAt: undefined }),
 			retire: async () => new Date("2026-12-06T23:00:00.000Z"),
@@ -280,7 +295,7 @@ describe("retiring a form", () => {
 		]);
 	});
 
-	test("exits 2 after the fence while what is left keeps it from being certified", async () => {
+	test("exits 3 after the fence while what is left keeps it from being certified", async () => {
 		let result = await run(["retire", "local"], {
 			retire: async () => new Date(),
 			fence: async () => ({ fencedAt: new Date() }),
@@ -298,31 +313,23 @@ describe("retiring a form", () => {
 });
 
 describe("an operator's acknowledgements", () => {
-	test("drops a custody record whose outcome is unknown, by its attempt, and exits 3 for one that isn't there", async () => {
-		let record = {
-			attempt: ATTEMPT,
-			kind: "login-renewal" as const,
-			table: "web_sessions" as const,
-			row: "s1",
-			form: VERSION,
-			createdAt: new Date("2026-12-06T22:00:00.000Z"),
-			unknownAt: new Date("2026-12-06T22:01:00.000Z"),
-		};
-		let done = await run(["acknowledge", ATTEMPT], {
-			custody: async () => [record],
-			acknowledge: async () => true,
-		});
+	test("drops a custody record whose outcome is unknown or whose process is gone, as storage decides, and exits 4 for one that isn't there", async () => {
+		let done = await run(["acknowledge", ATTEMPT], { acknowledge: async () => "acknowledged" });
 		expect(done.status).toBe(EXIT.done);
+		expect(done.asked).toEqual([`acknowledge(${ATTEMPT})`]);
 		expect(done.lines).toEqual([
 			`Acknowledged ${ATTEMPT}: its custody record is gone, and what it got, if anything, is lost.`,
 		]);
-		let none = await run(["acknowledge", ATTEMPT], { custody: async () => [] });
+		let none = await run(["acknowledge", ATTEMPT], { acknowledge: async () => "none" });
 		expect(none.status).toBe(EXIT.notFound);
-		expect(none.asked).toEqual(["custody()"]);
+		expect(none.lines).toEqual([
+			`No custody record ${ATTEMPT}: its attempt settled it, or it was acknowledged.`,
+		]);
 	});
 
-	test("refuses to drop a custody record still waiting for Key Vault or under way, which may yet store what it got", async () => {
+	test("refuses to drop a custody record whose process is still connected, which may yet store what it got, naming that process, and exits 3", async () => {
 		let live = await run(["acknowledge", ATTEMPT], {
+			acknowledge: async () => "running",
 			custody: async () => [{
 				attempt: ATTEMPT,
 				kind: "login-renewal",
@@ -330,12 +337,14 @@ describe("an operator's acknowledgements", () => {
 				row: "s1",
 				form: VERSION,
 				createdAt: new Date("2026-12-06T22:00:00.000Z"),
+				process: "chopin fence-v1 4242.ab12",
+				running: true,
 			}],
 		});
 		expect(live.status).toBe(EXIT.blocked);
-		expect(live.asked).toEqual(["custody()"]);
+		expect(live.asked).toEqual([`acknowledge(${ATTEMPT})`, "custody()"]);
 		expect(live.lines).toEqual([
-			`Not acknowledged: ${ATTEMPT} is still waiting for Key Vault or under way, and may yet store what it got. It can be acknowledged only once its outcome is unknown; until then, wait for Key Vault to answer, then run the census again.`,
+			`Not acknowledged: ${ATTEMPT} is still waiting for Key Vault or under way in process "chopin fence-v1 4242.ab12", and may yet store what it got. Wait for it to finish, or stop that process, then run the census again.`,
 		]);
 	});
 

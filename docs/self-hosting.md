@@ -700,18 +700,18 @@ To retire a form:
    Replace `FORM` with the form. The command records the retirement, so that no earlier release's session can claim a sign-in's refresh token from then on, then fences the form, so that storage refuses any new value sealed under it. It then prints the census: what still keeps the form from being retired, each item with the step that clears it, the oldest first. If an earlier release's claim is still open, the command doesn't fence the form yet, and says so instead.
 2. Do the step printed beside each item:
 
-   | Item                                                              | Step                                                                                                                                                                                            |
-   | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-   | Values still sealed under the form                                | Wait until they're moved, then run the census again.                                                                                                                                            |
-   | A custody record that is waiting for Key Vault or still under way | Wait for Key Vault to answer, then run the census again.                                                                                                                                        |
-   | A custody record whose outcome is unknown                         | Once its process is gone, run `bun run credentials acknowledge ATTEMPT`. Its sign-in, or AI account, may need a new sign-in.                                                                    |
-   | A claim by an earlier release                                     | Stop every earlier release so none can start again, then run `bun run credentials acknowledge-legacy all`. Or, once that process is gone, run `bun run credentials acknowledge-legacy SESSION`. |
-   | A connection from an earlier release or another process           | Stop that process. If it's gone, end the connection with `SELECT pg_terminate_backend(PID)`.                                                                                                    |
-   | Values whose bytes name no form                                   | Inspect those rows. The census doesn't certify while any is left.                                                                                                                               |
+   | Item                                                                | Step                                                                                                                                                                                            |
+   | ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | Values still sealed under the form                                  | Wait until they're moved, then run the census again.                                                                                                                                            |
+   | A custody record that is waiting for Key Vault or still under way   | Wait for its process to finish, then run the census again.                                                                                                                                      |
+   | A custody record whose outcome is unknown, or whose process is gone | Run `bun run credentials acknowledge ATTEMPT`. Its sign-in, or AI account, may need a new sign-in.                                                                                              |
+   | A claim by an earlier release                                       | Stop every earlier release so none can start again, then run `bun run credentials acknowledge-legacy all`. Or, once that process is gone, run `bun run credentials acknowledge-legacy SESSION`. |
+   | A connection from an earlier release or another process             | Stop that process. If it's gone, end the connection with `SELECT pg_terminate_backend(PID)`.                                                                                                    |
+   | Values whose bytes name no form                                     | Inspect those rows. The census doesn't certify while any is left.                                                                                                                               |
 
    The census names each attempt, sign-in, row and process ID to use.
 
-   If Key Vault doesn't answer during a retirement, a renewal the fence refused is held in its process's memory, at most 32 per process (`/api/health/credentials` shows `heldForKeyVault`), and the census waits for it: wait for Key Vault, then run the census again.
+   If Key Vault doesn't answer during a retirement, a renewal the fence refused is held in its process's memory, at most 32 per process (`GET /api/health/credentials` shows how many, and how long the oldest has waited), and the census waits for it: wait for Key Vault, then run the census again.
 3. Run the census again, and repeat step 2 until it's certified:
 
    ```bash

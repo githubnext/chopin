@@ -47,7 +47,7 @@ unset CREDENTIAL_KEY_VAULT_KEY. Stop every earlier release first, so none can st
 Commands:
   census <form>                 Show what keeps <form> from being retired. Changes nothing.
   retire <form>                 Begin retiring <form> and fence it, then show the census.
-  acknowledge <attempt>         Drop a custody record whose outcome is unknown, once its process is gone.
+  acknowledge <attempt>         Drop a custody record whose outcome is unknown or whose process is gone.
   acknowledge-legacy <session>  Drop an earlier release's claims on sign-in <session>, once its process is gone.
   acknowledge-legacy all        Drop every earlier release's claim, once none runs or can start again.
   unretire <form>               Give up retiring <form>, and lift its fence.
@@ -205,11 +205,26 @@ function custodyLine(record: CustodyRecord): string {
 	let head = `Custody record ${record.attempt}: ${what.attempt}, ${
 		rowName(record.table, record.row)
 	}, under ${record.form}, since ${at(record.createdAt)}`;
-	return record.unknownAt
-		? `${head}. Its outcome is unknown since ${
-			at(record.unknownAt)
-		}: once its process is gone, run \`${COMMAND} acknowledge ${record.attempt}\`; ${what.owner}.`
-		: `${head}. It is waiting for Key Vault or still under way: wait for Key Vault to answer, then run the census again.`;
+	let acknowledge = `run \`${COMMAND} acknowledge ${record.attempt}\`; ${what.owner}`;
+	if (record.unknownAt) {
+		return `${head}. Its outcome is unknown since ${at(record.unknownAt)}: ${acknowledge}.`;
+	}
+	if (!record.running) {
+		return `${head}. ${
+			processName(record)
+		} is gone, so what it got, if anything, is lost: ${acknowledge}.`;
+	}
+	return `${head}. It is waiting for Key Vault or still under way in ${
+		processName(record, false)
+	}: wait for it to finish, then run the census again.`;
+}
+
+/** The process that wrote a custody record, as its connections name it. */
+function processName(record: CustodyRecord, capital = true): string {
+	let name = record.process
+		? `process ${JSON.stringify(record.process)}`
+		: "the process that wrote it";
+	return capital ? name[0]!.toUpperCase() + name.slice(1) : name;
 }
 
 function legacyLine(claim: LegacyClaim): string {
@@ -368,20 +383,22 @@ export async function runCredentials(
 			return certified ? EXIT.done : EXIT.blocked;
 		}
 		case "acknowledge": {
-			// One still waiting for Key Vault, or under way, may yet store what it got: it isn't the
-			// operator's to drop, only one whose outcome is unknown is.
-			let record = (await store.custody()).find(value => value.attempt === command.attempt);
-			if (record && !record.unknownAt) {
-				print(
-					`Not acknowledged: ${command.attempt} is still waiting for Key Vault or under way, and may yet store what it got. It can be acknowledged only once its outcome is unknown; until then, wait for Key Vault to answer, then run the census again.`,
-				);
-				return EXIT.blocked;
-			}
-			if (record && await store.acknowledge(command.attempt)) {
+			// Storage decides in one write: a record whose process is still connected, and whose
+			// outcome isn't unknown, may yet be stored by it, so it isn't the operator's to drop.
+			let answer = await store.acknowledge(command.attempt);
+			if (answer === "acknowledged") {
 				print(
 					`Acknowledged ${command.attempt}: its custody record is gone, and what it got, if anything, is lost.`,
 				);
 				return EXIT.done;
+			}
+			if (answer === "running") {
+				let record = (await store.custody()).find(value => value.attempt === command.attempt);
+				let where = record ? processName(record, false) : "the process that wrote it";
+				print(
+					`Not acknowledged: ${command.attempt} is still waiting for Key Vault or under way in ${where}, and may yet store what it got. Wait for it to finish, or stop that process, then run the census again.`,
+				);
+				return EXIT.blocked;
 			}
 			print(
 				`No custody record ${command.attempt}: its attempt settled it, or it was acknowledged.`,
