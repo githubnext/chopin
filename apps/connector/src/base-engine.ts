@@ -2,6 +2,7 @@ import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { BaseBuildReport, BaseCheckpoint } from "./base-build";
 import { baseBuildRequest, classifyConnectorError } from "./machine";
+import { ConnectorError } from "./mcp";
 import { delay } from "./reconnect";
 import { type hostSnapshotPaths, runHostSnapshots } from "./snapshot-engine";
 import { snapshotObject } from "./snapshot-json";
@@ -154,7 +155,7 @@ export async function engineCheckpoint(
 	};
 }
 
-export async function reportBase(
+async function sendBaseReport(
 	url: string,
 	machine: string,
 	baseId: string,
@@ -180,5 +181,27 @@ export async function reportBase(
 			if (attempt >= 2 || signal.aborted || classifyConnectorError(error) !== "retry") throw error;
 			await delay(1_000 * (attempt + 1), signal);
 		}
+	}
+}
+
+export async function reportBase(
+	url: string,
+	machine: string,
+	baseId: string,
+	report: BaseBuildReport,
+	signal: AbortSignal,
+) {
+	try {
+		await sendBaseReport(url, machine, baseId, report, signal);
+	} catch (error) {
+		if (
+			"failed" in report && report.reason !== undefined && !signal.aborted
+			&& error instanceof ConnectorError && error.status === 400
+			&& error.code === "invalid-request"
+		) {
+			await sendBaseReport(url, machine, baseId, { lease: report.lease, failed: true }, signal);
+			return;
+		}
+		throw error;
 	}
 }

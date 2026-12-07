@@ -353,8 +353,12 @@ type Options = {
 	 * page open but hidden or unfocused doesn't count.
 	 */
 	documentFocused?: (documentId: string) => boolean;
-	/** Says something in a document's Chat about its Planner, such as what a lost machine took with it. */
-	plannerNotice?: (documentId: string, text: string) => void;
+	/**
+	 * Says something in a document's Chat about its Planner, such as what a lost machine took with
+	 * it. With `id`, posts at most once for that id across restarts (`Chat.noticeOnce`); returning
+	 * `false` (or rejecting) means the notice wasn't persisted and may be tried again.
+	 */
+	plannerNotice?: (documentId: string, text: string, id?: string) => unknown;
 	/**
 	 * Posts an operator's line in a document's Chat, once for `id` however often it is asked
 	 * (`POST /api/pool/notices`); resolves once it is there.
@@ -1093,6 +1097,46 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** Each wanted base's revision this process asked for last (`takeBasePushes`), by key. */
 	let wantedSeen = new Map<string, number>();
 	let basesRefreshedAt: number | undefined;
+	const MAX_TOLD_TOO_LARGE = 10_000;
+	let toldTooLarge = new Map<string, symbol>();
+	function tellBaseTooLarge(key: BaseKey, commit: string, documents: readonly string[]) {
+		let post = options.plannerNotice;
+		if (!post || documents.length === 0) return;
+		let line = NOTICES["base-too-large"](commit.slice(0, 7));
+		let scope = `${key.repositoryId}\0${key.os}\0${key.image}\0${commit}`;
+		let digest = createHash("sha256").update(scope).digest("hex").slice(0, 24);
+		for (let documentId of documents) {
+			let seen = `${documentId}\0${scope}`;
+			let existing = toldTooLarge.get(seen);
+			if (existing !== undefined) {
+				toldTooLarge.delete(seen);
+				toldTooLarge.set(seen, existing);
+				continue;
+			}
+			if (toldTooLarge.size >= MAX_TOLD_TOO_LARGE) {
+				let oldest = toldTooLarge.keys().next().value;
+				if (oldest !== undefined) toldTooLarge.delete(oldest);
+			}
+			let attempt = Symbol();
+			toldTooLarge.set(seen, attempt);
+			let noticeId = `base-too-large:${documentId}:${digest}`;
+			let result: unknown;
+			try {
+				result = post(documentId, line, noticeId);
+			} catch {
+				if (toldTooLarge.get(seen) === attempt) toldTooLarge.delete(seen);
+				continue;
+			}
+			void Promise.resolve(result).then(
+				posted => {
+					if (posted === false && toldTooLarge.get(seen) === attempt) toldTooLarge.delete(seen);
+				},
+				() => {
+					if (toldTooLarge.get(seen) === attempt) toldTooLarge.delete(seen);
+				},
+			);
+		}
+	}
 	/**
 	 * Each builder lease being written to storage as its machine is leased (`persist-lease`), with
 	 * the token its machine asked with, which must still be its own as it is written, and, for a
@@ -7539,8 +7583,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let told = baseBuilds!.unbuildable(offered, pushes);
 			if (told) {
 				if (wanted !== undefined) fulfilWanted(offered.key, wanted);
-				let line = NOTICES["base-too-large"](commit.slice(0, 7));
-				for (let documentId of told) options.plannerNotice?.(documentId, line);
+				tellBaseTooLarge(offered.key, commit, told);
 			}
 			commit = undefined;
 		}
@@ -7731,8 +7774,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						+ `image=${lease.image} final=${final}`,
 				);
 				if (final) {
-					let line = NOTICES["base-too-large"](lease.commit.slice(0, 7));
-					for (let documentId of failed) options.plannerNotice?.(documentId, line);
+					tellBaseTooLarge(key, lease.commit, failed);
 				}
 			}
 			return new Response(null, { status: 204 });

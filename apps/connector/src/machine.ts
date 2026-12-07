@@ -992,6 +992,7 @@ export async function baseBuildRequest(
 				|| response.status === 403 && value?.error === "attestation-required")
 		) return undefined;
 		let code = value?.error === CONNECTOR_UPDATE_REQUIRED || value?.error === "machine-revoked"
+				|| (response.status === 400 && value?.error === "invalid-request")
 			? value.error
 			: `http-${response.status}`;
 		throw new ConnectorError(

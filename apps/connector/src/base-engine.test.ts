@@ -426,6 +426,80 @@ test("a report of a failed build counts when Chopin takes it with nothing to say
 	}
 });
 
+test("a too-large failure report an older server refuses as invalid-request is resent once without reason", async () => {
+	let signal = new AbortController().signal;
+	let tooLarge: BaseBuildReport = { lease: PUBLISHED.lease, failed: true, reason: "too-large" };
+	let plain: BaseBuildReport = { lease: PUBLISHED.lease, failed: true };
+	let invalid = () =>
+		Response.json(
+			{ error: "invalid-request", message: "The request has a field this route doesn't take." },
+			{ status: 400 },
+		);
+	{
+		await using server = chopin([invalid, () => new Response(null, { status: 204 })]);
+		let started = performance.now();
+		await reportBase(server.url, "machine", BASE, tooLarge, signal);
+		expect(server.posts).toEqual([tooLarge, plain]);
+		expect(performance.now() - started).toBeLessThan(900);
+	}
+	{
+		await using server = chopin([
+			invalid,
+			() => new Response(null, { status: 503 }),
+			() => new Response(null, { status: 204 }),
+		]);
+		await reportBase(server.url, "machine", BASE, tooLarge, signal);
+		expect(server.posts).toEqual([tooLarge, plain, plain]);
+	}
+	{
+		await using server = chopin([invalid, invalid]);
+		await expect(reportBase(server.url, "machine", BASE, tooLarge, signal)).rejects.toThrow();
+		expect(server.posts).toEqual([tooLarge, plain]);
+	}
+	for (
+		let [label, report, reply] of [
+			["400 without invalid-request", tooLarge, () => new Response("bad request", { status: 400 })],
+			[
+				"400 with another error code",
+				tooLarge,
+				() => Response.json({ error: "bad-header" }, { status: 400 }),
+			],
+			[
+				"403 refusal",
+				tooLarge,
+				() => Response.json({ error: "attestation-invalid" }, { status: 403 }),
+			],
+			["409 run-unknown", tooLarge, () => Response.json({ error: "run-unknown" }, { status: 409 })],
+			["plain failure", plain, invalid],
+			["published base", PUBLISHED, invalid],
+		] as const
+	) {
+		await using server = chopin([reply, () => new Response(null, { status: 204 })]);
+		await expect(reportBase(server.url, "machine", BASE, report, signal), label).rejects.toThrow();
+		expect(server.posts, label).toEqual([report]);
+	}
+	{
+		let stop = new AbortController();
+		let posts: unknown[] = [];
+		let server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				posts.push(await request.json());
+				stop.abort();
+				return invalid();
+			},
+		});
+		try {
+			await expect(reportBase(server.url.origin, "machine", BASE, tooLarge, stop.signal)).rejects
+				.toThrow();
+			expect(posts).toEqual([tooLarge]);
+		} finally {
+			server.stop(true);
+		}
+	}
+});
+
 test(
 	"a report Chopin can't take yet is tried three times, a second and then two apart, and a stopped build reports nothing",
 	async () => {
