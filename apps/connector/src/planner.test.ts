@@ -1,4 +1,4 @@
-import { afterAll, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { HOST_SANDBOX, hostSandbox } from "./testing/host-sandbox";
 import { awaitingStart, NoRoom } from "./sandbox";
 import { roomRefusal } from "@chopin/protocol/agent-failure";
@@ -25,6 +25,7 @@ import { guestPlannerSlot } from "./guests";
 import { localCheckouts } from "./testing/local-checkouts";
 import { AgentStore } from "./machine-store";
 import { CONNECTOR_PROTOCOL } from "./version";
+import { forgetExchanges } from "./machine";
 
 /**
  * A fake Chopin, as `Bun.serve` makes one, that also answers a launch's asking for its GitHub token
@@ -48,6 +49,11 @@ function serve(options: {
 
 let scratch = await mkdtemp(join(tmpdir(), "chopin-planner-"));
 afterAll(() => rm(scratch, { recursive: true, force: true }));
+
+// What a Chopin's metadata said of token exchange is kept by its URL, and these tests' Chopins, which answer any route,
+// can be given the port of one in another file that took exchange: each test starts and ends with nothing learned.
+beforeEach(() => forgetExchanges());
+afterEach(() => forgetExchanges());
 
 const MACHINE = `chopin_m_${"M".repeat(43)}`;
 /**
