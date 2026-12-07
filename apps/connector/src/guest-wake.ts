@@ -1454,6 +1454,7 @@ export async function guestWake(
 									all_proxy: session.proxy,
 									NO_PROXY: GUEST_NO_PROXY,
 									no_proxy: GUEST_NO_PROXY,
+									NODE_USE_ENV_PROXY: "1",
 								};
 								let files = launchId === credentialLaunchId
 									? undefined

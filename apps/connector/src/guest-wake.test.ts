@@ -1704,6 +1704,7 @@ describe("guestWake and guestSave", () => {
 		await new Promise(resolve => setTimeout(resolve, 20));
 		expect(startedArgs).toHaveLength(1);
 		expect(startedArgs[0]!.env.HTTPS_PROXY).toBe(session.proxy);
+		expect(startedArgs[0]!.env.NODE_USE_ENV_PROXY).toBe("1");
 		expect(startedArgs[0]!.env.CHOPIN_PLANNER_TOKEN_FILE).toBe(
 			`/run/chopin/launches/${guestSlotId(DOC)}/planner`,
 		);

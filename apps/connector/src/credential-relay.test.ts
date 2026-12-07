@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
+import { connect as tcpConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -82,6 +83,14 @@ function rawUpgrade(
 		req.once("error", reject);
 		req.end();
 	});
+}
+
+function encodeServerTextFrame(payload: Buffer): Buffer {
+	let header = Buffer.alloc(4);
+	header[0] = 0x81;
+	header[1] = 126;
+	header.writeUInt16BE(payload.byteLength, 2);
+	return Buffer.concat([header, payload]);
 }
 
 describe("launch relay credential custody (bridge, mcp, planner)", () => {
@@ -999,8 +1008,9 @@ ws.addEventListener("error", () => process.exit(1));
 		}
 	});
 
-	test("Planner relay keeps slot until upstream TCP closes, enforces forced-close deadline, destroys immediately on launch close, and bounds slow-peer buffering", async () => {
+	test("Planner relay keeps slot until upstream TCP closes, enforces forced-close deadline, destroys immediately on launch close, and bounds slow-peer buffering in both directions", async () => {
 		let pauseUpstream = false;
+		let floodClient = false;
 		let upstreamClosed = 0;
 		let openSockets: Array<import("node:stream").Duplex> = [];
 		let server = createHttpServer();
@@ -1024,8 +1034,27 @@ ws.addEventListener("error", () => process.exit(1));
 				`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nSec-WebSocket-Protocol: chopin.agent.v1\r\n\r\n`,
 			);
 			// Intentionally ignore client close frames so TCP stays open until relay forces destroy!
-			if (pauseUpstream) socket.pause();
-			else socket.on("data", () => {});
+			if (pauseUpstream) {
+				socket.pause();
+			} else if (floodClient) {
+				socket.on("data", () => {});
+				// Send individually permitted 4 KiB text frames (well below 16 KiB maxQueueBytes)
+				// until the stalled client triggers cumulative slow-consumer backpressure!
+				let frame = encodeServerTextFrame(Buffer.alloc(4 * 1024, 0x79));
+				let sent = 0;
+				let pump = () => {
+					while (!socket.destroyed && sent < 4096) {
+						sent++;
+						if (!socket.write(frame)) {
+							socket.once("drain", pump);
+							return;
+						}
+					}
+				};
+				setTimeout(pump, 10);
+			} else {
+				socket.on("data", () => {});
+			}
 		});
 		await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
 		let port = (server.address() as { port: number }).port;
@@ -1084,37 +1113,104 @@ ws.addEventListener("error", () => process.exit(1));
 			await Bun.sleep(50);
 			expect(upstreamClosed).toBe(beforeFast + 1);
 
-			// 3. Stalled upstream peer triggers bounded-queue close (1011) and releases slot without unbounded buffering
+			// 3a. Client -> upstream cumulative backpressure with individually permitted messages (4 KiB < 16 KiB)
 			pauseUpstream = true;
 			let pBounded = relay.openPlanner!({
 				origin: `http://127.0.0.1:${port}`,
 				token: () => "chopin_p_real",
 				maxSockets: 1,
-				maxQueueBytes: 4096,
+				maxQueueBytes: 16 * 1024,
 			});
 			let closeCode = await new Promise<number>((resolve, reject) => {
 				let ws = connectWs(pBounded.hostUrl.replace(/^http:/, "ws:"), {
 					protocols: ["chopin.agent.v1"],
 					headers: { Authorization: `Bearer ${pBounded.standIn}` },
 				});
-				let chunk = "x".repeat(64 * 1024);
+				let chunk = "x".repeat(4 * 1024);
+				let timer: ReturnType<typeof setInterval> | undefined;
+				let done = (code: number) => {
+					if (timer) clearInterval(timer);
+					resolve(code);
+				};
 				ws.addEventListener("open", () => {
-					for (let i = 0; i < 64 && ws.readyState === 1; i++) {
-						ws.send(chunk);
-					}
+					timer = setInterval(() => {
+						for (let i = 0; i < 64 && ws.readyState === 1; i++) {
+							ws.send(chunk);
+						}
+					}, 2);
 				});
-				ws.addEventListener("close", ev => resolve(ev.code));
-				ws.addEventListener("error", () => resolve(1006));
-				setTimeout(() => reject(new Error("expected backpressure close")), 3_000);
+				ws.addEventListener("close", ev => done(ev.code));
+				ws.addEventListener("error", () => done(1006));
+				setTimeout(() => {
+					if (timer) clearInterval(timer);
+					reject(new Error("expected client->upstream cumulative backpressure close"));
+				}, 5_000);
 			});
 			expect(closeCode).toBe(1011);
 			await Bun.sleep(50);
 			pauseUpstream = false;
-			let afterBackpressure = await rawUpgrade(pBounded.hostUrl, {
+			let afterClientBackpressure = await rawUpgrade(pBounded.hostUrl, {
 				Authorization: `Bearer ${pBounded.standIn}`,
 				"Sec-WebSocket-Protocol": "chopin.agent.v1",
 			});
-			expect(afterBackpressure.status).toBe(101);
+			expect(afterClientBackpressure.status).toBe(101);
+			await Bun.sleep(150);
+
+			// 3b. Upstream -> client cumulative backpressure with individually permitted messages (4 KiB < 16 KiB)
+			floodClient = true;
+			let beforeSlowClient = upstreamClosed;
+			let slowTarget = new URL(pBounded.hostUrl);
+			let slowClosed = await new Promise<boolean>((resolve, reject) => {
+				let sock = tcpConnect(Number(slowTarget.port), slowTarget.hostname, () => {
+					openSockets.push(sock);
+					let key = Buffer.from("slow-client-key!").toString("base64");
+					sock.write(
+						`GET ${slowTarget.pathname} HTTP/1.1\r\n`
+							+ `Host: ${slowTarget.host}\r\n`
+							+ `Upgrade: websocket\r\n`
+							+ `Connection: Upgrade\r\n`
+							+ `Sec-WebSocket-Version: 13\r\n`
+							+ `Sec-WebSocket-Key: ${key}\r\n`
+							+ `Sec-WebSocket-Protocol: chopin.agent.v1\r\n`
+							+ `Authorization: Bearer ${pBounded.standIn}\r\n\r\n`,
+					);
+				});
+				let headerBuf = "";
+				let upgraded = false;
+				sock.on("data", chunk => {
+					if (upgraded) return;
+					headerBuf += chunk.toString("latin1");
+					if (headerBuf.includes("\r\n\r\n")) {
+						upgraded = true;
+						// Stop draining the TCP socket so relay's outbound buffer accumulates past maxQueueBytes!
+						sock.pause();
+					}
+				});
+				sock.once("close", () => resolve(true));
+				sock.once("error", () => resolve(true));
+				// Poll for upstream destruction (the relay destroys upstream immediately when slow-consumer trips,
+				// even while the paused client socket hasn't read the close frame yet).
+				let poll = setInterval(() => {
+					if (upstreamClosed > beforeSlowClient) {
+						clearInterval(poll);
+						sock.destroy();
+						resolve(true);
+					}
+				}, 15);
+				setTimeout(() => {
+					clearInterval(poll);
+					sock.destroy();
+					reject(new Error("expected upstream->client cumulative backpressure close"));
+				}, 5_000);
+			});
+			expect(slowClosed).toBe(true);
+			floodClient = false;
+			await Bun.sleep(50);
+			let afterUpstreamBackpressure = await rawUpgrade(pBounded.hostUrl, {
+				Authorization: `Bearer ${pBounded.standIn}`,
+				"Sec-WebSocket-Protocol": "chopin.agent.v1",
+			});
+			expect(afterUpstreamBackpressure.status).toBe(101);
 			p.close();
 			pBounded.close();
 		} finally {
