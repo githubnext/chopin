@@ -88,6 +88,40 @@ describe("socket open-channel freshness and one-shot consumption", () => {
 		// Any mutation on this channel bumps its epoch and invalidates the snapshot immediately.
 		epochs.mark(rec.id);
 		expect(freshOpenChannel(carried, rec.id, check)).toBeUndefined();
+
+		// While a mutation is in flight (`begin` .. `end`), even a snapshot stamped with the current
+		// epoch is rejected until the write finishes.
+		epochs.begin(rec.id);
+		let duringWrite = { channel: rec, epoch: epochs.epoch(rec.id), at: now };
+		expect(epochs.busy(rec.id)).toBe(true);
+		expect(freshOpenChannel(duringWrite, rec.id, check)).toBeUndefined();
+		epochs.end(rec.id);
+		expect(epochs.busy(rec.id)).toBe(false);
+		expect(freshOpenChannel(duringWrite, rec.id, check)).toBeUndefined();
+	});
+
+	it("bounds tracked channel entries with a fail-closed eviction floor", () => {
+		let epochs = new ChannelMutationEpochs(2);
+		let now = 3_000;
+		let check = {
+			epochs,
+			repositoryId: "R_score",
+			deleting: () => false,
+			archiving: () => false,
+			recentlyDeleted: () => false,
+			now: () => now,
+		};
+		let first = channel({ id: "ch-1" });
+		epochs.mark("ch-1");
+		let carried = { channel: first, epoch: epochs.epoch("ch-1"), at: now };
+		expect(freshOpenChannel(carried, "ch-1", check)).toBe(first);
+
+		// Mutating two more channels evicts ch-1 and raises the floor past ch-1's old epoch.
+		epochs.mark("ch-2");
+		epochs.mark("ch-3");
+		expect(epochs.size).toBe(2);
+		expect(freshOpenChannel(carried, "ch-1", check)).toBeUndefined();
+		expect(epochs.epoch("ch-1")).toBeGreaterThan(carried.epoch);
 	});
 
 	it("consumes openChannel once on first plan:open and forces a fresh read on any subsequent open or post-archive open", () => {
@@ -128,7 +162,7 @@ describe("socket open-channel freshness and one-shot consumption", () => {
 		expect(raced.openChannel).toBeUndefined();
 	});
 
-	it("bumps a channel's epoch on every ChannelStore mutator and on title-changing commits", async () => {
+	it("bumps a channel's epoch on every ChannelStore mutator, commit, and replace, and forgets deleted ids", async () => {
 		let storage = new MemoryStorage();
 		let epochs = new ChannelMutationEpochs();
 		trackChannelMutations(storage, epochs);
@@ -186,19 +220,19 @@ describe("socket open-channel freshness and one-shot consumption", () => {
 				channelId,
 				() => storage.channels.restore({ id: channelId, now: atSecond(6) }),
 			);
-			// Regular edit without title does not invalidate channel metadata; title-changing commit does.
-			let beforePlainCommit = epochs.epoch(channelId);
-			await storage.collaboration.commit({
-				channelId,
-				lease,
-				expectedRevision: 0,
-				operationId: "op-plain",
-				epoch: "e1",
-				update: new Uint8Array([1]),
-				events: [],
-				now: atSecond(7),
-			});
-			expect(epochs.epoch(channelId)).toBe(beforePlainCommit);
+			// Both plain commits (which advance revision and updatedAt) and title-changing commits bump
+			// the epoch, as does collaboration.replace (which updates updatedAt and optionally title).
+			await assertBumps(channelId, () =>
+				storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					operationId: "op-plain",
+					epoch: "e1",
+					update: new Uint8Array([1]),
+					events: [],
+					now: atSecond(7),
+				}));
 			await assertBumps(channelId, () =>
 				storage.collaboration.commit({
 					channelId,
@@ -211,10 +245,27 @@ describe("socket open-channel freshness and one-shot consumption", () => {
 					title: "Retitled via commit",
 					now: atSecond(8),
 				}));
-			// Delete bumps both the parent and its cascaded child.
+			await assertBumps(channelId, () =>
+				storage.collaboration.replace({
+					channelId,
+					lease,
+					expectedRevision: 2,
+					operationId: "op-replace",
+					generation: "gen-replace",
+					epoch: "e2",
+					source: "# Replaced\n",
+					sourceHash: "sha256:replaced",
+					document: new Uint8Array([3]),
+					sidecar: { version: 1, revision: 3 },
+					title: "Replaced title",
+					now: atSecond(9),
+				}));
+			// Delete bumps the epoch for both parent and cascaded child, and forgets both entries so
+			// deleted ids never accumulate in memory.
 			let childBeforeDelete = epochs.epoch(child.id);
 			await assertBumps(channelId, () => storage.channels.delete({ id: channelId, lease }));
 			expect(epochs.epoch(child.id)).toBeGreaterThan(childBeforeDelete);
+			expect(epochs.size).toBe(0);
 		} finally {
 			await storage.close();
 		}

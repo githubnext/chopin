@@ -4,10 +4,13 @@ import type { StorageAdapter } from "../storage/port";
 /** Maximum age of an admitted channel snapshot reused during one socket's open + first `plan:open`. */
 export const OPEN_CHANNEL_MAX_AGE_MS = 5_000;
 
+/** Upper bound on per-channel epoch entries kept in memory before LRU eviction fails closed. */
+export const MAX_TRACKED_CHANNELS = 10_000;
+
 /**
  * Per-socket one-shot snapshot of the channel row read during `/ws` admission (`admit`),
- * valid only while no channel mutation (`ChannelMutationEpochs`) has occurred and within
- * `OPEN_CHANNEL_MAX_AGE_MS`. Never shared across sockets.
+ * valid only while no channel mutation (`ChannelMutationEpochs`) is in flight or has landed since
+ * the read and within `OPEN_CHANNEL_MAX_AGE_MS`. Never shared across sockets.
  */
 export type SocketOpenChannel = {
 	channel: ChannelRecord;
@@ -16,20 +19,60 @@ export type SocketOpenChannel = {
 };
 
 /**
- * Monotonic per-channel mutation counter tracking channel metadata/lifecycle writes on this single
- * writer process so an opening socket can safely skip duplicate `channels.get` reads while
- * invalidating immediately on any archive, restore, delete, rename, full-width, description, or
- * runner-needs update.
+ * Bounded monotonic per-channel mutation tracker for this single writer process. Every tracked
+ * channel write calls `begin(id)` before touching storage and `end(id)` in `finally`, so opening
+ * sockets never carry or reuse a snapshot while a write is in flight or after any write lands.
+ * Evicting the oldest entry past `maxEntries` raises a fail-closed floor so evicted ids never
+ * match a pre-eviction epoch.
  */
 export class ChannelMutationEpochs {
 	#epochs = new Map<string, number>();
+	#inFlight = new Map<string, number>();
+	#evictedFloor = 0;
+
+	constructor(private maxEntries = MAX_TRACKED_CHANNELS) {}
 
 	epoch(channelId: string): number {
-		return this.#epochs.get(channelId) ?? 0;
+		return this.#epochs.get(channelId) ?? this.#evictedFloor;
+	}
+
+	busy(channelId: string): boolean {
+		return (this.#inFlight.get(channelId) ?? 0) > 0;
 	}
 
 	mark(channelId: string): void {
-		this.#epochs.set(channelId, (this.#epochs.get(channelId) ?? 0) + 1);
+		let next = Math.max(this.epoch(channelId), this.#evictedFloor) + 1;
+		this.#epochs.delete(channelId);
+		this.#epochs.set(channelId, next);
+		while (this.#epochs.size > this.maxEntries) {
+			let oldest = this.#epochs.entries().next().value;
+			if (!oldest) break;
+			this.#epochs.delete(oldest[0]);
+			this.#evictedFloor = Math.max(this.#evictedFloor, oldest[1]) + 1;
+		}
+	}
+
+	begin(channelId: string): void {
+		this.#inFlight.set(channelId, (this.#inFlight.get(channelId) ?? 0) + 1);
+		this.mark(channelId);
+	}
+
+	end(channelId: string): void {
+		this.mark(channelId);
+		let left = (this.#inFlight.get(channelId) ?? 1) - 1;
+		if (left > 0) this.#inFlight.set(channelId, left);
+		else this.#inFlight.delete(channelId);
+	}
+
+	/** Drops a deleted channel's entry while raising the fail-closed floor past its last epoch. */
+	forget(channelId: string): void {
+		let current = this.#epochs.get(channelId);
+		this.#epochs.delete(channelId);
+		this.#evictedFloor = Math.max(this.#evictedFloor, current ?? this.#evictedFloor) + 1;
+	}
+
+	get size(): number {
+		return this.#epochs.size;
 	}
 }
 
@@ -59,6 +102,7 @@ export function freshOpenChannel(
 		check.deleting(channelId)
 		|| check.archiving(channelId)
 		|| check.recentlyDeleted(channelId)
+		|| check.epochs.busy(channelId)
 	) {
 		return undefined;
 	}
@@ -82,30 +126,27 @@ export function takeOpenChannel(
 }
 
 /**
- * Wraps every mutator on `storage.channels` (plus title-changing `storage.collaboration.commit`)
- * so every in-process write to `channels` bumps `epochs` before and after the write.
+ * Wraps every mutator on `storage.channels` plus `storage.collaboration.commit` and
+ * `storage.collaboration.replace` (covering every `UPDATE`/`DELETE` on `channels`) so every
+ * in-process channel write marks `epochs` in flight before touching storage and bumps it on exit.
  */
 export function trackChannelMutations(
 	storage: Pick<StorageAdapter, "channels" | "collaboration">,
 	epochs: ChannelMutationEpochs,
 ): void {
 	let channels = storage.channels;
+	let origDelete = channels.delete.bind(channels);
 	let wrap = <A extends unknown[], R>(
 		fn: (...args: A) => Promise<R>,
 		idOf: (...args: A) => string,
-		extraAfter?: (result: R) => readonly string[],
 	) =>
 	async (...args: A): Promise<R> => {
 		let id = idOf(...args);
-		epochs.mark(id);
+		epochs.begin(id);
 		try {
-			let result = await fn(...args);
-			epochs.mark(id);
-			if (extraAfter) { for (let extra of extraAfter(result)) epochs.mark(extra); }
-			return result;
-		} catch (error) {
-			epochs.mark(id);
-			throw error;
+			return await fn(...args);
+		} finally {
+			epochs.end(id);
 		}
 	};
 	channels.rename = wrap(channels.rename.bind(channels), input => input.id);
@@ -115,23 +156,27 @@ export function trackChannelMutations(
 	channels.markPlannerReset = wrap(channels.markPlannerReset.bind(channels), id => id);
 	channels.archive = wrap(channels.archive.bind(channels), input => input.id);
 	channels.restore = wrap(channels.restore.bind(channels), input => input.id);
-	channels.delete = wrap(
-		channels.delete.bind(channels),
-		input => input.id,
-		deleted => deleted.map(row => row.id),
-	);
+	channels.delete = async input => {
+		epochs.begin(input.id);
+		let deleted: ChannelRecord[] | undefined;
+		try {
+			deleted = await origDelete(input);
+			return deleted;
+		} finally {
+			epochs.end(input.id);
+			if (deleted) { for (let row of deleted) epochs.forget(row.id); }
+		}
+	};
 	channels.publishDescription = wrap(
 		channels.publishDescription.bind(channels),
 		input => input.channelId,
 	);
-	let commit = storage.collaboration.commit.bind(storage.collaboration);
-	storage.collaboration.commit = async input => {
-		if (input.title === undefined) return commit(input);
-		epochs.mark(input.channelId);
-		try {
-			return await commit(input);
-		} finally {
-			epochs.mark(input.channelId);
-		}
-	};
+	storage.collaboration.commit = wrap(
+		storage.collaboration.commit.bind(storage.collaboration),
+		input => input.channelId,
+	);
+	storage.collaboration.replace = wrap(
+		storage.collaboration.replace.bind(storage.collaboration),
+		input => input.channelId,
+	);
 }
