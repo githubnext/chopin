@@ -3,19 +3,24 @@
 # Run it once, elevated (or as SYSTEM), on the Windows machine whose disk you turn into the guest image, then shut that
 # machine down cleanly and convert its disk with convert-guest.sh. See docs/sessions/guest-image-windows.md.
 #
-#   .\prepare-guest.ps1 -VirtioWinGuestTools C:\setup\virtio-win-guest-tools.exe -VirtioWinSha256 SHA256
+#   .\prepare-guest.ps1 -VirtioWinGuestTools C:\setup\virtio-win-guest-tools.exe -VirtioWinSha256 SHA256 `
+#     -VirtioWinIso C:\setup\virtio-win.iso -VirtioWinIsoSha256 ISO_SHA256
 #
-# identity.ps1 must be in the same folder as this script.
+# identity.ps1 and vsock-lock.ps1 must be in the same folder as this script.
 #
 # What it does, and why:
 #   - Installs the virtio-win guest tools after checking their SHA-256: the virtio drivers (viostor for the boot disk,
 #     NetKVM for the network), the QEMU guest agent and its VSS provider. The drivers are only staged here; Windows
 #     binds them when it first sees the virtio devices.
+#   - Stages the VirtIO socket driver (viosock) from the same release's ISO, which the guest tools don't install: the
+#     host reaches the guest's launcher over vsock. The driver opens its device to every account; the first-boot task
+#     shuts it to all but SYSTEM and the ChopinGuestBridge service, with vsock-lock.ps1 -Set.
 #   - Points the QEMU guest agent at COM1. Cloud Hypervisor has no named virtio-serial port, so the agent answers on
 #     the guest's serial port, which the host reaches through `--serial socket=PATH`. The agent answers only the
 #     commands the host uses. Emergency Management Services (EMS), which would hold COM1, is turned off.
-#   - Installs identity.ps1 in C:\Program Files\Chopin Guest. The host runs it at each wake to give a new chain its
-#     own computer name, MachineGuid and Windows Update client ID.
+#   - Installs identity.ps1 and vsock-lock.ps1 in C:\Program Files\Chopin Guest. The host runs identity.ps1 at each
+#     wake to give a new chain its own computer name, MachineGuid and Windows Update client ID; vsock-lock.ps1 checks
+#     at each cold boot that the VirtIO socket device is shut.
 #   - Turns on the OpenSSH server with key sign-in only, and removes its host keys: sshd makes new ones the first time it
 #     starts in each guest, so no two guests share a host key.
 #   - Keeps the page file on C:, where every checkpoint saves it, and encrypts it with a key Windows makes at each boot
@@ -40,6 +45,8 @@
 param(
 	[Parameter(Mandatory = $true)][string]$VirtioWinGuestTools,
 	[Parameter(Mandatory = $true)][string]$VirtioWinSha256,
+	[Parameter(Mandatory = $true)][string]$VirtioWinIso,
+	[Parameter(Mandatory = $true)][string]$VirtioWinIsoSha256,
 	[string]$GuestUser = 'Administrator',
 	[string]$DockerArchive,
 	[string]$DockerSha256
@@ -84,6 +91,19 @@ if (-not $Agent) { Stop-Prepare "the guest tools installed no QEMU-GA service. C
 $VssProvider = Get-Service -Name 'QEMU Guest Agent VSS Provider' -ErrorAction SilentlyContinue
 if (-not $VssProvider) { Stop-Prepare "the guest tools installed no QEMU Guest Agent VSS Provider, which the agent needs to freeze the disk. Check $Log." }
 
+# The VirtIO socket driver from the release's ISO, only at the SHA-256 the caller pinned, staged in the driver store:
+# Windows binds it when it first sees the vsock device, at convert-guest.sh's Cloud Hypervisor boot.
+Assert-Pinned $VirtioWinIso $VirtioWinIsoSha256 'virtio-win-VERSION.iso of the virtio-win release you pinned'
+$Iso = Mount-DiskImage -ImagePath $VirtioWinIso -PassThru
+try {
+	$Inf = "$(($Iso | Get-Volume).DriveLetter):\viosock\w11\amd64\viosock.inf"
+	if (-not (Test-Path -LiteralPath $Inf -PathType Leaf)) { Stop-Prepare "$VirtioWinIso has no viosock\w11\amd64\viosock.inf: pass the ISO of the release whose guest tools you pinned." }
+	$Staged = & pnputil.exe /add-driver $Inf 2>&1 | Out-String
+	if ($LASTEXITCODE -ne 0) { Stop-Prepare "pnputil /add-driver $Inf exited $($LASTEXITCODE): $Staged" }
+} finally {
+	Dismount-DiskImage -ImagePath $VirtioWinIso | Out-Null
+}
+
 # The agent on COM1, answering only the commands the host uses. --retry-path keeps it running instead of exiting when
 # it can't open the port. guest-exec and guest-exec-status run identity.ps1 at each wake. guest-fsfreeze-freeze-list
 # freezes C: alone: VSS refuses the volume of a read-only FAT32 tools disk, so with one attached a freeze of every
@@ -96,12 +116,15 @@ $Commands = 'guest-sync', 'guest-sync-delimited', 'guest-ping', 'guest-info', 'g
 	'guest-exec', 'guest-exec-status'
 Set-ItemProperty -LiteralPath $AgentKey -Name ImagePath -Value ('"{0}" -d -m isa-serial -p COM1 --retry-path --allow-rpcs={1}' -f $Matches[1], ($Commands -join ','))
 
-# identity.ps1, which the host runs at each wake, where only administrators can change it.
+# identity.ps1, which the host runs at each wake, and vsock-lock.ps1, where only administrators can change them.
 $Identity = Join-Path $PSScriptRoot 'identity.ps1'
 if (-not (Test-Path -LiteralPath $Identity -PathType Leaf)) { Stop-Prepare "identity.ps1 must be next to this script ($PSScriptRoot)." }
+$VsockLock = Join-Path $PSScriptRoot 'vsock-lock.ps1'
+if (-not (Test-Path -LiteralPath $VsockLock -PathType Leaf)) { Stop-Prepare "vsock-lock.ps1 must be next to this script ($PSScriptRoot)." }
 $GuestDir = Join-Path $env:ProgramFiles 'Chopin Guest'
 New-Item -ItemType Directory -Force $GuestDir | Out-Null
 Copy-Item -LiteralPath $Identity -Destination (Join-Path $GuestDir 'identity.ps1') -Force
+Copy-Item -LiteralPath $VsockLock -Destination (Join-Path $GuestDir 'vsock-lock.ps1') -Force
 Remove-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Chopin\Guest' -Name Chain -ErrorAction SilentlyContinue
 Set-Service -Name 'QEMU-GA' -StartupType Automatic
 foreach ($Arguments in @(@('/ems', '{current}', 'off'), @('/bootems', '{bootmgr}', 'off'))) {
@@ -289,6 +312,11 @@ try {
 		New-ItemProperty -LiteralPath $Policy -Name CacheIsPowerProtected -PropertyType DWord -Value 1 -Force | Out-Null
 		"Write cache of $($Disk.InstanceId): on, power-protected"
 	}
+	# The VirtIO socket device shut to all but SYSTEM and the ChopinGuestBridge service, and a launch account refused it.
+	# The security is the device's own, so it holds at every later boot while the device stays in PCI slot 5.
+	$Locked = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:ProgramFiles 'Chopin Guest\vsock-lock.ps1') -Set 2>&1 | Out-String
+	if ($LASTEXITCODE -ne 0) { throw "The VirtIO socket device couldn't be shut: $($Locked.Trim())" }
+	$Locked.Trim()
 	# A launch account, a member of BUILTIN\Agent Users as the account of each isolation session is, may create nothing
 	# directly in C:\ProgramData, where it could leave something for another launch. A throwaway account in that group
 	# alone signs in and tries to create a folder and a file there; it is deleted however that ends, and a probe that

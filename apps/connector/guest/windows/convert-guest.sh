@@ -225,12 +225,12 @@ ch_wait_exit() {
 # Starts Cloud Hypervisor, as the VMMs' user, on the disk lent to it ($disk_fd) with the devices a Planner's VM has, its
 # agent socket $1, for at most $2 seconds.
 ch_start() {
-  rm -f "$1" "$run/api.sock"
+  rm -f "$1" "$run/api.sock" "$run/vsock.sock"
   ch_api="$run/api.sock"
   timeout -k 10 "$2" "${as_vmm[@]}" cloud-hypervisor --api-socket path="$ch_api" --firmware "$work/CLOUDHV.fd" \
     --disk "path=/proc/self/fd/$disk_fd,image_type=raw,direct=off,pci_device_id=1,serial=$disk_serial" \
     --cpus boot="$cpus",kvm_hyperv=on --memory size="$memory" --net tap="$tap",pci_device_id=2 --rng src=/dev/urandom,pci_device_id=3 \
-    --serial socket="$1" --console off > "$work/ch.log" 2>&1 &
+    --vsock "cid=3,socket=$run/vsock.sock,pci_device_id=5" --serial socket="$1" --console off > "$work/ch.log" 2>&1 &
   ch_job=$!
 }
 # Runs PowerShell commands ($2) in the guest through the agent on socket $1, and prints their output.
@@ -294,6 +294,10 @@ python3 "$qga" "$run/agent.sock" call guest-fstrim > /dev/null || fail "TRIM thr
 if python3 "$qga" "$run/agent.sock" call guest-file-open '{"path":"C:\\Windows\\win.ini"}' > /dev/null 2>&1; then
   fail "the guest agent answers guest-file-open, so its list of allowed commands isn't set."
 fi
+# The VirtIO socket device, in slot 5, shut to all but SYSTEM and the ChopinGuestBridge service, with a launch account
+# refused it (vsock-lock.ps1 without -Set, which never changes the device's security): in this boot, where the
+# first-boot task shut it, and in a new copy's boot, where it must hold with nothing set again.
+vsock_lock='& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Chopin Guest\vsock-lock.ps1"'
 # Each check is a PowerShell condition that holds in a good image, then ~~ and what's wrong when it doesn't. Each runs
 # as its own small command, because the agent on a Windows serial port can lose a request of a few KiB (qga.py refuses
 # requests over 2 KiB).
@@ -316,6 +320,9 @@ checks=(
   'Test-Path "C:\Program Files\Chopin Guest\identity.ps1" ~~ identity.ps1 isn'"'"'t installed'
   '-not (Get-ItemProperty HKLM:\SOFTWARE\Chopin\Guest -ErrorAction SilentlyContinue).Chain ~~ the image already belongs to a chain'
   '(Get-Content C:\ProgramData\chopin-guest\launch-account-probe -ErrorAction SilentlyContinue) -eq "refused" ~~ the first-boot task didn'"'"'t show that a launch account can create nothing directly in C:\ProgramData'
+  'Test-Path "C:\Program Files\Chopin Guest\vsock-lock.ps1" ~~ vsock-lock.ps1 isn'"'"'t installed'
+  "\$($vsock_lock | Out-Null; \$LASTEXITCODE) -eq 0 ~~ the VirtIO socket device in slot 5 isn't shut to all but SYSTEM and the ChopinGuestBridge service, or a launch account can use it (run C:\Program Files\Chopin Guest\vsock-lock.ps1 in the image to see why)"
+  '@(netsh.exe winsock show catalog | Select-String "Virtio Vsock STREAM").Count -gt 0 ~~ Winsock has no VirtIO socket provider'
   '(Get-Acl C:\ProgramData\agent-desktop -ErrorAction Stop).GetSecurityDescriptorSddlForm("Owner, Access") -eq "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)" ~~ C:\ProgramData\agent-desktop isn'"'"'t the administrators'"'"' alone, as chopin windows setup makes it'
   '& { $launch = @((Get-LocalGroupMember -SID S-1-5-32-586 -ErrorAction Stop).SID.Value); @(Get-ChildItem -Force C:\ProgramData\agent-desktop -ErrorAction Stop | Where-Object { $u = $null; try { $u = Get-LocalUser -SID $_.Name -ErrorAction Stop } catch { }; -not $u -or $launch -contains $_.Name }).Count -eq 0 } ~~ C:\ProgramData\agent-desktop holds the folder of a launch account or of an account that is gone, or the launch accounts couldn'"'"'t be listed'
   '(Get-WindowsOptionalFeature -Online -FeatureName Containers-HNS).State -eq "Enabled" ~~ the Windows feature Containers-HNS isn'"'"'t on'
@@ -330,7 +337,7 @@ for check in "${checks[@]}"; do
   guest_ps "$run/agent.sock" "if (${check% ~~ *}) { exit 0 } else { exit 1 }" > /dev/null || bad+=("${check#* ~~ }")
 done
 (( ${#bad[@]} == 0 )) || fail "the guest failed its checks: $(IFS=';'; echo "${bad[*]}")."
-say "checks passed: agent allow list, TRIM, no cloud agent or provisioning files, administrator password replaced, page file on C: encrypted, no hibernation file, crash dump, error-report dump or script block log, no automatic updates, time zone, viostor boot driver, system disk write cache, sshd, identity.ps1, no chain, launch accounts refused in C:\ProgramData, agent-desktop's folder the administrators', Containers-HNS and Client-ProjFS on, NTLM to file shares refused, no program of chopin's"
+say "checks passed: agent allow list, TRIM, no cloud agent or provisioning files, administrator password replaced, page file on C: encrypted, no hibernation file, crash dump, error-report dump or script block log, no automatic updates, time zone, viostor boot driver, system disk write cache, sshd, identity.ps1, no chain, launch accounts refused in C:\ProgramData, the VirtIO socket device shut to all but SYSTEM and ChopinGuestBridge and a launch account refused it, its Winsock provider, agent-desktop's folder the administrators', Containers-HNS and Client-ProjFS on, NTLM to file shares refused, no program of chopin's"
 
 # The activation. For this step only, the guest gets a fixed address on the tap and a way out to Azure's KMS on TCP 1688,
 # which it asks by address; then its KMS host is set to Azure KMS's first address, the guest's address goes, and its
@@ -420,6 +427,8 @@ for attempt in 1 2; do
 done
 guest_ps "$run/copy.sock" "if ($licensed) { exit 0 } else { exit 1 }" > /dev/null ||
   fail "a new copy of the image boots unactivated: Windows doesn't keep its activation on a Planner's hardware."
+guest_ps "$run/copy.sock" "if (\$($vsock_lock | Out-Null; \$LASTEXITCODE) -eq 0) { exit 0 } else { exit 1 }" > /dev/null ||
+  fail "a new copy of the image doesn't keep its VirtIO socket device shut to all but SYSTEM and the ChopinGuestBridge service, or a launch account can use it."
 python3 "$qga" "$run/copy.sock" shutdown
 ch_wait_exit 300
 disk_owner "$copy" back
