@@ -644,25 +644,74 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 			}
 		});
 
-		test("reports whether a holder still has an active unexpired hold", async () => {
+		test("reports whether a holder still has an active unexpired hold scoped to its repository and claims staging sweep under the writer lease", async () => {
 			let storage = await openedStorage(factory);
 			try {
 				let { first, repositoryId, ref, lease } = await twoDocuments(storage);
 				let refs = storage.documentRefs;
 				let at = { repositoryId, ref };
 				let holder = await held(storage, lease, at, first, "create", undefined, NOW, SOON);
-				expect(await refs.hasActiveHold(holder, NOW)).toBe(true);
-				expect(await refs.hasActiveHold("other-holder", NOW)).toBe(false);
+				expect(await refs.hasActiveHold(repositoryId, holder, NOW)).toBe(true);
+				expect(await refs.hasActiveHold("R_other", holder, NOW)).toBe(false);
+				expect(await refs.hasActiveHold(repositoryId, "other-holder", NOW)).toBe(false);
 				// Expired at SOON: no longer active.
-				expect(await refs.hasActiveHold(holder, SOON)).toBe(false);
+				expect(await refs.hasActiveHold(repositoryId, holder, SOON)).toBe(false);
+
+				let stagedRef = `refs/chopin/staging/${holder}/0`;
+				await refs.staging(lease, {
+					repositoryId,
+					owner: "octo-org",
+					name: "score",
+					ref: stagedRef,
+					createdAt: NOW,
+				});
+				// Active hold skips sweep; too-fresh row (createdAt >= before) is gone; expired hold claims.
+				expect(
+					await refs.claimStagingSweep(lease, {
+						repositoryId,
+						ref: stagedRef,
+						holder,
+						now: NOW,
+						before: SOON,
+					}),
+				).toBe("skip");
+				expect(
+					await refs.claimStagingSweep(lease, {
+						repositoryId,
+						ref: stagedRef,
+						holder,
+						now: SOON,
+						before: NOW,
+					}),
+				).toBe("gone");
+				expect(
+					await refs.claimStagingSweep(lease, {
+						repositoryId,
+						ref: stagedRef,
+						holder,
+						now: SOON,
+						before: LATER,
+					}),
+				).toBe("claim");
+				// Missing staging ref reports gone.
+				expect(
+					await refs.claimStagingSweep(lease, {
+						repositoryId,
+						ref: "refs/chopin/staging/absent/0",
+						holder: "absent",
+						now: SOON,
+						before: LATER,
+					}),
+				).toBe("gone");
+
 				// Resolved unknown hold is no longer active even before its expiry.
 				await refs.unknown(lease, { ...at, holder });
-				expect(await refs.hasActiveHold(holder, NOW)).toBe(false);
+				expect(await refs.hasActiveHold(repositoryId, holder, NOW)).toBe(false);
 				// Released hold is no longer active.
 				let next = await held(storage, lease, at, first, "create", undefined, SOON, LATER);
-				expect(await refs.hasActiveHold(next, SOON)).toBe(true);
+				expect(await refs.hasActiveHold(repositoryId, next, SOON)).toBe(true);
 				await refs.release(lease, { ...at, holder: next });
-				expect(await refs.hasActiveHold(next, SOON)).toBe(false);
+				expect(await refs.hasActiveHold(repositoryId, next, SOON)).toBe(false);
 			} finally {
 				await storage.close();
 			}
@@ -706,6 +755,14 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 								name: "score",
 								ref: "refs/chopin/staging/x/1",
 								createdAt: NOW,
+							}),
+						() =>
+							refs.claimStagingSweep(lease, {
+								repositoryId,
+								ref: "refs/chopin/staging/x/1",
+								holder: "x",
+								now: NOW,
+								before: SOON,
 							}),
 						() => refs.unstaged(lease, { repositoryId, ref: "refs/chopin/staging/x/1" }),
 					]

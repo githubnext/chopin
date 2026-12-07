@@ -689,7 +689,11 @@ describe("git access metadata and write installation tokens", () => {
 			metadata: "read",
 			workflows: "write",
 		};
-		let workflowAllowed = false;
+		let workflowAllowed = new Set<string>();
+		let canonicalRepoBody: { status: number; body: unknown } = {
+			status: 200,
+			body: { id: 101, node_id: "R_kgDOscore", full_name: "octo-org/score" },
+		};
 		let runKind: "build" | "spike" = "spike";
 		let fetch = async (input: string | URL | Request, init?: RequestInit) => {
 			let url = new URL(
@@ -698,7 +702,6 @@ describe("git access metadata and write installation tokens", () => {
 			let method = init?.method ?? "GET";
 			let body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
 			let route = `${method} ${url.pathname}`;
-			let json = (value: unknown, status = 200) => Response.json(value, { status });
 			if (route === "GET /repos/octo-org/score/installation") {
 				return json({ id: 77, suspended_at: null, permissions: installationPermissions });
 			}
@@ -720,15 +723,13 @@ describe("git access metadata and write installation tokens", () => {
 					repositories: [{ id: 101, name: "score" }],
 				}, 201);
 			}
-			if (route === "GET /repos/octo-org/score") return json({ id: 101, node_id: "R_kgDOscore" });
-			if (route === "POST /graphql") {
-				return json({
-					data: { node: { id: "R_kgDOscore", databaseId: 101, nameWithOwner: "octo-org/score" } },
-				});
+			if (route === "GET /repos/octo-org/score") {
+				return json(canonicalRepoBody.body, canonicalRepoBody.status);
 			}
 			if (route === "DELETE /installation/token") return new Response(null, { status: 204 });
 			return json({ message: "Not Found" }, 404);
 		};
+		let isWorkflowAllowed = (repo: string) => workflowAllowed.has(repo.toLowerCase());
 		let app = new GitHubAppClient(
 			{ id: "4242", key: fileAppKey(privateKey) },
 			{ fetch, api: "https://api.github.test", clock: () => NOW },
@@ -739,13 +740,14 @@ describe("git access metadata and write installation tokens", () => {
 				id === "B_1"
 					? { kind: runKind, starter: "U_alice", documentId: "D_1", machineId: "M_1" }
 					: undefined,
-			workflowEdits: () => workflowAllowed,
+			workflowEdits: isWorkflowAllowed,
 		};
 		let mints = new AppInstallationTokens({
 			access: token => gitAccess(accessSources, token),
 			machineMay: async () => state.may,
+			workflowEdits: isWorkflowAllowed,
 			app,
-			signer: new AppSigner({ app, workflowEdits: () => workflowAllowed, clock: () => NOW }),
+			signer: new AppSigner({ app, workflowEdits: isWorkflowAllowed, clock: () => NOW }),
 			log: () => {},
 			now: () => NOW,
 		});
@@ -762,18 +764,16 @@ describe("git access metadata and write installation tokens", () => {
 			gitToken: runToken(),
 			repositoryId: "R_kgDOscore",
 			permissions: write,
-			allowWorkflows: false,
 		});
 		expect(unlisted).toEqual({ token: "ghs_write", expiresAt: NOW + 3_600_000 });
 		expect(askedPermissions.at(-1)).toEqual({ contents: "write", metadata: "read" });
 
-		// Listed repository with installation workflows:write gets workflows:write.
-		workflowAllowed = true;
+		// Listed repository whose current canonical GitHub name matches gets workflows:write.
+		workflowAllowed.add("octo-org/score");
 		let listed = await mints.mint({
 			gitToken: runToken(),
 			repositoryId: "R_kgDOscore",
 			permissions: write,
-			allowWorkflows: true,
 		});
 		expect(listed).toEqual({
 			token: "ghs_write",
@@ -786,7 +786,43 @@ describe("git access metadata and write installation tokens", () => {
 			workflows: "write",
 		});
 
+		// Renamed repository on GitHub (canonical full_name is not listed) omits workflows:write.
+		canonicalRepoBody = {
+			status: 200,
+			body: { id: 101, node_id: "R_kgDOscore", full_name: "octo-org/renamed" },
+		};
+		let renamed = await mints.mint({
+			gitToken: runToken(),
+			repositoryId: "R_kgDOscore",
+			permissions: write,
+		});
+		expect(renamed).toEqual({ token: "ghs_write", expiresAt: NOW + 3_600_000 });
+		expect(askedPermissions.at(-1)).toEqual({ contents: "write", metadata: "read" });
+
+		// Missing canonical full_name or failed canonical lookup omits workflows:write (fail closed).
+		canonicalRepoBody = { status: 200, body: { id: 101, node_id: "R_kgDOscore" } };
+		let missingName = await mints.mint({
+			gitToken: runToken(),
+			repositoryId: "R_kgDOscore",
+			permissions: write,
+		});
+		expect(missingName).toEqual({ token: "ghs_write", expiresAt: NOW + 3_600_000 });
+		expect(askedPermissions.at(-1)).toEqual({ contents: "write", metadata: "read" });
+
+		canonicalRepoBody = { status: 500, body: { message: "boom" } };
+		let failedLookup = await mints.mint({
+			gitToken: runToken(),
+			repositoryId: "R_kgDOscore",
+			permissions: write,
+		});
+		expect(failedLookup).toEqual({ token: "ghs_write", expiresAt: NOW + 3_600_000 });
+		expect(askedPermissions.at(-1)).toEqual({ contents: "write", metadata: "read" });
+
 		// Listed repository whose installation lacks workflows:write still mints without workflows.
+		canonicalRepoBody = {
+			status: 200,
+			body: { id: 101, node_id: "R_kgDOscore", full_name: "octo-org/score" },
+		};
 		installationPermissions = { contents: "write", metadata: "read" };
 		let appNoWf = new GitHubAppClient(
 			{ id: "4242", key: fileAppKey(privateKey) },
@@ -795,8 +831,9 @@ describe("git access metadata and write installation tokens", () => {
 		let mintsNoWf = new AppInstallationTokens({
 			access: token => gitAccess(accessSources, token),
 			machineMay: async () => state.may,
+			workflowEdits: isWorkflowAllowed,
 			app: appNoWf,
-			signer: new AppSigner({ app: appNoWf, workflowEdits: () => true, clock: () => NOW }),
+			signer: new AppSigner({ app: appNoWf, workflowEdits: isWorkflowAllowed, clock: () => NOW }),
 			log: () => {},
 			now: () => NOW,
 		});
@@ -804,7 +841,6 @@ describe("git access metadata and write installation tokens", () => {
 			gitToken: runToken(),
 			repositoryId: "R_kgDOscore",
 			permissions: write,
-			allowWorkflows: true,
 		});
 		expect(noWf).toEqual({ token: "ghs_write", expiresAt: NOW + 3_600_000 });
 		expect(askedPermissions.at(-1)).toEqual({ contents: "write", metadata: "read" });

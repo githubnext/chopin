@@ -311,16 +311,49 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 			return !!row?.found;
 		});
 	}
-	hasActiveHold(holder: string, now: Date) {
+	hasActiveHold(repositoryId: string, holder: string, now: Date) {
 		return this.run("read whether a holder still holds a branch", async () => {
 			let [row] = await this.sql<{ found: boolean }[]>`
 				SELECT EXISTS (
 					SELECT 1 FROM document_ref_holds
-					WHERE holder = ${holder} AND NOT resolved AND until > ${now}
+					WHERE repository_id = ${repositoryId} AND holder = ${holder}
+						AND NOT resolved AND until > ${now}
 				) AS found
 			`;
 			return !!row?.found;
 		});
+	}
+	claimStagingSweep(
+		lease: Lease,
+		input: RepositoryRef & { holder?: string; now: Date; before: Date },
+	) {
+		return this.run("claim a stale staging ref for sweep", () =>
+			this.sql.begin(async sql => {
+				await this.fence(sql, lease);
+				let [row] = await sql<{ createdAt: Date | string }[]>`
+					SELECT created_at AS "createdAt"
+					FROM git_staging_refs
+					WHERE repository_id = ${input.repositoryId} AND ref = ${input.ref}
+					FOR UPDATE
+				`;
+				if (!row || new Date(row.createdAt) >= input.before) return "gone" as const;
+				if (input.holder) {
+					let [held] = await sql<{ found: boolean }[]>`
+						SELECT EXISTS (
+							SELECT 1 FROM document_ref_holds
+							WHERE repository_id = ${input.repositoryId} AND holder = ${input.holder}
+								AND NOT resolved AND until > ${input.now}
+						) AS found
+					`;
+					if (held?.found) return "skip" as const;
+				}
+				await sql`
+					UPDATE git_staging_refs
+					SET fencing = ${lease.fencing}
+					WHERE repository_id = ${input.repositoryId} AND ref = ${input.ref}
+				`;
+				return "claim" as const;
+			}));
 	}
 	staging(lease: Lease, staged: GitStagingRef) {
 		return this.run("record a staging ref", () =>

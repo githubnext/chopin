@@ -81,7 +81,6 @@ export class ProxyInstallationTokens {
 			token: request.gitToken,
 			repositoryId: request.repositoryId,
 			permissions: request.permissions,
-			...(request.repositoryFullName ? { repositoryFullName: request.repositoryFullName } : {}),
 		};
 		let { status, body } = await this.#client.post("/api/internal/git/installation-token", wire);
 		let answer = (body ?? {}) as Record<string, unknown>;

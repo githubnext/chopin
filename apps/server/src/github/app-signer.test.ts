@@ -21,7 +21,14 @@ async function failure(promise: Promise<unknown>): Promise<SignerRefusal> {
 }
 
 /** An App installed on octo-org/score, whose node ID GitHub numbers 4321, recording each call. */
-function github(options: { installed?: boolean; suspended?: boolean; number?: number } = {}) {
+function github(
+	options: {
+		installed?: boolean;
+		suspended?: boolean;
+		number?: number;
+		canonicalName?: string | null;
+	} = {},
+) {
 	let calls: string[] = [];
 	/** The wall clock (`now`) and the monotonic clock (`steady`). */
 	let clock = { now: NOW, steady: 0 };
@@ -44,6 +51,16 @@ function github(options: { installed?: boolean; suspended?: boolean; number?: nu
 			) => {
 				calls.push(`number ${installation} ${owner}/${name} ${nodeId}`);
 				return nodeId === "R_score" ? options.number ?? 4321 : undefined;
+			},
+			repositoryCanonicalName: async (
+				installation: string,
+				owner: string,
+				name: string,
+				nodeId: string,
+			) => {
+				calls.push(`canonical ${installation} ${owner}/${name} ${nodeId}`);
+				if (options.canonicalName === null) return undefined;
+				return nodeId === "R_score" ? options.canonicalName ?? `${owner}/${name}` : undefined;
 			},
 			writeToken: async (installation: string, repository: number, permissions: AppPermissions) => {
 				calls.push(`token ${installation} ${repository} ${JSON.stringify(permissions)}`);
@@ -191,6 +208,28 @@ describe("a launch's installation token", () => {
 		await failure(again.mint({ kind: "git", repository: moved }, { contents: "read" }));
 		expect(given.calls.filter(call => call.startsWith("number"))).toHaveLength(3);
 		expect(given.calls.filter(call => call.startsWith("token"))).toHaveLength(0);
+	});
+
+	it("refuses workflows when the repository's current canonical GitHub name is renamed or unconfirmed", async () => {
+		let renamed = github({ canonicalName: "octo-org/renamed" });
+		let refusedRenamed = await failure(
+			signer(renamed, new Set(["octo-org/score"])).mint(
+				{ kind: "git", repository: SCORE },
+				{ contents: "write", metadata: "read", workflows: "write" },
+			),
+		);
+		expect(refusedRenamed.reason).toBe("permissions-refused");
+		expect(renamed.calls.filter(call => call.startsWith("token"))).toHaveLength(0);
+
+		let unconfirmed = github({ canonicalName: null });
+		let refusedUnconfirmed = await failure(
+			signer(unconfirmed, new Set(["octo-org/score"])).mint(
+				{ kind: "git", repository: SCORE },
+				{ contents: "write", metadata: "read", workflows: "write" },
+			),
+		);
+		expect(refusedUnconfirmed.reason).toBe("permissions-refused");
+		expect(unconfirmed.calls.filter(call => call.startsWith("token"))).toHaveLength(0);
 	});
 
 	it("is refused where the App isn't installed, or its installation is suspended", async () => {

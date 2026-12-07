@@ -618,6 +618,62 @@ describe("the GitHub App acting as itself", () => {
 });
 
 describe("the GitHub App minting by repository ID", () => {
+	it("verifies a repository's current canonical name for its node ID and revokes its metadata reader token", async () => {
+		let readerToken = {
+			token: "ghs_meta",
+			expires_at: "2026-11-12T13:00:00Z",
+			permissions: { metadata: "read" },
+			repositories: [{ id: 4321, name: "score" }],
+		};
+		let { client, calls } = github({
+			"POST /app/installations/77/access_tokens": [201, readerToken],
+			"GET /repos/octo-org/score": [200, {
+				id: 4321,
+				node_id: "R_score",
+				full_name: "Octo-Org/Score",
+			}],
+			"DELETE /installation/token": [204],
+		});
+		expect(await client.repositoryCanonicalName("77", "octo-org", "score", "R_score")).toBe(
+			"Octo-Org/Score",
+		);
+		expect(calls.filter(c => c.method === "DELETE" && c.path === "/installation/token"))
+			.toHaveLength(
+				1,
+			);
+
+		// Mismatched node ID, missing full_name, or missing repository return undefined.
+		let mismatched = github({
+			"POST /app/installations/77/access_tokens": [201, readerToken],
+			"GET /repos/octo-org/score": [200, {
+				id: 4321,
+				node_id: "R_other",
+				full_name: "octo-org/score",
+			}],
+			"DELETE /installation/token": [204],
+		});
+		expect(
+			await mismatched.client.repositoryCanonicalName("77", "octo-org", "score", "R_score"),
+		).toBeUndefined();
+
+		let missingName = github({
+			"POST /app/installations/77/access_tokens": [201, readerToken],
+			"GET /repos/octo-org/score": [200, { id: 4321, node_id: "R_score" }],
+			"DELETE /installation/token": [204],
+		});
+		expect(
+			await missingName.client.repositoryCanonicalName("77", "octo-org", "score", "R_score"),
+		).toBeUndefined();
+
+		let notFound = github({
+			"POST /app/installations/77/access_tokens": [201, readerToken],
+			"GET /repos/octo-org/score": [404],
+			"DELETE /installation/token": [204],
+		});
+		expect(
+			await notFound.client.repositoryCanonicalName("77", "octo-org", "score", "R_score"),
+		).toBeUndefined();
+	});
 });
 
 describe("the GitHub App asking which App it is", () => {

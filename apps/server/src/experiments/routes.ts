@@ -317,7 +317,7 @@ import type { ImplementationConnector } from "../tasks/connector";
 import { connectorSchemas } from "./mcp-schema";
 import type { Lease, SnapshotGeneration } from "../storage/model";
 import type { PoolWork } from "../storage/pool-work";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { GitHubError, GitHubTokenError } from "../github/client";
 import { githubAsApp, storedPullRequestRefs } from "../github/as-app";
 import { GitHubPullRequestApi } from "../github/pull-requests";
@@ -6238,14 +6238,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						message: "This Chopin keeps no machines, so no launch reaches git through it.",
 					},
 				});
+		let gitOperationKey = createHmac("sha256", auth.config.encryptionKey)
+			.update("chopin-git-push-operation-v1")
+			.digest();
 		registerGitProxyRoutes(router, {
 			secret: auth.config.gitProxy.secret,
 			keys: () => mcpSources.tokens.publicKeys("git"),
 			access,
-			workflowEdits,
 			installations: new AppInstallationTokens({
 				access,
 				machineMay,
+				workflowEdits,
 				...(options.app ? { app: options.app } : {}),
 				...(signer ? { signer } : {}),
 				...(appTokens ? { ends: appTokens } : {}),
@@ -6255,6 +6258,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				store: auth.storage.documentRefs,
 				lease: options.lease,
 				now: storedNow,
+				operationKey: gitOperationKey,
 				sweep: sweepOptions =>
 					sweepStaleStagingRefs(
 						{

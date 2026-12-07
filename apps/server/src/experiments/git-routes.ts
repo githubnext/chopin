@@ -6,22 +6,25 @@
  * - `GET /api/internal/git/keys`: the git audience's public keys that verify, by ID.
  * - `POST /api/internal/git/access` `{ token }`: whether a git token names a live launch now, its
  *   repository, its recorded base branch, and whether workflow edits are allowed (`gitAccess`).
- * - `POST /api/internal/git/installation-token` `{ token, repositoryId, permissions, repositoryFullName? }`:
+ * - `POST /api/internal/git/installation-token` `{ token, repositoryId, permissions }`:
  *   an installation token for exactly that launch's repository (`InstallationTokens`), with
- *   `workflows: write` only on write asks where workflow edits are allowed for the repository.
+ *   `workflows: write` only on write asks where Chopin's signing boundary confirms the repository's
+ *   current canonical GitHub name is allowed workflow edits.
  * - `POST /api/internal/git/refs/*`: compare-and-swap branch ownership, pull-request branches, and
- *   branch holds (`DocumentRefStore`), fenced by the server's writer lease.
- * - `POST /api/internal/git/staging/*`: recording, deleting, and sweeping `refs/chopin/staging/*`
- *   refs left behind by a crashed push (`git_staging_refs`).
+ *   branch holds (`DocumentRefStore`), bound to a live authorized launch token and server-signed
+ *   operation tokens, and fenced by the server's writer lease.
+ * - `POST /api/internal/git/staging/*`: recording and deleting `refs/chopin/staging/*` refs bound
+ *   to an active authorized push hold, and sweeping stale server-recorded staging refs after a
+ *   crash (`git_staging_refs`).
  */
 
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
 import { z } from "zod";
 
 import { MintRefusal } from "./git-access";
 import { stagingHolderOf, type StagingSweepResult } from "./git-staging-sweep";
-import { type AccessDecision, isPlainBranchName } from "../git-proxy/access";
+import { type AccessContext, type AccessDecision, isPlainBranchName } from "../git-proxy/access";
 import { READ_PERMISSIONS, WRITE_PERMISSIONS } from "../github/installation-tokens";
 import type { InstallationTokens } from "../github/installation-tokens";
 import type { Router } from "../http/router";
@@ -32,6 +35,8 @@ export type GitProxyRefServices = {
 	store: DocumentRefStore;
 	lease(): Lease;
 	now(): Promise<Date>;
+	/** Server-only HMAC key (>= 32 bytes, distinct from `GIT_PROXY_SECRET`) binding push operations. */
+	operationKey: Uint8Array;
 	sweep(options: { olderThanMs: number; limit: number }): Promise<StagingSweepResult>;
 };
 
@@ -41,8 +46,6 @@ export type GitProxyRoutes = {
 	keys(): readonly { id: string; x: string }[];
 	access(token: string): Promise<AccessDecision>;
 	installations: InstallationTokens;
-	/** Whether GITHUB_APP_WORKFLOW_REPOSITORIES allows workflow edits for `owner/name` (lowercase). */
-	workflowEdits?(repository: string): boolean;
 	/** Branch ownership, holds, and staging-ref persistence for pushes. */
 	refs?: GitProxyRefServices;
 };
@@ -50,6 +53,7 @@ export type GitProxyRoutes = {
 const MAX_BODY_BYTES = 8 * 1024;
 const MIN_HOLD_MS = 1_000;
 const MAX_HOLD_MS = 5 * 60_000;
+const SETTLE_GRACE_MS = 60_000;
 const MAX_SWEEP_AGE_MS = 24 * 60 * 60_000;
 
 function answer(value: unknown, status = 200): Response {
@@ -70,14 +74,8 @@ async function jsonBody(request: Request): Promise<unknown> {
 }
 
 const token = z.string().min(1).max(2048);
+const operationToken = z.string().min(1).max(2048);
 const repositoryId = z.string().min(1).max(128).regex(/^[A-Za-z0-9_=-]+$/);
-const repositoryFullName = z
-	.string()
-	.min(3)
-	.max(140)
-	.regex(/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/);
-const ownerSegment = z.string().min(1).max(39).regex(/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/);
-const nameSegment = z.string().min(1).max(100).regex(/^[A-Za-z0-9._-]{1,100}$/);
 const branchRef = z
 	.string()
 	.min("refs/heads/".length + 1)
@@ -100,6 +98,49 @@ const sha = z.string().regex(/^([0-9a-f]{40}|[0-9a-f]{64})$/);
 const pushOperation = z.enum(["create", "update", "delete", "fast-forward"]);
 const epoch = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 const holdMs = z.number().int().min(MIN_HOLD_MS).max(MAX_HOLD_MS);
+
+const operationClaimsSchema = z.object({
+	repositoryId,
+	documentId,
+	ref: branchRef,
+	holder,
+	operation: pushOperation,
+	epoch: epoch.optional(),
+	expiresAt: z.number().int().min(1),
+}).strict();
+
+type OperationClaims = z.infer<typeof operationClaimsSchema>;
+
+function signOperationToken(key: Uint8Array, claims: OperationClaims): string {
+	let payload = Buffer.from(JSON.stringify(claims), "utf8").toString("base64url");
+	let sig = createHmac("sha256", key).update(payload).digest().toString("base64url");
+	return `${payload}.${sig}`;
+}
+
+function verifyOperationToken(
+	key: Uint8Array,
+	raw: string,
+	nowMs: number,
+): OperationClaims | undefined {
+	let parts = raw.split(".");
+	if (parts.length !== 2) return undefined;
+	let [payload, sig] = parts as [string, string];
+	if (!payload || !sig || !/^[A-Za-z0-9_-]+$/.test(payload) || !/^[A-Za-z0-9_-]+$/.test(sig)) {
+		return undefined;
+	}
+	let expected = createHmac("sha256", key).update(payload).digest();
+	let given = Buffer.from(sig, "base64url");
+	if (given.length !== expected.length || !timingSafeEqual(given, expected)) return undefined;
+	let decoded: unknown;
+	try {
+		decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+	} catch {
+		return undefined;
+	}
+	let parsed = operationClaimsSchema.safeParse(decoded);
+	if (!parsed.success || parsed.data.expiresAt <= nowMs) return undefined;
+	return parsed.data;
+}
 
 export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): void {
 	function internal(
@@ -140,18 +181,12 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			token,
 			repositoryId,
 			permissions: z.enum(["read", "write"]),
-			repositoryFullName: repositoryFullName.optional(),
 		}).strict().parse(await jsonBody(request));
 		let wantsWrite = asked.permissions === "write";
-		let allowWorkflows = wantsWrite
-			&& (asked.repositoryFullName === undefined
-				? !!routes.workflowEdits
-				: !!routes.workflowEdits?.(asked.repositoryFullName.toLowerCase()));
 		let minted = await routes.installations.mint({
 			gitToken: asked.token,
 			repositoryId: asked.repositoryId,
 			permissions: wantsWrite ? WRITE_PERMISSIONS : READ_PERMISSIONS,
-			...(allowWorkflows ? { allowWorkflows: true } : {}),
 		});
 		return answer({
 			token: minted.token,
@@ -162,22 +197,128 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 
 	let refs = routes.refs;
 	if (!refs) return;
+	if (refs.operationKey.byteLength < 32) {
+		throw new Error("git proxy operationKey must be at least 32 bytes");
+	}
+	let secretBytes = Buffer.from(routes.secret, "utf8");
+	if (
+		refs.operationKey.byteLength === secretBytes.byteLength
+		&& timingSafeEqual(refs.operationKey, secretBytes)
+	) {
+		throw new Error("git proxy operationKey must not reuse GIT_PROXY_SECRET");
+	}
+	let activeRefs = refs;
+
+	async function requireLaunch(
+		gitToken: string,
+		expected: { repositoryId: string; documentId?: string; writable?: boolean },
+	): Promise<{ ok: true; context: AccessContext } | { ok: false; response: Response }> {
+		let decision = await routes.access(gitToken);
+		if (!decision.ok) {
+			let { status, error, message } = decision.refusal;
+			return { ok: false, response: answer({ error, message }, status) };
+		}
+		let { context } = decision;
+		if (expected.writable && context.readOnly) {
+			return {
+				ok: false,
+				response: answer(
+					{
+						error: "read-only-run",
+						message: "A prototype run only reads its repository, so it can't push.",
+					},
+					403,
+				),
+			};
+		}
+		if (context.repository.id !== expected.repositoryId) {
+			return {
+				ok: false,
+				response: answer(
+					{ error: "repository-forbidden", message: "This git token is for another repository." },
+					403,
+				),
+			};
+		}
+		if (expected.documentId !== undefined && context.documentId !== expected.documentId) {
+			return {
+				ok: false,
+				response: answer(
+					{ error: "document-forbidden", message: "This git token is for another document." },
+					403,
+				),
+			};
+		}
+		return { ok: true, context };
+	}
+
+	function requireOperation(
+		raw: string,
+		nowMs: number,
+		expected: {
+			repositoryId: string;
+			holder: string;
+			ref?: string;
+			documentId?: string;
+			operation?: OperationClaims["operation"];
+			epoch?: number;
+			matchEpoch?: boolean;
+		},
+	): { ok: true; claims: OperationClaims } | { ok: false; response: Response } {
+		let claims = verifyOperationToken(activeRefs.operationKey, raw, nowMs);
+		if (
+			!claims || claims.repositoryId !== expected.repositoryId || claims.holder !== expected.holder
+			|| (expected.ref !== undefined && claims.ref !== expected.ref)
+			|| (expected.documentId !== undefined && claims.documentId !== expected.documentId)
+			|| (expected.operation !== undefined && claims.operation !== expected.operation)
+			|| (expected.matchEpoch && claims.epoch !== expected.epoch)
+		) {
+			return {
+				ok: false,
+				response: answer(
+					{
+						error: "operation-forbidden",
+						message: "This push operation isn't authorized for that ref.",
+					},
+					403,
+				),
+			};
+		}
+		return { ok: true, claims };
+	}
 
 	internal("POST", "/api/internal/git/refs/owner", async request => {
-		let asked = z.object({ repositoryId, ref: branchRef }).strict().parse(await jsonBody(request));
-		let owner = await refs.store.owner(asked);
+		let asked = z.object({ token, repositoryId, ref: branchRef }).strict().parse(
+			await jsonBody(request),
+		);
+		let launch = await requireLaunch(asked.token, { repositoryId: asked.repositoryId });
+		if (!launch.ok) return launch.response;
+		let owner = await activeRefs.store.owner({
+			repositoryId: launch.context.repository.id,
+			ref: asked.ref,
+		});
 		return answer({ owner: owner ?? null });
 	});
 	internal("POST", "/api/internal/git/refs/in-pr-branches", async request => {
 		let asked = z
-			.object({ repositoryId, ref: branchRef, documentId })
+			.object({ token, repositoryId, ref: branchRef, documentId })
 			.strict()
 			.parse(await jsonBody(request));
-		let inPullRequestBranches = await refs.store.inPullRequestBranches(asked);
+		let launch = await requireLaunch(asked.token, {
+			repositoryId: asked.repositoryId,
+			documentId: asked.documentId,
+		});
+		if (!launch.ok) return launch.response;
+		let inPullRequestBranches = await activeRefs.store.inPullRequestBranches({
+			repositoryId: launch.context.repository.id,
+			ref: asked.ref,
+			documentId: launch.context.documentId,
+		});
 		return answer({ inPullRequestBranches });
 	});
 	internal("POST", "/api/internal/git/refs/take", async request => {
 		let asked = z.object({
+			token,
 			repositoryId,
 			ref: branchRef,
 			holder,
@@ -186,21 +327,40 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			epoch: epoch.optional(),
 			holdMs,
 		}).strict().parse(await jsonBody(request));
-		let now = await refs.now();
-		let taken = await refs.store.take(refs.lease(), {
+		let launch = await requireLaunch(asked.token, {
 			repositoryId: asked.repositoryId,
+			documentId: asked.documentId,
+			writable: true,
+		});
+		if (!launch.ok) return launch.response;
+		let now = await activeRefs.now();
+		let until = new Date(now.getTime() + asked.holdMs);
+		let taken = await activeRefs.store.take(activeRefs.lease(), {
+			repositoryId: launch.context.repository.id,
 			ref: asked.ref,
 			holder: asked.holder,
-			documentId: asked.documentId,
+			documentId: launch.context.documentId,
 			operation: asked.operation,
 			...(asked.epoch === undefined ? {} : { epoch: asked.epoch }),
 			now,
-			until: new Date(now.getTime() + asked.holdMs),
+			until,
 		});
-		return answer({ taken });
+		if (!taken) return answer({ taken: false });
+		let signed = signOperationToken(activeRefs.operationKey, {
+			repositoryId: launch.context.repository.id,
+			documentId: launch.context.documentId,
+			ref: asked.ref,
+			holder: asked.holder,
+			operation: asked.operation,
+			...(asked.epoch === undefined ? {} : { epoch: asked.epoch }),
+			expiresAt: until.getTime() + SETTLE_GRACE_MS,
+		});
+		return answer({ taken: true, operationToken: signed });
 	});
 	internal("POST", "/api/internal/git/refs/renew", async request => {
 		let asked = z.object({
+			token,
+			operationToken,
 			repositoryId,
 			ref: branchRef,
 			holder,
@@ -209,73 +369,200 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			epoch: epoch.optional(),
 			holdMs,
 		}).strict().parse(await jsonBody(request));
-		let now = await refs.now();
-		let renewed = await refs.store.renew(refs.lease(), {
+		let launch = await requireLaunch(asked.token, {
 			repositoryId: asked.repositoryId,
+			documentId: asked.documentId,
+			writable: true,
+		});
+		if (!launch.ok) return launch.response;
+		let now = await activeRefs.now();
+		let op = requireOperation(asked.operationToken, now.getTime(), {
+			repositoryId: launch.context.repository.id,
+			documentId: launch.context.documentId,
 			ref: asked.ref,
 			holder: asked.holder,
-			documentId: asked.documentId,
+			operation: asked.operation,
+			epoch: asked.epoch,
+			matchEpoch: true,
+		});
+		if (!op.ok) return op.response;
+		let until = new Date(now.getTime() + asked.holdMs);
+		let renewed = await activeRefs.store.renew(activeRefs.lease(), {
+			repositoryId: launch.context.repository.id,
+			ref: asked.ref,
+			holder: asked.holder,
+			documentId: launch.context.documentId,
 			operation: asked.operation,
 			...(asked.epoch === undefined ? {} : { epoch: asked.epoch }),
 			now,
-			until: new Date(now.getTime() + asked.holdMs),
+			until,
 		});
-		return answer({ renewed });
+		if (!renewed) return answer({ renewed: false });
+		let signed = signOperationToken(activeRefs.operationKey, {
+			repositoryId: launch.context.repository.id,
+			documentId: launch.context.documentId,
+			ref: asked.ref,
+			holder: asked.holder,
+			operation: asked.operation,
+			...(asked.epoch === undefined ? {} : { epoch: asked.epoch }),
+			expiresAt: until.getTime() + SETTLE_GRACE_MS,
+		});
+		return answer({ renewed: true, operationToken: signed });
 	});
 	internal("POST", "/api/internal/git/refs/release", async request => {
 		let asked = z
-			.object({ repositoryId, ref: branchRef, holder })
+			.object({ operationToken, repositoryId, ref: branchRef, holder })
 			.strict()
 			.parse(await jsonBody(request));
-		await refs.store.release(refs.lease(), asked);
+		let now = await activeRefs.now();
+		let op = requireOperation(asked.operationToken, now.getTime(), {
+			repositoryId: asked.repositoryId,
+			ref: asked.ref,
+			holder: asked.holder,
+		});
+		if (!op.ok) return op.response;
+		await activeRefs.store.release(activeRefs.lease(), {
+			repositoryId: op.claims.repositoryId,
+			ref: op.claims.ref,
+			holder: op.claims.holder,
+		});
 		return answer({ ok: true });
 	});
 	internal("POST", "/api/internal/git/refs/created", async request => {
 		let asked = z
-			.object({ repositoryId, ref: branchRef, holder, sha })
+			.object({ operationToken, repositoryId, ref: branchRef, holder, sha })
 			.strict()
 			.parse(await jsonBody(request));
-		let owner = await refs.store.created(refs.lease(), asked);
+		let now = await activeRefs.now();
+		let op = requireOperation(asked.operationToken, now.getTime(), {
+			repositoryId: asked.repositoryId,
+			ref: asked.ref,
+			holder: asked.holder,
+			operation: "create",
+		});
+		if (!op.ok) return op.response;
+		let owner = await activeRefs.store.created(activeRefs.lease(), {
+			repositoryId: op.claims.repositoryId,
+			ref: op.claims.ref,
+			holder: op.claims.holder,
+			sha: asked.sha,
+		});
 		return answer({ owner: owner ?? null });
 	});
 	internal("POST", "/api/internal/git/refs/updated", async request => {
 		let asked = z
-			.object({ repositoryId, ref: branchRef, holder, old: sha, sha })
+			.object({ operationToken, repositoryId, ref: branchRef, holder, old: sha, sha })
 			.strict()
 			.parse(await jsonBody(request));
-		let updated = await refs.store.updated(refs.lease(), asked);
+		let now = await activeRefs.now();
+		let op = requireOperation(asked.operationToken, now.getTime(), {
+			repositoryId: asked.repositoryId,
+			ref: asked.ref,
+			holder: asked.holder,
+			operation: "update",
+		});
+		if (!op.ok) return op.response;
+		let updated = await activeRefs.store.updated(activeRefs.lease(), {
+			repositoryId: op.claims.repositoryId,
+			ref: op.claims.ref,
+			holder: op.claims.holder,
+			old: asked.old,
+			sha: asked.sha,
+		});
 		return answer({ updated });
 	});
 	internal("POST", "/api/internal/git/refs/deleted", async request => {
 		let asked = z
-			.object({ repositoryId, ref: branchRef, holder, old: sha })
+			.object({ operationToken, repositoryId, ref: branchRef, holder, old: sha })
 			.strict()
 			.parse(await jsonBody(request));
-		await refs.store.deleted(refs.lease(), asked);
+		let now = await activeRefs.now();
+		let op = requireOperation(asked.operationToken, now.getTime(), {
+			repositoryId: asked.repositoryId,
+			ref: asked.ref,
+			holder: asked.holder,
+			operation: "delete",
+		});
+		if (!op.ok) return op.response;
+		await activeRefs.store.deleted(activeRefs.lease(), {
+			repositoryId: op.claims.repositoryId,
+			ref: op.claims.ref,
+			holder: op.claims.holder,
+			old: asked.old,
+		});
 		return answer({ ok: true });
 	});
 	internal("POST", "/api/internal/git/refs/unknown", async request => {
 		let asked = z
-			.object({ repositoryId, ref: branchRef, holder })
+			.object({ operationToken, repositoryId, ref: branchRef, holder })
 			.strict()
 			.parse(await jsonBody(request));
-		await refs.store.unknown(refs.lease(), asked);
+		let now = await activeRefs.now();
+		let op = requireOperation(asked.operationToken, now.getTime(), {
+			repositoryId: asked.repositoryId,
+			ref: asked.ref,
+			holder: asked.holder,
+		});
+		if (!op.ok) return op.response;
+		await activeRefs.store.unknown(activeRefs.lease(), {
+			repositoryId: op.claims.repositoryId,
+			ref: op.claims.ref,
+			holder: op.claims.holder,
+		});
 		return answer({ ok: true });
 	});
 	internal("POST", "/api/internal/git/staging/record", async request => {
 		let asked = z
-			.object({ repositoryId, owner: ownerSegment, name: nameSegment, ref: stagingRef })
+			.object({ token, operationToken, repositoryId, ref: stagingRef })
 			.strict()
 			.parse(await jsonBody(request));
-		await refs.store.staging(refs.lease(), { ...asked, createdAt: await refs.now() });
+		let launch = await requireLaunch(asked.token, {
+			repositoryId: asked.repositoryId,
+			writable: true,
+		});
+		if (!launch.ok) return launch.response;
+		let stagedHolder = stagingHolderOf(asked.ref)!;
+		let now = await activeRefs.now();
+		let op = requireOperation(asked.operationToken, now.getTime(), {
+			repositoryId: launch.context.repository.id,
+			documentId: launch.context.documentId,
+			holder: stagedHolder,
+		});
+		if (!op.ok) return op.response;
+		if (!await activeRefs.store.hasActiveHold(launch.context.repository.id, stagedHolder, now)) {
+			return answer(
+				{
+					error: "hold-required",
+					message: "Staging requires an active branch hold for this push.",
+				},
+				403,
+			);
+		}
+		await activeRefs.store.staging(activeRefs.lease(), {
+			repositoryId: launch.context.repository.id,
+			owner: launch.context.repository.owner,
+			name: launch.context.repository.name,
+			ref: asked.ref,
+			createdAt: now,
+		});
 		return answer({ ok: true });
 	});
 	internal("POST", "/api/internal/git/staging/delete", async request => {
 		let asked = z
-			.object({ repositoryId, ref: stagingRef })
+			.object({ operationToken, repositoryId, ref: stagingRef })
 			.strict()
 			.parse(await jsonBody(request));
-		await refs.store.unstaged(refs.lease(), asked);
+		let stagedHolder = stagingHolderOf(asked.ref)!;
+		let now = await activeRefs.now();
+		let op = requireOperation(asked.operationToken, now.getTime(), {
+			repositoryId: asked.repositoryId,
+			holder: stagedHolder,
+		});
+		if (!op.ok) return op.response;
+		await activeRefs.store.unstaged(activeRefs.lease(), {
+			repositoryId: op.claims.repositoryId,
+			ref: asked.ref,
+		});
 		return answer({ ok: true });
 	});
 	internal("POST", "/api/internal/git/staging/sweep", async request => {
@@ -283,7 +570,10 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			olderThanMs: z.number().int().min(0).max(MAX_SWEEP_AGE_MS),
 			limit: z.number().int().min(1).max(100).optional(),
 		}).strict().parse(await jsonBody(request));
-		let result = await refs.sweep({ olderThanMs: asked.olderThanMs, limit: asked.limit ?? 50 });
+		let result = await activeRefs.sweep({
+			olderThanMs: asked.olderThanMs,
+			limit: asked.limit ?? 50,
+		});
 		return answer(result);
 	});
 }

@@ -14,11 +14,6 @@ export type InstallationTokenRequest = {
 	/** The repository's GitHub node ID, opaque and compared exactly; it must be the launch's own. */
 	repositoryId: string;
 	permissions: InstallationPermissions;
-	/**
-	 * When true on a write request, adds `workflows: "write"` if the installation grants it and the
-	 * signer allows workflow edits for the repository.
-	 */
-	allowWorkflows?: boolean;
 };
 
 export type InstallationToken = {
@@ -38,8 +33,6 @@ export type InstallationTokenWire = {
 	token: string;
 	repositoryId: string;
 	permissions: "read" | "write";
-	/** Current GitHub `owner/name` resolved by node ID; when given, workflow edits require this name too. */
-	repositoryFullName?: string;
 };
 
 /** The set a fetch reads with. */

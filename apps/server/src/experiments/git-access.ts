@@ -258,6 +258,8 @@ export type AppInstallationTokenDeps = {
 	app?: GitHubApp;
 	/** What mints every installation token that a launch is handed or used for: the signer alone. */
 	signer?: Pick<AppSigner, "mint">;
+	/** Whether GITHUB_APP_WORKFLOW_REPOSITORIES allows workflow edits for `repository` (lowercase). */
+	workflowEdits?: (repository: string) => boolean;
 	/**
 	 * The ends of launches, machines and people this process hears, watched while a token is minted
 	 * (`IssuedTokens.watch`).
@@ -348,8 +350,19 @@ export class AppInstallationTokens implements InstallationTokens {
 			);
 		}
 		let wantsWrite = request.permissions.contents === "write";
-		let withWorkflows = wantsWrite && !!request.allowWorkflows && !!context.workflowEdits
-			&& installation.permissions.workflows === "write";
+		let withWorkflows = false;
+		if (
+			wantsWrite && context.workflowEdits && installation.permissions.workflows === "write"
+			&& this.#deps.workflowEdits
+		) {
+			let canonicalName = await app.repositoryCanonicalName?.(installation.id, owner, name, id)
+				.catch(() => undefined);
+			if (
+				canonicalName !== undefined && this.#deps.workflowEdits(canonicalName.toLowerCase())
+			) {
+				withWorkflows = true;
+			}
+		}
 		let effectivePermissions: AppPermissions = withWorkflows
 			? { ...request.permissions, workflows: "write" }
 			: Object.fromEntries(

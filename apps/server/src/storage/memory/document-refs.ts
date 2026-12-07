@@ -183,11 +183,26 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 				&& branch.ref === input.ref
 			);
 	}
-	async hasActiveHold(holder: string, now: Date) {
+	async hasActiveHold(repositoryId: string, holder: string, now: Date) {
 		for (let held of this.#holds.values()) {
-			if (held.holder === holder && !held.resolved && held.until > now) return true;
+			if (
+				held.repositoryId === repositoryId && held.holder === holder && !held.resolved
+				&& held.until > now
+			) return true;
 		}
 		return false;
+	}
+	async claimStagingSweep(
+		lease: Lease,
+		input: RepositoryRef & { holder?: string; now: Date; before: Date },
+	) {
+		this.deps.assertLease(lease);
+		let row = this.#staged.get(key(input));
+		if (!row || row.createdAt >= input.before) return "gone" as const;
+		if (input.holder && await this.hasActiveHold(input.repositoryId, input.holder, input.now)) {
+			return "skip" as const;
+		}
+		return "claim" as const;
 	}
 	async staging(lease: Lease, staged: GitStagingRef) {
 		this.deps.assertLease(lease);
