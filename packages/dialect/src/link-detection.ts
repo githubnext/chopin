@@ -1,7 +1,7 @@
 /**
  * Bare web and email addresses become links as they are typed, pasted or received.
  *
- * Four things made a long line take time that grows with the square of its length, in MDXEditor's
+ * Five things made a long line take time that grows with the square of its length, in MDXEditor's
  * detection (`linkPlugin`'s auto-link), which this replaces, or in Lexical's, which it is built on:
  * - MDXEditor's expression for an email address backtracks over a run of letters with no "@" in
  *   it, from each letter of the run: a line of 100,000 letters held the editor for about 6 s, and
@@ -12,24 +12,36 @@
  *   nodes before it in its paragraph: 8,000 addresses on a line took 3 s.
  * - Lexical's detection reads a text node with the nodes after it up to a space, again from each
  *   node, so a run of formatting with no space costs as many steps as its nodes squared.
+ * - Lexical's detection reads a link whole again for each of its nodes that changed.
  *
  * Here one matcher finds each address from where it is anchored, its "@" or its scheme, and reads
- * no further than the address it returns but for a look of a few dozen letters past it; and
- * Lexical's detection links at most `READ` addresses in a reading of a text node, and none in a
- * paragraph of more than `CHILDREN` nodes. A line takes time in proportion to its length.
+ * no further than the address it returns but for a look of a few dozen letters past it. A text node
+ * no text follows has its addresses linked at once. Lexical's detection links the rest, at most
+ * `READ` addresses in a reading of a text node, and none in a paragraph of more than
+ * `ONE_AT_A_TIME` nodes. A line takes time in proportion to its length.
  *
  * What becomes a link is what MDXEditor's expressions find, but:
  * - An address that comes before a web address in a text node is linked too. MDXEditor's detection
  *   tried web addresses first, and went on from the end of the one it found.
  * - A local part in quotes is up to RFC 5321's 64 letters, and two addresses in quotes on one line
  *   are two links, where MDXEditor's took them and the words between as one.
- * - A paragraph's addresses are linked until it holds `CHILDREN` nodes, a few hundred links; the
- *   rest stay text.
+ * - A paragraph's addresses are linked until it holds `AT_ONCE` nodes, a few hundred links; the
+ *   rest stay text. In one of more than `ONE_AT_A_TIME`, only those in a text node no text
+ *   follows are linked; and a link of more than `ONE_AT_A_TIME` nodes is text.
  */
 
 import { $createAutoLinkNode, $isAutoLinkNode, $isLinkNode, registerAutoLink } from "@lexical/link";
+import type { AutoLinkNode } from "@lexical/link";
 import { createRootEditorSubscription$, realmPlugin } from "@mdxeditor/editor";
-import { $createTextNode, $isElementNode, $isLineBreakNode, $isTextNode, TextNode } from "lexical";
+import {
+	$createTextNode,
+	$getSelection,
+	$isElementNode,
+	$isLineBreakNode,
+	$isRangeSelection,
+	$isTextNode,
+	TextNode,
+} from "lexical";
 
 import type { LinkMatcher } from "@lexical/link";
 import type { LexicalEditor, LexicalNode } from "lexical";
@@ -181,10 +193,9 @@ let skipping = false;
 let reading = 0;
 
 /**
- * Before Lexical's detection reads a text node, link at once the addresses in it that it would
- * link and that only the node's own text decides, in a few splits of the node: up to its last space
- * that no address crosses, or to its end if no text follows it. And set how much of the rest
- * Lexical's detection reads.
+ * Before Lexical's detection reads a text node, set how much of it it reads; and if no text follows
+ * the node, which Lexical's detection would read on into, link at once, in one split, the addresses
+ * in it that it would link, by its rules at the node's ends.
  */
 function registerLinkCreation(editor: LexicalEditor): () => void {
 	return editor.registerNodeTransform(TextNode, node => {
@@ -192,10 +203,7 @@ function registerLinkCreation(editor: LexicalEditor): () => void {
 		// Lexical's detection reads a link whole again for each of its nodes that changed: one of more
 		// than `ONE_AT_A_TIME` nodes is text, as it would be in a paragraph of that many.
 		if ($isAutoLinkNode(parent) && parent.getChildrenSize() > ONE_AT_A_TIME) {
-			// Each moved while first in the link, after the one before: Lexical walks to a node to move it.
-			let after: LexicalNode = parent;
-			for (let child of parent.getChildren()) after = after.insertAfter(child);
-			parent.remove();
+			unwrap(parent);
 			parent = node.getParent();
 		}
 		let size = parent?.getChildrenSize() ?? 0;
@@ -205,8 +213,9 @@ function registerLinkCreation(editor: LexicalEditor): () => void {
 		let text = node.getTextContent();
 		// After a link, Lexical's detection decides whether the text belongs to it.
 		if ($isAutoLinkNode(node.getPreviousSibling()) && !SEPARATOR.test(text[0] ?? "")) return;
+		// Lexical's detection reads on into text after the node, and links there as it reads.
 		let next = node.getNextSibling();
-		let last = $isTextNode(next) && next.isSimpleText() ? settled(text) : text.length;
+		if ($isTextNode(next) && next.isSimpleText()) return;
 		let room = Math.floor((AT_ONCE - size) / 2);
 		let offsets: number[] = [];
 		let urls: string[] = [];
@@ -219,7 +228,7 @@ function registerLinkCreation(editor: LexicalEditor): () => void {
 			from = start + match.length;
 			let before = start > 0 ? SEPARATOR.test(text[start - 1]!) : previousValid(node);
 			let after = from < text.length ? SEPARATOR.test(text[from]!) : nextValid(node);
-			if (before && after && from <= last) {
+			if (before && after) {
 				offsets.push(start, from);
 				urls.push(match.url);
 			}
@@ -228,6 +237,33 @@ function registerLinkCreation(editor: LexicalEditor): () => void {
 		let pieces = node.splitText(...offsets);
 		let first = offsets[0] === 0 ? 0 : 1;
 		urls.forEach((url, i) => wrap(pieces[first + 2 * i]!, url));
+	});
+}
+
+/**
+ * Put `link`'s nodes where it is, and the caret or selection where it was. Each node is moved while
+ * it is the link's first, after the one before, and the selection is set once at the end: Lexical
+ * walks to a node to move it, and to its new place to keep the selection.
+ */
+function unwrap(link: AutoLinkNode): void {
+	let paragraph = link.getParentOrThrow();
+	let at = link.getIndexWithinParent();
+	let count = link.getChildrenSize();
+	let selection = $getSelection();
+	let points = $isRangeSelection(selection) ? [selection.anchor, selection.focus] : [];
+	let places = points.map(point => {
+		if (point.type !== "element") return undefined;
+		if (point.key === link.getKey()) return at + point.offset;
+		return point.key === paragraph.getKey() && point.offset > at
+			? point.offset + count - 1
+			: undefined;
+	});
+	let after: LexicalNode = link;
+	for (let child of link.getChildren()) after = after.insertAfter(child, false);
+	link.remove();
+	points.forEach((point, i) => {
+		let place = places[i];
+		if (place !== undefined) point.set(paragraph.getKey(), place, "element");
 	});
 }
 
@@ -245,25 +281,6 @@ function nextValid(node: TextNode): boolean {
 	if ($isElementNode(next)) next = next.getFirstDescendant();
 	return next === null || $isLineBreakNode(next)
 		|| ($isTextNode(next) && SEPARATOR.test(next.getTextContent()[0] ?? ""));
-}
-
-/**
- * The last place in `text` that no address crosses, or -1: a space with no quote within the reach
- * of a quoted local part on either side. Lexical's detection reads a text node with the nodes after
- * it, up to a space, so the addresses that end before this place the node alone decides.
- */
-function settled(text: string): number {
-	let quotes: number[] = [];
-	for (let i = text.indexOf('"'); i !== -1; i = text.indexOf('"', i + 1)) quotes.push(i);
-	let reach = QUOTED + 2;
-	// Back from the end, `near` is the first quote no further back than `reach` from `i`; it only
-	// moves back, so the walk reads each letter and each quote once.
-	let near = quotes.length;
-	for (let i = text.length - 1; i >= 0; i--) {
-		while (near > 0 && quotes[near - 1]! >= i - reach) near--;
-		if (/\s/.test(text[i]!) && (near === quotes.length || quotes[near]! > i + reach)) return i;
-	}
-	return -1;
 }
 
 /** Put `piece` in a link to `url`, as Lexical's detection does: a copy of it in the link, which replaces it. */

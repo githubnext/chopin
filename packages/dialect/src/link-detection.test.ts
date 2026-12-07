@@ -1,20 +1,30 @@
 import { expect, it } from "bun:test";
+import * as MDXEditor from "@mdxeditor/editor";
 import { disableAutoLink$ } from "@mdxeditor/editor";
 import { Realm } from "@mdxeditor/gurx";
 import { createHeadlessEditor } from "@lexical/headless";
-import { $createAutoLinkNode, $isAutoLinkNode, registerAutoLink } from "@lexical/link";
 import {
+	$createAutoLinkNode,
+	$createLinkNode,
+	$isAutoLinkNode,
+	registerAutoLink,
+} from "@lexical/link";
+import {
+	$createLineBreakNode,
 	$createParagraphNode,
+	$createRangeSelection,
 	$createTextNode,
 	$getRoot,
 	$getSelection,
 	$isRangeSelection,
+	$setSelection,
 } from "lexical";
 
 import { address, registerLinkDetection } from "./link-detection";
+import { plugins, registry } from "./registry";
 
 import type { AutoLinkNode } from "@lexical/link";
-import { plugins, registry } from "./registry";
+import type { ElementNode, RangeSelection, TextNode } from "lexical";
 
 /**
  * MDXEditor's expressions (`plugins/link/AutoLinkPlugin.js`), which `address` replaces: what they
@@ -94,6 +104,8 @@ it("finds the address MDXEditor's expressions find first, in any text without qu
 			"a.@example.com",
 			"x@[10.0.0.1]",
 			"x@[10.200.30.4]",
+			"x@[10.200.30.40]",
+			'"q a@d.ef"xy.zz',
 			'"a"b"@c.de',
 			'"a\nb"@c.de',
 			'"a"@',
@@ -150,6 +162,30 @@ it("turns MDXEditor's own detection off, for its own", () => {
 	let realm = new Realm();
 	for (let plugin of plugins()) plugin.init?.(realm);
 	expect(realm.getValue(disableAutoLink$)).toBe(true);
+	// What the root editor subscribes to once built: MDXEditor exports it untyped.
+	let { rootEditorSubscriptions$ } = MDXEditor as unknown as {
+		rootEditorSubscriptions$: Parameters<typeof realm.getValue>[0];
+	};
+	expect(realm.getValue(rootEditorSubscriptions$)).toContain(registerLinkDetection);
+});
+
+it("links nothing once it is stopped", () => {
+	let linking = createHeadlessEditor({
+		nodes: registry().nodes,
+		onError(error) {
+			throw error;
+		},
+	});
+	registerLinkDetection(linking)();
+	linking.update(() => {
+		$getRoot().append($createParagraphNode().append($createTextNode("mail a@b.cd now")));
+	}, { discrete: true });
+	expect(linking.getEditorState().read(() => $getRoot().getTextContent())).toBe("mail a@b.cd now");
+	expect(
+		linking.getEditorState().read(() =>
+			$getRoot().getAllTextNodes().some(node => $isAutoLinkNode(node.getParent()))
+		),
+	).toBe(false);
 });
 
 it("gives a web address without its scheme one", () => {
@@ -175,7 +211,28 @@ function lexicalAlone(created: ReturnType<typeof createHeadlessEditor>) {
 	return registerAutoLink(created, { matchers: [address], changeHandlers: [], excludeParents: [] });
 }
 
-type Span = [text: string, format: "" | "bold" | "italic", link?: string];
+/** A piece of text: its format, the link it is in, its style, and whether it is directionless. */
+type Span = [
+	text: string,
+	format: "" | "bold" | "italic",
+	link?: string,
+	style?: string,
+	directionless?: boolean,
+];
+
+/** `spans` as nodes in `paragraph`, those of one link together in it. */
+function append(paragraph: ElementNode, spans: Span[]): TextNode[] {
+	let link: AutoLinkNode | undefined;
+	return spans.map(([text, format, url, style, directionless]) => {
+		let node = $createTextNode(text);
+		if (format) node.toggleFormat(format);
+		if (style) node.setStyle(style);
+		if (directionless) node.toggleDirectionless();
+		if (url && link?.getURL() !== url) paragraph.append(link = $createAutoLinkNode(url));
+		(url ? link! : paragraph).append(node);
+		return node;
+	});
+}
 
 /**
  * What an editor shows once `spans` are written as one paragraph with the caret at `caret` (a span
@@ -184,18 +241,17 @@ type Span = [text: string, format: "" | "bold" | "italic", link?: string];
 function shown(spans: Span[], caret: [number, number], detection = registerLinkDetection) {
 	let linking = editor(detection);
 	linking.update(() => {
-		let nodes = spans.map(([text, format]) => {
-			let node = $createTextNode(text);
-			return format ? node.toggleFormat(format) : node;
-		});
-		$getRoot().append($createParagraphNode().append(...nodes));
+		let paragraph = $createParagraphNode();
+		$getRoot().append(paragraph);
+		let nodes = append(paragraph, spans);
 		nodes[caret[0]]!.select(caret[1], caret[1]);
 	}, { discrete: true });
 	return linking.getEditorState().read(() => {
 		let texts = $getRoot().getAllTextNodes();
 		let nodes = texts.map(node => {
 			let parent = node.getParent();
-			let format = node.hasFormat("bold") ? "*" : node.hasFormat("italic") ? "_" : "";
+			let format = (node.hasFormat("bold") ? "*" : node.hasFormat("italic") ? "_" : "")
+				+ (node.getStyle() ? `{${node.getStyle()}}` : "") + (node.isDirectionless() ? "~" : "");
 			return $isAutoLinkNode(parent)
 				? `[${node.getTextContent()}${format}](${parent.getURL()})`
 				: `${node.getTextContent()}${format}`;
@@ -227,6 +283,18 @@ it("links what Lexical's detection alone links, in the nodes it makes, with the 
 		"-",
 	];
 	// Addresses in quotes across a space, begun in the node before, or ended in the node after.
+	// Text after a link, with a separator between them or not.
+	for (
+		let spans of [
+			[["a@b.cd", "", "mailto:a@b.cd"], ["x@y.zz now", ""]],
+			[["a@b.cd", "", "mailto:a@b.cd"], [" x@y.zz now", ""]],
+		] satisfies Span[][]
+	) {
+		expect({ spans, shown: shown(spans, [1, 1]) }).toEqual({
+			spans,
+			shown: shown(spans, [1, 1], lexicalAlone),
+		});
+	}
 	let quoted: Span[][] = [
 		[['mail "a', ""], [' b@c.de x"@q.rs now and e@f.gh then', "bold"]],
 		[['"q a@b.cd z', ""], ['w"@x.yz now', "bold"]],
@@ -245,7 +313,14 @@ it("links what Lexical's detection alone links, in the nodes it makes, with the 
 			for (let length = 1 + Math.floor(next() * 8); length > 0; length--) {
 				text += pieces[Math.floor(next() * pieces.length)];
 			}
-			spans.push([text, formats[Math.floor(next() * formats.length)]!]);
+			let style = next() < 0.2 ? "color: red" : undefined;
+			spans.push([
+				text,
+				formats[Math.floor(next() * formats.length)]!,
+				undefined,
+				style,
+				next() < 0.1,
+			]);
 		}
 		let at = Math.floor(next() * spans.length);
 		let caret: [number, number] = [at, Math.floor(next() * (spans[at]![0].length + 1))];
@@ -264,14 +339,9 @@ function detect(line: string | Span[]): { links: string[]; ms: number } {
 	let start = performance.now();
 	linking.update(() => {
 		let paragraph = $createParagraphNode();
-		let link: AutoLinkNode | undefined;
-		for (let [text, format, url] of spans) {
-			let node = $createTextNode(text);
-			if (format) node.toggleFormat(format);
-			if (url && link?.getURL() !== url) paragraph.append(link = $createAutoLinkNode(url));
-			(url ? link! : paragraph).append(node);
-		}
 		$getRoot().append(paragraph);
+		// With the caret in it, as where a person pastes or types.
+		append(paragraph, spans).at(-1)!.select();
 	}, { discrete: true });
 	let ms = performance.now() - start;
 	let links = linking.getEditorState().read(() =>
@@ -380,3 +450,137 @@ it(
 	},
 	300_000,
 );
+
+/** A node of a paragraph: text, perhaps in a link detected, a line break, or text in a link written. */
+type Piece = Span | "line break" | { written: string; text: string };
+
+/**
+ * The links in a paragraph of `pieces` after 140 nodes of other text, or before them if `first`,
+ * more than Lexical's detection links in, so only what is linked at once is; after `then`, if given.
+ */
+function linkedAtOnce(
+	pieces: Piece[],
+	first = false,
+	then?: (last: TextNode) => void,
+): string[] {
+	let linking = editor();
+	linking.update(() => {
+		let paragraph = $createParagraphNode();
+		$getRoot().append(paragraph);
+		let fill = () => {
+			for (let i = 0; i < 140; i++) append(paragraph, [["z ", i % 2 ? "bold" : "italic"]]);
+			paragraph.append($createLineBreakNode());
+		};
+		if (!first) fill();
+		for (let piece of pieces) {
+			if (piece === "line break") paragraph.append($createLineBreakNode());
+			else if ("written" in piece) {
+				paragraph.append($createLinkNode(piece.written).append($createTextNode(piece.text)));
+			} else append(paragraph, [piece]);
+		}
+		if (first) {
+			paragraph.append($createLineBreakNode());
+			fill();
+		}
+	}, { discrete: true });
+	// Then, in an edit of its own, a change to the last text written.
+	if (then) {
+		linking.update(() => {
+			let texts = $getRoot().getAllTextNodes();
+			then(texts.at(-1)!);
+		}, { discrete: true });
+	}
+	return linking.getEditorState().read(() =>
+		$getRoot().getAllTextNodes().map(node => node.getParent()).filter($isAutoLinkNode).map(link =>
+			link.getURL().slice("mailto:".length)
+		)
+	);
+}
+
+it("links at once the addresses in a text node no text follows, by Lexical's rules at its ends", () => {
+	let addresses: Span = ["a@b.cd x@y.zz e@f.gh", ""];
+	// First in the paragraph, or after a line break, a space, or a link that ends in one.
+	expect(linkedAtOnce([addresses, "line break"], true)).toEqual(["a@b.cd", "x@y.zz", "e@f.gh"]);
+	expect(linkedAtOnce([addresses])).toEqual(["a@b.cd", "x@y.zz", "e@f.gh"]);
+	expect(linkedAtOnce([["z ", "bold"], addresses])).toEqual(["a@b.cd", "x@y.zz", "e@f.gh"]);
+	expect(linkedAtOnce([["q@r.st ", "", "mailto:q@r.st "], addresses]))
+		.toEqual(["q@r.st", "a@b.cd", "x@y.zz", "e@f.gh"]);
+	// After a letter, an address there is not linked. Before more text, which Lexical's detection
+	// reads on into, none is linked at once.
+	expect(linkedAtOnce([["z", "bold"], addresses])).toEqual(["x@y.zz", "e@f.gh"]);
+	expect(linkedAtOnce([addresses, [" more", "bold"]])).toEqual([]);
+	// Before a line break, a link, or nothing, it is.
+	expect(linkedAtOnce([addresses, "line break"])).toEqual(["a@b.cd", "x@y.zz", "e@f.gh"]);
+	expect(linkedAtOnce([addresses, [" q@r.st", "", "mailto:q@r.st"]]))
+		.toEqual(["a@b.cd", "x@y.zz", "e@f.gh", "q@r.st"]);
+	// Beside a link someone wrote, by the letter next to it inside.
+	expect(linkedAtOnce([{ written: "https://h.ij", text: "see " }, addresses]))
+		.toEqual(["a@b.cd", "x@y.zz", "e@f.gh"]);
+	expect(linkedAtOnce([{ written: "https://h.ij", text: "see" }, addresses])).toEqual([
+		"x@y.zz",
+		"e@f.gh",
+	]);
+	expect(linkedAtOnce([addresses, { written: "https://h.ij", text: " more" }]))
+		.toEqual(["a@b.cd", "x@y.zz", "e@f.gh"]);
+	expect(linkedAtOnce([addresses, { written: "https://h.ij", text: "more" }])).toEqual([
+		"a@b.cd",
+		"x@y.zz",
+	]);
+	// Typed right after a detected link, Lexical's detection decides whether the text belongs to it.
+	expect(
+		linkedAtOnce(
+			[["q@r.st", "", "mailto:q@r.st"], [" ", ""]],
+			false,
+			typed => typed.setTextContent("x a@b.cd"),
+		),
+	)
+		.toEqual(["q@r.st"]);
+});
+
+it("makes a link of more pieces than a paragraph links in text, with the caret where it was", () => {
+	/** Where the caret is after "x ", a link of 200 pieces and " y" are written with it at `caret`. */
+	let unwrapped = (caret: (link: AutoLinkNode, paragraph: ElementNode) => void) => {
+		let linking = editor();
+		linking.update(() => {
+			let paragraph = $createParagraphNode();
+			$getRoot().append(paragraph);
+			append(paragraph, [
+				["x ", ""],
+				...Array.from(
+					{ length: 200 },
+					(_, i) => ["ab", i % 2 ? "bold" : "italic", "https://e.fg"] satisfies Span,
+				),
+				[" y", ""],
+			]);
+			caret(paragraph.getChildAtIndex(1) as AutoLinkNode, paragraph);
+		}, { discrete: true });
+		return linking.getEditorState().read(() => {
+			let paragraph = $getRoot().getFirstChild() as ElementNode;
+			let point = ($getSelection() as RangeSelection).anchor;
+			let texts = $getRoot().getAllTextNodes();
+			return {
+				links: texts.filter(node => $isAutoLinkNode(node.getParent())).length,
+				children: paragraph.getChildrenSize(),
+				caret: point.type === "text"
+					? `text ${texts.findIndex(node => node.getKey() === point.key)}:${point.offset}`
+					: `${
+						point.getNode() === paragraph ? "paragraph" : point.getNode().getType()
+					}:${point.offset}`,
+			};
+		});
+	};
+	let at = (key: string, offset: number, type: "text" | "element") => {
+		let selection = $createRangeSelection();
+		selection.anchor.set(key, offset, type);
+		selection.focus.set(key, offset, type);
+		$setSelection(selection);
+	};
+	// In a piece of the link: the same piece. On the link: where it was in the paragraph. On the
+	// paragraph after the link: after its pieces.
+	expect(unwrapped(link => at(link.getChildAtIndex(150)!.getKey(), 1, "text")))
+		.toEqual({ links: 0, children: 202, caret: "text 151:1" });
+	expect(unwrapped(link => at(link.getKey(), 5, "element")))
+		.toEqual({ links: 0, children: 202, caret: "paragraph:6" });
+	expect(unwrapped((_, paragraph) => at(paragraph.getKey(), 2, "element")))
+		.toEqual({ links: 0, children: 202, caret: "paragraph:201" });
+});
