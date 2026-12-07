@@ -819,10 +819,11 @@ export class MemoryMachineStore implements MachineStore {
 			this.#consumedMemory.set(consume.digest, { document, machineId: consume.machineId });
 			// The image's key goes with its consumption.
 			let kept = this.#keys.get(document) ?? [];
-			// Only the version issued to the runner that saved the image.
-			let issuedToSigner =
-				this.#memoryWriteKeys.get(`${document}\u0000${consume.keyVersion}`) === consume.signer;
-			let at = issuedToSigner
+			let issue = `${document}\u0000${consume.keyVersion}`;
+			// Only the version issued to the runner that saved this exact image.
+			let boundToImage = this.#memoryWriteKeys.get(issue) === consume.signer
+				&& this.#memoryKeyImages.get(issue) === consume.digest;
+			let at = boundToImage
 				? kept.findIndex(key => key.purpose === "memory" && key.version === consume.keyVersion)
 				: -1;
 			let [key] = at === -1 ? [] : kept.splice(at, 1);

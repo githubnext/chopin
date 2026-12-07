@@ -4206,7 +4206,14 @@ describe("the pool", () => {
 		};
 		await storage.machines.editSnapshots(lease, channel.id, undefined, view => ({
 			result: undefined,
-			state: { ...view.state!, head: { ...view.state!.head!, memory } },
+			state: {
+				...view.state!,
+				head: {
+					...view.state!.head!,
+					generation: view.state!.head!.generation + 1,
+					memory,
+				},
+			},
 		}));
 		return { ...memory, written };
 	}
@@ -4427,6 +4434,53 @@ describe("the pool", () => {
 		).toBe(400);
 		// None of those consumed it.
 		expect((await wake()).memory).toMatchObject({ resume: "memory" });
+	});
+
+	it("boots the disk without consuming or deleting an issued key when snapshot_state carries a legacy head missing config.bytes", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(7)),
+		});
+		let { second, send, storage, channel } = world;
+		await savePoolImage(world, store.objects);
+		await second.poll([]);
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		// Issue an unbound memory write key to the saving machine (no image bound yet).
+		let issued = await new SnapshotKeys(localWrapper(new Uint8Array(32).fill(7)), storage.machines)
+			.memoryWriteKey(lease, channel.id, world.first.id);
+		let requester = (await storage.machines.get(second.id))?.lease?.userId
+			?? (await storage.machines.get(world.first.id))?.lease?.userId;
+		let legacy = {
+			memory: { digest: "6".repeat(64), bytes: 24 * 2 ** 30 },
+			state: { digest: "7".repeat(64), bytes: 2_000_000 },
+			config: { digest: "8".repeat(64) },
+			document: channel.id,
+			terminal: true,
+			compatibility: MEMORY_RUNNER,
+			reseeds: true,
+			authority: {
+				requester: requester!,
+				repositoryId: channel.repositoryId,
+				credentialSet: "planner-v1",
+			},
+			keyVersion: issued.version,
+		} as unknown as SnapshotMemory;
+		await storage.machines.editSnapshots(lease, channel.id, undefined, view => ({
+			result: undefined,
+			state: { ...view.state!, head: { ...view.state!.head!, memory: legacy } },
+		}));
+		let answer = await (await send("/api/connector/snapshot-store", {
+			bearer: second.token,
+			headers: CONNECTOR,
+			body: { planner: await second.credential(), runner: MEMORY_RUNNER },
+		})).json();
+		expect(answer.memory).toMatchObject({ resume: "disk", reason: { code: "no-memory" } });
+		expect(answer.memory).not.toHaveProperty("key");
+		// The unbound key issued to the saving machine was neither handed out nor deleted.
+		expect((await storage.machines.memoryWriteKeyOf(channel.id, world.first.id))?.key)
+			.toBeDefined();
 	});
 
 	it("keeps an image consumed, and hands out no key, when a check after the consumption refuses the wake", async () => {

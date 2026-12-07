@@ -1502,7 +1502,8 @@ export class PostgresMachineStore implements MachineStore {
 					WHERE k.document = ${document} AND k.purpose = 'memory' AND k.version = ${consume.keyVersion}
 						AND EXISTS (
 							SELECT 1 FROM snapshot_memory_write_keys w
-							WHERE w.document = k.document AND w.version = k.version AND w.machine_id = ${consume.signer}
+							WHERE w.document = k.document AND w.version = k.version
+								AND w.machine_id = ${consume.signer} AND w.image = ${consume.digest}
 						)
 					RETURNING ${transaction.unsafe(K_KEY_COLUMNS)}
 				`;

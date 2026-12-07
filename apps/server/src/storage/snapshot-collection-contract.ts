@@ -735,7 +735,7 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 					await storage.machines.issueMemoryWriteKey(
 						lease,
 						key(2, 3),
-						"M_b",
+						runner.machine.id,
 						memoryIssue(channelId, 2),
 					),
 				).toBe(
@@ -761,7 +761,7 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 				expect(await storage.machines.memoryWriteKeyOf(channelId, "M_none")).toBeUndefined();
 				// Unique to this run: consumption is kept for good, across documents.
 				let digest = createHash("sha256").update(channelId).digest("hex");
-				let consume = (digest: string, keyVersion: number, signer = "M_b") =>
+				let consume = (digest: string, keyVersion: number, signer = runner.machine.id) =>
 					storage.machines.editSnapshots(lease, channelId, runner.machine.id, () => ({
 						result: undefined as undefined | {
 							made: boolean;
@@ -781,8 +781,55 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 					}));
 				// An image claiming a version issued to another runner than the one that saved it gets no key.
 				let other = createHash("sha256").update(`${channelId}-other`).digest("hex");
-				expect(await consume(other, 1, "M_b")).toEqual({ made: true });
+				expect(await consume(other, 1, runner.machine.id)).toEqual({ made: true });
 				expect((await storage.machines.memoryWriteKeyOf(channelId, "M_a"))?.version).toBe(1);
+				// An issued key that has not recorded any image yet is neither handed out nor deleted.
+				let unbound = createHash("sha256").update(`${channelId}-unbound`).digest("hex");
+				expect(await consume(unbound, 2)).toEqual({ made: true });
+				expect(await storage.machines.memoryWriteKeyOf(channelId, runner.machine.id)).toEqual({
+					version: 2,
+					snapshotId: place(2),
+					key: key(2, 3),
+				});
+				// Record the image under version 2, binding the issue row to `digest`.
+				let recorded: SnapshotMemory = {
+					memory: { digest, bytes: 1 << 30 },
+					state: { digest: "7".repeat(64), bytes: 1 << 20 },
+					config: { digest: "8".repeat(64), bytes: 4_096 },
+					document: channelId,
+					terminal: true,
+					compatibility: {
+						cpuFeatures: "a".repeat(64),
+						vmm: "b".repeat(64),
+						snapshotFormat: 1,
+						firmware: "c".repeat(64),
+						toolsDisk: null,
+						devices: "f".repeat(64),
+						memoryBytes: 1 << 30,
+					},
+					reseeds: true,
+					authority: { requester: "U_1", repositoryId: "R_1", credentialSet: "planner-v1" },
+					keyVersion: 2,
+				};
+				expect(
+					await storage.machines.editSnapshots(
+						lease,
+						channelId,
+						runner.machine.id,
+						({ state }) => ({
+							result: true,
+							state: { ...state!, head: { ...state!.head!, generation: 2, memory: recorded } },
+						}),
+					),
+				).toBe(true);
+				// Consuming a different image digest against version 2 neither hands out nor deletes its key.
+				let mismatched = createHash("sha256").update(`${channelId}-mismatched`).digest("hex");
+				expect(await consume(mismatched, 2)).toEqual({ made: true });
+				expect(await storage.machines.memoryWriteKeyOf(channelId, runner.machine.id)).toEqual({
+					version: 2,
+					snapshotId: place(2),
+					key: key(2, 3),
+				});
 				// The consuming write hands over the image's key as kept, with the place issued with it, and keeps it no
 				// more.
 				expect(await consume(digest, 2)).toEqual({
@@ -805,7 +852,7 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 					"taken",
 				);
 				// Its runner still reads as issued that version and place, with no key to write under.
-				expect(await storage.machines.memoryWriteKeyOf(channelId, "M_b")).toEqual({
+				expect(await storage.machines.memoryWriteKeyOf(channelId, runner.machine.id)).toEqual({
 					version: 2,
 					snapshotId: place(2),
 				});
@@ -830,6 +877,133 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 					.rejects
 					.toThrow();
 				expect(await storage.machines.memoryWriteKeyOf(channelId, "M_c")).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("a wake fails closed on a legacy head missing config.bytes without consuming or deleting an issued key", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { userId, channelId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				let second = await helper(storage, userId);
+				let compat = {
+					cpuFeatures: "a".repeat(64),
+					vmm: "b".repeat(64),
+					snapshotFormat: 1,
+					firmware: "c".repeat(64),
+					toolsDisk: null,
+					devices: "f".repeat(64),
+					memoryBytes: 1 << 30,
+				};
+				let authority = { requester: userId, repositoryId: "R_1", credentialSet: "planner-v1" };
+				let key = (version: number, fill: number) => ({
+					document: channelId,
+					purpose: "memory" as const,
+					version,
+					wrapperId: "local:test",
+					wrapped: new Uint8Array(48).fill(fill),
+				});
+				// Version 1 issued to `runner` (unbound); version 2 issued to `second` and bound to `otherDigest`.
+				expect(
+					await storage.machines.issueMemoryWriteKey(
+						lease,
+						key(1, 11),
+						runner.machine.id,
+						memoryIssue(channelId, 1),
+					),
+				).toBe("issued");
+				expect(
+					await storage.machines.issueMemoryWriteKey(
+						lease,
+						key(2, 22),
+						second.machine.id,
+						memoryIssue(channelId, 2),
+					),
+				).toBe("issued");
+				let otherDigest = createHash("sha256").update(`${channelId}-other-bound`).digest("hex");
+				let boundMemory: SnapshotMemory = {
+					memory: { digest: otherDigest, bytes: 1 << 30 },
+					state: { digest: "7".repeat(64), bytes: 1 << 20 },
+					config: { digest: "8".repeat(64), bytes: 4_096 },
+					document: channelId,
+					terminal: true,
+					compatibility: compat,
+					reseeds: true,
+					authority,
+					keyVersion: 2,
+				};
+				expect(
+					await storage.machines.editSnapshots(
+						lease,
+						channelId,
+						second.machine.id,
+						({ state }) => ({
+							result: true,
+							state: {
+								...state!,
+								head: {
+									...state!.head!,
+									generation: 2,
+									signerMachineId: second.machine.id,
+									memory: boundMemory,
+								},
+							},
+						}),
+					),
+				).toBe(true);
+
+				let legacyDigest = createHash("sha256").update(`${channelId}-legacy`).digest("hex");
+				for (
+					let [signerId, version] of [
+						[runner.machine.id, 1],
+						[second.machine.id, 2],
+					] as const
+				) {
+					let legacyMemory = {
+						memory: { digest: legacyDigest, bytes: 1 << 30 },
+						state: { digest: "7".repeat(64), bytes: 1 << 20 },
+						config: { digest: "8".repeat(64) },
+						document: channelId,
+						terminal: true,
+						compatibility: compat,
+						reseeds: true,
+						authority,
+						keyVersion: version,
+					} as unknown as SnapshotMemory;
+					// Overwrite snapshot_state.head.memory at the same generation to model a pre-129 JSON state.
+					expect(
+						await storage.machines.editSnapshots(lease, channelId, signerId, ({ state }) => ({
+							result: true,
+							state: {
+								...state!,
+								head: { ...state!.head!, signerMachineId: signerId, memory: legacyMemory },
+							},
+						})),
+					).toBe(true);
+					let wake = await storage.machines.editSnapshots(
+						lease,
+						channelId,
+						runner.machine.id,
+						input => prepareSnapshotWake(input, channelId, base, { runner: compat, authority }),
+					);
+					expect(wake).toMatchObject({
+						kind: "ready",
+						memory: { resume: "disk", reason: { code: "no-memory" } },
+					});
+				}
+				// Neither the unbound key (version 1) nor the differently bound key (version 2) was deleted.
+				expect(await storage.machines.memoryWriteKeyOf(channelId, runner.machine.id)).toEqual({
+					version: 1,
+					snapshotId: memoryPlace(channelId, 1),
+					key: key(1, 11),
+				});
+				expect(await storage.machines.memoryWriteKeyOf(channelId, second.machine.id)).toEqual({
+					version: 2,
+					snapshotId: memoryPlace(channelId, 2),
+					key: key(2, 22),
+				});
 			} finally {
 				await storage.close();
 			}

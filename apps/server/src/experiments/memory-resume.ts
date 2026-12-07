@@ -91,6 +91,12 @@ export function memoryResume(input: {
 	let { head, authority } = input;
 	let memory = head?.memory;
 	if (!head || !memory) return disk({ code: "no-memory" });
+	// Pre-129 snapshot_state rows lack config.bytes; fail closed and boot the disk.
+	if (
+		typeof memory.config?.bytes !== "number"
+		|| !Number.isSafeInteger(memory.config.bytes)
+		|| memory.config.bytes <= 0
+	) return disk({ code: "no-memory" });
 	if (memory.document !== input.document) return disk({ code: "other-document" });
 	if (memory.terminal !== true) return disk({ code: "not-terminal" });
 	if (input.quarantinedMachines.has(head.signerMachineId)) return disk({ code: "quarantined" });
