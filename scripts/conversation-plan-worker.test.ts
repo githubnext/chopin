@@ -412,7 +412,7 @@ test("conversation-plan Dockerfile allowlist includes scripts/process-group.ts a
 	let ignore = readFileSync(
 		join(root, "e2e", "conversation-plan.Dockerfile.dockerignore"),
 		"utf8",
-	).split("\n");
+	).split(/\r?\n/);
 	expect(ignore).toContain("!scripts/process-group.ts");
 	expect(await sourceHash(root)).toMatch(/^[0-9a-f]{64}$/);
 });
