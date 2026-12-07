@@ -235,10 +235,10 @@ Avoid these implementation mistakes when adding or editing jobs:
 
 ## Chat research offers and group turn-taking
 
-Under `CONVERSATION_PLAN=on` and group automatic participation, the server's helper classifier enforces these internal limits and thresholds:
+The server's helper classifier enforces these internal payload limits and admission thresholds (enabled by independent server switches):
 
-- **Group turn-taking payload:** Solo replies skip the helper model. Group checks send the latest message, up to 10 recent messages, a short document excerpt, and up to four open decision questions (24,000 characters max).
-- **Research-offer admission thresholds:** Explicit requests (≥90% explicit intent) require ≥70% external suitability; implied opportunities require ≥80% external suitability. Every offer also requires sufficient significance, clear subject, source evidence, and an unresolved question. Message diagnostics display exact scores, thresholds, and a retry control.
+- **Group turn-taking payload (`AGENT=on`, independent of `CONVERSATION_PLAN`):** Solo replies skip the helper model. Group checks send the latest message, up to 10 recent messages, a short document excerpt, and up to four open decision questions (24,000 characters max).
+- **Research-offer admission thresholds (`CONVERSATION_PLAN=on`):** Explicit requests (≥90% explicit intent) require ≥70% external suitability; implied opportunities require ≥80% external suitability. Every offer also requires sufficient significance, clear subject, source evidence, and an unresolved question. Message diagnostics display exact scores, thresholds, and a retry control.
 
 ## Test background jobs
 
