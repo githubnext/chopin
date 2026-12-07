@@ -1599,12 +1599,8 @@ export interface AllowedTeamStore {
  * fenced by the writer lease.
  */
 export interface CopilotAnswerStore {
-	/**
-	 * Keeps `answer` in place of the one kept for its key. With `lasts`, it is relied on for that
-	 * many milliseconds from now by storage's own clock, and never past `answer.expiresAt`: a write
-	 * that waited doesn't start its time anew, and a writer's clock that runs ahead doesn't stretch it.
-	 */
-	put(lease: Lease, answer: CopilotAnswerRecord, lasts?: number): Promise<void>;
+	/** Keeps `answer` in place of the one kept for its key. */
+	put(lease: Lease, answer: CopilotAnswerRecord): Promise<void>;
 	get(key: string): Promise<CopilotAnswerRecord | undefined>;
 	/**
 	 * The answer kept for `key` while it is still relied on, with how many milliseconds of it are

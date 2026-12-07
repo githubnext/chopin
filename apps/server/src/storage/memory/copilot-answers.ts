@@ -12,13 +12,9 @@ function copy(value: CopilotAnswerRecord): CopilotAnswerRecord {
 export class MemoryCopilotAnswerStore implements CopilotAnswerStore {
 	#answers = new Map<string, CopilotAnswerRecord>();
 	constructor(private deps: { assertLease: (lease: Lease) => void }) {}
-	async put(lease: Lease, answer: CopilotAnswerRecord, lasts?: number) {
+	async put(lease: Lease, answer: CopilotAnswerRecord) {
 		this.deps.assertLease(lease);
-		let kept = copy(answer);
-		if (lasts !== undefined) {
-			kept.expiresAt = new Date(Math.min(Date.now() + lasts, answer.expiresAt.getTime()));
-		}
-		this.#answers.set(answer.key, kept);
+		this.#answers.set(answer.key, copy(answer));
 	}
 	async get(key: string) {
 		let found = this.#answers.get(key);

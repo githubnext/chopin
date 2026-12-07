@@ -402,7 +402,7 @@ describe("Copilot's answers about a person's GitHub token", () => {
 		}
 	});
 
-	it("count a kept answer's time left from before it was read, so an answer that comes back late serves nothing", async () => {
+	it("count a kept answer's time left from before it was read, so one that comes back after it is no answer and Copilot is asked afresh", async () => {
 		let setting = await world();
 		(setting.storage as { now?: () => Promise<Date> }).now = async () => new Date();
 		let stored = setting.now().getTime();
@@ -413,34 +413,37 @@ describe("Copilot's answers about a person's GitHub token", () => {
 			expect(await given(setting.start(), "U_mona")).toBe("github-copilot");
 			let asked = setting.state.asked;
 			setting.state.answer = "none";
-			// Storage says it has a minute left, and its answer takes 2 minutes to come back.
+			// Storage says it has a minute left, and its answer takes a minute and a half to come back.
 			let lasting = setting.storage.copilotAnswers.lasting.bind(setting.storage.copilotAnswers);
 			setting.storage.copilotAnswers.lasting = async (key, at) => {
 				let found = await lasting(key, at);
-				setting.advance(2 * 60_000);
+				setting.advance(90_000);
 				return found;
 			};
-			expect(await given(setting.start(), "U_mona")).not.toBe("github-copilot");
-			expect(setting.state.asked).toBe(asked);
+			// It is no answer: Copilot is asked afresh.
+			expect(await given(setting.start(), "U_mona")).toBe("nothing");
+			expect(setting.state.asked).toBe(asked + 1);
 		} finally {
 			setSystemTime();
 		}
 	});
 
-	it("keep an answer in storage no longer than it had left when its write was queued, however long the write waited", async () => {
+	it("keep an answer in storage no longer than its time from when Copilot was asked, by storage's clock, however far ahead the writer's clock and however long the write waited", async () => {
 		let setting = await world();
 		(setting.storage as { now?: () => Promise<Date> }).now = async () => new Date();
 		let stored = setting.now().getTime();
 		setSystemTime(new Date(stored));
 		try {
-			// The write of a 29-minute answer waits 35 minutes before it goes out.
+			// The writer's clock is an hour ahead of storage's, and the write of a 29-minute answer
+			// waits 35 minutes before it goes out.
+			setting.step(60 * 60_000);
 			let released = Promise.withResolvers<void>();
 			let wrote = Promise.withResolvers<void>();
 			let put = setting.storage.copilotAnswers.put.bind(setting.storage.copilotAnswers);
-			setting.storage.copilotAnswers.put = async (lease, answer, lasts) => {
+			setting.storage.copilotAnswers.put = async (lease, answer) => {
 				await released.promise;
 				try {
-					await put(lease, answer, lasts);
+					await put(lease, answer);
 				} finally {
 					wrote.resolve();
 				}

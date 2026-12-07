@@ -113,36 +113,6 @@ export function copilotAnswerContract(name: string, factory: StorageFactory) {
 			}
 		});
 
-		test("dates an answer's expiry itself, from now by its own clock, when told how long it lasts, and never past the expiry the writer gave", async () => {
-			let storage = await openedStorage(factory);
-			try {
-				let lease = await testLease(storage);
-				let kept = key();
-				// The writer's own idea of the expiry, an hour off, gives way to storage's.
-				await storage.copilotAnswers.put(lease, {
-					key: kept,
-					access: "access",
-					answeredAt: AT,
-					expiresAt: new Date(Date.now() + 2 * 60 * 60_000),
-				}, 10 * 60_000);
-				let found = await storage.copilotAnswers.lasting(kept);
-				expect(found!.left).toBeGreaterThan(9 * 60_000);
-				expect(found!.left).toBeLessThanOrEqual(10 * 60_000);
-				expect(found!.answer.answeredAt).toEqual(AT);
-				// A write that went out later than it was made keeps the writer's own expiry.
-				let sooner = new Date(Date.now() + 5 * 60_000);
-				await storage.copilotAnswers.put(lease, {
-					key: kept,
-					access: "access",
-					answeredAt: AT,
-					expiresAt: sooner,
-				}, 10 * 60_000);
-				expect((await storage.copilotAnswers.get(kept))?.expiresAt).toEqual(sooner);
-			} finally {
-				await storage.close();
-			}
-		});
-
 		test("removes only the answers relied on until before a time", async () => {
 			let storage = await openedStorage(factory);
 			try {

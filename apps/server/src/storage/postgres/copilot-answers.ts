@@ -16,7 +16,7 @@ export class PostgresCopilotAnswerStore implements CopilotAnswerStore {
 		private run: <T>(action: string, execute: () => Promise<T>) => Promise<T>,
 		private fence: (sql: TransactionSQL, lease: Lease) => Promise<void>,
 	) {}
-	put(lease: Lease, answer: CopilotAnswerRecord, lasts?: number) {
+	put(lease: Lease, answer: CopilotAnswerRecord) {
 		let models = answer.models === undefined ? null : JSON.stringify(answer.models);
 		return this.run("keep Copilot's answer about a token", () =>
 			this.sql.begin(async sql => {
@@ -25,12 +25,7 @@ export class PostgresCopilotAnswerStore implements CopilotAnswerStore {
 					INSERT INTO copilot_answers (key, access, models, answered_at, expires_at, fencing)
 					VALUES (
 						${answer.key}, ${answer.access}, ${models}::text::jsonb,
-						${answer.answeredAt},
-						LEAST(
-							clock_timestamp() + ${lasts ?? null}::float8 * interval '1 millisecond',
-							${answer.expiresAt}::timestamptz
-						),
-						${lease.fencing}
+						${answer.answeredAt}, ${answer.expiresAt}, ${lease.fencing}
 					)
 					ON CONFLICT (key) DO UPDATE SET
 						access = EXCLUDED.access,
