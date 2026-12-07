@@ -284,6 +284,36 @@ describe("launch relay credential custody (bridge, mcp, planner)", () => {
 			expect(refreshCalls).toBe(1);
 			expect(calls.at(-1)?.auth).toBe("Bearer chopin_mcp2_renewed_real_token");
 
+			// Synchronously throwing refresh callback does NOT leave held.refreshing permanently cached
+			let syncThrowCount = 0;
+			let syncToken = "chopin_mcp2_expired_token";
+			let lSync = relay.openMcp!({
+				origin: `http://127.0.0.1:${upstream.port}`,
+				token: () => ({ token: syncToken, expiresAt: Date.now() + 60_000 }),
+				refresh: () => {
+					syncThrowCount++;
+					if (syncThrowCount === 1) throw new Error("sync boom");
+					syncToken = "chopin_mcp2_recovered_after_sync_throw";
+					return Promise.resolve({ token: syncToken, expiresAt: Date.now() + 60_000 });
+				},
+			});
+			expect(
+				(await fetch(lSync.hostUrl, {
+					method: "POST",
+					headers: { "content-type": "application/json", authorization: `Bearer ${lSync.standIn}` },
+					body: '{"method":"tools/call"}',
+				})).status,
+			).toBe(401);
+			expect(
+				(await fetch(lSync.hostUrl, {
+					method: "POST",
+					headers: { "content-type": "application/json", authorization: `Bearer ${lSync.standIn}` },
+					body: '{"method":"tools/call"}',
+				})).status,
+			).toBe(200);
+			expect(syncThrowCount).toBe(2);
+			lSync.close();
+
 			// Persistent 401 retries at most once, never loops
 			let beforeCount = calls.length;
 			mcpToken = "chopin_mcp2_always_401";
@@ -873,6 +903,35 @@ ws.addEventListener("error", () => process.exit(1));
 				"Sec-WebSocket-Protocol": "chopin.agent.v1",
 			});
 			expect(secondRefused.status).toBe(401);
+
+			// Synchronously throwing Planner refresh callback does NOT stick held.refreshing permanently
+			let plannerSyncCalls = 0;
+			let plannerSyncToken = "chopin_p_expired_cap";
+			let pSync = relay.openPlanner!({
+				origin: `http://127.0.0.1:${upstream.port}`,
+				token: () => plannerSyncToken,
+				maxSockets: 1,
+				refresh: () => {
+					plannerSyncCalls++;
+					if (plannerSyncCalls === 1) throw new Error("sync boom");
+					plannerSyncToken = "chopin_p_recovered_sync";
+					return Promise.resolve(plannerSyncToken);
+				},
+			});
+			expect(
+				(await rawUpgrade(pSync.hostUrl, {
+					Authorization: `Bearer ${pSync.standIn}`,
+					"Sec-WebSocket-Protocol": "chopin.agent.v1",
+				})).status,
+			).toBe(401);
+			expect(
+				(await rawUpgrade(pSync.hostUrl, {
+					Authorization: `Bearer ${pSync.standIn}`,
+					"Sec-WebSocket-Protocol": "chopin.agent.v1",
+				})).status,
+			).toBe(101);
+			expect(plannerSyncCalls).toBe(2);
+			pSync.close();
 			p.close();
 			pNoRefresh.close();
 		} finally {
