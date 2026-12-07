@@ -439,6 +439,211 @@ describe("encrypted hosted sessions", () => {
 		expect(sessions.isLive(machine)).toBe(false);
 	});
 
+	it("serves nothing of a sign-in that joins after a refusal's answered delete removed it, and ends it at the recheck though the refusal was lifted since", async () => {
+		let { storage, clock, advance } = await fixture();
+		let ended: unknown[] = [];
+		let sessions = new Sessions(storage, true, clock, {
+			persistence,
+			onRevoked: async (id, end) => void ended.push({ id, ...end }),
+		});
+		// A sign-in's row is stored, and its answer is slow to come back.
+		let create = storage.sessions.create;
+		let created = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		storage.sessions.create = async (...args) => {
+			storage.sessions.create = create;
+			await create(...args);
+			created.resolve();
+			await answer.promise;
+		};
+		let signingIn = sessions.issue("U_test", { ...grant, accessToken: "ghu_late" });
+		await created.promise;
+		// GitHub's refusal covers it, and its delete removes the row and is answered before the sign-in's.
+		let at = clock();
+		expect(await storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
+		await sessions.revokedAtGitHub("U_test", at, at);
+		// Time passes and a newer sign-in lifts the refusal before the slow create answer arrives.
+		advance(1_000);
+		await storage.githubRefusals.signedIn("U_test", clock());
+		answer.resolve();
+		let late = await signingIn;
+		expect(await storage.sessions.get(late.id, clock())).toBeUndefined();
+		expect(sessions.isLive(late.id)).toBe(false);
+		expect(await sessions.inspect(late.id)).toBeUndefined();
+		// No recheck ends them as refused now; the one that asks about it finds storage keeps it no
+		// more, and it ends with the refusal end's own time, not the later arrival time.
+		await sessions.recheckRefusals();
+		await sessions.refusalEnds();
+		expect(ended).toContainEqual({ id: late.id, userId: "U_test", because: "refused", before: at });
+		expect(sessions.isLive(late.id)).toBe(false);
+		expect(await sessions.inspect(late.id)).toBeUndefined();
+	});
+
+	it("serves nothing of a delegated login whose create answer arrives after a refusal's answered delete removed it, and ends it at the recheck", async () => {
+		let { storage, clock, advance } = await fixture();
+		let ended: unknown[] = [];
+		let sessions = new Sessions(storage, true, clock, {
+			persistence,
+			onRevoked: async (id, end) => void ended.push({ id, ...end }),
+		});
+		let create = storage.sessions.create;
+		let created = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		storage.sessions.create = async (...args) => {
+			storage.sessions.create = create;
+			await create(...args);
+			created.resolve();
+			await answer.promise;
+		};
+		let delegating = sessions.delegate("U_test", async () => ({
+			token: "ghu_machine_late",
+			expiresAt: new Date(clock().getTime() + 3_600_000),
+		}));
+		await created.promise;
+		let at = clock();
+		expect(await storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
+		await sessions.revokedAtGitHub("U_test", at, at);
+		advance(1_000);
+		await storage.githubRefusals.signedIn("U_test", clock());
+		answer.resolve();
+		let machine = await delegating;
+		expect(await storage.sessions.get(machine, clock())).toBeUndefined();
+		expect(sessions.isLive(machine)).toBe(false);
+		expect(await sessions.inspect(machine)).toBeUndefined();
+		await sessions.recheckRefusals();
+		await sessions.refusalEnds();
+		expect(ended).toContainEqual({ id: machine, userId: "U_test", because: "refused", before: at });
+		expect(sessions.isLive(machine)).toBe(false);
+	});
+
+	it("serves nothing of a sign-in restored on a browser cookie whose refusal check answered before a refusal's delete removed it", async () => {
+		let { storage, clock, advance } = await fixture();
+		let writer = new Sessions(storage, true, clock, { persistence });
+		let issued = await writer.issue("U_test", { ...grant, accessToken: "ghu_restored" });
+		let cookie = issued.cookie.split(";", 1)[0]!;
+		let request = () => new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+		let ended: unknown[] = [];
+		let next = new Sessions(storage, true, clock, {
+			persistence,
+			onRevoked: async (id, end) => void ended.push({ id, ...end }),
+		});
+		// Its refusal check reads storage before the refusal, and its answer is slow to come back.
+		let lastRefusedAt = storage.githubRefusals.lastRefusedAt.bind(storage.githubRefusals);
+		let checked = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		storage.githubRefusals.lastRefusedAt = async (...args) => {
+			storage.githubRefusals.lastRefusedAt = lastRefusedAt;
+			let result = await lastRefusedAt(...args);
+			checked.resolve();
+			await answer.promise;
+			return result;
+		};
+		let authenticating = next.authenticate(request());
+		await checked.promise;
+		let at = clock();
+		expect(await storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
+		await next.revokedAtGitHub("U_test", at, at);
+		advance(1_000);
+		await storage.githubRefusals.signedIn("U_test", clock());
+		answer.resolve();
+		expect(await authenticating).toBeUndefined();
+		expect(next.isLive(issued.id)).toBe(false);
+		expect(await next.inspect(issued.id)).toBeUndefined();
+		await next.recheckRefusals();
+		await next.refusalEnds();
+		expect(ended).toContainEqual({
+			id: issued.id,
+			userId: "U_test",
+			because: "refused",
+			before: at,
+		});
+		expect(next.isLive(issued.id)).toBe(false);
+	});
+
+	it("serves nothing of a sign-in restored on takeover whose refusal check answered before a refusal's delete removed it", async () => {
+		let { storage, clock, advance } = await fixture();
+		let writer = new Sessions(storage, true, clock, { persistence });
+		let issued = await writer.issue("U_test", { ...grant, accessToken: "ghu_takeover" });
+		let ended: unknown[] = [];
+		let next = new Sessions(storage, true, clock, {
+			persistence,
+			onRevoked: async (id, end) => void ended.push({ id, ...end }),
+		});
+		let lastRefusedAmong = storage.githubRefusals.lastRefusedAmong.bind(storage.githubRefusals);
+		let checked = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		storage.githubRefusals.lastRefusedAmong = async (...args) => {
+			storage.githubRefusals.lastRefusedAmong = lastRefusedAmong;
+			let result = await lastRefusedAmong(...args);
+			checked.resolve();
+			await answer.promise;
+			return result;
+		};
+		let restoring = next.restoreSealed();
+		await checked.promise;
+		let at = clock();
+		expect(await storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
+		await next.revokedAtGitHub("U_test", at, at);
+		advance(1_000);
+		await storage.githubRefusals.signedIn("U_test", clock());
+		answer.resolve();
+		await restoring;
+		expect(next.isLive(issued.id)).toBe(false);
+		expect(await next.inspect(issued.id)).toBeUndefined();
+		await next.recheckRefusals();
+		await next.refusalEnds();
+		expect(ended).toContainEqual({
+			id: issued.id,
+			userId: "U_test",
+			because: "refused",
+			before: at,
+		});
+		expect(next.isLive(issued.id)).toBe(false);
+	});
+
+	it("serves nothing of a sign-in stored while an end of its person was already deleting, once that delete removed it", async () => {
+		let { storage, clock } = await fixture();
+		let sessions = new Sessions(storage, true, clock, { persistence });
+		let at = clock();
+		expect(await storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
+		// The refusal's end begins, and its delete waits a moment.
+		let remove = storage.sessions.deleteRefusedOf;
+		let asked = Promise.withResolvers<void>();
+		let go = Promise.withResolvers<void>();
+		storage.sessions.deleteRefusedOf = async (...args) => {
+			storage.sessions.deleteRefusedOf = remove;
+			asked.resolve();
+			await go.promise;
+			return remove(...args);
+		};
+		let ending = sessions.revokedAtGitHub("U_test", at, at);
+		await asked.promise;
+		// A sign-in's row is stored meanwhile, and its answer is slow to come back.
+		let create = storage.sessions.create;
+		let created = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		storage.sessions.create = async (...args) => {
+			storage.sessions.create = create;
+			await create(...args);
+			created.resolve();
+			await answer.promise;
+		};
+		let signingIn = sessions.issue("U_test", { ...grant, accessToken: "ghu_late" });
+		await created.promise;
+		// The delete removes it, and is answered before the sign-in's own answer.
+		go.resolve();
+		await ending;
+		answer.resolve();
+		let late = await signingIn;
+		expect(await storage.sessions.get(late.id, clock())).toBeUndefined();
+		expect(sessions.isLive(late.id)).toBe(false);
+		expect(await sessions.inspect(late.id)).toBeUndefined();
+		await sessions.recheckRefusals();
+		await sessions.refusalEnds();
+		expect(sessions.isLive(late.id)).toBe(false);
+		expect(await sessions.inspect(late.id)).toBeUndefined();
+	});
+
 	it("serves nothing of their sign-ins after a delete that got no answer though an end begun before it is answered later", async () => {
 		let { storage, sessions, clock, advance } = await fixture();
 		let at = clock();

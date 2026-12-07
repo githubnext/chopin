@@ -676,9 +676,11 @@ export class Sessions {
 	readonly #refusing = new Map<string, number>();
 	/**
 	 * People whose refusal storage was ending when that delete failed without an answer
-	 * (`revokedAtGitHub`): storage may have deleted logins of theirs all the same, or may yet, so none
-	 * held here is served until an end of theirs begun since gets storage's answer (`#recheckRefusals`
-	 * makes this one again). Each with that end, and how many ends had begun here as it failed.
+	 * (`revokedAtGitHub`), or whose sign-in was stored or restored while such a delete could remove
+	 * it (`issue`, `delegate`, `#unseal`, `restoreSealed`): storage may have deleted logins of theirs
+	 * all the same, or may yet, so none held here is served until an end of theirs begun since gets
+	 * storage's answer (`#recheckRefusals` makes this one again). Each with that end, and how many
+	 * ends had begun here as it failed.
 	 */
 	readonly #unanswered = new Map<
 		string,
@@ -686,6 +688,16 @@ export class Sessions {
 	>();
 	/** How many ends of refused people (`revokedAtGitHub`) have begun here. */
 	#endsBegun = 0;
+	/**
+	 * Each person's latest end begun here (`revokedAtGitHub`), with its `before` and `notAfter`,
+	 * kept while an end of theirs or any login joining memory (`#joining`) is under way.
+	 */
+	readonly #lastEnd = new Map<
+		string,
+		{ begun: number; before: Date; notAfter: Date | undefined }
+	>();
+	/** How many logins of each person are being stored or restored on their way into `#sessions`. */
+	readonly #joining = new Map<string, number>();
 	/** The `recheckRefusals` under way. */
 	#rechecking: Promise<void> | undefined;
 	/** Where GitHub couldn't say about a pending refusal: how often in a row, and not before when again. */
@@ -938,19 +950,27 @@ export class Sessions {
 				}
 			}
 		};
-		let created: boolean;
+		// An end of their refusal under way, or begun, while its row is stored may delete that row before
+		// this process holds the login, and so never end it here (`revokedAtGitHub`).
+		let join = this.#beginJoin(userId);
 		try {
-			created = await create(signIn?.sealing);
-		} catch (err) {
-			// The form its seal was prepared under was fenced since, as an operator retires it: sealed
-			// again under the form new ones are sealed under. Where that fails, its caller revokes what
-			// GitHub gave (`signInLost`).
-			if (!(err instanceof CredentialFormFenced) || !signIn) throw err;
-			created = await create();
+			let created: boolean;
+			try {
+				created = await create(signIn?.sealing);
+			} catch (err) {
+				// The form its seal was prepared under was fenced since, as an operator retires it: sealed
+				// again under the form new ones are sealed under. Where that fails, its caller revokes what
+				// GitHub gave (`signInLost`).
+				if (!(err instanceof CredentialFormFenced) || !signIn) throw err;
+				created = await create();
+			}
+			if (!created) throw new AuthorizationEnded();
+			this.#refusedAlone.delete(userId);
+			this.#noteRefusalWhileJoining(userId, join);
+			this.#sessions.set(id, current);
+		} finally {
+			this.#endJoin(userId);
 		}
-		if (!created) throw new AuthorizationEnded();
-		this.#refusedAlone.delete(userId);
-		this.#sessions.set(id, current);
 		return {
 			id,
 			cookie: serialized(
@@ -978,24 +998,30 @@ export class Sessions {
 		if (!user) throw new Error("cannot create a session for a missing user");
 		let access = await source();
 		let session = { id, userId, expiresAt, createdAt };
-		await this.#storage.sessions.create(session);
-		this.#sessions.set(id, {
-			...this.#fromGrant(
-				session,
-				user,
-				hash(random(SECRET_BYTES)),
-				{
-					accessToken: access.token,
-					accessExpiresIn: 0,
-					refreshToken: "",
-					refreshExpiresIn: SESSION_TTL_MS / 1_000,
-				},
-				1,
-				createdAt,
-			),
-			accessExpiresAt: new Date(access.expiresAt),
-			source,
-		});
+		let join = this.#beginJoin(userId);
+		try {
+			await this.#storage.sessions.create(session);
+			this.#noteRefusalWhileJoining(userId, join);
+			this.#sessions.set(id, {
+				...this.#fromGrant(
+					session,
+					user,
+					hash(random(SECRET_BYTES)),
+					{
+						accessToken: access.token,
+						accessExpiresIn: 0,
+						refreshToken: "",
+						refreshExpiresIn: SESSION_TTL_MS / 1_000,
+					},
+					1,
+					createdAt,
+				),
+				accessExpiresAt: new Date(access.expiresAt),
+				source,
+			});
+		} finally {
+			this.#endJoin(userId);
+		}
 		return id;
 	}
 
@@ -1394,14 +1420,58 @@ export class Sessions {
 		// every open, right before any is held: a refusal recorded meanwhile, even one a newer sign-in
 		// has lifted since, keeps out the logins it covers. Where it can't be read, none is held.
 		let people = [...new Set(opened.flatMap(current => current ? [current.session.userId] : []))];
+		let seen = this.#endsBegun;
+		let ending = new Set(people.filter(userId => this.#refusing.has(userId)));
+		for (let userId of people) this.#joining.set(userId, (this.#joining.get(userId) ?? 0) + 1);
 		let cutoffs: Map<string, Date> | undefined;
+		let restored: string[] = [];
 		try {
-			cutoffs = await this.#storage.githubRefusals.lastRefusedAmong(people);
-		} catch (error) {
-			console.warn(
-				"[sessions] could not read when GitHub last refused the people whose sign-ins were being restored -",
-				error instanceof Error ? error.message : String(error),
-			);
+			try {
+				cutoffs = await this.#storage.githubRefusals.lastRefusedAmong(people);
+			} catch (error) {
+				console.warn(
+					"[sessions] could not read when GitHub last refused the people whose sign-ins were being restored -",
+					error instanceof Error ? error.message : String(error),
+				);
+			}
+			for (let current of opened) {
+				if (!current || !cutoffs) continue;
+				let id = current.session.id;
+				let cutoff = cutoffs.get(current.session.userId);
+				if (cutoff && cutoff >= current.authorizedAt) continue;
+				// A browser's own restore, or a sign-out, came first: that stands.
+				let present = this.#sessions.get(id);
+				if (present && present !== current) continue;
+				if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) continue;
+				// It ended here since it was read, as its browser signed out: it is gone.
+				if ((this.#endedHere.get(id) ?? -1) > began || this.#endedLost > began) continue;
+				// Its person was signed out everywhere since it was read: it is gone.
+				if (this.#endedSince(current.session.userId, read)) continue;
+				this.#noteRefusalWhileJoining(current.session.userId, {
+					seen,
+					ending: ending.has(current.session.userId),
+				});
+				// In the order storage gave, oldest first, whatever order they were opened in.
+				this.#sessions.delete(current.session.id);
+				this.#sessions.set(current.session.id, current);
+				this.#restoredCount++;
+				let stored = kept.get(id);
+				if (stored?.rests?.length) this.#rests.set(id, stored.rests.map(copyRest));
+				if (stored?.signedOutAt) this.#held.set(id, new Date(stored.signedOutAt));
+				restored.push(current.session.id);
+				if (this.#options.authorize) this.#unvetted.add(current.session.id);
+				console.info(
+					this.#held.has(id)
+						? `[sessions] restored @${current.user.login}'s signed-out sign-in ${
+							id.slice(0, 8)
+						}… from storage, for the work still resting on it`
+						: `[sessions] restored @${current.user.login}'s sign-in ${
+							id.slice(0, 8)
+						}… from storage, without its browser, for their Planners and background work`,
+				);
+			}
+		} finally {
+			for (let userId of people) this.#endJoin(userId);
 		}
 		// One Key Vault couldn't open stays to be tried again, and so does one tried again now that
 		// couldn't be held because that read failed.
@@ -1422,40 +1492,6 @@ export class Sessions {
 				`[sessions] moved ${ahead} sign-in${
 					ahead === 1 ? "" : "s"
 				}, made ahead of the database's clock, back to it`,
-			);
-		}
-		let restored: string[] = [];
-		for (let current of opened) {
-			if (!current) continue;
-			let id = current.session.id;
-			if (!cutoffs) continue;
-			let cutoff = cutoffs.get(current.session.userId);
-			if (cutoff && cutoff >= current.authorizedAt) continue;
-			// A browser's own restore, or a sign-out, came first: that stands.
-			let present = this.#sessions.get(id);
-			if (present && present !== current) continue;
-			if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) continue;
-			// It ended here since it was read, as its browser signed out: it is gone.
-			if ((this.#endedHere.get(id) ?? -1) > began || this.#endedLost > began) continue;
-			// Its person was signed out everywhere since it was read: it is gone.
-			if (this.#endedSince(current.session.userId, read)) continue;
-			// In the order storage gave, oldest first, whatever order they were opened in.
-			this.#sessions.delete(current.session.id);
-			this.#sessions.set(current.session.id, current);
-			this.#restoredCount++;
-			let stored = kept.get(id);
-			if (stored?.rests?.length) this.#rests.set(id, stored.rests.map(copyRest));
-			if (stored?.signedOutAt) this.#held.set(id, new Date(stored.signedOutAt));
-			restored.push(current.session.id);
-			if (this.#options.authorize) this.#unvetted.add(current.session.id);
-			console.info(
-				this.#held.has(id)
-					? `[sessions] restored @${current.user.login}'s signed-out sign-in ${
-						id.slice(0, 8)
-					}… from storage, for the work still resting on it`
-					: `[sessions] restored @${current.user.login}'s sign-in ${
-						id.slice(0, 8)
-					}… from storage, without its browser, for their Planners and background work`,
 			);
 		}
 		// Its person's admission is checked again, as their browser's next call would, before it
@@ -1634,76 +1670,82 @@ export class Sessions {
 		}
 		// GitHub refused an authorization of theirs given by then: whatever lifted that refusal since
 		// is a newer authorization, which this login doesn't rest on, so no process takes it back.
-		let lastRefused = refused
-			? refused.last
-			: await this.#storage.githubRefusals.lastRefusedAt(session.userId);
-		// Sealed before its times were taken on the refusals' clock, for a person GitHub has refused:
-		// which came first, the refusal or its authorization, can't be told, so it is never restored, and
-		// they sign in again.
-		if (lastRefused && current.stampedOn === "process") {
-			this.#sealedBefore.add(`${id}.${base64(proof)}`);
-			return undefined;
-		}
-		if (lastRefused && lastRefused >= current.authorizedAt) return undefined;
-		if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) return undefined;
-		if (moved || ahead) {
-			// Stored again under the current origin, and as made when it now is, as the next revision:
-			// one concurrent write wins, and a loser reads whatever the winner stored. Moved alone, not
-			// while a renewal has claimed this revision's refresh token: it stores the next revision itself,
-			// which a write here would refuse, leaving the token GitHub spent unclaimed, so the login is
-			// served as stored. Made ahead, it is stored all the same: the time it is moved back to is what
-			// every process compares a refusal recorded since with, and the seal names it (`#aad`), so a
-			// renewal sealed with the time it ran ahead to can't land after it. That renewal's grant is let
-			// go of, and the login ends as its spent refresh token is refused. A login runs ahead where an
-			// earlier release sealed it on a process clock that ran ahead, or where the database's clock was
-			// set back after it was made, as on a failover to a primary whose clock is behind.
-			let next = { ...current, revision: current.revision + 1 };
-			let sealed = await this.#encrypt(next);
-			let resealed = ahead
-				? await this.#storage.sessions.rotate(
-					id,
-					current.revision,
-					sealed,
-					undefined,
-					next.session.createdAt,
-				)
-				: await this.#storage.sessions.reseal(id, current.revision, sealed);
-			if (!resealed) {
-				// Another write landed first: what storage keeps now is opened instead, as this call
-				// opens it, a login signed out of and kept for its work too, made no later than `clampTo`,
-				// and with GitHub's last refusal read again. One signed out of since stays shut, as a
-				// browser's restore would find it.
-				if (!retry || this.#endedSince(session.userId, read)) return undefined;
-				let again = await this.#storage.sessions.get(id, this.#clock());
-				if (
-					!again?.credentials || !equal(proof, again.credentials.secretHash)
-					|| (again.signedOutAt && !stored.signedOutAt)
-				) {
-					return undefined;
-				}
-				return this.#unseal(again, proof, false, known, keep, undefined, read, clampTo);
+		let join = keep ? this.#beginJoin(session.userId) : undefined;
+		try {
+			let lastRefused = refused
+				? refused.last
+				: await this.#storage.githubRefusals.lastRefusedAt(session.userId);
+			// Sealed before its times were taken on the refusals' clock, for a person GitHub has refused:
+			// which came first, the refusal or its authorization, can't be told, so it is never restored, and
+			// they sign in again.
+			if (lastRefused && current.stampedOn === "process") {
+				this.#sealedBefore.add(`${id}.${base64(proof)}`);
+				return undefined;
 			}
-			if (resealed === true && moved && !this.#migrated) {
-				this.#migrated = true;
-				console.info("[sessions] moved a browser session's stored credentials to APP_ORIGIN");
-			}
-			// The move waited on storage: GitHub's last refusal is read again, the last wait before the
-			// login is held, so one recorded meanwhile, even one a newer sign-in lifted since, keeps it out.
-			let since = await this.#storage.githubRefusals.lastRefusedAt(session.userId);
-			if (since && since >= current.authorizedAt) return undefined;
+			if (lastRefused && lastRefused >= current.authorizedAt) return undefined;
 			if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) return undefined;
-			if (resealed === true) current = next;
+			if (moved || ahead) {
+				// Stored again under the current origin, and as made when it now is, as the next revision:
+				// one concurrent write wins, and a loser reads whatever the winner stored. Moved alone, not
+				// while a renewal has claimed this revision's refresh token: it stores the next revision itself,
+				// which a write here would refuse, leaving the token GitHub spent unclaimed, so the login is
+				// served as stored. Made ahead, it is stored all the same: the time it is moved back to is what
+				// every process compares a refusal recorded since with, and the seal names it (`#aad`), so a
+				// renewal sealed with the time it ran ahead to can't land after it. That renewal's grant is let
+				// go of, and the login ends as its spent refresh token is refused. A login runs ahead where an
+				// earlier release sealed it on a process clock that ran ahead, or where the database's clock was
+				// set back after it was made, as on a failover to a primary whose clock is behind.
+				let next = { ...current, revision: current.revision + 1 };
+				let sealed = await this.#encrypt(next);
+				let resealed = ahead
+					? await this.#storage.sessions.rotate(
+						id,
+						current.revision,
+						sealed,
+						undefined,
+						next.session.createdAt,
+					)
+					: await this.#storage.sessions.reseal(id, current.revision, sealed);
+				if (!resealed) {
+					// Another write landed first: what storage keeps now is opened instead, as this call
+					// opens it, a login signed out of and kept for its work too, made no later than `clampTo`,
+					// and with GitHub's last refusal read again. One signed out of since stays shut, as a
+					// browser's restore would find it.
+					if (!retry || this.#endedSince(session.userId, read)) return undefined;
+					let again = await this.#storage.sessions.get(id, this.#clock());
+					if (
+						!again?.credentials || !equal(proof, again.credentials.secretHash)
+						|| (again.signedOutAt && !stored.signedOutAt)
+					) {
+						return undefined;
+					}
+					return await this.#unseal(again, proof, false, known, keep, undefined, read, clampTo);
+				}
+				if (resealed === true && moved && !this.#migrated) {
+					this.#migrated = true;
+					console.info("[sessions] moved a browser session's stored credentials to APP_ORIGIN");
+				}
+				// The move waited on storage: GitHub's last refusal is read again, the last wait before the
+				// login is held, so one recorded meanwhile, even one a newer sign-in lifted since, keeps it out.
+				let since = await this.#storage.githubRefusals.lastRefusedAt(session.userId);
+				if (since && since >= current.authorizedAt) return undefined;
+				if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) return undefined;
+				if (resealed === true) current = next;
+			}
+			if (this.#endedSince(session.userId, read)) return undefined;
+			if (keep) {
+				// Another path opened it meanwhile: replacing what it holds would take the login from a renewal
+				// under way, which would then let GitHub's grant go as nobody's, or put back a spent refresh
+				// token. A later revision stored since is the login now.
+				let held = this.#sessions.get(id);
+				if (held && held.revision >= current.revision) return held;
+				if (join) this.#noteRefusalWhileJoining(session.userId, join);
+				this.#sessions.set(id, current);
+			}
+			return current;
+		} finally {
+			if (join) this.#endJoin(session.userId);
 		}
-		if (this.#endedSince(session.userId, read)) return undefined;
-		if (keep) {
-			// Another path opened it meanwhile: replacing what it holds would take the login from a renewal
-			// under way, which would then let GitHub's grant go as nobody's, or put back a spent refresh
-			// token. A later revision stored since is the login now.
-			let held = this.#sessions.get(id);
-			if (held && held.revision >= current.revision) return held;
-			this.#sessions.set(id, current);
-		}
-		return current;
 	}
 
 	/** Resolve an already-authorized internal owner from this process. */
@@ -1714,7 +1756,7 @@ export class Sessions {
 	/** Login `id` made fresh, then handed over for `scope` (`#handOver`). */
 	async #resolveId(id: string, scope: UseScope): Promise<AuthenticatedSession | undefined> {
 		let held = this.#sessions.get(id);
-		if (!held || held.session.expiresAt <= this.#clock()) return undefined;
+		if (!held || held.session.expiresAt <= this.#clock() || this.#refusedNow(id)) return undefined;
 		// Another process renews nothing for a login storage no longer keeps for this use.
 		let current = this.#writing()
 			? held
@@ -4228,6 +4270,16 @@ export class Sessions {
 		// None is served from before storage may delete it until it is out of memory, or storage answers
 		// that it keeps it.
 		let begun = ++this.#endsBegun;
+		let prev = this.#lastEnd.get(userId);
+		this.#lastEnd.set(userId, {
+			begun,
+			before: prev && prev.before > before ? prev.before : before,
+			notAfter: prev
+				? (prev.notAfter && notAfter
+					? (prev.notAfter > notAfter ? prev.notAfter : notAfter)
+					: undefined)
+				: notAfter,
+		});
 		this.#refusing.set(userId, (this.#refusing.get(userId) ?? 0) + 1);
 		let answered = false;
 		let retired: MemorySession[];
@@ -4243,7 +4295,10 @@ export class Sessions {
 		} finally {
 			let ends = this.#refusing.get(userId)! - 1;
 			if (ends > 0) this.#refusing.set(userId, ends);
-			else this.#refusing.delete(userId);
+			else {
+				this.#refusing.delete(userId);
+				if (!this.#joining.has(userId)) this.#lastEnd.delete(userId);
+			}
 			// Storage answered for each held, as it stood once any write to it under way had finished:
 			// deleted, kept no more, or kept. That settles an earlier end that got no answer, unless a
 			// login of theirs joined this process meanwhile, which it wasn't asked about. Without an
@@ -4279,6 +4334,46 @@ export class Sessions {
 	#refusedNow(id: string): boolean {
 		let userId = this.#sessions.get(id)?.session.userId;
 		return userId !== undefined && (this.#refusing.has(userId) || this.#unanswered.has(userId));
+	}
+
+	/**
+	 * Notes where `userId`'s refusal ends stood before a login of theirs began joining `#sessions`,
+	 * keeping `#lastEnd` until `#endJoin` runs.
+	 */
+	#beginJoin(userId: string): { seen: number; ending: boolean } {
+		this.#joining.set(userId, (this.#joining.get(userId) ?? 0) + 1);
+		return { seen: this.#endsBegun, ending: this.#refusing.has(userId) };
+	}
+
+	/**
+	 * Leaves `userId` unserved (`#unanswered`) when an end of their refusal was under way or began
+	 * while a login of theirs was joining `#sessions`, since that end may have removed its row in
+	 * storage without seeing it held here.
+	 */
+	#noteRefusalWhileJoining(userId: string, join: { seen: number; ending: boolean }): void {
+		let last = this.#lastEnd.get(userId);
+		if (!join.ending && (last?.begun ?? 0) <= join.seen) return;
+		let unanswered = this.#unanswered.get(userId);
+		let before = last && (!unanswered || last.before > unanswered.before)
+			? last.before
+			: (unanswered?.before ?? this.#clock());
+		let notAfter = unanswered
+			? (unanswered.notAfter && last?.notAfter
+				? (last.notAfter > unanswered.notAfter ? last.notAfter : unanswered.notAfter)
+				: undefined)
+			: last?.notAfter;
+		this.#unanswered.set(userId, { before, notAfter, failedAt: this.#endsBegun });
+	}
+
+	/** Drops `userId`'s `#lastEnd` entry once no end or join of theirs is under way. */
+	#endJoin(userId: string): void {
+		let left = (this.#joining.get(userId) ?? 1) - 1;
+		if (left > 0) {
+			this.#joining.set(userId, left);
+			return;
+		}
+		this.#joining.delete(userId);
+		if (!this.#refusing.has(userId)) this.#lastEnd.delete(userId);
 	}
 
 	/**
