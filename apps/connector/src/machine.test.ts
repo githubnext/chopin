@@ -242,7 +242,7 @@ async function installedAdapter(home: string) {
 		"atomic-storage-postgres",
 	);
 	await mkdir(adapter, { recursive: true });
-	await writeFile(join(adapter, "package.json"), JSON.stringify({ version: "0.11.0-alpha.1" }));
+	await writeFile(join(adapter, "package.json"), JSON.stringify({ version: "0.11.0-alpha.2" }));
 }
 
 test("connecting sets up the database for agent sessions as it pairs, keeping no login of the machine's", async () => {

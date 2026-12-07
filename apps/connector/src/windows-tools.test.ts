@@ -122,7 +122,7 @@ describe("builtInRecipe on Windows", () => {
 		expect(builtInRecipe("atomic-acp", "win32")).toEqual({
 			name: "Atomic",
 			install: [
-				"npm install -g '@bastani/atomic@0.11.0-alpha.1' '@bastani/atomic-acp@0.0.31-alpha.1'",
+				"npm install -g '@bastani/atomic@0.11.0-alpha.2' '@bastani/atomic-acp@0.0.31-alpha.1'",
 			],
 			programs: ["atomic-acp", "atomic"],
 		});

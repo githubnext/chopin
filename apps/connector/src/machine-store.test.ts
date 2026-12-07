@@ -93,7 +93,7 @@ function installing(version: string): AdapterInstaller {
 }
 
 const fakeInstall: AdapterInstaller = async root => {
-	await installing("0.11.0-alpha.1")(root);
+	await installing("0.11.0-alpha.2")(root);
 	mkdirSync(join(root, "node_modules", "pg"), { recursive: true });
 	writeFileSync(join(root, "node_modules", "pg", "package.json"), "{}");
 };
@@ -336,14 +336,14 @@ describe("the database for agent sessions on the connector", () => {
 			throw new Error("npm install failed: network");
 		})).rejects.toThrow("network");
 		expect(version()).toBe("0.10.21");
-		expect(await storeAdapter(directory, installing("0.11.0-alpha.1"))).toBe(root);
-		expect(version()).toBe("0.11.0-alpha.1");
+		expect(await storeAdapter(directory, installing("0.11.0-alpha.2"))).toBe(root);
+		expect(version()).toBe("0.11.0-alpha.2");
 		expect(existsSync(join(root, "stale.txt"))).toBe(false);
 		let installs = 0;
 		expect(
 			await storeAdapter(directory, async staging => {
 				installs++;
-				await installing("0.11.0-alpha.1")(staging);
+				await installing("0.11.0-alpha.2")(staging);
 			}),
 		).toBe(root);
 		expect(installs).toBe(0);
