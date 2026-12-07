@@ -485,18 +485,47 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 	}
 	releaseStagingSweepClaim(
 		lease: Lease,
-		input: RepositoryRef & { generation: number; claim: string },
+		input: RepositoryRef & {
+			generation: number;
+			claim: string;
+			backoff?: { now: Date; baseMs: number; maxMs: number };
+		},
 	) {
 		return this.run("release a staging sweep claim", () =>
 			this.sql.begin(async sql => {
 				await this.fence(sql, lease);
-				await sql`
-					UPDATE git_staging_refs
-					SET sweep_claim = NULL, sweep_claim_fencing = NULL, sweep_claimed_at = NULL
-					WHERE repository_id = ${input.repositoryId} AND ref = ${input.ref}
-						AND generation = ${input.generation} AND sweep_claim = ${input.claim}
-						AND sweep_claim_fencing = ${lease.fencing}
-				`;
+				if (input.backoff) {
+					let [row] = await sql<{ sweepAttempts: number }[]>`
+						SELECT sweep_attempts AS "sweepAttempts"
+						FROM git_staging_refs
+						WHERE repository_id = ${input.repositoryId} AND ref = ${input.ref}
+							AND generation = ${input.generation} AND sweep_claim = ${input.claim}
+							AND sweep_claim_fencing = ${lease.fencing}
+						FOR UPDATE
+					`;
+					if (!row) return;
+					let delay = Math.min(
+						input.backoff.maxMs,
+						input.backoff.baseMs * 2 ** Math.min(Number(row.sweepAttempts), 10),
+					);
+					let nextSweepAt = new Date(input.backoff.now.getTime() + delay);
+					await sql`
+						UPDATE git_staging_refs
+						SET sweep_claim = NULL, sweep_claim_fencing = NULL, sweep_claimed_at = NULL,
+							sweep_attempts = sweep_attempts + 1, next_sweep_at = ${nextSweepAt}
+						WHERE repository_id = ${input.repositoryId} AND ref = ${input.ref}
+							AND generation = ${input.generation} AND sweep_claim = ${input.claim}
+							AND sweep_claim_fencing = ${lease.fencing}
+					`;
+				} else {
+					await sql`
+						UPDATE git_staging_refs
+						SET sweep_claim = NULL, sweep_claim_fencing = NULL, sweep_claimed_at = NULL
+						WHERE repository_id = ${input.repositoryId} AND ref = ${input.ref}
+							AND generation = ${input.generation} AND sweep_claim = ${input.claim}
+							AND sweep_claim_fencing = ${lease.fencing}
+					`;
+				}
 			}));
 	}
 	staging(lease: Lease, staged: GitStagingRef) {
@@ -530,7 +559,7 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 					await sql`
 						DELETE FROM git_staging_refs
 						WHERE repository_id = ${ref.repositoryId} AND ref = ${ref.ref}
-							AND generation = ${ref.generation}
+							AND generation = ${ref.generation} AND sweep_claim IS NULL
 					`;
 				} else {
 					await sql`
@@ -540,14 +569,23 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 				}
 			}));
 	}
-	stagedBefore(before: Date, limit: number) {
+	stagedBefore(before: Date, limit: number, now?: Date) {
 		return this.run("read staging refs left behind", async () => {
-			let rows = await this.sql<StagedRow[]>`
-				SELECT repository_id AS "repositoryId", repository_owner AS owner,
-					repository_name AS name, ref, created_at AS "createdAt"
-				FROM git_staging_refs WHERE created_at < ${before}
-				ORDER BY created_at, ref LIMIT ${limit}
-			`;
+			let rows = now === undefined
+				? await this.sql<StagedRow[]>`
+					SELECT repository_id AS "repositoryId", repository_owner AS owner,
+						repository_name AS name, ref, created_at AS "createdAt"
+					FROM git_staging_refs WHERE created_at < ${before}
+					ORDER BY COALESCE(next_sweep_at, created_at), created_at, ref LIMIT ${limit}
+				`
+				: await this.sql<StagedRow[]>`
+					SELECT repository_id AS "repositoryId", repository_owner AS owner,
+						repository_name AS name, ref, created_at AS "createdAt"
+					FROM git_staging_refs
+					WHERE created_at < ${before}
+						AND (next_sweep_at IS NULL OR next_sweep_at <= ${now})
+					ORDER BY COALESCE(next_sweep_at, created_at), created_at, ref LIMIT ${limit}
+				`;
 			return rows.map(row => ({ ...row, createdAt: new Date(row.createdAt) }));
 		});
 	}

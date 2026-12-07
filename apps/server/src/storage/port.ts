@@ -2274,23 +2274,35 @@ export interface DocumentRefStore {
 		lease: Lease,
 		input: RepositoryRef & { generation: number; claim: string; holder?: string; now: Date },
 	): Promise<boolean>;
-	/** Releases a sweep claim on `(generation, claim)` when a transient remote error keeps the row. */
+	/**
+	 * Releases a sweep claim on `(generation, claim)` when a remote error or abort keeps the row.
+	 * With `backoff`, increments `sweep_attempts` and schedules `next_sweep_at` exponentially so
+	 * unconfirmed rows stay preserved without head-of-line blocking later stale refs.
+	 */
 	releaseStagingSweepClaim(
 		lease: Lease,
-		input: RepositoryRef & { generation: number; claim: string },
+		input: RepositoryRef & {
+			generation: number;
+			claim: string;
+			backoff?: { now: Date; baseMs: number; maxMs: number };
+		},
 	): Promise<void>;
 	/** Records a staging ref before the proxy uploads a pack to it. */
 	staging(lease: Lease, staged: GitStagingRef): Promise<void>;
 	/**
-	 * The proxy deleted a staging ref, or GitHub doesn't have it. When `generation` (and optional
-	 * sweep `claim`) are provided, removes only that exact row generation (and claim/fencing).
+	 * The proxy deleted a staging ref, or GitHub doesn't have it. When `generation` and `claim` are
+	 * provided (sweep retirement), removes only that exact claimed row; when `generation` alone is
+	 * provided (normal push cleanup), removes only that generation while no sweep claim owns it.
 	 */
 	unstaged(
 		lease: Lease,
 		ref: RepositoryRef & { generation?: number; claim?: string },
 	): Promise<void>;
-	/** Up to `limit` staging refs recorded before `before`, oldest first. */
-	stagedBefore(before: Date, limit: number): Promise<GitStagingRef[]>;
+	/**
+	 * Up to `limit` staging refs recorded before `before`, ordered by `COALESCE(next_sweep_at,
+	 * created_at), created_at, ref`. When `now` is provided, skips rows backed off until after `now`.
+	 */
+	stagedBefore(before: Date, limit: number, now?: Date): Promise<GitStagingRef[]>;
 }
 
 /** A refusal Chopin couldn't confirm or rule out with GitHub (`GitHubRefusalStore.pend`). */

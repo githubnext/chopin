@@ -19,10 +19,16 @@ type StagedEntry = GitStagingRef & {
 	sweepClaim?: string;
 	sweepClaimFencing?: number;
 	sweepClaimedAt?: Date;
+	sweepAttempts: number;
+	nextSweepAt?: Date;
 };
 
 function key(ref: RepositoryRef) {
 	return JSON.stringify([ref.repositoryId, ref.ref]);
+}
+
+function orderTime(entry: StagedEntry) {
+	return (entry.nextSweepAt ?? entry.createdAt).getTime();
 }
 
 function copyStaged(staged: GitStagingRef): GitStagingRef {
@@ -256,7 +262,7 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 		let stagedKey = key(input);
 		if (this.#staged.has(stagedKey)) return undefined;
 		let generation = ++this.#stagingGeneration;
-		this.#staged.set(stagedKey, { ...copyStaged(input), generation });
+		this.#staged.set(stagedKey, { ...copyStaged(input), generation, sweepAttempts: 0 });
 		return { generation };
 	}
 	async claimStagingSweep(
@@ -303,7 +309,11 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 	}
 	async releaseStagingSweepClaim(
 		lease: Lease,
-		input: RepositoryRef & { generation: number; claim: string },
+		input: RepositoryRef & {
+			generation: number;
+			claim: string;
+			backoff?: { now: Date; baseMs: number; maxMs: number };
+		},
 	) {
 		this.deps.assertLease(lease);
 		let row = this.#staged.get(key(input));
@@ -314,6 +324,14 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 			delete row.sweepClaim;
 			delete row.sweepClaimFencing;
 			delete row.sweepClaimedAt;
+			if (input.backoff) {
+				let delay = Math.min(
+					input.backoff.maxMs,
+					input.backoff.baseMs * 2 ** Math.min(row.sweepAttempts, 10),
+				);
+				row.sweepAttempts += 1;
+				row.nextSweepAt = new Date(input.backoff.now.getTime() + delay);
+			}
 		}
 	}
 	async staging(lease: Lease, staged: GitStagingRef) {
@@ -322,6 +340,7 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 			this.#staged.set(key(staged), {
 				...copyStaged(staged),
 				generation: ++this.#stagingGeneration,
+				sweepAttempts: 0,
 			});
 		}
 	}
@@ -330,16 +349,24 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 		let row = this.#staged.get(key(ref));
 		if (!row) return;
 		if (ref.generation !== undefined && row.generation !== ref.generation) return;
-		if (
-			ref.claim !== undefined
-			&& (row.sweepClaim !== ref.claim || row.sweepClaimFencing !== lease.fencing)
-		) return;
+		if (ref.claim !== undefined) {
+			if (row.sweepClaim !== ref.claim || row.sweepClaimFencing !== lease.fencing) return;
+		} else if (ref.generation !== undefined && row.sweepClaim !== undefined) {
+			return;
+		}
 		this.#staged.delete(key(ref));
 	}
-	async stagedBefore(before: Date, limit: number) {
+	async stagedBefore(before: Date, limit: number, now?: Date) {
 		return [...this.#staged.values()]
-			.filter(staged => staged.createdAt < before)
-			.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || (a.ref < b.ref ? -1 : 1))
+			.filter(staged =>
+				staged.createdAt < before
+				&& (now === undefined || staged.nextSweepAt === undefined || staged.nextSweepAt <= now)
+			)
+			.sort((a, b) =>
+				orderTime(a) - orderTime(b)
+				|| a.createdAt.getTime() - b.createdAt.getTime()
+				|| (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0)
+			)
 			.slice(0, limit)
 			.map(copyStaged);
 	}

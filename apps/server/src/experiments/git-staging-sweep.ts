@@ -15,12 +15,14 @@ import type { DocumentRefStore } from "../storage/port";
 
 const STAGING_PREFIX = "refs/chopin/staging/";
 const HOLDER_SEGMENT = /^[A-Za-z0-9._-]{1,128}$/;
-const INDEX_SEGMENT = /^[0-9]{1,8}$/;
+const INDEX_SEGMENT = /^(?:[1-9][0-9]{0,15}-)?[0-9]{1,8}$/;
 const OWNER_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$/;
 const REPO_SEGMENT = /^[A-Za-z0-9._-]{1,100}$/;
 const MAX_ANSWER_BYTES = 256 * 1024;
 const REQUEST_TIMEOUT_MS = 10_000;
 const CLAIM_TTL_MS = 60_000;
+const RETRY_BASE_MS = 60_000;
+const RETRY_MAX_MS = 60 * 60_000;
 
 function isValidFullName(value: unknown): value is string {
 	if (typeof value !== "string") return false;
@@ -30,12 +32,21 @@ function isValidFullName(value: unknown): value is string {
 	return OWNER_SEGMENT.test(owner) && REPO_SEGMENT.test(repo) && !/^\.+$/.test(repo);
 }
 
-/** The staging ref name for one commit of a push identified by `holder`. */
-export function stagingRefName(holder: string, index: number): string {
-	if (!HOLDER_SEGMENT.test(holder) || !Number.isInteger(index) || index < 0) {
+/**
+ * The staging ref name for one commit of a push identified by `holder`. When `generation` is given
+ * (the server's monotonic hold generation), the name embeds `<generation>-<index>` so two holds can
+ * never collide on the same remote GitHub ref name even if `holder` is reused.
+ */
+export function stagingRefName(holder: string, index: number, generation?: number): string {
+	if (
+		!HOLDER_SEGMENT.test(holder) || !Number.isInteger(index) || index < 0
+		|| (generation !== undefined && (!Number.isSafeInteger(generation) || generation < 1))
+	) {
 		throw new Error("invalid staging ref components");
 	}
-	return `${STAGING_PREFIX}${holder}/${index}`;
+	return generation === undefined
+		? `${STAGING_PREFIX}${holder}/${index}`
+		: `${STAGING_PREFIX}${holder}/${generation}-${index}`;
 }
 
 /** The push holder encoded in a staging ref `refs/chopin/staging/<holder>/<index>`, or undefined. */
@@ -73,6 +84,8 @@ export type StagingSweepDeps = {
 		claim: StagingSweepClaimContext,
 	) => Promise<RemoteStagingDeleteResult>;
 	claimTtlMs?: number;
+	retryBaseMs?: number;
+	retryMaxMs?: number;
 };
 
 export type StagingSweepResult = { swept: number; skipped: number; failed: number };
@@ -92,11 +105,13 @@ export async function sweepStaleStagingRefs(
 	let before = new Date(
 		now.getTime() - options.olderThanMs + (options.olderThanMs === 0 ? 1 : 0),
 	);
-	let rows = await deps.refs.stagedBefore(before, options.limit);
+	let rows = await deps.refs.stagedBefore(before, options.limit, now);
 	let swept = 0;
 	let skipped = 0;
 	let failed = 0;
 	let claimTtlMs = deps.claimTtlMs ?? CLAIM_TTL_MS;
+	let retryBaseMs = deps.retryBaseMs ?? RETRY_BASE_MS;
+	let retryMaxMs = deps.retryMaxMs ?? RETRY_MAX_MS;
 	for (let staged of rows) {
 		let holder = stagingHolderOf(staged.ref);
 		let claimId = crypto.randomUUID();
@@ -151,11 +166,13 @@ export async function sweepStaleStagingRefs(
 			}).catch(() => {});
 			skipped++;
 		} else {
+			let retryNow = await deps.now().catch(() => now);
 			await deps.refs.releaseStagingSweepClaim(deps.lease(), {
 				repositoryId: staged.repositoryId,
 				ref: staged.ref,
 				generation: claimed.generation,
 				claim: claimed.claim,
+				backoff: { now: retryNow, baseMs: retryBaseMs, maxMs: retryMaxMs },
 			}).catch(() => {});
 			failed++;
 		}

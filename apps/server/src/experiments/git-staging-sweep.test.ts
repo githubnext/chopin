@@ -19,6 +19,9 @@ describe("staging ref naming and sweep", () => {
 		let ref = stagingRefName("run-B1-0123456789abcdef", 0);
 		expect(ref).toBe("refs/chopin/staging/run-B1-0123456789abcdef/0");
 		expect(stagingHolderOf(ref)).toBe("run-B1-0123456789abcdef");
+		let genRef = stagingRefName("run-B1-0123456789abcdef", 0, 42);
+		expect(genRef).toBe("refs/chopin/staging/run-B1-0123456789abcdef/42-0");
+		expect(stagingHolderOf(genRef)).toBe("run-B1-0123456789abcdef");
 		expect(stagingHolderOf("refs/heads/main")).toBeUndefined();
 		expect(stagingHolderOf("refs/chopin/staging/../heads/main")).toBeUndefined();
 		expect(stagingHolderOf("refs/chopin/staging/only-one")).toBeUndefined();
@@ -225,6 +228,77 @@ describe("staging ref naming and sweep", () => {
 
 			let remaining = await storage.documentRefs.stagedBefore(new Date(NOW.getTime() + 1), 10);
 			expect(remaining.map(r => r.ref)).toEqual([staleRef]);
+		} finally {
+			await storage.close();
+		}
+	});
+
+	it("advances past unconfirmed oldest rows via retry backoff without dropping them", async () => {
+		let storage = new MemoryStorage();
+		try {
+			let { repositoryId, lease } = await userAndChannel(storage);
+			let fail0 = stagingRefName("run-unconfirmed-0", 0, 1);
+			let fail1 = stagingRefName("run-unconfirmed-1", 0, 2);
+			let ok0 = stagingRefName("run-healthy-0", 0, 3);
+			let ok1 = stagingRefName("run-healthy-1", 0, 4);
+			for (
+				let [ref, minutesAgo] of [
+					[fail0, 30],
+					[fail1, 29],
+					[ok0, 28],
+					[ok1, 27],
+				] as const
+			) {
+				await storage.documentRefs.staging(lease, {
+					repositoryId,
+					owner: "octo-org",
+					name: "score",
+					ref,
+					createdAt: new Date(NOW.getTime() - minutesAgo * 60_000),
+				});
+			}
+
+			let clock = NOW;
+			let deleted: string[] = [];
+			let sweep = (limit: number) =>
+				sweepStaleStagingRefs(
+					{
+						refs: storage.documentRefs,
+						lease: () => lease,
+						now: async () => clock,
+						deleteRemote: async staged => {
+							if (staged.ref.includes("unconfirmed")) return "retry";
+							deleted.push(staged.ref);
+							return "deleted";
+						},
+					},
+					{ olderThanMs: 10 * 60_000, limit },
+				);
+
+			// Sweep 1 (limit 2) hits the two oldest failing rows and backs them off without dropping them.
+			expect(await sweep(2)).toEqual({ swept: 0, skipped: 0, failed: 2 });
+			// Sweep 2 (limit 2) 5 seconds later advances past the backed-off rows and sweeps both healthy rows!
+			clock = new Date(NOW.getTime() + 5_000);
+			expect(await sweep(2)).toEqual({ swept: 2, skipped: 0, failed: 0 });
+			expect(deleted).toEqual([ok0, ok1]);
+
+			// Even after the retry window elapses, a newer unattempted stale row still runs ahead of backed-off rows.
+			let ok2 = stagingRefName("run-healthy-2", 0, 5);
+			await storage.documentRefs.staging(lease, {
+				repositoryId,
+				owner: "octo-org",
+				name: "score",
+				ref: ok2,
+				createdAt: new Date(NOW.getTime() - 20 * 60_000),
+			});
+			clock = new Date(NOW.getTime() + 5 * 60_000);
+			expect(await sweep(1)).toEqual({ swept: 1, skipped: 0, failed: 0 });
+			expect(deleted).toEqual([ok0, ok1, ok2]);
+
+			// Both failing rows remain preserved and are retried once due.
+			expect(await sweep(2)).toEqual({ swept: 0, skipped: 0, failed: 2 });
+			let remaining = await storage.documentRefs.stagedBefore(new Date(clock.getTime() + 1), 10);
+			expect(remaining.map(r => r.ref).sort()).toEqual([fail0, fail1].sort());
 		} finally {
 			await storage.close();
 		}

@@ -23,7 +23,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 
 import { MintRefusal } from "./git-access";
-import { stagingHolderOf, type StagingSweepResult } from "./git-staging-sweep";
+import { stagingHolderOf, stagingRefName, type StagingSweepResult } from "./git-staging-sweep";
 import { type AccessContext, type AccessDecision, isPlainBranchName } from "../git-proxy/access";
 import { READ_PERMISSIONS, WRITE_PERMISSIONS } from "../github/installation-tokens";
 import type { InstallationTokens } from "../github/installation-tokens";
@@ -98,6 +98,7 @@ const documentId = z.string().min(1).max(256);
 const sha = z.string().regex(/^([0-9a-f]{40}|[0-9a-f]{64})$/);
 const pushOperation = z.enum(["create", "update", "delete", "fast-forward"]);
 const positiveInt = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
+const stagingIndex = z.number().int().min(0).max(10_000);
 const holdMs = z.number().int().min(MIN_HOLD_MS).max(MAX_HOLD_MS);
 
 const holdClaimsSchema = z.object({
@@ -578,7 +579,7 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 	});
 	internal("POST", "/api/internal/git/staging/record", async request => {
 		let asked = z
-			.object({ token, operationToken, repositoryId, ref: stagingRef })
+			.object({ token, operationToken, repositoryId, index: stagingIndex })
 			.strict()
 			.parse(await jsonBody(request));
 		let launch = await requireLaunch(asked.token, {
@@ -586,24 +587,36 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			writable: true,
 		});
 		if (!launch.ok) return launch.response;
-		let stagedHolder = stagingHolderOf(asked.ref)!;
 		let now = await activeRefs.now();
-		let op = requireHoldOperation(asked.operationToken, now.getTime(), {
-			repositoryId: launch.context.repository.id,
-			documentId: launch.context.documentId,
-			holder: stagedHolder,
-		});
-		if (!op.ok) return op.response;
+		let claims = verifyClaims(
+			activeRefs.operationKey,
+			asked.operationToken,
+			now.getTime(),
+			holdClaimsSchema,
+		);
+		if (
+			!claims || claims.repositoryId !== launch.context.repository.id
+			|| claims.documentId !== launch.context.documentId
+		) {
+			return answer(
+				{
+					error: "operation-forbidden",
+					message: "This push operation isn't authorized for staging.",
+				},
+				403,
+			);
+		}
+		let ref = stagingRefName(claims.holder, asked.index, claims.holdGeneration);
 		let recorded = await activeRefs.store.recordStagingForHold(activeRefs.lease(), {
 			repositoryId: launch.context.repository.id,
 			owner: launch.context.repository.owner,
 			name: launch.context.repository.name,
-			ref: asked.ref,
+			ref,
 			createdAt: now,
-			holdRef: op.claims.ref,
-			holder: stagedHolder,
+			holdRef: claims.ref,
+			holder: claims.holder,
 			documentId: launch.context.documentId,
-			holdGeneration: op.claims.holdGeneration,
+			holdGeneration: claims.holdGeneration,
 			now,
 		});
 		if (!recorded) {
@@ -619,13 +632,13 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			kind: "staging",
 			repositoryId: launch.context.repository.id,
 			documentId: launch.context.documentId,
-			ref: asked.ref,
-			holder: stagedHolder,
-			holdGeneration: op.claims.holdGeneration,
+			ref,
+			holder: claims.holder,
+			holdGeneration: claims.holdGeneration,
 			stagingGeneration: recorded.generation,
-			expiresAt: op.claims.expiresAt,
+			expiresAt: claims.expiresAt,
 		});
-		return answer({ ok: true, stagingToken: signedStaging });
+		return answer({ ok: true, ref, stagingToken: signedStaging });
 	});
 	internal("POST", "/api/internal/git/staging/delete", async request => {
 		let asked = z
