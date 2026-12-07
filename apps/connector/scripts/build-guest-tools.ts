@@ -46,7 +46,7 @@ export function guestToolsAsset(os: "linux" | "windows", arch: "x64") {
 /** The Atomic version chopin's agents pin (`atomic@VERSION` in the `atomic` agent's image). */
 export function pinnedAtomic(agents = AGENTS) {
 	let pinned = agents.find(agent => agent.id === "atomic")?.image
-		.map(item => /^atomic@(\d+\.\d+\.\d+)$/.exec(item)?.[1])
+		.map(item => /^atomic@(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/.exec(item)?.[1])
 		.find(Boolean);
 	if (!pinned) throw new Error("The atomic agent pins no atomic@VERSION.");
 	return pinned;

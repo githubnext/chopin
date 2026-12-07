@@ -183,7 +183,7 @@ export function inWork(command: string[], work: string, createScratch = false): 
 		"/bin/sh",
 		"-c",
 		createScratch
-			? 'ln -s "$1" "$2" && mkdir -p -- "$2/.tmp" || exit 125; shift 2; exec "$@"'
+			? 'ln -s "$1" "$2" && (mkdir -m 0700 -- "$2/.tmp" 2>/dev/null || { [ ! -L "$2/.tmp" ] && [ -d "$2/.tmp" ] && chmod 0700 -- "$2/.tmp"; }) || exit 125; shift 2; exec "$@"'
 			: 'ln -s "$1" "$2" || exit 125; shift 2; exec "$@"',
 		"mxc-work",
 		work,

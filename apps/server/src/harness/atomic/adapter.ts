@@ -985,6 +985,7 @@ export function createAtomicAdapter(
 						settingsManager,
 						...(full ? { additionalExtensionPaths: [...settings.extensions ?? []] } : {
 							noExtensions: true,
+							noBuiltinExtensions: true,
 							noSkills: true,
 							noPromptTemplates: true,
 							noThemes: true,

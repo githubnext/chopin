@@ -249,13 +249,21 @@ test("a pinned version is the one the code pins", () => {
 			[
 				"| Copilot | `@github/copilot@1.0.113` |",
 				"| Copilot | `@github/copilot@1.0.114` |",
+				"Atomic `0.11.0-alpha.1` and Atomic `0.10.31`",
 				"DATABASE_URL=postgresql://chopin:chopin@127.0.0.1:5432/chopin",
 			].join("\n"),
 		]),
-		facts(),
+		facts({
+			pins: new Map([
+				["@github/copilot", { version: "1.0.114", source: "packages/protocol/agents.ts" }],
+				["@bastani/atomic", { version: "0.11.0-alpha.1", source: "packages/protocol/agents.ts" }],
+			]),
+		}),
 	);
 	expect(messages(problems)).toEqual([
 		"docs/chopin-cli.md:1: pins @github/copilot 1.0.113, but packages/protocol/agents.ts pins "
 		+ "1.0.114. Write 1.0.114.",
+		"docs/chopin-cli.md:3: pins @bastani/atomic 0.10.31, but packages/protocol/agents.ts pins "
+		+ "0.11.0-alpha.1. Write 0.11.0-alpha.1.",
 	]);
 });

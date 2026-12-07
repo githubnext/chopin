@@ -32,14 +32,27 @@ test("the guest tools asset is named for its OS and architecture, and carries th
 	expect(guestToolsAsset("linux", "x64")).toBe("chopin-guest-tools-linux-x64.tar.gz");
 	expect(guestToolsAsset("windows", "x64")).toBe("chopin-guest-tools-windows-x64.zip");
 	// The version the atomic agent's own image installs, never a range or another package's.
-	expect(pinnedAtomic()).toMatch(/^\d+\.\d+\.\d+$/);
+	expect(pinnedAtomic()).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
 	let agents = [{
 		id: "atomic",
 		image: ["@bastani/atomic-acp@0.0.30", "atomic@1.2.3"],
 	}] as unknown as CodingAgent[];
 	expect(pinnedAtomic(agents)).toBe("1.2.3");
+	expect(
+		pinnedAtomic([{
+			id: "atomic",
+			image: ["@bastani/atomic-acp@0.0.30", "atomic@1.2.3-alpha.1"],
+		}] as unknown as CodingAgent[]),
+	).toBe("1.2.3-alpha.1");
 	for (
-		let image of [["atomic@latest"], ["atomic@^1.2.3"], ["@bastani/atomic-acp@0.0.30"], []]
+		let image of [
+			["atomic@latest"],
+			["atomic@^1.2.3"],
+			["atomic@^1.2.3-alpha.1"],
+			["atomic@1.2.3-"],
+			["@bastani/atomic-acp@0.0.30"],
+			[],
+		]
 	) {
 		expect(
 			() => pinnedAtomic([{ id: "atomic", image }] as unknown as CodingAgent[]),

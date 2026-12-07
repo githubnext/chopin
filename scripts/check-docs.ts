@@ -612,7 +612,7 @@ export function checkQuotedCopy(docs: Map<string, string>, facts: Facts): Proble
 /** The ways a doc writes a pinned version, each with the name of the pin it states. */
 const PINNED: [RegExp, string | undefined][] = [
 	[/(@?[a-z0-9][\w./-]*)@(\d+\.\d+\.\d+(?:-[\w.]+)?)(?![\d.:])/g, undefined],
-	[/\bAtomic `(\d+\.\d+\.\d+)`/g, "@bastani/atomic"],
+	[/\bAtomic `(\d+\.\d+\.\d+(?:-[\w.]+)?)`/g, "@bastani/atomic"],
 	[/install\.sh \| sh -s -- (\d+\.\d+\.\d+)/g, "chopin CLI"],
 	[/CHOPIN_VERSION = '(\d+\.\d+\.\d+)'/g, "chopin CLI"],
 	[/Node\.js `(\d+\.\d+\.\d+)`/g, "node"],

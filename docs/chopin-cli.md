@@ -120,10 +120,10 @@ No work can be added to the VM between that read and the revoke. The revoke hold
 
 `chopin` pre-installs pinned Agent Client Protocol (ACP) agent runtimes inside each VM's sandbox tools directory (no host agent sign-in required):
 
-| Agent                                                                                               | In its sandboxes                               | Connect with      | Runs                               | Tested with Chopin |
-| --------------------------------------------------------------------------------------------------- | ---------------------------------------------- | ----------------- | ---------------------------------- | ------------------ |
-| [GitHub Copilot CLI](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server) | `@github/copilot@1.0.114`                      | `--agent copilot` | `copilot --acp --allow-all`        | Yes                |
-| [Atomic](https://github.com/bastani-inc/atomic-acp)                                                 | `atomic@0.10.31`, `@bastani/atomic-acp@0.0.30` | `--agent atomic`  | `ATOMIC_ACP_HEADLESS=1 atomic-acp` | Yes                |
+| Agent                                                                                               | In its sandboxes                                              | Connect with      | Runs                               | Tested with Chopin |
+| --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- | ----------------- | ---------------------------------- | ------------------ |
+| [GitHub Copilot CLI](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server) | `@github/copilot@1.0.114`                                     | `--agent copilot` | `copilot --acp --allow-all`        | Yes                |
+| [Atomic](https://github.com/bastani-inc/atomic-acp)                                                 | `atomic@0.11.0-alpha.1`, `@bastani/atomic-acp@0.0.31-alpha.1` | `--agent atomic`  | `ATOMIC_ACP_HEADLESS=1 atomic-acp` | Yes                |
 
 Extra arguments after `--` pass through to the agent (for example, `chopin connect --agent atomic -- --model openai/gpt-5.5`). Builds use the document's Chat model choice wherever offered (see [Which model a build runs](implementation-lifecycle.md#which-model-a-build-runs)).
 

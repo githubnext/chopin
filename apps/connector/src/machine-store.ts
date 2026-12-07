@@ -32,12 +32,12 @@ import { background, later } from "./background";
 import { redacted, shownText } from "./terminal-text";
 
 /** The adapter releases agents here may use, as the Atomic they run: one already installed in it is kept. */
-export const STORE_ADAPTER_RANGE = "^0.10.31";
+export const STORE_ADAPTER_RANGE = "^0.11.0-alpha.1";
 /**
  * The adapter release an install asks npm for, exactly: a version in `STORE_ADAPTER_RANGE` with no
  * range character in it, so whatever runs npm, cmd.exe included, takes the argument as written.
  */
-export const STORE_ADAPTER_VERSION = "0.10.31";
+export const STORE_ADAPTER_VERSION = "0.11.0-alpha.1";
 export const STORE_ADAPTER_SPEC = `${MACHINE_STORE_ADAPTER}@${STORE_ADAPTER_VERSION}`;
 export const STORE_MAX_CONNECTIONS = 4;
 export const UNUSABLE_STORE_URL =

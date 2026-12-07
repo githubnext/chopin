@@ -8,6 +8,7 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -107,6 +108,37 @@ test.skipIf(process.platform === "win32")(
 		let ran = spawnSync(here[0]!, here.slice(1), { encoding: "utf8" });
 		expect({ status: ran.status, stdout: ran.stdout.trim() }).toEqual({ status: 0, stdout: work });
 		expect(readFileSync(join(work, "app"), "utf8")).toBe("made\n");
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"a snapshot launch's scratch .tmp is made 0700 even under umask 0002, tightens an existing 0775 one, and refuses a link",
+	() => {
+		let runUnderUmask = (work: string) => {
+			let link = join(mkdtempSync(join(scratch, "root-")), "work");
+			let command = inWork(["true"], work, true).map(word => word === GUEST_WORK ? link : word);
+			return spawnSync("sh", ["-c", 'umask 0002; exec "$@"', "sh", ...command], {
+				encoding: "utf8",
+			});
+		};
+		// Fresh .tmp under umask 0002 must come out 0700, never group-writable 0775.
+		let fresh = mkdtempSync(join(scratch, "work-fresh-"));
+		expect(runUnderUmask(fresh).status).toBe(0);
+		expect(statSync(join(fresh, ".tmp")).mode & 0o777).toBe(0o700);
+		// An existing 0775 .tmp left by an earlier run is tightened to 0700.
+		let existing = mkdtempSync(join(scratch, "work-existing-"));
+		mkdirSync(join(existing, ".tmp"), { mode: 0o775 });
+		spawnSync("chmod", ["0775", join(existing, ".tmp")]);
+		expect(statSync(join(existing, ".tmp")).mode & 0o777).toBe(0o775);
+		expect(runUnderUmask(existing).status).toBe(0);
+		expect(statSync(join(existing, ".tmp")).mode & 0o777).toBe(0o700);
+		// A symlink planted at .tmp is refused without changing its target's mode.
+		let linked = mkdtempSync(join(scratch, "work-link-"));
+		let target = mkdtempSync(join(scratch, "target-"));
+		spawnSync("chmod", ["0755", target]);
+		symlinkSync(target, join(linked, ".tmp"));
+		expect(runUnderUmask(linked).status).toBe(125);
+		expect(statSync(target).mode & 0o777).toBe(0o755);
 	},
 );
 
