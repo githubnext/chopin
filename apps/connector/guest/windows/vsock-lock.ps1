@@ -7,8 +7,8 @@
 #
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Chopin Guest\vsock-lock.ps1" [-Set]
 #
-# The host reaches the guest's launcher over vsock, through the VirtIO socket driver (viosock), which opens its device to
-# every account: a launch could then make vsock sockets, reach the host, or take the port the host connects to. The
+# The host reaches the guest's launcher over vsock, through the VirtIO socket driver (viosock), which opens its device
+# to every account: a launch could then make vsock sockets, reach the host, or take the port the host connects to. The
 # device's own security property, which Windows applies whenever the device starts and keeps across boots, shuts it:
 # D:P(A;;GA;;;SY)(A;;GA;;;S-1-5-80-2474300742-88980291-1742570303-4175324640-1920377932), SYSTEM and the service SID of
 # ChopinGuestBridge (S-1-5-80- and the SHA-1 of the service's name). It holds while the device stays in PCI slot 5.
@@ -18,9 +18,10 @@
 # while anything holds the device open, and the script fails then. Then, as without -Set, it checks.
 #
 # It checks, as SYSTEM and without changing the device's security, that the setting is in force: the property, the
-# device's own DACL as an open handle reads it (exactly SYSTEM and that service SID, full access, protected), that SYSTEM
-# can make a vsock socket, and that a throwaway account in BUILTIN\Agent Users alone, as the account of each launch's
-# isolation session is, can't: Winsock answers it access denied (10013). The account is deleted however that ends.
+# device's own DACL as an open handle reads it (exactly SYSTEM and that service SID, full access, protected), that
+# SYSTEM can make a vsock socket, and that a throwaway account in BUILTIN\Agent Users alone, as the account of each
+# launch's isolation session is, can't: Winsock answers it access denied (10013). The account is deleted however that
+# ends, so each check writes to Windows' account database, never to the device.
 #
 # Exit codes: 0 set, or shut; 1 not, or the check failed (the message says which).
 param([switch]$Set)
