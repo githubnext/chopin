@@ -16,7 +16,13 @@
 import * as Questions from "../questions/store";
 import { describe, expect, it, spyOn } from "bun:test";
 import * as crypto from "node:crypto";
-import { $getNodeByKey, $getRoot, $isElementNode, $isParagraphNode } from "lexical";
+import {
+	$createTextNode,
+	$getNodeByKey,
+	$getRoot,
+	$isElementNode,
+	$isParagraphNode,
+} from "lexical";
 
 import * as edit from "./edit";
 import * as room from "./room";
@@ -192,6 +198,28 @@ describe("a passage as the plan changes", () => {
 		expect(rebased.drifted).toBeUndefined();
 		expect(rebased.blocks[0]!.epoch).toBe(rotated.epoch);
 		expect(reads(rotated, rebased)).toBe(QUOTE);
+	});
+
+	/**
+	 * Words whose node is written again come back with positions that resolve to nowhere. Where the
+	 * node now also reads more after them, they were not moved by it: kept where they are, or gone,
+	 * never moved onto other text.
+	 */
+	it("is never moved by text added after its words when their node is written again", async () => {
+		let subject = await plan("# Title\n\nA foo B\n");
+		let passage = mark(subject.document, [1], "foo", 2);
+		let before = subject.document.editor.getEditorState();
+		subject.document.editor.update(() => {
+			let paragraph = $getRoot().getChildren()[1];
+			if (!$isElementNode(paragraph)) throw new Error("not an element");
+			paragraph.getFirstChild()!.replace($createTextNode("A foo B C"));
+		}, { discrete: true });
+
+		let rebased = room.rebasePassage(subject.document, passage, before);
+		expect(rebased.length === 0 ? "gone" : reads(subject.document, rebased)).toBeOneOf([
+			"gone",
+			"foo",
+		]);
 	});
 
 	it("drifts when the phrase is rewritten away", async () => {

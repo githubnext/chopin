@@ -1862,9 +1862,10 @@ function whole(text: string, passage: Passage, start: number, end: number): numb
  * Where a passage's words are now, when the edit from `before` only moved them.
  *
  * Text typed just before them can merge their node with a new one, writing every word again, so
- * their positions come back short or empty though nothing was taken out. The run as it read before and as it
- * reads now end the same way: words that lay wholly in that shared end read as they did, moved by
- * what the edit added or took before them.
+ * their positions come back short or empty though nothing was taken out. Text alone cannot say
+ * which of two equal words an edit kept, so words count as moved only where the edit did nothing to
+ * the run but add text, at one place no later than where they start: the run as it read before is
+ * then the run now less that text, and the words moved by its length.
  */
 function shifted(
 	before: EditorState,
@@ -1879,11 +1880,16 @@ function shifted(
 	});
 	if (old === undefined) return undefined;
 	let { offset, length } = passage;
+	if (text.length < old.length || offset + length > old.length) return undefined;
+	let head = 0;
+	while (head < old.length && old[head] === text[head]) head++;
 	let tail = 0;
-	let most = Math.min(old.length, text.length);
-	while (tail < most && old[old.length - 1 - tail] === text[text.length - 1 - tail]) tail++;
-	if (offset < old.length - tail || offset + length > old.length) return undefined;
-	return offset + text.length - old.length;
+	while (tail < old.length && old[old.length - 1 - tail] === text[text.length - 1 - tail]) tail++;
+	// Every place the added text could have gone lies between the old run's last `tail` characters'
+	// start and its first `head`: the words moved only if they start after all of them.
+	return head + tail >= old.length && offset >= head
+		? offset + text.length - old.length
+		: undefined;
 }
 
 /**

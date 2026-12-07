@@ -67,7 +67,7 @@ function ask<T extends object>(payload: T) {
 }
 
 /** A room with a thread on `quote`, and a browser editing it with undo, as a person does. */
-async function commented(source = SOURCE, quote = QUOTE) {
+async function commented(source = SOURCE, quote = QUOTE, offset = 0) {
 	let fixture = await openPlan(source);
 	opens.push(fixture.plan);
 	let { plan, server } = fixture;
@@ -81,7 +81,7 @@ async function commented(source = SOURCE, quote = QUOTE) {
 			kind: "comment:start" as const,
 			blocks: [1],
 			quote,
-			offset: 0,
+			offset,
 			length: quote.length,
 			text: "60s is too long.",
 		}),
@@ -492,6 +492,46 @@ describe("a thread whose words stay put while their spans change", () => {
 		});
 
 		expect(Service.source(plan)).toContain("Now A cache caches tiles");
+		expect(plan.threads.get(id)!.status).toBe("resolved");
+	});
+
+	// Put before them, nothing; a few words, which leave the line shorter; or more than its cut takes.
+	for (let put of ["", "Now ", "Now, after a much longer introduction than before, "]) {
+		it(
+			`is still removed, never moved onto the same word before it, when its word goes${
+				put ? ` and ${put.length} characters put before merge` : ""
+			}`,
+			async () => {
+				let line = "Other foo and the foo stays here.";
+				let { plan, id, browser, bo } = await commented(
+					`# Title\n\n${line}\n`,
+					"foo",
+					line.lastIndexOf("foo"),
+				);
+
+				await send(plan, bo, browser, () => {
+					if (put) prefix(browser, "Other foo", put);
+					cut(browser, " and the foo");
+				});
+
+				expect(Service.source(plan)).toContain(`${put}Other foo stays here.`);
+				expect(plan.threads.get(id)!.status).toBe("resolved");
+			},
+		);
+	}
+
+	it("is still removed when the same words are written later in the batch that takes them out", async () => {
+		let line = "The cache foo is here and there.";
+		let written = "The cache  is here and foo there.";
+		let { plan, id, browser, bo } = await commented(
+			`# Title\n\n${line}\n`,
+			"foo",
+			line.indexOf("foo"),
+		);
+
+		await send(plan, bo, browser, () => cut(browser, line, written));
+
+		expect(Service.source(plan)).toContain(written);
 		expect(plan.threads.get(id)!.status).toBe("resolved");
 	});
 
