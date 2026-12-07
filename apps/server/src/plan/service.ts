@@ -517,9 +517,17 @@ function transcriptSeqOf(chat: ChatView, live?: number): { transcriptSeq?: numbe
  */
 type ChatPart = { transcript: JsonValue; transcriptSeq?: number; text: string };
 
-/** The Chat `transcript` and `transcriptSeq` hold, copied, as `ChatPart`. */
-function chatPart(transcript: JsonValue | undefined, transcriptSeq?: JsonValue): ChatPart {
+/**
+ * The Chat `transcript` and `transcriptSeq` hold, copied, as `ChatPart`; or `stored`, the Chat
+ * storage holds, where they read as it does, which nothing then copies again.
+ */
+function chatPart(
+	transcript: JsonValue | undefined,
+	transcriptSeq?: JsonValue,
+	stored?: ChatPart,
+): ChatPart {
 	let text = JSON.stringify([transcript ?? [], transcriptSeq ?? null]);
+	if (text === stored?.text) return stored;
 	let [copied, seq] = JSON.parse(text) as [JsonValue, number | null];
 	return { transcript: copied, ...(seq !== null ? { transcriptSeq: seq } : {}), text };
 }
@@ -563,6 +571,7 @@ function jsonState(
 	let part = kept ?? chatPart(
 		entriesForStorage(Chat.storedChatEntries(chat.entries)) as unknown as JsonValue,
 		transcriptSeqOf(chat, plan.chat.lastSeq).transcriptSeq,
+		plan.persistence?.storedChat,
 	);
 	let value = {
 		...JSON.parse(core) as Record<string, JsonValue>,
@@ -674,7 +683,10 @@ function capture(
 		sidecar: sidecar.value,
 		sidecarText: sidecar.text,
 		chat: sidecar.chat,
-		...(kept ? { transcriptKept: true as const } : {}),
+		// Chat as storage holds it, which a commit then keeps rather than writing it again.
+		...(kept || sidecar.chat === plan.persistence?.storedChat
+			? { transcriptKept: true as const }
+			: {}),
 	};
 }
 
