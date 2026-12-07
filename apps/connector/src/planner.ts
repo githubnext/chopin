@@ -646,8 +646,10 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				});
 				// Chopin is told only that it failed: none of the helper's words reach it.
 				report(reportedAs, { attempts: 1, how: "", reason: "other", at: Date.now() });
-				// Not started again unless someone asks for it.
+				// Not started again unless someone asks for it, and then only while Chopin still has it
+				// here: one withdrawn since that ask, as it yields or not, is gone.
 				if (!resumed || !(await resumed)) return;
+				if (signal.aborted || options.withdrawn?.() || options.yielded?.()) return;
 				continue;
 			}
 			output.error(`Can't start the Planner for ${shownText(shown)}: ${shownText(message)}`);
