@@ -18,6 +18,8 @@ export const DEFAULT_CREDENTIAL_HEADERS_MS = 60_000;
 export const DEFAULT_WS_CONNECT_MS = 15_000;
 export const DEFAULT_MAX_REPLAY_BODY_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_MAX_WS_PAYLOAD_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_MAX_WS_QUEUE_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_WS_CLOSE_MS = 2_000;
 
 const WS_ACCEPT_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -97,6 +99,8 @@ export type PlannerRelayOptions = {
 	refresh?: (signal: AbortSignal) => Promise<string | undefined>;
 	maxSockets?: number;
 	connectTimeoutMs?: number;
+	closeTimeoutMs?: number;
+	maxQueueBytes?: number;
 };
 
 export type RelayedPlanner = {
@@ -161,6 +165,8 @@ export type HeldPlanner = {
 	refreshing?: Promise<string | undefined>;
 	maxSockets: number;
 	connectTimeoutMs: number;
+	closeTimeoutMs: number;
+	maxQueueBytes: number;
 	closed: boolean;
 	slots: number;
 	active: Set<BridgedUpstreamWs>;
@@ -276,6 +282,8 @@ export function createHeldPlanner(options: PlannerRelayOptions, standIn: string)
 		...(options.refresh ? { refresh: options.refresh } : {}),
 		maxSockets: options.maxSockets ?? DEFAULT_MAX_PLANNER_SOCKETS,
 		connectTimeoutMs: options.connectTimeoutMs ?? DEFAULT_WS_CONNECT_MS,
+		closeTimeoutMs: options.closeTimeoutMs ?? DEFAULT_WS_CLOSE_MS,
+		maxQueueBytes: options.maxQueueBytes ?? DEFAULT_MAX_WS_QUEUE_BYTES,
 		closed: false,
 		slots: 0,
 		active: new Set(),
@@ -315,12 +323,11 @@ export function closeHeldPlanner(held: HeldPlanner) {
 	held.active = new Set();
 	for (let pair of active) {
 		try {
-			pair.close(1001, "launch-closed");
-		} catch {}
-		try {
 			pair.client?.close(1001, "launch-closed");
 		} catch {}
-		pair.release();
+		try {
+			pair.destroy();
+		} catch {}
 	}
 }
 
@@ -718,12 +725,23 @@ function wrapUpstreamWsSocket(
 	releaseSlot: () => void,
 ): BridgedUpstreamWs {
 	let queued: Array<string | Uint8Array> = [];
+	let queuedBytes = 0;
 	let recv: Buffer = Buffer.alloc(0);
 	let fragOpcode: number | undefined;
 	let fragChunks: Buffer[] = [];
 	let fragBytes = 0;
 	let closeSent = false;
 	let socketDone = false;
+	let closeTimer: ReturnType<typeof setTimeout> | undefined;
+
+	let armCloseDeadline = () => {
+		if (closeTimer || socket.destroyed) return;
+		closeTimer = later("force-close planner relay upstream socket", held.closeTimeoutMs, () => {
+			closeTimer = undefined;
+			socket.destroy();
+		});
+		closeTimer.unref?.();
+	};
 
 	let entry: BridgedUpstreamWs = {
 		protocol,
@@ -734,30 +752,52 @@ function wrapUpstreamWsSocket(
 			let opcode = typeof data === "string" ? 0x1 : 0x2;
 			let payload = typeof data === "string" ? Buffer.from(data, "utf8") : data;
 			if (payload.byteLength > DEFAULT_MAX_WS_PAYLOAD_BYTES) return;
+			let frame = encodeClientFrame(opcode, payload);
+			if (socket.writableLength + frame.byteLength > held.maxQueueBytes) {
+				try {
+					if (entry.client?.readyState === 1) entry.client.close(1011, "upstream-backpressure");
+				} catch {}
+				entry.destroy();
+				return;
+			}
 			try {
-				socket.write(encodeClientFrame(opcode, payload));
-			} catch {}
+				socket.write(frame);
+			} catch {
+				entry.destroy();
+			}
 		},
 		close(code, reason) {
-			if (socketDone) return;
-			if (!closeSent && !socket.destroyed) {
+			if (socket.destroyed) {
+				entry.release();
+				return;
+			}
+			if (!closeSent) {
 				closeSent = true;
 				try {
-					socket.end(encodeClientFrame(0x8, encodeClosePayload(code, reason)));
+					socket.write(encodeClientFrame(0x8, encodeClosePayload(code, reason)));
+					armCloseDeadline();
 				} catch {
-					socket.destroy();
+					entry.destroy();
 				}
 			} else {
-				socket.destroy();
+				armCloseDeadline();
 			}
 		},
 		destroy() {
 			socketDone = true;
-			socket.destroy();
+			clearTimeout(closeTimer);
+			closeTimer = undefined;
+			if (socket.destroyed) {
+				entry.release();
+			} else {
+				socket.destroy();
+			}
 		},
 		release() {
 			if (entry.released) return;
 			entry.released = true;
+			clearTimeout(closeTimer);
+			closeTimer = undefined;
 			held.active.delete(entry);
 			releaseSlot();
 		},
@@ -772,15 +812,29 @@ function wrapUpstreamWsSocket(
 			try {
 				if (entry.client.readyState === 1) entry.client.close(safe, reason);
 			} catch {}
-			entry.release();
 		}
-		if (!socket.destroyed) socket.destroy();
+		if (socket.destroyed) entry.release();
+		else socket.destroy();
 	};
 
 	let deliver = (frame: string | Uint8Array) => {
+		let size = typeof frame === "string" ? Buffer.byteLength(frame, "utf8") : frame.byteLength;
 		if (entry.client) {
-			if (entry.client.readyState === 1) entry.client.send(frame);
+			if (entry.client.readyState !== 1) return;
+			if (entry.client.getBufferedAmount() + size > held.maxQueueBytes) {
+				try {
+					entry.client.close(1008, "slow-consumer");
+				} catch {}
+				entry.destroy();
+				return;
+			}
+			entry.client.send(frame);
 		} else {
+			if (queuedBytes + size > held.maxQueueBytes) {
+				finishUpstream(1009, "queue-overflow");
+				return;
+			}
+			queuedBytes += size;
 			queued.push(frame);
 		}
 	};
@@ -891,11 +945,15 @@ function wrapUpstreamWsSocket(
 	};
 
 	socket.on("data", onData);
+	socket.once("end", () => finishUpstream(1001, "upstream-closed"));
 	socket.once("error", () => finishUpstream(1001, "upstream-error"));
-	socket.once("close", () => finishUpstream(1001, "upstream-closed"));
+	socket.once("close", () => {
+		finishUpstream(1001, "upstream-closed");
+		entry.release();
+	});
 	if (head.length > 0) onData(head);
 
-	held.active.add(entry);
+	if (!entry.released) held.active.add(entry);
 	return entry;
 }
 
@@ -983,16 +1041,41 @@ function connectUpstreamPlannerWs(
 				fail(404, "no-launch");
 				return;
 			}
+			let upgradeResp = res.headers["upgrade"];
+			let connectionResp = res.headers["connection"];
 			let accept = res.headers["sec-websocket-accept"];
-			if (accept !== expectedAccept) {
+			if (
+				typeof upgradeResp !== "string"
+				|| upgradeResp.trim().toLowerCase() !== "websocket"
+				|| typeof connectionResp !== "string"
+				|| !connectionResp.toLowerCase().split(",").some(v => v.trim() === "upgrade")
+				|| accept !== expectedAccept
+			) {
 				socket.destroy();
 				fail(502, "Chopin returned an invalid WebSocket handshake.");
 				return;
 			}
+			if (res.headers["sec-websocket-extensions"] !== undefined) {
+				socket.destroy();
+				fail(502, "Chopin negotiated an unoffered WebSocket extension.");
+				return;
+			}
+			let protoHeader = res.headers["sec-websocket-protocol"];
+			let negotiated = "";
+			if (protoHeader !== undefined) {
+				if (
+					typeof protoHeader !== "string"
+					|| !protocols.length
+					|| !protocols.includes(protoHeader.trim())
+				) {
+					socket.destroy();
+					fail(502, "Chopin negotiated an unoffered WebSocket subprotocol.");
+					return;
+				}
+				negotiated = protoHeader.trim();
+			}
 			settled = true;
 			cleanup();
-			let protoHeader = res.headers["sec-websocket-protocol"];
-			let negotiated = typeof protoHeader === "string" ? protoHeader : "";
 			let upstream = wrapUpstreamWsSocket(held, socket, head, negotiated, releaseSlot);
 			resolve({ ok: true, upstream });
 		});
@@ -1067,7 +1150,7 @@ export async function handlePlannerRelayUpgrade(
 		slotReleased = true;
 		held.slots = Math.max(0, held.slots - 1);
 	};
-	let handedOff = false;
+	let socketOwned = false;
 	try {
 		let realToken = held.token();
 		if (!realToken) {
@@ -1103,11 +1186,9 @@ export async function handlePlannerRelayUpgrade(
 				);
 			}
 		}
+		if (attempt.ok) socketOwned = true;
 		if (held.closed) {
-			if (attempt.ok) {
-				attempt.upstream.close(1001, "launch-closed");
-				attempt.upstream.release();
-			}
+			if (attempt.ok) attempt.upstream.destroy();
 			return jsonRefusal(404, "no-launch");
 		}
 		if (!attempt.ok) {
@@ -1118,31 +1199,36 @@ export async function handlePlannerRelayUpgrade(
 		}
 		let upstream = attempt.upstream;
 		let negotiated = upstream.protocol;
-		let upgraded = server.upgrade(request, {
-			...(negotiated ? { headers: { "sec-websocket-protocol": negotiated } } : {}),
-			data: { kind: "planner-relay", held, upstream },
-		});
-		if (!upgraded) {
-			upstream.close(1000, "client-upgrade-failed");
-			upstream.release();
+		let upgraded = false;
+		try {
+			upgraded = server.upgrade(request, {
+				...(negotiated ? { headers: { "sec-websocket-protocol": negotiated } } : {}),
+				data: { kind: "planner-relay", held, upstream },
+			});
+		} catch {
+			upstream.destroy();
 			return jsonRefusal(400, "upgrade-failed");
 		}
-		handedOff = true;
+		if (!upgraded) {
+			upstream.destroy();
+			return jsonRefusal(400, "upgrade-failed");
+		}
 		return undefined;
 	} finally {
-		if (!handedOff) releaseSlot();
+		if (!socketOwned) releaseSlot();
 	}
 }
 
 export const plannerRelayWebSocket = {
 	maxPayloadLength: DEFAULT_MAX_WS_PAYLOAD_BYTES,
+	backpressureLimit: DEFAULT_MAX_WS_QUEUE_BYTES,
+	closeOnBackpressureLimit: true,
 	idleTimeout: 0,
 	sendPings: true,
 	open(ws: ServerWebSocket<PlannerSocketData>) {
 		let { held, upstream } = ws.data;
 		if (held.closed) {
-			upstream.close(1001, "launch-closed");
-			upstream.release();
+			upstream.destroy();
 			try {
 				ws.close(1001, "launch-closed");
 			} catch {}
@@ -1157,12 +1243,12 @@ export const plannerRelayWebSocket = {
 			try {
 				if (ws.readyState === 1) ws.close(upstream.closed.code, upstream.closed.reason);
 			} catch {}
-			upstream.release();
 		}
 	},
 	message(ws: ServerWebSocket<PlannerSocketData>, message: string | Buffer) {
 		let { held, upstream } = ws.data;
 		if (held.closed) {
+			upstream.destroy();
 			try {
 				ws.close(1001, "launch-closed");
 			} catch {}
@@ -1174,6 +1260,5 @@ export const plannerRelayWebSocket = {
 		let { upstream } = ws.data;
 		upstream.client = undefined;
 		upstream.close(safeCloseCode(code), reason);
-		upstream.release();
 	},
 };
