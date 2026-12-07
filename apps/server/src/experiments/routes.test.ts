@@ -3449,6 +3449,74 @@ test("a Planner's ask for its base is written at most once an hour by this proce
 		expect(writes).toBe(2);
 	}));
 
+/**
+ * A build of org/repo's base that left no base, on a first writer, then a second writer that takes
+ * over a minute later, with a builder connected to it: the second writer's pool and that builder.
+ */
+async function afterNoBaseBuild(fixture: ReturnType<typeof imdsFixture>) {
+	let storage = new MemoryStorage();
+	let firstLease = (await storage.leases.acquire("writer", "first", 10 ** 9))!;
+	let first = await builderPool(fixture, { shared: { storage, lease: firstLease } });
+	await storage.machines.baseAsked(firstLease, {
+		repositoryId: "repo",
+		os: "linux",
+		image: IMAGE,
+		repositoryOwner: "org",
+		repositoryName: "repo",
+		askedAt: new Date(),
+	});
+	let { machine, ask } = await first.builder("vm-builder", crypto.randomUUID());
+	await first.context.runtime.requestBase(machine.id, first.context.documentId);
+	let job = await (await ask("/api/connector/base-build")).json();
+	expect(
+		(await ask("/api/connector/base-build/result", { lease: job.leaseId, failed: true })).status,
+	)
+		.toBe(204);
+	// On its own writer, nothing is built again within the hour.
+	let spare = await first.builder("vm-spare", crypto.randomUUID());
+	expect(await first.context.runtime.requestBase(spare.machine.id, first.context.documentId))
+		.toEqual({
+			building: false,
+		});
+	expect((await spare.ask("/api/connector/base-build")).status).toBe(204);
+	// The writer changes a minute later.
+	await storage.leases.release(firstLease);
+	let nextLease = (await storage.leases.acquire("writer", "next", 10 ** 9))!;
+	let next = await builderPool(fixture, { shared: { storage, lease: nextLease } });
+	next.context.clock.offset = 60_000;
+	let other = await next.builder("vm-next", crypto.randomUUID());
+	return { next, other };
+}
+
+for (let path of ["the daily pass", "a Planner's ask"] as const) {
+	test(`a build that left no base isn't built again within the hour after the writer changes (${path})`, () =>
+		withImds(async fixture => {
+			let { next, other } = await afterNoBaseBuild(fixture);
+			let ask = async () => {
+				if (path === "the daily pass") await next.context.runtime.sweep();
+				else await next.context.runtime.requestBase(other.machine.id, next.context.documentId);
+			};
+			await ask();
+			expect((await other.ask("/api/connector/base-build")).status).toBe(204);
+			// The hour after it ended, it is built again.
+			next.context.clock.offset += 60 * 60_000;
+			await ask();
+			expect((await other.ask("/api/connector/base-build")).status).toBe(200);
+		}));
+}
+
+test("a push after the writer changes is built 15 minutes after a build that left no base started, not at once", () =>
+	withImds(async fixture => {
+		let { next, other } = await afterNoBaseBuild(fixture);
+		await next.context.runtime.requestBase(other.machine.id, next.context.documentId);
+		expect(
+			await next.context.runtime.recordBasePush({ id: "repo", owner: "org", name: "repo" }, PUSH),
+		).toBe(1);
+		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
+		next.context.clock.offset += 15 * 60_000;
+		expect((await other.ask("/api/connector/base-build")).status).toBe(200);
+	}));
+
 test("the daily pass builds a base a Planner asked for this week, and none asked for only before then", () =>
 	withImds(async fixture => {
 		let { context, builder } = await builderPool(fixture);
@@ -4071,6 +4139,9 @@ test("a base too large to check tells each document at most once per commit and 
 			},
 		});
 		let afterRestart = await restarted.builder("vm-once-restart", crypto.randomUUID());
+		// The restarted process's clock reads what the first's did: the memory store keeps no clock of
+		// its own, so its times are those its one process gives it.
+		restarted.context.clock.offset = context.clock.offset;
 		await restarted.context.runtime.requestBase(afterRestart.machine.id, docA);
 		expect((await afterRestart.ask("/api/connector/base-build")).status).toBe(204);
 		expect(postAttempts).toBe(1);
@@ -4584,11 +4655,11 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 					await a.context.runtime.requestBase(first.machine.id, document);
 					let job = await (await first.ask("/api/connector/base-build")).json();
 					// Half an hour into its hour as its machine's lease says, which a restarted process
-					// reads, but past its end by the database's clock.
+					// reads, but past its end by the database's clock, and past the hour's wait after it.
 					await sql`
 						UPDATE builder_leases
-						SET leased_at = clock_timestamp() - interval '30 minutes',
-							expires_at = clock_timestamp() - interval '1 second'
+						SET leased_at = clock_timestamp() - interval '2 hours',
+							expires_at = clock_timestamp() - interval '61 minutes'
 						WHERE id = ${job.leaseId}
 					`;
 					let b = await builderPool(fixture, { shared: { storage: bStorage, lease } });

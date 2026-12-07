@@ -1413,6 +1413,21 @@ export function machineContract(name: string, factory: StorageFactory) {
 				);
 				expect(await storage.machines.builderHolds(failing.id, failingToken, later))
 					.toBeUndefined();
+				// Its base isn't asked for again for the hour after it ended, by the store's clock, whichever
+				// process asks; nor is that kept for a lease ended any other way, or with nothing left.
+				let keyOf = (value: { repositoryId: string; os: "linux" | "windows"; image: string }) => ({
+					repositoryId: value.repositoryId,
+					os: value.os,
+					image: value.image,
+				});
+				let hour = 60 * 60_000;
+				let retryLeft = await storage.machines.baseRetryLeft(keyOf(failing), hour, later);
+				expect(retryLeft).toBeGreaterThan(hour - 60_000);
+				expect(retryLeft).toBeLessThanOrEqual(hour);
+				expect(await storage.machines.baseRetryLeft(keyOf(failing), 0, later)).toBeUndefined();
+				for (let value of [spentBuilder, revokedBuilder]) {
+					expect(await storage.machines.baseRetryLeft(keyOf(value), hour, later)).toBeUndefined();
+				}
 
 				// A base pushes want built says how long ago its last build started, by the store's clock.
 				await storage.machines.baseAsked(lease, {

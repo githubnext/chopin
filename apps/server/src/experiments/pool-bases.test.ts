@@ -243,9 +243,13 @@ describe("a builder's base attestation", () => {
 });
 
 describe("the base builds Chopin wants", () => {
-	/** Base builds over a store that holds `bases`, as the clock reads `now`. */
+	/**
+	 * Base builds over a store that holds `bases`, as the clock reads `now`, and says what is left of
+	 * the hour after a build of a key left no base (`storage.retryLeft`).
+	 */
 	function builds(bases: SnapshotBase[] = []) {
 		let clock = { now: NOW };
+		let storage: { retryLeft?: number } = {};
 		let wanted = new BaseBuilds(
 			async key => {
 				let base = bases.findLast(value =>
@@ -255,8 +259,9 @@ describe("the base builds Chopin wants", () => {
 				return base && { base, due: clock.now - base.recordedAt.getTime() >= BASE_REFRESH_MS };
 			},
 			() => clock.now,
+			async () => storage.retryLeft,
 		);
-		return { wanted, clock };
+		return { wanted, clock, storage };
 	}
 	let recorded = (recordedAt: number): SnapshotBase => ({
 		id: crypto.randomUUID(),
@@ -270,6 +275,29 @@ describe("the base builds Chopin wants", () => {
 		machineId: "machine-0",
 		keyId: "0123456789abcdef",
 		recordedAt: new Date(recordedAt),
+	});
+
+	test("waits out the rest of the hour after a build another process saw leave no base, by storage's clock", async () => {
+		let { wanted, clock, storage } = builds();
+		// Storage says a build of it left no base 20 minutes ago.
+		storage.retryLeft = 40 * 60_000;
+		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ building: false });
+		expect(wanted.waiting()).toEqual([]);
+		// Kept here for the rest of the hour, whatever storage answers meanwhile.
+		storage.retryLeft = undefined;
+		clock.now += 40 * 60_000 - 1;
+		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ building: false });
+		clock.now += 1;
+		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ building: true });
+	});
+
+	test("a push still builds again within the hour after a build another process saw leave no base", async () => {
+		let { wanted, storage } = builds();
+		storage.retryLeft = 40 * 60_000;
+		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ building: false });
+		wanted.rebuild(KEY, REPOSITORY, BASE_PUSH_EVERY_MS, 1);
+		expect(wanted.waiting().map(value => value.wanted)).toEqual([1]);
+		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ building: true });
 	});
 
 	test("asks for one build of a repository, OS and image with none, and tells each document that waited once it is built", async () => {
@@ -485,12 +513,16 @@ describe("the base builds Chopin wants", () => {
 	test("reads the current base again when a build of it ends during the read, so a Planner's ask doesn't build it twice", async () => {
 		let bases: SnapshotBase[] = [];
 		let late: PromiseWithResolvers<void> | undefined;
-		let wanted = new BaseBuilds(async () => {
-			// What storage held when the read began.
-			let found = bases.at(-1);
-			await late?.promise;
-			return found && { base: found, due: false };
-		}, () => NOW);
+		let wanted = new BaseBuilds(
+			async () => {
+				// What storage held when the read began.
+				let found = bases.at(-1);
+				await late?.promise;
+				return found && { base: found, due: false };
+			},
+			() => NOW,
+			async () => undefined,
+		);
 		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ building: true });
 		wanted.take(wanted.waiting()[0]!, "lease-1");
 		late = Promise.withResolvers<void>();

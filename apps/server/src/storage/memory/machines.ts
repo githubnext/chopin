@@ -124,6 +124,8 @@ export class MemoryMachineStore implements MachineStore {
 	#builderLeases = new Map<string, BuilderLeaseRecord>();
 	/** The builder leases whose build ended as the base was too large to check (`endBuilder`). */
 	#tooLarge = new Set<string>();
+	/** When each builder lease's build ended with no base, as its builder reported (`endBuilder`). */
+	#builderEnded = new Map<string, Date>();
 	/** Each base recorded, by id, in the order recorded. */
 	#bases = new Map<string, SnapshotBase>();
 	#asks = new Map<string, BaseAsk>();
@@ -532,8 +534,29 @@ export class MemoryMachineStore implements MachineStore {
 		let machine = this.#builderOpen(id, tokenHash, now);
 		if (!machine) return false;
 		machine.spentAt = new Date(now);
+		this.#builderEnded.set(id, new Date(now));
 		if (reason) this.#tooLarge.add(id);
 		return true;
+	}
+	async baseRetryLeft(
+		key: { repositoryId: string; os: PoolOs; image: string },
+		retryMs: number,
+		now: Date,
+	) {
+		let [newest] = [...this.#builderLeases.values()]
+			.filter(value =>
+				value.repositoryId === key.repositoryId && value.os === key.os && value.image === key.image
+			)
+			.toSorted((a, b) => b.leasedAt.getTime() - a.leasedAt.getTime());
+		if (!newest || [...this.#bases.values()].some(base => base.builderLease === newest.id)) {
+			return undefined;
+		}
+		let ended = this.#builderEnded.get(newest.id)
+			?? (newest.expiresAt <= now && !this.#machines.get(newest.machineId)?.revokedAt
+				? newest.expiresAt
+				: undefined);
+		let leftMs = ended && ended.getTime() + retryMs - now.getTime();
+		return leftMs !== undefined && leftMs > 0 ? leftMs : undefined;
 	}
 	async baseTooLarge(key: { repositoryId: string; os: PoolOs; image: string }, commit: string) {
 		let at = [...this.#builderLeases.values()].filter(value =>

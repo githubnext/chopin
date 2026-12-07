@@ -1034,11 +1034,39 @@ export class PostgresMachineStore implements MachineStore {
 				`;
 				if (!held) return false;
 				await transaction`UPDATE machines SET spent_at = ${now} WHERE id = ${held.id}`;
-				if (reason) {
-					await transaction`UPDATE builder_leases SET ended_reason = ${reason} WHERE id = ${id}`;
-				}
+				await transaction`
+					UPDATE builder_leases SET ended_at = clock_timestamp(), ended_reason = ${reason ?? null}
+					WHERE id = ${id}
+				`;
 				return true;
 			}));
+	}
+	baseRetryLeft(
+		key: { repositoryId: string; os: PoolOs; image: string },
+		retryMs: number,
+		_now: Date,
+	) {
+		return this.run("read a base's wait after a build that left none", async () => {
+			let [row] = await this.sql<
+				{ recorded: boolean; ended: boolean; leftMs: number | string | null }[]
+			>`
+				SELECT
+					EXISTS (SELECT 1 FROM snapshot_bases s WHERE s.builder_lease_id = b.id) AS recorded,
+					(b.ended_at IS NOT NULL
+						OR (b.expires_at <= statement_timestamp() AND m.revoked_at IS NULL)) AS ended,
+					floor(EXTRACT(EPOCH FROM (
+						coalesce(b.ended_at, b.expires_at) + (${retryMs} * interval '1 millisecond')
+							- statement_timestamp()
+					)) * 1000) AS "leftMs"
+				FROM builder_leases b JOIN machines m ON m.id = b.machine_id
+				WHERE b.repository_id = ${key.repositoryId} AND b.os = ${key.os} AND b.image = ${key.image}
+				ORDER BY b.started_at DESC, b.leased_at DESC
+				LIMIT 1
+			`;
+			if (!row || row.recorded || !row.ended) return undefined;
+			let leftMs = Number(row.leftMs);
+			return leftMs > 0 ? leftMs : undefined;
+		});
 	}
 	baseTooLarge(key: { repositoryId: string; os: PoolOs; image: string }, commit: string) {
 		return this.run("read whether a base was too large to check", async () => {
