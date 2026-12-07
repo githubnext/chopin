@@ -10,7 +10,7 @@ Nothing in this repository runs it. The host that saves a guest's memory has to 
 
 - **Checks the lists.** It turns on `SeProfileSingleProcessPrivilege`, which `SYSTEM` holds, and reads the memory lists (`NtQuerySystemInformation`, `SystemMemoryListInformation`).
 - **Skips a small cache.** While the standby list holds less than 1.5 GiB, it does nothing.
-- **Purges.** Otherwise it purges the standby list (`NtSetSystemInformation`, `MemoryPurgeStandbyList`). It then reads the lists every 100 ms until two readings in a row show no rise in free and zeroed memory. It takes no new reading once 5 seconds have passed since it started. That budget bounds its polling only: the purge call itself has no time limit, so give the program a deadline of your own.
+- **Purges.** Otherwise it purges the standby list (`NtSetSystemInformation`, `MemoryPurgeStandbyList`). It then waits 100 ms and reads the lists, again and again, until two readings in a row show no rise in free and zeroed memory. It starts no new round of waiting and reading once 5 seconds have passed since it started, so the last reading can end a little later. That budget bounds its polling only: the purge call itself has no time limit, so give the program a deadline of your own.
 - **Reports.** It prints one JSON line on standard output, for example:
 
   ```text
