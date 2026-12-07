@@ -23,10 +23,11 @@ import {
 	swapOff,
 	verifyMemoryKeyHost,
 } from "./guest-wake";
+import { writeOwn } from "./ai-agent";
 import { ConnectorError } from "./mcp";
 import type { HostSnapshotPaths } from "./snapshot-engine";
 import type { RestoreCompatibility, SnapshotGrant, SnapshotGrantResult } from "./snapshot-grant";
-import { VmRefused, type VmSession } from "./vm-session";
+import { openEgress, VmRefused, type VmSession } from "./vm-session";
 
 const cleanups: string[] = [];
 
@@ -1732,7 +1733,7 @@ describe("guestWake and guestSave", () => {
 		).rejects.toMatchObject({ code: "planner-fence-timeout" });
 
 		expect(egressCalls).toBe(0);
-		expect(detachCalls).toBe(1);
+		expect(detachCalls).toBe(2);
 		expect(vm1.stopCalls()).toBe(1);
 		expect(vm2.stopCalls()).toBe(1);
 	});
@@ -1784,10 +1785,17 @@ describe("guestWake and guestSave", () => {
 		expect(vm.stopCalls()).toBe(1);
 	});
 
-	test("guestSave cleans up staging credentials even when storageKeyArgs rejects", async () => {
+	test("guestSave returns save-failed and cleans staging credentials on storageKeyArgs failure and partial credential write", async () => {
 		let f = makeFixture();
 		let vm = makeFakeVmSession({ restored: false, reseeds: true });
 		let failKeys = false;
+		let failBaseStoreWrite = false;
+		let writeFile: typeof writeOwn = (path, content) => {
+			if (failBaseStoreWrite && path.endsWith("base-store.json")) {
+				throw new Error("ENOSPC writing base-store.json");
+			}
+			writeOwn(path, content);
+		};
 
 		let wakeSession = await guestWake({
 			url: "https://chopin.example",
@@ -1802,6 +1810,7 @@ describe("guestWake and guestSave", () => {
 			memoryMiB: 8192,
 			signal: new AbortController().signal,
 			facts: f.facts,
+			writeFile,
 			storageKeyArgs: async () => {
 				if (failKeys) throw new Error("disk key unavailable");
 				return { args: [], cleanup: () => {} };
@@ -1827,11 +1836,40 @@ describe("guestWake and guestSave", () => {
 
 		expect("kind" in wakeSession).toBe(false);
 		if ("kind" in wakeSession) throw new Error("unexpected legacy");
-		failKeys = true;
-		await expect(
-			wakeSession.save({ session: "s1", turn: "t1", kind: "turn", sleep: false }),
-		).rejects.toThrow("disk key unavailable");
 		let slotDir = join(f.paths.staging, guestSlotId(DOC));
+
+		// Key acquisition failure returns save-failed (never rejects) and cleans all staged credentials.
+		failKeys = true;
+		let keyFail = await wakeSession.save({
+			session: "s1",
+			turn: "t1",
+			kind: "turn",
+			sleep: false,
+		});
+		expect(keyFail).toEqual({
+			saved: false,
+			reason: "save-failed",
+			message: "disk key unavailable",
+		});
+		expect(existsSync(join(slotDir, "store.json"))).toBe(false);
+		expect(existsSync(join(slotDir, "base-store.json"))).toBe(false);
+		expect(existsSync(join(slotDir, "scan.json"))).toBe(false);
+
+		// Partial credential write (store.json written, base-store.json throws): cleans store.json and stops VM on sleep.
+		failKeys = false;
+		failBaseStoreWrite = true;
+		let writeFail = await wakeSession.save({
+			session: "s1",
+			turn: "t2",
+			kind: "turn",
+			sleep: true,
+		});
+		expect(writeFail).toEqual({
+			saved: false,
+			reason: "save-failed",
+			message: "ENOSPC writing base-store.json",
+		});
+		expect(vm.stopCalls()).toBe(1);
 		expect(existsSync(join(slotDir, "store.json"))).toBe(false);
 		expect(existsSync(join(slotDir, "base-store.json"))).toBe(false);
 		expect(existsSync(join(slotDir, "scan.json"))).toBe(false);
@@ -1921,4 +1959,561 @@ exit 1
 			await wakeSession.stop();
 		},
 	);
+
+	test("lost memory-restore reply after helper attach commits still detaches before disk fallback", async () => {
+		let f = makeFixture();
+		let slot = guestSlotId(DOC);
+		let imagePath = join(f.paths.images, `${slot}.img`);
+		let vm = makeFakeVmSession({ restored: false, reseeds: true });
+		let helperAttached = false;
+		let detachCalls = 0;
+		let diskFallbackCalls = 0;
+
+		let wakeSession = await guestWake({
+			url: "https://chopin.example",
+			machine: "m-token",
+			planner: "p-token",
+			document: DOC,
+			paths: f.paths,
+			keysFolder: f.keysFolder,
+			connectorBase: f.root,
+			tokenDirectory: f.tokenDirectory,
+			cpus: 4,
+			memoryMiB: 8192,
+			runner: RUNNER,
+			signal: new AbortController().signal,
+			facts: f.facts,
+			requestGrant: async (_u, _m, _p, _d, _s, mem) => ({
+				kind: "image",
+				grant: makeGrant({
+					generation: 4,
+					memory: mem?.memoryRefused
+						? { resume: "disk", reason: { code: "consumed" } }
+						: {
+							resume: "memory",
+							key: { version: 1, key: MEMORY_KEY_B64URL, snapshotId: MEM_SNAP_READ },
+						},
+				}),
+			}),
+			runEngine: async opts => {
+				if (opts.args[1] === "restore" && opts.args.includes("--memory-into")) {
+					// Helper commits the attachment and image is staged, then the engine report is lost/unusable.
+					writeFileSync(imagePath, "memory-restore-disk");
+					helperAttached = true;
+					return { code: 0, value: undefined };
+				}
+				if (opts.args[1] === "restore") {
+					diskFallbackCalls++;
+					if (helperAttached) {
+						return {
+							code: 1,
+							value: {
+								error: {
+									code: "io",
+									helperCode: "attached",
+									message: "The image is attached already.",
+								},
+							},
+						};
+					}
+					expect(existsSync(imagePath)).toBe(false);
+					writeFileSync(imagePath, "disk-fallback-image");
+					helperAttached = true;
+					return {
+						code: 0,
+						value: {
+							status: "restored",
+							chain: "planner-0",
+							generation: 4,
+							attachedDisk: { resumesFromMemory: false },
+						},
+					};
+				}
+				return { code: 0, value: { ok: true } };
+			},
+			askHelper: async (_helper, req) => {
+				if (req.op === "detach") {
+					detachCalls++;
+					if (!helperAttached) {
+						throw new ConnectorError("pool-image-not-attached", "already detached");
+					}
+					helperAttached = false;
+				}
+				return { ok: true };
+			},
+			startVm: async () => vm.session,
+			askFence: async () => ({ open: true }),
+			openEgress: async () => {},
+		});
+
+		expect("kind" in wakeSession).toBe(false);
+		if ("kind" in wakeSession) throw new Error("unexpected legacy");
+		expect(wakeSession.restoredFromMemory).toBe(false);
+		expect(detachCalls).toBe(1);
+		expect(diskFallbackCalls).toBe(1);
+		expect(helperAttached).toBe(true);
+		await wakeSession.stop();
+		expect(detachCalls).toBe(2);
+		expect(helperAttached).toBe(false);
+	});
+
+	test("public stop detaches the owned disk so a subsequent wake on the same slot succeeds, and unconfirmed cleanup refuses later wakes", async () => {
+		let f = makeFixture();
+		let slot = guestSlotId(DOC);
+		let imagePath = join(f.paths.images, `${slot}.img`);
+		let helperAttached = false;
+		let detachCalls = 0;
+		let failDetach = false;
+
+		let wakeOnce = async () => {
+			let vm = makeFakeVmSession({ restored: false, reseeds: true });
+			return guestWake({
+				url: "https://chopin.example",
+				machine: "m-token",
+				planner: "p-token",
+				document: DOC,
+				paths: f.paths,
+				keysFolder: f.keysFolder,
+				connectorBase: f.root,
+				tokenDirectory: f.tokenDirectory,
+				cpus: 4,
+				memoryMiB: 8192,
+				signal: new AbortController().signal,
+				facts: f.facts,
+				requestGrant: async () => ({ kind: "image", grant: makeGrant({ generation: 2 }) }),
+				runEngine: async opts => {
+					if (opts.args[1] === "restore") {
+						if (helperAttached) {
+							return {
+								code: 1,
+								value: {
+									error: {
+										code: "io",
+										helperCode: "attached",
+										message: "The image is attached already.",
+									},
+								},
+							};
+						}
+						writeFileSync(imagePath, `wake-image-${detachCalls}`);
+						helperAttached = true;
+						return {
+							code: 0,
+							value: {
+								status: "restored",
+								chain: "planner-0",
+								generation: 2,
+								attachedDisk: { resumesFromMemory: false },
+							},
+						};
+					}
+					return { code: 0, value: { ok: true } };
+				},
+				askHelper: async (_helper, req) => {
+					if (req.op === "detach") {
+						detachCalls++;
+						if (failDetach) throw new Error("helper unreachable");
+						if (!helperAttached) {
+							throw new ConnectorError("pool-image-not-attached", "already detached");
+						}
+						helperAttached = false;
+					}
+					return { ok: true };
+				},
+				startVm: async () => vm.session,
+				askFence: async () => ({ open: true }),
+				openEgress: async () => {},
+			});
+		};
+
+		let first = await wakeOnce();
+		expect("kind" in first).toBe(false);
+		if ("kind" in first) throw new Error("unexpected legacy");
+		expect(helperAttached).toBe(true);
+
+		// Concurrent second wake while first owns the slot is refused immediately.
+		await expect(wakeOnce()).rejects.toMatchObject({ code: "slot-busy" });
+
+		// Stopping first detaches its attachment and releases ownership.
+		await first.stop();
+		expect(helperAttached).toBe(false);
+		expect(existsSync(imagePath)).toBe(false);
+		expect(detachCalls).toBe(1);
+
+		// Second wake on the same slot now succeeds against the stateful helper.
+		let second = await wakeOnce();
+		expect("kind" in second).toBe(false);
+		if ("kind" in second) throw new Error("unexpected legacy");
+		expect(helperAttached).toBe(true);
+
+		// Idempotent repeat stop on first never detaches second's attachment.
+		await first.stop();
+		expect(helperAttached).toBe(true);
+		expect(detachCalls).toBe(1);
+
+		// If stop fails to confirm detach, ownership stays unconfirmed and a fresh wake safely refuses.
+		failDetach = true;
+		await expect(second.stop()).rejects.toThrow("helper unreachable");
+		expect(helperAttached).toBe(true);
+		// Retry of second.stop() once helper recovers succeeds and cleans up.
+		failDetach = false;
+		await second.stop();
+		expect(helperAttached).toBe(false);
+
+		// Leftover owner file from a crashed prior process causes a fresh wake to safely refuse before touching the helper.
+		writeOwn(
+			join(f.paths.staging, `${slot}.owner`),
+			JSON.stringify({ ownerId: "dead-owner", state: "unconfirmed" }),
+		);
+		let detachBefore = detachCalls;
+		await expect(wakeOnce()).rejects.toMatchObject({ code: "slot-attachment-unknown" });
+		expect(detachCalls).toBe(detachBefore);
+	});
+
+	test("stale wake refuses to detach a replacement attachment or overwrite its source image after stop", async () => {
+		for (let mode of ["replace-owner", "replace-image"] as const) {
+			let f = makeFixture();
+			let slot = guestSlotId(DOC);
+			let imagePath = join(f.paths.images, `${slot}.img`);
+			let ownerPath = join(f.paths.staging, `${slot}.owner`);
+			let attachedBy: "none" | "stale" | "replacement" = "none";
+			let detachCalls = 0;
+			let diskRestoreCalls = 0;
+			let vm1 = makeFakeVmSession({ restored: true, reseeds: false });
+			let originalStop = vm1.session.stop;
+			vm1.session.stop = async signal => {
+				await originalStop(signal);
+				// Simulate a replacement attached after the earlier VM stopped.
+				attachedBy = "replacement";
+				if (mode === "replace-owner") {
+					writeOwn(ownerPath, JSON.stringify({ ownerId: "replacement-owner", state: "active" }));
+				}
+				writeFileSync(imagePath, "replacement-image-bytes-do-not-overwrite");
+			};
+
+			await expect(
+				guestWake({
+					url: "https://chopin.example",
+					machine: "m-token",
+					planner: "p-token",
+					document: DOC,
+					paths: f.paths,
+					keysFolder: f.keysFolder,
+					connectorBase: f.root,
+					tokenDirectory: f.tokenDirectory,
+					cpus: 4,
+					memoryMiB: 8192,
+					runner: RUNNER,
+					signal: new AbortController().signal,
+					facts: f.facts,
+					requestGrant: async (_u, _m, _p, _d, _s, mem) => ({
+						kind: "image",
+						grant: makeGrant({
+							generation: 4,
+							memory: mem?.memoryRefused
+								? { resume: "disk", reason: { code: "consumed" } }
+								: {
+									resume: "memory",
+									key: { version: 1, key: MEMORY_KEY_B64URL, snapshotId: MEM_SNAP_READ },
+								},
+						}),
+					}),
+					runEngine: async opts => {
+						if (opts.args[1] === "restore" && opts.args.includes("--memory-into")) {
+							writeFileSync(imagePath, "stale-memory-image");
+							attachedBy = "stale";
+							return {
+								code: 0,
+								value: {
+									status: "restored",
+									chain: "planner-0",
+									generation: 4,
+									attachedDisk: { resumesFromMemory: true },
+									memory: {
+										snapshotId: MEM_SNAP_READ,
+										keyId: "0123456789abcdef",
+										storedBytes: 100,
+										files: 3,
+									},
+								},
+							};
+						}
+						if (opts.args[1] === "restore") {
+							diskRestoreCalls++;
+							return {
+								code: 0,
+								value: {
+									status: "restored",
+									chain: "planner-0",
+									generation: 4,
+									attachedDisk: { resumesFromMemory: false },
+								},
+							};
+						}
+						return { code: 0, value: { ok: true } };
+					},
+					askHelper: async (_helper, req) => {
+						if (req.op === "detach") {
+							detachCalls++;
+							attachedBy = "none";
+						}
+						return { ok: true };
+					},
+					startVm: async () => vm1.session,
+					askFence: async () => ({ open: true }),
+					openEgress: async () => {},
+				}),
+			).rejects.toMatchObject({ code: "slot-replaced" });
+
+			// Replacement attachment and source image must be completely untouched.
+			expect(detachCalls, mode).toBe(0);
+			expect(diskRestoreCalls, mode).toBe(0);
+			expect<string>(attachedBy, mode).toBe("replacement");
+			expect(readFileSync(imagePath, "utf8"), mode).toBe(
+				"replacement-image-bytes-do-not-overwrite",
+			);
+		}
+	});
+
+	test("partial credential write failure during initial wake cleans up store.json and releases slot ownership", async () => {
+		let f = makeFixture();
+		let slot = guestSlotId(DOC);
+		let slotDir = join(f.paths.staging, slot);
+
+		await expect(
+			guestWake({
+				url: "https://chopin.example",
+				machine: "m-token",
+				planner: "p-token",
+				document: DOC,
+				paths: f.paths,
+				keysFolder: f.keysFolder,
+				connectorBase: f.root,
+				tokenDirectory: f.tokenDirectory,
+				cpus: 4,
+				memoryMiB: 8192,
+				signal: new AbortController().signal,
+				facts: f.facts,
+				writeFile: (path, content) => {
+					if (path.endsWith("base-store.json")) {
+						throw new Error("ENOSPC writing base-store.json");
+					}
+					writeOwn(path, content);
+				},
+				requestGrant: async () => ({ kind: "image", grant: makeGrant({ generation: 2 }) }),
+				runEngine: async () => ({ code: 0, value: { ok: true } }),
+				askHelper: async () => ({ ok: true }),
+				startVm: async () => makeFakeVmSession({ restored: false, reseeds: true }).session,
+				askFence: async () => ({ open: true }),
+				openEgress: async () => {},
+			}),
+		).rejects.toThrow("ENOSPC writing base-store.json");
+
+		expect(existsSync(join(slotDir, "store.json"))).toBe(false);
+		expect(existsSync(join(slotDir, "base-store.json"))).toBe(false);
+		expect(existsSync(join(f.paths.staging, `${slot}.owner`))).toBe(false);
+	});
+
+	test("memory fallback uses a fresh launchId so stale openEgress for the first start is refused, and duplicate launchIds are rejected before startVm", async () => {
+		let f = makeFixture();
+		let slot = guestSlotId(DOC);
+		let vm1 = makeFakeVmSession({ restored: true, reseeds: false });
+		let vm2 = makeFakeVmSession({ restored: false, reseeds: true });
+		let runningLaunchId: string | undefined;
+		let startedIds: string[] = [];
+		let egressRequests: Array<{ op?: string; imageId?: string; launchId?: string }> = [];
+		let helperSocketPath = join(f.root, "helper-egress.sock");
+		let helperServer = process.platform === "linux"
+			? Bun.listen({
+				unix: helperSocketPath,
+				socket: {
+					data(socket, data) {
+						let req = JSON.parse(data.toString()) as {
+							op?: string;
+							imageId?: string;
+							launchId?: string;
+						};
+						egressRequests.push(req);
+						let reply = req.op === "open-egress" && req.imageId === slot
+								&& req.launchId === runningLaunchId
+							? { ok: true, op: "open-egress" }
+							: { ok: false, op: "open-egress", code: "other-launch" };
+						socket.end(`${JSON.stringify(reply)}\n`);
+					},
+				},
+			})
+			: undefined;
+		let staleEgressError: unknown;
+		try {
+			let wakeSession = await guestWake({
+				url: "https://chopin.example",
+				machine: "m-token",
+				planner: "p-token",
+				document: DOC,
+				paths: { ...f.paths, helper: helperServer ? helperSocketPath : f.paths.helper },
+				keysFolder: f.keysFolder,
+				connectorBase: f.root,
+				tokenDirectory: f.tokenDirectory,
+				cpus: 4,
+				memoryMiB: 8192,
+				runner: RUNNER,
+				signal: new AbortController().signal,
+				facts: f.facts,
+				requestGrant: async (_u, _m, _p, _d, _s, mem) => ({
+					kind: "image",
+					grant: makeGrant({
+						generation: 4,
+						memory: mem?.memoryRefused
+							? { resume: "disk", reason: { code: "consumed" } }
+							: {
+								resume: "memory",
+								key: { version: 1, key: MEMORY_KEY_B64URL, snapshotId: MEM_SNAP_READ },
+							},
+					}),
+				}),
+				runEngine: async opts => {
+					if (opts.args[1] === "restore" && opts.args.includes("--memory-into")) {
+						return {
+							code: 0,
+							value: {
+								status: "restored",
+								chain: "planner-0",
+								generation: 4,
+								attachedDisk: { resumesFromMemory: true },
+								memory: {
+									snapshotId: MEM_SNAP_READ,
+									keyId: "0123456789abcdef",
+									storedBytes: 100,
+									files: 3,
+								},
+							},
+						};
+					}
+					if (opts.args[1] === "restore") {
+						return {
+							code: 0,
+							value: {
+								status: "restored",
+								chain: "planner-0",
+								generation: 4,
+								attachedDisk: { resumesFromMemory: false },
+							},
+						};
+					}
+					return { code: 0, value: { ok: true } };
+				},
+				askHelper: async () => ({ ok: true }),
+				startVm: async (_helper, req) => {
+					startedIds.push(req.launchId);
+					runningLaunchId = req.launchId;
+					return req.memory === false ? vm2.session : vm1.session;
+				},
+				askFence: async () => ({ open: true }),
+				openEgress: async (helper, imageId, launchId, signal) => {
+					if (helperServer) {
+						staleEgressError = await openEgress(helper, imageId, startedIds[0]!, signal).catch(
+							error => error,
+						);
+						await openEgress(helper, imageId, launchId, signal);
+						return;
+					}
+					if (startedIds[0] !== runningLaunchId) {
+						staleEgressError = new VmRefused("other-launch", `slot runs ${runningLaunchId}`);
+					}
+					if (launchId !== runningLaunchId) {
+						throw new VmRefused("other-launch", `slot runs ${runningLaunchId}`);
+					}
+				},
+			});
+
+			expect("kind" in wakeSession).toBe(false);
+			if ("kind" in wakeSession) throw new Error("unexpected legacy");
+			expect(startedIds).toHaveLength(2);
+			expect(startedIds[0]).not.toBe(startedIds[1]);
+			expect(staleEgressError).toBeInstanceOf(VmRefused);
+			expect((staleEgressError as VmRefused).code).toBe("other-launch");
+			if (helperServer) {
+				expect(egressRequests).toEqual([
+					{ op: "open-egress", imageId: slot, launchId: startedIds[0] },
+					{ op: "open-egress", imageId: slot, launchId: startedIds[1] },
+				]);
+			}
+			await wakeSession.stop();
+		} finally {
+			helperServer?.stop(true);
+		}
+
+		// A duplicate launchId generator is refused before reaching startVm a second time.
+		let f2 = makeFixture();
+		let dupStarts = 0;
+		await expect(
+			guestWake({
+				url: "https://chopin.example",
+				machine: "m-token",
+				planner: "p-token",
+				document: DOC,
+				paths: f2.paths,
+				keysFolder: f2.keysFolder,
+				connectorBase: f2.root,
+				tokenDirectory: f2.tokenDirectory,
+				cpus: 4,
+				memoryMiB: 8192,
+				runner: RUNNER,
+				newLaunchId: () => "vm-duplicate",
+				signal: new AbortController().signal,
+				facts: f2.facts,
+				requestGrant: async (_u, _m, _p, _d, _s, mem) => ({
+					kind: "image",
+					grant: makeGrant({
+						generation: 4,
+						memory: mem?.memoryRefused
+							? { resume: "disk", reason: { code: "consumed" } }
+							: {
+								resume: "memory",
+								key: { version: 1, key: MEMORY_KEY_B64URL, snapshotId: MEM_SNAP_READ },
+							},
+					}),
+				}),
+				runEngine: async opts => {
+					if (opts.args[1] === "restore" && opts.args.includes("--memory-into")) {
+						return {
+							code: 0,
+							value: {
+								status: "restored",
+								chain: "planner-0",
+								generation: 4,
+								attachedDisk: { resumesFromMemory: true },
+								memory: {
+									snapshotId: MEM_SNAP_READ,
+									keyId: "0123456789abcdef",
+									storedBytes: 100,
+									files: 3,
+								},
+							},
+						};
+					}
+					if (opts.args[1] === "restore") {
+						return {
+							code: 0,
+							value: {
+								status: "restored",
+								chain: "planner-0",
+								generation: 4,
+								attachedDisk: { resumesFromMemory: false },
+							},
+						};
+					}
+					return { code: 0, value: { ok: true } };
+				},
+				askHelper: async () => ({ ok: true }),
+				startVm: async () => {
+					dupStarts++;
+					return makeFakeVmSession({ restored: true, reseeds: false }).session;
+				},
+				askFence: async () => ({ open: true }),
+				openEgress: async () => {},
+			}),
+		).rejects.toMatchObject({ code: "launch-reused" });
+		expect(dupStarts).toBe(1);
+	});
 });
