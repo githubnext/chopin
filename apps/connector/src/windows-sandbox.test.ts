@@ -180,7 +180,7 @@ function fakeHelper(
 	old = false,
 	answering?: () => Promise<void>,
 	detaching?: () => Promise<void>,
-	onAttach?: () => void,
+	onAttach?: () => void | Promise<void>,
 ): SessionHelper {
 	return {
 		async ended() {
@@ -192,7 +192,8 @@ function fakeHelper(
 		async attach(request) {
 			if (request.memoryMib === undefined) {
 				log.push(`attach ${request.agentUserName}`);
-				onAttach?.();
+				let wait = onAttach?.();
+				if (wait) await wait;
 				return { compartment: 2 };
 			}
 			if (old && request.kind) {
@@ -204,7 +205,8 @@ function fakeHelper(
 					request.kind ? ` as ${request.kind}` : ""
 				}`,
 			);
-			onAttach?.();
+			let wait = onAttach?.();
+			if (wait) await wait;
 			return {
 				compartment: 2,
 				job: { name: `Global\\chopin-launch-${request.agentUserName}`, launcher: LAUNCHER },
@@ -260,8 +262,8 @@ async function sandboxFor(
 		answering?: () => Promise<void>;
 		/** What the helper waits for before finishing detach. */
 		detaching?: () => Promise<void>;
-		/** Runs synchronously right as helper.attach returns. */
-		onAttach?: () => void;
+		/** Runs right as helper.attach is in flight. */
+		onAttach?: () => void | Promise<void>;
 		unended?: (what: string, why: string) => void;
 		base?: string;
 		/** Folders whose next lend fails, as one cut short would. */
@@ -1399,7 +1401,47 @@ describe("session detach completes before launch stop and sandbox close return",
 		expect(log.filter(line => line === "detach A1-B1")).toHaveLength(1);
 	});
 
-	test("sandbox.close racing at the prepare-to-start handoff refuses to spawn the guest and drains release", async () => {
+	test("sandbox.close during helper.attach on a repository launch never starts prepare.cjs and drains detach", async () => {
+		let log: Log = [];
+		let finishAttach = Promise.withResolvers<void>();
+		let attachEntered = Promise.withResolvers<void>();
+		let finishDetach = Promise.withResolvers<void>();
+		let { sandbox, base } = await sandboxFor(log, {
+			detaching: () => finishDetach.promise,
+			onAttach: async () => {
+				attachEntered.resolve();
+				await finishAttach.promise;
+			},
+		});
+		let source = join(base, "repo.git");
+		mkdirSync(source, { recursive: true });
+		let spawned = sandbox.spawn({
+			...build,
+			repository: { source, path: "C:\\chopin-work\\shop" },
+		});
+		let exited = new Promise<void>(resolve => spawned.once("close", () => resolve()));
+		await attachEntered.promise;
+
+		let closed = false;
+		let closing = sandbox.close().then(() => {
+			closed = true;
+		});
+		finishAttach.resolve();
+		await logged(log, "detach-start A1-B1", 2_000);
+		expect(closed).toBe(false);
+		expect(log.some(line => line.startsWith("prepare "))).toBe(false);
+		expect(log.some(line => line.startsWith("exec A1-B1 "))).toBe(false);
+
+		finishDetach.resolve();
+		await Promise.all([exited, closing]);
+		expect(closed).toBe(true);
+		expect(log.some(line => line.startsWith("prepare "))).toBe(false);
+		expect(log.some(line => line.startsWith("exec A1-B1 "))).toBe(false);
+		expect(log).toContain("detach A1-B1");
+		expect(log).toContain("deprovision A1-B1");
+	});
+
+	test("sandbox.close racing at the prepare-to-start handoff hits starter.start fence, spawns no guest, and drains release", async () => {
 		let log: Log = [];
 		let finishDetach = Promise.withResolvers<void>();
 		let closing: Promise<void> | undefined;
@@ -1408,27 +1450,40 @@ describe("session detach completes before launch stop and sandbox close return",
 		let { sandbox } = await sandboxFor(log, {
 			detaching: () => finishDetach.promise,
 			onAttach: () => {
-				// Queue close right after helper.attach resolves (after prep's abort check, before start()).
-				queueMicrotask(() => {
-					closing = sandboxRef!.close().then(() => {
-						closed = true;
+				// Let helper.attach -> .catch -> prepare() -> prep's launchSignal.throwIfAborted()
+				// finish first, then trigger close() right before awaitingStart calls starter.start().
+				void Promise.resolve()
+					.then(() => {})
+					.then(() => {})
+					.then(() => {})
+					.then(() => {
+						closing = sandboxRef!.close().then(() => {
+							closed = true;
+						});
 					});
-				});
 			},
 		});
 		sandboxRef = sandbox;
-		let spawned = sandbox.spawn(build);
-		let exited = new Promise<void>(resolve => spawned.once("close", () => resolve()));
-		await logged(log, "detach-start A1-B1", 2_000);
-		expect(closed).toBe(false);
-		expect(log.some(line => line.startsWith("exec A1-B1 "))).toBe(false);
+		try {
+			let spawned = sandbox.spawn(build);
+			let said = "";
+			spawned.stderr.on("data", chunk => said += String(chunk));
+			let exited = new Promise<void>(resolve => spawned.once("close", () => resolve()));
+			await logged(log, "detach-start A1-B1", 2_000);
+			expect(closed).toBe(false);
+			expect(log.some(line => line.startsWith("exec A1-B1 "))).toBe(false);
 
-		finishDetach.resolve();
-		await Promise.all([exited, closing!]);
-		expect(closed).toBe(true);
-		expect(log.some(line => line.startsWith("exec A1-B1 "))).toBe(false);
-		expect(log).toContain("detach A1-B1");
-		expect(log).toContain("deprovision A1-B1");
+			finishDetach.resolve();
+			await Promise.all([exited, closing!]);
+			expect(closed).toBe(true);
+			// Proves starter.start()'s own synchronous closing fence fired (not prep's launchSignal.throwIfAborted()).
+			expect(said).toContain("Not run: the Windows sandbox is closing.");
+			expect(log.some(line => line.startsWith("exec A1-B1 "))).toBe(false);
+			expect(log).toContain("detach A1-B1");
+			expect(log).toContain("deprovision A1-B1");
+		} finally {
+			finishDetach.resolve();
+		}
 	});
 
 	test("sandbox.close awaits an in-flight retry pass and terminates cleanly if session stop persistently fails", async () => {
