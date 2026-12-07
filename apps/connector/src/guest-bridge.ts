@@ -8,10 +8,11 @@ import { background } from "./background";
  * sandbox's proxy, and `upload_image_file` for an image in the run's repository, which is in the
  * sandbox. Bundled for Node into `chopin-guest-bridge.mjs` (see `guestBridge`).
  */
-let api = await remote(
-	new URL(process.env.CHOPIN_BRIDGE_ORIGIN!).origin,
-	process.env.CHOPIN_BRIDGE_TOKEN!,
-);
+let rawOrigin = process.env.CHOPIN_BRIDGE_ORIGIN!;
+let rawToken = process.env.CHOPIN_BRIDGE_TOKEN;
+let api = rawToken
+	? await remote(new URL(rawOrigin).origin, rawToken)
+	: await remote(rawOrigin);
 let server = await implementationBridge(api, process.env.CHOPIN_BRIDGE_ROOT);
 await server.connect(new StdioServerTransport());
 let close = () =>

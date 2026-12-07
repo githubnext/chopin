@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { forgetExchanges } from "./machine";
-import { mcpTokenFile } from "./mcp-token";
+import { mcpTokenFile, memoryMcpToken } from "./mcp-token";
 import { busyRemoving } from "./testing/busy-files";
 import { removals } from "./testing/removals";
 
@@ -232,6 +232,72 @@ test("a run's token file that can't be removed, as it expires or once the run is
 		busy.restore();
 		expiring.stop();
 		over.stop();
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test("memoryMcpToken keeps real MCP tokens only in memory, writes only the stand-in file, renews, clears on expiry/over, and fails closed on initial refusal", async () => {
+	let failing = chopin(() => Response.json({ error: "forbidden", message: "no" }, { status: 403 }));
+	let failFolder = await mkdtemp(join(tmpdir(), "chopin-mcp-mem-fail-"));
+	let failFile = join(failFolder, "mcp");
+	try {
+		await expect(memoryMcpToken({
+			url: failing.url,
+			machine: "machine",
+			credential: { run: "run" },
+			scheduled: true,
+			standIn: {
+				file: failFile,
+				contents: '{"url":"http://127.0.0.1:9/k/mcp","token":"standin"}\n',
+			},
+		})).rejects.toThrow();
+		expect(existsSync(failFile)).toBe(false);
+	} finally {
+		failing.stop();
+		await rm(failFolder, { recursive: true, force: true });
+	}
+
+	let server = chopin(n =>
+		n === 1
+			? minted(1, 200)
+			: n === 2
+			? minted(2, 3_600_000)
+			: Response.json({ error: "run-unknown", message: "over" }, { status: 409 })
+	);
+	let folder = await mkdtemp(join(tmpdir(), "chopin-mcp-mem-"));
+	let file = join(folder, "mcp");
+	let standInBody =
+		'{"url":"http://127.0.0.1:9/abcdefghijklmnop/mcp","token":"chopin_relay_mcp_standin"}\n';
+	try {
+		let tokens = await memoryMcpToken({
+			url: server.url,
+			machine: "machine",
+			credential: { run: "run" },
+			scheduled: true,
+			renewBeforeMs: 160,
+			retryMs: 30,
+			floorMs: 10,
+			standIn: { file, contents: standInBody },
+		});
+		expect(tokens.current()?.token).toBe("chopin_mcp_1");
+		expect(await readFile(file, "utf8")).toBe(standInBody);
+		expect(await readFile(file, "utf8")).not.toContain("chopin_mcp_1");
+
+		// Scheduled renewal updates memory only; file keeps the stand-in
+		await waitFor(() => tokens.current()?.token === "chopin_mcp_2");
+		expect(tokens.current()?.token).toBe("chopin_mcp_2");
+		expect(await readFile(file, "utf8")).toBe(standInBody);
+		expect(await readFile(file, "utf8")).not.toContain("chopin_mcp_2");
+
+		// On-demand refresh that gets OVER clears memory AND deletes stand-in file
+		let afterOver = await tokens.refresh();
+		expect(afterOver).toBeUndefined();
+		expect(tokens.current()).toBeUndefined();
+		expect(existsSync(file)).toBe(false);
+		expect(tokens.secrets()).toEqual(["chopin_mcp_1", "chopin_mcp_2"]);
+		await tokens.stop();
+	} finally {
+		server.stop();
 		await rm(folder, { recursive: true, force: true });
 	}
 });

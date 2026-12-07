@@ -32,6 +32,165 @@ export type PlannerTokenFile = {
 	ended: AbortSignal;
 };
 
+export type MemoryPlannerToken = {
+	/** The current real Planner credential in connector memory, or undefined once withdrawn or stopped. */
+	current(): string | undefined;
+	/** Refreshes the credential on demand (e.g. after an upstream 401), coalescing concurrent callers. */
+	refresh(signal?: AbortSignal): Promise<string | undefined>;
+	/** Every real credential handed out so far, for in-memory log redaction only (never scan.json). */
+	secrets(): string[];
+	/** Stops renewing, clears memory, and deletes the stand-in file. */
+	stop(): Promise<void>;
+	/**
+	 * Aborts once the backend must stop: Chopin renewed it as another kind of launch than it
+	 * started as (`guest` flip), or, for a guest's, refused its renewal for good.
+	 */
+	ended: AbortSignal;
+};
+
+/**
+ * Keeps a running Planner backend's real credential strictly in connector memory for the launch
+ * relay, writing only a mode-0600 stand-in file (never the real credential) into the launch's
+ * token folder. Fails closed by throwing if the stand-in file can't be written, and stops the
+ * launch + removes the stand-in file on a guest-kind flip or permanent refusal.
+ */
+export async function memoryPlannerToken(options: {
+	url: string;
+	machine: string;
+	document: string;
+	first: { token: string; expiresAt: number; guest?: true };
+	standIn: { file: string; contents: string };
+	renewed?: (token: string) => Promise<void>;
+	onEnded?: () => void;
+	renewBeforeMs?: number;
+	retryMs?: number;
+	floorMs?: number;
+}): Promise<MemoryPlannerToken> {
+	let { file, contents } = options.standIn;
+	let active: string | undefined = options.first.token;
+	let seen = [options.first.token];
+	let saveStandIn = async () => {
+		let temporary = `${file}.${process.pid}.tmp`;
+		await rm(temporary, { force: true });
+		await writeFile(temporary, contents, { mode: 0o600, flag: "wx" });
+		await rename(temporary, file);
+	};
+	await saveStandIn();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let renewing: Promise<void> | undefined;
+	let inFlightRefresh: Promise<void> | undefined;
+	let stopped = false;
+	let asking = new AbortController();
+	let ending = new AbortController();
+	let guest = options.first.guest === true;
+	let currentExpiresAt = options.first.expiresAt;
+	let schedule = (expiresAt: number, delay?: number, floor = options.floorMs ?? FLOOR_MS) => {
+		if (stopped) return;
+		clearTimeout(timer);
+		let wait = delay ?? Math.max(
+			Math.min(expiresAt - Date.now(), LIFETIME_MS)
+				- (options.renewBeforeMs ?? RENEW_PLANNER_BEFORE_MS),
+			floor,
+		);
+		timer = later(
+			"renew a relay Planner's credential",
+			Math.min(Math.max(wait, 0), 2 ** 31 - 1),
+			() => {
+				renewing = renew(expiresAt);
+			},
+		);
+		timer.unref?.();
+	};
+	let renew = async (expiresAt: number) => {
+		try {
+			let next = await plannerCredential(
+				options.url,
+				options.machine,
+				options.document,
+				AbortSignal.any([asking.signal, AbortSignal.timeout(REQUEST_MS)]),
+			);
+			if (stopped) return;
+			if ((next.guest === true) !== guest) {
+				stopped = true;
+				active = undefined;
+				clearTimeout(timer);
+				await removeQuietly(file);
+				options.onEnded?.();
+				ending.abort(
+					new Error(
+						guest
+							? "Chopin no longer runs this Planner here for whoever it started for, so it stopped."
+							: "Chopin now runs this Planner here for someone other than this machine's owner, so it "
+								+ "stopped and starts again as theirs.",
+					),
+				);
+				return;
+			}
+			active = next.token;
+			currentExpiresAt = next.expiresAt;
+			seen.push(next.token);
+			if (seen.length > REMEMBERED) seen.shift();
+			schedule(next.expiresAt);
+			await options.renewed?.(next.token).catch(() => {});
+		} catch (error) {
+			if (stopped) return;
+			if (transient(classifyConnectorError(error))) {
+				schedule(expiresAt, options.retryMs ?? RETRY_MS);
+			} else {
+				stopped = true;
+				active = undefined;
+				clearTimeout(timer);
+				await removeQuietly(file);
+				options.onEnded?.();
+				if (guest) {
+					let why = error instanceof ConnectorError
+						? error.said ?? error.code
+						: error instanceof Error
+						? error.message
+						: String(error);
+					ending.abort(
+						new Error(`Chopin refused this Planner's new credential (${why}), so it stopped.`),
+					);
+				}
+			}
+		}
+	};
+	schedule(options.first.expiresAt, undefined, 0);
+	return {
+		current: () => stopped ? undefined : active,
+		async refresh(signal) {
+			if (stopped || signal?.aborted) return undefined;
+			if (inFlightRefresh) {
+				await inFlightRefresh;
+				return stopped ? undefined : active;
+			}
+			let run = (async () => {
+				await renewing;
+				if (!stopped && !signal?.aborted) {
+					let next = renew(currentExpiresAt);
+					renewing = next;
+					await next;
+				}
+			})().finally(() => {
+				if (inFlightRefresh === run) inFlightRefresh = undefined;
+			});
+			inFlightRefresh = run;
+			await run;
+			return stopped ? undefined : active;
+		},
+		ended: ending.signal,
+		secrets: () => [...seen],
+		async stop() {
+			stopped = true;
+			active = undefined;
+			clearTimeout(timer);
+			asking.abort();
+			await renewing;
+			await removeQuietly(file);
+		},
+	};
+}
+
 /**
  * A running Planner backend's current credential, for as long as it runs. A backend whose link
  * dropped keeps its sessions and attaches again when it can, which may be hours later, when the

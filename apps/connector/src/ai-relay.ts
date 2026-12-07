@@ -14,7 +14,41 @@ import {
 	type HeldGit,
 	type RelayedGit,
 } from "./git-relay";
+import {
+	type BridgeRelayOptions,
+	closeHeldBridge,
+	closeHeldMcp,
+	closeHeldPlanner,
+	createHeldBridge,
+	createHeldMcp,
+	createHeldPlanner,
+	handleBridgeRelayRequest,
+	handleMcpRelayRequest,
+	handlePlannerRelayUpgrade,
+	type HeldBridge,
+	type HeldMcp,
+	type HeldPlanner,
+	MCP_STANDIN_PREFIX,
+	type McpRelayOptions,
+	mintStandIn,
+	PLANNER_STANDIN_PREFIX,
+	type PlannerRelayOptions,
+	plannerRelayWebSocket,
+	type PlannerSocketData,
+	type RelayedBridge,
+	type RelayedMcp,
+	type RelayedPlanner,
+} from "./credential-relay";
 
+export type {
+	BridgeRelayOptions,
+	McpRelayOptions,
+	McpRelayToken,
+	PlannerRelayOptions,
+	RelayedBridge,
+	RelayedMcp,
+	RelayedPlanner,
+} from "./credential-relay";
 export type { GitRelayOptions, GitRelayToken, RelayedGit } from "./git-relay";
 
 /**
@@ -77,6 +111,9 @@ export type AiRelay = {
 		expiresAt?: number,
 	): RelayedLaunch;
 	openGit?(options: GitRelayOptions): RelayedGit;
+	openBridge?(options: BridgeRelayOptions): RelayedBridge;
+	openMcp?(options: McpRelayOptions): RelayedMcp;
+	openPlanner?(options: PlannerRelayOptions): RelayedPlanner;
 	close(): Promise<void>;
 };
 
@@ -170,6 +207,23 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 	let send = options.fetch ?? fetch;
 	let launches = new Map<string, Held>();
 	let gitLaunches = new Map<string, HeldGit>();
+	let bridgeLaunches = new Map<string, HeldBridge>();
+	let mcpLaunches = new Map<string, HeldMcp>();
+	let plannerLaunches = new Map<string, HeldPlanner>();
+	let uniqueKey = (): string => {
+		for (;;) {
+			let key = randomBytes(32).toString("base64url");
+			if (
+				!launches.has(key)
+				&& !gitLaunches.has(key)
+				&& !bridgeLaunches.has(key)
+				&& !mcpLaunches.has(key)
+				&& !plannerLaunches.has(key)
+			) {
+				return key;
+			}
+		}
+	};
 	/**
 	 * Whether Chopin says the launch a request used is over, asked with its own credential after its
 	 * proxy refused the request with `code`. A Chopin from before it answered this says nothing
@@ -199,12 +253,13 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 			return false;
 		}
 	};
-	let server = Bun.serve({
+	let server = Bun.serve<PlannerSocketData>({
 		hostname: "127.0.0.1",
 		port: 0,
 		// A model's answer can pause for minutes while it reasons.
 		idleTimeout: 0,
-		async fetch(request) {
+		websocket: plannerRelayWebSocket,
+		async fetch(request, bunServer) {
 			let url = new URL(request.url);
 			let [, key = "", provider = ""] = url.pathname.split("/");
 			if (provider === "git") {
@@ -212,6 +267,24 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 				if (!heldGit) return refusal(404, "no-launch");
 				let rest = url.pathname.slice(`/${key}/git`.length);
 				return await handleGitRelayRequest(request, url, rest, heldGit, send);
+			}
+			if (provider === "bridge") {
+				let heldBridge = bridgeLaunches.get(key);
+				if (!heldBridge) return refusal(404, "no-launch");
+				let rest = url.pathname.slice(`/${key}/bridge`.length);
+				return await handleBridgeRelayRequest(request, url, rest, heldBridge, send);
+			}
+			if (provider === "mcp") {
+				let heldMcp = mcpLaunches.get(key);
+				if (!heldMcp) return refusal(404, "no-launch");
+				let rest = url.pathname.slice(`/${key}/mcp`.length);
+				return await handleMcpRelayRequest(request, url, rest, heldMcp, send);
+			}
+			if (provider === "planner") {
+				let heldPlanner = plannerLaunches.get(key);
+				if (!heldPlanner) return refusal(404, "no-launch");
+				let rest = url.pathname.slice(`/${key}/planner`.length);
+				return await handlePlannerRelayUpgrade(request, url, rest, heldPlanner, bunServer);
 			}
 			let held = launches.get(key);
 			if (!held) return refusal(404, "no-launch");
@@ -297,7 +370,7 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 	return {
 		host,
 		open(launch, providers, ended, expiresAt) {
-			let key = randomBytes(32).toString("base64url");
+			let key = uniqueKey();
 			let held: Held = {
 				launch,
 				providers,
@@ -329,7 +402,7 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 		},
 		openGit(gitOptions) {
 			let held = createHeldGit(gitOptions);
-			let key = randomBytes(32).toString("base64url");
+			let key = uniqueKey();
 			gitLaunches.set(key, held);
 			let baseUrl = `http://${options.reachedAs ?? "127.0.0.1"}:${server.port}/${key}/git`;
 			let hostBaseUrl = `http://127.0.0.1:${server.port}/${key}/git`;
@@ -345,12 +418,76 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 				},
 			};
 		},
+		openBridge(bridgeOptions) {
+			let held = createHeldBridge(bridgeOptions);
+			let key = uniqueKey();
+			bridgeLaunches.set(key, held);
+			let url = `http://${options.reachedAs ?? "127.0.0.1"}:${server.port}/${key}/bridge`;
+			let hostUrl = `http://127.0.0.1:${server.port}/${key}/bridge`;
+			return {
+				url,
+				hostUrl,
+				key,
+				close() {
+					closeHeldBridge(held);
+					bridgeLaunches.delete(key);
+				},
+			};
+		},
+		openMcp(mcpOptions) {
+			let standIn = mintStandIn(MCP_STANDIN_PREFIX);
+			let held = createHeldMcp(mcpOptions, standIn);
+			let key = uniqueKey();
+			mcpLaunches.set(key, held);
+			let url = `http://${options.reachedAs ?? "127.0.0.1"}:${server.port}/${key}/mcp`;
+			let hostUrl = `http://127.0.0.1:${server.port}/${key}/mcp`;
+			return {
+				url,
+				hostUrl,
+				key,
+				standIn,
+				close() {
+					closeHeldMcp(held);
+					mcpLaunches.delete(key);
+				},
+			};
+		},
+		openPlanner(plannerOptions) {
+			let standIn = mintStandIn(PLANNER_STANDIN_PREFIX);
+			let held = createHeldPlanner(plannerOptions, standIn);
+			let key = uniqueKey();
+			plannerLaunches.set(key, held);
+			let url = `http://${options.reachedAs ?? "127.0.0.1"}:${server.port}/${key}/planner`;
+			let hostUrl = `http://127.0.0.1:${server.port}/${key}/planner`;
+			return {
+				url,
+				hostUrl,
+				key,
+				standIn,
+				close() {
+					closeHeldPlanner(held);
+					plannerLaunches.delete(key);
+				},
+			};
+		},
 		close: async () => {
 			launches.clear();
 			for (let held of gitLaunches.values()) {
 				closeHeldGit(held);
 			}
 			gitLaunches.clear();
+			for (let held of bridgeLaunches.values()) {
+				closeHeldBridge(held);
+			}
+			bridgeLaunches.clear();
+			for (let held of mcpLaunches.values()) {
+				closeHeldMcp(held);
+			}
+			mcpLaunches.clear();
+			for (let held of plannerLaunches.values()) {
+				closeHeldPlanner(held);
+			}
+			plannerLaunches.clear();
 			await server.stop(true);
 		},
 	};

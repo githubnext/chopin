@@ -325,10 +325,10 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
-test("a build's agent is handed Chopin's MCP bridge with Chopin's origin as its sandbox reaches it", async () => {
+test("a build's agent is handed Chopin's MCP bridge through its launch relay with no CHOPIN_BRIDGE_TOKEN", async () => {
 	let file = join(await mkdtemp(join(tmpdir(), "chopin-servers-")), "servers");
 	let sandbox = hostSandbox({
-		reached: value => value.replace("http://127.0.0.1:1", "http://host.chopin.internal:1"),
+		reached: value => value.replace(/^http:\/\/127\.0\.0\.1:/, "http://host.chopin.internal:"),
 	});
 	await run({}, ["--end-turn"], undefined, undefined, {
 		sandbox,
@@ -338,9 +338,9 @@ test("a build's agent is handed Chopin's MCP bridge with Chopin's origin as its 
 		{ name: string; env: Array<{ name: string; value: string }> }
 	>;
 	let bridge = servers.find(server => server.name === "chopin-implementation");
-	expect(bridge?.env.find(variable => variable.name === "CHOPIN_BRIDGE_ORIGIN")?.value).toBe(
-		"http://host.chopin.internal:1",
-	);
+	let origin = bridge?.env.find(variable => variable.name === "CHOPIN_BRIDGE_ORIGIN")?.value;
+	expect(origin).toMatch(/^http:\/\/host\.chopin\.internal:\d+\/[A-Za-z0-9._-]{16,}\/bridge$/);
+	expect(bridge?.env.find(variable => variable.name === "CHOPIN_BRIDGE_TOKEN")).toBeUndefined();
 });
 
 test(
