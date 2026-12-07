@@ -2217,6 +2217,64 @@ describe("a thread's messages waiting in line", () => {
 		hold.resolve();
 	});
 
+	test("a restored thread keeps the cut message's place in line until what its restore made of the reply is saved", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let hold = Promise.withResolvers<void>();
+		w.setEmitExtra(() => hold.promise);
+		let askedId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: askedId,
+			to: "planner",
+			thread: rootId,
+			text: "@chopin switch the store",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() => thread.busy && w.prompts.length === 1);
+		await thread.beforeWrite!();
+		let rows = await w.storage.chatQueue.list(w.channel.id);
+		expect(rows.some(row => row.entryId === askedId)).toBe(true);
+
+		// The thread's save of what its restore made of the reply is slow.
+		let saving = Promise.withResolvers<void>();
+		let saved = Promise.withResolvers<void>();
+		let put = w.storage.chatThreads.putThread.bind(w.storage.chatThreads);
+		w.storage.chatThreads.putThread = async (...args) => {
+			saving.resolve();
+			await saved.promise;
+			return put(...args);
+		};
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+		w.setEmitExtra(undefined);
+		let loading = Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: fresh }));
+		try {
+			await saving.promise;
+			// Until it is saved, storage still says the message's turn runs, and keeps its row for it.
+			let stored = await w.storage.chatThreads.getThread(w.channel.id, rootId);
+			expect(stored!.entries.find(entry => entry.id === askedId)).toHaveProperty("turnRunning");
+			expect((await w.storage.chatQueue.list(w.channel.id)).some(row => row.entryId === askedId))
+				.toBe(true);
+		} finally {
+			saved.resolve();
+			w.storage.chatThreads.putThread = put;
+			await loading;
+			await Chat.close(fresh);
+			hold.resolve();
+		}
+	});
+
 	test("a thread's turn that ended leaves nothing in its saved record of running, writing or being sent back", async () => {
 		let w = await buildWorld({}, { steers: () => false });
 		let alice = w.makeSocket("alice", "U_alice");
