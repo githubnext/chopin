@@ -89,7 +89,6 @@ export const EXCEPTIONS = {
 		SYSTEMROOT: "an operating system variable",
 		CHOPIN_BRIDGE_ORIGIN: "set by chopin inside a launch, not by an operator",
 		CHOPIN_BRIDGE_ROOT: "set by chopin inside a launch, not by an operator",
-		CHOPIN_BRIDGE_TOKEN: "set by chopin inside a launch, not by an operator",
 	},
 	envDocumentedNotRead: {
 		AI_GATEWAY_API_KEY: "read by the bundled @bastani/atomic-ai provider",

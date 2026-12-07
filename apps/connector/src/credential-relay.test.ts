@@ -1,0 +1,657 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { startAiRelay } from "./ai-relay";
+import { guestBridge } from "./bridge";
+import {
+	formatRelayCredentialFile,
+	MCP_STANDIN_PREFIX,
+	PLANNER_STANDIN_PREFIX,
+} from "./credential-relay";
+import { bridgeEndpointUrl } from "./mcp";
+import { HOST_NAME } from "./sandbox-policy";
+import { startProxy } from "./sandbox-proxy";
+
+function connectWs(
+	url: string,
+	options: { protocols?: string[]; headers?: Record<string, string> },
+): WebSocket {
+	return new WebSocket(url, options as unknown as string[]);
+}
+
+function rawUpgrade(
+	url: string,
+	headers: Record<string, string>,
+): Promise<{ status: number; body: string; protocol?: string; wwwAuthenticate?: string }> {
+	return new Promise((resolve, reject) => {
+		let req = httpRequest(url, {
+			headers: {
+				Connection: "Upgrade",
+				Upgrade: "websocket",
+				"Sec-WebSocket-Version": "13",
+				"Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+				...headers,
+			},
+		});
+		req.once("upgrade", (res, socket) => {
+			socket.destroy();
+			let proto = res.headers["sec-websocket-protocol"];
+			resolve({
+				status: res.statusCode ?? 101,
+				body: "",
+				...(typeof proto === "string" ? { protocol: proto } : {}),
+			});
+		});
+		req.once("response", res => {
+			let body = "";
+			res.setEncoding("utf8");
+			res.on("data", chunk => {
+				body += chunk;
+			});
+			res.once("end", () => {
+				let www = res.headers["www-authenticate"];
+				resolve({
+					status: res.statusCode ?? 0,
+					body,
+					...(typeof www === "string" ? { wwwAuthenticate: www } : {}),
+				});
+			});
+		});
+		req.once("error", reject);
+		req.end();
+	});
+}
+
+describe("launch relay credential custody (bridge, mcp, planner)", () => {
+	test("bridge relay injects runToken to /connector/mcp, strips untrusted headers, refuses bad routes and aborts on close", async () => {
+		let seen: Array<
+			{
+				method: string;
+				path: string;
+				auth: string | null;
+				cookie: string | null;
+				origin: string | null;
+				session: string | null;
+				body: string;
+			}
+		> = [];
+		let holdResolve: (() => void) | undefined;
+		let upstream = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				let url = new URL(request.url);
+				let body = request.method === "POST" ? await request.text() : "";
+				seen.push({
+					method: request.method,
+					path: url.pathname + url.search,
+					auth: request.headers.get("authorization"),
+					cookie: request.headers.get("cookie"),
+					origin: request.headers.get("origin"),
+					session: request.headers.get("mcp-session-id"),
+					body,
+				});
+				if (body === "redirect") {
+					return new Response(null, {
+						status: 302,
+						headers: { location: "https://evil.example/steal" },
+					});
+				}
+				if (body === "hang") {
+					await new Promise<void>(resolve => {
+						holdResolve = resolve;
+						request.signal.addEventListener("abort", () => resolve(), { once: true });
+					});
+					return new Response("aborted", { status: 499 });
+				}
+				return Response.json({ ok: true }, { headers: { "set-cookie": "bad=1" } });
+			},
+		});
+		let relay = startAiRelay();
+		try {
+			let bridge = relay.openBridge!({
+				origin: `http://127.0.0.1:${upstream.port}`,
+				token: () => "real-run-token-secret",
+			});
+			expect(bridge.url).toContain("/bridge");
+			expect(bridge.url).not.toContain("real-run-token-secret");
+
+			let ok = await fetch(bridge.hostUrl, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					authorization: "Bearer attacker-token",
+					cookie: "session=spoofed",
+					origin: "https://evil.example",
+					"mcp-session-id": "sess-1",
+				},
+				body: '{"jsonrpc":"2.0","id":1,"method":"ping"}',
+			});
+			expect(ok.status).toBe(200);
+			expect(ok.headers.get("set-cookie")).toBeNull();
+			expect(seen).toHaveLength(1);
+			expect(seen[0]).toEqual({
+				method: "POST",
+				path: "/connector/mcp",
+				auth: "Bearer real-run-token-secret",
+				cookie: null,
+				origin: null,
+				session: "sess-1",
+				body: '{"jsonrpc":"2.0","id":1,"method":"ping"}',
+			});
+
+			// Reject extra path, query string, wrong method, unknown key, upstream 3xx redirect
+			expect((await fetch(`${bridge.hostUrl}/extra`, { method: "POST", body: "{}" })).status).toBe(
+				404,
+			);
+			expect((await fetch(`${bridge.hostUrl}?foo=bar`, { method: "POST", body: "{}" })).status)
+				.toBe(404);
+			expect((await fetch(bridge.hostUrl, { method: "PUT", body: "{}" })).status).toBe(405);
+			expect(
+				(await fetch(`http://${relay.host}/wrongkey/bridge`, { method: "POST", body: "{}" }))
+					.status,
+			).toBe(404);
+			let redirected = await fetch(bridge.hostUrl, { method: "POST", body: "redirect" });
+			expect(redirected.status).toBe(502);
+			expect(redirected.headers.get("location")).toBeNull();
+
+			// Closing aborts in-flight requests and rejects subsequent calls with 404
+			let inFlight = fetch(bridge.hostUrl, { method: "POST", body: "hang" });
+			await Bun.sleep(30);
+			bridge.close();
+			let finished = await inFlight;
+			expect(finished.status).toBeGreaterThanOrEqual(400);
+			expect((await fetch(bridge.hostUrl, { method: "POST", body: "{}" })).status).toBe(404);
+		} finally {
+			holdResolve?.();
+			await relay.close();
+			await upstream.stop(true);
+		}
+	});
+
+	test("mcp relay requires both path key and stand-in bearer, isolates launches, forwards x-chopin-launch, and retries 401 once", async () => {
+		let calls: Array<{ auth: string | null; launch: string | null; body: string }> = [];
+		let mcpToken = "chopin_mcp2_first_real_token";
+		let refreshCalls = 0;
+		let upstream = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				let url = new URL(request.url);
+				if (url.pathname !== "/mcp") return new Response("not found", { status: 404 });
+				let auth = request.headers.get("authorization");
+				let body = await request.text();
+				calls.push({ auth, launch: request.headers.get("x-chopin-launch"), body });
+				if (auth === "Bearer chopin_mcp2_expired_token") {
+					return new Response("unauthorized", { status: 401 });
+				}
+				if (auth === "Bearer chopin_mcp2_always_401") {
+					return new Response("unauthorized", { status: 401 });
+				}
+				return Response.json({ echoed: body, authSeen: auth });
+			},
+		});
+		let relay = startAiRelay();
+		try {
+			let l1 = relay.openMcp!({
+				origin: `http://127.0.0.1:${upstream.port}`,
+				token: () => ({ token: mcpToken, expiresAt: Date.now() + 60_000 }),
+				refresh: async () => {
+					refreshCalls++;
+					if (mcpToken === "chopin_mcp2_expired_token") {
+						mcpToken = "chopin_mcp2_renewed_real_token";
+						return { token: mcpToken, expiresAt: Date.now() + 60_000 };
+					}
+					return { token: mcpToken, expiresAt: Date.now() + 60_000 };
+				},
+			});
+			let l2 = relay.openMcp!({
+				origin: `http://127.0.0.1:${upstream.port}`,
+				token: () => ({ token: "chopin_mcp2_other_launch", expiresAt: Date.now() + 60_000 }),
+			});
+			expect(l1.standIn.startsWith(MCP_STANDIN_PREFIX)).toBe(true);
+			expect(l1.key).not.toBe(l2.key);
+			expect(l1.standIn).not.toBe(l2.standIn);
+			let encoded = formatRelayCredentialFile(l1.url, l1.standIn);
+			expect(JSON.parse(encoded)).toEqual({ url: l1.url, token: l1.standIn });
+
+			// Missing or wrong bearer, or cross-launch stand-in -> 401 with zero upstream calls
+			expect((await fetch(l1.hostUrl, { method: "POST", body: "{}" })).status).toBe(401);
+			expect(
+				(await fetch(l1.hostUrl, {
+					method: "POST",
+					headers: { authorization: `Bearer ${l2.standIn}` },
+					body: "{}",
+				})).status,
+			).toBe(401);
+			expect(
+				(await fetch(l2.hostUrl, {
+					method: "POST",
+					headers: { authorization: `Bearer ${l1.standIn}` },
+					body: "{}",
+				})).status,
+			).toBe(401);
+			expect(calls).toHaveLength(0);
+
+			// Valid key + stand-in forwards x-chopin-launch and injects real token
+			let ok = await fetch(l1.hostUrl, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					authorization: `Bearer ${l1.standIn}`,
+					"x-chopin-launch": "turn-launch-1",
+				},
+				body: '{"method":"tools/list"}',
+			});
+			expect(ok.status).toBe(200);
+			expect(calls).toHaveLength(1);
+			expect(calls[0]).toEqual({
+				auth: "Bearer chopin_mcp2_first_real_token",
+				launch: "turn-launch-1",
+				body: '{"method":"tools/list"}',
+			});
+
+			// 401 triggers coalesced refresh and retries ONCE with renewed real token
+			mcpToken = "chopin_mcp2_expired_token";
+			let retried = await fetch(l1.hostUrl, {
+				method: "POST",
+				headers: { "content-type": "application/json", authorization: `Bearer ${l1.standIn}` },
+				body: '{"method":"tools/call"}',
+			});
+			expect(retried.status).toBe(200);
+			expect(refreshCalls).toBe(1);
+			expect(calls.at(-1)?.auth).toBe("Bearer chopin_mcp2_renewed_real_token");
+
+			// Persistent 401 retries at most once, never loops
+			let beforeCount = calls.length;
+			mcpToken = "chopin_mcp2_always_401";
+			let still401 = await fetch(l1.hostUrl, {
+				method: "POST",
+				headers: { "content-type": "application/json", authorization: `Bearer ${l1.standIn}` },
+				body: '{"method":"tools/call"}',
+			});
+			expect(still401.status).toBe(401);
+			expect(calls.length - beforeCount).toBe(1);
+
+			// After close -> 404
+			l1.close();
+			expect(
+				(await fetch(l1.hostUrl, {
+					method: "POST",
+					headers: { authorization: `Bearer ${l1.standIn}` },
+					body: "{}",
+				})).status,
+			).toBe(404);
+			l2.close();
+		} finally {
+			await relay.close();
+			await upstream.stop(true);
+		}
+	});
+
+	test("planner WebSocket relay checks stand-in, relays subprotocol/features/frames/close codes, preserves refusal HTTP status, flushes pre-open frames, and retries 401 once", async () => {
+		let mode: "ok" | "close4403" | "426" | "401-once" = "ok";
+		let plannerToken = "chopin_p_real_first";
+		let seenAuths: Array<string | null> = [];
+		type UpstreamWsData = {
+			auth: string | null;
+			features: string | null;
+			mode: "ok" | "close4403" | "426" | "401-once";
+		};
+		let upstream = Bun.serve<UpstreamWsData>({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, server) {
+				let url = new URL(request.url);
+				if (url.pathname !== "/api/v1/agent") return new Response("not found", { status: 404 });
+				let auth = request.headers.get("authorization");
+				seenAuths.push(auth);
+				if (mode === "426") {
+					return new Response("subprotocol-required: chopin.agent.v1", { status: 426 });
+				}
+				if (mode === "401-once" && auth === "Bearer chopin_p_expired") {
+					return new Response("This Planner credential has expired.", { status: 401 });
+				}
+				let proto = request.headers.get("sec-websocket-protocol");
+				let features = request.headers.get("x-chopin-agent-features");
+				let ok = server.upgrade(request, {
+					headers: proto ? { "sec-websocket-protocol": proto } : undefined,
+					data: { auth, features, mode },
+				});
+				return ok ? undefined : new Response("bad upgrade", { status: 400 });
+			},
+			websocket: {
+				open(ws: any) {
+					if (ws.data.mode === "close4403") {
+						ws.send(
+							JSON.stringify({ type: "refused", code: "access-revoked", message: "stopped" }),
+						);
+						ws.close(4403, "access-revoked");
+						return;
+					}
+					ws.send(
+						JSON.stringify({ type: "welcome", auth: ws.data.auth, features: ws.data.features }),
+					);
+				},
+				message(ws: any, msg: any) {
+					ws.send(`echo:${String(msg)}`);
+				},
+			},
+		});
+		let relay = startAiRelay();
+		try {
+			let p1 = relay.openPlanner!({
+				origin: `http://127.0.0.1:${upstream.port}`,
+				token: () => plannerToken,
+				refresh: async () => {
+					if (plannerToken === "chopin_p_expired") {
+						plannerToken = "chopin_p_real_renewed";
+						return plannerToken;
+					}
+					return plannerToken;
+				},
+			});
+			expect(p1.standIn.startsWith(PLANNER_STANDIN_PREFIX)).toBe(true);
+
+			// Missing/wrong bearer -> 401 before upstream is contacted
+			let badAuth = await rawUpgrade(p1.hostUrl, {
+				Authorization: "Bearer wrong-standin",
+				"Sec-WebSocket-Protocol": "chopin.agent.v1",
+			});
+			expect(badAuth.status).toBe(401);
+			expect(seenAuths).toHaveLength(0);
+
+			// Exact HTTP 426 refusal body preserved before upgrading
+			mode = "426";
+			let refused426 = await rawUpgrade(p1.hostUrl, {
+				Authorization: `Bearer ${p1.standIn}`,
+				"Sec-WebSocket-Protocol": "chopin.agent.v1",
+			});
+			expect(refused426.status).toBe(426);
+			expect(refused426.body).toContain("subprotocol-required");
+
+			// Normal bidirectional WebSocket with real token injected
+			mode = "ok";
+			await new Promise<void>((resolve, reject) => {
+				let ws = connectWs(p1.hostUrl.replace(/^http:/, "ws:"), {
+					protocols: ["chopin.agent.v1"],
+					headers: {
+						Authorization: `Bearer ${p1.standIn}`,
+						"x-chopin-agent-features": "turn-handover",
+					},
+				});
+				let msgs: string[] = [];
+				ws.addEventListener("open", () => {
+					expect(ws.protocol).toBe("chopin.agent.v1");
+					ws.send("hello-planner");
+				});
+				ws.addEventListener("message", ev => {
+					msgs.push(String(ev.data));
+					if (msgs.length === 2) ws.close(1000, "done");
+				});
+				ws.addEventListener("close", ev => {
+					expect(ev.code).toBe(1000);
+					expect(JSON.parse(msgs[0]!)).toEqual({
+						type: "welcome",
+						auth: "Bearer chopin_p_real_first",
+						features: "turn-handover",
+					});
+					expect(msgs[1]).toBe("echo:hello-planner");
+					resolve();
+				});
+				ws.addEventListener("error", reject);
+			});
+
+			// Pre-open refusal frame + 4403 close code preserved
+			mode = "close4403";
+			await new Promise<void>((resolve, reject) => {
+				let ws = connectWs(p1.hostUrl.replace(/^http:/, "ws:"), {
+					protocols: ["chopin.agent.v1"],
+					headers: { Authorization: `Bearer ${p1.standIn}` },
+				});
+				let msgs: string[] = [];
+				ws.addEventListener("message", ev => msgs.push(String(ev.data)));
+				ws.addEventListener("close", ev => {
+					expect(msgs).toHaveLength(1);
+					expect(JSON.parse(msgs[0]!)).toEqual({
+						type: "refused",
+						code: "access-revoked",
+						message: "stopped",
+					});
+					expect(ev.code).toBe(4403);
+					resolve();
+				});
+				ws.addEventListener("error", reject);
+			});
+
+			// 401 on upstream upgrade triggers one refresh and succeeds on retry
+			mode = "401-once";
+			plannerToken = "chopin_p_expired";
+			await new Promise<void>((resolve, reject) => {
+				let ws = connectWs(p1.hostUrl.replace(/^http:/, "ws:"), {
+					protocols: ["chopin.agent.v1"],
+					headers: { Authorization: `Bearer ${p1.standIn}` },
+				});
+				ws.addEventListener("message", ev => {
+					expect(JSON.parse(String(ev.data)).auth).toBe("Bearer chopin_p_real_renewed");
+					ws.close(1000, "ok");
+				});
+				ws.addEventListener("close", () => resolve());
+				ws.addEventListener("error", reject);
+			});
+
+			// Active WS closes immediately when launch closes, and later upgrades get 404
+			mode = "ok";
+			await new Promise<void>((resolve, reject) => {
+				let ws = connectWs(p1.hostUrl.replace(/^http:/, "ws:"), {
+					protocols: ["chopin.agent.v1"],
+					headers: { Authorization: `Bearer ${p1.standIn}` },
+				});
+				ws.addEventListener("open", () => {
+					p1.close();
+				});
+				ws.addEventListener("close", () => resolve());
+				ws.addEventListener("error", reject);
+			});
+			let afterClose = await rawUpgrade(p1.hostUrl, {
+				Authorization: `Bearer ${p1.standIn}`,
+				"Sec-WebSocket-Protocol": "chopin.agent.v1",
+			});
+			expect(afterClose.status).toBe(404);
+		} finally {
+			await relay.close();
+			await upstream.stop(true);
+		}
+	});
+
+	test("real Node guest-bridge connects through /bridge relay without CHOPIN_BRIDGE_TOKEN and rejects untrusted relay URLs", async () => {
+		expect(() => bridgeEndpointUrl("https://evil.example/abc1234567890123/bridge")).toThrow();
+		expect(() => bridgeEndpointUrl("http://127.0.0.1:9999/short/bridge")).toThrow();
+		expect(() => bridgeEndpointUrl("http://127.0.0.1:9999/abc1234567890123/mcp")).toThrow();
+
+		let seenAuth: Array<string | null> = [];
+		let upstream = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				if (new URL(request.url).pathname !== "/connector/mcp") {
+					return new Response("not found", { status: 404 });
+				}
+				seenAuth.push(request.headers.get("authorization"));
+				let server = new Server(
+					{ name: "chopin-test", version: "0.0.0" },
+					{ capabilities: { tools: {} } },
+				);
+				server.setRequestHandler(ListToolsRequestSchema, async () => ({
+					tools: [{ name: "ping_run", description: "test", inputSchema: { type: "object" } }],
+				}));
+				server.setRequestHandler(CallToolRequestSchema, async req => ({
+					content: [{ type: "text", text: JSON.stringify({ called: req.params.name }) }],
+				}));
+				let transport = new WebStandardStreamableHTTPServerTransport({
+					sessionIdGenerator: undefined,
+					enableJsonResponse: true,
+				});
+				await server.connect(transport);
+				try {
+					return await transport.handleRequest(request);
+				} finally {
+					await server.close();
+				}
+			},
+		});
+		let relay = startAiRelay();
+		let scratch = mkdtempSync(`${tmpdir()}/chopin-bridge-relay-`);
+		try {
+			let bundle = await guestBridge(scratch);
+			let bridge = relay.openBridge!({
+				origin: `http://127.0.0.1:${upstream.port}`,
+				token: () => "real-run-token-memory-only",
+			});
+			let transport = new StdioClientTransport({
+				command: "node",
+				args: [bundle],
+				env: {
+					PATH: process.env.PATH ?? "",
+					CHOPIN_BRIDGE_ORIGIN: bridge.hostUrl,
+				},
+			});
+			let client = new Client({ name: "test-agent", version: "0.0.0" });
+			await client.connect(transport);
+			try {
+				let tools = await client.listTools();
+				expect(tools.tools.some(t => t.name === "ping_run")).toBe(true);
+				let res = await client.callTool({ name: "ping_run", arguments: {} });
+				expect(JSON.stringify(res)).toContain("ping_run");
+				expect(seenAuth.length).toBeGreaterThan(0);
+				expect(seenAuth.every(a => a === "Bearer real-run-token-memory-only")).toBe(true);
+			} finally {
+				await client.close();
+				bridge.close();
+			}
+		} finally {
+			rmSync(scratch, { recursive: true, force: true });
+			await relay.close();
+			await upstream.stop(true);
+		}
+	});
+
+	test("sandboxed MCP HTTP and Planner WebSocket reach the relay via host.chopin.internal through the allowlist proxy", async () => {
+		let seenMcp: Array<string | null> = [];
+		let seenWs: Array<string | null> = [];
+		let upstream = Bun.serve<{ auth: string | null }>({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, server) {
+				let url = new URL(request.url);
+				if (url.pathname === "/mcp") {
+					seenMcp.push(request.headers.get("authorization"));
+					return Response.json({ ok: true });
+				}
+				if (url.pathname === "/api/v1/agent") {
+					let auth = request.headers.get("authorization");
+					seenWs.push(auth);
+					let proto = request.headers.get("sec-websocket-protocol");
+					let ok = server.upgrade(request, {
+						headers: proto ? { "sec-websocket-protocol": proto } : undefined,
+						data: { auth },
+					});
+					return ok ? undefined : new Response("bad upgrade", { status: 400 });
+				}
+				return new Response("not found", { status: 404 });
+			},
+			websocket: {
+				open(ws) {
+					ws.send(JSON.stringify({ auth: ws.data.auth }));
+				},
+				message(ws, msg) {
+					ws.send(`proxied:${String(msg)}`);
+				},
+			},
+		});
+		let relay = startAiRelay({ reachedAs: HOST_NAME });
+		let proxy = await startProxy({ hosts: [relay.host] });
+		try {
+			let mcp = relay.openMcp!({
+				origin: `http://127.0.0.1:${upstream.port}`,
+				token: () => ({ token: "chopin_mcp2_via_proxy", expiresAt: Date.now() + 60_000 }),
+			});
+			let planner = relay.openPlanner!({
+				origin: `http://127.0.0.1:${upstream.port}`,
+				token: () => "chopin_p_via_proxy",
+			});
+			expect(mcp.url).toStartWith(`http://${HOST_NAME}:`);
+			expect(planner.url).toStartWith(`http://${HOST_NAME}:`);
+
+			// HTTP POST through allowlist proxy (as sandboxed fetch uses HTTP_PROXY)
+			let mcpRes = await fetch(mcp.url, {
+				method: "POST",
+				headers: {
+					authorization: `Bearer ${mcp.standIn}`,
+					"content-type": "application/json",
+				},
+				body: "{}",
+				proxy: proxy.url,
+			} as RequestInit);
+			expect(mcpRes.status).toBe(200);
+			expect(seenMcp).toEqual(["Bearer chopin_mcp2_via_proxy"]);
+
+			// Real Node WebSocket with HTTP_PROXY + NODE_USE_ENV_PROXY=1 through allowlist proxy
+			let wsProc = Bun.spawn(
+				[
+					"node",
+					"-e",
+					`
+let ws = new WebSocket(${JSON.stringify(planner.url.replace(/^http:/, "ws:"))}, {
+	protocols: ["chopin.agent.v1"],
+	headers: { Authorization: "Bearer " + ${JSON.stringify(planner.standIn)} },
+});
+let got = [];
+ws.addEventListener("open", () => ws.send("hi"));
+ws.addEventListener("message", ev => {
+	got.push(String(ev.data));
+	if (got.length === 2) {
+		console.log(JSON.stringify(got));
+		ws.close(1000, "done");
+	}
+});
+ws.addEventListener("error", () => process.exit(1));
+`,
+				],
+				{
+					env: {
+						PATH: process.env.PATH ?? "",
+						HTTP_PROXY: proxy.url,
+						http_proxy: proxy.url,
+						NODE_USE_ENV_PROXY: "1",
+					},
+					stdout: "pipe",
+					stderr: "pipe",
+				},
+			);
+			let [wsOut, wsErr, wsCode] = await Promise.all([
+				new Response(wsProc.stdout).text(),
+				new Response(wsProc.stderr).text(),
+				wsProc.exited,
+			]);
+			expect(wsCode, wsErr).toBe(0);
+			expect(JSON.parse(wsOut.trim())).toEqual([
+				JSON.stringify({ auth: "Bearer chopin_p_via_proxy" }),
+				"proxied:hi",
+			]);
+			expect(seenWs).toEqual(["Bearer chopin_p_via_proxy"]);
+			mcp.close();
+			planner.close();
+		} finally {
+			await proxy.close();
+			await relay.close();
+			await upstream.stop(true);
+		}
+	});
+});

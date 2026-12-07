@@ -29,10 +29,22 @@ import {
 	memoryGitHubToken,
 	revokeGitHubToken,
 } from "./github-token";
-import { type AiRelay, type RelayedGit, startAiRelay } from "./ai-relay";
-import { GITHUB_TOOLS, RELAY_GIT } from "./hosted-services";
-import { type PlannerTokenFile, plannerTokenFile } from "./planner-token";
-import { type McpTokenFile, mcpTokenFile } from "./mcp-token";
+import {
+	type AiRelay,
+	type RelayedGit,
+	type RelayedMcp,
+	type RelayedPlanner,
+	startAiRelay,
+} from "./ai-relay";
+import { formatRelayCredentialFile } from "./credential-relay";
+import { GITHUB_TOOLS, RELAY_CREDENTIALS, RELAY_GIT } from "./hosted-services";
+import {
+	type MemoryPlannerToken,
+	memoryPlannerToken,
+	type PlannerTokenFile,
+	plannerTokenFile,
+} from "./planner-token";
+import { type McpTokenFile, mcpTokenFile, type MemoryMcpToken, memoryMcpToken } from "./mcp-token";
 import { agentFolder, plannerDisk, type StartFailures, tokenFolder } from "./workspace";
 import type { Checkouts } from "./checkouts";
 import {
@@ -726,6 +738,11 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 		let launched = Date.now();
 		let tokens: PlannerTokenFile | undefined;
 		let mcp: McpTokenFile | undefined;
+		let memoryTokens: MemoryPlannerToken | undefined;
+		let memoryMcp: MemoryMcpToken | undefined;
+		let relayedMcp: RelayedMcp | undefined;
+		let relayedPlanner: RelayedPlanner | undefined;
+		let credentialRelayFiles: { mcpFile: string; plannerFile: string } | undefined;
 		/** Where its backend keeps its Atomic sessions: its people's AI accounts in Chopin. */
 		let sessions: Promise<SessionStore | undefined> = Promise.resolve(undefined);
 		let outcome: { how: string; shown?: string; reason?: string; heard?: LaunchLines } | undefined;
@@ -771,6 +788,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 		let useGitRelay = false;
 		let declaresRelayGit = options.plannerUses?.includes(RELAY_GIT) ?? false;
 		let declaresGithubTools = options.plannerUses?.includes(GITHUB_TOOLS) ?? false;
+		let useCredentialRelay = options.plannerUses?.includes(RELAY_CREDENTIALS) ?? false;
 		if (!handled && declaresGithubTools && !declaresRelayGit) {
 			outcome = {
 				how:
@@ -886,7 +904,19 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				return undefined;
 			});
 			// By the document's id, as its launch asked: a rename changes its address.
-			let files = credentialFiles(options, id, tokenDirectory, credential, sessions);
+			let files = useCredentialRelay
+				? relayedCredentialFiles(
+					options,
+					id,
+					tokenDirectory,
+					credential,
+					() =>
+						options.sandbox.aiRelay?.openMcp && options.sandbox.aiRelay?.openPlanner
+							? options.sandbox.aiRelay
+							: (ownRelay ??= startAiRelay()),
+					sessions,
+				)
+				: credentialFiles(options, id, tokenDirectory, credential, sessions);
 			// Not yet read where a failure stops the launch first.
 			resolved.catch(() => {});
 			files.catch(() => {});
@@ -894,10 +924,17 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			let abandon = async () => {
 				await prepared;
 				relayedGit?.close();
-				await ownRelay?.close().catch(() => {});
 				let made = await files.catch(() => undefined);
-				await made?.tokens?.stop();
-				await made?.mcp.stop();
+				if (made && "relayedMcp" in made) {
+					made.relayedMcp.close();
+					made.relayedPlanner.close();
+					await made.memoryTokens.stop();
+					await made.memoryMcp.stop();
+				} else if (made) {
+					await made.tokens?.stop();
+					await made.mcp.stop();
+				}
+				await ownRelay?.close().catch(() => {});
 				await stopLaunchStore(await sessions);
 				await asked.then(value => value.stop()).catch(() => {});
 				await askedFull?.then(value => value.stop()).catch(() => {});
@@ -955,12 +992,24 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				: undefined;
 			// It never keeps its sessions in the machine's own database in place of its own login: it
 			// starts again once Chopin can give it one.
+			let preparedFiles: Awaited<typeof files> | undefined;
 			if (checkout) {
 				await sessions;
 				if (storeRefused) {
 					outcome = { how: storeRefused.message };
 					checkout = undefined;
 				}
+			}
+			if (checkout) {
+				preparedFiles = await files.catch((error: unknown) => {
+					outcome = {
+						how: `Couldn't prepare credentials for ${shownText(shown)} (${
+							redacted(error instanceof Error ? error.message : String(error)).split("\n")[0]
+						})`,
+					};
+					return undefined;
+				});
+				if (!preparedFiles) checkout = undefined;
 			}
 			if (github && !checkout) await abandon();
 			if (checkout && options.gate) {
@@ -987,13 +1036,24 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 					}
 					return recorded;
 				});
-				({ mcp, tokens } = await files);
+				if (preparedFiles && "relayedMcp" in preparedFiles) {
+					memoryMcp = preparedFiles.memoryMcp;
+					memoryTokens = preparedFiles.memoryTokens;
+					relayedMcp = preparedFiles.relayedMcp;
+					relayedPlanner = preparedFiles.relayedPlanner;
+					credentialRelayFiles = {
+						mcpFile: preparedFiles.mcpFile,
+						plannerFile: preparedFiles.plannerFile,
+					};
+				} else if (preparedFiles) {
+					({ mcp, tokens } = preparedFiles);
+				}
 				await prepared;
 				// A token that lapsed without a renewal stops the backend, which starts again with a new one.
 				let lapsed = github!.expired;
 				let fullLapsed = fullGithub?.expired;
 				// Chopin renewed its credential as another kind of launch, or a guest's for good no more.
-				let ended = tokens?.ended;
+				let ended = memoryTokens?.ended ?? tokens?.ended;
 				let store = await sessions;
 				// A Planner woken from its repository's base moves to its branch's head, and Chopin hears how
 				// far the branch moved since the base was built.
@@ -1014,7 +1074,11 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				let snapshotService = snapshot && startSnapshotService({
 					wake: snapshot.wake,
 					async save(input, captured, saveSignal, serviceSecrets) {
-						let planner = tokens ? (await readFile(tokens.file, "utf8")).trim() : credential.token;
+						let planner = memoryTokens
+							? (memoryTokens.current() ?? credential.token)
+							: tokens
+							? (await readFile(tokens.file, "utf8")).trim()
+							: credential.token;
 						let answer = await requestSnapshotGrant(
 							options.url,
 							options.machine,
@@ -1024,13 +1088,17 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 						);
 						if (answer.kind !== "image") return { saved: false, reason: "store-unavailable" };
 						// Only sandbox-facing credentials go into `PlannerImage.save`'s file-backed `scan.json`.
-						// The relay's full token stays memory-only and never enters the Planner launch, so it is
-						// excluded here rather than written in plaintext to host disk.
-						return snapshot.image.save(
-							answer.grant,
-							input,
-							captured,
-							[
+						// Relay-held real tokens stay memory-only and never enter the Planner launch, so they are
+						// excluded here rather than written in plaintext to host disk; stand-ins stay in the scan.
+						let scanSecrets = useCredentialRelay
+							? [
+								...relayedMcp ? [relayedMcp.key, relayedMcp.standIn] : [],
+								...relayedPlanner ? [relayedPlanner.key, relayedPlanner.standIn] : [],
+								...github?.secrets() ?? [],
+								...store?.secrets() ?? [],
+								...serviceSecrets,
+							]
+							: [
 								credential.token,
 								planner,
 								...tokens?.secrets() ?? [],
@@ -1038,7 +1106,12 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 								...github?.secrets() ?? [],
 								...store?.secrets() ?? [],
 								...serviceSecrets,
-							],
+							];
+						return snapshot.image.save(
+							answer.grant,
+							input,
+							captured,
+							scanSecrets,
 							saveSignal,
 						);
 					},
@@ -1064,6 +1137,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 							// Never the machine's own store in place of one Chopin refused: then none.
 							agentStore: store,
 							...(relayedGit ? { gitRelayBaseUrl: relayedGit.baseUrl } : {}),
+							...(credentialRelayFiles ? { credentialRelay: credentialRelayFiles } : {}),
 							snapshot: snapshot && snapshotService
 								? {
 									image: snapshot.image,
@@ -1090,8 +1164,12 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				} else if (ended?.aborted && !signal.aborted) {
 					outcome = { how: (ended.reason as Error).message };
 				}
+				relayedMcp?.close();
+				relayedPlanner?.close();
 				await tokens?.stop();
 				await mcp?.stop();
+				await memoryTokens?.stop();
+				await memoryMcp?.stop();
 				await stopLaunchStore(store);
 				clearTimeout(healthy);
 			} else {
@@ -1103,6 +1181,8 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 		let { how, shown: whole, reason, heard } = outcome!;
 		booted();
 		relayedGit?.close();
+		relayedMcp?.close();
+		relayedPlanner?.close();
 		await ownRelay?.close().catch(() => {});
 		await releaseDisk?.();
 		await fullGithub?.stop();
@@ -1118,6 +1198,10 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			credential.token,
 			...tokens?.secrets() ?? [],
 			...mcp?.secrets() ?? [],
+			...memoryTokens?.secrets() ?? [],
+			...memoryMcp?.secrets() ?? [],
+			...relayedMcp ? [relayedMcp.key, relayedMcp.standIn] : [],
+			...relayedPlanner ? [relayedPlanner.key, relayedPlanner.standIn] : [],
 			...github?.secrets() ?? [],
 			...fullGithub?.secrets() ?? [],
 			...(await sessions)?.secrets() ?? [],
@@ -1175,6 +1259,66 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
  * credential to read anew: its Planner credential, and the token minted from it that Chopin's own
  * tools take, renewed with it, never a GitHub token.
  */
+async function relayedCredentialFiles(
+	options: { url: string; machine: string },
+	document: string,
+	folder: string,
+	credential: Awaited<ReturnType<typeof plannerCredential>>,
+	getRelay: () => AiRelay,
+	sessions?: Promise<SessionStore | undefined>,
+) {
+	let relay = getRelay();
+	let mcpFile = join(folder, "mcp");
+	let plannerFile = join(folder, "planner");
+	let memoryMcp: MemoryMcpToken | undefined;
+	let memoryTokens: MemoryPlannerToken | undefined;
+	let relayedMcp = relay.openMcp!({
+		origin: options.url,
+		token: () => memoryMcp?.current(),
+		refresh: signal => memoryMcp ? memoryMcp.refresh(signal) : Promise.resolve(undefined),
+	});
+	let relayedPlanner = relay.openPlanner!({
+		origin: options.url,
+		token: () => memoryTokens?.current(),
+		refresh: signal => memoryTokens ? memoryTokens.refresh(signal) : Promise.resolve(undefined),
+	});
+	try {
+		memoryMcp = await memoryMcpToken({
+			url: options.url,
+			machine: options.machine,
+			credential: { planner: credential.token },
+			scheduled: false,
+			standIn: {
+				file: mcpFile,
+				contents: formatRelayCredentialFile(relayedMcp.url, relayedMcp.standIn),
+			},
+		});
+		memoryTokens = await memoryPlannerToken({
+			url: options.url,
+			machine: options.machine,
+			document,
+			first: credential,
+			standIn: {
+				file: plannerFile,
+				contents: formatRelayCredentialFile(relayedPlanner.url, relayedPlanner.standIn),
+			},
+			onEnded: () => relayedPlanner.close(),
+			renewed: async token => {
+				await memoryMcp!.renew({ planner: token });
+				let store = await sessions;
+				if (store instanceof LaunchStore) await store.renew({ planner: token });
+			},
+		});
+		return { memoryMcp, memoryTokens, relayedMcp, relayedPlanner, mcpFile, plannerFile };
+	} catch (error) {
+		relayedMcp.close();
+		relayedPlanner.close();
+		await memoryMcp?.stop().catch(() => {});
+		await memoryTokens?.stop().catch(() => {});
+		throw error;
+	}
+}
+
 async function credentialFiles(
 	options: { url: string; machine: string },
 	document: string,
@@ -1338,6 +1482,7 @@ async function launch(
 		/** Hears once that its workload started in its sandbox, or never will (see `LaunchGate`). */
 		booted?: () => void;
 		gitRelayBaseUrl?: string;
+		credentialRelay?: { mcpFile: string; plannerFile: string };
 		snapshot?: { image: PlannerImage; service: string; fastForward?: FastForward };
 	},
 	token: string,
@@ -1374,9 +1519,16 @@ async function launch(
 				CHOPIN_GITHUB_TOKEN_EXPIRES_AT: new Date(github.expiresAt).toISOString(),
 				CHOPIN_URL: options.url,
 				CHOPIN_DOCUMENT: options.document,
-				CHOPIN_PLANNER_TOKEN: token,
-				...(tokens ? { CHOPIN_PLANNER_TOKEN_FILE: tokens.file } : {}),
-				...(mcp ? { CHOPIN_MCP_TOKEN_FILE: mcp.file } : {}),
+				...(options.credentialRelay
+					? {
+						CHOPIN_PLANNER_TOKEN_FILE: options.credentialRelay.plannerFile,
+						CHOPIN_MCP_TOKEN_FILE: options.credentialRelay.mcpFile,
+					}
+					: {
+						CHOPIN_PLANNER_TOKEN: token,
+						...(tokens ? { CHOPIN_PLANNER_TOKEN_FILE: tokens.file } : {}),
+						...(mcp ? { CHOPIN_MCP_TOKEN_FILE: mcp.file } : {}),
+					}),
 				CHOPIN_CHECKOUT: options.cwd,
 				CHOPIN_WORKTREE: guestRepositoryPath(repository, options.sandbox.work),
 				...(options.snapshot

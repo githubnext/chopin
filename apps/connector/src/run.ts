@@ -53,12 +53,20 @@ import {
 	NoAiAccount,
 	serverHostedCapabilities,
 } from "./machine";
-import { type AiRelay, type RelayedGit, type RelayedLaunch, startAiRelay } from "./ai-relay";
+import {
+	type AiRelay,
+	type RelayedBridge,
+	type RelayedGit,
+	type RelayedLaunch,
+	type RelayedMcp,
+	startAiRelay,
+} from "./ai-relay";
 import { AI_END_MS, keepAiLaunch, type KeptAiLaunch } from "./ai-launch";
 import { agentAiEnvironment, managedEnvironment } from "./ai-agent";
-import { type McpTokenFile, mcpTokenFile } from "./mcp-token";
+import { formatRelayCredentialFile } from "./credential-relay";
+import { type McpTokenFile, mcpTokenFile, type MemoryMcpToken, memoryMcpToken } from "./mcp-token";
 import { AgentFailed, AgentTimedOut, runAgent } from "./acp";
-import { GITHUB_TOOLS, RELAY_GIT } from "./hosted-services";
+import { GITHUB_TOOLS, RELAY_CREDENTIALS, RELAY_GIT } from "./hosted-services";
 import {
 	type ClassifiedReason,
 	type FailureFacts,
@@ -461,6 +469,10 @@ export async function runWork(
 	};
 	/** The token the agent's backend shows Chopin's own tools, minted from the run's credential. */
 	let mcp: McpTokenFile | undefined;
+	let memoryMcp: MemoryMcpToken | undefined;
+	let relayedMcp: RelayedMcp | undefined;
+	let relayedMcpFile: string | undefined;
+	let relayedBridge: RelayedBridge | undefined;
 	let ai = options.ai ?? (options.machine
 		? {
 			launch: (run: string, signal: AbortSignal) =>
@@ -484,6 +496,9 @@ export async function runWork(
 		...github?.secrets() ?? [],
 		...fullGithub?.secrets() ?? [],
 		...mcp?.secrets() ?? [],
+		...memoryMcp?.secrets() ?? [],
+		...relayedMcp ? [relayedMcp.key, relayedMcp.standIn] : [],
+		...relayedBridge ? [relayedBridge.key] : [],
 		...launched?.launch ? [launched.launch] : [],
 		...launched?.providers.map(grant => grant.placeholder) ?? [],
 		...kept?.secrets() ?? [],
@@ -516,12 +531,15 @@ export async function runWork(
 			beating.abort();
 			relayed?.close();
 			relayedGit?.close();
+			relayedMcp?.close();
+			relayedBridge?.close();
 			github?.expired.removeEventListener("abort", lapsed);
 			fullGithub?.expired.removeEventListener("abort", fullLapsed);
 			return Promise.all([
 				ownRelay?.close().catch(() => {}),
 				kept ? kept.stop() : launched && ai ? ai.end(launched.launch).catch(() => {}) : undefined,
 				mcp?.stop().catch(() => {}),
+				memoryMcp?.stop().catch(() => {}),
 				issued?.then(value => value.stop()).catch(() => {}),
 				fullIssued?.then(value => value.stop()).catch(() => {}),
 				stopLaunchStore(sessions).catch(() => {}),
@@ -544,6 +562,7 @@ export async function runWork(
 			: options.uses ?? [];
 		let declaresRelayGit = declaredUses.includes(RELAY_GIT);
 		let declaresGithubTools = declaredUses.includes(GITHUB_TOOLS);
+		let declaresRelayCredentials = declaredUses.includes(RELAY_CREDENTIALS);
 		if (declaresGithubTools && !declaresRelayGit) {
 			throw new Error(
 				'Agent declared "github-tools" without "relay-git": "github-tools" requires "relay-git".',
@@ -612,15 +631,46 @@ export async function runWork(
 		github = await token();
 		github.expired.addEventListener("abort", lapsed, { once: true });
 		if (options.machine) {
-			mcp = await mcpTokenFile({
-				url: options.url,
-				machine: options.machine,
-				file: join(tokens, "mcp"),
-				credential: { run: claim.runToken },
-				scheduled: true,
-				...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
-			});
+			if (declaresRelayCredentials) {
+				let relay = options.sandbox.aiRelay?.openMcp
+					? options.sandbox.aiRelay
+					: (ownRelay ??= startAiRelay());
+				relayedMcp = relay.openMcp!({
+					origin: options.url,
+					token: () => memoryMcp?.current(),
+					refresh: signal => memoryMcp ? memoryMcp.refresh(signal) : Promise.resolve(undefined),
+				});
+				let file = join(tokens, "mcp");
+				memoryMcp = await memoryMcpToken({
+					url: options.url,
+					machine: options.machine,
+					credential: { run: claim.runToken },
+					scheduled: true,
+					standIn: {
+						file,
+						contents: formatRelayCredentialFile(relayedMcp.url, relayedMcp.standIn),
+					},
+					...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
+				});
+				relayedMcpFile = file;
+			} else {
+				mcp = await mcpTokenFile({
+					url: options.url,
+					machine: options.machine,
+					file: join(tokens, "mcp"),
+					credential: { run: claim.runToken },
+					scheduled: true,
+					...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
+				});
+			}
 		}
+		let bridgeRelay = options.sandbox.aiRelay?.openBridge
+			? options.sandbox.aiRelay
+			: (ownRelay ??= startAiRelay());
+		relayedBridge = bridgeRelay.openBridge!({
+			origin: options.url,
+			token: () => claim.runToken,
+		});
 		// The agent's models are reached with stand-ins through the relay, which adds the launch's own
 		// credential; it gets a state directory of its own and nothing of the owner's agent setup.
 		try {
@@ -739,7 +789,11 @@ export async function runWork(
 						relayedGit ? { gitRelayBaseUrl: relayedGit.baseUrl } : undefined,
 					)
 					: {}),
-				...(mcp ? { CHOPIN_MCP_TOKEN_FILE: mcp.file } : {}),
+				...(relayedMcpFile
+					? { CHOPIN_MCP_TOKEN_FILE: relayedMcpFile }
+					: mcp
+					? { CHOPIN_MCP_TOKEN_FILE: mcp.file }
+					: {}),
 				// Where a build adds the worktrees beside its repository, as its prompt names it too.
 				...(implementation ? { CHOPIN_RUN_WORKTREES: worktrees.extras } : {}),
 			},
@@ -784,9 +838,8 @@ export async function runWork(
 					env: [
 						{
 							name: "CHOPIN_BRIDGE_ORIGIN",
-							value: options.sandbox.reached?.(options.url) ?? options.url,
+							value: options.sandbox.reached?.(relayedBridge!.url) ?? relayedBridge!.url,
 						},
-						{ name: "CHOPIN_BRIDGE_TOKEN", value: claim.runToken },
 						...(!implementation ? [{ name: "CHOPIN_BRIDGE_ROOT", value: work }] : []),
 						...options.sandbox.guestEnvironment
 							? Object.entries(options.sandbox.guestEnvironment).map(([name, value]) => ({

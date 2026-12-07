@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { plannerTokenFile } from "./planner-token";
+import { memoryPlannerToken, plannerTokenFile } from "./planner-token";
 import { busyRemoving } from "./testing/busy-files";
 
 const MINUTE = 60_000;
@@ -330,4 +330,56 @@ test("a Planner's credential file that can't be removed as Chopin refuses it, or
 	busy.restore();
 	await owner!.stop();
 	await refused!.stop();
+});
+
+test("memoryPlannerToken keeps real Planner credentials only in memory, writes only the stand-in file, renews in memory, and stops on guest flip", async () => {
+	let renewedWith: string[] = [];
+	let flipGuest = false;
+	let remote = await chopin(n =>
+		Response.json({
+			token: token(n),
+			expiresAt: Date.now() + 15 * MINUTE,
+			document: { id: "D_1", repository: "octo-org/score" },
+			...(flipGuest ? {} : { guest: true }),
+		})
+	);
+	let standInBody =
+		'{"url":"http://127.0.0.1:9/abcdefghijklmnop/planner","token":"chopin_relay_planner_standin"}\n';
+	let endedCallbacks = 0;
+	let tokens = await memoryPlannerToken({
+		url: remote.url,
+		machine: "machine-token",
+		document: "D_1",
+		first: { token: token(0), expiresAt: Date.now() + 15 * MINUTE, guest: true },
+		standIn: { file: remote.file, contents: standInBody },
+		renewed: async next => {
+			renewedWith.push(next);
+		},
+		onEnded: () => {
+			endedCallbacks++;
+		},
+		renewBeforeMs: 15 * MINUTE - 25,
+		floorMs: 10,
+	});
+	cleanups.push(() => tokens.stop());
+	expect(tokens.current()).toBe(token(0));
+	expect(await Bun.file(remote.file).text()).toBe(standInBody);
+	expect(await Bun.file(remote.file).text()).not.toContain(token(0));
+
+	// Scheduled renewal updates memory and fires renewed callback, never writes real token to disk
+	await until(() => tokens.current() === token(1));
+	expect(tokens.current()).toBe(token(1));
+	expect(renewedWith).toContain(token(1));
+	expect(await Bun.file(remote.file).text()).toBe(standInBody);
+	expect(await Bun.file(remote.file).text()).not.toContain(token(1));
+
+	// Guest flip on refresh fails closed, clears current(), deletes stand-in file, aborts ended
+	flipGuest = true;
+	let afterFlip = await tokens.refresh();
+	expect(afterFlip).toBeUndefined();
+	expect(tokens.ended.aborted).toBe(true);
+	expect(tokens.current()).toBeUndefined();
+	expect(endedCallbacks).toBeGreaterThanOrEqual(1);
+	expect(await Bun.file(remote.file).exists()).toBe(false);
+	await tokens.stop();
 });

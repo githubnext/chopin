@@ -98,14 +98,49 @@ export async function linked<T>(
 	}
 }
 
+const TRUSTED_BRIDGE_RELAY_HOSTS = new Set([
+	"127.0.0.1",
+	"localhost",
+	"[::1]",
+	"::1",
+	"host.chopin.internal",
+]);
+const RELAY_BRIDGE_PATH = /^\/[A-Za-z0-9._-]{16,128}\/bridge$/;
+
+/**
+ * Resolves the `/connector/mcp` endpoint URL for `remote`: direct Chopin origin when a bearer token
+ * is given, or a validated loopback/`host.chopin.internal` launch-relay `/<key>/bridge` URL when
+ * the relay holds the run token (`token` omitted).
+ */
+export function bridgeEndpointUrl(originOrRelay: string, token?: string): URL {
+	let parsed = new URL(originOrRelay);
+	if (token !== undefined) return new URL("/connector/mcp", parsed.origin);
+	if (
+		parsed.protocol !== "http:"
+		|| parsed.username
+		|| parsed.password
+		|| parsed.search
+		|| parsed.hash
+		|| !TRUSTED_BRIDGE_RELAY_HOSTS.has(parsed.hostname.toLowerCase())
+		|| !RELAY_BRIDGE_PATH.test(parsed.pathname)
+	) {
+		throw new Error(`Invalid Chopin bridge relay URL: ${parsed.origin}`);
+	}
+	return parsed;
+}
+
 /** Connect to Chopin; `signal` abandons the handshake, as Ctrl-C does. */
-export async function remote(origin: string, token: string, signal?: AbortSignal) {
+export async function remote(originOrRelay: string, token?: string, signal?: AbortSignal) {
+	let endpoint = bridgeEndpointUrl(originOrRelay, token);
+	let requestHeaders = token !== undefined
+		? { Authorization: `Bearer ${token}`, ...CONNECTOR_HEADERS }
+		: { ...CONNECTOR_HEADERS };
 	let client = new Client({ name: "chopin-connector", version: VERSION });
 	try {
 		await linked(signal, handshake =>
 			client.connect(
-				new StreamableHTTPClientTransport(new URL("/connector/mcp", origin), {
-					requestInit: { headers: { Authorization: `Bearer ${token}`, ...CONNECTOR_HEADERS } },
+				new StreamableHTTPClientTransport(endpoint, {
+					requestInit: { headers: requestHeaders },
 					// The SDK would quote the refusal's JSON inside its own HTTP error message.
 					fetch: async (url, init) => {
 						let headers = new Headers(init?.headers);

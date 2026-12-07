@@ -2,8 +2,14 @@
 export const RELAY_GIT = "relay-git";
 /** The hosted service name an agent or Planner declares to use Chopin's `/mcp` pull request tools. */
 export const GITHUB_TOOLS = "github-tools";
+/** The hosted service name an agent or Planner declares to receive relay stand-ins for Chopin credentials. */
+export const RELAY_CREDENTIALS = "relay-credentials";
 export const CHOPIN_USES_META = "chopin/uses";
-export const HOSTED_SERVICES: ReadonlySet<string> = new Set([RELAY_GIT, GITHUB_TOOLS]);
+export const HOSTED_SERVICES: ReadonlySet<string> = new Set([
+	RELAY_GIT,
+	GITHUB_TOOLS,
+	RELAY_CREDENTIALS,
+]);
 
 /**
  * The known hosted services declared in an ACP `_meta["chopin/uses"]` list.
