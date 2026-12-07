@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -559,4 +559,20 @@ test("a Windows guest's boot id is the boot count Windows keeps, and none when i
 	expect(windowsBootId(() => {
 		throw new Error("reg.exe isn't there");
 	})).toBe("");
+});
+
+test("the Windows guest's launcher takes no arguments: any argument exits 2 and serves nothing", () => {
+	let entry = join(import.meta.dir, "guest-launcher-windows.ts");
+	for (let args of [["--help"], ["--self-check"], [""], ["serve", "now"]]) {
+		let ran = spawnSync(process.execPath, [entry, ...args], { encoding: "utf8", timeout: 20_000 });
+		expect([ran.status, ran.stdout, ran.stderr], args.join(" ")).toEqual([
+			2,
+			"",
+			"chopin-guest-launcher takes no arguments.\n",
+		]);
+	}
+	// With none it goes on to serve, which here stops at the missing pinned wxc-exec.exe.
+	let served = spawnSync(process.execPath, [entry], { encoding: "utf8", timeout: 20_000 });
+	expect(served.status).toBe(1);
+	expect(served.stderr).toContain("wxc-exec.exe");
 });

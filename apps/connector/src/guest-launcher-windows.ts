@@ -255,6 +255,11 @@ export async function openBridgeLane(): Promise<Duplex> {
 }
 
 if (import.meta.main) {
+	// It serves with no arguments; any argument is a mistake, which never serves where it was run.
+	if (process.argv.length > 2) {
+		console.error("chopin-guest-launcher takes no arguments.");
+		process.exit(2);
+	}
 	let wxcExec = installedWxcExec(WINDOWS_GUEST_TOOLS, "x64");
 	if (!wxcExec) {
 		console.error(
