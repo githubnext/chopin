@@ -482,32 +482,31 @@ pub struct Helper<P: Platform, S: Store> {
 	/// Which of the owner watch's two threads run, a bit each (`Helper::set_owner_thread`): while both don't, no launch
 	/// is attached with `endWithOwner`, and `status` says so.
 	owner_watch: std::sync::atomic::AtomicU8,
+	/// Held while a launch is taken toward its end (`Helper::finish_ending`), so no two do so at once.
+	finishing: Mutex<()>,
 }
 
-/// One launch the owner watch waits on: which record it is, its account, relay and session, and the process it ends
-/// with.
+/// One launch the owner watch waits on: which record it is, its account and session, and the process it ends with.
 #[derive(Clone)]
 pub struct Watched {
 	pub namespace: String,
 	pub sid: Option<String>,
-	pub compartment: Option<u32>,
 	pub session: u32,
 	pub owner: Arc<dyn Owner>,
 }
 
-/// A launch on its way to its end (`Helper::end_pending`): its account, relay and session, and whether it ends for its
+/// A launch on its way to its end (`Helper::end_pending`): its account and session, and whether it ends for its
 /// owner's exit, which keeps the account from being attached again.
 #[derive(Clone)]
 struct Ending {
 	sid: Option<String>,
-	compartment: Option<u32>,
 	session: u32,
 	owner_gone: bool,
 }
 
 impl Ending {
 	fn of(record: &Record, owner_gone: bool) -> Ending {
-		Ending { sid: record.sid.clone(), compartment: record.compartment, session: record.session, owner_gone }
+		Ending { sid: record.sid.clone(), session: record.session, owner_gone }
 	}
 }
 
@@ -524,6 +523,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			owners: Mutex::new(BTreeMap::new()),
 			ending: Mutex::new(BTreeMap::new()),
 			owner_watch: std::sync::atomic::AtomicU8::new(0),
+			finishing: Mutex::new(()),
 			store,
 		}
 	}
@@ -609,6 +609,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 					// its account runs nothing, tried again until then.
 					if record.end_with_owner {
 						let key = (record.agent.clone(), record.namespace.clone());
+						let _finishing = self.finishing.lock().unwrap_or_else(|e| e.into_inner());
 						let ending = self
 							.ending
 							.lock()
@@ -622,8 +623,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 								"Its account still runs, or its end couldn't be recorded: the helper keeps ending it, and detaches it once nothing of it runs.",
 							);
 						}
-						self.ending.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-						self.forget_owner_once_ending(&key.0, &key.1);
+						self.ended(&key, &ending);
 						return Response::Done { ok: true };
 					}
 					let detached = self.detach(&record);
@@ -861,6 +861,13 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			let _guard = self.lock();
 			let records = self.store.records();
 			let existing = records.iter().find(|r| r.agent == agent);
+			// A session on its way to its end isn't attached again, whatever the store shows of its record now.
+			if self.ending.lock().unwrap_or_else(|e| e.into_inner()).keys().any(|(name, _)| name == agent) {
+				return Response::refused(
+					"attached",
+					"This session is on its way to its end, so it can't be attached now.",
+				);
+			}
 			let marker = self.platform.marker(caller, agent);
 			// An account whose launch ended with its owner is never attached again this boot; nor any while the
 			// helper can't read which those are.
@@ -1080,7 +1087,6 @@ impl<P: Platform, S: Store> Helper<P, S> {
 					Watched {
 						namespace: record.namespace.clone(),
 						sid: record.sid.clone(),
-						compartment: record.compartment,
 						session: record.session,
 						owner,
 					},
@@ -1844,19 +1850,34 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			let Some(watched) = owners.get(agent).filter(|w| Arc::ptr_eq(&w.owner, owner)).cloned() else { return };
 			self.ending.lock().unwrap_or_else(|e| e.into_inner()).insert(
 				(agent.to_string(), watched.namespace.clone()),
-				Ending {
-					sid: watched.sid.clone(),
-					compartment: watched.compartment,
-					session: watched.session,
-					owner_gone: true,
-				},
+				Ending { sid: watched.sid.clone(), session: watched.session, owner_gone: true },
 			);
 			owners.remove(agent);
 			watched
 		};
-		if let Some(compartment) = watched.compartment {
+		// The relay of that very record, as it is now: never a compartment another launch may have by now.
+		let compartment = {
+			let _guard = self.lock();
+			self.store
+				.records()
+				.into_iter()
+				.find(|r| r.agent == agent && r.namespace == watched.namespace && !r.deleting)
+				.and_then(|r| r.compartment)
+		};
+		if let Some(compartment) = compartment {
 			self.platform.stop_relay(compartment);
 		}
+	}
+
+	/// Lets go of the end of `key`, taken as far as `ending` said: only if it still says so. An owner exit that came
+	/// meanwhile leaves it, for the next pass to record that the account ended with its owner.
+	fn ended(&self, key: &(String, String), ending: &Ending) {
+		let mut pending = self.ending.lock().unwrap_or_else(|e| e.into_inner());
+		if pending.get(key).is_some_and(|now| now.owner_gone == ending.owner_gone) {
+			pending.remove(key);
+		}
+		drop(pending);
+		self.forget_owner_once_ending(&key.0, &key.1);
 	}
 
 	/// Drops `agent`'s watch once its record of `namespace` is seen detaching: never on a read that doesn't show it.
@@ -1877,10 +1898,15 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	pub fn end_pending(&self) {
 		let pending: Vec<((String, String), Ending)> =
 			self.ending.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, e)| (k.clone(), e.clone())).collect();
-		for ((agent, namespace), ending) in pending {
-			if self.finish_ending(&agent, &namespace, &ending) {
-				self.ending.lock().unwrap_or_else(|e| e.into_inner()).remove(&(agent.clone(), namespace.clone()));
-				self.forget_owner_once_ending(&agent, &namespace);
+		for (key, _) in pending {
+			// Each end taken as it is now, under the one lock every end is taken under: one a detach finished, or that
+			// an owner exit changed, since the list was read is never acted on as it was.
+			let _finishing = self.finishing.lock().unwrap_or_else(|e| e.into_inner());
+			let Some(ending) = self.ending.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() else {
+				continue;
+			};
+			if self.finish_ending(&key.0, &key.1, &ending) {
+				self.ended(&key, &ending);
 			}
 		}
 	}
@@ -1892,9 +1918,6 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	/// Answers whether it got there. A record the store doesn't show is done with only once the store says it isn't
 	/// there, and its account runs nothing.
 	fn finish_ending(&self, agent: &str, namespace: &str, ending: &Ending) -> bool {
-		if let Some(compartment) = ending.compartment {
-			self.platform.stop_relay(compartment);
-		}
 		let record = {
 			let _guard = self.lock();
 			self.store.records().into_iter().find(|r| r.agent == agent && r.namespace == namespace)
@@ -1903,18 +1926,39 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			// No account to look at: only a record gone is done with.
 			return record.is_none() && self.store.has_record(agent, namespace) == Ok(false);
 		};
+		let keep_ended = || {
+			!ending.owner_gone
+				|| self
+					.store
+					.keep_owner_ended(&sid)
+					.map_err(|error| eprintln!("Couldn't keep {agent} from being attached again: {error}"))
+					.is_ok()
+		};
 		match &record {
 			// Detaching already: past its isolation the one way that waits for its account (this one).
-			Some(record) if record.deleting => return true,
-			Some(_) => {}
-			None if self.store.has_record(agent, namespace) != Ok(false) => return false,
-			None => {}
-		}
-		if ending.owner_gone {
-			if let Err(error) = self.store.keep_owner_ended(&sid) {
-				eprintln!("Couldn't keep {agent} from being attached again, so it stays isolated: {error}");
-				return false;
+			Some(record) if record.deleting => return keep_ended(),
+			Some(record) => {
+				if let Some(compartment) = record.compartment {
+					self.platform.stop_relay(compartment);
+				}
 			}
+			None if self.store.has_record(agent, namespace) != Ok(false) => return false,
+			None => {
+				// Its account attached again since, under another record: what runs as it now is that launch's.
+				let again = {
+					let _guard = self.lock();
+					self.store
+						.records()
+						.iter()
+						.any(|r| r.sid.as_deref().is_some_and(|other| other.eq_ignore_ascii_case(&sid)))
+				};
+				if again {
+					return keep_ended();
+				}
+			}
+		}
+		if !keep_ended() {
+			return false;
 		}
 		if !self.stop_account(&sid, ending.session) {
 			eprintln!("Some of {sid}'s processes still run, so {agent} stays isolated.");
@@ -4511,8 +4555,12 @@ mod tests {
 		assert!(!fake.lock().calls.iter().any(|call| call.starts_with("map 4 ")), "{:?}", fake.lock().calls);
 		assert!(!(&memory).records()[0].deleting);
 		// Nor is any account attached while the helper can't read which ones ended.
+		fake.lock()
+			.markers
+			.insert("F4-N7".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1007".into()) });
+		fake.lock().sessions.insert("F4-N7".into(), vec![6]);
 		assert!(matches!(
-			helper.handle_from(OWNER, Some(Arc::new(Process::default())), owned("E3-M6")),
+			helper.handle_from(OWNER, Some(Arc::new(Process::default())), owned("F4-N7")),
 			Response::Refused { code: "state-unreadable", .. }
 		));
 		memory.3.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -4655,6 +4703,69 @@ mod tests {
 			Response::Refused { code: "attached", .. }
 		));
 		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Refused { code: "attached", .. }));
+	}
+
+	#[test]
+	fn an_owner_exit_that_comes_while_a_detach_ends_the_launch_is_recorded_all_the_same() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = watching(&fake, &memory);
+		let process: Arc<dyn Owner> = Arc::new(Process::default());
+		helper.handle_from(OWNER, Some(process.clone()), owned("E3-M6"));
+		fake.lock().running.push((7, AGENT.into()));
+		// The launcher's detach waits for the account; meanwhile its owner exits.
+		assert!(matches!(
+			helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }),
+			Response::Refused { code: "detach-pending", .. }
+		));
+		let key = ("E3-M6".to_string(), (&memory).records()[0].namespace.clone());
+		let detaching = helper.ending.lock().unwrap().get(&key).cloned().unwrap();
+		assert!(!detaching.owner_gone);
+		helper.owner_ended("E3-M6", &process);
+		// The detach's end, finished as it began, lets go of nothing the exit changed.
+		helper.ended(&key, &detaching);
+		assert!(helper.ending.lock().unwrap().get(&key).is_some_and(|e| e.owner_gone));
+		fake.lock().ends = true;
+		helper.end_pending();
+		assert_eq!((&memory).owner_ended().unwrap(), vec![AGENT.to_string()]);
+		assert!(helper.ending.lock().unwrap().is_empty());
+	}
+
+	#[test]
+	fn a_session_on_its_way_to_its_end_isnt_attached_again_even_where_the_store_omits_its_record() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = watching(&fake, &memory);
+		let process: Arc<dyn Owner> = Arc::new(Process::default());
+		helper.handle_from(OWNER, Some(process.clone()), owned("E3-M6"));
+		fake.lock().running.push((7, AGENT.into()));
+		exits(&helper, "E3-M6", &process);
+		memory.2.store(true, std::sync::atomic::Ordering::SeqCst);
+		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Refused { code: "attached", .. }));
+	}
+
+	#[test]
+	fn an_end_taken_from_an_old_list_never_stops_the_account_attached_again_since() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = watching(&fake, &memory);
+		helper.handle_from(OWNER, Some(Arc::new(Process::default())), owned("E3-M6"));
+		let old = (&memory).records()[0].clone();
+		let stale = Ending::of(&old, false);
+		// Its launcher detaches it, it's forgotten, and the account is attached again by its launcher.
+		fake.lock().ends = true;
+		helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
+		helper.job_tick();
+		helper.job_tick();
+		assert!((&memory).records().is_empty());
+		fake.lock().ends = false;
+		helper.handle(OWNER, attach("E3-M6"));
+		fake.lock().running.push((8, AGENT.into()));
+		fake.lock().calls.clear();
+		// The old end, as a list read before all that would have it: let go of, nothing stopped.
+		assert!(helper.finish_ending("E3-M6", &old.namespace, &stale));
+		assert!(!fake.lock().calls.iter().any(|call| call.starts_with("sweep")), "{:?}", fake.lock().calls);
+		assert_eq!(fake.lock().running, vec![(8, AGENT.to_string())]);
 	}
 
 	#[test]
