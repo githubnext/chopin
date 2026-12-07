@@ -97,7 +97,7 @@ Configure `chopin-cli-release` through **Settings > Environments** in GitHub, or
 
 ## Check protocol compatibility
 
-When a connector change breaks compatibility with deployed servers, bump `CONNECTOR_PROTOCOL` in `apps/connector/src/version.ts` (set to `8`) and update `CONNECTOR_PROTOCOLS` in `apps/server/src/experiments/routes.ts` (`{ min: 2, max: 9 }`, while sandbox enforcement requires protocol `>= 8` for pool work). Servers reject incompatible connectors and report which `chopin` release to bake into the pool VM image.
+When a connector change breaks compatibility with deployed servers, bump `CONNECTOR_PROTOCOL` in `apps/connector/src/version.ts` (set to `9`) and update `CONNECTOR_PROTOCOLS` in `apps/server/src/experiments/routes.ts` (`{ min: 2, max: 9 }`, while sandbox enforcement requires protocol `>= 8` for pool work). Servers reject incompatible connectors and report which `chopin` release to bake into the pool VM image.
 
 A running server advertises the version in `apps/connector/package.json` on `/api/connector/version` unless `CONNECTOR_VERSION` overrides it. Publish the CLI release before deploying a server whose `package.json` points to that version, or pin `CONNECTOR_VERSION` to an already-published release.
 
