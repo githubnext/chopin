@@ -463,7 +463,7 @@ export function guestLauncher(options: LauncherOptions) {
 			// Nothing ran: the id is free to start again.
 			rmSync(record(current.id), { force: true });
 			// Its own log says why in full, as what refused it said it, in one plain line.
-			log(`launch ${current.id} couldn't start: ${plainLine(String(error))}`);
+			log(plainLine(`launch ${current.id} couldn't start: ${String(error)}`));
 			throw new Refused(
 				"spawn-failed",
 				`Couldn't start ${request.argv[0]}: ${

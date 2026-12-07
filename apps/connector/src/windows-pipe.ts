@@ -64,7 +64,6 @@ function open() {
 			args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
 			returns: FFIType.i32,
 		},
-		WaitNamedPipeW: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
 	}).symbols;
 	let advapi32 = dlopen("advapi32.dll", {
 		OpenSCManagerW: { args: [FFIType.ptr, FFIType.ptr, FFIType.u32], returns: FFIType.ptr },
@@ -313,8 +312,9 @@ export function trustedLocalService(server: PipeServer, program: string, sid: st
  * Opens a client handle on `pipe` once its server passes `trusted`: the server process, read from
  * the open handle, as the service manager runs `service`. The handle reads, writes and reads the
  * pipe's owner, and lets the server identify its client but never act as it. A pipe whose instances
- * are all taken is waited for once, briefly. Nothing is written here; one that fails the check is
- * closed at once.
+ * are all taken fails at once as `busy`, never waited for here, which would hold up every other lane
+ * and connection of this process: its caller tries again later. Nothing is written here; one that
+ * fails the check is closed at once.
  */
 export function openTrustedPipe(
 	pipe: string,
@@ -329,10 +329,6 @@ export function openTrustedPipe(
 		// Not GENERIC_WRITE, whose FILE_APPEND_DATA is FILE_CREATE_PIPE_INSTANCE, which a client isn't given.
 		k.CreateFileW(ptr(name), 0x00120103, 0, null, 3, 0x00100000 | 0x00010000, null);
 	let handle = open();
-	if (!valid(handle) && k.GetLastError() === 231) {
-		k.WaitNamedPipeW(ptr(name), 2_000);
-		handle = open();
-	}
 	if (!valid(handle)) {
 		let error = k.GetLastError();
 		throw error === 2
