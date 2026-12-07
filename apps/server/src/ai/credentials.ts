@@ -264,6 +264,12 @@ type HeldAnswer = {
  */
 type Standing = { token: CopilotToken; account: string; since: number; asked: number };
 
+/**
+ * Storage's own time, read for a question to Copilot before it was put to Copilot (`at`), and how long
+ * the question had been out by then on this process's clocks (`elapsed`).
+ */
+type StorageTime = { at: number; elapsed: number };
+
 /** The key storage keeps an answer by: a SHA-256 of the account and token it is held by, in hex. */
 function storedKey(key: string): string {
 	return createHash("sha256").update(key).digest("hex");
@@ -2399,6 +2405,8 @@ export class AiCredentials {
 		fresh: boolean,
 	): Promise<CopilotToken | undefined> {
 		let failed = false;
+		/** Storage's own time, read before Copilot was asked (`#storageTime`). */
+		let sampled: StorageTime | undefined;
 		try {
 			let found = this.#heard(entry.account) ? undefined : await this.#kept(key);
 			// One still relied on expires as long after its question was put as storage says it has
@@ -2420,12 +2428,20 @@ export class AiCredentials {
 					entry.since = this.#completed;
 					entry.asked = ++this.#asks;
 				}
-				let restored = attempt === 0 && !fresh && found?.left !== undefined ? stored : undefined;
+				// Chosen only while what storage said it had left hasn't passed since the question, by
+				// both clocks: a read that came back after that is no answer.
+				let restored = attempt === 0 && !fresh && found?.left !== undefined
+						&& entry.counted.left(found.left) > 0
+					? stored
+					: undefined;
 				let token: CopilotToken | undefined;
 				if (restored) {
 					token = restoredToken(restored, githubToken);
 					entry.at = restored.answeredAt.getTime();
 				} else {
+					// Storage's own time, read before Copilot is asked, which what is kept of the answer
+					// is dated from (`#keep`).
+					sampled = await this.#storageTime(entry);
 					try {
 						token = await this.#check(githubToken);
 					} catch (err) {
@@ -2456,7 +2472,7 @@ export class AiCredentials {
 						});
 						this.#refused.delete(key);
 					}
-					if (!restored) this.#keep(key, token, entry);
+					if (!restored) this.#keep(key, token, entry, sampled);
 					// A question that failed meanwhile, asked after this one, gives way to this answer,
 					// though a time Copilot named to ask again still binds: it serves this access till then.
 					let current = this.#copilotTokens.get(key);
@@ -2578,34 +2594,45 @@ export class AiCredentials {
 	}
 
 	/**
+	 * Storage's own time, where it keeps one, read for `entry`'s question before Copilot is asked,
+	 * with how long the question had been out by then, by whichever of this process's clocks says
+	 * longer. Undefined where storage keeps no time of its own, or couldn't be read.
+	 */
+	async #storageTime(entry: HeldAnswer): Promise<StorageTime | undefined> {
+		if (!this.#storage.now) return undefined;
+		let at = await this.#storage.now().catch((): undefined => undefined);
+		return at && { at: at.getTime(), elapsed: -entry.counted.left(0) };
+	}
+
+	/**
 	 * Keeps Copilot's answer about a token in storage, relied on as long as `entry` holds it, so a
 	 * process that starts later need not ask Copilot again meanwhile. Only what Copilot answered about
 	 * a GitHub token itself is kept, never the token. A process without the writer lease keeps
-	 * nothing, and a write that fails is said in the log. Where storage keeps its own time, it is told
-	 * how long the answer has left as the write goes out, counted from the question by both of this
-	 * process's clocks, and dates the expiry itself: a write that waited doesn't start its time anew.
+	 * nothing, and a write that fails is said in the log. Where storage keeps its own time, the expiry
+	 * is in storage's time, from `sampled`, read before Copilot was asked: no process's clock, nor a
+	 * write that waits, dates it later; with no such reading, nothing is kept.
 	 */
-	#keep(key: string, token: CopilotToken | undefined, entry: HeldAnswer): void {
+	#keep(
+		key: string,
+		token: CopilotToken | undefined,
+		entry: HeldAnswer,
+		sampled: StorageTime | undefined,
+	): void {
 		if (token && !token.raw) return;
 		let lease = this.#heldLease();
 		if (!lease) return;
-		let { counted, until } = entry;
-		let lasts = until - entry.from;
+		if (this.#storage.now && !sampled) return;
+		let lasts = entry.until - entry.from;
 		let answer: CopilotAnswerRecord = {
 			key: storedKey(key),
 			access: token ? "access" : "none",
 			...(token?.models ? { models: token.models } : {}),
 			answeredAt: this.#clock(),
-			expiresAt: new Date(until),
+			expiresAt: new Date(sampled ? sampled.at + lasts - sampled.elapsed : entry.until),
 		};
 		this.#write(
 			key,
-			() =>
-				this.#storage.copilotAnswers.put(
-					lease,
-					answer,
-					this.#storage.now ? Math.max(0, counted.left(lasts)) : undefined,
-				),
+			() => this.#storage.copilotAnswers.put(lease, answer),
 			"keep Copilot's answer about a token",
 		);
 	}
