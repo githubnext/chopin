@@ -578,17 +578,19 @@ export function blockLines(target: Document): readonly BlockLine[] {
 	return converted.blockLines;
 }
 
-/** The lines `spans`, in order, start and end on in `source`: one more than the newlines before. */
+/**
+ * The lines `spans`, in order, start and end on in `source`: one more than the line endings before,
+ * each a CR LF, a CR or an LF, as parsing reads them. A code block keeps a CR as it is.
+ */
 function linesOf(source: string, spans: readonly Block[]): Array<{ start: number; end: number }> {
+	let endings = /\r\n|\r|\n/g;
 	let line = 1;
-	let counted = 0;
+	let next = endings.exec(source);
 	let at = (offset: number) => {
-		for (
-			let next = source.indexOf("\n", counted);
-			next !== -1 && next < offset;
-			next = source.indexOf("\n", next + 1)
-		) line++;
-		counted = Math.max(counted, offset);
+		while (next && next.index < offset) {
+			line++;
+			next = endings.exec(source);
+		}
 		return line;
 	};
 	return spans.map(span => ({ start: at(span.start), end: at(span.end) }));
