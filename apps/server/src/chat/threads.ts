@@ -289,21 +289,25 @@ async function ensureLoaded(
 				entry: Chat.publicEntry(entry),
 			});
 		}
+		// What a thread's restore made of a turn a restart left running (the reply cut, said so, its
+		// message's running mark gone) is saved first, as Chat's is: a later restart finds it so, not
+		// running still, to cut again. Only then does the thread let go of the rows it no longer needs
+		// and start what waited in line: until it is saved, storage says the turn runs, and its message
+		// keeps its row for the process that finds it so. One whose save fails is left as stored.
+		let repaired = await Promise.all(opened.map(async managed => {
+			if (!leftRunning(managed.record.entries, managed.chat.entries)) return true;
+			return await saveThreadRecord(context, managed, override).then(() => true, err => {
+				console.error("[chat] could not save a thread a restart cut a reply in:", err);
+				return false;
+			});
+		}));
 		// Messages a thread kept waiting in line, through a restart, start once it is loaded again,
 		// and rows a thread no longer needs go.
-		for (let managed of opened) {
+		for (let [index, managed] of opened.entries()) {
+			if (!repaired[index]) continue;
 			if (managed.chat.queue.length > 0 || managed.chat.staleRows?.length) {
 				Chat.resume(buildThreadRoom(context, managed, override));
 			}
-		}
-		// What a thread's restore made of a turn a restart left running (the reply cut, said so, its
-		// message's running mark gone) is saved now, as Chat's is: a later restart finds it so, not
-		// running still, to cut again.
-		for (let managed of opened) {
-			if (!leftRunning(managed.record.entries, managed.chat.entries)) continue;
-			void saveThreadRecord(context, managed, override).catch(err =>
-				console.error("[chat] could not save a thread a restart cut a reply in:", err)
-			);
 		}
 	})();
 	try {
