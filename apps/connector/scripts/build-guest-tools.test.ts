@@ -419,4 +419,14 @@ test("a Windows asset holds only paths a FAT32 disk can hold as named, and zip t
 	}
 	// Windows reads names without case: two that differ only in it are one file there.
 	expect(() => checkFatPaths(["node/License", "node/LICENSE"])).toThrow("differ only in case");
+	// Folders too, which the zip names only within its files' paths: two spellings of one folder, or
+	// a file where another path has a folder.
+	expect(() => checkFatPaths(["node/Lib/a.js", "node/lib/b.js"])).toThrow("differ only in case");
+	expect(() => checkFatPaths(["node/lib", "node/lib/b.js"])).toThrow("both a file and a folder");
+	expect(() => checkFatPaths(["node/lib/b.js", "node/lib"])).toThrow("both a file and a folder");
+	expect(() => checkFatPaths(["node/lib/b.js", "node/LIB"])).toThrow(
+		/differ only in case|both a file/,
+	);
+	// One folder, spelled the same each time, holds many files.
+	checkFatPaths(["node/lib/a.js", "node/lib/b.js", "node/lib/sub/c.js"]);
 });
