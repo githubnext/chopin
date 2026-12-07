@@ -133,5 +133,80 @@ export function threadRowsContract(name: string, factory: StorageFactory): void 
 				await storage.close();
 			}
 		});
+
+		test("keeps threads it can't tell apart by an id in the sidecar alone, and anchors none of them", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				// A thread without an id, a thread that is null, and two threads with one id.
+				for (
+					let threads of [
+						[thread("a", "one"), { status: "open" }],
+						[thread("a", "one"), null],
+						[thread("a", "one"), thread("a", "two")],
+					] as JsonValue[][]
+				) {
+					let { channelId, lease } = await userAndChannel(storage);
+					let commit = committing(storage, channelId, lease);
+					let written = sidecar(1, 1, threads);
+					expect((await commit(0, { sidecar: written })).threadsCurrent).toBeUndefined();
+					let loaded = (await storage.collaboration.load(channelId, NOW))!;
+					expect(loaded.threadsCurrent).toBeUndefined();
+					expect(loaded.sidecar).toEqual(written);
+					await expect(commit(1, {
+						anchors: { threads: [thread("a", "one", 3)], revision: 2, documentSeq: 5 },
+					})).rejects.toMatchObject({ failure: "conflict" });
+					let after = (await storage.collaboration.load(channelId, NOW))!;
+					expect(after.channel.revision).toBe(1);
+					expect(after.sidecar).toEqual(written);
+				}
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("anchors nothing in a document whose sidecar was never saved", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				expect((await storage.collaboration.load(channelId, NOW))?.threadsCurrent).toBeUndefined();
+				await expect(
+					committing(storage, channelId, lease)(0, {
+						anchors: { threads: [thread("a", "one", 3)], revision: 1, documentSeq: 1 },
+					}),
+				).rejects.toMatchObject({ failure: "conflict" });
+				expect((await storage.collaboration.load(channelId, NOW))?.channel.revision ?? 0).toBe(0);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("takes a commit of anchors next after a replacement that keeps threads", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let replaced = await storage.collaboration.replace({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					operationId: id("replacement"),
+					generation: id("generation"),
+					epoch: "epoch-1",
+					source: "# Plan\n",
+					sourceHash: "sha256:plan",
+					document: new Uint8Array([1]),
+					sidecar: sidecar(1, 1, [thread("a", "one"), thread("b", "two")]),
+					now: NOW,
+				});
+				expect(replaced.threadsCurrent).toBe(true);
+				await committing(storage, channelId, lease)(1, {
+					anchors: { threads: [thread("a", "one", 2)], revision: 1, documentSeq: 2 },
+				});
+				expect((await storage.collaboration.load(channelId, NOW))!.sidecar).toEqual(
+					sidecar(1, 2, [thread("a", "one", 2), thread("b", "two")]),
+				);
+			} finally {
+				await storage.close();
+			}
+		});
 	});
 }
