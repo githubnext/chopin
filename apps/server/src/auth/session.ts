@@ -1496,7 +1496,9 @@ export class Sessions {
 
 	/**
 	 * A stored login's credentials opened with `proof`, its browser secret's hash, and kept here;
-	 * `known`, its person as already read.
+	 * `known`, its person as already read. With `keep`, a copy this process holds of the login at the
+	 * same or a later revision stays, and is what this answers: another path opened it meanwhile, and
+	 * may be renewing it, or have renewed it, from that very revision. Only a later revision replaces it.
 	 */
 	async #unseal(
 		stored: StoredWebSession,
@@ -1619,7 +1621,14 @@ export class Sessions {
 			current = next;
 		}
 		if (this.#endedSince(session.userId, read)) return undefined;
-		if (keep) this.#sessions.set(id, current);
+		if (keep) {
+			// Another path opened it meanwhile: replacing what it holds would take the login from a renewal
+			// under way, which would then let GitHub's grant go as nobody's, or put back a spent refresh
+			// token. A later revision stored since is the login now.
+			let held = this.#sessions.get(id);
+			if (held && held.revision >= current.revision) return held;
+			this.#sessions.set(id, current);
+		}
 		return current;
 	}
 
