@@ -5405,6 +5405,28 @@ describe("a runner's sleep, as a Devin session's", () => {
 				reads = [];
 				await env.runtime.sweep();
 				expect(reads).toContain(linuxDoc);
+
+				// 3. A later due document deleted while an earlier OS read is pending is skipped without
+				// reading its OS or reintroducing stale ordering metadata.
+				env.storage.channels.get = orig;
+				let first = await document(env, "Del-first");
+				let second = await document(env, "Del-second");
+				await env.runtime.plannerSeen(first);
+				env.advance(1_000);
+				await env.runtime.plannerSeen(second);
+				env.advance(6 * 60_000);
+				let deleted = (await env.storage.channels.get(second))!;
+				reads = [];
+				env.storage.channels.get = async (id: string) => {
+					if ((new Error().stack ?? "").includes("plannerIdleMs")) {
+						reads.push(id);
+						if (id === first) await env.runtime.documentsDeleted([deleted], "alice");
+					}
+					return orig(id);
+				};
+				await env.runtime.sweep();
+				expect(reads).toContain(first);
+				expect(reads).not.toContain(second);
 			} finally {
 				await env.cleanup();
 			}

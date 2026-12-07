@@ -3149,7 +3149,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	async function plannerDocuments(
 		connection: Connection,
-	): Promise<Array<PlannerAssignment & { epoch: number }>> {
+	): Promise<Array<PlannerAssignment & { epoch: number; verify?: () => boolean }>> {
 		if (!isPool(connection) || !runsPlanners(connection) || !connection.about?.guests) return [];
 		let documents: Array<
 			PlannerAssignment & {
@@ -3258,7 +3258,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		for (let document of documents) told.set(document.id, document.repositoryId);
 		if (told.size) dispatched.set(connection.machineId, told);
 		else dispatched.delete(connection.machineId);
-		return documents.map(({ id, url, epoch }) => ({ id, url, epoch }));
+		return documents.map(({ id, url, epoch, verify }) => ({
+			id,
+			url,
+			epoch,
+			...(verify ? { verify } : {}),
+		}));
 	}
 
 	/** The top document of `documentId` (itself, or its parent), unless it is gone or archived. */
@@ -3588,12 +3593,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			);
 			due = dueEntries.slice(0, MAX_IDLE_OS_READS_PER_SWEEP).map(([documentId]) => documentId);
 			for (let documentId of due) {
+				if (!inUse.has(documentId)) continue;
 				idleCheckedOrder.set(documentId, ++idleCheckSeq);
 				// One whose idle time storage can't say now is judged at the next sweep; the others are judged now.
 				let idleMs = await plannerIdleMs(documentId).catch((error: unknown) => {
 					console.error("chopin: could not read how long a document may go unused -", error);
 					return undefined;
 				});
+				if (!inUse.has(documentId)) {
+					idleCheckedOrder.delete(documentId);
+					continue;
+				}
 				if (idleMs !== undefined) idleTimes.set(documentId, idleMs);
 			}
 		}
@@ -10978,6 +10988,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 							offerable(connection.machineId, value.id)
 							&& stopEpochOf(connection.machineId, value.id) === value.epoch
 							&& dispatched.get(connection.machineId)?.has(value.id) === true
+							&& (!value.verify || value.verify())
 						)
 						.map(({ id, url }) => ({ id, url }));
 					let told = toldUrls.get(connection.id) ?? new Map<string, string>();
