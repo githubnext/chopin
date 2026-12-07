@@ -205,8 +205,13 @@ export class GuestLauncher {
 	#nextId = 1;
 	#failure?: GuestChannelError;
 	#timeoutMs: number;
+	#received = 0;
 	/** Settles with why the channel ended, once it has. */
 	readonly closed: Promise<GuestChannelError>;
+	/** How many bytes the launcher has sent on this channel so far. */
+	get received() {
+		return this.#received;
+	}
 
 	constructor(socket: Socket, options: { timeoutMs?: number } = {}) {
 		this.#socket = socket;
@@ -239,6 +244,7 @@ export class GuestLauncher {
 			() => close(new GuestChannelError("closed", "The channel to the guest closed.")),
 		);
 		socket.on("data", (chunk: Buffer) => {
+			this.#received += chunk.length;
 			try {
 				this.#unread.push(...this.#lines.push(chunk));
 			} catch (error) {
@@ -356,12 +362,16 @@ export class GuestLauncher {
 	/**
 	 * Checks the launcher speaks this protocol. Answers the guest's boot id, which a reboot changes
 	 * and a restored checkpoint keeps, and whether the guest kernel reseeds its random number
-	 * generator when a checkpoint of its memory is restored.
+	 * generator when a checkpoint of its memory is restored. `timeoutMs` is this request's alone: later
+	 * ones keep the channel's own.
 	 */
-	async hello() {
+	async hello(options: { timeoutMs?: number } = {}) {
 		let reply;
 		try {
-			reply = await this.#ask({ op: "hello", version: GUEST_PROTOCOL_VERSION });
+			reply = await this.#ask(
+				{ op: "hello", version: GUEST_PROTOCOL_VERSION },
+				{ timeoutMs: options.timeoutMs },
+			);
 		} catch (error) {
 			if (error instanceof GuestChannelError && error.refusal === "version") {
 				throw new GuestChannelError("version", error.message, "version");

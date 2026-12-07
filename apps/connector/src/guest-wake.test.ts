@@ -303,6 +303,8 @@ function makeFakeVmSession(options: {
 	failIdentity?: boolean;
 	clockSkewMs?: number;
 	stopBusyTimes?: number;
+	/** The guest's agent never answers the clock, until the asker gives up. */
+	clockHangs?: boolean;
 } = {}) {
 	let events = options.events ?? [];
 	let fakeLauncher = makeFakeLauncher(options);
@@ -315,18 +317,22 @@ function makeFakeVmSession(options: {
 		proxy: "http://chopin:proxy-secret-0123456789@10.200.0.1:8080",
 		secrets: ["proxy-secret-0123456789"],
 		launcher: fakeLauncher.launcher,
-		agent: {
-			async execute(command: string) {
-				agentCommands.push(command);
-				events.push(`agent:${command}`);
-				if (command === "guest-get-time") {
-					let skewNs = BigInt(options.clockSkewMs ?? 0) * 1_000_000n;
-					return BigInt(Date.now()) * 1_000_000n + skewNs;
-				}
-				return {};
-			},
-			close() {},
-		} as unknown as NonNullable<VmSession["agent"]>,
+		async agent(command: string, _args?: unknown, asked?: { signal?: AbortSignal }) {
+			agentCommands.push(command);
+			events.push(`agent:${command}`);
+			if (command === "guest-get-time" && options.clockHangs) {
+				return await new Promise<never>((_, reject) => {
+					let signal = asked?.signal;
+					if (signal?.aborted) reject(signal.reason);
+					signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+				});
+			}
+			if (command === "guest-get-time") {
+				let skewNs = BigInt(options.clockSkewMs ?? 0) * 1_000_000n;
+				return BigInt(Date.now()) * 1_000_000n + skewNs;
+			}
+			return {};
+		},
 		credentialFile: (launch, name) => `/run/chopin/launches/${launch}/${name}`,
 		async connectLauncher() {
 			events.push("connectLauncher");
@@ -626,6 +632,11 @@ describe("guestWake and guestSave", () => {
 				expectedRefusal: "restore-failed",
 			},
 			{
+				name: "restore deadline exceeded (the guest's clock never answers)",
+				mode: "clock-hangs" as const,
+				expectedRefusal: "restore-timeout",
+			},
+			{
 				name: "fence timeout during memory wake",
 				mode: "fence-timeout" as const,
 				expectedRefusal: "restore-timeout",
@@ -649,6 +660,7 @@ describe("guestWake and guestSave", () => {
 				restored: true,
 				reseeds: scenario.mode !== "no-reseed",
 				helloDelayMs: scenario.mode === "restore-timeout" ? 200 : 0,
+				clockHangs: scenario.mode === "clock-hangs",
 			});
 			let vm2 = makeFakeVmSession({ restored: false, reseeds: true });
 			let launchSeq = 0;

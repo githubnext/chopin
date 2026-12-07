@@ -2,7 +2,7 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync 
 import { createConnection, type Socket } from "node:net";
 import { join } from "node:path";
 import { writeOwn } from "./ai-agent";
-import { GuestAgent, GuestChannelError, GuestLauncher } from "./guest-channel";
+import { GuestAgent, GuestChannelError, GuestLauncher, REQUEST_MS } from "./guest-channel";
 import { credentialFolder, GUEST_AGENT_PORT, LAUNCHER_PORT } from "./guest-protocol";
 import { later } from "./background";
 import { imageHelperReply, plainCode } from "./pool-image-helper";
@@ -65,8 +65,19 @@ export type VmSession = {
 	slot: number;
 	/** Whether the helper restored a checkpoint of its memory rather than booting its disk. */
 	restored?: boolean;
-	/** The guest's agent, for what only it does: its file systems' freeze, its clock, its shutdown. */
-	agent?: GuestAgent;
+	/**
+	 * Asks the guest's agent one thing it alone does (its clock, its shutdown), over a connection of
+	 * its own through the helper, closed once answered: the connector never holds the agent, which
+	 * serves one client at a time and is the helper's for its file systems' freeze. A connection the
+	 * helper answers `busy` is asked for again. One deadline covers all of it: `timeoutMs` (20 s unless
+	 * said) and `signal`, whichever ends first, which closes its connection at once. A machine whose stop
+	 * began refuses (`stopped`). Linux guests only.
+	 */
+	agent?(
+		command: string,
+		args?: Record<string, unknown>,
+		options?: { timeoutMs?: number; signal?: AbortSignal },
+	): Promise<unknown>;
 	/**
 	 * The only address the guest reaches the network through: `http://HOST:PORT`, with its proxy's
 	 * credentials (`http://chopin:SECRET@HOST:PORT`) where the connector serves that proxy, which a
@@ -520,6 +531,123 @@ export async function relayStream(
 	}
 }
 
+/**
+ * How long one ask of the guest's agent may take, all of it (its connection, asked for again while
+ * the helper answers `busy`, the agent's resync and the command), where its caller says no less.
+ */
+const AGENT_ASK_MS = 20_000;
+/** How long a start waits for the guest's launcher to answer `hello`, all of it, retries included. */
+const LAUNCHER_ANSWER_MS = RELAY_RETRY_MS + REQUEST_MS;
+
+/**
+ * Asks the guest's agent of `launchId`'s machine for `command`, over a connection opened for it and
+ * closed once answered, whatever came of it. One deadline covers all of it: `timeoutMs`
+ * (`AGENT_ASK_MS` unless said) and `signal`, whichever ends first; it closes the connection at once,
+ * so the agent is never held past it.
+ */
+async function askAgent(
+	helper: string,
+	imageId: string,
+	launchId: string,
+	command: string,
+	args: Record<string, unknown> | undefined,
+	options: { timeoutMs?: number; signal?: AbortSignal },
+) {
+	let timeoutMs = options.timeoutMs ?? AGENT_ASK_MS;
+	let until = performance.now() + timeoutMs;
+	let deadline = AbortSignal.any([
+		...options.signal ? [options.signal] : [],
+		AbortSignal.timeout(timeoutMs),
+	]);
+	let left = () => Math.max(until - performance.now(), 1);
+	let late = () =>
+		options.signal?.aborted
+			? options.signal.reason
+			: new VmRefused("timeout", `The guest agent didn't answer ${command} in time.`);
+	let stream = await relayStream(
+		helper,
+		{ op: "vsock", imageId, port: GUEST_AGENT_PORT, launchId },
+		deadline,
+		left(),
+	).catch(error => {
+		throw deadline.aborted ? late() : error;
+	});
+	let cut = () => stream.destroy();
+	deadline.addEventListener("abort", cut, { once: true });
+	try {
+		if (deadline.aborted) throw late();
+		let agent = await GuestAgent.open(stream, { timeoutMs: left() });
+		return await agent.execute(command, args, { timeoutMs: left() });
+	} catch (error) {
+		throw deadline.aborted ? late() : error;
+	} finally {
+		deadline.removeEventListener("abort", cut);
+		stream.destroy();
+	}
+}
+
+/**
+ * A connection to the guest's launcher of `launchId`'s machine once it answers `hello`, and the boot
+ * that answered. A relay that closes with nothing at all from the guest, as one does while the
+ * guest's launcher isn't listening yet at boot, is opened again with a short wait; one that closes
+ * after any byte of an answer isn't. One deadline covers it all, `LAUNCHER_ANSWER_MS` and `signal`,
+ * whichever ends first: the launcher it opened is closed at once then.
+ */
+async function launcherAnswers(
+	helper: string,
+	imageId: string,
+	launchId: string,
+	signal: AbortSignal,
+) {
+	let until = performance.now() + LAUNCHER_ANSWER_MS;
+	let deadline = AbortSignal.any([signal, AbortSignal.timeout(LAUNCHER_ANSWER_MS)]);
+	let left = () => Math.max(until - performance.now(), 1);
+	let late = () =>
+		signal.aborted
+			? signal.reason
+			: new VmRefused("guest-unreachable", "The guest machine's launcher didn't answer in time.");
+	for (let wait = 250;; wait = Math.min(wait * 2, 2_000)) {
+		let stream = await relayStream(
+			helper,
+			{ op: "vsock", imageId, port: LAUNCHER_PORT, launchId },
+			deadline,
+			left(),
+		).catch(error => {
+			throw deadline.aborted ? late() : error;
+		});
+		let launcher = new GuestLauncher(stream);
+		let cut = () => launcher.close();
+		deadline.addEventListener("abort", cut, { once: true });
+		try {
+			if (deadline.aborted) throw late();
+			// Which boot of the guest answered: any later connection must reach this one.
+			// The start's deadline is hello's alone: the launcher it answers keeps a request's own.
+			let { boot } = await launcher.hello({ timeoutMs: left() });
+			if (deadline.aborted) throw late();
+			return { launcher, boot };
+		} catch (error) {
+			launcher.close();
+			if (deadline.aborted) throw late();
+			let unheard = error instanceof GuestChannelError && error.code === "closed"
+				&& launcher.received === 0;
+			if (!unheard || wait >= left()) throw error;
+			await new Promise<void>((resolve, reject) => {
+				let stop = () => {
+					clearTimeout(timer);
+					reject(late());
+				};
+				let timer = later("ask a guest's launcher again", wait, () => {
+					deadline.removeEventListener("abort", stop);
+					resolve();
+				});
+				deadline.addEventListener("abort", stop, { once: true });
+			});
+		} finally {
+			deadline.removeEventListener("abort", cut);
+		}
+	}
+}
+
 /** A launch id or image id as the helper takes it. */
 const LAUNCH_ID = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -748,24 +876,10 @@ async function startMachine(
 		reached = `http://${PROXY_USER}:${secret}@${address.host}:${address.port}`;
 	}
 	let launcher: GuestLauncher | undefined;
-	let agent: GuestAgent | undefined;
 	let boot: string | undefined;
 	try {
-		launcher = new GuestLauncher(
-			await relayStream(helper, { op: "vsock", imageId, port: LAUNCHER_PORT, launchId }, signal),
-		);
-		// Which boot of the guest answered: any later connection must reach this one.
-		({ boot } = await launcher.hello());
-		agent = await GuestAgent.open(
-			await relayStream(
-				helper,
-				{ op: "vsock", imageId, port: GUEST_AGENT_PORT, launchId },
-				signal,
-			),
-		);
+		({ launcher, boot } = await launcherAnswers(helper, imageId, launchId, signal));
 	} catch (error) {
-		launcher?.close();
-		agent?.close();
 		await unserve();
 		throw await undo(
 			error instanceof VmRefused || error instanceof GuestChannelError
@@ -779,7 +893,6 @@ async function startMachine(
 		cleanups.move(imageId, launchId, "running");
 	} catch (error) {
 		launcher.close();
-		agent.close();
 		await unserve();
 		throw await undo(unrecorded(error));
 	}
@@ -797,7 +910,11 @@ async function startMachine(
 			: {},
 		restored: reply.restored === true,
 		launcher,
-		agent,
+		// A machine whose stop began reaches nothing more, its agent included.
+		agent: (command, args, options = {}) =>
+			ended
+				? Promise.reject(new VmRefused("stopped", "The guest machine is stopped or stopping."))
+				: askAgent(helper, imageId, launchId, command, args, options),
 		credentialFile: (launch, name) => `${credentialFolder(launch)}/${name}`,
 		// Only while this session lasts, and only to this boot of its guest: the helper finds a guest
 		// by its image, which a later launch on the same disk shares.
@@ -868,7 +985,10 @@ async function startMachine(
 					// The guest's own shutdown, unless the caller can't wait for it.
 					if (!stopSignal.aborted) {
 						await Promise.race([
-							agent!.execute("guest-shutdown", undefined, { timeoutMs: SHUTDOWN_MS }),
+							askAgent(helper, imageId, launchId, "guest-shutdown", undefined, {
+								timeoutMs: SHUTDOWN_MS,
+								signal: stopSignal,
+							}),
 							new Promise((_, reject) =>
 								stopSignal.addEventListener("abort", () => reject(stopSignal.reason), {
 									once: true,
@@ -877,7 +997,6 @@ async function startMachine(
 						]).catch(() => {});
 					}
 					launcher!.close();
-					agent!.close();
 					await stopMachine(helper, imageId, launchId);
 					stopped = true;
 					forget();

@@ -535,12 +535,16 @@ async function stopVmWithRetry(
 async function readLinuxClockSkewMs(
 	session: VmSession,
 	timeoutMs: number,
+	signal: AbortSignal,
 	log?: GuestWakeLog,
 ): Promise<number | undefined> {
 	if (!session.agent || timeoutMs <= 0) return undefined;
 	try {
-		let raw = await session.agent.execute("guest-get-time", undefined, {
+		// A connection of its own, closed once answered or at the restore's own end: the helper's
+		// checkpoints need the agent too.
+		let raw = await session.agent("guest-get-time", undefined, {
 			timeoutMs: Math.min(timeoutMs, 5_000),
+			signal,
 		});
 		if (typeof raw !== "number" && typeof raw !== "bigint") return undefined;
 		let guestNs = typeof raw === "bigint" ? raw : BigInt(Math.trunc(raw));
@@ -551,7 +555,9 @@ async function readLinuxClockSkewMs(
 			log?.say(`Guest VM clock skew after memory restore: ${skewMs} ms.`);
 		}
 		return skewMs;
-	} catch {
+	} catch (error) {
+		// The restore's own end goes on; a clock that couldn't be read is only not logged.
+		if (signal.aborted) throw error;
 		return undefined;
 	}
 }
@@ -1661,7 +1667,12 @@ export async function guestWake(
 								);
 							}
 							let remainingMs = restoreDeadlineMs - (now() - restoreStartedAt);
-							metrics.clockSkewMs = await readLinuxClockSkewMs(session, remainingMs, options.log);
+							metrics.clockSkewMs = await readLinuxClockSkewMs(
+								session,
+								remainingMs,
+								restoreSignal,
+								options.log,
+							);
 						} catch (error) {
 							launcher?.close();
 							if (session) await stopVmWithRetry(session, sleep);
