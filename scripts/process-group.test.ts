@@ -1,11 +1,26 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 
 import { describe, expect, test } from "bun:test";
 
 import { isSafeProcessGroupId, MAX_PROCESS_GROUP_ID, signalProcessGroup } from "./process-group";
 
-const ROOT = join(import.meta.dir, "..");
+const ROOT = resolve(import.meta.dir, "..");
+
+const DIRECT_NEGATIVE_KILL = /\bprocess\.kill\s*\(\s*-/g;
+
+function findDirectNegativeKills(source: string): Array<{ line: number; snippet: string }> {
+	let found: Array<{ line: number; snippet: string }> = [];
+	for (let match of source.matchAll(DIRECT_NEGATIVE_KILL)) {
+		let index = match.index ?? 0;
+		let line = source.slice(0, index).split("\n").length;
+		let lineStart = source.lastIndexOf("\n", index) + 1;
+		let lineEnd = source.indexOf("\n", index);
+		let snippet = source.slice(lineStart, lineEnd === -1 ? source.length : lineEnd).trim();
+		found.push({ line, snippet });
+	}
+	return found;
+}
 
 function walkCodeFiles(directory: string): string[] {
 	let files: string[] = [];
@@ -129,21 +144,30 @@ describe("signalProcessGroup", () => {
 });
 
 describe("repository process-group guard coverage outside apps/connector", () => {
+	test("findDirectNegativeKills catches single-line and multiline calls", () => {
+		expect(findDirectNegativeKills('process.kill(-pid, "SIGTERM");')).toEqual([
+			{ line: 1, snippet: 'process.kill(-pid, "SIGTERM");' },
+		]);
+		expect(findDirectNegativeKills('foo();\nprocess.kill(\n\t-child.pid,\n\t"SIGKILL",\n);'))
+			.toEqual(
+				[{ line: 2, snippet: "process.kill(" }],
+			);
+		expect(findDirectNegativeKills('process.kill(pid, "SIGTERM");')).toEqual([]);
+	});
+
 	test("no script or e2e file outside scripts/process-group.ts calls process.kill with a negative pid directly", () => {
-		let directNegativeKill = /\bprocess\.kill\(\s*-/;
+		let allowed = new Set([
+			resolve(ROOT, "scripts", "process-group.ts"),
+			resolve(ROOT, "scripts", "process-group.test.ts"),
+		]);
 		let violations: string[] = [];
 		for (let folder of ["scripts", "e2e"]) {
 			for (let file of walkCodeFiles(join(ROOT, folder))) {
-				let rel = relative(ROOT, file);
-				if (rel === "scripts/process-group.ts" || rel === "scripts/process-group.test.ts") {
-					continue;
-				}
-				let lines = readFileSync(file, "utf8").split("\n");
-				for (let index = 0; index < lines.length; index++) {
-					let line = lines[index]!;
-					if (directNegativeKill.test(line)) {
-						violations.push(`${rel}:${index + 1}: ${line.trim()}`);
-					}
+				let normalized = resolve(file);
+				if (allowed.has(normalized)) continue;
+				let rel = relative(ROOT, normalized);
+				for (let hit of findDirectNegativeKills(readFileSync(normalized, "utf8"))) {
+					violations.push(`${rel}:${hit.line}: ${hit.snippet}`);
 				}
 			}
 		}

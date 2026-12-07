@@ -1,8 +1,12 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { expect, test } from "bun:test";
 import {
 	checkNamespace,
 	cleanup,
 	type NamespaceLink,
+	sourceHash,
 	type SysfsEntry,
 	sysfsInterfaces,
 } from "./conversation-plan-worker";
@@ -401,4 +405,14 @@ test("cleanup signals a valid process group, verifies ESRCH, and rejects on EPER
 		}),
 	).rejects.toThrow("CLI cleanup was not verified");
 	expect(permReport.signalFailed).toBe(true);
+});
+
+test("conversation-plan Dockerfile allowlist includes scripts/process-group.ts and sourceHash resolves", async () => {
+	let root = join(import.meta.dir, "..");
+	let ignore = readFileSync(
+		join(root, "e2e", "conversation-plan.Dockerfile.dockerignore"),
+		"utf8",
+	).split("\n");
+	expect(ignore).toContain("!scripts/process-group.ts");
+	expect(await sourceHash(root)).toMatch(/^[0-9a-f]{64}$/);
 });
