@@ -23,7 +23,8 @@ async function failure(promise: Promise<unknown>): Promise<SignerRefusal> {
 /** An App installed on octo-org/score, whose node ID GitHub numbers 4321, recording each call. */
 function github(options: { installed?: boolean; suspended?: boolean; number?: number } = {}) {
 	let calls: string[] = [];
-	let clock = { now: NOW };
+	/** The wall clock (`now`) and the monotonic clock (`steady`). */
+	let clock = { now: NOW, steady: 0 };
 	let minted = 0;
 	return {
 		calls,
@@ -58,6 +59,7 @@ function signer(given = github(), workflowEdits = new Set<string>()) {
 		app: given.app,
 		workflowEdits: repository => workflowEdits.has(repository),
 		clock: () => given.clock.now,
+		monotonic: () => given.clock.steady,
 	});
 }
 
@@ -219,6 +221,30 @@ describe("a launch's installation token", () => {
 		expect((await signs.mint({ kind: "mcp", repository: SCORE }, asked)).token).toBe("ghs_3");
 		// GitHub's number for the repository was asked once.
 		expect(given.calls.filter(call => call.startsWith("number"))).toHaveLength(1);
+	});
+
+	it("for mcp launches is minted again five minutes before it expires when the wall clock is set back an hour, or across a suspend, which only the wall clock counts", async () => {
+		for (let how of ["set back", "suspend"] as const) {
+			let given = github();
+			let signs = signer(given);
+			let asked = { pull_requests: "write", metadata: "read" } as const;
+			let pass = (ms: number) => {
+				given.clock.now += ms;
+				if (how === "set back") given.clock.steady += ms;
+			};
+			expect((await signs.mint({ kind: "mcp", repository: SCORE }, asked)).token).toBe("ghs_1");
+			if (how === "set back") given.clock.now -= 60 * 60_000;
+			pass(55 * 60_000 - 1);
+			expect([how, (await signs.mint({ kind: "mcp", repository: SCORE }, asked)).token]).toEqual([
+				how,
+				"ghs_1",
+			]);
+			pass(1);
+			expect([how, (await signs.mint({ kind: "mcp", repository: SCORE }, asked)).token]).toEqual([
+				how,
+				"ghs_2",
+			]);
+		}
 	});
 
 	it("for a git launch is minted anew each time: the git proxy keeps its own, and asks again once GitHub stops taking one", async () => {

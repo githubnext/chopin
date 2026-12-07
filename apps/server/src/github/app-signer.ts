@@ -11,6 +11,8 @@
  * never by person.
  */
 
+import { TwoClockMoment } from "../two-clocks";
+
 import type { AppInstallation, AppPermissions, GitHubApp, InstallationToken } from "./app";
 
 /** Which kind of launch a token is for, which sets the most it may hold (`CEILINGS`). */
@@ -89,7 +91,11 @@ export class SignerRefusal extends Error {
 /** What the signer asks GitHub, through the App. */
 export type SignerApp = Pick<GitHubApp, "installation" | "repositoryNumber" | "writeToken">;
 
-/** A token a launch kind shares is reused until this long before it expires. */
+/**
+ * A token a launch kind shares is reused until this long before it expires, counted from before it
+ * was asked for by both the wall clock and this process's monotonic clock, so neither a wall clock
+ * set back nor a suspend hands out one GitHub no longer takes.
+ */
 const FRESH_MS = 5 * 60_000;
 
 function canonical(permissions: AppPermissions): string {
@@ -100,6 +106,7 @@ export class AppSigner {
 	readonly #app: SignerApp;
 	readonly #workflowEdits: (repository: string) => boolean;
 	readonly #clock: () => number;
+	readonly #monotonic: () => number;
 	/** GitHub's number for each repository node ID, which never changes once found. */
 	readonly #numbers = new Map<string, Promise<number>>();
 	/**
@@ -108,17 +115,24 @@ export class AppSigner {
 	 * its own for each person and revokes one whose launch ended, and a token GitHub stopped taking is
 	 * asked for anew. Nor is one a machine is handed: its launch's end revokes it.
 	 */
-	readonly #held = new Map<string, { until: number; token: Promise<InstallationToken> }>();
+	readonly #held = new Map<
+		string,
+		{ asked: TwoClockMoment; lasts: number; token: Promise<InstallationToken> }
+	>();
 
 	constructor(deps: {
 		app: SignerApp;
 		/** Whether `owner/name` (lowercase) may have its workflow files changed by a launch. */
 		workflowEdits: (repository: string) => boolean;
+		/** The wall clock, which GitHub's expiry is reckoned against; `Date.now` unless given. */
 		clock?: () => number;
+		/** This process's monotonic clock, in milliseconds; `performance.now()` unless given. */
+		monotonic?: () => number;
 	}) {
 		this.#app = deps.app;
 		this.#workflowEdits = deps.workflowEdits;
 		this.#clock = deps.clock ?? Date.now;
+		this.#monotonic = deps.monotonic ?? (() => performance.now());
 	}
 
 	/**
@@ -154,17 +168,22 @@ export class AppSigner {
 		}
 		if (kind !== "mcp") return this.#mint(repository, permissions);
 		let key = `${repository.id}\n${canonical(permissions)}`;
-		let now = this.#clock();
 		for (let [held, entry] of this.#held) {
-			if (entry.until <= now) this.#held.delete(held);
+			if (entry.asked.left(entry.lasts) <= 0) this.#held.delete(held);
 		}
 		let known = this.#held.get(key);
 		if (known) return known.token;
-		let entry = { until: Number.POSITIVE_INFINITY, token: this.#mint(repository, permissions) };
+		// Taken before it is asked for: GitHub's expiry is counted from no later than that.
+		let asked = new TwoClockMoment(this.#clock, this.#monotonic);
+		let entry = {
+			asked,
+			lasts: Number.POSITIVE_INFINITY,
+			token: this.#mint(repository, permissions),
+		};
 		this.#held.set(key, entry);
 		entry.token.then(
 			token => {
-				if (this.#held.get(key) === entry) entry.until = token.expiresAt - FRESH_MS;
+				if (this.#held.get(key) === entry) entry.lasts = token.expiresAt - asked.wall - FRESH_MS;
 			},
 			() => {
 				if (this.#held.get(key) === entry) this.#held.delete(key);
