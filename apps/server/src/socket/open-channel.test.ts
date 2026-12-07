@@ -100,6 +100,75 @@ describe("socket open-channel freshness and one-shot consumption", () => {
 		expect(freshOpenChannel(duringWrite, rec.id, check)).toBeUndefined();
 	});
 
+	it("invalidates a child channel snapshot while its parent is deleting, busy, or recently deleted", async () => {
+		let storage = new MemoryStorage();
+		let epochs = new ChannelMutationEpochs();
+		let held = Promise.withResolvers<void>();
+		let entered = Promise.withResolvers<void>();
+		let origDelete = storage.channels.delete.bind(storage.channels);
+		storage.channels.delete = async input => {
+			entered.resolve();
+			await held.promise;
+			return origDelete(input);
+		};
+		trackChannelMutations(storage, epochs);
+		try {
+			let { channelId: parentId, userId, repositoryId, lease } = await userAndChannel(storage);
+			let child = await storage.channels.create({
+				id: crypto.randomUUID(),
+				repositoryId,
+				repositoryOwner: "octo-org",
+				repositoryName: "score",
+				title: "Archived child",
+				createdBy: userId,
+				parentChannelId: parentId,
+				now: atSecond(1),
+			});
+			// Archive child so DocumentDeletion's unarchived child list would not include it.
+			await storage.channels.archive({ id: child.id, now: atSecond(2), lease });
+			let archivedChild = (await storage.channels.get(child.id))!;
+			let deletingIds = new Set<string>();
+			let recentDeletedIds = new Set<string>();
+			let now = 5_000;
+			let carried = {
+				channel: archivedChild,
+				epoch: epochs.epoch(child.id),
+				parentEpoch: epochs.epoch(parentId),
+				at: now,
+			};
+			let check = {
+				epochs,
+				repositoryId,
+				deleting: (id: string) => deletingIds.has(id),
+				archiving: () => false,
+				recentlyDeleted: (id: string) => recentDeletedIds.has(id),
+				now: () => now,
+			};
+			expect(freshOpenChannel(carried, child.id, check)).toBe(archivedChild);
+
+			// Parent deleting flag alone invalidates child even before storage.channels.delete starts.
+			deletingIds.add(parentId);
+			expect(freshOpenChannel(carried, child.id, check)).toBeUndefined();
+			deletingIds.delete(parentId);
+
+			// Parent delete held in flight (without child in deletingIds): parent busy invalidates child.
+			let deletingParent = storage.channels.delete({ id: parentId, lease });
+			await entered.promise;
+			expect(epochs.busy(parentId)).toBe(true);
+			expect(freshOpenChannel(carried, child.id, check)).toBeUndefined();
+
+			// After parent delete finishes and forgets both parent and cascaded child, snapshot stays invalid.
+			held.resolve();
+			await deletingParent;
+			expect(epochs.busy(parentId)).toBe(false);
+			expect(freshOpenChannel(carried, child.id, check)).toBeUndefined();
+			recentDeletedIds.add(parentId);
+			expect(freshOpenChannel(carried, child.id, check)).toBeUndefined();
+		} finally {
+			await storage.close();
+		}
+	});
+
 	it("bounds tracked channel entries with a fail-closed eviction floor", () => {
 		let epochs = new ChannelMutationEpochs(2);
 		let now = 3_000;

@@ -93,6 +93,13 @@ export async function admit(
 		let readAt = options.now?.() ?? performance.now();
 		let channel = await auth.storage.channels.get(id);
 		if (!channel) return { status: 404, reason: "channel not found" };
+		let parentId = channel.parentChannelId;
+		let parentBusyBefore = parentId !== undefined && (
+			(options.deleting?.(parentId) ?? false) || (options.channelBusy?.(parentId) ?? false)
+		);
+		let parentEpochBefore = parentId !== undefined && !parentBusyBefore
+			? options.channelEpoch?.(parentId)
+			: undefined;
 		let access = await auth.sessions.use(
 			session,
 			token =>
@@ -118,12 +125,24 @@ export async function admit(
 			return { status: 401, reason: "authentication required" };
 		}
 		let canManage = repository.permissions.push || repository.permissions.admin;
+		let parentClear = parentId === undefined || (
+			!parentBusyBefore
+			&& !options.deleting?.(parentId)
+			&& !options.channelBusy?.(parentId)
+			&& (parentEpochBefore === undefined || options.channelEpoch!(parentId) === parentEpochBefore)
+		);
 		let openChannel = epochBefore !== undefined
+				&& parentClear
 				&& !options.channelBusy?.(channel.id)
 				&& options.channelEpoch!(channel.id) === epochBefore
 				&& !options.deleting?.(channel.id)
 				&& !options.readOnly?.(channel.id)
-			? { channel, epoch: epochBefore, at: readAt }
+			? {
+				channel,
+				epoch: epochBefore,
+				...(parentEpochBefore === undefined ? {} : { parentEpoch: parentEpochBefore }),
+				at: readAt,
+			}
 			: undefined;
 		return {
 			data: {

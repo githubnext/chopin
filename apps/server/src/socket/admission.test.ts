@@ -7,6 +7,7 @@ import { Admission } from "../auth/admission";
 import { GitHubError } from "../github/client";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { admit, refused } from "./admission";
+import { ChannelMutationEpochs, trackChannelMutations } from "./open-channel";
 import { testLease } from "../storage/contract-support";
 
 import type { HostedAuth } from "../auth/routes";
@@ -274,5 +275,42 @@ describe("socket admission", () => {
 		} finally {
 			github.during = undefined;
 		}
+
+		// A held in-flight channel write through trackChannelMutations prevents admit() from carrying
+		// a pre-write snapshot; once the write finishes, the next admit() carries the updated channel.
+		await storage.channels.restore({ id: channel.id, now: new Date(now.getTime() + 1_500) });
+		let epochs = new ChannelMutationEpochs();
+		let held = Promise.withResolvers<void>();
+		let writeEntered = Promise.withResolvers<void>();
+		let origRename = storage.channels.rename.bind(storage.channels);
+		storage.channels.rename = async input => {
+			writeEntered.resolve();
+			await held.promise;
+			return origRename(input);
+		};
+		trackChannelMutations(storage, epochs);
+		let renaming = storage.channels.rename({
+			id: channel.id,
+			title: "Renamed while opening",
+			now: new Date(now.getTime() + 2_000),
+		});
+		await writeEntered.promise;
+		let duringHeldWrite = await admit(request, url, auth, {
+			channelEpoch: id => epochs.epoch(id),
+			channelBusy: id => epochs.busy(id),
+		});
+		expect("data" in duringHeldWrite).toBe(true);
+		if ("data" in duringHeldWrite) expect(duringHeldWrite.data.openChannel).toBeUndefined();
+		held.resolve();
+		await renaming;
+		expect(epochs.busy(channel.id)).toBe(false);
+		let afterHeldWrite = await admit(request, url, auth, {
+			channelEpoch: id => epochs.epoch(id),
+			channelBusy: id => epochs.busy(id),
+		});
+		expect("data" in afterHeldWrite && afterHeldWrite.data.openChannel).toMatchObject({
+			channel: { id: channel.id, title: "Renamed while opening" },
+			epoch: epochs.epoch(channel.id),
+		});
 	});
 });
