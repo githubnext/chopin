@@ -6,6 +6,15 @@ import {
 	type AiProviderGrant,
 } from "@chopin/protocol/ai-credentials";
 import { background } from "./background";
+import {
+	createHeldGit,
+	type GitRelayOptions,
+	handleGitRelayRequest,
+	type HeldGit,
+	type RelayedGit,
+} from "./git-relay";
+
+export type { GitRelayOptions, GitRelayToken, RelayedGit } from "./git-relay";
 
 /**
  * The headers a hop sets for itself, which the relay neither forwards nor passes back. A body the
@@ -66,6 +75,7 @@ export type AiRelay = {
 		ended?: () => void,
 		expiresAt?: number,
 	): RelayedLaunch;
+	openGit?(options: GitRelayOptions): RelayedGit;
 	close(): Promise<void>;
 };
 
@@ -158,6 +168,7 @@ async function endRefusal(response: Response) {
 export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string } = {}): AiRelay {
 	let send = options.fetch ?? fetch;
 	let launches = new Map<string, Held>();
+	let gitLaunches = new Map<string, HeldGit>();
 	/**
 	 * Whether Chopin says the launch a request used is over, asked with its own credential after its
 	 * proxy refused the request with `code`. A Chopin from before it answered this says nothing
@@ -195,6 +206,12 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 		async fetch(request) {
 			let url = new URL(request.url);
 			let [, key = "", provider = ""] = url.pathname.split("/");
+			if (provider === "git") {
+				let heldGit = gitLaunches.get(key);
+				if (!heldGit) return refusal(404, "no-launch");
+				let rest = url.pathname.slice(`/${key}/git`.length);
+				return await handleGitRelayRequest(request, url, rest, heldGit, send);
+			}
 			let held = launches.get(key);
 			if (!held) return refusal(404, "no-launch");
 			if (held.told) return ended();
@@ -309,8 +326,32 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 				},
 			};
 		},
+		openGit(gitOptions) {
+			let held = createHeldGit(gitOptions);
+			let key = randomBytes(32).toString("base64url");
+			gitLaunches.set(key, held);
+			let baseUrl = `http://${options.reachedAs ?? "127.0.0.1"}:${server.port}/${key}/git`;
+			let hostBaseUrl = `http://127.0.0.1:${server.port}/${key}/git`;
+			let repository = `${held.owner}/${held.name}`;
+			return {
+				url: `${baseUrl}/${repository}`,
+				baseUrl,
+				hostUrl: `${hostBaseUrl}/${repository}`,
+				hostBaseUrl,
+				close() {
+					held.closed = true;
+					held.token = () => undefined;
+					gitLaunches.delete(key);
+				},
+			};
+		},
 		close: async () => {
 			launches.clear();
+			for (let held of gitLaunches.values()) {
+				held.closed = true;
+				held.token = () => undefined;
+			}
+			gitLaunches.clear();
 			await server.stop(true);
 		},
 	};

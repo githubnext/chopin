@@ -137,6 +137,163 @@ const GH_CONFIG = ['version: "1"', "git_protocol: https", "prompt: disabled", ""
  * expired, so none outlives the run there; one that can't be revoked for now is tried again until
  * it expires. Renewing never revokes the token it replaced, which a push may still be using.
  */
+export type MemoryGitHubToken = {
+	/** The current full token and its expiry while valid and live; undefined once stopped or expired. */
+	current(): { token: string; expiresAt: number } | undefined;
+	/** Aborted once the token can no longer be renewed (refusal or expiry without keepTrying). */
+	expired: AbortSignal;
+	/** Every token handed out so far, to mask wherever they might be printed. */
+	secrets(): string[];
+	/** Stops renewing, clears the token from memory, and revokes unexpired tokens when configured. */
+	stop(): Promise<void>;
+};
+
+/**
+ * Keeps a launch's full GitHub App token in connector process memory only, never writing it to any
+ * file. Used by the launch relay for declaring launches while the launch's own files and
+ * environment hold only the narrowed token.
+ */
+export async function memoryGitHubToken(
+	options: Omit<GitHubGrantRequest, "uses"> & {
+		url: string;
+		machine: string;
+		renewBeforeMs?: number;
+		keepTrying?: boolean;
+		retryMs?: number;
+		floorMs?: number;
+		revoke?: (token: string, signal: AbortSignal) => Promise<void>;
+	},
+): Promise<MemoryGitHubToken> {
+	let { repository } = options;
+	let request: GitHubGrantRequest = {
+		repository,
+		purpose: options.purpose,
+		...(options.run ? { run: options.run } : {}),
+		...(options.document ? { document: options.document } : {}),
+	};
+	let asking = new AbortController();
+	let ask = async () => {
+		try {
+			return await machineGitHubToken(options.url, options.machine, request, asking.signal);
+		} catch (error) {
+			let code = errorCode(error);
+			if (code && GITHUB_REFUSALS.has(code)) throw new GitHubRefused(code, repository);
+			throw error;
+		}
+	};
+	let first = await ask();
+	let active: { token: string; expiresAt: number } | undefined = {
+		token: first.token,
+		expiresAt: first.expiresAt,
+	};
+	let seen = [first.token];
+	let handed = [{ token: first.token, expiresAt: first.expiresAt }];
+	let lapsed = new AbortController();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let expiry: ReturnType<typeof setTimeout> | undefined;
+	let generation = 1;
+	let stopped = false;
+	let failures = 0;
+	let retryMs = options.retryMs ?? RETRY_MS;
+	let revoking = async (token: string, expiresAt: number) => {
+		let revoke = options.revoke;
+		if (!revoke) return;
+		for (let attempt = 0; Date.now() < expiresAt; attempt++) {
+			try {
+				return await revoke(token, AbortSignal.timeout(REVOKE_MS));
+			} catch {
+				let wait = Math.min(
+					retryDelay(Math.min(retryMs * 2 ** attempt, RETRY_MAX_MS)),
+					expiresAt - Date.now(),
+				);
+				await new Promise<void>(resolve =>
+					later("revoke a GitHub token again", Math.max(wait, 0), () => resolve()).unref?.()
+				);
+			}
+		}
+	};
+	let watch = (expiresAt: number) => {
+		if (!options.keepTrying || stopped) return;
+		clearTimeout(expiry);
+		let which = generation;
+		expiry = later(
+			"clear an expired relay GitHub token",
+			Math.min(Math.max(expiresAt - Date.now(), 0), 2 ** 31 - 1),
+			() => {
+				if (!stopped && generation === which) active = undefined;
+			},
+		);
+		expiry.unref?.();
+	};
+	let schedule = (expiresAt: number, delay?: number, floor = 0) => {
+		if (stopped) return;
+		let left = expiresAt - Date.now();
+		let wait = delay
+			?? renewalDelay(left - Math.min(options.renewBeforeMs ?? RENEW_BEFORE_MS, left / 2), floor);
+		timer = later(
+			"renew a relay GitHub token",
+			Math.min(Math.max(wait, 0), 2 ** 31 - 1),
+			() => renew(expiresAt),
+		);
+		timer.unref?.();
+	};
+	let renew = async (expiresAt: number) => {
+		try {
+			let next = await ask();
+			if (stopped) {
+				background("revoke a GitHub token", revoking(next.token, next.expiresAt));
+				return;
+			}
+			failures = 0;
+			seen.push(next.token);
+			handed.push({ token: next.token, expiresAt: next.expiresAt });
+			generation++;
+			active = { token: next.token, expiresAt: next.expiresAt };
+			watch(next.expiresAt);
+			schedule(next.expiresAt, undefined, options.floorMs ?? retryMs);
+		} catch (error) {
+			if (stopped) return;
+			let final = error instanceof GitHubRefused || classifyConnectorError(error) === "revoked";
+			if (options.keepTrying && !final) {
+				if (Date.now() >= expiresAt) active = undefined;
+				let wait = retryDelay(Math.min(retryMs * 2 ** failures++, RETRY_MAX_MS));
+				schedule(expiresAt, Date.now() < expiresAt ? Math.min(wait, expiresAt - Date.now()) : wait);
+				return;
+			}
+			if (final || Date.now() >= expiresAt) {
+				active = undefined;
+				lapsed.abort(
+					new GitHubLapsed(
+						options.keepTrying
+							? githubWithdrawn(repository, error instanceof GitHubRefused ? error.code : "revoked")
+							: githubExpired(repository),
+					),
+				);
+			} else schedule(expiresAt, Math.min(retryMs, expiresAt - Date.now()));
+		}
+	};
+	watch(first.expiresAt);
+	schedule(first.expiresAt);
+	return {
+		current: () => stopped ? undefined : active,
+		expired: lapsed.signal,
+		secrets: () => [...seen],
+		async stop() {
+			if (stopped) return;
+			stopped = true;
+			active = undefined;
+			clearTimeout(timer);
+			clearTimeout(expiry);
+			if (options.revoke) {
+				later("stop asking for a relay GitHub token", REVOKE_MS, () => asking.abort()).unref?.();
+			} else asking.abort();
+			for (let { token, expiresAt } of handed) {
+				if (Date.now() < expiresAt) background("revoke a GitHub token", revoking(token, expiresAt));
+			}
+		},
+	};
+}
+
 export async function githubToken(
 	options: GitHubGrantRequest & {
 		url: string;
@@ -156,6 +313,7 @@ export async function githubToken(
 		purpose: options.purpose,
 		...(options.run ? { run: options.run } : {}),
 		...(options.document ? { document: options.document } : {}),
+		...(options.uses?.length ? { uses: [...options.uses] } : {}),
 	};
 	/**
 	 * Aborted `REVOKE_MS` after `stop`: a renewal on its way when the run ends may already have had
@@ -388,34 +546,41 @@ export function withoutGitHub<T extends string | undefined>(
 export function githubEnvironment(
 	github: GitHubToken,
 	repository?: string,
+	options?: { gitRelayBaseUrl?: string },
 ): Record<string, string> {
 	return {
-		...githubPaths(github.file, github.config, repository),
+		...githubPaths(github.file, github.config, repository, options),
 		...githubIdentity(github),
 	};
 }
 
 /**
  * The part of `githubEnvironment` that doesn't depend on the token or whose it is: where gh's
- * configuration and the token file will be, git's credential helper reading that file, and the
+ * configuration and the token file will be, git's credential helper reading that file (or the launch
+ * git relay rules without a github.com helper when `gitRelayBaseUrl` is given), and the
  * repository's URL rules.
  */
 export function githubPaths(
 	file: string,
 	config: string,
 	repository?: string,
+	options?: { gitRelayBaseUrl?: string },
 ): Record<string, string> {
+	let common: Array<[string, string]> = [
+		["user.useConfigOnly", "true"],
+		["commit.gpgsign", "false"],
+		["tag.gpgsign", "false"],
+	];
+	let gitEnv = options?.gitRelayBaseUrl && repository
+		? gitRelayCredentials(options.gitRelayBaseUrl, repository, common)
+		: gitCredentials(file, repository, common);
 	return {
 		GH_CONFIG_DIR: config,
 		GH_PROMPT_DISABLED: "1",
 		GIT_TERMINAL_PROMPT: "0",
 		GIT_SSH_COMMAND: "false",
 		CHOPIN_GITHUB_TOKEN_FILE: file,
-		...gitCredentials(file, repository, [
-			["user.useConfigOnly", "true"],
-			["commit.gpgsign", "false"],
-			["tag.gpgsign", "false"],
-		]),
+		...gitEnv,
 	};
 }
 
@@ -461,6 +626,45 @@ export function githubUrlRules(repository: string): Array<[string, string]> {
 		}
 	}
 	return rules;
+}
+
+export function githubRelayUrlRules(
+	repository: string,
+	relayBaseUrl: string,
+): Array<[string, string]> {
+	if (!REPOSITORY.test(repository)) return [];
+	let base = relayBaseUrl.replace(/\/$/, "");
+	let rules: Array<[string, string]> = [];
+	let spellings = [...new Set([repository, repository.toLowerCase()])];
+	for (let spelling of spellings) {
+		let target = `${base}/${spelling}`;
+		let https = `https://github.com/${spelling}`;
+		rules.push([`url.${target}.insteadOf`, https], [`url.${target}.pushInsteadOf`, https]);
+		for (let ssh of [`git@github.com:${spelling}`, `ssh://git@github.com/${spelling}`]) {
+			rules.push([`url.${target}.insteadOf`, ssh], [`url.${target}.pushInsteadOf`, ssh]);
+		}
+	}
+	return rules;
+}
+
+export function gitRelayCredentials(
+	relayBaseUrl: string,
+	repository: string,
+	more: Array<[string, string]> = [],
+): Record<string, string> {
+	let entries: Array<[string, string]> = [
+		["credential.https://github.com.helper", ""],
+		...githubRelayUrlRules(repository, relayBaseUrl),
+		...more,
+	];
+	let env: Record<string, string> = {
+		GIT_CONFIG_COUNT: String(entries.length),
+	};
+	entries.forEach(([key, value], index) => {
+		env[`GIT_CONFIG_KEY_${index}`] = key;
+		env[`GIT_CONFIG_VALUE_${index}`] = value;
+	});
+	return env;
 }
 
 /**

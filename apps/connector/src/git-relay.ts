@@ -1,0 +1,522 @@
+const OWNER = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
+const NAME = /^[A-Za-z0-9._-]{1,100}$/;
+const GIT_PROTOCOL = /^[A-Za-z0-9=:._,-]{1,256}$/;
+const PRINTABLE = /^[\x20-\x7e]{1,256}$/;
+
+export const DEFAULT_UPSTREAM_BASE = "https://github.com";
+export const DEFAULT_MAX_CONCURRENT = 4;
+export const DEFAULT_MAX_LFS_BODY_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_UPSTREAM_HEADERS_MS = 60_000;
+export const DEFAULT_UPSTREAM_TOTAL_MS = 60 * 60_000;
+
+export type GitRelayToken = {
+	token: string;
+	expiresAt: number;
+};
+
+export type GitRelayOptions = {
+	repository: string;
+	token: () => GitRelayToken | undefined;
+	upstreamBase?: string;
+	redirectBase?: string;
+	maxConcurrent?: number;
+	maxLfsBodyBytes?: number;
+	upstreamHeadersMs?: number;
+	upstreamTotalMs?: number;
+	now?: () => number;
+};
+
+export type RelayedGit = {
+	url: string;
+	baseUrl: string;
+	hostUrl: string;
+	hostBaseUrl: string;
+	close(): void;
+};
+
+export type HeldGit = {
+	owner: string;
+	name: string;
+	token: () => GitRelayToken | undefined;
+	upstreamBase: string;
+	redirectBase: string;
+	redirectOrigin: string;
+	maxConcurrent: number;
+	maxLfsBodyBytes: number;
+	upstreamHeadersMs: number;
+	upstreamTotalMs: number;
+	now: () => number;
+	closed: boolean;
+	inFlight: number;
+};
+
+export function parseRepositoryName(repository: string): { owner: string; name: string } {
+	let parts = repository.split("/");
+	if (parts.length !== 2) throw new Error(`Invalid repository name: ${repository}`);
+	let [owner = "", name = ""] = parts;
+	if (!OWNER.test(owner) || !NAME.test(name) || name === "." || name === "..") {
+		throw new Error(`Invalid repository name: ${repository}`);
+	}
+	return { owner, name };
+}
+
+export function createHeldGit(options: GitRelayOptions): HeldGit {
+	let { owner, name } = parseRepositoryName(options.repository);
+	let upstreamBase = (options.upstreamBase ?? DEFAULT_UPSTREAM_BASE).replace(/\/$/, "");
+	let redirectBase = (options.redirectBase ?? DEFAULT_UPSTREAM_BASE).replace(/\/$/, "");
+	let redirectOrigin = new URL(redirectBase).origin;
+	return {
+		owner,
+		name,
+		token: options.token,
+		upstreamBase,
+		redirectBase,
+		redirectOrigin,
+		maxConcurrent: options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT,
+		maxLfsBodyBytes: options.maxLfsBodyBytes ?? DEFAULT_MAX_LFS_BODY_BYTES,
+		upstreamHeadersMs: options.upstreamHeadersMs ?? DEFAULT_UPSTREAM_HEADERS_MS,
+		upstreamTotalMs: options.upstreamTotalMs ?? DEFAULT_UPSTREAM_TOTAL_MS,
+		now: options.now ?? Date.now,
+		closed: false,
+		inFlight: 0,
+	};
+}
+
+function plain(status: number, message: string, headers: Record<string, string> = {}): Response {
+	return new Response(`${message}\n`, {
+		status,
+		headers: {
+			"content-type": "text/plain; charset=utf-8",
+			"cache-control": "no-store",
+			...headers,
+		},
+	});
+}
+
+function lfsError(status: number, message: string): Response {
+	return new Response(JSON.stringify({ message }), {
+		status,
+		headers: {
+			"content-type": "application/vnd.git-lfs+json",
+			"cache-control": "no-store",
+		},
+	});
+}
+
+function basicAuth(token: string): string {
+	return `Basic ${Buffer.from(`x-access-token:${token}`, "utf8").toString("base64")}`;
+}
+
+function hasControl(text: string): boolean {
+	for (let i = 0; i < text.length; i++) {
+		let code = text.charCodeAt(i);
+		if (code < 0x20 || code === 0x7f) return true;
+	}
+	return false;
+}
+
+type Classified =
+	| { kind: "upload-advert"; upstream: "info/refs?service=git-upload-pack" }
+	| { kind: "receive-advert"; upstream: "info/refs?service=git-receive-pack" }
+	| { kind: "upload-pack"; upstream: "git-upload-pack"; encoding?: string }
+	| { kind: "receive-pack"; upstream: "git-receive-pack"; encoding?: string }
+	| { kind: "lfs-batch"; upstream: "info/lfs/objects/batch" };
+
+function classifyEndpoint(request: Request, url: URL, endpoint: string): Classified | Response {
+	let method = request.method;
+	let type = (request.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+	if (endpoint === "info/refs") {
+		if (method !== "GET") return plain(405, "Only GET reads info/refs.", { allow: "GET" });
+		if (url.search === "?service=git-upload-pack") {
+			return { kind: "upload-advert", upstream: "info/refs?service=git-upload-pack" };
+		}
+		if (url.search === "?service=git-receive-pack") {
+			return { kind: "receive-advert", upstream: "info/refs?service=git-receive-pack" };
+		}
+		return plain(403, "Chopin's git relay speaks git's smart HTTP protocol only.");
+	}
+	if (method !== "POST") return plain(405, `Only POST reaches ${endpoint}.`, { allow: "POST" });
+	if (endpoint === "git-upload-pack" || endpoint === "git-receive-pack") {
+		let expected = endpoint === "git-upload-pack"
+			? "application/x-git-upload-pack-request"
+			: "application/x-git-receive-pack-request";
+		if (type !== expected) return plain(415, `${endpoint} expects ${expected}.`);
+		let encoding = request.headers.get("content-encoding")?.trim().toLowerCase();
+		if (
+			encoding !== undefined && encoding !== "" && encoding !== "identity" && encoding !== "gzip"
+			&& encoding !== "x-gzip"
+		) {
+			return plain(415, "Unsupported content-encoding for git pack request.");
+		}
+		return endpoint === "git-upload-pack"
+			? {
+				kind: "upload-pack",
+				upstream: "git-upload-pack",
+				...(encoding === "gzip" || encoding === "x-gzip" ? { encoding } : {}),
+			}
+			: {
+				kind: "receive-pack",
+				upstream: "git-receive-pack",
+				...(encoding === "gzip" || encoding === "x-gzip" ? { encoding } : {}),
+			};
+	}
+	if (endpoint === "info/lfs/objects/batch") {
+		if (type !== "application/vnd.git-lfs+json" && type !== "application/json") {
+			return lfsError(415, "Git LFS batch requests must be application/vnd.git-lfs+json.");
+		}
+		return { kind: "lfs-batch", upstream: "info/lfs/objects/batch" };
+	}
+	return plain(403, "This path isn't served by Chopin's git relay.");
+}
+
+async function readCappedBytes(
+	body: ReadableStream<Uint8Array> | null,
+	maxBytes: number,
+): Promise<Uint8Array | "too-large"> {
+	if (!body) return new Uint8Array(0);
+	let reader = body.getReader();
+	let chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		while (true) {
+			let { done, value } = await reader.read();
+			if (done || !value) break;
+			total += value.byteLength;
+			if (total > maxBytes) {
+				await reader.cancel().catch(() => {});
+				return "too-large";
+			}
+			chunks.push(value);
+		}
+	} finally {
+		reader.releaseLock();
+	}
+	let joined = new Uint8Array(total);
+	let offset = 0;
+	for (let chunk of chunks) {
+		joined.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return joined;
+}
+
+function retryAfterOf(response: Response, now: number): string | undefined {
+	let after = response.headers.get("retry-after");
+	if (after && /^[0-9]{1,6}$/.test(after)) return after;
+	let reset = response.headers.get("x-ratelimit-reset");
+	if (
+		response.headers.get("x-ratelimit-remaining") === "0" && reset && /^[0-9]{1,12}$/.test(reset)
+	) {
+		return String(Math.max(1, Math.ceil(Number(reset) - now / 1000)));
+	}
+	return undefined;
+}
+
+function isRateLimited(response: Response): boolean {
+	if (response.status === 429) return true;
+	if (response.status !== 403) return false;
+	return response.headers.get("x-ratelimit-remaining") === "0"
+		|| response.headers.has("retry-after");
+}
+
+function whenEnded(
+	body: ReadableStream<Uint8Array>,
+	end: () => void,
+): ReadableStream<Uint8Array> {
+	let reader = body.getReader();
+	let done = false;
+	let finish = () => {
+		if (done) return;
+		done = true;
+		end();
+	};
+	return new ReadableStream<Uint8Array>({
+		async pull(controller) {
+			try {
+				let step = await reader.read();
+				if (step.done) {
+					controller.close();
+					finish();
+				} else {
+					controller.enqueue(step.value);
+				}
+			} catch (error) {
+				controller.error(error);
+				finish();
+			}
+		},
+		cancel(reason) {
+			finish();
+			return reader.cancel(reason);
+		},
+	}, { highWaterMark: 0 });
+}
+
+function upstreamBounds(client: AbortSignal, headersMs: number, totalMs: number) {
+	let controller = new AbortController();
+	let reason: { status: number; message: string } | undefined;
+	let stop = (next: { status: number; message: string }) => {
+		reason ??= next;
+		controller.abort();
+	};
+	let onClient = () => stop({ status: 499, message: "The client went away." });
+	if (client.aborted) onClient();
+	else client.addEventListener("abort", onClient, { once: true });
+	let headersTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(
+		() => stop({ status: 504, message: "GitHub didn't answer in time. Try again." }),
+		headersMs,
+	);
+	headersTimer.unref?.();
+	let totalTimer = setTimeout(
+		() => stop({ status: 504, message: "The git request took longer than the relay allows." }),
+		totalMs,
+	);
+	totalTimer.unref?.();
+	return {
+		signal: controller.signal,
+		reason: () => reason,
+		answered() {
+			clearTimeout(headersTimer);
+			headersTimer = undefined;
+		},
+		done() {
+			clearTimeout(headersTimer);
+			clearTimeout(totalTimer);
+			client.removeEventListener("abort", onClient);
+		},
+	};
+}
+
+export async function handleGitRelayRequest(
+	request: Request,
+	url: URL,
+	rest: string,
+	held: HeldGit,
+	send: typeof fetch,
+): Promise<Response> {
+	if (held.closed) {
+		return plain(403, "The launch this git relay was opened for has ended.");
+	}
+	if (!rest.startsWith("/")) return plain(404, "unknown repository path.");
+	let rawTail = rest.slice(1);
+	if (
+		!rawTail || rawTail.startsWith("/") || rawTail.includes("\\") || rawTail.includes("%")
+		|| rawTail.includes("@") || hasControl(rawTail)
+	) {
+		return plain(400, "Invalid repository path.");
+	}
+	let [reqOwner, reqRepoRaw, ...tailSegments] = rawTail.split("/");
+	if (!reqOwner || !reqRepoRaw || !OWNER.test(reqOwner)) {
+		return plain(404, "unknown repository path.");
+	}
+	if (tailSegments.some(segment => segment === "." || segment === "..")) {
+		return plain(400, "Invalid repository path.");
+	}
+	let hasGitSuffix = reqRepoRaw.endsWith(".git");
+	let reqRepo = hasGitSuffix ? reqRepoRaw.slice(0, -".git".length) : reqRepoRaw;
+	if (!NAME.test(reqRepo) || reqRepo === "." || reqRepo === "..") {
+		return plain(404, "unknown repository path.");
+	}
+	let sameRepository = reqOwner.toLowerCase() === held.owner.toLowerCase()
+		&& reqRepo.toLowerCase() === held.name.toLowerCase();
+	if (!sameRepository) {
+		if (hasControl(url.search)) return plain(400, "Invalid repository path.");
+		let destination: URL;
+		try {
+			destination = new URL(`/${rawTail}${url.search}`, held.redirectBase);
+		} catch {
+			return plain(400, "Invalid repository path.");
+		}
+		if (
+			destination.origin !== held.redirectOrigin || destination.username || destination.password
+		) {
+			return plain(400, "Invalid repository path.");
+		}
+		let status = request.method === "GET" || request.method === "HEAD" ? 302 : 307;
+		return new Response(null, {
+			status,
+			headers: {
+				location: destination.toString(),
+				"cache-control": "no-store",
+			},
+		});
+	}
+	let normalizedTail = !hasGitSuffix && tailSegments[0] === "" && tailSegments.length > 1
+		? tailSegments.slice(1)
+		: tailSegments;
+	let endpoint = normalizedTail.join("/");
+	let classified = classifyEndpoint(request, url, endpoint);
+	if (classified instanceof Response) return classified;
+
+	let headers: Record<string, string> = {
+		"accept-encoding": "identity",
+	};
+	let gitProtocol = request.headers.get("git-protocol");
+	if (gitProtocol !== null) {
+		if (!GIT_PROTOCOL.test(gitProtocol)) {
+			return plain(400, "The Git-Protocol header isn't one git sends.");
+		}
+		headers["git-protocol"] = gitProtocol;
+	}
+	let agent = request.headers.get("user-agent");
+	headers["user-agent"] = agent && PRINTABLE.test(agent) ? agent : "git/2 (chopin-git-relay)";
+	if (classified.kind === "lfs-batch") {
+		headers.accept = "application/vnd.git-lfs+json";
+		headers["content-type"] = "application/vnd.git-lfs+json";
+	} else {
+		headers.accept = "*/*";
+		if (classified.kind === "upload-pack") {
+			headers["content-type"] = "application/x-git-upload-pack-request";
+			if (classified.encoding) headers["content-encoding"] = classified.encoding;
+		} else if (classified.kind === "receive-pack") {
+			headers["content-type"] = "application/x-git-receive-pack-request";
+			if (classified.encoding) headers["content-encoding"] = classified.encoding;
+		}
+	}
+
+	if (held.inFlight >= held.maxConcurrent) {
+		return plain(
+			429,
+			"This launch already has its most git requests in flight. Try again when one ends.",
+			{ "retry-after": "1" },
+		);
+	}
+	held.inFlight++;
+	let released = false;
+	let release = () => {
+		if (released) return;
+		released = true;
+		held.inFlight--;
+	};
+	try {
+		let lfsSerialized: string | undefined;
+		if (classified.kind === "lfs-batch") {
+			let bytes = await readCappedBytes(request.body, held.maxLfsBodyBytes);
+			if (bytes === "too-large") {
+				release();
+				return lfsError(413, "Git LFS batch request is too large.");
+			}
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+			} catch {
+				release();
+				return lfsError(400, "Git LFS batch request must be valid JSON.");
+			}
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+				release();
+				return lfsError(400, "Git LFS batch request must be a JSON object.");
+			}
+			let operation = (parsed as Record<string, unknown>).operation;
+			if (operation !== "download") {
+				release();
+				return lfsError(403, "Git LFS uploads aren't allowed through Chopin's git relay.");
+			}
+			lfsSerialized = JSON.stringify(parsed);
+		}
+		if (held.closed) {
+			release();
+			return plain(403, "The launch this git relay was opened for has ended.");
+		}
+		let grant = held.token();
+		if (!grant || grant.expiresAt <= held.now()) {
+			release();
+			return plain(
+				503,
+				"This launch's GitHub access is being renewed. Try again in a moment.",
+				{ "retry-after": "5" },
+			);
+		}
+		headers.authorization = basicAuth(grant.token);
+		let repository = `${held.owner}/${held.name}`;
+		let target = `${held.upstreamBase}/${repository}.git/${classified.upstream}`;
+		let bounds = upstreamBounds(request.signal, held.upstreamHeadersMs, held.upstreamTotalMs);
+		let response: Response;
+		try {
+			let method = classified.kind === "upload-advert" || classified.kind === "receive-advert"
+				? "GET"
+				: "POST";
+			let body = classified.kind === "lfs-batch"
+				? lfsSerialized
+				: method === "POST"
+				? request.body
+				: undefined;
+			response = await send(target, {
+				method,
+				headers,
+				...(body !== undefined ? { body, duplex: "half" as const } : {}),
+				redirect: "manual",
+				signal: bounds.signal,
+			} as RequestInit);
+		} catch {
+			bounds.done();
+			release();
+			let stopped = bounds.reason();
+			if (stopped) return plain(stopped.status, stopped.message);
+			return plain(502, `GitHub isn't reachable for ${repository}. Try again.`, {
+				"retry-after": "5",
+			});
+		}
+		bounds.answered();
+		if (response.status >= 300 && response.status < 400) {
+			await response.body?.cancel().catch(() => {});
+			bounds.done();
+			release();
+			return plain(502, `GitHub answered a git request for ${repository} with a redirect.`);
+		}
+		if (response.status === 401) {
+			await response.body?.cancel().catch(() => {});
+			bounds.done();
+			release();
+			return plain(503, `GitHub refused Chopin's token for ${repository}. Try again.`, {
+				"retry-after": "1",
+			});
+		}
+		if (isRateLimited(response) || response.status >= 500) {
+			let retryAfter = retryAfterOf(response, held.now()) ?? "60";
+			await response.body?.cancel().catch(() => {});
+			bounds.done();
+			release();
+			return plain(
+				503,
+				`GitHub is limiting or not answering requests for ${repository}. Try again in ${retryAfter} seconds.`,
+				{ "retry-after": retryAfter },
+			);
+		}
+		if (!response.ok) {
+			await response.body?.cancel().catch(() => {});
+			bounds.done();
+			release();
+			if (classified.kind === "lfs-batch") {
+				return lfsError(
+					response.status === 404 ? 404 : 403,
+					`GitHub refused a Git LFS download for ${repository} (${response.status}).`,
+				);
+			}
+			return plain(
+				response.status === 404 ? 404 : 403,
+				`GitHub refused a git request for ${repository} (${response.status}).`,
+			);
+		}
+		let returned = new Headers();
+		for (let name of ["content-type", "cache-control"]) {
+			let value = response.headers.get(name);
+			if (value !== null) returned.set(name, value);
+		}
+		if (!response.body) {
+			bounds.done();
+			release();
+			return new Response(null, { status: response.status, headers: returned });
+		}
+		return new Response(
+			whenEnded(response.body, () => {
+				bounds.done();
+				release();
+			}),
+			{ status: response.status, headers: returned },
+		);
+	} catch (error) {
+		release();
+		throw error;
+	}
+}

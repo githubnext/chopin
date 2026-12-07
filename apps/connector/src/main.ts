@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, isAbsolute, resolve } from "node:path";
 import { acpCommand, AGENTS } from "@chopin/protocol/agents";
-import { checkAgent, failureWords } from "./acp";
+import { checkAgent, failureWords, HOSTED_SERVICES } from "./acp";
 import { sweepGitFolders } from "./git-host";
 import { withoutGitHub } from "./github-token";
 import type { AgentInfo } from "./acp";
@@ -39,6 +39,7 @@ import { hostSnapshotPaths, trustedHelper } from "./snapshot-engine";
 import { launchGate } from "./launch-gate";
 import { CONNECTOR_STOPPING, runWork } from "./run";
 import {
+	type CachedAgent,
 	configFile,
 	type ConnectSettings,
 	type PoolImage,
@@ -398,7 +399,14 @@ export function refusalWords(host: string, port: number, why: string) {
 }
 
 /** The settings a connect may be given, which a prepared image's boot is given none of. */
-const SETTINGS_LISTS = ["env", "sandbox-host", "install", "planner-install", "capability"];
+const SETTINGS_LISTS = [
+	"env",
+	"sandbox-host",
+	"install",
+	"planner-install",
+	"planner-uses",
+	"capability",
+];
 const SETTINGS_OPTIONS = [
 	"planner-command",
 	"agent",
@@ -408,6 +416,56 @@ const SETTINGS_OPTIONS = [
 	"snapshot-image-size",
 	"guest-size",
 ];
+
+function sameStrings(left: readonly string[] | undefined, right: readonly string[] | undefined) {
+	let a = left ?? [];
+	let b = right ?? [];
+	return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+export function parsePlannerUses(
+	values: readonly string[] | undefined,
+	mode: "connect" | "init",
+): string[] {
+	if (!values?.length) return [];
+	let accepted = [...HOSTED_SERVICES].join(", ");
+	let seen = new Set<string>();
+	for (let raw of values) {
+		for (let part of raw.split(",")) {
+			let item = part.trim();
+			if (!item) {
+				throw new UsageError(
+					`${SELF} ${mode} --planner-uses has an empty entry. Accepted: ${accepted}.`,
+				);
+			}
+			if (!HOSTED_SERVICES.has(item)) {
+				throw new UsageError(
+					`${SELF} ${mode} --planner-uses doesn't know ${
+						shownText(JSON.stringify(item))
+					}. Accepted: ${accepted}.`,
+				);
+			}
+			seen.add(item);
+		}
+	}
+	return [...seen].sort();
+}
+
+export function agentBinaryFingerprint(command: string[], sandbox: Sandbox): string | undefined {
+	let parts: string[] = [];
+	if (sandbox.staged?.tools.length) parts.push(`tools:${sandbox.staged.tools.join(",")}`);
+	let executable = command[programAt(command)] ?? "";
+	if (executable) {
+		let located = isAbsolute(executable) ? executable : Bun.which(executable) ?? undefined;
+		if (located) {
+			try {
+				let info = statSync(located);
+				parts.push(`bin:${located}:${info.size}:${Math.trunc(info.mtimeMs)}`);
+			} catch {}
+		}
+	}
+	return parts.length ? parts.join("|") : undefined;
+}
 
 /**
  * `init` stages a pool machine's image: it takes nothing that pairs, names the machine or
@@ -554,7 +612,7 @@ function connectArguments(args: string[], mode: "connect" | "init") {
 			"snapshot-image-size",
 			"guest-size",
 		],
-		lists: ["env", "sandbox-host", "install", "planner-install", "capability"],
+		lists: ["env", "sandbox-host", "install", "planner-install", "planner-uses", "capability"],
 	});
 	poolImageArguments(parsed);
 	// A pool machine's connect takes no checkout: every launch clones its own repository.
@@ -589,6 +647,10 @@ function connectArguments(args: string[], mode: "connect" | "init") {
 	let planner = parsed.options.get("planner-command");
 	if (planner !== undefined && commandWords(planner).some(word => !word)) {
 		throw new UsageError(`${SELF} ${mode} --planner-command has an empty word.`);
+	}
+	let plannerUses = parsePlannerUses(parsed.lists.get("planner-uses"), mode);
+	if (mode === "init" && plannerUses.length && planner === undefined) {
+		throw new UsageError(`${SELF} init --planner-uses requires --planner-command.`);
 	}
 	if (mode === "connect") {
 		let service = parsed.flags.has("service");
@@ -712,6 +774,18 @@ export async function connect(
 	) {
 		throw unusable("Planner command");
 	}
+	let plannerUses = given
+		? (given.plannerUses ?? [])
+		: parsePlannerUses(parsed.lists.get("planner-uses"), mode);
+	if (
+		!Array.isArray(plannerUses)
+		|| plannerUses.some(item => typeof item !== "string" || !HOSTED_SERVICES.has(item))
+	) {
+		throw unusable("Planner services");
+	}
+	if (plannerUses.length && !plannerCommand.length) {
+		throw new UsageError(`${SELF} ${mode} --planner-uses requires --planner-command.`);
+	}
 	// A built-in agent's own variables come first, so an --env for one of them wins. The operator's
 	// `--env` reaches every launch.
 	let env = given?.env ?? environment([...builtIn?.env ?? [], ...parsed.lists.get("env") ?? []]);
@@ -795,6 +869,7 @@ export async function connect(
 				...(agentId === undefined ? {} : { agent: agentId }),
 				command: saving.command,
 				plannerCommand: saving.plannerCommand,
+				...(plannerUses.length ? { plannerUses } : {}),
 				...(Object.keys(env).length ? { env } : {}),
 				...(Object.keys(sandboxSettings).length ? { sandbox: sandboxSettings } : {}),
 				...(agentInstall?.length ? { install: agentInstall } : {}),
@@ -951,32 +1026,73 @@ export async function connect(
 	 * Keep the agent's name and version, as it answered ACP initialize, for the next connection to
 	 * send; told to Chopin at once when this one is connected, as at its first job.
 	 */
+	let latestAgent: CachedAgent | undefined;
+	let activeProbe: { binary: string | undefined; done: Promise<void> } | undefined;
 	let rememberAgent = async (agent: AgentInfo, token?: string) => {
+		let binary = agentBinaryFingerprint(command, sandbox);
+		let next: CachedAgent = { ...agent, ...(binary === undefined ? {} : { binary }) };
+		latestAgent = next;
 		let before = (await readConfig(directory)).agents?.[program];
-		if (before?.name === agent.name && before.version === agent.version) return;
-		await updateConfig(directory, value => {
-			value.agents = { ...value.agents, [program]: agent };
-		}).catch(() => {});
-		if (token) await reportAgent(url, token, agent);
+		let sameConfig = before?.name === next.name && before?.version === next.version
+			&& sameStrings(before?.uses, next.uses) && before?.binary === next.binary;
+		if (!sameConfig) {
+			await updateConfig(directory, value => {
+				value.agents = { ...value.agents, [program]: next };
+			}).catch(() => {});
+		}
+		let sameReported = before?.name === agent.name && before?.version === agent.version;
+		if (token && !sameReported) {
+			await reportAgent(url, token, {
+				name: agent.name,
+				...(agent.version === undefined ? {} : { version: agent.version }),
+			});
+		}
 	};
-	/**
-	 * Ask the agent its name and version once per connection, as the start check does, so Chopin
-	 * knows them before any job. It runs beside the connection, never holding it up; an agent that
-	 * doesn't answer within 10 seconds is left unnamed until a job or the next connection.
-	 */
+	let runProbe = (token: string | undefined, signal: AbortSignal) => {
+		let binary = agentBinaryFingerprint(command, sandbox);
+		let pending = checkAgent(command, {
+			cwd: checkFolder(directory),
+			// In a sandbox, as a run's agent starts: with nothing of the machine's GitHub setup.
+			env: withoutGitHub({ ...env }),
+			timeoutMs: 30_000,
+			signal,
+			sandbox,
+			onInfo: agent => {
+				background("remember the agent", rememberAgent(agent, token));
+			},
+		}).then(() => {}, () => {});
+		let entry: { binary: string | undefined; done: Promise<void> };
+		let done = pending.finally(() => {
+			if (activeProbe === entry) activeProbe = undefined;
+		});
+		entry = { binary, done };
+		activeProbe = entry;
+		return done;
+	};
 	let probeAgent = (token: string, signal: AbortSignal) => {
-		background(
-			"ask the agent its name",
-			checkAgent(command, {
-				cwd: checkFolder(directory),
-				// In a sandbox, as a run's agent starts: with nothing of the machine's GitHub setup.
-				env: withoutGitHub({ ...env }),
-				timeoutMs: 30_000,
-				signal,
-				sandbox,
-				onInfo: agent => background("remember the agent", rememberAgent(agent, token)),
-			}).catch(() => {}),
-		);
+		background("ask the agent its name", runProbe(token, signal));
+	};
+	let resolveAgentUses = async (signal: AbortSignal): Promise<readonly string[]> => {
+		let binary = agentBinaryFingerprint(command, sandbox);
+		let cached = latestAgent ?? (await readConfig(directory)).agents?.[program];
+		if (cached && (binary === undefined || cached.binary === binary)) return cached.uses ?? [];
+		let pending = activeProbe && activeProbe.binary === binary
+			? activeProbe.done
+			: runProbe(connectionToken, signal);
+		await new Promise<void>(resolve => {
+			if (signal.aborted) return resolve();
+			let done = () => resolve();
+			signal.addEventListener("abort", done, { once: true });
+			void pending.finally(() => {
+				signal.removeEventListener("abort", done);
+				resolve();
+			});
+		});
+		let refreshed = latestAgent ?? (await readConfig(directory)).agents?.[program];
+		if (refreshed && (binary === undefined || refreshed.binary === binary)) {
+			return refreshed.uses ?? [];
+		}
+		return [];
 	};
 	// The service's install checks its agent once connected; a machine about to pair checks first, so
 	// a pairing key isn't spent on an agent that can't start or isn't signed in. One that fails lets
@@ -1212,6 +1328,7 @@ export async function connect(
 				url,
 				machine,
 				command: plannerCommand,
+				...(plannerUses.length ? { plannerUses } : {}),
 				checkouts,
 				directory,
 				output,
@@ -1281,6 +1398,7 @@ export async function connect(
 						return await runWork(api, kind, claim, {
 							onAgent: agent =>
 								background("remember the agent", rememberAgent(agent, connectionToken)),
+							uses: resolveAgentUses,
 							checkouts,
 							directory,
 							command,
@@ -1500,6 +1618,9 @@ const HELP = [
 	"                                os:windows, and arch:x64) automatically and",
 	"                                refuses os:* or arch:* here.",
 	"  --planner-command COMMAND     Command that runs document Planners here.",
+	"  --planner-uses SERVICES       Comma-separated hosted services the Planner",
+	"                                declares (relay-git). Requires",
+	"                                --planner-command.",
 	"  --env KEY=VALUE               Repeatable. Saves a non-secret environment",
 	"                                variable in config.json for every launch's",
 	"                                agent and Planner. Refuses CHOPIN_* and PATH.",

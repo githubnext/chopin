@@ -1004,6 +1004,11 @@ export async function serverBuildsBases(url: string, signal: AbortSignal) {
 		&& response.value?.baseBuilds === true;
 }
 
+export async function serverGitRelay(url: string, signal: AbortSignal) {
+	let response = await imageRequest(url, "version", signal);
+	return response.ok && response.value?.gitRelay === true;
+}
+
 export async function baseBuildRequest(
 	url: string,
 	machine: string,
@@ -1549,6 +1554,8 @@ export type GitHubGrantRequest = {
 	run?: string;
 	/** The document's id, when the launch knows it. */
 	document?: string;
+	/** Hosted services the launch declared before spawn (for example, `["relay-git"]`). */
+	uses?: readonly string[];
 };
 
 function account(value: unknown): GitHubAccount | undefined {
