@@ -26,7 +26,7 @@ export class PostgresCopilotAnswerStore implements CopilotAnswerStore {
 					VALUES (
 						${answer.key}, ${answer.access}, ${models}::text::jsonb,
 						${answer.answeredAt},
-						COALESCE(
+						LEAST(
 							clock_timestamp() + ${lasts ?? null}::float8 * interval '1 millisecond',
 							${answer.expiresAt}::timestamptz
 						),
