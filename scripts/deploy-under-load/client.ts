@@ -30,6 +30,8 @@ const MERGE_BYTES = 64 * 1024;
 const WINDOW_FRAMES = 64;
 const WINDOW_BYTES = 4 * 1024 * 1024;
 const REPLAY_MS = 16;
+/** How long after the old socket closes to wait on a pending `/ws/handover` before falling back to `/ws`. */
+const HANDOVER_FALLBACK_MS = 1_000;
 
 export type Attempt = {
 	/** When the attempt started, after the loss. */
@@ -125,6 +127,7 @@ export class EditorClient {
 	/** Pre-connected make-before-break socket waiting on `/ws/handover` while `#socket` keeps serving. */
 	#handover: WebSocket | undefined;
 	#handoverLoss: Loss | undefined;
+	#handoverTimer: ReturnType<typeof setTimeout> | undefined;
 	#epoch: string | undefined;
 	#synced = false;
 	#stopped = false;
@@ -232,6 +235,8 @@ export class EditorClient {
 		clearTimeout(this.#pumping);
 		for (let waiting of this.#pending.values()) waiting.reject(new Lost("stopped"));
 		this.#pending.clear();
+		clearTimeout(this.#handoverTimer);
+		this.#handoverTimer = undefined;
 		this.#handover?.close(1000);
 		this.#handover = undefined;
 		this.#handoverLoss = undefined;
@@ -390,6 +395,17 @@ export class EditorClient {
 			}
 			if (kind === "restart" && this.#handover) {
 				this.#handoverLoss = current;
+				clearTimeout(this.#handoverTimer);
+				this.#handoverTimer = setTimeout(() => {
+					this.#handoverTimer = undefined;
+					if (this.#stopped || this.#socket || !this.#handover) return;
+					let pending = this.#handover;
+					let pendingLoss = this.#handoverLoss;
+					this.#handover = undefined;
+					this.#handoverLoss = undefined;
+					pending.close(1000);
+					if (pendingLoss) void this.#retry(pendingLoss);
+				}, HANDOVER_FALLBACK_MS);
 				return;
 			}
 			void this.#retry(current);
@@ -408,6 +424,8 @@ export class EditorClient {
 				next.close(1000);
 				return;
 			}
+			clearTimeout(this.#handoverTimer);
+			this.#handoverTimer = undefined;
 			this.#handover = undefined;
 			let openedAt = performance.now();
 			let previous = this.#socket;
@@ -446,6 +464,8 @@ export class EditorClient {
 		});
 		next.addEventListener("close", () => {
 			if (this.#handover !== next) return;
+			clearTimeout(this.#handoverTimer);
+			this.#handoverTimer = undefined;
 			this.#handover = undefined;
 			let pendingLoss = this.#handoverLoss;
 			this.#handoverLoss = undefined;
@@ -458,6 +478,8 @@ export class EditorClient {
 	/** Starts one attempt; `loss` is the outage it belongs to, with its attempts so far. */
 	#connect(loss: Loss | undefined): void {
 		if (this.#stopped) return;
+		clearTimeout(this.#handoverTimer);
+		this.#handoverTimer = undefined;
 		this.#handover?.close(1000);
 		this.#handover = undefined;
 		this.#handoverLoss = undefined;

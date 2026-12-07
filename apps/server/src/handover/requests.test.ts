@@ -267,3 +267,22 @@ test("finish() while still holding wakes parked standby requests immediately wit
 	expect(gate.heldCount).toBe(0);
 	expect(ran).toBe(false);
 });
+
+test("repeated cancelled and expired standby holds drop their waiters immediately with zero retained bookkeeping", async () => {
+	let gate = new Requests({ holdMs: 10, maxHeld: 2, exempt: () => false });
+	gate.hold();
+	for (let i = 0; i < 50; i++) {
+		let controller = new AbortController();
+		let pending = gate.handle(request(`/ws/handover?i=${i}`, "GET", controller.signal), OK);
+		controller.abort();
+		expect((await pending)!.status).toBe(503);
+		expect(gate.heldCount).toBe(0);
+	}
+	let expiring = await Promise.all([
+		gate.handle(request("/ws/handover?e=1"), OK),
+		gate.handle(request("/ws/handover?e=2"), OK),
+	]);
+	expect(expiring.map(r => r!.status)).toEqual([503, 503]);
+	expect(gate.heldCount).toBe(0);
+	expect(gate.release()).toMatchObject({ held: 52, expired: 2, rejectedAtCap: 0 });
+});
