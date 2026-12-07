@@ -113,13 +113,20 @@ Field formats and rules for `record`:
 A helper signs a `checkpoint` to attest a saved generation. The following fields appear in every checkpoint:
 
 - `document`, `chain` (the save history assigned by Chopin; resetting the Planner assigns a new chain so older checkpoints can't write to it), positive integer `generation`, `baseId`, 64-character lowercase hex `digest`, and `turn`.
-- Optional `copyOf`: 64-character lowercase hex attestation fingerprint of the saved point copied by a fork copier.
+- `copyOf`: Required for a fork copier (the exact 64-character lowercase hex attestation fingerprint of the saved point it copied) and omitted on every other checkpoint. Chopin rejects any checkpoint whose `copyOf` doesn't match the expected value (present and equal for a fork copy; absent otherwise).
 
 A sleep checkpoint that saves memory also carries all six memory fields together (or none of them):
 
 - `memory`, `state`, and `config`: each `{ "digest": HEX64, "bytes": POSITIVE_INT }`.
 - `parent`: positive integer generation or `null`.
-- `compat`: `{ "cpuFeatures", "vmm", "snapshotFormat", "firmware", "toolsDisk", "devices", "memoryBytes" }` describing the runner build.
+- `compat`: runner build profile with exact keys and value types:
+  - `cpuFeatures`: 64-character lowercase hex SHA-256 or `null`.
+  - `vmm`: 64-character lowercase hex SHA-256.
+  - `snapshotFormat`: nonnegative integer.
+  - `firmware`: 64-character lowercase hex SHA-256.
+  - `toolsDisk`: 64-character lowercase hex SHA-256 or `null`.
+  - `devices`: 64-character lowercase hex SHA-256.
+  - `memoryBytes`: positive integer.
 - `terminal`: boolean (`true` indicates the VM never ran after saving).
 
 Chopin enforces these rules when recording a checkpoint:
