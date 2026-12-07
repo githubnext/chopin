@@ -1495,8 +1495,10 @@ export class Sessions {
 			);
 		}
 		// Its person's admission is checked again, as their browser's next call would, before it
-		// counts as signed in.
-		let checks = [...this.#unvetted].map(id => () => this.#vet(id));
+		// counts as signed in. One denied by a refusal end under way waits until that settles.
+		let checks = [...this.#unvetted]
+			.filter(id => !this.#refusedNow(id))
+			.map(id => () => this.#vet(id));
 		this.#vettingAll = atMost(RESTORE_AT_ONCE, checks, check => check());
 		return restored.length;
 	}
@@ -1526,7 +1528,7 @@ export class Sessions {
 		let running = this.#vetting.get(id);
 		if (running) return running;
 		let current = this.#sessions.get(id);
-		if (!current || !this.#unvetted.has(id)) return Promise.resolve();
+		if (!current || !this.#unvetted.has(id) || this.#refusedNow(id)) return Promise.resolve();
 		// One GitHub couldn't answer for is asked again only after its wait, which grows with each
 		// failure, jittered, up to `VET_MAX_WAIT_MS`: an outage or a rate limit isn't asked into.
 		let waited = this.#vetWaits.get(id);
@@ -2370,8 +2372,9 @@ export class Sessions {
 	 * memory: what it hands over is `#handOver`'s to decide.
 	 */
 	async #resolve(current: MemorySession): Promise<MemorySession | undefined> {
+		if (this.#refusedNow(current.session.id)) return undefined;
 		let fresh = await this.#fresh(current);
-		if (!fresh) return undefined;
+		if (!fresh || this.#refusedNow(fresh.session.id)) return undefined;
 		let authorize = this.#options.authorize;
 		if (authorize) {
 			let allowed: boolean;
@@ -2380,7 +2383,10 @@ export class Sessions {
 			} catch (err) {
 				if (!(err instanceof GitHubError) || err.status !== 401) throw err;
 				let refreshed = await this.#rotate(fresh.session.id, fresh.revision);
-				if (!refreshed || this.#sessions.get(fresh.session.id) !== refreshed) return undefined;
+				if (
+					!refreshed || this.#sessions.get(fresh.session.id) !== refreshed
+					|| this.#refusedNow(refreshed.session.id)
+				) return undefined;
 				fresh = refreshed;
 				try {
 					allowed = await authorize(fresh.user, fresh.accessToken);
@@ -2404,7 +2410,9 @@ export class Sessions {
 			}
 			await this.#admitted(fresh);
 		}
-		if (this.#sessions.get(fresh.session.id) !== fresh) return undefined;
+		if (this.#sessions.get(fresh.session.id) !== fresh || this.#refusedNow(fresh.session.id)) {
+			return undefined;
+		}
 		this.#unvetted.delete(fresh.session.id);
 		return fresh;
 	}
@@ -2460,6 +2468,7 @@ export class Sessions {
 			if (this.#refreshes.get(id) === active) this.#refreshes.delete(id);
 			return this.#rotate(id, rejectedRevision);
 		}
+		if (this.#refusedNow(id)) return undefined;
 		let settled = Promise.withResolvers<MemorySession | undefined>();
 		let refresh = settled.promise;
 		this.#refreshes.set(id, refresh);
@@ -4328,6 +4337,18 @@ export class Sessions {
 				);
 			}
 		}));
+		// A restored login kept by storage that stayed unvetted while its person was denied is checked
+		// once no end or unanswered denial of theirs remains.
+		if (!this.#refusing.has(userId) && !this.#unanswered.has(userId)) {
+			let pending = [...this.#unvetted]
+				.filter(id => this.#sessions.get(id)?.session.userId === userId)
+				.map(id => () => this.#vet(id));
+			if (pending.length) {
+				let prev = this.#vettingAll;
+				this.#vettingAll = Promise.all([prev, atMost(RESTORE_AT_ONCE, pending, check => check())])
+					.then(() => {});
+			}
+		}
 	}
 
 	/** Whether login `id` is being ended as its person's refusal, or may have been (`revokedAtGitHub`). */

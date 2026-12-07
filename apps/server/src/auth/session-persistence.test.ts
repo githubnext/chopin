@@ -601,6 +601,112 @@ describe("encrypted hosted sessions", () => {
 		expect(next.isLive(issued.id)).toBe(false);
 	});
 
+	it("never runs takeover admission or refresh on a restored sign-in denied by a concurrent refusal, and checks a kept one once reconciled", async () => {
+		let { storage, clock, advance } = await fixture();
+		let writer = new Sessions(storage, true, clock, { persistence });
+		let deleted = await writer.issue("U_test", { ...grant, accessToken: "ghu_deleted" });
+		let at = clock();
+		expect(await storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
+		advance(1_000);
+		let kept = await writer.issue("U_test", { ...grant, accessToken: "ghu_kept" });
+		let authorized: string[] = [];
+		let refreshed = 0;
+		let next = new Sessions(storage, true, clock, {
+			persistence,
+			authorize: async (_user, token) => {
+				authorized.push(token);
+				return true;
+			},
+			refresh: async () => {
+				refreshed++;
+				return { ...grant, accessToken: "ghu_should_not_refresh" };
+			},
+		});
+		// Pause takeover's refusal read while a redelivery of the earlier refusal runs.
+		let lastRefusedAmong = storage.githubRefusals.lastRefusedAmong.bind(storage.githubRefusals);
+		let checked = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		storage.githubRefusals.lastRefusedAmong = async (...args) => {
+			storage.githubRefusals.lastRefusedAmong = lastRefusedAmong;
+			let result = await lastRefusedAmong(...args);
+			checked.resolve();
+			await answer.promise;
+			return result;
+		};
+		let restoring = next.restoreSealed();
+		await checked.promise;
+		await next.revokedAtGitHub("U_test", at, at);
+		answer.resolve();
+		await restoring;
+		await next.vetted();
+		// While denied, admission was never asked, no refresh started, and kept stays unvetted.
+		expect(authorized).toEqual([]);
+		expect(refreshed).toBe(0);
+		expect(next.isLive(kept.id)).toBe(false);
+		expect(next.signedIn("U_test")).toBe(false);
+		// Once the recheck reconciles storage, the kept login is vetted and served.
+		await next.recheckRefusals();
+		await next.refusalEnds();
+		await next.vetted();
+		expect(authorized).toEqual(["ghu_kept"]);
+		expect(refreshed).toBe(0);
+		expect(next.isLive(kept.id)).toBe(true);
+		expect(next.signedIn("U_test")).toBe(true);
+		expect((await next.forUser("U_test"))?.session.id).toBe(kept.id);
+		expect(next.isLive(deleted.id)).toBe(false);
+	});
+
+	it("never sends a deleted sign-in's token to takeover admission or refresh when a refusal removes it during restore", async () => {
+		let { storage, clock, advance } = await fixture();
+		let writer = new Sessions(storage, true, clock, { persistence });
+		let issued = await writer.issue("U_test", {
+			...grant,
+			accessToken: "ghu_gone",
+			accessExpiresIn: 60,
+		});
+		let authorized: string[] = [];
+		let refreshed = 0;
+		let next = new Sessions(storage, true, clock, {
+			persistence,
+			authorize: async (_user, token) => {
+				authorized.push(token);
+				return true;
+			},
+			refresh: async () => {
+				refreshed++;
+				return { ...grant, accessToken: "ghu_gone_refreshed" };
+			},
+		});
+		let lastRefusedAmong = storage.githubRefusals.lastRefusedAmong.bind(storage.githubRefusals);
+		let checked = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		storage.githubRefusals.lastRefusedAmong = async (...args) => {
+			storage.githubRefusals.lastRefusedAmong = lastRefusedAmong;
+			let result = await lastRefusedAmong(...args);
+			checked.resolve();
+			await answer.promise;
+			return result;
+		};
+		let restoring = next.restoreSealed();
+		await checked.promise;
+		let at = clock();
+		expect(await storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
+		await next.revokedAtGitHub("U_test", at, at);
+		advance(1_000);
+		await storage.githubRefusals.signedIn("U_test", clock());
+		answer.resolve();
+		await restoring;
+		await next.vetted();
+		expect(authorized).toEqual([]);
+		expect(refreshed).toBe(0);
+		await next.recheckRefusals();
+		await next.refusalEnds();
+		await next.vetted();
+		expect(authorized).toEqual([]);
+		expect(refreshed).toBe(0);
+		expect(next.isLive(issued.id)).toBe(false);
+	});
+
 	it("serves nothing of a sign-in stored while an end of its person was already deleting, once that delete removed it", async () => {
 		let { storage, clock } = await fixture();
 		let sessions = new Sessions(storage, true, clock, { persistence });
