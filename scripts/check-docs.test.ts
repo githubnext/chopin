@@ -9,6 +9,7 @@ import {
 	checkPins,
 	checkQuotedCopy,
 	checkScripts,
+	checkStorageTables,
 	type Facts,
 	producedBy,
 	slug,
@@ -38,6 +39,10 @@ function facts(overrides: Partial<Facts> = {}): Facts {
 			version: "1.0.114",
 			source: "packages/protocol/agents.ts",
 		}]]),
+		storageTables: new Map([[
+			"channels",
+			"apps/server/src/storage/postgres/migrations/001_init.sql",
+		]]),
 		read: path => pages.get(path) ?? "",
 		...overrides,
 	};
@@ -265,5 +270,22 @@ test("a pinned version is the one the code pins", () => {
 		+ "1.0.114. Write 1.0.114.",
 		"docs/chopin-cli.md:3: pins @bastani/atomic 0.10.31, but packages/protocol/agents.ts pins "
 		+ "0.11.0-alpha.1. Write 0.11.0-alpha.1.",
+	]);
+});
+
+test("every live PostgreSQL migration table is named in docs/storage.md", () => {
+	let problems = checkStorageTables(
+		docs(["docs/storage.md", "| `channels` | One row per document. |"]),
+		facts({
+			storageTables: new Map([
+				["channels", "apps/server/src/storage/postgres/migrations/001_init.sql"],
+				["fork_copies", "apps/server/src/storage/postgres/migrations/132_fork_copies.sql"],
+			]),
+		}),
+	);
+	expect(messages(problems)).toEqual([
+		"docs/storage.md:1: never names `fork_copies`, a live PostgreSQL table created by "
+		+ "apps/server/src/storage/postgres/migrations/132_fork_copies.sql. Document it in the schema "
+		+ "tables, or add it to EXCEPTIONS.storageTablesUndocumented with the reason.",
 	]);
 });
