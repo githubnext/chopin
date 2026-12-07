@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import type { Resolved } from "./checkouts";
 import type { GitHubToken } from "./github-token";
 import { createOutput } from "./output";
+import { serveWork } from "./connection";
 import { dispatchedPlanners } from "./planner";
 import { runWork } from "./run";
 import type { Launch } from "./sandbox";
@@ -558,179 +559,289 @@ test.skipIf(process.platform === "win32")(
 	60_000,
 );
 
+/**
+ * A Planner whose image the pool image helper refuses as too large to check, run by
+ * `dispatchedPlanners` against a Chopin, a snapshot engine and a helper standing in for theirs.
+ */
+async function tooLargePlanner(options: { yieldCloseMs?: number } = {}) {
+	let state = await mkdtemp(join(scratch, "state-"));
+	let root = await mkdtemp(join(scratch, "image-"));
+	let paths = {
+		engine: join(root, "engine"),
+		helper: join(root, "helper.sock"),
+		images: join(root, "images"),
+		baseCache: join(root, "base"),
+		staging: join(root, "staging"),
+		slotsDirectory: join(root, "slots"),
+		exportsDirectory: join(root, "exports"),
+	};
+	for (let folder of [paths.images, paths.baseCache, paths.staging, paths.slotsDirectory]) {
+		await mkdir(folder);
+	}
+	// The snapshot engine fetches the base; the helper then can't check it.
+	await writeFile(paths.engine, "#!/bin/sh\nprintf '{\"base\":{}}\\n'\n", { mode: 0o700 });
+	// Words that would read as an exit or a kind of failure, were they passed on.
+	let said =
+		"The digest of the base pool-base would read 30.0 GiB of data, more than the 24.0 GiB the helper can check before the connector stops waiting, so it isn't checked (permission denied, exit 127).";
+	let adopted = 0;
+	let helper = Bun.listen({
+		unix: paths.helper,
+		socket: {
+			data(socket, data) {
+				let request = JSON.parse(data.toString()) as { op: string };
+				if (request.op === "adopt-base") adopted++;
+				socket.end(
+					`${
+						JSON.stringify(
+							request.op === "status"
+								? { ok: true, op: "status", attached: false }
+								: request.op === "adopt-base"
+								? { ok: false, op: "adopt-base", code: "image-too-large", message: said }
+								: { ok: true, op: request.op },
+						)
+					}\n`,
+				);
+			},
+		},
+	});
+	let host = "account1.blob.core.windows.net";
+	let digest = "0".repeat(64);
+	let keyId = "a".repeat(16);
+	let expiresAt = Date.now() + 300_000;
+	let record = (fields: Record<string, unknown>) => ({
+		v: 1,
+		keyId: "b".repeat(16),
+		payload: Buffer.from(JSON.stringify({ purpose: "record", expiresAt, ...fields })).toString(
+			"base64url",
+		),
+		signature: "A".repeat(86),
+	});
+	let credential = {
+		type: "azure-sas",
+		sas: "grant",
+		expiresAt: new Date(expiresAt).toISOString(),
+	};
+	let failures: unknown[] = [];
+	/** Holds Chopin's answer to the Planner's restore status going back to ready, while set. */
+	let held: PromiseWithResolvers<void> | undefined;
+	let readied = 0;
+	let chopin = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			let path = new URL(request.url).pathname;
+			if (path === "/api/connector/planner") {
+				return Response.json({
+					token: `chopin_p_${"P".repeat(43)}`,
+					expiresAt: Date.now() + 15 * 60_000,
+					document: { id: "D_1", repository: "org/repo" },
+					ai: "chopin",
+					guest: true,
+				});
+			}
+			if (path === "/api/connector/snapshot-store") {
+				return Response.json({
+					url: `https://${host}/snapshots/repo/D_1`,
+					host,
+					credential,
+					chain: "planner-0",
+					record: record({ document: "D_1", generation: 0, digest, helperKeyId: keyId }),
+					base: {
+						id: "pool-base",
+						contentId: `base-${"c".repeat(32)}`,
+						rawSha256: digest,
+						compactSha256: digest,
+						url: `https://${host}/snapshots/repo/_bases/pool-base`,
+						host,
+						credential,
+						record: record({ baseId: "pool-base", digest, helperKeyId: keyId }),
+					},
+				});
+			}
+			if (path === "/api/connector/snapshot-store/status") {
+				if ((await request.json() as { state?: string }).state === "ready") {
+					readied++;
+					await held?.promise;
+				}
+				return new Response(null, { status: 204 });
+			}
+			if (path === "/api/connector/planner/failure") {
+				failures.push(await request.json());
+				return new Response(null, { status: 204 });
+			}
+			return Response.json({ error: "not-found" }, { status: 404 });
+		},
+	});
+	let shown = "";
+	let terminal = {
+		write: (text: string) => {
+			shown += text;
+			return true;
+		},
+	};
+	let abort = new AbortController();
+	let planners = dispatchedPlanners({
+		url: `http://127.0.0.1:${chopin.port}`,
+		machine: `chopin_m_${"M".repeat(43)}`,
+		command: [process.execPath, "-e", ""],
+		checkouts: machineCheckouts((await repositories()).upstream).checkouts,
+		directory: state,
+		output: createOutput(terminal, terminal, {}),
+		signal: abort.signal,
+		sandbox: hostSandbox(),
+		snapshot: paths,
+		failures: startFailures(state, state),
+		...options.yieldCloseMs === undefined ? {} : { yieldCloseMs: options.yieldCloseMs },
+	});
+	let stops = () => shown.split(`Stopped the Planner for D_1: ${said}`).length - 1;
+	return {
+		planners,
+		said,
+		state,
+		failures,
+		adopted: () => adopted,
+		readied: () => readied,
+		shown: () => shown,
+		stops,
+		/** Holds Chopin's answers to "ready" until `release`. */
+		hold() {
+			held = Promise.withResolvers<void>();
+			return () => held!.resolve();
+		},
+		async until(done: () => boolean, what: string) {
+			for (let deadline = Date.now() + 20_000; !done();) {
+				if (Date.now() > deadline) throw new Error(`${what}: ${shown}`);
+				await Bun.sleep(25);
+			}
+		},
+		async close() {
+			abort.abort();
+			held?.resolve();
+			await planners.stop();
+			helper.stop(true);
+			await chopin.stop(true);
+		},
+	};
+}
+
 test.skipIf(process.platform !== "linux")(
 	"a Planner whose image the pool image helper finds too large to check stops, in the helper's words, and isn't started again",
 	async () => {
-		let state = await mkdtemp(join(scratch, "state-"));
-		let root = await mkdtemp(join(scratch, "image-"));
-		let paths = {
-			engine: join(root, "engine"),
-			helper: join(root, "helper.sock"),
-			images: join(root, "images"),
-			baseCache: join(root, "base"),
-			staging: join(root, "staging"),
-			slotsDirectory: join(root, "slots"),
-			exportsDirectory: join(root, "exports"),
-		};
-		for (let folder of [paths.images, paths.baseCache, paths.staging, paths.slotsDirectory]) {
-			await mkdir(folder);
-		}
-		// The snapshot engine fetches the base; the helper then can't check it.
-		await writeFile(paths.engine, "#!/bin/sh\nprintf '{\"base\":{}}\\n'\n", { mode: 0o700 });
-		let said =
-			"The digest of the base pool-base would read 30.0 GiB of data, more than the 24.0 GiB the helper can check before the connector stops waiting, so it isn't checked (permission denied, exit 127).";
-		let adopted = 0;
-		let helper = Bun.listen({
-			unix: paths.helper,
-			socket: {
-				data(socket, data) {
-					let request = JSON.parse(data.toString()) as { op: string };
-					if (request.op === "adopt-base") adopted++;
-					socket.end(
-						`${
-							JSON.stringify(
-								request.op === "status"
-									? { ok: true, op: "status", attached: false }
-									: request.op === "adopt-base"
-									? { ok: false, op: "adopt-base", code: "image-too-large", message: said }
-									: { ok: true, op: request.op },
-							)
-						}\n`,
-					);
-				},
-			},
-		});
-		let host = "account1.blob.core.windows.net";
-		let digest = "0".repeat(64);
-		let keyId = "a".repeat(16);
-		let expiresAt = Date.now() + 300_000;
-		let record = (fields: Record<string, unknown>) => ({
-			v: 1,
-			keyId: "b".repeat(16),
-			payload: Buffer.from(JSON.stringify({ purpose: "record", expiresAt, ...fields })).toString(
-				"base64url",
-			),
-			signature: "A".repeat(86),
-		});
-		let credential = {
-			type: "azure-sas",
-			sas: "grant",
-			expiresAt: new Date(expiresAt).toISOString(),
-		};
-		let failures: unknown[] = [];
-		let chopin = Bun.serve({
-			hostname: "127.0.0.1",
-			port: 0,
-			async fetch(request) {
-				let path = new URL(request.url).pathname;
-				if (path === "/api/connector/planner") {
-					return Response.json({
-						token: `chopin_p_${"P".repeat(43)}`,
-						expiresAt: Date.now() + 15 * 60_000,
-						document: { id: "D_1", repository: "org/repo" },
-						ai: "chopin",
-						guest: true,
-					});
-				}
-				if (path === "/api/connector/snapshot-store") {
-					return Response.json({
-						url: `https://${host}/snapshots/repo/D_1`,
-						host,
-						credential,
-						chain: "planner-0",
-						record: record({ document: "D_1", generation: 0, digest, helperKeyId: keyId }),
-						base: {
-							id: "pool-base",
-							contentId: `base-${"c".repeat(32)}`,
-							rawSha256: digest,
-							compactSha256: digest,
-							url: `https://${host}/snapshots/repo/_bases/pool-base`,
-							host,
-							credential,
-							record: record({ baseId: "pool-base", digest, helperKeyId: keyId }),
-						},
-					});
-				}
-				if (path === "/api/connector/snapshot-store/status") {
-					return new Response(null, { status: 204 });
-				}
-				if (path === "/api/connector/planner/failure") {
-					failures.push(await request.json());
-					return new Response(null, { status: 204 });
-				}
-				return Response.json({ error: "not-found" }, { status: 404 });
-			},
-		});
-		let shown = "";
-		let terminal = {
-			write: (text: string) => {
-				shown += text;
-				return true;
-			},
-		};
-		let abort = new AbortController();
+		let image = await tooLargePlanner();
 		try {
-			let failed = startFailures(state, state);
-			let planners = dispatchedPlanners({
-				url: `http://127.0.0.1:${chopin.port}`,
-				machine: `chopin_m_${"M".repeat(43)}`,
-				command: [process.execPath, "-e", ""],
-				checkouts: machineCheckouts((await repositories()).upstream).checkouts,
-				directory: state,
-				output: createOutput(terminal, terminal, {}),
-				signal: abort.signal,
-				sandbox: hostSandbox(),
-				snapshot: paths,
-				failures: failed,
-			});
-			planners.assign([{ id: "D_1", url: "D_1" }]);
-			let poll = planners.changed();
-			for (let deadline = Date.now() + 20_000; !shown.includes("the Planner for D_1");) {
-				if (Date.now() > deadline) throw new Error(`It never said so: ${shown}`);
-				await Bun.sleep(50);
-			}
-			expect(shown).toContain(`Stopped the Planner for D_1: ${said}`);
+			image.planners.assign([{ id: "D_1", url: "D_1" }]);
+			await image.until(() => image.stops() === 1, "It never stopped");
 			// Asked once: a backoff's retry would come within the next few seconds.
 			await Bun.sleep(3_000);
-			expect(adopted).toBe(1);
-			expect(shown).not.toContain("Can't start the Planner");
-			// It isn't running, and Chopin's poll is asked again at once to hear so.
-			expect(planners.running()).toEqual([]);
-			expect(poll.aborted).toBe(true);
-			// Chopin naming it again, unchanged, doesn't start it again: it would be refused the same way.
-			planners.assign([{ id: "D_1", url: "D_1" }]);
-			planners.unchanged(["D_1"]);
+			expect(image.adopted()).toBe(1);
+			expect(image.shown()).not.toContain("Can't start the Planner");
+			// Still what Chopin assigns here, it stays in the Planner poll, which Chopin then holds as it
+			// holds any that matches what it assigns: the poll isn't asked again and again.
+			expect(image.planners.running()).toEqual(["D_1"]);
+			let planned = 0;
+			let polled: unknown[] = [];
+			let held = new AbortController();
+			let serving = serveWork({
+				connect: async () =>
+					({
+						close: async () => {},
+						tools: async () => ({ tools: [] }),
+						invoke: async () => ({ content: [] }),
+						async call(name: string, args: Record<string, unknown> = {}, signal?: AbortSignal) {
+							if (name !== "wait_for_work") return {};
+							if (Array.isArray(args.planners)) {
+								planned++;
+								polled.push(args.planners);
+								// As Chopin answers: at once while the poll names something else than it assigns.
+								if (JSON.stringify(args.planners) !== JSON.stringify(["D_1"])) {
+									await Bun.sleep(10);
+									return { kind: "planners", planners: [{ id: "D_1", url: "D_1" }] };
+								}
+							}
+							// Otherwise held, as a long poll is, until the connection ends.
+							let ends = AbortSignal.any([held.signal, ...signal ? [signal] : []]);
+							return await new Promise((_, reject) => {
+								if (ends.aborted) reject(new Error("Ended."));
+								ends.addEventListener("abort", () => reject(new Error("Ended.")), { once: true });
+							});
+						},
+					}) as unknown as Awaited<ReturnType<typeof remote>>,
+				run: async () => {},
+				signal: held.signal,
+				output: createOutput({ write: () => true }, { write: () => true }, {}),
+				planners: image.planners,
+			});
 			await Bun.sleep(1_500);
-			expect(adopted).toBe(1);
-			expect(planners.running()).toEqual([]);
+			expect(planned).toBe(1);
+			expect(polled).toEqual([["D_1"]]);
+			held.abort();
+			await serving;
+			// Chopin naming it again, unchanged, doesn't start it again: it would be refused the same way.
+			image.planners.assign([{ id: "D_1", url: "D_1" }]);
+			image.planners.unchanged(["D_1"]);
+			await Bun.sleep(1_500);
+			expect(image.adopted()).toBe(1);
 			// Someone asking for it again does, and it stops again the same way.
-			planners.assign([{ id: "D_1", url: "D_1" }], undefined, ["D_1"]);
-			let stoppedAgain = () =>
-				adopted >= 2 && shown.split(`Stopped the Planner for D_1: ${said}`).length === 3;
-			for (let deadline = Date.now() + 20_000; !stoppedAgain();) {
-				if (Date.now() > deadline) throw new Error(`It never started again: ${shown}`);
-				await Bun.sleep(50);
-			}
-			expect(shown.split(`Stopped the Planner for D_1: ${said}`)).toHaveLength(3);
-			expect(planners.running()).toEqual([]);
+			image.planners.assign([{ id: "D_1", url: "D_1" }], undefined, ["D_1"]);
+			await image.until(
+				() => image.adopted() === 2 && image.stops() === 2,
+				"It never started again",
+			);
 			// Chopin is told once for each stop, as it is told any start that stopped, and nothing of the
 			// helper's words: words that read as an exit or a kind of failure change neither.
 			let told = {
 				document: "D_1",
 				failure: { attempts: 1, how: "", reason: "other", at: expect.any(Number) },
 			};
-			expect(failures).toEqual([told, told]);
+			expect(image.failures).toEqual([told, told]);
 			// chopin status says it stopped, in the helper's words.
-			let recorded = (await readdir(state)).find(name => name.endsWith(".failures.json"))!;
-			expect(JSON.parse(await readFile(join(state, recorded), "utf8"))).toEqual([
-				expect.objectContaining({ kind: "planner", document: "D_1", how: said, stopped: true }),
+			let recorded = (await readdir(image.state)).find(name => name.endsWith(".failures.json"))!;
+			expect(JSON.parse(await readFile(join(image.state, recorded), "utf8"))).toEqual([
+				expect.objectContaining({
+					kind: "planner",
+					document: "D_1",
+					how: image.said,
+					stopped: true,
+				}),
 			]);
-			abort.abort();
-			await planners.stop();
 		} finally {
-			abort.abort();
-			helper.stop(true);
-			await chopin.stop(true);
+			await image.close();
+		}
+	},
+	60_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+	"someone asking for a Planner again while its stop for a too-large image is still being recorded starts it again",
+	async () => {
+		let image = await tooLargePlanner();
+		try {
+			let release = image.hold();
+			image.planners.assign([{ id: "D_1", url: "D_1" }]);
+			// Stopped, and still telling Chopin its restore status is back to ready.
+			await image.until(() => image.stops() === 1 && image.readied() === 1, "It never stopped");
+			image.planners.assign([{ id: "D_1", url: "D_1" }], undefined, ["D_1"]);
+			release();
+			await image.until(() => image.adopted() === 2 && image.stops() === 2, "The retry was lost");
+		} finally {
+			await image.close();
+		}
+	},
+	60_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a Planner stopped for a too-large image that Chopin withdraws as it yields leaves at once, with nothing to wait for",
+	async () => {
+		let image = await tooLargePlanner({ yieldCloseMs: 30_000 });
+		try {
+			image.planners.assign([{ id: "D_1", url: "D_1" }]);
+			await image.until(() => image.stops() === 1, "It never stopped");
+			image.planners.assign([], undefined, undefined, ["D_1"]);
+			expect(image.planners.leaving()).toEqual(["D_1"]);
+			await image.until(() => image.planners.leaving().length === 0, "It waited out its yield");
+		} finally {
+			await image.close();
 		}
 	},
 	60_000,

@@ -205,8 +205,10 @@ export function dispatchedPlanners(options: {
 		let late: ReturnType<typeof setTimeout> | undefined;
 		if (yielded) {
 			backend.yielded = true;
-			// One that exited by itself waits on Chopin's answer, which this is.
+			// One that exited by itself waits on Chopin's answer, which this is; one stopped for good has
+			// nothing running to wait for.
 			if (backend.exited) backend.exited(false);
+			else if (backend.halted) backend.halted(false);
 			else if (backend.hurry) backend.stop.abort();
 			else {
 				late = later(
@@ -236,8 +238,9 @@ export function dispatchedPlanners(options: {
 		}
 	};
 	return {
-		running: () =>
-			[...running].filter(([, backend]) => !backend.exited && !backend.halted).map(([id]) => id),
+		// One stopped for good stays named: Chopin still assigns it here, and holds a poll that names
+		// what it assigns, where it would answer one that leaves it out at once, again and again.
+		running: () => [...running].filter(([, backend]) => !backend.exited).map(([id]) => id),
 		leaving: () => [...departing].filter(([, backend]) => backend.yielded).map(([id]) => id),
 		changed: () => changes.signal,
 		assign(
@@ -329,8 +332,6 @@ export function dispatchedPlanners(options: {
 							backend.halted = answer;
 							signal.addEventListener("abort", stopped, { once: true });
 							if (signal.aborted) stopped();
-							// The poll no longer names it as running: Chopin hears so now.
-							else changed();
 						}),
 				});
 				running.set(id, backend);
@@ -631,6 +632,8 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			// An image larger than the pool image helper can check stays so: started again, it would be
 			// refused again, so it stops, in the helper's words, which name its size and the limit.
 			if (error instanceof ConnectorError && error.code === "pool-image-too-large") {
+				// Held from now, so someone asking for it again while its stop is recorded isn't lost.
+				let resumed = options.held?.();
 				output.error(`Stopped the Planner for ${shownText(shown)}: ${shownText(message)}`);
 				await reportSnapshotStatus(options.url, options.machine, credential.token, "ready", signal)
 					.catch(() => {});
@@ -643,8 +646,8 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				});
 				// Chopin is told only that it failed: none of the helper's words reach it.
 				report(reportedAs, { attempts: 1, how: "", reason: "other", at: Date.now() });
-				// Not running, and not started again unless someone asks for it.
-				if (!options.held || !(await options.held())) return;
+				// Not started again unless someone asks for it.
+				if (!resumed || !(await resumed)) return;
 				continue;
 			}
 			output.error(`Can't start the Planner for ${shownText(shown)}: ${shownText(message)}`);
