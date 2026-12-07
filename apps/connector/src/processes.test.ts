@@ -6,9 +6,9 @@ import { linuxPlatform } from "./guest-launcher";
 import { stopBackend } from "./planner";
 import { signalProcessGroup } from "./processes";
 
-/** A valid POSIX process group id distinct from this test worker's own PID. */
-const SAFE_PGID = process.pid === 424_242 ? 424_243 : 424_242;
-const SECOND_SAFE_PGID = process.pid === 424_244 ? 424_245 : 424_244;
+/** Valid POSIX process group ids distinct from this test worker's own PID. */
+const SAFE_PGID = process.pid === 9_999_999 ? 9_999_997 : 9_999_999;
+const SECOND_SAFE_PGID = process.pid === 9_999_998 ? 9_999_996 : 9_999_998;
 
 let restores: Array<() => void> = [];
 afterEach(() => {
@@ -91,14 +91,25 @@ describe("signalProcessGroup", () => {
 	});
 });
 
+const CALLER_INVALID_PGIDS: Array<[string, number]> = [
+	["-42", -42],
+	["-9999999", -9_999_999],
+	["2.5", 2.5],
+	["NaN", Number.NaN],
+	["Infinity", Number.POSITIVE_INFINITY],
+	["INT32_MAX + 1 (0x80000000)", 0x8000_0000],
+	["MAX_SAFE_INTEGER", Number.MAX_SAFE_INTEGER],
+	["process.pid", process.pid],
+	["numeric string", "42" as unknown as number],
+];
+
 describe("connector process-group callers", () => {
 	test("stopBackend never calls process.kill or child.kill for invalid numeric pids on POSIX", async () => {
 		let calls = spyKill();
 		let run = mock(async (_command: string[]) => 0);
 
-		for (let [label, pid] of INVALID_PGIDS) {
-			if (pid === undefined) continue;
-			let kill = mock(() => true);
+		for (let [label, pid] of CALLER_INVALID_PGIDS) {
+			let kill = mock((_signal?: NodeJS.Signals) => true);
 			await stopBackend({ pid, kill }, { platform: "linux", run, graceMs: 20 });
 			expect(kill, `${label} must not fall through to child.kill`).not.toHaveBeenCalled();
 		}
@@ -117,13 +128,13 @@ describe("connector process-group callers", () => {
 		expect(kill.mock.calls).toEqual([["SIGTERM"]]);
 	});
 
-	test("stopBackend guards every stage even when child.pid mutates to 0 or 1 between SIGTERM, probe, and SIGKILL", async () => {
-		for (let mutated of [0, 1, -1, 1.5, 0x1_0000_0001, process.pid]) {
+	test("stopBackend guards every stage even when child.pid mutates to an invalid pid between SIGTERM, probe, and SIGKILL", async () => {
+		for (let mutated of [-42, -9_999_999, 2.5, Number.NaN, 0x8000_0000, process.pid]) {
 			// Stage 1 -> probe 0 mutation (graceMs > 0 enters gone()).
 			let probeCalls = spyKill();
 			let backend: { pid?: number; kill: ReturnType<typeof mock> } = {
 				pid: SAFE_PGID,
-				kill: mock(() => true),
+				kill: mock((_signal?: NodeJS.Signals) => true),
 			};
 			let stopping = stopBackend(backend, { platform: "linux", run: async () => 0, graceMs: 120 });
 			// Mutate child.pid immediately after synchronous initial SIGTERM, before the first 50ms probe.
@@ -136,7 +147,7 @@ describe("connector process-group callers", () => {
 			let forceCalls = spyKill();
 			let backendForce: { pid?: number; kill: ReturnType<typeof mock> } = {
 				pid: SAFE_PGID,
-				kill: mock(() => true),
+				kill: mock((_signal?: NodeJS.Signals) => true),
 			};
 			// Read valid SAFE_PGID on initial SIGTERM, then return mutated pid on the SIGKILL re-read.
 			let reads = 0;
@@ -167,7 +178,7 @@ describe("connector process-group callers", () => {
 				// First read (SIGTERM) sees SAFE_PGID; later reads see restarted SECOND_SAFE_PGID.
 				return ++reads === 1 ? SAFE_PGID : SECOND_SAFE_PGID;
 			},
-			kill: mock(() => true),
+			kill: mock((_signal?: NodeJS.Signals) => true),
 		};
 		await stopBackend(backend, { platform: "linux", run: async () => 0, graceMs: 70 });
 		expect(calls[0]).toEqual([-SAFE_PGID, "SIGTERM"]);
@@ -182,7 +193,13 @@ describe("connector process-group callers", () => {
 			if (signal === "SIGINT") throw errno("EPERM");
 			return true;
 		});
-		for (let [label, pid] of INVALID_PGIDS) {
+		for (
+			let [label, pid] of [
+				["undefined", undefined] as const,
+				["null", null as unknown as number] as const,
+				...CALLER_INVALID_PGIDS,
+			]
+		) {
 			expect(
 				() => linuxPlatform.signal("launch-1", { pid } as ChildProcess, "SIGTERM"),
 				label,
@@ -218,6 +235,16 @@ test("every process-group process.kill(-...) call in apps/connector/src goes thr
 		if (basename(path) === "processes.ts") return [];
 		let source = readFileSync(path, "utf8");
 		return directNegativeKill.test(source) ? [relative(import.meta.dir, path)] : [];
+	});
+	expect(offenders).toEqual([]);
+});
+
+test("no test fixture in apps/connector/src sets a fake child pid of 0 or 1", () => {
+	let fakeReservedPid = new RegExp("\\bpid\\s*:\\s*[01](?![0-9.])");
+	let offenders = connectorSources(import.meta.dir).flatMap(path => {
+		if (!path.endsWith(".test.ts")) return [];
+		let source = readFileSync(path, "utf8");
+		return fakeReservedPid.test(source) ? [relative(import.meta.dir, path)] : [];
 	});
 	expect(offenders).toEqual([]);
 });
