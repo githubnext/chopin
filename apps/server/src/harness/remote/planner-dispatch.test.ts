@@ -5506,6 +5506,29 @@ describe("a person asking for a Planner that is not there", () => {
 		await runtime.plannerAsked(channel.id, "chat-retry");
 		expect(await desk.poll([], 400)).not.toHaveProperty("retry");
 	});
+
+	it("gives a Retry its whole minute to be heard from when it is asked, however long finding its machine took", async () => {
+		let { machine, runtime, channel, visit, url, storage, skew } = await dispatchServer();
+		let laptop = await machine("laptop");
+		await visit();
+		expect((await laptop.poll([])).kind).toBe("planners");
+		// Reading where its Planner starts takes over a minute.
+		let read = storage.channels.get.bind(storage.channels);
+		let slow = true;
+		storage.channels.get = (async (id: string) => {
+			if (slow && (new Error().stack ?? "").includes("plannerStarting")) {
+				slow = false;
+				skew.ms += 61_000;
+			}
+			return read(id);
+		}) as typeof storage.channels.get;
+		await runtime.plannerAsked(channel.id, "chat-retry");
+		expect(await laptop.poll([channel.id], 3_000)).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+			retry: [channel.id],
+		});
+	});
 });
 
 describe("a burst of documents a Planner turn makes", () => {

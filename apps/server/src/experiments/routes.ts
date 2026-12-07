@@ -3227,7 +3227,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let starting = await plannerStarting(channel.id);
 			if (starting) {
 				let asked = retryAsked.get(starting.machineId) ?? new Map<string, number>();
-				asked.set(channel.id, now);
+				asked.set(channel.id, monotonic());
 				retryAsked.set(starting.machineId, asked);
 			}
 		}
