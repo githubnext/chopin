@@ -922,119 +922,124 @@ export class PlannerAttachments {
 	 * whose stored owner is no longer the login it named, ends and its row with it. Until its
 	 * window runs out a hold a cut closed is shown as attached. Only this process is given that
 	 * window: its row is rewritten without it, so a process that starts after this one crashed
-	 * finds the hold of a link that had already dropped, disconnected.
+	 * finds the hold of a link that had already dropped, disconnected. Each document's hold is
+	 * rebuilt apart from every other's, and they are rebuilt together, so a process with many is
+	 * ready in about one hold's reads.
 	 */
 	async restore(rows: StoredPlannerLinkHold[]): Promise<void> {
 		let now = this.#auth.clock();
-		for (let row of rows) {
-			let channel = await this.#auth.storage.channels.get(row.channelId);
-			let agent = row.ownerSessionId !== undefined
-				? (await this.#auth.storage.channels.readAgent(row.channelId, now))?.agent
-				: undefined;
-			let stale = !channel || channel.archivedAt
-				|| (row.machineId !== undefined
-					&& !await this.#options.machineMay(
-						row.machineId,
-						"planner-link",
-						row.channelId,
-						row.userId,
-					))
-				|| (row.ownerSessionId !== undefined
-					&& (agent?.ownerSessionId !== row.ownerSessionId || agent.generation !== row.generation));
-			let hold: Hold = {
-				channelId: row.channelId,
-				userId: row.userId,
-				login: row.login,
-				ownerSessionId: row.ownerSessionId ?? "",
-				generation: row.generation,
-				...(row.machineId !== undefined ? { machineId: row.machineId } : {}),
-				...(row.machine !== undefined ? { machine: row.machine } : {}),
-				restored: true,
-				persisted: true,
-			};
-			if (stale) {
-				for (let { aiLaunchId } of row.sessions) {
-					if (aiLaunchId) this.#options.endAi?.(aiLaunchId);
-				}
-				// A turn handed over with it is not taken back; Chat still says what its writes came to.
-				for (let session of row.sessions) {
-					if (session.turn) this.#handed(row, session.id, session.turn, false, now);
-				}
-				this.#forgetRow(hold);
-				continue;
-			}
-			// A session is kept only for a question its client waits on, an answer it has not
-			// acknowledged, or a turn its client was told to keep running (`turn-handover`). An earlier
-			// release also kept one for a workflow run, which nothing keeps now.
-			let sessions = row.sessions.filter(session =>
-				session.waiting.length > 0 || session.owed.length > 0 || session.turn !== undefined
-			);
-			for (let { aiLaunchId } of row.sessions.filter(session => !sessions.includes(session))) {
+		await Promise.all(rows.map(row => this.#restoreRow(row, now)));
+	}
+
+	/** One document's hold, as `restore` rebuilds it. */
+	async #restoreRow(row: StoredPlannerLinkHold, now: Date): Promise<void> {
+		let channel = await this.#auth.storage.channels.get(row.channelId);
+		let agent = row.ownerSessionId !== undefined
+			? (await this.#auth.storage.channels.readAgent(row.channelId, now))?.agent
+			: undefined;
+		let stale = !channel || channel.archivedAt
+			|| (row.machineId !== undefined
+				&& !await this.#options.machineMay(
+					row.machineId,
+					"planner-link",
+					row.channelId,
+					row.userId,
+				))
+			|| (row.ownerSessionId !== undefined
+				&& (agent?.ownerSessionId !== row.ownerSessionId || agent.generation !== row.generation));
+		let hold: Hold = {
+			channelId: row.channelId,
+			userId: row.userId,
+			login: row.login,
+			ownerSessionId: row.ownerSessionId ?? "",
+			generation: row.generation,
+			...(row.machineId !== undefined ? { machineId: row.machineId } : {}),
+			...(row.machine !== undefined ? { machine: row.machine } : {}),
+			restored: true,
+			persisted: true,
+		};
+		if (stale) {
+			for (let { aiLaunchId } of row.sessions) {
 				if (aiLaunchId) this.#options.endAi?.(aiLaunchId);
 			}
-			let length = row.handoverUntil
-					&& this.#auth.clock().getTime() - row.suspendedAt.getTime() <= HOLD_STALE_MS
-				? row.handoverUntil.getTime() - row.suspendedAt.getTime()
-				: undefined;
-			let turns = sessions.filter(session => session.turn !== undefined);
-			// Before the hold is shown, so a crash from here on leaves a row with no window, and with no
-			// turn to take back: a turn handed over is taken back once, by this process, or by none. A
-			// write that fails leaves the row as it was: the window the client was told is still given,
-			// but a turn whose row still holds it is only ended, never taken back.
-			let consumed = false;
-			if ((length !== undefined || turns.length > 0) && this.#options.store) {
-				try {
-					await this.#options.store.put({
-						...row,
-						sessions: sessions.map(({ turn: _turn, ...session }) => session),
-						handoverUntil: undefined,
-					});
-					consumed = true;
-				} catch (error) {
-					console.error("[agent] keeping a remote Planner's link state failed:", error);
-				}
+			// A turn handed over with it is not taken back; Chat still says what its writes came to.
+			for (let session of row.sessions) {
+				if (session.turn) this.#handed(row, session.id, session.turn, false, now);
 			}
-			// The turn waits for its client at least as long as the window and as long as the client was
-			// told to keep it, counted from here.
-			let handed = new Map(turns.map(session => [
-				session.id,
-				this.#handed(
-					row,
-					session.id,
-					session.turn!,
-					consumed,
-					new Date(
-						this.#auth.clock().getTime() + Math.max(length ?? 0, session.turn!.withinMs),
-					),
-				),
-			]));
-			if (sessions.length > 0) {
-				let open = this.#options.openDocument;
-				hold.parked = AgentLink.rebuilt(row.channelId, sessions, {
-					lapse: () => this.#lapsed(hold, hold.parked!),
-					...(open ? { open: () => open(row.channelId) } : {}),
-					...(this.#options.endAi ? { endAi: this.#options.endAi } : {}),
-					...(this.#options.aiHeld ? { aiHeld: this.#options.aiHeld } : {}),
-					handed: id => {
-						let turn = handed.get(id);
-						return turn?.state === "waiting" ? turn : undefined;
-					},
+			this.#forgetRow(hold);
+			return;
+		}
+		// A session is kept only for a question its client waits on, an answer it has not
+		// acknowledged, or a turn its client was told to keep running (`turn-handover`). An earlier
+		// release also kept one for a workflow run, which nothing keeps now.
+		let sessions = row.sessions.filter(session =>
+			session.waiting.length > 0 || session.owed.length > 0 || session.turn !== undefined
+		);
+		for (let { aiLaunchId } of row.sessions.filter(session => !sessions.includes(session))) {
+			if (aiLaunchId) this.#options.endAi?.(aiLaunchId);
+		}
+		let length = row.handoverUntil
+				&& this.#auth.clock().getTime() - row.suspendedAt.getTime() <= HOLD_STALE_MS
+			? row.handoverUntil.getTime() - row.suspendedAt.getTime()
+			: undefined;
+		let turns = sessions.filter(session => session.turn !== undefined);
+		// Before the hold is shown, so a crash from here on leaves a row with no window, and with no
+		// turn to take back: a turn handed over is taken back once, by this process, or by none. A
+		// write that fails leaves the row as it was: the window the client was told is still given,
+		// but a turn whose row still holds it is only ended, never taken back.
+		let consumed = false;
+		if ((length !== undefined || turns.length > 0) && this.#options.store) {
+			try {
+				await this.#options.store.put({
+					...row,
+					sessions: sessions.map(({ turn: _turn, ...session }) => session),
+					handoverUntil: undefined,
 				});
+				consumed = true;
+			} catch (error) {
+				console.error("[agent] keeping a remote Planner's link state failed:", error);
 			}
-			this.#holds.set(row.channelId, hold);
-			// The window is the length the cut gave, counted from here: the cut could not know when
-			// its lease would be released, and this is after it was, however long the steps between
-			// its write and its release took and however late this process took the lease. Only a
-			// row older than `HOLD_STALE_MS` is no window's: no process was started to take it back.
-			let taken = this.#auth.clock();
-			if (length !== undefined) {
-				hold.handoverUntil = new Date(taken.getTime() + length);
-				hold.handoverTimer = setTimeout(() => void this.#windowEnded(hold), length);
-				hold.handoverTimer.unref?.();
-			} else if (!hold.parked) {
-				// A window that ran out while no process was there, for a client with nothing to resume.
-				this.#startGrace(hold);
-			}
+		}
+		// The turn waits for its client at least as long as the window and as long as the client was
+		// told to keep it, counted from here.
+		let handed = new Map(turns.map(session => [
+			session.id,
+			this.#handed(
+				row,
+				session.id,
+				session.turn!,
+				consumed,
+				new Date(
+					this.#auth.clock().getTime() + Math.max(length ?? 0, session.turn!.withinMs),
+				),
+			),
+		]));
+		if (sessions.length > 0) {
+			let open = this.#options.openDocument;
+			hold.parked = AgentLink.rebuilt(row.channelId, sessions, {
+				lapse: () => this.#lapsed(hold, hold.parked!),
+				...(open ? { open: () => open(row.channelId) } : {}),
+				...(this.#options.endAi ? { endAi: this.#options.endAi } : {}),
+				...(this.#options.aiHeld ? { aiHeld: this.#options.aiHeld } : {}),
+				handed: id => {
+					let turn = handed.get(id);
+					return turn?.state === "waiting" ? turn : undefined;
+				},
+			});
+		}
+		this.#holds.set(row.channelId, hold);
+		// The window is the length the cut gave, counted from here: the cut could not know when
+		// its lease would be released, and this is after it was, however long the steps between
+		// its write and its release took and however late this process took the lease. Only a
+		// row older than `HOLD_STALE_MS` is no window's: no process was started to take it back.
+		let taken = this.#auth.clock();
+		if (length !== undefined) {
+			hold.handoverUntil = new Date(taken.getTime() + length);
+			hold.handoverTimer = setTimeout(() => void this.#windowEnded(hold), length);
+			hold.handoverTimer.unref?.();
+		} else if (!hold.parked) {
+			// A window that ran out while no process was there, for a client with nothing to resume.
+			this.#startGrace(hold);
 		}
 	}
 

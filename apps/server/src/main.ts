@@ -5969,8 +5969,11 @@ try {
 				}
 			}
 			// Which documents are in use lived in the process that has gone, and a machine is asked to
-			// run only the Planners of documents in use: one told it runs none stops its backend.
-			for (let row of rows) if (row.machineId) await experiments!.plannerSeen(row.channelId);
+			// run only the Planners of documents in use: one told it runs none stops its backend. Each
+			// document apart, and all together, as the holds are restored.
+			await Promise.all(
+				rows.filter(row => row.machineId).map(row => experiments!.plannerSeen(row.channelId)),
+			);
 		});
 	}
 	await timed("experiments", () => experiments!.restoreInvestigations());

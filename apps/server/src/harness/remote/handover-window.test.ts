@@ -18,7 +18,12 @@ import { answerBy, askOnce, PlannerAsks, PlannerAttachments, untilAnswer } from 
 import { holdsMachineMay } from "../../testing/machine-may";
 
 import type { DocumentRoom } from "../../agent/tools";
-import type { Lease, PlannerHeldSession, PlannerLinkHold } from "../../storage/model";
+import type {
+	Lease,
+	PlannerHeldSession,
+	PlannerLinkHold,
+	StoredPlannerLinkHold,
+} from "../../storage/model";
 import type { PlannerAttachment, PlannerAttachmentOptions } from "./attachments";
 import type { RemotePlanner } from "./registry";
 import type { AgentAi } from "./endpoint";
@@ -885,6 +890,49 @@ describe("a remote Planner whose link a cut closed", () => {
 		await until(() => d.first.attachments.status(d.channel.id).state === "held");
 		let rows = d.first.attachments.freeze(WINDOW_MS);
 		expect(rows).toEqual([]);
+	});
+});
+
+describe("the holds a cut left, as the next process restores them", () => {
+	it("are restored together, so a process with many is ready in about one hold's reads, not all of theirs", async () => {
+		let { auth } = await linkAuth();
+		let rows: StoredPlannerLinkHold[] = [];
+		for (let index = 0; index < 10; index++) {
+			let channel = await auth.storage.channels.create({
+				id: crypto.randomUUID(),
+				repositoryId: "R_score",
+				repositoryOwner: "octo-org",
+				repositoryName: "score",
+				title: `Document ${index}`,
+				createdBy: "U_member",
+				now: new Date(),
+			});
+			rows.push({
+				channelId: channel.id,
+				userId: "U_member",
+				login: "member",
+				generation: 0,
+				sessions: [],
+				suspendedAt: new Date(),
+				handoverUntil: new Date(Date.now() + 60_000),
+				fencing: 1,
+			});
+		}
+		// Each hold's document is read in 40 ms, as a database under a hand-over's load answers.
+		let get = auth.storage.channels.get.bind(auth.storage.channels);
+		auth.storage.channels.get = async (...args: Parameters<typeof get>) => {
+			await Bun.sleep(40);
+			return await get(...args);
+		};
+		let attachments = new PlannerAttachments(auth as never, 60_000, {
+			machineMay: holdsMachineMay(auth.storage),
+		});
+		cleanups.push(() => attachments.close());
+		let start = performance.now();
+		await attachments.restore(rows);
+		// One after another they would take 400 ms.
+		expect(performance.now() - start).toBeLessThan(200);
+		for (let row of rows) expect(attachments.reconnecting(row.channelId)).toBe(true);
 	});
 });
 
