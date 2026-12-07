@@ -1,0 +1,406 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { type ChildProcess, spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { connect, createServer, type Server, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { GuestLauncher } from "./guest-channel";
+import { startForwarder } from "./guest-forwarder";
+import { serveLauncher } from "./guest-launcher";
+import { windowsBootId, windowsPlatform } from "./guest-launcher-windows";
+import type { Ended, Offsets, Stream } from "./guest-protocol";
+import { LAUNCH_LINE } from "./sandbox-proxy";
+import type { SessionHelper } from "./windows-helper";
+import type { FolderAccess } from "./windows-sandbox";
+import type { Session, WindowsSessions } from "./windows-session";
+
+type Log = string[];
+
+let cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+	for (let cleanup of cleanups.toReversed()) await cleanup();
+	cleanups = [];
+});
+
+/**
+ * Stand-in MXC sessions that log each step. A session's program runs here, in a process group of its
+ * own, which its session's stop ends. `fail` names a step that fails once.
+ */
+function fakeSessions(log: Log, fail: { step?: "provision" | "start" } = {}) {
+	let made = 0;
+	let running = new Map<string, ChildProcess>();
+	return {
+		appId: "chopin-guest",
+		async provision() {
+			if (fail.step === "provision") {
+				fail.step = undefined;
+				throw new Error("Windows couldn't create the agent's session.");
+			}
+			made++;
+			let session: Session = {
+				id: String(made),
+				sandboxId: `iso:${made}`,
+				agentUserName: `A${made}`,
+				agentUserSid: `S-1-5-21-1-2-3-${1000 + made}`,
+			};
+			log.push(`provision ${session.agentUserName}`);
+			return session;
+		},
+		async start(session: Session) {
+			log.push(`start ${session.agentUserName}`);
+			if (fail.step === "start") {
+				fail.step = undefined;
+				throw new Error("Windows couldn't start the agent's session.");
+			}
+		},
+		exec(
+			session: Session,
+			launch: {
+				command: string[];
+				cwd: string;
+				env: Record<string, string | undefined>;
+				stdin: "pipe" | "ignore";
+			},
+		) {
+			log.push(`exec ${session.agentUserName} in ${launch.cwd}: ${launch.command.join(" ")}`);
+			let child = spawn(launch.command[0]!, launch.command.slice(1), {
+				cwd: "/",
+				env: launch.env as Record<string, string>,
+				stdio: [launch.stdin, "pipe", "pipe"],
+				detached: true,
+			});
+			running.set(session.agentUserName, child);
+			return child;
+		},
+		async end(session: Session, stopped?: () => Promise<void>) {
+			log.push(`stop ${session.agentUserName}`);
+			let child = running.get(session.agentUserName);
+			try {
+				if (child?.pid) process.kill(-child.pid, "SIGKILL");
+			} catch { /* It ended already. */ }
+			await stopped?.();
+			// Windows takes a moment to delete the account.
+			await new Promise(resolve => setTimeout(resolve, 20));
+			log.push(`deprovision ${session.agentUserName}`);
+		},
+	} as unknown as WindowsSessions;
+}
+
+/** A stand-in session helper that logs, and keeps each relay secret it is given by account. */
+function fakeHelper(log: Log, secrets: Map<string, string>): SessionHelper {
+	return {
+		async join(request) {
+			log.push(`join ${request.agentUserName} ${request.group}`);
+			return "S-1-5-21-1-2-3-9000";
+		},
+		async attach(request) {
+			log.push(`attach ${request.agentUserName} to ${request.proxyPort}`);
+			secrets.set(request.agentUserName, request.secret);
+			return { compartment: 2 };
+		},
+		async detach(agentUserName) {
+			log.push(`detach ${agentUserName}`);
+		},
+		async sweep() {
+			log.push("sweep networks");
+			return [];
+		},
+		async ended() {
+			return new Map();
+		},
+		async pool() {
+			return { memoryUsed: 0, launches: 0, sharedBudget: false };
+		},
+		async drop() {},
+		async status() {
+			return "test";
+		},
+		async probe() {},
+	};
+}
+
+function fakeFolders(log: Log): FolderAccess {
+	return {
+		async own() {},
+		async lend(folder, sid, mode) {
+			log.push(`lend ${folder} to ${sid} to ${mode}`);
+		},
+		async take() {},
+		async show() {
+			return true;
+		},
+	};
+}
+
+/** A stand-in for the host's proxy for a slot: it records what each connection brings. */
+async function hostProxy() {
+	let received: Buffer[] = [];
+	let sockets: Socket[] = [];
+	let server: Server = createServer(socket => {
+		sockets.push(socket);
+		socket.on("data", (chunk: Buffer) => received.push(chunk));
+		socket.on("error", () => {});
+	});
+	await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+	cleanups.push(() => {
+		for (let socket of sockets) socket.destroy();
+		return new Promise(resolve => server.close(resolve));
+	});
+	return {
+		address: { host: "127.0.0.1", port: (server.address() as { port: number }).port },
+		text: () => Buffer.concat(received).toString("latin1"),
+	};
+}
+
+/**
+ * A Windows guest's launcher on a unix socket, every Windows part of it a stand-in that logs, its
+ * accepted launch ids in `accepted`, and a channel to it.
+ */
+async function windowsLauncher(
+	log: Log,
+	options: {
+		accepted?: string;
+		fail?: { step?: "provision" | "start" };
+		sweep?: () => Promise<unknown>;
+	} = {},
+) {
+	let folder = mkdtempSync(join(tmpdir(), "chopin-windows-launcher-"));
+	let accepted = options.accepted ?? join(folder, "accepted");
+	let forwarder = await startForwarder();
+	let secrets = new Map<string, string>();
+	let socket = join(folder, "launcher.sock");
+	let served = serveLauncher({
+		socket,
+		accepted,
+		log: line => log.push(`log: ${line}`),
+		platform: windowsPlatform({
+			state: join(folder, "state"),
+			wxcExec: "wxc-exec.exe",
+			helper: fakeHelper(log, secrets),
+			forwarder,
+			folders: fakeFolders(log),
+			sessions: fakeSessions(log, options.fail),
+			sweep: options.sweep ?? (async () => log.push("sweep sessions")),
+			boot: () => "7",
+			ledger: path => mkdirSync(path, { recursive: true, mode: 0o700 }),
+		}),
+	});
+	cleanups.push(
+		() => rmSync(folder, { recursive: true, force: true }),
+		() => forwarder.close(),
+		() => served.close(),
+	);
+	let client = await channel(socket);
+	return { client, forwarder, secrets, folder, accepted, close: () => served.close() };
+}
+
+async function channel(path: string) {
+	let socket = connect(path);
+	await new Promise<void>((resolve, reject) =>
+		socket.once("connect", resolve).once("error", reject)
+	);
+	let client = new GuestLauncher(socket);
+	cleanups.push(() => client.close());
+	return client;
+}
+
+/** Everything `launch` prints, until its end, over `client`. */
+function hear(client: GuestLauncher, launch: string, from: Offsets = { stdout: 0, stderr: 0 }) {
+	let out: Record<Stream, Buffer[]> = { stdout: [], stderr: [] };
+	let ended = new Promise<Ended>(resolve => {
+		void client.attach(launch, from, {
+			output: (stream, data) => out[stream].push(Buffer.from(data)),
+			exit: resolve,
+		});
+	});
+	return { ended, text: (stream: Stream) => Buffer.concat(out[stream]).toString() };
+}
+
+/** A connection the session helper's relay opens for a launch, opening with `line`. */
+async function relayed(port: number, line: string, then = "") {
+	let socket = connect({ host: "127.0.0.1", port });
+	socket.on("error", () => {});
+	cleanups.push(() => socket.destroy());
+	let closed = new Promise<void>(resolve => socket.once("close", () => resolve()));
+	await new Promise<void>(resolve => socket.once("connect", () => resolve()));
+	socket.write(`${line}${then}`);
+	return { socket, closed };
+}
+
+const settle = (ms = 100) => new Promise(resolve => setTimeout(resolve, ms));
+
+const sh = (script: string, extra: Record<string, unknown> = {}) => ({
+	argv: ["/bin/sh", "-c", script],
+	env: { PATH: "/usr/bin:/bin" },
+	cwd: "C:\\chopin-work\\shop",
+	...extra,
+});
+
+describe.skipIf(process.platform === "win32")("a Windows guest's launcher", () => {
+	test("a launch runs in a session of its own that joins the work group before it signs in, reaches only its host's proxy, and goes once it ends and is forgotten", async () => {
+		let log: Log = [];
+		let host = await hostProxy();
+		let { client, forwarder, secrets } = await windowsLauncher(log);
+		await client.start(
+			"planner-1",
+			sh("echo hello; read line; echo got $line", {
+				stdin: "pipe",
+				proxy: host.address,
+			}),
+		);
+		let heard = hear(client, "planner-1");
+		// What the helper's relay opens the launch's connections with reaches its proxy, line dropped.
+		let secret = secrets.get("A1")!;
+		await relayed(forwarder.port, `${LAUNCH_LINE}${secret}\n`, "CONNECT a:443 HTTP/1.1\r\n\r\n");
+		await settle();
+		expect(host.text()).toBe("CONNECT a:443 HTTP/1.1\r\n\r\n");
+		await client.input("planner-1", 0, new TextEncoder().encode("yes\n"));
+		expect(await heard.ended).toEqual({ code: 0, signal: null });
+		expect(heard.text("stdout")).toBe("hello\ngot yes\n");
+		await client.forget("planner-1");
+		expect(log.filter(line => !line.startsWith("log: "))).toEqual([
+			"sweep sessions",
+			"sweep networks",
+			"provision A1",
+			"join A1 guest-work",
+			"lend C:\\chopin-work to S-1-5-21-1-2-3-9000 to change",
+			"start A1",
+			`attach A1 to ${forwarder.port}`,
+			"exec A1 in C:\\chopin-work\\shop: /bin/sh -c echo hello; read line; echo got $line",
+			"stop A1",
+			"detach A1",
+			"deprovision A1",
+		]);
+		// Its relay secret ended with it.
+		let late = await relayed(forwarder.port, `${LAUNCH_LINE}${secret}\n`, "GET");
+		await late.closed;
+		expect(host.text()).toBe("CONNECT a:443 HTTP/1.1\r\n\r\n");
+		// The next launch joins the group too; the work folder was given to it once.
+		log.length = 0;
+		await client.start("build-2", sh("true"));
+		await hear(client, "build-2").ended;
+		expect(log.filter(line => line.startsWith("join ") || line.startsWith("lend "))).toEqual([
+			"join A2 guest-work",
+		]);
+	});
+
+	test("a launch whose session couldn't be readied leaves nothing behind, and its id starts again", async () => {
+		let log: Log = [];
+		let { client } = await windowsLauncher(log, { fail: { step: "start" } });
+		let refused = await client.start("planner-1", sh("echo hi")).catch(error => error);
+		expect(refused.refusal).toBe("spawn-failed");
+		await settle();
+		expect(log.filter(line => !line.startsWith("log: ") && !line.startsWith("sweep "))).toEqual([
+			"provision A1",
+			"join A1 guest-work",
+			"lend C:\\chopin-work to S-1-5-21-1-2-3-9000 to change",
+			"start A1",
+			"stop A1",
+			"detach A1",
+			"deprovision A1",
+		]);
+		await client.start("planner-1", sh("echo hi"));
+		let heard = hear(client, "planner-1");
+		expect(await heard.ended).toEqual({ code: 0, signal: null });
+		expect(heard.text("stdout")).toBe("hi\n");
+	});
+
+	test("a signal ends a launch's session and every process of it", async () => {
+		let log: Log = [];
+		let { client } = await windowsLauncher(log);
+		await client.start("planner-1", sh("sleep 30 & sleep 30"));
+		let heard = hear(client, "planner-1");
+		await client.signal("planner-1", "SIGTERM");
+		expect((await heard.ended).signal).toBe("SIGKILL");
+		await client.forget("planner-1");
+		expect(log).toContain("deprovision A1");
+		expect(await client.list()).toEqual([]);
+	});
+
+	test("no launch starts before what an earlier launcher left is ended, and a later launcher of the boot never starts an id this one accepted", async () => {
+		let log: Log = [];
+		let sweeps = 0;
+		let listed = Promise.withResolvers<void>();
+		let first = await windowsLauncher(log, {
+			sweep: async () => {
+				sweeps++;
+				log.push(`sweep sessions ${sweeps}`);
+				if (sweeps === 1) {
+					await listed.promise;
+					throw new Error("Windows couldn't list the agent accounts.");
+				}
+			},
+		});
+		let starting = first.client.start("planner-1", sh("true")).catch(error => error);
+		await settle();
+		expect(log.some(line => line.startsWith("provision"))).toBe(false);
+		listed.resolve();
+		expect((await starting).refusal).toBe("spawn-failed");
+		expect(log.some(line => line.startsWith("provision"))).toBe(false);
+		await first.client.start("planner-1", sh("true"));
+		expect(log.indexOf("sweep sessions 2")).toBeLessThan(log.indexOf("provision A1"));
+		await hear(first.client, "planner-1").ended;
+		first.client.close();
+		await first.close();
+		let second = await windowsLauncher(log, { accepted: first.accepted });
+		let again = await second.client.start("planner-1", sh("true")).catch(error => error);
+		expect(again.refusal).toBe("ended");
+	});
+
+	test("it starts launches only in a folder on a drive, keeps no credentials, and leaves the guest's identity alone", async () => {
+		let { client } = await windowsLauncher([]);
+		let linux = await client.start("planner-1", { ...sh("true"), cwd: "/work" }).catch(error =>
+			error
+		);
+		expect(linux.refusal).toBe("bad-request");
+		let put = await client.put("planner-1", "planner", new TextEncoder().encode("token")).catch(
+			error => error,
+		);
+		expect(put.refusal).toBe("not-tmpfs");
+		expect(await client.remove("planner-1", "planner")).toBe(false);
+		let identity = await client.identity("doc-1", "planner-doc-1").catch(error => error);
+		expect(identity.refusal).toBe("bad-request");
+	});
+
+	test("a launch's relay secret goes to the session helper alone: no log line, program, environment or file holds it", async () => {
+		let log: Log = [];
+		let host = await hostProxy();
+		let { client, secrets, folder } = await windowsLauncher(log);
+		await client.start("planner-1", sh("env; echo $0 $@", { proxy: host.address }));
+		let heard = hear(client, "planner-1");
+		await heard.ended;
+		let secret = secrets.get("A1")!;
+		expect(secret).toMatch(/^[A-Za-z0-9_-]{43}$/);
+		expect(log.join("\n")).not.toContain(secret);
+		expect(heard.text("stdout")).not.toContain(secret);
+		let files = (at: string): string[] =>
+			readdirSync(at).flatMap(name => {
+				let path = join(at, name);
+				return statSync(path).isDirectory() ? files(path) : [path];
+			});
+		for (let file of files(folder).filter(path => !path.endsWith(".sock"))) {
+			expect(readFileSync(file, "latin1"), file).not.toContain(secret);
+		}
+	});
+
+	test("a launch started without a proxy reaches nothing", async () => {
+		let log: Log = [];
+		let host = await hostProxy();
+		let { client, forwarder, secrets } = await windowsLauncher(log);
+		await client.start("build-1", sh("sleep 30"));
+		let connection = await relayed(forwarder.port, `${LAUNCH_LINE}${secrets.get("A1")}\n`, "GET");
+		await connection.closed;
+		expect(host.text()).toBe("");
+		await client.signal("build-1", "SIGKILL");
+	});
+});
+
+test("a Windows guest's boot id is the boot count Windows keeps, and none when it can't be read", () => {
+	let shown =
+		"\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\...\\PrefetchParameters\r\n    BootId    REG_DWORD    0x1a\r\n\r\n";
+	expect(windowsBootId(() => shown)).toBe("26");
+	expect(windowsBootId(() => "")).toBe("");
+	expect(windowsBootId(() => {
+		throw new Error("reg.exe isn't there");
+	})).toBe("");
+});

@@ -34,12 +34,14 @@ import {
 	GuestProtocolError,
 	type LaunchState,
 	LineSplitter,
+	linuxWorkPath,
 	MAX_CHUNK,
 	type Offsets,
 	parseRequest,
 	type RefusalCode,
 	type Reply,
 	type Request,
+	type Signal,
 	type Stream,
 	TAIL_BYTES,
 } from "./guest-protocol";
@@ -109,6 +111,8 @@ type Launch = {
 	input?: { written: number; closed: boolean };
 	/** Settles once the last write to its stdin, or close of it, did: they take turns. */
 	writing: Promise<unknown>;
+	/** Settles once what it held was let go of after its end (see `LaunchPlatform.release`). */
+	released?: Promise<void>;
 };
 
 type Connection = { socket: Socket; waiting: boolean };
@@ -151,6 +155,51 @@ function state(launch: Launch): LaunchState {
 	};
 }
 
+/** A launch the host asked to start, as the launcher read it. */
+export type StartRequest = Extract<Request, { op: "start" }>;
+
+/** What a launcher does the way its guest's system does it. */
+export type LaunchPlatform = {
+	/** The guest's boot id, which a restored checkpoint keeps and a reboot changes; empty if unread. */
+	boot(): string;
+	/** Whether the guest reseeds its random numbers whenever a checkpoint of its memory is restored. */
+	reseeds(): boolean;
+	/**
+	 * Makes `path` the folder the launcher writes down the launch ids it accepts in; throws unless
+	 * it is a folder of the launcher's own that no other account can change.
+	 */
+	ledger(path: string): void;
+	/** Whether a launch may start in `cwd`. */
+	workPath(cwd: string): boolean;
+	/**
+	 * Runs before the first launch starts, which waits for it: what an earlier launcher of this guest
+	 * left is ended. One that failed runs again for the next start.
+	 */
+	prepare?(): Promise<void>;
+	/**
+	 * Starts `request`'s program, resolving once its process runs with that process, whose stdio
+	 * are the launch's; rejects, leaving nothing of the launch behind, when it couldn't start it.
+	 */
+	start(request: StartRequest): Promise<ChildProcess>;
+	/** Sends `signal` to every process of launch `id`, whose program is `child`. */
+	signal(id: string, child: ChildProcess, signal: Signal): void;
+	/**
+	 * Lets go of what launch `id` held, once it ended: `forget` answers only once this did, and asks
+	 * again when it failed.
+	 */
+	release(id: string): Promise<void>;
+	/**
+	 * Whether it keeps each launch's credentials as files on a tmpfs under the launcher's root; a
+	 * launcher without it refuses them (`not-tmpfs`).
+	 */
+	credentials: boolean;
+	/**
+	 * Makes the guest the machine of `chain` (see `applyIdentity`); a guest whose identity is set
+	 * before its launcher starts has none, and refuses the request.
+	 */
+	identity?(chain: string, hostname: string, log: (line: string) => void): boolean;
+};
+
 /**
  * Whether the guest kernel's VM Generation ID driver is bound to the virtual machine's device, so
  * the kernel reseeds its random number generator whenever a checkpoint of its memory is restored.
@@ -174,6 +223,56 @@ function bootId() {
 }
 
 /**
+ * A Linux guest's: each launch's program runs as root in a process group of its own, which its
+ * signals reach, and its credentials are files on the tmpfs.
+ */
+export const linuxPlatform: LaunchPlatform = {
+	boot: bootId,
+	reseeds,
+	ledger(path) {
+		// Made here if it isn't there, in a folder that is, without following anything.
+		try {
+			mkdirSync(path, { mode: 0o700 });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+		let kept = lstatSync(path);
+		if (!kept.isDirectory() || kept.uid !== process.getuid?.() || (kept.mode & 0o022) !== 0) {
+			throw new Error(
+				`${path} isn't a folder of the launcher's own that no other account can change, so it can't write down the launches it starts.`,
+			);
+		}
+	},
+	workPath: linuxWorkPath,
+	async start(request) {
+		let child = spawn(request.argv[0]!, request.argv.slice(1), {
+			cwd: request.cwd,
+			env: request.env,
+			stdio: [request.stdin, "pipe", "pipe"],
+			detached: true,
+		});
+		// A process that exits before reading all of its stdin makes writes fail: they are dropped.
+		child.stdin?.on("error", () => {});
+		child.on("error", () => {});
+		await new Promise<void>((resolve, reject) => {
+			child.once("spawn", resolve);
+			child.once("error", reject);
+		});
+		return child;
+	},
+	signal(_id, child, signal) {
+		try {
+			process.kill(-child.pid!, signal);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+		}
+	},
+	release: async () => {},
+	credentials: true,
+	identity: applyIdentity,
+};
+
+/**
  * Where the launcher writes down each launch id it accepts, one folder per boot: outside the
  * service's own runtime folder, which systemd empties at each restart, and on the guest's /run, which
  * a reboot empties and a restored checkpoint keeps.
@@ -184,41 +283,44 @@ export const ACCEPTED_ROOT = "/run/chopin-launcher";
  * Starts the launcher on the unix socket `socket`, keeping credentials under `root`, which must be a
  * tmpfs; the guest's `systemd-socket-proxyd` passes each vsock connection to it. Each launch id it
  * accepts is written down under `accepted` for this boot before its process may start, so neither it
- * nor a later launcher of this boot (one systemd restarted) starts that id again.
+ * nor a later launcher of this boot (one systemd restarted) starts that id again. Its launches run as
+ * `platform` runs them: a Linux guest's way unless said.
  */
 export function serveLauncher(
-	options: { socket: string; root?: string; accepted?: string; log?: (line: string) => void },
+	options: {
+		socket: string;
+		root?: string;
+		accepted?: string;
+		log?: (line: string) => void;
+		platform?: LaunchPlatform;
+	},
 ) {
+	let platform = options.platform ?? linuxPlatform;
 	let root = options.root ?? CREDENTIALS_ROOT;
 	let log = options.log ?? (() => {});
 	let launches = new Map<string, Launch>();
 	/** Launches that ended or were forgotten: their ids never come back, and get no credentials. */
 	let finished = new Set<string>();
-	let boot = bootId();
+	let boot = platform.boot();
 	// Without it the host can't tell a reboot from a restore, and a later launcher of this boot that
 	// read it couldn't find the launches this one wrote down.
 	if (!boot) throw new Error("The launcher can't read the guest's boot id, so it doesn't serve.");
 	let ledger = options.accepted ?? ACCEPTED_ROOT;
 	let accepted = join(ledger, boot);
-	// Each made here if it isn't there, in a folder that is, and each a real folder of the launcher's
-	// own that no other account can change: no account but its own can swap one for another.
-	for (let folder of [ledger, accepted]) {
-		try {
-			mkdirSync(folder, { mode: 0o700 });
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-		}
-		let kept = lstatSync(folder);
-		if (
-			!kept.isDirectory() || kept.uid !== process.getuid?.() || (kept.mode & 0o022) !== 0
-		) {
-			throw new Error(
-				`${folder} isn't a folder of the launcher's own that no other account can change, so it can't write down the launches it starts.`,
-			);
-		}
-	}
+	// Each a folder of the launcher's own that no other account can change, the one it is in first:
+	// no account but its own can swap one for another.
+	platform.ledger(ledger);
+	platform.ledger(accepted);
 	/** Where `launch`, accepted in this boot, is written down. */
 	let record = (launch: string) => join(accepted, launch);
+	/** What an earlier launcher of this guest left, ended before any launch starts (`prepare`). */
+	let preparing: Promise<void> | undefined;
+	let prepared = () =>
+		preparing ??= (platform.prepare?.() ?? Promise.resolve()).catch(error => {
+			preparing = undefined;
+			throw error;
+		});
+	background("end what an earlier launcher of this guest left", prepared());
 
 	let folder = (launch: string) => credentialFolder(launch, root);
 
@@ -262,14 +364,23 @@ export function serveLauncher(
 		finished.add(launch.id);
 		for (let stream of STREAMS) launch.child?.[stream]?.destroy();
 		try {
-			forgetCredentials(folder(launch.id));
+			if (platform.credentials) forgetCredentials(folder(launch.id));
 		} catch (error) {
 			// Its forget tries again, and is refused while the folder stays.
 			log(`launch ${launch.id}'s credentials stay: ${(error as NodeJS.ErrnoException).code}`);
 		}
+		// Its forget waits for this, and tries again if it failed.
+		background(`let go of what launch ${launch.id} held`, released(launch).catch(() => {}));
 		log(`launch ${launch.id} ended`);
 		pump(launch);
 	};
+
+	/** Lets go of what the ended `launch` held, once; again after a try that failed. */
+	let released = (launch: Launch) =>
+		launch.released ??= platform.release(launch.id).catch(error => {
+			launch.released = undefined;
+			throw error;
+		});
 
 	let start = async (request: Extract<Request, { op: "start" }>): Promise<Reply> => {
 		let launch = launches.get(request.launch);
@@ -312,40 +423,19 @@ export function serveLauncher(
 					}`,
 				);
 		}
-		let child: ChildProcess;
-		try {
-			child = spawn(request.argv[0]!, request.argv.slice(1), {
-				cwd: request.cwd,
-				env: request.env,
-				stdio: [request.stdin, "pipe", "pipe"],
-				detached: true,
-			});
-		} catch (error) {
-			// Refused before any process existed: the id is free to start again.
-			rmSync(record(request.launch), { force: true });
-			throw new Refused(
-				"spawn-failed",
-				`Couldn't start ${request.argv[0]}: ${
-					(error as NodeJS.ErrnoException).code ?? String(error)
-				}`,
-			);
-		}
-		// A process that exits before reading all of its stdin makes writes fail: they are dropped.
-		child.stdin?.on("error", () => {});
-		let started = new Promise<void>((resolve, reject) => {
-			child.once("spawn", resolve);
-			child.once("error", reject);
-		});
-		child.on("error", () => {});
 		let current: Launch = {
 			id: request.launch,
-			child,
-			started,
 			tails: { stdout: new Tail(), stderr: new Tail() },
 			readers: new Map(),
 			...request.stdin === "pipe" ? { input: { written: 0, closed: false } } : {},
 			writing: Promise.resolve(),
 		};
+		// Held before its process may start, so the same id asked for meanwhile waits for this start.
+		let started = (async () => {
+			await prepared();
+			current.child = await platform.start(request);
+		})();
+		current.started = started;
 		launches.set(current.id, current);
 		try {
 			await started;
@@ -360,6 +450,7 @@ export function serveLauncher(
 				}`,
 			);
 		}
+		let child = current.child!;
 		current.pid = child.pid;
 		log(`launch ${current.id} started`);
 		for (let stream of STREAMS) {
@@ -423,7 +514,7 @@ export function serveLauncher(
 					ok: true,
 					version: GUEST_PROTOCOL_VERSION,
 					boot,
-					reseeds: reseeds(),
+					reseeds: platform.reseeds(),
 				};
 			case "start":
 				return await start(request);
@@ -439,16 +530,13 @@ export function serveLauncher(
 			}
 			case "signal": {
 				let launch = await known(request.launch);
-				if (!launch.ended) {
-					try {
-						process.kill(-launch.pid!, request.signal);
-					} catch (error) {
-						if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-					}
-				}
+				if (!launch.ended) platform.signal(launch.id, launch.child!, request.signal);
 				return { id: request.id, ok: true };
 			}
 			case "put":
+				if (!platform.credentials) {
+					throw new Refused("not-tmpfs", "This guest's launcher keeps no credentials.");
+				}
 				writeCredential(
 					root,
 					request.launch,
@@ -458,6 +546,7 @@ export function serveLauncher(
 				);
 				return { id: request.id, ok: true };
 			case "remove":
+				if (!platform.credentials) return { id: request.id, ok: true, removed: false };
 				try {
 					return {
 						id: request.id,
@@ -481,9 +570,21 @@ export function serveLauncher(
 				if (launch && !launch.ended && launch.pid) {
 					throw new Refused("running", `Launch ${request.launch} still runs; signal it first.`);
 				}
+				if (launch?.ended) {
+					try {
+						await released(launch);
+					} catch (error) {
+						throw new Refused(
+							"failed",
+							`Couldn't let go of what launch ${request.launch} held: ${
+								(error as Error).message
+							}; a forget sent again tries again.`,
+						);
+					}
+				}
 				launches.delete(request.launch);
 				try {
-					forgetCredentials(folder(request.launch));
+					if (platform.credentials) forgetCredentials(folder(request.launch));
 				} catch (error) {
 					throw new Refused(
 						"failed",
@@ -542,7 +643,14 @@ export function serveLauncher(
 				});
 			}
 			case "identity": {
-				let changed = identities.then(() => applyIdentity(request.chain, request.hostname, log));
+				let set = platform.identity;
+				if (!set) {
+					throw new Refused(
+						"bad-request",
+						"This guest's identity is set before its launcher starts.",
+					);
+				}
+				let changed = identities.then(() => set(request.chain, request.hostname, log));
 				identities = changed.catch(() => {});
 				return { id: request.id, ok: true, changed: await changed };
 			}
@@ -573,7 +681,7 @@ export function serveLauncher(
 			for (let line of received) {
 				let request: Request;
 				try {
-					request = parseRequest(line);
+					request = parseRequest(line, platform.workPath);
 				} catch (error) {
 					if (error instanceof BadRequest) {
 						socket.write(

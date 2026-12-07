@@ -1,0 +1,186 @@
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { dirname, win32 } from "node:path";
+import { background } from "./background";
+import type { Forwarder } from "./guest-forwarder";
+import type { LaunchPlatform } from "./guest-launcher";
+import { windowsWorkPath } from "./guest-protocol";
+import { checkOwnFolder, makePrivateFolder } from "./windows-acl";
+import { inJob, type SessionHelper } from "./windows-helper";
+import type { FolderAccess } from "./windows-sandbox";
+import {
+	type Session,
+	sweepSessions,
+	type WindowsSessions,
+	windowsSessions,
+	wxcRunner,
+} from "./windows-session";
+
+/** Where a Windows guest's launcher writes down the launch ids it accepts, one folder per boot. */
+export const WINDOWS_ACCEPTED_ROOT = "C:\\ProgramData\\chopin-guest\\launcher";
+
+/** The folder a Windows guest's launches work in, which every launch's account may change. */
+export const WINDOWS_GUEST_WORK = "C:\\chopin-work";
+
+/** The group of the guest's own every launch's account joins, which `WINDOWS_GUEST_WORK` is given to. */
+export const WINDOWS_GUEST_GROUP = "guest-work";
+
+/** Where Windows counts its boots: a reboot changes `BootId`, and a restored checkpoint keeps it. */
+const BOOT_KEY =
+	"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters";
+
+/** The guest's boot count, from what `reg query` printed of `BootId`; empty when it can't be read. */
+export function windowsBootId(
+	read = () =>
+		execFileSync(
+			win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "reg.exe"),
+			["query", BOOT_KEY, "/v", "BootId"],
+			{ encoding: "utf8", windowsHide: true, timeout: 30_000 },
+		),
+) {
+	try {
+		let value = /^\s+BootId\s+REG_DWORD\s+0x([0-9a-f]{1,8})\s*$/im.exec(read())?.[1];
+		return value === undefined ? "" : String(Number.parseInt(value, 16));
+	} catch {
+		return "";
+	}
+}
+
+/**
+ * Makes `path` the launcher's folder of accepted launch ids: in a folder of the launcher's own,
+ * which the guest's setup made, and itself reachable by the launcher's user, SYSTEM and the
+ * Administrators alone, never a link.
+ */
+function windowsLedger(path: string) {
+	checkOwnFolder(dirname(path));
+	makePrivateFolder(path, existsSync(path));
+}
+
+export type WindowsPlatformOptions = {
+	/** The launcher's state folder, where its sessions are recorded. */
+	state: string;
+	/** The pinned `wxc-exec.exe`. */
+	wxcExec: string;
+	helper: SessionHelper;
+	/** The loopback port the session helper relays each launch's network connections to. */
+	forwarder: Forwarder;
+	/** How the guest's work folder is given to the launches' group. */
+	folders: FolderAccess;
+	/** The guest's work folder (`WINDOWS_GUEST_WORK`). */
+	work?: string;
+	/** The launches' group (`WINDOWS_GUEST_GROUP`). */
+	group?: string;
+	/** Stand-ins, for tests. */
+	sessions?: WindowsSessions;
+	sweep?: () => Promise<unknown>;
+	boot?: () => string;
+	ledger?: (path: string) => void;
+};
+
+/** What one launch holds while it runs, to be let go of once, however it ends. */
+type Held = {
+	session: Session;
+	/** Whether its account joined the launches' group or has a network, for the helper to take back. */
+	attached: boolean;
+	/** Settles once its session ended and what the helper gave it was taken back. */
+	ending?: Promise<void>;
+};
+
+/**
+ * A Windows guest's: each launch runs as a Windows pool machine runs one, in an MXC isolation
+ * session of its own with an account of its own, which joins the guest's launches' group (given the
+ * guest's work folder) before it signs in. Its only way out is the session helper's relay to the
+ * guest's loopback forwarder, which sends its connections on to the host's proxy its start named;
+ * a launch started without one reaches nothing. Any signal ends its session, every process of it,
+ * and its end lets its session, network and account go. Before the first launch starts, the
+ * sessions an earlier launcher of this guest left are ended. It keeps no credentials yet, and the
+ * guest's identity is set before it starts.
+ */
+export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform {
+	let { state, helper, forwarder, folders } = options;
+	let sessions = options.sessions ?? windowsSessions({ state, wxcExec: options.wxcExec });
+	let sweep = options.sweep
+		?? (() => sweepSessions({ state, run: wxcRunner(options.wxcExec) }));
+	let work = options.work ?? WINDOWS_GUEST_WORK;
+	let group = options.group ?? WINDOWS_GUEST_GROUP;
+	let held = new Map<string, Held>();
+	/** The work folder, given to the launches' group once, the first time a launch joins it. */
+	let lent: Promise<void> | undefined;
+	/** Ends `id`'s session, then takes back what the helper gave it; once, and again after a failure. */
+	let end = (id: string, launch: Held) =>
+		launch.ending ??= (async () => {
+			forwarder.drop(id);
+			await sessions.end(launch.session, async () => {
+				if (!launch.attached) return;
+				await helper.detach(launch.session.agentUserName);
+				launch.attached = false;
+			});
+			held.delete(id);
+		})().catch(error => {
+			launch.ending = undefined;
+			throw error;
+		});
+	return {
+		boot: options.boot ?? (() => windowsBootId()),
+		reseeds: () => false,
+		ledger: options.ledger ?? windowsLedger,
+		workPath: windowsWorkPath,
+		async prepare() {
+			await sweep();
+			await helper.sweep();
+		},
+		async start(request) {
+			let session = await sessions.provision();
+			let launch: Held = { session, attached: false };
+			held.set(request.launch, launch);
+			try {
+				let agentUserName = session.agentUserName;
+				// A member before it signs in: membership enters an account's token only then.
+				launch.attached = true;
+				let sid = await helper.join({ agentUserName, appId: sessions.appId, group });
+				lent ??= folders.lend(work, sid, "change").catch(error => {
+					lent = undefined;
+					throw error;
+				});
+				await lent;
+				await sessions.start(session);
+				// Without a proxy, a secret the forwarder never holds: every connection is refused.
+				let secret = request.proxy
+					? forwarder.add(request.launch, request.proxy)
+					: randomBytes(32).toString("base64url");
+				let attached = await helper.attach({
+					agentUserName,
+					appId: sessions.appId,
+					proxyPort: forwarder.port,
+					secret,
+				});
+				let child = sessions.exec(session, {
+					...inJob(attached.job, request.argv, request.env),
+					cwd: request.cwd,
+					stdin: request.stdin,
+				});
+				// A process that exits before reading all of its stdin makes writes fail: they are dropped.
+				child.stdin?.on("error", () => {});
+				child.on("error", () => {});
+				await new Promise<void>((resolve, reject) => {
+					child.once("spawn", resolve);
+					child.once("error", reject);
+				});
+				return child;
+			} catch (error) {
+				await end(request.launch, launch).catch(() => {});
+				throw error;
+			}
+		},
+		signal(id) {
+			let launch = held.get(id);
+			if (launch) background(`end launch ${id}'s session`, end(id, launch));
+		},
+		async release(id) {
+			let launch = held.get(id);
+			if (launch) await end(id, launch);
+		},
+		credentials: false,
+	};
+}
