@@ -814,8 +814,8 @@ if (import.meta.main) {
 		console.log(JSON.stringify({ ok: true, node: process.version }));
 		process.exit(0);
 	}
-	// Anything else but one absolute socket path is called wrongly: a mistyped check never serves,
-	// nor removes a name, where it was run.
+	// With no argument it serves on its usual socket; anything else but one absolute socket path is
+	// called wrongly: a mistyped check never serves, nor removes a name, where it was run.
 	if (more.length || (given !== undefined && !isAbsolute(given))) {
 		console.error("launcher.mjs takes one absolute socket path, or --self-check.");
 		process.exit(2);
