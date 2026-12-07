@@ -169,6 +169,33 @@ describe("the server's managed identity", () => {
 		now += 2 * 60_000;
 		expect(await token("https://vault.azure.net")).toBe("second");
 	});
+
+	it("asks again five minutes before a token expires when the wall clock is set back an hour, or across a suspend, which only the wall clock counts", async () => {
+		for (let how of ["set back", "suspend"] as const) {
+			let wall = Date.parse("2026-12-05T12:00:00Z");
+			let steady = 0;
+			let answers = [
+				Response.json({ access_token: "first", expires_on: String(wall / 1000 + 600) }),
+				Response.json({ access_token: "second", expires_on: String(wall / 1000 + 3600) }),
+			];
+			let token = managedIdentityToken({
+				env: {},
+				clock: () => wall,
+				monotonic: () => steady,
+				fetch: async () => answers.shift()!,
+			});
+			let pass = (ms: number) => {
+				wall += ms;
+				if (how === "set back") steady += ms;
+			};
+			expect(await token("https://vault.azure.net")).toBe("first");
+			if (how === "set back") wall -= 60 * 60_000;
+			pass(5 * 60_000 - 1);
+			expect([how, await token("https://vault.azure.net")]).toEqual([how, "first"]);
+			pass(1);
+			expect([how, await token("https://vault.azure.net")]).toEqual([how, "second"]);
+		}
+	});
 });
 
 describe("a key in Key Vault", () => {
