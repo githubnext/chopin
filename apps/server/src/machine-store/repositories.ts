@@ -315,13 +315,21 @@ export class RepositoryStores {
 
 	/**
 	 * Whether storage still keeps `record`'s login live, for its machine, with `password`, its
-	 * password: sealed afresh by a move meanwhile (`moveStored`), it is still the same password.
+	 * password: sealed afresh by a move meanwhile (`moveStored`), it is still the same password, as
+	 * opened, and storage is read again after that wait, so nothing awaited comes between the last read
+	 * and what it lets go out.
 	 */
 	async #stillLive(record: StoredRepositoryLogin, password: string): Promise<boolean> {
-		let now = await this.#options.storage.repositoryLogins.get(record.role);
-		if (!now || now.state !== "live" || now.machineId !== record.machineId) return false;
-		return Buffer.from(now.ciphertext).equals(record.ciphertext)
-			|| await this.#password(now) === password;
+		let read = () => this.#options.storage.repositoryLogins.get(record.role);
+		let live = (now: StoredRepositoryLogin | undefined): now is StoredRepositoryLogin =>
+			!!now && now.state === "live" && now.machineId === record.machineId;
+		let now = await read();
+		if (!live(now)) return false;
+		if (Buffer.from(now.ciphertext).equals(record.ciphertext)) return true;
+		if (await this.#password(now) !== password) return false;
+		let again = await read();
+		return live(again) && again.revision === now.revision
+			&& Buffer.from(again.ciphertext).equals(now.ciphertext);
 	}
 
 	/** Whether this process still holds the writer lease. */
