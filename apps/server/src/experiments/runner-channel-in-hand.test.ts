@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import { AGENT_FEATURES } from "@chopin/agent-link";
-import { POOL_RUNNER_MAX_LIFE_MS } from "./routes";
 import { poolServer } from "../testing/pool-runners";
 
 type Env = Awaited<ReturnType<typeof poolServer>>;
@@ -72,7 +71,7 @@ describe("a pool runner's answers, from the channel its caller already holds", (
 		}
 	});
 
-	it("holds a turn on a closing runner from the channel in hand, without reading it again", async () => {
+	it("holds a closing runner's turn by the needs storage has now, read for that decision", async () => {
 		let env = await poolServer();
 		try {
 			let m1 = await env.connectPool("pool-1");
@@ -81,37 +80,19 @@ describe("a pool runner's answers, from the channel its caller already holds", (
 			let link = await m1.backend(AGENT_FEATURES.portableIdle);
 			await link.next("attached");
 			await m1.poll([env.channel.id]);
-			env.advance(POOL_RUNNER_MAX_LIFE_MS + 60_000);
-			let channel = (await env.storage.channels.get(env.channel.id))!;
-			let held = await reads(
-				env,
-				() => env.runtime.runnerTurnHeld(env.channel.id, undefined, channel),
+			// A caller read the channel while the Linux runner could serve it; then its needs change.
+			expect((await env.storage.channels.get(env.channel.id))?.needs ?? []).not.toContain(
+				"os:windows",
 			);
+			expect(
+				(await env.storage.channels.setNeeds({ id: env.channel.id, needs: ["os:windows"] }))
+					.refused,
+			)
+				.toBeUndefined();
+			let held = await reads(env, () => env.runtime.runnerTurnHeld(env.channel.id));
+			// Its runner can't serve it now, so it closes, and the turn is held: decided on storage.
 			expect(held.value).toBe(true);
-			expect(held.reads).toBe(0);
-		} finally {
-			await env.cleanup();
-		}
-	});
-
-	it("reads the channel again before it takes the one in hand to say its runner can't serve it", async () => {
-		let env = await poolServer();
-		try {
-			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
-			expect((await m1.poll([])).planners).toHaveLength(1);
-			let link = await m1.backend(AGENT_FEATURES.portableIdle);
-			await link.next("attached");
-			await m1.poll([env.channel.id]);
-			env.advance(POOL_RUNNER_MAX_LIFE_MS + 60_000);
-			// The caller's copy says the document needs Windows; storage says what it needs now.
-			let stale = { ...(await env.storage.channels.get(env.channel.id))!, needs: ["os:windows"] };
-			let held = await reads(
-				env,
-				() => env.runtime.runnerTurnHeld(env.channel.id, undefined, stale),
-			);
-			expect(held.value).toBe(true);
-			expect(held.reads).toBe(1);
+			expect(held.reads).toBeGreaterThan(0);
 		} finally {
 			await env.cleanup();
 		}
@@ -128,6 +109,48 @@ describe("a pool runner's answers, from the channel its caller already holds", (
 				await Bun.sleep(5);
 			});
 			expect(woken.reads).toBe(1);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("keeps no repository from a read a deletion overtook, so a deleted document's stays forgotten", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let channels = env.storage.channels;
+			let get = channels.get.bind(channels);
+			let count = 0;
+			let release!: () => void;
+			let gate = new Promise<void>(resolve => {
+				release = resolve;
+			});
+			let reached!: () => void;
+			let held = new Promise<void>(resolve => {
+				reached = resolve;
+			});
+			let armed = true;
+			channels.get = (async (id: string) => {
+				count++;
+				let read = await get(id);
+				if (armed && id === doc) {
+					armed = false;
+					reached();
+					await gate;
+				}
+				return read;
+			}) as never;
+			// The first change reads the channel, and the read is slow; the document is deleted meanwhile.
+			env.runtime.plannerChanged(doc);
+			await held;
+			let channel = (await get(doc))!;
+			await env.runtime.documentsDeleted([channel], "ana");
+			release();
+			await Bun.sleep(5);
+			// The next change finds nothing kept, and reads again.
+			env.runtime.plannerChanged(doc);
+			await Bun.sleep(5);
+			expect(count).toBe(2);
 		} finally {
 			await env.cleanup();
 		}

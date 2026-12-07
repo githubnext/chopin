@@ -3340,12 +3340,28 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * read now.
 	 */
 	async function channelOf(documentId: string, known?: ChannelRecord) {
+		let deletions = documentsDeletedCount;
 		let channel = known?.id === documentId ? known : await auth.storage.channels.get(documentId);
-		if (channel) repositories.set(channel.id, channel.repositoryId);
+		// Not kept from a read that a deletion may have overtaken: a deleted document's stays forgotten.
+		if (channel && deletions === documentsDeletedCount) remember(channel.id, channel.repositoryId);
 		return channel;
 	}
-	/** Each document's repository, which never changes: read once (`channelOf`, `plannerChanged`). */
+	/**
+	 * Each document's repository, which never changes, as `plannerChanged` wakes its connectors by it:
+	 * the most recent `REPOSITORIES_KEPT`, the oldest forgotten first.
+	 */
 	let repositories = new Map<string, string>();
+	const REPOSITORIES_KEPT = 10_000;
+	/** Deletions so far, so a read under way as one completes keeps nothing (`channelOf`). */
+	let documentsDeletedCount = 0;
+	function remember(documentId: string, repositoryId: string) {
+		repositories.delete(documentId);
+		repositories.set(documentId, repositoryId);
+		if (repositories.size > REPOSITORIES_KEPT) {
+			let oldest = repositories.keys().next().value;
+			if (oldest !== undefined) repositories.delete(oldest);
+		}
+	}
 	async function documentOf(documentId: string, known?: ChannelRecord) {
 		if (!options.planners || !auth.machines.durable) return;
 		let channel = await channelOf(documentId, known);
@@ -10753,15 +10769,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * document's next runner. Answered once storage's runners are read; its runner then hears all
 	 * that, and the turn asked, so a Planner idle with its turn saved stops there.
 	 */
-	async function runnerTurnHeld(
-		documentId: string,
-		requestedBy?: string,
-		channel?: ChannelRecord,
-	): Promise<boolean> {
+	async function runnerTurnHeld(documentId: string, requestedBy?: string): Promise<boolean> {
 		await readPoolRunners();
 		let machineId = options.attachments?.()?.holding(documentId)?.machineId;
 		if (machineId === undefined || runnerDocument(runnerOf(machineId)) !== documentId) return false;
-		let covered = await runnerCovers(machineId, documentId, undefined, channel);
+		let covered = await runnerCovers(machineId, documentId);
 		// On the runner as it is once that is known.
 		let state = runnerOf(machineId);
 		if (
@@ -11227,12 +11239,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * Whether a runner still has what its document needs of a pool machine, as its connector last
 	 * said (or storage, while it is away); not for a document gone.
 	 */
-	async function runnerCovers(
-		machineId: string,
-		documentId: string,
-		reads?: SettleReads,
-		known?: ChannelRecord,
-	) {
+	async function runnerCovers(machineId: string, documentId: string, reads?: SettleReads) {
 		// The machine's capabilities as they are once the channel is in hand, whichever read it was.
 		let covers = async (channel: ChannelRecord | undefined) => {
 			let capabilities = connections.newest(machineId)?.about?.capabilities
@@ -11240,12 +11247,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return !!channel
 				&& !(capabilities && lacking(capabilities, needsOnPool(channel.needs)).length);
 		};
-		// A read already made for this request, the settle's or the channel its caller read, says yes for
-		// most runners. A no closes the runner, which can't be undone, and the document's needs may have
-		// changed since that read: storage says so first, then the machine's capabilities, read after it,
-		// as a reconnect may have changed them meanwhile.
+		// The settle's read says yes for most runners. A no closes the runner, which can't be undone,
+		// and the document's needs may have changed since the settle read them: storage says so first,
+		// then the machine's capabilities, read after it, as a reconnect may have changed them meanwhile.
 		if (reads && await covers(await reads.channel(documentId))) return true;
-		if (known?.id === documentId && await covers(known)) return true;
 		return await covers(await auth.storage.channels.get(documentId));
 	}
 	/** A pool machine's runner as this process holds it now, for the credential gate. */
@@ -12461,6 +12466,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * forget the document's disk.
 	 */
 	async function documentsDeleted(deleted: ChannelRecord[], login: string) {
+		documentsDeletedCount++;
 		for (let channel of deleted) {
 			repositories.delete(channel.id);
 			inUse.delete(channel.id);
