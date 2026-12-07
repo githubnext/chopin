@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { binaryName, TARGETS } from "./build-binaries";
+import { guestToolsAsset } from "./build-guest-tools";
 
 /**
  * The release workflow publishes what people install, so its gates are checked here: actionlint
@@ -43,6 +44,8 @@ let uses = (job: Job, action: string) =>
 let actionlint = Bun.which("actionlint");
 /** The standby purge's release asset: a Windows guest runs it from its tools disk before its memory is saved. */
 const STANDBY_PURGE = "chopin-standby-purge-windows-x64.exe";
+/** What a Linux guest's tools disk holds, which the pool image build unpacks onto that disk. */
+const GUEST_TOOLS = guestToolsAsset("linux", "x64");
 test.skipIf(!actionlint)("passes actionlint", () => {
 	let result = Bun.spawnSync([actionlint!, path], { stdout: "pipe", stderr: "pipe" });
 	expect(result.stdout.toString() + result.stderr.toString()).toBe("");
@@ -134,9 +137,11 @@ describe("the CLI release workflow", () => {
 	test("verifies the assets, then attests every binary before the release", () => {
 		let [attest] = uses(publish, "actions/attest-build-provenance");
 		expect(attest?.with?.["subject-path"]).toBe(
-			[...TARGETS.map(target => `release/${binaryName(target)}`), `release/${STANDBY_PURGE}`].join(
-				"\n",
-			),
+			[
+				...TARGETS.map(target => `release/${binaryName(target)}`),
+				`release/${STANDBY_PURGE}`,
+				`release/${GUEST_TOOLS}`,
+			].join("\n"),
 		);
 		let steps = publish.steps.map(step => step.uses ?? step.run ?? "");
 		let verify = steps.findIndex(step => step.includes("sha256sum --check"));
@@ -174,11 +179,11 @@ describe("the CLI release workflow", () => {
 		expect(sbom.steps[upload].with?.path).toBe("sbom.spdx.json\nsbom.cdx.json");
 	});
 
-	test("releases the five binaries, the standby purge, checksums.txt and both install scripts", () => {
+	test("releases the five binaries, the standby purge, the guest tools, checksums.txt and both install scripts", () => {
 		let create = publish.steps.find(step => step.run?.includes("gh release create"))?.run ?? "";
 		expect(create).toContain('"cli-v$VERSION"');
 		for (let target of TARGETS) expect(create).toContain(`release/${binaryName(target)}`);
-		for (let file of [STANDBY_PURGE, "checksums.txt", "install.sh", "install.ps1"]) {
+		for (let file of [STANDBY_PURGE, GUEST_TOOLS, "checksums.txt", "install.sh", "install.ps1"]) {
 			expect(create).toContain(`release/${file}`);
 		}
 	});
@@ -196,6 +201,31 @@ describe("the CLI release workflow", () => {
 		let collect = build.steps.find(step => step.run?.includes("checksums.txt"))?.run ?? "";
 		expect(collect.indexOf(`release/${STANDBY_PURGE}`)).toBeGreaterThan(-1);
 		expect(collect.indexOf(`release/${STANDBY_PURGE}`)).toBeLessThan(collect.indexOf("sha256sum"));
+	});
+
+	test("builds the guest tools from the release's commit, runs their launcher and Atomic on their own Node, and lists them in checksums.txt", () => {
+		let steps = build.steps.map(step => step.run ?? "");
+		let built = steps.findIndex(step =>
+			step.trim() === "bun run --cwd apps/connector build:guest-tools"
+		);
+		let checked = steps.findIndex(step =>
+			step.includes(`apps/connector/dist/${GUEST_TOOLS}`) && step.includes("--self-check")
+			&& step.includes("runBlueprintBuild")
+		);
+		let collect = steps.findIndex(step => step.includes("checksums.txt"));
+		expect(built).toBeGreaterThan(
+			steps.findIndex(step => step.includes("bun install --frozen-lockfile")),
+		);
+		expect(checked).toBeGreaterThan(built);
+		expect(collect).toBeGreaterThan(checked);
+		// The tools' own Node runs them, not the runner's.
+		expect(steps[checked]).toContain(
+			'"$tools/node/bin/node" "$tools/guest/launcher.mjs" --self-check',
+		);
+		expect(steps[collect].indexOf(`release/${GUEST_TOOLS}`)).toBeGreaterThan(-1);
+		expect(steps[collect].indexOf(`release/${GUEST_TOOLS}`)).toBeLessThan(
+			steps[collect].indexOf("sha256sum"),
+		);
 	});
 });
 

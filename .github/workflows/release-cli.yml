@@ -132,11 +132,30 @@ jobs:
             *) echo "::error::Expected chopin $VERSION."; exit 1 ;;
           esac
 
+      # What a Linux guest's read-only tools disk holds (Node, the launcher, Atomic), from this commit;
+      # the pool image build unpacks it onto that disk.
+      - run: bun run --cwd apps/connector build:guest-tools
+
+      - name: Check the guest tools run their launcher and Atomic on their own Node
+        run: |
+          tools="$(mktemp -d)"
+          tar -xzf apps/connector/dist/chopin-guest-tools-linux-x64.tar.gz -C "$tools"
+          "$tools/node/bin/node" "$tools/guest/launcher.mjs" --self-check
+          "$tools/node/bin/node" --input-type=module -e '
+            import { pathToFileURL } from "node:url";
+            let atomic = await import(pathToFileURL(process.argv[1]).href);
+            if (typeof atomic.runBlueprintBuild !== "function") {
+              console.error("atomic/index.js exports no runBlueprintBuild.");
+              process.exit(1);
+            }
+          ' "$tools/atomic/index.js"
+
       - name: Collect the release assets and write checksums.txt
         run: |
           mkdir release
           cp apps/connector/dist/chopin-* apps/connector/install/install.sh apps/connector/install/install.ps1 release/
           cp windows-guest-tools/chopin-standby-purge.exe release/chopin-standby-purge-windows-x64.exe
+          test -f release/chopin-guest-tools-linux-x64.tar.gz
           cd release
           sha256sum -- * > checksums.txt
           cat checksums.txt
@@ -379,6 +398,7 @@ jobs:
             release/chopin-darwin-arm64
             release/chopin-windows-x64.exe
             release/chopin-standby-purge-windows-x64.exe
+            release/chopin-guest-tools-linux-x64.tar.gz
 
       - name: Create the GitHub release
         env:
@@ -409,6 +429,7 @@ jobs:
             release/chopin-darwin-arm64 \
             release/chopin-windows-x64.exe \
             release/chopin-standby-purge-windows-x64.exe \
+            release/chopin-guest-tools-linux-x64.tar.gz \
             release/checksums.txt \
             release/install.sh \
             release/install.ps1
