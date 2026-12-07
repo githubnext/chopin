@@ -187,14 +187,34 @@ function parseAndSanitizeBatch(
 
 /**
  * Returns true if a GitHub LFS batch answer echoes back the proxy's installation token (plaintext,
- * base64-encoded, or inside any `actions.*.header` `Authorization` value).
+ * URL-encoded, base64/base64url/hex-encoded, Basic-encoded, or inside any `actions.*.header`).
  */
 function leaksInstallationToken(parsedAnswer: unknown, installationToken: string): boolean {
 	if (!installationToken) return false;
 	let serialized = JSON.stringify(parsedAnswer);
-	if (serialized.includes(installationToken)) return true;
-	let basic = Buffer.from(`x-access-token:${installationToken}`).toString("base64");
-	if (serialized.includes(basic)) return true;
+	let decodedUri = serialized;
+	try {
+		decodedUri = decodeURIComponent(serialized);
+	} catch {
+		// keep raw serialized when percent sequences aren't valid UTF-8
+	}
+	let needles = new Set<string>([
+		installationToken,
+		encodeURIComponent(installationToken),
+		Buffer.from(installationToken).toString("base64"),
+		Buffer.from(installationToken).toString("base64").replace(/=+$/, ""),
+		Buffer.from(installationToken).toString("base64url"),
+		Buffer.from(`:${installationToken}`).toString("base64").replace(/=+$/, ""),
+		Buffer.from(`x-access-token:${installationToken}`).toString("base64"),
+		Buffer.from(`x-access-token:${installationToken}`).toString("base64").replace(/=+$/, ""),
+		Buffer.from(`x-access-token:${installationToken}`).toString("base64url"),
+		Buffer.from(installationToken).toString("hex"),
+	]);
+	for (let needle of needles) {
+		if (needle.length > 0 && (serialized.includes(needle) || decodedUri.includes(needle))) {
+			return true;
+		}
+	}
 	if (!parsedAnswer || typeof parsedAnswer !== "object" || Array.isArray(parsedAnswer)) {
 		return false;
 	}
@@ -209,16 +229,18 @@ function leaksInstallationToken(parsedAnswer: unknown, installationToken: string
 			let header = (action as { header?: unknown }).header;
 			if (!header || typeof header !== "object" || Array.isArray(header)) continue;
 			for (let [name, value] of Object.entries(header as Record<string, unknown>)) {
-				if (name.toLowerCase() !== "authorization" || typeof value !== "string") continue;
+				if (typeof value !== "string") continue;
 				if (value.includes(installationToken)) return true;
-				let trimmed = value.trim();
-				if (trimmed.toLowerCase().startsWith("basic ")) {
-					let payload = trimmed.slice(6).trim();
-					try {
-						let decoded = Buffer.from(payload, "base64").toString("utf8");
-						if (decoded.includes(installationToken)) return true;
-					} catch {
-						// ignore non-base64
+				if (name.toLowerCase() === "authorization") {
+					let trimmed = value.trim();
+					if (trimmed.toLowerCase().startsWith("basic ")) {
+						let payload = trimmed.slice(6).trim();
+						try {
+							let decoded = Buffer.from(payload, "base64").toString("utf8");
+							if (decoded.includes(installationToken)) return true;
+						} catch {
+							// ignore non-base64
+						}
 					}
 				}
 			}

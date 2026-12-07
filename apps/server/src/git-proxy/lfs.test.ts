@@ -286,8 +286,18 @@ describe("git proxy LFS batch endpoint", () => {
 		}
 	});
 
-	it("refuses with 502 if GitHub's LFS answer echoes the installation token in body or actions.*.header.Authorization", async () => {
-		for (let mode of ["echo-basic-auth", "echo-bearer", "plaintext-href"] as const) {
+	it("refuses with 502 if GitHub's LFS answer echoes the installation token in body, query encoding, or actions.*.header.Authorization", async () => {
+		for (
+			let mode of [
+				"echo-basic-auth",
+				"echo-bearer",
+				"plaintext-href",
+				"base64-token-href",
+				"base64url-token-href",
+			] as const
+		) {
+			let b64 = Buffer.from(github.token).toString("base64");
+			let b64url = Buffer.from(github.token).toString("base64url");
 			onUpstreamLfs = headers =>
 				Response.json(
 					{
@@ -300,6 +310,10 @@ describe("git proxy LFS batch endpoint", () => {
 									download: {
 										href: mode === "plaintext-href"
 											? `https://objects.github.test/a?t=${github.token}`
+											: mode === "base64-token-href"
+											? `https://objects.github.test/a?t=${encodeURIComponent(b64)}`
+											: mode === "base64url-token-href"
+											? `https://objects.github.test/a?t=${b64url}`
 											: "https://objects.github.test/a",
 										...(mode === "echo-basic-auth"
 											? { header: { Authorization: headers.authorization } }
