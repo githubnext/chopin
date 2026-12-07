@@ -280,6 +280,7 @@ import {
 	watchRequest,
 } from "./socket/decision-watch";
 import { OpenSockets } from "./socket/open-sockets";
+import { guardedUpgrade } from "./socket/upgrade-guard";
 import { SessionSockets } from "./socket/session-sockets";
 import { StorageError, StorageUnreachable } from "./storage/errors";
 import { machineUser } from "./storage/model";
@@ -402,8 +403,15 @@ const writerLease = new WriterLease(storage.leases, {
 const readiness = new Readiness(() => writerLease.holds(), {
 	standby: config.handover.wait,
 });
+/** Maximum concurrently parked requests in standby (`Requests.hold`) before answering 503. */
+const HANDOVER_MAX_HELD = 512;
 /** The paths that need no lease, so a process waiting for it answers them at once. */
-const HEALTH_PATHS = new Set(["/api/health/live", "/api/health/ready", "/api/health/credentials"]);
+const HEALTH_PATHS = new Set([
+	"/api/health/live",
+	"/api/health/ready",
+	"/api/health/handover",
+	"/api/health/credentials",
+]);
 /**
  * The renewals this process holds while Key Vault doesn't answer, after a retirement refused their
  * store: one hold for every kind of credential, so its bound is the process's.
@@ -411,6 +419,7 @@ const HEALTH_PATHS = new Set(["/api/health/live", "/api/health/ready", "/api/hea
 const credentialHold = new KeyVaultHold();
 const requests = new Requests({
 	holdMs: config.handover.holdMs,
+	maxHeld: HANDOVER_MAX_HELD,
 	exempt: async (request, url) => {
 		if (HEALTH_PATHS.has(url.pathname)) return true;
 		if (request.method !== "GET" && request.method !== "HEAD") return false;
@@ -3575,26 +3584,42 @@ async function route(
 ): Promise<Response | undefined> {
 	let url = new URL(req.url);
 
-	if (url.pathname === "/ws") {
-		let outcome = await admit(req, url, hostedAuth, {
-			deleting: channelId => deletingChannels.has(channelId),
-			readOnly: channelId => archivingChannels.has(channelId),
-			channelEpoch: channelId => channelEpochs.epoch(channelId),
-			channelBusy: channelId => channelEpochs.busy(channelId),
-		});
-		if ("status" in outcome) return refused(outcome);
-		let build = buildOf(url.searchParams.get(BUILD_PARAM));
-		let page = pageOf(url.searchParams.get(PAGE_PARAM));
-		let data: SocketData = {
-			...outcome.data,
-			...(build ? { build } : {}),
-			...(page ? { page } : {}),
+	if (url.pathname === "/ws" || url.pathname === "/ws/handover") {
+		let handover = url.pathname === "/ws/handover";
+		let mayUpgrade = () =>
+			readiness.status() === "ready" && writerLease.holds() && !draining && !cutting
+			&& !abandoned.aborted && !req.signal.aborted;
+		let runAdmit = () =>
+			admit(req, url, hostedAuth, {
+				deleting: channelId => deletingChannels.has(channelId),
+				readOnly: channelId => archivingChannels.has(channelId),
+				channelEpoch: channelId => channelEpochs.epoch(channelId),
+				channelBusy: channelId => channelEpochs.busy(channelId),
+			});
+		let finishUpgrade = (outcome: Awaited<ReturnType<typeof admit>>) => {
+			if ("status" in outcome) return refused(outcome);
+			let build = buildOf(url.searchParams.get(BUILD_PARAM));
+			let page = pageOf(url.searchParams.get(PAGE_PARAM));
+			let data: SocketData = {
+				...outcome.data,
+				...(build ? { build } : {}),
+				...(page ? { page } : {}),
+			};
+			// A tab whose socket sent more than the intake holds tries again later, not at once with the same.
+			let cool = cooling(overflowed, data);
+			if (cool) return cool;
+			let pages = url.searchParams.get("chatPages") === "1";
+			return upgraded(req, self, pages ? { ...data, chatPages: true } : data);
 		};
-		// A tab whose socket sent more than the intake holds tries again later, not at once with the same.
-		let cool = cooling(overflowed, data);
-		if (cool) return cool;
-		let pages = url.searchParams.get("chatPages") === "1";
-		return upgraded(req, self, pages ? { ...data, chatPages: true } : data);
+		if (handover) {
+			return guardedUpgrade({
+				mayUpgrade,
+				admit: runAdmit,
+				upgrade: finishUpgrade,
+			});
+		}
+		let outcome = await runAdmit();
+		return finishUpgrade(outcome);
 	}
 	if (url.pathname === AGENT_PATH) {
 		let outcome = await admitAgent(
@@ -3884,7 +3909,18 @@ function drain(graceful: boolean): Promise<void> {
 			}
 		}
 		let report = await cut({
-			unready: () => readiness.draining(),
+			unready: () => {
+				readiness.draining();
+				// Tell open room sockets to pre-connect to `/ws/handover` on the incoming standby slot
+				// while keeping their current sockets open and acknowledging edits throughout `unready`.
+				if (config.handover.wait) {
+					openSockets.announceHandover(
+						handover.plannerWindowMs,
+						"/ws/handover",
+						ws => !isAgentSocket(ws as AnySocket) && !isSidebarSocket(ws as AnySocket),
+					);
+				}
+			},
 			refused: () => readiness.refusedWhileDraining,
 			stopListening: async () => {
 				// Not awaited: it ends when every connection has, and the sockets stay open until the

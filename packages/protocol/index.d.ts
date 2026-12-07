@@ -281,6 +281,16 @@ export declare namespace Session {
 		 * own interval.
 		 */
 		reconnectSpreadMs?: number;
+		/**
+		 * Set when this notice arrives ahead of close so the client can pre-connect its next socket
+		 * while the current socket continues serving edits (`make-before-break`).
+		 */
+		early?: true;
+		/**
+		 * Same-origin WebSocket path (`/ws/handover`) for pre-connecting to the incoming standby slot
+		 * while this socket stays open. Clients must accept only the literal `"/ws/handover"`.
+		 */
+		nextPath?: "/ws/handover";
 	};
 
 	/** Broadcast whenever the membership of the room changes. */

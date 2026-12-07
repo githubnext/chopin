@@ -122,6 +122,9 @@ export class EditorClient {
 	/** Updates sent since the last open, in order, that may still wait in the server's intake. */
 	#intake: Array<{ id: string; bytes: number }> = [];
 	#socket: WebSocket | undefined;
+	/** Pre-connected make-before-break socket waiting on `/ws/handover` while `#socket` keeps serving. */
+	#handover: WebSocket | undefined;
+	#handoverLoss: Loss | undefined;
 	#epoch: string | undefined;
 	#synced = false;
 	#stopped = false;
@@ -229,6 +232,9 @@ export class EditorClient {
 		clearTimeout(this.#pumping);
 		for (let waiting of this.#pending.values()) waiting.reject(new Lost("stopped"));
 		this.#pending.clear();
+		this.#handover?.close(1000);
+		this.#handover = undefined;
+		this.#handoverLoss = undefined;
 		this.#socket?.close(1000);
 		this.#socket = undefined;
 		this.#peer.destroy();
@@ -319,9 +325,9 @@ export class EditorClient {
 		return record;
 	}
 
-	#endpoint(): string {
-		let url = new URL("/ws", this.#options.origin);
-		url.protocol = "ws:";
+	#endpoint(path: "/ws" | "/ws/handover" = "/ws"): string {
+		let url = new URL(path, this.#options.origin);
+		url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
 		url.searchParams.set("channel", this.#options.document);
 		return url.href;
 	}
@@ -338,29 +344,24 @@ export class EditorClient {
 		}
 	}
 
-	/** Starts one attempt; `loss` is the outage it belongs to, with its attempts so far. */
-	#connect(loss: Loss | undefined): void {
-		if (this.#stopped) return;
-		let startedAt = performance.now();
-		let attempt: Attempt | undefined = loss
-			? { offsetMs: Math.round(startedAt - loss.lostAt), opened: false }
-			: undefined;
-		if (loss && attempt) loss.attempts.push(attempt);
-		let socket = new HeadedWebSocket(this.#endpoint(), {
-			headers: { cookie: this.#options.cookie, origin: this.#options.origin },
-		});
-		this.#socket = socket;
-		this.#announced = false;
-		this.#spread = undefined;
-		socket.addEventListener("open", () => {
-			if (this.#socket !== socket) return;
-			if (attempt) {
-				attempt.opened = true;
-				attempt.upgradeMs = Math.round(performance.now() - startedAt);
-			}
-			if (loss) loss.socketOpenedAt = performance.now();
-			void this.#open(socket, loss);
-		});
+	#attachSocket(
+		socket: WebSocket,
+		loss: Loss | undefined,
+		attempt: Attempt | undefined,
+		startedAt: number,
+		alreadyOpen: boolean,
+	): void {
+		if (!alreadyOpen) {
+			socket.addEventListener("open", () => {
+				if (this.#socket !== socket) return;
+				if (attempt) {
+					attempt.opened = true;
+					attempt.upgradeMs = Math.round(performance.now() - startedAt);
+				}
+				if (loss) loss.socketOpenedAt = performance.now();
+				void this.#open(socket, loss);
+			});
+		}
 		socket.addEventListener("message", event => {
 			if (this.#socket === socket && typeof event.data === "string") this.#receive(event.data);
 		});
@@ -387,8 +388,91 @@ export class EditorClient {
 				};
 				this.losses.push(current);
 			}
+			if (kind === "restart" && this.#handover) {
+				this.#handoverLoss = current;
+				return;
+			}
 			void this.#retry(current);
 		});
+	}
+
+	/** Starts a make-before-break pre-connect on the literal same-origin `/ws/handover` path. */
+	#preConnect(): void {
+		if (this.#stopped || this.#handover) return;
+		let next = new HeadedWebSocket(this.#endpoint("/ws/handover"), {
+			headers: { cookie: this.#options.cookie, origin: this.#options.origin },
+		});
+		this.#handover = next;
+		next.addEventListener("open", () => {
+			if (this.#stopped || this.#handover !== next) {
+				next.close(1000);
+				return;
+			}
+			this.#handover = undefined;
+			let openedAt = performance.now();
+			let previous = this.#socket;
+			let loss = this.#handoverLoss;
+			this.#handoverLoss = undefined;
+			if (!loss) {
+				loss = {
+					code: 1012,
+					announced: true,
+					...(this.#spread === undefined ? {} : { reconnectSpreadMs: this.#spread }),
+					lostAt: openedAt,
+					attempts: [],
+				};
+				this.losses.push(loss);
+			}
+			let attempt: Attempt = {
+				offsetMs: 0,
+				opened: true,
+				upgradeMs: Math.max(0, Math.round(openedAt - loss.lostAt)),
+			};
+			loss.attempts.push(attempt);
+			loss.socketOpenedAt = openedAt;
+			this.#socket = next;
+			this.#synced = false;
+			this.#announced = false;
+			this.#spread = undefined;
+			if (previous) {
+				for (let waiting of this.#pending.values()) {
+					waiting.reject(new Lost("connection restarted"));
+				}
+				this.#pending.clear();
+				previous.close(1000);
+			}
+			this.#attachSocket(next, loss, attempt, openedAt, true);
+			void this.#open(next, loss);
+		});
+		next.addEventListener("close", () => {
+			if (this.#handover !== next) return;
+			this.#handover = undefined;
+			let pendingLoss = this.#handoverLoss;
+			this.#handoverLoss = undefined;
+			if (!this.#stopped && !this.#socket && pendingLoss) {
+				void this.#retry(pendingLoss);
+			}
+		});
+	}
+
+	/** Starts one attempt; `loss` is the outage it belongs to, with its attempts so far. */
+	#connect(loss: Loss | undefined): void {
+		if (this.#stopped) return;
+		this.#handover?.close(1000);
+		this.#handover = undefined;
+		this.#handoverLoss = undefined;
+		let startedAt = performance.now();
+		let attempt: Attempt | undefined = loss
+			? { offsetMs: Math.round(startedAt - loss.lostAt), opened: false }
+			: undefined;
+		if (loss && attempt) loss.attempts.push(attempt);
+		let socket = new HeadedWebSocket(this.#endpoint(), {
+			headers: { cookie: this.#options.cookie, origin: this.#options.origin },
+		});
+		this.#socket = socket;
+		this.#announced = false;
+		this.#spread = undefined;
+		this.#attachSocket(socket, loss, attempt, startedAt, false);
 	}
 
 	async #retry(loss: Loss): Promise<void> {
@@ -630,6 +714,9 @@ export class EditorClient {
 			case "session:restarting":
 				this.#announced = true;
 				this.#spread = frame.reconnectSpreadMs;
+				if (frame.early === true && frame.nextPath === "/ws/handover") {
+					this.#preConnect();
+				}
 				break;
 			case "comment:sync":
 				this.threads = frame.threads as typeof this.threads;

@@ -193,3 +193,77 @@ test("a request that finishes inside the bound is answered, not cut short", asyn
 	expect(await gate.finish(500)).toEqual([]);
 	expect(await (await done)!.text()).toBe("done");
 });
+
+test("caps concurrently held standby requests with 503 and frees slots on cancel, expiry, or release", async () => {
+	let gate = new Requests({
+		holdMs: 60,
+		maxHeld: 2,
+		exempt: (_req, url) => url.pathname === "/api/health/handover",
+	});
+	gate.hold();
+	// Health endpoint stays exempt even at capacity.
+	expect(await (await gate.handle(request("/api/health/handover"), OK))!.text()).toBe("ok");
+
+	let ran: string[] = [];
+	let abort1 = new AbortController();
+	let first = gate.handle(request("/ws/handover?n=1", "GET", abort1.signal), () => {
+		ran.push("1");
+		return new Response("ok-1");
+	});
+	let second = gate.handle(request("/ws/handover?n=2"), () => {
+		ran.push("2");
+		return new Response("ok-2");
+	});
+	await Bun.sleep(5);
+	expect(gate.heldCount).toBe(2);
+
+	// At capacity, the 3rd request receives 503 immediately and never runs.
+	let overflow = (await gate.handle(request("/ws/handover?n=3"), () => {
+		ran.push("3");
+		return new Response("ok-3");
+	}))!;
+	expect([overflow.status, overflow.headers.get("retry-after")]).toEqual([503, "1"]);
+	expect(ran).toEqual([]);
+
+	// Cancelling the 1st request immediately frees its slot; it never runs later even on release.
+	abort1.abort();
+	let cancelled = (await first)!;
+	expect(cancelled.status).toBe(503);
+	expect(gate.heldCount).toBe(1);
+
+	// A 4th request can now take the freed slot while 2nd expires after holdMs and frees its slot too.
+	let fourth = gate.handle(request("/ws/handover?n=4"), () => {
+		ran.push("4");
+		return new Response("ok-4");
+	});
+	await Bun.sleep(5);
+	expect(gate.heldCount).toBe(2);
+	let expired = (await second)!;
+	expect(expired.status).toBe(503);
+	expect(gate.heldCount).toBe(1);
+
+	let stats = gate.release();
+	expect(await (await fourth)!.text()).toBe("ok-4");
+	expect(gate.heldCount).toBe(0);
+	expect(ran).toEqual(["4"]);
+	expect(stats).toMatchObject({ held: 3, expired: 1, rejectedAtCap: 1 });
+});
+
+test("finish() while still holding wakes parked standby requests immediately with 503 and never runs them", async () => {
+	let gate = new Requests({ holdMs: 20_000, maxHeld: 16, exempt: () => false });
+	gate.hold();
+	let ran = false;
+	let parked = gate.handle(request("/ws/handover"), () => {
+		ran = true;
+		return new Response("late");
+	});
+	await Bun.sleep(10);
+	expect(gate.heldCount).toBe(1);
+	let started = performance.now();
+	expect(await gate.finish(0)).toEqual([]);
+	let response = (await parked)!;
+	expect(response.status).toBe(503);
+	expect(performance.now() - started).toBeLessThan(200);
+	expect(gate.heldCount).toBe(0);
+	expect(ran).toBe(false);
+});

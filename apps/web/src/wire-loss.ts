@@ -88,6 +88,17 @@ export function readsConnected(status: string, restarting: boolean, quiet: boole
 
 export type Denial = "authentication" | "denied";
 
+/** The sole supported same-origin WebSocket path for make-before-break handover pre-connects. */
+export const HANDOVER_PATH = "/ws/handover" as const;
+
+/**
+ * Validates `session:restarting`'s optional `nextPath`: accepts only the literal `"/ws/handover"`.
+ * Any other path, full URL, protocol-relative string, query string, or non-string is rejected.
+ */
+export function handoverPath(value: unknown): typeof HANDOVER_PATH | undefined {
+	return value === HANDOVER_PATH ? HANDOVER_PATH : undefined;
+}
+
 /**
  * Whether the probe's answer is a refusal, and which.
  *

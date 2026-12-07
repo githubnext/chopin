@@ -260,4 +260,96 @@ describe("the load run's editor", () => {
 		},
 		30_000,
 	);
+
+	it("pre-connects to /ws/handover on early notice and promotes cleanly, or falls back to /ws on 503", async () => {
+		let document = await Room.create("# Plan\n\ned1\n");
+		let state = Buffer.from(Y.encodeStateAsUpdate(document.doc)).toString("base64");
+		let holdHandover = Promise.withResolvers<void>();
+		let handoverMode: "hold" | "503" = "hold";
+		let requestedPaths: string[] = [];
+		let primarySockets = new Set<ServerWebSocket<{ handover: boolean }>>();
+		let handoverSockets = new Set<ServerWebSocket<{ handover: boolean }>>();
+		let server = Bun.serve<{ handover: boolean }>({
+			port: 0,
+			async fetch(request, self) {
+				let url = new URL(request.url);
+				requestedPaths.push(url.pathname);
+				if (url.pathname === "/ws/handover") {
+					if (handoverMode === "503") return new Response("busy", { status: 503 });
+					await holdHandover.promise;
+					return self.upgrade(request, { data: { handover: true } })
+						? undefined
+						: new Response("no", { status: 400 });
+				}
+				return self.upgrade(request, { data: { handover: false } })
+					? undefined
+					: new Response("no", { status: 400 });
+			},
+			websocket: {
+				open(ws) {
+					(ws.data.handover ? handoverSockets : primarySockets).add(ws);
+				},
+				close(ws) {
+					(ws.data.handover ? handoverSockets : primarySockets).delete(ws);
+				},
+				message(ws, raw) {
+					let frame = JSON.parse(String(raw)) as Frame;
+					if (frame.kind === "plan:open") {
+						ws.send(
+							JSON.stringify({
+								kind: "plan:open",
+								rid: frame.rid,
+								epoch: "e1",
+								revision: 0,
+								update: state,
+							}),
+						);
+					} else if (frame.kind === "plan:update") {
+						ws.send(JSON.stringify({ kind: "plan:ack", id: frame.id }));
+					}
+				},
+			},
+		});
+		servers.push(server);
+		let client = new EditorClient({
+			origin: `http://127.0.0.1:${server.port}`,
+			cookie: "",
+			document: "doc",
+			marker: "ed1",
+			typeMs: 5,
+			jitterMs: 0,
+		});
+		clients.push(client);
+		await client.start();
+
+		// Early handover notice triggers /ws/handover pre-connect while primary keeps serving.
+		let early = JSON.stringify({
+			kind: "session:restarting",
+			ts: 0,
+			reconnectWithinMs: 10_000,
+			reconnectSpreadMs: 0,
+			early: true,
+			nextPath: "/ws/handover",
+		});
+		for (let ws of primarySockets) ws.send(early);
+		while (!requestedPaths.includes("/ws/handover")) await Bun.sleep(5);
+
+		// Primary closes 1012; releasing the held /ws/handover promotes directly with zero extra /ws dial.
+		let wsCountBefore = requestedPaths.filter(p => p === "/ws").length;
+		for (let ws of Array.from(primarySockets)) ws.close(1012, "restarting");
+		await Bun.sleep(25);
+		holdHandover.resolve();
+		while (handoverSockets.size === 0 || !client.synced) await Bun.sleep(5);
+		expect(requestedPaths.filter(p => p === "/ws").length).toBe(wsCountBefore);
+
+		// When /ws/handover returns 503 (e.g. at cap), closing promotes cleanly via /ws fallback.
+		handoverMode = "503";
+		for (let ws of handoverSockets) ws.send(early);
+		await Bun.sleep(25);
+		for (let ws of Array.from(handoverSockets)) ws.close(1012, "restarting");
+		while (requestedPaths.filter(p => p === "/ws").length < wsCountBefore + 1 || !client.synced) {
+			await Bun.sleep(5);
+		}
+		expect(client.synced).toBe(true);
+	});
 });

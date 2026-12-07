@@ -127,3 +127,35 @@ test("says how many renewals it holds for Key Vault, and how long the oldest has
 	expect(response.headers.get("cache-control")).toBe("no-store");
 	expect(response.headers.get("set-cookie")).toBeNull();
 });
+
+test("handover health answers 200 on standby, starting, and briefly after ready, then 503 on steady and draining", async () => {
+	let now = 1_000;
+	let held = false;
+	let readiness = new Readiness(() => held, {
+		standby: true,
+		handoverGraceMs: 2_000,
+		now: () => now,
+	});
+	let router = new Router();
+	registerHealthRoutes(router, readiness);
+	let handover = async (method = "GET") => {
+		let response = (await router.handle(
+			new Request("http://chopin.test/api/health/handover", { method }),
+		))!;
+		return { status: response.status, body: await response.text() };
+	};
+	expect(await handover()).toEqual({ status: 200, body: "standby" });
+	expect(await handover("HEAD")).toEqual({ status: 200, body: "" });
+	held = true;
+	readiness.acquired();
+	expect(await handover()).toEqual({ status: 200, body: "starting" });
+	readiness.started();
+	expect(await handover()).toEqual({ status: 200, body: "ready" });
+	now += 2_000;
+	expect(await handover()).toEqual({ status: 200, body: "ready" });
+	// Past the grace window, steady-state serving answers 503 so the next standby owns /ws/handover.
+	now += 1;
+	expect(await handover()).toEqual({ status: 503, body: "steady" });
+	readiness.draining();
+	expect(await handover()).toEqual({ status: 503, body: "draining" });
+});
