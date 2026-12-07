@@ -260,12 +260,13 @@ test.skipIf(process.platform !== "linux")(
 		});
 		try {
 			answer = { ok: true, op: "open-egress" };
-			await openEgress(path, "planner-1", new AbortController().signal);
-			expect(asked).toEqual([{ op: "open-egress", imageId: "planner-1" }]);
+			await openEgress(path, "planner-1", "vm-1", new AbortController().signal);
+			expect(asked).toEqual([{ op: "open-egress", imageId: "planner-1", launchId: "vm-1" }]);
 			// Its refusal, as a plain code; an answer to anything else, or none: no network.
 			for (
 				let [given, code] of [
 					[{ ok: false, op: "open-egress", code: "not-running" }, "not-running"],
+					[{ ok: false, op: "open-egress", code: "other-launch" }, "other-launch"],
 					[{ ok: false, op: "open-egress", code: "../x y" }, "unknown"],
 					[{ ok: true, op: "stop-vm" }, "malformed"],
 					[{ ok: true }, "malformed"],
@@ -273,17 +274,22 @@ test.skipIf(process.platform !== "linux")(
 				] as const
 			) {
 				answer = given;
-				let error = await openEgress(path, "planner-1", new AbortController().signal).catch(e => e);
+				let error = await openEgress(path, "planner-1", "vm-1", new AbortController().signal)
+					.catch(e => e);
 				expect((error as VmRefused).code, JSON.stringify(given)).toBe(code);
 				// Unconfirmed, not fenced: nothing runs in it.
 				expect((error as VmRefused).message, JSON.stringify(given)).toBe(
 					"The pool image helper didn't confirm it opened the guest machine's network, so nothing runs in it.",
 				);
 			}
-			// An image id that isn't a plain name is never sent.
+			// An image id or launch id that isn't a plain name is never sent.
 			asked.length = 0;
-			let error = await openEgress(path, "../planner", new AbortController().signal).catch(e => e);
-			expect((error as VmRefused).code).toBe("malformed");
+			let badImage = await openEgress(path, "../planner", "vm-1", new AbortController().signal)
+				.catch(e => e);
+			expect((badImage as VmRefused).code).toBe("malformed");
+			let badLaunch = await openEgress(path, "planner-1", "../vm", new AbortController().signal)
+				.catch(e => e);
+			expect((badLaunch as VmRefused).code).toBe("malformed");
 			expect(asked).toEqual([]);
 		} finally {
 			helper.stop(true);
