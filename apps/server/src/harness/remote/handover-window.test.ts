@@ -894,7 +894,7 @@ describe("a remote Planner whose link a cut closed", () => {
 });
 
 describe("the holds a cut left, as the next process restores them", () => {
-	it("are restored together, so a process with many is ready in about one hold's reads, not all of theirs", async () => {
+	it("are restored together: every hold's document is asked for before any answer is needed", async () => {
 		let { auth } = await linkAuth();
 		let rows: StoredPlannerLinkHold[] = [];
 		for (let index = 0; index < 10; index++) {
@@ -918,20 +918,24 @@ describe("the holds a cut left, as the next process restores them", () => {
 				fencing: 1,
 			});
 		}
-		// Each hold's document is read in 40 ms, as a database under a hand-over's load answers.
+		// No hold's document is answered until every hold's has been asked for, or 100 ms have passed:
+		// one after another, each would be asked for only once the one before was answered.
+		let asked = 0;
+		let everyAsked = Promise.withResolvers<void>();
+		let askedBeforeFirstAnswer: number | undefined;
 		let get = auth.storage.channels.get.bind(auth.storage.channels);
 		auth.storage.channels.get = async (...args: Parameters<typeof get>) => {
-			await Bun.sleep(40);
+			if (++asked === rows.length) everyAsked.resolve();
+			await Promise.race([everyAsked.promise, Bun.sleep(100)]);
+			askedBeforeFirstAnswer ??= asked;
 			return await get(...args);
 		};
 		let attachments = new PlannerAttachments(auth as never, 60_000, {
 			machineMay: holdsMachineMay(auth.storage),
 		});
 		cleanups.push(() => attachments.close());
-		let start = performance.now();
 		await attachments.restore(rows);
-		// One after another they would take 400 ms.
-		expect(performance.now() - start).toBeLessThan(200);
+		expect(askedBeforeFirstAnswer).toBe(rows.length);
 		for (let row of rows) expect(attachments.reconnecting(row.channelId)).toBe(true);
 	});
 
