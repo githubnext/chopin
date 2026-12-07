@@ -683,6 +683,12 @@ export class Sessions {
 	 * of that session storage takes, or the sweep finds none of the turns it denies resting here.
 	 */
 	readonly #starts = new Map<string, { turn: string; unanswered: boolean }[]>();
+	/**
+	 * Each agent session's starts, one after another (`rest`): a start's write, its answer and what
+	 * this process keeps of it are done before the session's next start writes, so what storage
+	 * answers is taken here in the order storage took it.
+	 */
+	readonly #startsInOrder = new Map<string, Promise<void>>();
 	/** Since when this process has seen each rest's turn not running (`sweep`), by its write. */
 	readonly #quiet = new Map<string, number>();
 	#refreshing = true;
@@ -1622,11 +1628,17 @@ export class Sessions {
 		// it comes back, and nothing renews or serves them meanwhile (`#movedOn`).
 		let start = { turn: turn.turn, unanswered: false };
 		this.#starts.set(turn.session, [...this.#starts.get(turn.session) ?? [], start]);
+		// After the session's start before it, answer and all.
+		let before = this.#startsInOrder.get(turn.session) ?? Promise.resolve();
+		let done = Promise.withResolvers<void>();
+		let inOrder = before.then(() => done.promise);
+		this.#startsInOrder.set(turn.session, inOrder);
 		// Whether storage took this turn (then this process's memory follows it), or answered that it
 		// can't rest there (then storage changed nothing).
 		let taken = false;
 		let refused = false;
 		try {
+			await before;
 			let rested = await this.#storage.sessions.rest(
 				id,
 				work,
@@ -1653,8 +1665,9 @@ export class Sessions {
 			for (let ended of rested.ended) await this.#endStored(ended);
 			return !!rested.restId;
 		} finally {
-			// One storage took is known here: memory now keeps the session's rests as storage does, so
-			// an earlier start that went unanswered denies nothing more. One it refused changed nothing,
+			// One storage took is known here: written after every earlier start of the session was done
+			// (`#startsInOrder`), memory now keeps the session's rests as storage does, so an earlier
+			// start that went unanswered denies nothing more. One it refused changed nothing,
 			// and goes alone. One it didn't answer may have landed: it stays, and its turns stay denied.
 			let starts = this.#starts.get(turn.session) ?? [];
 			let left = taken
@@ -1665,6 +1678,10 @@ export class Sessions {
 			if (!taken && !refused) start.unanswered = true;
 			if (left.length) this.#starts.set(turn.session, left);
 			else this.#starts.delete(turn.session);
+			done.resolve();
+			if (this.#startsInOrder.get(turn.session) === inOrder) {
+				this.#startsInOrder.delete(turn.session);
+			}
 		}
 	}
 
