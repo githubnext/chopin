@@ -19,7 +19,7 @@ import {
 	writeFileSync,
 	writeSync,
 } from "node:fs";
-import { createConnection, createServer, type Server, type Socket } from "node:net";
+import { createServer, type Server, type Socket } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
 import { background, later } from "./background";
 import {
@@ -815,14 +815,14 @@ if (import.meta.main) {
 		process.exit(0);
 	}
 	// With no argument it serves on its usual socket; anything else but one absolute socket path is
-	// called wrongly: a mistyped check never serves, nor removes a name, where it was run.
+	// called wrongly: a mistyped check never serves where it was run.
 	if (more.length || (given !== undefined && !isAbsolute(given))) {
 		console.error("launcher.mjs takes one absolute socket path, or --self-check.");
 		process.exit(2);
 	}
 	let socket = given ?? join(CREDENTIALS_ROOT, "launcher.sock");
-	// Its folder is its own, a real folder no other account can change (as the service's private
-	// /run/chopin is), and only its own socket there is replaced: anything else stays as it is.
+	// Its folder is its own, a real folder no other account can change, as the service's private
+	// /run/chopin is.
 	let uid = process.getuid?.();
 	let folder = lstatSync(dirname(socket), { throwIfNoEntry: false });
 	if (!folder?.isDirectory() || folder.uid !== uid || (folder.mode & 0o022) !== 0) {
@@ -833,33 +833,11 @@ if (import.meta.main) {
 		);
 		process.exit(1);
 	}
-	let there = lstatSync(socket, { throwIfNoEntry: false });
-	if (there && (!there.isSocket() || there.uid !== uid)) {
-		console.error(`launcher.mjs won't serve on ${socket}, which isn't a socket of its own.`);
+	// It never removes anything: a path that holds anything, a socket included, is refused and kept.
+	// The service's /run/chopin is made afresh each time the service starts, so its path starts empty.
+	if (lstatSync(socket, { throwIfNoEntry: false })) {
+		console.error(`launcher.mjs won't serve on ${socket}, where something already is.`);
 		process.exit(1);
 	}
-	// Only a socket a launcher that ended left is replaced: one that still answers, or doesn't say in
-	// time, is another launcher's, which keeps it.
-	let live = there && await new Promise<boolean>(resolve => {
-		let probe = createConnection({ path: socket });
-		let waited = later("ask whether a launcher still serves on its socket", 2_000, () => {
-			probe.destroy();
-			resolve(true);
-		});
-		probe.once("connect", () => {
-			clearTimeout(waited);
-			probe.destroy();
-			resolve(true);
-		});
-		probe.once("error", () => {
-			clearTimeout(waited);
-			resolve(false);
-		});
-	});
-	if (live) {
-		console.error(`launcher.mjs won't serve on ${socket}: another launcher still serves on it.`);
-		process.exit(1);
-	}
-	rmSync(socket, { force: true });
 	serveLauncher({ socket, log: line => console.error(line) });
 }
