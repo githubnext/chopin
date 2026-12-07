@@ -407,8 +407,8 @@ const readiness = new Readiness(() => writerLease.holds(), {
 /** Maximum concurrently parked requests in standby (`Requests.hold`) before answering 503. */
 const HANDOVER_MAX_HELD = 512;
 /**
- * Target release rate and hard window ceiling for spreading parked `/ws/handover` upgrades with
- * full jitter on readiness so simultaneous reconnects do not saturate the PostgreSQL pool.
+ * Sizing target and hard window ceiling for spreading parked `/ws/handover` upgrades with random
+ * full-jitter delays on readiness to reduce simultaneous reconnect contention on the database pool.
  */
 const HANDOVER_RELEASE_RATE_PER_SECOND = 240;
 const HANDOVER_RELEASE_MAX_WINDOW_MS = 500;

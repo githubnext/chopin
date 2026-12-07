@@ -807,4 +807,102 @@ describe("standby pre-read and takeover catch-up", () => {
 			entriesSpy.mockRestore();
 		}
 	});
+
+	it("caps stale transcript retries at two total reads across both prepareStandby and refreshStandby full rebuilds", async () => {
+		let context = await openPlan("# Plan\n\nContinuously edited.\n", { transcript: notes(2) });
+		await editAndCommit(context.plan, "# Plan\n\nContinuously edited 2.\n");
+		await Service.settle(context.plan);
+		await Service.close(context.plan);
+
+		let origLoad = context.storage.collaboration.load.bind(context.storage.collaboration);
+		let origEntries = context.storage.collaboration.transcriptEntries!.bind(
+			context.storage.collaboration,
+		);
+		let origCatchUp = context.storage.collaboration.catchUp!.bind(context.storage.collaboration);
+
+		// 1. Two consecutive revision misses in prepareStandby stop after 2 loads / 2 transcript reads.
+		let prepLoads = 0;
+		let prepEntries = 0;
+		let loadSpy = spyOn(context.storage.collaboration, "load").mockImplementation(
+			async (...args) => {
+				prepLoads++;
+				return origLoad(...args);
+			},
+		);
+		let entriesSpy = spyOn(context.storage.collaboration, "transcriptEntries").mockImplementation(
+			async () => {
+				prepEntries++;
+				return undefined;
+			},
+		);
+		try {
+			expect(
+				await Service.prepareStandby(context.channel.id, context.storage, context.now),
+			).toBeUndefined();
+			expect(prepLoads).toBe(2);
+			expect(prepEntries).toBe(2);
+		} finally {
+			loadSpy.mockRestore();
+			entriesSpy.mockRestore();
+		}
+
+		// 2. refreshStandby taking the `caught.kind === "full"` path shares the same 2-read budget
+		// (1 on caught.loaded + at most 1 retry load, never 3).
+		let entry = await Service.prepareStandby(context.channel.id, context.storage, context.now);
+		expect(entry).toBeDefined();
+		let fullLoaded = (await origLoad(context.channel.id, context.now, true))!;
+		let refreshLoads = 0;
+		let refreshEntries = 0;
+		let catchUpSpy = spyOn(context.storage.collaboration, "catchUp").mockImplementation(
+			async () => ({ kind: "full", loaded: fullLoaded }),
+		);
+		let loadSpy2 = spyOn(context.storage.collaboration, "load").mockImplementation(
+			async (...args) => {
+				refreshLoads++;
+				return origLoad(...args);
+			},
+		);
+		let entriesSpy2 = spyOn(context.storage.collaboration, "transcriptEntries").mockImplementation(
+			async () => {
+				refreshEntries++;
+				return undefined;
+			},
+		);
+		try {
+			expect(await Service.refreshStandby(entry!, context.storage, context.now)).toBeUndefined();
+			expect(refreshLoads).toBe(1);
+			expect(refreshEntries).toBe(2);
+		} finally {
+			catchUpSpy.mockRestore();
+			loadSpy2.mockRestore();
+			entriesSpy2.mockRestore();
+		}
+
+		// 3. When the single retry inside refreshStandby succeeds, the refreshed entry is returned.
+		let entry2 = await Service.prepareStandby(context.channel.id, context.storage, context.now);
+		expect(entry2).toBeDefined();
+		let fullLoaded2 = (await origLoad(context.channel.id, context.now, true))!;
+		let retryCalls = 0;
+		let catchUpSpy3 = spyOn(context.storage.collaboration, "catchUp").mockImplementation(
+			async () => ({ kind: "full", loaded: fullLoaded2 }),
+		);
+		let entriesSpy3 = spyOn(context.storage.collaboration, "transcriptEntries").mockImplementation(
+			async (id, rev) => {
+				retryCalls++;
+				if (retryCalls === 1) return undefined;
+				return origEntries(id, rev);
+			},
+		);
+		let refreshed: Service.StandbyPreRead | undefined;
+		try {
+			refreshed = await Service.refreshStandby(entry2!, context.storage, context.now);
+			expect(refreshed).toBeDefined();
+			expect(retryCalls).toBe(2);
+		} finally {
+			if (refreshed) Service.destroyStandby(refreshed);
+			catchUpSpy3.mockRestore();
+			entriesSpy3.mockRestore();
+			void origCatchUp;
+		}
+	});
 });

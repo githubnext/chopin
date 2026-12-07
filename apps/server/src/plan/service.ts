@@ -2392,23 +2392,33 @@ async function buildStandbyFromLoaded(
 	};
 }
 
-/**
- * Pre-read and restore a single active document read-only in standby, without writing storage,
- * running writer side effects, or serving clients. Returns undefined for missing, pristine,
- * archived, or concurrently changing documents.
- */
-export async function prepareStandby(
+async function loadStandby(
 	id: string,
 	storage: Pick<StorageAdapter, "collaboration">,
-	now: Date = new Date(),
+	now: Date,
+	maxAttempts: number,
 ): Promise<StandbyPreRead | undefined> {
-	for (let attempt = 0; attempt < 2; attempt++) {
+	for (let attempt = 0; attempt < maxAttempts; attempt++) {
 		let loaded = await storage.collaboration.load(id, now, true);
 		if (!loaded) return undefined;
 		let built = await buildStandbyFromLoaded(id, loaded, storage);
 		if (built !== "stale") return built;
 	}
 	return undefined;
+}
+
+/**
+ * Pre-read and restore a single active document read-only in standby, without writing storage,
+ * running writer side effects, or serving clients. Retries once if a concurrent revision bump
+ * invalidates `transcriptEntries`, returning undefined for missing, pristine, archived, or
+ * persistently changing documents.
+ */
+export async function prepareStandby(
+	id: string,
+	storage: Pick<StorageAdapter, "collaboration">,
+	now: Date = new Date(),
+): Promise<StandbyPreRead | undefined> {
+	return loadStandby(id, storage, now, 2);
 }
 
 /**
@@ -2440,7 +2450,8 @@ export async function refreshStandby(
 	if (caught.kind === "full") {
 		destroyStandby(entry);
 		let rebuilt = await buildStandbyFromLoaded(entry.channelId, caught.loaded, storage);
-		return rebuilt === "stale" ? prepareStandby(entry.channelId, storage, now) : rebuilt;
+		// Share the single-retry budget: `caught.loaded` was attempt 1, so allow at most 1 retry load.
+		return rebuilt === "stale" ? loadStandby(entry.channelId, storage, now, 1) : rebuilt;
 	}
 	if (caught.channel.archivedAt) {
 		destroyStandby(entry);
