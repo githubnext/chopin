@@ -1,4 +1,4 @@
-import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { availableParallelism, hostname, tmpdir, totalmem } from "node:os";
@@ -12,6 +12,7 @@ import { updateConfig } from "./config";
 import {
 	classifyConnectorError,
 	connectorMessage,
+	forgetExchanges,
 	machineAiLaunch,
 	machineFile,
 	machineGitHubToken,
@@ -41,6 +42,9 @@ const POOL_KEY = `chopin_pk_${"K".repeat(43)}`;
 const MAIN = join(import.meta.dir, "testing", "chopin-on-host.ts");
 
 let cleanup: Array<() => Promise<unknown> | unknown> = [];
+// What a Chopin's metadata said of token exchange is kept by its URL, and a later Chopin, in this
+// file or another, can be given the same port: each test starts from nothing learned, as after a restart.
+beforeEach(() => forgetExchanges());
 afterEach(async () => {
 	for (let step of cleanup.splice(0).toReversed()) await step();
 });
