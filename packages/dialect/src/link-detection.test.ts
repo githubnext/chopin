@@ -607,7 +607,7 @@ it("makes each link of more pieces than a paragraph links in text, with the care
 				children: paragraph.getChildrenSize(),
 				caret: point.type === "text"
 					? `text ${texts.findIndex(node => node.getKey() === point.key)}:${point.offset}`
-					: `${
+					: `${point.type} ${
 						point.getNode() === paragraph ? "paragraph" : point.getNode().getType()
 					}:${point.offset}`,
 			};
@@ -625,16 +625,16 @@ it("makes each link of more pieces than a paragraph links in text, with the care
 	expect(unwrapped(links => at(links[1]!.getChildAtIndex(100)!.getKey(), 1, "text")))
 		.toEqual({ ...unchanged, caret: "text 302:1" });
 	expect(unwrapped(links => at(links[0]!.getKey(), 5, "element")))
-		.toEqual({ ...unchanged, caret: "paragraph:6" });
+		.toEqual({ ...unchanged, caret: "element paragraph:6" });
 	expect(unwrapped(links => at(links[1]!.getKey(), 10, "element")))
-		.toEqual({ ...unchanged, caret: "paragraph:212" });
+		.toEqual({ ...unchanged, caret: "element paragraph:212" });
 	expect(unwrapped((_, paragraph) => at(paragraph.getKey(), 2, "element")))
-		.toEqual({ ...unchanged, caret: "paragraph:201" });
+		.toEqual({ ...unchanged, caret: "element paragraph:201" });
 	expect(unwrapped((_, paragraph) => at(paragraph.getKey(), 4, "element")))
-		.toEqual({ ...unchanged, caret: "paragraph:352" });
+		.toEqual({ ...unchanged, caret: "element paragraph:352" });
 	// Right before the first link, the caret has no pieces before it.
 	expect(unwrapped((_, paragraph) => at(paragraph.getKey(), 1, "element")))
-		.toEqual({ ...unchanged, caret: "paragraph:1" });
+		.toEqual({ ...unchanged, caret: "element paragraph:1" });
 	// In another paragraph, it stays.
 	let elsewhere = editor();
 	elsewhere.update(() => {
@@ -686,4 +686,75 @@ it("makes each link of more pieces than a paragraph links in text, with the care
 			};
 		}),
 	).toEqual({ links: 0, selected: ["Other."] });
+
+	/** A paragraph of a link of 130 pieces and one of 2, then `then`: the links, and what is selected. */
+	let written = (then: (big: AutoLinkNode) => void) => {
+		let writing = editor();
+		writing.update(() => {
+			let paragraph = $createParagraphNode();
+			$getRoot().append(paragraph);
+			append(paragraph, [
+				...many("https://e.fg"),
+				[" ", ""],
+				["a@b", "bold", "mailto:a@b.cd"],
+				[".cd", "", "mailto:a@b.cd"],
+			]);
+			then(paragraph.getFirstChild() as AutoLinkNode);
+		}, { discrete: true });
+		return writing.getEditorState().read(() => {
+			let selection = $getSelection();
+			return {
+				links: linksIn(),
+				selected: selection === null
+					? "nothing"
+					: $isNodeSelection(selection)
+					? `nodes [${selection.getNodes().map(node => node.getType())}]`
+					: "a range",
+			};
+		});
+	};
+	// Only the link of more pieces is made text: the other, made text, would not be linked again in
+	// a paragraph of that many nodes. With nothing selected, nothing is.
+	expect(written(() => $setSelection(null)))
+		.toEqual({ links: ["mailto:a@b.cd ×2"], selected: "nothing" });
+	// With the link selected as a node, the selection loses it, and Lexical drops a selection of no
+	// nodes: one left holding the link gone would select nothing, yet text put in it would go nowhere.
+	expect(written(big => {
+		let selection = $createNodeSelection();
+		selection.add(big.getKey());
+		$setSelection(selection);
+	})).toEqual({ links: ["mailto:a@b.cd ×2"], selected: "nothing" });
 });
+
+it("leaves a link of more pieces than a paragraph links in that another person's edit brought, until a piece of it changes", () => {
+	let sharing = editor();
+	// Lexical's collaboration writes another person's edit with no transforms, as it found it.
+	sharing.update(() => {
+		let paragraph = $createParagraphNode();
+		$getRoot().append(paragraph);
+		append(paragraph, [...many("https://e.fg"), [" ", ""], ["a@b.cd", "", "mailto:a@b.cd"]]);
+	}, { discrete: true, skipTransforms: true });
+	let edit = (change: (texts: TextNode[]) => void) => {
+		sharing.update(() => change($getRoot().getAllTextNodes()), { discrete: true });
+		return sharing.getEditorState().read(linksIn);
+	};
+	// A change to the link beside it leaves it.
+	expect(edit(texts => texts.at(-1)!.setTextContent("a@b.cde")))
+		.toEqual(["https://e.fg ×130", "mailto:a@b.cde ×1"]);
+	// A change to one of its pieces, which Lexical's detection would read it whole again for, makes
+	// it text.
+	expect(edit(texts => texts[0]!.setTextContent("ba"))).toEqual(["mailto:a@b.cde ×1"]);
+});
+
+/** A link of 130 pieces to `url`, alternately italic and bold: more than a paragraph links in. */
+function many(url: string): Span[] {
+	return Array.from({ length: 130 }, (_, i) => ["ab", i % 2 ? "bold" : "italic", url]);
+}
+
+/** Each detected link in the editor, read in an update or a read: its address and how many pieces it holds. */
+function linksIn(): string[] {
+	let links = new Set(
+		$getRoot().getAllTextNodes().map(node => node.getParent()).filter($isAutoLinkNode),
+	);
+	return [...links].map(link => `${link.getURL()} ×${link.getChildrenSize()}`);
+}
