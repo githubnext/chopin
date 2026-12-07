@@ -546,6 +546,18 @@ export function buildHolds(deps: BuildHoldDeps) {
 	 * machine for the session, or no agent client on a server without machines) is refused with
 	 * the session's reason.
 	 */
+	/**
+	 * When a press is made, on the database's clock, and its presser's sign-out generation then
+	 * (`BuildHoldOptions.asked`, `generation`): read before its sign-in is checked, so the build it
+	 * leads to counts from before that check, and signing its presser out everywhere after it ends
+	 * the press.
+	 */
+	async function pressedAt(userId: string): Promise<{ asked: string; generation?: number }> {
+		let asked = (deps.storedNow ? await deps.storedNow() : deps.now()).toISOString();
+		let generation = await deps.signOutGeneration?.(userId);
+		return { asked, ...(generation === undefined ? {} : { generation }) };
+	}
+
 	async function admit(input: {
 		press: BuildPress;
 		current: () => number | Promise<number>;
@@ -554,14 +566,14 @@ export function buildHolds(deps: BuildHoldDeps) {
 		/** The Chopin login it was pressed under, read again last, just before it is kept. */
 		sessionId?: string;
 	}): Promise<Admission> {
-		// Made as of now on the database's clock, before its login is read again below: the build it
-		// leads to counts from here, so signing its presser out everywhere from here on refuses it. An
-		// agent's request asked for earlier keeps its own time, and the generation read with it.
+		// A press read as it was made (`pressedAt`), before its sign-in was checked, or an agent's
+		// request asked for earlier, keeps its own time and the generation read with it. Else it is
+		// made as of now, before its login is read again below: the build it leads to counts from
+		// here, so signing its presser out everywhere from here on refuses it.
 		let given = input.press.options?.asked;
-		let asked = given ?? (deps.storedNow ? await deps.storedNow() : deps.now()).toISOString();
-		let generation = given !== undefined
-			? input.press.options?.generation
-			: await deps.signOutGeneration?.(input.press.userId);
+		let now = given === undefined ? await pressedAt(input.press.userId) : undefined;
+		let asked = given ?? now!.asked;
+		let generation = given !== undefined ? input.press.options?.generation : now!.generation;
 		let press: BuildPress = {
 			...input.press,
 			options: {
@@ -596,6 +608,8 @@ export function buildHolds(deps: BuildHoldDeps) {
 
 	return {
 		press: pressHold,
+
+		pressedAt,
 
 		admit,
 

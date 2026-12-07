@@ -826,6 +826,41 @@ describe("admitting a Build plan press while the Planner sleeps", () => {
 		expect(w.notices).toEqual([]);
 	});
 
+	test("counts a press from when it was made, read before its sign-in was checked, not from when it was kept", async () => {
+		let w = await world();
+		let signedOutAt = new Map<string, Date>();
+		w.deps.signedOutEverywhere = async (userId, asked) => {
+			let at = signedOutAt.get(userId);
+			return at !== undefined && (asked === undefined || asked.getTime() <= at.getTime());
+		};
+		let pressedTime = new Date("2026-03-01T10:00:00.000Z");
+		let database = pressedTime;
+		w.deps.storedNow = async () => database;
+		w.state.logins.add("press-login");
+		// Read as the press is made, before its sign-in is checked.
+		let pressed = await w.holds.pressedAt("U_ana");
+		expect(pressed.asked).toBe(pressedTime.toISOString());
+		// A sign-out everywhere lands half a minute later, and the press is kept a minute after it was
+		// made: it counts from the press, so it is ended, not built.
+		signedOutAt.set("U_ana", new Date(pressedTime.getTime() + 30_000));
+		database = new Date(pressedTime.getTime() + 60_000);
+		let admitted = await w.holds.admit({
+			press: { ...press(w), options: { retry: true, ...pressed } },
+			current: () => 4,
+			ask: async () => {},
+			refusal: async () => ({ reason: "waiting", message: "Waiting for a machine." }),
+			sessionId: "press-login",
+		});
+		expect(admitted).toMatchObject({ kind: "held" });
+		w.state.attached = true;
+		await w.holds.run(w.channelId);
+		expect(w.starts).toEqual([]);
+		expect(w.notices).toEqual([
+			"This build didn't start because you signed out everywhere after pressing Build. "
+			+ "Press Build again to start it.",
+		]);
+	});
+
 	test("builds nothing for a press kept with no time of its own once its presser was signed out everywhere, even across a restart", async () => {
 		let w = await world();
 		let signedOut = new Set<string>();

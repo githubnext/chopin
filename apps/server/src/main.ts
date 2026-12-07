@@ -1886,6 +1886,8 @@ async function holdBuildPress(
 	frame: { rid: string; requestId: string; planRevision: number },
 	room: Rooms.Room,
 	holds: BuildHolds,
+	/** When it was pressed and its presser's generation then, read before its sign-in was checked. */
+	pressed?: { asked: string; generation?: number },
 ): Promise<void> {
 	let opened = room.plan!;
 	let wait = new RequestWait();
@@ -1903,6 +1905,8 @@ async function holdBuildPress(
 			},
 			planRevision: frame.planRevision,
 			...(opened.builds.length ? { afterBuild: opened.builds.at(-1)!.id } : {}),
+			// A Build plan press builds a stopped build's tasks again.
+			...(pressed ? { options: { retry: true, ...pressed } } : {}),
 		},
 		current: () => opened.revision,
 		// The press is kept within a Planner request's bound however long asking takes, which goes
@@ -2677,6 +2681,12 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 					fail(ws, frame.rid, "this document cannot be built");
 					return;
 				}
+				// A Build press is made as of now, on the database's clock, before its sign-in is checked
+				// below, as a browser's Build is: one kept counts from here, so signing its presser out
+				// everywhere from here on ends it.
+				let pressed = frame.build && buildHoldService
+					? await buildHoldService.pressedAt(ws.data.principalId)
+					: undefined;
 				if (!await plannerWritable(room, ws, frame.rid)) return;
 				let opened = room.plan!;
 				let refusal = draftRefusal(opened);
@@ -2697,7 +2707,7 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 				}
 				// A Build press finds no Planner to draft its tasks: it is kept until one runs.
 				if (frame.build && buildHoldService && !await plannerReady(room.id)) {
-					await holdBuildPress(ws, frame, room, buildHoldService);
+					await holdBuildPress(ws, frame, room, buildHoldService, pressed);
 					return;
 				}
 				let result = await afterPlannerRequest(async requested => {
@@ -2717,7 +2727,7 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 					!result.ok && frame.build && buildHoldService && result.code === "planner-not-attached"
 				) {
 					// It left between the look and the draft.
-					await holdBuildPress(ws, frame, room, buildHoldService);
+					await holdBuildPress(ws, frame, room, buildHoldService, pressed);
 					return;
 				}
 				if (!result.ok) {
