@@ -3,7 +3,11 @@ import { SQL } from "bun";
 import { e2ePort } from "./ports";
 import { ulid, withDocumentTitle } from "../packages/dialect/src/index";
 import { restoreProjected } from "../apps/server/src/plan/room";
-import { storedDocument, storedLegacyCallout } from "../apps/server/src/testing/plan";
+import {
+	storedDocument,
+	storedLegacyCallout,
+	storedScattered,
+} from "../apps/server/src/testing/plan";
 
 import type { SeedState } from "../apps/server/src/testing/plan";
 
@@ -298,6 +302,11 @@ export async function seedChannelDescription(
 			WHERE id = ${id}
 		`;
 	});
+}
+
+/** Seed the channel with a paragraph that reads `kept`, each letter its own item (`storedScattered`). */
+export async function seedScatteredChannel(port: number, id: string, kept: string): Promise<void> {
+	return seed(port, id, "", {}, () => storedScattered(kept));
 }
 
 export async function seedLegacyCalloutChannel(
