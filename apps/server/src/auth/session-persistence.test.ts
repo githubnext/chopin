@@ -204,7 +204,9 @@ describe("encrypted hosted sessions", () => {
 			return remove(...args);
 		};
 		await expect(here.revokedAtGitHub("U_test", at, at)).rejects.toThrow();
-		expect(here.isLive(mine.id)).toBe(true);
+		// Storage may have deleted it all the same: until storage answers, it serves nothing.
+		expect(here.isLive(mine.id)).toBe(false);
+		expect(await storage.sessions.get(mine.id, clock())).toBeDefined();
 		// Asked again, as a redelivery does: every sign-in begun by then ends, held here or not.
 		await here.revokedAtGitHub("U_test", at, at);
 		expect(here.isLive(mine.id)).toBe(false);
@@ -256,7 +258,15 @@ describe("encrypted hosted sessions", () => {
 		let later = await sessions.issue("U_test", { ...grant, accessToken: "ghu_later" });
 		advance(1_000);
 		expect(await storage.githubRefusals.refuse("U_test", clock(), clock())).toBe(true);
-		// The first refusal's delivery ends only what was begun by its time: the later sign-in serves.
+		// The first refusal's delivery ends only what was begun by its time: the later sign-in serves. Its
+		// first delete fails before it writes anything, and its redelivery is answered.
+		let original = storage.sessions.deleteRefusedOf;
+		storage.sessions.deleteRefusedOf = async () => {
+			storage.sessions.deleteRefusedOf = original;
+			throw new Error("storage is unavailable");
+		};
+		await expect(sessions.revokedAtGitHub("U_test", at, at)).rejects.toThrow();
+		expect(sessions.isLive(later.id)).toBe(false);
 		await sessions.revokedAtGitHub("U_test", at, at);
 		expect(sessions.isLive(issued.id)).toBe(false);
 		expect(sessions.isLive(later.id)).toBe(true);
@@ -289,6 +299,55 @@ describe("encrypted hosted sessions", () => {
 		answer.resolve();
 		await recheck;
 		expect(sessions.isLive(later.id)).toBe(false);
+	});
+
+	it("serves nothing of a sign-in a refusal's delete got no answer for until storage is read again, and ends it then if storage deleted it", async () => {
+		let { storage, clock, advance } = await fixture();
+		let ended: unknown[] = [];
+		let sessions = new Sessions(storage, true, clock, {
+			persistence,
+			onRevoked: async (id, end) => void ended.push({ id, ...end }),
+		});
+		let mine = await sessions.issue("U_test", { ...grant, accessToken: "ghu_mine" });
+		let at = clock();
+		expect(await storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
+		// The delete lands, and its answer is lost.
+		let remove = storage.sessions.deleteRefusedOf.bind(storage.sessions);
+		storage.sessions.deleteRefusedOf = async (...args) => {
+			await remove(...args);
+			throw new Error("the connection ended");
+		};
+		await expect(sessions.revokedAtGitHub("U_test", at, at)).rejects.toThrow();
+		expect(await storage.sessions.get(mine.id, clock())).toBeUndefined();
+		expect(sessions.isLive(mine.id)).toBe(false);
+		expect(await sessions.inspect(mine.id)).toBeUndefined();
+		expect(await sessions.forUser("U_test")).toBeUndefined();
+		expect(ended).toEqual([]);
+		// The next recheck reads it again: storage keeps it no more, so it ends here, as the refusal's.
+		await sessions.recheckRefusals();
+		expect(ended).toEqual([{ id: mine.id, userId: "U_test", because: "refused", before: at }]);
+		expect(sessions.isLive(mine.id)).toBe(false);
+		expect(await sessions.inspect(mine.id)).toBeUndefined();
+
+		// They sign in again, GitHub refuses them anew, and that delete fails before it writes anything.
+		advance(1_000);
+		let again = await sessions.issue("U_test", { ...grant, accessToken: "ghu_again" });
+		advance(1_000);
+		let refusedAt = clock();
+		expect(await storage.githubRefusals.refuse("U_test", refusedAt, refusedAt)).toBe(true);
+		storage.sessions.deleteRefusedOf = async () => {
+			throw new Error("storage is unavailable");
+		};
+		await expect(sessions.revokedAtGitHub("U_test", refusedAt)).rejects.toThrow();
+		expect(sessions.isLive(again.id)).toBe(false);
+		expect(await sessions.inspect(again.id)).toBeUndefined();
+		// A sign-in since lifts that refusal: storage keeps the sign-in, so once read again it serves.
+		advance(1_000);
+		await storage.githubRefusals.signedIn("U_test", clock());
+		await sessions.recheckRefusals();
+		expect(sessions.isLive(again.id)).toBe(true);
+		expect((await sessions.inspect(again.id))?.access.token).toBe("ghu_again");
+		expect(ended).toHaveLength(1);
 	});
 
 	it("can't say whether GitHub takes a sign-in storage keeps but can't open, nor one that changed while asked", async () => {
