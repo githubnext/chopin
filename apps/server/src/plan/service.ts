@@ -2463,21 +2463,23 @@ export async function refreshStandby(
 		entry.cursor = { ...entry.cursor, throughSequence: caught.throughSequence };
 		return entry;
 	}
+	let staleTranscript = false;
 	try {
 		let next = await applyCatchUpToStandby(entry, caught, storage);
-		if (next) return next;
+		if (next === "stale") staleTranscript = true;
+		else if (next) return next;
 	} catch {
 		// Fall through to clean rebuild.
 	}
 	destroyStandby(entry);
-	return prepareStandby(entry.channelId, storage, now);
+	return loadStandby(entry.channelId, storage, now, staleTranscript ? 1 : 2);
 }
 
 async function applyCatchUpToStandby(
 	entry: StandbyPreRead,
 	caught: Extract<CatchUpResult, { kind: "delta" | "checkpoint" }>,
 	storage: Pick<StorageAdapter, "collaboration">,
-): Promise<StandbyPreRead | undefined> {
+): Promise<StandbyPreRead | "stale" | undefined> {
 	let previousSeq = caught.kind === "checkpoint"
 		? caught.snapshot.throughSequence
 		: entry.cursor.sequence;
@@ -2528,7 +2530,7 @@ async function applyCatchUpToStandby(
 				entry.channelId,
 				caught.channel.revision,
 			);
-			if (!rows) return undefined;
+			if (!rows) return "stale";
 			transcriptMap = new Map(
 				rows.map(row => [row.id, { ...row, entry: structuredClone(row.entry) }]),
 			);
@@ -2695,7 +2697,8 @@ export async function open(
 		}
 		let updated: StandbyPreRead | undefined;
 		try {
-			updated = await applyCatchUpToStandby(preRead, caught, backend.storage);
+			let next = await applyCatchUpToStandby(preRead, caught, backend.storage);
+			updated = next === "stale" ? undefined : next;
 		} catch {
 			updated = undefined;
 		}

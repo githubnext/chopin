@@ -902,6 +902,101 @@ describe("standby pre-read and takeover catch-up", () => {
 			if (refreshed) Service.destroyStandby(refreshed);
 			catchUpSpy3.mockRestore();
 			entriesSpy3.mockRestore();
+		}
+
+		// 4. Delta/checkpoint catch-up where inline transcript switched to stored rows (no entry
+		// transcriptMap -> applyCatchUpToStandby calls transcriptEntries directly) shares the same
+		// 2-read budget on persistent revision misses (1 in apply + 1 fallback load, never 3 reads / 2 loads),
+		// while a non-transcript verification fallback still keeps its full rebuild budget.
+		let inlineEntry = await Service.prepareStandby(
+			context.channel.id,
+			context.storage,
+			context.now,
+		);
+		expect(inlineEntry).toBeDefined();
+		// Simulate an entry pre-read before transcript rows existed (inline transcript).
+		delete inlineEntry!.transcriptMap;
+		delete inlineEntry!.cursor.transcriptDigests;
+		let deltaLoads = 0;
+		let deltaEntries = 0;
+		let deltaCatchUp = spyOn(context.storage.collaboration, "catchUp").mockImplementation(
+			async () => ({
+				kind: "delta",
+				channel: fullLoaded.channel,
+				sidecar: fullLoaded.sidecar ?? null,
+				throughSequence: fullLoaded.snapshot?.throughSequence ?? 0,
+				latestSequence: fullLoaded.latestSequence,
+				updates: [],
+				transcriptRows: true,
+				hasChatQueue: false,
+				agent: fullLoaded.agent,
+			}),
+		);
+		let deltaLoadSpy = spyOn(context.storage.collaboration, "load").mockImplementation(
+			async (...args) => {
+				deltaLoads++;
+				return origLoad(...args);
+			},
+		);
+		let deltaEntriesSpy = spyOn(context.storage.collaboration, "transcriptEntries")
+			.mockImplementation(async () => {
+				deltaEntries++;
+				return undefined;
+			});
+		try {
+			expect(
+				await Service.refreshStandby(inlineEntry!, context.storage, context.now),
+			).toBeUndefined();
+			expect(deltaLoads).toBe(1);
+			expect(deltaEntries).toBe(2);
+		} finally {
+			deltaCatchUp.mockRestore();
+			deltaLoadSpy.mockRestore();
+			deltaEntriesSpy.mockRestore();
+		}
+
+		// Non-transcript verification fallback (bad checkpoint sourceHash) still allows 1 stale retry
+		// during its full rebuild (2 loads total).
+		let hashEntry = await Service.prepareStandby(context.channel.id, context.storage, context.now);
+		expect(hashEntry).toBeDefined();
+		let verifyLoads = 0;
+		let verifyEntries = 0;
+		let badHashCatchUp = spyOn(context.storage.collaboration, "catchUp").mockImplementation(
+			async () => ({
+				kind: "checkpoint",
+				channel: fullLoaded.channel,
+				snapshot: { ...fullLoaded.snapshot!, sourceHash: "bad-hash" },
+				sidecar: fullLoaded.sidecar ?? null,
+				latestSequence: fullLoaded.latestSequence,
+				updates: [],
+				transcriptRows: true,
+				hasChatQueue: false,
+				agent: fullLoaded.agent,
+			}),
+		);
+		let verifyLoadSpy = spyOn(context.storage.collaboration, "load").mockImplementation(
+			async (...args) => {
+				verifyLoads++;
+				return origLoad(...args);
+			},
+		);
+		let verifyEntriesSpy = spyOn(context.storage.collaboration, "transcriptEntries")
+			.mockImplementation(async (id, rev) => {
+				verifyEntries++;
+				if (verifyEntries === 1) return undefined;
+				return origEntries(id, rev);
+			});
+		let recovered: Service.StandbyPreRead | undefined;
+		try {
+			recovered = await Service.refreshStandby(hashEntry!, context.storage, context.now);
+			expect(recovered).toBeDefined();
+			expect(verifyLoads).toBe(2);
+			expect(verifyEntries).toBe(2);
+		} finally {
+			if (recovered) Service.destroyStandby(recovered);
+			badHashCatchUp.mockRestore();
+			verifyLoadSpy.mockRestore();
+			verifyEntriesSpy.mockRestore();
 			void origCatchUp;
 		}
 	});
