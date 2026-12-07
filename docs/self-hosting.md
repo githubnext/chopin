@@ -626,7 +626,7 @@ The following table lists what the snapshot store's routes answer, and the serve
   - `404 fork-source-not-found`: the repository has no document with that ID.
   - `409 saved-points-busy`, with `Retry-After: 30`: a cleanup of the source's saved files is under way. Ask again after the wait.
 
-  The fork's first wake goes only to a pool machine advertising `snapshot:fork` (others return `409 snapshot-fork-unsupported` while the Planner waits; if no machine advertises `snapshot:fork`, Chat reports why until the pool updates or the Planner resets).
+  The fork's first wake goes only to a pool machine advertising `snapshot:fork`. A non-capable machine receives `409 snapshot-fork-unsupported` while the Planner waits for one that can; if no pool machine advertises `snapshot:fork` (such as after rolling back to an older pool image), the Planner stops waiting, the wake returns `409 snapshot-fork-unavailable`, and Chat reports why until the pool updates or the Planner is reset.
 
   The wake response includes `fork` (a read-only source credential with `chain` and `generation`) and a record for the new document at generation 0. If the source document is deleted or encryption flips before that wake, Chat reports why and asks to reset the Planner; while snapshot images are off, the Planner waits rather than starting without its saved point.
 

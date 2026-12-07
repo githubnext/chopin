@@ -432,7 +432,7 @@ When a document's Planner fails to start repeatedly, Chat shows **This session c
 
 When the pool image helper finds a Planner's saved image too large to check (whether called by the connector or Atomic), the Planner stops rather than retrying on a loop. Atomic 0.11.0 and later report `image-over-limit`; earlier releases report `image-too-large` (treated like a full disk and retried).
 
-A stopped Planner starts again only when someone asks for it in Chopin. `chopin.log` and `chopin status` show `Stopped the Planner for DOCUMENT:` followed by the helper's plain one-line size/limit message (omitting lines containing file paths), while Chopin receives only a generic start failure. Saves refused as too large report as too large to save.
+A stopped Planner starts again only when someone asks for it in Chopin. `chopin.log` and `chopin status` show `Stopped the Planner for DOCUMENT:` followed by the helper's plain one-line size/limit message — or, when the message isn't a single plain printable-ASCII line without file paths, a generic message stating the helper found the image too large to check (with its error code) and pointing to the helper's service logs — while Chopin receives only a generic start failure. Saves refused as too large report as too large to save.
 
 A Planner also stops this way when Chopin refuses its GitHub token or its Planner credential. `chopin.log` and `chopin status` then show `Stopped the Planner for DOCUMENT:` followed by Chopin's reason. While stopped, the Planner stays on its machine but doesn't run there, and the machine tells Chopin so: a stopped Planner is never counted as running. Asking for it again in Chopin starts it once more, and it stops again if it's refused again.
 
