@@ -52,7 +52,13 @@ pub struct Record {
 	pub owner: String,
 	pub app_id: String,
 	pub proxy_port: u16,
+	/// The relay's secret: empty when the record holds none this boot, as after a reboot.
 	pub secret: String,
+	/// Whether the helper couldn't read the secret it keeps for this record (`secret` is then empty).
+	/// The record stays in force: its account's endpoints stay denied, its job watched, and it holds
+	/// its session against another attach. No relay starts for it, and its secret is never written
+	/// back.
+	pub secret_unreadable: bool,
 	pub namespace: String,
 	pub session: u32,
 	/// The agent account's SID, which the machine's endpoints deny (see `crate::endpoints`).
@@ -756,6 +762,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				app_id: app_id.into(),
 				proxy_port,
 				secret: secret.into(),
+				secret_unreadable: false,
 				namespace: self.platform.new_namespace_id(),
 				session,
 				sid: Some(sid.clone()),
@@ -1564,9 +1571,10 @@ impl<P: Platform, S: Store> Helper<P, S> {
 
 	/// As the service starts: relays again for every live attached session, and detaches every other
 	/// one (including mid-attach crash records and pending deleting records). A live session whose
-	/// record has no secret, a value that lasts one boot (the registry keeps it in a volatile key),
-	/// gets no relay and keeps its isolation: it is ended, for its connector to stop it, and detached
-	/// once its session is gone, as a detach of a session still running would lift its isolation.
+	/// record has no secret, a value that lasts one boot (the registry keeps it in a volatile key), or
+	/// one it can't read, gets no relay and keeps its isolation: it is ended, for its connector to stop
+	/// it, and detached once its session is gone, as a detach of a session still running would lift
+	/// its isolation.
 	pub fn recover(&self) {
 		let records = {
 			let _guard = self.lock();
@@ -1613,7 +1621,12 @@ impl<P: Platform, S: Store> Helper<P, S> {
 							.into_iter()
 							.find(|r| r.agent == record.agent && r.namespace == record.namespace)
 						{
-							let _ = self.store.update_if_match(&now.agent, &now.namespace, &now);
+							if let Err(error) = self.store.update_if_match(&now.agent, &now.namespace, &now) {
+								eprintln!(
+									"{}: couldn't write its record again to move its secret off the disk: {error}",
+									now.agent
+								);
+							}
 						}
 					}
 				}
@@ -2474,6 +2487,7 @@ mod tests {
 				app_id: APP.into(),
 				proxy_port: 53129,
 				secret: SECRET.into(),
+				secret_unreadable: false,
 				namespace: "ns-crashed".into(),
 				session: 9,
 				sid: None,
@@ -2519,6 +2533,36 @@ mod tests {
 		let calls = fake.lock().calls.clone();
 		assert!(!calls.iter().any(|call| call.starts_with("relay ")), "{calls:?}");
 		assert!(calls.contains(&"delete ns-0".to_string()), "{calls:?}");
+	}
+
+	#[test]
+	fn on_start_a_live_session_whose_secret_cant_be_read_stays_in_force_without_a_relay_and_is_ended() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, attach("E3-M6"));
+		let mut record = (&memory).records().remove(0);
+		record.secret = String::new();
+		record.secret_unreadable = true;
+		assert!((&memory).update_if_match("E3-M6", &record.namespace.clone(), &record).unwrap());
+		fake.lock().calls.clear();
+		fake.lock().endpoints.clear();
+		helper.recover();
+		let sid = record.sid.clone().unwrap();
+		assert!(
+			fake.lock().endpoints.iter().any(|line| line.starts_with(&format!("deny [{sid}@"))),
+			"its account stays denied"
+		);
+		// Its endpoints stay denied (re-applied with its account among the live), no relay starts, and
+		// it isn't detached while its session runs: ended, for its connector to stop it.
+		let calls = fake.lock().calls.clone();
+		assert!(!calls.iter().any(|call| call.starts_with("relay ") || call.starts_with("map ")), "{calls:?}");
+		let now = (&memory).records();
+		assert_eq!(now.len(), 1);
+		assert!(now[0].attached && !now[0].deleting && now[0].secret_unreadable);
+		assert_eq!(now[0].ended.as_deref(), Some(SECRET_GONE));
+		// It still holds its session against another attach.
+		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Refused { code: "attached", .. }));
 	}
 
 	#[test]
@@ -3620,6 +3664,7 @@ mod tests {
 				app_id: APP.into(),
 				proxy_port: 53129,
 				secret: SECRET.into(),
+				secret_unreadable: false,
 				namespace: "ns-9".into(),
 				session: 4,
 				sid: Some("S-1-5-21-1-2-3-1006".into()),

@@ -203,8 +203,12 @@ pub const THIS_BOOT: &str = "ThisBoot";
 
 /// Writes `record`'s values that last one boot into the volatile subkey of its open record key
 /// `handle`, made under that handle so a record removed meanwhile is never made again, and drops a
-/// `Secret` an earlier helper kept in the record itself, on disk.
+/// `Secret` an earlier helper kept in the record itself, on disk. A record whose secret couldn't be
+/// read leaves both as they are.
 fn write_this_boot(handle: HKEY, record: &Record) -> Result<(), String> {
+	if record.secret_unreadable {
+		return Ok(());
+	}
 	if !record.secret.is_empty() {
 		let boot = create_key(handle, THIS_BOOT, REG_OPTION_VOLATILE)?;
 		set_values(boot.0, &[("Secret", record.secret.clone())])?;
@@ -323,16 +327,17 @@ impl Store for RegistryStore {
 				};
 				let namespace_deleted = text("NamespaceDeleted").is_some_and(|v| v == "1");
 				// Its volatile subkey's; else, from a helper before that subkey, the record's own; else
-				// none, as after a reboot. One that can't be read isn't none: the record is left as it is,
-				// its session isolated with no relay, rather than taken for one to end.
-				let secret = match read_registry_text(self.root, &format!("{key}\\{THIS_BOOT}"), "Secret") {
-					Ok(Some(secret)) => secret,
-					Ok(None) => match read_registry_text(self.root, &key, "Secret") {
-						Ok(found) => found.unwrap_or_default(),
-						Err(_) => return None,
-					},
-					Err(_) => return None,
-				};
+				// none, as after a reboot. One that can't be read isn't none: the record is read all the
+				// same, marked so, for everything else of it to stay in force.
+				let (secret, secret_unreadable) =
+					match read_registry_text(self.root, &format!("{key}\\{THIS_BOOT}"), "Secret") {
+						Ok(Some(secret)) => (secret, false),
+						Ok(None) => match read_registry_text(self.root, &key, "Secret") {
+							Ok(found) => (found.unwrap_or_default(), false),
+							Err(_) => (String::new(), true),
+						},
+						Err(_) => (String::new(), true),
+					};
 				let job = match (text("Job"), number("JobMemoryMib"), number("JobCpus")) {
 					(Some(name), Some(memory_mib), Some(cpus)) if is_job_name(&name) => {
 						// One of a kind the helper doesn't know is of none: never ended as a build.
@@ -346,6 +351,7 @@ impl Store for RegistryStore {
 					app_id: text("AppId")?,
 					proxy_port: u16::try_from(number("ProxyPort")?).ok()?,
 					secret,
+					secret_unreadable,
 					namespace: text("Namespace")?,
 					session: number("Session")?,
 					sid,
@@ -597,6 +603,7 @@ mod tests {
 			app_id: "chopin-0a1b2c3d".into(),
 			proxy_port: 53129,
 			secret: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO_-".into(),
+			secret_unreadable: false,
 			namespace: "ns-alpha".into(),
 			session: 4,
 			sid: Some("S-1-5-21-1-2-3-1006".into()),
@@ -651,6 +658,7 @@ mod tests {
 			app_id: "chopin-0a1b2c3d".into(),
 			proxy_port: 53129,
 			secret: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO_-".into(),
+			secret_unreadable: false,
 			namespace: "ns-alpha".into(),
 			session: 4,
 			sid: Some("S-1-5-21-1-2-3-1006".into()),
@@ -719,7 +727,7 @@ mod tests {
 	}
 
 	#[test]
-	fn a_secret_that_cant_be_read_isnt_taken_for_none() {
+	fn a_secret_that_cant_be_read_isnt_taken_for_none_and_its_record_stays_in_force() {
 		let (_guard, store) = test_store("unreadable-secret");
 		let record = live_record("E3-M6");
 		store.create(&record).unwrap();
@@ -729,7 +737,19 @@ mod tests {
 		let status =
 			unsafe { RegSetValueExW(handle.0, &HSTRING::from("Secret"), None, REG_DWORD, Some(&7u32.to_le_bytes())) };
 		assert_eq!(status, ERROR_SUCCESS);
-		assert!(store.records().is_empty(), "left as it is, never read as a record with no secret");
+		drop(handle);
+		let read = store.records();
+		assert_eq!(read.len(), 1, "still read, with its account and session");
+		assert!(read[0].secret_unreadable);
+		assert_eq!(read[0].secret, "");
+		assert_eq!(read[0].sid, record.sid);
+		// Written again, as when it is ended, it writes no secret and leaves the unreadable one alone.
+		let mut ended = read[0].clone();
+		ended.ended = Some("ended".into());
+		assert!(store.update_if_match("E3-M6", "ns-alpha", &ended).unwrap());
+		let read = store.records();
+		assert_eq!(read[0].ended.as_deref(), Some("ended"));
+		assert!(read[0].secret_unreadable, "its value is still the one that couldn't be read");
 	}
 
 	#[test]
