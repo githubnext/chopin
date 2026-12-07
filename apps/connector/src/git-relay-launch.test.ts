@@ -1596,7 +1596,7 @@ test("phase 5: github-tools declarations require relay-git, serverHostedCapabili
 	let bin = join(dir, "agent.sh");
 	await writeFile(bin, "#!/bin/sh\necho v1\n");
 	let fp = agentBinaryFingerprint([bin], HOST_SANDBOX)!;
-	expect(fp).toContain("services:github-tools,relay-git");
+	expect(fp).toContain("services:github-tools,relay-credentials,relay-git");
 	let oldFp = fp.replace(/\|services:[^|]+$/, "");
 	await updateConfig(dir, value => {
 		value.agents = {

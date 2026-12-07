@@ -1,7 +1,7 @@
 import { rename, rm, writeFile } from "node:fs/promises";
 import { classifyConnectorError, errorCode, machineMcpToken } from "./machine";
 import { renewalDelay, retryDelay, transient } from "./reconnect";
-import { later, removeQuietly } from "./background";
+import { background, later, removeQuietly } from "./background";
 
 /** A run's token for Chopin's tools lasts an hour; it is replaced 10 minutes before that ends. */
 export const RENEW_MCP_BEFORE_MS = 10 * 60_000;
@@ -112,9 +112,11 @@ export async function memoryMcpToken(options: {
 	let schedule = (delay: number) => {
 		if (stopped) return;
 		clearTimeout(timer);
-		timer = later("renew a relay MCP token", Math.min(Math.max(delay, 0), 2 ** 31 - 1), () => {
-			void ask(false);
-		});
+		timer = later(
+			"renew a relay MCP token",
+			Math.min(Math.max(delay, 0), 2 ** 31 - 1),
+			() => ask(false),
+		);
 		timer.unref?.();
 	};
 	let clearActive = async (which?: number) => {
@@ -146,9 +148,7 @@ export async function memoryMcpToken(options: {
 				expiry = later(
 					"remove an expired relay MCP token",
 					Math.min(Math.max(next.expiresAt - Date.now(), 0), 2 ** 31 - 1),
-					() => {
-						void clearActive(which);
-					},
+					() => clearActive(which),
 				);
 				expiry.unref?.();
 				if (options.scheduled) {
@@ -194,12 +194,15 @@ export async function memoryMcpToken(options: {
 				await inFlightRefresh;
 				return stopped ? undefined : active;
 			}
-			let run = (async () => {
-				await currentAsk;
-				if (!stopped && !signal?.aborted) await ask(false);
-			})().finally(() => {
-				if (inFlightRefresh === run) inFlightRefresh = undefined;
-			});
+			let run: Promise<void> | undefined;
+			run = (async () => {
+				try {
+					await currentAsk;
+					if (!stopped && !signal?.aborted) await ask(false);
+				} finally {
+					if (inFlightRefresh === run) inFlightRefresh = undefined;
+				}
+			})();
 			inFlightRefresh = run;
 			await run;
 			return stopped ? undefined : active;
@@ -211,7 +214,7 @@ export async function memoryMcpToken(options: {
 			clearTimeout(timer);
 			clearTimeout(expiry);
 			asking.abort();
-			void removeStandIn();
+			background("remove a revoked relay MCP stand-in file", removeStandIn());
 		},
 		async stop() {
 			stopped = true;

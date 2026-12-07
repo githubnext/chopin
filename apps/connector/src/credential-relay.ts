@@ -5,7 +5,7 @@ import type { Duplex } from "node:stream";
 import type { Server, ServerWebSocket } from "bun";
 import { AI_LAUNCH_HEADER } from "@chopin/protocol/ai-credentials";
 import { CONNECTOR_PROTOCOL_HEADER, CONNECTOR_VERSION_HEADER } from "@chopin/protocol/connector";
-import { later } from "./background";
+import { background, later } from "./background";
 
 export const MCP_STANDIN_PREFIX = "chopin_relay_mcp_";
 export const PLANNER_STANDIN_PREFIX = "chopin_relay_planner_";
@@ -387,7 +387,7 @@ function wrapBodyWithRelease(
 		release();
 	};
 	let onAbort = () => {
-		void reader.cancel().catch(() => {});
+		background("cancel relayed response body on abort", reader.cancel().catch(() => {}));
 		finish();
 	};
 	abortSignal.addEventListener("abort", onAbort, { once: true });
@@ -409,7 +409,7 @@ function wrapBodyWithRelease(
 			}
 		},
 		cancel() {
-			void reader.cancel().catch(() => {});
+			background("cancel relayed response body", reader.cancel().catch(() => {}));
 			finish();
 		},
 	});
@@ -434,7 +434,7 @@ async function readBoundedBody(
 	if (!request.body) return { buffered: true, bytes: new Uint8Array(0) };
 	let reader = request.body.getReader();
 	let onAbort = () => {
-		void reader.cancel().catch(() => {});
+		background("cancel relayed request body on abort", reader.cancel().catch(() => {}));
 	};
 	signal.addEventListener("abort", onAbort, { once: true });
 	let chunks: Uint8Array[] = [];
@@ -536,11 +536,17 @@ async function coalescedMcpRefresh(
 ): Promise<McpRelayToken | undefined> {
 	if (!held.refresh || held.closed) return undefined;
 	if (!held.refreshing) {
-		let work = held.refresh(AbortSignal.any([held.abort.signal, signal]))
-			.catch(() => undefined)
-			.finally(() => {
+		let refresh = held.refresh;
+		let work: Promise<McpRelayToken | undefined> | undefined;
+		work = (async () => {
+			try {
+				return await refresh(AbortSignal.any([held.abort.signal, signal]));
+			} catch {
+				return undefined;
+			} finally {
 				if (held.refreshing === work) held.refreshing = undefined;
-			});
+			}
+		})();
 		held.refreshing = work;
 	}
 	return await held.refreshing;
@@ -674,11 +680,17 @@ async function coalescedPlannerRefresh(
 ): Promise<string | undefined> {
 	if (!held.refresh || held.closed) return undefined;
 	if (!held.refreshing) {
-		let work = held.refresh(AbortSignal.any([held.abort.signal, signal]))
-			.catch(() => undefined)
-			.finally(() => {
+		let refresh = held.refresh;
+		let work: Promise<string | undefined> | undefined;
+		work = (async () => {
+			try {
+				return await refresh(AbortSignal.any([held.abort.signal, signal]));
+			} catch {
+				return undefined;
+			} finally {
 				if (held.refreshing === work) held.refreshing = undefined;
-			});
+			}
+		})();
 		held.refreshing = work;
 	}
 	return await held.refreshing;

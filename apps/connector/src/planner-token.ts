@@ -167,16 +167,19 @@ export async function memoryPlannerToken(options: {
 				await inFlightRefresh;
 				return stopped ? undefined : active;
 			}
-			let run = (async () => {
-				await renewing;
-				if (!stopped && !signal?.aborted) {
-					let next = renew(currentExpiresAt);
-					renewing = next;
-					await next;
+			let run: Promise<void> | undefined;
+			run = (async () => {
+				try {
+					await renewing;
+					if (!stopped && !signal?.aborted) {
+						let next = renew(currentExpiresAt);
+						renewing = next;
+						await next;
+					}
+				} finally {
+					if (inFlightRefresh === run) inFlightRefresh = undefined;
 				}
-			})().finally(() => {
-				if (inFlightRefresh === run) inFlightRefresh = undefined;
-			});
+			})();
 			inFlightRefresh = run;
 			await run;
 			return stopped ? undefined : active;
