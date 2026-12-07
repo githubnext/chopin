@@ -328,10 +328,12 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 			let launch = held.get(id);
 			if (launch) background(`end launch ${id}'s session`, end(id, launch));
 		},
-		async release(id) {
-			let launch = held.get(id);
-			if (launch) await end(id, launch);
-		},
+		// In turn too: a put still making its session has made it by then, and it is ended with the rest.
+		release: id =>
+			inTurn(id, async () => {
+				let launch = held.get(id);
+				if (launch) await end(id, launch);
+			}),
 		credentials: false,
 		keeper: {
 			put: (id, name, data) =>
@@ -365,6 +367,17 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 							name: credentialPipeName(),
 							reader: launch.session.agentUserSid,
 							value: data,
+							// A pipe that can't listen again ends the launch, whose reader then waits on it no more;
+							// its name stays the launcher's until the launch is forgotten.
+							stuck: () => {
+								options.log?.(
+									`launch ${id}'s credential pipe ${name} can't listen again; the launch ends`,
+								);
+								let ending = held.get(id);
+								if (ending) {
+									background(`end launch ${id}, whose credential pipe is stuck`, end(id, ending));
+								}
+							},
 						});
 					} catch (error) {
 						if (error instanceof PipeSquatted) throw new Refused("pipe-squatted", error.message);

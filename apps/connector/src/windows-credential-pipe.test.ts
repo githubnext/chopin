@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { readdirSync, readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { currentUserSid } from "./windows-acl";
 import { credentialPipeName, credentialPipes, testing } from "./windows-credential-pipe";
@@ -99,32 +100,46 @@ describe.skipIf(process.platform !== "win32")("a credential pipe on Windows", ()
 	);
 
 	test(
-		"an instance a reader used keeps the pipe's name while Windows refuses its replacements, and goes once one listens",
+		"an instance a reader used keeps the pipe's name while Windows refuses its replacements, its reader getting the end once one listens; held too long, the pipe says it is stuck",
 		async () => {
 			let { pipes, died } = made();
 			let name = credentialPipeName();
-			let pipe = await pipes.serve({ name, reader: USERS, value: Buffer.from("v") });
+			let stuck = 0;
+			let pipe = await pipes.serve({
+				name,
+				reader: USERS,
+				value: Buffer.from("v"),
+				stuck: () => stuck++,
+			});
 			await pipe.session(mySession());
-			testing.refuseInstances(pipes, 10_000);
-			// Each read takes a listening instance whose replacement is refused, until none listens.
-			let read = 0;
-			for (let tries = 0; tries < 100; tries++) {
-				try {
-					expect(readFileSync(pipe.path, "utf8")).toBe("v");
-					read++;
-				} catch {
-					break;
-				}
+			testing.refuseInstances(pipes, 10_000, 2_000);
+			// Each read takes a listening instance whose replacement is refused; the one that takes the
+			// last waits for its end, which comes only once a replacement listens.
+			let waiting: Promise<string> | undefined;
+			for (let tries = 0; tries < 100 && !waiting; tries++) {
+				let reading = readFile(pipe.path, "utf8");
+				let got = await Promise.race([reading, Bun.sleep(1_000).then(() => undefined)]);
+				if (got === undefined) waiting = reading;
+				else expect(got).toBe("v");
 			}
-			expect(read).toBeGreaterThan(0);
-			// None listens now, and still the name is the launcher's: no one else can make it.
+			expect(waiting).toBeDefined();
+			// None listens, and still the name is the launcher's: no one else can make it.
 			expect(free(name)).toBe(false);
-			// Windows makes instances again: one listens, and the pipe serves.
+			// Held past its bound, the pipe says it is stuck, once, its name still held.
+			let stuckAt = Date.now() + 10_000;
+			while (Date.now() < stuckAt) {
+				if (stuck) break;
+				await Bun.sleep(50);
+			}
+			expect(stuck).toBe(1);
+			expect(free(name)).toBe(false);
+			// Windows makes instances again: one listens, the waiting reader gets its end, the pipe serves.
 			testing.refuseInstances(pipes, 0);
-			await pipe.set(Buffer.from("w"));
-			expect(await readSoon(pipe.path)).toBe("w");
+			expect(await waiting).toBe("v");
+			expect(await readSoon(pipe.path)).toBe("v");
 			await pipe.close();
 			expect(free(name)).toBe(true);
+			expect(stuck).toBe(1);
 			expect(died).toEqual([]);
 		},
 		60_000,

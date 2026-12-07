@@ -80,6 +80,8 @@ export function credentialPipes(options: {
 	let closing = false;
 	let next = 1;
 	let waiting = new Map<number, (news: Extract<PipeNews, { op: "added" }>) => void>();
+	/** What each pipe's maker hears if the pipe can't listen again, by pipe. */
+	let stuck = new Map<number, () => void>();
 	/** The changes asked of a thread and not yet made, by number. */
 	let changing = new Map<number, () => void>();
 	let nextChange = 1;
@@ -92,6 +94,7 @@ export function credentialPipes(options: {
 		worker.addEventListener("message", (event: MessageEvent<PipeNews>) => {
 			let news = event.data;
 			if (news.op === "log") log(news.line);
+			else if (news.op === "stuck") stuck.get(news.id)?.();
 			else if (news.op === "done") {
 				changing.get(news.ref)?.();
 				changing.delete(news.ref);
@@ -127,17 +130,21 @@ export function credentialPipes(options: {
 			changing.set(ref, resolve);
 			send(to, { ...work, ref });
 		});
-	let serve = (pipe: { name: string; reader: string; value: Buffer; dacl?: string }) => {
+	let serve = (
+		pipe: { name: string; reader: string; value: Buffer; stuck?: () => void; dacl?: string },
+	) => {
 		if (pipe.value.length > MAX_PIPE_VALUE) {
 			throw new Error(`A credential is at most ${MAX_PIPE_VALUE} bytes.`);
 		}
 		let to = thread();
 		let id = next++;
 		to.pipes.add(id);
+		if (pipe.stuck) stuck.set(id, pipe.stuck);
 		return new Promise<CredentialPipe>((resolve, reject) => {
 			waiting.set(id, news => {
 				if (news.failed) {
 					to.pipes.delete(id);
+					stuck.delete(id);
 					reject(
 						news.failed.squatted
 							? new PipeSquatted(news.failed.message)
@@ -157,6 +164,7 @@ export function credentialPipes(options: {
 					async close() {
 						await change(to, { op: "close", id });
 						to.pipes.delete(id);
+						stuck.delete(id);
 					},
 				});
 			});
@@ -175,9 +183,11 @@ export function credentialPipes(options: {
 		/**
 		 * Serves `value` on a new pipe named `name` (`credentialPipeName`) that the account of SID
 		 * `reader` alone may read, readers in no session until told it. Rejects with `PipeSquatted`
-		 * when the name is taken.
+		 * when the name is taken. `stuck` hears, once, that Windows has refused it a listening instance
+		 * for `STUCK_MS`, its last instance still holding the name and its reader waiting on it.
 		 */
-		serve: (pipe: { name: string; reader: string; value: Buffer }) => serve(pipe),
+		serve: (pipe: { name: string; reader: string; value: Buffer; stuck?: () => void }) =>
+			serve(pipe),
 		/** Ends the threads: tests only, as the launcher's own end does it otherwise. */
 		close() {
 			closing = true;
@@ -189,8 +199,10 @@ export function credentialPipes(options: {
 			let first = threads[0];
 			if (first) send(first, { op: "crash" });
 		},
-		[testingRefuse]: (count: number) => {
-			for (let thread of threads) send(thread, { op: "refuse", count });
+		[testingRefuse]: (count: number, stuckMs?: number) => {
+			for (let thread of threads) {
+				send(thread, { op: "refuse", count, ...stuckMs === undefined ? {} : { stuckMs } });
+			}
 		},
 	};
 }
@@ -214,7 +226,10 @@ export const testing = {
 	crashThread: (pipes: ReturnType<typeof credentialPipes>) => pipes[testingCrash](),
 	/** How many serving threads there are. */
 	threads: (pipes: ReturnType<typeof credentialPipes>) => pipes[testingThreads].length,
-	/** Has each thread refuse the next `count` instances it makes, as Windows may refuse them. */
-	refuseInstances: (pipes: ReturnType<typeof credentialPipes>, count: number) =>
-		pipes[testingRefuse](count),
+	/**
+	 * Has each thread refuse the next `count` instances it makes, as Windows may refuse them, and
+	 * call a pipe stuck after `stuckMs` in place of `STUCK_MS`.
+	 */
+	refuseInstances: (pipes: ReturnType<typeof credentialPipes>, count: number, stuckMs?: number) =>
+		pipes[testingRefuse](count, stuckMs),
 };
