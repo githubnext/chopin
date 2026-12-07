@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { CodingAgent } from "@chopin/protocol/agents";
@@ -222,6 +222,22 @@ test.skipIf(!Bun.which("node"))(
 					expect(refused.stdout.toString(), argv.join(" ")).toBe("");
 				}
 				expect(await readdir(cwd)).toEqual([]);
+				// An absolute path that holds something other than a socket isn't removed to serve there:
+				// a file, a folder or a link stays as it was.
+				await writeFile(join(cwd, "file"), "kept");
+				await mkdir(join(cwd, "folder"));
+				await symlink("file", join(cwd, "link"));
+				for (let name of ["file", "folder", "link"]) {
+					let refused = Bun.spawnSync(
+						[Bun.which("node")!, join(root, "guest", "launcher.mjs"), join(cwd, name)],
+						{ cwd, stdout: "pipe", stderr: "pipe", timeout: 30_000 },
+					);
+					expect(refused.exitCode, name).toBe(1);
+					expect(refused.stderr.toString(), name).toContain("which isn't a socket");
+				}
+				expect(await Bun.file(join(cwd, "file")).text()).toBe("kept");
+				expect((await lstat(join(cwd, "folder"))).isDirectory()).toBe(true);
+				expect((await lstat(join(cwd, "link"))).isSymbolicLink()).toBe(true);
 			} finally {
 				await rm(cwd, { recursive: true, force: true });
 			}
