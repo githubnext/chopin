@@ -255,13 +255,14 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 				let secret = request.proxy
 					? forwarder.add(request.launch, request.proxy)
 					: randomBytes(32).toString("base64url");
-				// It ends with this launcher, as a Linux guest's launches end with theirs.
+				// It ends with this launcher, as a Linux guest's launches end with theirs, where the helper
+				// says it can; one that can't takes no such ask, and its launches start without credentials.
 				let attached = await helper.attach({
 					agentUserName,
 					appId: sessions.appId,
 					proxyPort: forwarder.port,
 					secret,
-					endWithOwner: true,
+					...watching ? { endWithOwner: true } : {},
 				});
 				launch.watched = attached.endsWithOwner === true;
 				let mine = credentials.get(request.launch);
@@ -400,6 +401,8 @@ if (import.meta.main) {
 			helper: sessionHelper(),
 			forwarder,
 			folders: icaclsFolders(),
+			// What its credential pipes serve and refuse goes in its log too.
+			log: line => console.error(line),
 		}),
 	});
 	serveLanes({ open: openBridgeLane, serve: launcher.serve, log: line => console.error(line) });
