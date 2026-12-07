@@ -143,6 +143,25 @@ export function takeOpenChannel(
 }
 
 /**
+ * Runs an async read that accepts an optional `ChannelRecord` (`run(known)`), passing the
+ * carried snapshot only if it is fresh beforehand and re-running with a fresh read (`run(undefined)`)
+ * if any channel mutation landed while `run` awaited async work (such as `readPoolRunners`).
+ */
+export async function withFreshOpenChannel<T>(
+	snapshot: SocketOpenChannel | undefined,
+	channelId: string,
+	check: OpenChannelCheck,
+	run: (known: ChannelRecord | undefined) => Promise<T>,
+): Promise<T> {
+	let known = freshOpenChannel(snapshot, channelId, check);
+	let result = await run(known);
+	if (known !== undefined && freshOpenChannel(snapshot, channelId, check) === undefined) {
+		return run(undefined);
+	}
+	return result;
+}
+
+/**
  * Wraps every mutator on `storage.channels` plus `storage.collaboration.commit` and
  * `storage.collaboration.replace` (covering every `UPDATE`/`DELETE` on `channels`) so every
  * in-process channel write marks `epochs` in flight before touching storage and bumps it on exit.

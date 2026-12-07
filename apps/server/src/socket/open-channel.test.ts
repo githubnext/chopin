@@ -8,6 +8,7 @@ import {
 	OPEN_CHANNEL_MAX_AGE_MS,
 	takeOpenChannel,
 	trackChannelMutations,
+	withFreshOpenChannel,
 } from "./open-channel";
 
 import type { ChannelRecord } from "../storage/model";
@@ -335,6 +336,64 @@ describe("socket open-channel freshness and one-shot consumption", () => {
 			await assertBumps(channelId, () => storage.channels.delete({ id: channelId, lease }));
 			expect(epochs.epoch(child.id)).toBeGreaterThan(childBeforeDelete);
 			expect(epochs.size).toBe(0);
+		} finally {
+			await storage.close();
+		}
+	});
+
+	it("re-runs with a fresh read in withFreshOpenChannel when an archive lands after validation or during the downstream wait", async () => {
+		let storage = new MemoryStorage();
+		let epochs = new ChannelMutationEpochs();
+		trackChannelMutations(storage, epochs);
+		try {
+			let { channelId, repositoryId, lease } = await userAndChannel(storage);
+			let active = (await storage.channels.get(channelId))!;
+			let now = 4_000;
+			let snapshot = { channel: active, epoch: epochs.epoch(channelId), at: now };
+			let check = {
+				epochs,
+				repositoryId,
+				deleting: () => false,
+				archiving: () => false,
+				recentlyDeleted: () => false,
+				now: () => now,
+			};
+
+			// Case 1: unchanged — uses carried snapshot once with zero storage re-reads.
+			let calls1: Array<ChannelRecord | undefined> = [];
+			let fast = await withFreshOpenChannel(snapshot, channelId, check, async known => {
+				calls1.push(known);
+				return known?.archivedAt ? "archived" : "starting";
+			});
+			expect(fast).toBe("starting");
+			expect(calls1).toEqual([active]);
+
+			// Case 2: archive lands AFTER validation while the downstream call awaits pool state —
+			// withFreshOpenChannel detects the epoch bump after await and re-runs with undefined.
+			let calls2: Array<ChannelRecord | undefined> = [];
+			let raced = await withFreshOpenChannel(snapshot, channelId, check, async known => {
+				calls2.push(known);
+				if (known) {
+					// Simulate an archive landing while plannerStarting awaits readPoolRunners().
+					await storage.channels.archive({ id: channelId, now: atSecond(10), lease });
+					return "stale-starting";
+				}
+				let fresh = await storage.channels.get(channelId);
+				return fresh?.archivedAt ? "archived-none" : "starting";
+			});
+			expect(raced).toBe("archived-none");
+			expect(calls2).toEqual([active, undefined]);
+
+			// Case 3: subsequent downstream step on the same snapshot immediately sees it is stale
+			// and passes undefined on the first try.
+			let calls3: Array<ChannelRecord | undefined> = [];
+			let afterArchive = await withFreshOpenChannel(snapshot, channelId, check, async known => {
+				calls3.push(known);
+				let fresh = known ?? await storage.channels.get(channelId);
+				return fresh?.archivedAt ? "archived-none" : "starting";
+			});
+			expect(afterArchive).toBe("archived-none");
+			expect(calls3).toEqual([undefined]);
 		} finally {
 			await storage.close();
 		}

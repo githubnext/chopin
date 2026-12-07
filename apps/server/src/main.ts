@@ -1,8 +1,10 @@
 import {
 	ChannelMutationEpochs,
 	freshOpenChannel,
+	type SocketOpenChannel,
 	takeOpenChannel,
 	trackChannelMutations,
+	withFreshOpenChannel,
 } from "./socket/open-channel";
 import { registerImplementationRoutes } from "./tasks/routes";
 import { CredentialSealer, UNWRAPPED_FOR_MS } from "./auth/sealing";
@@ -2093,13 +2095,10 @@ async function askPlannerOnce(
 		async () => {
 			if (!experiments) return false;
 			await experiments.plannerAsked(channelId, cause, by);
-			let channel = plannerAttachments?.holding(channelId)
-				? undefined
-				: await storage.channels.get(channelId);
-			let starting = await experiments.plannerStarting(channelId, channel);
+			let starting = await experiments.plannerStarting(channelId);
 			let phase = starting?.waiting === undefined
 				? undefined
-				: (await experiments.runnerStatus(channelId, channel))?.phase;
+				: (await experiments.runnerStatus(channelId))?.phase;
 			if (
 				!starting
 				|| (starting.waiting !== undefined && phase !== "starting" && phase !== "connecting")
@@ -3383,31 +3382,61 @@ function scheduleAuthorization(ws: Socket): void {
 	}, ACCESS_RECHECK_MS);
 }
 
-async function validateOpenedSocket(ws: Socket): Promise<ChannelRecord | undefined> {
-	// One that joined as a delete began hears of it with the room, once it commits.
-	if (deletingChannels.has(ws.data.room)) return undefined;
-	// If no channel mutation occurred between `/ws` admission and `Rooms.join(ws)`, the admitted
-	// snapshot already applied to `ws.data` is current; otherwise clear it and re-read from storage.
-	let carried = freshOpenChannel(ws.data.openChannel, ws.data.room, {
+function openChannelCheck(ws: Socket) {
+	return {
 		epochs: channelEpochs,
 		repositoryId: ws.data.repositoryId,
-		deleting: id => deletingChannels.has(id),
-		archiving: id => archivingChannels.has(id),
-		recentlyDeleted: id => !!documentDeletion.recent(id),
-	});
-	if (carried) return carried;
+		deleting: (id: string) => deletingChannels.has(id),
+		archiving: (id: string) => archivingChannels.has(id),
+		recentlyDeleted: (id: string) => !!documentDeletion.recent(id),
+	};
+}
+
+type OpenedSocketValidation =
+	| { kind: "ok"; snapshot?: SocketOpenChannel }
+	| { kind: "deleting" | "closed" };
+
+async function validateOpenedSocket(ws: Socket): Promise<OpenedSocketValidation> {
+	// One that joined as a delete began hears of it with the room, once it commits, or is
+	// refreshed by `resumeAfterDeletion` if the delete fails.
+	if (deletingChannels.has(ws.data.room)) return { kind: "deleting" };
+	let check = openChannelCheck(ws);
+	// If no channel mutation occurred between `/ws` admission and `Rooms.join(ws)`, the admitted
+	// snapshot already applied to `ws.data` is current; otherwise clear it and re-read from storage.
+	let carried = freshOpenChannel(ws.data.openChannel, ws.data.room, check);
+	if (carried) return { kind: "ok", snapshot: ws.data.openChannel };
 	ws.data.openChannel = undefined;
+	let busyBefore = channelEpochs.busy(ws.data.room);
+	let epochBefore = busyBefore ? undefined : channelEpochs.epoch(ws.data.room);
+	let readAt = performance.now();
 	let channel = await storage.channels.get(ws.data.room);
-	if (deletingChannels.has(ws.data.room)) return undefined;
+	if (deletingChannels.has(ws.data.room)) return { kind: "deleting" };
 	if (!channel || channel.repositoryId !== ws.data.repositoryId) {
 		let by = documentDeletion.recent(ws.data.room)?.by.login;
 		tell(ws, { kind: "session:deleted", ts: 0, channelId: ws.data.room, ...(by ? { by } : {}) });
 		ws.close(4404, "document deleted");
-		return undefined;
+		return { kind: "closed" };
 	}
-	if (ws.data.closed) return undefined;
+	if (ws.data.closed) return { kind: "closed" };
 	applyChannelAccess(ws, channel, ws.data.canManage);
-	return channel;
+	let parentId = channel.parentChannelId;
+	let parentEpoch = parentId !== undefined && !deletingChannels.has(parentId)
+			&& !channelEpochs.busy(parentId)
+		? channelEpochs.epoch(parentId)
+		: undefined;
+	let snapshot: SocketOpenChannel | undefined = epochBefore !== undefined
+			&& !channelEpochs.busy(channel.id)
+			&& channelEpochs.epoch(channel.id) === epochBefore
+			&& !archivingChannels.has(channel.id)
+			&& (parentId === undefined || parentEpoch !== undefined)
+		? {
+			channel,
+			epoch: epochBefore,
+			...(parentEpoch === undefined ? {} : { parentEpoch }),
+			at: readAt,
+		}
+		: undefined;
+	return { kind: "ok", ...(snapshot ? { snapshot } : {}) };
 }
 
 function openRoomSocket(ws: Socket): void {
@@ -3452,26 +3481,40 @@ function openRoomSocket(ws: Socket): void {
 	relay(ws, { kind: "session:presence", ts: 0, members: Rooms.members(room) });
 	announceAlone(room);
 	scheduleAuthorization(ws);
-	let validated = validateOpenedSocket(ws).catch(err => {
+	let validated = validateOpenedSocket(ws).catch((err): OpenedSocketValidation => {
 		console.error("chopin: WebSocket open failed -", err);
 		ws.close(1011, "cannot open document");
-		return undefined;
+		return { kind: "closed" };
 	});
+	let check = openChannelCheck(ws);
 	if (plannerAttachments) {
-		void validated.then(async channel => {
-			if (!channel || ws.data.closed) return;
-			await experiments?.plannerSeen(room.id, channel);
-			let planner = await plannerStatus(room.id, channel);
+		void validated.then(async outcome => {
+			if (outcome.kind !== "ok" || ws.data.closed) return;
+			await experiments?.plannerSeen(
+				room.id,
+				freshOpenChannel(outcome.snapshot, room.id, check),
+			);
+			if (ws.data.closed) return;
+			let planner = await withFreshOpenChannel(
+				outcome.snapshot,
+				room.id,
+				check,
+				known => plannerStatus(room.id, known),
+			);
 			if (!ws.data.closed && planner.state === "starting") {
 				tell(ws, { kind: "session:planner", ts: 0, planner });
 			}
 		}).catch(err => console.error("chopin: could not read a document's Planner status -", err));
 	}
-	void validated.then(channel => {
-		if (!channel || ws.data.closed) return;
-		return experiments?.runnerStatus(room.id, channel).then(runner => {
-			if (runner && !ws.data.closed) tell(ws, { kind: "session:runner", ts: 0, ...runner });
-		});
+	void validated.then(async outcome => {
+		if (outcome.kind !== "ok" || ws.data.closed || !experiments) return;
+		let runner = await withFreshOpenChannel(
+			outcome.snapshot,
+			room.id,
+			check,
+			known => experiments!.runnerStatus(room.id, known),
+		);
+		if (runner && !ws.data.closed) tell(ws, { kind: "session:runner", ts: 0, ...runner });
 	}).catch(err => console.error("chopin: could not tell a document's runner -", err));
 }
 
@@ -4536,6 +4579,15 @@ async function resumeAfterDeletion(ids: string[]): Promise<void> {
 			}
 		}
 		announceChannel(channel);
+		if (room?.members.size) {
+			// Restore Planner presence and initial Planner/runner status for sockets that joined while
+			// the aborted delete was in flight and skipped open validation.
+			runnersSaid.delete(channelId);
+			void experiments?.plannerSeen(channelId, channel).catch(err =>
+				console.error("chopin: could not mark a recovered document in use -", err)
+			);
+			announcePlanner(channelId);
+		}
 	}
 }
 
