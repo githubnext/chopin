@@ -451,10 +451,11 @@ export function parsePlannerUses(
 			);
 		}
 		if (!HOSTED_SERVICES.has(raw)) {
+			let hint = raw.includes(",") ? " Give one service per --planner-uses." : "";
 			throw new UsageError(
 				`${SELF} ${mode} --planner-uses doesn't know ${
 					shownText(JSON.stringify(raw))
-				}. Accepted: ${accepted}.`,
+				}. Accepted: ${accepted}.${hint}`,
 			);
 		}
 		seen.add(raw);

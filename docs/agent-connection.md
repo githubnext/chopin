@@ -241,6 +241,24 @@ Each Planner launch receives operator `--env` values plus the following environm
 
 The backend connects to `/api/v1/agent` (advertising `ai-credentials` and `turn-launches` when `CHOPIN_AI=chopin`), works inside `CHOPIN_WORKTREE`, closes sessions cleanly on a final `refused`, and keeps nothing critical solely in memory (stopping sends no grace signal on Linux and gives 5 seconds on Windows). When a document is archived or deleted, the connector removes its Planner slot, including the disk, tokens, and agent state.
 
+### Using stand-in credential files
+
+When a launch declares `relay-credentials` (`--planner-uses relay-credentials` for a Planner, or `_meta["chopin/uses"]` for an ACP agent), `CHOPIN_MCP_TOKEN_FILE` and `CHOPIN_PLANNER_TOKEN_FILE` each contain a single-line JSON object instead of a raw Chopin token:
+
+```json
+{ "url": "http://HOST:PORT/KEY/mcp", "token": "chopin_relay_mcp_…" }
+```
+
+Replace `HOST` with the host the sandbox uses to reach the connector (`host.chopin.internal` inside an MXC or Windows sandbox, or `127.0.0.1` on loopback), `PORT` with the launch relay port, and `KEY` with the per-launch 256-bit path key. `CHOPIN_PLANNER_TOKEN_FILE` uses the `/planner` path suffix and the `chopin_relay_planner_` prefix.
+
+To connect with stand-in files:
+
+1. Parse the JSON object from `CHOPIN_MCP_TOKEN_FILE` or `CHOPIN_PLANNER_TOKEN_FILE`. If the file starts with a plain token (non-declaring connector), send that token to `CHOPIN_URL` as before.
+2. For `/mcp` tool calls, send HTTP `POST`, `GET`, or `DELETE` requests to `url` with `Authorization: Bearer <token>` (and `x-chopin-launch` on `turn-launches` clients). Never send a `chopin_relay_` stand-in directly to `CHOPIN_URL`.
+3. For the Planner link, convert `url`'s `http:` scheme to `ws:` and open a WebSocket with subprotocol `chopin.agent.v1`, header `Chopin-Agent-Features`, and header `Authorization: Bearer <token>`.
+4. Treat the stand-in file as launch-scoped: the connector writes it once per launch, renews the real credential in memory behind the same stand-in, and deletes the file if the real credential expires or the launch stops. Re-read the file before reconnecting so a Planner woken from a memory snapshot picks up the new relay's `url` and `token`.
+5. Handle relay refusals distinctly from Chopin refusals: `401` (`{"code":"invalid-token"}`) means the stand-in is missing, mismatched, or the launch's real token expired; `404` (`{"code":"no-launch"}`) means the launch ended or the connector restarted and invalidated all prior stand-ins.
+
 ### When a Planner moves to another machine
 
 When an idle Planner yields (see [Idle Planners and saved turns](#idle-planners-and-saved-turns)), Chopin closes its link (`access-revoked`) and gives the backend up to 30 seconds to close sessions. The connector removes that workspace, its tokens, and its local state. On the next pool VM, the backend reopens its session. With [snapshot images](self-hosting.md#planner-snapshot-store-snapshot_store_url), the connector restores the saved files from the snapshot store using the generation in Chopin's signed record.

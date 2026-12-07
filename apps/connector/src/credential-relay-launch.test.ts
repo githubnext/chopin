@@ -194,6 +194,9 @@ test("parseHostedUses and parsePlannerUses accept relay-credentials and refuse u
 		RELAY_GIT,
 	]);
 	expect(() => parsePlannerUses(["unknown-service"], "init")).toThrow(/doesn't know/);
+	expect(() => parsePlannerUses(["relay-git,relay-credentials"], "init")).toThrow(
+		/Give one service per --planner-uses/,
+	);
 });
 
 test("a Planner declaring relay-credentials keeps CHOPIN_PLANNER_TOKEN out of env, puts only stand-ins in files, relays MCP & Planner WS, and keeps CHOPIN_URL as Chopin origin", async () => {
