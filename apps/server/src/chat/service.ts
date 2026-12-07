@@ -2922,8 +2922,10 @@ async function keepRow(context: Room, row: Queued): Promise<boolean> {
 function markEntry(context: Room, entry: MemberEntry): void {
 	// Nothing of the turn's own is in the transcript yet: what comes after its last entry is.
 	entry.turnRunning = context.chat.entries.at(-1)?.id ?? entry.id;
-	// Given to a turn that couldn't take it, it starts one of its own.
+	// Given to a turn that couldn't take it, it starts one of its own: no longer given, nor said maybe
+	// unread, in the save that marks it running.
 	delete entry.turnGiven;
+	delete entry.unconfirmed;
 	if (context.config.harness === "remote") entry.turnWrote = true;
 	else delete entry.turnWrote;
 }
@@ -3514,8 +3516,10 @@ async function lineUpSaved(context: Room, entry: Wire.Entry, item: Queued): Prom
 		return false;
 	};
 	let rowKept = await saveRow(context, item).then(() => true, unsaved);
-	// No longer given to a turn: it waits in line with its row, or it is let go, which says so.
+	// No longer given to a turn, nor said maybe unread: it waits in line with its row, or it is let go,
+	// which says so.
 	delete (entry as MemberEntry).turnGiven;
+	delete entry.unconfirmed;
 	// Closing: whether it waits for the Chat that opens next is for the close's save to say, not this;
 	// whoever waited to hear was told as the Chat closed (`shut`).
 	if (closing && rowKept) return "unknown";
@@ -3952,12 +3956,19 @@ export async function invoke(
 			// process to start.
 			if (chat.queue.length >= MAX_QUEUED_MESSAGES) return "queue-full" as const;
 		}
-		// Its caller asked again, and it is delivered now: what said it may not have been read (as one
-		// whose caller heard it wasn't, as its Chat closed) no longer holds.
-		if (posted?.unconfirmed) {
-			delete posted.unconfirmed;
-			announce(server, room, posted);
-		}
+		// Its caller asked again: once it is delivered now, what said it may not have been read (as one
+		// whose caller heard it wasn't, as its Chat closed) no longer holds. Not before: delivering it may
+		// still fail. Until then it is marked as one being given (`turnGiven`), which each way of
+		// delivering it clears in the save that makes it so, and which a process that dies first turns
+		// back into the same notice.
+		let unconfirmed = !!posted?.unconfirmed;
+		if (unconfirmed) (posted as MemberEntry).turnGiven = true;
+		let confirmed = () => {
+			if (!unconfirmed) return;
+			unconfirmed = false;
+			delete posted!.unconfirmed;
+			announce(server, room, posted!);
+		};
 		if (idle) reserve();
 		let source = invoked.orchestrated
 			? { source: invoked.orchestrated.source, from: invoked.orchestrated.from }
@@ -4026,11 +4037,19 @@ export async function invoke(
 				if (keep) entry.queued = { ...entry.queued!, machine: true };
 				try {
 					await saveRow(context, item);
+					// It waits in line with its row, saved so in the save that follows: no longer given, nor
+					// said maybe unread.
+					delete (entry as MemberEntry).turnGiven;
+					delete entry.unconfirmed;
 					await context.persist();
 				} catch (error) {
 					dropRow(context, item.entry);
 					leave(entry);
 					delete entry.queued;
+					if (unconfirmed) {
+						entry.unconfirmed = true;
+						(entry as MemberEntry).turnGiven = true;
+					}
 					throw error;
 				}
 			}
@@ -4065,6 +4084,7 @@ export async function invoke(
 			// Its caller hears how that went, from it (`Waiter.lining`).
 			if (waiter) waiter.lining = true;
 			let reached = await lineUpSaved(context, entry, behind);
+			if (reached === "reached") confirmed();
 			waiter?.tell(reached);
 		} else if (steer) {
 			announce(server, room, entry);
@@ -4079,7 +4099,10 @@ export async function invoke(
 				...(waiter ? { waiter } : {}),
 				...(way ? { way } : {}),
 			});
-			void given.then(outcome => waiter?.tell(outcome), () => waiter?.tell("unread"));
+			void given.then(outcome => {
+				if (outcome === "reached") confirmed();
+				waiter?.tell(outcome);
+			}, () => waiter?.tell("unread"));
 			if (settled) void given.finally(settled).catch(() => {});
 		} else if (item) {
 			// It waits in line, saved there, which is as good as reaching a turn: it starts one of its
@@ -4090,6 +4113,7 @@ export async function invoke(
 			if (settled) item.settled = settled;
 			if (interrupt) interrupt(place(context, item, invoked.orchestrated!, started.promise));
 			else joinLine(context, item);
+			confirmed();
 			announce(server, room, entry);
 			keep?.waiting();
 			waiter?.tell("reached");
@@ -4109,14 +4133,11 @@ export async function invoke(
 					...(focus ? { focus } : {}),
 					...(source ? { orchestrated: source.source } : {}),
 					...(rowKept ? { rowKept: true as const } : {}),
-					...(waiter || interrupt
-						? {
-							delivered: began => {
-								waiter?.tell(began === true ? "reached" : "unread");
-								started.resolve(began);
-							},
-						}
-						: {}),
+					delivered: began => {
+						if (began === true) confirmed();
+						waiter?.tell(began === true ? "reached" : "unread");
+						started.resolve(began);
+					},
 				},
 				[],
 			);
