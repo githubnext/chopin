@@ -3286,8 +3286,11 @@ function place(
 	return { kind: "next", interrupted: true, started };
 }
 
-/** An instruction's caller waiting to hear whether it reached a turn; `sent` once it was steered. */
-type Waiter = { tell: (outcome: Reached) => void; sent: boolean };
+/**
+ * An instruction's caller waiting to hear whether it reached a turn; `sent` once it was steered, and
+ * `lining` while it is being saved in line, which then says how it went (`lineUpSaved`).
+ */
+type Waiter = { tell: (outcome: Reached) => void; sent: boolean; lining?: boolean };
 
 /** A message posted to the transcript for the Planner turn that is running to read. */
 type Given = {
@@ -3459,6 +3462,8 @@ async function deliver(
 		...(message.orchestrated ? { orchestrated: message.orchestrated } : {}),
 		...(message.invoked ? { invoked: true as const } : {}),
 	};
+	// Its caller hears how that went, from it: a Chat that closes meanwhile leaves the telling to it.
+	if (message.waiter) message.waiter.lining = true;
 	let reached = await lineUpSaved(context, entry, item);
 	if (unsent) resume(context);
 	return reached;
@@ -4048,6 +4053,8 @@ export async function invoke(
 				invoked: true,
 				...(settled ? { settled } : {}),
 			};
+			// Its caller hears how that went, from it (`Waiter.lining`).
+			if (waiter) waiter.lining = true;
 			let reached = await lineUpSaved(context, entry, behind);
 			waiter?.tell(reached);
 		} else if (steer) {
@@ -7218,8 +7225,11 @@ function awaiting(
  */
 function shut(chat: Chat): Wire.Entry[] {
 	chat.closed = true;
-	// Each leaves the set as it is told, which a Set's iteration allows.
-	for (let waiter of chat.deliveries ?? []) waiter.tell(waiter.sent ? "unknown" : "unread");
+	// Each leaves the set as it is told, which a Set's iteration allows. One being saved in line is
+	// told how that went once it is (`lineUpSaved`): whether its place was saved decides.
+	for (let waiter of chat.deliveries ?? []) {
+		if (!waiter.lining) waiter.tell(waiter.sent ? "unknown" : "unread");
+	}
 	for (let item of chat.queue) settleItem(item);
 	unhold(chat);
 	return [];
@@ -8463,5 +8473,7 @@ export async function close(chat: Chat): Promise<void> {
 		}),
 	]);
 	clearTimeout(waited);
+	// One still being saved in line when the close stops waiting may yet be saved there, and read.
+	for (let waiter of chat.deliveries ?? []) waiter.tell("unknown");
 	await chat.retained?.release();
 }

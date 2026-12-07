@@ -793,6 +793,53 @@ test("an instruction whose place in line isn't saved, and whose notice saying so
 	expect(call.posted()).toHaveLength(1);
 });
 
+test("an instruction whose place in line is being saved as its Chat closes is told how that went once it is, and the Chat opened next runs it once", async () => {
+	let h = harness();
+	let instruction = "Also check the appendix.";
+	let call = keyed(h, instruction);
+	await Chat.send(h.context, socket(), member("@chopin first turn"));
+	await until(() => h.prompts.length === 1);
+	h.chat.agent!.steer = () => Promise.reject(new SteerUnsent("The turn has ended."));
+	// What was last saved, as storage would keep it; the save of its place in line is held.
+	let saved = structuredClone(h.chat.entries);
+	let saving = Promise.withResolvers<void>();
+	let hold = Promise.withResolvers<void>();
+	let held = false;
+	h.context.persist = async () => {
+		if (!held && call.posted()[0]?.queued?.position !== undefined) {
+			held = true;
+			saving.resolve();
+			await hold.promise;
+		}
+		saved = structuredClone(h.chat.entries);
+	};
+	try {
+		let invoking = call.invoke();
+		await saving.promise;
+		// The Chat closes while that save is under way, which then lands.
+		let closing = Chat.close(h.chat);
+		await until(() => h.chat.closed);
+		hold.resolve();
+		await closing;
+		// Saved there as the close went on: it reached a turn of its own, in the Chat opened next.
+		expect(await invoking).toMatchObject({ kind: "invoked" });
+	} finally {
+		hold.resolve();
+	}
+	// The Chat opened next has it waiting, saved, and runs it once; a retry with its key sends nothing
+	// again.
+	let next = await reopened({ ...h, chat: { ...h.chat, entries: saved } } as typeof h);
+	Chat.resume(next.context);
+	await until(() => next.prompts.some(prompt => prompt.includes(instruction)));
+	expect(next.prompts.filter(prompt => prompt.includes(instruction))).toHaveLength(1);
+	call.reopen(next);
+	call.restart();
+	expect(await call.invoke()).toMatchObject({ kind: "invoked" });
+	await Bun.sleep(10);
+	expect(next.prompts.filter(prompt => prompt.includes(instruction))).toHaveLength(1);
+	expect(call.posted()).toHaveLength(1);
+});
+
 /**
  * Asserts the call waits on a hand-off the Chat holds, then that `shutdown` tells it its instruction
  * reached no turn, leaving nothing in the Chat still waiting.
