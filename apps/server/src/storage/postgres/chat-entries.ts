@@ -18,7 +18,7 @@
  */
 
 import type { TransactionSQL } from "bun";
-import type { JsonValue } from "../model";
+import type { JsonValue, TranscriptDelta, TranscriptEntryMeta, TranscriptEntryRow } from "../model";
 
 type Row = { id: string; ord: number; digest: string; entry: string };
 
@@ -135,4 +135,55 @@ export async function readTranscript(
 		SELECT entry FROM chat_entries WHERE channel_id = ${channelId} ORDER BY ord
 	`;
 	return rows.map(row => JSON.parse(row.entry) as JsonValue);
+}
+
+/** A document's transcript rows with their IDs, order, and SHA-256 digests. */
+export async function readTranscriptEntries(
+	transaction: TransactionSQL,
+	channelId: string,
+): Promise<TranscriptEntryRow[]> {
+	let rows = await transaction<{ id: string; ord: number; digest: string; entry: string }[]>`
+		SELECT id, ord, digest, entry FROM chat_entries WHERE channel_id = ${channelId} ORDER BY ord
+	`;
+	return rows.map(row => ({
+		id: row.id,
+		ord: Number(row.ord),
+		digest: row.digest,
+		entry: JSON.parse(row.entry) as JsonValue,
+	}));
+}
+
+/**
+ * Only the transcript rows whose content digest changed or were added since `previous`, alongside
+ * the current ordered entry IDs so unchanged entries need not transfer their JSON text again.
+ */
+export async function readTranscriptDelta(
+	transaction: TransactionSQL,
+	channelId: string,
+	previous: ReadonlyMap<string, TranscriptEntryMeta>,
+): Promise<TranscriptDelta> {
+	let meta = await transaction<{ id: string; ord: number; digest: string }[]>`
+		SELECT id, ord, digest FROM chat_entries WHERE channel_id = ${channelId} ORDER BY ord
+	`;
+	let orderedIds = meta.map(row => row.id);
+	let changedIds = meta
+		.filter(row => previous.get(row.id)?.digest !== row.digest)
+		.map(row => row.id);
+	if (changedIds.length === 0) return { orderedIds, changed: [] };
+	let rows = await transaction<{ id: string; ord: number; digest: string; entry: string }[]>`
+		SELECT id, ord, digest, entry
+		FROM chat_entries
+		WHERE channel_id = ${channelId}
+			AND id IN (SELECT jsonb_array_elements_text(${JSON.stringify(changedIds)}::text::jsonb))
+		ORDER BY ord
+	`;
+	return {
+		orderedIds,
+		changed: rows.map(row => ({
+			id: row.id,
+			ord: Number(row.ord),
+			digest: row.digest,
+			entry: JSON.parse(row.entry) as JsonValue,
+		})),
+	};
 }

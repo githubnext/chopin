@@ -28,6 +28,8 @@ import { PostgresDecisionAnswerStore } from "./decision-answers";
 import { historyRows, writeHistory } from "./decision-history";
 import {
 	readTranscript,
+	readTranscriptDelta,
+	readTranscriptEntries,
 	storedSidecar,
 	transcriptCore,
 	transcriptRows,
@@ -73,6 +75,7 @@ import { readThreads, threadRows, writeAnchors, writeThreads } from "./thread-ro
 import type { HistoryRows } from "./decision-history";
 import type {
 	AgentState,
+	CatchUpResult,
 	ChannelAgent,
 	ChannelArchiveInput,
 	ChannelArchiveResult,
@@ -96,6 +99,7 @@ import type {
 	Lease,
 	LeasePeek,
 	LoginRest,
+	PreReadCursor,
 	PublishChannelDescription,
 	PublishChannelDescriptionResult,
 	RenameChannel,
@@ -106,6 +110,8 @@ import type {
 	StoredChannel,
 	StoredEvent,
 	StoredWebSession,
+	TranscriptDelta,
+	TranscriptEntryRow,
 	UpdateAgentContext,
 	UserRecord,
 } from "../model";
@@ -1781,6 +1787,45 @@ export class PostgresStorage implements StorageAdapter {
 					...(row.machineId === null ? {} : { machineId: row.machineId }),
 				}));
 			}),
+		recentActive: (limit, since) =>
+			this.#run("list recently active channels", async () => {
+				let count = Math.max(1, Math.min(Math.floor(limit), 500));
+				// Skip-scan across distinct active repositories on partial index
+				// `channels_repository_active_listing (repository_id, updated_at DESC, id ASC)
+				// WHERE archived_at IS NULL` so standby polling never seq-scans old or archived rows.
+				let rows = await this.#sql<{ id: string }[]>`
+					WITH RECURSIVE repos AS (
+						(
+							SELECT repository_id FROM channels
+							WHERE archived_at IS NULL
+							ORDER BY repository_id ASC, updated_at DESC
+							LIMIT 1
+						)
+						UNION ALL
+						SELECT next_repo.repository_id
+						FROM repos
+						CROSS JOIN LATERAL (
+							SELECT repository_id FROM channels
+							WHERE archived_at IS NULL AND repository_id > repos.repository_id
+							ORDER BY repository_id ASC, updated_at DESC
+							LIMIT 1
+						) AS next_repo
+					)
+					SELECT recent.id
+					FROM repos
+					CROSS JOIN LATERAL (
+						SELECT id, updated_at FROM channels
+						WHERE archived_at IS NULL
+							AND repository_id = repos.repository_id
+							AND updated_at >= ${since}
+						ORDER BY updated_at DESC, id ASC
+						LIMIT ${count}
+					) AS recent
+					ORDER BY recent.updated_at DESC, recent.id ASC
+					LIMIT ${count}
+				`;
+				return rows.map(row => row.id);
+			}),
 		unansweredDecisionCounts: (repositoryId, channelIds) =>
 			this.#unansweredDecisionCounts(repositoryId, channelIds),
 		claimAgentOwner: (channelId, sessionId, now) =>
@@ -1794,6 +1839,8 @@ export class PostgresStorage implements StorageAdapter {
 	readonly collaboration: CollaborationStore = {
 		load: (channelId, now, lean) => this.#load(channelId, now, lean),
 		transcript: (channelId, revision) => this.#transcript(channelId, revision),
+		transcriptEntries: (channelId, revision) => this.#transcriptEntries(channelId, revision),
+		catchUp: (channelId, cursor, now) => this.#catchUp(channelId, cursor, now),
 		commit: input => this.#commit(input),
 		replace: input => this.#replace(input),
 		checkpoint: input => this.#checkpoint(input),
@@ -2627,122 +2674,164 @@ export class PostgresStorage implements StorageAdapter {
 		});
 	}
 
+	async #readSidecarInTx(
+		transaction: TransactionSQL,
+		channelId: string,
+		channelRevision: number,
+		lean: boolean,
+	): Promise<{ sidecar: JsonValue; transcriptRows: boolean; threadsCurrent: boolean }> {
+		let [rows] = await transaction<
+			{
+				core: unknown;
+				revision: Integer | null;
+				threads: Integer | null;
+				plan: Integer | null;
+				seq: Integer | null;
+			}[]
+		>`
+			SELECT sidecar_core AS core, transcript_revision AS revision,
+				threads_revision AS threads, plan_revision AS plan, document_seq AS seq
+			FROM channel_state WHERE channel_id = ${channelId}
+		`;
+		if (!rows) throw corrupt(`channel ${channelId} has no sidecar state`);
+		// The transcript's rows, where they are true at the channel's revision, stand for the
+		// sidecar's copy, which a lean load then does not read.
+		let current = rows.core !== null && rows.revision !== null
+			&& integer(rows.revision, "transcript revision") === channelRevision;
+		let transcriptRows = lean && current;
+		let sidecar: JsonValue;
+		if (transcriptRows) sidecar = json(rows.core, "channel sidecar core");
+		// A whole load reads the transcript from the rows that hold it.
+		else if (current) {
+			sidecar = {
+				...json(rows.core, "channel sidecar core") as Record<string, JsonValue>,
+				transcript: await readTranscript(transaction, channelId),
+			};
+		} else {
+			let [state] = await transaction<{ sidecar: unknown }[]>`
+				SELECT sidecar FROM channel_state WHERE channel_id = ${channelId}
+			`;
+			sidecar = json(state!.sidecar, "channel sidecar");
+		}
+		// The threads' rows and the counters, where true at the channel's revision, stand for
+		// the sidecar's own, which typing leaves as last written whole.
+		let threadsCurrent = rows.threads !== null && rows.plan !== null && rows.seq !== null
+			&& integer(rows.threads, "threads revision") === channelRevision
+			&& !!sidecar && typeof sidecar === "object" && !Array.isArray(sidecar);
+		if (threadsCurrent) {
+			sidecar = {
+				...sidecar as Record<string, JsonValue>,
+				threads: await readThreads(transaction, channelId),
+				revision: integer(rows.plan!, "plan revision"),
+				documentSeq: integer(rows.seq!, "document sequence"),
+			};
+		}
+		return { sidecar, transcriptRows, threadsCurrent };
+	}
+
+	async #readAgentInTx(
+		transaction: TransactionSQL,
+		channelId: string,
+		now: Date,
+	): Promise<AgentState | undefined> {
+		let [agentRow] = await transaction<AgentRow[]>`
+			SELECT ${transaction.unsafe(AGENT_COLUMNS)}
+			FROM agent_state WHERE channel_id = ${channelId}
+		`;
+		let storedAgent = agentRow ? agent(agentRow) : undefined;
+		if (storedAgent?.ownerSessionId) {
+			let [active] = await transaction<{ id: string }[]>`
+				SELECT id FROM web_sessions
+				WHERE id = ${storedAgent.ownerSessionId} AND expires_at > ${now}
+			`;
+			if (!active) {
+				storedAgent = {
+					...storedAgent,
+					ownerSessionId: undefined,
+					status: "unavailable",
+				};
+			}
+		}
+		return storedAgent;
+	}
+
+	async #loadInTx(
+		transaction: TransactionSQL,
+		channelId: string,
+		now: Date,
+		lean: boolean,
+		existingChannelRow?: ChannelRow,
+		existingAgent?: AgentState | undefined,
+		hasAgent?: boolean,
+	): Promise<StoredChannel | undefined> {
+		let channelRow = existingChannelRow;
+		if (!channelRow) {
+			let [found] = await transaction<ChannelRow[]>`
+				SELECT ${transaction.unsafe(CHANNEL_COLUMNS)}, next_sequence AS "nextSequence"
+				FROM channels WHERE id = ${channelId}
+			`;
+			channelRow = found;
+		}
+		if (!channelRow) return undefined;
+		let [snapshotRow] = await transaction<SnapshotRow[]>`
+			SELECT ${transaction.unsafe(lean ? SNAPSHOT_COLUMNS_LEAN : SNAPSHOT_COLUMNS)}
+			FROM channel_snapshots WHERE channel_id = ${channelId}
+		`;
+		let through = snapshotRow
+			? integer(snapshotRow.throughSequence, "snapshot sequence")
+			: 0;
+		let updateRows = await transaction<UpdateRow[]>`
+			SELECT ${transaction.unsafe(UPDATE_COLUMNS)}
+			FROM channel_updates
+			WHERE channel_id = ${channelId} AND sequence > ${through}
+			ORDER BY sequence ASC
+		`;
+		let eventRows = await transaction<EventRow[]>`
+			SELECT ${transaction.unsafe(EVENT_COLUMNS)}
+			FROM channel_events
+			WHERE channel_id = ${channelId}
+			ORDER BY sequence ASC, ordinal ASC
+		`;
+		let channelRevision = integer(channelRow.revision, "channel revision");
+		let { sidecar, transcriptRows, threadsCurrent } = await this.#readSidecarInTx(
+			transaction,
+			channelId,
+			channelRevision,
+			lean,
+		);
+		// A channel whose own sidecar is unsaved opens from its checkpoint's.
+		if (lean && snapshotRow && sidecar === null) {
+			let [checkpointed] = await transaction<{ sidecar: unknown }[]>`
+				SELECT sidecar FROM channel_snapshots WHERE channel_id = ${channelId}
+			`;
+			snapshotRow.sidecar = checkpointed?.sidecar ?? null;
+		}
+		let storedAgent = hasAgent
+			? existingAgent
+			: await this.#readAgentInTx(transaction, channelId, now);
+		let nextSequence = integer(channelRow.nextSequence ?? 1, "channel sequence");
+		if (nextSequence < 1) throw corrupt("storage returned an invalid channel sequence");
+		return {
+			channel: channel(channelRow),
+			latestSequence: nextSequence - 1,
+			snapshot: snapshotRow ? snapshot(snapshotRow) : undefined,
+			updates: updateRows.map(update),
+			events: eventRows.map(event),
+			sidecar,
+			agent: storedAgent,
+			...(transcriptRows ? { transcriptRows: true as const } : {}),
+			...(threadsCurrent ? { threadsCurrent: true as const } : {}),
+		};
+	}
+
 	#load(channelId: string, now: Date, lean = false): Promise<StoredChannel | undefined> {
 		return this.#run(
 			"load channel",
 			() =>
-				this.#sql.begin("isolation level repeatable read read only", async transaction => {
-					let [channelRow] = await transaction<ChannelRow[]>`
-				SELECT ${transaction.unsafe(CHANNEL_COLUMNS)}, next_sequence AS "nextSequence"
-				FROM channels WHERE id = ${channelId}
-			`;
-					if (!channelRow) return undefined;
-					let [snapshotRow] = await transaction<SnapshotRow[]>`
-				SELECT ${transaction.unsafe(lean ? SNAPSHOT_COLUMNS_LEAN : SNAPSHOT_COLUMNS)}
-				FROM channel_snapshots WHERE channel_id = ${channelId}
-			`;
-					let through = snapshotRow
-						? integer(snapshotRow.throughSequence, "snapshot sequence")
-						: 0;
-					let updateRows = await transaction<UpdateRow[]>`
-				SELECT ${transaction.unsafe(UPDATE_COLUMNS)}
-				FROM channel_updates
-				WHERE channel_id = ${channelId} AND sequence > ${through}
-				ORDER BY sequence ASC
-			`;
-					let eventRows = await transaction<EventRow[]>`
-				SELECT ${transaction.unsafe(EVENT_COLUMNS)}
-				FROM channel_events
-				WHERE channel_id = ${channelId}
-				ORDER BY sequence ASC, ordinal ASC
-			`;
-					let [rows] = await transaction<
-						{
-							core: unknown;
-							revision: Integer | null;
-							threads: Integer | null;
-							plan: Integer | null;
-							seq: Integer | null;
-						}[]
-					>`
-				SELECT sidecar_core AS core, transcript_revision AS revision,
-					threads_revision AS threads, plan_revision AS plan, document_seq AS seq
-				FROM channel_state WHERE channel_id = ${channelId}
-			`;
-					if (!rows) throw corrupt(`channel ${channelId} has no sidecar state`);
-					// The transcript's rows, where they are true at the channel's revision, stand for the
-					// sidecar's copy, which a lean load then does not read.
-					let current = rows.core !== null && rows.revision !== null
-						&& integer(rows.revision, "transcript revision")
-							=== integer(channelRow.revision, "channel revision");
-					let transcriptRows = lean && current;
-					let sidecar: JsonValue;
-					if (transcriptRows) sidecar = json(rows.core, "channel sidecar core");
-					// A whole load reads the transcript from the rows that hold it.
-					else if (current) {
-						sidecar = {
-							...json(rows.core, "channel sidecar core") as Record<string, JsonValue>,
-							transcript: await readTranscript(transaction, channelId),
-						};
-					} else {
-						let [state] = await transaction<{ sidecar: unknown }[]>`
-					SELECT sidecar FROM channel_state WHERE channel_id = ${channelId}
-				`;
-						sidecar = json(state!.sidecar, "channel sidecar");
-					}
-					// The threads' rows and the counters, where true at the channel's revision, stand for
-					// the sidecar's own, which typing leaves as last written whole.
-					let threadsCurrent = rows.threads !== null && rows.plan !== null && rows.seq !== null
-						&& integer(rows.threads, "threads revision")
-							=== integer(channelRow.revision, "channel revision")
-						&& !!sidecar && typeof sidecar === "object" && !Array.isArray(sidecar);
-					if (threadsCurrent) {
-						sidecar = {
-							...sidecar as Record<string, JsonValue>,
-							threads: await readThreads(transaction, channelId),
-							revision: integer(rows.plan!, "plan revision"),
-							documentSeq: integer(rows.seq!, "document sequence"),
-						};
-					}
-					// A channel whose own sidecar is unsaved opens from its checkpoint's.
-					if (lean && snapshotRow && sidecar === null) {
-						let [checkpointed] = await transaction<{ sidecar: unknown }[]>`
-					SELECT sidecar FROM channel_snapshots WHERE channel_id = ${channelId}
-				`;
-						snapshotRow.sidecar = checkpointed?.sidecar ?? null;
-					}
-					let [agentRow] = await transaction<AgentRow[]>`
-				SELECT ${transaction.unsafe(AGENT_COLUMNS)}
-				FROM agent_state WHERE channel_id = ${channelId}
-			`;
-					let storedAgent = agentRow ? agent(agentRow) : undefined;
-					if (storedAgent?.ownerSessionId) {
-						let [active] = await transaction<{ id: string }[]>`
-					SELECT id FROM web_sessions
-					WHERE id = ${storedAgent.ownerSessionId} AND expires_at > ${now}
-				`;
-						if (!active) {
-							storedAgent = {
-								...storedAgent,
-								ownerSessionId: undefined,
-								status: "unavailable",
-							};
-						}
-					}
-					let nextSequence = integer(channelRow.nextSequence ?? 1, "channel sequence");
-					if (nextSequence < 1) throw corrupt("storage returned an invalid channel sequence");
-					return {
-						channel: channel(channelRow),
-						latestSequence: nextSequence - 1,
-						snapshot: snapshotRow ? snapshot(snapshotRow) : undefined,
-						updates: updateRows.map(update),
-						events: eventRows.map(event),
-						sidecar,
-						agent: storedAgent,
-						...(transcriptRows ? { transcriptRows: true as const } : {}),
-						...(threadsCurrent ? { threadsCurrent: true as const } : {}),
-					};
-				}),
+				this.#sql.begin(
+					"isolation level repeatable read read only",
+					transaction => this.#loadInTx(transaction, channelId, now, lean),
+				),
 		);
 	}
 
@@ -2764,6 +2853,150 @@ export class PostgresStorage implements StorageAdapter {
 						|| integer(row.transcriptRevision, "transcript revision") !== revision
 					) return undefined;
 					return readTranscript(transaction, channelId);
+				}),
+		);
+	}
+
+	#transcriptEntries(
+		channelId: string,
+		revision: number,
+	): Promise<TranscriptEntryRow[] | undefined> {
+		return this.#run(
+			"read transcript entries",
+			() =>
+				this.#sql.begin("isolation level repeatable read read only", async transaction => {
+					let [row] = await transaction<
+						{ revision: Integer; transcriptRevision: Integer | null }[]
+					>`
+				SELECT channels.revision, channel_state.transcript_revision AS "transcriptRevision"
+				FROM channels JOIN channel_state ON channel_state.channel_id = channels.id
+				WHERE channels.id = ${channelId} AND channel_state.sidecar_core IS NOT NULL
+			`;
+					if (
+						!row || row.transcriptRevision === null
+						|| integer(row.revision, "channel revision") !== revision
+						|| integer(row.transcriptRevision, "transcript revision") !== revision
+					) return undefined;
+					return readTranscriptEntries(transaction, channelId);
+				}),
+		);
+	}
+
+	#catchUp(channelId: string, cursor: PreReadCursor, now: Date): Promise<CatchUpResult> {
+		return this.#run(
+			"catch up pre-read channel",
+			() =>
+				this.#sql.begin("isolation level repeatable read read only", async transaction => {
+					let [channelRow] = await transaction<(ChannelRow & { hasChatQueue: boolean })[]>`
+				SELECT ${transaction.unsafe(CHANNEL_COLUMNS)}, next_sequence AS "nextSequence",
+					(EXISTS (SELECT 1 FROM chat_queue WHERE channel_id = channels.id)
+						OR EXISTS (SELECT 1 FROM chat_queue_kept WHERE channel_id = channels.id)) AS "hasChatQueue"
+				FROM channels WHERE id = ${channelId}
+			`;
+					if (!channelRow) return { kind: "missing" };
+					let hasChatQueue = Boolean(channelRow.hasChatQueue);
+					let nextSequence = integer(channelRow.nextSequence ?? 1, "channel sequence");
+					if (nextSequence < 1) throw corrupt("storage returned an invalid channel sequence");
+					let latestSequence = nextSequence - 1;
+					let currentRevision = integer(channelRow.revision, "channel revision");
+					let [snapMeta] = await transaction<
+						{ generation: string; revision: Integer; throughSequence: Integer; epoch: string }[]
+					>`
+				SELECT generation, revision, through_sequence AS "throughSequence", epoch
+				FROM channel_snapshots WHERE channel_id = ${channelId}
+			`;
+					let storedAgent = await this.#readAgentInTx(transaction, channelId, now);
+					let fullFallback = async (): Promise<CatchUpResult> => {
+						let loaded = await this.#loadInTx(
+							transaction,
+							channelId,
+							now,
+							true,
+							channelRow,
+							storedAgent,
+							true,
+						);
+						if (!loaded) return { kind: "missing" };
+						return { kind: "full", loaded, hasChatQueue };
+					};
+					if (
+						!snapMeta || snapMeta.epoch !== cursor.epoch
+						|| latestSequence < cursor.sequence || currentRevision < cursor.revision
+					) {
+						return fullFallback();
+					}
+					let through = integer(snapMeta.throughSequence, "snapshot sequence");
+					let storedChannel = channel(channelRow);
+					if (currentRevision === cursor.revision && latestSequence === cursor.sequence) {
+						return {
+							kind: "unchanged",
+							channel: storedChannel,
+							latestSequence,
+							throughSequence: through,
+							agent: storedAgent,
+							hasChatQueue,
+						};
+					}
+					let sidecarState = await this.#readSidecarInTx(
+						transaction,
+						channelId,
+						currentRevision,
+						true,
+					);
+					if (sidecarState.sidecar === null) return fullFallback();
+					let transcriptDelta: TranscriptDelta | undefined;
+					if (sidecarState.transcriptRows && cursor.transcriptDigests) {
+						transcriptDelta = await readTranscriptDelta(
+							transaction,
+							channelId,
+							cursor.transcriptDigests,
+						);
+					}
+					if (through <= cursor.sequence) {
+						let updateRows = await transaction<UpdateRow[]>`
+					SELECT ${transaction.unsafe(UPDATE_COLUMNS)}
+					FROM channel_updates
+					WHERE channel_id = ${channelId} AND sequence > ${cursor.sequence}
+					ORDER BY sequence ASC
+				`;
+						return {
+							kind: "delta",
+							channel: storedChannel,
+							latestSequence,
+							throughSequence: through,
+							updates: updateRows.map(update),
+							sidecar: sidecarState.sidecar,
+							...(sidecarState.transcriptRows ? { transcriptRows: true as const } : {}),
+							...(sidecarState.threadsCurrent ? { threadsCurrent: true as const } : {}),
+							...(transcriptDelta ? { transcriptDelta } : {}),
+							agent: storedAgent,
+							hasChatQueue,
+						};
+					}
+					let [snapshotRow] = await transaction<SnapshotRow[]>`
+				SELECT ${transaction.unsafe(SNAPSHOT_COLUMNS_LEAN)}
+				FROM channel_snapshots WHERE channel_id = ${channelId}
+			`;
+					if (!snapshotRow) return fullFallback();
+					let updateRows = await transaction<UpdateRow[]>`
+				SELECT ${transaction.unsafe(UPDATE_COLUMNS)}
+				FROM channel_updates
+				WHERE channel_id = ${channelId} AND sequence > ${through}
+				ORDER BY sequence ASC
+			`;
+					return {
+						kind: "checkpoint",
+						channel: storedChannel,
+						latestSequence,
+						snapshot: snapshot(snapshotRow),
+						updates: updateRows.map(update),
+						sidecar: sidecarState.sidecar,
+						...(sidecarState.transcriptRows ? { transcriptRows: true as const } : {}),
+						...(sidecarState.threadsCurrent ? { threadsCurrent: true as const } : {}),
+						...(transcriptDelta ? { transcriptDelta } : {}),
+						agent: storedAgent,
+						hasChatQueue,
+					};
 				}),
 		);
 	}

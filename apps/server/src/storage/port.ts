@@ -26,6 +26,7 @@ import type {
 	BuilderLeaseRecord,
 	BuildHold,
 	CancelBackgroundJob,
+	CatchUpResult,
 	ChannelAgent,
 	ChannelArchive,
 	ChannelArchiveInput,
@@ -101,6 +102,7 @@ import type {
 	PoolScalerToken,
 	PoolSize,
 	PoolStatusToken,
+	PreReadCursor,
 	PublishChannelDescription,
 	PublishChannelDescriptionResult,
 	PublishInitialResearchReport,
@@ -150,6 +152,7 @@ import type {
 	StoredWebSession,
 	SummarizeDocumentVersion,
 	SupersedeBackgroundJob,
+	TranscriptEntryRow,
 	UnfinishedCollection,
 	UpdateAgentContext,
 	UserNavigation,
@@ -1271,6 +1274,11 @@ export interface ChannelStore {
 	 * claimed it.
 	 */
 	building(): Promise<Array<{ id: string; machineId?: string }>>;
+	/**
+	 * Up to `limit` unarchived document IDs updated at or after `since`, most recently updated first.
+	 * Advisory hint for standby pre-reading only; callers never rely on `updatedAt` for freshness.
+	 */
+	recentActive(limit: number, since: Date): Promise<string[]>;
 	/** Current counts for the requested channels that belong to the repository, archived or not. */
 	unansweredDecisionCounts(
 		repositoryId: string,
@@ -1301,6 +1309,17 @@ export interface CollaborationStore {
 	 * rows current (`StoredChannel.transcriptRows`) reads them with this.
 	 */
 	transcript(channelId: string, revision: number): Promise<JsonValue[] | undefined>;
+	/**
+	 * Same revision-guarded read as `transcript`, returning each row's ID, order, content digest,
+	 * and entry so a standby pre-read can catch up by reading only changed rows later.
+	 */
+	transcriptEntries(channelId: string, revision: number): Promise<TranscriptEntryRow[] | undefined>;
+	/**
+	 * Reconcile a standby pre-read at `cursor` against current storage in one consistent read,
+	 * strictly by sequence, revision, and epoch (never by wall clock), and report whether the
+	 * document has any waiting Chat queue rows.
+	 */
+	catchUp(channelId: string, cursor: PreReadCursor, now: Date): Promise<CatchUpResult>;
 	commit(input: CommitChannel): Promise<CommitResult>;
 	replace(input: ReplaceChannel): Promise<CommitResult>;
 	checkpoint(input: SaveCheckpoint): Promise<void>;

@@ -10,6 +10,7 @@ import {
 import { locksEditing, releaseEndedRun, restoreBuilds, restoreLive } from "../tasks/builds";
 import { restorePlanSources } from "../tasks/plan-source";
 import { restorePlanState } from "../tasks/plan-state";
+import { childSidecarWithoutConversation } from "../storage/child-conversation";
 import {
 	announceImplementation,
 	implementationStatus,
@@ -82,13 +83,19 @@ import {
 import { StorageUnreachable } from "../storage/errors";
 import { finalizeTitleReceipt } from "../storage/title";
 import type {
+	AgentState,
+	CatchUpResult,
 	ChannelRecord,
 	ChatQueueRow,
 	InitialChannel,
 	JsonValue,
 	Lease,
+	PreReadCursor,
 	ResearchProjectionChange,
 	StoredChannel,
+	TranscriptDelta,
+	TranscriptEntryMeta,
+	TranscriptEntryRow,
 } from "../storage/model";
 import type { StorageAdapter } from "../storage/port";
 import type { PendingCardAction } from "../questions/card-actions";
@@ -2251,41 +2258,452 @@ function withTranscript(loaded: StoredChannel, transcript: JsonValue[]): StoredC
 	return { ...rest, sidecar: { ...loaded.sidecar as Record<string, JsonValue>, transcript } };
 }
 
+function hasInterruptedJobs(persistedSidecar: JsonValue): boolean {
+	let persistedJobs = persistedSidecar && typeof persistedSidecar === "object"
+			&& !Array.isArray(persistedSidecar)
+		? (persistedSidecar as Record<string, JsonValue>).conversationPlanJobs
+		: undefined;
+	return Array.isArray(persistedJobs)
+		&& persistedJobs.some(job => (job as { status: string }).status === "running");
+}
+
+function applyTranscriptDelta(
+	previous: ReadonlyMap<string, TranscriptEntryRow>,
+	delta: TranscriptDelta,
+): { map: Map<string, TranscriptEntryRow>; entries: JsonValue[] } | undefined {
+	let changed = new Map(delta.changed.map(row => [row.id, row]));
+	let map = new Map<string, TranscriptEntryRow>();
+	let entries: JsonValue[] = [];
+	for (let [ord, entryId] of delta.orderedIds.entries()) {
+		let row = changed.get(entryId) ?? previous.get(entryId);
+		if (!row) return undefined;
+		let copy = structuredClone(row.entry);
+		map.set(entryId, { id: entryId, ord, digest: row.digest, entry: copy });
+		entries.push(copy);
+	}
+	return { map, entries };
+}
+
+function digestsOf(map: ReadonlyMap<string, TranscriptEntryRow>): Map<string, TranscriptEntryMeta> {
+	return new Map(
+		[...map.values()].map(row => [row.id, { ord: row.ord, digest: row.digest }]),
+	);
+}
+
+/**
+ * A read-only document pre-read and restored while a server waits in standby for the writer lease.
+ * Held by a single owner and consumed once by `open`, or destroyed if evicted or unused.
+ */
+export type StandbyPreRead = {
+	channelId: string;
+	channel: ChannelRecord;
+	document: Document;
+	source: string;
+	sidecar: Sidecar;
+	persistedSidecar: JsonValue;
+	storedChat: ChatPart | undefined;
+	interruptedJobs: boolean;
+	transcriptMap?: Map<string, TranscriptEntryRow>;
+	cursor: PreReadCursor;
+	agent: AgentState | undefined;
+};
+
+/** Destroy the underlying Yjs document of an unconsumed standby pre-read. */
+export function destroyStandby(entry: StandbyPreRead): void {
+	entry.document.doc.destroy();
+}
+
+async function buildStandbyFromLoaded(
+	id: string,
+	loaded: StoredChannel,
+	storage: Pick<StorageAdapter, "collaboration">,
+): Promise<StandbyPreRead | undefined> {
+	if (!loaded.snapshot || loaded.channel.archivedAt) return undefined;
+	let readingEntries = loaded.transcriptRows
+		? storage.collaboration.transcriptEntries?.(id, loaded.channel.revision)
+		: undefined;
+	readingEntries?.catch(() => {});
+	let restored = await restoreHosted(id, loaded);
+	let { document, source, sidecar, persistedSidecar, storedChat, interruptedJobs } = restored;
+	let transcriptMap: Map<string, TranscriptEntryRow> | undefined;
+	try {
+		if (loaded.transcriptRows) {
+			let rows = readingEntries ? await readingEntries : undefined;
+			if (!rows) {
+				document.doc.destroy();
+				return undefined;
+			}
+			transcriptMap = new Map(rows.map(row => [row.id, row]));
+			let transcript = rows.map(row => row.entry);
+			storedChat = chatPart(
+				transcript,
+				(persistedSidecar as Record<string, JsonValue>).transcriptSeq,
+			);
+			persistedSidecar = { ...persistedSidecar as Record<string, JsonValue>, transcript };
+			let whole = restoredState(persistedSidecar, false, {
+				channelId: loaded.channel.id,
+				repositoryId: loaded.channel.repositoryId,
+			});
+			sidecar = {
+				...sidecar,
+				transcript: whole.transcript,
+				conversationPlan: whole.conversationPlan,
+			};
+			interruptedJobs = hasInterruptedJobs(persistedSidecar);
+		}
+	} catch (err) {
+		document.doc.destroy();
+		throw err;
+	}
+	// Legacy child documents whose conversation has not been cleared yet are skipped so startup
+	// cleanup (`dropChildConversations`, which does not bump revision) never races a standby copy.
+	if (
+		loaded.channel.parentChannelId
+		&& childSidecarWithoutConversation(persistedSidecar) !== "unchanged"
+	) {
+		document.doc.destroy();
+		return undefined;
+	}
+	return {
+		channelId: id,
+		channel: loaded.channel,
+		document,
+		source,
+		sidecar,
+		persistedSidecar,
+		storedChat,
+		interruptedJobs,
+		...(transcriptMap ? { transcriptMap } : {}),
+		cursor: {
+			revision: loaded.channel.revision,
+			sequence: loaded.latestSequence,
+			epoch: loaded.snapshot.epoch,
+			throughSequence: loaded.snapshot.throughSequence,
+			...(transcriptMap ? { transcriptDigests: digestsOf(transcriptMap) } : {}),
+		},
+		agent: loaded.agent,
+	};
+}
+
+/**
+ * Pre-read and restore a single active document read-only in standby, without writing storage,
+ * running writer side effects, or serving clients. Returns undefined for missing, pristine,
+ * archived, or concurrently changing documents.
+ */
+export async function prepareStandby(
+	id: string,
+	storage: Pick<StorageAdapter, "collaboration">,
+	now: Date = new Date(),
+): Promise<StandbyPreRead | undefined> {
+	let loaded = await storage.collaboration.load(id, now, true);
+	if (!loaded) return undefined;
+	return buildStandbyFromLoaded(id, loaded, storage);
+}
+
+/**
+ * Refresh an existing standby pre-read read-only against storage. Destroys and returns undefined
+ * if the document was deleted or archived; falls back cleanly to a full rebuild on epoch change
+ * or verification mismatch.
+ */
+export async function refreshStandby(
+	entry: StandbyPreRead,
+	storage: Pick<StorageAdapter, "collaboration">,
+	now: Date = new Date(),
+): Promise<StandbyPreRead | undefined> {
+	if (!storage.collaboration.catchUp) {
+		destroyStandby(entry);
+		return prepareStandby(entry.channelId, storage, now);
+	}
+	let caught: CatchUpResult;
+	try {
+		caught = await storage.collaboration.catchUp(entry.channelId, entry.cursor, now);
+	} catch (err) {
+		destroyStandby(entry);
+		throw err;
+	}
+	if (caught.kind === "missing") {
+		destroyStandby(entry);
+		return undefined;
+	}
+	if (caught.kind === "full") {
+		destroyStandby(entry);
+		return buildStandbyFromLoaded(entry.channelId, caught.loaded, storage);
+	}
+	if (caught.channel.archivedAt) {
+		destroyStandby(entry);
+		return undefined;
+	}
+	if (caught.kind === "unchanged") {
+		entry.channel = caught.channel;
+		entry.agent = caught.agent;
+		entry.cursor = { ...entry.cursor, throughSequence: caught.throughSequence };
+		return entry;
+	}
+	try {
+		let next = await applyCatchUpToStandby(entry, caught, storage);
+		if (next) return next;
+	} catch {
+		// Fall through to clean rebuild.
+	}
+	destroyStandby(entry);
+	return prepareStandby(entry.channelId, storage, now);
+}
+
+async function applyCatchUpToStandby(
+	entry: StandbyPreRead,
+	caught: Extract<CatchUpResult, { kind: "delta" | "checkpoint" }>,
+	storage: Pick<StorageAdapter, "collaboration">,
+): Promise<StandbyPreRead | undefined> {
+	let previousSeq = caught.kind === "checkpoint"
+		? caught.snapshot.throughSequence
+		: entry.cursor.sequence;
+	if (caught.kind === "checkpoint") {
+		if (
+			caught.snapshot.revision > caught.channel.revision
+			|| caught.snapshot.throughSequence > caught.latestSequence
+			|| sourceHash(caught.snapshot.source) !== caught.snapshot.sourceHash
+		) {
+			return undefined;
+		}
+	}
+	for (let update of caught.updates) {
+		if (
+			update.sequence <= previousSeq
+			|| update.sequence > caught.latestSequence
+			|| update.revision > caught.channel.revision
+			|| update.epoch !== entry.cursor.epoch
+		) {
+			return undefined;
+		}
+		previousSeq = update.sequence;
+	}
+	let projected = await room.catchUpProjected(entry.document, {
+		...(caught.kind === "checkpoint"
+			? { checkpoint: caught.snapshot.document, checkpointSource: caught.snapshot.source }
+			: {}),
+		journal: caught.updates.map(item => ({ epoch: item.epoch, update: item.update })),
+	});
+	let persistedSidecar = caught.sidecar;
+	let transcriptMap: Map<string, TranscriptEntryRow> | undefined;
+	let storedChat: ChatPart | undefined;
+	if (caught.transcriptRows) {
+		if (caught.transcriptDelta && entry.transcriptMap) {
+			let reconciled = applyTranscriptDelta(entry.transcriptMap, caught.transcriptDelta);
+			if (!reconciled) return undefined;
+			transcriptMap = reconciled.map;
+			storedChat = chatPart(
+				reconciled.entries,
+				(persistedSidecar as Record<string, JsonValue>).transcriptSeq,
+			);
+			persistedSidecar = {
+				...persistedSidecar as Record<string, JsonValue>,
+				transcript: reconciled.entries,
+			};
+		} else {
+			let rows = await storage.collaboration.transcriptEntries?.(
+				entry.channelId,
+				caught.channel.revision,
+			);
+			if (!rows) return undefined;
+			transcriptMap = new Map(rows.map(row => [row.id, row]));
+			let transcript = rows.map(row => row.entry);
+			storedChat = chatPart(
+				transcript,
+				(persistedSidecar as Record<string, JsonValue>).transcriptSeq,
+			);
+			persistedSidecar = { ...persistedSidecar as Record<string, JsonValue>, transcript };
+		}
+	} else {
+		storedChat = chatOf(persistedSidecar);
+	}
+	let sidecar = restoredState(persistedSidecar, false, {
+		channelId: caught.channel.id,
+		repositoryId: caught.channel.repositoryId,
+	});
+	projected.document.seq = sidecar.documentSeq;
+	let throughSequence = caught.kind === "checkpoint"
+		? caught.snapshot.throughSequence
+		: caught.throughSequence;
+	return {
+		channelId: entry.channelId,
+		channel: caught.channel,
+		document: projected.document,
+		source: projected.source,
+		sidecar,
+		persistedSidecar,
+		storedChat,
+		interruptedJobs: hasInterruptedJobs(persistedSidecar),
+		...(transcriptMap ? { transcriptMap } : {}),
+		cursor: {
+			revision: caught.channel.revision,
+			sequence: caught.latestSequence,
+			epoch: entry.cursor.epoch,
+			throughSequence,
+			...(transcriptMap ? { transcriptDigests: digestsOf(transcriptMap) } : {}),
+		},
+		agent: caught.agent,
+	};
+}
+
 /**
  * Open a stored document. Where its Chat transcript is kept in its own rows, they are read beside
  * the document, and `ready`, when given, is called with the document as soon as it is restored and
  * its anchors carried, before its transcript is in: the browser that opened it is answered then. The
  * plan is returned, and anything of it saved, only once the transcript is in; a save the opening
  * itself makes (a title, interrupted jobs, a first checkpoint) waits for it.
+ *
+ * When a standby `preRead` is supplied (consumed single-use after acquiring the writer lease),
+ * storage is reconciled in one consistent read by sequence, revision, and epoch.
  */
 export async function open(
 	id: string,
 	backend: Backend,
 	server: Server<SocketData>,
 	ready?: (plan: Plan) => void,
+	preRead?: StandbyPreRead,
 ): Promise<Plan> {
-	// The checkpoint's copy of the sidecar is read only where the channel's own is unsaved.
-	let loaded = await backend.storage.collaboration.load(id, new Date(), true);
-	if (!loaded) throw new Error(`channel ${id} does not exist`);
-	// The transcript's rows and waiting Chat line are read in parallel while the document restores.
-	let reading = loaded.transcriptRows
-		? backend.storage.collaboration.transcript(id, loaded.channel.revision)
-		: undefined;
-	// Read even if the open fails before it is waited on, so it never rejects unheard.
-	reading?.catch(() => {});
-	// What Chat's waiting messages need is kept apart from their entries (`chat/message-queue.ts`).
-	let lineReading = loaded.channel.parentChannelId
-		? undefined
-		: backend.storage.chatQueue?.list(id);
-	lineReading?.catch(() => {});
-	let restored = await restoreHosted(id, loaded);
-	let { document, source, needsInitialCheckpoint, interruptedJobs } = restored;
-	let { sidecar, persistedSidecar, storedChat } = restored;
+	type ResolvedOpen = {
+		loadedChannel: ChannelRecord;
+		latestSequence: number;
+		journalFrom: number;
+		document: Document;
+		source: string;
+		needsInitialCheckpoint: boolean;
+		interruptedJobs: boolean;
+		sidecar: Sidecar;
+		persistedSidecar: JsonValue;
+		storedChat: ChatPart | undefined;
+		transcriptRows: boolean;
+		reading: Promise<JsonValue[] | undefined> | undefined;
+		lineReading: Promise<ChatQueueRow[]> | undefined;
+	};
+
+	let coldOpen = async (
+		existing?: StoredChannel,
+		existingLineReading?: Promise<ChatQueueRow[]>,
+	): Promise<ResolvedOpen> => {
+		// The checkpoint's copy of the sidecar is read only where the channel's own is unsaved.
+		let loaded = existing ?? await backend.storage.collaboration.load(id, new Date(), true);
+		if (!loaded) throw new Error(`channel ${id} does not exist`);
+		// The transcript's rows and waiting Chat line are read in parallel while the document restores.
+		let reading = loaded.transcriptRows
+			? backend.storage.collaboration.transcript(id, loaded.channel.revision)
+			: undefined;
+		reading?.catch(() => {});
+		let lineReading = existing !== undefined
+			? existingLineReading
+			: loaded.channel.parentChannelId
+			? undefined
+			: backend.storage.chatQueue?.list(id);
+		lineReading?.catch(() => {});
+		let restored = await restoreHosted(id, loaded);
+		return {
+			loadedChannel: loaded.channel,
+			latestSequence: loaded.latestSequence,
+			journalFrom: loaded.snapshot?.throughSequence ?? 0,
+			document: restored.document,
+			source: restored.source,
+			needsInitialCheckpoint: restored.needsInitialCheckpoint,
+			interruptedJobs: restored.interruptedJobs,
+			sidecar: restored.sidecar,
+			persistedSidecar: restored.persistedSidecar,
+			storedChat: restored.storedChat,
+			transcriptRows: !!loaded.transcriptRows,
+			reading,
+			lineReading,
+		};
+	};
+
+	let resolveOpen = async (): Promise<ResolvedOpen> => {
+		if (preRead && preRead.channelId !== id) {
+			destroyStandby(preRead);
+			preRead = undefined;
+		}
+		if (!preRead || !backend.storage.collaboration.catchUp) {
+			if (preRead) destroyStandby(preRead);
+			return coldOpen();
+		}
+		let caught: CatchUpResult;
+		try {
+			caught = await backend.storage.collaboration.catchUp(id, preRead.cursor, new Date());
+		} catch (err) {
+			destroyStandby(preRead);
+			throw err;
+		}
+		if (caught.kind === "missing") {
+			destroyStandby(preRead);
+			throw new Error(`channel ${id} does not exist`);
+		}
+		if (caught.kind === "full") {
+			destroyStandby(preRead);
+			let lineReading = !caught.loaded.channel.parentChannelId && caught.hasChatQueue
+				? backend.storage.chatQueue?.list(id)
+				: undefined;
+			lineReading?.catch(() => {});
+			return coldOpen(caught.loaded, lineReading);
+		}
+		if (caught.kind === "unchanged") {
+			let lineReading = !caught.channel.parentChannelId && caught.hasChatQueue
+				? backend.storage.chatQueue?.list(id)
+				: undefined;
+			lineReading?.catch(() => {});
+			return {
+				loadedChannel: caught.channel,
+				latestSequence: caught.latestSequence,
+				journalFrom: caught.throughSequence,
+				document: preRead.document,
+				source: preRead.source,
+				needsInitialCheckpoint: false,
+				interruptedJobs: preRead.interruptedJobs,
+				sidecar: preRead.sidecar,
+				persistedSidecar: preRead.persistedSidecar,
+				storedChat: preRead.storedChat,
+				transcriptRows: false,
+				reading: undefined,
+				lineReading,
+			};
+		}
+		let updated: StandbyPreRead | undefined;
+		try {
+			updated = await applyCatchUpToStandby(preRead, caught, backend.storage);
+		} catch {
+			updated = undefined;
+		}
+		if (updated) {
+			let lineReading = !caught.channel.parentChannelId && caught.hasChatQueue
+				? backend.storage.chatQueue?.list(id)
+				: undefined;
+			lineReading?.catch(() => {});
+			return {
+				loadedChannel: updated.channel,
+				latestSequence: updated.cursor.sequence,
+				journalFrom: updated.cursor.throughSequence,
+				document: updated.document,
+				source: updated.source,
+				needsInitialCheckpoint: false,
+				interruptedJobs: updated.interruptedJobs,
+				sidecar: updated.sidecar,
+				persistedSidecar: updated.persistedSidecar,
+				storedChat: updated.storedChat,
+				transcriptRows: false,
+				reading: undefined,
+				lineReading,
+			};
+		}
+		destroyStandby(preRead);
+		return coldOpen();
+	};
+
+	let resolved = await resolveOpen();
+	let { loadedChannel, latestSequence, journalFrom, document, source } = resolved;
+	let { needsInitialCheckpoint, interruptedJobs, transcriptRows } = resolved;
+	let { sidecar, persistedSidecar, storedChat, reading, lineReading } = resolved;
+
 	let chat = (line: ChatQueueRow[]) => {
 		let restored = Chat.restore(sidecar.transcript, sidecar.initiativePaused, line, "", {
 			...(sidecar.transcriptSeq !== undefined ? { lastSeq: sidecar.transcriptSeq } : {}),
 			// A turn the process before handed over is the root's alone: a child has no Chat.
-			...(loaded.channel.parentChannelId ? {} : { handed: handedTurn(id) }),
+			...(loadedChannel.parentChannelId ? {} : { handed: handedTurn(id) }),
 			...(backend.continuesCutTurns ? { continues: true } : {}),
 		});
 		// Who sent which message, kept by this process for the document across its closing.
@@ -2296,15 +2714,15 @@ export async function open(
 
 	let plan: Plan = {
 		id,
-		...(loaded.channel.parentChannelId
-			? { parentChannelId: loaded.channel.parentChannelId }
+		...(loadedChannel.parentChannelId
+			? { parentChannelId: loadedChannel.parentChannelId }
 			: {}),
 		builds: sidecar.builds ?? [],
 		...(sidecar.creation ? { creation: sidecar.creation } : {}),
 		...(sidecar.questionPage ? { questionPage: sidecar.questionPage } : {}),
 		mcpUpdates: sidecar.mcpUpdates ?? [],
 		server,
-		document,
+		document: document!,
 		presence: presence.create(),
 		questions: Questions.restore(sidecar.openQuestions),
 		comments: Comments.create(),
@@ -2360,7 +2778,7 @@ export async function open(
 		reading = undefined;
 		lineReading = undefined;
 		chatPending = false;
-		if (loaded.transcriptRows) {
+		if (transcriptRows) {
 			if (!transcript) throw new Error(`${id} was written to while it opened`);
 			storedChat = chatPart(
 				transcript,
@@ -2368,8 +2786,8 @@ export async function open(
 			);
 			persistedSidecar = { ...persistedSidecar as Record<string, JsonValue>, transcript };
 			let whole = restoredState(persistedSidecar, false, {
-				channelId: loaded.channel.id,
-				repositoryId: loaded.channel.repositoryId,
+				channelId: loadedChannel.id,
+				repositoryId: loadedChannel.repositoryId,
 			});
 			sidecar = { ...sidecar, transcript: whole.transcript };
 			plan.conversationPlan = whole.conversationPlan ?? restoreConversationPlan(undefined);
@@ -2381,12 +2799,12 @@ export async function open(
 	let stored = {
 		...backend,
 		channelId: id,
-		repositoryId: loaded.channel.repositoryId,
-		channel: loaded.channel,
-		committedTitle: loaded.channel.title,
-		revision: loaded.channel.revision,
-		sequence: loaded.latestSequence,
-		journalFrom: loaded.snapshot?.throughSequence ?? 0,
+		repositoryId: loadedChannel!.repositoryId,
+		channel: loadedChannel!,
+		committedTitle: loadedChannel!.title,
+		revision: loadedChannel!.revision,
+		sequence: latestSequence!,
+		journalFrom: journalFrom!,
 		checkpointTimer: undefined,
 		closing: false,
 	};
@@ -2412,20 +2830,20 @@ export async function open(
 	};
 	let opening: ReturnType<typeof openingTitle>;
 	try {
-		opening = openingTitle(document, source, {
+		opening = openingTitle(document!, source!, {
 			titles: !!backend.documentTitles,
-			title: loaded.channel.title,
-			active: !implementationActive(plan) && !loaded.channel.archivedAt,
+			title: loadedChannel!.title,
+			active: !implementationActive(plan) && !loadedChannel!.archivedAt,
 		});
 		if (opening.rewrite) {
 			await read();
-			persisted(source);
-			if (interruptedJobs) await persistExclusive(plan, true);
+			persisted(source!);
+			if (interruptedJobs!) await persistExclusive(plan, true);
 			if (opening.revised) plan.revision++;
 			await replaceHosted(
 				plan,
 				`title-init:${crypto.randomUUID()}`,
-				capture(plan, undefined, opening.normalized?.source ?? source, false, undefined, true),
+				capture(plan, undefined, opening.normalized?.source ?? source!, false, undefined, true),
 			);
 			announceTitle(plan);
 		}
@@ -2455,8 +2873,8 @@ export async function open(
 				committedUnanswered: 0,
 				committedOpenCards: "",
 				lastSidecar: "",
-				committedEpoch: document.epoch,
-				committedSource: source,
+				committedEpoch: document!.epoch,
+				committedSource: source!,
 				committed: { base: new Uint8Array(), since: [], vector: Y.encodeStateVector(new Y.Doc()) },
 				committedSidecar: null,
 			};
@@ -2467,12 +2885,12 @@ export async function open(
 			let carried = { records: plan.records, threads: plan.threads };
 			Object.assign(plan, uncarried);
 			try {
-				persisted(source);
+				persisted(source!);
 			} finally {
 				Object.assign(plan, carried);
 			}
-			if (interruptedJobs) await persistExclusive(plan, true);
-			if (needsInitialCheckpoint) await checkpointHosted(plan);
+			if (interruptedJobs!) await persistExclusive(plan, true);
+			if (needsInitialCheckpoint!) await checkpointHosted(plan);
 		} catch (error) {
 			close();
 			throw error;
@@ -3345,8 +3763,12 @@ export function source(plan: Plan): string {
 	return room.project(plan.document);
 }
 
-/** The channel record read when the plan opened, updated when its title commits. */
-export function channel(plan: Plan): ChannelRecord {
+/**
+ * The channel record as read when the plan opened, updated when its title commits.
+ * Covers immutable/lock-guarded fields (`parentChannelId`, `archivedAt` under `withDocumentLock`);
+ * fields mutated outside the document lock (such as `needs` or `osFixed`) must be read from storage.
+ */
+export function openedChannel(plan: Plan): ChannelRecord {
 	return plan.persistence.channel;
 }
 

@@ -49,6 +49,7 @@ import type {
 	AddUserProjectResult,
 	AgentState,
 	BuildHold,
+	CatchUpResult,
 	ChannelArchiveInput,
 	ChannelArchiveResult,
 	ChannelCursor,
@@ -72,6 +73,7 @@ import type {
 	Lease,
 	LeasePeek,
 	LoginRest,
+	PreReadCursor,
 	PublishChannelDescription,
 	PublishChannelDescriptionResult,
 	RecordNavigationVisit,
@@ -83,6 +85,8 @@ import type {
 	StoredChannel,
 	StoredEvent,
 	StoredWebSession,
+	TranscriptDelta,
+	TranscriptEntryRow,
 	UpdateAgentContext,
 	UserNavigation,
 	UserProject,
@@ -1196,6 +1200,18 @@ export class MemoryStorage implements StorageAdapter {
 			}
 			return Promise.resolve(found.toSorted((a, b) => a.id.localeCompare(b.id)));
 		},
+		recentActive: (limit, since) => {
+			let count = Math.max(1, Math.min(Math.floor(limit), 500));
+			return Promise.resolve(
+				[...this.#channels.values()]
+					.filter(value => !value.archivedAt && value.updatedAt.getTime() >= since.getTime())
+					.toSorted((a, b) =>
+						b.updatedAt.getTime() - a.updatedAt.getTime() || a.id.localeCompare(b.id)
+					)
+					.slice(0, count)
+					.map(value => value.id),
+			);
+		},
 		unansweredDecisionCounts: (repositoryId, channelIds) =>
 			Promise.resolve(this.#unansweredDecisionCounts(repositoryId, channelIds)),
 		claimAgentOwner: (channelId, sessionId, now) =>
@@ -1209,6 +1225,8 @@ export class MemoryStorage implements StorageAdapter {
 	readonly collaboration: CollaborationStore = {
 		load: (channelId, now, lean) => this.#load(channelId, now, lean),
 		transcript: (channelId, revision) => this.#transcript(channelId, revision),
+		transcriptEntries: (channelId, revision) => this.#transcriptEntries(channelId, revision),
+		catchUp: (channelId, cursor, now) => this.#catchUp(channelId, cursor, now),
 		commit: input => this.#commit(input),
 		replace: input => this.#replace(input),
 		checkpoint: input => this.#checkpoint(input),
@@ -1865,6 +1883,121 @@ export class MemoryStorage implements StorageAdapter {
 		}
 		let transcript = (sidecar as Record<string, JsonValue>).transcript;
 		return Promise.resolve(Array.isArray(transcript) ? json(transcript) as JsonValue[] : undefined);
+	}
+
+	#transcriptEntriesSync(channelId: string, revision: number): TranscriptEntryRow[] | undefined {
+		let found = this.#channels.get(channelId);
+		let sidecar = this.#sidecars.get(channelId);
+		if (
+			!found || found.revision !== revision || !sidecar || typeof sidecar !== "object"
+			|| Array.isArray(sidecar)
+		) return undefined;
+		let transcript = (sidecar as Record<string, JsonValue>).transcript;
+		if (!Array.isArray(transcript)) return undefined;
+		let seen = new Set<string>();
+		let rows: TranscriptEntryRow[] = [];
+		for (let [ord, value] of transcript.entries()) {
+			let entryId = (value as { id?: unknown } | null)?.id;
+			if (typeof entryId !== "string" || seen.has(entryId)) return undefined;
+			seen.add(entryId);
+			let encoded = JSON.stringify(value);
+			let digest = new Bun.CryptoHasher("sha256").update(encoded).digest("hex");
+			rows.push({ id: entryId, ord, digest, entry: JSON.parse(encoded) as JsonValue });
+		}
+		return rows;
+	}
+
+	#transcriptEntries(
+		channelId: string,
+		revision: number,
+	): Promise<TranscriptEntryRow[] | undefined> {
+		return Promise.resolve(this.#transcriptEntriesSync(channelId, revision));
+	}
+
+	async #catchUp(channelId: string, cursor: PreReadCursor, now: Date): Promise<CatchUpResult> {
+		let found = this.#channels.get(channelId);
+		if (!found) return { kind: "missing" };
+		let hasChatQueue = [...this.#chatQueue.values()].some(row => row.channelId === channelId);
+		let storedAgent = this.#agents.get(channelId) ? agent(this.#agents.get(channelId)!) : undefined;
+		if (storedAgent?.ownerSessionId) {
+			let owner = this.#sessions.get(storedAgent.ownerSessionId);
+			if (!owner || owner.expiresAt <= now) {
+				storedAgent = { ...storedAgent, ownerSessionId: undefined, status: "unavailable" };
+			}
+		}
+		let latestSequence = (this.#sequences.get(channelId) ?? 1) - 1;
+		let snap = this.#snapshots.get(channelId);
+		let fullFallback = async (): Promise<CatchUpResult> => {
+			let loaded = await this.#load(channelId, now, true);
+			if (!loaded) return { kind: "missing" };
+			return { kind: "full", loaded, hasChatQueue };
+		};
+		if (
+			!snap || snap.epoch !== cursor.epoch
+			|| latestSequence < cursor.sequence || found.revision < cursor.revision
+		) {
+			return fullFallback();
+		}
+		if (found.revision === cursor.revision && latestSequence === cursor.sequence) {
+			return {
+				kind: "unchanged",
+				channel: channel(found),
+				latestSequence,
+				throughSequence: snap.throughSequence,
+				agent: storedAgent,
+				hasChatQueue,
+			};
+		}
+		let rawSidecar = this.#sidecars.get(channelId) ?? null;
+		if (rawSidecar === null) return fullFallback();
+		let leanSidecar = this.#leanSidecar(channelId, true);
+		let threadsCurrent = holdsThreads(rawSidecar);
+		let transcriptDelta: TranscriptDelta | undefined;
+		if (leanSidecar.transcriptRows && cursor.transcriptDigests) {
+			let entries = this.#transcriptEntriesSync(channelId, found.revision);
+			if (entries) {
+				transcriptDelta = {
+					orderedIds: entries.map(row => row.id),
+					changed: entries.filter(row =>
+						cursor.transcriptDigests!.get(row.id)?.digest !== row.digest
+					),
+				};
+			}
+		}
+		if (snap.throughSequence <= cursor.sequence) {
+			let updates = (this.#updates.get(channelId) ?? [])
+				.filter(value => value.sequence > cursor.sequence)
+				.map(value => ({ ...value, update: bytes(value.update) }));
+			return {
+				kind: "delta",
+				channel: channel(found),
+				latestSequence,
+				throughSequence: snap.throughSequence,
+				updates,
+				sidecar: leanSidecar.sidecar,
+				...(leanSidecar.transcriptRows ? { transcriptRows: true as const } : {}),
+				...(threadsCurrent ? { threadsCurrent: true as const } : {}),
+				...(transcriptDelta ? { transcriptDelta } : {}),
+				agent: storedAgent,
+				hasChatQueue,
+			};
+		}
+		let updates = (this.#updates.get(channelId) ?? [])
+			.filter(value => value.sequence > snap.throughSequence)
+			.map(value => ({ ...value, update: bytes(value.update) }));
+		return {
+			kind: "checkpoint",
+			channel: channel(found),
+			latestSequence,
+			snapshot: snapshot(snap, true),
+			updates,
+			sidecar: leanSidecar.sidecar,
+			...(leanSidecar.transcriptRows ? { transcriptRows: true as const } : {}),
+			...(threadsCurrent ? { threadsCurrent: true as const } : {}),
+			...(transcriptDelta ? { transcriptDelta } : {}),
+			agent: storedAgent,
+			hasChatQueue,
+		};
 	}
 
 	async #commit(input: CommitChannel): Promise<CommitResult> {

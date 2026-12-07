@@ -1076,6 +1076,84 @@ export type StoredChannel = {
 	threadsCurrent?: true;
 };
 
+/** One Chat transcript entry row as stored in `chat_entries`, with its content digest. */
+export type TranscriptEntryRow = {
+	id: string;
+	ord: number;
+	digest: string;
+	entry: JsonValue;
+};
+
+/** Order and content digest of one Chat transcript row, without its JSON payload. */
+export type TranscriptEntryMeta = {
+	ord: number;
+	digest: string;
+};
+
+/**
+ * Storage coordinates of a standby pre-read (`CollaborationStore.catchUp`). Catch-up decides solely
+ * by these sequence, revision, and epoch values, never by wall-clock timestamps.
+ */
+export type PreReadCursor = {
+	revision: number;
+	sequence: number;
+	epoch: string;
+	throughSequence: number;
+	transcriptDigests?: ReadonlyMap<string, TranscriptEntryMeta>;
+};
+
+/**
+ * Incremental diff of row-backed Chat transcript entries against a pre-read digest map: every entry
+ * ID in current order, plus the full rows whose content changed or were added.
+ */
+export type TranscriptDelta = {
+	orderedIds: string[];
+	changed: TranscriptEntryRow[];
+};
+
+/** Result of catching up a standby pre-read against storage in one consistent read. */
+export type CatchUpResult =
+	| { kind: "missing" }
+	| {
+		kind: "unchanged";
+		channel: ChannelRecord;
+		latestSequence: number;
+		throughSequence: number;
+		agent: AgentState | undefined;
+		hasChatQueue: boolean;
+	}
+	| {
+		kind: "delta";
+		channel: ChannelRecord;
+		latestSequence: number;
+		throughSequence: number;
+		updates: ChannelUpdate[];
+		sidecar: JsonValue;
+		transcriptRows?: true;
+		threadsCurrent?: true;
+		transcriptDelta?: TranscriptDelta;
+		agent: AgentState | undefined;
+		hasChatQueue: boolean;
+	}
+	| {
+		kind: "checkpoint";
+		channel: ChannelRecord;
+		latestSequence: number;
+		snapshot: ChannelSnapshot;
+		updates: ChannelUpdate[];
+		sidecar: JsonValue;
+		transcriptRows?: true;
+		threadsCurrent?: true;
+		transcriptDelta?: TranscriptDelta;
+		agent: AgentState | undefined;
+		hasChatQueue: boolean;
+	}
+	| {
+		kind: "full";
+		loaded: StoredChannel;
+		hasChatQueue: boolean;
+	};
+
 export type CommitChannel = {
 	/** Finalize the new rewrite receipt using this transaction's canonical slug. */
 	finalizeTitleReceipt?: boolean;

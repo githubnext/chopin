@@ -95,8 +95,8 @@ describe("opening a document without waiting on Chat queue or non-content saves"
 			expect(plan).toBe(early);
 			expect(plan.chat.queue.map(entry => entry.entry)).toEqual(["m5"]);
 			expect(plan.chat.staleRows).toBeUndefined();
-			expect(Service.channel(plan).id).toBe(context.channel.id);
-			expect(Service.channel(plan).archivedAt).toBeUndefined();
+			expect(Service.openedChannel(plan).id).toBe(context.channel.id);
+			expect(Service.openedChannel(plan).archivedAt).toBeUndefined();
 		} finally {
 			await Service.close(plan);
 		}
@@ -111,9 +111,9 @@ describe("opening a document without waiting on Chat queue or non-content saves"
 		});
 		let plan = await Service.open(context.channel.id, context.backend, context.server);
 		try {
-			expect(Service.channel(plan)).toEqual(archived.channel);
-			expect(Service.channel(plan).archivedAt).toBeInstanceOf(Date);
-			expect(Service.channel(plan).parentChannelId).toBeUndefined();
+			expect(Service.openedChannel(plan)).toEqual(archived.channel);
+			expect(Service.openedChannel(plan).archivedAt).toBeInstanceOf(Date);
+			expect(Service.openedChannel(plan).parentChannelId).toBeUndefined();
 		} finally {
 			await Service.close(plan);
 		}
@@ -300,7 +300,7 @@ describe("opening a document without waiting on Chat queue or non-content saves"
 		let plan = await opening;
 		try {
 			expect(readyCalled).toBe(false);
-			expect(Service.channel(plan).id).toBe(context.channel.id);
+			expect(Service.openedChannel(plan).id).toBe(context.channel.id);
 			expect(Service.source(plan)).toContain(`# ${context.channel.title}`);
 		} finally {
 			await Service.close(plan);
