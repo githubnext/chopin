@@ -295,10 +295,14 @@ describe("git proxy LFS batch endpoint", () => {
 				"base64-token-href",
 				"base64url-token-href",
 				"base64-token-with-bare-percent",
+				"adjacent-invalid-utf8-percent",
 			] as const
 		) {
 			let b64 = Buffer.from(github.token).toString("base64");
 			let b64url = Buffer.from(github.token).toString("base64url");
+			let hexEncodedToken = [...Buffer.from(github.token, "utf8")]
+				.map(byte => `%${byte.toString(16).padStart(2, "0")}`)
+				.join("");
 			onUpstreamLfs = headers =>
 				Response.json(
 					{
@@ -315,6 +319,8 @@ describe("git proxy LFS batch endpoint", () => {
 											: mode === "base64-token-href"
 													|| mode === "base64-token-with-bare-percent"
 											? `https://objects.github.test/a?t=${encodeURIComponent(b64)}`
+											: mode === "adjacent-invalid-utf8-percent"
+											? `https://objects.github.test/a?t=%FF${hexEncodedToken}`
 											: mode === "base64url-token-href"
 											? `https://objects.github.test/a?t=${b64url}`
 											: "https://objects.github.test/a",
