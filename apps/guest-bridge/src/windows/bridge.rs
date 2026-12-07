@@ -77,18 +77,7 @@ extern "system" {
 	fn shutdown(socket: Socket, how: i32) -> i32;
 	fn closesocket(socket: Socket) -> i32;
 	fn ioctlsocket(socket: Socket, command: i32, argument: *mut u32) -> i32;
-	fn select(count: i32, read: *mut FdSet, write: *mut FdSet, error: *mut FdSet, timeout: *const TimeVal) -> i32;
 	fn WSAGetLastError() -> i32;
-}
-#[repr(C)]
-struct FdSet {
-	count: u32,
-	sockets: [Socket; 64],
-}
-#[repr(C)]
-struct TimeVal {
-	seconds: i32,
-	microseconds: i32,
 }
 /// FIONBIO: a socket's calls answer at once instead of waiting.
 const FIONBIO: i32 = 0x8004667Eu32 as i32;
@@ -275,21 +264,44 @@ fn write(pipe: HANDLE, mut data: &[u8], io: HANDLE, wake: &[HANDLE]) -> bool {
 	true
 }
 
-/// Whether `socket`, non-blocking, can be read (or written, `write`) within `SOCKET_WAIT`: Some(true) when it can,
-/// Some(false) when the wait passed, None on an error. It asks for no exception set: viosock's select with one stops
-/// Windows (a bugcheck in the driver), so a socket's errors are left for the call that reads or writes it to say.
-fn socket_ready(socket: Socket, write: bool) -> Option<bool> {
-	let mut set = FdSet { count: 1, sockets: [0; 64] };
-	set.sockets[0] = socket;
-	let wait = TimeVal { seconds: 0, microseconds: SOCKET_WAIT.as_micros() as i32 };
-	let (read_set, write_set): (*mut FdSet, *mut FdSet) =
-		if write { (std::ptr::null_mut(), &mut set) } else { (&mut set, std::ptr::null_mut()) };
-	match unsafe { select(0, read_set, write_set, std::ptr::null_mut(), &wait) } {
-		0 => Some(false),
-		n if n > 0 => Some(true),
-		_ => None,
+/// The one wait on a socket's readiness. `select` is declared in here alone, so nothing else in the crate can call it,
+/// and this asks for read or write only: viosock's select with an exception set stops Windows (a bugcheck in the
+/// driver), so a socket's errors are left for the call that reads or writes it to say. Nothing here uses WSAPoll, nor a
+/// crate that polls sockets (mio, tokio): viosock is a Winsock provider of its own, not AFD.
+mod wait {
+	use super::{Socket, SOCKET_WAIT};
+
+	#[repr(C)]
+	struct FdSet {
+		count: u32,
+		sockets: [Socket; 64],
+	}
+	#[repr(C)]
+	struct TimeVal {
+		seconds: i32,
+		microseconds: i32,
+	}
+	#[link(name = "ws2_32")]
+	extern "system" {
+		fn select(count: i32, read: *mut FdSet, write: *mut FdSet, error: *mut FdSet, timeout: *const TimeVal) -> i32;
+	}
+
+	/// Whether `socket`, non-blocking, can be read (or written, `write`) within `SOCKET_WAIT`: Some(true) when it can,
+	/// Some(false) when the wait passed, None on an error.
+	pub fn ready(socket: Socket, write: bool) -> Option<bool> {
+		let mut set = FdSet { count: 1, sockets: [0; 64] };
+		set.sockets[0] = socket;
+		let wait = TimeVal { seconds: 0, microseconds: SOCKET_WAIT.as_micros() as i32 };
+		let (read, write): (*mut FdSet, *mut FdSet) =
+			if write { (std::ptr::null_mut(), &mut set) } else { (&mut set, std::ptr::null_mut()) };
+		match unsafe { select(0, read, write, std::ptr::null_mut(), &wait) } {
+			0 => Some(false),
+			n if n > 0 => Some(true),
+			_ => None,
+		}
 	}
 }
+use wait::ready as socket_ready;
 
 /// Makes `socket` non-blocking, so no call on it waits past `SOCKET_WAIT`.
 fn non_blocking(socket: Socket) -> bool {
