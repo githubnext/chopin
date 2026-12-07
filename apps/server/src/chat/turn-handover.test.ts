@@ -3018,4 +3018,113 @@ describe("a remote turn armed as it started, taken back after a kill and handed 
 			]);
 		});
 	}
+
+	it("answers a call its turn never offered once, as it came to, through a kill and a hand-over", async () => {
+		let a = await armed();
+		a.client.tools();
+		a.client.call("call-nope", "no_such_tool", {});
+		let refused = await result(a.raw, "call-nope");
+		expect(refused.isError).toBe(true);
+		// A write after it keeps the turn's row, with what that call came to.
+		a.client.call("call-edit", "edit_plan", {
+			revision: a.first.plan.revision,
+			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
+		});
+		await result(a.raw, "call-edit");
+		let row = await a.linked.storage.plannerHolds.get(a.linked.channel.id);
+		expect(
+			row?.sessions.find(session => session.id === a.session)?.turn?.decided.map(call =>
+				call.toolCallId
+			),
+		).toEqual(["call-nope", "call-edit"]);
+		await a.first.kill();
+		a.raw.socket.close();
+		await until(() => !a.first.context.chat.busy);
+		let rearmed = Promise.withResolvers<void>();
+		let next = await takeOver(a, {
+			holdWritten: hold => {
+				if (hold.sessions.some(session => session.turn?.id === a.turn && session.turn.armed)) {
+					rearmed.resolve();
+				}
+			},
+		});
+		await next.browserReturns();
+		let raw = await resume(a, next, undefined, MEMBER_TOKEN, ARMED);
+		await raw.next("resumed");
+		await rearmed.promise;
+		let resent = frames(raw, a.session, a.turn, 1);
+		resent.tools();
+		resent.call("call-nope", "no_such_tool", {});
+		expect(await result(raw, "call-nope")).toEqual(refused);
+		let { handed } = await cutProcess(a.linked, next);
+		expect(handed).toBe(true);
+		await until(() => !next.context.chat.busy);
+
+		let third = await takeOver({ linked: a.linked }, { name: "third" });
+		await third.browserReturns();
+		let back = await resume(a, third, undefined, MEMBER_TOKEN, ARMED);
+		await back.next("resumed");
+		await taken(back, a.session);
+		// Its outcome is given again after the hand-over, once.
+		expect(
+			back.messages.filter(message =>
+				message.type === "host-tool-result" && message.toolCallId === "call-nope"
+			),
+		).toEqual([refused]);
+	});
+
+	it("is stopped, running nothing again, by a process of an earlier release, which doesn't read what its client hadn't asked for again", async () => {
+		let orchestrated = 0;
+		let orchestrate = (context: Chat.Room) => {
+			context.orchestrate = async () => {
+				orchestrated++;
+				return { ok: true, documents: [] } as never;
+			};
+		};
+		let a = await armed({}, orchestrate);
+		a.client.tools();
+		a.client.call("call-orchestrate", "orchestrate", { operation: "list" });
+		await result(a.raw, "call-orchestrate");
+		expect(orchestrated).toBe(1);
+		await a.first.kill();
+		a.raw.socket.close();
+		await until(() => !a.first.context.chat.busy);
+		let rearmed = Promise.withResolvers<void>();
+		let next = await takeOver(a, {
+			holdWritten: hold => {
+				if (hold.sessions.some(session => session.turn?.id === a.turn && session.turn.armed)) {
+					rearmed.resolve();
+				}
+			},
+		});
+		orchestrate(next.context);
+		await next.browserReturns();
+		let raw = await resume(a, next, undefined, MEMBER_TOKEN, ARMED);
+		await raw.next("resumed");
+		await rearmed.promise;
+		let { handed } = await cutProcess(a.linked, next);
+		expect(handed).toBe(true);
+		await until(() => !next.context.chat.busy);
+		// What an earlier release reads of the row: no `unasked`.
+		let { storage } = a.linked;
+		let row = (await storage.plannerHolds.get(a.linked.channel.id))!;
+		let held = row.sessions.find(session => session.id === a.session)!.turn!;
+		expect(held.unasked).toEqual(["call-orchestrate"]);
+		delete held.unasked;
+		let lease = (await storage.leases.acquire("chopin:writer", "earlier", 60_000))! as Lease;
+		await storage.plannerHolds.put(lease, row);
+		await storage.leases.release(lease);
+
+		let third = await takeOver({ linked: a.linked }, { name: "third" });
+		orchestrate(third.context);
+		await third.browserReturns();
+		let back = await resume(a, third, undefined, MEMBER_TOKEN, ARMED);
+		await back.next("resumed");
+		let client = frames(back, a.session, a.turn, 1);
+		client.tools();
+		client.call("call-orchestrate", "orchestrate", { operation: "list" });
+		expect(await back.next("abort")).toMatchObject({ session: a.session, turn: a.turn });
+		await until(() => !third.context.chat.busy);
+		expect(orchestrated).toBe(1);
+	});
 });
