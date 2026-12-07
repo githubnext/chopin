@@ -251,6 +251,17 @@ export type IssuedSession = {
 /** A sign-in made ready before its code is redeemed (`Sessions.signingIn`). */
 export type SignIn = { id: string; attempt: string; sealing: PreparedSeal };
 
+/**
+ * Storage didn't say whether it kept a sign-in's login, even when asked again: what GitHub gave
+ * may be that login's, so it isn't revoked, and the sign-in's custody record stands as unknown.
+ */
+export class SignInUnsettled extends StorageError {
+	constructor(message: string, options?: ErrorOptions) {
+		super("unavailable", message, options);
+		this.name = "SignInUnsettled";
+	}
+}
+
 export type OAuthAttempt = {
 	state: string;
 	verifier: string;
@@ -794,7 +805,7 @@ export class Sessions {
 	 */
 	async signInLost(
 		signIn: SignIn | undefined,
-		outcome: { grant: GitHubTokenGrant } | { error: unknown },
+		outcome: { grant: GitHubTokenGrant } | { error: unknown } | { unsettled: true },
 	): Promise<void> {
 		if (!signIn) return;
 		if ("error" in outcome) {
@@ -803,17 +814,12 @@ export class Sessions {
 			} else this.#unknownAttempt(signIn.attempt);
 			return;
 		}
-		// A store whose answer was lost may have gone through: its login then holds the grant, and only
-		// that store removed the record. Where storage can't say, nothing is revoked.
-		let stored: boolean;
-		try {
-			stored = !await this.#storage.credentialForms.standing(signIn.attempt)
-				|| !!await this.#storage.sessions.get(signIn.id, this.#clock());
-		} catch {
+		// Storage didn't say whether it kept the login (`SignInUnsettled`): the grant may be that login's,
+		// so it isn't revoked.
+		if ("unsettled" in outcome) {
 			this.#unknownAttempt(signIn.attempt);
 			return;
 		}
-		if (stored) return;
 		let revoked = this.#options.revokeToken
 			? await this.#revoked(outcome.grant.accessToken).catch(() => false)
 			: false;
@@ -855,11 +861,28 @@ export class Sessions {
 		let create = async (sealing?: PreparedSeal) => {
 			let credentials = this.#key ? await this.#encrypt(current, sealing) : undefined;
 			let stored = { ...session, ...(credentials ? { credentials } : {}) };
-			if (!authorizedAt) {
-				await this.#storage.sessions.create(stored, signIn?.attempt);
-				return true;
+			let write = async () => {
+				if (!authorizedAt) {
+					await this.#storage.sessions.create(stored, signIn?.attempt);
+					return true;
+				}
+				return this.#storage.sessions.createAuthorized(stored, authorizedAt, signIn?.attempt);
+			};
+			try {
+				return await write();
+			} catch (err) {
+				if (!signIn || err instanceof CredentialFormFenced) throw err;
+				// Its answer lost, the write may have gone through, or may yet: written again, which the
+				// login's own key orders after it. That one written already is the login.
+				try {
+					return await write();
+				} catch (again) {
+					if (again instanceof StorageError && again.failure === "conflict") return true;
+					throw new SignInUnsettled("storage didn't say whether it kept the sign-in", {
+						cause: again,
+					});
+				}
 			}
-			return this.#storage.sessions.createAuthorized(stored, authorizedAt, signIn?.attempt);
 		};
 		let created: boolean;
 		try {
@@ -2398,30 +2421,26 @@ export class Sessions {
 						attempt,
 					);
 				} catch (err) {
-					// Its answer lost, the store may have gone through: only it removes the attempt's record.
-					// Its form was fenced after it was prepared, as an operator retires that form: sealed
-					// again under the form new ones are sealed under, or held here until Key Vault answers.
-					saved = !(err instanceof CredentialFormFenced) && attempt
-							&& !await this.#storage.credentialForms.standing(attempt).catch(() => true)
-						? true
-						: err instanceof CredentialFormFenced
-						? await this.#rotateAgain(
-							current,
-							replacement,
-							{
-								session: current.session,
-								secretHash: current.secretHash,
-								revision: current.revision,
-								claim: claim!,
-								grant,
-								askedAt,
-								authorizedAt: current.authorizedAt,
-								attempt: attempt!,
-							},
-							sealing!.form,
-							place,
-						)
-						: "failed";
+					// Its form was fenced after it was prepared, as an operator retires that form; or its
+					// answer was lost, so the store may have gone through, or may yet: stored again, sealed
+					// under the form new ones are sealed under, or held here until Key Vault answers.
+					saved = await this.#rotateAgain(
+						current,
+						replacement,
+						{
+							session: current.session,
+							secretHash: current.secretHash,
+							revision: current.revision,
+							claim: claim!,
+							grant,
+							askedAt,
+							authorizedAt: current.authorizedAt,
+							attempt: attempt!,
+						},
+						sealing!.form,
+						place,
+						err instanceof CredentialFormFenced,
+					);
 				}
 				if (saved === "failed") {
 					await this.#revokeExact(current);
@@ -2536,13 +2555,16 @@ export class Sessions {
 	}
 
 	/**
-	 * Stores `replacement`, the renewal of `current` that a retirement's fence refused, sealed again
-	 * under the form new values are sealed under, its custody record settled in the same write. Where
-	 * Key Vault doesn't answer, it is held here (`KeyVaultHold`), serving as stored ones do, and stored
-	 * once Key Vault answers; its custody record stands meanwhile, so the retirement waits for it.
-	 * Where the login ended meanwhile, what GitHub gave is kept where its revocation is owed, or ended
-	 * from here, as `owed` describes it. Answers "held" then; else whether `rotate` stored it, or
-	 * "failed" where storage failed.
+	 * Stores `replacement`, the renewal of `current` whose store failed, sealed again under the form
+	 * new values are sealed under, its custody record settled in the same write: as a retirement's
+	 * fence refused it (`fenced`), or as its answer was lost. A store again waits on the login's row
+	 * for any earlier one still committing, so a revision no longer `current`'s, with the attempt's
+	 * record gone, is that earlier store having gone through: only it removes that record. Where Key
+	 * Vault doesn't answer, or the fence refuses again, it is held here (`KeyVaultHold`), serving as
+	 * stored ones do, and stored once it can be; its custody record stands meanwhile, so a retirement
+	 * waits for it. Where the login ended meanwhile, what GitHub gave is kept where its revocation is
+	 * owed, or ended from here, as `owed` describes it. Answers "held" then; "failed" where storage
+	 * fails again, which ends the login as any failed store does; else whether it is stored.
 	 */
 	async #rotateAgain(
 		current: MemorySession,
@@ -2550,28 +2572,30 @@ export class Sessions {
 		owed: OwedGrant,
 		form: string,
 		place: HoldPlace | undefined,
+		fenced: boolean,
 	): Promise<boolean | "held" | "failed"> {
 		let id = current.session.id;
 		let store = async () =>
-			this.#storage.sessions.rotate(
+			await this.#storage.sessions.rotate(
 				id,
 				current.revision,
 				await this.#encrypt(replacement, await this.#sealer!.prepare()),
 				undefined,
 				undefined,
 				owed.attempt,
-			);
+			) || !await this.#storage.credentialForms.standing(owed.attempt!);
 		try {
 			return await store();
 		} catch (err) {
-			if (!(err instanceof CredentialKeyUnavailable) && !(err instanceof CredentialFormFenced)) {
-				return "failed";
-			}
+			// Storage fails still: the login ends, as where any renewal's store fails.
+			if (
+				!fenced && !(err instanceof CredentialKeyUnavailable)
+				&& !(err instanceof CredentialFormFenced)
+			) return "failed";
+			// Key Vault doesn't answer, or the fence refuses again: held, and tried again.
 		}
 		void this.#hold.hold({ table: "web_sessions", row: id, form }, async () => {
 			if (await store()) return "stored";
-			// A store before this one whose answer was lost went through: it removed the record.
-			if (!await this.#storage.credentialForms.standing(owed.attempt!)) return "stored";
 			// The login ended while held: what GitHub gave is kept where its revocation is owed, or,
 			// where nothing is owed under this attempt's claim, ended from here.
 			let kept = await this.#keepOwed(owed, undefined);

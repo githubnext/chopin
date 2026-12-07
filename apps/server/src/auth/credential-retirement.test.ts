@@ -5,7 +5,7 @@ import { GitHubTokenError } from "../github/client";
 import { credentialForm } from "../storage/credential-forms";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { KeyVaultHold } from "./key-vault-hold";
-import { Sessions } from "./session";
+import { Sessions, SignInUnsettled } from "./session";
 
 import type { GitHubTokenGrant } from "../github/client";
 import type { Lease } from "../storage/model";
@@ -242,16 +242,22 @@ describe("a renewal's store whose answer was lost", () => {
 		expect(await storage.credentialForms.custody()).toEqual([]);
 	});
 
-	it("isn't taken for a failure that revokes, where its custody record is gone", async () => {
+	it("is taken as stored right away where its custody record is gone, and isn't revoked", async () => {
 		let { storage, github, process, advance } = await world();
 		let sessions = process(new KeyVaultHold());
 		let issued = await sessions.issue("U_test", github.grant("phone"));
 		advance(8 * 60 * 60_000 - 4 * 60_000);
 		let rotate = storage.sessions.rotate.bind(storage.sessions);
+		let lose = true;
 		storage.sessions.rotate = async (...args) => {
-			await rotate(...args);
-			throw new Error("the connection closed before the answer came");
+			let saved = await rotate(...args);
+			if (lose) {
+				lose = false;
+				throw new Error("the connection closed before the answer came");
+			}
+			return saved;
 		};
+		// Stored again, it finds the revision its first store wrote, and its record gone with it.
 		expect((await sessions.resolve(issued.id))?.access.token).toBe("ghu_rotated_1");
 		expect(github.revoked).toEqual([]);
 		expect(await storage.credentialForms.custody()).toEqual([]);
@@ -336,22 +342,36 @@ describe("a sign-in's grant, while its form is retired", () => {
 		expect(custody.every(record => record.unknownAt instanceof Date)).toBe(true);
 	});
 
-	it("isn't revoked where its store went through though its answer was lost", async () => {
+	it("is the login's where its store went through though its answer was lost, and isn't revoked where storage can't say", async () => {
 		let { storage, github, process } = await world();
 		let sessions = process(new KeyVaultHold());
 		let signIn = (await sessions.signingIn())!;
 		let create = storage.sessions.create.bind(storage.sessions);
+		let lost = true;
 		storage.sessions.create = async (input, attempt) => {
 			await create(input, attempt);
+			if (lost) {
+				lost = false;
+				throw new Error("the connection closed before the answer came");
+			}
+		};
+		// Written again, it finds its login there already: that is the sign-in.
+		let issued = await sessions.issue("U_test", github.grant("phone"), undefined, signIn);
+		expect(issued.id).toBe(signIn.id);
+		expect(github.revoked).toEqual([]);
+		expect(await storage.credentialForms.custody()).toEqual([]);
+		// Storage doesn't answer either time: what GitHub gave may be a login's, so it isn't revoked.
+		storage.sessions.create = async () => {
 			throw new Error("the connection closed before the answer came");
 		};
-		let grant = github.grant("phone");
-		let issuing = await sessions.issue("U_test", grant, undefined, signIn).catch(err => err);
-		expect(issuing).toBeInstanceOf(Error);
-		await sessions.signInLost(signIn, { grant });
+		let unsettled = (await sessions.signingIn())!;
+		let failing = await sessions.issue("U_test", github.grant("laptop"), undefined, unsettled)
+			.catch(err => err);
+		expect(failing).toBeInstanceOf(SignInUnsettled);
+		await sessions.signInLost(unsettled, { unsettled: true });
+		await Bun.sleep(5);
 		expect(github.revoked).toEqual([]);
-		expect(await storage.sessions.get(signIn.id, new Date("2026-08-13T12:00:00.000Z")))
-			.toBeDefined();
-		expect(await storage.credentialForms.custody()).toEqual([]);
+		let [record] = await storage.credentialForms.custody();
+		expect([record?.attempt, record?.unknownAt instanceof Date]).toEqual([unsettled.attempt, true]);
 	});
 });
