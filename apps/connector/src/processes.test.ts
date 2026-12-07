@@ -229,7 +229,7 @@ function connectorSources(folder: string): string[] {
 	});
 }
 
-test("every process-group process.kill(-...) call in apps/connector/src goes through signalProcessGroup", () => {
+test("every negative-pid process-group kill in apps/connector/src goes through signalProcessGroup", () => {
 	let directNegativeKill = new RegExp("\\bprocess\\s*\\.\\s*kill\\s*\\(\\s*-");
 	let offenders = connectorSources(import.meta.dir).flatMap(path => {
 		if (basename(path) === "processes.ts") return [];
