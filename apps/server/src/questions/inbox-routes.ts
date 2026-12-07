@@ -19,6 +19,7 @@ import { isChannelId } from "../channels/id";
 import { GitHubError } from "../github/client";
 import { StorageError } from "../storage/errors";
 import { searchWords } from "./decision-search";
+import { retryLater } from "../http/unavailable";
 
 import type {
 	DecisionHistoryCard,
@@ -106,10 +107,11 @@ function failure(err: unknown, auth: HostedAuth): Response {
 			: err.failure === "unavailable"
 			? 503
 			: 500;
-		return json(
+		let response = json(
 			{ error: status === 503 ? "storage is unavailable" : "decision storage failed" },
 			status,
 		);
+		return status === 503 ? retryLater(response) : response;
 	}
 	console.error("chopin: a decisions inbox request failed -", err);
 	return json({ error: "request failed" }, 500);

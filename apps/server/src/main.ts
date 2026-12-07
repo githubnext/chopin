@@ -151,6 +151,7 @@ import { type Stopper, stopper } from "./handover/stop";
 import { finishTurns } from "./handover/turns";
 import { handedTurn, handedTurnChannels } from "./harness/remote/handed-turns";
 import { Readiness, registerHealthRoutes } from "./http/health";
+import { orUnavailable } from "./http/unavailable";
 import { KeyVaultHold } from "./auth/key-vault-hold";
 import { Router } from "./http/router";
 import { applyRequestTimeout, serverIdleTimeoutSeconds } from "./http/timeout";
@@ -3496,7 +3497,11 @@ function listen(): Server<SocketData> {
 
 		fetch(req, self) {
 			applyRequestTimeout(req, self);
-			return requests.handle(req, abandoned => route(req, self, abandoned));
+			// A request the database couldn't serve answers 503 with Retry-After, not 500.
+			return requests.handle(
+				req,
+				abandoned => orUnavailable(req, () => route(req, self, abandoned)),
+			);
 		},
 
 		websocket: {

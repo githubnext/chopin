@@ -19,6 +19,7 @@ import { buildNotices } from "./build-notices";
 import { ExperimentError } from "@chopin/experiment";
 import { ARCHIVED } from "./connector";
 import { testLease } from "../storage/contract-support";
+import { StorageUnreachable } from "../storage/errors";
 import { POOL_OWNER } from "../experiments/connections";
 import { noCapableMessage, POOL_RUNNER_RELEASE_MS } from "../experiments/routes";
 import { POOL_RUNNER_RECOVERY_MS } from "../experiments/runner-machine";
@@ -61,6 +62,16 @@ function decision(id: string, status: "open" | "reopened" = "open") {
 		editors: [],
 	} as never;
 }
+
+test("a request storage can't serve answers 503, to ask again in 5 s", async () => {
+	let context = await setup();
+	context.storage.channels.get = () => {
+		throw new StorageUnreachable("cannot reach storage", "connection refused", undefined);
+	};
+	let response = await context.call(context.path);
+	expect([response.status, response.headers.get("retry-after")]).toEqual([503, "5"]);
+	expect(await response.json()).toEqual({ error: "storage is unavailable" });
+});
 
 test("Build names required investigations and refuses to queue until they are resolved", async () => {
 	let context = await setup();
