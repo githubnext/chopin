@@ -164,6 +164,22 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 	let watching = false;
 	/** Each launch's session, made and joined to the launches' group, ready to sign in, once. */
 	let readying = new Map<string, Promise<Held>>();
+	/**
+	 * Each launch's start and credential changes, one at a time in the order asked, so a start, a put,
+	 * a remove and its forget never cross: what one checks stays so until it's done.
+	 */
+	let turns = new Map<string, Promise<unknown>>();
+	let inTurn = <T>(id: string, step: () => Promise<T>): Promise<T> => {
+		let run = (turns.get(id) ?? Promise.resolve()).catch(() => {}).then(step);
+		turns.set(id, run);
+		background(
+			`let launch ${id}'s next change go`,
+			run.catch(() => {}).then(() => {
+				if (turns.get(id) === run) turns.delete(id);
+			}),
+		);
+		return run;
+	};
 	let ready = (id: string) => {
 		let pending = readying.get(id);
 		if (pending) return pending;
@@ -244,66 +260,70 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 			await helper.sweep();
 			watching = (await helper.endsWithOwner?.()) === true;
 		},
-		async start(request) {
-			let launch = await ready(request.launch);
-			launch.prepared = false;
-			let { session } = launch;
-			try {
-				let agentUserName = session.agentUserName;
-				await sessions.start(session);
-				// Without a proxy, a secret the forwarder never holds: every connection is refused.
-				let secret = request.proxy
-					? forwarder.add(request.launch, request.proxy)
-					: randomBytes(32).toString("base64url");
-				// It ends with this launcher, as a Linux guest's launches end with theirs, where the helper
-				// says it can; one that can't takes no such ask, and its launches start without credentials.
-				let attached = await helper.attach({
-					agentUserName,
-					appId: sessions.appId,
-					proxyPort: forwarder.port,
-					secret,
-					...watching ? { endWithOwner: true } : {},
-				});
-				launch.watched = attached.endsWithOwner === true;
-				let mine = credentials.get(request.launch);
-				// A credential's reader must never outlive the launcher that holds the credential's name,
-				// nor read it from another session than the launch's.
-				if (mine?.size && !launch.watched) {
-					throw new Refused(
-						"not-watched",
-						`The session helper won't end launch ${request.launch} when this launcher exits, so it doesn't start with credentials.`,
-					);
+		start: request =>
+			inTurn(request.launch, async () => {
+				let launch = await ready(request.launch);
+				launch.prepared = false;
+				let { session } = launch;
+				try {
+					let agentUserName = session.agentUserName;
+					await sessions.start(session);
+					// Without a proxy, a secret the forwarder never holds: every connection is refused.
+					let secret = request.proxy
+						? forwarder.add(request.launch, request.proxy)
+						: randomBytes(32).toString("base64url");
+					// It ends with this launcher, as a Linux guest's launches end with theirs, where the helper
+					// says it can; one that can't takes no such ask, and its launches start without credentials.
+					let attached = await helper.attach({
+						agentUserName,
+						appId: sessions.appId,
+						proxyPort: forwarder.port,
+						secret,
+						...watching ? { endWithOwner: true } : {},
+					});
+					launch.watched = attached.endsWithOwner === true;
+					let mine = credentials.get(request.launch);
+					// A credential's reader must never outlive the launcher that holds the credential's name,
+					// nor read it from another session than the launch's.
+					if (mine?.size && !launch.watched) {
+						throw new Refused(
+							"not-watched",
+							`The session helper won't end launch ${request.launch} when this launcher exits, so it doesn't start with credentials.`,
+						);
+					}
+					if (mine?.size && attached.sessionId === undefined) {
+						throw new Refused(
+							"not-watched",
+							`The session helper didn't say which Windows session launch ${request.launch} runs in, so it doesn't start with credentials.`,
+						);
+					}
+					launch.sessionId = attached.sessionId;
+					// Its readers are its session's before it runs, which may read them at once.
+					if (launch.sessionId !== undefined) {
+						await Promise.all(
+							[...mine?.values() ?? []].map(pipe => pipe.session(launch.sessionId!)),
+						);
+					}
+					let child = sessions.exec(session, {
+						...inJob(attached.job, request.argv, request.env),
+						cwd: request.cwd,
+						stdin: request.stdin,
+					});
+					// A process that exits before reading all of its stdin makes writes fail: they are dropped.
+					child.stdin?.on("error", () => {});
+					child.on("error", () => {});
+					await new Promise<void>((resolve, reject) => {
+						child.once("spawn", resolve);
+						child.once("error", reject);
+					});
+					return child;
+				} catch (error) {
+					// One that couldn't be ended stays held: this id's next start, or its forget, ends it.
+					readying.delete(request.launch);
+					await end(request.launch, launch).catch(() => {});
+					throw error;
 				}
-				if (mine?.size && attached.sessionId === undefined) {
-					throw new Refused(
-						"not-watched",
-						`The session helper didn't say which Windows session launch ${request.launch} runs in, so it doesn't start with credentials.`,
-					);
-				}
-				launch.sessionId = attached.sessionId;
-				if (launch.sessionId !== undefined) {
-					for (let pipe of mine?.values() ?? []) pipe.session(launch.sessionId);
-				}
-				let child = sessions.exec(session, {
-					...inJob(attached.job, request.argv, request.env),
-					cwd: request.cwd,
-					stdin: request.stdin,
-				});
-				// A process that exits before reading all of its stdin makes writes fail: they are dropped.
-				child.stdin?.on("error", () => {});
-				child.on("error", () => {});
-				await new Promise<void>((resolve, reject) => {
-					child.once("spawn", resolve);
-					child.once("error", reject);
-				});
-				return child;
-			} catch (error) {
-				// One that couldn't be ended stays held: this id's next start, or its forget, ends it.
-				readying.delete(request.launch);
-				await end(request.launch, launch).catch(() => {});
-				throw error;
-			}
-		},
+			}),
 		signal(id) {
 			let launch = held.get(id);
 			if (launch) background(`end launch ${id}'s session`, end(id, launch));
@@ -314,56 +334,60 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 		},
 		credentials: false,
 		keeper: {
-			async put(id, name, data) {
-				if (!watching) {
-					throw new Refused(
-						"not-tmpfs",
-						"This guest's session helper doesn't end a launch when its launcher exits, so the launcher keeps no credentials.",
-					);
-				}
-				let launch = await ready(id);
-				if (!launch.prepared && (!launch.watched || launch.sessionId === undefined)) {
-					throw new Refused(
-						"not-watched",
-						`The session helper won't end launch ${id} when this launcher exits, or didn't say which Windows session it runs in, so it gets no credentials.`,
-					);
-				}
-				let mine = credentials.get(id) ?? new Map<string, CredentialPipe>();
-				credentials.set(id, mine);
-				let pipe = mine.get(name);
-				if (pipe) {
-					pipe.set(data);
-					return pipe.path;
-				}
-				pipes ??= credentialPipes({
-					launcher: options.launcherSid ?? currentUserSid(),
-					...options.log ? { log: options.log } : {},
-				});
-				try {
-					pipe = await pipes.serve({
-						name: credentialPipeName(),
-						reader: launch.session.agentUserSid,
-						value: data,
+			put: (id, name, data) =>
+				inTurn(id, async () => {
+					if (!watching) {
+						throw new Refused(
+							"not-tmpfs",
+							"This guest's session helper doesn't end a launch when its launcher exits, so the launcher keeps no credentials.",
+						);
+					}
+					let launch = await ready(id);
+					if (!launch.prepared && (!launch.watched || launch.sessionId === undefined)) {
+						throw new Refused(
+							"not-watched",
+							`The session helper won't end launch ${id} when this launcher exits, or didn't say which Windows session it runs in, so it gets no credentials.`,
+						);
+					}
+					let mine = credentials.get(id) ?? new Map<string, CredentialPipe>();
+					credentials.set(id, mine);
+					let pipe = mine.get(name);
+					if (pipe) {
+						await pipe.set(data);
+						return pipe.path;
+					}
+					pipes ??= credentialPipes({
+						launcher: options.launcherSid ?? currentUserSid(),
+						...options.log ? { log: options.log } : {},
 					});
-				} catch (error) {
-					if (error instanceof PipeSquatted) throw new Refused("pipe-squatted", error.message);
-					throw error;
-				}
-				// Started already: its readers are its session's from now on.
-				if (launch.sessionId !== undefined) pipe.session(launch.sessionId);
-				mine.set(name, pipe);
-				return pipe.path;
-			},
-			remove(id, name) {
-				let pipe = credentials.get(id)?.get(name);
-				// Its name stays the launch's while it runs: withdrawn, it serves nothing.
-				pipe?.set(Buffer.alloc(0));
-				return !!pipe;
-			},
-			async forget(id) {
-				for (let pipe of credentials.get(id)?.values() ?? []) pipe.close();
-				credentials.delete(id);
-			},
+					try {
+						pipe = await pipes.serve({
+							name: credentialPipeName(),
+							reader: launch.session.agentUserSid,
+							value: data,
+						});
+					} catch (error) {
+						if (error instanceof PipeSquatted) throw new Refused("pipe-squatted", error.message);
+						throw error;
+					}
+					// Kept for the launch before anything else is awaited, so its forget always finds it.
+					mine.set(name, pipe);
+					// Started already: its readers are its session's from now on.
+					if (launch.sessionId !== undefined) await pipe.session(launch.sessionId);
+					return pipe.path;
+				}),
+			remove: (id, name) =>
+				inTurn(id, async () => {
+					let pipe = credentials.get(id)?.get(name);
+					// Its name stays the launch's while it runs: withdrawn, it serves nothing from the answer on.
+					await pipe?.set(Buffer.alloc(0));
+					return !!pipe;
+				}),
+			forget: id =>
+				inTurn(id, async () => {
+					await Promise.all([...credentials.get(id)?.values() ?? []].map(pipe => pipe.close()));
+					credentials.delete(id);
+				}),
 		},
 	};
 }

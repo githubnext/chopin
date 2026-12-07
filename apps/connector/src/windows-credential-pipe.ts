@@ -35,15 +35,16 @@ export function credentialPipeName() {
 	return `chopin-${randomBytes(16).toString("hex")}`;
 }
 
+/** A pipe its thread serves; each change settles once the thread made it, for the next reader on. */
 export type CredentialPipe = {
 	/** The path the launch reads: `\\.\pipe\chopin-<32 hex>`. */
 	path: string;
 	/** Serves `value` from the next reader on; an empty value once the credential was withdrawn. */
-	set(value: Buffer): void;
+	set(value: Buffer): Promise<void>;
 	/** Serves readers in the launch's Windows session `session` from now on; none before. */
-	session(session: number): void;
+	session(session: number): Promise<void>;
 	/** Closes every instance: the name is free from then on. */
-	close(): void;
+	close(): Promise<void>;
 };
 
 type Thread = { worker: Worker; wake: number; pipes: Set<number> };
@@ -79,6 +80,9 @@ export function credentialPipes(options: {
 	let closing = false;
 	let next = 1;
 	let waiting = new Map<number, (news: Extract<PipeNews, { op: "added" }>) => void>();
+	/** The changes asked of a thread and not yet made, by number. */
+	let changing = new Map<number, () => void>();
+	let nextChange = 1;
 	let thread = () => {
 		let free = threads.find(thread => thread.pipes.size < PIPES_PER_THREAD);
 		if (free) return free;
@@ -88,7 +92,10 @@ export function credentialPipes(options: {
 		worker.addEventListener("message", (event: MessageEvent<PipeNews>) => {
 			let news = event.data;
 			if (news.op === "log") log(news.line);
-			else if (news.op === "added") {
+			else if (news.op === "done") {
+				changing.get(news.ref)?.();
+				changing.delete(news.ref);
+			} else if (news.op === "added") {
 				waiting.get(news.id)?.(news);
 				waiting.delete(news.id);
 			}
@@ -107,6 +114,19 @@ export function credentialPipes(options: {
 		to.worker.postMessage(work, []);
 		api().SetEvent(to.wake as never);
 	};
+	/** Asks `to` for a change of a pipe, settling once it is made; a thread that dies ends all. */
+	let change = (
+		to: Thread,
+		work:
+			| { op: "set"; id: number; value: Uint8Array }
+			| { op: "session"; id: number; session: number }
+			| { op: "close"; id: number },
+	) =>
+		new Promise<void>(resolve => {
+			let ref = nextChange++;
+			changing.set(ref, resolve);
+			send(to, { ...work, ref });
+		});
 	let serve = (pipe: { name: string; reader: string; value: Buffer; dacl?: string }) => {
 		if (pipe.value.length > MAX_PIPE_VALUE) {
 			throw new Error(`A credential is at most ${MAX_PIPE_VALUE} bytes.`);
@@ -127,16 +147,16 @@ export function credentialPipes(options: {
 				}
 				resolve({
 					path: `\\\\.\\pipe\\${pipe.name}`,
-					set(value) {
+					async set(value) {
 						if (value.length > MAX_PIPE_VALUE) {
 							throw new Error(`A credential is at most ${MAX_PIPE_VALUE} bytes.`);
 						}
-						send(to, { op: "set", id, value });
+						await change(to, { op: "set", id, value });
 					},
-					session: session => send(to, { op: "session", id, session }),
-					close() {
+					session: session => change(to, { op: "session", id, session }),
+					async close() {
+						await change(to, { op: "close", id });
 						to.pipes.delete(id);
-						send(to, { op: "close", id });
 					},
 				});
 			});
@@ -169,12 +189,16 @@ export function credentialPipes(options: {
 			let first = threads[0];
 			if (first) send(first, { op: "crash" });
 		},
+		[testingRefuse]: (count: number) => {
+			for (let thread of threads) send(thread, { op: "refuse", count });
+		},
 	};
 }
 
 const testingServe = Symbol("serve with another DACL");
 const testingThreads = Symbol("the threads");
 const testingCrash = Symbol("make a thread fail");
+const testingRefuse = Symbol("refuse new instances");
 
 /**
  * What only tests reach: a pipe made with `dacl` in place of the one meant, which every instance's
@@ -190,4 +214,7 @@ export const testing = {
 	crashThread: (pipes: ReturnType<typeof credentialPipes>) => pipes[testingCrash](),
 	/** How many serving threads there are. */
 	threads: (pipes: ReturnType<typeof credentialPipes>) => pipes[testingThreads].length,
+	/** Has each thread refuse the next `count` instances it makes, as Windows may refuse them. */
+	refuseInstances: (pipes: ReturnType<typeof credentialPipes>, count: number) =>
+		pipes[testingRefuse](count),
 };

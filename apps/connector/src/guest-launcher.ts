@@ -201,7 +201,7 @@ export type LaunchPlatform = {
 	 */
 	keeper?: {
 		put(launch: string, name: string, data: Buffer): Promise<string>;
-		remove(launch: string, name: string): boolean;
+		remove(launch: string, name: string): Promise<boolean>;
 		forget(launch: string): Promise<void>;
 	};
 	/**
@@ -599,7 +599,7 @@ export function guestLauncher(options: LauncherOptions) {
 					return {
 						id: request.id,
 						ok: true,
-						removed: platform.keeper.remove(request.launch, request.name),
+						removed: await platform.keeper.remove(request.launch, request.name),
 					};
 				}
 				if (!platform.credentials) return { id: request.id, ok: true, removed: false };

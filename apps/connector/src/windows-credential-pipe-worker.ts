@@ -5,9 +5,12 @@ import { dlopen, FFIType, ptr, read } from "bun:ffi";
  * makes each pipe's instances, checks each one's security before it listens, and waits, blocked in
  * WaitForMultipleObjects, for a reader to connect to any of them. A reader is served at once: the
  * instance's replacement is made first, so the name never goes free, then a reader in the launch's
- * own session gets the whole value, written within 1 s, and the instance is closed. The launcher
- * wakes it with `wake` to hand it work; what it can't do it says, and it never serves under a name
- * it didn't make first or on an instance whose security isn't the one meant.
+ * own session gets the whole value, written within 1 s, and the instance is closed. An instance is
+ * closed only while another of its pipe listens: the last one stays open, connected or not, until a
+ * replacement listens, so a replacement Windows refuses never frees the name. The launcher wakes it
+ * with `wake` to hand it work, and hears each change once it is made; what it can't do it says, and
+ * it never serves under a name it didn't make first or on an instance whose security isn't the one
+ * meant.
  */
 
 /** How many instances of each pipe listen at once, and how many may exist. */
@@ -17,6 +20,8 @@ const MOST_INSTANCES = 48;
 const WRITE_MS = 1_000;
 /** The most bytes a credential pipe serves: what its out buffer holds. */
 const MAX_VALUE = 64 * 1024;
+/** How often a pipe's readers are logged: one at once, then at most one line a minute, with a count. */
+const READERS_LOG_MS = 60_000;
 /** FILE_ALL_ACCESS and FILE_GENERIC_READ, as a pipe's DACL holds them once generic rights are mapped. */
 const ALL_ACCESS = 0x001f01ff;
 const GENERIC_READ = 0x00120089;
@@ -182,19 +187,30 @@ export type PipeWork =
 		/** The DACL in place of the one meant: tests only. */
 		dacl?: string;
 	}
-	| { op: "set"; id: number; value: Uint8Array }
-	| { op: "session"; id: number; session: number }
-	| { op: "close"; id: number }
+	| { op: "set"; id: number; ref: number; value: Uint8Array }
+	| { op: "session"; id: number; ref: number; session: number }
+	| { op: "close"; id: number; ref: number }
 	/** Fails this thread, as a crash would: tests only. */
-	| { op: "crash" };
+	| { op: "crash" }
+	/** Refuses the next `count` instances made, as Windows may: tests only. */
+	| { op: "refuse"; count: number };
 
 /** What this thread tells the launcher. */
 export type PipeNews =
 	| { op: "added"; id: number; failed?: { squatted: boolean; message: string } }
+	/** The `set`, `session` or `close` numbered `ref` is made: from now on readers find it so. */
+	| { op: "done"; ref: number }
 	| { op: "log"; line: string }
 	| { op: "ready" };
 
-type Instance = { pipe: Pipe; handle: number; event: number; overlapped: BigUint64Array };
+type Instance = {
+	pipe: Pipe;
+	handle: number;
+	event: number;
+	overlapped: BigUint64Array;
+	/** Whether its ConnectNamedPipe is still under way: its OVERLAPPED is Windows' until it ends. */
+	pending: boolean;
+};
 type Pipe = {
 	id: number;
 	name: string;
@@ -206,20 +222,29 @@ type Pipe = {
 	attributes: BigUint64Array;
 	descriptor: number;
 	instances: Set<Instance>;
+	/** Instances kept open, though done with, as no other of the pipe listened: they hold its name. */
+	kept: Instance[];
 	/** The fewest instances found still listening when a reader came, logged as it falls. */
 	fewestFree: number;
+	/** When a reader of it was last logged, and how many came since, unlogged. */
+	readersLogged: number;
+	unlogged: number;
 };
 
 let pipes = new Map<number, Pipe>();
 let say = (news: PipeNews) => postMessage(news);
 let log = (line: string) => say({ op: "log", line });
+/** How many instances still to refuse, as Windows may: tests only. */
+let refusing = 0;
 
 /**
  * Makes an instance of `pipe` and starts it listening, its security checked first; the first one
  * with FILE_FLAG_FIRST_PIPE_INSTANCE. Throws, for the first, when it can't; logs otherwise.
  */
 function listen(pipe: Pipe, first = false) {
-	let handle = k.CreateNamedPipeW(
+	let refused = !first && refusing > 0;
+	if (refused) refusing--;
+	let handle = refused ? null : k.CreateNamedPipeW(
 		ptr(pipe.path),
 		// PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED, and FILE_FLAG_FIRST_PIPE_INSTANCE for the first.
 		0x2 | 0x40000000 | (first ? 0x00080000 : 0),
@@ -246,7 +271,7 @@ function listen(pipe: Pipe, first = false) {
 	}
 	let differs = securityDiffers(handle as number, pipe.launcher, pipe.reader);
 	if (differs) {
-		k.CloseHandle(handle);
+		k.CloseHandle(handle as never);
 		if (first) throw new Error(`The pipe ${pipe.name}'s security isn't the one meant: ${differs}.`);
 		log(`credential pipe ${pipe.name}: an instance closed unused, as ${differs}`);
 		return;
@@ -255,36 +280,78 @@ function listen(pipe: Pipe, first = false) {
 	// OVERLAPPED: Internal, InternalHigh, Offset and OffsetHigh, then hEvent.
 	let overlapped = new BigUint64Array(4);
 	overlapped[3] = BigInt(Number(event));
-	let instance: Instance = { pipe, handle: handle as number, event: event as number, overlapped };
+	let instance: Instance = {
+		pipe,
+		handle: handle as number,
+		event: event as number,
+		overlapped,
+		pending: false,
+	};
 	pipe.instances.add(instance);
-	if (!k.ConnectNamedPipe(handle, ptr(overlapped))) {
+	if (!k.ConnectNamedPipe(handle as never, ptr(overlapped))) {
 		let error = k.GetLastError();
 		// ERROR_IO_PENDING: listening. ERROR_PIPE_CONNECTED: a reader came between the two calls.
-		if (error === 535) serveNow.push(instance);
+		if (error === 997) instance.pending = true;
+		else if (error === 535) serveNow.push(instance);
 		// ERROR_NO_DATA: a reader came and went meanwhile; this instance can't listen again.
-		else if (error === 232) drop(instance);
-		else if (error !== 997) {
+		else if (error === 232) retire(instance);
+		else {
 			log(`credential pipe ${pipe.name}: an instance couldn't listen (${error})`);
-			drop(instance);
+			retire(instance);
 		}
 	}
 }
 
-/** Makes instances of `pipe` until `LISTENING` of them are there, as far as it can. */
+/**
+ * Makes instances of `pipe` until `LISTENING` of them are there, as far as it can; once one listens,
+ * the instances kept only for the name are closed.
+ */
 function fill(pipe: Pipe) {
 	for (let tries = 0; pipe.instances.size < LISTENING && tries < 2 * LISTENING; tries++) {
 		listen(pipe);
+	}
+	if (pipe.instances.size) {
+		for (let kept of pipe.kept.splice(0)) close(kept);
 	}
 }
 
 /** Instances a reader reached before they were waited on. */
 let serveNow: Instance[] = [];
 
-function drop(instance: Instance) {
-	instance.pipe.instances.delete(instance);
-	k.CancelIoEx(instance.handle as never, null);
+/**
+ * Closes `instance`, done with: its listening, if still under way, cancelled and waited out first,
+ * as its OVERLAPPED and event are Windows' until then.
+ */
+function close(instance: Instance) {
+	if (instance.pending) {
+		k.CancelIoEx(instance.handle as never, ptr(instance.overlapped));
+		let done = new Uint32Array(1);
+		k.GetOverlappedResult(instance.handle as never, ptr(instance.overlapped), ptr(done), 1);
+		instance.pending = false;
+	}
 	k.CloseHandle(instance.handle as never);
 	k.CloseHandle(instance.event as never);
+}
+
+/**
+ * Lets `instance` go from its pipe: closed while another instance of the pipe listens, else kept
+ * open, as the last instance holds the pipe's name, until one does.
+ */
+function retire(instance: Instance) {
+	let { pipe } = instance;
+	pipe.instances.delete(instance);
+	if (pipe.instances.size) close(instance);
+	else {
+		pipe.kept.push(instance);
+		log(`credential pipe ${pipe.name}: no other instance listens, so a used one holds its name`);
+	}
+}
+
+/** Closes every instance of `pipe`, its name free from then on. */
+function drop(pipe: Pipe) {
+	for (let instance of pipe.instances) close(instance);
+	for (let instance of pipe.kept.splice(0)) close(instance);
+	pipe.instances.clear();
 }
 
 /**
@@ -293,23 +360,38 @@ function drop(instance: Instance) {
  */
 function answer(instance: Instance) {
 	let { pipe } = instance;
-	pipe.instances.delete(instance);
 	let pid = new Uint32Array(1);
 	let session = new Uint32Array(1);
 	let known = k.GetNamedPipeClientProcessId(instance.handle as never, ptr(pid))
 		&& k.GetNamedPipeClientSessionId(instance.handle as never, ptr(session));
 	if (known && pipe.session !== undefined && session[0] === pipe.session) {
 		write(instance);
-		log(`credential pipe ${pipe.name}: served process ${pid[0]} in session ${session[0]}`);
+		reader(pipe, `served process ${pid[0]} in session ${session[0]}`);
 	} else {
-		log(
-			`credential pipe ${pipe.name}: refused process ${known ? pid[0] : "?"} in session ${
+		reader(
+			pipe,
+			`refused process ${known ? pid[0] : "?"} in session ${
 				known ? session[0] : "?"
 			}, not the launch's session ${pipe.session ?? "(not known yet)"}`,
 		);
 	}
-	k.CloseHandle(instance.handle as never);
-	k.CloseHandle(instance.event as never);
+	retire(instance);
+}
+
+/**
+ * Logs what became of a reader of `pipe`, at most once each `READERS_LOG_MS`: a launch that reads its
+ * credential in a loop counts in the next line, never a line each.
+ */
+function reader(pipe: Pipe, what: string) {
+	let now = performance.now();
+	if (now - pipe.readersLogged < READERS_LOG_MS) {
+		pipe.unlogged++;
+		return;
+	}
+	let since = pipe.unlogged ? `; ${pipe.unlogged} more readers since its last line` : "";
+	log(`credential pipe ${pipe.name}: ${what}${since}`);
+	pipe.readersLogged = now;
+	pipe.unlogged = 0;
 }
 
 /** Writes the whole value, waiting at most `WRITE_MS` for it to go: what doesn't is cancelled. */
@@ -347,6 +429,10 @@ function write(instance: Instance) {
 
 function take(work: PipeWork) {
 	if (work.op === "crash") throw new Error("it was made to fail");
+	if (work.op === "refuse") {
+		refusing = work.count;
+		return;
+	}
 	if (work.op === "add") {
 		let path = wide(`\\\\.\\pipe\\${work.name}`);
 		let sddl = wide(
@@ -377,12 +463,15 @@ function take(work: PipeWork) {
 			attributes: new BigUint64Array([24n, descriptor[0]!, 0n]),
 			descriptor: Number(descriptor[0]),
 			instances: new Set(),
+			kept: [],
 			fewestFree: LISTENING,
+			readersLogged: -Infinity,
+			unlogged: 0,
 		};
 		try {
 			listen(pipe, true);
 		} catch (error) {
-			for (let instance of pipe.instances) drop(instance);
+			drop(pipe);
 			k.LocalFree(pipe.descriptor as never);
 			say({
 				op: "added",
@@ -400,14 +489,17 @@ function take(work: PipeWork) {
 		return;
 	}
 	let pipe = pipes.get(work.id);
-	if (!pipe) return;
-	if (work.op === "set") pipe.value = Buffer.from(work.value);
-	else if (work.op === "session") pipe.session = work.session;
-	else {
-		for (let instance of pipe.instances) drop(instance);
-		k.LocalFree(pipe.descriptor as never);
-		pipes.delete(pipe.id);
+	if (pipe) {
+		if (work.op === "set") pipe.value = Buffer.from(work.value);
+		else if (work.op === "session") pipe.session = work.session;
+		else {
+			drop(pipe);
+			k.LocalFree(pipe.descriptor as never);
+			pipes.delete(pipe.id);
+		}
 	}
+	// Made: the launcher answers whoever asked for it only now.
+	say({ op: "done", ref: work.ref });
 }
 
 /**
@@ -458,6 +550,8 @@ async function run(wake: number) {
 		}
 		for (let instance of reached) listen(instance.pipe);
 		for (let instance of reached) {
+			// Its listening ended, as its event says: its OVERLAPPED is this thread's again.
+			instance.pending = false;
 			let done = new Uint32Array(1);
 			if (k.GetOverlappedResult(instance.handle as never, ptr(instance.overlapped), ptr(done), 0)) {
 				answer(instance);
@@ -465,7 +559,7 @@ async function run(wake: number) {
 				log(
 					`credential pipe ${instance.pipe.name}: an instance stopped listening (${k.GetLastError()})`,
 				);
-				drop(instance);
+				retire(instance);
 			}
 		}
 	}
