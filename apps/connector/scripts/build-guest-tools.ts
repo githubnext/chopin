@@ -370,21 +370,27 @@ export async function plainZip(root: string, asset: string) {
  *
  *   chopin.exe                  this release's chopin for Windows (`chopin`, its chopin-windows-x64.exe)
  *   chopin-standby-purge.exe    this release's standby purge (`purge`)
+ *   guest\windows\chopin-guest-launcher.exe
+ *                               the guest's launcher (`guest-launcher-windows.ts`), compiled for
+ *                               Windows from this commit
+ *   guest\windows\chopin-guest-bridge.exe
+ *                               the guest's bridge to the host's vsock (`bridge`, apps/guest-bridge)
  *   node\                       Node.js for Windows at the version chopin pins (`NODE_WINDOWS_RELEASE`)
- *   manifest.json               every other file's path, size, mode and SHA-256
- *
- * The guest's launcher isn't in it yet: what runs launches in a Windows guest is still to be built.
+ *   manifest.json               every other file's path, size, mode and SHA-256, and the commit it
+ *                               was built from (`commit`), whose pins a tools disk made from it reads
  */
 export async function buildWindowsGuestTools(
 	out: string,
-	given: { chopin: string; purge: string },
+	given: { chopin: string; purge: string; bridge: string; commit: string },
 ) {
 	let scratch = await mkdtemp(join(tmpdir(), "chopin-guest-tools-"));
 	try {
 		let root = join(scratch, "root");
-		await mkdir(root);
+		await mkdir(join(root, "guest", "windows"), { recursive: true });
 		await copyFile(given.chopin, join(root, "chopin.exe"));
 		await copyFile(given.purge, join(root, "chopin-standby-purge.exe"));
+		await windowsLauncher(scratch, join(root, "guest", "windows", "chopin-guest-launcher.exe"));
+		await copyFile(given.bridge, join(root, "guest", "windows", "chopin-guest-bridge.exe"));
 		let archive = join(scratch, NODE_WINDOWS_RELEASE.file);
 		await downloadChecked(
 			`https://nodejs.org/dist/v${NODE_WINDOWS_RELEASE.version}/${NODE_WINDOWS_RELEASE.file}`,
@@ -402,7 +408,13 @@ export async function buildWindowsGuestTools(
 		checkFatPaths(manifest.map(file => file.path));
 		await writeFile(
 			join(root, "manifest.json"),
-			`${JSON.stringify({ node: NODE_WINDOWS_RELEASE.version, files: manifest }, null, "\t")}\n`,
+			`${
+				JSON.stringify(
+					{ commit: given.commit, node: NODE_WINDOWS_RELEASE.version, files: manifest },
+					null,
+					"\t",
+				)
+			}\n`,
 		);
 		await chmod(join(root, "manifest.json"), 0o644);
 		await mkdir(out, { recursive: true });
@@ -415,12 +427,58 @@ export async function buildWindowsGuestTools(
 	}
 }
 
+/** The commit the checkout this runs in is at, which a release builds from. */
+function checkoutCommit() {
+	let result = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: PACKAGE, stdout: "pipe" });
+	let commit = result.stdout.toString().trim();
+	if (!result.success || !/^[0-9a-f]{40}$/.test(commit)) {
+		throw new Error(
+			"The Windows guest tools are built in a git checkout, which names their commit.",
+		);
+	}
+	return commit;
+}
+
+/**
+ * A Windows guest's launcher (`guest-launcher-windows.ts`), compiled for Windows x64 to `outfile`:
+ * as chopin's own binaries are, it reads no `.env`, bunfig, tsconfig or package.json where it runs.
+ */
+async function windowsLauncher(scratch: string, outfile: string) {
+	// `bun build --compile` stages the executable in its working directory: the scratch folder's.
+	let result = Bun.spawnSync([
+		process.execPath,
+		"build",
+		join(PACKAGE, "src", "guest-launcher-windows.ts"),
+		"--compile",
+		"--no-compile-autoload-dotenv",
+		"--no-compile-autoload-bunfig",
+		"--no-compile-autoload-tsconfig",
+		"--no-compile-autoload-package-json",
+		"--minify",
+		"--target=bun-windows-x64",
+		"--outfile",
+		outfile,
+	], { cwd: scratch, stdout: "pipe", stderr: "pipe" });
+	if (!result.success) {
+		throw new Error(`bun build --compile failed for the Windows guest launcher:\n${result.stderr}`);
+	}
+}
+
 if (import.meta.main) {
-	let [os, chopin, purge] = process.argv.slice(2);
+	let [os, chopin, purge, bridge] = process.argv.slice(2);
 	if (os === "windows") {
-		if (!chopin || !purge) {
-			throw new Error("Usage: build-guest-tools.ts windows CHOPIN_EXE STANDBY_PURGE_EXE");
+		if (!chopin || !purge || !bridge) {
+			throw new Error(
+				"Usage: build-guest-tools.ts windows CHOPIN_EXE STANDBY_PURGE_EXE GUEST_BRIDGE_EXE",
+			);
 		}
-		console.log(await buildWindowsGuestTools(join(PACKAGE, "dist"), { chopin, purge }));
+		console.log(
+			await buildWindowsGuestTools(join(PACKAGE, "dist"), {
+				chopin,
+				purge,
+				bridge,
+				commit: checkoutCommit(),
+			}),
+		);
 	} else console.log(await buildGuestTools(join(PACKAGE, "dist")));
 }

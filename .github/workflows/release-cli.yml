@@ -54,6 +54,9 @@ jobs:
       - run: cargo build --locked --release
         working-directory: apps/standby-purge
 
+      - run: cargo build --locked --release
+        working-directory: apps/guest-bridge
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-programs
@@ -67,6 +70,13 @@ jobs:
         with:
           name: windows-guest-tools
           path: apps/standby-purge/target/release/chopin-standby-purge.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-guest-bridge
+          path: apps/guest-bridge/target/release/chopin-guest-bridge.exe
           if-no-files-found: error
           retention-days: 1
 
@@ -117,6 +127,11 @@ jobs:
           name: windows-guest-tools
           path: windows-guest-tools
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-guest-bridge
+          path: windows-guest-bridge
+
       - run: bun run --cwd apps/connector build:binaries
         env:
           CHOPIN_WINDOWS_PROGRAMS: ${{ github.workspace }}/windows-programs
@@ -151,13 +166,15 @@ jobs:
           ' "$tools/atomic/index.js"
 
       # What a Windows guest's FAT32 tools disk holds at its root: this release's chopin and standby
-      # purge, and Node for Windows. The pool image build makes the disk from it.
+      # purge, the guest's launcher (compiled from this commit) and bridge, and Node for Windows. The
+      # pool image build makes the disk from it.
       - run: >-
           bun run --cwd apps/connector build:guest-tools windows
           "$GITHUB_WORKSPACE/apps/connector/dist/chopin-windows-x64.exe"
           "$GITHUB_WORKSPACE/windows-guest-tools/chopin-standby-purge.exe"
+          "$GITHUB_WORKSPACE/windows-guest-bridge/chopin-guest-bridge.exe"
 
-      - name: Check the Windows guest tools hold this release's chopin, standby purge and Node
+      - name: Check the Windows guest tools hold this release's chopin, standby purge, launcher, bridge and Node
         run: |
           tools="$(mktemp -d)"
           unzip -q apps/connector/dist/chopin-guest-tools-windows-x64.zip -d "$tools"
@@ -172,7 +189,20 @@ jobs:
           }
           check chopin.exe apps/connector/dist/chopin-windows-x64.exe
           check chopin-standby-purge.exe windows-guest-tools/chopin-standby-purge.exe
+          check guest/windows/chopin-guest-bridge.exe windows-guest-bridge/chopin-guest-bridge.exe
+          # The launcher is compiled in the build itself: listed with its own SHA-256, and a Windows program.
+          launcher="$tools/guest/windows/chopin-guest-launcher.exe"
+          listed="$(jq -r '.files[] | select(.path == "guest/windows/chopin-guest-launcher.exe") | .sha256' "$tools/manifest.json")"
+          if [ "$listed" != "$(sha256sum "$launcher" | cut -d' ' -f1)" ] || [ "$(head -c 2 "$launcher")" != "MZ" ]; then
+            echo "::error::The Windows guest tools' launcher isn't the one its manifest lists, or isn't a Windows program."
+            exit 1
+          fi
           test -f "$tools/node/node.exe"
+          # A tools disk made from it reads its pins at the commit it names: this one.
+          if [ "$(jq -r .commit "$tools/manifest.json")" != "$GITHUB_SHA" ]; then
+            echo "::error::The Windows guest tools' manifest doesn't name $GITHUB_SHA."
+            exit 1
+          fi
 
       - name: Collect the release assets and write checksums.txt
         run: |
@@ -234,8 +264,8 @@ jobs:
           foreach ($program in $programs) { $expected[$program.Name] = (Get-FileHash -LiteralPath $program.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
           $binaries += $programs
           # The programs a Windows guest runs from its tools disk (this release's chopin and standby
-          # purge, and the pinned Node), scanned as the files they are once the archive matches
-          # checksums.txt.
+          # purge, its launcher and bridge, and the pinned Node), scanned as the files they are once the
+          # archive matches checksums.txt.
           $tools = Get-Item -LiteralPath release/chopin-guest-tools-windows-x64.zip
           if ((Get-FileHash -LiteralPath $tools.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected[$tools.Name]) {
             Write-Host "::error::$($tools.Name) does not match checksums.txt."
@@ -244,7 +274,7 @@ jobs:
           $toolsDirectory = Join-Path $env:RUNNER_TEMP 'guest-tools'
           Expand-Archive -LiteralPath $tools.FullName -DestinationPath $toolsDirectory -Force
           $toolPrograms = @(Get-ChildItem -Path $toolsDirectory -Filter '*.exe' -File -Recurse)
-          foreach ($name in @('chopin.exe', 'chopin-standby-purge.exe', 'node.exe')) {
+          foreach ($name in @('chopin.exe', 'chopin-standby-purge.exe', 'chopin-guest-launcher.exe', 'chopin-guest-bridge.exe', 'node.exe')) {
             if (-not ($toolPrograms | Where-Object Name -eq $name)) { Write-Host "::error::The Windows guest tools have no $name."; exit 1 }
           }
           foreach ($program in $toolPrograms) {
