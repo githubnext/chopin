@@ -5,8 +5,8 @@ import { isChannelId } from "../channels/id";
 import { GitHubError } from "../github/client";
 import { uid } from "../ids";
 import { StorageError } from "../storage/errors";
-import { TwoClockMoment } from "../two-clocks";
 import { demoRoster } from "../demo/roster";
+import { askAccess } from "./access";
 import { decisionWatch } from "./decision-watch";
 
 import type { HostedAuth } from "../auth/routes";
@@ -88,13 +88,19 @@ export async function admit(
 		let access = await auth.sessions.use(
 			session,
 			token =>
-				auth.github.repositoryAccess(
-					token,
-					channel.repositoryOwner,
-					channel.repositoryName,
+				askAccess(() =>
+					auth.github.repositoryAccess(
+						token,
+						channel.repositoryOwner,
+						channel.repositoryName,
+					)
 				),
 		);
-		let repository = access.value;
+		// An answer that came too late to rely on, as across a suspend, admits nobody.
+		if (!access.value) {
+			return { status: 503, reason: "repository access is temporarily unavailable" };
+		}
+		let repository = access.value.value;
 		if (!repository || repository.id !== channel.repositoryId || !repository.permissions.pull) {
 			return { status: 404, reason: "channel not found" };
 		}
@@ -133,7 +139,7 @@ export async function admit(
 				repositoryOwner: repository.owner,
 				repositoryName: repository.name,
 				repositoryDefaultBranch: repository.defaultBranch,
-				accessChecked: new TwoClockMoment(),
+				accessChecked: access.value.asked,
 			},
 		};
 	} catch (err) {

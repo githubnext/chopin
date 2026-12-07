@@ -283,7 +283,7 @@ const REQUEST_TIMEOUT_MS = 15_000;
  * process's monotonic clock (`TwoClockMoment`): setting the wall clock back doesn't keep a revoked
  * access longer, nor does a suspend.
  */
-const ACCESS_CACHE_MS = 30_000;
+export const ACCESS_CACHE_MS = 30_000;
 const MAX_LIST_PAGES = 100;
 
 function tokenKey(token: string): string {
