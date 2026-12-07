@@ -589,14 +589,15 @@ if (database) {
 			} finally {
 				await sql.close();
 			}
+			// Nothing tells the server of a release made in the database. It places the card on its next pass
+			// over the research it couldn't place: 10 seconds after the pass that found placement locked,
+			// which may have run before this release, or 10 seconds after a pass that couldn't reach the
+			// database. A pass on a loaded host can take seconds, so this waits for up to three of them.
 			let placed = false;
-			for (let attempt = 0; attempt < 150; attempt++) {
+			for (let deadline = Date.now() + 35_000; !placed && Date.now() < deadline;) {
 				let detail = await storage.research.get(channelId, workspaceId);
-				if (detail?.workspace.inlineReference === "placed" && detail.turns[0]?.evidenceJobId) {
-					placed = true;
-					break;
-				}
-				await Bun.sleep(100);
+				placed = detail?.workspace.inlineReference === "placed" && !!detail.turns[0]?.evidenceJobId;
+				if (!placed) await Bun.sleep(100);
 			}
 			expect(placed).toBe(true);
 			expect(await countCards()).toBe(1);
@@ -615,7 +616,7 @@ if (database) {
 			replacement.kill("SIGTERM");
 			expect(await replacement.exited).toBe(0);
 			await storage.close();
-		}, 30_000);
+		}, 60_000);
 	});
 } else {
 	describe("postgres server lifecycle", () => {
