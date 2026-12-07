@@ -68,6 +68,8 @@ async function startProcess(
 		revalidateEveryMs?: number;
 		/** Waits before a hold row is written, as a slow database does. */
 		holdWrite?: (hold: PlannerLinkHold) => Promise<void> | undefined;
+		/** Runs once a hold row is in the database. */
+		holdWritten?: (hold: PlannerLinkHold) => void;
 		/** Waits before Chat's transcript is saved, as a slow database does. */
 		saving?: () => Promise<void> | undefined;
 		/** Runs once Chat's transcript is saved, before what follows the save. */
@@ -89,6 +91,7 @@ async function startProcess(
 					await options.holdWrite?.(hold);
 					if (killed || options.failHoldWrites?.()) throw new Error("the database is not there");
 					await storage.plannerHolds.put(lease, hold);
+					options.holdWritten?.(hold);
 				},
 				delete: async id => {
 					if (killed || options.failHoldDeletes?.()) throw new Error("the database is not there");
@@ -257,6 +260,24 @@ function frames(raw: Raw, session: string, turn: string, from = 1, numbered = tr
 	};
 }
 
+/**
+ * Resolves once the server has taken every frame `raw` sent before this: it answers at once a call
+ * that names no turn of `session`, and takes a link's frames in order.
+ */
+async function taken(raw: Raw, session: string): Promise<void> {
+	let probe = `probe-${crypto.randomUUID()}`;
+	raw.send({
+		type: "host-tool-call",
+		session,
+		turn: probe,
+		toolCallId: probe,
+		toolName: "read_plan",
+		input: "{}",
+		seq: 1,
+	});
+	await result(raw, probe);
+}
+
 async function result(raw: Raw, toolCallId: string): Promise<any> {
 	await until(() =>
 		raw.messages.some(message =>
@@ -383,6 +404,8 @@ async function takeOver(
 		saving?: () => Promise<void> | undefined;
 		/** Waits before a hold row is written, as a slow database does. */
 		holdWrite?: (hold: PlannerLinkHold) => Promise<void> | undefined;
+		/** Runs once a hold row is in the database. */
+		holdWritten?: (hold: PlannerLinkHold) => void;
 	} = {},
 ) {
 	let { linked } = d;
@@ -2111,6 +2134,11 @@ async function killedAndBack(
 	return { next, back, resumed: await back.next("resumed") };
 }
 
+/** Whether a hold row records that the turn's write `call-edit` began. */
+function editBegan(hold: PlannerLinkHold): boolean {
+	return hold.sessions.some(session => session.turn?.pending?.includes("call-edit"));
+}
+
 /** Says `text` in the document's Chat to the room, as `member`, saved as any message is. */
 async function sayInRoom(context: Chat.Room, text: string) {
 	await Chat.send(context, {
@@ -2126,9 +2154,16 @@ async function sayInRoom(context: Chat.Room, text: string) {
 	} as never);
 }
 
-/** Each entry Chat saved as marking the end of an armed turn, with the turn it marks. */
-function endMarks(context: Chat.Room) {
-	return context.chat.entries.flatMap(entry => {
+/**
+ * Each entry of the transcript as saved that marks the end of an armed turn, with the turn it marks:
+ * read by the process that takes over once `first` is killed.
+ */
+async function savedEndMarks(linked: Linked, first: Process, raw: Raw) {
+	await first.kill();
+	raw.socket.close();
+	await until(() => !first.context.chat.busy);
+	let next = await takeOver({ linked }, { name: "reader" });
+	return next.context.chat.entries.flatMap(entry => {
 		let ended = (entry as { endedTurn?: string }).endedTurn;
 		return ended ? [[entry.text, ended]] : [];
 	});
@@ -2139,21 +2174,21 @@ describe("what a remote turn armed as it started keeps, and how the next process
 		let a = await armed();
 		let asked = a.first.context.chat.entries.find(entry => entry.text === "write it")!;
 		let row = await a.linked.storage.plannerHolds.get(a.linked.channel.id);
-		let held: unknown = row?.sessions.find(session => session.id === a.session)?.turn;
-		expect(held).toEqual({
+		let held = row?.sessions.find(session => session.id === a.session)?.turn;
+		// What the process that takes it back reads of it: whose turn it is and what it answers, that
+		// it is written again from its first frame after the transcript's sequence then, and that it
+		// has run nothing yet.
+		expect(held as unknown).toMatchObject({
 			id: a.turn,
 			after: 0,
-			withinMs: 120_000,
+			armed: true,
 			decided: [],
 			rerun: [],
 			hostIds: [],
 			own: [],
 			ownCalls: [],
-			armed: true,
 			chat: {
-				turn: a.first.context.chat.turn,
-				messageIds: [],
-				toolEntries: [],
+				turn: { handle: "rival" },
 				request: {
 					entryId: asked.id,
 					userId: "U_rival",
@@ -2162,11 +2197,10 @@ describe("what a remote turn armed as it started keeps, and how the next process
 				answering: "rival",
 				payer: { userId: "U_rival", handle: "rival" },
 				captured: [],
-				entries: [],
-				guard: expect.any(String),
 				rebuild: { afterSeq: asked.seq, documentChat: true },
 			},
 		});
+		expect(held?.pending).toBeUndefined();
 	});
 
 	it("is written again in place of the entries its killed process saved, browsers told which went, and every other entry stays", async () => {
@@ -2288,7 +2322,7 @@ describe("what a remote turn armed as it started keeps, and how the next process
 		expect(ids).toHaveLength(1);
 		let row = await a.linked.storage.plannerHolds.get(a.linked.channel.id);
 		let held = row?.sessions.find(session => session.id === a.session)?.turn;
-		expect((held?.chat as { captured: string[] }).captured).toEqual(ids);
+		expect(held?.chat).toMatchObject({ captured: ids });
 	});
 
 	it("is not told it may be let go when its row can't be rewritten without it after Chat saved its end", async () => {
@@ -2331,12 +2365,14 @@ describe("what a remote turn armed as it started keeps, and how the next process
 	});
 
 	it("applies what its client sends while a write waits for its row to say it began, in order, once it does", async () => {
+		let entered = Promise.withResolvers<void>();
 		let gate = Promise.withResolvers<void>();
 		let a = await armed({
-			holdWrite: hold =>
-				hold.sessions.some(session => session.turn?.pending?.includes("call-edit"))
-					? gate.promise
-					: undefined,
+			holdWrite: async hold => {
+				if (!hold.sessions.some(session => session.turn?.pending?.includes("call-edit"))) return;
+				entered.resolve();
+				await gate.promise;
+			},
 		});
 		a.client.tools();
 		a.client.text("t1", "Writing");
@@ -2345,7 +2381,9 @@ describe("what a remote turn armed as it started keeps, and how the next process
 			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
 		});
 		a.client.call("call-read", "read_plan", {});
-		await Bun.sleep(100);
+		await entered.promise;
+		// The read has reached the server too, while the row that lets the write run is written.
+		await taken(a.raw, a.session);
 		expect(tools(a.first.context)).toEqual([]);
 		gate.resolve();
 		expect((await result(a.raw, "call-edit")).isError).toBeUndefined();
@@ -2460,14 +2498,17 @@ describe("what a remote turn armed as it started keeps, and how the next process
 		a.raw.socket.close();
 		stuck.resolve();
 		await until(() => !a.first.context.chat.busy);
+		let entered = Promise.withResolvers<void>();
 		let recorded = Promise.withResolvers<void>();
 		let next = await takeOver(a, {
-			holdWrite: hold =>
-				hold.sessions.some(session =>
-						session.turn?.decided.some(call => call.toolCallId === "call-edit")
-					)
-					? recorded.promise
-					: undefined,
+			holdWrite: async hold => {
+				let answered = hold.sessions.some(session =>
+					session.turn?.decided.some(call => call.toolCallId === "call-edit")
+				);
+				if (!answered) return;
+				entered.resolve();
+				await recorded.promise;
+			},
 		});
 		await next.browserReturns();
 		let raw = await resume(a, next, undefined, MEMBER_TOKEN, ARMED);
@@ -2478,7 +2519,8 @@ describe("what a remote turn armed as it started keeps, and how the next process
 			revision: before,
 			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
 		});
-		await Bun.sleep(100);
+		// The row is being written with how the write is answered: the client hears nothing yet.
+		await entered.promise;
 		expect(raw.messages.some(message => message.type === "host-tool-result")).toBe(false);
 		recorded.resolve();
 		expect(await result(raw, "call-edit")).toMatchObject({ isError: true });
@@ -2622,20 +2664,27 @@ describe("what a remote turn armed as it started keeps, and how the next process
 	});
 
 	it("is sent unarmed, and the row that would have armed it is let go once written, when that row is written too late", async () => {
-		let landed = Promise.withResolvers<void>();
-		let slow = true;
+		let entered = Promise.withResolvers<void>();
+		let gate = Promise.withResolvers<void>();
+		let written = Promise.withResolvers<void>();
 		let a = await armed({
 			holdWrite: async hold => {
-				if (!slow || !hold.sessions.some(session => session.turn?.armed)) return;
-				slow = false;
-				await Bun.sleep(2_500);
-				landed.resolve();
+				if (!hold.sessions.some(session => session.turn?.armed)) return;
+				entered.resolve();
+				await gate.promise;
+			},
+			holdWritten: hold => {
+				if (hold.sessions.some(session => session.turn?.armed)) written.resolve();
 			},
 		});
+		await entered.promise;
+		// Sent without waiting any longer for the row, so its client won't keep it.
 		expect(a.message.reattachWithinMs).toBeUndefined();
-		await landed.promise;
-		await Bun.sleep(100);
-		expect(await a.linked.storage.plannerHolds.get(a.linked.channel.id)).toBeUndefined();
+		gate.resolve();
+		await written.promise;
+		await until(async () =>
+			(await a.linked.storage.plannerHolds.get(a.linked.channel.id)) === undefined
+		);
 	});
 
 	it("is not armed where holds are kept in memory only, as no process could take it back", async () => {
@@ -2656,12 +2705,18 @@ describe("what a remote turn armed as it started keeps, and how the next process
 	});
 
 	it("never runs a write whose row says it began only after its link dropped", async () => {
+		let entered = Promise.withResolvers<void>();
 		let gate = Promise.withResolvers<void>();
+		let written = Promise.withResolvers<void>();
 		let a = await armed({
-			holdWrite: hold =>
-				hold.sessions.some(session => session.turn?.pending?.includes("call-edit"))
-					? gate.promise
-					: undefined,
+			holdWrite: async hold => {
+				if (!editBegan(hold)) return;
+				entered.resolve();
+				await gate.promise;
+			},
+			holdWritten: hold => {
+				if (editBegan(hold)) written.resolve();
+			},
 		});
 		let before = a.first.plan.revision;
 		a.client.tools();
@@ -2669,12 +2724,17 @@ describe("what a remote turn armed as it started keeps, and how the next process
 			revision: before,
 			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
 		});
-		await Bun.sleep(50);
+		await entered.promise;
 		a.raw.socket.close(3000, "network failed");
 		await until(() => !a.first.context.chat.busy);
 		gate.resolve();
-		await Bun.sleep(100);
+		await written.promise;
+		// The turn's end lets go of the row after it, once what the row's write let through is done.
+		await until(async () =>
+			(await a.linked.storage.plannerHolds.get(a.linked.channel.id)) === undefined
+		);
 		expect(a.first.plan.revision).toBe(before);
+		expect(Plan.source(a.first.plan)).not.toContain("Applied once.");
 	});
 
 	it("is answered a write the killed process began only once, by the process it goes to next, when its answer's row lands as it is handed over", async () => {
@@ -2688,42 +2748,75 @@ describe("what a remote turn armed as it started keeps, and how the next process
 					: undefined,
 		});
 		let before = a.first.plan.revision;
-		a.client.tools();
-		a.client.call("call-edit", "edit_plan", {
+		let call = {
 			revision: before,
 			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
-		});
+		};
+		a.client.tools();
+		a.client.call("call-edit", "edit_plan", call);
 		await until(() => Plan.source(a.first.plan).includes("Applied once."));
+		let applied = a.first.plan.revision;
 		await a.first.kill();
 		a.raw.socket.close();
 		stuck.resolve();
 		await until(() => !a.first.context.chat.busy);
+		let entered = Promise.withResolvers<void>();
 		let recorded = Promise.withResolvers<void>();
 		let next = await takeOver(a, {
-			holdWrite: hold =>
-				hold.sessions.some(session =>
-						session.turn?.decided.some(call => call.toolCallId === "call-edit")
-					)
-					? recorded.promise
-					: undefined,
+			holdWrite: async hold => {
+				let answered = hold.sessions.some(session =>
+					session.turn?.decided.some(call => call.toolCallId === "call-edit")
+				);
+				if (!answered) return;
+				entered.resolve();
+				await recorded.promise;
+			},
 		});
 		await next.browserReturns();
 		let raw = await resume(a, next, undefined, MEMBER_TOKEN, ARMED);
 		await raw.next("resumed");
 		let client = frames(raw, a.session, a.turn, 1);
 		client.tools();
-		client.call("call-edit", "edit_plan", {
-			revision: before,
-			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
-		});
-		await Bun.sleep(50);
-		// The process restarts while the row is recording how the write is answered.
+		client.call("call-edit", "edit_plan", call);
+		// The row is being written with how the write is answered as the process restarts.
+		await entered.promise;
 		let cutting = cutProcess(a.linked, next);
-		await Bun.sleep(50);
+		await until(() => next.context.chat.handingOver !== undefined);
 		recorded.resolve();
 		expect((await cutting).handed).toBe(true);
 		await raw.next("turn-handover");
 		expect(raw.messages.some(message => message.type === "host-tool-result")).toBe(false);
+		await until(() => !next.context.chat.busy);
+
+		// The process it goes to next answers it, once, and runs nothing again.
+		let third = await takeOver({ linked: a.linked }, { name: "third" });
+		await third.browserReturns();
+		let back = await resume(a, third, undefined, MEMBER_TOKEN, ARMED);
+		expect((await back.next("resumed")).turns).toEqual([{
+			session: a.session,
+			turn: a.turn,
+			after: 2,
+		}]);
+		let answer = await result(back, "call-edit");
+		expect(answer.isError).toBe(true);
+		expect(JSON.stringify(answer.output)).toContain("isn't known");
+		let rest = frames(back, a.session, a.turn, 3);
+		// Sent again as a client that kept its frames does: taken once already, it is dropped.
+		rest.again(2, {
+			type: "host-tool-call",
+			session: a.session,
+			turn: a.turn,
+			toolCallId: "call-edit",
+			toolName: "edit_plan",
+			input: JSON.stringify(call),
+		});
+		rest.finish();
+		rest.end();
+		await third.adopted;
+		await until(() => !third.context.chat.busy);
+		expect(back.messages.some(message => message.type === "host-tool-result")).toBe(false);
+		expect(third.plan.revision).toBe(applied);
+		expect(Plan.source(third.plan).match(/Applied once\./g)).toHaveLength(1);
 	});
 
 	it("marks its end, saved with its reply, on the message it answered", async () => {
@@ -2743,11 +2836,14 @@ describe("what a remote turn armed as it started keeps, and how the next process
 		client.finish();
 		client.end();
 		await a.raw.next("turn-applied");
-		expect(endMarks(a.first.context)).toEqual([["write it", a.turn], ["tighten it", turn.turn]]);
+		expect(await savedEndMarks(a.linked, a.first, a.raw)).toEqual([
+			["write it", a.turn],
+			["tighten it", turn.turn],
+		]);
 	});
 
 	it("marks the end of a turn no message asked for on the last entry it wrote", async () => {
-		let { first, raw } = await armedLink();
+		let { linked, first, raw } = await armedLink();
 		let tidy = await instructed(first, raw);
 		tidy.client.tools();
 		tidy.client.text("t1", "Tidied.");
@@ -2757,7 +2853,7 @@ describe("what a remote turn armed as it started keeps, and how the next process
 		tidy.client.end();
 		await raw.next("turn-applied");
 		expect(said(first.context)).toEqual(["Tidied.", "Looks good."]);
-		expect(endMarks(first.context)).toEqual([["Tidied.", tidy.turn]]);
+		expect(await savedEndMarks(linked, first, raw)).toEqual([["Tidied.", tidy.turn]]);
 	});
 
 	it("marks the end of a turn no message asked for that wrote nothing on the transcript's last entry", async () => {
@@ -2773,7 +2869,10 @@ describe("what a remote turn armed as it started keeps, and how the next process
 		tidy.client.finish();
 		tidy.client.end();
 		await a.raw.next("turn-applied");
-		expect(endMarks(a.first.context)).toEqual([["write it", a.turn], ["Looks good.", tidy.turn]]);
+		expect(await savedEndMarks(a.linked, a.first, a.raw)).toEqual([
+			["write it", a.turn],
+			["Looks good.", tidy.turn],
+		]);
 	});
 
 	it("keeps its message's place in line when the notice that nobody took it back can't be saved", async () => {

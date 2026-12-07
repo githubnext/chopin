@@ -32,6 +32,14 @@ import type { PlannerForkHooks, PlannerSession } from "../harness/session";
 import type { TellChat } from "./thread-notes";
 import type { Socket, SocketData } from "../wire";
 
+/** The messages whose rows the document's line keeps, by id. */
+async function rowsOf(w: Awaited<ReturnType<typeof buildWorld>>): Promise<string[]> {
+	return (await w.storage.chatQueue.list(w.channel.id)).map(row => row.entryId).sort();
+}
+
+/** Why a message that waited for its machine ended. */
+const DIDNT_START = () => ({ kind: "chopin", text: "The machine didn't start." }) as never;
+
 /** What a request that changes a restored thread's line is refused with until its repair is saved. */
 const REFUSED_UNTIL_SAVED =
 	"Chopin couldn't save this thread after its restart yet, so it didn't do this. It will try again in a moment.";
@@ -2521,9 +2529,6 @@ describe("a thread's messages waiting in line", () => {
 		return { rootId, askedId, laterId, fresh, reopened, state, close };
 	}
 
-	let rowsOf = async (w: Awaited<ReturnType<typeof buildWorld>>) =>
-		(await w.storage.chatQueue.list(w.channel.id)).map(row => row.entryId).sort();
-
 	test("a message waiting in a restored thread whose repair isn't saved can't be taken out until it is", async () => {
 		let w = await buildWorld({}, { steers: () => false });
 		let t = await restoredThread(w);
@@ -2568,11 +2573,10 @@ describe("a thread's messages waiting in line", () => {
 		await w.storage.chatThreads.putThread(lease, record);
 		t.state.failing = true;
 		try {
-			let why = () => ({ kind: "chopin", text: "The machine didn't start." }) as never;
-			expect(await Threads.endWaitingForMachine(t.reopened, why)).toBe(0);
+			expect(await Threads.endWaitingForMachine(t.reopened, DIDNT_START)).toBe(0);
 			expect(await rowsOf(w)).toEqual([t.askedId, t.laterId].sort());
 			t.state.failing = false;
-			expect(await Threads.endWaitingForMachine(t.reopened, why)).toBe(1);
+			expect(await Threads.endWaitingForMachine(t.reopened, DIDNT_START)).toBe(1);
 		} finally {
 			await t.close();
 		}

@@ -489,6 +489,28 @@ test("❓ on a Chat message whose thread exists adds the answer to that thread",
 	expect(stored[0]!.forkedAt).toBe(forkedAt);
 });
 
+/** A clock whose timers run only when the test runs them (`tick`). */
+function steppedClock() {
+	let timers = new Map<number, () => void>();
+	let last = 0;
+	return {
+		now: () => Date.now(),
+		set(callback: () => void) {
+			timers.set(++last, callback);
+			return last;
+		},
+		clear(timer: unknown) {
+			timers.delete(timer as number);
+		},
+		/** Runs every timer set so far. */
+		tick() {
+			let due = [...timers.values()];
+			timers.clear();
+			for (let run of due) run();
+		},
+	};
+}
+
 test("❓ on a Chat message whose thread a restart cut a reply in is answered there only once the thread's repair is saved", async () => {
 	let w = await world();
 	let ana = w.socket("ana");
@@ -504,13 +526,18 @@ test("❓ on a Chat message whose thread a restart cut a reply in is answered th
 	);
 	await w.storage.chatThreads.putThread(w.lease, record);
 	let failing = true;
+	let failures = 0;
 	let put = w.storage.chatThreads.putThread.bind(w.storage.chatThreads);
 	w.storage.chatThreads.putThread = async (...args) => {
-		if (failing) throw new Error("the thread transcript could not be saved");
+		if (failing) {
+			failures++;
+			throw new Error("the thread transcript could not be saved");
+		}
 		return put(...args);
 	};
+	let clock = steppedClock();
 	let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, []);
-	fresh.reactions = createResponder({ delayMs: 1 });
+	fresh.reactions = createResponder({ clock, delayMs: 1 });
 	cleanups.push(() => Chat.close(fresh));
 	let reopened = Threads.bindTopLevel({ ...w.context, chat: fresh });
 	await Threads.loadLines(reopened);
@@ -526,15 +553,24 @@ test("❓ on a Chat message whose thread a restart cut a reply in is answered th
 			on: true,
 		});
 
+	let tried = failures;
 	await ask("ana");
-	await Bun.sleep(50);
+	// Its answer is tried, and the thread's repair can't be saved yet: nothing runs.
+	await until(() => {
+		clock.tick();
+		return failures > tried;
+	});
 	expect(w.prompts).toHaveLength(asked);
 	expect(agents(thread)).toEqual([]);
 
 	failing = false;
 	await ask("bo");
-	await until(() => agents(thread).length === 1 && !thread.busy);
+	await until(() => {
+		clock.tick();
+		return agents(thread).length === 1 && !thread.busy;
+	});
 	expect(w.prompts).toHaveLength(asked + 1);
+	expect(sessionContextOf(w.prompts.at(-1)!.prompt).turn).toContain('from "bo"');
 });
 
 test("a Chat reaction nobody may have answered starts no thread", async () => {
