@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
-import { $isParagraphNode, $nodesOfType } from "lexical";
+import {
+	$createParagraphNode,
+	$createTextNode,
+	$getRoot,
+	$isParagraphNode,
+	$nodesOfType,
+} from "lexical";
 import * as Y from "yjs";
 import { CalloutNode, ulid } from "@chopin/dialect";
 import * as Question from "@chopin/question";
@@ -69,6 +75,54 @@ export async function storedLegacyCallout(source: string) {
 			epoch: document.epoch,
 			source: Room.project(document),
 			update: Y.encodeStateAsUpdate(document.doc),
+		};
+	} finally {
+		document.doc.destroy();
+	}
+}
+
+/**
+ * A paragraph that reads `kept`, written with a letter before each of its letters that someone else
+ * then deleted: what is left is a separate item for each letter, as text typed a letter at a time
+ * in scattered places is. It is written after 2,200,000 letters since deleted, so each item's clock
+ * takes 4 bytes, as in a long-edited document.
+ */
+export async function storedScattered(kept: string) {
+	let document = await Room.create();
+	try {
+		let { doc, editor } = document;
+		let write = async (edit: () => void) => {
+			editor.update(edit, { discrete: true });
+			await Room.settle();
+		};
+		let paragraph = (text: string) =>
+			$getRoot().append($createParagraphNode().append($createTextNode(text)));
+		await write(() => paragraph("y".repeat(2_200_000)));
+		await write(() => $getRoot().getLastChild()!.remove());
+		let since = Y.getState(doc.store, doc.clientID);
+		await write(() => paragraph([...kept].map(letter => `-${letter}`).join("")));
+		let run = Y.decodeUpdate(Y.encodeStateAsUpdate(doc)).structs.find(struct =>
+			struct.id.client === doc.clientID && struct.id.clock >= since
+			&& struct.length === kept.length * 2
+		)!;
+		// An update of deletions alone, as Yjs writes one: no structs, then one client's ranges.
+		let out = [0, 1];
+		let uint = (n: number) => {
+			for (; n > 0x7f; n = Math.floor(n / 0x80)) out.push(0x80 | (n & 0x7f));
+			out.push(n);
+		};
+		uint(doc.clientID);
+		uint(kept.length);
+		for (let i = 0; i < kept.length; i++) {
+			uint(run.id.clock + 2 * i);
+			uint(1);
+		}
+		Y.applyUpdate(doc, Uint8Array.from(out), "someone else");
+		await Room.settle();
+		return {
+			epoch: document.epoch,
+			source: Room.project(document),
+			update: Y.encodeStateAsUpdate(doc),
 		};
 	} finally {
 		document.doc.destroy();
