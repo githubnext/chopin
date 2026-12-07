@@ -140,7 +140,7 @@ The Windows page file stays on `C:` and is saved with the disk and memory from t
 
 ### Activation and licenses
 
-Every Windows guest starts activated against Azure's Key Management Service (KMS) and renews every seven days over TCP port 1688 (`20.118.99.224`, with `40.83.235.53` as Azure's second KMS address). Activation doesn't license Windows: each person who uses a Windows guest needs a Windows license covering that use under Microsoft's Product Terms.
+Windows guests boot from a preactivated base image configured with Azure's first Key Management Service (KMS) address (`20.118.99.224:1688`). During image conversion, `convert-guest.sh` grants temporary TCP port 1688 egress to activate the base (trying `20.118.99.224`, with `40.83.235.53` as a conversion-only fallback) and then removes and verifies closure of that route. At runtime, seven-day KMS renewal requires direct TCP port 1688 access to `20.118.99.224`; preview guests receive no automatic runtime KMS grant. Activation doesn't license Windows: each person who uses a Windows guest needs a Windows license covering that use under Microsoft's Product Terms.
 
 ### Limits of Windows guests
 
