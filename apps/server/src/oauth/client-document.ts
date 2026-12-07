@@ -3,6 +3,7 @@ import { isIP } from "node:net";
 import { checkServerIdentity } from "node:tls";
 
 import { redirectProblem } from "./redirects";
+import { TwoClockMoment } from "../two-clocks";
 
 import type { PeerCertificate } from "node:tls";
 
@@ -366,6 +367,12 @@ type Options = DocumentFetching & {
 	/** Chopin's own origin, which no client ID may name. */
 	origin: string;
 	clock: () => Date;
+	/**
+	 * This process's monotonic clock, in milliseconds: with `clock`, it bounds how long a document is
+	 * kept (`TwoClockMoment`), and alone it counts the minute fetches are limited in.
+	 * `performance.now()` unless a test gives another.
+	 */
+	monotonic?: () => number;
 };
 
 /**
@@ -377,19 +384,30 @@ type Options = DocumentFetching & {
 export class ClientDocuments {
 	readonly #origin: string;
 	readonly #clock: () => Date;
+	readonly #monotonic: () => number;
 	readonly #resolveHost: (host: string) => Promise<string[]>;
 	readonly #connect: (url: URL, address: string, signal: AbortSignal) => Promise<Response>;
 	readonly #timeoutMs: number;
-	readonly #cache = new Map<string, { client: DescribedClient; until: number }>();
+	/**
+	 * Documents kept: when each was asked for, and for how long it is fresh from then, by both the
+	 * wall clock and the monotonic clock, so neither a wall clock set back nor a suspend keeps one past
+	 * its freshness.
+	 */
+	readonly #cache = new Map<
+		string,
+		{ client: DescribedClient; asked: TwoClockMoment; fresh: number }
+	>();
 	readonly #pending = new Map<string, Promise<Resolved>>();
 	/** Lookups still open, by host: a fetch of a host being looked up waits for the same answer. */
 	readonly #lookups = new Map<string, Promise<string[]>>();
+	/** When this minute's fetches began, on the monotonic clock. */
 	#fetches: number[] = [];
 	#open = 0;
 
 	constructor(options: Options) {
 		this.#origin = options.origin;
 		this.#clock = options.clock;
+		this.#monotonic = options.monotonic ?? (() => performance.now());
 		this.#resolveHost = options.lookup ?? systemLookup;
 		this.#connect = options.connect ?? connectPinned;
 		this.#timeoutMs = options.timeoutMs ?? TIMEOUT_MS;
@@ -399,12 +417,14 @@ export class ClientDocuments {
 	async resolve(clientId: string): Promise<Resolved> {
 		let problem = documentUrlProblem(clientId, this.#origin);
 		if (problem) return { kind: "refused", why: `Its client ID ${problem}.` };
-		let now = this.#clock().getTime();
 		let cached = this.#cache.get(clientId);
-		if (cached && cached.until > now) return { kind: "client", client: cached.client };
+		if (cached && cached.asked.left(cached.fresh) > 0) {
+			return { kind: "client", client: cached.client };
+		}
 		this.#cache.delete(clientId);
 		let pending = this.#pending.get(clientId);
 		if (pending) return pending;
+		let now = this.#monotonic();
 		this.#fetches = this.#fetches.filter(at => at > now - 60_000);
 		if (this.#fetches.length >= FETCHES_PER_MINUTE) {
 			return { kind: "unavailable", why: "Chopin is reading too many app descriptions right now." };
@@ -472,6 +492,8 @@ export class ClientDocuments {
 			if (signal.aborted) break;
 			let place = this.#place();
 			if (!place) return busy;
+			// What it answers is fresh from before it was asked, on both clocks.
+			let asked = new TwoClockMoment(() => this.#clock().getTime(), this.#monotonic);
 			let sent = this.#clock().getTime();
 			let connecting = this.#connect(url, address, signal);
 			let response: Response;
@@ -483,7 +505,7 @@ export class ClientDocuments {
 				connecting.then(late => void letGo(late.body).then(place), place);
 				continue;
 			}
-			let { resolved, ended } = await this.#read(url, response, signal, sent);
+			let { resolved, ended } = await this.#read(url, response, signal, sent, asked);
 			void ended.then(place);
 			return resolved;
 		}
@@ -499,6 +521,7 @@ export class ClientDocuments {
 		response: Response,
 		signal: AbortSignal,
 		sent: number,
+		asked: TwoClockMoment,
 	): Promise<{ resolved: Resolved; ended: Promise<void> }> {
 		let ended: Promise<void> | undefined;
 		let answer = (resolved: Resolved) => ({ resolved, ended: ended ?? letGo(response.body) });
@@ -548,10 +571,9 @@ export class ClientDocuments {
 		}
 		let client = described(url.href, value);
 		if (typeof client === "string") return refused(client);
-		let now = this.#clock().getTime();
-		let fresh = freshFor(response.headers, now, sent);
+		let fresh = freshFor(response.headers, this.#clock().getTime(), sent);
 		this.#cache.delete(url.href);
-		if (fresh > 0) this.#cache.set(url.href, { client, until: now + fresh });
+		if (fresh > 0) this.#cache.set(url.href, { client, asked, fresh });
 		if (this.#cache.size > CACHED_DOCUMENTS) this.#cache.delete(this.#cache.keys().next().value!);
 		return answer({ kind: "client", client });
 	}
