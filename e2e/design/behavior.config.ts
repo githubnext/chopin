@@ -40,6 +40,7 @@ export default defineConfig<DesignOptions>({
 		 * main thread waited, with its raster workers idle. That fits crbug.com/590693531, where a
 		 * best-effort raster job is suspected of missing a wakeup, and this is its workaround: the
 		 * contrast tests stalled 3 times in 3,136 runs without it and not once in 4,000 with it.
+		 * Take it out once Chromium fixes that bug.
 		 */
 		launchOptions: { args: ["--disable-best-effort-tasks"] },
 	},
