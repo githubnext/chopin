@@ -23,6 +23,8 @@ export type ConnectSettings = {
 	command: string[];
 	/** The Planner backend's command words, which the Planners Chopin asks for run. */
 	plannerCommand: string[];
+	/** Hosted services declared for the Planner command (`--planner-uses`), such as `["relay-git"]`. */
+	plannerUses?: string[];
 	/**
 	 * `--env` variables for every launch's agent and Planner backend. Stored here, so not for
 	 * secrets.
@@ -98,11 +100,19 @@ export type PreparedPool = {
  * Only you can read it (mode 0600). The machine token stays in machine.json; `--env` values live
  * here, so a secret belongs in the agent's own login instead.
  */
+export type CachedAgent = {
+	name: string;
+	version?: string;
+	uses?: string[];
+	/** Fingerprint of the agent executable or staged tools when it was probed, to re-probe on change. */
+	binary?: string;
+};
+
 export type Config = {
 	connect?: ConnectSettings;
 	service?: InstalledService;
-	/** Each agent program's name and version as it last answered ACP initialize, for Chopin's list. */
-	agents?: Record<string, { name: string; version?: string }>;
+	/** Each agent program's name, version and declared services as it last answered ACP initialize. */
+	agents?: Record<string, CachedAgent>;
 };
 
 export function configFile(directory: string) {

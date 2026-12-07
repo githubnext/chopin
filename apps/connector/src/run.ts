@@ -41,16 +41,18 @@ import {
 	GitHubRefused,
 	type GitHubToken,
 	githubToken,
+	type MemoryGitHubToken,
+	memoryGitHubToken,
 	revokeGitHubToken,
 	withoutGitHub,
 } from "./github-token";
 import type { GitHubGrantRequest, RunAiLaunch } from "./machine";
-import { endMachineAiLaunch, machineAiLaunch, NoAiAccount } from "./machine";
-import { type AiRelay, type RelayedLaunch, startAiRelay } from "./ai-relay";
+import { endMachineAiLaunch, machineAiLaunch, NoAiAccount, serverGitRelay } from "./machine";
+import { type AiRelay, type RelayedGit, type RelayedLaunch, startAiRelay } from "./ai-relay";
 import { AI_END_MS, keepAiLaunch, type KeptAiLaunch } from "./ai-launch";
 import { agentAiEnvironment, managedEnvironment } from "./ai-agent";
 import { type McpTokenFile, mcpTokenFile } from "./mcp-token";
-import { AgentFailed, AgentTimedOut, runAgent } from "./acp";
+import { AgentFailed, AgentTimedOut, RELAY_GIT, runAgent } from "./acp";
 import {
 	type ClassifiedReason,
 	type FailureFacts,
@@ -131,6 +133,16 @@ type Options = {
 	 * with neither is refused, as one Chopin gave no token is.
 	 */
 	github?: (request: GitHubGrantRequest & { folder: string }) => Promise<GitHubToken>;
+	/** Asks Chopin for a run's in-memory full GitHub token for the git relay, for tests. */
+	fullGithub?: (request: Omit<GitHubGrantRequest, "uses">) => Promise<MemoryGitHubToken>;
+	/** Hosted services the run's agent declared before spawn, or an async resolver for them. */
+	uses?: readonly string[] | ((signal: AbortSignal) => Promise<readonly string[]>);
+	/** Whether Chopin advertises `gitRelay: true`, for tests; `serverGitRelay` by default. */
+	gitRelay?: (signal: AbortSignal) => Promise<boolean>;
+	/** Upstream base URL for the git relay, for tests; `https://github.com` by default. */
+	gitUpstreamBase?: string;
+	/** Redirect base URL for sibling repositories on the git relay, for tests. */
+	gitRedirectBase?: string;
 	/**
 	 * Revokes a GitHub token the run was handed, at GitHub, once the run no longer needs it, for
 	 * tests; `revokeGitHubToken` by default.
@@ -354,19 +366,27 @@ export async function runWork(
 	 */
 	let issued: Promise<GitHubToken> | undefined;
 	let github: GitHubToken | undefined;
+	let fullIssued: Promise<MemoryGitHubToken> | undefined;
+	let fullGithub: MemoryGitHubToken | undefined;
+	let relayedGit: RelayedGit | undefined;
+	let useGitRelay = false;
 	let tokens = tokenFolder(guest.slot);
 	let repository = input.source.repository;
-	let request: GitHubGrantRequest & { folder: string } = {
+	let baseRequest: Omit<GitHubGrantRequest, "uses"> = {
 		repository,
 		purpose: "run",
 		run: input.id,
 		...(claim.documentId ? { document: claim.documentId } : {}),
-		folder: tokens,
 	};
 	let token = () =>
 		issued ??= makeGuestFolder(guest).then(() => mkdir(tokens, { recursive: true, mode: 0o700 }))
-			.then(() =>
-				options.github
+			.then(() => {
+				let request: GitHubGrantRequest & { folder: string } = {
+					...baseRequest,
+					...(useGitRelay ? { uses: [RELAY_GIT] } : {}),
+					folder: tokens,
+				};
+				return options.github
 					? options.github(request)
 					: options.machine
 					? githubToken({
@@ -377,11 +397,29 @@ export async function runWork(
 						revoke: options.revokeGitHub ?? revokeGitHubToken,
 						...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
 					})
-					: Promise.reject(new GitHubRefused("no-grant", repository))
-			);
+					: Promise.reject(new GitHubRefused("no-grant", repository));
+			});
+	let fullToken = () =>
+		fullIssued ??= options.fullGithub
+			? options.fullGithub(baseRequest)
+			: options.machine
+			? memoryGitHubToken({
+				...baseRequest,
+				url: options.url,
+				machine: options.machine,
+				keepTrying: implementation,
+				revoke: options.revokeGitHub ?? revokeGitHubToken,
+				...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
+			})
+			: Promise.reject(new GitHubRefused("no-grant", repository));
 	// A token that lapsed without a renewal stops the agent, which could no longer push.
 	let lapsed = () => {
 		let reason: unknown = github?.expired.reason;
+		if (reason instanceof GitHubLapsed) ended ??= reason.told;
+		abort.abort();
+	};
+	let fullLapsed = () => {
+		let reason: unknown = fullGithub?.expired.reason;
 		if (reason instanceof GitHubLapsed) ended ??= reason.told;
 		abort.abort();
 	};
@@ -436,6 +474,7 @@ export async function runWork(
 		claim.runToken,
 		...Object.values(options.env ?? {}),
 		...github?.secrets() ?? [],
+		...fullGithub?.secrets() ?? [],
 		...mcp?.secrets() ?? [],
 		...launched?.launch ? [launched.launch] : [],
 		...launched?.providers.map(grant => grant.placeholder) ?? [],
@@ -468,12 +507,15 @@ export async function runWork(
 		released ??= (() => {
 			beating.abort();
 			relayed?.close();
+			relayedGit?.close();
 			github?.expired.removeEventListener("abort", lapsed);
+			fullGithub?.expired.removeEventListener("abort", fullLapsed);
 			return Promise.all([
 				ownRelay?.close().catch(() => {}),
 				kept ? kept.stop() : launched && ai ? ai.end(launched.launch).catch(() => {}) : undefined,
 				mcp?.stop().catch(() => {}),
 				issued?.then(value => value.stop()).catch(() => {}),
+				fullIssued?.then(value => value.stop()).catch(() => {}),
 				stopLaunchStore(sessions).catch(() => {}),
 			]);
 		})();
@@ -489,7 +531,49 @@ export async function runWork(
 			);
 			throw refused;
 		}
-		let checkout = await options.checkouts.guest(repository, token, guest.repo);
+		let declaredUses = typeof options.uses === "function"
+			? await options.uses(abort.signal).catch(() => [])
+			: options.uses ?? [];
+		let declaresRelayGit = declaredUses.includes(RELAY_GIT);
+		let serverSupportsGitRelay = declaresRelayGit
+			&& (options.gitRelay
+				? await options.gitRelay(abort.signal).catch(() => false)
+				: options.machine
+				? await serverGitRelay(options.url, abort.signal).catch(() => false)
+				: false);
+		useGitRelay = declaresRelayGit && serverSupportsGitRelay;
+		if (useGitRelay) {
+			let narrowedPromise = token();
+			let fullPromise = fullToken();
+			let [narrowedResult, fullResult] = await Promise.allSettled([narrowedPromise, fullPromise]);
+			if (narrowedResult.status === "rejected" || fullResult.status === "rejected") {
+				if (narrowedResult.status === "fulfilled") {
+					await narrowedResult.value.stop().catch(() => {});
+				}
+				if (fullResult.status === "fulfilled") await fullResult.value.stop().catch(() => {});
+				throw narrowedResult.status === "rejected"
+					? narrowedResult.reason
+					: (fullResult as PromiseRejectedResult).reason;
+			}
+			github = narrowedResult.value;
+			fullGithub = fullResult.value;
+			let relay = options.sandbox.aiRelay?.openGit
+				? options.sandbox.aiRelay
+				: (ownRelay ??= startAiRelay());
+			let activeFull = fullGithub;
+			relayedGit = relay.openGit!({
+				repository,
+				token: () => activeFull.current(),
+				...(options.gitUpstreamBase ? { upstreamBase: options.gitUpstreamBase } : {}),
+				...(options.gitRedirectBase ? { redirectBase: options.gitRedirectBase } : {}),
+			});
+			fullGithub.expired.addEventListener("abort", fullLapsed, { once: true });
+		}
+		let checkout = relayedGit
+			? await options.checkouts.guest(repository, token, guest.repo, false, {
+				baseUrl: relayedGit.hostBaseUrl,
+			})
+			: await options.checkouts.guest(repository, token, guest.repo);
 		// Its clone is its own: fetching the run's commit into it takes the run's own token, in this
 		// command's environment and no one else's.
 		prepared = await prepareWorkspace(
@@ -548,7 +632,7 @@ export async function runWork(
 		let agentHome: string | undefined;
 		let agentAi: Record<string, string> = {};
 		if (launched) {
-			let relay = options.sandbox.aiRelay ?? (ownRelay = startAiRelay());
+			let relay = options.sandbox.aiRelay ?? (ownRelay ??= startAiRelay());
 			relayed = relay.open(
 				launched.launch,
 				launched.providers,
@@ -631,7 +715,13 @@ export async function runWork(
 					? managedEnvironment({}, options.env)
 					: withoutGitHub(options.env ?? {})),
 				...agentAi,
-				...(github ? githubEnvironment(github, repository) : {}),
+				...(github
+					? githubEnvironment(
+						github,
+						repository,
+						relayedGit ? { gitRelayBaseUrl: relayedGit.baseUrl } : undefined,
+					)
+					: {}),
 				...(mcp ? { CHOPIN_MCP_TOKEN_FILE: mcp.file } : {}),
 				// Where a build adds the worktrees beside its repository, as its prompt names it too.
 				...(implementation ? { CHOPIN_RUN_WORKTREES: worktrees.extras } : {}),

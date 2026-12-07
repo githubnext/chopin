@@ -2,7 +2,7 @@ import { mkdir, realpath, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { redacted } from "./terminal-text";
 import { gitAsync } from "./git-host";
-import { gitCredentials, type GitHubToken } from "./github-token";
+import { gitCredentials, type GitHubToken, gitRelayCredentials } from "./github-token";
 
 /** What a launch's work in a repository runs from, and how its git commands reach GitHub. */
 export type Resolved = {
@@ -77,9 +77,12 @@ export function checkouts() {
 			token: () => Promise<GitHubToken>,
 			path: string,
 			files = false,
+			relay?: { baseUrl: string },
 		): Promise<Resolved> {
 			checkedRepository(repository);
-			let env = gitCredentials((await token()).file, repository);
+			let env = relay
+				? gitRelayCredentials(relay.baseUrl, repository)
+				: gitCredentials((await token()).file, repository);
 			await rm(path, { recursive: true, force: true });
 			await mkdir(dirname(path), { recursive: true, mode: 0o700 });
 			await cloned(repository, env, [
