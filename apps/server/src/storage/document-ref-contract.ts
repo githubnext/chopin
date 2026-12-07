@@ -644,74 +644,214 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 			}
 		});
 
-		test("reports whether a holder still has an active unexpired hold scoped to its repository and claims staging sweep under the writer lease", async () => {
+		test("binds holds, staging rows, and sweep claims to exact server-issued generations under the writer lease", async () => {
 			let storage = await openedStorage(factory);
 			try {
-				let { first, repositoryId, ref, lease } = await twoDocuments(storage);
+				let { first, second, repositoryId, ref, lease } = await twoDocuments(storage);
 				let refs = storage.documentRefs;
 				let at = { repositoryId, ref };
-				let holder = await held(storage, lease, at, first, "create", undefined, NOW, SOON);
-				expect(await refs.hasActiveHold(repositoryId, holder, NOW)).toBe(true);
-				expect(await refs.hasActiveHold("R_other", holder, NOW)).toBe(false);
-				expect(await refs.hasActiveHold(repositoryId, "other-holder", NOW)).toBe(false);
-				// Expired at SOON: no longer active.
-				expect(await refs.hasActiveHold(repositoryId, holder, SOON)).toBe(false);
 
-				let stagedRef = `refs/chopin/staging/${holder}/0`;
-				await refs.staging(lease, {
+				// First hold gets generation g1.
+				let g1 = await refs.takeHold(lease, {
+					...at,
+					holder: "shared-holder",
+					documentId: first,
+					operation: "create",
+					now: NOW,
+					until: SOON,
+				});
+				expect(g1).toBeDefined();
+				expect(await refs.hasActiveHold(repositoryId, "shared-holder", NOW)).toBe(true);
+				expect(await refs.hasActiveHold("R_other", "shared-holder", NOW)).toBe(false);
+				expect(await refs.hasActiveHold(repositoryId, "other-holder", NOW)).toBe(false);
+				expect(await refs.hasActiveHold(repositoryId, "shared-holder", SOON)).toBe(false);
+
+				// Staging row recorded under g1 gets generation s1; mismatched hold generation is refused.
+				let stagedRef = "refs/chopin/staging/shared-holder/0";
+				expect(
+					await refs.recordStagingForHold(lease, {
+						repositoryId,
+						owner: "octo-org",
+						name: "score",
+						ref: stagedRef,
+						createdAt: NOW,
+						holdRef: ref,
+						holder: "shared-holder",
+						documentId: first,
+						holdGeneration: g1!.generation + 99,
+						now: NOW,
+					}),
+				).toBeUndefined();
+				let s1 = await refs.recordStagingForHold(lease, {
 					repositoryId,
 					owner: "octo-org",
 					name: "score",
 					ref: stagedRef,
 					createdAt: NOW,
+					holdRef: ref,
+					holder: "shared-holder",
+					documentId: first,
+					holdGeneration: g1!.generation,
+					now: NOW,
 				});
-				// Active hold skips sweep; too-fresh row (createdAt >= before) is gone; expired hold claims.
+				expect(s1).toBeDefined();
+
+				// Active hold skips sweep; too-fresh row (createdAt >= before) is gone.
 				expect(
 					await refs.claimStagingSweep(lease, {
 						repositoryId,
 						ref: stagedRef,
-						holder,
+						holder: "shared-holder",
 						now: NOW,
 						before: SOON,
+						claim: "c1",
+						claimTtlMs: 60_000,
 					}),
-				).toBe("skip");
+				).toEqual({ status: "skip" });
 				expect(
 					await refs.claimStagingSweep(lease, {
 						repositoryId,
 						ref: stagedRef,
-						holder,
+						holder: "shared-holder",
 						now: SOON,
 						before: NOW,
+						claim: "c1",
+						claimTtlMs: 60_000,
 					}),
-				).toBe("gone");
+				).toEqual({ status: "gone" });
+
+				// Once g1 expires, sweep claims s1 exclusively; a second concurrent sweep sees "claimed".
 				expect(
 					await refs.claimStagingSweep(lease, {
 						repositoryId,
 						ref: stagedRef,
-						holder,
+						holder: "shared-holder",
 						now: SOON,
 						before: LATER,
+						claim: "c1",
+						claimTtlMs: 60_000,
 					}),
-				).toBe("claim");
-				// Missing staging ref reports gone.
+				).toEqual({ status: "claim", generation: s1!.generation, claim: "c1" });
 				expect(
 					await refs.claimStagingSweep(lease, {
 						repositoryId,
-						ref: "refs/chopin/staging/absent/0",
-						holder: "absent",
+						ref: stagedRef,
+						holder: "shared-holder",
 						now: SOON,
 						before: LATER,
+						claim: "c2",
+						claimTtlMs: 60_000,
 					}),
-				).toBe("gone");
+				).toEqual({ status: "claimed" });
+				expect(
+					await refs.confirmStagingSweepClaim(lease, {
+						repositoryId,
+						ref: stagedRef,
+						generation: s1!.generation,
+						claim: "c1",
+						holder: "shared-holder",
+						now: SOON,
+					}),
+				).toBe(true);
+				expect(
+					await refs.confirmStagingSweepClaim(lease, {
+						repositoryId,
+						ref: stagedRef,
+						generation: s1!.generation,
+						claim: "wrong-claim",
+						holder: "shared-holder",
+						now: SOON,
+					}),
+				).toBe(false);
+				// Unstaging with wrong claim leaves row intact; exact generation + claim retires it.
+				await refs.unstaged(lease, {
+					repositoryId,
+					ref: stagedRef,
+					generation: s1!.generation,
+					claim: "wrong-claim",
+				});
+				expect(await refs.stagedBefore(LATER, 10)).toHaveLength(1);
+				await refs.unstaged(lease, {
+					repositoryId,
+					ref: stagedRef,
+					generation: s1!.generation,
+					claim: "c1",
+				});
+				expect(await refs.stagedBefore(LATER, 10)).toEqual([]);
 
-				// Resolved unknown hold is no longer active even before its expiry.
-				await refs.unknown(lease, { ...at, holder });
-				expect(await refs.hasActiveHold(repositoryId, holder, NOW)).toBe(false);
-				// Released hold is no longer active.
-				let next = await held(storage, lease, at, first, "create", undefined, SOON, LATER);
-				expect(await refs.hasActiveHold(repositoryId, next, SOON)).toBe(true);
-				await refs.release(lease, { ...at, holder: next });
-				expect(await refs.hasActiveHold(repositoryId, next, SOON)).toBe(false);
+				// Release g1, then second document takes a replacement hold reusing the exact same holder
+				// string and gets g2 > g1.
+				await refs.release(lease, {
+					...at,
+					holder: "shared-holder",
+					generation: g1!.generation,
+					documentId: first,
+					matchEpoch: true,
+				});
+				let g2 = await refs.takeHold(lease, {
+					...at,
+					holder: "shared-holder",
+					documentId: second,
+					operation: "create",
+					now: SOON,
+					until: LATER,
+				});
+				expect(g2).toBeDefined();
+				expect(g2!.generation).toBeGreaterThan(g1!.generation);
+				let s2 = await refs.recordStagingForHold(lease, {
+					repositoryId,
+					owner: "octo-org",
+					name: "score",
+					ref: stagedRef,
+					createdAt: SOON,
+					holdRef: ref,
+					holder: "shared-holder",
+					documentId: second,
+					holdGeneration: g2!.generation,
+					now: SOON,
+				});
+				expect(s2!.generation).toBeGreaterThan(s1!.generation);
+
+				// Replaying g1's generation or first documentId cannot settle g2 or delete s2.
+				expect(
+					await refs.created(lease, {
+						...at,
+						holder: "shared-holder",
+						sha: A1,
+						generation: g1!.generation,
+						documentId: first,
+						matchEpoch: true,
+					}),
+				).toBeUndefined();
+				await refs.release(lease, {
+					...at,
+					holder: "shared-holder",
+					generation: g1!.generation,
+					documentId: first,
+					matchEpoch: true,
+				});
+				await refs.unstaged(lease, {
+					repositoryId,
+					ref: stagedRef,
+					generation: s1!.generation,
+				});
+				expect(await refs.stagedBefore(LATER, 10)).toHaveLength(1);
+				// Exact g2 settles cleanly and exact s2 unstages cleanly.
+				let created = await refs.created(lease, {
+					...at,
+					holder: "shared-holder",
+					sha: A2,
+					generation: g2!.generation,
+					documentId: second,
+					matchEpoch: true,
+				});
+				expect(created).toMatchObject({ documentId: second, sha: A2 });
+				await refs.unstaged(lease, {
+					repositoryId,
+					ref: stagedRef,
+					generation: s2!.generation,
+				});
+				expect(await refs.stagedBefore(LATER, 10)).toEqual([]);
 			} finally {
 				await storage.close();
 			}
@@ -763,6 +903,37 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 								holder: "x",
 								now: NOW,
 								before: SOON,
+								claim: "c1",
+								claimTtlMs: 60_000,
+							}),
+						() =>
+							refs.confirmStagingSweepClaim(lease, {
+								repositoryId,
+								ref: "refs/chopin/staging/x/1",
+								generation: 1,
+								claim: "c1",
+								holder: "x",
+								now: NOW,
+							}),
+						() =>
+							refs.releaseStagingSweepClaim(lease, {
+								repositoryId,
+								ref: "refs/chopin/staging/x/1",
+								generation: 1,
+								claim: "c1",
+							}),
+						() =>
+							refs.recordStagingForHold(lease, {
+								repositoryId,
+								owner: "octo-org",
+								name: "score",
+								ref: "refs/chopin/staging/x/1",
+								createdAt: NOW,
+								holdRef: ref,
+								holder: "x",
+								documentId: first,
+								holdGeneration: 1,
+								now: NOW,
 							}),
 						() => refs.unstaged(lease, { repositoryId, ref: "refs/chopin/staging/x/1" }),
 					]

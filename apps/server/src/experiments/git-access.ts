@@ -350,25 +350,13 @@ export class AppInstallationTokens implements InstallationTokens {
 			);
 		}
 		let wantsWrite = request.permissions.contents === "write";
-		let withWorkflows = false;
-		if (
-			wantsWrite && context.workflowEdits && installation.permissions.workflows === "write"
-			&& this.#deps.workflowEdits
-		) {
-			let canonicalName = await app.repositoryCanonicalName?.(installation.id, owner, name, id)
-				.catch(() => undefined);
-			if (
-				canonicalName !== undefined && this.#deps.workflowEdits(canonicalName.toLowerCase())
-			) {
-				withWorkflows = true;
-			}
-		}
-		let effectivePermissions: AppPermissions = withWorkflows
-			? { ...request.permissions, workflows: "write" }
-			: Object.fromEntries(
-				Object.entries(request.permissions).filter(([key]) => key !== "workflows"),
-			);
-		if (!covers(installation.permissions, effectivePermissions)) {
+		let baselinePermissions: AppPermissions = Object.fromEntries(
+			Object.entries(request.permissions).filter(([key]) => key !== "workflows"),
+		);
+		let tryWorkflows = wantsWrite && !!context.workflowEdits
+			&& installation.permissions.workflows === "write"
+			&& (!this.#deps.workflowEdits || this.#deps.workflowEdits(repository.toLowerCase()));
+		if (!covers(installation.permissions, baselinePermissions)) {
 			throw new MintRefusal(
 				403,
 				"app-cannot-push",
@@ -390,19 +378,49 @@ export class AppInstallationTokens implements InstallationTokens {
 				"Chopin no longer runs the launch this git token is for.",
 			);
 		}
-		let minted = await signer.mint(
-			{ kind: "git", repository: { id, owner, name } },
-			effectivePermissions,
-		).catch((error: unknown) => {
-			if (!(error instanceof SignerRefusal)) throw error;
-			throw error.reason === "repository-not-found"
+		let toMintError = (error: unknown): unknown => {
+			if (!(error instanceof SignerRefusal)) return error;
+			return error.reason === "repository-not-found"
 				? new MintRefusal(
 					403,
 					"repository-forbidden",
 					`GitHub no longer shows ${repository} to Chopin's GitHub App.`,
 				)
 				: new MintRefusal(403, "app-cannot-push", error.message);
-		});
+		};
+		// The signer is the single authoritative boundary verifying the repository's current canonical
+		// GitHub name for `workflows: write`. If that confirmation fails or the repo was renamed off
+		// the allow-list, downgrade gracefully to the baseline write token rather than refusing the
+		// ordinary contents push.
+		let withWorkflows = tryWorkflows;
+		let minted;
+		if (tryWorkflows) {
+			try {
+				minted = await signer.mint(
+					{ kind: "git", repository: { id, owner, name } },
+					{ ...baselinePermissions, workflows: "write" },
+				);
+			} catch (error) {
+				if (error instanceof SignerRefusal && error.reason === "permissions-refused") {
+					withWorkflows = false;
+					minted = await signer.mint(
+						{ kind: "git", repository: { id, owner, name } },
+						baselinePermissions,
+					).catch((caught: unknown) => {
+						throw toMintError(caught);
+					});
+				} else {
+					throw toMintError(error);
+				}
+			}
+		} else {
+			minted = await signer.mint(
+				{ kind: "git", repository: { id, owner, name } },
+				baselinePermissions,
+			).catch((caught: unknown) => {
+				throw toMintError(caught);
+			});
+		}
 		// The launch, its machine, its person and their push access, asked again now GitHub has
 		// minted: one that ended meanwhile gets nothing, and the token is revoked at once. These checks
 		// read storage; an end this process heard during them, or at any point since the first, is

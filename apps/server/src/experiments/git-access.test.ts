@@ -768,9 +768,43 @@ describe("git access metadata and write installation tokens", () => {
 		expect(unlisted).toEqual({ token: "ghs_write", expiresAt: NOW + 3_600_000 });
 		expect(askedPermissions.at(-1)).toEqual({ contents: "write", metadata: "read" });
 
-		// Listed repository whose current canonical GitHub name matches gets workflows:write.
+		// Listed repository whose current canonical GitHub name matches gets workflows:write in one lookup.
 		workflowAllowed.add("octo-org/score");
-		let listed = await mints.mint({
+		let canonicalCalls = 0;
+		let countingFetch = async (input: string | URL | Request, init?: RequestInit) => {
+			let url = new URL(
+				typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+			);
+			if ((init?.method ?? "GET") === "GET" && url.pathname === "/repos/octo-org/score") {
+				canonicalCalls++;
+			}
+			return fetch(input, init);
+		};
+		let countingApp = new GitHubAppClient(
+			{ id: "4242", key: fileAppKey(privateKey) },
+			{ fetch: countingFetch, api: "https://api.github.test", clock: () => NOW },
+		);
+		let countingMints = new AppInstallationTokens({
+			access: token => gitAccess(accessSources, token),
+			machineMay: async () => state.may,
+			workflowEdits: isWorkflowAllowed,
+			app: countingApp,
+			signer: new AppSigner({
+				app: countingApp,
+				workflowEdits: isWorkflowAllowed,
+				clock: () => NOW,
+			}),
+			log: () => {},
+			now: () => NOW,
+		});
+		// Prime repositoryNumber cache first with a baseline read, then test write canonical lookup count.
+		await countingMints.mint({
+			gitToken: runToken(),
+			repositoryId: "R_kgDOscore",
+			permissions: { contents: "read", metadata: "read" },
+		});
+		canonicalCalls = 0;
+		let listed = await countingMints.mint({
 			gitToken: runToken(),
 			repositoryId: "R_kgDOscore",
 			permissions: write,
@@ -780,6 +814,7 @@ describe("git access metadata and write installation tokens", () => {
 			expiresAt: NOW + 3_600_000,
 			workflowEdits: true,
 		});
+		expect(canonicalCalls).toBe(1);
 		expect(askedPermissions.at(-1)).toEqual({
 			contents: "write",
 			metadata: "read",

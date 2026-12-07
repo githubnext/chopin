@@ -1,14 +1,15 @@
 /**
  * Sweeps stale `refs/chopin/staging/*` refs left behind by a crashed push. Runs inside Chopin's
  * server so the git proxy never receives a write installation token without a live launch's token.
- * Claims each eligible row under the current writer lease and rechecks `document_ref_holds` before
- * issuing any external GitHub deletion, so a fenced-out worker never starts a delete and a startup
- * or periodic sweep never deletes a draining proxy's live push.
+ * Reserves each eligible row under the current writer lease (`claimStagingSweep`), rechecks the
+ * same claim, writer lease, and branch holds right before issuing GitHub's `DELETE`, and retires
+ * only that exact claimed row generation on confirmed deletion or confirmed absence.
  */
 
 import type { AppSigner } from "../github/app-signer";
 import { WRITE_PERMISSIONS } from "../github/installation-tokens";
 import { readCapped } from "../git-proxy/internal";
+import { StorageError } from "../storage/errors";
 import type { GitStagingRef, Lease } from "../storage/model";
 import type { DocumentRefStore } from "../storage/port";
 
@@ -19,6 +20,7 @@ const OWNER_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$/;
 const REPO_SEGMENT = /^[A-Za-z0-9._-]{1,100}$/;
 const MAX_ANSWER_BYTES = 256 * 1024;
 const REQUEST_TIMEOUT_MS = 10_000;
+const CLAIM_TTL_MS = 60_000;
 
 function isValidFullName(value: unknown): value is string {
 	if (typeof value !== "string") return false;
@@ -49,13 +51,28 @@ export function stagingHolderOf(ref: string): string | undefined {
 	return holder;
 }
 
-export type RemoteStagingDeleteResult = "deleted" | "missing" | "retry";
+export type RemoteStagingDeleteResult = "deleted" | "missing" | "retry" | "aborted";
+
+export type StagingSweepClaimContext = {
+	generation: number;
+	claim: string;
+	/**
+	 * Must be called immediately before sending the external GitHub DELETE request. Reconfirms
+	 * under the current writer lease that this exact `(generation, claim)` is still reserved and
+	 * that no active branch hold appeared; throws `StorageError` if the lease was lost.
+	 */
+	confirmBeforeDelete: () => Promise<boolean>;
+};
 
 export type StagingSweepDeps = {
 	refs: DocumentRefStore;
 	lease: () => Lease;
 	now: () => Promise<Date>;
-	deleteRemote: (staged: GitStagingRef) => Promise<RemoteStagingDeleteResult>;
+	deleteRemote: (
+		staged: GitStagingRef,
+		claim: StagingSweepClaimContext,
+	) => Promise<RemoteStagingDeleteResult>;
+	claimTtlMs?: number;
 };
 
 export type StagingSweepResult = { swept: number; skipped: number; failed: number };
@@ -64,7 +81,8 @@ export type StagingSweepResult = { swept: number; skipped: number; failed: numbe
  * Deletes stale staging refs recorded before `now - olderThanMs` whose holder no longer holds any
  * branch in that repository. On startup (`olderThanMs === 0`), inspects all recorded staging refs
  * up to `limit` while still preserving any held by a concurrent live push. Claims each row under
- * the current writer lease before issuing any external GitHub deletion.
+ * the current writer lease before preparation, reconfirms the exact claim and writer right before
+ * GitHub `DELETE`, and retires only that claimed row generation.
  */
 export async function sweepStaleStagingRefs(
 	deps: StagingSweepDeps,
@@ -78,28 +96,67 @@ export async function sweepStaleStagingRefs(
 	let swept = 0;
 	let skipped = 0;
 	let failed = 0;
+	let claimTtlMs = deps.claimTtlMs ?? CLAIM_TTL_MS;
 	for (let staged of rows) {
 		let holder = stagingHolderOf(staged.ref);
-		let claim = await deps.refs.claimStagingSweep(deps.lease(), {
+		let claimId = crypto.randomUUID();
+		let claimed = await deps.refs.claimStagingSweep(deps.lease(), {
 			repositoryId: staged.repositoryId,
 			ref: staged.ref,
 			...(holder ? { holder } : {}),
 			now,
 			before,
+			claim: claimId,
+			claimTtlMs,
 		});
-		if (claim === "gone") continue;
-		if (claim === "skip") {
+		if (claimed.status === "gone") continue;
+		if (claimed.status === "skip" || claimed.status === "claimed") {
 			skipped++;
 			continue;
 		}
-		let outcome = await deps.deleteRemote(staged).catch(() => "retry" as const);
+		let confirmBeforeDelete = async () =>
+			await deps.refs.confirmStagingSweepClaim(deps.lease(), {
+				repositoryId: staged.repositoryId,
+				ref: staged.ref,
+				generation: claimed.generation,
+				claim: claimed.claim,
+				...(holder ? { holder } : {}),
+				now: await deps.now(),
+			});
+		let outcome: RemoteStagingDeleteResult;
+		try {
+			outcome = await deps.deleteRemote(staged, {
+				generation: claimed.generation,
+				claim: claimed.claim,
+				confirmBeforeDelete,
+			});
+		} catch (error) {
+			if (error instanceof StorageError) throw error;
+			outcome = "retry";
+		}
 		if (outcome === "deleted" || outcome === "missing") {
 			await deps.refs.unstaged(deps.lease(), {
 				repositoryId: staged.repositoryId,
 				ref: staged.ref,
+				generation: claimed.generation,
+				claim: claimed.claim,
 			});
 			swept++;
+		} else if (outcome === "aborted") {
+			await deps.refs.releaseStagingSweepClaim(deps.lease(), {
+				repositoryId: staged.repositoryId,
+				ref: staged.ref,
+				generation: claimed.generation,
+				claim: claimed.claim,
+			}).catch(() => {});
+			skipped++;
 		} else {
+			await deps.refs.releaseStagingSweepClaim(deps.lease(), {
+				repositoryId: staged.repositoryId,
+				ref: staged.ref,
+				generation: claimed.generation,
+				claim: claimed.claim,
+			}).catch(() => {});
 			failed++;
 		}
 	}
@@ -115,7 +172,8 @@ export type DeleteGitHubStagingDeps = {
 
 /**
  * Deletes one `refs/chopin/staging/*` ref from GitHub using a short-lived `contents: write` token
- * minted for the row's repository node ID, resolving the current `owner/name` by node ID and
+ * minted for the row's repository node ID, resolving the current `owner/name` by node ID,
+ * reconfirming sweep claim ownership via `confirmBeforeDelete` immediately before `DELETE`, and
  * revoking the token before returning. Never touches any ref outside `refs/chopin/staging/`, and
  * retains the staging record (`"retry"`) on any unavailable or ambiguous lookup, retiring only on
  * confirmed deletion (`204`) or confirmed ref absence (`422 Reference does not exist`).
@@ -123,6 +181,7 @@ export type DeleteGitHubStagingDeps = {
 export async function deleteGitHubStagingRef(
 	deps: DeleteGitHubStagingDeps,
 	staged: GitStagingRef,
+	confirmBeforeDelete?: () => Promise<boolean>,
 ): Promise<RemoteStagingDeleteResult> {
 	if (!stagingHolderOf(staged.ref)) return "retry";
 	let send = deps.fetch ?? fetch;
@@ -180,6 +239,11 @@ export async function deleteGitHubStagingRef(
 		let { id, nameWithOwner } = node as { id?: unknown; nameWithOwner?: unknown };
 		if (id !== staged.repositoryId || !isValidFullName(nameWithOwner)) return "retry";
 
+		if (confirmBeforeDelete) {
+			let stillOwned = await confirmBeforeDelete();
+			if (!stillOwned) return "aborted";
+		}
+
 		let refPath = staged.ref.slice("refs/".length)
 			.split("/")
 			.map(encodeURIComponent)
@@ -201,14 +265,14 @@ export async function deleteGitHubStagingRef(
 		}
 		if (response.status === 422) {
 			let text = new TextDecoder().decode(await readCapped(response, 8192));
-			let parsed: unknown;
+			let parsed422: unknown;
 			try {
-				parsed = JSON.parse(text);
+				parsed422 = JSON.parse(text);
 			} catch {
 				return "retry";
 			}
-			let message = parsed && typeof parsed === "object" && !Array.isArray(parsed)
-				? (parsed as { message?: unknown }).message
+			let message = parsed422 && typeof parsed422 === "object" && !Array.isArray(parsed422)
+				? (parsed422 as { message?: unknown }).message
 				: undefined;
 			return typeof message === "string"
 					&& message.toLowerCase().includes("reference does not exist")

@@ -12,10 +12,10 @@
  *   current canonical GitHub name is allowed workflow edits.
  * - `POST /api/internal/git/refs/*`: compare-and-swap branch ownership, pull-request branches, and
  *   branch holds (`DocumentRefStore`), bound to a live authorized launch token and server-signed
- *   operation tokens, and fenced by the server's writer lease.
+ *   hold-generation operation tokens, and fenced by the server's writer lease.
  * - `POST /api/internal/git/staging/*`: recording and deleting `refs/chopin/staging/*` refs bound
- *   to an active authorized push hold, and sweeping stale server-recorded staging refs after a
- *   crash (`git_staging_refs`).
+ *   to an active authorized hold generation and server-issued staging-row generation, and sweeping
+ *   stale server-recorded staging refs after a crash (`git_staging_refs`).
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -75,6 +75,7 @@ async function jsonBody(request: Request): Promise<unknown> {
 
 const token = z.string().min(1).max(2048);
 const operationToken = z.string().min(1).max(2048);
+const stagingToken = z.string().min(1).max(2048);
 const repositoryId = z.string().min(1).max(128).regex(/^[A-Za-z0-9_=-]+$/);
 const branchRef = z
 	.string()
@@ -96,32 +97,47 @@ const holder = z.string().min(1).max(128).regex(/^[A-Za-z0-9._-]+$/);
 const documentId = z.string().min(1).max(256);
 const sha = z.string().regex(/^([0-9a-f]{40}|[0-9a-f]{64})$/);
 const pushOperation = z.enum(["create", "update", "delete", "fast-forward"]);
-const epoch = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
+const positiveInt = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 const holdMs = z.number().int().min(MIN_HOLD_MS).max(MAX_HOLD_MS);
 
-const operationClaimsSchema = z.object({
+const holdClaimsSchema = z.object({
+	kind: z.literal("hold"),
 	repositoryId,
 	documentId,
 	ref: branchRef,
 	holder,
 	operation: pushOperation,
-	epoch: epoch.optional(),
-	expiresAt: z.number().int().min(1),
+	epoch: positiveInt.optional(),
+	holdGeneration: positiveInt,
+	expiresAt: positiveInt,
 }).strict();
 
-type OperationClaims = z.infer<typeof operationClaimsSchema>;
+const stagingClaimsSchema = z.object({
+	kind: z.literal("staging"),
+	repositoryId,
+	documentId,
+	ref: stagingRef,
+	holder,
+	holdGeneration: positiveInt,
+	stagingGeneration: positiveInt,
+	expiresAt: positiveInt,
+}).strict();
 
-function signOperationToken(key: Uint8Array, claims: OperationClaims): string {
+type HoldClaims = z.infer<typeof holdClaimsSchema>;
+type StagingClaims = z.infer<typeof stagingClaimsSchema>;
+
+function signClaims(key: Uint8Array, claims: HoldClaims | StagingClaims): string {
 	let payload = Buffer.from(JSON.stringify(claims), "utf8").toString("base64url");
 	let sig = createHmac("sha256", key).update(payload).digest().toString("base64url");
 	return `${payload}.${sig}`;
 }
 
-function verifyOperationToken(
+function verifyClaims<T extends { expiresAt: number }>(
 	key: Uint8Array,
 	raw: string,
 	nowMs: number,
-): OperationClaims | undefined {
+	schema: z.ZodType<T>,
+): T | undefined {
 	let parts = raw.split(".");
 	if (parts.length !== 2) return undefined;
 	let [payload, sig] = parts as [string, string];
@@ -137,7 +153,7 @@ function verifyOperationToken(
 	} catch {
 		return undefined;
 	}
-	let parsed = operationClaimsSchema.safeParse(decoded);
+	let parsed = schema.safeParse(decoded);
 	if (!parsed.success || parsed.data.expiresAt <= nowMs) return undefined;
 	return parsed.data;
 }
@@ -252,7 +268,7 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 		return { ok: true, context };
 	}
 
-	function requireOperation(
+	function requireHoldOperation(
 		raw: string,
 		nowMs: number,
 		expected: {
@@ -260,12 +276,12 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			holder: string;
 			ref?: string;
 			documentId?: string;
-			operation?: OperationClaims["operation"];
+			operation?: HoldClaims["operation"];
 			epoch?: number;
 			matchEpoch?: boolean;
 		},
-	): { ok: true; claims: OperationClaims } | { ok: false; response: Response } {
-		let claims = verifyOperationToken(activeRefs.operationKey, raw, nowMs);
+	): { ok: true; claims: HoldClaims } | { ok: false; response: Response } {
+		let claims = verifyClaims(activeRefs.operationKey, raw, nowMs, holdClaimsSchema);
 		if (
 			!claims || claims.repositoryId !== expected.repositoryId || claims.holder !== expected.holder
 			|| (expected.ref !== undefined && claims.ref !== expected.ref)
@@ -279,6 +295,30 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 					{
 						error: "operation-forbidden",
 						message: "This push operation isn't authorized for that ref.",
+					},
+					403,
+				),
+			};
+		}
+		return { ok: true, claims };
+	}
+
+	function requireStagingOperation(
+		raw: string,
+		nowMs: number,
+		expected: { repositoryId: string; ref: string; holder: string },
+	): { ok: true; claims: StagingClaims } | { ok: false; response: Response } {
+		let claims = verifyClaims(activeRefs.operationKey, raw, nowMs, stagingClaimsSchema);
+		if (
+			!claims || claims.repositoryId !== expected.repositoryId || claims.ref !== expected.ref
+			|| claims.holder !== expected.holder
+		) {
+			return {
+				ok: false,
+				response: answer(
+					{
+						error: "operation-forbidden",
+						message: "This staging token isn't authorized for that staging ref.",
 					},
 					403,
 				),
@@ -324,7 +364,7 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			holder,
 			documentId,
 			operation: pushOperation,
-			epoch: epoch.optional(),
+			epoch: positiveInt.optional(),
 			holdMs,
 		}).strict().parse(await jsonBody(request));
 		let launch = await requireLaunch(asked.token, {
@@ -335,7 +375,7 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 		if (!launch.ok) return launch.response;
 		let now = await activeRefs.now();
 		let until = new Date(now.getTime() + asked.holdMs);
-		let taken = await activeRefs.store.take(activeRefs.lease(), {
+		let taken = await activeRefs.store.takeHold(activeRefs.lease(), {
 			repositoryId: launch.context.repository.id,
 			ref: asked.ref,
 			holder: asked.holder,
@@ -346,13 +386,15 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			until,
 		});
 		if (!taken) return answer({ taken: false });
-		let signed = signOperationToken(activeRefs.operationKey, {
+		let signed = signClaims(activeRefs.operationKey, {
+			kind: "hold",
 			repositoryId: launch.context.repository.id,
 			documentId: launch.context.documentId,
 			ref: asked.ref,
 			holder: asked.holder,
 			operation: asked.operation,
 			...(asked.epoch === undefined ? {} : { epoch: asked.epoch }),
+			holdGeneration: taken.generation,
 			expiresAt: until.getTime() + SETTLE_GRACE_MS,
 		});
 		return answer({ taken: true, operationToken: signed });
@@ -366,7 +408,7 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			holder,
 			documentId,
 			operation: pushOperation,
-			epoch: epoch.optional(),
+			epoch: positiveInt.optional(),
 			holdMs,
 		}).strict().parse(await jsonBody(request));
 		let launch = await requireLaunch(asked.token, {
@@ -376,7 +418,7 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 		});
 		if (!launch.ok) return launch.response;
 		let now = await activeRefs.now();
-		let op = requireOperation(asked.operationToken, now.getTime(), {
+		let op = requireHoldOperation(asked.operationToken, now.getTime(), {
 			repositoryId: launch.context.repository.id,
 			documentId: launch.context.documentId,
 			ref: asked.ref,
@@ -394,17 +436,20 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			documentId: launch.context.documentId,
 			operation: asked.operation,
 			...(asked.epoch === undefined ? {} : { epoch: asked.epoch }),
+			generation: op.claims.holdGeneration,
 			now,
 			until,
 		});
 		if (!renewed) return answer({ renewed: false });
-		let signed = signOperationToken(activeRefs.operationKey, {
+		let signed = signClaims(activeRefs.operationKey, {
+			kind: "hold",
 			repositoryId: launch.context.repository.id,
 			documentId: launch.context.documentId,
 			ref: asked.ref,
 			holder: asked.holder,
 			operation: asked.operation,
 			...(asked.epoch === undefined ? {} : { epoch: asked.epoch }),
+			holdGeneration: op.claims.holdGeneration,
 			expiresAt: until.getTime() + SETTLE_GRACE_MS,
 		});
 		return answer({ renewed: true, operationToken: signed });
@@ -415,7 +460,7 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			.strict()
 			.parse(await jsonBody(request));
 		let now = await activeRefs.now();
-		let op = requireOperation(asked.operationToken, now.getTime(), {
+		let op = requireHoldOperation(asked.operationToken, now.getTime(), {
 			repositoryId: asked.repositoryId,
 			ref: asked.ref,
 			holder: asked.holder,
@@ -425,6 +470,10 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			repositoryId: op.claims.repositoryId,
 			ref: op.claims.ref,
 			holder: op.claims.holder,
+			generation: op.claims.holdGeneration,
+			documentId: op.claims.documentId,
+			epoch: op.claims.epoch,
+			matchEpoch: true,
 		});
 		return answer({ ok: true });
 	});
@@ -434,7 +483,7 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			.strict()
 			.parse(await jsonBody(request));
 		let now = await activeRefs.now();
-		let op = requireOperation(asked.operationToken, now.getTime(), {
+		let op = requireHoldOperation(asked.operationToken, now.getTime(), {
 			repositoryId: asked.repositoryId,
 			ref: asked.ref,
 			holder: asked.holder,
@@ -446,6 +495,10 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			ref: op.claims.ref,
 			holder: op.claims.holder,
 			sha: asked.sha,
+			generation: op.claims.holdGeneration,
+			documentId: op.claims.documentId,
+			epoch: op.claims.epoch,
+			matchEpoch: true,
 		});
 		return answer({ owner: owner ?? null });
 	});
@@ -455,7 +508,7 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			.strict()
 			.parse(await jsonBody(request));
 		let now = await activeRefs.now();
-		let op = requireOperation(asked.operationToken, now.getTime(), {
+		let op = requireHoldOperation(asked.operationToken, now.getTime(), {
 			repositoryId: asked.repositoryId,
 			ref: asked.ref,
 			holder: asked.holder,
@@ -468,6 +521,10 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			holder: op.claims.holder,
 			old: asked.old,
 			sha: asked.sha,
+			generation: op.claims.holdGeneration,
+			documentId: op.claims.documentId,
+			epoch: op.claims.epoch,
+			matchEpoch: true,
 		});
 		return answer({ updated });
 	});
@@ -477,7 +534,7 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			.strict()
 			.parse(await jsonBody(request));
 		let now = await activeRefs.now();
-		let op = requireOperation(asked.operationToken, now.getTime(), {
+		let op = requireHoldOperation(asked.operationToken, now.getTime(), {
 			repositoryId: asked.repositoryId,
 			ref: asked.ref,
 			holder: asked.holder,
@@ -489,6 +546,10 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			ref: op.claims.ref,
 			holder: op.claims.holder,
 			old: asked.old,
+			generation: op.claims.holdGeneration,
+			documentId: op.claims.documentId,
+			epoch: op.claims.epoch,
+			matchEpoch: true,
 		});
 		return answer({ ok: true });
 	});
@@ -498,7 +559,7 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			.strict()
 			.parse(await jsonBody(request));
 		let now = await activeRefs.now();
-		let op = requireOperation(asked.operationToken, now.getTime(), {
+		let op = requireHoldOperation(asked.operationToken, now.getTime(), {
 			repositoryId: asked.repositoryId,
 			ref: asked.ref,
 			holder: asked.holder,
@@ -508,6 +569,10 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			repositoryId: op.claims.repositoryId,
 			ref: op.claims.ref,
 			holder: op.claims.holder,
+			generation: op.claims.holdGeneration,
+			documentId: op.claims.documentId,
+			epoch: op.claims.epoch,
+			matchEpoch: true,
 		});
 		return answer({ ok: true });
 	});
@@ -523,45 +588,62 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 		if (!launch.ok) return launch.response;
 		let stagedHolder = stagingHolderOf(asked.ref)!;
 		let now = await activeRefs.now();
-		let op = requireOperation(asked.operationToken, now.getTime(), {
+		let op = requireHoldOperation(asked.operationToken, now.getTime(), {
 			repositoryId: launch.context.repository.id,
 			documentId: launch.context.documentId,
 			holder: stagedHolder,
 		});
 		if (!op.ok) return op.response;
-		if (!await activeRefs.store.hasActiveHold(launch.context.repository.id, stagedHolder, now)) {
-			return answer(
-				{
-					error: "hold-required",
-					message: "Staging requires an active branch hold for this push.",
-				},
-				403,
-			);
-		}
-		await activeRefs.store.staging(activeRefs.lease(), {
+		let recorded = await activeRefs.store.recordStagingForHold(activeRefs.lease(), {
 			repositoryId: launch.context.repository.id,
 			owner: launch.context.repository.owner,
 			name: launch.context.repository.name,
 			ref: asked.ref,
 			createdAt: now,
+			holdRef: op.claims.ref,
+			holder: stagedHolder,
+			documentId: launch.context.documentId,
+			holdGeneration: op.claims.holdGeneration,
+			now,
 		});
-		return answer({ ok: true });
+		if (!recorded) {
+			return answer(
+				{
+					error: "hold-required",
+					message: "Staging requires an active authorized branch hold for this push.",
+				},
+				403,
+			);
+		}
+		let signedStaging = signClaims(activeRefs.operationKey, {
+			kind: "staging",
+			repositoryId: launch.context.repository.id,
+			documentId: launch.context.documentId,
+			ref: asked.ref,
+			holder: stagedHolder,
+			holdGeneration: op.claims.holdGeneration,
+			stagingGeneration: recorded.generation,
+			expiresAt: op.claims.expiresAt,
+		});
+		return answer({ ok: true, stagingToken: signedStaging });
 	});
 	internal("POST", "/api/internal/git/staging/delete", async request => {
 		let asked = z
-			.object({ operationToken, repositoryId, ref: stagingRef })
+			.object({ stagingToken, repositoryId, ref: stagingRef })
 			.strict()
 			.parse(await jsonBody(request));
 		let stagedHolder = stagingHolderOf(asked.ref)!;
 		let now = await activeRefs.now();
-		let op = requireOperation(asked.operationToken, now.getTime(), {
+		let st = requireStagingOperation(asked.stagingToken, now.getTime(), {
 			repositoryId: asked.repositoryId,
+			ref: asked.ref,
 			holder: stagedHolder,
 		});
-		if (!op.ok) return op.response;
+		if (!st.ok) return st.response;
 		await activeRefs.store.unstaged(activeRefs.lease(), {
-			repositoryId: op.claims.repositoryId,
-			ref: asked.ref,
+			repositoryId: st.claims.repositoryId,
+			ref: st.claims.ref,
+			generation: st.claims.stagingGeneration,
 		});
 		return answer({ ok: true });
 	});
