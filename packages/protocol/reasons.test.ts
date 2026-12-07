@@ -352,6 +352,13 @@ describe("a refusal's words for a Retry", () => {
 		);
 	});
 
+	test("change only a fix that begins by sending it again", () => {
+		let message = "Its machine is away, so this message wasn't sent. Wait, then Send it again.";
+		expect(retryRefusalWords({ reason: "offline", message })).toBe(
+			"Its machine is away, so the reply wasn't retried. Wait, then Send it again.",
+		);
+	});
+
 	test("keep a fix that isn't to send it again as it is", () => {
 		expect(retryRefusalWords(refusal("no-machine"))).toBe(
 			"No machine for this session yet, so the reply wasn't retried. Ask whoever runs this Chopin server to add runners.",
