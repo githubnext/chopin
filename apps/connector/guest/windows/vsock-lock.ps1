@@ -10,23 +10,26 @@
 # The host reaches the guest's launcher over vsock, through the VirtIO socket driver (viosock), which opens its device
 # to every account: a launch could then make vsock sockets, reach the host, or take the port the host connects to. The
 # device's own security property, which Windows applies whenever the device starts and keeps across boots, shuts it:
-# D:P(A;;GA;;;SY)(A;;GA;;;S-1-5-80-2474300742-88980291-1742570303-4175324640-1920377932), SYSTEM and the service SID of
-# ChopinGuestBridge (S-1-5-80- and the SHA-1 of the service's name). It holds while the device stays in PCI slot 5.
+# D:P(A;;GA;;;SY)(A;;GWGR;;;S-1-5-80-2474300742-88980291-1742570303-4175324640-1920377932), full access for SYSTEM, and
+# for the service SID of ChopinGuestBridge (S-1-5-80- and the SHA-1 of the service's name) read and write only: what
+# making a vsock socket asks of the device, and nothing that would let it change who may use the device. Windows
+# stores the setting in that form, GWGR. It holds while the device stays in PCI slot 5.
 #
 # With -Set, once Windows has installed the device, it sets that property where it differs and restarts the device
 # where the property differed or isn't in force yet, so the setting is in force at once; Windows refuses the restart
 # while anything holds the device open, and the script fails then. Then, as without -Set, it checks.
 #
-# It checks, as SYSTEM and without changing the device's security, that the setting is in force: the property, the
-# device's own DACL as an open handle reads it (exactly SYSTEM and that service SID, full access, protected), that
-# SYSTEM can make a vsock socket, and that a throwaway account in BUILTIN\Agent Users alone, as the account of each
+# It checks, as SYSTEM and without changing the device's security, that the setting is in force: the property; the
+# device's own owner and DACL as an open handle reads them (owned by SYSTEM or the administrators, whom Windows lets
+# change it anyway; exactly SYSTEM with full access and that service SID with read and write, protected); that
+# SYSTEM can make a vsock socket; and that a throwaway account in BUILTIN\Agent Users alone, as the account of each
 # launch's isolation session is, can't: Winsock answers it access denied (10013). The account is deleted however that
 # ends, so each check writes to Windows' account database, never to the device.
 #
 # Exit codes: 0 set, or shut; 1 not, or the check failed (the message says which).
 param([switch]$Set)
 $ErrorActionPreference = 'Stop'
-$Sddl = 'D:P(A;;GA;;;SY)(A;;GA;;;S-1-5-80-2474300742-88980291-1742570303-4175324640-1920377932)'
+$Sddl = 'D:P(A;;GA;;;SY)(A;;GWGR;;;S-1-5-80-2474300742-88980291-1742570303-4175324640-1920377932)'
 
 function Stop-Lock([string]$Message) {
 	[Console]::Error.WriteLine("vsock-lock: $Message")
@@ -77,16 +80,16 @@ public static class ChopinVsock {
 			if (!SetupDiSetDeviceRegistryProperty(set, ref info, 0x18, value, value.Length)) throw new Win32Exception(Marshal.GetLastWin32Error());
 		} finally { SetupDiDestroyDeviceInfoList(set); }
 	}
-	// The DACL of the device itself, as an open handle to it reads it.
-	public static string DeviceDacl() {
+	// The owner and DACL of the device itself, as an open handle to it reads them: O:...D:...
+	public static string DeviceSecurity() {
 		IntPtr handle = CreateFile("\\\\.\\Viosock", 0x20000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
 		if (handle == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error(), "the VirtIO socket device can't be opened");
 		try {
 			IntPtr dacl, descriptor, text;
-			uint error = GetSecurityInfo(handle, 6, 4, IntPtr.Zero, IntPtr.Zero, out dacl, IntPtr.Zero, out descriptor);
+			uint error = GetSecurityInfo(handle, 6, 5, IntPtr.Zero, IntPtr.Zero, out dacl, IntPtr.Zero, out descriptor);
 			if (error != 0) throw new Win32Exception((int)error);
 			try {
-				if (!ConvertSecurityDescriptorToStringSecurityDescriptor(descriptor, 1, 4, out text, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
+				if (!ConvertSecurityDescriptorToStringSecurityDescriptor(descriptor, 1, 5, out text, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
 				try { return Marshal.PtrToStringUni(text); } finally { LocalFree(text); }
 			} finally { LocalFree(descriptor); }
 		} finally { CloseHandle(handle); }
@@ -119,16 +122,21 @@ do {
 if (-not $Installed) { Stop-Lock "the guest has $($Devices.Count) working VirtIO socket devices, not 1 installed with its Winsock service running: give the guest one with cloud-hypervisor --vsock in PCI slot 5." }
 $Instance = $Devices[0].InstanceId
 
-# Whether the device's own DACL, with GA mapped to its full access (FA), is exactly SYSTEM and the service, protected.
-function Test-Shut([string]$Dacl) {
-	[string[]]$Aces = @([regex]::Matches($Dacl, '\(([^)]*)\)') | ForEach-Object { $_.Groups[1].Value })
+# Whether the device's own security, as an open handle to it reads it (O:...D:..., GA mapped to its full access FA and
+# GWGR to 0x12019f), is owned by SYSTEM or the administrators and allows exactly SYSTEM full access and the service
+# read and write, protected.
+function Test-Shut([string]$Security) {
+	if ($Security -cnotmatch '^O:(SY|BA)(D:P\(.*)$') { return $false }
+	[string[]]$Aces = @([regex]::Matches($Matches[2], '\(([^)]*)\)') | ForEach-Object { $_.Groups[1].Value })
 	[Array]::Sort($Aces, [StringComparer]::Ordinal)
-	$Dacl.StartsWith('D:P(') -and ($Aces -join '|') -ceq 'A;;FA;;;S-1-5-80-2474300742-88980291-1742570303-4175324640-1920377932|A;;FA;;;SY'
+	($Aces -join '|') -ceq 'A;;0x12019f;;;S-1-5-80-2474300742-88980291-1742570303-4175324640-1920377932|A;;FA;;;SY'
 }
+# Whether the setting is in force: false too where the device can't be opened to read it.
+function Test-InForce { try { Test-Shut ([ChopinVsock]::DeviceSecurity()) } catch { $false } }
 
 # The setting where it differs, and a restart where it isn't in force: set before, by an earlier -Set that couldn't
 # restart the device, it is in force only from the device's next start.
-if ($Set -and ([ChopinVsock]::GetSecurity($Instance) -cne $Sddl -or -not (Test-Shut ([ChopinVsock]::DeviceDacl())))) {
+if ($Set -and ([ChopinVsock]::GetSecurity($Instance) -cne $Sddl -or -not (Test-InForce))) {
 	if ([ChopinVsock]::GetSecurity($Instance) -cne $Sddl) { [ChopinVsock]::SetSecurity($Instance, $Sddl) }
 	& pnputil.exe /restart-device $Instance | Out-Null
 	if ($LASTEXITCODE -ne 0) { Stop-Lock "Windows didn't restart the VirtIO socket device (pnputil exited $($LASTEXITCODE)): something holds it open, so its security is in force only from the next boot." }
@@ -137,8 +145,8 @@ if ($Set -and ([ChopinVsock]::GetSecurity($Instance) -cne $Sddl -or -not (Test-S
 }
 $Now = [ChopinVsock]::GetSecurity($Instance)
 if ($Now -cne $Sddl) { Stop-Lock "the VirtIO socket device's security is '$Now', not $($Sddl): run this script with -Set." }
-$Dacl = [ChopinVsock]::DeviceDacl()
-if (-not (Test-Shut $Dacl)) { Stop-Lock "the VirtIO socket device's DACL is $($Dacl): its setting isn't in force: run this script with -Set." }
+$Security = [ChopinVsock]::DeviceSecurity()
+if (-not (Test-Shut $Security)) { Stop-Lock "the VirtIO socket device's owner and DACL are $($Security): its setting isn't in force: run this script with -Set." }
 $Mine = [ChopinVsock]::Vsock()
 if ($Mine -ne 0) { Stop-Lock "SYSTEM couldn't make a vsock socket (Winsock error $Mine): the VirtIO socket driver isn't working." }
 
@@ -162,5 +170,5 @@ try {
 }
 if ($null -eq $Refused) { Stop-Lock "the check as a launch account couldn't run: $Failed" }
 if ($Refused -ne 10013) { Stop-Lock "a launch account (BUILTIN\Agent Users) got Winsock answer $Refused, not 10013 (access denied), making a vsock socket." }
-"VirtIO socket device $Instance shut: $Dacl"
+"VirtIO socket device $Instance shut: $Security"
 exit 0
