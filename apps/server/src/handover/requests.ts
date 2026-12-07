@@ -15,16 +15,17 @@ export type Exempt = (request: Request, url: URL) => boolean | Promise<boolean>;
 export type RetryLater = { contentType: string; body: string };
 
 /**
- * Optional pacing for standby-held requests when `release()` runs. Matching requests are spread
- * across a bounded full-jitter window (`min(maxWindowMs, round(count / ratePerSecond * 1000))`)
- * while non-matching held requests wake immediately.
+ * Optional random-delay spreading for standby-held requests when `release()` runs. Matching
+ * requests each wait a uniform random delay inside a bounded window
+ * (`min(maxWindowMs, round(count / ratePerSecond * 1000))`) to reduce reconnect bursts, while
+ * non-matching held requests wake immediately.
  */
 export type ReleasePace = {
-	/** Which held requests are paced at release; others wake immediately. */
+	/** Which held requests receive a random release delay; others wake immediately. */
 	match: (request: Request, url: URL) => boolean;
-	/** Target release rate in requests per second used to size the pacing window. */
+	/** Sizing target (requests per second) for the random delay window, not an admission rate cap. */
 	ratePerSecond: number;
-	/** Hard upper bound on the release pacing window in milliseconds. */
+	/** Hard upper bound on the release delay window in milliseconds. */
 	maxWindowMs: number;
 	/** Optional uniform RNG in [0, 1) for deterministic tests (defaults to `Math.random`). */
 	random?: () => number;
