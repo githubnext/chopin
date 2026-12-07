@@ -16,6 +16,12 @@ import type { StorageFactory } from "./contract-support";
 import type { Lease, SnapshotBase, SnapshotMemory } from "./model";
 import type { StorageAdapter } from "./port";
 
+/**
+ * When the documents a fork starts are created: long before any time another contract asks for recent documents
+ * of, as the adapters' contracts share one database.
+ */
+const CREATED_LONG_AGO = new Date("2026-01-01T00:00:00.000Z");
+
 /** A memory image's place in a document's snapshot storage, unique to `document` and `n`. */
 function memoryPlace(document: string, n: number): string {
 	return `mem-${createHash("sha256").update(`${document}\u0000${n}`).digest("hex").slice(0, 32)}`;
@@ -281,7 +287,7 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 						repositoryName: "score",
 						title: `Fork ${created.slice(-6)}`,
 						createdBy: userId,
-						now: new Date(),
+						now: CREATED_LONG_AGO,
 					});
 					return created;
 				};
@@ -369,7 +375,7 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 					repositoryName: "score",
 					title: "Started from a revoked saved point",
 					createdBy: userId,
-					now: new Date(),
+					now: CREATED_LONG_AGO,
 				});
 				expect(await storage.machines.startFork(lease, fork, channelId, 1)).toBe("forked");
 				await storage.machines.revokeSnapshotSigner(lease, runner.machine.id, new Date());
