@@ -220,6 +220,77 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.sessions.get(later.id, clock())).toBeDefined();
 	});
 
+	it("serves nothing of a sign-in a refusal ends once storage has deleted it, before storage's answer comes back", async () => {
+		let { storage, sessions, issued, clock } = await fixture();
+		let revision = (await sessions.inspect(issued.id))!.access.revision;
+		let at = clock();
+		expect(await storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
+		let remove = storage.sessions.deleteRefusedOf.bind(storage.sessions);
+		let deleted = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		storage.sessions.deleteRefusedOf = async (...args) => {
+			let result = await remove(...args);
+			deleted.resolve();
+			await answer.promise;
+			return result;
+		};
+		let ending = sessions.revokedAtGitHub("U_test", at, at);
+		await deleted.promise;
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+		expect(sessions.isLive(issued.id)).toBe(false);
+		expect(sessions.token(issued.id, revision)).toBeUndefined();
+		expect(await sessions.inspect(issued.id)).toBeUndefined();
+		expect(await sessions.forUser("U_test")).toBeUndefined();
+		answer.resolve();
+		await ending;
+		expect(sessions.isLive(issued.id)).toBe(false);
+		expect(await sessions.inspect(issued.id)).toBeUndefined();
+	});
+
+	it("serves a sign-in a refusal's end leaves, but not while another end of their sign-ins that deletes it is under way", async () => {
+		let { storage, sessions, issued, clock, advance } = await fixture();
+		let at = clock();
+		expect(await storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
+		// They sign in again, and GitHub refuses them anew later.
+		advance(1_000);
+		let later = await sessions.issue("U_test", { ...grant, accessToken: "ghu_later" });
+		advance(1_000);
+		expect(await storage.githubRefusals.refuse("U_test", clock(), clock())).toBe(true);
+		// The first refusal's delivery ends only what was begun by its time: the later sign-in serves.
+		await sessions.revokedAtGitHub("U_test", at, at);
+		expect(sessions.isLive(issued.id)).toBe(false);
+		expect(sessions.isLive(later.id)).toBe(true);
+		expect((await sessions.inspect(later.id))?.access.token).toBe("ghu_later");
+
+		// The recheck ends what the newer refusal covers; that delivery comes again meanwhile, and ends
+		// first, leaving the later sign-in, which the recheck's delete then takes.
+		let remove = storage.sessions.deleteRefusedOf.bind(storage.sessions);
+		let go = Promise.withResolvers<void>();
+		let deleted = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		let first = true;
+		storage.sessions.deleteRefusedOf = async (...args) => {
+			if (!first) return remove(...args);
+			first = false;
+			await go.promise;
+			let result = await remove(...args);
+			deleted.resolve();
+			await answer.promise;
+			return result;
+		};
+		let recheck = sessions.revokedAtGitHub("U_test", clock());
+		await sessions.revokedAtGitHub("U_test", at, at);
+		expect(await storage.sessions.get(later.id, clock())).toBeDefined();
+		go.resolve();
+		await deleted.promise;
+		expect(await storage.sessions.get(later.id, clock())).toBeUndefined();
+		expect(sessions.isLive(later.id)).toBe(false);
+		expect(await sessions.inspect(later.id)).toBeUndefined();
+		answer.resolve();
+		await recheck;
+		expect(sessions.isLive(later.id)).toBe(false);
+	});
+
 	it("can't say whether GitHub takes a sign-in storage keeps but can't open, nor one that changed while asked", async () => {
 		let { storage, issued, clock } = await fixture();
 		let asked = Promise.withResolvers<void>();

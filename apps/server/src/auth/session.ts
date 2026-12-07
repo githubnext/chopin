@@ -663,6 +663,11 @@ export class Sessions {
 	readonly #refusedAlone = new Map<string, Date>();
 	/** Each person's end, after another process recorded GitHub refusing them, under way (`recheckRefusals`). */
 	readonly #endingRefused = new Map<string, Promise<void>>();
+	/**
+	 * Logins held here whose person's refusal storage is ending now (`revokedAtGitHub`), with how many
+	 * of those ends are under way: storage may already have deleted one, so none is served meanwhile.
+	 */
+	readonly #refusing = new Map<string, number>();
 	/** The `recheckRefusals` under way. */
 	#rechecking: Promise<void> | undefined;
 	/** Where GitHub couldn't say about a pending refusal: how often in a row, and not before when again. */
@@ -2110,9 +2115,14 @@ export class Sessions {
 		return false;
 	}
 
-	/** Whether the login is still signed in, without yielding: false once it has begun to end. */
+	/**
+	 * Whether the login is still signed in, without yielding: false once it has begun to end, and while
+	 * storage decides whether its person's refusal ends it (`revokedAtGitHub`).
+	 */
 	isLive(id: string): boolean {
-		if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) return false;
+		if (this.#pendingDeletes.has(id) || this.#revocations.has(id) || this.#refusing.has(id)) {
+			return false;
+		}
 		let current = this.#sessions.get(id);
 		return !!current && current.session.expiresAt > this.#clock();
 	}
@@ -2881,7 +2891,7 @@ export class Sessions {
 		let id = current.session.id;
 		if (
 			this.#sessions.get(id) !== current || current.session.expiresAt <= this.#clock()
-			|| this.#pendingDeletes.has(id) || this.#revocations.has(id)
+			|| this.#pendingDeletes.has(id) || this.#revocations.has(id) || this.#refusing.has(id)
 		) return undefined;
 		let held = (rest: LoginRest) =>
 			(this.#rests.get(id) ?? []).some(other =>
@@ -4149,13 +4159,25 @@ export class Sessions {
 			.filter(current => current.session.userId === userId && !current.source)
 			.map(current => current.session.id);
 		let fence = this.#fence();
-		let { deleted, absent } = await this.#storage.sessions.deleteRefusedOf(userId, held, {
-			...(fence ? { lease: fence } : {}),
-			...(notAfter ? { notAfter } : {}),
-		});
-		// Every one is out of memory before any end is told, one storage keeps no more, as another
-		// writer ended it, too.
-		let retired = [...deleted, ...absent].flatMap(id => this.#retire(id) ?? []);
+		// None is served from before storage may delete it until it is out of memory, or storage answers
+		// that it keeps it.
+		for (let id of held) this.#refusing.set(id, (this.#refusing.get(id) ?? 0) + 1);
+		let retired: MemorySession[];
+		try {
+			let { deleted, absent } = await this.#storage.sessions.deleteRefusedOf(userId, held, {
+				...(fence ? { lease: fence } : {}),
+				...(notAfter ? { notAfter } : {}),
+			});
+			// Every one is out of memory before any end is told, one storage keeps no more, as another
+			// writer ended it, too.
+			retired = [...deleted, ...absent].flatMap(id => this.#retire(id) ?? []);
+		} finally {
+			for (let id of held) {
+				let ends = this.#refusing.get(id)! - 1;
+				if (ends > 0) this.#refusing.set(id, ends);
+				else this.#refusing.delete(id);
+			}
+		}
 		await Promise.all(retired.map(async held => {
 			let id = held.session.id;
 			try {
