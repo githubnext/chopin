@@ -1370,7 +1370,8 @@ function aboutHeaders(about: About): Record<string, string> {
 /**
  * Connect the machine with its token. A pool machine has no checkout of its own, so it names none.
  * The returned token lasts while the server runs, and `resources` holds the limits saved for its
- * agents (`{}`, the defaults, where none are).
+ * agents (`{}`, the defaults, where none are); `takesHeld`, that its Planner poll may name the held
+ * Planners apart (`PlannerPoll`), which a Chopin from before refuses.
  */
 export async function register(
 	url: string,
@@ -1387,7 +1388,11 @@ export async function register(
 		aboutHeaders(about),
 	);
 	if (typeof value.token !== "string") throw new Error("Missing connection token.");
-	return { token: value.token, resources: parseResourceLimits(value.resources) };
+	return {
+		token: value.token,
+		resources: parseResourceLimits(value.resources),
+		...(value.takesHeld === true ? { takesHeld: true as const } : {}),
+	};
 }
 
 /** Tell Chopin which agent a connection runs, learned at its first job; best-effort. */

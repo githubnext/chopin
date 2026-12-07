@@ -1247,7 +1247,10 @@ export async function connect(
 					);
 					connectionToken = registration.token;
 					limits(registration.resources);
-					let api = await remote(url, connectionToken, signal);
+					let api = {
+						...await remote(url, connectionToken, signal),
+						...registration.takesHeld ? { takesHeld: true } : {},
+					};
 					// A connect that only proves it reaches Chopin leaves at once: its service's install checks
 					// the agent instead.
 					if (!installing) probeAgent(connectionToken, AbortSignal.any([abort.signal, signal]));

@@ -241,6 +241,8 @@ export function dispatchedPlanners(options: {
 		// One stopped for good stays named: Chopin still assigns it here, and holds a poll that names
 		// what it assigns, where it would answer one that leaves it out at once, again and again.
 		running: () => [...running].filter(([, backend]) => !backend.exited).map(([id]) => id),
+		// Those of them stopped for good, which a Chopin that takes them hears apart, as running nowhere.
+		held: () => [...running].filter(([, backend]) => backend.halted).map(([id]) => id),
 		leaving: () => [...departing].filter(([, backend]) => backend.yielded).map(([id]) => id),
 		changed: () => changes.signal,
 		assign(
@@ -332,6 +334,8 @@ export function dispatchedPlanners(options: {
 							backend.halted = answer;
 							signal.addEventListener("abort", stopped, { once: true });
 							if (signal.aborted) stopped();
+							// The poll names it held now: Chopin hears so at once.
+							else changed();
 						}),
 				});
 				running.set(id, backend);
@@ -579,6 +583,8 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 		} catch (error) {
 			if (signal.aborted) return;
 			if (!transient(classifyConnectorError(error))) {
+				// Held from now, so someone asking for it again while its stop is recorded isn't lost.
+				let resumed = options.held?.();
 				let reason = shownText(
 					connectorMessage(error) ?? (error instanceof Error ? error.message : String(error)),
 					{ masked: text => redacted(text, values) },
@@ -592,7 +598,10 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 					stopped: true,
 					at: Date.now(),
 				});
-				return;
+				// Started again only once someone asks for it, as Chopin may answer otherwise then.
+				if (!resumed || !(await resumed)) return;
+				if (signal.aborted || options.withdrawn?.() || options.yielded?.()) return;
+				continue;
 			}
 			let wait = backoff(attempt++);
 			// Where its person must sign in again, Chopin's own words say so and where: nothing on this
@@ -786,6 +795,8 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				booted();
 				if (signal.aborted) return;
 				if (error instanceof GitHubRefused) {
+					// Held from now, so someone asking for it again while its stop is recorded isn't lost.
+					let resumed = options.held?.();
 					output.error(`Stopped the Planner for ${shownText(shown)}: ${shownText(error.message)}`);
 					await options.failures?.failed({
 						kind: "planner",
@@ -795,7 +806,10 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 						at: Date.now(),
 					});
 					report(reportedAs, { attempts: 1, ...toldChopin(error.message), at: Date.now() });
-					return;
+					// Started again only once someone asks for it, as GitHub access may have changed then.
+					if (!resumed || !(await resumed)) return;
+					if (signal.aborted || options.withdrawn?.() || options.yielded?.()) return;
+					continue;
 				}
 				outcome = {
 					how: `Couldn't get a GitHub token for ${repository} from Chopin (${

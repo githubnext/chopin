@@ -387,7 +387,8 @@ export async function poolServer(opts: {
 				}
 				return conn;
 			},
-			poll: async (plannersList: string[] = [], waitMs = 80) => {
+			/** Its connector's Planner poll, naming what it runs and, `held`, what stopped for good there. */
+			poll: async (plannersList: string[] = [], waitMs = 80, held?: string[]) => {
 				let res = await req("POST", "/connector/mcp", {
 					token: conn,
 					headers: headersNow(),
@@ -395,7 +396,10 @@ export async function poolServer(opts: {
 						jsonrpc: "2.0",
 						id: 1,
 						method: "tools/call",
-						params: { name: "wait_for_work", arguments: { planners: plannersList } },
+						params: {
+							name: "wait_for_work",
+							arguments: { planners: plannersList, ...held ? { held } : {} },
+						},
 					},
 					signal: AbortSignal.timeout(waitMs),
 				});

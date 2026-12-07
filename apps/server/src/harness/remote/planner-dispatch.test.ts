@@ -467,6 +467,8 @@ async function dispatchServer(
 			? await pairedSnapshotMachine(label, helper.publicKey)
 			: await machines.pairPool(label);
 		let { machine, token } = identity;
+		/** What Chopin answered the connection made last. */
+		let registered: Record<string, unknown> = {};
 		/** `chopin connect` on the machine: a connection of its own, as after a restart. */
 		async function connect() {
 			let opened = await send("/api/connector/connections", {
@@ -483,7 +485,8 @@ async function dispatchServer(
 				},
 			});
 			expect(opened.status).toBe(200);
-			return (await opened.json()).token as string;
+			registered = await opened.json();
+			return registered.token as string;
 		}
 		let connection = await connect();
 		/** The limits the connection was last told its machine's agents run under, as `poll` hears them. */
@@ -494,7 +497,7 @@ async function dispatchServer(
 		 * change gives up after `waitMs`. The limits every answer to a pool machine carries are kept
 		 * apart, in `told`, from what it answers.
 		 */
-		async function poll(planners?: string[], waitMs = 300, leaving?: string[]) {
+		async function poll(planners?: string[], waitMs = 300, leaving?: string[], held?: string[]) {
 			let response = await send("/connector/mcp", {
 				bearer: connection,
 				headers: { ...CONNECTOR, ...connector.headers },
@@ -504,7 +507,9 @@ async function dispatchServer(
 					method: "tools/call",
 					params: {
 						name: "wait_for_work",
-						arguments: planners ? { planners, ...leaving ? { leaving } : {} } : {},
+						arguments: planners
+							? { planners, ...leaving ? { leaving } : {}, ...held ? { held } : {} }
+							: {},
 					},
 				},
 			}, AbortSignal.timeout(waitMs));
@@ -579,6 +584,7 @@ async function dispatchServer(
 			token,
 			helper,
 			connectionId,
+			registered: () => registered,
 			poll,
 			told: () => told,
 			call,
@@ -1189,6 +1195,25 @@ describe("a Planner backend that keeps failing to start", () => {
 });
 
 describe("a document's Planner on the machine the line placed it on", () => {
+	it("holds the poll of a machine that names the Planner it's assigned as held, stopped for good there, as it holds one that names it running", async () => {
+		let { machine, visit, channel, url } = await dispatchServer();
+		let laptop = await machine("laptop");
+		// The connection's answer says this Chopin takes `held`, which an older one refuses.
+		expect(laptop.registered().takesHeld).toBe(true);
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		// Stopped for good there and still assigned: named as held, the poll waits.
+		expect(await laptop.poll([], 300, undefined, [channel.id])).toEqual({ waiting: true });
+		// Left out of both, it's answered at once with what Chopin assigns.
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+	});
+
 	it("stops the Planner on a draining machine and waits for another request", async () => {
 		let { machine, visit, choice, channel, server, url, runtime } = await dispatchServer();
 		let headers: Record<string, string> = {};

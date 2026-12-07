@@ -582,6 +582,30 @@ describe("a runner decides on what is so now, and every request of it is its own
 		}
 	});
 
+	it("M4b. a runner read back doesn't adopt a Planner its connector names only as held, stopped for good there; named as running after a retry, it does", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
+				env.channel.id,
+			]);
+			env.advance(POOL_RUNNER_MAX_LIFE_MS + 1_000);
+			await env.restart();
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "closing", planner: "starting" });
+			await m1.reconnect();
+			// Held there, nothing of it runs: nothing says so, and it isn't adopted.
+			await m1.poll([], 80, [env.channel.id]);
+			expect(env.runtime.runnerState(m1.id).reported).toBeUndefined();
+			// Someone asked for it again and it runs: named in `planners`, it is adopted.
+			await m1.poll([env.channel.id]);
+			expect(env.runtime.runnerState(m1.id).reported).toBe(true);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("M5. a Planner asked for right after a start waits in line, however long storage takes to say the pool is scaled", async () => {
 		let env = await poolServer();
 		try {
