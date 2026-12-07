@@ -10,6 +10,7 @@ import {
 } from "./pool-signed";
 
 import type { RestoreCompatibility, SnapshotBase } from "../storage/model";
+import { restoreCompatibility } from "./memory-resume";
 const CHECKPOINT_AGE_MS = 400 * 24 * 60 * 60_000;
 /** How far ahead of Chopin's clock a helper's may run when it signs a checkpoint. */
 const HELPER_CLOCK_SKEW_MS = 5 * 60_000;
@@ -23,6 +24,25 @@ const fields = z.strictObject({
 	digest: z.string().regex(/^[0-9a-f]{64}$/),
 	turn: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
 });
+
+const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
+const size = z.number().int().positive();
+
+/**
+ * A memory checkpoint's attestation: the disk checkpoint's fields and, all together, the memory image the
+ * helper wrote with it. A checkpoint carries either none of these or all of them.
+ */
+const memoryFields = fields.extend({
+	memory: z.strictObject({ digest: sha256, bytes: size }),
+	state: z.strictObject({ digest: sha256, bytes: size }),
+	config: z.strictObject({ digest: sha256, bytes: size }),
+	parent: z.number().int().positive().nullable(),
+	compat: restoreCompatibility,
+	terminal: z.boolean(),
+});
+
+/** The memory image a checkpoint's attestation names, as the helper signed it. */
+export type CheckpointMemory = Omit<z.infer<typeof memoryFields>, keyof z.infer<typeof fields>>;
 
 const envelope = z.strictObject({
 	v: z.literal(1),
@@ -50,6 +70,8 @@ export function checkpointFingerprint(value: unknown): string | undefined {
 export type Checkpoint = z.infer<typeof fields> & {
 	signerKeyId: string;
 	attestationFingerprint: string;
+	/** The memory image the helper attested with this checkpoint; none for a disk-only checkpoint. */
+	memory?: CheckpointMemory;
 };
 type Expect = Pick<Checkpoint, "document" | "chain" | "generation" | "baseId"> & { turn?: string };
 
@@ -63,9 +85,12 @@ export function verifyCheckpoint(
 		let keys = trustedKeys([publicKey]);
 		let verified = verifySigned(attestation, keys, "checkpoint", now);
 		if (verified.expiresAt - now > CHECKPOINT_AGE_MS + HELPER_CLOCK_SKEW_MS) return undefined;
-		let parsed = fields.safeParse(verified.fields);
-		if (!parsed.success) return undefined;
-		let { document, chain, generation, baseId, turn } = parsed.data;
+		let disk = fields.safeParse(verified.fields);
+		let withMemory = disk.success ? undefined : memoryFields.safeParse(verified.fields);
+		if (!disk.success && !withMemory?.success) return undefined;
+		let { document, chain, generation, baseId, turn, digest } = disk.success
+			? disk.data
+			: withMemory!.data!;
 		if (
 			document !== expected.document || chain !== expected.chain
 			|| generation !== expected.generation
@@ -73,10 +98,26 @@ export function verifyCheckpoint(
 			|| (expected.turn !== undefined && turn !== expected.turn)
 		) return undefined;
 		let [signerKeyId] = keys.keys();
+		let memory = withMemory?.success
+			? (({ memory, state, config, parent, compat, terminal }) => ({
+				memory,
+				state,
+				config,
+				parent,
+				compat,
+				terminal,
+			}))(withMemory.data)
+			: undefined;
 		return {
-			...parsed.data,
+			document,
+			chain,
+			generation,
+			baseId,
+			digest,
+			turn,
 			signerKeyId: signerKeyId!,
 			attestationFingerprint: checkpointFingerprint(attestation)!,
+			...(memory ? { memory } : {}),
 		};
 	} catch (error) {
 		if (error instanceof SignedObjectRefused) return undefined;
@@ -119,7 +160,7 @@ export type AttestedMemory = {
 	parent: number | null;
 	memory: { digest: string; bytes: number };
 	state: { digest: string; bytes: number };
-	config: { digest: string };
+	config: { digest: string; bytes: number };
 	compat: RestoreCompatibility;
 };
 

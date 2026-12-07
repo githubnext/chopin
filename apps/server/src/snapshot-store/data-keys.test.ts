@@ -8,6 +8,7 @@ import { MemoryStorage } from "../storage/memory/adapter";
 import {
 	keyVaultWrapper,
 	localWrapper,
+	memoryKeyId,
 	readSnapshotSecret,
 	snapshotKeyContext,
 	SnapshotKeys,
@@ -199,7 +200,7 @@ describe("documents' data keys", () => {
 		expect(first.version).toBe(1);
 		expect(racing.key).toEqual(first.key);
 		expect((await keys.key(lease, document, "disk")).key).toEqual(first.key);
-		expect((await keys.key(lease, document, "memory")).key).not.toEqual(first.key);
+		expect((await keys.memoryWriteKey(lease, document, "M_a")).key).not.toEqual(first.key);
 		await expect(keys.key(lease, "gone", "disk")).rejects.toThrow("The document is gone");
 	});
 
@@ -221,5 +222,76 @@ describe("documents' data keys", () => {
 				.key,
 		)
 			.toEqual(before.key);
+	});
+});
+
+describe("a runner's memory write key", () => {
+	let counting = () => {
+		let local = localWrapper(SECRET);
+		let wraps = 0;
+		return {
+			wrapper: {
+				...local,
+				wrap: (key: Uint8Array, context: string) => (wraps++, local.wrap(key, context)),
+			},
+			wraps: () => wraps,
+		};
+	};
+
+	test("is issued past a memory key kept with no runner it was issued to", async () => {
+		let storage = new MemoryStorage();
+		let { channelId: document, lease } = await userAndChannel(storage);
+		await storage.machines.addSnapshotKey(lease, {
+			document,
+			purpose: "memory",
+			version: 1,
+			wrapperId: "local:test",
+			wrapped: new Uint8Array(48).fill(1),
+		});
+		let keys = new SnapshotKeys(localWrapper(SECRET), storage.machines);
+		expect((await keys.memoryWriteKey(lease, document, "M_a")).version).toBe(2);
+	});
+
+	test("names its key by the ID the engine reports, which reveals nothing of it", () => {
+		// The engine's published vector: key bytes 00 01 … 1f.
+		expect(memoryKeyId(Uint8Array.from({ length: 32 }, (_, i) => i))).toBe("af794d8c2307fe97");
+	});
+
+	test("comes with its own place for the image, the same on every wake of the lease", async () => {
+		let storage = new MemoryStorage();
+		let { channelId: document, lease } = await userAndChannel(storage);
+		let keys = new SnapshotKeys(localWrapper(SECRET), storage.machines);
+		let first = await keys.memoryWriteKey(lease, document, "M_a");
+		expect(first.snapshotId).toMatch(/^mem-[0-9a-f]{32}$/);
+		expect((await keys.memoryWriteKey(lease, document, "M_a")).snapshotId).toBe(first.snapshotId);
+		expect((await keys.memoryWriteKey(lease, document, "M_b")).snapshotId).not.toBe(
+			first.snapshotId,
+		);
+	});
+
+	test("refuses a runner whose key was used up, without wrapping one, as used up", async () => {
+		let storage = new MemoryStorage();
+		let { channelId: document, lease } = await userAndChannel(storage);
+		let { wrapper, wraps } = counting();
+		let keys = new SnapshotKeys(wrapper, storage.machines);
+		let issued = await keys.memoryWriteKey(lease, document, "M_gone");
+		expect((await keys.memoryWriteKey(lease, document, "M_gone")).key).toEqual(issued.key);
+		// A runner no longer there can't save under it: the sweep erases its key.
+		expect(await storage.machines.eraseUnresumableMemoryKeys(lease)).toBe(1);
+		let before = wraps();
+		await expect(keys.memoryWriteKey(lease, document, "M_gone")).rejects.toThrow(
+			"This runner's memory key was used up, so its lease can't save memory again.",
+		);
+		expect(wraps()).toBe(before);
+	});
+
+	test("refuses a document that is gone as gone, wrapping once", async () => {
+		let storage = new MemoryStorage();
+		let { lease } = await userAndChannel(storage);
+		let { wrapper, wraps } = counting();
+		await expect(new SnapshotKeys(wrapper, storage.machines).memoryWriteKey(lease, "gone", "M_a"))
+			.rejects
+			.toThrow("The document is gone.");
+		expect(wraps()).toBe(1);
 	});
 });

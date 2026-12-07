@@ -509,11 +509,10 @@ export type MachineLease = { key: string; document: string; userId: string; at: 
  */
 export type RestoreCompatibility = {
 	/**
-	 * The CPU model the guest was given: the name of the pinned CPU profile every pool host gives its
-	 * guests. None until a profile is pinned: an image whose CPU isn't known never resumes.
+	 * The SHA-256 of the CPU profile the guest was given, the CPUID and MSR values every pool host gives its
+	 * guests: a profile has no other name, so this is its whole identity. None until a profile is pinned: an
+	 * image whose CPU isn't known never resumes.
 	 */
-	cpuModel: string | null;
-	/** The SHA-256 of the CPUID and MSR values the guest was given, as the profile set them; none without one. */
 	cpuFeatures: string | null;
 	/** The SHA-256 of the virtual machine monitor's binary. */
 	vmm: string;
@@ -551,8 +550,8 @@ export type SnapshotMemory = {
 	memory: { digest: string; bytes: number };
 	/** The monitor's saved vCPU and device state: its digest and size. */
 	state: { digest: string; bytes: number };
-	/** The monitor's configuration as it wrote it: compared at a wake, never trusted. */
-	config: { digest: string };
+	/** The monitor's configuration as it wrote it, its digest and size: compared at a wake, never trusted. */
+	config: { digest: string; bytes: number };
 	/** The generation the memory was restored from before this checkpoint; none for a chain's first. */
 	parent?: number;
 	/**
@@ -645,6 +644,30 @@ export type SnapshotView = {
 	 * bases is under way.
 	 */
 	basePinnable?: boolean;
+	/**
+	 * The memory key version issued to `machine` for this document, if one was, with the place in the snapshot
+	 * storage and the key ID issued with it, and the image first recorded under it (its memory file's digest), if
+	 * one was: a version is one image's, so its key opens no other.
+	 */
+	memoryKey?: { version: number; snapshotId: string; keyId: string; image?: string };
+};
+
+/**
+ * A memory key version as issued to a runner: its key as kept, and `snapshotId`, the image's place in the
+ * document's snapshot storage (`memory/<snapshotId>/`), issued with it.
+ */
+export type IssuedMemoryKey = { key: StoredSnapshotKey; snapshotId: string };
+
+/** A memory key version issued for a document, as `memoryImages` reads it. */
+export type MemoryImage = {
+	snapshotId: string;
+	keyVersion: number;
+	/** The memory file digest of the image recorded under the version, or null while none is. */
+	image: string | null;
+	/** Its key is gone: deleted when its image was resumed, or erased as no wake could use it. */
+	erased: boolean;
+	/** A wake consumed the recorded image. */
+	consumed: boolean;
 };
 
 export type SnapshotChange<T> = {
@@ -658,7 +681,20 @@ export type SnapshotChange<T> = {
 	 * this change made the consumption, and `consumed(false)` where the image was consumed before, in
 	 * place of `result`. An image is consumed once, ever, whichever generation names it.
 	 */
-	consume?: { digest: string; machineId: string; consumed: (made: boolean) => T };
+	consume?: {
+		digest: string;
+		machineId: string;
+		/**
+		 * The version of the document's memory key the image was written with. Where this change makes the
+		 * consumption, that version's key is deleted in the same write (crypto-erasure) and handed to
+		 * `consumed` as it was kept, to be opened once; none where no key of that version is kept.
+		 */
+		keyVersion: number;
+		/** The runner that saved the image: its key is handed over only if that version was issued to it. */
+		signer: string;
+		/** `issued`: that version's key as it was kept, and the place in the snapshot storage issued with it. */
+		consumed: (made: boolean, issued?: IssuedMemoryKey) => T;
+	};
 };
 
 /** A change to a document's snapshot records that consumes no memory image. */

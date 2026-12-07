@@ -723,6 +723,18 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
 		flushed: z.boolean(),
 		generation: z.number().int().positive().optional(),
 		attestation: z.unknown().optional(),
+		/**
+		 * With a memory checkpoint's attestation: whether the guest said it reseeds its random generator on a
+		 * restore, the version of the document's memory key the image was written with, and the place in the
+		 * snapshot storage it was written to (`memory/<snapshotId>/`), both as the wake answer's `writeKey` issued
+		 * them, and the ID of the key the engine wrote it with, as its save reported it.
+		 */
+		memory: z.strictObject({
+			reseeds: z.boolean(),
+			keyVersion: z.number().int().positive(),
+			snapshotId: z.string().regex(/^mem-[0-9a-f]{32}$/),
+			keyId: z.string().regex(/^[0-9a-f]{16}$/),
+		}).optional(),
 		snapshot: z.string().min(1).max(256).nullable().optional(),
 		omitted: z.array(z.strictObject({
 			reason: z.string().min(1).max(64),

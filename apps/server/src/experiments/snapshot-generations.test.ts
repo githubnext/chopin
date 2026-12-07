@@ -153,6 +153,62 @@ test("reset starts a new chain on the same machine without accepting a turn from
 	).toBe("skipped");
 });
 
+test("a wake refuses files a revoked machine signed, and tells a runner whose own signature is revoked apart", () => {
+	let base = {
+		id: "base",
+		repositoryId: "repo",
+		digest: "3".repeat(64),
+		machineId: "builder",
+		contentId: "base-" + "a".repeat(32),
+		rawSha256: "1".repeat(64),
+		compactSha256: "2".repeat(64),
+	};
+	let runnerRevoked = { ...view, machine: { ...vm, snapshotSignerRevokedAt: new Date(now) } };
+	expect(prepareSnapshotWake(runnerRevoked, "doc", base).result).toEqual({
+		kind: "runner-revoked",
+	});
+	// The files' signer revoked as well: the files aren't restored, whoever wakes.
+	expect(prepareSnapshotWake({ ...runnerRevoked, signerRevoked: true }, "doc", base).result)
+		.toEqual({
+			kind: "revoked",
+		});
+});
+
+test("a wake names every machine whose signature what it restores rests on, to be read again before it answers", () => {
+	let base = {
+		id: "base",
+		repositoryId: "repo",
+		digest: "3".repeat(64),
+		machineId: "builder",
+		contentId: "base-" + "a".repeat(32),
+		rawSha256: "1".repeat(64),
+		compactSha256: "2".repeat(64),
+	};
+	let saved = acknowledgeSnapshot(issued, "doc", {
+		turn: "first-turn",
+		generation: 1,
+		attestation,
+		snapshot: snapshotId,
+		manifestSha256,
+	}, now).state!;
+	let wake = (at: SnapshotState | undefined) =>
+		prepareSnapshotWake({ ...view, state: at }, "doc", base).result;
+	// From the base alone, from a head another machine signed, and restoring an earlier saved point.
+	expect(wake(undefined)).toMatchObject({ kind: "ready", signers: ["builder"] });
+	let other = { ...saved, head: { ...saved.head!, signerMachineId: "other" } };
+	expect(wake(other)).toMatchObject({ kind: "ready", signers: ["builder", "other"] });
+	expect(
+		wake({
+			...other,
+			rollback: { record: { ...saved.head!, generation: 1, signerMachineId: "earlier" } },
+		}),
+	).toMatchObject({
+		kind: "ready",
+		rollback: { head: 1 },
+		signers: ["builder", "other", "earlier"],
+	});
+});
+
 test("an unreachable store defers the decision, but a settled loss cannot adopt late writes", () => {
 	let pending = { ...state, loss: { at: now } };
 	let lost = { ...view, state: pending };
@@ -484,4 +540,103 @@ test("a late report of a turn Chopin gave saves it as the next head, though it i
 	expect(acknowledgeSnapshot({ ...later, state: ungiven }, "doc", report, now)).toEqual({
 		result: false,
 	});
+});
+
+test("a save records its memory image only when the helper signed it terminal, written with the key version issued to that runner, as that version's one image", () => {
+	let image = {
+		memory: { digest: "6".repeat(64), bytes: 24 * 2 ** 30 },
+		state: { digest: "7".repeat(64), bytes: 2_000_000 },
+		config: { digest: "8".repeat(64), bytes: 4_096 },
+		parent: null,
+		compat: {
+			cpuFeatures: "a".repeat(64),
+			vmm: "b".repeat(64),
+			firmware: "c".repeat(64),
+			toolsDisk: null,
+			memoryBytes: 24 * 2 ** 30,
+			snapshotFormat: 1,
+			devices: "f".repeat(64),
+		},
+		terminal: true,
+	};
+	let sleep = (change: Partial<typeof image> = {}) =>
+		helper.sign("checkpoint", now + 60_000, {
+			document: "doc",
+			chain: "planner-0",
+			baseId: "base",
+			generation: 1,
+			digest: "d".repeat(64),
+			turn: "first-turn",
+			...image,
+			...change,
+		});
+	let place = `mem-${"3".repeat(32)}`;
+	let keyId = "a".repeat(16);
+	let save = (
+		signed: unknown,
+		memory?: { reseeds: boolean; keyVersion: number; snapshotId: string; keyId: string },
+		memoryKey: SnapshotView["memoryKey"] | null = { version: 3, snapshotId: place, keyId },
+	) =>
+		acknowledgeSnapshot({ ...issued, ...(memoryKey ? { memoryKey } : {}) }, "doc", {
+			turn: "first-turn",
+			generation: 1,
+			attestation: signed,
+			snapshot: snapshotId,
+			manifestSha256,
+			...(memory ? { memory: { ...memory, repositoryId: "repo" } } : {}),
+		}, now);
+	let said = { reseeds: true, keyVersion: 3, snapshotId: place, keyId };
+	let recorded = save(sleep(), said);
+	expect(recorded.result).toBe(true);
+	expect(recorded.state?.head?.memory).toEqual({
+		memory: image.memory,
+		state: image.state,
+		config: image.config,
+		document: "doc",
+		terminal: true,
+		compatibility: image.compat,
+		reseeds: true,
+		authority: { requester: "alice", repositoryId: "repo", credentialSet: "planner-v1" },
+		keyVersion: 3,
+	});
+	// The same image again under its version, as a retry or a later generation would report it: recorded.
+	expect(
+		save(sleep(), said, { version: 3, snapshotId: place, keyId, image: image.memory.digest })
+			.state?.head,
+	)
+		.toHaveProperty("memory");
+	// Saved as files alone: a turn-end image, a key version not this runner's, or none issued to it, a place or a key
+	// ID other than the ones issued with its version, an image other than the one its version was first recorded
+	// with, or no memory said with the report.
+	for (
+		let [why, change, memory, memoryKey] of [
+			["turn-end", { terminal: false }, said, { version: 3, snapshotId: place, keyId }],
+			["another runner's key", {}, said, { version: 4, snapshotId: place, keyId }],
+			["no key issued", {}, said, null],
+			[
+				"a place not issued with its version",
+				{},
+				{ ...said, snapshotId: `mem-${"4".repeat(32)}` },
+				{ version: 3, snapshotId: place, keyId },
+			],
+			[
+				"written with another key than the one issued with its version",
+				{},
+				{ ...said, keyId: "b".repeat(16) },
+				{ version: 3, snapshotId: place, keyId },
+			],
+			[
+				"a second image under one version",
+				{ memory: { digest: "5".repeat(64), bytes: 24 * 2 ** 30 } },
+				said,
+				{ version: 3, snapshotId: place, keyId, image: image.memory.digest },
+			],
+			["nothing said", {}, undefined, { version: 3, snapshotId: place, keyId }],
+		] as const
+	) {
+		let saved = save(sleep(change), memory, memoryKey);
+		expect(saved.result, why).toBe(true);
+		expect(saved.state?.head, why).toBeDefined();
+		expect(saved.state?.head, why).not.toHaveProperty("memory");
+	}
 });

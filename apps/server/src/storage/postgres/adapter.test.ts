@@ -3240,6 +3240,7 @@ if (shared) {
 				"126_ai_credential_binding",
 				"127_snapshot_keys",
 				"128_snapshot_memory",
+				"129_snapshot_memory_write_keys",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

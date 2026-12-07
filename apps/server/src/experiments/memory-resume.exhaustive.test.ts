@@ -11,7 +11,6 @@ import {
 import type { SnapshotGeneration, SnapshotMemory } from "../storage/model";
 
 const RUNNER: RestoreCompatibility = {
-	cpuModel: "amd-v6",
 	cpuFeatures: "f".repeat(64),
 	vmm: "a".repeat(64),
 	snapshotFormat: 1,
@@ -42,7 +41,7 @@ function saved(change: Partial<SnapshotMemory> = {}): SnapshotGeneration {
 		memory: {
 			memory: { digest: "6".repeat(64), bytes: 24 * 2 ** 30 },
 			state: { digest: "7".repeat(64), bytes: 2_000_000 },
-			config: { digest: "8".repeat(64) },
+			config: { digest: "8".repeat(64), bytes: 4_096 },
 			parent: 3,
 			document: "D_1",
 			terminal: true,
@@ -103,12 +102,12 @@ describe("whether a waking Planner resumes its memory", () => {
 			quarantinedMachines: new Set<string>(),
 			retiredKeyVersions: new Set<number>(),
 		};
-		let unpinned = { ...RUNNER, cpuModel: null, cpuFeatures: null };
+		let unpinned = { ...RUNNER, cpuFeatures: null };
 		for (let [saver, runner] of [[unpinned, unpinned], [unpinned, RUNNER], [RUNNER, unpinned]]) {
 			expect(memoryResume({ ...input, head: saved({ compatibility: saver! }), runner: runner! }))
 				.toEqual({
 					resume: "disk",
-					reason: { code: "different-runner", field: "cpuModel" },
+					reason: { code: "different-runner", field: "cpuFeatures" },
 				});
 		}
 	});
@@ -150,7 +149,7 @@ describe("whether a waking Planner resumes its memory", () => {
 										let decision = memoryResume({
 											document: otherDocument ? "D_2" : "D_1",
 											head: hasMemory ? head : { ...head, memory: undefined },
-											runner: sameRunner ? RUNNER : { ...RUNNER, cpuModel: "intel-v6" },
+											runner: sameRunner ? RUNNER : { ...RUNNER, cpuFeatures: "9".repeat(64) },
 											authority: authority === "unknown"
 												? undefined
 												: authority === "same"
