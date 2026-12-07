@@ -105,3 +105,75 @@ describe("values held while Key Vault doesn't answer", () => {
 		expect(hold.admit(60_000)).toBeDefined();
 	});
 });
+
+describe("values held as their process hands over", () => {
+	/** A hold whose waits never pass: only a hand-over ends one. */
+	function stalled() {
+		let lines: string[] = [];
+		let hold = new KeyVaultHold({
+			wait: () => new Promise<void>(() => {}),
+			log: line => lines.push(line),
+		});
+		return { hold, lines };
+	}
+
+	it("are each tried once more at once: one stored then is kept, and one that still can't be is let go of", async () => {
+		let { hold, lines } = stalled();
+		let answers = { first: "retry", second: "retry" } as Record<string, "retry" | "stored">;
+		let tries = { first: 0, second: 0 } as Record<string, number>;
+		let letGo: string[] = [];
+		let held = ["first", "second"].map(row =>
+			hold.hold(
+				{ ...VALUE, row },
+				async () => {
+					tries[row]!++;
+					return answers[row]!;
+				},
+				undefined,
+				async () => {
+					letGo.push(row);
+				},
+			)
+		);
+		expect(hold.status().count).toBe(2);
+		// Key Vault answers for the first just as its process hands over.
+		answers.first = "stored";
+		expect(await hold.handOver(1_000)).toBe(0);
+		expect(await Promise.all(held)).toEqual(["stored", "let go"]);
+		expect(tries).toEqual({ first: 1, second: 1 });
+		expect(letGo).toEqual(["second"]);
+		expect(hold.status()).toEqual({ count: 0, oldestSeconds: 0 });
+		expect(lines.at(-1)).toBe(
+			"chopin: handing over, let go of a renewal of web_sessions second… sealed under kv:https://v/keys/k/1 that Key Vault didn't answer for",
+		);
+	});
+
+	it("are let go of after one try once the hand-over has begun", async () => {
+		let { hold } = stalled();
+		expect(await hold.handOver(1_000)).toBe(0);
+		let tries = 0;
+		let letGo = 0;
+		let outcome = await hold.hold(
+			VALUE,
+			async () => {
+				tries++;
+				return "retry";
+			},
+			undefined,
+			async () => {
+				letGo++;
+			},
+		);
+		expect([outcome, tries, letGo]).toEqual(["let go", 1, 1]);
+	});
+
+	it("are counted as still held where letting go of them outlasts the hand-over's time", async () => {
+		let { hold } = stalled();
+		let letting = Promise.withResolvers<void>();
+		let held = hold.hold(VALUE, async () => "retry", undefined, () => letting.promise);
+		expect(await hold.handOver(20)).toBe(1);
+		letting.resolve();
+		expect(await held).toBe("let go");
+		expect(hold.status().count).toBe(0);
+	});
+});

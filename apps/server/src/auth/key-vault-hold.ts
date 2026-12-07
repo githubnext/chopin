@@ -5,7 +5,9 @@
  * custody record with it. Until then it is lost if its process stops, and its custody record keeps
  * the retirement from being certified. So a process holds at most `HELD_AT_MOST`, and asks no
  * provider for a renewal it might have to hold once it holds that many, or once Key Vault has gone
- * unanswered for longer than the renewal's token would live: the sign-in keeps the token it has.
+ * unanswered for longer than the renewal's token would live: the sign-in keeps the token it has. A
+ * process that hands over tries each once more, and lets go of one it still can't store
+ * (`handOver`): a sign-in's renewal is then revoked at GitHub, so nothing it got stays live.
  */
 
 /**
@@ -39,9 +41,12 @@ export type HeldOutcome = "stored" | "gone" | "retry";
 export type HoldPlace = { release(): void };
 
 export class KeyVaultHold {
-	readonly #held = new Set<{ since: number }>();
+	/** Each value held, since when, and what ends its waiting as its process hands over. */
+	readonly #held = new Set<{ since: number; handOver: () => void; done: Promise<void> }>();
 	/** The renewals under way that may yet have to be held, each with its place. */
 	readonly #places = new Set<object>();
+	/** Whether its process hands over: a value held from then on is tried once, then let go of. */
+	#handingOver = false;
 	readonly #now: () => number;
 	readonly #wait: (ms: number) => Promise<void>;
 	readonly #log: (line: string) => void;
@@ -76,14 +81,20 @@ export class KeyVaultHold {
 	/**
 	 * Holds `value` until `store` stores it, or answers that its row is gone: tried again after 1 s,
 	 * then after twice as long each time, up to a minute, while it answers `retry`. Logs one line as
-	 * it begins. It takes over `place`, the renewal's, where it has one.
+	 * it begins. It takes over `place`, the renewal's, where it has one. As its process hands over
+	 * (`handOver`), it is tried once more at once, and where that answers `retry` too, `letGo` ends
+	 * what it holds, and it is let go of.
 	 */
 	async hold(
 		value: HeldValue,
 		store: () => Promise<HeldOutcome>,
 		place?: HoldPlace,
-	): Promise<"stored" | "gone"> {
-		let entry = { since: this.#now() };
+		letGo?: () => Promise<void>,
+	): Promise<"stored" | "gone" | "let go"> {
+		let handedOver = Promise.withResolvers<void>();
+		if (this.#handingOver) handedOver.resolve();
+		let done = Promise.withResolvers<void>();
+		let entry = { since: this.#now(), handOver: () => handedOver.resolve(), done: done.promise };
 		this.#held.add(entry);
 		place?.release();
 		let { oldestSeconds } = this.status();
@@ -93,13 +104,44 @@ export class KeyVaultHold {
 		);
 		try {
 			for (let wait = FIRST_WAIT_MS;; wait = Math.min(wait * 2, LONGEST_WAIT_MS)) {
-				await this.#wait(wait);
+				let last = await Promise.race([
+					this.#wait(wait).then(() => false),
+					handedOver.promise.then(() => true),
+				]);
 				let outcome = await store().catch((): HeldOutcome => "retry");
 				if (outcome !== "retry") return outcome;
+				if (last) {
+					this.#log(
+						`chopin: handing over, let go of a renewal of ${value.table} ${row} sealed under ${value.form} that Key Vault didn't answer for`,
+					);
+					await letGo?.().catch(() => {});
+					return "let go";
+				}
 			}
 		} finally {
 			this.#held.delete(entry);
+			done.resolve();
 		}
+	}
+
+	/**
+	 * As its process hands over: each value held is tried once more at once, and let go of where it
+	 * still can't be stored, as is each held from now on. Waits up to `withinMs` for them, and answers
+	 * how many are still held then.
+	 */
+	async handOver(withinMs: number): Promise<number> {
+		this.#handingOver = true;
+		let held = [...this.#held];
+		for (let entry of held) entry.handOver();
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		await Promise.race([
+			Promise.all(held.map(entry => entry.done)),
+			new Promise<void>(resolve => {
+				timer = setTimeout(resolve, withinMs);
+			}),
+		]);
+		clearTimeout(timer);
+		return this.#held.size;
 	}
 
 	/** How many values are held now, and how long the oldest has been, for the health answer. */

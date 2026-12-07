@@ -3787,6 +3787,16 @@ function drain(graceful: boolean): Promise<void> {
 						}); the next writer may find their refresh tokens already spent`,
 					);
 				}
+				// Renewals held for Key Vault are tried once more, and a sign-in's that still can't be stored is
+				// revoked at GitHub, before the lease goes: nothing renewed here stays live and unstored.
+				let held = await credentialHold.handOver(REFRESHES_SETTLE_MS);
+				if (held > 0) {
+					console.warn(
+						`chopin: releasing the writer lease although ${held} renewal(s) held for Key Vault were neither stored nor let go of after ${
+							REFRESHES_SETTLE_MS / 1_000
+						} s; their custody records stand until an operator acknowledges them`,
+					);
+				}
 				await attempt(() => writerLease.stop());
 				if (resettingLease) await attempt(() => resettingLease!);
 				let lease = writerLease.held;
