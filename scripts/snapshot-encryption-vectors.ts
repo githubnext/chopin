@@ -17,8 +17,8 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 const ROOT = dirname(import.meta.dir);
 const OUT = join(ROOT, "apps/server/src/snapshot-store/atomic-encryption-vectors.fixture.json");
@@ -31,10 +31,17 @@ if (!checkout) {
 }
 checkout = resolve(checkout);
 
-let entry = Bun.resolveSync("@bastani/atomic", join(ROOT, "apps/server"));
-let packageRoot = entry.slice(0, entry.lastIndexOf(`${sep}@bastani${sep}atomic${sep}`))
-	+ join(sep, "@bastani", "atomic");
-let installed: string = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")).version;
+/** The version of `@bastani/atomic` the server installs: the nearest package.json above its entry that is its own. */
+function installedVersion(): string {
+	let entry = Bun.resolveSync("@bastani/atomic", join(ROOT, "apps/server"));
+	for (let folder = dirname(entry); folder !== dirname(folder); folder = dirname(folder)) {
+		let file = join(folder, "package.json");
+		let found = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : undefined;
+		if (found?.name === "@bastani/atomic") return found.version;
+	}
+	throw new Error(`No package.json of @bastani/atomic above ${entry}`);
+}
+let installed = installedVersion();
 
 let git = (...args: string[]) =>
 	execFileSync("git", ["-C", checkout, ...args], { encoding: "utf8" }).trim();
@@ -60,8 +67,28 @@ execFileSync("tar", ["-x", "-C", exported], {
 		maxBuffer: 1 << 30,
 	}),
 });
-let engine = await import(join(exported, ENCRYPTION, "encryption.ts"));
-let errors = await import(join(exported, ENCRYPTION, "errors.ts"));
+/** The engine's keys and the functions of `encryption.ts` used here, as the tag declares them. */
+type Keys = { contentKey: Uint8Array; nameKey: Uint8Array; keyId: Uint8Array };
+let engine: {
+	deriveSnapshotEncryptionKeys(key: Uint8Array): Keys;
+	keyedDataObjectKey(nameKey: Uint8Array, sha256: string): string;
+	encryptSnapshotPayload(
+		name: string,
+		plaintext: Uint8Array,
+		sha256: string,
+		keys: Keys,
+	): Uint8Array;
+	decryptSnapshotPayload(
+		name: string,
+		envelope: Uint8Array,
+		sha256: string | undefined,
+		keys: Keys,
+		storageUrl: string,
+	): Uint8Array;
+} = await import(join(exported, ENCRYPTION, "encryption.ts"));
+let { SnapshotStoreError }: {
+	SnapshotStoreError: abstract new(...args: never[]) => Error & { code: string };
+} = await import(join(exported, ENCRYPTION, "errors.ts"));
 
 /** A 32-byte key made for these vectors alone, from `label`. */
 let testKey = (label: string) =>
@@ -80,7 +107,7 @@ function engineOpens(name: string, envelope: Uint8Array, under = keys, expected?
 	try {
 		return { plaintext: engine.decryptSnapshotPayload(name, envelope, expected, under, "vectors") };
 	} catch (error) {
-		if (error instanceof errors.SnapshotStoreError) return { refused: error.code as string };
+		if (error instanceof SnapshotStoreError) return { refused: error.code };
 		throw error;
 	}
 }

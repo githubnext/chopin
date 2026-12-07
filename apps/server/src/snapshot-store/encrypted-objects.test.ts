@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { hkdfSync } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { join, sep } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 import VECTORS from "./atomic-encryption-vectors.fixture.json";
 import { ENVELOPE_BYTES, objectKeys, openObject, storedName } from "./encrypted-objects";
@@ -51,10 +51,19 @@ describe("objects the snapshot engine stores encrypted", () => {
  */
 describe("objects sealed by the snapshot engine Chopin installs", () => {
 	test("the vectors are the installed engine's", () => {
+		// The nearest package.json above the package's entry that is its own, wherever it is installed.
 		let entry = Bun.resolveSync("@bastani/atomic", import.meta.dir);
-		let root = entry.slice(0, entry.lastIndexOf(`${sep}@bastani${sep}atomic${sep}`))
-			+ join(sep, "@bastani", "atomic");
-		let installed = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
+		let installed: string | undefined;
+		for (
+			let folder = dirname(entry);
+			!installed && folder !== dirname(folder);
+			folder = dirname(folder)
+		) {
+			let file = join(folder, "package.json");
+			let found = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : undefined;
+			if (found?.name === "@bastani/atomic") installed = found.version;
+		}
+		expect(installed, `No package.json of @bastani/atomic above ${entry}`).toBeDefined();
 		expect(
 			installed,
 			`Chopin installs @bastani/atomic ${installed}, but the vectors are ${VECTORS.atomic.version}'s. Check out Atomic's tag ${installed}, install and build it, then run: ${VECTORS.regenerate}`,
