@@ -58,22 +58,3 @@ test("a rebuild links the document where it is now in every pull request body it
 	expect(text).toContain("link the document at document.url");
 	expect(text).toContain("replace any of its document.earlierUrls there");
 });
-
-test("build and rebuild prompts switch from gh to Chopin's /mcp pull request tools when githubTools is active", () => {
-	let build = implementationPrompt(worktrees, { githubTools: true });
-	expect(build).toContain("open_pull_request");
-	expect(build).toContain("update_pull_request");
-	expect(build).toContain("read_pull_request");
-	expect(build).toContain("read_branch_rules");
-	expect(build).toContain("Do not run gh");
-	expect(build).not.toContain("gh pr");
-
-	let rebuild = rebuildPrompt(worktrees, { githubTools: true });
-	expect(rebuild).toContain("open_pull_request");
-	expect(rebuild).toContain("update_pull_request");
-	expect(rebuild).toContain("read_pull_request");
-	expect(rebuild).toContain("read_branch_rules");
-	expect(rebuild).toContain("git fetch origin");
-	expect(rebuild).toContain("Do not run gh");
-	expect(rebuild).not.toContain("gh pr");
-});

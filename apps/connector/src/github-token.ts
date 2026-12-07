@@ -521,6 +521,9 @@ export function inheritsGitHub(name: string) {
 			"GIT_AUTHOR_EMAIL",
 			"GIT_COMMITTER_NAME",
 			"GIT_COMMITTER_EMAIL",
+			"CHOPIN_GITHUB_TOKEN",
+			"CHOPIN_GITHUB_TOKEN_FILE",
+			"CHOPIN_GITHUB_TOKEN_EXPIRES_AT",
 			"CHOPIN_GITHUB_TOOLS",
 		].includes(key);
 }
@@ -558,31 +561,6 @@ export function githubEnvironment(
 	return {
 		...githubPaths(github.file, github.config, repository, options),
 		...githubIdentity(github),
-	};
-}
-
-/**
- * Environment for a launch that declared `github-tools` against a server that advertises
- * `githubTools`: sets `CHOPIN_GITHUB_TOOLS=1`, commit identity, and git relay URL rewrite rules,
- * while withholding every GitHub App token, token file, and `gh` configuration.
- */
-export function githubToolsEnvironment(
-	identity: Pick<GitHubToken, "identity" | "starter">,
-	repository: string,
-	gitRelayBaseUrl: string,
-): Record<string, string> {
-	let common: Array<[string, string]> = [
-		["user.useConfigOnly", "true"],
-		["commit.gpgsign", "false"],
-		["tag.gpgsign", "false"],
-	];
-	return {
-		CHOPIN_GITHUB_TOOLS: "1",
-		GH_PROMPT_DISABLED: "1",
-		GIT_TERMINAL_PROMPT: "0",
-		GIT_SSH_COMMAND: "false",
-		...gitRelayCredentials(gitRelayBaseUrl, repository, common),
-		...githubIdentity(identity),
 	};
 }
 

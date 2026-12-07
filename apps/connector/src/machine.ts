@@ -1150,11 +1150,15 @@ export async function serverHostedCapabilities(
 					);
 				}
 			}
-			return {
-				gitRelay: value.gitRelay === true,
-				githubTools: value.githubTools === true,
-				gitPush: value.gitPush === true,
-			};
+			let gitRelay = value.gitRelay === true;
+			let githubTools = value.githubTools === true;
+			let gitPush = value.gitPush === true;
+			if ((githubTools || gitPush) && !gitRelay) {
+				throw new Error(
+					`Can't check hosted capabilities at ${url}: invalid version reply (githubTools and gitPush require gitRelay).`,
+				);
+			}
+			return { gitRelay, githubTools, gitPush };
 		}
 		let retryable = response.status === 429 || response.status === 502
 			|| response.status === 503 || response.status === 504;
