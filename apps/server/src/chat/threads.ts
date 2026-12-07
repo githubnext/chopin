@@ -166,6 +166,27 @@ function saveRepair(
 	return managed.repairing;
 }
 
+/**
+ * Whether a request that changes a thread's line may go ahead now, its restore's repair saved
+ * (`saveRepair`); one that may not is refused as passing, and its client sends it again.
+ */
+async function repairedOrRefused(
+	context: Chat.Room,
+	managed: ManagedThread,
+	ws: Socket,
+	rid: string,
+	override?: ThreadPersistence,
+): Promise<boolean> {
+	if (await saveRepair(context, managed, override)) return true;
+	fail(
+		ws,
+		rid,
+		"Chopin couldn't save this thread after its restart yet, so it didn't do this. It will try again in a moment.",
+		PASSING,
+	);
+	return false;
+}
+
 function buildManagedThread(
 	topChat: Chat.Chat,
 	record: ChatThreadRecord,
@@ -1077,6 +1098,9 @@ export async function retryMessage(
 		fail(ws, msg.rid, "thread was not found");
 		return;
 	}
+	// Not before what the thread's restore made of a turn a restart left running is saved: until
+	// then, storage says its message's turn runs, and that message keeps its row. Its client asks again.
+	if (!await repairedOrRefused(boundTop, managed, ws, msg.rid, override)) return;
 	// The answer streams into Chat again, as the failed one did: its turn answers a copied message.
 	await Chat.retry(buildThreadRoom(boundTop, managed, override), ws, msg);
 }
@@ -1159,6 +1183,7 @@ export async function changeQueued(
 	let state = await ensureLoaded(boundTop, override);
 	let managed = state.threads.get(thread);
 	if (!managed) return fail(ws, msg.rid, "thread was not found");
+	if (!await repairedOrRefused(boundTop, managed, ws, msg.rid, override)) return;
 	return Chat.editQueued(buildThreadRoom(boundTop, managed, override), ws, msg);
 }
 
@@ -1251,6 +1276,7 @@ export async function sendMessage(
 		fail(ws, msg.rid, "chat request id conflicts with existing state");
 		return;
 	}
+	if (!await repairedOrRefused(boundTop, managed, ws, msg.rid, override)) return;
 	let also = msg.alsoToChat === true && typeof requestId === "string"
 		&& !managed.copied.has(requestId);
 	if (also) managed.copyNext.add(requestId as string);
@@ -1312,5 +1338,7 @@ export async function threadRoomFor(
 	let boundTop = bindTopLevel(topContext, override);
 	let state = await ensureLoaded(boundTop, override);
 	let { managed } = await ensureThreadForRoot(boundTop, state, rootId, handle, create, override);
+	// Nothing is done in a thread before what its restore made of a turn a restart left running is saved.
+	if (managed && !await saveRepair(boundTop, managed, override)) return undefined;
 	return managed && buildThreadRoom(boundTop, managed, override);
 }
