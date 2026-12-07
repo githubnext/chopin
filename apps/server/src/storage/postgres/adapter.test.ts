@@ -956,6 +956,80 @@ if (shared) {
 			return { channelId, lease, anchors };
 		}
 
+		it("stores a finalized title receipt's sidecar with its threads in their rows alone", async () => {
+			let storage = new PostgresStorage(url);
+			await storage.migrate();
+			let sql = new SQL(url);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let given = {
+					...sidecar(1, 1, [thread("a"), thread("b")]),
+					mcpUpdates: [{ document: { title: "Draft", url: "https://chopin.test/d/draft" } }],
+				};
+				let result = await storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					operationId: contractId("operation"),
+					epoch: "epoch-threads",
+					update: new Uint8Array([1]),
+					sidecar: given,
+					title: "Shipped plan",
+					finalizeTitleReceipt: true,
+					events: [],
+					now: new Date("2026-01-06T03:04:05.000Z"),
+				});
+				let finalized = result.sidecar as typeof given;
+				expect(finalized.mcpUpdates[0]!.document.title).toBe("Shipped plan");
+				expect(finalized.threads).toEqual([thread("a"), thread("b")]);
+				let [stored] = await sql<{ text: string }[]>`
+					SELECT sidecar #>> '{}' AS text FROM channel_state WHERE channel_id = ${channelId}
+				`;
+				expect(stored!.text.endsWith(',"threads":[]}')).toBe(true);
+				expect((await storage.collaboration.load(channelId, new Date()))!.sidecar).toEqual(
+					finalized,
+				);
+			} finally {
+				await storage.close();
+				await sql.close();
+			}
+		});
+
+		it("keeps every thread in a replacement's checkpoint, and none in its stored sidecar", async () => {
+			let storage = new PostgresStorage(url);
+			await storage.migrate();
+			let sql = new SQL(url);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let given = sidecar(1, 1, [thread("a"), thread("b")]);
+				await storage.collaboration.replace({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					operationId: contractId("replacement"),
+					generation: contractId("generation"),
+					epoch: "epoch-threads",
+					source: "# Plan\n",
+					sourceHash: "sha256:plan",
+					document: new Uint8Array([1]),
+					sidecar: given,
+					now: new Date("2026-01-06T03:04:05.000Z"),
+				});
+				let read = async (table: string) => {
+					let [row] = await sql<{ text: string }[]>`
+						SELECT sidecar #>> '{}' AS text FROM ${sql(table)} WHERE channel_id = ${channelId}
+					`;
+					return JSON.parse(row!.text) as unknown;
+				};
+				expect(await read("channel_snapshots")).toEqual(given);
+				expect(await read("channel_state")).toEqual(sidecar(1, 1, []));
+				expect((await storage.collaboration.load(channelId, new Date()))!.sidecar).toEqual(given);
+			} finally {
+				await storage.close();
+				await sql.close();
+			}
+		});
+
 		it("keeps no thread in the sidecar its rows hold, and reads every one from them", async () => {
 			let storage = new PostgresStorage(url);
 			await storage.migrate();

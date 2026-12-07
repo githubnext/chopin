@@ -3347,12 +3347,14 @@ export class PostgresStorage implements StorageAdapter {
 				? finalizeTitleReceipt(input.sidecar, saved)
 				: undefined;
 			if (sidecar !== undefined) {
-				// The receipt is outside the transcript, so the rows written above stay; only the core moves.
-				let core = transcriptCore(sidecar);
+				// The receipt is outside the transcript and the threads, so the rows written above stay;
+				// only the core moves, kept as every whole save keeps it (`threadless`).
+				let kept = threadless(sidecar, threads);
+				let core = transcriptCore(kept);
 				await transaction`
 					UPDATE channel_state
 					SET
-						sidecar = ${core ?? JSON.stringify(sidecar)}::jsonb,
+						sidecar = ${core ?? JSON.stringify(kept)}::jsonb,
 						sidecar_core = ${core ?? null}::jsonb
 					WHERE channel_id = ${input.channelId}
 				`;
@@ -3542,6 +3544,8 @@ export class PostgresStorage implements StorageAdapter {
 		return this.#run("replace channel", () => {
 			// Worked out before the transaction takes its locks.
 			let written = sidecarWrite(input.sidecar, input.openCards);
+			// The checkpoint's copy keeps every thread, as a checkpoint's does (`#checkpointSidecar`).
+			let checkpointed = transcriptCore(input.sidecar) ?? JSON.stringify(input.sidecar);
 			return this.#sql.begin(async transaction => {
 				await this.#assertLease(transaction, input.lease);
 				let [locked] = await transaction<ChannelLockRow[]>`
@@ -3602,7 +3606,7 @@ export class PostgresStorage implements StorageAdapter {
 					) VALUES (
 						${input.channelId}, ${input.generation}, ${revision}, ${sequence},
 						${input.epoch}, ${input.source}, ${input.sourceHash}, ${input.document},
-						${written.stored}::jsonb, ${input.now}
+						${checkpointed}::jsonb, ${input.now}
 					)
 					ON CONFLICT (channel_id) DO UPDATE SET
 						generation = EXCLUDED.generation,
