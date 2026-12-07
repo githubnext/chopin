@@ -324,7 +324,7 @@ describe.skipIf(!linux)("the guest launcher", () => {
 		let retried = client.start("retried", sh("exec sleep 30")).catch(error => error);
 		let forgot = await client.forget("retried").catch(error => error);
 		let second = await retried;
-		if (second.pid) process.kill(second.pid, "SIGKILL");
+		if (second.pid && second.pid > 1) process.kill(second.pid, "SIGKILL");
 		expect(forgot).toBeUndefined();
 		expect(second.refusal).toBe("ended");
 		expect((await failing).refusal).toBe("spawn-failed");

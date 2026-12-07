@@ -45,6 +45,7 @@ import {
 	plannerTokenFile,
 } from "./planner-token";
 import { type McpTokenFile, mcpTokenFile, type MemoryMcpToken, memoryMcpToken } from "./mcp-token";
+import { signalProcessGroup } from "./processes";
 import { agentFolder, plannerDisk, type StartFailures, tokenFolder } from "./workspace";
 import type { Checkouts } from "./checkouts";
 import {
@@ -1741,7 +1742,7 @@ export async function stopBackend(
 		return;
 	}
 	// A launch still waiting for its image has no process yet: stopped, it starts none.
-	if (!pid) {
+	if (pid === undefined) {
 		try {
 			child.kill("SIGTERM");
 		} catch { /* It has already exited. */ }
@@ -1762,12 +1763,11 @@ export async function stopBackend(
 	await gone(1000);
 }
 
-/** Signals process group `pgid`; false once no process is left in it. */
-function signalGroup(pgid: number, signal: NodeJS.Signals | 0): boolean {
+/** Signals process group `pgid`; false once no process is left in it (or `pgid` is invalid). */
+function signalGroup(pgid: number | undefined, signal: NodeJS.Signals | 0): boolean {
 	try {
-		process.kill(-pgid, signal);
+		return signalProcessGroup(pgid, signal);
+	} catch {
 		return true;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code !== "ESRCH";
 	}
 }

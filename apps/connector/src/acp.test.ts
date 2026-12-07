@@ -1,13 +1,17 @@
-import { expect, jest, test } from "bun:test";
+import { expect, jest, mock, spyOn, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { PassThrough, Readable, Writable } from "node:stream";
 import { HOST_SANDBOX, hostSandbox } from "./testing/host-sandbox";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { AgentApp, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { type AgentFailure, checkAgent, runAgent } from "./acp";
 import { serveLocalBridge } from "./local-bridge";
+import type { Sandbox, Spawned } from "./sandbox";
 
 test.skipIf(!process.env.CHOPIN_TEST_ACP_COMMAND)(
 	"a real ACP agent calls the supplied authenticated implementation tool",
@@ -478,5 +482,126 @@ test.skipIf(process.platform === "win32")(
 		expect(await heldFiveHours(4 * 60 * 60 * 1000)).toEqual({
 			error: "Its agent ran for 4 hours, so chopin stopped it.",
 		});
+	},
+);
+
+/** Runs an in-memory ACP turn with a custom fake child PID, cancels it past the SIGKILL grace timer, and observes process.kill calls. */
+async function cancelInMemoryAgent(pid: number | undefined) {
+	let killCalls: Array<[number, string | number | undefined]> = [];
+	let processKill = spyOn(process, "kill").mockImplementation((target, signal) => {
+		killCalls.push([target, signal]);
+		if (signal === "SIGTERM" || signal === 0) {
+			throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+		}
+		return true;
+	});
+	let childKill = mock((_signal?: NodeJS.Signals) => true);
+	let abort = new AbortController();
+	let promptStarted = Promise.withResolvers<void>();
+	let finishPrompt = Promise.withResolvers<void>();
+	let child:
+		| (EventEmitter & {
+			stdin: PassThrough;
+			stdout: PassThrough;
+			stderr: PassThrough;
+			pid: number | undefined;
+			exitCode: number | null;
+			signalCode: NodeJS.Signals | null;
+			kill: typeof childKill;
+		})
+		| undefined;
+	let sandbox: Sandbox = {
+		report: { engine: "mxc" },
+		work: process.cwd(),
+		bridge: { command: process.execPath, args: [] },
+		spawn() {
+			let stdin = new PassThrough();
+			let stdout = new PassThrough();
+			let stderr = new PassThrough();
+			let app = new AgentApp()
+				.onRequest("initialize", () => ({
+					protocolVersion: PROTOCOL_VERSION,
+					agentInfo: { name: "in-memory", version: "1.0.0" },
+					agentCapabilities: {},
+				}))
+				.onRequest("session/new", () => ({ sessionId: "in-memory-session" }))
+				.onRequest("session/prompt", async () => {
+					promptStarted.resolve();
+					await finishPrompt.promise;
+					return { stopReason: "cancelled" as const };
+				})
+				.onNotification("session/cancel", () => {});
+			app.connect(ndJsonStream(
+				Writable.toWeb(stdout),
+				Readable.toWeb(stdin) as unknown as ReadableStream<Uint8Array>,
+			));
+			child = Object.assign(new EventEmitter(), {
+				stdin,
+				stdout,
+				stderr,
+				pid,
+				exitCode: null as number | null,
+				signalCode: null as NodeJS.Signals | null,
+				kill: childKill,
+			});
+			queueMicrotask(() => child!.emit("workload"));
+			return child as unknown as Spawned;
+		},
+		close: async () => {},
+	};
+
+	try {
+		let turn = runAgent({
+			sandbox,
+			command: ["fake-acp"],
+			cwd: process.cwd(),
+			prompt: "Hold",
+			mcpServers: [],
+			signal: abort.signal,
+			onUpdate: () => {},
+			permission: async () => undefined,
+		}).catch(() => {});
+		await promptStarted.promise;
+		jest.useFakeTimers();
+		try {
+			abort.abort();
+			jest.advanceTimersByTime(3_000);
+		} finally {
+			jest.useRealTimers();
+		}
+		finishPrompt.resolve();
+		child!.exitCode = 0;
+		child!.emit("exit", 0, null);
+		child!.stdout.end();
+		child!.stderr.end();
+		child!.emit("close", 0, null);
+		await turn;
+		return { killCalls, childKillCalls: childKill.mock.calls };
+	} finally {
+		jest.useRealTimers();
+		processKill.mockRestore();
+	}
+}
+
+test.skipIf(process.platform === "win32")(
+	"cancelling an ACP agent never signals process group 0, -1, or self, and still signals valid groups",
+	async () => {
+		let safePid = process.pid === 424_242 ? 424_243 : 424_242;
+		for (let badPid of [0, 1, -1, 1.5, 0x1_0000_0001, process.pid]) {
+			let result = await cancelInMemoryAgent(badPid);
+			expect(result.killCalls, `pid=${badPid}`).toEqual([]);
+			expect(result.childKillCalls, `pid=${badPid}`).toEqual([]);
+		}
+
+		let noPid = await cancelInMemoryAgent(undefined);
+		expect(noPid.killCalls).toEqual([]);
+		expect(noPid.childKillCalls).toEqual([["SIGKILL"], ["SIGTERM"]]);
+
+		let valid = await cancelInMemoryAgent(safePid);
+		expect(valid.killCalls).toEqual([
+			[-safePid, "SIGKILL"],
+			[-safePid, "SIGTERM"],
+		]);
+		expect(valid.childKillCalls).toEqual([]);
 	},
 );

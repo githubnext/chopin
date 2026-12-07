@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { type ChildProcess, spawnSync } from "node:child_process";
+import { signalProcessGroup } from "./processes";
 import {
 	createMxcSandbox,
 	ensurePrivateScratch,
@@ -406,7 +407,7 @@ test.skipIf(process.platform === "win32" || !existsSync("/usr/bin/setpriv"))(
 				}
 				// Stopped as a run's agent is, by signalling its process group, and the helper's answer
 				// comes before its exit is heard.
-				process.kill(-child.pid!, "SIGTERM");
+				expect(signalProcessGroup(child.pid, "SIGTERM")).toBe(true);
 				stopped();
 				await closed;
 				await Bun.sleep(20);

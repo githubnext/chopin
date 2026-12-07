@@ -3,6 +3,41 @@ import { readdir, readlink, realpath } from "node:fs/promises";
 import { sep } from "node:path";
 import { promisify } from "node:util";
 
+/** Maximum signed 32-bit process group id whose negation fits in `pid_t` without overflow. */
+const MAX_PROCESS_GROUP_ID = 0x7fff_ffff;
+
+/**
+ * Signals POSIX process group `pgid` via `process.kill(-pgid, signal)`.
+ *
+ * Refuses any `pgid` that is not a positive signed 32-bit integer greater than 1 (or equals this
+ * process's own PID), so `-pgid` can never address process group `0` (the caller's process group),
+ * `-1` (every process this user may signal), a positive single PID, or wrap in 32-bit `pid_t`.
+ *
+ * Returns `true` when `process.kill` succeeded, `false` when `pgid` is rejected or `ESRCH` reports
+ * no process left in the group, and rethrows any other `process.kill` error.
+ */
+export function signalProcessGroup(
+	pgid: number | undefined,
+	signal: NodeJS.Signals | 0,
+): boolean {
+	if (
+		typeof pgid !== "number"
+		|| !Number.isInteger(pgid)
+		|| pgid <= 1
+		|| pgid > MAX_PROCESS_GROUP_ID
+		|| pgid === process.pid
+	) {
+		return false;
+	}
+	try {
+		process.kill(-pgid, signal);
+		return true;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+		throw error;
+	}
+}
+
 /**
  * Processes whose working directory is inside `directory`. An agent's tools often start servers in
  * their own process group (`vite &`), and those are reparented once the tool's shell exits, so

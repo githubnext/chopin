@@ -436,7 +436,7 @@ describe.skipIf(!linux)("a launch in a guest", () => {
 		expect(await seen.closed).toEqual({ code: 125, signal: null });
 		expect(seen.events).toEqual(["exit 125 null", "close 125 null"]);
 		expect(seen.stderr()).toContain("It had started after all, its answer lost, and was stopped.");
-		expect(pid).toBeGreaterThan(0);
+		expect(pid).toBeGreaterThan(1);
 		expect(() => process.kill(pid, 0)).toThrow();
 		expect(existsSync(join(root, "launches", "unanswered"))).toBe(false);
 		expect(await (await session.connectLauncher()).list()).toEqual([]);
@@ -460,6 +460,7 @@ describe.skipIf(!linux)("a launch in a guest", () => {
 			"error The guest may still run the launch, or hold its credential files",
 		);
 		expect(seen.events.slice(1)).toEqual(["exit null null", "close null null"]);
+		expect(pid).toBeGreaterThan(1);
 		process.kill(pid, "SIGKILL");
 	});
 

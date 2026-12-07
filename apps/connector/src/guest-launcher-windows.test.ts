@@ -18,6 +18,7 @@ import { serveLauncher } from "./guest-launcher";
 import { windowsBootId, windowsPlatform } from "./guest-launcher-windows";
 import type { Ended, Offsets, Stream } from "./guest-protocol";
 import { LAUNCH_LINE } from "./sandbox-proxy";
+import { signalProcessGroup } from "./processes";
 import { HelperRefused, type SessionHelper } from "./windows-helper";
 import { PipeSquatted } from "./windows-credential-pipe";
 import type { FolderAccess } from "./windows-sandbox";
@@ -98,7 +99,7 @@ function fakeSessions(log: Log, fail: Failing = {}, slow?: { until: Promise<void
 			}
 			let child = running.get(session.agentUserName);
 			try {
-				if (child?.pid) process.kill(-child.pid, "SIGKILL");
+				signalProcessGroup(child?.pid, "SIGKILL");
 			} catch { /* It ended already. */ }
 			await stopped?.();
 			// Windows takes a moment to delete the account.
