@@ -2169,6 +2169,9 @@ export class AiCredentials {
 		let current = await this.#record(record.userId, record.provider);
 		if (!current || connection(current) !== identity || current.rejectedAt) return;
 		let unsaved = this.#unsaved.get(identity);
+		// Held for Key Vault, the pair stays the very one its hold stores; a use renews it meanwhile
+		// rather than sending the refused token (`#signedIn` with `renew`).
+		if (unsaved?.holding) return;
 		let tokens = unsaved?.tokens ?? await this.#tokens(current);
 		if (!tokens || tokens.access !== refused || !this.#current(tokens)) return;
 		let due = { ...tokens, expires: 0 };
