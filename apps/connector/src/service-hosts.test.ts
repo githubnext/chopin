@@ -7,7 +7,7 @@ import { basename, dirname, join, relative } from "node:path";
 import { spells } from "../../../scripts/spells";
 import { userHome } from "./home";
 import { definitionPath, systemHost } from "./service";
-import { unhosted } from "./testing/unhosted";
+import { hasDynamicImport, unhosted } from "./testing/unhosted";
 import { children, type Node } from "./testing/unwatched";
 import { stateDirectory } from "./workspace";
 
@@ -382,3 +382,108 @@ test("a call with a host, a stand-in host, and what only shares a name pass", ()
 	];
 	for (let source of fine) expect([source, unhosted(source, FILE)]).toEqual([source, []]);
 }, 60_000);
+
+test("dynamic import prefilter matches valid forms and rejects non-dynamic forms", () => {
+	let matches: Array<[string, number]> = [
+		["let cli = await import(path);", 1],
+		["let cli = await import /* later */ (path);", 1],
+		["let cli = await import/**/(path);", 1],
+		["let cli = await import/*/*/(path);", 1],
+		["let cli = await import // later\n(path);", 1],
+		["let cli = await import // later\r\n(path);", 1],
+		["let cli = await import // later\u2028(path);", 1],
+		["let cli = await import // later\u2029(path);", 1],
+		["let cli = await import /* a */ // b\n /* c */ (path);", 1],
+		["let cli = await import\u00a0\ufeff\u3000(path);", 1],
+		['const s = "import /*"; let cli = await import(path);', 1],
+		['const s = "import /*"; let cli = await import(path); const t = "*/";', 1],
+		["if (ok)import(path);", 1],
+		["function f() { return/**/import(path); }", 1],
+	];
+	for (let [source, line] of matches) {
+		expect([source, hasDynamicImport(source)]).toEqual([source, true]);
+		expect([source, unhosted(source, FILE)]).toEqual([
+			source,
+			[`main.ts or service.ts loaded by a name only known as it runs: ${FILE}:${line}`],
+		]);
+	}
+
+	let nonMatches = [
+		"imported(path);",
+		"myimport(path);",
+		"_import(path);",
+		"$import(path);",
+		'import x from "./other";',
+		"import.meta.url;",
+		"import/*/(path);",
+		"import // (path)",
+		"import /* a */ x /* b */ (path);",
+		"import /* unclosed (",
+	];
+	for (let source of nonMatches) {
+		expect([source, hasDynamicImport(source)]).toEqual([source, false]);
+	}
+
+	let validNonDynamic = [
+		"imported(path);",
+		"myimport(path);",
+		"_import(path);",
+		"$import(path);",
+		'import x from "./other";',
+		"import.meta.url;",
+	];
+	for (let source of validNonDynamic) {
+		expect([source, unhosted(source, FILE)]).toEqual([source, []]);
+	}
+}, 60_000);
+
+test(
+	"dynamic import prefilter stays linear on adversarial comment inputs and never drops a later import(",
+	() => {
+		// Warm up before timing.
+		hasDynamicImport("import(x)");
+
+		// On the old backtracking regex, these exhaust the engine's backtrack limit (>500 ms) and even
+		// return false when a real dynamic import follows on line 2.
+		let bypassCases = [
+			`const s = "import/*${"*//*".repeat(30)}*/!";\nconst m = await import(path);`,
+			`const s = "import//${"//".repeat(25)}";\nconst m = await import(path);`,
+		];
+		for (let source of bypassCases) {
+			let start = performance.now();
+			let detected = hasDynamicImport(source);
+			let elapsedMs = performance.now() - start;
+			expect(detected).toBe(true);
+			expect(elapsedMs).toBeLessThan(250);
+			expect(unhosted(source, FILE)).toEqual([
+				`main.ts or service.ts loaded by a name only known as it runs: ${FILE}:2`,
+			]);
+		}
+
+		// Trailing `fn();` keeps a `(` after the payload so the scanner processes the entire string.
+		let nonMatchingPayloads = [
+			`const s = "import/*${"*//*".repeat(26)}*/!"; fn();`,
+			`const s = "import//${"//".repeat(23)}";\nfn();`,
+			`const s = "import/*${"*//*".repeat(50_000)}*/!"; fn();`,
+			`const s = "import//${"//".repeat(50_000)}";\nfn();`,
+			`const s = "${"import /*".repeat(50_000)}"; fn();`,
+			`const s = "${"import //".repeat(50_000)}";\nfn();`,
+			`const s = "${"import /* ".repeat(10_000)}*/${" ".repeat(50_000)}x"; fn();`,
+			`const s = "import${"/**/".repeat(50_000)}!"; fn();`,
+		];
+		for (let source of nonMatchingPayloads) {
+			let start = performance.now();
+			let findings = unhosted(source, FILE);
+			let elapsedMs = performance.now() - start;
+			expect(findings).toEqual([]);
+			expect(hasDynamicImport(source)).toBe(false);
+			expect(elapsedMs).toBeLessThan(250);
+		}
+
+		let matchingLarge = `let cli = await import${"/**/".repeat(50_000)}(path);`;
+		let start = performance.now();
+		expect(hasDynamicImport(matchingLarge)).toBe(true);
+		expect(performance.now() - start).toBeLessThan(250);
+	},
+	60_000,
+);
