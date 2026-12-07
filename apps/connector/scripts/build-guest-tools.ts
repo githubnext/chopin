@@ -16,6 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { AGENTS } from "@chopin/protocol/agents";
+import { bunRuntime } from "./bun-runtimes";
 import { downloadChecked } from "../src/download";
 import { NODE_RELEASE } from "../src/images";
 import { NODE_WINDOWS_RELEASE } from "../src/windows-tools";
@@ -444,6 +445,7 @@ function checkoutCommit() {
  * as chopin's own binaries are, it reads no `.env`, bunfig, tsconfig or package.json where it runs.
  */
 async function windowsLauncher(scratch: string, outfile: string) {
+	let runtime = await bunRuntime("bun-windows-x64", scratch);
 	// `bun build --compile` stages the executable in its working directory: the scratch folder's.
 	let result = Bun.spawnSync([
 		process.execPath,
@@ -456,6 +458,8 @@ async function windowsLauncher(scratch: string, outfile: string) {
 		"--no-compile-autoload-package-json",
 		"--minify",
 		"--target=bun-windows-x64",
+		// Bun's pinned runtime for it, never one it fetches by itself.
+		...runtime ? ["--compile-executable-path", runtime] : [],
 		"--outfile",
 		outfile,
 	], { cwd: scratch, stdout: "pipe", stderr: "pipe" });
