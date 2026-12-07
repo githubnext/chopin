@@ -172,26 +172,24 @@ export function content(page: Page) {
 }
 
 /**
- * Wait until the editor has read the page's selection. Lexical takes a selection the browser made (a
- * click, Home, End, a selected range, one a test set) from the `selectionchange` that follows, a
- * task later; on a slow runner the next key can arrive first and act where the selection was before.
+ * Wait until the editor has read the page's caret. Lexical takes a caret the browser moved (a
+ * click, Home, End) from the `selectionchange` that follows, a task later; on a slow runner the
+ * next key can arrive first and act where the caret was before.
  */
 export async function selectionRead(page: Page): Promise<void> {
 	await expect.poll(() =>
 		page.evaluate(() => {
 			type Point = { key: string; offset: number; type: string };
-			type Read = { anchor?: Point; focus?: Point; getTextContent?(): string } | null;
 			let root = document.querySelector<HTMLElement>(".plan-content");
 			let editor = (root as unknown as {
 				__lexicalEditor?: {
-					getEditorState(): { _selection: Read; read<T>(fn: () => T): T };
+					getEditorState(): { _selection: { anchor?: Point; focus?: Point } | null };
 					getElementByKey(key: string): HTMLElement | null;
 				};
 			} | null)?.__lexicalEditor;
 			let dom = getSelection();
-			let state = editor?.getEditorState();
-			let selection = state?._selection;
-			if (!editor || !state || !dom?.anchorNode || !dom.focusNode) return false;
+			let selection = editor?.getEditorState()._selection;
+			if (!editor || !dom?.anchorNode || !dom.focusNode) return false;
 			// Blocks selected as blocks have no caret to agree on.
 			if (!selection?.anchor || !selection.focus) return true;
 			let agrees = (point: Point, node: Node, offset: number) => {
@@ -199,15 +197,58 @@ export async function selectionRead(page: Page): Promise<void> {
 				if (!element?.contains(node)) return false;
 				return point.type !== "text" || point.offset === offset;
 			};
-			if (
-				agrees(selection.anchor, dom.anchorNode, dom.anchorOffset)
-				&& agrees(selection.focus, dom.focusNode, dom.focusOffset)
-			) return true;
-			// A range the browser holds around whole elements (selectText's) the editor keeps in its text:
-			// it has read it once it holds the same text.
-			let text = dom.toString();
-			return !dom.isCollapsed && text !== ""
-				&& state.read(() => selection?.getTextContent?.() ?? "") === text;
+			return agrees(selection.anchor, dom.anchorNode, dom.anchorOffset)
+				&& agrees(selection.focus, dom.focusNode, dom.focusOffset);
+		})
+	).toBe(true);
+}
+
+/**
+ * Wait until the editor holds the range the page has selected, as `selectText()` leaves it: a range of
+ * its own that lies within the page's, whose ends may sit on the elements around the text, and holds the
+ * same text, so the same occurrence of it. Lexical takes the range from the `selectionchange` that
+ * follows, a task later; on a slow runner a key pressed at once (a cut) acts on the selection before.
+ */
+export async function rangeRead(page: Page): Promise<void> {
+	await expect.poll(() =>
+		page.evaluate(() => {
+			type Point = { key: string; offset: number; type: string };
+			let root = document.querySelector<HTMLElement>(".plan-content");
+			let editor = (root as unknown as {
+				__lexicalEditor?: {
+					getEditorState(): { _selection: { anchor?: Point; focus?: Point } | null };
+					getElementByKey(key: string): HTMLElement | null;
+				};
+			} | null)?.__lexicalEditor;
+			let dom = getSelection();
+			let selection = editor?.getEditorState()._selection;
+			if (!editor || !dom?.rangeCount || dom.isCollapsed) return false;
+			if (!selection?.anchor || !selection.focus) return false;
+			// Where a point of the editor's sits in the page: a text point in its text, an element point among
+			// the element's children.
+			let at = (point: Point): [Node, number] | undefined => {
+				let element = editor.getElementByKey(point.key);
+				if (!element) return undefined;
+				if (point.type !== "text") return [element, point.offset];
+				let text = document.createTreeWalker(element, NodeFilter.SHOW_TEXT).nextNode();
+				return text ? [text, point.offset] : undefined;
+			};
+			let anchor = at(selection.anchor);
+			let focus = at(selection.focus);
+			if (!anchor || !focus) return false;
+			let held = document.createRange();
+			let other = document.createRange();
+			held.setStart(...anchor);
+			other.setStart(...focus);
+			if (held.compareBoundaryPoints(Range.START_TO_START, other) <= 0) held.setEnd(...focus);
+			else {
+				held.setEnd(...anchor);
+				held.setStart(...focus);
+			}
+			let selected = dom.getRangeAt(0);
+			return held.toString() !== "" && held.toString() === selected.toString()
+				&& selected.compareBoundaryPoints(Range.START_TO_START, held) <= 0
+				&& selected.compareBoundaryPoints(Range.END_TO_END, held) >= 0;
 		})
 	).toBe(true);
 }
