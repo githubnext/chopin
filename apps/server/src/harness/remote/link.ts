@@ -380,31 +380,25 @@ export class PlannerDisconnectedError extends Error {
 }
 
 /**
- * The link closed for good under a running turn, as when its machine's connector restarts, or
- * was gone as a turn would start there: its session isn't kept for the client, so what it had open
- * went with it. Chat ends the turn as
- * dropped, as for `PlannerDisconnectedError`, and its words stay Chopin's own, so a job it cut keeps
- * them as its reason.
- */
-/**
  * An armed turn (`turn-reattach`) stopped because the row that keeps it couldn't record one of its
- * writes in time: one about to run, which then never ran, or one that ran (`ran`), whose outcome its
- * client was never told. Its words say which, and, where a person's message asked for the reply
+ * writes in time. A write it was about to run never ran; one that ran, or that a process before it
+ * began and never recorded the end of (`uncertain`), may have changed the document, which nobody
+ * should retry without checking. Its words say which, and, for a reply a person's message asked for
  * (`reasonFor`), that its sender can retry it.
  */
 export class ReplyUnsavedError extends ChopinTurnError {
 	override name = "ReplyUnsavedError";
-	constructor(readonly ran: boolean) {
+	constructor(readonly uncertain: boolean) {
 		super(
-			ran
-				? "Chopin couldn't save how far this reply got, so it stopped the reply after its last change was made."
-				: "Chopin couldn't save how far this reply got, so it stopped the reply before its next change was made.",
+			uncertain
+				? "Chopin couldn't save how far this reply got, so it stopped the reply. A change it asked for may have been made."
+				: "Chopin couldn't save how far this reply got, so it stopped the reply before its next change ran.",
 		);
 	}
 
 	/** Its words for a reply a person's message asked for (`retry`), which its sender may retry. */
 	reasonFor(retry: boolean): ClassifiedReason {
-		let next = this.ran
+		let next = this.uncertain
 			? retry
 				? "Check the document, then whoever sent the message can retry it."
 				: "Check the document."
@@ -415,6 +409,13 @@ export class ReplyUnsavedError extends ChopinTurnError {
 	}
 }
 
+/**
+ * The link closed for good under a running turn, as when its machine's connector restarts, or
+ * was gone as a turn would start there: its session isn't kept for the client, so what it had open
+ * went with it. Chat ends the turn as
+ * dropped, as for `PlannerDisconnectedError`, and its words stay Chopin's own, so a job it cut keeps
+ * them as its reason.
+ */
 export class PlannerLinkClosedError extends ChopinTurnError {
 	readonly disconnected = true as const;
 	constructor(message = "The machine disconnected during the turn.") {
@@ -1812,7 +1813,8 @@ class RemoteSession {
 				return this.#hold(
 					turn,
 					() => this.#keep(),
-					kept => kept ? this.#answerKept(turn, id, message, output, true) : this.#unkept(turn),
+					kept =>
+						kept ? this.#answerKept(turn, id, message, output, true) : this.#unkept(turn, true),
 				);
 			}
 			// An armed turn's write runs only once its row says it began, so a process that takes the
@@ -1835,11 +1837,12 @@ class RemoteSession {
 	/**
 	 * The row couldn't record what an armed turn's write needs it to, so the turn stops here, its
 	 * client told to abort it, and nothing it would answer is sent: the row says no more than happened,
-	 * so a process that takes the turn back answers each call as the row says.
+	 * so a process that takes the turn back answers each call as the row says. `uncertain` where the
+	 * write ran, or may have, so the document may have changed.
 	 */
-	#unkept(turn: Turn, ran = false): void {
+	#unkept(turn: Turn, uncertain = false): void {
 		if (turn.ended) return;
-		this.#fail(turn, new ReplyUnsavedError(ran));
+		this.#fail(turn, new ReplyUnsavedError(uncertain));
 	}
 
 	#callHost(turn: Turn, id: string, message: ClientMessageOf<"host-tool-call">): void {

@@ -1160,6 +1160,11 @@ describe("the reference client across a deploy", () => {
 
 const ARMED = `${OFFER}, turn-reattach`;
 
+/** What an armed reply says when its row can't record how a write that ran, or may have, came out. */
+const UNCERTAIN =
+	"Chopin couldn't save how far this reply got, so it stopped the reply. A change it "
+	+ "asked for may have been made. Check the document, then whoever sent the message can retry it.";
+
 /**
  * A turn armed as it started, on a client that offered `turn-reattach`: the first process applied
  * a text frame, a write it applied and a read, and the turn goes on writing on the client.
@@ -1810,12 +1815,12 @@ describe("a remote turn armed as it started, whose process is killed", () => {
 		let last = a.first.context.chat.entries.at(-1)!;
 		expect(last.text).toBe(
 			"Chopin couldn't save how far this reply got, so it stopped the reply before its next change "
-				+ "was made. Whoever sent the message can retry it.",
+				+ "ran. Whoever sent the message can retry it.",
 		);
 		expect(last.turnFailure).toMatchObject({ kind: "error", request: asked });
 	});
 
-	it("says it stopped after its last change, to check the document, and that its sender can retry it, when its row can't record what a write came to", async () => {
+	it("says a change may have been made, to check the document, and that its sender can retry it, when its row can't record what a write came to", async () => {
 		let a = await armed({
 			holdWrite: hold =>
 				hold.sessions.some(session =>
@@ -1833,10 +1838,55 @@ describe("a remote turn armed as it started, whose process is killed", () => {
 		await a.raw.next("abort");
 		await until(() => !a.first.context.chat.busy);
 		let last = a.first.context.chat.entries.at(-1)!;
-		expect(last.text).toBe(
-			"Chopin couldn't save how far this reply got, so it stopped the reply after its last change "
-				+ "was made. Check the document, then whoever sent the message can retry it.",
-		);
+		expect(last.text).toBe(UNCERTAIN);
+		expect(last.turnFailure).toMatchObject({ kind: "error", request: asked });
+	});
+
+	it("says a change may have been made, and to check the document before a retry, when its row can't record how the next process answered a write the killed one began", async () => {
+		let stuck = Promise.withResolvers<void>();
+		let a = await armed({
+			// The write's outcome never reaches storage before the process is killed.
+			holdWrite: hold =>
+				hold.sessions.some(session =>
+						session.turn?.decided.some(call => call.toolCallId === "call-edit")
+					)
+					? stuck.promise
+					: undefined,
+		});
+		let asked = a.first.context.chat.entries.find(entry => entry.text === "write it")!.id;
+		let before = a.first.plan.revision;
+		a.client.tools();
+		a.client.call("call-edit", "edit_plan", {
+			revision: before,
+			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
+		});
+		await until(() => Plan.source(a.first.plan).includes("Applied once."));
+		let failing = false;
+		await a.first.kill();
+		a.raw.socket.close();
+		stuck.resolve();
+		await until(() => !a.first.context.chat.busy);
+		let next = await takeOver(a, { failHoldWrites: () => failing });
+		await next.browserReturns();
+		let raw = await resume(a, next, undefined, MEMBER_TOKEN, ARMED);
+		expect((await raw.next("resumed")).turns).toEqual([{
+			session: a.session,
+			turn: a.turn,
+			after: 0,
+		}]);
+		// The row can't record how the write the killed process began is answered.
+		failing = true;
+		let client = frames(raw, a.session, a.turn, 1);
+		client.tools();
+		client.call("call-edit", "edit_plan", {
+			revision: before,
+			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
+		});
+		await raw.next("abort");
+		await next.adopted;
+		await until(() => !next.context.chat.busy);
+		let last = next.context.chat.entries.at(-1)!;
+		expect(last.text).toBe(UNCERTAIN);
 		expect(last.turnFailure).toMatchObject({ kind: "error", request: asked });
 	});
 
@@ -1869,7 +1919,7 @@ describe("a remote turn armed as it started, whose process is killed", () => {
 		let last = a.first.context.chat.entries.at(-1)!;
 		expect(last.text).toBe(
 			"Chopin couldn't save how far this reply got, so it stopped the reply before its next change "
-				+ "was made.",
+				+ "ran.",
 		);
 		expect(last.turnFailure?.request).toBeUndefined();
 	});
