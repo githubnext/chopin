@@ -351,7 +351,8 @@ export const UNAVAILABLE_STATUS: Partial<Record<PlannerPlace, string>> = {
 
 /**
  * What the composer's model pill draws:
- * - `live`: the list the machine reports now, which is the only list drawn unmarked;
+ * - `live`: the list the machine reports now, the only list with no `lastKnown` provenance or
+ *   status note;
  * - `accounts`: the models this person's own AI accounts offer, as Chopin lists them, with an
  *   optional light note (`status`, shown only while the machine is on its way or needs an update),
  *   while the machine has yet to say which models it runs (`loading` while it is on its way), ahead
