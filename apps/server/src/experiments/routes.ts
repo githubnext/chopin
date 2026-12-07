@@ -258,6 +258,7 @@ import { plannerItem, PoolQueue } from "./pool-queue";
 import type { PoolItem } from "./pool-queue";
 import { AppInstallationTokens, gitAccess, type GitAccessSources, ROLE_MS } from "./git-access";
 import { registerGitProxyRoutes } from "./git-routes";
+import { deleteGitHubStagingRef, sweepStaleStagingRefs } from "./git-staging-sweep";
 import { launchGitHubToken, refuseUnadmitted } from "./machine-github";
 import { AppSigner, SignerRefusal } from "../github/app-signer";
 import { TwoClockMoment } from "../two-clocks";
@@ -361,6 +362,8 @@ type Options = {
 	implementations?: () => ImplementationConnector | undefined;
 	lease: () => Lease;
 	context: (id: string) => Promise<{ source: string; revision: number } | undefined>;
+	/** The document's recorded creation base branch (no `refs/` prefix), when Chopin has one. */
+	documentBaseBranch?: (id: string) => Promise<string | undefined>;
 	changed: (id: string) => void;
 	canMutate?: (id: string) => Promise<boolean>;
 	place?: (
@@ -6046,6 +6049,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					: {}),
 				documentId: investigation.documentId,
 				attempt: investigation.generation,
+				...(investigation.input?.source.branch
+					? { baseBranch: investigation.input.source.branch }
+					: {}),
 			};
 		}
 		if (!document) return undefined;
@@ -6203,6 +6209,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			});
 			return role;
 		};
+		let workflowEdits = (repository: string) =>
+			!!auth.config.workflowRepositories?.has(repository.toLowerCase());
 		let gitSources: GitAccessSources = {
 			get tokens() {
 				return mcpSources.tokens;
@@ -6212,6 +6220,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			machineMay,
 			plannerCredential: mcpSources.plannerCredential,
 			run: mcpSources.run,
+			...(options.documentBaseBranch ? { baseBranch: options.documentBaseBranch } : {}),
+			workflowEdits,
 			channel: id => auth.storage.channels.get(id),
 			user: id => auth.storage.users.get(id),
 			admitted: vouched,
@@ -6232,6 +6242,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			secret: auth.config.gitProxy.secret,
 			keys: () => mcpSources.tokens.publicKeys("git"),
 			access,
+			workflowEdits,
 			installations: new AppInstallationTokens({
 				access,
 				machineMay,
@@ -6240,6 +6251,28 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				...(appTokens ? { ends: appTokens } : {}),
 				now: mcpSources.now,
 			}),
+			refs: {
+				store: auth.storage.documentRefs,
+				lease: options.lease,
+				now: storedNow,
+				sweep: sweepOptions =>
+					sweepStaleStagingRefs(
+						{
+							refs: auth.storage.documentRefs,
+							lease: options.lease,
+							now: storedNow,
+							deleteRemote: staged => {
+								if (!options.app || !signer) return Promise.resolve("retry");
+								let app = options.app;
+								return deleteGitHubStagingRef(
+									{ signer, revoke: token => app.revoke(token) },
+									staged,
+								);
+							},
+						},
+						sweepOptions,
+					),
+			},
 		});
 	}
 	/**

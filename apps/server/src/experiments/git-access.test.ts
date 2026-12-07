@@ -642,3 +642,171 @@ describe("an installation token for the git proxy, as GitHub answers", () => {
 		}
 	});
 });
+
+describe("git access metadata and write installation tokens", () => {
+	it("carries readOnly for prototype runs, validated baseBranch, and workflowEdits from Chopin records", async () => {
+		let enriched: GitAccessSources = {
+			...sources,
+			run: async id =>
+				id === "B_1"
+					? {
+						kind: "spike",
+						starter: "U_alice",
+						documentId: "D_1",
+						machineId: "M_1",
+						baseBranch: "release/1.0",
+					}
+					: undefined,
+			baseBranch: async () => "refs/pull/42/head",
+			workflowEdits: repo => repo === "octo-org/score",
+		};
+		let spike = await gitAccess(enriched, runToken());
+		expect(spike).toEqual({
+			ok: true,
+			context: {
+				launch: { kind: "run", runId: "B_1" },
+				machineId: "M_1",
+				userId: "U_alice",
+				documentId: "D_1",
+				repository: { id: "R_kgDOscore", owner: "octo-org", name: "score" },
+				readOnly: true,
+				baseBranch: "release/1.0",
+				workflowEdits: true,
+			},
+		});
+		// A baseBranch with a refs/ prefix is never accepted as a branch name.
+		let planner = await gitAccess(enriched, plannerToken());
+		expect(planner.ok && planner.context.baseBranch).toBeUndefined();
+		expect(planner.ok && planner.context.readOnly).toBeUndefined();
+		expect(planner.ok && planner.context.workflowEdits).toBe(true);
+	});
+
+	it("refuses write tokens for prototype runs, and grants workflows only when allowed and installed", async () => {
+		let { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+		let askedPermissions: Record<string, string>[] = [];
+		let installationPermissions: Record<string, string> = {
+			contents: "write",
+			metadata: "read",
+			workflows: "write",
+		};
+		let workflowAllowed = false;
+		let runKind: "build" | "spike" = "spike";
+		let fetch = async (input: string | URL | Request, init?: RequestInit) => {
+			let url = new URL(
+				typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+			);
+			let method = init?.method ?? "GET";
+			let body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+			let route = `${method} ${url.pathname}`;
+			let json = (value: unknown, status = 200) => Response.json(value, { status });
+			if (route === "GET /repos/octo-org/score/installation") {
+				return json({ id: 77, suspended_at: null, permissions: installationPermissions });
+			}
+			if (route === "POST /app/installations/77/access_tokens" && body.repository_ids) {
+				let perms = body.permissions as Record<string, string>;
+				askedPermissions.push(perms);
+				return json({
+					token: "ghs_write",
+					expires_at: new Date(NOW + 3_600_000).toISOString(),
+					permissions: perms,
+					repositories: [{ id: 101 }],
+				}, 201);
+			}
+			if (route === "POST /app/installations/77/access_tokens") {
+				return json({
+					token: "ghs_reader",
+					expires_at: new Date(NOW + 3_600_000).toISOString(),
+					permissions: { metadata: "read", ...body.permissions as object },
+					repositories: [{ id: 101, name: "score" }],
+				}, 201);
+			}
+			if (route === "GET /repos/octo-org/score") return json({ id: 101, node_id: "R_kgDOscore" });
+			if (route === "POST /graphql") {
+				return json({
+					data: { node: { id: "R_kgDOscore", databaseId: 101, nameWithOwner: "octo-org/score" } },
+				});
+			}
+			if (route === "DELETE /installation/token") return new Response(null, { status: 204 });
+			return json({ message: "Not Found" }, 404);
+		};
+		let app = new GitHubAppClient(
+			{ id: "4242", key: fileAppKey(privateKey) },
+			{ fetch, api: "https://api.github.test", clock: () => NOW },
+		);
+		let accessSources: GitAccessSources = {
+			...sources,
+			run: async id =>
+				id === "B_1"
+					? { kind: runKind, starter: "U_alice", documentId: "D_1", machineId: "M_1" }
+					: undefined,
+			workflowEdits: () => workflowAllowed,
+		};
+		let mints = new AppInstallationTokens({
+			access: token => gitAccess(accessSources, token),
+			machineMay: async () => state.may,
+			app,
+			signer: new AppSigner({ app, workflowEdits: () => workflowAllowed, clock: () => NOW }),
+			log: () => {},
+			now: () => NOW,
+		});
+		let write = { contents: "write", metadata: "read" } as const;
+
+		// Prototype (spike) run cannot mint write token.
+		await expect(
+			mints.mint({ gitToken: runToken(), repositoryId: "R_kgDOscore", permissions: write }),
+		).rejects.toMatchObject({ status: 403, code: "read-only-run" });
+
+		// Build run on unlisted repository gets contents:write without workflows.
+		runKind = "build";
+		let unlisted = await mints.mint({
+			gitToken: runToken(),
+			repositoryId: "R_kgDOscore",
+			permissions: write,
+			allowWorkflows: false,
+		});
+		expect(unlisted).toEqual({ token: "ghs_write", expiresAt: NOW + 3_600_000 });
+		expect(askedPermissions.at(-1)).toEqual({ contents: "write", metadata: "read" });
+
+		// Listed repository with installation workflows:write gets workflows:write.
+		workflowAllowed = true;
+		let listed = await mints.mint({
+			gitToken: runToken(),
+			repositoryId: "R_kgDOscore",
+			permissions: write,
+			allowWorkflows: true,
+		});
+		expect(listed).toEqual({
+			token: "ghs_write",
+			expiresAt: NOW + 3_600_000,
+			workflowEdits: true,
+		});
+		expect(askedPermissions.at(-1)).toEqual({
+			contents: "write",
+			metadata: "read",
+			workflows: "write",
+		});
+
+		// Listed repository whose installation lacks workflows:write still mints without workflows.
+		installationPermissions = { contents: "write", metadata: "read" };
+		let appNoWf = new GitHubAppClient(
+			{ id: "4242", key: fileAppKey(privateKey) },
+			{ fetch, api: "https://api.github.test", clock: () => NOW },
+		);
+		let mintsNoWf = new AppInstallationTokens({
+			access: token => gitAccess(accessSources, token),
+			machineMay: async () => state.may,
+			app: appNoWf,
+			signer: new AppSigner({ app: appNoWf, workflowEdits: () => true, clock: () => NOW }),
+			log: () => {},
+			now: () => NOW,
+		});
+		let noWf = await mintsNoWf.mint({
+			gitToken: runToken(),
+			repositoryId: "R_kgDOscore",
+			permissions: write,
+			allowWorkflows: true,
+		});
+		expect(noWf).toEqual({ token: "ghs_write", expiresAt: NOW + 3_600_000 });
+		expect(askedPermissions.at(-1)).toEqual({ contents: "write", metadata: "read" });
+	});
+});

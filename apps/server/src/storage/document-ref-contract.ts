@@ -644,6 +644,30 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("reports whether a holder still has an active unexpired hold", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { first, repositoryId, ref, lease } = await twoDocuments(storage);
+				let refs = storage.documentRefs;
+				let at = { repositoryId, ref };
+				let holder = await held(storage, lease, at, first, "create", undefined, NOW, SOON);
+				expect(await refs.hasActiveHold(holder, NOW)).toBe(true);
+				expect(await refs.hasActiveHold("other-holder", NOW)).toBe(false);
+				// Expired at SOON: no longer active.
+				expect(await refs.hasActiveHold(holder, SOON)).toBe(false);
+				// Resolved unknown hold is no longer active even before its expiry.
+				await refs.unknown(lease, { ...at, holder });
+				expect(await refs.hasActiveHold(holder, NOW)).toBe(false);
+				// Released hold is no longer active.
+				let next = await held(storage, lease, at, first, "create", undefined, SOON, LATER);
+				expect(await refs.hasActiveHold(next, SOON)).toBe(true);
+				await refs.release(lease, { ...at, holder: next });
+				expect(await refs.hasActiveHold(next, SOON)).toBe(false);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("refuses a writer that lost the lease", async () => {
 			let storage = await openedStorage(factory);
 			try {

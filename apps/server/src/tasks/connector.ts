@@ -674,6 +674,7 @@ export function implementationConnector(
 					repository: build.checkout.repository,
 					starter: build.user,
 					startedAt: Date.parse(build.createdAt),
+					...(build.checkout.branch ? { baseBranch: build.checkout.branch } : {}),
 					...(build.signOutGeneration === undefined
 						? {}
 						: { signOutGeneration: build.signOutGeneration }),

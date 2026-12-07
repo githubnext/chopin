@@ -183,6 +183,12 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 				&& branch.ref === input.ref
 			);
 	}
+	async hasActiveHold(holder: string, now: Date) {
+		for (let held of this.#holds.values()) {
+			if (held.holder === holder && !held.resolved && held.until > now) return true;
+		}
+		return false;
+	}
 	async staging(lease: Lease, staged: GitStagingRef) {
 		this.deps.assertLease(lease);
 		if (!this.#staged.has(key(staged))) this.#staged.set(key(staged), copyStaged(staged));

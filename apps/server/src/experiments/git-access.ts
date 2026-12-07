@@ -9,7 +9,12 @@ import { sameAttempt } from "../auth/launch-token-read";
 import { MachineError, sameToken } from "../auth/machines";
 import type { McpTokens } from "./mcp-token";
 import type { Machines } from "../auth/machines";
-import type { AccessContext, AccessDecision, AccessRefusal } from "../git-proxy/access";
+import {
+	type AccessContext,
+	type AccessDecision,
+	type AccessRefusal,
+	isPlainBranchName,
+} from "../git-proxy/access";
 import { SignerRefusal } from "../github/app-signer";
 import type { AppPermissions, GitHubApp } from "../github/app";
 import type { AppSigner } from "../github/app-signer";
@@ -38,12 +43,25 @@ export type GitAccessSources = {
 		| undefined
 	>;
 	/**
-	 * The run as Chopin has it while it is live: who started it, the machine it went to, and how many
-	 * times it started under its ID, when it can start again.
+	 * The run as Chopin has it while it is live: who started it, the machine it went to, how many
+	 * times it started under its ID, its kind (to refuse pushes from prototype runs), and its
+	 * recorded base branch when Chopin recorded one.
 	 */
 	run(id: string, documentId: string): Promise<
-		{ starter: string; documentId?: string; machineId?: string; attempt?: number } | undefined
+		| {
+			kind?: "build" | "investigation" | "spike";
+			starter: string;
+			documentId?: string;
+			machineId?: string;
+			attempt?: number;
+			baseBranch?: string;
+		}
+		| undefined
 	>;
+	/** The document's recorded base branch (from its creation origin), when Chopin has one. */
+	baseBranch?(documentId: string): Promise<string | undefined>;
+	/** Whether GITHUB_APP_WORKFLOW_REPOSITORIES allows workflow edits for `repository` (lowercase). */
+	workflowEdits?(repository: string): boolean;
 	channel(id: string): Promise<
 		Pick<
 			ChannelRecord,
@@ -123,6 +141,8 @@ export async function gitAccess(sources: GitAccessSources, token: string): Promi
 	if (!await sources.machineMay(machine, "github-token", documentId, userId)) {
 		return refused(403, "launch-ended", ENDED);
 	}
+	let readOnly = false;
+	let runBaseBranch: string | undefined;
 	if (claims.kind === "planner") {
 		let issued = await sources.plannerCredential(
 			new Uint8Array(Buffer.from(claims.credential, "base64url")),
@@ -150,6 +170,8 @@ export async function gitAccess(sources: GitAccessSources, token: string): Promi
 			|| (run.documentId !== undefined && run.documentId !== documentId)
 			|| !sameAttempt(claims.attempt, run.attempt)
 		) return refused(403, "launch-ended", ENDED);
+		readOnly = run.kind === "spike";
+		runBaseBranch = run.baseBranch;
 	}
 	let channel = await sources.channel(documentId);
 	if (!channel) return refused(403, "launch-ended", ENDED);
@@ -192,6 +214,11 @@ export async function gitAccess(sources: GitAccessSources, token: string): Promi
 				: `${user!.login} can't push to ${named}, so their launch reaches it no more.`,
 		);
 	}
+	let rawBaseBranch = runBaseBranch ?? (await sources.baseBranch?.(documentId));
+	let baseBranch = isPlainBranchName(rawBaseBranch) ? rawBaseBranch : undefined;
+	let workflowEdits = !!sources.workflowEdits?.(
+		`${repository.owner}/${repository.name}`.toLowerCase(),
+	);
 	return {
 		ok: true,
 		context: {
@@ -202,6 +229,9 @@ export async function gitAccess(sources: GitAccessSources, token: string): Promi
 			userId,
 			documentId,
 			repository,
+			...(readOnly ? { readOnly: true } : {}),
+			...(baseBranch ? { baseBranch } : {}),
+			...(workflowEdits ? { workflowEdits: true } : {}),
 		},
 	};
 }
@@ -293,6 +323,13 @@ export class AppInstallationTokens implements InstallationTokens {
 				"This git token is for another repository.",
 			);
 		}
+		if (request.permissions.contents === "write" && context.readOnly) {
+			throw new MintRefusal(
+				403,
+				"read-only-run",
+				"A prototype run only reads its repository, so it can't push.",
+			);
+		}
 		let app = this.#deps.app;
 		let signer = this.#deps.signer;
 		if (!app || !signer) {
@@ -310,7 +347,15 @@ export class AppInstallationTokens implements InstallationTokens {
 				`Chopin's GitHub App isn't installed on ${repository}.`,
 			);
 		}
-		if (!covers(installation.permissions, request.permissions)) {
+		let wantsWrite = request.permissions.contents === "write";
+		let withWorkflows = wantsWrite && !!request.allowWorkflows && !!context.workflowEdits
+			&& installation.permissions.workflows === "write";
+		let effectivePermissions: AppPermissions = withWorkflows
+			? { ...request.permissions, workflows: "write" }
+			: Object.fromEntries(
+				Object.entries(request.permissions).filter(([key]) => key !== "workflows"),
+			);
+		if (!covers(installation.permissions, effectivePermissions)) {
 			throw new MintRefusal(
 				403,
 				"app-cannot-push",
@@ -334,7 +379,7 @@ export class AppInstallationTokens implements InstallationTokens {
 		}
 		let minted = await signer.mint(
 			{ kind: "git", repository: { id, owner, name } },
-			request.permissions as AppPermissions,
+			effectivePermissions,
 		).catch((error: unknown) => {
 			if (!(error instanceof SignerRefusal)) throw error;
 			throw error.reason === "repository-not-found"
@@ -375,6 +420,10 @@ export class AppInstallationTokens implements InstallationTokens {
 				+ `${context.userId}, expires in `
 				+ `${Math.round((minted.expiresAt - this.#deps.now()) / 60_000)} min`,
 		);
-		return { token: minted.token, expiresAt: minted.expiresAt };
+		return {
+			token: minted.token,
+			expiresAt: minted.expiresAt,
+			...(withWorkflows ? { workflowEdits: true } : {}),
+		};
 	}
 }

@@ -22,6 +22,12 @@ export type AccessContext = {
 	 * which every check compares exactly; `owner` and `name` are as stored, and may be stale.
 	 */
 	repository: { id: string; owner: string; name: string };
+	/** True for prototype (`spike`) runs, which may fetch only and never push. */
+	readOnly?: boolean;
+	/** The launch's Chopin-recorded base branch name (no `refs/` prefix), when one is recorded. */
+	baseBranch?: string;
+	/** Whether workflow edits are allowed for this launch's repository. */
+	workflowEdits?: boolean;
 };
 
 export type AccessRefusal = {
@@ -59,10 +65,35 @@ function text(value: unknown, max = 256): value is string {
 	return typeof value === "string" && value.length > 0 && value.length <= max;
 }
 
+/** A plain branch name (no `refs/` prefix), as `git check-ref-format` allows under `refs/heads/`. */
+export function isPlainBranchName(name: unknown): name is string {
+	if (typeof name !== "string" || name.length === 0 || name.length > 255) return false;
+	if (name.startsWith("refs/")) return false;
+	for (let ch of name) {
+		if (ch <= " " || ch === "\u007f" || "~^:?*[\\".includes(ch)) return false;
+	}
+	if (
+		name.includes("..") || name.includes("@{") || name.includes("//")
+		|| name.startsWith("/") || name.endsWith("/") || name.endsWith(".") || name === "@"
+	) return false;
+	return name.split("/").every(part =>
+		part.length > 0 && !part.startsWith(".") && !part.endsWith(".lock")
+	);
+}
+
 /** The access context in an internal answer, or undefined if it isn't one. */
 export function accessContextOf(value: unknown): AccessContext | undefined {
 	if (typeof value !== "object" || value === null) return undefined;
-	let { launch, machineId, userId, documentId, repository } = value as Record<string, unknown>;
+	let {
+		launch,
+		machineId,
+		userId,
+		documentId,
+		repository,
+		readOnly,
+		baseBranch,
+		workflowEdits,
+	} = value as Record<string, unknown>;
 	if (!text(machineId) || !text(userId) || !text(documentId)) return undefined;
 	if (typeof launch !== "object" || launch === null) return undefined;
 	let { kind, credential, runId } = launch as Record<string, unknown>;
@@ -76,12 +107,18 @@ export function accessContextOf(value: unknown): AccessContext | undefined {
 	if (!text(id, 128) || !/^[A-Za-z0-9_=-]+$/.test(id) || !text(owner, 39) || !text(name, 100)) {
 		return undefined;
 	}
+	if (readOnly !== undefined && typeof readOnly !== "boolean") return undefined;
+	if (workflowEdits !== undefined && typeof workflowEdits !== "boolean") return undefined;
+	if (baseBranch !== undefined && !isPlainBranchName(baseBranch)) return undefined;
 	return {
 		launch: parsedLaunch,
 		machineId,
 		userId,
 		documentId,
 		repository: { id, owner, name },
+		...(readOnly ? { readOnly: true } : {}),
+		...(baseBranch ? { baseBranch } : {}),
+		...(workflowEdits ? { workflowEdits: true } : {}),
 	};
 }
 
