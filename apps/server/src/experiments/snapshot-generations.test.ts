@@ -671,6 +671,8 @@ test("a wake on a new machine keeps every chain-level SnapshotState field and re
 		notices: [{ id: "notice-1", text: "kept notice" }],
 		rollback: { record: { ...head, generation: 1 } },
 		sealed: true as const,
+		fork: { document: "source-doc", chain: "planner-0", record: { ...head, generation: 1 } },
+		forkedFrom: { document: "source-doc", generation: 1 },
 		loss: { at: now - 2_000, settled: true as const },
 	} satisfies Required<SnapshotState>;
 
@@ -683,6 +685,8 @@ test("a wake on a new machine keeps every chain-level SnapshotState field and re
 		"rollback",
 		"sealed",
 		"aliasBlocked",
+		"fork",
+		"forkedFrom",
 	] as const satisfies readonly (keyof SnapshotState)[];
 	const MACHINE_FIELDS = [
 		"machineId",
