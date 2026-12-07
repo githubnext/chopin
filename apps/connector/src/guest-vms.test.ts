@@ -104,6 +104,8 @@ function decide(
 		value?: string;
 		/** What config.json holds for it instead, as it may have been changed by hand. */
 		saved?: unknown;
+		/** The image's snapshot disk; one is there unless a test says it isn't. */
+		snapshotRoot?: string;
 		helper?: string;
 		size?: number;
 		memoryMib?: number;
@@ -128,6 +130,7 @@ function decide(
 			: given.value === undefined
 			? undefined
 			: guestSizeArgument(given.value),
+		snapshotRoot: "snapshotRoot" in given ? given.snapshotRoot : "/srv/snapshots",
 		directory: "/state",
 		helper: "helper" in given ? given.helper : "/run/helper.sock",
 		size: given.size ?? 8,
@@ -172,6 +175,12 @@ test("guest VMs are on only when the image sets them, within the machine's budge
 	// Every way it is off, each with one line saying why, and no guest machine opened.
 	let off: Array<[string, Parameters<typeof decide>[0], string, string?]> = [
 		["unset", {}, "Guest VMs: off (the image was made with no --guest-size)."],
+		[
+			"no snapshot disk to build bases under",
+			{ value: "4:8192", snapshotRoot: undefined },
+			"Guest VMs: off (--guest-size can't be used).",
+			"--guest-size builds bases in guest machines under --snapshot-root DIRECTORY, and this image has none. Make the image again with chopin init --snapshot-root DIRECTORY --guest-size CPUS:MEMORY_MIB.",
+		],
 		[
 			"malformed",
 			{ saved: { cpus: 4 } },
@@ -364,6 +373,7 @@ function starting(
 	let clock = timers();
 	let deciding = poolGuests({
 		guestSize: given.setting === undefined ? undefined : guestSizeArgument(given.setting),
+		snapshotRoot: "/srv/snapshots",
 		directory,
 		helper,
 		size: 8,
@@ -641,6 +651,7 @@ test("a guest machine whose size no longer fits the runner budget as it starts d
 	let budget = { cpus: 8, memoryMib: 32_768 };
 	let decided = await poolGuests({
 		guestSize: { cpus: 4, memoryMiB: 8192 },
+		snapshotRoot: "/srv/snapshots",
 		directory: "/state",
 		helper: "/run/helper.sock",
 		size: 8,
