@@ -3299,6 +3299,70 @@ if (shared) {
 			await storage.close();
 		}
 	});
+
+	it("fails closed when reading a pre-129 snapshot_memory row with NULL config_bytes and rejects non-positive values", async () => {
+		let storage = new PostgresStorage(url);
+		let sql = new SQL(url);
+		try {
+			await storage.migrate();
+			let suffix = crypto.randomUUID();
+			let now = new Date();
+			let userId = `user-${suffix}`;
+			let repositoryId = `repository-${suffix}`;
+			await storage.users.put({ id: userId, login: "mem-null", avatarUrl: "", now });
+			let channel = await storage.channels.create({
+				id: `doc-${suffix}`,
+				repositoryId,
+				repositoryOwner: "octo-org",
+				repositoryName: "score",
+				title: "Pre-129 memory",
+				createdBy: userId,
+				now,
+			});
+			let runner = machine(userId, {
+				owner: { kind: "pool" },
+				repositories: [],
+				autoRun: false,
+			});
+			delete runner.credentials;
+			await storage.machines.create(runner);
+			let hex = (char: string) => char.repeat(64);
+			await sql`
+				INSERT INTO snapshot_generations (
+					document, chain, generation, base_id, digest, turn_id, signer_key_id,
+					signer_machine_id, attestation_fingerprint, snapshot_id, manifest_sha256, recorded_at
+				) VALUES (
+					${channel.id}, 'planner-0', 1, 'base-1', ${hex("1")}, 'turn-1', 'key-1',
+					${runner.id}, ${hex("2")}, 'snap-1', ${hex("3")}, ${now}
+				)
+			`;
+			await sql`
+				INSERT INTO snapshot_memory (
+					document, chain, generation, memory_digest, memory_bytes, state_digest, state_bytes,
+					config_digest, attested_document, terminal, compatibility, reseeds, authority, key_version
+				) VALUES (
+					${channel.id}, 'planner-0', 1, ${hex("a")}, 1024, ${hex("b")}, 512,
+					${hex("c")}, ${channel.id}, true, '{}'::jsonb, true, '{}'::jsonb, 1
+				)
+			`;
+			let before = await storage.machines.snapshotGenerations(channel.id);
+			expect(before?.generations).toHaveLength(1);
+			expect(before?.generations[0]!.memory).toBeUndefined();
+			await expect(sql`
+				UPDATE snapshot_memory SET config_bytes = 0
+				WHERE document = ${channel.id} AND chain = 'planner-0' AND generation = 1
+			`).rejects.toThrow();
+			await sql`
+				UPDATE snapshot_memory SET config_bytes = 256
+				WHERE document = ${channel.id} AND chain = 'planner-0' AND generation = 1
+			`;
+			let after = await storage.machines.snapshotGenerations(channel.id);
+			expect(after?.generations[0]!.memory?.config).toEqual({ digest: hex("c"), bytes: 256 });
+		} finally {
+			await sql.close();
+			await storage.close();
+		}
+	});
 } else {
 	describe("postgres storage", () => {
 		it.skip("needs TEST_DATABASE_URL", () => {});
