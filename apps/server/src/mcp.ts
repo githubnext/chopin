@@ -1112,6 +1112,7 @@ export const TOOLS: Tool[] = [
 								"checkout-unverified",
 								"planner-unavailable",
 								"planner-busy",
+								"queue-full",
 								"system-turn-forbidden",
 								"system-turn-limited",
 								"idempotency-conflict",
