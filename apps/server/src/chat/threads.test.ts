@@ -2364,6 +2364,83 @@ describe("a thread's messages waiting in line", () => {
 		});
 	}
 
+	test("a Retry in a restored thread whose repair isn't saved runs nothing and keeps the cut message's row", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let hold = Promise.withResolvers<void>();
+		w.setEmitExtra(() => hold.promise);
+		let askedId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: askedId,
+			to: "planner",
+			thread: rootId,
+			text: "@chopin switch the store",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() => thread.busy && w.prompts.length === 1);
+		await thread.beforeWrite!();
+		let rows = await w.storage.chatQueue.list(w.channel.id);
+		let put = w.storage.chatThreads.putThread.bind(w.storage.chatThreads);
+		w.storage.chatThreads.putThread = async () => {
+			throw new Error("the thread transcript could not be saved");
+		};
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+		w.setEmitExtra(undefined);
+		let reopened = Threads.bindTopLevel({ ...w.context, chat: fresh });
+		try {
+			await Threads.loadLines(reopened);
+			expect(fresh.childChats!.get(rootId)!.entries.at(-1)?.turnFailure?.request).toBe(askedId);
+			// Its sender presses Retry while what the restore made of the reply still can't be saved.
+			let retrying = w.makeSocket("alice", "U_alice");
+			await Threads.retryMessage(reopened, retrying.ws, {
+				kind: "chat:retry",
+				rid: "retry",
+				ts: 0,
+				message: askedId,
+				thread: rootId,
+			} as never);
+			expect(retrying.frames.find(frame => frame.rid === "retry")).toMatchObject({
+				kind: "session:error",
+				code: "temporarily-unavailable",
+			});
+			// A new message for the thread's Planner waits too: its client sends it again.
+			await Threads.sendMessage(reopened, retrying.ws, {
+				kind: "chat:send",
+				rid: "again",
+				requestId: crypto.randomUUID(),
+				to: "planner",
+				thread: rootId,
+				text: "@chopin and the other store",
+				ts: 0,
+			});
+			expect(retrying.frames.find(frame => frame.rid === "again")).toMatchObject({
+				kind: "session:error",
+				code: "temporarily-unavailable",
+			});
+			expect(w.prompts).toHaveLength(1);
+			expect((await w.storage.chatQueue.list(w.channel.id)).some(row => row.entryId === askedId))
+				.toBe(true);
+			let stored = await w.storage.chatThreads.getThread(w.channel.id, rootId);
+			expect(stored!.entries.find(entry => entry.id === askedId)).toHaveProperty("turnRunning");
+		} finally {
+			w.storage.chatThreads.putThread = put;
+			await Chat.close(fresh);
+			hold.resolve();
+		}
+	});
+
 	test("a thread's turn that ended leaves nothing in its saved record of running, writing or being sent back", async () => {
 		let w = await buildWorld({}, { steers: () => false });
 		let alice = w.makeSocket("alice", "U_alice");
