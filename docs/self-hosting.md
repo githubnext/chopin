@@ -646,6 +646,7 @@ The following table lists what the snapshot store's routes answer, and the serve
 
   Replace `CHOPIN_HOST` with your server's host name. `POOL_STATUS_TOKEN` holds a pool status token.
 - **Repository bases:** with `SNAPSHOT_IMAGES=on`, each repository's bases go under `REPOSITORY/_bases/BASE_ID/`, where `REPOSITORY` is the repository's ID and `BASE_ID` the base's. The pool machine that builds a base writes it. A cleanup deletes a base's folder once no Planner needs it. See [Storage that bases take](pool-image-bases.md#storage-that-bases-take).
+- **Runner network fence (`POST /api/connector/planner/fence`):** A live, unspent pool runner leased for a document can post `{ "document": "DOCUMENT_ID" }` with its machine token to check whether earlier runners of the same Planner have ended. Chopin answers `{ "open": true }` once every earlier runner is spent and every GitHub App token issued to those runners is known ended (recorded ended, or confirmed revoked or expired by the server that leased that runner; with no GitHub App, there are no tokens to wait for); otherwise it answers `{ "open": false, "waiting": "earlier-runner-live" | "earlier-runner-tokens", "runner": "MACHINE_ID", "retryAfterMs": MS }`. It answers `404 not-found` unless the caller is the live, unspent runner leased for that document, and refuses a revoked runner with `machine-revoked`.
 
 #### What's next
 
