@@ -462,6 +462,8 @@ describe("repository database logins", () => {
 		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
 		let first = await world.stores.open(planner);
 		let kept = new Map<string, Uint8Array>();
+		/** Runs while Key Vault unwraps a data key, before it answers. */
+		let hooks: { unwrapping?: () => Promise<void> } = {};
 		let key: CredentialVault["key"] = {
 			id: keyVaultKeyId(
 				"https://chopin.vault.azure.net/keys/credentials",
@@ -475,22 +477,25 @@ describe("repository database logins", () => {
 					value: handle,
 				};
 			},
-			unwrap: async (_algorithm, wrapped, keyId) => ({
-				keyId,
-				value: kept.get(Buffer.from(wrapped).toString("hex"))!.slice(),
-			}),
+			unwrap: async (_algorithm, wrapped, keyId) => {
+				await hooks.unwrapping?.();
+				return { keyId, value: kept.get(Buffer.from(wrapped).toString("hex"))!.slice() };
+			},
 		};
-		let sealing = new RepositoryStores({
-			writer: () => true,
-			storage,
-			lease: () => lease,
-			machineMay: storedMachineMay(storage.machines),
-			server,
-			key: KEY,
-			vault: { key, seal: "key-vault" },
-			clock: now,
-			live: async () => true,
-		});
+		/** A server process sealing under Key Vault, which keeps the data keys it makes or unwraps. */
+		let process = () =>
+			new RepositoryStores({
+				writer: () => true,
+				storage,
+				lease: () => lease,
+				machineMay: storedMachineMay(storage.machines),
+				server,
+				key: KEY,
+				vault: { key, seal: "key-vault" },
+				clock: now,
+				live: async () => true,
+			});
+		let sealing = process();
 		await storage.credentialForms.retire("local");
 		/** Moves the login as the job would, from what it reads now. */
 		let move = async () => {
@@ -502,7 +507,7 @@ describe("repository database logins", () => {
 			);
 			return sealing.moveStored({ ...value!, column: "repository_logins.ciphertext" });
 		};
-		return { ...world, planner, first, sealing, move };
+		return { ...world, planner, first, sealing, move, process, hooks };
 	}
 
 	test("move a launch's login off a form being retired, opened for its role and sealed afresh, so it still opens with the same password", async () => {
@@ -550,6 +555,32 @@ describe("repository database logins", () => {
 				10,
 			),
 		).toEqual([]);
+	});
+
+	test("give the server nothing where a launch's login is withdrawn while this process opens the password a move sealed afresh", async () => {
+		let { storage, server, planner, first, lease, move, process, hooks } = await retiringLocal();
+		let handing = process();
+		let put = storage.repositoryLogins.put.bind(storage.repositoryLogins);
+		storage.repositoryLogins.put = async (...args) => {
+			storage.repositoryLogins.put = put;
+			expect(await move()).toBe("moved");
+			return put(...args);
+		};
+		// While Key Vault opens the moved password for the last check, Chopin withdraws the login.
+		hooks.unwrapping = async () => {
+			hooks.unwrapping = undefined;
+			let now = (await storage.repositoryLogins.get(first.login))!;
+			expect(
+				await storage.repositoryLogins.put(lease, {
+					...now,
+					state: "withdrawn",
+					revision: now.revision + 1,
+				}, now.revision),
+			).toBe(true);
+		};
+		let given = server.calls.filter(call => call === `login ${first.login}`).length;
+		await expect(handing.open(planner)).rejects.toThrow("ended");
+		expect(server.calls.filter(call => call === `login ${first.login}`).length).toBe(given);
 	});
 
 	test("set nothing on the database server once this process's writer lease was stopped while the login was read again, its lease still in hand", async () => {
