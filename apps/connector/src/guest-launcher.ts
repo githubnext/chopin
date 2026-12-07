@@ -821,7 +821,7 @@ if (import.meta.main) {
 		process.exit(2);
 	}
 	let socket = given ?? join(CREDENTIALS_ROOT, "launcher.sock");
-	// Only a socket an earlier launcher left there is replaced: anything else at that path stays.
+	// Only a socket at that path is replaced, whoever made it: anything else there stays.
 	let there = lstatSync(socket, { throwIfNoEntry: false });
 	if (there && !there.isSocket()) {
 		console.error(`launcher.mjs won't serve on ${socket}, which isn't a socket.`);
