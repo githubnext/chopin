@@ -3507,6 +3507,37 @@ test("a builder's base keeps the guest base its helper signed, and the same repo
 		expect((await context.storage.machines.base(job.baseId))?.guestBase).toBe(guestBase);
 	}));
 
+test("a report that another server slot's report of the same base beat, naming another guest base, isn't answered with it", () =>
+	withImds(async fixture => {
+		let { context, written, builder } = await builderPool(fixture);
+		let { machine, helper, ask } = await builder("vm-builder", crypto.randomUUID());
+		await context.runtime.requestBase(machine.id, context.documentId);
+		let job = await (await ask("/api/connector/base-build")).json();
+		publish(written, job);
+		let machines = context.storage.machines;
+		let record = machines.recordBase.bind(machines);
+		// Another server slot's report records the lease's base, with its guest base, just before this one's.
+		let raced = spyOn(machines, "recordBase").mockImplementationOnce(
+			async (lease, base, now, token) => {
+				expect(await record(lease, { ...base, guestBase: "ab".repeat(32) }, now, token)).toBe(
+					"recorded",
+				);
+				return record(lease, base, now, token);
+			},
+		);
+		let answer = await ask("/api/connector/base-build/result", {
+			lease: job.leaseId,
+			attestation: attestation(helper, job, { guestBase: "cd".repeat(32) }),
+			setup: { ok: true },
+			...PUBLISHED,
+		});
+		expect(raced).toHaveBeenCalledTimes(1);
+		raced.mockRestore();
+		// Storage found the other's base: it isn't this report's answer.
+		expect(answer.status).toBe(409);
+		expect((await machines.base(job.baseId))?.guestBase).toBe("ab".repeat(32));
+	}));
+
 test("a base is recorded only as the snapshot engine's descriptor in its prefix says: the reported id, from its image, the reported files, and what its lease builds", () =>
 	withImds(async fixture => {
 		let { context, written, builder } = await builderPool(fixture);
