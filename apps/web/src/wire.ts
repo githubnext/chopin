@@ -190,6 +190,8 @@ export class Wire {
 	#handoverTimer: ReturnType<typeof setTimeout> | undefined;
 	/** Server's told `reconnectWithinMs` from the early restart notice, bounding post-close S2 wait. */
 	#handoverWithinMs: number | undefined;
+	/** Server's told `reconnectSpreadMs` preserved if S2 closes after S1 so fallback uses `#restart(spread)`. */
+	#handoverSpread: unknown;
 	#listeners = new Map<string, Set<Listener>>();
 	#pending = new Map<string, Pending>();
 	#attempts = 0;
@@ -409,6 +411,7 @@ export class Wire {
 		clearTimeout(this.#handoverTimer);
 		this.#handoverTimer = undefined;
 		this.#handoverWithinMs = undefined;
+		this.#handoverSpread = undefined;
 		let pending = this.#handover;
 		this.#handover = undefined;
 		pending?.close();
@@ -472,6 +475,7 @@ export class Wire {
 			this.#set("reconnecting");
 			if (loss === "restart" && this.#handover) {
 				clearTimeout(this.#handoverTimer);
+				this.#handoverSpread = spread;
 				let told = this.#handoverWithinMs;
 				let boundMs = typeof told === "number" && Number.isFinite(told) && told > 0
 					? Math.min(HANDOVER_FALLBACK_MS, told)
@@ -507,6 +511,8 @@ export class Wire {
 			}
 			clearTimeout(this.#handoverTimer);
 			this.#handoverTimer = undefined;
+			this.#handoverWithinMs = undefined;
+			this.#handoverSpread = undefined;
 			this.#handover = undefined;
 			clearTimeout(this.#timer);
 			this.#timer = undefined;
@@ -543,9 +549,12 @@ export class Wire {
 			if (this.#handover !== next) return;
 			clearTimeout(this.#handoverTimer);
 			this.#handoverTimer = undefined;
+			let fallbackSpread = this.#handoverSpread;
+			this.#handoverWithinMs = undefined;
+			this.#handoverSpread = undefined;
 			this.#handover = undefined;
 			if (!this.#disposed && !this.#terminal && !this.#socket && !this.#timer) {
-				this.#connect();
+				this.#restart(fallbackSpread);
 			}
 		});
 	}
