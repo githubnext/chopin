@@ -913,14 +913,12 @@ export class PostgresStorage implements StorageAdapter {
 		} = {},
 	) {
 		this.#url = url;
-		this.#catchUpMaxBytes = Math.max(
-			0,
-			options.catchUpAggregateMaxBytes ?? CATCHUP_AGGREGATE_MAX_BYTES,
-		);
-		this.#catchUpMaxRows = Math.max(
-			0,
-			options.catchUpAggregateMaxRows ?? CATCHUP_AGGREGATE_MAX_ROWS,
-		);
+		this.#catchUpMaxBytes = Number.isFinite(options.catchUpAggregateMaxBytes)
+			? Math.min(256 * 1024 * 1024, Math.max(0, Math.trunc(options.catchUpAggregateMaxBytes!)))
+			: CATCHUP_AGGREGATE_MAX_BYTES;
+		this.#catchUpMaxRows = Number.isFinite(options.catchUpAggregateMaxRows)
+			? Math.min(1_000_000, Math.max(0, Math.trunc(options.catchUpAggregateMaxRows!)))
+			: CATCHUP_AGGREGATE_MAX_ROWS;
 		let max = options.connections ?? 10;
 		let pool = recyclable(() =>
 			new SQL(url, { connectionTimeout: 10, idleTimeout: 30, max, connection: poolTagged(url) })
@@ -2991,18 +2989,40 @@ export class PostgresStorage implements StorageAdapter {
 		now: Date,
 		includeChatQueue = true,
 	): Promise<CatchUpResult> {
-		let hasTranscriptDigests = Boolean(cursor.transcriptDigests);
-		// PostgreSQL `text` cannot store NUL or unpaired UTF-16 surrogates, so cursor digest pairs
-		// containing them can never match a stored `chat_entries` row; drop them before JSONB parsing.
-		let prevDigestsJson = cursor.transcriptDigests
-			? JSON.stringify(
-				[...cursor.transcriptDigests]
-					.filter(([id, meta]) => isValidPostgresText(id) && isValidPostgresText(meta.digest))
-					.map(([id, meta]) => [id, meta.digest]),
-			)
-			: "[]";
 		let maxBytes = this.#catchUpMaxBytes;
 		let maxRows = this.#catchUpMaxRows;
+		let hasTranscriptDigests = Boolean(cursor.transcriptDigests);
+		// Bound `cursor.transcriptDigests` by count and strict worst-case JSON bytes BEFORE
+		// serializing or binding it to PostgreSQL. Oversized cursors skip the CTE and use the
+		// complete row-wise path without truncating the map.
+		let prevDigestsJson = "[]";
+		if (cursor.transcriptDigests && cursor.transcriptDigests.size > 0) {
+			if (cursor.transcriptDigests.size > maxRows) {
+				return this.#run(
+					"catch up pre-read channel",
+					() => this.#catchUpRowWise(channelId, cursor, now, includeChatQueue),
+				);
+			}
+			// Worst-case JSON bytes for `[[id, digest], ...]`: `[]` (2) + per entry `["",""],` (8)
+			// + 6 bytes per UTF-16 code unit (covers `\u00XX` escapes and multi-byte UTF-8).
+			let worstInputBytes = 2;
+			let pairs: Array<[string, string]> = [];
+			for (let [id, meta] of cursor.transcriptDigests) {
+				worstInputBytes += 8 + (id.length + meta.digest.length) * 6;
+				if (worstInputBytes > maxBytes) {
+					return this.#run(
+						"catch up pre-read channel",
+						() => this.#catchUpRowWise(channelId, cursor, now, includeChatQueue),
+					);
+				}
+				// PostgreSQL `text` cannot store NUL or unpaired UTF-16 surrogates, so cursor digest
+				// pairs containing them can never match a stored `chat_entries` row; skip them.
+				if (isValidPostgresText(id) && isValidPostgresText(meta.digest)) {
+					pairs.push([id, meta.digest]);
+				}
+			}
+			prevDigestsJson = JSON.stringify(pairs);
+		}
 		return this.#run("catch up pre-read channel", async () => {
 			type CatchUpWireRow = ChannelRow & {
 				nextSequence: Integer | null;
@@ -3047,7 +3067,7 @@ export class PostgresStorage implements StorageAdapter {
 			// checkpoint outcomes; oversized histories fall back cleanly to `#catchUpRowWise`.
 			let [row] = await this.#sql<CatchUpWireRow[]>`
 				WITH
-					ch AS (
+					ch AS MATERIALIZED (
 						SELECT
 							${this.#sql.unsafe(CHANNEL_COLUMNS)},
 							channels.next_sequence AS "nextSequence",
@@ -3059,7 +3079,7 @@ export class PostgresStorage implements StorageAdapter {
 						FROM channels
 						WHERE channels.id = ${channelId}
 					),
-					snap AS (
+					snap AS MATERIALIZED (
 						SELECT
 							channel_id AS "channelId",
 							generation,
@@ -3073,7 +3093,7 @@ export class PostgresStorage implements StorageAdapter {
 						FROM channel_snapshots
 						WHERE channel_id = ${channelId}
 					),
-					st AS (
+					st AS MATERIALIZED (
 						SELECT
 							channel_id AS "channelId",
 							sidecar_core AS core,
@@ -3085,7 +3105,7 @@ export class PostgresStorage implements StorageAdapter {
 						FROM channel_state
 						WHERE channel_id = ${channelId}
 					),
-					ag AS (
+					ag AS MATERIALIZED (
 						SELECT
 							a.channel_id AS "channelId",
 							a.owner_session_id AS "ownerSessionId",
@@ -3108,7 +3128,7 @@ export class PostgresStorage implements StorageAdapter {
 						SELECT elem->>0 AS id, elem->>1 AS digest
 						FROM jsonb_array_elements(${prevDigestsJson}::text::jsonb) AS elem
 					),
-					flags AS (
+					flags AS MATERIALIZED (
 						SELECT
 							(
 								coalesce(ch."nextSequence", 1) >= 1
@@ -3157,74 +3177,66 @@ export class PostgresStorage implements StorageAdapter {
 						LEFT JOIN snap ON true
 						LEFT JOIN st ON true
 					),
-					budget AS (
+					budget AS MATERIALIZED (
 						SELECT
 							(
-								(
-									CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND flags."threadsCurrent"
-										THEN (SELECT COUNT(*) FROM channel_threads t WHERE t.channel_id = ${channelId})
-										ELSE 0
-									END
-									+ CASE WHEN flags.eligible AND NOT flags."isUnchanged"
-										AND flags."transcriptRows" AND ${hasTranscriptDigests}
-										THEN (SELECT COUNT(*) FROM chat_entries ce WHERE ce.channel_id = ${channelId})
-										ELSE 0
-									END
-									+ CASE WHEN flags.eligible AND NOT flags."isUnchanged"
-										THEN (
-											SELECT COUNT(*)
-											FROM channel_updates u
-											WHERE u.channel_id = ${channelId}
-												AND u.sequence > CASE WHEN flags."canDelta"
-													THEN ${cursor.sequence}
-													ELSE snap."throughSequence"
-												END
-										)
-										ELSE 0
-									END
-								) <= ${maxRows}
-								AND (
-									CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND flags."threadsCurrent"
-										THEN coalesce((
-											SELECT SUM(octet_length(t.record) + 8)
-											FROM channel_threads t
-											WHERE t.channel_id = ${channelId}
-										), 0)
-										ELSE 0
-									END
-									+ CASE WHEN flags.eligible AND NOT flags."isUnchanged"
-										AND flags."transcriptRows" AND ${hasTranscriptDigests}
-										THEN coalesce((
-											SELECT SUM(
-												octet_length(ce.id) + octet_length(ce.digest)
-												+ CASE WHEN prev.digest IS DISTINCT FROM ce.digest
-													THEN octet_length(ce.entry)
-													ELSE 0
-												END
-												+ 48
-											)
-											FROM chat_entries ce
-											LEFT JOIN prev_digests prev ON prev.id = ce.id
-											WHERE ce.channel_id = ${channelId}
-										), 0)
-										ELSE 0
-									END
-									+ CASE WHEN flags.eligible AND NOT flags."isUnchanged"
-										THEN coalesce((
-											SELECT SUM(((octet_length(u.update) + 2) / 3) * 4 + 96)
-											FROM channel_updates u
-											WHERE u.channel_id = ${channelId}
-												AND u.sequence > CASE WHEN flags."canDelta"
-													THEN ${cursor.sequence}
-													ELSE snap."throughSequence"
-												END
-										), 0)
-										ELSE 0
-									END
-								) <= ${maxBytes}
+								(t_stat.n + ce_stat.n + u_stat.n) <= ${maxRows}
+								AND (6 + t_stat.b + ce_stat.b + u_stat.b) <= ${maxBytes}
 							) AS "aggFits"
 						FROM flags
 						LEFT JOIN snap ON true
+						LEFT JOIN LATERAL (
+							SELECT
+								COUNT(*) AS n,
+								coalesce(SUM(octet_length(s.record)::bigint * 6 + 8), 0) AS b
+							FROM (
+								SELECT t.record
+								FROM channel_threads t
+								WHERE flags.eligible AND NOT flags."isUnchanged" AND flags."threadsCurrent"
+									AND t.channel_id = ${channelId}
+								LIMIT ${maxRows + 1}
+							) s
+						) t_stat ON true
+						LEFT JOIN LATERAL (
+							SELECT
+								COUNT(*) AS n,
+								coalesce(SUM(s.est_bytes), 0) AS b
+							FROM (
+								SELECT
+									(octet_length(ce.id)::bigint + octet_length(ce.digest)::bigint) * 6
+									+ CASE WHEN prev.digest IS DISTINCT FROM ce.digest
+										THEN octet_length(ce.entry)::bigint * 6
+										ELSE 0
+									END
+									+ 80 AS est_bytes
+								FROM chat_entries ce
+								LEFT JOIN prev_digests prev ON prev.id = ce.id
+								WHERE flags.eligible AND NOT flags."isUnchanged"
+									AND flags."transcriptRows" AND ${hasTranscriptDigests}
+									AND ce.channel_id = ${channelId}
+								LIMIT ${maxRows + 1}
+							) s
+						) ce_stat ON true
+						LEFT JOIN LATERAL (
+							SELECT
+								COUNT(*) AS n,
+								coalesce(SUM(s.est_bytes), 0) AS b
+							FROM (
+								SELECT
+									(octet_length(u.channel_id)::bigint + octet_length(u.epoch)::bigint) * 6
+									+ (((octet_length(u.update)::bigint + 2) / 3) * 4)
+									+ ((((octet_length(u.update)::bigint + 2) / 3) * 4) / 76) * 2
+									+ 140 AS est_bytes
+								FROM channel_updates u
+								WHERE flags.eligible AND NOT flags."isUnchanged"
+									AND u.channel_id = ${channelId}
+									AND u.sequence > CASE WHEN flags."canDelta"
+										THEN ${cursor.sequence}
+										ELSE snap."throughSequence"
+									END
+								LIMIT ${maxRows + 1}
+							) s
+						) u_stat ON true
 					)
 				SELECT
 					ch.*,
