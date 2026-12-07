@@ -85,7 +85,7 @@ export type AuthConfig = {
 	/**
 	 * GIT_RELAY=off: `GET /api/connector/version` stops advertising `gitRelay`, and with it
 	 * `githubTools`, so connectors take the direct path, as before the relay, on each launch from
-	 * then on. On by default.
+	 * then on. On by default, and when empty, as Chopin's other settings take an empty value.
 	 */
 	gitRelayOff?: true;
 };
