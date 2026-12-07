@@ -224,4 +224,36 @@ describe("the gap a tab's sockets show across a hand-over", () => {
 		});
 		expect(reconnectProblems(recovered, LIMIT_MS)).toEqual([]);
 	});
+
+	it("measures a delayed non-1012 cold fallback from S1's close rather than the fallback's own open", () => {
+		let delayedColdFallback: SocketEvent[] = [
+			{ at: 100, key: ROOT, kind: "open", path: "/ws", socket: 1 },
+			{ at: 110, key: ROOT, kind: "hello", path: "/ws", socket: 1 },
+			{ at: 1_000, key: ROOT, kind: "restarting", path: "/ws", socket: 1, early: true },
+			// S1 drops with 1006 (non-1012) and no speculative socket opens; cold /ws arrives 2 s later.
+			{ at: 1_100, key: ROOT, kind: "close", path: "/ws", socket: 1 },
+			{ at: 3_100, key: ROOT, kind: "open", path: "/ws", socket: 2 },
+			{ at: 3_120, key: ROOT, kind: "hello", path: "/ws", socket: 2 },
+		];
+		let gaps = reconnectGaps(delayedColdFallback);
+		expect(gaps).toHaveLength(1);
+		expect(gaps[0]).toMatchObject({ closeToOpenMs: 2_000, restartToHelloMs: 2_020 });
+		expect(reconnectProblems(gaps, LIMIT_MS)).toEqual([
+			`${ROOT}: opened again 2000 ms after it closed, over the ${LIMIT_MS} ms allowed`,
+			`${ROOT}: hello came 2020 ms after the restart frame, over the ${LIMIT_MS} ms allowed`,
+		]);
+
+		// Fast non-1012 cold fallback within budget passes.
+		let fastColdFallback: SocketEvent[] = [
+			{ at: 100, key: ROOT, kind: "open", path: "/ws", socket: 1 },
+			{ at: 110, key: ROOT, kind: "hello", path: "/ws", socket: 1 },
+			{ at: 1_000, key: ROOT, kind: "restarting", path: "/ws", socket: 1, early: true },
+			{ at: 1_100, key: ROOT, kind: "close", path: "/ws", socket: 1 },
+			{ at: 1_300, key: ROOT, kind: "open", path: "/ws", socket: 2 },
+			{ at: 1_320, key: ROOT, kind: "hello", path: "/ws", socket: 2 },
+		];
+		let fastGaps = reconnectGaps(fastColdFallback);
+		expect(fastGaps[0]).toMatchObject({ closeToOpenMs: 200, restartToHelloMs: 220 });
+		expect(reconnectProblems(fastGaps, LIMIT_MS)).toEqual([]);
+	});
 });

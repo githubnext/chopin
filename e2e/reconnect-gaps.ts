@@ -12,8 +12,8 @@ export type SocketEvent = {
 	 * socket it replaces, while preserving its raw `path` and `socket` id for pairing.
 	 */
 	key: string;
-	/** `cut` is a close with 1012; `restarting` and `hello` are the frames of those names. */
-	kind: "open" | "cut" | "restarting" | "hello";
+	/** `cut` is a 1012 close, `close` any other close; `restarting` and `hello` are those frames. */
+	kind: "open" | "cut" | "close" | "restarting" | "hello";
 	/** Raw WebSocket pathname when captured by the observer (e.g. `"/ws"` or `"/ws/handover"`). */
 	path?: string;
 	/** Per-page WebSocket instance id, used to require a `/ws/handover` open to receive `hello`. */
@@ -69,50 +69,71 @@ export function reconnectGaps(events: SocketEvent[]): SocketGap[] {
 		let finalRestarts = mine.filter(event => event.kind === "restarting" && event.early !== true);
 		let cuts = mine.filter(event => event.kind === "cut");
 		if (cuts.length === 0) {
-			// Ordering B (make-before-break): Wire promotes S2 on `open` and closes S1 normally, so
-			// no 1012 cut need arrive. Every room that received an early handover notice still must
-			// produce an authoritative replacement (`hello`) within `limitMs` of the takeover/open —
-			// never skipping a room whose replacement stayed silent, and never charging S1's live
-			// drain time (from `earlyAt` to replacement open) against the reconnect budget.
+			// Ordering B / non-1012 restart: Wire promotes S2 on `open` (closing S1 normally) or treats
+			// any non-1012 close after an early restart notice as a restart. Every room that received an
+			// early handover notice still must produce an authoritative replacement (`hello`) within
+			// `limitMs`: never skipping a silent replacement, never charging S1's live drain time on a
+			// seamless speculative promotion, and never letting a delayed cold fallback measure from its
+			// own open time.
 			if (earlyRestarts.length === 0) continue;
 			let earlyAt = earlyRestarts[0]!.at;
+			let announcedSockets = new Set(
+				earlyRestarts.map(event => event.socket).filter((id): id is number => id !== undefined),
+			);
+			let oldCloses = mine.filter(event =>
+				event.kind === "close"
+				&& event.at >= earlyAt
+				&& (announcedSockets.size === 0
+					|| (event.socket !== undefined && announcedSockets.has(event.socket)))
+			);
 			let handoverOpens = mine.filter(event =>
 				event.kind === "open" && event.path === "/ws/handover" && event.at >= earlyAt
 			);
+			let authoritativeHandoverOpens = handoverOpens.filter(isAuthoritativeHandover);
 			let fallbackOpens = mine.filter(event =>
 				event.kind === "open" && event.path !== "/ws/handover" && event.at >= earlyAt
 			);
 			let authoritativeOpens = [
-				...handoverOpens.filter(isAuthoritativeHandover),
+				...authoritativeHandoverOpens,
 				...fallbackOpens,
 			].sort(byTime).slice(0, earlyRestarts.length);
-			// S1 is retired when the first replacement socket opens (S2 promote on `open`, or a
-			// cold fallback `/ws` open); if nothing ever opened, measure 0 reopens and 0 hellos.
-			let takeoverAt = [...handoverOpens, ...fallbackOpens].sort(byTime)[0]?.at;
+			// Only an actual speculative promotion where S2 opened while S1 was still live uses S2's
+			// opening as the zero-downtime seam. On any non-1012 drop or cold fallback, measure from
+			// S1's close (or a failed S2 retirement open, else `earlyAt`) — never from the cold
+			// fallback's own open time.
+			let seamAt: number;
+			if (authoritativeHandoverOpens.length > 0) {
+				let promotedAt = authoritativeHandoverOpens[0]!.at;
+				let droppedBeforePromote = oldCloses[0] !== undefined && oldCloses[0].at < promotedAt;
+				seamAt = droppedBeforePromote ? oldCloses[0]!.at : promotedAt;
+			} else {
+				let retireTimes = [oldCloses[0]?.at, handoverOpens[0]?.at].filter(
+					(value): value is number => value !== undefined,
+				);
+				seamAt = retireTimes.length > 0 ? Math.min(...retireTimes) : earlyAt;
+			}
 			let replacementSockets = new Set(
 				authoritativeOpens.map(event => event.socket).filter((id): id is number =>
 					id !== undefined
 				),
 			);
-			let hellos = takeoverAt === undefined
-				? []
-				: mine.filter(event =>
-					event.kind === "hello"
-					&& event.at >= takeoverAt
-					&& (event.socket === undefined || replacementSockets.has(event.socket))
-				).slice(0, earlyRestarts.length);
+			let hellos = mine.filter(event =>
+				event.kind === "hello"
+				&& event.at >= seamAt
+				&& (event.socket === undefined || replacementSockets.has(event.socket))
+			).slice(0, earlyRestarts.length);
 			gaps.push({
 				key,
 				cuts: earlyRestarts.length,
 				reopened: authoritativeOpens.length,
-				...(takeoverAt !== undefined && authoritativeOpens.length === earlyRestarts.length
-					? { closeToOpenMs: Math.max(0, authoritativeOpens.at(-1)!.at - takeoverAt) }
+				...(authoritativeOpens.length === earlyRestarts.length
+					? { closeToOpenMs: Math.max(0, authoritativeOpens.at(-1)!.at - seamAt) }
 					: {}),
 				restarts: earlyRestarts.length,
 				hellos: hellos.length,
 				greets: mine.some(event => event.kind === "hello"),
-				...(takeoverAt !== undefined && hellos.length === earlyRestarts.length && hellos.length > 0
-					? { restartToHelloMs: Math.max(0, hellos.at(-1)!.at - takeoverAt) }
+				...(hellos.length === earlyRestarts.length && hellos.length > 0
+					? { restartToHelloMs: Math.max(0, hellos.at(-1)!.at - seamAt) }
 					: {}),
 			});
 			continue;
