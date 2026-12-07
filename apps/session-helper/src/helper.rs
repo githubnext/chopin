@@ -709,11 +709,18 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	/// Forgets a deleting record with nothing left to undo, letting go of its job's name first: the
 	/// record is what names it to a helper that starts again. One whose owner's exit was seen stays until
 	/// its end's pass has kept its account from being attached again (`Helper::ended`): a helper that
-	/// starts again before that finds it, and keeps it so. Caller must hold `self.lock`.
+	/// starts again before that finds it, and keeps it so. Its watch goes with it, and both are held
+	/// through the removal, so an owner exit is seen either before it, keeping the record, or not at all.
+	/// Caller must hold `self.lock`.
 	fn remove_locked(&self, record: &Record) {
 		let key = (record.agent.clone(), record.namespace.clone());
-		if self.ending.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some_and(|ending| ending.owner_gone) {
+		let mut owners = self.owners.lock().unwrap_or_else(|e| e.into_inner());
+		let ending = self.ending.lock().unwrap_or_else(|e| e.into_inner());
+		if ending.get(&key).is_some_and(|ending| ending.owner_gone) {
 			return;
+		}
+		if owners.get(&record.agent).is_some_and(|w| w.namespace == record.namespace) {
+			owners.remove(&record.agent);
 		}
 		if let Some(job) = &record.job {
 			self.platform.release_job(&job.name);
@@ -2182,6 +2189,8 @@ mod tests {
 		kept: BTreeMap<String, Limits>,
 		/// What a sweep waits at, once it has begun, as a long one would.
 		gate: Option<Arc<std::sync::Barrier>>,
+		/// What letting go of a job meets, once, before it takes the while given, as a slow one would.
+		releasing: Option<(Arc<std::sync::Barrier>, Duration)>,
 		/// A sweep of an ending launch ends what of its account runs, as Windows' does.
 		ends: bool,
 		/// Once listed, the process of the first id ends of itself, having started the second.
@@ -2403,7 +2412,15 @@ mod tests {
 			self.lock().calls.push(format!("close {name}"));
 		}
 		fn release_job(&self, name: &str) {
-			self.lock().calls.push(format!("release {name}"));
+			let releasing = {
+				let mut s = self.lock();
+				s.calls.push(format!("release {name}"));
+				s.releasing.take()
+			};
+			if let Some((meet, slow)) = releasing {
+				meet.wait();
+				std::thread::sleep(slow);
+			}
 		}
 		fn set_job_limits(&self, name: &str, limits: Limits) -> Result<(), String> {
 			let mut s = self.lock();
@@ -4910,6 +4927,44 @@ mod tests {
 		memory.2.store(false, std::sync::atomic::Ordering::SeqCst);
 		assert_eq!((&memory).records().len(), 1);
 		assert_eq!(fake.lock().compartments, 1);
+	}
+
+	#[test]
+	fn an_owner_exit_seen_while_its_record_is_removed_waits_for_the_removal_and_then_finds_no_watch() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = watching(&fake, &memory);
+		let process: Arc<dyn Owner> = Arc::new(Process::default());
+		let request = match launch("E3-M6", 1024, 1) {
+			Request::Attach { agent, app_id, proxy_port, secret, share, kind, .. } => {
+				Request::Attach { agent, app_id, proxy_port, secret, share, kind, end_with_owner: true }
+			}
+			_ => unreachable!(),
+		};
+		assert!(matches!(helper.handle_from(OWNER, Some(process.clone()), request), Response::Attached { .. }));
+		// Its launcher's detach has detached it, its watch not yet let go of; the store can't keep an end.
+		fake.lock().ends = true;
+		let record = (&memory).records()[0].clone();
+		let detaching = helper.ending_of(&record, false);
+		assert!(helper.finish_ending(&record.agent, &record.namespace, &detaching));
+		memory.3.store(true, std::sync::atomic::Ordering::SeqCst);
+		// The owner exits just as the jobs' pass removes the record, after it looked for an owner exit.
+		let meet = Arc::new(std::sync::Barrier::new(2));
+		fake.lock().releasing = Some((meet.clone(), Duration::from_millis(200)));
+		std::thread::scope(|scope| {
+			let exit = scope.spawn(|| {
+				meet.wait();
+				helper.owner_ended("E3-M6", &process);
+			});
+			for _ in 0..3 {
+				helper.job_tick();
+			}
+			exit.join().unwrap();
+		});
+		// Removed, with its watch: the exit found nothing, so no end waits that only this helper knows of.
+		assert!((&memory).records().is_empty());
+		assert!(helper.ending.lock().unwrap().is_empty());
+		assert!(helper.watched_owners().is_empty());
 	}
 
 	#[test]
