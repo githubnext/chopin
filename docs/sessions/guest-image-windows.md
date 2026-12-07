@@ -193,5 +193,6 @@ The machine's security identifier (SID) never changes. Windows outside a domain 
 
 ## What's next
 
+- Make the guest's read-only tools disk from the chopin release's `chopin-guest-tools-windows-x64.zip`. Take it from the same release as the pool image's `chopin`, and check it against that release's `checksums.txt` and its build provenance attestation. Lay its files out at the root of a FAT32 disk: one GPT partition, volume label `CHOPINTOOLS`, disk serial `chopin-tools`, attached read-only in PCI slot 4. The disk then holds `chopin.exe`, `chopin-standby-purge.exe`, `node\`, and `manifest.json`, which lists every file's SHA-256.
 - Compare how pool machines isolate launches in [Isolated agent sessions](README.md).
 - Free a guest's file cache just before its host saves its memory with [the standby purge](../../apps/standby-purge/README.md).
