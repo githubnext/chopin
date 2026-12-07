@@ -642,17 +642,38 @@ test("closing a launch git relay aborts in-flight upstream header waits and mid-
 });
 
 test("a download whose upstream connection breaks part way ends the client's body, never errors it", async () => {
-	// GitHub's side says 100 bytes, sends 8 and hangs up.
-	let upstream = Bun.listen({
+	// GitHub's side says 100 bytes, sends 8 and hangs up only after the client has read those 8
+	// bytes: ending in the same tick as write lets Bun's fetch client error and clear its unread
+	// stream buffer before the relay's first pull.
+	let prefix = "0008#ok\n";
+	let connections = 0;
+	let firstSocket = Promise.withResolvers<{ end(): void }>();
+	let upstream = Bun.listen<{ req: string; sent: boolean; which: number }>({
 		hostname: "127.0.0.1",
 		port: 0,
 		socket: {
-			data(socket) {
-				socket.write(
-					"HTTP/1.1 200 OK\r\ncontent-type: application/x-git-upload-pack-advertisement\r\n"
-						+ "content-length: 100\r\n\r\n0008#ok\n",
-				);
-				socket.end();
+			open(socket) {
+				connections++;
+				socket.data = { req: "", sent: false, which: connections };
+			},
+			data(socket, chunk) {
+				if (socket.data.sent) return;
+				socket.data.req += Buffer.from(chunk).toString("latin1");
+				if (!socket.data.req.includes("\r\n\r\n")) return;
+				socket.data.sent = true;
+				if (socket.data.which === 1) {
+					socket.write(
+						"HTTP/1.1 200 OK\r\ncontent-type: application/x-git-upload-pack-advertisement\r\n"
+							+ `content-length: 100\r\n\r\n${prefix}`,
+					);
+					firstSocket.resolve(socket);
+				} else {
+					socket.write(
+						"HTTP/1.1 200 OK\r\ncontent-type: application/x-git-upload-pack-advertisement\r\n"
+							+ "content-length: 4\r\nconnection: close\r\n\r\n0000",
+					);
+					socket.end();
+				}
 			},
 		},
 	});
@@ -662,22 +683,46 @@ test("a download whose upstream connection breaks part way ends the client's bod
 		repository: "octo-org/score",
 		token: () => ({ token: FULL_TOKEN, expiresAt: Date.now() + 3_600_000 }),
 		upstreamBase: `http://127.0.0.1:${upstream.port}`,
+		maxConcurrent: 1,
 	});
 	let answer = await fetch(`${held.url}/info/refs?service=git-upload-pack`);
 	expect(answer.status).toBe(200);
 	let reader = answer.body!.getReader();
+	let decoder = new TextDecoder();
 	let received = "";
+	let gotPrefix = await Promise.race([
+		(async () => {
+			while (received.length < prefix.length) {
+				let step = await reader.read();
+				if (step.done) return "ended-early";
+				received += decoder.decode(step.value, { stream: true });
+			}
+			return "prefix";
+		})().catch(() => "errored"),
+		Bun.sleep(3_000).then(() => "timeout"),
+	]);
+	expect(gotPrefix).toBe("prefix");
+	expect(received).toBe(prefix);
+	// Break the upstream connection mid-stream with 92 bytes still missing.
+	(await firstSocket.promise).end();
 	let outcome = await Promise.race([
 		(async () => {
 			for (;;) {
 				let step = await reader.read();
-				if (step.done) return "ended";
-				received += new TextDecoder().decode(step.value);
+				if (step.done) {
+					received += decoder.decode();
+					return "ended";
+				}
+				received += decoder.decode(step.value, { stream: true });
 			}
 		})().catch(() => "errored"),
 		Bun.sleep(3_000).then(() => "timeout"),
 	]);
 	expect(outcome).toBe("ended");
+	// Confirm the broken download released the launch's concurrency slot.
+	let followUp = await fetch(`${held.url}/info/refs?service=git-upload-pack`);
+	expect(followUp.status).toBe(200);
+	expect(await followUp.text()).toBe("0000");
 	// git finds the advertisement cut short itself: it has no flush packet.
 	expect(received).toBe("0008#ok\n");
 });
