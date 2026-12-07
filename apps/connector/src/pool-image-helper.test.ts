@@ -4,7 +4,8 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ConnectorError } from "./mcp";
-import { askImageHelper, helperLogHint } from "./pool-image-helper";
+import { askImageHelper, helperLogHint, pinOom } from "./pool-image-helper";
+import type { PathFacts } from "./snapshot-engine";
 
 /** A helper that refuses every request with `code`, saying `said` (none where it is undefined). */
 async function refusingHelper(code: unknown, ...said: [unknown?]) {
@@ -165,3 +166,61 @@ test("without a socket unit listening on the helper's path, the hint says how to
 		"Find the unit that serves it: systemctl list-sockets --all --full | grep -F -- '/run/it'\\''s.sock'",
 	);
 });
+
+/** A helper that answers each request with `reply`, keeping the lines it was sent. */
+async function answeringHelper(reply: Record<string, unknown>) {
+	let folder = await mkdtemp(join(tmpdir(), "helper-"));
+	let path = join(folder, "helper.sock");
+	let lines: string[] = [];
+	let server = createServer(socket => {
+		socket.once("data", chunk => {
+			lines.push(String(chunk));
+			socket.end(`${JSON.stringify(reply)}\n`);
+		});
+	});
+	await new Promise<void>(resolve => server.listen(path, resolve));
+	return {
+		path,
+		lines,
+		async close() {
+			await new Promise<void>(resolve => server.close(() => resolve()));
+			await rm(folder, { recursive: true, force: true });
+		},
+	};
+}
+
+/** A machine whose helper socket at `socket` is root's, closed to others, in root's folders. */
+function rootsSocket(socket: string, owner = 0): PathFacts {
+	return {
+		uid: 1000,
+		lstat: path => ({
+			uid: path === socket ? owner : 0,
+			mode: path === socket ? 0o660 : 0o755,
+			isFile: () => false,
+			isDirectory: () => path !== socket,
+			isSocket: () => path === socket,
+		}),
+		realpath: path => path,
+		statfs: () => ({ type: 0xef53 }),
+	};
+}
+
+test.skipIf(process.platform === "win32")(
+	"a build's pin asks the helper for its shell's pid and start time as whole numbers, and only a helper whose socket only root could have placed",
+	async () => {
+		let helper = await answeringHelper({ ok: true, op: "pin-oom" });
+		try {
+			await pinOom(helper.path, 4242, 981234, rootsSocket(helper.path));
+			// The line the helper reads: `startTime` a whole number from 0, as it requires.
+			expect(helper.lines).toEqual(['{"op":"pin-oom","pid":4242,"startTime":981234}\n']);
+			// A socket the pool user could have placed is never asked.
+			await expect(pinOom(helper.path, 4242, 981234, rootsSocket(helper.path, 1000)))
+				.rejects.toThrow(
+					"The pool image helper's socket isn't one only root could have placed, so chopin won't ask it to pin a build's out-of-memory score.",
+				);
+			expect(helper.lines).toHaveLength(1);
+		} finally {
+			await helper.close();
+		}
+	},
+);

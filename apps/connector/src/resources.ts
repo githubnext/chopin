@@ -79,11 +79,26 @@ export type LaunchShare = PoolJoin & {
 	 */
 	oomScoreAdj?: number;
 	/**
+	 * Where the pool image's helper pins it (`pin-oom`): asks it to, for its shell (`pid`, which
+	 * started at `startTime`, field 22 of `/proc/PID/stat`, in clock ticks since boot), once the shell joined this share and
+	 * before it starts anything. The helper sets the shell's `oom_score_adj` to 1000 as root, which
+	 * also sets `oom_score_adj_min` to 1000, so nothing the shell starts can lower it. Rejects where
+	 * it couldn't; then the launch starts nothing.
+	 */
+	pin?(pid: number, startTime: number): Promise<void>;
+	/**
 	 * Once its processes are gone: whether the kernel ended any of them for memory. Its cgroup goes
 	 * then, or as soon as its last process has.
 	 */
 	ended(): { outOfMemory: boolean };
 };
+
+/**
+ * Where the machine gives each launch a share of its own of the pool: whether every launch has one
+ * now (`own`), why not while one hasn't, and whether the pool image's helper pins each build's
+ * out-of-memory score (`pinned`), so none can lower it.
+ */
+export type Shares = { own: boolean; why?: string; pinned?: true };
 
 /** How the machine holds its agents to the limits together: their sandboxes, or their sessions. */
 export type PoolCap = {
@@ -107,6 +122,8 @@ export type PoolCap = {
 	share?(kind: AgentKind): LaunchShare | undefined;
 	/** Whether every launch it holds now has its own share (`share`), as Chopin hears it. */
 	shared?(): boolean;
+	/** Each build's share is pinned by the pool image's helper (`LaunchShare.pin`). */
+	pins?: true;
 	/** Why a launch it holds now has no share of its own, while one hasn't. */
 	unshared?(): string | undefined;
 	/** Stops what it does in the background, where it does anything: as chopin stops. */
@@ -171,7 +188,7 @@ export type ResourcePool = {
 	 * Where the machine gives each launch a share of its own: whether every launch has one now, and
 	 * why not while one hasn't (`PoolCap.shared`). Undefined where it gives none.
 	 */
-	shares?(): { own: boolean; why?: string };
+	shares?(): Shares;
 	/** How many launches wait for room. */
 	waiting(): number;
 	/**
@@ -450,7 +467,11 @@ export function resourcePool(options: {
 			? {
 				shares: () => {
 					let why = cap.unshared?.();
-					return { own: !!cap.shared?.(), ...why ? { why } : {} };
+					return {
+						own: !!cap.shared?.(),
+						...why ? { why } : {},
+						...cap.pins ? { pinned: true as const } : {},
+					};
 				},
 			}
 			: {},
@@ -474,7 +495,7 @@ export function resourcePool(options: {
  * kernel reclaims a Planner's floor last and ends a build first by its out-of-memory score.
  */
 export function sharesWords(
-	shares: { own: boolean; why?: string } | undefined,
+	shares: Shares | undefined,
 	limitMib: number,
 	platform: NodeJS.Platform = process.platform,
 ) {
@@ -492,7 +513,9 @@ export function sharesWords(
 	}
 	return ` Each launch has its own share of it: a Planner's first ${
 		gib(floor)
-	} are reclaimed last, and a build is stopped first if memory runs out, unless it lowers its own out-of-memory score.`;
+	} are reclaimed last, and a build is stopped first if memory runs out${
+		shares.pinned ? "" : ", unless it lowers its own out-of-memory score"
+	}.`;
 }
 
 /** `mib` as a person reads it: `16 GiB`, `1.5 GiB`. */
@@ -715,6 +738,8 @@ export function cgroupCap(
 		root?: string;
 		/** Hears whether every launch has its own share of the pool change (`PoolCap.shared`). */
 		sharesChanged?: () => void;
+		/** Pins a build's shell where the pool image's helper does (`LaunchShare.pin`). */
+		pin?: (pid: number, startTime: number) => Promise<void>;
 	} = {},
 ): PoolCap | NoCap {
 	let files = options.files ?? SYSTEM_FILES;
@@ -901,6 +926,7 @@ export function cgroupCap(
 					return {
 						procs: posix.join(dir, "cgroup.procs"),
 						...kind === "planner" ? {} : { oomScoreAdj: BUILD_OOM_SCORE_ADJ },
+						...kind !== "planner" && options.pin ? { pin: options.pin } : {},
 						ended() {
 							planners.delete(dir);
 							let events = "";
@@ -918,6 +944,7 @@ export function cgroupCap(
 			: {},
 		shared,
 		unshared: why,
+		...options.pin ? { pins: true as const } : {},
 		close() {
 			if (looking) clearInterval(looking);
 			looking = undefined;
@@ -1068,6 +1095,8 @@ export function machineCap(
 		platform?: NodeJS.Platform;
 		failed?: (error: unknown) => void;
 		sharesChanged?: () => void;
+		/** Pins a build's shell, on Linux where the pool image's helper does (`LaunchShare.pin`). */
+		pin?: (pid: number, startTime: number) => Promise<void>;
 	} = {},
 ): PoolCap | NoCap {
 	let platform = options.platform ?? process.platform;
@@ -1075,6 +1104,7 @@ export function machineCap(
 		return cgroupCap({
 			service,
 			...options.sharesChanged ? { sharesChanged: options.sharesChanged } : {},
+			...options.pin ? { pin: options.pin } : {},
 		});
 	}
 	if (platform === "win32") {

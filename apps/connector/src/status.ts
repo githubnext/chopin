@@ -78,7 +78,11 @@ export type StatusReport = {
 		 * How many builds it runs at once, `count`, and whether its owner `saved` that count in
 		 * Chopin or it is Auto, as many as the machine's limits hold side by side.
 		 */
-		builds?: { count: number; saved: boolean; shares?: { own: boolean; why?: string } };
+		builds?: {
+			count: number;
+			saved: boolean;
+			shares?: { own: boolean; why?: string; pinned?: true };
+		};
 		/** It is a pool machine's connector, which the server owns. */
 		pool?: true;
 	}>;
@@ -334,7 +338,11 @@ export function formatStatus(
 									? platform === "win32"
 										// The session helper's job limits keep the Planner's floor, out of any launch's reach.
 										? "  Each launch has its own share of the machine's memory: builds leave room for a Planner's floor, and a build is stopped first if it runs out"
-										: "  Each launch has its own share of the machine's memory: a Planner's is reclaimed last, and a build is stopped first if it runs out, unless the build lowers its own out-of-memory score"
+										: `  Each launch has its own share of the machine's memory: a Planner's is reclaimed last, and a build is stopped first if it runs out${
+											item.builds.shares.pinned
+												? ""
+												: ", unless the build lowers its own out-of-memory score"
+										}`
 									: `  Launches have no share of their own in the machine's memory now, so a build isn't stopped before its Planner if it runs out: ${
 										item.builds.shares.why ?? "chopin couldn't give them one"
 									}`,
