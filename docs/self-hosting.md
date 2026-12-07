@@ -678,7 +678,7 @@ Before you begin, set up the snapshot store and `SNAPSHOT_IMAGES=on`. Then choos
 To turn encryption on:
 
 1. Set `SNAPSHOT_KEY_VAULT_KEY` to the Key Vault key's identifier without its version, such as `https://VAULT.vault.azure.net/keys/chopin-snapshot-keys`, or set `SNAPSHOT_KEY_FILE` to the secret's file, such as `/etc/chopin/snapshot-keys/key`. Setting either one is what turns encryption on. Chopin wraps under the key's newest version, so it refuses an identifier that names a version.
-2. Deploy. Chopin refuses to start if both kinds are set, if the secret isn't 32 bytes, or if `SNAPSHOT_IMAGES` isn't on, and says what to fix.
+2. Deploy. Chopin refuses to start if both kinds are set, if one is set but empty, if the secret isn't 32 bytes, or if `SNAPSHOT_IMAGES` isn't on, and says what to fix.
 
 Confirm that Chopin keeps documents' keys: once a Planner wakes on a pool machine, run this query against Chopin's database, such as with `psql "$DATABASE_URL"`:
 
