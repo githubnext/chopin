@@ -311,6 +311,44 @@ describe("a sign-in renewed while its form is retired and Key Vault doesn't answ
 		expect((await storage.sessions.get(issued.id, clock()))?.credentials?.revision).toBe(1);
 		expect(await storage.credentialForms.custody()).toEqual([]);
 	});
+
+	it("is never kept where its ended login's revocation is owed once its process let go of it, though a keep of it whose answer was lost lands after", async () => {
+		let { hold } = steppedHold();
+		let { state, storage, github, issued, clock } = await heldRenewal(hold);
+		// Its login ends while it is held: what GitHub gave is to be kept where its revocation is owed.
+		expect(await storage.sessions.delete(issued.id)).toBe(true);
+		state.up = true;
+		let restage = storage.revocationsOwed.restage.bind(storage.revocationsOwed);
+		let landing: (() => Promise<boolean>) | undefined;
+		storage.revocationsOwed.restage = async (...args) => {
+			landing = () => restage(...args);
+			throw new Error("the connection closed before the answer came");
+		};
+		let unknown = storage.credentialForms.unknown.bind(storage.credentialForms);
+		storage.credentialForms.unknown = async attempt => {
+			let marked = await unknown(attempt);
+			await landing?.();
+			return marked;
+		};
+		let warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			expect(await hold.handOver(5_000)).toBe(0);
+		} finally {
+			warn.mockRestore();
+		}
+		expect(github.revoked).toEqual(["ghu_rotated_1"]);
+		// What storage owes is still the login's last stored revision, under the renewal's claim.
+		let [owed] = await storage.revocationsOwed.due(
+			new Date(clock().getTime() + 24 * 60 * 60_000),
+			10,
+		);
+		expect([owed?.session.id, owed?.credentials.revision, !!owed?.presented]).toEqual([
+			issued.id,
+			1,
+			true,
+		]);
+		expect(await storage.credentialForms.custody()).toEqual([]);
+	});
 });
 
 describe("a renewal's store whose answer was lost", () => {

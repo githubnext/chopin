@@ -495,6 +495,37 @@ export function credentialFormContract(name: string, factory: StorageFactory) {
 				expect(await storage.credentialForms.unknown(held.attempt)).toBe(false);
 				expect(await store()).toBe(false);
 				expect((await storage.sessions.get(renewed, NOW))?.credentials?.revision).toBe(1);
+
+				// Nor is it kept where an ended login's revocation is owed.
+				let lease = await testLease(storage);
+				let ended = await login(storage, userId, local());
+				expect(await storage.sessions.delete(ended)).toBe(true);
+				let revoking = intent(ended, form, "login-revocation");
+				let owedClaim = new Uint8Array(40).fill(10);
+				expect(await storage.revocationsOwed.present(ended, 1, owedClaim, lease, NOW, revoking))
+					.toBe(true);
+				let keep = () =>
+					storage.revocationsOwed.restage(
+						ended,
+						owedClaim,
+						credentials(local(), 2),
+						revoking.attempt,
+					);
+				expect(await storage.credentialForms.unknown(revoking.attempt)).toBe(true);
+				expect(await keep()).toBe(false);
+				expect(await storage.credentialForms.settle(revoking.attempt)).toBe(true);
+				expect(await keep()).toBe(false);
+				// Nothing changed: the claim still stands, for an attempt whose record does to keep what it got.
+				let other = intent(ended, form, "login-revocation");
+				await storage.credentialForms.intend(other);
+				expect(
+					await storage.revocationsOwed.restage(
+						ended,
+						owedClaim,
+						credentials(local(), 2),
+						other.attempt,
+					),
+				).toBe(true);
 			} finally {
 				await storage.close();
 			}

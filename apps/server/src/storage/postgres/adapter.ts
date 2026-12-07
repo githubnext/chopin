@@ -1613,8 +1613,12 @@ export class PostgresStorage implements StorageAdapter {
 						RETURNING session_id AS "sessionId"
 					`;
 					if (updated.length === 0) return false;
-					await settled(transaction, attempt);
+					// As `sessions.rotate`: nothing its attempt let go of is kept after.
+					if (attempt && !await settledUnmarked(transaction, attempt)) throw new LetGo();
 					return true;
+				}).catch((err: unknown) => {
+					if (err instanceof LetGo) return false;
+					throw err;
 				})),
 		reclaim: (sessionId, revision, from, to, olderThanMs, lease, _now, intent) =>
 			this.#run("take over a revocation's claim", () =>

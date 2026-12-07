@@ -980,6 +980,8 @@ export class MemoryStorage implements StorageAdapter {
 		restage: async (sessionId, claim, credentials, attempt) => {
 			let owed = this.#owed.get(sessionId);
 			if (!owed?.presented || !Buffer.from(owed.presented).equals(claim)) return false;
+			// As `rotate`: nothing its attempt let go of is kept after.
+			if (attempt && !this.#forms.unmarked(attempt)) return false;
 			this.#forms.admit(credentials.ciphertext, [owed.credentials.ciphertext]);
 			this.#forms.settled(attempt);
 			delete owed.presented;
