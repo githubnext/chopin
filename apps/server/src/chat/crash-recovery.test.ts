@@ -1327,6 +1327,31 @@ test("a message given to a thread's running turn that was also sent to Chat is s
 	expect(top.entries[0]).not.toHaveProperty("turnGiven");
 });
 
+test("a thread's message given to its running turn, also sent to Chat, stored waiting with its row clears its maybe-unread mark in the thread and not in Chat", () => {
+	let entry = {
+		id: "given",
+		author: { kind: "member" as const, handle: "ana" },
+		text: "and a timeline",
+		ts: 1,
+		fromThread: "root",
+		turnGiven: true,
+		unconfirmed: true,
+		queued: { rev: 2, position: 1 },
+	} as Wire.Entry;
+	let row = {
+		channelId: "room",
+		thread: "root",
+		entryId: "given",
+		userId: "U_ana",
+		handle: "ana",
+		createdAt: new Date(),
+	};
+	let thread = Chat.restore([structuredClone(entry)], false, [row], "root");
+	expect(thread.entries[0]?.unconfirmed).toBeUndefined();
+	let top = Chat.restore([structuredClone(entry)], false, [{ ...row, thread: "" }], "");
+	expect(top.entries[0]?.unconfirmed).toBe(true);
+});
+
 test("a message given to the running turn that the turn hasn't taken yet as it ends stays marked given, so a kill then says it may not have been read", async () => {
 	let { h, given, release } = await steeredThenKilled();
 	try {

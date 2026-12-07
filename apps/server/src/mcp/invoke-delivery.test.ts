@@ -1290,9 +1290,11 @@ test("an instruction in line whose start is saved as its Chat closes lets its ca
 		await startSaved.promise;
 		return await persist(...args);
 	};
+	let beforeClose = 0;
 	try {
 		h.emit("session.idle");
 		await starting.promise;
+		beforeClose = h.frames.length;
 		let closing = Chat.close(h.chat);
 		await until(() => h.chat.closed);
 		startSaved.resolve();
@@ -1303,6 +1305,11 @@ test("an instruction in line whose start is saved as its Chat closes lets its ca
 	await Bun.sleep(10);
 	expect(settled).toBe(1);
 	expect(h.prompts).toHaveLength(1);
+	expect(
+		h.frames
+			.slice(beforeClose)
+			.filter(frame => frame.kind === "chat:message" && (frame.entry as Wire.Entry).id === entryId),
+	).toEqual([]);
 });
 
 /**
@@ -1383,6 +1390,148 @@ for (let how of ["its settlement can't be saved", "that turn didn't get to its e
 		expect(again.entries.find(entry => entry.id === id)?.unconfirmed).toBe(true);
 	});
 }
+
+test("an instruction said maybe unread, whose retried turn can't save that it is running, isn't announced as confirmed to the room", async () => {
+	let { next, call, id } = await saidMaybeUnread("Read this when you can.");
+	await until(() => !next.chat.busy);
+	let before = next.frames.length;
+	let persist = next.context.persist;
+	let failed = false;
+	next.context.persist = async () => {
+		if (!failed) {
+			failed = true;
+			throw new Error("the transcript can't be written now");
+		}
+		return await persist();
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		expect(await call.invoke()).toMatchObject({ kind: "invoked" });
+		await until(() => next.prompts.some(prompt => prompt.includes("Read this when you can.")));
+	} finally {
+		logged.mockRestore();
+	}
+	let shown = next.frames
+		.slice(before)
+		.filter(frame => frame.kind === "chat:message")
+		.map(frame => frame.entry as Wire.Entry)
+		.filter(entry => entry.id === id);
+	expect(shown).toEqual([]);
+});
+
+test("an instruction retried into line whose place in the transcript can't be saved restores maybe-unread only when it was said so before", async () => {
+	// Previously said maybe unread: row saves, transcript save throws -> maybe-unread is restored.
+	let { next, call, id } = await saidMaybeUnread("Read this when you can.");
+	next.context.steers = () => false;
+	await Chat.send(next.context, socket(), member("@chopin another turn"));
+	await until(() => next.prompts.length === 1);
+	next.context.persist = async () => {
+		throw new Error("the transcript can't be written now");
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await expect(call.invoke()).rejects.toThrow("the transcript can't be written now");
+	} finally {
+		logged.mockRestore();
+	}
+	expect(next.chat.entries.find(entry => entry.id === id)?.unconfirmed).toBe(true);
+
+	// Previously let go unread (never said maybe unread): row saves, transcript save throws -> still not marked maybe unread.
+	let h = harness();
+	let instruction = "Also check the appendix.";
+	let freshCall = keyed(h, instruction);
+	await Chat.send(h.context, socket(), member("@chopin first turn"));
+	await until(() => h.prompts.length === 1);
+	h.chat.agent!.steer = () => Promise.reject(new SteerUnsent("The turn has ended."));
+	let put = h.line.put.bind(h.line);
+	h.line.put = async () => {
+		throw new Error("the row can't be written now");
+	};
+	let logged2 = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		expect(await freshCall.invoke()).toEqual(UNAVAILABLE);
+	} finally {
+		logged2.mockRestore();
+		h.line.put = put;
+	}
+	let freshId = freshCall.posted()[0]!.id;
+	expect(h.chat.entries.find(entry => entry.id === freshId)?.unconfirmed).toBeUndefined();
+	h.context.steers = () => false;
+	h.context.persist = async () => {
+		throw new Error("the transcript can't be written now");
+	};
+	let logged3 = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await expect(freshCall.invoke()).rejects.toThrow("the transcript can't be written now");
+	} finally {
+		logged3.mockRestore();
+	}
+	expect(h.chat.entries.find(entry => entry.id === freshId)?.unconfirmed).toBeUndefined();
+});
+
+test("an instruction meant for the running turn that goes in line behind a message the turn couldn't take, as a turn persistence failure closes its Chat while its place there is saved, is told once saved and runs once next", async () => {
+	let h = harness();
+	let instruction = "Also check the appendix.";
+	let call = keyed(h, instruction);
+	let saved = structuredClone(h.chat.entries);
+	h.context.persist = async () => {
+		saved = structuredClone(h.chat.entries);
+	};
+	let { answer } = await steeredUnread(h);
+	// First hold invoke's initial entry save until @ana's message falls into line ahead of it.
+	let entrySaving = Promise.withResolvers<void>();
+	let entrySaved = Promise.withResolvers<void>();
+	let placeSaving = Promise.withResolvers<void>();
+	let placeSaved = Promise.withResolvers<void>();
+	let stage = 0;
+	h.context.persist = async () => {
+		if (stage === 0 && call.posted().length === 1 && call.posted()[0]?.queued === undefined) {
+			stage = 1;
+			entrySaving.resolve();
+			await entrySaved.promise;
+			saved = structuredClone(h.chat.entries);
+			return;
+		}
+		if (stage === 1 && call.posted()[0]?.queued?.position !== undefined) {
+			stage = 2;
+			placeSaving.resolve();
+			await placeSaved.promise;
+			saved = structuredClone(h.chat.entries);
+			return;
+		}
+		if (stage === 2) {
+			stage = 3;
+			throw new Error("the turn end can't be written now");
+		}
+		saved = structuredClone(h.chat.entries);
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		let invoking = call.invoke();
+		await entrySaving.promise;
+		answer();
+		await until(() => h.chat.queue.length === 1);
+		entrySaved.resolve();
+		await placeSaving.promise;
+		// The running turn ends and its persistence fails, closing the Chat while lineUpSaved is saving
+		// the instruction's place in line; the place save then lands.
+		h.emit("session.idle");
+		await until(() => h.chat.closed);
+		placeSaved.resolve();
+		expect(await invoking).toMatchObject({ kind: "invoked" });
+	} finally {
+		answer();
+		entrySaved.resolve();
+		placeSaved.resolve();
+		logged.mockRestore();
+	}
+	let next = await reopened({ ...h, chat: { ...h.chat, entries: saved } } as typeof h);
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	next.emit("session.idle");
+	await until(() => next.prompts.some(prompt => prompt.includes(instruction)));
+	expect(next.prompts.filter(prompt => prompt.includes(instruction))).toHaveLength(1);
+});
 
 /**
  * Asserts the call waits on a hand-off the Chat holds, then that `shutdown` tells it its instruction

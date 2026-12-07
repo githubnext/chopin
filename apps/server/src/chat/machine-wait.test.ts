@@ -1158,8 +1158,14 @@ test("a Retry whose machine is away is refused in words for a Retry, and changes
 	let h = harness();
 	let message = await failedForMachine(h);
 	h.context.plannerNotAttached = async () => refusal("offline");
+	let askedAccount = 0;
+	h.context.aiAccount = async () => {
+		askedAccount++;
+		return { message: "sign in to an AI account first", code: "no-ai-account" };
+	};
 	let frames: Frame[] = [];
 	await Chat.retry(h.context, speaking("ana", frames), retrying(message));
+	expect(askedAccount).toBe(0);
 	expect(frames).toEqual([
 		expect.objectContaining({
 			kind: "session:error",
@@ -1205,6 +1211,7 @@ for (let when of ["as its row is saved to wait", "just before its turn would sta
 			await retried;
 			Chat.holdStarts(false);
 		}
+		expect(Chat.admission(h.context)).toBe("running");
 	});
 }
 
@@ -1265,6 +1272,7 @@ for (let failing of ["its row", "its place in the transcript"] as const) {
 	test(`a Retry whose ${failing} can't be saved as it would wait for its machine is refused, and its failure stands`, async () => {
 		let h = harness();
 		let message = await failedForMachine(h);
+		let priorQueued = structuredClone(entryOf(h, message).queued);
 		starting(h);
 		let failureId = h.chat.entries.at(-1)!.id;
 		let put = h.line.put.bind(h.line);
@@ -1275,6 +1283,12 @@ for (let failing of ["its row", "its place in the transcript"] as const) {
 			};
 		} else {
 			h.context.persist = async () => {
+				h.chat.entries.push({
+					id: "concurrent-note",
+					author: { kind: "system" },
+					text: "saved meanwhile",
+					ts: 0,
+				});
 				throw new Error("the transcript can't be written now");
 			};
 		}
@@ -1289,7 +1303,10 @@ for (let failing of ["its row", "its place in the transcript"] as const) {
 		]);
 		expect(h.chat.queue).toEqual([]);
 		expect(h.chat.entries.some(entry => entry.id === failureId)).toBe(true);
-		expect(entryOf(h, message).queued?.position).toBeUndefined();
+		if (failing === "its place in the transcript") {
+			expect(h.chat.entries.some(entry => entry.id === "concurrent-note")).toBe(true);
+		}
+		expect(entryOf(h, message).queued).toEqual(priorQueued);
 		expect(entryOf(h, message)).not.toHaveProperty("heldRetry");
 		await until(() => h.line.rows.size === 0);
 		// Nothing is left holding the line: the Retry, asked again once it can be saved, waits.
@@ -1334,4 +1351,118 @@ test("while a held Retry's row is being saved, nothing may start ahead of it, an
 	h.emit("session.idle");
 	await until(() => !h.chat.busy && h.chat.queue.length === 0);
 	expect(Chat.admission(h.context)).toBe("running");
+});
+
+test("a thread's held Retry keeps its wait deadline through the thread's save, and only that message", () => {
+	let held = {
+		id: "held",
+		author: { kind: "member" as const, handle: "ana" },
+		text: "draft it",
+		ts: 1,
+		heldRetry: { since: 500 },
+	};
+	expect(Chat.storedThreadEntry(held as Wire.Entry)).toHaveProperty("heldRetry", { since: 500 });
+	let { heldRetry: _, ...plain } = held;
+	expect(Chat.storedThreadEntry(plain)).not.toHaveProperty("heldRetry");
+});
+
+test("a Retry selected while its machine starts goes straight into line without flipping the Chat busy or writing a running row first", async () => {
+	let h = harness();
+	let message = await failedForMachine(h);
+	starting(h);
+	let put = h.line.put.bind(h.line);
+	let puts = 0;
+	h.line.put = async (...args) => {
+		puts++;
+		return await put(...args);
+	};
+	let before = h.frames.length;
+	await Chat.retry(h.context, speaking("ana"), retrying(message));
+	expect(puts).toBe(1);
+	expect(
+		h.frames.slice(before).some(frame => frame.kind === "chat:state" && frame.busy === true),
+	).toBe(false);
+});
+
+test("a held Retry keeps its message's references on the waiting item", async () => {
+	let h = harness();
+	let message = await failedForMachine(h);
+	let reference: Wire.DocumentReference = {
+		id: "01J00000000000000000000001",
+		kind: "document",
+		start: 0,
+		end: 6,
+		label: "#intro",
+		href: "/documents/owner/repository/intro",
+		repositoryId: "R_test",
+		observedRevision: 1,
+		channelId: crypto.randomUUID(),
+		observedSourceHash: `sha256:${"0".repeat(64)}`,
+	};
+	entryOf(h, message).references = [reference];
+	starting(h);
+	await Chat.retry(h.context, speaking("ana"), retrying(message));
+	expect(h.chat.queue[0]?.references).toEqual([reference]);
+});
+
+test("a Retry of a message that never waited in line, whose place in the transcript can't be saved, leaves no queued mark behind", async () => {
+	let h = harness();
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	await until(() => h.prompts.length === 1);
+	h.emit("session.error", { message: "503 Service Unavailable" });
+	await until(() => !h.chat.busy && h.chat.entries.at(-1)?.turnFailure?.request === ask.requestId);
+	expect("queued" in entryOf(h, ask.requestId)).toBe(false);
+	starting(h);
+	h.context.persist = async () => {
+		throw new Error("the transcript can't be written now");
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await Chat.retry(h.context, speaking("ana"), retrying(ask.requestId));
+	} finally {
+		logged.mockRestore();
+	}
+	expect("queued" in entryOf(h, ask.requestId)).toBe(false);
+});
+
+test("when starting from the line can't be saved, a held Retry keeps its wait deadline and a plain queued message gains none", async () => {
+	// Held Retry of an old message: failed start save restores heldRetry so its own hour still holds.
+	let h1 = harness();
+	let message = await failedForMachine(h1);
+	entryOf(h1, message).ts -= 2 * 60 * 60;
+	starting(h1);
+	await Chat.retry(h1.context, speaking("ana"), retrying(message));
+	let beforeHeld = structuredClone(
+		(entryOf(h1, message) as { heldRetry?: { since: number } }).heldRetry,
+	);
+	expect(beforeHeld?.since).toBeGreaterThan(0);
+	h1.context.persist = async () => {
+		throw new Error("the transcript can't be written now");
+	};
+	let logged1 = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		attach(h1);
+		await until(() => h1.chat.closed);
+	} finally {
+		logged1.mockRestore();
+	}
+	expect(entryOf(h1, message)).toHaveProperty("heldRetry", beforeHeld);
+
+	// Plain queued message: failed start save does not add heldRetry.
+	let h2 = harness();
+	starting(h2);
+	let ask = member("@chopin draft it");
+	await Chat.send(h2.context, speaking("ana"), ask);
+	h2.context.persist = async () => {
+		throw new Error("the transcript can't be written now");
+	};
+	let logged2 = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		attach(h2);
+		await until(() => h2.chat.closed);
+	} finally {
+		logged2.mockRestore();
+	}
+	expect("heldRetry" in entryOf(h2, ask.requestId)).toBe(false);
 });
