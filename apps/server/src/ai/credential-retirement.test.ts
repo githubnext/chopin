@@ -285,6 +285,9 @@ it("an AI pair held for Key Vault whose access token the provider refuses is mad
 	expect(hold.status().count).toBe(1);
 	// An ordinary use doesn't send it: it asks for a renewal, which waits for Key Vault.
 	expect((await claudeAccount())?.unchecked).toBe(true);
+	// The operator gives the retirement up before Key Vault answers: the old form is taken again, and
+	// what is stored is still the due pair.
+	await storage.credentialForms.unretire(RETIRED);
 	state.up = true;
 	await step();
 	expect(hold.status().count).toBe(0);
