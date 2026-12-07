@@ -266,29 +266,61 @@ function document(value: Document): PublicDocument & { url?: string } {
 	};
 }
 
+/** How long a read waits for a document's open in flight before it reads the document from storage. */
+const OPENING_READ_WAIT_MS = 5_000;
+
+/**
+ * The open plan of document `id`. A document still opening is waited for, at most
+ * `OPENING_READ_WAIT_MS` and never past `signal`: after a hand-over every document opens at once,
+ * and loading each again beside its open would hold the database meanwhile.
+ */
+async function openedPlan(
+	id: string,
+	signal: AbortSignal | undefined,
+): Promise<Plan.Plan | undefined> {
+	let room = Rooms.get(id);
+	if (room?.plan || !room?.opening) return room?.plan;
+	let bound = AbortSignal.timeout(OPENING_READ_WAIT_MS);
+	let until = signal ? AbortSignal.any([signal, bound]) : bound;
+	let opened = await new Promise<boolean>(resolve => {
+		let stop = () => resolve(false);
+		if (until.aborted) return stop();
+		until.addEventListener("abort", stop, { once: true });
+		room.opening!.then(() => true, () => false).then(value => {
+			until.removeEventListener("abort", stop);
+			resolve(value);
+		});
+	});
+	return opened ? room.plan : undefined;
+}
+
 /** A document's approved graph as `read_implementation` gives it, from its open room or storage. */
 async function readExposed(
 	channel: ChannelRecord,
 	storage: Parameters<typeof Plan.loadStored>[0],
 	now: Date,
+	signal?: AbortSignal,
 ): Promise<Implementation | undefined> {
-	let room = Rooms.get(channel.id);
-	// A document still opening is read once it is open, not loaded beside its open: after a hand-over
-	// every document opens at once, and reading each again would hold the database meanwhile.
-	let live = room?.plan
-		?? (room?.opening && await room.opening.then(() => room.plan, () => undefined));
+	let live = await openedPlan(channel.id, signal);
+	if (signal?.aborted) return undefined;
 	if (live) {
-		return Plan.exclusive(live, async () =>
-			exposed(channel, {
-				source: Plan.source(live),
-				revision: live.revision,
-				records: [...live.records.values()],
-				...(live.creation ? { creation: live.creation } : {}),
-				...(live.graph ? { graph: live.graph } : {}),
-				...(live.execution ? { execution: live.execution } : {}),
-				lifecycle: live.lifecycle,
-				planSources: live.planSources,
-			}));
+		let read = await Plan.exclusive(live, async () =>
+			// A document closed meanwhile is read from storage, which its close wrote.
+			Rooms.get(channel.id)?.plan !== live || live.persistence.closing
+				? { closed: true as const }
+				: {
+					read: exposed(channel, {
+						source: Plan.source(live),
+						revision: live.revision,
+						records: [...live.records.values()],
+						...(live.creation ? { creation: live.creation } : {}),
+						...(live.graph ? { graph: live.graph } : {}),
+						...(live.execution ? { execution: live.execution } : {}),
+						lifecycle: live.lifecycle,
+						planSources: live.planSources,
+					}),
+				});
+		if (!("closed" in read)) return read.read;
 	}
 	let stored = await Plan.loadStored(storage, channel.id, now);
 	return stored ? exposed(channel, await Plan.readStored(stored)) : undefined;
@@ -1892,7 +1924,12 @@ export function hosted(
 						if (located === "forbidden") return "forbidden" as const;
 						if (!located) return undefined;
 						let { channel } = located;
-						let implementation = await readExposed(channel, auth.storage, auth.clock());
+						let implementation = await readExposed(
+							channel,
+							auth.storage,
+							auth.clock(),
+							caller.signal,
+						);
 						// A build waiting in the pool's line says where it stands, and for what.
 						let waiting = implementation && await callbacks.buildWaiting?.(channel.id);
 						if (implementation && waiting) implementation = { ...implementation, waiting };

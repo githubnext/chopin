@@ -1494,6 +1494,89 @@ describe("the hosted MCP adapter", () => {
 		}
 	});
 
+	it("stops waiting for a document's open once its caller has gone, and reads nothing", async () => {
+		let context = setup();
+		let opened = await plan(context);
+		let adapter = hosted(context.auth, { lease: () => opened.lease });
+		let gone = new AbortController();
+		let caller = await adapter.caller(
+			new Request("https://chopin.test/mcp", {
+				headers: { authorization: "Bearer allowed" },
+				signal: gone.signal,
+			}),
+		);
+		if (!caller || !adapter.implementations) throw new Error("implementation adapter unavailable");
+		let loads = spyOn(context.storage.collaboration, "load");
+		let live = Rooms.join(
+			{ data: { room: opened.channel.id, client: "mcp-opening" } } as unknown as Socket,
+		);
+		live.opening = Promise.withResolvers<Service.Plan>().promise;
+		try {
+			let reading = adapter.implementations.readImplementation(caller, opened.channel.id);
+			gone.abort();
+			expect(await reading).toBeUndefined();
+			expect(loads).not.toHaveBeenCalled();
+		} finally {
+			loads.mockRestore();
+			Rooms.forget(live);
+			await Service.close(opened.plan);
+		}
+	});
+
+	it("reads a document from storage when it closed as its open finished", async () => {
+		let context = setup();
+		let opened = await plan(context);
+		opened.plan.creation = {
+			brief: creation.brief,
+			origin: {
+				idempotencyKey: creation.idempotencyKey,
+				fingerprint: creation.fingerprint,
+				repository: creation.repository,
+				baseBranch: creation.baseBranch,
+				baseCommit: creation.baseCommit,
+				title: "Created",
+			},
+		};
+		expect(
+			(await implementationGraphs().revise(opened.plan, {
+				planRevision: 0,
+				graphRevision: 0,
+				operations: [{ op: "add", task: claimTask }],
+			})).ok,
+		).toBe(true);
+		expect((await implementationGraphs().approve(opened.plan)).ok).toBe(true);
+		let adapter = hosted(context.auth, { lease: () => opened.lease });
+		let caller = await adapter.caller(request("Bearer allowed"));
+		if (!caller || !adapter.implementations) throw new Error("implementation adapter unavailable");
+		let live = Rooms.join(
+			{ data: { room: opened.channel.id, client: "mcp-opening" } } as unknown as Socket,
+		);
+		let open = Promise.withResolvers<Service.Plan>();
+		live.opening = open.promise;
+		let loads = spyOn(context.storage.collaboration, "load");
+		// The document's queue is busy, so the read waits there once the open has finished.
+		let busy = Promise.withResolvers<void>();
+		let holding = Service.exclusive(opened.plan, () => busy.promise);
+		try {
+			let reading = adapter.implementations.readImplementation(caller, opened.channel.id);
+			live.plan = opened.plan;
+			open.resolve(opened.plan);
+			await Bun.sleep(10);
+			// The room closes meanwhile: `closeRoom` takes the plan and closes it.
+			live.plan = undefined;
+			let closing = Service.close(opened.plan);
+			busy.resolve();
+			await holding;
+			expect(await reading).toMatchObject({ execution: { state: "idle" } });
+			// What a closing document held is read from storage, not from the document.
+			expect(loads).toHaveBeenCalledTimes(1);
+			await closing;
+		} finally {
+			loads.mockRestore();
+			Rooms.forget(live);
+		}
+	});
+
 	it("reads a document from storage when the open it waited for failed", async () => {
 		let context = setup();
 		let opened = await plan(context);
