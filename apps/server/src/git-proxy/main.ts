@@ -11,8 +11,11 @@ import { createPublicKey, type KeyObject } from "node:crypto";
 import { RemoteGitAccess } from "./access";
 import { InternalClient } from "./internal";
 import { ProxyInstallationTokens } from "./installation-tokens";
+import { createReceivePackHandlers } from "./receive-pack";
+import { RemoteDocumentRefs } from "./refs-client";
 import { createGitProxy } from "./server";
 import { GitHubUpstream } from "./upstream";
+import { RestGitHubPushApi } from "./workflows";
 import { KEY_ID_LENGTH } from "../auth/launch-token-read";
 import { signingKeyId } from "../auth/signing-keys";
 
@@ -29,6 +32,10 @@ export const FORBIDDEN_ENV = [
 
 /** How often the public keys are read again. */
 const KEYS_EVERY_MS = 5 * 60_000;
+/** How often stale staging refs left by crashed pushes are swept. */
+const STAGING_SWEEP_EVERY_MS = 5 * 60_000;
+/** Age past which a periodic sweep deletes a stale staging ref with no active hold. */
+const STAGING_SWEEP_AGE_MS = 10 * 60_000;
 
 export type ProxySettings = {
 	origin: string;
@@ -195,12 +202,34 @@ async function main() {
 			console.error("chopin: the git proxy could not read the git keys again -", error)
 		);
 	}, KEYS_EVERY_MS);
+	let access = new RemoteGitAccess(server);
+	let tokens = new ProxyInstallationTokens(signer);
+	let upstream = new GitHubUpstream();
+	let refs = new RemoteDocumentRefs(server);
+	let pushApi = new RestGitHubPushApi();
+	let write = createReceivePackHandlers({
+		access,
+		tokens,
+		upstream,
+		refs,
+		api: pushApi,
+	});
+	// Startup sweep: deletes staging refs from any earlier crashed proxy, skipping active holds.
+	void refs.sweepStaging({ olderThanMs: 0 }).catch(error =>
+		console.error("chopin: the git proxy startup staging sweep failed -", error)
+	);
+	let sweepTimer = setInterval(() => {
+		void refs.sweepStaging({ olderThanMs: STAGING_SWEEP_AGE_MS }).catch(error =>
+			console.error("chopin: the git proxy periodic staging sweep failed -", error)
+		);
+	}, STAGING_SWEEP_EVERY_MS);
 	let proxy = createGitProxy({
 		origin: settings.origin,
 		keys: () => keys,
-		access: new RemoteGitAccess(server),
-		tokens: new ProxyInstallationTokens(signer),
-		upstream: new GitHubUpstream(),
+		access,
+		tokens,
+		upstream,
+		write,
 	});
 	let listening = Bun.serve({
 		hostname: settings.host,
@@ -214,6 +243,7 @@ async function main() {
 	async function stop() {
 		if (stopping) return;
 		stopping = true;
+		clearInterval(sweepTimer);
 		console.info("chopin: the git proxy is finishing the requests it accepted");
 		// No new connection is taken; those open finish what they asked for, up to the deadline.
 		void listening.stop(false);

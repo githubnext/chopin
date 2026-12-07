@@ -39,7 +39,8 @@ function isValidFullName(value: unknown): value is string {
  */
 export function stagingRefName(holder: string, index: number, generation?: number): string {
 	if (
-		!HOLDER_SEGMENT.test(holder) || !Number.isInteger(index) || index < 0
+		!HOLDER_SEGMENT.test(holder) || holder === "." || holder === ".." || holder.includes("..")
+		|| !Number.isInteger(index) || index < 0
 		|| (generation !== undefined && (!Number.isSafeInteger(generation) || generation < 1))
 	) {
 		throw new Error("invalid staging ref components");

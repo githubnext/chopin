@@ -93,7 +93,14 @@ const stagingRef = z
 	.refine(value => stagingHolderOf(value) !== undefined, {
 		message: "must be a valid staging ref under refs/chopin/staging/",
 	});
-const holder = z.string().min(1).max(128).regex(/^[A-Za-z0-9._-]+$/);
+const holder = z
+	.string()
+	.min(1)
+	.max(128)
+	.regex(/^[A-Za-z0-9._-]+$/)
+	.refine(value => value !== "." && value !== ".." && !value.includes(".."), {
+		message: "invalid holder",
+	});
 const documentId = z.string().min(1).max(256);
 const sha = z.string().regex(/^([0-9a-f]{40}|[0-9a-f]{64})$/);
 const pushOperation = z.enum(["create", "update", "delete", "fast-forward"]);

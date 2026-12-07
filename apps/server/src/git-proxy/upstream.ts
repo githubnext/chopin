@@ -13,10 +13,14 @@ const MAX_NAMES = 4096;
 /** The longest answer to the repository's name read. */
 const MAX_REPOSITORY_ANSWER = 256 * 1024;
 
-const FULL_NAME = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/;
+const FULL_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,38}\/[A-Za-z0-9._-]{1,100}$/;
 
-/** What a fetch asks GitHub for, after the repository. */
-export type UpstreamEndpoint = "info/refs?service=git-upload-pack" | "git-upload-pack";
+/** What a fetch or push asks GitHub for, after the repository. */
+export type UpstreamEndpoint =
+	| "info/refs?service=git-upload-pack"
+	| "git-upload-pack"
+	| "info/refs?service=git-receive-pack"
+	| "git-receive-pack";
 
 export type UpstreamRequest = {
 	method: "GET" | "POST";

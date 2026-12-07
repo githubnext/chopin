@@ -25,6 +25,9 @@ describe("staging ref naming and sweep", () => {
 		expect(stagingHolderOf("refs/heads/main")).toBeUndefined();
 		expect(stagingHolderOf("refs/chopin/staging/../heads/main")).toBeUndefined();
 		expect(stagingHolderOf("refs/chopin/staging/only-one")).toBeUndefined();
+		expect(() => stagingRefName("..", 0)).toThrow();
+		expect(() => stagingRefName("a..b", 0)).toThrow();
+		expect(() => stagingRefName(".", 0)).toThrow();
 	});
 
 	it("skips staging refs whose holder has an active hold and deletes crashed/expired ones", async () => {
