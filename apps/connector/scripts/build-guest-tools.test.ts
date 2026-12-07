@@ -244,7 +244,7 @@ test.skipIf(!Bun.which("node"))(
 						{ cwd, stdout: "pipe", stderr: "pipe", timeout: 30_000 },
 					);
 					expect(refused.exitCode, name).toBe(1);
-					expect(refused.stderr.toString(), name).toContain("which isn't a socket of its own");
+					expect(refused.stderr.toString(), name).toContain("where something already is");
 				}
 				expect(await Bun.file(join(cwd, "file")).text()).toBe("kept");
 				// Nor in a folder another account could change, or through a link to one: a socket there
@@ -272,11 +272,12 @@ test.skipIf(!Bun.which("node"))(
 						{ cwd, stdout: "pipe", stderr: "pipe", timeout: 30_000 },
 					);
 					expect(refused.exitCode).toBe(1);
-					expect(refused.stderr.toString()).toContain("another launcher still serves on it");
+					expect(refused.stderr.toString()).toContain("where something already is");
 				} finally {
 					await new Promise(resolve => serving.close(resolve));
 				}
-				// One a launcher left as it ended, which nothing answers on, is replaced and served on.
+				// Nor one a launcher left as it ended: it removes nothing, and the service's runtime folder
+				// starts empty each time the service starts.
 				let stale = join(cwd, "stale.sock");
 				let made = Bun.spawnSync([
 					"python3",
@@ -285,7 +286,18 @@ test.skipIf(!Bun.which("node"))(
 					stale,
 				]);
 				expect(made.exitCode).toBe(0);
-				let started = Bun.spawn([Bun.which("node")!, join(root, "guest", "launcher.mjs"), stale], {
+				let left = Bun.spawnSync([Bun.which("node")!, join(root, "guest", "launcher.mjs"), stale], {
+					cwd,
+					stdout: "pipe",
+					stderr: "pipe",
+					timeout: 30_000,
+				});
+				expect(left.exitCode).toBe(1);
+				expect(left.stderr.toString()).toContain("where something already is");
+				expect((await lstat(stale)).isSocket()).toBe(true);
+				// An empty path in its own folder is served on.
+				let fresh = join(cwd, "fresh.sock");
+				let started = Bun.spawn([Bun.which("node")!, join(root, "guest", "launcher.mjs"), fresh], {
 					cwd,
 					stdout: "pipe",
 					stderr: "pipe",
@@ -294,7 +306,7 @@ test.skipIf(!Bun.which("node"))(
 					let answered = false;
 					for (let deadline = Date.now() + 10_000; !answered && Date.now() < deadline;) {
 						answered = await new Promise<boolean>(resolve => {
-							let probe = connect(stale);
+							let probe = connect(fresh);
 							probe.once("connect", () => {
 								probe.destroy();
 								resolve(true);
