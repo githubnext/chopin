@@ -5,12 +5,12 @@
 //! It does nothing while the standby list holds less than 1.5 GiB. Otherwise it purges the list, then
 //! waits 100 ms and reads the lists, again and again, until free and zeroed memory stops rising. It
 //! starts no new round once 5 s have passed since it started, so the last reading can end a little
-//! later; the purge call itself has no time limit. It prints one JSON line, with "error"
-//! set when something went wrong, and exits 0 when it purged or had nothing to do, and 1 when it
-//! failed: Windows refused the purge, didn't grant SeProfileSingleProcessPrivilege, or a reading of
-//! the lists failed. It takes no arguments, and refuses any with exit 2 before doing anything. The
-//! host should log the line and save the guest's memory whatever the code is, so a purge never stops
-//! a save.
+//! later; the purge call itself has no time limit. Run with no arguments, it prints one JSON line,
+//! with "error" set when something went wrong, and exits 0 when it purged or had nothing to do, and 1
+//! when it failed: Windows refused the purge, didn't grant SeProfileSingleProcessPrivilege, or a
+//! reading of the lists failed. It takes no arguments, and refuses any with exit 2 and a line on
+//! standard error before doing anything, printing no JSON line. The host should log the exit code and
+//! what was printed, and save the guest's memory whatever the code is, so a purge never stops a save.
 //!
 //! Usage: chopin-standby-purge
 

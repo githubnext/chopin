@@ -11,7 +11,7 @@ Nothing in this repository runs it. The host that saves a guest's memory has to 
 - **Checks the lists.** It turns on `SeProfileSingleProcessPrivilege`, which `SYSTEM` holds, and reads the memory lists (`NtQuerySystemInformation`, `SystemMemoryListInformation`).
 - **Skips a small cache.** While the standby list holds less than 1.5 GiB, it does nothing.
 - **Purges.** Otherwise it purges the standby list (`NtSetSystemInformation`, `MemoryPurgeStandbyList`). It then waits 100 ms and reads the lists, again and again, until two readings in a row show no rise in free and zeroed memory. It starts no new round of waiting and reading once 5 seconds have passed since it started, so the last reading can end a little later. That budget bounds its polling only: the purge call itself has no time limit, so give the program a deadline of your own.
-- **Reports.** It prints one JSON line on standard output, for example:
+- **Reports.** Run with no arguments, it prints one JSON line on standard output, for example:
 
   ```text
   {"purged":true,"standbyBefore":4653895680,"standbyAfter":0,"freeZeroBefore":2713665536,"freeZeroAfter":7383109632,"ms":839}
@@ -29,7 +29,7 @@ It takes no arguments and refuses any, reads and writes no files, and opens no n
 | `1`  | It failed: Windows refused the purge, didn't grant `SeProfileSingleProcessPrivilege` (run it as `SYSTEM`), or a reading of the lists failed. The line's `"error"` says which.    |
 | `2`  | It was given an argument. It takes none, so it does nothing, prints no line, and says on standard error: `chopin-standby-purge takes no arguments: run it with none, as SYSTEM.` |
 
-Whatever the code, log the line and the code and save the guest's memory all the same, so a purge never stops a save.
+Whatever the code, log it with what the program printed, the JSON line or, on exit 2, its standard error, and save the guest's memory all the same, so a purge never stops a save.
 
 ## Where it comes from
 
