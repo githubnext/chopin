@@ -231,6 +231,8 @@ export type PullRequestReport = PullRequestSummary & {
 export type GitHubTools = {
 	/** The repository every call acts in: the launch's document's. */
 	repository: RepositoryName;
+	/** GitHub's recorded node ID for the document's repository. */
+	repositoryId: string;
 	openPullRequest(input: OpenPullRequestInput): Promise<Outcome<OpenedPullRequest>>;
 	updatePullRequest(input: UpdatePullRequestInput): Promise<Outcome<PullRequestSummary>>;
 	readPullRequest(input: { pullNumber: number }): Promise<Outcome<PullRequestReport>>;
@@ -775,6 +777,7 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 
 	return {
 		repository,
+		repositoryId: actor.repository.id,
 		openPullRequest: input =>
 			guarded(async () => {
 				let invalid = branch(input.head, "head") ?? branch(input.base, "base");

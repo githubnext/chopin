@@ -667,6 +667,32 @@ export function launchPullRequests(): PullRequestTools<HostedCaller> {
 			}
 			if (call.tool === "open_pull_request") return github.openPullRequest(call.input);
 			if (call.tool === "update_pull_request") return github.updatePullRequest(call.input);
+			let access: Awaited<ReturnType<typeof caller.launch.repository>>;
+			try {
+				access = await caller.launch.repository(
+					github.repository.owner,
+					github.repository.name,
+				);
+			} catch (error) {
+				if (error instanceof GitHubError && (error.status === 403 || error.status === 404)) {
+					access = undefined;
+				} else {
+					return {
+						kind: "refused",
+						code: "github-unavailable",
+						message: `Chopin couldn't confirm read access to ${github.repository.owner}/`
+							+ `${github.repository.name} just now. Try again in a minute.`,
+					};
+				}
+			}
+			if (!access || access.id !== github.repositoryId || !access.permissions.pull) {
+				return {
+					kind: "refused",
+					code: "repository-forbidden",
+					message: `Chopin can't confirm read access to ${github.repository.owner}/`
+						+ `${github.repository.name} for this launch's requester.`,
+				};
+			}
 			if (call.tool === "read_pull_request") return github.readPullRequest(call.input);
 			return github.readBranchRules(call.input);
 		},

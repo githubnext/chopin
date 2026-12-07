@@ -222,7 +222,7 @@ With `GITHUB_TOOLS=on`, Chopin's `/mcp` endpoint offers launches on pool machine
 | `read_pull_request`   | Reads a pull request's title, body, state, mergeability, check runs, commit statuses, and workflow runs (up to 100 each). |
 | `read_branch_rules`   | Reads the rulesets and branch protection rules that apply to one branch.                                                  |
 
-The tools take the same argument names as GitHub's own MCP server. `owner` and `repo` are optional; when given, they must name the launch's repository. When `GITHUB_TOOLS=on` and the App key is configured, `GET /api/connector/version` advertises `githubTools: true`. On `POST /api/connector/github-token`, Chopin refuses connectors speaking protocol 9 or later with `github-token-forbidden` (HTTP `403`) for launches that declare `github-tools`, while launches that don't declare `github-tools` continue to receive an App token.
+The tools take the same argument names as GitHub's own MCP server. `owner` and `repo` are optional; when given, they must name the launch's repository. When durable hosted machines are enabled (`AUTH_MODE=hosted`), `GITHUB_TOOLS=on`, and the App key is configured, `GET /api/connector/version` advertises `githubTools: true`. Connectors act on a launch's `github-tools` declaration only when the server advertises `githubTools: true`. Independently of `GITHUB_TOOLS`, `POST /api/connector/github-token` refuses connectors speaking protocol 9 or later with `github-token-forbidden` (HTTP `403`) whenever the request's `uses` field includes `"github-tools"`, while requests whose `uses` omits `"github-tools"` (and connectors speaking protocol 8 or earlier) continue to receive an App token.
 
 ### Before you begin
 
@@ -242,7 +242,7 @@ The tools take the same argument names as GitHub's own MCP server. `owner` and `
 
 Confirm that Chopin started. A value other than `on` or `off`, or `on` without the App's key, stops Chopin at startup with an error that names the setting. Then confirm that a launch's agent lists `open_pull_request` among the tools on `/mcp`.
 
-To turn the tools off, set `GITHUB_TOOLS=off`, or remove the line, and restart Chopin. The tools are then not listed, and nothing else changes.
+To turn the tools off, set `GITHUB_TOOLS=off`, or remove the line, and restart Chopin. `/mcp` then stops listing the pull request tools and `GET /api/connector/version` stops advertising `githubTools: true`, so connectors stop acting on a launch's `github-tools` declaration and launches continue receiving an App token. Independently of that switch, a protocol-9 or later `POST /api/connector/github-token` request whose `uses` field includes `"github-tools"` still receives `github-token-forbidden`.
 
 ### Which branches and pull requests are the document's
 
@@ -280,6 +280,7 @@ Each refusal returns a `code` and a `message` that says what to do.
 | `person-cannot-push`                     | The requester lacks write access, or their GitHub login now belongs to someone else.                                                                | Grant the requester write access, or have them sign in to Chopin again.                                  |
 | `app-not-installed` / `app-cannot-write` | The App isn't installed on the repository, is suspended, or lacks a permission the message names.                                                   | Install or resume the App, or grant the named permission.                                                |
 | `repository-mismatch`                    | `owner` and `repo` name another repository.                                                                                                         | Leave them out, or name the launch's repository.                                                         |
+| `repository-forbidden`                   | Chopin can't confirm that the launch's requester currently has read access to the recorded repository.                                              | Confirm the requester has read access on GitHub, then try again.                                         |
 | `invalid-branch` / `same-branch`         | `head` or `base` isn't one branch name as git names it (for example, it has an `owner:` or `refs/heads/` prefix), or both name the same branch.     | Name each branch as git does, such as `chopin/my-change`, and use two different branches.                |
 | `pull-request-not-found`                 | The repository has no pull request with that number.                                                                                                | Check the number, then try again.                                                                        |
 | `tools-unavailable`                      | The launch has no pull request tools on this server.                                                                                                | Use `gh` with the launch's GitHub token, as the message says.                                            |
