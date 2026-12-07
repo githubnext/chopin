@@ -185,6 +185,48 @@ function parseAndSanitizeBatch(
 	return { ok: true, payload };
 }
 
+/**
+ * Returns true if a GitHub LFS batch answer echoes back the proxy's installation token (plaintext,
+ * base64-encoded, or inside any `actions.*.header` `Authorization` value).
+ */
+function leaksInstallationToken(parsedAnswer: unknown, installationToken: string): boolean {
+	if (!installationToken) return false;
+	let serialized = JSON.stringify(parsedAnswer);
+	if (serialized.includes(installationToken)) return true;
+	let basic = Buffer.from(`x-access-token:${installationToken}`).toString("base64");
+	if (serialized.includes(basic)) return true;
+	if (!parsedAnswer || typeof parsedAnswer !== "object" || Array.isArray(parsedAnswer)) {
+		return false;
+	}
+	let objects = (parsedAnswer as { objects?: unknown }).objects;
+	if (!Array.isArray(objects)) return false;
+	for (let obj of objects) {
+		if (!obj || typeof obj !== "object" || Array.isArray(obj)) continue;
+		let actions = (obj as { actions?: unknown }).actions;
+		if (!actions || typeof actions !== "object" || Array.isArray(actions)) continue;
+		for (let action of Object.values(actions as Record<string, unknown>)) {
+			if (!action || typeof action !== "object" || Array.isArray(action)) continue;
+			let header = (action as { header?: unknown }).header;
+			if (!header || typeof header !== "object" || Array.isArray(header)) continue;
+			for (let [name, value] of Object.entries(header as Record<string, unknown>)) {
+				if (name.toLowerCase() !== "authorization" || typeof value !== "string") continue;
+				if (value.includes(installationToken)) return true;
+				let trimmed = value.trim();
+				if (trimmed.toLowerCase().startsWith("basic ")) {
+					let payload = trimmed.slice(6).trim();
+					try {
+						let decoded = Buffer.from(payload, "base64").toString("utf8");
+						if (decoded.includes(installationToken)) return true;
+					} catch {
+						// ignore non-base64
+					}
+				}
+			}
+		}
+	}
+	return false;
+}
+
 /** Creates the Git LFS batch download handler wired into `createGitProxy({ lfs: { batch } })`. */
 export function createLfsBatchHandler(deps: LfsBatchDeps): AdmittedHandler {
 	let maxBodyBytes = deps.maxBodyBytes ?? MAX_LFS_REQUEST_BYTES;
@@ -324,6 +366,11 @@ export function createLfsBatchHandler(deps: LfsBatchDeps): AdmittedHandler {
 			} catch {
 				return lfsJson(502, {
 					message: `GitHub answered Git LFS for ${fullName} with invalid JSON.`,
+				});
+			}
+			if (leaksInstallationToken(parsedAnswer, installation.token)) {
+				return lfsJson(502, {
+					message: `GitHub answered Git LFS for ${fullName} with an unexpected credential.`,
 				});
 			}
 			// Re-check the same live launch and repository immediately before releasing GitHub's
