@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { EMBEDDED_BRIDGE } from "../src/bridge";
+import { bunRuntime } from "./bun-runtimes";
 
 /**
  * Compile the connector into standalone `chopin` executables that run without Bun installed.
@@ -97,6 +98,8 @@ export async function buildBinaries(
 			let outfile = resolve(outdir, binaryName(target));
 			let programs = windowsPrograms(target);
 			let embedded = [await bridgeBundle(scratch), ...programs];
+			// Bun's pinned runtime for a target built elsewhere than its own platform, where one is pinned.
+			let runtime = await bunRuntime(target, scratch);
 			let result = Bun.spawnSync([
 				process.execPath,
 				"build",
@@ -112,6 +115,7 @@ export async function buildBinaries(
 				"--minify",
 				"--sourcemap",
 				`--target=${target}`,
+				...runtime ? ["--compile-executable-path", runtime] : [],
 				"--define",
 				`CHOPIN_CLI_VERSION=${JSON.stringify(version)}`,
 				...programs.length
