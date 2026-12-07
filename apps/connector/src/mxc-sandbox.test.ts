@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -18,6 +19,7 @@ import { PassThrough } from "node:stream";
 import { type ChildProcess, spawnSync } from "node:child_process";
 import {
 	createMxcSandbox,
+	ensurePrivateScratch,
 	inWork,
 	linkHops,
 	mxcApparmorFix,
@@ -25,13 +27,15 @@ import {
 	type MxcRequest,
 	mxcRequest,
 	NESTED_USERNS_PROBE,
+	type SnapshotShareFacts,
+	snapshotShares,
 	startLxcExec,
 } from "./mxc-sandbox";
 import { openMachineSandbox } from "./machine-sandbox";
 import { GUEST_WORK, type VmSpec } from "./launch-spec";
 import { createOutput } from "./output";
 import { type PoolCap, resourcePool } from "./resources";
-import { machineReport, MachineUnsupported } from "./sandbox";
+import { machineReport, MachineUnsupported, SandboxRefused } from "./sandbox";
 import { systemLxcExec } from "./windows-mxc";
 
 let scratch = mkdtempSync(join(tmpdir(), "chopin-mxc-"));
@@ -111,34 +115,128 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
-test.skipIf(process.platform === "win32")(
-	"a snapshot launch's scratch .tmp is made 0700 even under umask 0002, tightens an existing 0775 one, and refuses a link",
-	() => {
-		let runUnderUmask = (work: string) => {
-			let link = join(mkdtempSync(join(scratch, "root-")), "work");
-			let command = inWork(["true"], work, true).map(word => word === GUEST_WORK ? link : word);
-			return spawnSync("sh", ["-c", 'umask 0002; exec "$@"', "sh", ...command], {
-				encoding: "utf8",
-			});
+test("snapshotShares requires root-owned exports ancestors and private 0700 work and home mounts owned by the connector user", () => {
+	type Entry = { uid: number; mode: number; dev: number; dir?: boolean };
+	let base = (
+		overrides: Record<string, Partial<Entry>> = {},
+		real = "/srv/snapshots/exports",
+	): SnapshotShareFacts => {
+		let entries: Record<string, Entry> = {
+			"/": { uid: 0, mode: 0o755, dev: 1 },
+			"/srv": { uid: 0, mode: 0o755, dev: 1 },
+			"/srv/snapshots": { uid: 0, mode: 0o755, dev: 1 },
+			"/srv/snapshots/exports": { uid: 0, mode: 0o755, dev: 1 },
+			"/srv/snapshots/exports/slot-1.work": { uid: 1000, mode: 0o700, dev: 2 },
+			"/srv/snapshots/exports/slot-1.home": { uid: 1000, mode: 0o700, dev: 2 },
 		};
-		// Fresh .tmp under umask 0002 must come out 0700, never group-writable 0775.
-		let fresh = mkdtempSync(join(scratch, "work-fresh-"));
-		expect(runUnderUmask(fresh).status).toBe(0);
-		expect(statSync(join(fresh, ".tmp")).mode & 0o777).toBe(0o700);
-		// An existing 0775 .tmp left by an earlier run is tightened to 0700.
-		let existing = mkdtempSync(join(scratch, "work-existing-"));
-		mkdirSync(join(existing, ".tmp"), { mode: 0o775 });
-		spawnSync("chmod", ["0775", join(existing, ".tmp")]);
-		expect(statSync(join(existing, ".tmp")).mode & 0o777).toBe(0o775);
-		expect(runUnderUmask(existing).status).toBe(0);
-		expect(statSync(join(existing, ".tmp")).mode & 0o777).toBe(0o700);
-		// A symlink planted at .tmp is refused without changing its target's mode.
-		let linked = mkdtempSync(join(scratch, "work-link-"));
-		let target = mkdtempSync(join(scratch, "target-"));
-		spawnSync("chmod", ["0755", target]);
-		symlinkSync(target, join(linked, ".tmp"));
-		expect(runUnderUmask(linked).status).toBe(125);
-		expect(statSync(target).mode & 0o777).toBe(0o755);
+		for (let [path, patch] of Object.entries(overrides)) {
+			entries[path] = { ...entries[path]!, ...patch };
+		}
+		return {
+			uid: 1000,
+			realpath: () => real,
+			lstat: path => {
+				let found = entries[path];
+				if (!found) throw new Error(`ENOENT: ${path}`);
+				return {
+					uid: found.uid,
+					mode: found.mode,
+					dev: found.dev,
+					isDirectory: () => found.dir !== false,
+				};
+			},
+		};
+	};
+	let share = { exportsDirectory: "/srv/snapshots/exports", slot: "slot-1" };
+	expect(snapshotShares(share, base())).toEqual({
+		work: "/srv/snapshots/exports/slot-1.work",
+		home: "/srv/snapshots/exports/slot-1.home",
+		dev: 2,
+	});
+	for (
+		let [label, facts] of [
+			["exports ancestor owned by non-root", base({ "/srv/snapshots": { uid: 1000 } })],
+			["exports ancestor group-writable", base({ "/srv/snapshots": { mode: 0o775 } })],
+			["exports directory world-writable", base({ "/srv/snapshots/exports": { mode: 0o757 } })],
+			["exports directory reached via symlink", base({}, "/other/exports")],
+			[
+				"work mount owned by another user",
+				base({ "/srv/snapshots/exports/slot-1.work": { uid: 1001 } }),
+			],
+			[
+				"work mount group-writable (0775)",
+				base({ "/srv/snapshots/exports/slot-1.work": { mode: 0o775 } }),
+			],
+			[
+				"work mount group-readable (0750)",
+				base({ "/srv/snapshots/exports/slot-1.work": { mode: 0o750 } }),
+			],
+			[
+				"work mount with setgid bit (2700)",
+				base({ "/srv/snapshots/exports/slot-1.work": { mode: 0o2700 } }),
+			],
+			[
+				"home mount owned by another user",
+				base({ "/srv/snapshots/exports/slot-1.home": { uid: 0 } }),
+			],
+			[
+				"home mount group-writable (0775)",
+				base({ "/srv/snapshots/exports/slot-1.home": { mode: 0o775 } }),
+			],
+			["work mount on exports device", base({ "/srv/snapshots/exports/slot-1.work": { dev: 1 } })],
+			[
+				"home mount on different device",
+				base({ "/srv/snapshots/exports/slot-1.home": { dev: 3 } }),
+			],
+		] as const
+	) {
+		expect(() => snapshotShares(share, facts), label).toThrow(SandboxRefused);
+	}
+});
+
+test.skipIf(process.platform === "win32")(
+	"ensurePrivateScratch creates 0700 .tmp under umask 0002, tightens existing 0775 via fd, and refuses links, files, and non-private work roots",
+	() => {
+		let previousUmask = process.umask(0o002);
+		try {
+			// Fresh .tmp under umask 0002 comes out 0700, never group-writable 0775.
+			let fresh = mkdtempSync(join(scratch, "work-fresh-"));
+			ensurePrivateScratch(fresh, statSync(fresh).dev);
+			expect(statSync(join(fresh, ".tmp")).mode & 0o7777).toBe(0o700);
+			// Existing 0775 .tmp left by an earlier run is tightened to 0700 via its open descriptor.
+			let existing = mkdtempSync(join(scratch, "work-existing-"));
+			mkdirSync(join(existing, ".tmp"), { mode: 0o775 });
+			chmodSync(join(existing, ".tmp"), 0o775);
+			expect(statSync(join(existing, ".tmp")).mode & 0o7777).toBe(0o775);
+			ensurePrivateScratch(existing, statSync(existing).dev);
+			expect(statSync(join(existing, ".tmp")).mode & 0o7777).toBe(0o700);
+			// A symlink planted at .tmp is refused without modifying its target's mode.
+			let linked = mkdtempSync(join(scratch, "work-link-"));
+			let target = mkdtempSync(join(scratch, "target-"));
+			chmodSync(target, 0o755);
+			symlinkSync(target, join(linked, ".tmp"));
+			expect(() => ensurePrivateScratch(linked, statSync(linked).dev)).toThrow(SandboxRefused);
+			expect(statSync(target).mode & 0o7777).toBe(0o755);
+			// A regular file planted at .tmp is refused.
+			let filed = mkdtempSync(join(scratch, "work-file-"));
+			writeFileSync(join(filed, ".tmp"), "not a directory");
+			expect(() => ensurePrivateScratch(filed, statSync(filed).dev)).toThrow(SandboxRefused);
+			// A non-private work root (0775) is refused before creating or touching .tmp.
+			let openWork = mkdtempSync(join(scratch, "work-open-"));
+			chmodSync(openWork, 0o775);
+			expect(() => ensurePrivateScratch(openWork, statSync(openWork).dev)).toThrow(SandboxRefused);
+			expect(existsSync(join(openWork, ".tmp"))).toBe(false);
+			// A symlinked work root or wrong device / uid is refused.
+			let workLink = join(scratch, "work-root-link");
+			symlinkSync(fresh, workLink);
+			expect(() => ensurePrivateScratch(workLink)).toThrow(SandboxRefused);
+			expect(() => ensurePrivateScratch(fresh, statSync(fresh).dev + 1)).toThrow(SandboxRefused);
+			expect(() => ensurePrivateScratch(fresh, statSync(fresh).dev, process.getuid!() + 1)).toThrow(
+				SandboxRefused,
+			);
+		} finally {
+			process.umask(previousUmask);
+		}
 	},
 );
 
@@ -709,6 +807,68 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 			end();
 			await new Promise(resolve => setTimeout(resolve, 50));
 			expect(existsSync(`${slot}.disk`)).toBe(true);
+		} finally {
+			await made.close();
+		}
+	});
+
+	test("a Planner disk with a symlinked .tmp is refused without touching the target and releases its pool room", async () => {
+		let base = mkdtempSync(join(scratch, "planner-link-"));
+		let slot = join(base, "guests", "planners", "doc");
+		let target = mkdtempSync(join(scratch, "planner-target-"));
+		chmodSync(target, 0o755);
+		let seen: Array<{ request: MxcRequest }> = [];
+		let started = fakeStart(seen);
+		let tools = join(base, "mxc", "tools", "k1");
+		mkdirSync(join(tools, "bin"), { recursive: true });
+		let pool = resourcePool({
+			host: { processors: 8, memoryMib: 32_768, multiVcpu: true },
+			available: () => 32 * 1024 ** 3,
+		});
+		let free = pool.memory().available;
+		let made = await createMxcSandbox({
+			directory: base,
+			server: "https://chopin.example",
+			pool,
+			lxcExec: "/opt/mxc/lxc-exec",
+			tools: { path: [join(tools, "bin")], reads: [tools], keys: ["k1"] },
+			mxc: { version: "1.1.0", sha256: "abc" },
+			start: started.start,
+		});
+		try {
+			await made.makeDisk!(`${slot}.disk`);
+			symlinkSync(target, join(`${slot}.disk`, ".tmp"));
+			expect(() =>
+				made.spawn({
+					command: ["sh", "-c", "true"],
+					cwd: `${GUEST_WORK}/app`,
+					env: {},
+					stdin: "ignore",
+					kind: "planner",
+					disk: `${slot}.disk`,
+					repository: { source: "/usr/share", path: `${GUEST_WORK}/app` },
+				})
+			).toThrow(SandboxRefused);
+			expect(seen).toHaveLength(0);
+			expect(pool.memory().available).toBe(free);
+			expect(statSync(target).mode & 0o7777).toBe(0o755);
+			// Replacing the planted link with a real 0775 directory succeeds immediately on the freed slot and tightens it to 0700.
+			rmSync(join(`${slot}.disk`, ".tmp"));
+			mkdirSync(join(`${slot}.disk`, ".tmp"), { mode: 0o775 });
+			chmodSync(join(`${slot}.disk`, ".tmp"), 0o775);
+			let child = made.spawn({
+				command: ["sh", "-c", "true"],
+				cwd: `${GUEST_WORK}/app`,
+				env: {},
+				stdin: "ignore",
+				kind: "planner",
+				disk: `${slot}.disk`,
+				repository: { source: "/usr/share", path: `${GUEST_WORK}/app` },
+			});
+			await new Promise(resolve => child.once("workload", resolve));
+			expect(seen).toHaveLength(1);
+			expect(statSync(join(`${slot}.disk`, ".tmp")).mode & 0o7777).toBe(0o700);
+			started.end();
 		} finally {
 			await made.close();
 		}
