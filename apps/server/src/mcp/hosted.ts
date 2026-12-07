@@ -272,7 +272,11 @@ async function readExposed(
 	storage: Parameters<typeof Plan.loadStored>[0],
 	now: Date,
 ): Promise<Implementation | undefined> {
-	let live = Rooms.get(channel.id)?.plan;
+	let room = Rooms.get(channel.id);
+	// A document still opening is read once it is open, not loaded beside its open: after a hand-over
+	// every document opens at once, and reading each again would hold the database meanwhile.
+	let live = room?.plan
+		?? (room?.opening && await room.opening.then(() => room.plan, () => undefined));
 	if (live) {
 		return Plan.exclusive(live, async () =>
 			exposed(channel, {
