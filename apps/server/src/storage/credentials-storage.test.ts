@@ -4,7 +4,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { contractId as id } from "./contract-support";
 import { EXIT, parseCredentialsArgs, runCredentials } from "./credentials";
 import { MemoryStorage } from "./memory/adapter";
-import { PostgresStorage } from "./postgres/adapter";
+import { fenceTagged, PostgresStorage } from "./postgres/adapter";
 
 import type { StorageAdapter } from "./port";
 
@@ -128,10 +128,9 @@ function procedure(name: string, open: () => Promise<StorageAdapter>) {
 				expect(retired.text).toContain(
 					`Custody record ${attempt}: a renewal of a sign-in, web_sessions ${sessionId}, under ${form}, since `,
 				);
-				expect(retired.text).toContain(
-					"It is waiting for Key Vault or still under way: wait for Key Vault to answer, then run the census again.",
-				);
-				// Not the operator's to drop while it may yet store what it got.
+				expect(retired.text).toContain("It is waiting for Key Vault or still under way in ");
+				expect(retired.text).toContain(": wait for it to finish, then run the census again.");
+				// Not the operator's to drop while its process may yet store what it got.
 				expect((await credentials(storage, "acknowledge", attempt)).status).toBe(EXIT.blocked);
 				expect((await credentials(storage, "census", form)).status).toBe(EXIT.blocked);
 				expect(await storage.credentialForms.settle(attempt)).toBe(true);
@@ -159,7 +158,7 @@ function procedure(name: string, open: () => Promise<StorageAdapter>) {
 				let census = await credentials(storage, "retire", form);
 				expect(census.status).toBe(EXIT.blocked);
 				expect(census.text).toContain(
-					`: once its process is gone, run \`bun run credentials acknowledge ${attempt}\`; that sign-in may need a new sign-in.`,
+					`: run \`bun run credentials acknowledge ${attempt}\`; that sign-in may need a new sign-in.`,
 				);
 				let acknowledged = await credentials(storage, "acknowledge", attempt);
 				expect(acknowledged.status).toBe(EXIT.done);
@@ -268,6 +267,44 @@ if (url) {
 				expect((await credentials(storage, "retire", form)).status).toBe(EXIT.done);
 			} finally {
 				await earlier.close().catch(() => {});
+				await storage.credentialForms.unretire(form);
+				await storage.close();
+			}
+		});
+
+		test("a custody record whose process is gone is the operator's to acknowledge, though its outcome was never marked unknown", async () => {
+			let storage = await postgres();
+			let form = version();
+			let attempt = crypto.randomUUID();
+			// Another process of this release, as its connections name it.
+			let writer = new SQL(await database(), {
+				max: 1,
+				connection: fenceTagged("chopin fence-v1 4242.0badcafe"),
+			});
+			try {
+				let sessionId = await login(storage);
+				// It records the attempt, then ends before it settles it.
+				await writer`
+					INSERT INTO credential_custody (attempt, kind, target_table, target_row, form)
+					VALUES (${attempt}::uuid, 'login-renewal', 'web_sessions', ${sessionId}, ${form})
+				`;
+				let live = await credentials(storage, "acknowledge", attempt);
+				expect(live).toMatchObject({
+					status: EXIT.blocked,
+					lines: [
+						`Not acknowledged: ${attempt} is still waiting for Key Vault or under way in process "chopin fence-v1 4242.0badcafe", and may yet store what it got. Wait for it to finish, or stop that process, then run the census again.`,
+					],
+				});
+				await writer.close();
+				let census = await credentials(storage, "retire", form);
+				expect(census.status).toBe(EXIT.blocked);
+				expect(census.text).toContain(
+					`Process "chopin fence-v1 4242.0badcafe" is gone, so what it got, if anything, is lost: run \`bun run credentials acknowledge ${attempt}\`; that sign-in may need a new sign-in.`,
+				);
+				expect((await credentials(storage, "acknowledge", attempt)).status).toBe(EXIT.done);
+				expect((await credentials(storage, "census", form)).status).toBe(EXIT.done);
+			} finally {
+				await writer.close().catch(() => {});
 				await storage.credentialForms.unretire(form);
 				await storage.close();
 			}
