@@ -70,9 +70,16 @@ function answer(request: Request, status: number, word: string): Response {
 /**
  * `GET /api/health/live` answers while the process runs, with the word `standby` while it waits
  * for the writer lease and `live` otherwise, and `GET /api/health/ready` says whether it may be
- * sent traffic. Both are unauthenticated and say one word, nothing else.
+ * sent traffic. Both are unauthenticated and say one word, nothing else. With `held`,
+ * `GET /api/health/credentials` says how many renewals this process holds while Key Vault doesn't
+ * answer, and how long the oldest has waited (`KeyVaultHold`): counts alone, so an operator sees an
+ * outage's hold during a retirement.
  */
-export function registerHealthRoutes(router: Router, readiness: Readiness): void {
+export function registerHealthRoutes(
+	router: Router,
+	readiness: Readiness,
+	held?: () => { count: number; oldestSeconds: number },
+): void {
 	let live = (request: Request) =>
 		answer(request, 200, readiness.status() === "standby" ? "standby" : "live");
 	let ready = (request: Request) => {
@@ -82,5 +89,13 @@ export function registerHealthRoutes(router: Router, readiness: Readiness): void
 	for (let method of ["GET", "HEAD"]) {
 		router.on(method, "/api/health/live", live);
 		router.on(method, "/api/health/ready", ready);
+	}
+	if (held) {
+		router.on(
+			"GET",
+			"/api/health/credentials",
+			() =>
+				Response.json({ heldForKeyVault: held() }, { headers: { "cache-control": "no-store" } }),
+		);
 	}
 }

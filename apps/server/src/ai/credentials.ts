@@ -9,9 +9,15 @@ import {
 import { sameToken } from "../auth/machines";
 import { McpTokens } from "../experiments/mcp-token";
 import { signedOutSince, signOutGeneration } from "../auth/session";
-import { CredentialSealer, UNWRAPPED_KEPT, warmAll } from "../auth/sealing";
+import {
+	CredentialKeyUnavailable,
+	CredentialSealer,
+	UNWRAPPED_KEPT,
+	warmAll,
+} from "../auth/sealing";
+import { KeyVaultHold } from "../auth/key-vault-hold";
 import { SUPERSEDED, whileStill } from "../external-calls";
-import { StorageError } from "../storage/errors";
+import { CredentialFormFenced, StorageError } from "../storage/errors";
 import { WriterLeaseLost } from "../storage/errors";
 import {
 	COPILOT_ANSWER_MS,
@@ -398,6 +404,11 @@ export type AiCredentialsOptions = {
 	key: Uint8Array;
 	/** The Key Vault key AI accounts' keys and tokens are sealed under (CREDENTIAL_KEY_VAULT_KEY). */
 	vault?: CredentialVault;
+	/**
+	 * The renewals this process holds while Key Vault doesn't answer, as a retirement refused their
+	 * store (`KeyVaultHold`): one for the process, shared with every other kind of credential.
+	 */
+	hold?: KeyVaultHold;
 	/** Chopin's origin, where each provider's base URL points. */
 	origin: string;
 	clock?: Clock;
@@ -591,8 +602,23 @@ function deploymentUuid(key: Uint8Array): string {
 /** What renewing a sign-in came to: its tokens, ended for good, or not possible now. */
 type Renewed = SubscriptionTokens | "ended" | "unavailable" | undefined;
 
-/** A renewed pair, and as stored, that storage hasn't taken yet. */
-type UnsavedTokens = { tokens: SubscriptionTokens; sealed: Uint8Array };
+/**
+ * A renewed pair, and as stored, that storage hasn't taken yet: with the custody record of the
+ * renewal that got it, the form it was first sealed under, and whether it is held for Key Vault.
+ */
+type UnsavedTokens = {
+	tokens: SubscriptionTokens;
+	sealed: Uint8Array;
+	attempt?: string;
+	form?: string;
+	holding?: boolean;
+};
+
+/**
+ * How long a renewed subscription's access token is taken to live, as one whose answer states none
+ * is: no renewal is asked for once Key Vault has gone unanswered longer (`KeyVaultHold.admits`).
+ */
+const AI_ACCESS_LIFETIME_MS = 60 * 60_000;
 
 /**
  * The AI credentials people connect in Chopin, and the placeholders launches hold instead. A key
@@ -695,6 +721,8 @@ export class AiCredentials {
 	readonly #renewing = new Map<string, Promise<void>>();
 	/** A sign-in's renewed pair storage couldn't take yet, by connection, sent and saved until it is. */
 	readonly #unsaved = new Map<string, UnsavedTokens>();
+	/** Renewals held while Key Vault doesn't answer, after a retirement refused their store. */
+	readonly #held: KeyVaultHold;
 	/**
 	 * How many times this process changed a sign-in's pair, as it holds it or as storage has it (a
 	 * refusal making it due, a renewal), counted as each change is made and again as storage settles
@@ -727,6 +755,7 @@ export class AiCredentials {
 		this.#ownerLive = options.ownerLive ?? (() => true);
 		this.#machineMay = options.machineMay;
 		this.#launchTokens = new McpTokens(options.key, options.origin);
+		this.#held = options.hold ?? new KeyVaultHold();
 	}
 
 	/** The time by the clock deadlines are kept on, which the proxy's transport reads by default. */
@@ -822,6 +851,18 @@ export class AiCredentials {
 		let attempt = pending.attempt;
 		try {
 			let replaced = await this.#storage.aiCredentials.get(userId, provider);
+			// Ready to keep what the provider gives before its code is spent: a seal, with every call to
+			// Key Vault made now, and a custody record that stands until the sign-in is stored, or the
+			// provider answers that it gave nothing.
+			let sealing = await this.#sealer.prepare();
+			let custody = crypto.randomUUID();
+			await this.#storage.credentialForms.intend({
+				attempt: custody,
+				kind: "ai-sign-in",
+				table: "ai_credentials",
+				row: key,
+				form: sealing.form,
+			});
 			let tokens: SubscriptionTokens;
 			try {
 				tokens = await finishSignIn(pending, answer, {
@@ -831,21 +872,40 @@ export class AiCredentials {
 				});
 			} catch (err) {
 				if (err instanceof SignInFailed) {
+					this.#settleAttempt(custody);
 					throw new AiCredentialError(err.message, err.status, true);
 				}
+				// Its answer lost: what the provider gave, if anything, is nobody's.
+				this.#unknownAttempt(custody);
 				throw err;
 			}
-			let record: AiCredentialRecord = {
-				userId,
-				provider,
-				kind: "subscription",
-				ciphertext: await this.#sealer.seal(aad(userId, provider), { tokens }),
-				updatedAt: this.#clock(),
+			let save = async (sealed: Uint8Array) => {
+				let record: AiCredentialRecord = {
+					userId,
+					provider,
+					kind: "subscription",
+					ciphertext: sealed,
+					updatedAt: this.#clock(),
+				};
+				let saved = await this.#serially(key, async () =>
+					this.#attempts.get(key) === attempt
+					&& await this.#storage.aiCredentials.signedIn(this.#lease(), record, replaced, custody));
+				return { record, saved };
 			};
-			let saved = await this.#serially(key, async () =>
-				this.#attempts.get(key) === attempt
-				&& await this.#storage.aiCredentials.signedIn(this.#lease(), record, replaced));
+			let { record, saved } = await save(await sealing.seal(aad(userId, provider), { tokens }))
+				.catch(async (err: unknown) => {
+					// The form it was prepared under was fenced since, as an operator retires it: sealed
+					// again under the form new ones are sealed under.
+					if (!(err instanceof CredentialFormFenced)) throw err;
+					return save(await this.#sealer.seal(aad(userId, provider), { tokens }));
+				})
+				.catch((err: unknown) => {
+					this.#unknownAttempt(custody);
+					throw err;
+				});
 			if (!saved) {
+				// The provider's grant isn't kept, and Chopin can't revoke it: it is nobody's.
+				this.#unknownAttempt(custody);
 				throw new AiCredentialError(
 					`This ${name} sign-in was replaced by a newer one, or ${name} was disconnected, before it finished. Start it again.`,
 					409,
@@ -2154,6 +2214,10 @@ export class AiCredentials {
 		if (!tokens) return undefined;
 		if (seen !== tokens.access && this.#current(tokens)) return tokens;
 		if (!this.#writer()) return "unavailable";
+		// Nothing this process might have to hold is asked for while it holds as many as it may, or once
+		// Key Vault has gone unanswered longer than a renewed token would live (`KeyVaultHold`): the
+		// sign-in keeps the pair it has.
+		if (!this.#held.admits(AI_ACCESS_LIFETIME_MS)) return "unavailable";
 		// Ready to seal before the provider is asked: once it has rotated the refresh token, only
 		// local work is left, so no Key Vault outage can lose the renewed pair. Where Key Vault fails
 		// here, the provider was asked nothing.
@@ -2163,31 +2227,62 @@ export class AiCredentials {
 		} catch {
 			return "unavailable";
 		}
+		// This renewal's custody record, written right before the provider is asked, under the form it
+		// prepared: it stands until the renewed pair is stored, or the provider answers that it gave
+		// nothing. Refused where that form is fenced: nothing is asked, and the next renewal prepares
+		// again.
+		let attempt = crypto.randomUUID();
+		let intended = false;
+		let dispatched = false;
 		let renewed: SubscriptionTokens;
+		// The same connection with the same pair, neither refused nor renewed since.
+		let unchangedSince = async () => {
+			let again = await this.#record(record.userId, record.provider);
+			if (!again || connection(again) !== identity || again.rejectedAt) return false;
+			return this.#unsaved.has(identity)
+				|| (unchanged(current, again) && sameBytes(current.tokens, again.tokens));
+		};
+		let intend = async () => {
+			await this.#storage.credentialForms.intend({
+				attempt,
+				kind: "ai-renewal",
+				table: "ai_credentials",
+				row: `${record.userId}\n${record.provider}`,
+				form: sealing.form,
+			});
+			return intended = true;
+		};
 		try {
-			// What was checked before Key Vault was asked, checked again right before the provider is:
-			// the writer, and the same connection with the same pair, neither refused nor renewed since.
+			// What was checked before Key Vault was asked, checked again right before the provider is,
+			// and this renewal's custody record written: the writer, and the same connection and pair.
 			let answer = await whileStill("ai-renewal", {
-				stored: async () => {
-					let again = await this.#record(record.userId, record.provider);
-					if (!again || connection(again) !== identity || again.rejectedAt) return false;
-					return this.#unsaved.has(identity)
-						|| (unchanged(current, again) && sameBytes(current.tokens, again.tokens));
-				},
+				stored: async () => await unchangedSince() && await intend(),
 				writer: () => this.#writer(),
 				// No renewal here held another pair meanwhile: the pair sent is the one this holds.
 				current: () => (this.#unsaved.get(identity)?.tokens ?? tokens) === tokens,
-			}, () =>
-				refreshSignIn(record.provider as SubscriptionProvider, tokens, {
+			}, () => {
+				dispatched = true;
+				return refreshSignIn(record.provider as SubscriptionProvider, tokens, {
 					fetch: this.#fetch,
 					now: () => this.#clock().getTime(),
 					endpoints: this.#signInEndpoints,
-				}));
-			if (answer === SUPERSEDED) return this.#writer() ? undefined : "unavailable";
+				});
+			});
+			if (answer === SUPERSEDED) {
+				if (intended) this.#settleAttempt(attempt);
+				return this.#writer() ? undefined : "unavailable";
+			}
 			renewed = answer;
 		} catch (err) {
-			if (!(err instanceof RefreshRefused)) return "unavailable";
-			this.#forget(identity);
+			if (!(err instanceof RefreshRefused)) {
+				// Asked, its answer lost: what the provider gave, if anything, is nobody's.
+				if (intended && dispatched) this.#unknownAttempt(attempt);
+				else if (intended) this.#settleAttempt(attempt);
+				return "unavailable";
+			}
+			// The provider answered for good that it gave nothing.
+			this.#settleAttempt(attempt);
+			this.#forget(identity, true);
 			if (await this.#storage.aiCredentials.rejected(current, this.#clock())) {
 				this.#told(record.userId);
 			}
@@ -2196,9 +2291,34 @@ export class AiCredentials {
 		let pending: UnsavedTokens = {
 			tokens: renewed,
 			sealed: await sealing.seal(aad(record.userId, record.provider), { tokens: renewed }),
+			attempt,
+			form: sealing.form,
 		};
 		this.#hold(identity, pending);
-		return await this.#save(current, identity, pending) === "lost" ? undefined : renewed;
+		if (await this.#save(current, identity, pending) !== "lost") return renewed;
+		// The connection changed before the renewed pair was stored: it is nobody's now.
+		this.#unknownAttempt(attempt);
+		return undefined;
+	}
+
+	/** Settles `attempt`'s custody record: its outcome is known, and nothing of it waits to be stored. */
+	#settleAttempt(attempt: string | undefined): void {
+		if (!attempt) return;
+		void this.#storage.credentialForms.settle(attempt).catch((error: unknown) => {
+			console.warn(
+				`[ai] could not settle the custody record of attempt ${attempt}; it stands until acknowledged -`,
+				error instanceof Error ? error.message : String(error),
+			);
+		});
+	}
+
+	/** Marks `attempt`'s custody record as one whose outcome nobody knows: an operator acknowledges it. */
+	#unknownAttempt(attempt: string | undefined): void {
+		if (!attempt) return;
+		console.warn(
+			`[ai] what attempt ${attempt} got from its provider was lost; its custody record stands until an operator acknowledges it`,
+		);
+		void this.#storage.credentialForms.unknown(attempt).catch(() => {});
 	}
 
 	/**
@@ -2209,11 +2329,20 @@ export class AiCredentials {
 		current: AiCredentialRecord,
 		identity: string,
 		pending: UnsavedTokens,
+		resealed = false,
 	): Promise<"saved" | "kept" | "lost"> {
 		let saved: boolean;
 		try {
-			saved = await this.#storage.aiCredentials.refreshed(this.#lease(), current, pending.sealed);
+			saved = await this.#storage.aiCredentials.refreshed(
+				this.#lease(),
+				current,
+				pending.sealed,
+				pending.attempt,
+			);
 		} catch (err) {
+			if (err instanceof CredentialFormFenced && !resealed) {
+				return this.#resealed(current, identity, pending);
+			}
 			console.warn("[ai] couldn't save a sign-in's renewed tokens; kept to save again", err);
 			return "kept";
 		} finally {
@@ -2223,15 +2352,66 @@ export class AiCredentials {
 		return saved ? "saved" : "lost";
 	}
 
+	/**
+	 * Saves `pending`, whose store a retirement's fence refused, sealed again under the form new
+	 * values are sealed under. Where Key Vault doesn't answer, it is held (`KeyVaultHold`): kept for
+	 * the connection, serving as it does, and tried again until Key Vault answers; its custody record
+	 * stands meanwhile, so the retirement waits for it.
+	 */
+	async #resealed(
+		current: AiCredentialRecord,
+		identity: string,
+		pending: UnsavedTokens,
+	): Promise<"saved" | "kept" | "lost"> {
+		try {
+			pending.sealed = await (await this.#sealer.prepare()).seal(
+				aad(current.userId, current.provider),
+				{ tokens: pending.tokens },
+			);
+		} catch (err) {
+			if (!(err instanceof CredentialKeyUnavailable)) throw err;
+			if (!pending.holding) {
+				pending.holding = true;
+				void this.#held.hold({
+					table: "ai_credentials",
+					row: `${current.userId} ${current.provider}`,
+					form: pending.form ?? "unknown",
+				}, async () => {
+					// Saved, or let go of, by a use since.
+					if (this.#unsaved.get(identity) !== pending) return "gone";
+					let saved = await this.#serially(identity, () => this.#save(current, identity, pending));
+					if (saved === "saved") return "stored";
+					if (saved === "kept") return "retry";
+					this.#unknownAttempt(pending.attempt);
+					return "gone";
+				});
+			}
+			return "kept";
+		}
+		return this.#save(current, identity, pending, true);
+	}
+
 	/** Holds `pending` as the pair a sign-in's connection has now, until storage takes it. */
 	#hold(identity: string, pending: UnsavedTokens): void {
+		// A pair held before was renewed from: nothing of it waits to be stored any more.
+		let before = this.#unsaved.get(identity);
+		if (before && before !== pending) this.#settleAttempt(before.attempt);
 		this.#unsaved.set(identity, pending);
 		this.#pairs++;
 	}
 
-	/** Drops the pair this process holds for a sign-in's connection that storage hasn't taken yet. */
-	#forget(identity: string): void {
-		if (this.#unsaved.delete(identity)) this.#pairs++;
+	/**
+	 * Drops the pair this process holds for a sign-in's connection that storage hasn't taken yet.
+	 * Where its provider refused it, nothing of it is left to keep; otherwise, as its connection was
+	 * replaced or removed, it is nobody's, and its custody record waits for an operator.
+	 */
+	#forget(identity: string, refused = false): void {
+		let dropped = this.#unsaved.get(identity);
+		if (!dropped) return;
+		this.#unsaved.delete(identity);
+		if (refused) this.#settleAttempt(dropped.attempt);
+		else this.#unknownAttempt(dropped.attempt);
+		this.#pairs++;
 	}
 
 	/** Drops what this process holds for every connection of a person's provider but `kept`. */

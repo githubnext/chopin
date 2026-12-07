@@ -14,6 +14,7 @@ import { problem } from "../oauth/page";
 import { registerOAuthRoutes } from "../oauth/server";
 import { registerGitHubWebhook } from "./github-webhook";
 
+import type { KeyVaultHold } from "./key-vault-hold";
 import type { AuthConfig } from "./config";
 import type { SessionEnd } from "./session";
 import type { GitHubApp } from "../github/app";
@@ -58,6 +59,8 @@ type Dependencies = {
 	/** Whether an AI launch is the one a rest's session holds now (`Sessions`' `launchCurrent`). */
 	launchCurrent?: (rest: LoginRest, launchId: string) => boolean;
 	onCredentialsWillRotate?: (sessionId: string, revision: number) => Promise<void>;
+	/** The renewals the process holds while Key Vault doesn't answer (`KeyVaultHold`). */
+	hold?: KeyVaultHold;
 	/**
 	 * The writer lease this process holds, which revoking a machine and binding an allowed team are
 	 * written under.
@@ -263,6 +266,7 @@ export function registerAuthRoutes(
 				refreshToken,
 			}),
 		beforeRefresh: dependencies.onCredentialsWillRotate,
+		...(dependencies.hold ? { hold: dependencies.hold } : {}),
 		...(dependencies.writer ? { writer: dependencies.writer } : {}),
 		...(dependencies.lease ? { lease: dependencies.lease } : {}),
 		// An ended login's token is revoked at GitHub, with the App's own credentials, so it can't be
@@ -482,43 +486,62 @@ export function registerAuthRoutes(
 				// A refusal Chopin records from here on may be of the authorization this code gives: as of
 				// now on the clock refusals are ordered by.
 				let exchanging = await sessions.stamp();
-				let grant = await github.exchange({
-					clientId: config.clientId,
-					clientSecret: config.clientSecret!,
-					redirectUri,
-					code,
-					verifier: stored.verifier,
-				});
-				let profile = await admission.user(grant.accessToken);
-				if (stored.expectedUser && stored.expectedUser !== profile.id) {
-					// Approving an app needs the signed-in person's own GitHub account, not whichever
-					// one this browser's GitHub session holds.
-					let response = problem(
-						`You signed in to GitHub as ${profile.login}`,
-						"Approving the app needs the GitHub account you're signed in to Chopin with. To connect it as "
-							+ `${profile.login} instead, sign out of Chopin, then start again from the app.`,
-						403,
-					);
-					response.headers.append("set-cookie", clear);
-					return response;
-				}
-				let now = clock();
-				await storage.users.put({ ...profile, now });
-				let session: Awaited<ReturnType<Sessions["issue"]>>;
+				// Ready to keep what GitHub gives before it is asked: a seal, and a custody record that
+				// stands until the login is stored, or what GitHub gave is revoked.
+				let signIn = await sessions.signingIn();
+				let grant: Awaited<ReturnType<typeof github.exchange>>;
 				try {
-					session = await sessions.issue(profile.id, grant, exchanging);
+					grant = await github.exchange({
+						clientId: config.clientId,
+						clientSecret: config.clientSecret!,
+						redirectUri,
+						code,
+						verifier: stored.verifier,
+					});
 				} catch (err) {
-					if (!(err instanceof AuthorizationEnded)) throw err;
-					let response = problem(
-						"Sign in again",
-						"GitHub ended the authorization this sign-in used while it was under way, as when "
-							+ "the GitHub App for Chopin is revoked. Sign in again to authorize it anew.",
-						409,
-					);
-					response.headers.append("set-cookie", clear);
-					return response;
+					await sessions.signInLost(signIn, { error: err });
+					throw err;
 				}
-				dependencies.onSignedIn?.(profile.id);
+				let session: Awaited<ReturnType<Sessions["issue"]>>;
+				let signedIn: string;
+				try {
+					let profile = await admission.user(grant.accessToken);
+					signedIn = profile.id;
+					if (stored.expectedUser && stored.expectedUser !== profile.id) {
+						await sessions.signInLost(signIn, { grant });
+						// Approving an app needs the signed-in person's own GitHub account, not whichever
+						// one this browser's GitHub session holds.
+						let response = problem(
+							`You signed in to GitHub as ${profile.login}`,
+							"Approving the app needs the GitHub account you're signed in to Chopin with. To connect it as "
+								+ `${profile.login} instead, sign out of Chopin, then start again from the app.`,
+							403,
+						);
+						response.headers.append("set-cookie", clear);
+						return response;
+					}
+					let now = clock();
+					await storage.users.put({ ...profile, now });
+					try {
+						session = await sessions.issue(profile.id, grant, exchanging, signIn);
+					} catch (err) {
+						if (!(err instanceof AuthorizationEnded)) throw err;
+						await sessions.signInLost(signIn, { grant });
+						let response = problem(
+							"Sign in again",
+							"GitHub ended the authorization this sign-in used while it was under way, as when "
+								+ "the GitHub App for Chopin is revoked. Sign in again to authorize it anew.",
+							409,
+						);
+						response.headers.append("set-cookie", clear);
+						return response;
+					}
+				} catch (err) {
+					// Not stored: what GitHub gave is revoked, as nothing holds it.
+					await sessions.signInLost(signIn, { grant });
+					throw err;
+				}
+				dependencies.onSignedIn?.(signedIn);
 				return redirected(stored.returnPath ?? "/", 303, [clear, session.cookie]);
 			} catch (err) {
 				let response = failure(err);

@@ -68,7 +68,8 @@ export class MemoryCredentialFormStore implements CredentialFormStore {
 		if (!intent) return;
 		this.#refuse(intent.form);
 		if (this.#custody.has(intent.attempt)) throw conflict(`attempt ${intent.attempt} is recorded`);
-		this.#custody.set(intent.attempt, { ...intent, createdAt: new Date() });
+		// Kept in this process alone, whose attempts run as long as it does.
+		this.#custody.set(intent.attempt, { ...intent, createdAt: new Date(), running: true });
 	}
 
 	async intend(intent: CustodyIntent) {
@@ -136,7 +137,11 @@ export class MemoryCredentialFormStore implements CredentialFormStore {
 	}
 
 	async acknowledge(attempt: string) {
-		return this.settle(attempt);
+		let record = this.#custody.get(attempt);
+		if (!record) return "none" as const;
+		if (!record.unknownAt) return "running" as const;
+		this.#custody.delete(attempt);
+		return "acknowledged" as const;
 	}
 
 	async acknowledgeLegacy(_sessionId: string) {
