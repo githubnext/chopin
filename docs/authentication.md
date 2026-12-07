@@ -254,7 +254,7 @@ The answer is a token for one resource:
 }
 ```
 
-For `resource=APP_ORIGIN/git`, when `GITHUB_TOOLS=on`, `GIT_PROXY_SECRET` and `GIT_PROXY_PUSH=on` are set, the App key is configured, and the connector speaks protocol 9 or later, the answer may also include optional `identity` (the GitHub App's commit identity) and `starter` (the verified requester) objects so launches that withhold GitHub App tokens still commit and credit properly without calling `/api/connector/github-token`:
+For `resource=APP_ORIGIN/git`, when `GIT_RELAY` is not `off`, `GITHUB_TOOLS=on`, `GIT_PROXY_SECRET` and `GIT_PROXY_PUSH=on` are set, the App key is configured, and the connector speaks protocol 9 or later, the answer may also include optional `identity` (the GitHub App's commit identity) and `starter` (the verified requester) objects so launches that withhold GitHub App tokens still commit and credit properly without calling `/api/connector/github-token`:
 
 ```json
 {

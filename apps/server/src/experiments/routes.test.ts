@@ -12488,6 +12488,29 @@ test("a launch's credential is exchanged at /oauth/token for a git token that it
 		expect(offBody.identity).toBeUndefined();
 		expect(offBody.starter).toBeUndefined();
 		expect(offMinted).toEqual([]);
+
+		// When GIT_RELAY=off, /oauth/token /git still renews existing git tokens while omitting optional identity/starter without calling GitHub.
+		let { app: relayOffApp, minted: relayOffMinted } = fakeApp(new Set(["bob"]));
+		let relayOffWorld = await buildOnRunner({
+			app: relayOffApp,
+			gitProxy: { secret },
+			gitProxyPush: true,
+			githubTools: true,
+			gitRelayOff: true,
+		});
+		let relayOffAnswer = await relayOffWorld.exchange({
+			resource: "https://chopin.test/git",
+			subject_token: relayOffWorld.runToken,
+			subject_token_type: RUN_CREDENTIAL_TYPE,
+			actor_token: relayOffWorld.connection.machineToken,
+			actor_token_type: MACHINE_TOKEN_TYPE,
+		});
+		expect(relayOffAnswer.status).toBe(200);
+		let relayOffBody = await relayOffAnswer.json() as Record<string, unknown>;
+		expect(String(relayOffBody.access_token ?? "").startsWith("chopin_git_")).toBe(true);
+		expect(relayOffBody.identity).toBeUndefined();
+		expect(relayOffBody.starter).toBeUndefined();
+		expect(relayOffMinted).toEqual([]);
 	}
 });
 
@@ -12583,6 +12606,17 @@ test("protocol 9 refuses /api/connector/github-token only for launches that decl
 	expect(await (await noApp.request("/api/connector/version")).json()).not.toHaveProperty(
 		"githubTools",
 	);
+	let relayOff = await setup(undefined, {
+		app,
+		githubTools: true,
+		gitProxy: { secret },
+		gitProxyPush: true,
+		gitRelayOff: true,
+	});
+	let relayOffVersion = await (await relayOff.request("/api/connector/version")).json();
+	expect(relayOffVersion).not.toHaveProperty("gitRelay");
+	expect(relayOffVersion).not.toHaveProperty("gitPush");
+	expect(relayOffVersion).not.toHaveProperty("githubTools");
 
 	let connection = await on.pairRunner(on.documentId, "bob");
 	let id = crypto.randomUUID();
