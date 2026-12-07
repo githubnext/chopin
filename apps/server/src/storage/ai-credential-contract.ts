@@ -274,8 +274,9 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 				expect(await storage.aiCredentials.refreshed(lease, moved, bytes(48))).toBe(false);
 				expect(await storage.aiCredentials.moved(lease, moved, move)).toBe(false);
 
-				// A sign-in begun from the connection before the move replaces it, by the account it was read
-				// as; without that account, the re-sealed bytes look like another connection.
+				// A sign-in begun from the connection before the move replaces it where its caller finds the
+				// row, read under its lock, to be that connection still; by bytes alone, the re-sealed row looks
+				// like another connection.
 				let signIn: AiCredentialRecord = {
 					userId,
 					provider: "claude",
@@ -284,8 +285,17 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 					updatedAt: later(60),
 				};
 				expect(await storage.aiCredentials.signedIn(lease, signIn, read)).toBe(false);
-				expect(await storage.aiCredentials.signedIn(lease, signIn, read, undefined, "account-a"))
+				let decided: AiCredentialRecord[] = [];
+				let replacing = (current: AiCredentialRecord) => {
+					decided.push(current);
+					return current.account === "account-a";
+				};
+				expect(
+					await storage.aiCredentials.signedIn(lease, signIn, read, undefined, () => false),
+				).toBe(false);
+				expect(await storage.aiCredentials.signedIn(lease, signIn, read, undefined, replacing))
 					.toBe(true);
+				expect(decided.map(current => current.tokens)).toEqual([renewed]);
 				expect(plain(await storage.aiCredentials.get(userId, "claude"))).toEqual(signIn);
 			} finally {
 				await storage.close();

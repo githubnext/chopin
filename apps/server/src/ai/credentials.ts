@@ -897,8 +897,12 @@ export class AiCredentials {
 				}
 				throw err;
 			}
-			// The connection it replaces, as it was read: a move since keeps its account.
+			// The connection it replaces, as it was read: a move since keeps its account, which the row
+			// as it is when stored must verify as its own.
 			let replacedIdentity = replaced && accountOf(this.#accountKey, replaced);
+			let replacing = (current: AiCredentialRecord) =>
+				sameBytes(current.ciphertext, replaced?.ciphertext)
+				|| accountOf(this.#accountKey, current) === replacedIdentity;
 			let save = async (sealed: Uint8Array) => {
 				let record = withNewAccount(this.#accountKey, {
 					userId,
@@ -914,7 +918,7 @@ export class AiCredentials {
 						record,
 						replaced,
 						custody,
-						replacedIdentity,
+						replacing,
 					));
 				return { record, saved };
 			};
@@ -1979,7 +1983,7 @@ export class AiCredentials {
 			&& (last >= now.getTime()
 				|| Math.floor(last / USE_MINUTE_MS) === Math.floor(now.getTime() / USE_MINUTE_MS))
 		) return;
-		this.#storage.aiCredentials.used(record, now, accountOf(this.#accountKey, record)).catch(err =>
+		this.#storage.aiCredentials.used(record, now).catch(err =>
 			console.warn("[ai] couldn't record when a credential was last used", err)
 		);
 	}
@@ -2257,8 +2261,15 @@ export class AiCredentials {
 		if (unsaved) {
 			let saved = await this.#save(current, identity, unsaved);
 			if (saved === "lost") return undefined;
-			// Its lineage is storage's to give: compared by its bytes until read again.
-			if (saved === "saved") current = { ...current, tokens: unsaved.sealed, lineage: undefined };
+			// Read again as stored, with the lineage and binding storage keeps now.
+			if (saved === "saved") {
+				let stored = await this.#record(record.userId, record.provider);
+				if (!stored || this.#identity(stored) !== identity) {
+					this.#forget(identity);
+					return undefined;
+				}
+				current = stored;
+			}
 		}
 		let tokens = unsaved?.tokens ?? await this.#tokens(current);
 		if (!tokens) return undefined;
@@ -2527,9 +2538,9 @@ export class AiCredentials {
 
 	/**
 	 * The binding a renewal stores with `tokens`, its successor of `read`'s pair, over `now`, the row
-	 * as it is as it stores them: only where `read`'s binding verified over what was read and `now`'s
-	 * verifies with the same account, as after a move that sealed the same secret again; otherwise
-	 * none, and the row keeps the one it has, so one written before connections were bound stays so.
+	 * as it is as it stores them: only where `now`'s binding verifies, for the very account `read` was
+	 * (its own, or the one its bytes gave it, which a move since bound), with `tokensBound` as `now`
+	 * has it; otherwise none, and the row keeps the one it has, so one not bound stays so.
 	 */
 	#rebound(
 		read: AiCredentialRecord,
@@ -2537,9 +2548,7 @@ export class AiCredentials {
 		tokens: Uint8Array,
 	): Uint8Array | undefined {
 		let key = this.#accountKey;
-		if (!bindingVerifies(key, read) || !bindingVerifies(key, now) || now.account !== read.account) {
-			return undefined;
-		}
+		if (!bindingVerifies(key, now) || now.account !== accountOf(key, read)) return undefined;
 		return accountMac(key, { ...now, tokens, account: now.account! });
 	}
 

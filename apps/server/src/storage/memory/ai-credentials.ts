@@ -85,8 +85,8 @@ export class MemoryAiCredentialStore implements AiCredentialStore {
 		this.deps.cutoffs.cut(userId);
 		return removed;
 	}
-	async used(record: AiCredentialRecord, at: Date, identity?: string) {
-		let found = this.#same(record, identity);
+	async used(record: AiCredentialRecord, at: Date) {
+		let found = this.#same(record);
 		if (found && (!found.lastUsedAt || found.lastUsedAt < at)) found.lastUsedAt = new Date(at);
 	}
 	async rejected(record: AiCredentialRecord, at: Date) {
@@ -119,14 +119,18 @@ export class MemoryAiCredentialStore implements AiCredentialStore {
 		record: AiCredentialRecord,
 		replaced: AiCredentialRecord | undefined,
 		attempt?: string,
-		replacedIdentity?: string,
+		replacing?: (current: AiCredentialRecord) => boolean,
 	) {
 		this.deps.assertLease(lease);
 		if (!this.deps.userExists(record.userId)) throw missing(`user ${record.userId} does not exist`);
 		let key = `${record.userId}\n${record.provider}`;
+		let stored = this.#records.get(key);
 		let current = replaced
-			? this.#same(replaced, replacedIdentity) !== undefined
-			: !this.#records.has(key);
+			? !!stored && stored.updatedAt.getTime() === replaced.updatedAt.getTime()
+				&& (replacing
+					? replacing(copyCredential(stored))
+					: sameBytes(stored.ciphertext, replaced.ciphertext))
+			: !stored;
 		try {
 			if (current) {
 				this.#admit(record, this.#records.get(key));
@@ -162,14 +166,14 @@ export class MemoryAiCredentialStore implements AiCredentialStore {
 		return true;
 	}
 	/**
-	 * The stored row while it is still the connection `record` was read as: connected at the same
-	 * time, with the same sealed secret or, once a move re-sealed it, `identity` as its account.
+	 * The stored row while it is still the connection `record` was read as, for its use: connected at
+	 * the same time, with the same sealed secret or the lineage it was read with, which a move keeps.
 	 */
-	#same(record: AiCredentialRecord, identity?: string) {
+	#same(record: AiCredentialRecord) {
 		let found = this.#records.get(`${record.userId}\n${record.provider}`);
 		if (!found || found.updatedAt.getTime() !== record.updatedAt.getTime()) return undefined;
 		return sameBytes(found.ciphertext, record.ciphertext)
-				|| (identity !== undefined && found.account === identity)
+				|| (record.lineage !== undefined && found.lineage === record.lineage)
 			? found
 			: undefined;
 	}

@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, spyOn } from "bun:test";
 
 import { keyVaultKeyId } from "../azure/key-vault";
 import { testLease } from "../storage/contract-support";
@@ -129,6 +129,80 @@ it("a sign-in made now names an account of its own, which a move to a new key ve
 	// Moved again from the row as it is now, it keeps its account too.
 	expect(await signIn.credentials.moveStored("U_mona", "claude")).toBe("moved");
 	expect(accountOf(ACCOUNT_KEY, await signIn.stored())).toBe(account);
+});
+
+it("a renewal begun on a row written before connections were bound keeps the account a move bound meanwhile", async () => {
+	let signIn = await signedIn();
+	let { account: _, accountMac: __, tokensBound: ___, ...legacy } = await signIn.stored();
+	await signIn.storage.aiCredentials.put(signIn.lease, legacy);
+	let account = accountOf(ACCOUNT_KEY, await signIn.stored());
+	signIn.state.current = V2;
+	signIn.due();
+	signIn.claude.control.beforeAnswer = async () => {
+		signIn.claude.control.beforeAnswer = async () => {};
+		expect(await signIn.credentials.moveStored("U_mona", "claude")).toBe("moved");
+	};
+	expect((await signIn.use())?.unchecked).toBeUndefined();
+	let after = await signIn.stored();
+	expect(after.tokens).toBeDefined();
+	expect([accountOf(ACCOUNT_KEY, after), bindingVerifies(ACCOUNT_KEY, after), after.tokensBound])
+		.toEqual([account, true, false]);
+});
+
+it("a renewal after a pair storage couldn't take is saved renews from the row as stored, keeping its account", async () => {
+	let signIn = await signedIn();
+	let account = accountOf(ACCOUNT_KEY, await signIn.stored());
+	let refreshed = signIn.storage.aiCredentials.refreshed.bind(signIn.storage.aiCredentials);
+	let fail = true;
+	signIn.storage.aiCredentials.refreshed = async (...args) => {
+		if (fail) {
+			fail = false;
+			throw new Error("the connection closed before the answer came");
+		}
+		return refreshed(...args);
+	};
+	let warn = spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		// Renewed, but storage didn't take the pair: it is kept to save with the next use.
+		signIn.due();
+		await signIn.use();
+		expect((await signIn.stored()).tokens).toBeUndefined();
+		// Due again: the kept pair is saved, and renewed from the row as storage keeps it then.
+		signIn.due();
+		await signIn.use();
+	} finally {
+		warn.mockRestore();
+	}
+	let after = await signIn.stored();
+	expect(after.tokens).toBeDefined();
+	expect([accountOf(ACCOUNT_KEY, after), bindingVerifies(ACCOUNT_KEY, after)]).toEqual([
+		account,
+		true,
+	]);
+});
+
+it("a sign-in replaces only the connection it began from: a rewrite made meanwhile at the same time, its account left stale, isn't taken for it", async () => {
+	let signIn = await signedIn();
+	let read = await signIn.stored();
+	let rewritten = {
+		...read,
+		ciphertext: crypto.getRandomValues(new Uint8Array(read.ciphertext!.length)),
+	};
+	// While Claude answers the new sign-in's code, an earlier release writes another connection over
+	// the row at the same time, leaving the account and its binding as they were.
+	signIn.claude.control.beforeAnswer = async () => {
+		signIn.claude.control.beforeAnswer = async () => {};
+		let { lineage: _, ...plainRow } = rewritten;
+		await signIn.storage.aiCredentials.put(signIn.lease, plainRow);
+	};
+	let started = new URL(signIn.credentials.startSignIn("U_mona", "claude").url);
+	let outcome = await signIn.credentials.completeSignIn(
+		"U_mona",
+		"claude",
+		`claude-code#${started.searchParams.get("state")}`,
+	).catch((err: { status?: number }) => err.status);
+	expect(outcome).toBe(409);
+	expect((await signIn.stored()).ciphertext).toEqual(rewritten.ciphertext);
 });
 
 it("a row written before connections were bound keeps the account its bytes gave it across a move, bound to it, never as a pair", async () => {

@@ -1588,11 +1588,11 @@ export interface AiCredentialStore {
 	delete(lease: Lease, userId: string, provider: AiCredentialRecord["provider"]): Promise<boolean>;
 	/**
 	 * Records that `record`, the credential as it was read, was used `at`. Never moves the time back,
-	 * and changes nothing once that credential was replaced or removed. The same connection is one
-	 * connected when `record` was, with its sealed secret or, once a move re-sealed that, `identity`
-	 * as its account: the account `record` was read as (`ai/credential-binding.ts`).
+	 * and changes nothing once that credential was replaced or removed: the same connection is one
+	 * connected when `record` was, with its sealed secret or the lineage it was read with, which a move
+	 * that sealed it again keeps.
 	 */
-	used(record: AiCredentialRecord, at: Date, identity?: string): Promise<void>;
+	used(record: AiCredentialRecord, at: Date): Promise<void>;
 	/**
 	 * Records that `record`'s provider refused it, the key as it was read, as invalid `at`. Changes
 	 * nothing once that key was replaced or removed, so a late refusal of a key never marks the one
@@ -1628,8 +1628,12 @@ export interface AiCredentialStore {
 		record: AiCredentialRecord,
 		replaced: AiCredentialRecord | undefined,
 		attempt?: string,
-		/** The account `replaced` was read as, which a move of it since keeps (see `used`). */
-		replacedIdentity?: string,
+		/**
+		 * Whether the row as stored, connected when `replaced` was and read under its lock, is still the
+		 * connection the sign-in began from, as its caller decides by its verified account once a move
+		 * sealed it again; without it, by its sealed secret's bytes.
+		 */
+		replacing?: (current: AiCredentialRecord) => boolean,
 	): Promise<boolean>;
 	/**
 	 * Moves a credential to another form: `next`'s sealed values, the same secret and tokens sealed

@@ -71,13 +71,16 @@ function credential(row: CredentialRow): AiCredentialRecord {
 }
 
 /**
- * Still the connection `record` was read as: connected at the same time, with the same sealed secret
- * or, since a move re-sealed it, the same account (`identity`, as read).
+ * Still the connection `record` was read as, for its use: connected at the same time, with the same
+ * sealed secret, or with the lineage it was read with, which a move that sealed it again keeps.
  */
-function sameConnection(sql: SQL, record: AiCredentialRecord, identity: string | undefined) {
-	return sql`updated_at = ${record.updatedAt}
-		AND (ciphertext IS NOT DISTINCT FROM ${record.ciphertext ?? null}
-			OR (${identity ?? null}::text IS NOT NULL AND account = ${identity ?? null}))`;
+function sameConnection(sql: SQL, record: AiCredentialRecord) {
+	return record.lineage === undefined
+		? sql`updated_at = ${record.updatedAt}
+			AND ciphertext IS NOT DISTINCT FROM ${record.ciphertext ?? null}`
+		: sql`updated_at = ${record.updatedAt}
+			AND (ciphertext IS NOT DISTINCT FROM ${record.ciphertext ?? null}
+				OR lineage = ${record.lineage})`;
 }
 
 /**
@@ -184,12 +187,12 @@ export class PostgresAiCredentialStore implements AiCredentialStore {
 				})),
 		);
 	}
-	used(record: AiCredentialRecord, at: Date, identity?: string) {
+	used(record: AiCredentialRecord, at: Date) {
 		return this.run("record an AI credential's use", async () => {
 			await this.sql`
 				UPDATE ai_credentials SET last_used_at = ${at}
 				WHERE user_id = ${record.userId} AND provider = ${record.provider}
-					AND ${sameConnection(this.sql, record, identity)}
+					AND ${sameConnection(this.sql, record)}
 					AND (last_used_at IS NULL OR last_used_at < ${at})
 			`;
 		});
@@ -249,13 +252,30 @@ export class PostgresAiCredentialStore implements AiCredentialStore {
 		record: AiCredentialRecord,
 		replaced: AiCredentialRecord | undefined,
 		attempt?: string,
-		replacedIdentity?: string,
+		replacing?: (current: AiCredentialRecord) => boolean,
 	) {
 		return this.#cut(
 			record.userId,
 			this.run("save an AI sign-in", () =>
 				this.sql.begin(async transaction => {
 					await this.fence(transaction, lease);
+					if (replaced) {
+						// Under the row's lock: still the connection the sign-in began from, as `replacing`
+						// decides of the row as it is, or by its sealed secret's bytes where none is given.
+						let [current] = await transaction<CredentialRow[]>`
+							SELECT ${transaction.unsafe(CREDENTIAL_COLUMNS)} FROM ai_credentials
+							WHERE user_id = ${record.userId} AND provider = ${record.provider}
+								AND updated_at = ${replaced.updatedAt}
+							FOR UPDATE
+						`;
+						let row = current && credential(current);
+						if (
+							!row
+							|| !(replacing
+								? replacing(row)
+								: sameBytes(row.ciphertext, replaced.ciphertext))
+						) return false;
+					}
 					let rows = replaced
 						? await transaction<{ provider: string }[]>`
 						UPDATE ai_credentials SET
@@ -270,7 +290,6 @@ export class PostgresAiCredentialStore implements AiCredentialStore {
 							account_mac = ${record.accountMac ?? null},
 							tokens_bound = ${record.tokensBound ?? false}
 						WHERE user_id = ${record.userId} AND provider = ${record.provider}
-							AND ${sameConnection(transaction, replaced, replacedIdentity)}
 						RETURNING provider
 					`
 						: await transaction<{ provider: string }[]>`
@@ -508,4 +527,8 @@ export class PostgresAiPlaceholderStore implements AiPlaceholderStore {
 	cutoffs() {
 		return this.counted.all();
 	}
+}
+
+function sameBytes(left: Uint8Array | undefined, right: Uint8Array | undefined): boolean {
+	return left && right ? Buffer.from(left).equals(right) : !left && !right;
 }
