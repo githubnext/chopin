@@ -43,12 +43,13 @@ afterEach(async () => {
  * Stand-in MXC sessions that log each step. A session's program runs here, in a process group of its
  * own, which its session's stop ends. `fail` names a step that fails once, and how many stops fail.
  */
-function fakeSessions(log: Log, fail: Failing = {}) {
+function fakeSessions(log: Log, fail: Failing = {}, slow?: { until: Promise<void> }) {
 	let made = 0;
 	let running = new Map<string, ChildProcess>();
 	return {
 		appId: "chopin-0123abcd",
 		async provision() {
+			await slow?.until;
 			if (fail.step === "provision") {
 				fail.step = undefined;
 				throw new Error("Windows couldn't create the agent's session.");
@@ -172,13 +173,19 @@ function fakeHelper(
  * Pipes made, changed and closed as the launcher's thread does, each logged once made; `slow`
  * holds each making or change until the test lets it go, as a busy thread would.
  */
-function fakePipes(log: Log, squatted?: () => boolean, slow?: { until: Promise<void> }) {
+function fakePipes(
+	log: Log,
+	squatted?: () => boolean,
+	slow?: { until: Promise<void> },
+	stuck: Array<() => void> = [],
+) {
 	let made = async (line: string) => {
 		await slow?.until;
 		log.push(line);
 	};
 	return {
-		async serve(pipe: { name: string; reader: string; value: Buffer }) {
+		async serve(pipe: { name: string; reader: string; value: Buffer; stuck?: () => void }) {
+			if (pipe.stuck) stuck.push(pipe.stuck);
 			if (squatted?.()) throw new PipeSquatted(`The pipe ${pipe.name} was already there (5).`);
 			let short = pipe.name.slice(0, 13);
 			await made(`pipe for ${pipe.reader} holds ${pipe.value.length} bytes`);
@@ -251,12 +258,16 @@ async function windowsLauncher(
 		squatted?: () => boolean;
 		/** Holds each pipe's making or change until it settles (see `fakePipes`). */
 		slow?: { until: Promise<void> };
+		/** Holds each session's making until it settles. */
+		slowProvision?: { until: Promise<void> };
 	} = {},
 ) {
 	let folder = mkdtempSync(join(tmpdir(), "chopin-windows-launcher-"));
 	let accepted = options.accepted ?? join(folder, "accepted");
 	let forwarder = await startForwarder();
 	let secrets = new Map<string, string>();
+	/** What each credential pipe made says to its maker should it get stuck. */
+	let stuck: Array<() => void> = [];
 	let socket = join(folder, "launcher.sock");
 	let served = serveLauncher({
 		socket,
@@ -266,11 +277,11 @@ async function windowsLauncher(
 			state: options.state ?? join(folder, "state"),
 			wxcExec: "wxc-exec.exe",
 			helper: fakeHelper(log, secrets, options.watch),
-			pipes: fakePipes(log, options.squatted, options.slow),
+			pipes: fakePipes(log, options.squatted, options.slow, stuck),
 			launcherSid: "S-1-5-21-1-2-3-500",
 			forwarder,
 			folders: fakeFolders(log),
-			sessions: fakeSessions(log, options.fail),
+			sessions: fakeSessions(log, options.fail, options.slowProvision),
 			agentUsers: options.agentUsers ?? (async () => (log.push("sweep sessions"), [])),
 			run: async args => {
 				let operation = args[args.indexOf("--operation") + 1]!;
@@ -295,7 +306,7 @@ async function windowsLauncher(
 		() => served.close(),
 	);
 	let client = await channel(socket);
-	return { client, forwarder, secrets, folder, accepted, close: () => served.close() };
+	return { client, forwarder, secrets, folder, accepted, stuck, close: () => served.close() };
 }
 
 async function channel(path: string) {
@@ -772,6 +783,44 @@ describe.skipIf(process.platform === "win32")("a Windows guest's launcher", () =
 		slow.resolve();
 		await putting;
 		expect((await starting).refusal).toBe("not-watched");
+	});
+
+	test("a forget ends the session of a launch whose put was still making it", async () => {
+		let log: Log = [];
+		let provisioning = Promise.withResolvers<void>();
+		let { client } = await windowsLauncher(log, {
+			watch: { status: true, echo: true, session: 3 },
+			slowProvision: { until: provisioning.promise },
+		});
+		let putting = client.put("planner-1", "planner", data("token")).catch(error => error);
+		await Bun.sleep(50);
+		let forgetting = client.forget("planner-1");
+		await Bun.sleep(50);
+		provisioning.resolve();
+		await putting;
+		await forgetting;
+		// The session the put made is ended with the launch, and its pipe closed.
+		expect(log).toContain("provision A1");
+		expect(log).toContain("deprovision A1");
+		expect(log.some(line => line.endsWith(" closed"))).toBe(true);
+	});
+
+	test("a launch whose credential pipe can't listen again ends, and its pipe's name stays until it is forgotten", async () => {
+		let log: Log = [];
+		let { client, stuck } = await windowsLauncher(log, {
+			watch: { status: true, echo: true, session: 3 },
+		});
+		await client.put("planner-1", "planner", data("token"));
+		await client.start("planner-1", sh("sleep 30"));
+		let heard = hear(client, "planner-1");
+		expect(stuck).toHaveLength(1);
+		stuck[0]!();
+		await heard.ended;
+		// Its session ended, the reader waiting on the pipe with it.
+		expect(log).toContain("stop A1");
+		expect(log.some(line => line.endsWith(" closed"))).toBe(false);
+		await client.forget("planner-1");
+		expect(log.some(line => line.endsWith(" closed"))).toBe(true);
 	});
 
 	test("a launch's credentials serve its session before its process runs", async () => {

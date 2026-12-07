@@ -22,6 +22,13 @@ const WRITE_MS = 1_000;
 const MAX_VALUE = 64 * 1024;
 /** How often a pipe's readers are logged: one at once, then at most one line a minute, with a count. */
 const READERS_LOG_MS = 60_000;
+/** How often a pipe none of whose instances listens is made instances again. */
+const KEPT_RETRY_MS = 500;
+/**
+ * How long that may last before the pipe is stuck: its last instance, which holds its name, may hold
+ * a reader that waits for its end, which comes only once a replacement listens.
+ */
+const STUCK_MS = 30_000;
 /** FILE_ALL_ACCESS and FILE_GENERIC_READ, as a pipe's DACL holds them once generic rights are mapped. */
 const ALL_ACCESS = 0x001f01ff;
 const GENERIC_READ = 0x00120089;
@@ -192,14 +199,16 @@ export type PipeWork =
 	| { op: "close"; id: number; ref: number }
 	/** Fails this thread, as a crash would: tests only. */
 	| { op: "crash" }
-	/** Refuses the next `count` instances made, as Windows may: tests only. */
-	| { op: "refuse"; count: number };
+	/** Refuses the next `count` instances made, as Windows may, and is stuck after `stuckMs`: tests only. */
+	| { op: "refuse"; count: number; stuckMs?: number };
 
 /** What this thread tells the launcher. */
 export type PipeNews =
 	| { op: "added"; id: number; failed?: { squatted: boolean; message: string } }
 	/** The `set`, `session` or `close` numbered `ref` is made: from now on readers find it so. */
 	| { op: "done"; ref: number }
+	/** The pipe `id` has had no instance listening for `STUCK_MS`: its maker ends its launch. */
+	| { op: "stuck"; id: number }
 	| { op: "log"; line: string }
 	| { op: "ready" };
 
@@ -224,6 +233,9 @@ type Pipe = {
 	instances: Set<Instance>;
 	/** Instances kept open, though done with, as no other of the pipe listened: they hold its name. */
 	kept: Instance[];
+	/** Since when an instance was kept, and whether the pipe was said to be stuck since. */
+	keptSince?: number;
+	stuck?: true;
 	/** The fewest instances found still listening when a reader came, logged as it falls. */
 	fewestFree: number;
 	/** When a reader of it was last logged, and how many came since, unlogged. */
@@ -234,8 +246,9 @@ type Pipe = {
 let pipes = new Map<number, Pipe>();
 let say = (news: PipeNews) => postMessage(news);
 let log = (line: string) => say({ op: "log", line });
-/** How many instances still to refuse, as Windows may: tests only. */
+/** How many instances still to refuse, as Windows may, and when a pipe is stuck: tests only. */
 let refusing = 0;
+let stuckMs = STUCK_MS;
 
 /**
  * Makes an instance of `pipe` and starts it listening, its security checked first; the first one
@@ -312,6 +325,8 @@ function fill(pipe: Pipe) {
 	}
 	if (pipe.instances.size) {
 		for (let kept of pipe.kept.splice(0)) close(kept);
+		pipe.keptSince = undefined;
+		pipe.stuck = undefined;
 	}
 }
 
@@ -343,6 +358,7 @@ function retire(instance: Instance) {
 	if (pipe.instances.size) close(instance);
 	else {
 		pipe.kept.push(instance);
+		pipe.keptSince ??= performance.now();
 		log(`credential pipe ${pipe.name}: no other instance listens, so a used one holds its name`);
 	}
 }
@@ -431,6 +447,7 @@ function take(work: PipeWork) {
 	if (work.op === "crash") throw new Error("it was made to fail");
 	if (work.op === "refuse") {
 		refusing = work.count;
+		stuckMs = work.stuckMs ?? STUCK_MS;
 		return;
 	}
 	if (work.op === "add") {
@@ -514,6 +531,15 @@ async function run(wake: number) {
 		for (let instance = serveNow.shift(); instance; instance = serveNow.shift()) answer(instance);
 		for (let pipe of pipes.values()) fill(pipe);
 		if (serveNow.length) continue;
+		// A pipe whose last instance held its name too long: its launch ends, its name still held.
+		let kept = [...pipes.values()].filter(pipe => pipe.kept.length);
+		for (let pipe of kept) {
+			if (!pipe.stuck && performance.now() - pipe.keptSince! >= stuckMs) {
+				pipe.stuck = true;
+				log(`credential pipe ${pipe.name}: no instance could listen for ${stuckMs} ms`);
+				say({ op: "stuck", id: pipe.id });
+			}
+		}
 		let waiting = [...pipes.values()].flatMap(pipe => [...pipe.instances]);
 		let handles = new BigUint64Array([
 			BigInt(wake),
@@ -522,7 +548,15 @@ async function run(wake: number) {
 		if (handles.length > 64) {
 			throw new Error("A credential pipe thread waits on more than 64 handles.");
 		}
-		let signaled = k.WaitForMultipleObjects(handles.length, ptr(handles), 0, 0xffffffff);
+		// Instances are made again soon for a pipe none of whose instances listens.
+		let signaled = k.WaitForMultipleObjects(
+			handles.length,
+			ptr(handles),
+			0,
+			kept.length ? KEPT_RETRY_MS : 0xffffffff,
+		);
+		// WAIT_TIMEOUT: time to make them again.
+		if (signaled === 258) continue;
 		if (signaled === 0) {
 			k.ResetEvent(wake as never);
 			// Back to the event loop, where the launcher's work arrives.
