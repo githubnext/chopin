@@ -13,7 +13,7 @@ import {
 	CONNECTOR_VERSION_HEADER,
 } from "@chopin/protocol/connector";
 import { CONNECTOR_PROTOCOL, VERSION } from "./version";
-import { pair, vmIdentity } from "./machine";
+import { pair, snapshotPairingEnabled, vmIdentity } from "./machine";
 import { createOutput } from "./output";
 
 const RESOURCE_ID = "/subscriptions/479660e3-f962-4d06-8206-a5854ef0d862/resourceGroups/pool"
@@ -25,6 +25,7 @@ const PUBLIC_KEY = "p-aOmPXFqGcMFWaz3Qgj5NWL04JDfF5bMIRcSuD22jU";
 const PROOF = "A".repeat(86);
 const MACHINE_TOKEN = `chopin_m_${"T".repeat(43)}`;
 const VERSION_PATH = "/api/connector/version";
+const VERSION_ENVELOPE = { protocol: { min: 2, max: CONNECTOR_PROTOCOL }, version: VERSION };
 const CHALLENGE_PATH = "/api/connector/pair-challenges";
 const PAIR_PATH = "/api/connector/pairings";
 const KEY_CHALLENGE_PATH = "/api/connector/register-key-challenges";
@@ -130,7 +131,11 @@ async function poolImage(options: {
 			calls.push(call);
 			if (path === VERSION_PATH) {
 				return options.version?.()
-					?? Response.json({ snapshotImages: true, snapshotImagesOs: ["linux"] });
+					?? Response.json({
+						...VERSION_ENVELOPE,
+						snapshotImages: true,
+						snapshotImagesOs: ["linux"],
+					});
 			}
 			if (path === CHALLENGE_PATH) {
 				let refusal = options.challenge?.();
@@ -238,7 +243,11 @@ test.skipIf(process.platform !== "win32").each(
 				let path = new URL(request.url).pathname;
 				requests.push([path, await request.text()]);
 				if (path === VERSION_PATH) {
-					return Response.json({ snapshotImages: true, snapshotImagesOs: os });
+					return Response.json({
+						...VERSION_ENVELOPE,
+						snapshotImages: true,
+						snapshotImagesOs: os,
+					});
 				}
 				return Response.json({ error: "attestation-invalid" }, { status: 403 });
 			},
@@ -262,8 +271,12 @@ test.skipIf(process.platform !== "win32").each(
 
 test.skipIf(process.platform !== "linux").each(
 	[
-		["snapshot pairing on", { snapshotImages: true, snapshotImagesOs: ["linux"] }, true],
-		["snapshot pairing off", { snapshotImages: false }, false],
+		[
+			"snapshot pairing on",
+			{ ...VERSION_ENVELOPE, snapshotImages: true, snapshotImagesOs: ["linux"] },
+			true,
+		],
+		["snapshot pairing off", { ...VERSION_ENVELOPE, snapshotImages: false }, false],
 	] as const,
 )(
 	"with the VM's metadata service closed to the connector's account, --attest pairs only through the image helper (%s)",
@@ -942,8 +955,12 @@ test.skipIf(process.platform !== "linux").each(
 
 test.skipIf(process.platform !== "linux").each(
 	[
-		["snapshotImages false", { snapshotImages: false }],
-		["snapshotImages off for Linux", { snapshotImages: true, snapshotImagesOs: ["windows"] }],
+		["legacy reply omitting snapshotImages", { ...VERSION_ENVELOPE, version: null }],
+		["snapshotImages false", { ...VERSION_ENVELOPE, snapshotImages: false }],
+		[
+			"snapshotImages off for Linux",
+			{ ...VERSION_ENVELOPE, snapshotImages: true, snapshotImagesOs: ["windows"] },
+		],
 	] as const,
 )(
 	"a prepared image with an absent helper socket pairs and starts as a service when snapshot images are off (%s)",
@@ -1010,8 +1027,9 @@ test.skipIf(process.platform !== "linux").each(
 		);
 		expect(first.code, first.stderr).toBe(0);
 		expect(first.stdout).toContain("✓ Connected.");
-		expect(versionCalls).toBe(1);
+		expect(versionCalls).toBe(2);
 		expect(image.calls.map(call => call.path)).toEqual([
+			VERSION_PATH,
 			VERSION_PATH,
 			PAIR_PATH,
 			"/api/connector/machine-store",
@@ -1056,9 +1074,31 @@ test.skipIf(process.platform !== "linux").each(
 	[
 		["HTTP 503", () => new Response("unavailable", { status: 503 }), "HTTP 503"],
 		["invalid JSON", () => new Response("{not-json", { status: 200 }), "invalid server version"],
+		["non-version empty object", () => Response.json({}), "invalid server version"],
+		["non-version object", () => Response.json({ ok: true }), "invalid server version"],
 		[
-			"invalid snapshotImagesOs",
-			() => Response.json({ snapshotImages: true, snapshotImagesOs: [42] }),
+			"inverted protocol range",
+			() => Response.json({ protocol: { min: 8, max: 2 }, version: null }),
+			"invalid server version",
+		],
+		[
+			"non-string version",
+			() => Response.json({ protocol: { min: 2, max: 8 }, version: 123 }),
+			"invalid server version",
+		],
+		[
+			"non-boolean snapshotImages",
+			() => Response.json({ ...VERSION_ENVELOPE, snapshotImages: "on" }),
+			"invalid snapshotImages flag",
+		],
+		[
+			"invalid snapshotImagesOs with snapshotImages false",
+			() => Response.json({ ...VERSION_ENVELOPE, snapshotImages: false, snapshotImagesOs: [42] }),
+			"invalid snapshot OS list",
+		],
+		[
+			"invalid snapshotImagesOs with snapshotImages true",
+			() => Response.json({ ...VERSION_ENVELOPE, snapshotImages: true, snapshotImagesOs: [42] }),
 			"invalid snapshot OS list",
 		],
 	] as const,
@@ -1100,9 +1140,13 @@ test.skipIf(process.platform !== "linux")(
 						});
 						swappedListener.listen(untrustedPath);
 					});
-					return Response.json({ snapshotImages: false });
+					return Response.json({ ...VERSION_ENVELOPE, snapshotImages: false });
 				}
-				return Response.json({ snapshotImages: true, snapshotImagesOs: ["linux"] });
+				return Response.json({
+					...VERSION_ENVELOPE,
+					snapshotImages: true,
+					snapshotImagesOs: ["linux"],
+				});
 			},
 		});
 		let child = Bun.spawn(
@@ -1153,3 +1197,83 @@ test.skipIf(process.platform !== "linux")(
 		expect(existsSync(join(home, "machine.json"))).toBe(false);
 	},
 );
+
+test.skipIf(process.platform !== "linux")(
+	"Chopin turning snapshot images on mid-connect also refuses operator-key pairing before spending the key",
+	async () => {
+		let home = await mkdtemp(join(tmpdir(), "chopin-flip-key-"));
+		cleanup.push(() => rm(home, { recursive: true, force: true }));
+		let missingHelper = join(home, "images.sock.missing");
+		let versionChecks = 0;
+		let image = await poolImage({
+			version: () => {
+				versionChecks++;
+				return versionChecks === 1
+					? Response.json({ ...VERSION_ENVELOPE, snapshotImages: false })
+					: Response.json({
+						...VERSION_ENVELOPE,
+						snapshotImages: true,
+						snapshotImagesOs: ["linux"],
+					});
+			},
+		});
+		let child = Bun.spawn(
+			[
+				process.execPath,
+				"--no-env-file",
+				CONNECTOR,
+				"connect",
+				"--capability",
+				"size:8",
+				"--image-helper",
+				missingHelper,
+				"--",
+				process.execPath,
+				"--version",
+			],
+			{
+				env: {
+					...process.env,
+					CHOPIN_URL: image.url,
+					CHOPIN_HOME: home,
+					CHOPIN_POOL_KEY: `chopin_pk_${"K".repeat(43)}`,
+				},
+				stdout: "pipe",
+				stderr: "pipe",
+				timeout: 7_000,
+				killSignal: "SIGKILL",
+			},
+		);
+		cleanup.push(() => child.kill("SIGKILL"));
+		let [code, _stdout, stderr] = await Promise.all([
+			child.exited,
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+		]);
+		expect(code).toBe(1);
+		expect(stderr).toContain("isn't there, or isn't one only root could have placed");
+		expect(versionChecks).toBe(2);
+		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH, VERSION_PATH]);
+		expect(existsSync(join(home, "machine.json"))).toBe(false);
+	},
+);
+
+test("snapshotPairingEnabled fails closed when /api/connector/version times out", async () => {
+	let release: (() => void) | undefined;
+	let stalled = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch() {
+			return new Promise<Response>(resolve => {
+				release = () => resolve(new Response("late"));
+			});
+		},
+	});
+	cleanup.push(() => {
+		release?.();
+		return stalled.stop(true);
+	});
+	await expect(
+		snapshotPairingEnabled(`http://127.0.0.1:${stalled.port}`, new AbortController().signal, 50),
+	).rejects.toMatchObject({ code: "pool-image-request-timed-out" });
+});

@@ -4423,8 +4423,32 @@ test("base builds are off without snapshot images, and for a pool machine with n
 		let keys = await snapshotPairing();
 		let keyed = await setup(undefined, { ...keys.config, snapshotStore: fakeSnapshotStore() });
 		let { machineToken: keyless } = await keyed.pairPool();
+		let connectWithImage = await keyed.request(
+			"/api/connector/connections",
+			{ label: "linux-no-helper", checkouts: [] },
+			undefined,
+			keyless,
+			{ ...CURRENT, [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,image:v1,size:8" },
+		);
+		expect(connectWithImage.status).toBe(200);
 		expect((await keyed.request("/api/connector/base-build", {}, undefined, keyless)).status)
 			.toBe(403);
+		let snapshotStatus = await keyed.request(
+			"/api/connector/snapshot-store/status",
+			{ planner: crypto.randomUUID(), state: "ready" },
+			undefined,
+			keyless,
+		);
+		expect(snapshotStatus.status).toBe(409);
+		expect(await snapshotStatus.json()).toMatchObject({ error: "run-unknown" });
+		expect(
+			(await keyed.request(
+				"/api/connector/register-key-challenges",
+				{ publicKey: snapshotSigningKey().publicKey },
+				undefined,
+				keyless,
+			)).status,
+		).toBe(403);
 	});
 });
 

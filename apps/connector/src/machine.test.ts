@@ -358,7 +358,9 @@ test("a pairing follows no redirect, so its pool key or VM identity goes to the 
 		port: 0,
 		fetch(request) {
 			let path = new URL(request.url).pathname;
-			if (path === "/api/connector/version") return Response.json({ protocol: [] });
+			if (path === "/api/connector/version") {
+				return Response.json({ protocol: { min: 2, max: CONNECTOR_PROTOCOL }, version: null });
+			}
 			// A redirect that keeps the method and body, which would carry what pairs it on.
 			return new Response(null, {
 				status: 307,
@@ -541,7 +543,9 @@ test("an Azure VM pairs into the pool with its managed identity's token from its
 		async fetch(request) {
 			let path = new URL(request.url).pathname;
 			asked.push([path, await request.text()]);
-			if (path === "/api/connector/version") return Response.json({});
+			if (path === "/api/connector/version") {
+				return Response.json({ protocol: { min: 2, max: CONNECTOR_PROTOCOL }, version: null });
+			}
 			return Response.json({ token: MACHINE_TOKEN });
 		},
 	});

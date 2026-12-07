@@ -12,6 +12,7 @@ import {
 	CONNECTOR_PLANNER_COMMAND_HEADER,
 	CONNECTOR_POOL_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
+	CONNECTOR_SNAPSHOT_KEYS_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
 	CONNECTOR_VERSION_HEADER,
 } from "@chopin/protocol/connector";
@@ -112,6 +113,8 @@ async function connect(
 			}
 			if (path === "/api/connector/version") {
 				return Response.json({
+					protocol: { min: 2, max: CONNECTOR_PROTOCOL },
+					version: VERSION,
 					snapshotImages: true,
 					snapshotImagesOs: [process.platform === "win32" ? "windows" : "linux"],
 				});
@@ -2397,12 +2400,14 @@ test(
 );
 
 test.skipIf(process.platform !== "linux")(
-	"connect --install-service on a prepared image with an absent helper omits OOM pinning when snapshot images are off",
+	"connect --install-service and --service on a prepared MXC image with an absent helper omit OOM pinning and snapshot tools when snapshot images are off",
 	async () => {
 		let directory = await mkdtemp(join(scratch, "state-off-"));
 		let home = await realpath(await mkdtemp(join(scratch, "home-off-")));
 		let missingHelper = join(directory, "images.sock.stopped");
 		let versionCalls = 0;
+		let connectionHeaders: Array<{ capabilities: string | null; snapshotKeys: string | null }> = [];
+		let stopService: (() => void) | undefined;
 		let chopin = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -2410,20 +2415,31 @@ test.skipIf(process.platform !== "linux")(
 				let path = new URL(request.url).pathname;
 				if (path === "/api/connector/version") {
 					versionCalls++;
-					return Response.json({ snapshotImages: false });
+					return Response.json({
+						protocol: { min: 2, max: CONNECTOR_PROTOCOL },
+						version: VERSION,
+						snapshotImages: false,
+					});
 				}
 				if (path === "/api/connector/pairings") {
 					return Response.json({ token: `chopin_m_${"P".repeat(43)}` });
 				}
-				if (path === "/api/connector/connections") return Response.json({ token: "conn" });
+				if (path === "/api/connector/connections") {
+					connectionHeaders.push({
+						capabilities: request.headers.get(CONNECTOR_CAPABILITIES_HEADER),
+						snapshotKeys: request.headers.get(CONNECTOR_SNAPSHOT_KEYS_HEADER),
+					});
+					return Response.json({ token: "conn" });
+				}
 				if (path === "/connector/mcp") {
 					let server = new Server({ name: "fake-chopin", version: "1" }, {
 						capabilities: { tools: {} },
 					});
 					server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
-					server.setRequestHandler(CallToolRequestSchema, () => ({
-						content: [{ type: "text", text: "{}" }],
-					}));
+					server.setRequestHandler(CallToolRequestSchema, async request => {
+						if (request.params.name === "wait_for_work") stopService?.();
+						return { content: [{ type: "text", text: "{}" }] };
+					});
 					let transport = new WebStandardStreamableHTTPServerTransport({
 						sessionIdGenerator: undefined,
 						enableJsonResponse: true,
@@ -2485,6 +2501,7 @@ test.skipIf(process.platform !== "linux")(
 		process.stdout.write = hear;
 		process.stderr.write = hear;
 		try {
+			process.exitCode = undefined;
 			await runCli(["connect", "--install-service", "--capability", "size:8"], {
 				host,
 				executable: process.execPath,
@@ -2494,16 +2511,49 @@ test.skipIf(process.platform !== "linux")(
 				},
 				support: { ...SUPPORTED_HOST, platform: "linux" },
 				recipes: hostRecipes,
-				openSandbox: async options => hostSandbox({ work: join(options.directory, "work") }),
+				openSandbox: async options => ({
+					...hostSandbox({ work: join(options.directory, "work") }),
+					report: { engine: "mxc" as const },
+				}),
 			});
-			expect(process.exitCode, said).toBe(0);
-			expect(versionCalls).toBe(1);
+			expect(process.exitCode ?? 0, said).toBe(0);
+			expect(versionCalls).toBe(2);
 			expect(pinsPassed).toEqual([false]);
 			let machine = JSON.parse(await readFile(join(directory, "machine.json"), "utf8"));
 			expect(machine.servers[url].withoutHelper).toBe(true);
 			let config = JSON.parse(await readFile(join(directory, "config.json"), "utf8"));
 			expect(config.connect.image.imageHelper).toBe(missingHelper);
 			expect(config.service.settings.image.imageHelper).toBe(missingHelper);
+			// Now start the installed --service with report.engine === "mxc" and a missing snapshotRoot:
+			// hostSnapshotPaths must receive undefined (not image), pinOom must stay omitted, no
+			// snapshot-keys header is sent, and no /api/connector/version call is made.
+			versionCalls = 0;
+			let stopped = false;
+			stopService = () => {
+				if (stopped) return;
+				stopped = true;
+				process.emit("SIGINT");
+			};
+			process.exitCode = undefined;
+			await runCli(["connect", "--service"], {
+				host,
+				executable: process.execPath,
+				cap: (_service, _appId, options) => {
+					pinsPassed.push(options?.pin !== undefined);
+					return { cpu: true, set() {}, used: () => undefined };
+				},
+				support: { ...SUPPORTED_HOST, platform: "linux" },
+				recipes: hostRecipes,
+				openSandbox: async options => ({
+					...hostSandbox({ work: join(options.directory, "work") }),
+					report: { engine: "mxc" as const },
+				}),
+			});
+			expect(process.exitCode ?? 0, said).toBe(0);
+			expect(versionCalls).toBe(0);
+			expect(pinsPassed).toEqual([false, false]);
+			expect(connectionHeaders.at(-1)?.capabilities).toContain("image:v1");
+			expect(connectionHeaders.at(-1)?.snapshotKeys).toBeNull();
 		} finally {
 			process.stdout.write = stdout;
 			process.stderr.write = stderr;
