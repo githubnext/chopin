@@ -54,7 +54,7 @@ import { PostgresDocumentRefStore } from "./document-refs";
 import { PostgresGitHubRefusalStore } from "./github-refusals";
 import { PostgresCopilotAnswerStore } from "./copilot-answers";
 import { AiCutoffs } from "../ai-cutoffs";
-import { notifyWithin } from "../../handover/lease-wait";
+import { notifyWithin } from "../notify";
 import { PostgresChatThreadStore } from "./chat-threads";
 import { PostgresPlannerLinkHoldStore } from "./planner-holds";
 import { PostgresPlannerCatalogStore } from "./planner-catalogs";

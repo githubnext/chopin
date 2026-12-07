@@ -4,7 +4,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { $createParagraphNode, $createTextNode, $getRoot } from "lexical";
 import { acquireWhenFree } from "../../handover/lease-wait";
+import * as room from "../../plan/room";
+import { peer } from "../../testing/peer";
+import { Y } from "../../testing/typing-peer";
 import { PostgresStorage } from "./adapter";
 
 import type { Subprocess } from "bun";
@@ -28,32 +32,42 @@ type Server = { child: Subprocess; port: () => number | undefined; output: () =>
 
 /** Binds each server's listener to a port the kernel picks, and has it print the port. */
 let anyPort = join(import.meta.dir, "../../testing/listen-on-any-port.ts");
+let fakeGitHub = join(import.meta.dir, "../../../../../e2e/github.ts");
 
-function spawn(extra: Record<string, string> = {}): Server {
-	let child = Bun.spawn(["bun", "--preload", anyPort, join(import.meta.dir, "../../main.ts")], {
-		env: {
-			...process.env,
-			AGENT: "off",
-			JEV_API_KEY: "synthetic-test-key",
-			// The port configured, which the preload swaps for one the kernel picks.
-			APP_ORIGIN: "http://127.0.0.1:9161",
-			CLIENT_DIR: client,
-			DATABASE_URL: database!,
-			GITHUB_APP_SLUG: "chopin-test",
-			GITHUB_APP_CLIENT_ID: "client-id",
-			GITHUB_APP_CLIENT_SECRET: "client-secret",
-			GITHUB_ALLOWED_USERS: "",
-			GITHUB_ALLOWED_ORGANIZATIONS: "",
-			GITHUB_ALLOWED_TEAMS: "",
-			PORT: "9161",
-			SESSION_ENCRYPTION_KEY: "22".repeat(32),
-			SERVER_HOST: "127.0.0.1",
-			STORAGE_DRIVER: "postgres",
-			...extra,
+function spawn(extra: Record<string, string> = {}, preloads: string[] = []): Server {
+	let child = Bun.spawn(
+		[
+			"bun",
+			"--preload",
+			anyPort,
+			...preloads.flatMap(preload => ["--preload", preload]),
+			join(import.meta.dir, "../../main.ts"),
+		],
+		{
+			env: {
+				...process.env,
+				AGENT: "off",
+				JEV_API_KEY: "synthetic-test-key",
+				// The port configured, which the preload swaps for one the kernel picks.
+				APP_ORIGIN: "http://127.0.0.1:9161",
+				CLIENT_DIR: client,
+				DATABASE_URL: database!,
+				GITHUB_APP_SLUG: "chopin-test",
+				GITHUB_APP_CLIENT_ID: "client-id",
+				GITHUB_APP_CLIENT_SECRET: "client-secret",
+				GITHUB_ALLOWED_USERS: "",
+				GITHUB_ALLOWED_ORGANIZATIONS: "",
+				GITHUB_ALLOWED_TEAMS: "",
+				PORT: "9161",
+				SESSION_ENCRYPTION_KEY: "22".repeat(32),
+				SERVER_HOST: "127.0.0.1",
+				STORAGE_DRIVER: "postgres",
+				...extra,
+			},
+			stdout: "pipe",
+			stderr: "pipe",
 		},
-		stdout: "pipe",
-		stderr: "pipe",
-	});
+	);
 	running.push(child);
 	let text = "";
 	let said = "";
@@ -507,6 +521,155 @@ if (database) {
 				}
 			},
 			20_000,
+		);
+
+		it(
+			"real main.ts process acknowledges WebSocket plan edits sent during cut.unready before closing with 1012",
+			async () => {
+				await migrate();
+				let origin = "http://127.0.0.1:9161";
+				let holder = spawn(
+					{
+						HANDOVER: "wait",
+						HANDOVER_UNREADY_MS: "500",
+						GITHUB_ALLOWED_ORGANIZATIONS: "githubnext",
+					},
+					[fakeGitHub],
+				);
+				await until(
+					"the holder to be ready",
+					async () => (await health(holder, "ready"))?.[0] === 200,
+				);
+				let port = holder.port()!;
+				let base = `http://127.0.0.1:${port}`;
+				let setCookies = (headers: Headers) =>
+					(headers as Headers & { getSetCookie(): string[] }).getSetCookie().map(v =>
+						v.split(";", 1)[0]!
+					);
+				let started = await fetch(`${base}/auth/github`, { redirect: "manual" });
+				let state = new URL(started.headers.get("location")!).searchParams.get("state")!;
+				let callback = await fetch(
+					`${base}/auth/github/callback?code=e2e-alice&state=${encodeURIComponent(state)}`,
+					{ headers: { cookie: setCookies(started.headers)[0]! }, redirect: "manual" },
+				);
+				let cookie = setCookies(callback.headers).find(v => v.startsWith("chopin_session="))!;
+				expect(cookie).toBeDefined();
+
+				let created = await fetch(`${base}/api/repositories/octo-org/score/channels`, {
+					method: "POST",
+					headers: { cookie, origin, "content-type": "application/json" },
+					body: JSON.stringify({ title: "Unready Ack Real" }),
+				});
+				expect(created.status).toBe(201);
+				let { channel } = (await created.json()) as { channel: { id: string } };
+
+				let HeadedWebSocket = WebSocket as unknown as new(
+					url: string,
+					options: { headers: Record<string, string> },
+				) => WebSocket;
+				let ws = new HeadedWebSocket(`ws://127.0.0.1:${port}/ws?channel=${channel.id}`, {
+					headers: { cookie, origin },
+				});
+				let opened = Promise.withResolvers<void>();
+				let openReply = Promise.withResolvers<{ epoch: string; update: string }>();
+				let ackedIds: string[] = [];
+				let ackedUnready = Promise.withResolvers<void>();
+				let closed = Promise.withResolvers<number>();
+				ws.addEventListener("open", () => opened.resolve());
+				ws.addEventListener("message", event => {
+					if (typeof event.data !== "string") return;
+					let frame = JSON.parse(event.data) as {
+						kind: string;
+						rid?: string;
+						id?: string;
+						epoch?: string;
+						update?: string;
+					};
+					if (frame.kind === "plan:open" && frame.rid === "open-1") {
+						openReply.resolve({ epoch: frame.epoch!, update: frame.update! });
+					}
+					if (frame.kind === "plan:ack" && frame.id) {
+						ackedIds.push(frame.id);
+						if (frame.id === "upd-unready-real") ackedUnready.resolve();
+					}
+				});
+				ws.addEventListener("close", event => closed.resolve(event.code));
+				await opened.promise;
+				ws.send(JSON.stringify({ kind: "plan:open", ts: 0, rid: "open-1" }));
+				let synced = await openReply.promise;
+
+				let clientPeer = peer();
+				try {
+					Y.applyUpdate(
+						clientPeer.doc,
+						new Uint8Array(Buffer.from(synced.update, "base64")),
+						"remote",
+					);
+					await Promise.resolve();
+					clientPeer.editor.update(() => {}, { discrete: true });
+					let updates: Uint8Array[] = [];
+					let onUpdate = (u: Uint8Array, originTag: unknown) => {
+						if (originTag !== "remote") updates.push(u);
+					};
+					clientPeer.doc.on("update", onUpdate);
+					clientPeer.editor.update(() => {
+						let p = $createParagraphNode();
+						p.append($createTextNode("UnreadyLiveWord"));
+						$getRoot().append(p);
+					}, { discrete: true });
+					clientPeer.doc.off("update", onUpdate);
+					let merged = Y.mergeUpdates(updates);
+
+					// Trigger real SIGTERM and wait until main.ts enters cut.unready (503 draining).
+					holder.child.kill("SIGTERM");
+					await until(
+						"main.ts to answer 503 draining in cut.unready",
+						async () => (await health(holder, "ready"))?.[1] === "draining",
+					);
+
+					// Send the real plan:update while main.ts is in cut.unready (503 draining).
+					ws.send(JSON.stringify({
+						kind: "plan:update",
+						ts: 0,
+						rid: "rid-unready-real",
+						id: "upd-unready-real",
+						epoch: synced.epoch,
+						update: Buffer.from(merged).toString("base64"),
+					}));
+					let outcome = await Promise.race([
+						ackedUnready.promise.then(() => "acked" as const),
+						closed.promise.then(code => `closed:${code}` as const),
+					]);
+					expect(outcome).toBe("acked");
+					expect(ackedIds).toContain("upd-unready-real");
+					expect(await closed.promise).toBe(1012);
+					expect(await holder.child.exited).toBe(0);
+
+					// Verify the edit committed during cut.unready is durably stored in PostgreSQL
+					// (replaying any post-settle journal updates on top of the latest checkpoint).
+					let reader = new PostgresStorage(database!);
+					try {
+						let loaded = (await reader.collaboration.load(channel.id, new Date()))!;
+						expect(loaded?.snapshot).toBeDefined();
+						let restored = await room.restoreProjected(
+							loaded.snapshot!.epoch,
+							loaded.snapshot!.document,
+							loaded.snapshot!.source,
+							loaded.updates.map(u => ({ epoch: u.epoch, update: u.update })),
+						);
+						try {
+							expect(restored.source).toContain("UnreadyLiveWord");
+						} finally {
+							restored.document.doc.destroy();
+						}
+					} finally {
+						await reader.close();
+					}
+				} finally {
+					clientPeer.doc.destroy();
+				}
+			},
+			40_000,
 		);
 	});
 }
