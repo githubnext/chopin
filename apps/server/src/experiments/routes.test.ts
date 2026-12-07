@@ -155,7 +155,7 @@ async function setup(
 		runnerChanged?: (documentId: string) => void;
 		/** Whether Chopin's OAuth authorization server is served, with token exchange. */
 		oauth?: boolean;
-		plannerNotice?: (documentId: string, text: string) => void;
+		plannerNotice?: (documentId: string, text: string, id?: string) => unknown;
 		/** Where pool Planners keep their saved files (SNAPSHOT_STORE_URL). */
 		snapshotStore?: SnapshotStore;
 		/** Posts an operator's line in a document's Chat (`POST /api/pool/notices`). */
@@ -2612,6 +2612,8 @@ async function builderPool(
 	options: {
 		shared?: { storage: StorageAdapter; lease: unknown };
 		notices?: Array<[string, string]>;
+		noticeIds?: Array<[string, string, string | undefined]>;
+		plannerNotice?: (documentId: string, text: string, id?: string) => unknown;
 		keys?: KeyGate;
 	} = {},
 ) {
@@ -2622,7 +2624,10 @@ async function builderPool(
 		...keys.config,
 		app: github.app,
 		snapshotStore: baseStore(written, options.keys),
-		plannerNotice: (document, text) => options.notices?.push([document, text]),
+		plannerNotice: options.plannerNotice ?? ((document, text, id) => {
+			options.notices?.push([document, text]);
+			options.noticeIds?.push([document, text, id]);
+		}),
 	});
 	/** The scaler's token, which registers each machine's VM, revoked by `close`. */
 	let controller: { id: string; token: string } | undefined;
@@ -3749,10 +3754,10 @@ test("a base builders on two pool VMs found too large to check isn't built again
 	withImds(async fixture => {
 		let notices: Array<[string, string]> = [];
 		let { context, builder } = await builderPool(fixture, { notices });
-		let line = "Chopin couldn't build this repository's base at commit ccccccc: its machine image "
-			+ "found it too large to check. New sessions start from a plain clone of the repository until "
-			+ "its default branch moves to another commit or the machine image changes. The log of the "
-			+ "machine that built it has the size and the limit.";
+		let line = "Chopin couldn't build this repository's base at commit ccccccc: the machine "
+			+ "image's helper found it too large to check. New sessions start from a plain clone of the "
+			+ "repository until its default branch moves to another commit or the machine image changes. "
+			+ "The log of the machine that built it has the size and the limit.";
 		// Each builder is a pool VM of its own, used once.
 		let first = await builder("vm-builder", crypto.randomUUID());
 		let second = await builder("vm-builder-2", crypto.randomUUID());
@@ -3823,6 +3828,157 @@ test("a base builders on two pool VMs found too large to check isn't built again
 		let moved = await fifth.ask("/api/connector/base-build");
 		expect(moved.status).toBe(200);
 		expect((await moved.json()).commit).toBe("d".repeat(40));
+	}));
+
+test("a base too large to check tells each document at most once per commit and pool image, retries a failed notice, and keeps one notice id across restarts", () =>
+	withImds(async fixture => {
+		let notices: Array<[string, string]> = [];
+		let noticeIds: Array<[string, string, string | undefined]> = [];
+		let storage = new MemoryStorage();
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		let { context, builder } = await builderPool(fixture, {
+			shared: { storage, lease },
+			notices,
+			noticeIds,
+		});
+		let tooLarge = { failed: true, reason: "too-large" };
+		let lineC = "Chopin couldn't build this repository's base at commit ccccccc: the machine "
+			+ "image's helper found it too large to check. New sessions start from a plain clone of the "
+			+ "repository until its default branch moves to another commit or the machine image changes. "
+			+ "The log of the machine that built it has the size and the limit.";
+		let lineD = "Chopin couldn't build this repository's base at commit ddddddd: the machine "
+			+ "image's helper found it too large to check. New sessions start from a plain clone of the "
+			+ "repository until its default branch moves to another commit or the machine image changes. "
+			+ "The log of the machine that built it has the size and the limit.";
+		let otherImage = "2026.1206.0900";
+		let first = await builder("vm-once-1", crypto.randomUUID());
+		let second = await builder("vm-once-2", crypto.randomUUID());
+		let third = await builder("vm-once-3", crypto.randomUUID());
+		let fourth = await builder("vm-once-4", crypto.randomUUID());
+		let fifth = await builder("vm-once-5", crypto.randomUUID());
+		let sixth = await builder("vm-once-6", crypto.randomUUID());
+		let otherA = await builder("vm-once-other-1", crypto.randomUUID(), otherImage);
+		let otherB = await builder("vm-once-other-2", crypto.randomUUID(), otherImage);
+		let otherC = await builder("vm-once-other-3", crypto.randomUUID(), otherImage);
+		let docA = context.documentId;
+		let docB = await context.document();
+
+		// Two distinct VMs refuse commit c on IMAGE; docA waits on VM 2 and is told once.
+		await context.runtime.requestBase(first.machine.id, docA);
+		let job1 = await (await first.ask("/api/connector/base-build")).json();
+		expect(
+			(await first.ask("/api/connector/base-build/result", { lease: job1.leaseId, ...tooLarge }))
+				.status,
+		).toBe(204);
+		expect(notices).toEqual([]);
+		context.clock.offset += 60 * 60_000;
+		await context.runtime.requestBase(second.machine.id, docA);
+		let job2 = await (await second.ask("/api/connector/base-build")).json();
+		expect(
+			(await second.ask("/api/connector/base-build/result", { lease: job2.leaseId, ...tooLarge }))
+				.status,
+		).toBe(204);
+		expect(notices).toEqual([[docA, lineC]]);
+		let idDocAImage1C = noticeIds[0]![2];
+		expect(idDocAImage1C).toStartWith(`base-too-large:${docA}:`);
+
+		// An hour on, docA asks again: still refused, no builder leased, and docA is NOT told again.
+		context.clock.offset += 60 * 60_000;
+		await context.runtime.requestBase(third.machine.id, docA);
+		expect((await third.ask("/api/connector/base-build")).status).toBe(204);
+		expect(notices).toEqual([[docA, lineC]]);
+
+		// An hour on, docB asks for the first time: docB IS told once, then not a second time an hour later.
+		context.clock.offset += 60 * 60_000;
+		await context.runtime.requestBase(third.machine.id, docB);
+		expect((await third.ask("/api/connector/base-build")).status).toBe(204);
+		expect(notices).toEqual([[docA, lineC], [docB, lineC]]);
+		context.clock.offset += 60 * 60_000;
+		await context.runtime.requestBase(third.machine.id, docB);
+		expect((await third.ask("/api/connector/base-build")).status).toBe(204);
+		expect(notices).toEqual([[docA, lineC], [docB, lineC]]);
+
+		// A new pool image refusing the same commit tells docA once (different notice id), then not again.
+		await context.runtime.requestBase(otherA.machine.id, docA);
+		let oj1 = await (await otherA.ask("/api/connector/base-build")).json();
+		expect(
+			(await otherA.ask("/api/connector/base-build/result", { lease: oj1.leaseId, ...tooLarge }))
+				.status,
+		).toBe(204);
+		context.clock.offset += 60 * 60_000;
+		await context.runtime.requestBase(otherB.machine.id, docA);
+		let oj2 = await (await otherB.ask("/api/connector/base-build")).json();
+		expect(
+			(await otherB.ask("/api/connector/base-build/result", { lease: oj2.leaseId, ...tooLarge }))
+				.status,
+		).toBe(204);
+		expect(notices).toEqual([[docA, lineC], [docB, lineC], [docA, lineC]]);
+		let idDocAImage2C = noticeIds[2]![2];
+		expect(idDocAImage2C).toStartWith(`base-too-large:${docA}:`);
+		expect(idDocAImage2C).not.toBe(idDocAImage1C);
+		context.clock.offset += 60 * 60_000;
+		await context.runtime.requestBase(otherC.machine.id, docA);
+		expect((await otherC.ask("/api/connector/base-build")).status).toBe(204);
+		expect(notices).toHaveLength(3);
+
+		// Once the default branch moves to commit d and two VMs refuse d, docA is told once for d.
+		context.clock.offset += 60 * 60_000;
+		context.auth.github.branchHead = async () => "d".repeat(40);
+		await context.runtime.requestBase(fourth.machine.id, docA);
+		let dj1 = await (await fourth.ask("/api/connector/base-build")).json();
+		expect(
+			(await fourth.ask("/api/connector/base-build/result", { lease: dj1.leaseId, ...tooLarge }))
+				.status,
+		).toBe(204);
+		context.clock.offset += 60 * 60_000;
+		await context.runtime.requestBase(fifth.machine.id, docA);
+		let dj2 = await (await fifth.ask("/api/connector/base-build")).json();
+		expect(
+			(await fifth.ask("/api/connector/base-build/result", { lease: dj2.leaseId, ...tooLarge }))
+				.status,
+		).toBe(204);
+		expect(notices).toEqual([[docA, lineC], [docB, lineC], [docA, lineC], [docA, lineD]]);
+		expect(noticeIds[3]![2]).not.toBe(idDocAImage1C);
+		context.clock.offset += 60 * 60_000;
+		await context.runtime.requestBase(sixth.machine.id, docA);
+		expect((await sixth.ask("/api/connector/base-build")).status).toBe(204);
+		expect(notices).toHaveLength(4);
+
+		// Across a server restart on the same storage, the notice id for (docA, IMAGE, commit c) matches
+		// so persisted Chat.noticeOnce posts no duplicate, and a failed notice post is retried next hour.
+		let postAttempts = 0;
+		let restartedNotices: Array<[string, string, string | undefined]> = [];
+		let restarted = await builderPool(fixture, {
+			shared: { storage, lease },
+			plannerNotice: async (document, text, id) => {
+				postAttempts++;
+				if (postAttempts === 1) return false;
+				if (postAttempts === 2) throw new Error("temporary chat store failure");
+				restartedNotices.push([document, text, id]);
+				return true;
+			},
+		});
+		let afterRestart = await restarted.builder("vm-once-restart", crypto.randomUUID());
+		await restarted.context.runtime.requestBase(afterRestart.machine.id, docA);
+		expect((await afterRestart.ask("/api/connector/base-build")).status).toBe(204);
+		expect(postAttempts).toBe(1);
+		expect(restartedNotices).toEqual([]);
+		// Because the first post failed (returned false), the next hour retries; a rejection also retries.
+		restarted.context.clock.offset += 60 * 60_000;
+		await restarted.context.runtime.requestBase(afterRestart.machine.id, docA);
+		expect((await afterRestart.ask("/api/connector/base-build")).status).toBe(204);
+		expect(postAttempts).toBe(2);
+		expect(restartedNotices).toEqual([]);
+		restarted.context.clock.offset += 60 * 60_000;
+		await restarted.context.runtime.requestBase(afterRestart.machine.id, docA);
+		expect((await afterRestart.ask("/api/connector/base-build")).status).toBe(204);
+		expect(postAttempts).toBe(3);
+		expect(restartedNotices).toEqual([[docA, lineC, idDocAImage1C]]);
+		// Once posted, asking again an hour later doesn't even invoke plannerNotice.
+		restarted.context.clock.offset += 60 * 60_000;
+		await restarted.context.runtime.requestBase(afterRestart.machine.id, docA);
+		expect((await afterRestart.ask("/api/connector/base-build")).status).toBe(204);
+		expect(postAttempts).toBe(3);
 	}));
 
 test("a base build of a repository the App can't read takes no builder, and isn't asked for again within the hour", () =>

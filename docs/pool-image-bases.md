@@ -120,9 +120,9 @@ The pool image helper found this repository's base too large to check: <the help
 
 No single machine's word stops a build. A first builder's report is retried like any build that left no base, an hour later, on another builder. Once builders on two different pool VMs have reported the base at that commit too large, Chopin doesn't build it again at that commit on that image, since every build would be refused the same way. Each pool VM counts once, however often it pairs again. Chopin keeps each report with its builder's lease, so the refusal holds across server restarts and on every server process. When the refusal becomes final, Chopin posts one line in the Chat of each document whose Planner waited for that build:
 
-> Chopin couldn't build this repository's base at commit ccccccc: its machine image found it too large to check. New sessions start from a plain clone of the repository until its default branch moves to another commit or the machine image changes. The log of the machine that built it has the size and the limit.
+> Chopin couldn't build this repository's base at commit ccccccc: the machine image's helper found it too large to check. New sessions start from a plain clone of the repository until its default branch moves to another commit or the machine image changes. The log of the machine that built it has the size and the limit.
 
-A Planner that asks for the base within the next hour starts no build. After that, its ask starts a build as usual. If the default branch's head is still that commit, no builder is leased, and Chopin posts the same line in the Chat of each document whose Planner waited for that build. A push back to that commit builds nothing either, and the base is no longer wanted for it.
+A Planner that asks for the base within the next hour starts no build. After that, its ask starts a build as usual. If the default branch's head is still that commit, no builder is leased, and Chopin posts the same line in the Chat of each waiting document that hasn't been told about that commit and machine image yet. A document is told at most once for a given commit and machine image, even across later asks or server restarts. A push back to that commit builds nothing either, and the base is no longer wanted for it.
 
 Chopin builds the base again once the repository's default branch moves to another commit, or on a pool machine of another image. To fix it, make the repository's checkout and setup smaller, or raise the helper's limit in a new pool image. The helper's words stay on the pool machine: Chopin is told only that the base was too large.
 
@@ -146,10 +146,10 @@ A server that builds bases answers `"baseBuilds": true` from `GET /api/connector
 
 Make these two requests in order:
 
-| Step               | Request                                                                                   | Result                                                                              |
-| ------------------ | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| 1. Ask for a build | `POST /api/connector/base-build` with the body `{}`                                       | `200` and the build's job, or `204` when there's nothing for this machine to build. |
-| 2. Report the end  | `POST /api/connector/base-build/result` with the report, or `{ "lease", "failed": true }` | `200` and the base Chopin recorded, or `204` for a failed build.                    |
+| Step               | Request                                                                                                                                         | Result                                                                              |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| 1. Ask for a build | `POST /api/connector/base-build` with the body `{}`                                                                                             | `200` and the build's job, or `204` when there's nothing for this machine to build. |
+| 2. Report the end  | `POST /api/connector/base-build/result` with the report, `{ "lease", "failed": true }`, or `{ "lease", "failed": true, "reason": "too-large" }` | `200` and the base Chopin recorded, or `204` for a failed build.                    |
 
 A builder that asks again while it holds its lease gets the same job, with the same commit and new credentials. A store credential lasts 15 minutes at most, so ask again before it expires while the build runs. After the lease ends, or after Chopin records its base, the answer is `204` and holds no credential.
 
@@ -200,7 +200,7 @@ Report a base after its files are in the store under the job's prefix. The repor
 
 The `200` answer is `{ "base": { "id", "kind", "contentId", "rawSha256", "compactSha256" } }`, as Chopin recorded the base. The same report sent again after Chopin recorded the base gets the same answer, so a connector can retry a report whose answer it didn't receive. A report that differs from the recorded one, including in its attested `guestBase`, gets `409 run-unknown`.
 
-Report `{ "lease", "failed": true }` when the build made no base, for example when the helper refused to create its image.
+Report `{ "lease", "failed": true }` when the build made no base, for example when the helper refused to create its image. When the helper refused the base as too large to check, include `"reason": "too-large"`. Chopin accepts only the literal `"too-large"` for `reason`, never words from the machine. An older server that doesn't recognize `reason` answers `400 invalid-request`; the connector then sends `{ "lease", "failed": true }` once without `reason` so the build ends without waiting for lease expiry, and the server and connector can deploy in either order.
 
 ### What Chopin records
 

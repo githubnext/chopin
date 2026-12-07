@@ -375,10 +375,10 @@ export const NOTICES = {
 	 * helper's own words, with the size and the limit, stay on the pool machine.
 	 */
 	"base-too-large": (commit: string) =>
-		`Chopin couldn't build this repository's base at commit ${commit}: its machine image found it `
-		+ "too large to check. New sessions start from a plain clone of the repository until its "
-		+ "default branch moves to another commit or the machine image changes. The log of the machine "
-		+ "that built it has the size and the limit.",
+		`Chopin couldn't build this repository's base at commit ${commit}: the machine image's helper `
+		+ "found it too large to check. New sessions start from a plain clone of the repository until "
+		+ "its default branch moves to another commit or the machine image changes. The log of the "
+		+ "machine that built it has the size and the limit.",
 	/**
 	 * Its runner let it go after waiting, as for an idle one, for `login`, whose sign-in it runs on,
 	 * to sign in to Chopin again, at `origin`, the server's configured one.

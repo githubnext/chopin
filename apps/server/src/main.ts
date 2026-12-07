@@ -4964,11 +4964,16 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 			console.error("chopin: could not hand an automatic instruction to the Planner -", error)
 		);
 	},
-	plannerNotice: (id, text) =>
-		void announceBuildNotice(id, { id: `planner-lost:${id}:${crypto.randomUUID()}`, text }).catch(
-			error =>
-				console.error("chopin: could not say what a lost machine took with a Planner -", error),
-		),
+	plannerNotice: (id, text, noticeId) =>
+		cutting
+			? Promise.resolve(false)
+			: announceBuildNotice(id, {
+				id: noticeId ?? `planner-lost:${id}:${crypto.randomUUID()}`,
+				text,
+			}).then(() => !cutting).catch(error => {
+				console.error("chopin: could not say what a lost machine took with a Planner -", error);
+				return false;
+			}),
 	implementations: () => implementations,
 	connectorVersion: config.connectorVersion,
 	caps: config.caps,
