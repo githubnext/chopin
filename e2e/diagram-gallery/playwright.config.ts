@@ -34,6 +34,13 @@ export default defineConfig({
 		colorScheme: "light",
 		trace: "retain-on-failure",
 		screenshot: "only-on-failure",
+		/*
+		 * The gallery draws every kind of diagram on one page, as the design audit's Diagram kinds
+		 * plate does, where Chromium's headless shell sometimes stopped drawing for good on GitHub's
+		 * runners (crbug.com/590693531; see e2e/design/behavior.config.ts). The same workaround, kept
+		 * until Chromium fixes that bug.
+		 */
+		launchOptions: { args: ["--disable-best-effort-tasks"] },
 	},
 	projects: [
 		{ name: "wide", use: { viewport: { width: 1440, height: 1000 } } },
