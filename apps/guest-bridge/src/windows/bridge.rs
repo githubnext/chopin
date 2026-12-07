@@ -524,17 +524,20 @@ fn relay(pipe: HANDLE, host: VsockSocket, stop: HANDLE, stopping: Arc<AtomicBool
 			let wake = [HANDLE(stop_raw as *mut core::ffi::c_void), ending.event.0];
 			if let Ok(io) = event() {
 				let mut buffer = vec![0u8; 64 * 1024];
+				// The socket is read first and waited on only when it has nothing: viosock's select doesn't always say a
+				// socket whose host has closed it is readable, and a read says so at once (0).
 				while !ending.ended(&stopping) {
-					match socket_ready(host_raw, false) {
-						Some(false) => continue,
-						None => break,
-						Some(true) => {}
-					}
 					let n = unsafe { recv(host_raw, buffer.as_mut_ptr(), buffer.len() as i32, 0) };
-					if n < 0 && unsafe { WSAGetLastError() } == WSAEWOULDBLOCK {
+					if n > 0 {
+						if !write(pipe, &buffer[..n as usize], io.0, &wake) {
+							break;
+						}
 						continue;
 					}
-					if n <= 0 || !write(pipe, &buffer[..n as usize], io.0, &wake) {
+					if n == 0
+						|| unsafe { WSAGetLastError() } != WSAEWOULDBLOCK
+						|| socket_ready(host_raw, false).is_none()
+					{
 						break;
 					}
 				}
@@ -724,18 +727,14 @@ pub fn serve(settings: Settings, stop: HANDLE, stopping: Arc<AtomicBool>, ready:
 		let (pool, stopping) = (pool.clone(), stopping.clone());
 		std::thread::spawn(move || {
 			while !stopping.load(Ordering::SeqCst) {
-				match socket_ready(listening, false) {
-					Some(true) => {}
-					Some(false) => continue,
-					None => {
-						std::thread::sleep(SOCKET_WAIT);
-						continue;
-					}
-				}
+				// Accepted first, and waited on only when nothing is there, as a read is.
 				let mut peer = SockaddrVm::default();
 				let mut length = std::mem::size_of::<SockaddrVm>() as i32;
 				let accepted = unsafe { accept(listening, &mut peer, &mut length) };
 				if accepted == INVALID_SOCKET {
+					if unsafe { WSAGetLastError() } != WSAEWOULDBLOCK || socket_ready(listening, false).is_none() {
+						std::thread::sleep(SOCKET_WAIT);
+					}
 					continue;
 				}
 				let host = VsockSocket(accepted);
