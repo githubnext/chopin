@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ConnectorError } from "./mcp";
 import { askImageHelper, helperLogHint, pinOom } from "./pool-image-helper";
-import type { PathFacts } from "./snapshot-engine";
+import { HOST_FACTS, type PathFacts } from "./snapshot-engine";
 
 /** A helper that refuses every request with `code`, saying `said` (none where it is undefined). */
 async function refusingHelper(code: unknown, ...said: [unknown?]) {
@@ -192,6 +192,7 @@ async function answeringHelper(reply: Record<string, unknown>) {
 /** A machine whose helper socket at `socket` is root's, closed to others, in root's folders. */
 function rootsSocket(socket: string, owner = 0): PathFacts {
 	return {
+		...HOST_FACTS,
 		uid: 1000,
 		lstat: path => ({
 			uid: path === socket ? owner : 0,

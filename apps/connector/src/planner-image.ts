@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readOwn, writeOwn } from "./ai-agent";
@@ -58,6 +58,16 @@ function keyTexts(key: Uint8Array) {
 	let bytes = Buffer.from(key);
 	let base64 = bytes.toString("base64");
 	return [bytes.toString("hex"), bytes.toString("base64url"), base64, base64.replace(/=+$/, "")];
+}
+
+function sameKey(a: SnapshotKey, b: SnapshotKey) {
+	return a.version === b.version && a.key.length === b.key.length && timingSafeEqual(a.key, b.key);
+}
+
+function sameEncryption(a: SnapshotGrant["encryption"], b: SnapshotGrant["encryption"]) {
+	if (!a && !b) return true;
+	if (!a || !b) return false;
+	return sameKey(a.disk, b.disk) && sameKey(a.base, b.base);
 }
 
 export class PlannerSnapshotBlocked extends Error {
@@ -450,6 +460,7 @@ export class PlannerImage {
 				if (
 					next.chain !== grant.chain || next.generation !== grant.generation
 					|| next.rollback?.head !== grant.rollback?.head
+					|| !sameEncryption(next.encryption, grant.encryption)
 					|| next.base.id !== grant.base.id
 					|| next.base.contentId !== grant.base.contentId
 					|| next.base.rawSha256 !== grant.base.rawSha256
