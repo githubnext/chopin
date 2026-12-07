@@ -158,9 +158,15 @@ owner_fence_down() {
 }
 
 # Holds lock file $1 for as long as this shell runs, or says another conversion holds it: the VMMs' user is one for
-# every conversion, so two at once could take each other's protection away.
+# every conversion, so two at once could take each other's protection away. The file is root's alone (mode 0600), so
+# no other account can open it and hold the lock to stop conversions.
 convert_lock() {
-  exec {convert_lock_fd}>>"$1" || return 1
+  local mask
+  mask="$(umask)"
+  umask 077
+  exec {convert_lock_fd}>>"$1" || { umask "$mask"; return 1; }
+  umask "$mask"
+  chmod 0600 "$1" || return 1
   flock -n "$convert_lock_fd" ||
     { echo "convert-guest: another conversion is running on this machine (it holds $1). Run one at a time." >&2; return 1; }
 }
