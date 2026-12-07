@@ -1,6 +1,7 @@
 import { registerImplementationRoutes } from "./tasks/routes";
 import { CredentialSealer, UNWRAPPED_FOR_MS } from "./auth/sealing";
 import { CredentialMoves } from "./auth/credential-moves";
+import type { CredentialForm, SealedColumn } from "./storage/port";
 import { launchIssuers, registerIssuers } from "./machine-issuers";
 import { draftInstruction, draftRefusal } from "./tasks/draft";
 import { planningReadiness } from "./tasks/plan-graphs";
@@ -5979,17 +5980,27 @@ machineWaitSweep = setInterval(() => {
 	}
 }, MACHINE_WAIT_SWEEP_MS);
 /**
+ * An AI connection's row, keyed by its person and provider: moved only while its `column` still
+ * holds the value the job read, and only its values under a form being retired.
+ */
+let movesAi = async (
+	{ column, key, bytes }: { column: SealedColumn; key: string; bytes: Uint8Array },
+	retiring: readonly CredentialForm[],
+) => {
+	let [userId, provider] = key.split("\n");
+	let listed = {
+		column: column === "ai_credentials.tokens" ? "tokens" as const : "ciphertext" as const,
+		bytes,
+	};
+	return userId && provider && isAiProvider(provider)
+		? await connectedAi.moveStored(userId, provider, listed, retiring)
+		: "unopenable" as const;
+};
+/**
  * Moves stored credentials off the forms an operator is retiring (`bun run credentials retire`), as
  * the writer, every ten minutes: each store opens its own values for their records. A form new
  * values are sealed under is read from one seal made ready, which is all a sealer of any kind needs.
  */
-/** An AI connection's row, keyed by its person and provider: moving it moves both its values. */
-let movesAi = async ({ key }: { key: string }) => {
-	let [userId, provider] = key.split("\n");
-	return userId && provider && isAiProvider(provider)
-		? await connectedAi.moveStored(userId, provider)
-		: "unopenable" as const;
-};
 let credentialMoves = new CredentialMoves({
 	storage,
 	movers: {

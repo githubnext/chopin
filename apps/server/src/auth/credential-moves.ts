@@ -35,9 +35,15 @@ const COLUMNS: readonly SealedColumn[] = [
  */
 export type MoveOutcome = "moved" | "lost" | "gone" | "unopenable";
 
-/** The store that moves each column's values (`Sessions.moveStored`, ...), where one does. */
+/**
+ * The store that moves each column's values (`Sessions.moveStored`, ...), where one does: given the
+ * value as the job read it, and the forms being retired.
+ */
 export type Movers = {
-	[Column in SealedColumn]?: (value: SealedValue & { column: Column }) => Promise<MoveOutcome>;
+	[Column in SealedColumn]?: (
+		value: SealedValue & { column: Column },
+		retiring: readonly CredentialForm[],
+	) => Promise<MoveOutcome>;
 };
 
 /** What one pass found and did. */
@@ -107,7 +113,7 @@ export class CredentialMoves {
 		for (let column of COLUMNS) {
 			// Each value it is given is of `column`.
 			let mover = this.#movers[column] as
-				| ((value: SealedValue) => Promise<MoveOutcome>)
+				| ((value: SealedValue, retiring: readonly CredentialForm[]) => Promise<MoveOutcome>)
 				| undefined;
 			let counts: Partial<Record<MoveOutcome | "unmovable", number>> = {};
 			let after: string | undefined;
@@ -118,7 +124,7 @@ export class CredentialMoves {
 					let outcome: MoveOutcome | "unmovable" = "unmovable";
 					if (mover) {
 						try {
-							outcome = await mover(value);
+							outcome = await mover(value, retiring);
 						} catch (err) {
 							if (!(err instanceof CredentialKeyUnavailable)) throw err;
 							return this.#told({ ...pass, stopped: "key-vault" });
