@@ -1322,10 +1322,16 @@ test("while a held Retry's row is being saved, nothing may start ahead of it, an
 	let retried = Chat.retry(h.context, speaking("ana"), retrying(first));
 	try {
 		await writing.promise;
-		expect(h.chat.lining).toBe(1);
+		// Nothing may start ahead of it while it is saved.
+		expect(Chat.admission(h.context)).toBe("busy");
 	} finally {
 		written.resolve();
 		await retried;
 	}
-	expect(h.chat.lining ?? 0).toBe(0);
+	// Saved and waiting, it is what holds the Chat; once it has run, the Chat is free again.
+	attach(h);
+	await until(() => h.prompts.length === 2);
+	h.emit("session.idle");
+	await until(() => !h.chat.busy && h.chat.queue.length === 0);
+	expect(Chat.admission(h.context)).toBe("running");
 });
