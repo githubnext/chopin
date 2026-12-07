@@ -13,6 +13,7 @@ import pathlib
 import re
 import sys
 from datetime import datetime
+from urllib.parse import urlparse
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -235,14 +236,43 @@ def check_manifest(cases, problems):
 			problems.append(f"manifest: {cid} size or sha256 mismatch")
 
 
+def is_github_url(url):
+	"""True only for canonical HTTPS URLs targeting github.com without credentials or custom ports."""
+	if not isinstance(url, str):
+		return False
+	try:
+		parsed = urlparse(url)
+		port = parsed.port
+	except ValueError:
+		return False
+	return (
+		parsed.scheme == "https"
+		and parsed.hostname == "github.com"
+		and port is None
+		and parsed.username is None
+		and parsed.password is None
+	)
+
+
 def cache_key(url):
 	"""The raw-cache key for a GitHub thread URL, or None for any other URL."""
-	m = re.match(r"https://github\.com/([^/]+)/([^/]+)/(issues|pull|discussions)/(\d+)", url)
+	if not is_github_url(url):
+		return None
+	m = re.fullmatch(r"/([^/]+)/([^/]+)/(issues|pull|discussions)/(\d+)/?", urlparse(url).path)
 	if m is None:
 		return None
 	owner, repo, kind, number = m.groups()
+	if owner in (".", "..") or repo in (".", ".."):
+		return None
 	kind = {"pull": "pr", "issues": "issue", "discussions": "discussion"}[kind]
 	return f"{owner}__{repo}__{kind}__{number}"
+
+
+def source_github_urls(case, case_records):
+	urls = [case["source"]["url"]] + [p["url"] for p in case["source"].get("related", [])]
+	urls += [s["url"] for r in case_records for s in r.get("sources", [])
+		if is_github_url(s.get("url", ""))]
+	return urls
 
 
 def check_leaks(records, cases, problems):
@@ -253,9 +283,7 @@ def check_leaks(records, cases, problems):
 	for r in records:
 		by_case.setdefault(r.get("caseId"), []).append(r)
 	for cid, case in cases.items():
-		urls = [case["source"]["url"]] + [p["url"] for p in case["source"].get("related", [])]
-		urls += [s["url"] for r in by_case.get(cid, []) for s in r.get("sources", [])
-			if "github.com" in s.get("url", "")]
+		urls = source_github_urls(case, by_case.get(cid, []))
 		source = set()
 		for url in set(urls):
 			key = cache_key(url)

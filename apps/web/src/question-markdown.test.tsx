@@ -60,7 +60,7 @@ test("stray stars, underscores and numbers in a plain question stay text", () =>
 	) {
 		let markup = heading(card(plain));
 		expect(markup).not.toMatch(/<(em|strong|ol|ul|li|p)\b/);
-		expect(markup).toContain(plain.replace(/^- /, "- "));
+		expect(markup).toContain(plain);
 	}
 });
 

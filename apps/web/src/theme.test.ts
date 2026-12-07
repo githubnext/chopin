@@ -399,6 +399,10 @@ describe("feedback motion", () => {
 	});
 });
 
+function escapeRegExp(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 describe("editor feedback motion", () => {
 	it("uses host semantic timing and easing only for pointer-owned feedback", () => {
 		for (
@@ -430,6 +434,16 @@ describe("editor feedback motion", () => {
 
 	it("starts editor icon, count, and alert feedback from their semantic origins", () => {
 		let starting = FEEDBACK.slice(FEEDBACK.indexOf("@starting-style"));
+		expect(
+			new RegExp(`^${escapeRegExp("scale(0.96) \\a[0]+*?$^|{}.")}$`).test(
+				"scale(0.96) \\a[0]+*?$^|{}.",
+			),
+		).toBe(true);
+		expect(
+			new RegExp(`^${escapeRegExp("scale(0.96) \\a[0]+*?$^|{}.")}$`).test(
+				"scale(0X96) \\a0+$^|{}X",
+			),
+		).toBe(false);
 		for (
 			let [kind, origin] of [
 				["icon", "scale(0.96)"],
@@ -440,7 +454,7 @@ describe("editor feedback motion", () => {
 			expect(starting).toMatch(
 				new RegExp(
 					`\\.editor-motion-feedback\\[data-motion-feedback="${kind}"\\]\\s*{[^}]*opacity: 0;[^}]*transform: ${
-						origin.replace(/[().]/g, "\\$&")
+						escapeRegExp(origin)
 					}`,
 					"s",
 				),

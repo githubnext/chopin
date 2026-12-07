@@ -23,6 +23,7 @@ import pathlib
 import re
 import statistics
 from collections import Counter
+from urllib.parse import urlparse
 
 HERE = pathlib.Path(__file__).resolve().parent
 DATASET = HERE.parent
@@ -71,6 +72,31 @@ def tags_of(r):
 
 
 FORMAL_REPOS = re.compile(r"^(tc39|rust-lang|python|golang)/", re.I)
+
+
+def is_pep_url(url):
+	if not isinstance(url, str):
+		return False
+	try:
+		parsed = urlparse(url)
+		port = parsed.port
+	except ValueError:
+		return False
+	return (
+		parsed.scheme in ("http", "https")
+		and parsed.hostname == "peps.python.org"
+		and port is None
+		and parsed.username is None
+		and parsed.password is None
+	)
+
+
+def is_formal_document(record):
+	sources = record.get("sources") or []
+	first_url = sources[0].get("url", "") if sources else ""
+	return bool(FORMAL_REPOS.match(record["repo"])) or is_pep_url(first_url)
+
+
 for r in threads:
 	r["_source"] = "thread"
 	r["_quota"] = quota.get(r["caseId"])
@@ -79,7 +105,7 @@ for r in threads:
 for r in documents:
 	r["_source"] = "document"
 	r["_quota"] = None
-	r["_formal"] = bool(FORMAL_REPOS.match(r["repo"])) or "peps.python.org" in r["sources"][0]["url"]
+	r["_formal"] = is_formal_document(r)
 	r["_standards"] = r["repo"].lower().startswith("tc39/")
 recs = threads + documents
 for r in recs:
@@ -383,7 +409,6 @@ metrics = {
 	"gap_groups": group_table(),
 	"flows": flows(),
 }
-(HERE / "corpus-metrics.json").write_text(json.dumps(metrics, indent="\t", ensure_ascii=False) + "\n")
 
 
 def p(x):
@@ -391,6 +416,7 @@ def p(x):
 
 
 if __name__ == "__main__":
+	(HERE / "corpus-metrics.json").write_text(json.dumps(metrics, indent="\t", ensure_ascii=False) + "\n")
 	print({s: len(rs) for s, rs in STRATA.items()})
 	for s in STRATA:
 		d = metrics["describe"][s]

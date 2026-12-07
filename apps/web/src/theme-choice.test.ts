@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import { attrValue, findElementStartOffset, findInlineScript } from "./html-markup.test-fixtures";
 import { THEME_CHOICES } from "./theme-choice";
 
 import type { ThemeChoice } from "./theme-choice";
@@ -12,9 +13,8 @@ let theme = await Bun.file(new URL("../../../packages/visuals/theme.css", import
 const KEY = "chopin:theme";
 
 /** The script in `index.html` that owns the theme, as the browser runs it. */
-let source = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)]
-	.map(match => match[1]!)
-	.find(script => script.includes(KEY));
+let themeScript = findInlineScript(html, KEY);
+let source = themeScript?.text;
 
 /** Each theme's ground (`--color-gray-150`), as the theme's own comment writes it. */
 function ground(css: string) {
@@ -238,11 +238,24 @@ describe("a person's theme, as index.html draws it", () => {
 	});
 
 	test("runs before the page's stylesheets, module and body, after the metas it sets", () => {
-		let script = html.search(/<script>[^<]*chopin:theme/);
-		expect(script).toBeGreaterThan(html.indexOf('<meta name="theme-color"'));
-		expect(script).toBeGreaterThan(html.indexOf('<meta name="color-scheme"'));
-		expect(script).toBeLessThan(html.indexOf("<body"));
-		expect(script).toBeLessThan(html.indexOf('<script type="module"'));
+		let script = themeScript?.startOffset ?? -1;
+		let themeColor = findElementStartOffset(
+			html,
+			el => el.tagName === "meta" && attrValue(el, "name") === "theme-color",
+		);
+		let colorScheme = findElementStartOffset(
+			html,
+			el => el.tagName === "meta" && attrValue(el, "name") === "color-scheme",
+		);
+		let body = findElementStartOffset(html, el => el.tagName === "body");
+		let moduleScript = findElementStartOffset(
+			html,
+			el => el.tagName === "script" && attrValue(el, "type") === "module",
+		);
+		expect(script).toBeGreaterThan(themeColor);
+		expect(script).toBeGreaterThan(colorScheme);
+		expect(script).toBeLessThan(body);
+		expect(script).toBeLessThan(moduleScript);
 		expect(GROUND).toEqual({ light: "#f4f4f1", dark: "#181714" });
 	});
 });

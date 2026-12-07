@@ -10,6 +10,7 @@ import {
 	SavingPausedNotice,
 	UndoRefusedNotice,
 } from "./document-status-notices";
+import { markupText } from "./html-markup.test-fixtures";
 import { workspaceDestinations } from "./workspace-model";
 import { destinationLabel, WorkspaceViewNavigation } from "./workspace-navigation";
 
@@ -86,14 +87,14 @@ test("the paused notice says why editing stopped, to keep the tab open, that it 
 	expect(SAVING_PAUSED).toBe(
 		"Your changes can't be saved right now. Keep this tab open: editing resumes on its own once your earlier changes are saved, and nothing you typed is lost.",
 	);
-	expect(markup).toContain(SAVING_PAUSED.replace("'", "&#x27;"));
+	expect(markupText(markup)).toContain(SAVING_PAUSED);
 });
 
 test("the paste refusal says why and what to do", () => {
 	let markup = renderToStaticMarkup(createElement(PasteTooLargeNotice));
-	expect(markup).toContain("Can&#x27;t paste");
+	expect(markupText(markup)).toContain("Can't paste");
 	expect(PASTE_TOO_LARGE).toBe(
 		"That's too much to add at once. Add it in smaller parts.",
 	);
-	expect(markup).toContain(PASTE_TOO_LARGE.replace("'", "&#x27;"));
+	expect(markupText(markup)).toContain(PASTE_TOO_LARGE);
 });

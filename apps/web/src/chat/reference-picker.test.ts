@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
+import { markupText } from "../html-markup.test-fixtures";
+
 import {
 	currentReferencePickerRequest,
 	referenceMenuShown,
@@ -376,7 +378,13 @@ describe("reference picker accessibility", () => {
 		expect(render({ status: "ready", options: [] })).toContain("No matching documents.");
 		let error = render({ status: "error", options: [], error: new Error("Unavailable") });
 		expect(error).toContain('role="alert"');
-		expect(error.replace(/<title>[^<]*<\/title>/g, "").replace(/<[^>]*>/g, "")).toBe("Unavailable");
+		expect(markupText(error, { excludeTags: ["title"] })).toBe("Unavailable");
+		let apostropheError = render({
+			status: "error",
+			options: [],
+			error: new Error("Can't load documents"),
+		});
+		expect(markupText(apostropheError, { excludeTags: ["title"] })).toBe("Can't load documents");
 		expect(render({ status: "limit", options: [] })).toContain(
 			"A message can include up to 10 references.",
 		);

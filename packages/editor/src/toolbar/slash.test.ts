@@ -110,10 +110,13 @@ function when(over: Partial<Parameters<typeof decide>[0]> = {}) {
 	});
 }
 
-/** Reads the caret from a `|` marker, so the cases stay legible. */
+/** Reads the caret from a single `|` marker, so the cases stay legible. */
 function at(source: string): string | undefined {
 	let offset = source.indexOf("|");
-	return trigger(source.replace("|", ""), offset);
+	if (offset === -1 || source.indexOf("|", offset + 1) !== -1) {
+		throw new Error(`Expected exactly one caret marker "|" in ${JSON.stringify(source)}`);
+	}
+	return trigger(source.slice(0, offset) + source.slice(offset + 1), offset);
 }
 
 describe("slash menu trigger", () => {
@@ -161,6 +164,11 @@ describe("slash menu trigger", () => {
 	it("has nothing to offer without a slash", () => {
 		expect(at("Rollout plan|")).toBeUndefined();
 		expect(at("|")).toBeUndefined();
+	});
+
+	it("rejects test inputs with missing or duplicate caret markers", () => {
+		expect(() => at("/head")).toThrow();
+		expect(() => at("/head|extra|")).toThrow();
 	});
 });
 

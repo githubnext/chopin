@@ -3,6 +3,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { RepositoryLinksProvider } from "@chopin/editor";
 
+import { markupText } from "../html-markup.test-fixtures";
+
 import { defaultComponents, MarkdownText } from "@/components/assistant-ui/elements/markdown-text";
 import { markdownClass } from "./assistant-ui/markdown-classes.test-fixtures";
 import { inlineText } from "./inline-text";
@@ -877,12 +879,12 @@ test("the plain text of inline Markdown is the text it shows, with single spaces
 		"Read [the docs](https://example.com)",
 		"<b>raw</b> ![image](https://example.invalid/i.png)",
 		"> quote &amp; `a  b`",
+		'Don\'t break [a > b](https://example.com "x > y")',
 		"one\n\ntwo",
 	];
 	for (let source of sources) {
-		let shown = inline(source, false).replace(/<[^>]+>/g, "").replaceAll("&lt;", "<")
-			.replaceAll("&gt;", ">").replaceAll("&amp;", "&");
-		expect(inlineText(source)).toBe(shown.replace(/\s+/g, " ").trim());
+		let shown = markupText(inline(source, false), { collapseWhitespace: true });
+		expect(inlineText(source)).toBe(shown);
 	}
 	expect(inlineText("Deploy on `main`")).toBe("Deploy on main");
 	expect(inlineText("<b>raw</b> ![image](https://example.invalid/i.png)")).toBe("<b>raw</b>");

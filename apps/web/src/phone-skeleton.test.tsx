@@ -3,26 +3,19 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { PHONE_SIZE_QUERY, PRIMARY_COARSE_POINTER_QUERY } from "@chopin/editor/pointer";
 
 import { hostedRoute } from "./hosted";
+import { attrValue, extractNormalizedInnerHtml } from "./html-markup.test-fixtures";
 import { PhoneSkeleton } from "./phone-skeleton";
 
 let html = await Bun.file(new URL("../index.html", import.meta.url)).text();
 let css = await Bun.file(new URL("./phone-skeleton.css", import.meta.url)).text();
 
-function normalized(markup: string): string {
-	return markup
-		.replace(/<!--[\s\S]*?-->/g, "")
-		.replace(/\s+/g, " ")
-		.replace(/>\s+</g, "><")
-		.replace(/\s+>/g, ">")
-		.trim();
-}
-
 test("the static first-paint skeleton matches the React skeleton", () => {
-	let match = /<div class="boot-skeleton">([\s\S]*)<\/div>\s*<\/div>\s*<script type="module"/.exec(
+	let skeleton = extractNormalizedInnerHtml(
 		html,
+		el => el.tagName === "div" && attrValue(el, "class") === "boot-skeleton",
 	);
-	expect(match).not.toBeNull();
-	expect(normalized(match![1]!)).toBe(renderToStaticMarkup(<PhoneSkeleton />));
+	expect(skeleton).not.toBeNull();
+	expect(skeleton).toBe(renderToStaticMarkup(<PhoneSkeleton />));
 });
 
 test("the static skeleton shows for exactly the document routes", () => {
