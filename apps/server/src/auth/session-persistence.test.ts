@@ -411,6 +411,34 @@ describe("encrypted hosted sessions", () => {
 		expect(sessions.isLive(late.id)).toBe(false);
 	});
 
+	it("ends a machine's login on a refused person's word whose row a refusal's delete without an answer removed, once the recheck's end is answered", async () => {
+		let { storage, clock } = await fixture();
+		let ended: string[] = [];
+		let sessions = new Sessions(storage, true, clock, {
+			persistence,
+			onRevoked: async id => void ended.push(id),
+		});
+		let machine = await sessions.delegate("U_test", async () => ({
+			token: "ghu_machine",
+			expiresAt: new Date(clock().getTime() + 3_600_000),
+		}));
+		let at = clock();
+		expect(await storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
+		let remove = storage.sessions.deleteRefusedOf;
+		storage.sessions.deleteRefusedOf = async (...args) => {
+			storage.sessions.deleteRefusedOf = remove;
+			await remove(...args);
+			throw new Error("the connection ended");
+		};
+		await expect(sessions.revokedAtGitHub("U_test", at, at)).rejects.toThrow();
+		expect(await storage.sessions.get(machine, clock())).toBeUndefined();
+		expect(sessions.isLive(machine)).toBe(false);
+		await sessions.recheckRefusals();
+		await sessions.refusalEnds();
+		expect(ended).toContain(machine);
+		expect(sessions.isLive(machine)).toBe(false);
+	});
+
 	it("serves nothing of their sign-ins after a delete that got no answer though an end begun before it is answered later", async () => {
 		let { storage, sessions, clock, advance } = await fixture();
 		let at = clock();
