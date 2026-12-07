@@ -742,6 +742,57 @@ test("an instruction whose turn the line started while its place there was being
 	expect(call.posted()).toHaveLength(1);
 });
 
+test("an instruction whose place in line isn't saved, and whose notice saying so isn't either, after another save kept its place, is told it may have been read, and its row stays for the next process to run it once", async () => {
+	let h = harness();
+	let instruction = "Also check the appendix.";
+	let call = keyed(h, instruction);
+	// What was last saved, as storage would keep it.
+	let saved: Wire.Entry[] = [];
+	let persist = async () => {
+		saved = structuredClone(h.chat.entries);
+	};
+	h.context.persist = persist;
+	await Chat.send(h.context, socket(), member("@chopin first turn"));
+	await until(() => h.prompts.length === 1);
+	h.chat.agent!.steer = () => Promise.reject(new SteerUnsent("The turn has ended."));
+	// Once its row is saved, another change's save lands with its place, then its own save of that
+	// place fails, and so does the save of the notice that follows.
+	let put = h.line.put.bind(h.line);
+	h.line.put = async (lease, row) => {
+		await put(lease, row);
+		if (!call.posted().some(entry => entry.id === row.entryId)) return;
+		let fails = 0;
+		h.context.persist = async () => {
+			if (fails++ === 0) await persist();
+			if (fails === 2) h.context.persist = persist;
+			throw new Error("the transcript can't be written now");
+		};
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		expect(await call.invoke()).toEqual({ ...UNAVAILABLE, message: UNCONFIRMED });
+	} finally {
+		logged.mockRestore();
+		h.line.put = put;
+	}
+	// Its row stays: what was saved has it waiting.
+	let id = call.posted()[0]!.id;
+	await Bun.sleep(10);
+	expect([...h.line.rows.values()].map(row => row.entryId)).toContain(id);
+	// Killed then: the next process runs it once, after the turn the process before cut off.
+	let next = await reopened({ ...h, chat: { ...h.chat, entries: saved } } as typeof h);
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	next.emit("session.idle");
+	await until(() => next.prompts.length === 2);
+	expect(next.prompts.filter(prompt => prompt.includes(instruction))).toHaveLength(1);
+	// A retry with its key there sends nothing again.
+	call.reopen(next);
+	call.restart();
+	expect(await call.invoke()).toEqual({ ...UNAVAILABLE, message: UNCONFIRMED });
+	expect(call.posted()).toHaveLength(1);
+});
+
 /**
  * Asserts the call waits on a hand-off the Chat holds, then that `shutdown` tells it its instruction
  * reached no turn, leaving nothing in the Chat still waiting.

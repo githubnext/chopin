@@ -3470,14 +3470,11 @@ async function deliver(
  * meanwhile. Answers `reached` once both are saved and it still waits, which is as good as reaching
  * a turn, or once a turn the line started for it meanwhile has begun, its start saved. One whose
  * row or place could not be saved is let go at once, and Chat says so: as last saved, nothing would
- * keep it waiting were this process to stop. That one, one a document being archived or deleted
- * lets go, and one let go meanwhile answer `unread`.
+ * keep it waiting were this process to stop. That one, once that is saved, one a document being
+ * archived or deleted lets go, and one let go meanwhile answer `unread`; one let go whose notice
+ * couldn't be saved either answers `unknown`, as what was last saved may yet run it.
  */
-async function lineUpSaved(
-	context: Room,
-	entry: Wire.Entry,
-	item: Queued,
-): Promise<"reached" | "unread"> {
+async function lineUpSaved(context: Room, entry: Wire.Entry, item: Queued): Promise<Reached> {
 	let { chat } = context;
 	// A document being archived or deleted keeps no line: it is let go at once, saying why.
 	if (chat.lineClosed) {
@@ -3532,7 +3529,6 @@ async function lineUpSaved(
 	}
 	leave(entry);
 	settleItem(item);
-	if (rowKept) dropRow(context, item.entry);
 	// Said with whatever is saved next, closing or not, so it is never let go without a word.
 	say(chat, context.server, context.room, {
 		id: ulid(),
@@ -3541,11 +3537,19 @@ async function lineUpSaved(
 		ts: now(),
 	});
 	announce(context.server, context.room, entry);
-	if (!closing) {
-		await context.persist().catch(err =>
-			console.error("[chat] could not say that a waiting message was not read:", err)
-		);
-	}
+	// Closing, the close saves it, and no row of it was kept.
+	if (closing) return "unread";
+	// Only once that is saved does its row go, and is it known not to be read: until then, a save that
+	// another change made meanwhile may have kept it waiting, with its row, for the next process to run.
+	let said = await context.persist().then(
+		() => true,
+		err => {
+			console.error("[chat] could not say that a waiting message was not read:", err);
+			return false;
+		},
+	);
+	if (!said) return "unknown";
+	if (rowKept) dropRow(context, item.entry);
 	return "unread";
 }
 
