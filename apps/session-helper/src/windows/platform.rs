@@ -1,6 +1,7 @@
 //! What the helper does to Windows, for `Helper`.
 
 use std::collections::HashSet;
+use std::net::SocketAddrV4;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -178,35 +179,40 @@ fn is_namespace_not_found(error: &str) -> bool {
 }
 
 /// The rows of the calling thread's compartment's IPv4 TCP table of `class`, each with its owning process. The buffer is
-/// sized as Windows asks, up to `MAX_TCP_TABLE_BYTES`.
+/// sized as Windows asks, never past `MAX_TCP_TABLE_BYTES`, and the rows are read only as far as the buffer holds them.
 fn tcp_rows(class: TCP_TABLE_CLASS) -> Option<Vec<MIB_TCPROW_OWNER_PID>> {
 	let mut size = 0u32;
 	unsafe {
 		let _ = GetExtendedTcpTable(None, &mut size, false, AF_INET.0 as u32, class, 0);
 	}
-	let mut buffer = vec![0u8; (size as usize).saturating_add(4096).max(4096)];
+	let mut bytes = (size as usize).saturating_add(4096);
 	loop {
-		let mut cap = buffer.len() as u32;
+		if bytes > MAX_TCP_TABLE_BYTES {
+			return None;
+		}
+		// In u32s, so the table Windows writes is aligned for its rows.
+		let mut buffer = vec![0u32; bytes.div_ceil(4)];
+		let mut cap = (buffer.len() * 4) as u32;
 		let rc = unsafe {
 			GetExtendedTcpTable(Some(buffer.as_mut_ptr().cast()), &mut cap, false, AF_INET.0 as u32, class, 0)
 		};
 		if rc == ERROR_INSUFFICIENT_BUFFER.0 {
-			let next = (cap as usize).saturating_add(4096).max(buffer.len() * 2);
-			if next > MAX_TCP_TABLE_BYTES {
-				return None;
-			}
-			buffer.resize(next, 0);
+			bytes = (cap as usize).saturating_add(4096).max(bytes.saturating_mul(2));
 			continue;
 		}
 		if rc != 0 {
 			return None;
 		}
-		break;
+		let offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+		let count = buffer[0] as usize;
+		if count > (buffer.len() * 4 - offset) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>() {
+			return None;
+		}
+		let rows = unsafe {
+			std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(offset).cast::<MIB_TCPROW_OWNER_PID>(), count)
+		};
+		return Some(rows.to_vec());
 	}
-	let table = unsafe { &*(buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
-	let rows: &[MIB_TCPROW_OWNER_PID] =
-		unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
-	Some(rows.to_vec())
 }
 
 /// The user whose process listens on 127.0.0.1:`port` in the host's own compartment. Verifies EVERY listener on
@@ -229,22 +235,33 @@ pub fn listener_user(port: u16) -> Option<String> {
 	owner
 }
 
-/// The user whose process holds the far end of the connection from `local` to `remote`, in the calling thread's
-/// compartment: the one connection whose local end is `remote` and whose remote end is `local`. A connection the far
-/// side hasn't accepted yet is its listener's.
-pub fn connection_peer_user(local: std::net::SocketAddrV4, remote: std::net::SocketAddrV4) -> Option<String> {
-	let address = |a: &std::net::SocketAddrV4| u32::from_ne_bytes(a.ip().octets());
-	let mut rows = tcp_rows(TCP_TABLE_OWNER_PID_CONNECTIONS)?.into_iter().filter(|row| {
+/// The process that holds the far end of the connection from `local` to `remote`, in the calling thread's compartment:
+/// the one connection whose local end is `remote` and whose remote end is `local`. A connection the far side hasn't
+/// accepted yet is its listener's.
+pub fn connection_peer_pid(local: SocketAddrV4, remote: SocketAddrV4) -> Option<u32> {
+	far_end(&tcp_rows(TCP_TABLE_OWNER_PID_CONNECTIONS)?, local, remote)
+}
+
+/// The user whose process holds the far end of the connection from `local` to `remote` (`connection_peer_pid`).
+pub fn connection_peer_user(local: SocketAddrV4, remote: SocketAddrV4) -> Option<String> {
+	process_user(connection_peer_pid(local, remote)?)
+}
+
+/// Of `rows`, the owning process of the one row whose local end is `remote` and whose remote end is `local`; none when
+/// no row or more than one is.
+fn far_end(rows: &[MIB_TCPROW_OWNER_PID], local: SocketAddrV4, remote: SocketAddrV4) -> Option<u32> {
+	let address = |a: &SocketAddrV4| u32::from_ne_bytes(a.ip().octets());
+	let mut matching = rows.iter().filter(|row| {
 		row.dwLocalAddr == address(&remote)
 			&& u16::from_be(row.dwLocalPort as u16) == remote.port()
 			&& row.dwRemoteAddr == address(&local)
 			&& u16::from_be(row.dwRemotePort as u16) == local.port()
 	});
-	let row = rows.next()?;
-	if rows.next().is_some() {
+	let row = matching.next()?;
+	if matching.next().is_some() {
 		return None;
 	}
-	process_user(row.dwOwningPid)
+	Some(row.dwOwningPid)
 }
 
 fn wts_string(session: u32, class: windows::Win32::System::RemoteDesktop::WTS_INFO_CLASS) -> Option<String> {
@@ -541,6 +558,30 @@ mod tests {
 	use super::*;
 	use std::net::{SocketAddr, TcpListener};
 	use windows::Win32::System::Threading::GetCurrentProcessId;
+
+	fn row(local: SocketAddrV4, remote: SocketAddrV4, pid: u32) -> MIB_TCPROW_OWNER_PID {
+		MIB_TCPROW_OWNER_PID {
+			dwState: 5,
+			dwLocalAddr: u32::from_ne_bytes(local.ip().octets()),
+			dwLocalPort: local.port().to_be() as u32,
+			dwRemoteAddr: u32::from_ne_bytes(remote.ip().octets()),
+			dwRemotePort: remote.port().to_be() as u32,
+			dwOwningPid: pid,
+		}
+	}
+
+	#[test]
+	fn the_far_end_is_the_row_with_the_ends_swapped() {
+		let relay = SocketAddrV4::new([127, 0, 0, 1].into(), 50_001);
+		let proxy = SocketAddrV4::new([127, 0, 0, 1].into(), 8_080);
+		let other = SocketAddrV4::new([127, 0, 0, 1].into(), 50_002);
+		let rows = [row(relay, proxy, 10), row(proxy, relay, 20), row(other, proxy, 30), row(proxy, other, 20)];
+		assert_eq!(far_end(&rows, relay, proxy), Some(20));
+		assert_eq!(far_end(&rows, proxy, relay), Some(10));
+		assert_eq!(far_end(&rows, SocketAddrV4::new([127, 0, 0, 1].into(), 50_003), proxy), None);
+		// Two rows for one far end: no answer, rather than either.
+		assert_eq!(far_end(&[row(relay, proxy, 10), row(proxy, relay, 20), row(proxy, relay, 40)], relay, proxy), None);
+	}
 
 	#[test]
 	fn listener_user_identifies_owner_of_loopback_listener() {

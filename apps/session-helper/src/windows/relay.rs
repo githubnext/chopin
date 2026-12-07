@@ -827,12 +827,27 @@ mod tests {
 	fn relay_sends_nothing_when_the_connected_peer_is_not_the_owners() {
 		let upstream = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
 		let upstream_port = upstream.local_addr().unwrap().port();
-		let server = std::thread::spawn(move || {
-			let (mut conn, _) = upstream.accept().unwrap();
+		upstream.set_nonblocking(true).unwrap();
+		// What the proxy gets from the relay's connection, which must come and end with nothing on it.
+		let server = std::thread::spawn(move || -> Result<Vec<u8>, String> {
+			let deadline = Instant::now() + Duration::from_secs(5);
+			let mut conn = loop {
+				match upstream.accept() {
+					Ok((conn, _)) => break conn,
+					Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+						std::thread::sleep(Duration::from_millis(10));
+					}
+					Err(e) => return Err(format!("the relay never connected: {e}")),
+				}
+			};
+			conn.set_nonblocking(false).unwrap();
 			conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
 			let mut got = Vec::new();
-			let _ = conn.read_to_end(&mut got);
-			got
+			match conn.read_to_end(&mut got) {
+				Ok(_) => Ok(got),
+				Err(e) if was_reset(e.kind()) => Ok(got),
+				Err(e) => Err(format!("the relay's connection stayed open: {e}")),
+			}
 		});
 		let total = Arc::new(AtomicUsize::new(0));
 		// The listener passes; the process at the other end of the connection doesn't.
@@ -849,36 +864,65 @@ mod tests {
 		.unwrap();
 
 		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
-		client.write_all(b"hello proxy").unwrap();
 		client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
 		let mut buf = [0u8; 16];
-		assert!(matches!(client.read(&mut buf), Ok(0) | Err(_)));
-		assert!(server.join().unwrap().is_empty(), "the proxy got bytes from a relay whose peer check failed");
+		match client.read(&mut buf) {
+			Ok(0) => {}
+			Err(e) if was_reset(e.kind()) => {}
+			other => panic!("the relay didn't close its client: {other:?}"),
+		}
+		assert_eq!(server.join().unwrap(), Ok(Vec::new()), "the proxy got bytes from a relay whose peer check failed");
 		stop_relay(relay);
 		assert_eq!(total.load(Ordering::SeqCst), 0);
 	}
 
 	#[test]
-	fn the_connected_peer_is_this_process_user_by_the_tcp_table() {
-		let upstream = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
-		let client = TcpStream::connect(upstream.local_addr().unwrap()).unwrap();
+	fn the_tcp_table_names_the_process_at_the_far_end() {
+		use std::io::{BufRead, BufReader};
+		use std::process::{Command, Stdio};
+		// Another process listens, says its port, and accepts once told to.
+		let mut child = Command::new("powershell.exe")
+			.args([
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				"$l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); \
+				 [Console]::Out.WriteLine($l.LocalEndpoint.Port); [Console]::Out.Flush(); \
+				 $null = [Console]::In.ReadLine(); $c = $l.AcceptTcpClient(); \
+				 [Console]::Out.WriteLine('accepted'); [Console]::Out.Flush(); $null = [Console]::In.ReadLine()",
+			])
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut said = BufReader::new(child.stdout.take().unwrap());
+		let mut line = String::new();
+		said.read_line(&mut line).unwrap();
+		let port: u16 = line.trim().parse().unwrap();
+		let client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
 		let (SocketAddr::V4(local), SocketAddr::V4(remote)) =
 			(client.local_addr().unwrap(), client.peer_addr().unwrap())
 		else {
 			panic!("not IPv4");
 		};
-		let me = super::super::sid::process_user(std::process::id());
-		assert!(me.is_some());
+		let peer = super::super::platform::connection_peer_pid;
 		// Not accepted yet, as the relay often finds the proxy's end: the listener's process holds it.
-		assert_eq!(super::super::platform::connection_peer_user(local, remote), me);
-		let (accepted, _) = upstream.accept().unwrap();
-		assert_eq!(super::super::platform::connection_peer_user(local, remote), me);
-		// From the other end, the far end is the client's.
-		assert_eq!(super::super::platform::connection_peer_user(remote, local), me);
+		assert_eq!(peer(local, remote), Some(child.id()));
+		let mut stdin = child.stdin.take().unwrap();
+		stdin.write_all(b"accept\n").unwrap();
+		line.clear();
+		said.read_line(&mut line).unwrap();
+		assert_eq!(line.trim(), "accepted");
+		assert_eq!(peer(local, remote), Some(child.id()));
+		// From the child's end, the far end is this process's.
+		assert_eq!(peer(remote, local), Some(std::process::id()));
 		// No connection has these ends.
-		let none = std::net::SocketAddrV4::new(*local.ip(), 1);
-		assert_eq!(super::super::platform::connection_peer_user(none, remote), None);
-		drop(accepted);
+		assert_eq!(peer(std::net::SocketAddrV4::new(*local.ip(), 1), remote), None);
+		drop(client);
+		let _ = stdin.write_all(b"done\n");
+		drop(stdin);
+		let _ = child.kill();
+		let _ = child.wait();
 	}
 
 	#[test]
