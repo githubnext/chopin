@@ -178,9 +178,13 @@ describe("the holding proxy a browser test overlaps two servers behind", () => {
 		let b = slot("b", false, true);
 		let [port, running] = await proxy({ a, b });
 
-		// Ordinary traffic goes to ready slot a.
+		// Ordinary traffic, plain HTTP on /ws/handover, wrong methods, and noncanonical paths go to ready slot a.
 		expect(await (await fetch(`http://127.0.0.1:${port}/page`)).text()).toBe("a");
-		// /ws/handover routes directly to standby slot b!
+		expect(await (await fetch(`http://127.0.0.1:${port}/ws/handover`)).text()).toBe("a");
+		expect(await (await fetch(`http://127.0.0.1:${port}/ws/handover`, { method: "POST" })).text())
+			.toBe("a");
+		expect(await (await fetch(`http://127.0.0.1:${port}/WS/HANDOVER`)).text()).toBe("a");
+		// Canonical GET WebSocket upgrade on /ws/handover routes directly to standby slot b.
 		let socket = new WebSocket(`ws://127.0.0.1:${port}/ws/handover?channel=doc-1`);
 		let received = Promise.withResolvers<string>();
 		socket.addEventListener("message", event => received.resolve(String(event.data)));

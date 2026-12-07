@@ -105,4 +105,86 @@ describe("the gap a tab's sockets show across a hand-over", () => {
 	it("is nothing at all when no socket was cut", () => {
 		expect(reconnectGaps([open(0, ROOT), hello(5, ROOT)])).toEqual([]);
 	});
+
+	it("pairs an authoritative /ws/handover socket with the room's cut, counting early+final restart notices as one handover", () => {
+		let events: SocketEvent[] = [
+			{ at: 100, key: ROOT, kind: "open", path: "/ws", socket: 1 },
+			{ at: 110, key: ROOT, kind: "hello", path: "/ws", socket: 1 },
+			{ at: 1_635, key: ROOT, kind: "restarting", path: "/ws", socket: 1, early: true },
+			{ at: 1_793, key: ROOT, kind: "restarting", path: "/ws", socket: 1, early: false },
+			{ at: 1_795, key: ROOT, kind: "cut", path: "/ws", socket: 1 },
+			{ at: 1_939, key: ROOT, kind: "open", path: "/ws/handover", socket: 2 },
+			{ at: 1_951, key: ROOT, kind: "hello", path: "/ws/handover", socket: 2 },
+		];
+		let gaps = reconnectGaps(events);
+		expect(gaps).toHaveLength(1);
+		expect(gaps[0]).toMatchObject({
+			key: ROOT,
+			cuts: 1,
+			reopened: 1,
+			closeToOpenMs: 144,
+			restarts: 1,
+			hellos: 1,
+			restartToHelloMs: 158,
+		});
+		expect(reconnectProblems(gaps, LIMIT_MS)).toEqual([]);
+	});
+
+	it("ignores a /ws/handover open that never became authoritative (no hello) so cold-reconnect failures stay detected", () => {
+		let silentHandover: SocketEvent[] = [
+			{ at: 100, key: ROOT, kind: "open", path: "/ws", socket: 1 },
+			{ at: 110, key: ROOT, kind: "hello", path: "/ws", socket: 1 },
+			{ at: 1_635, key: ROOT, kind: "restarting", path: "/ws", socket: 1, early: true },
+			{ at: 1_793, key: ROOT, kind: "restarting", path: "/ws", socket: 1, early: false },
+			{ at: 1_795, key: ROOT, kind: "cut", path: "/ws", socket: 1 },
+			// Standby WS opened but never sent hello: must not satisfy reopen!
+			{ at: 1_850, key: ROOT, kind: "open", path: "/ws/handover", socket: 2 },
+		];
+		expect(reconnectProblems(reconnectGaps(silentHandover), LIMIT_MS)).toEqual([
+			`${ROOT}: closed 1 time(s) and opened again 0`,
+			`${ROOT}: 1 restart frame(s) and 0 hello(s) after them`,
+		]);
+
+		// When the client falls back to cold /ws after a failed /ws/handover open, measure the cold /ws gap.
+		let fallback: SocketEvent[] = [
+			...silentHandover,
+			{ at: 2_100, key: ROOT, kind: "open", path: "/ws", socket: 3 },
+			{ at: 2_120, key: ROOT, kind: "hello", path: "/ws", socket: 3 },
+		];
+		let fallbackGaps = reconnectGaps(fallback);
+		expect(fallbackGaps[0]).toMatchObject({
+			closeToOpenMs: 305,
+			restartToHelloMs: 327,
+		});
+		expect(reconnectProblems(fallbackGaps, LIMIT_MS)).toEqual([]);
+	});
+
+	it("handles zero-gap make-before-break promotion before cut (with or without a trailing 1012)", () => {
+		// S2 opens and greets before S1 gets 1012.
+		let beforeCut: SocketEvent[] = [
+			{ at: 100, key: ROOT, kind: "open", path: "/ws", socket: 1 },
+			{ at: 110, key: ROOT, kind: "hello", path: "/ws", socket: 1 },
+			{ at: 1_635, key: ROOT, kind: "restarting", path: "/ws", socket: 1, early: true },
+			{ at: 1_780, key: ROOT, kind: "open", path: "/ws/handover", socket: 2 },
+			{ at: 1_790, key: ROOT, kind: "hello", path: "/ws/handover", socket: 2 },
+			{ at: 1_793, key: ROOT, kind: "restarting", path: "/ws", socket: 1, early: false },
+			{ at: 1_795, key: ROOT, kind: "cut", path: "/ws", socket: 1 },
+		];
+		let gapsWithCut = reconnectGaps(beforeCut);
+		expect(gapsWithCut[0]).toMatchObject({ closeToOpenMs: 0, restartToHelloMs: 0 });
+		expect(reconnectProblems(gapsWithCut, LIMIT_MS)).toEqual([]);
+
+		// S2 promotes and closes S1 with 1000 so S1 never receives 1012.
+		let withoutCut: SocketEvent[] = [
+			{ at: 100, key: ROOT, kind: "open", path: "/ws", socket: 1 },
+			{ at: 110, key: ROOT, kind: "hello", path: "/ws", socket: 1 },
+			{ at: 1_635, key: ROOT, kind: "restarting", path: "/ws", socket: 1, early: true },
+			{ at: 1_780, key: ROOT, kind: "open", path: "/ws/handover", socket: 2 },
+			{ at: 1_790, key: ROOT, kind: "hello", path: "/ws/handover", socket: 2 },
+		];
+		let gapsWithoutCut = reconnectGaps(withoutCut);
+		expect(gapsWithoutCut).toHaveLength(1);
+		expect(gapsWithoutCut[0]).toMatchObject({ closeToOpenMs: 0, restartToHelloMs: 155 });
+		expect(reconnectProblems(gapsWithoutCut, LIMIT_MS)).toEqual([]);
+	});
 });

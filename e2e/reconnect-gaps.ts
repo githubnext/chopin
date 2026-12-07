@@ -6,10 +6,20 @@
 export type SocketEvent = {
 	/** The page's own clock, in milliseconds. */
 	at: number;
-	/** The kind of socket: its path and the document it is for, never anything that changes. */
+	/**
+	 * The logical socket stream: its path and the document it is for, never anything that changes.
+	 * A make-before-break `/ws/handover` socket shares the room key (`/ws?<channel>`) with the `/ws`
+	 * socket it replaces, while preserving its raw `path` and `socket` id for pairing.
+	 */
 	key: string;
 	/** `cut` is a close with 1012; `restarting` and `hello` are the frames of those names. */
 	kind: "open" | "cut" | "restarting" | "hello";
+	/** Raw WebSocket pathname when captured by the observer (e.g. `"/ws"` or `"/ws/handover"`). */
+	path?: string;
+	/** Per-page WebSocket instance id, used to require a `/ws/handover` open to receive `hello`. */
+	socket?: number;
+	/** True for an early `session:restarting` pre-connect notice (not the cut's close notice). */
+	early?: boolean;
 };
 
 export type SocketGap = {
@@ -42,33 +52,79 @@ export function reconnectGaps(events: SocketEvent[]): SocketGap[] {
 	let gaps: SocketGap[] = [];
 	for (let key of new Set(events.map(event => event.key))) {
 		let mine = events.filter(event => event.key === key).sort(byTime);
+		// A `/ws/handover` pre-connect only counts as reopening the room once that exact socket
+		// instance receives `session:hello` (becomes authoritative), never merely on `open`.
+		let authoritativeHandover = new Set<number>();
+		for (let event of mine) {
+			if (event.path === "/ws/handover" && event.kind === "hello" && event.socket !== undefined) {
+				authoritativeHandover.add(event.socket);
+			}
+		}
+		let isAuthoritativeHandover = (event: SocketEvent) =>
+			event.path === "/ws/handover"
+			&& event.socket !== undefined
+			&& authoritativeHandover.has(event.socket);
+
+		let earlyRestarts = mine.filter(event => event.kind === "restarting" && event.early === true);
+		let finalRestarts = mine.filter(event => event.kind === "restarting" && event.early !== true);
 		let cuts = mine.filter(event => event.kind === "cut");
-		if (cuts.length === 0) continue;
+		if (cuts.length === 0) {
+			// Ordering B (make-before-break): if S2 promoted on `/ws/handover` and became authoritative
+			// before S1 received `1012`, S1 was closed locally with `1000` (no cut). Still measure the
+			// early-notice -> hello turnaround so the handover is verified against `limitMs`.
+			if (earlyRestarts.length === 0) continue;
+			let earlyAt = earlyRestarts[0]!.at;
+			let promotedOpens = mine.filter(event =>
+				event.kind === "open" && isAuthoritativeHandover(event) && event.at >= earlyAt
+			);
+			if (promotedOpens.length === 0) continue;
+			let promotedHellos = mine.filter(event =>
+				event.kind === "hello" && isAuthoritativeHandover(event) && event.at >= earlyAt
+			).slice(0, earlyRestarts.length);
+			gaps.push({
+				key,
+				cuts: 0,
+				reopened: promotedOpens.length,
+				closeToOpenMs: 0,
+				restarts: earlyRestarts.length,
+				hellos: promotedHellos.length,
+				greets: true,
+				...(promotedHellos.length === earlyRestarts.length && promotedHellos.length > 0
+					? { restartToHelloMs: promotedHellos.at(-1)!.at - earlyAt }
+					: {}),
+			});
+			continue;
+		}
 		let closedAt = cuts[0]!.at;
-		let reopened = mine.filter(event => event.kind === "open" && event.at >= closedAt).slice(
-			0,
-			cuts.length,
-		);
-		let restarts = mine.filter(event => event.kind === "restarting");
+		let earlyAt = earlyRestarts[0]?.at;
+		let reopened = mine.filter(event =>
+			event.kind === "open"
+			&& (event.path === "/ws/handover"
+				? isAuthoritativeHandover(event) && event.at >= (earlyAt ?? closedAt)
+				: event.at >= closedAt)
+		).slice(0, cuts.length);
+		let restarts = finalRestarts.length > 0 ? finalRestarts : earlyRestarts;
 		let restartedAt = restarts[0]?.at;
 		let hellos = restartedAt === undefined
 			? []
-			: mine.filter(event => event.kind === "hello" && event.at >= restartedAt).slice(
-				0,
-				restarts.length,
-			);
+			: mine.filter(event =>
+				event.kind === "hello"
+				&& (isAuthoritativeHandover(event)
+					? event.at >= (earlyAt ?? restartedAt)
+					: event.at >= restartedAt)
+			).slice(0, restarts.length);
 		gaps.push({
 			key,
 			cuts: cuts.length,
 			reopened: reopened.length,
 			...(reopened.length === cuts.length
-				? { closeToOpenMs: reopened.at(-1)!.at - closedAt }
+				? { closeToOpenMs: Math.max(0, reopened.at(-1)!.at - closedAt) }
 				: {}),
 			restarts: restarts.length,
 			hellos: hellos.length,
 			greets: mine.some(event => event.kind === "hello"),
 			...(restartedAt !== undefined && hellos.length === restarts.length && hellos.length > 0
-				? { restartToHelloMs: hellos.at(-1)!.at - restartedAt }
+				? { restartToHelloMs: Math.max(0, hellos.at(-1)!.at - restartedAt) }
 				: {}),
 		});
 	}

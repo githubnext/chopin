@@ -35,28 +35,29 @@ Your reverse proxy must actively poll `/api/health/ready` at an interval shorter
 The following snippet from [`deploy/overlap/Caddyfile`](../deploy/overlap/Caddyfile) shows a verified Caddy 2.11 configuration:
 
 ```caddyfile
-@handover path /ws/handover
-handle @handover {
-	reverse_proxy chopin-a:8787 chopin-b:8787 {
-		lb_policy first
-		lb_try_duration 5s
-		lb_try_interval 25ms
-		health_uri /api/health/handover
-		health_interval 100ms
-		health_timeout 1s
-		health_status 200
-	}
+@handover {
+	method GET
+	header_regexp Connection (?i)(?:^|,)\s*upgrade\s*(?:,|$)
+	header_regexp Upgrade (?i)^websocket$
+	expression `{http.request.orig_uri} == "/ws/handover" || {http.request.orig_uri}.startsWith("/ws/handover?")`
 }
-handle {
-	reverse_proxy chopin-a:8787 chopin-b:8787 {
-		lb_policy first
-		lb_try_duration 5s
-		lb_try_interval 25ms
-		health_uri /api/health/ready
-		health_interval 100ms
-		health_timeout 1s
-		health_status 200
-	}
+reverse_proxy @handover chopin-a:8787 chopin-b:8787 {
+	lb_policy first
+	lb_try_duration 5s
+	lb_try_interval 25ms
+	health_uri /api/health/handover
+	health_interval 100ms
+	health_timeout 1s
+	health_status 200
+}
+reverse_proxy chopin-a:8787 chopin-b:8787 {
+	lb_policy first
+	lb_try_duration 5s
+	lb_try_interval 25ms
+	health_uri /api/health/ready
+	health_interval 100ms
+	health_timeout 1s
+	health_status 200
 }
 handle_errors 503 {
 	header Retry-After 5

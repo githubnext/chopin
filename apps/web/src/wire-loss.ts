@@ -92,6 +92,24 @@ export type Denial = "authentication" | "denied";
 export const HANDOVER_PATH = "/ws/handover" as const;
 
 /**
+ * How long a client waits for a speculative `/ws/handover` socket after the old socket has closed
+ * before discarding it and falling back to ordinary `/ws` reconnect (`RESCUE_AT`, 1200 ms).
+ */
+export const HANDOVER_FALLBACK_MS = 1200;
+
+/**
+ * Bounds the post-close wait for a speculative `/ws/handover` socket by `HANDOVER_FALLBACK_MS`
+ * and the server's `reconnectWithinMs` hint (`said`).
+ */
+export function handoverFallbackDelay(said?: unknown): number {
+	if (typeof said !== "number" || !Number.isFinite(said) || said <= 0) {
+		return HANDOVER_FALLBACK_MS;
+	}
+	if (said >= HANDOVER_FALLBACK_MS) return HANDOVER_FALLBACK_MS;
+	return Math.ceil(said);
+}
+
+/**
  * Validates `session:restarting`'s optional `nextPath`: accepts only the literal `"/ws/handover"`.
  * Any other path, full URL, protocol-relative string, query string, or non-string is rejected.
  */
