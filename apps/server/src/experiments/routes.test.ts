@@ -3593,6 +3593,48 @@ test("a push's build that left no base, whose writer stopped before storage stop
 		expect((await other.ask("/api/connector/base-build")).status).toBe(200);
 	}));
 
+test("a push and a sweep for the same revision hand it to one build, whichever reads storage last", () =>
+	withImds(async fixture => {
+		let { context, builder } = await builderPool(fixture);
+		await context.storage.machines.baseAsked(context.lease, {
+			repositoryId: "repo",
+			os: "linux",
+			image: IMAGE,
+			repositoryOwner: "org",
+			repositoryName: "repo",
+			askedAt: new Date(),
+		});
+		// The push's read of the base's last build comes back after the sweep's.
+		let read = context.storage.machines.baseRetryLeft.bind(context.storage.machines);
+		let held: PromiseWithResolvers<void> | undefined = Promise.withResolvers<void>();
+		let reading = Promise.withResolvers<void>();
+		context.storage.machines.baseRetryLeft = async (...args) => {
+			let late = held;
+			held = undefined;
+			if (late) {
+				reading.resolve();
+				await late.promise;
+			}
+			return await read(...args);
+		};
+		let late = held;
+		let pushed = context.runtime.recordBasePush({ id: "repo", owner: "org", name: "repo" }, PUSH);
+		await reading.promise;
+		await context.runtime.sweep();
+		let { ask } = await builder("vm-builder", crypto.randomUUID());
+		let job = await (await ask("/api/connector/base-build")).json();
+		late.resolve();
+		expect(await pushed).toBe(1);
+		// The build leaves no base: nothing follows it as though another push came.
+		expect(
+			(await ask("/api/connector/base-build/result", { lease: job.leaseId, failed: true })).status,
+		)
+			.toBe(204);
+		let other = await builder("vm-builder-2", crypto.randomUUID());
+		context.clock.offset += 15 * 60_000;
+		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
+	}));
+
 test("the daily pass builds a base a Planner asked for this week, and none asked for only before then", () =>
 	withImds(async fixture => {
 		let { context, builder } = await builderPool(fixture);
