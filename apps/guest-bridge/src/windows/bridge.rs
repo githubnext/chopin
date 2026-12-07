@@ -16,8 +16,8 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{
 	GetTokenInformation, RevertToSelf, SecurityIdentification, TokenImpersonationLevel, TokenSessionId, TokenUser,
-	DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_IMPERSONATION_LEVEL, TOKEN_QUERY,
-	TOKEN_USER,
+	DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+	SECURITY_IMPERSONATION_LEVEL, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
 	CreateFileW, QueryDosDeviceW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
@@ -33,7 +33,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use super::{log, OwnedHandle, Settings};
-use crate::gate::{device_dacl_shut, is_launcher, is_preamble, PREAMBLE, SERVICE_SID};
+use crate::gate::{device_shut, is_launcher, is_preamble, PREAMBLE, SERVICE_SID};
 
 /// The pipe the launcher's lanes connect to.
 pub const PIPE: &str = r"\\.\pipe\chopin-guest-launcher";
@@ -76,8 +76,25 @@ extern "system" {
 	fn send(socket: Socket, buffer: *const u8, length: i32, flags: i32) -> i32;
 	fn shutdown(socket: Socket, how: i32) -> i32;
 	fn closesocket(socket: Socket) -> i32;
+	fn ioctlsocket(socket: Socket, command: i32, argument: *mut u32) -> i32;
+	fn select(count: i32, read: *mut FdSet, write: *mut FdSet, error: *mut FdSet, timeout: *const TimeVal) -> i32;
 	fn WSAGetLastError() -> i32;
 }
+#[repr(C)]
+struct FdSet {
+	count: u32,
+	sockets: [Socket; 64],
+}
+#[repr(C)]
+struct TimeVal {
+	seconds: i32,
+	microseconds: i32,
+}
+/// FIONBIO: a socket's calls answer at once instead of waiting.
+const FIONBIO: i32 = 0x8004667Eu32 as i32;
+const WSAEWOULDBLOCK: i32 = 10035;
+/// How often a wait on a socket looks again at whether its connection, or the service, has ended.
+const SOCKET_WAIT: Duration = Duration::from_millis(100);
 #[repr(C)]
 struct UnicodeString {
 	length: u16,
@@ -106,8 +123,8 @@ impl Drop for VsockSocket {
 	}
 }
 
-/// The vsock device's DACL, as Windows writes it.
-pub fn device_dacl() -> Result<String, String> {
+/// The vsock device's owner and DACL, as an open handle to it reads them (`O:...D:...`).
+pub fn device_security() -> Result<String, String> {
 	let device = HSTRING::from(r"\\.\Viosock");
 	let handle = unsafe {
 		CreateFileW(
@@ -122,31 +139,16 @@ pub fn device_dacl() -> Result<String, String> {
 	}
 	.map_err(|e| format!("the VirtIO socket device can't be opened: {e}"))?;
 	let handle = OwnedHandle(handle);
+	let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 	let mut descriptor = PSECURITY_DESCRIPTOR::default();
-	let status = unsafe {
-		GetSecurityInfo(
-			handle.0,
-			SE_KERNEL_OBJECT,
-			DACL_SECURITY_INFORMATION,
-			None,
-			None,
-			None,
-			None,
-			Some(&mut descriptor),
-		)
-	};
+	let status =
+		unsafe { GetSecurityInfo(handle.0, SE_KERNEL_OBJECT, what, None, None, None, None, Some(&mut descriptor)) };
 	if status.is_err() {
 		return Err(format!("the VirtIO socket device's security can't be read ({status:?})"));
 	}
 	let mut text = PWSTR::null();
 	let converted = unsafe {
-		ConvertSecurityDescriptorToStringSecurityDescriptorW(
-			descriptor,
-			SDDL_REVISION_1,
-			DACL_SECURITY_INFORMATION,
-			&mut text,
-			None,
-		)
+		ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1, what, &mut text, None)
 	};
 	unsafe {
 		let _ = LocalFree(Some(HLOCAL(descriptor.0)));
@@ -159,13 +161,15 @@ pub fn device_dacl() -> Result<String, String> {
 	Ok(value)
 }
 
-/// Refuses unless the vsock device is open to SYSTEM and this service alone.
+/// Refuses unless the vsock device is shut (`device_shut`).
 pub fn check_device() -> Result<(), String> {
-	let dacl = device_dacl()?;
-	if device_dacl_shut(&dacl) {
+	let security = device_security()?;
+	if device_shut(&security) {
 		Ok(())
 	} else {
-		Err(format!("the VirtIO socket device's security is {dacl}, not SYSTEM's and {SERVICE_SID}'s alone"))
+		Err(format!(
+			"the VirtIO socket device's owner and DACL are {security}, not SYSTEM's or the administrators' with only SYSTEM and {SERVICE_SID} (read and write) allowed"
+		))
 	}
 }
 
@@ -182,8 +186,9 @@ struct Pool {
 }
 
 impl Pool {
-	/// Takes an idle lane, waiting until one is there or `wait` has passed.
-	fn take(&self, wait: Duration) -> Option<Arc<Idle>> {
+	/// Takes an idle lane, waiting until one is there, `wait` has passed or the service is stopping. The host's
+	/// connections wait their turn behind it, which at 4 lanes is at most 5 s each.
+	fn take(&self, wait: Duration, stopping: &AtomicBool) -> Option<Arc<Idle>> {
 		let deadline = Instant::now() + wait;
 		let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
 		loop {
@@ -191,7 +196,7 @@ impl Pool {
 				return Some(lane);
 			}
 			let left = deadline.saturating_duration_since(Instant::now());
-			if left.is_zero() {
+			if left.is_zero() || stopping.load(Ordering::SeqCst) {
 				return None;
 			}
 			idle = self.more.wait_timeout(idle, left).unwrap_or_else(|e| e.into_inner()).0;
@@ -211,13 +216,16 @@ fn event() -> Result<OwnedHandle, String> {
 	unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map(OwnedHandle).map_err(|e| format!("no event: {e}"))
 }
 
-/// Waits for an overlapped operation on `handle` until it completes, `stop` signals or `timeout` passes. On stop or
-/// timeout it cancels the operation and waits for the cancellation, so the caller's OVERLAPPED and buffer stay valid.
-fn finish(handle: HANDLE, overlapped: &OVERLAPPED, stop: HANDLE, timeout: Option<Duration>) -> Option<u32> {
+/// Waits for an overlapped operation on `handle` until it completes, any of `wake` signals (the service's stop, a
+/// connection's end) or `timeout` passes. On a wake or timeout it cancels the operation and waits for the cancellation,
+/// so the caller's OVERLAPPED and buffer stay valid.
+fn finish(handle: HANDLE, overlapped: &OVERLAPPED, wake: &[HANDLE], timeout: Option<Duration>) -> Option<u32> {
 	let ms = timeout.map_or(INFINITE, |t| t.as_millis().clamp(1, u32::MAX as u128 - 1) as u32);
-	let signaled = unsafe { WaitForMultipleObjects(&[stop, overlapped.hEvent], false, ms) };
+	let mut waits = wake.to_vec();
+	waits.push(overlapped.hEvent);
+	let signaled = unsafe { WaitForMultipleObjects(&waits, false, ms) };
 	let mut done = 0u32;
-	if signaled.0 == WAIT_OBJECT_0.0 + 1 {
+	if signaled.0 == WAIT_OBJECT_0.0 + wake.len() as u32 {
 		return unsafe { GetOverlappedResult(handle, overlapped, &mut done, false) }.ok().map(|()| done);
 	}
 	unsafe {
@@ -227,8 +235,8 @@ fn finish(handle: HANDLE, overlapped: &OVERLAPPED, stop: HANDLE, timeout: Option
 	None
 }
 
-/// Reads into `buffer` from the pipe: the bytes read, or None on its end, an error, stop or timeout.
-fn read(pipe: HANDLE, buffer: &mut [u8], io: HANDLE, stop: HANDLE, timeout: Option<Duration>) -> Option<usize> {
+/// Reads into `buffer` from the pipe: the bytes read, or None on its end, an error, a wake or timeout.
+fn read(pipe: HANDLE, buffer: &mut [u8], io: HANDLE, wake: &[HANDLE], timeout: Option<Duration>) -> Option<usize> {
 	unsafe {
 		let _ = ResetEvent(io);
 	}
@@ -237,14 +245,14 @@ fn read(pipe: HANDLE, buffer: &mut [u8], io: HANDLE, stop: HANDLE, timeout: Opti
 	match unsafe { ReadFile(pipe, Some(buffer), Some(&mut got), Some(&mut overlapped)) } {
 		Ok(()) => (got > 0).then_some(got as usize),
 		Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-			finish(pipe, &overlapped, stop, timeout).filter(|&n| n > 0).map(|n| n as usize)
+			finish(pipe, &overlapped, wake, timeout).filter(|&n| n > 0).map(|n| n as usize)
 		}
 		Err(_) => None,
 	}
 }
 
-/// Writes all of `data` to the pipe.
-fn write(pipe: HANDLE, mut data: &[u8], io: HANDLE, stop: HANDLE) -> bool {
+/// Writes all of `data` to the pipe, unless a wake comes first.
+fn write(pipe: HANDLE, mut data: &[u8], io: HANDLE, wake: &[HANDLE]) -> bool {
 	while !data.is_empty() {
 		unsafe {
 			let _ = ResetEvent(io);
@@ -253,7 +261,7 @@ fn write(pipe: HANDLE, mut data: &[u8], io: HANDLE, stop: HANDLE) -> bool {
 		let mut put = 0u32;
 		let wrote = match unsafe { WriteFile(pipe, Some(data), Some(&mut put), Some(&mut overlapped)) } {
 			Ok(()) => put,
-			Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => match finish(pipe, &overlapped, stop, None) {
+			Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => match finish(pipe, &overlapped, wake, None) {
 				Some(n) => n,
 				None => return false,
 			},
@@ -263,6 +271,72 @@ fn write(pipe: HANDLE, mut data: &[u8], io: HANDLE, stop: HANDLE) -> bool {
 			return false;
 		}
 		data = &data[wrote as usize..];
+	}
+	true
+}
+
+/// Whether `socket`, non-blocking, can be read (or written, `write`) within `SOCKET_WAIT`: Some(true) when it can,
+/// Some(false) when the wait passed, None on an error.
+fn socket_ready(socket: Socket, write: bool) -> Option<bool> {
+	let mut set = FdSet { count: 1, sockets: [0; 64] };
+	set.sockets[0] = socket;
+	let mut errors = FdSet { count: 1, sockets: [0; 64] };
+	errors.sockets[0] = socket;
+	let wait = TimeVal { seconds: 0, microseconds: SOCKET_WAIT.as_micros() as i32 };
+	let (read_set, write_set): (*mut FdSet, *mut FdSet) =
+		if write { (std::ptr::null_mut(), &mut set) } else { (&mut set, std::ptr::null_mut()) };
+	match unsafe { select(0, read_set, write_set, &mut errors, &wait) } {
+		0 => Some(false),
+		n if n > 0 && errors.count == 0 => Some(true),
+		_ => None,
+	}
+}
+
+/// Makes `socket` non-blocking, so no call on it waits past `SOCKET_WAIT`.
+fn non_blocking(socket: Socket) -> bool {
+	let mut on = 1u32;
+	unsafe { ioctlsocket(socket, FIONBIO, &mut on) == 0 }
+}
+
+/// One connection's end, which either direction, or the service's stop, sets once and every wait of both
+/// directions sees from then on.
+struct Ending {
+	ended: AtomicBool,
+	event: OwnedHandle,
+}
+
+impl Ending {
+	fn new() -> Result<Ending, String> {
+		Ok(Ending { ended: AtomicBool::new(false), event: event()? })
+	}
+	fn end(&self) {
+		self.ended.store(true, Ordering::SeqCst);
+		unsafe {
+			let _ = SetEvent(self.event.0);
+		}
+	}
+	fn ended(&self, stopping: &AtomicBool) -> bool {
+		self.ended.load(Ordering::SeqCst) || stopping.load(Ordering::SeqCst)
+	}
+}
+
+/// Sends all of `data` to the host's connection, waiting while it can take no more, until the connection or the
+/// service ends.
+fn send_all(host: Socket, mut data: &[u8], ending: &Ending, stopping: &AtomicBool) -> bool {
+	while !data.is_empty() {
+		if ending.ended(stopping) {
+			return false;
+		}
+		let sent = unsafe { send(host, data.as_ptr(), data.len() as i32, 0) };
+		if sent > 0 {
+			data = &data[sent as usize..];
+		} else if sent < 0 && unsafe { WSAGetLastError() } == WSAEWOULDBLOCK {
+			if socket_ready(host, true).is_none() {
+				return false;
+			}
+		} else {
+			return false;
+		}
 	}
 	true
 }
@@ -417,89 +491,96 @@ fn connect(pipe: HANDLE, io: HANDLE, stop: HANDLE) -> bool {
 	match unsafe { ConnectNamedPipe(pipe, Some(&mut overlapped)) } {
 		Ok(()) => true,
 		Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
-		Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => finish(pipe, &overlapped, stop, None).is_some(),
+		Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => finish(pipe, &overlapped, &[stop], None).is_some(),
 		Err(_) => false,
 	}
 }
 
-/// Relays bytes between the host's connection and the lane until either ends, then ends both.
-fn relay(pipe: HANDLE, host: VsockSocket, stop: HANDLE) {
-	let pipe_raw = pipe.0 as usize;
-	let stop_raw = stop.0 as usize;
-	let host_raw = host.0;
-	let up = std::thread::spawn(move || {
-		// Host to launcher.
-		let pipe = HANDLE(pipe_raw as *mut core::ffi::c_void);
-		let stop = HANDLE(stop_raw as *mut core::ffi::c_void);
-		let Ok(io) = event() else { return };
-		let mut buffer = vec![0u8; 64 * 1024];
-		loop {
-			let n = unsafe { recv(host_raw, buffer.as_mut_ptr(), buffer.len() as i32, 0) };
-			if n <= 0 || !write(pipe, &buffer[..n as usize], io.0, stop) {
-				break;
+/// Relays bytes between the host's connection and the lane until either ends or the service stops, then ends both.
+/// The end is the pair's own, so no read or write of either direction, started before it or after, outlasts it.
+fn relay(pipe: HANDLE, host: VsockSocket, stop: HANDLE, stopping: Arc<AtomicBool>) {
+	let Ok(ending) = Ending::new().map(Arc::new) else { return };
+	if !non_blocking(host.0) {
+		log("a host connection couldn't be made non-blocking; closed");
+		return;
+	}
+	let (pipe_raw, stop_raw, host_raw) = (pipe.0 as usize, stop.0 as usize, host.0);
+	let up = {
+		let (ending, stopping) = (ending.clone(), stopping.clone());
+		std::thread::spawn(move || {
+			// Host to launcher.
+			let pipe = HANDLE(pipe_raw as *mut core::ffi::c_void);
+			let wake = [HANDLE(stop_raw as *mut core::ffi::c_void), ending.event.0];
+			if let Ok(io) = event() {
+				let mut buffer = vec![0u8; 64 * 1024];
+				while !ending.ended(&stopping) {
+					match socket_ready(host_raw, false) {
+						Some(false) => continue,
+						None => break,
+						Some(true) => {}
+					}
+					let n = unsafe { recv(host_raw, buffer.as_mut_ptr(), buffer.len() as i32, 0) };
+					if n < 0 && unsafe { WSAGetLastError() } == WSAEWOULDBLOCK {
+						continue;
+					}
+					if n <= 0 || !write(pipe, &buffer[..n as usize], io.0, &wake) {
+						break;
+					}
+				}
 			}
-		}
-		unsafe {
-			let _ = CancelIoEx(pipe, None);
-			shutdown(host_raw, 2);
-		}
-	});
+			ending.end();
+		})
+	};
 	// Launcher to host.
 	if let Ok(io) = event() {
+		let wake = [stop, ending.event.0];
 		let mut buffer = vec![0u8; 64 * 1024];
-		while let Some(n) = read(pipe, &mut buffer, io.0, stop, None) {
-			let mut sent = 0usize;
-			while sent < n {
-				let wrote = unsafe { send(host_raw, buffer[sent..n].as_ptr(), (n - sent) as i32, 0) };
-				if wrote <= 0 {
-					break;
-				}
-				sent += wrote as usize;
-			}
-			if sent < n {
+		while let Some(n) = read(pipe, &mut buffer, io.0, &wake, None) {
+			if !send_all(host.0, &buffer[..n], &ending, &stopping) {
 				break;
 			}
 		}
 	}
-	unsafe {
-		shutdown(host_raw, 2);
-		let _ = CancelIoEx(pipe, None);
-	}
+	ending.end();
 	let _ = up.join();
+	unsafe {
+		shutdown(host.0, 2);
+	}
 	drop(host);
 }
 
-/// One lane's life, again and again until stop: an instance of the pipe, its client checked, offered to the host
-/// while idle, relayed once paired, then ended. A paired lane is never offered again.
-fn lane(
-	pool: Arc<Pool>,
-	settings: Arc<Settings>,
-	attributes: SendAttributes,
-	stop: HANDLE,
-	first: bool,
-	stopping: Arc<AtomicBool>,
-) {
-	let mut first = first;
+/// Logs a refused lane: the first, then at most one line a minute with how many more there were, so a client that
+/// keeps trying can't fill the log.
+fn log_refused(why: &str) {
+	static REFUSED: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+	let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+	match refused.as_mut() {
+		Some((since, more)) if since.elapsed() < Duration::from_secs(60) => *more += 1,
+		Some((since, more)) => {
+			log(&format!("a lane was refused: {why} ({} more refused in the last minute)", *more));
+			*since = Instant::now();
+			*more = 0;
+		}
+		None => {
+			log(&format!("a lane was refused: {why}"));
+			*refused = Some((Instant::now(), 0));
+		}
+	}
+}
+
+/// One lane's life, again and again until stop, on the one instance of the pipe `pipe`, which the lane keeps for
+/// as long as the service runs, so the pipe's name never goes free: its client checked, offered to the host while
+/// idle, relayed once paired, then disconnected. A paired connection is never offered again.
+fn lane(pool: Arc<Pool>, settings: Arc<Settings>, pipe: OwnedHandle, stop: HANDLE, stopping: Arc<AtomicBool>) {
+	let Ok(io) = event() else { return };
+	let disconnect = || unsafe {
+		let _ = DisconnectNamedPipe(pipe.0);
+	};
 	while !stopping.load(Ordering::SeqCst) {
-		let pipe = match instance(&attributes.0, first) {
-			Ok(pipe) => pipe,
-			Err(error) => {
-				log(&error);
-				if first {
-					// Someone else holds the name: the bridge doesn't serve on a pipe it didn't make.
-					stopping.store(true, Ordering::SeqCst);
-					unsafe {
-						let _ = SetEvent(stop);
-					}
-					return;
-				}
-				std::thread::sleep(Duration::from_secs(1));
-				continue;
-			}
-		};
-		first = false;
-		let Ok(io) = event() else { return };
 		if !connect(pipe.0, io.0, stop) {
+			// A client that came and went before the wait: clear the instance and wait again.
+			disconnect();
+			std::thread::sleep(Duration::from_millis(50));
 			continue;
 		}
 		let mut line = [0u8; 64];
@@ -512,24 +593,20 @@ fn lane(
 				break;
 			}
 			// Exactly the preamble's bytes, so no byte of what follows is read here.
-			match read(pipe.0, &mut line[got..PREAMBLE.len()], io.0, stop, Some(left)) {
+			match read(pipe.0, &mut line[got..PREAMBLE.len()], io.0, &[stop], Some(left)) {
 				Some(n) => got += n,
 				None => break,
 			}
 			ok = got == PREAMBLE.len() && is_preamble(&line[..got]);
 		}
 		if !ok {
-			log("a lane didn't send the preamble in time; closed");
-			unsafe {
-				let _ = DisconnectNamedPipe(pipe.0);
-			}
+			log_refused("it didn't send the preamble in time");
+			disconnect();
 			continue;
 		}
 		if let Err(why) = verify(pipe.0, &settings) {
-			log(&format!("a lane was refused: {why}"));
-			unsafe {
-				let _ = DisconnectNamedPipe(pipe.0);
-			}
+			log_refused(&why);
+			disconnect();
 			continue;
 		}
 		let Ok(paired_event) = event() else { return };
@@ -563,7 +640,7 @@ fn lane(
 		let host = idle.paired.lock().unwrap_or_else(|e| e.into_inner()).take();
 		if signaled == 1 && got == 0 {
 			if let Some(host) = host {
-				relay(pipe.0, host, stop);
+				relay(pipe.0, host, stop, stopping.clone());
 				log("a host connection ended");
 			}
 		} else {
@@ -572,16 +649,16 @@ fn lane(
 			pool.withdraw(&idle);
 			drop(host);
 		}
-		unsafe {
-			let _ = DisconnectNamedPipe(pipe.0);
-		}
+		disconnect();
 	}
 }
 
-/// SECURITY_ATTRIBUTES the lane threads share; the descriptor it points to lives as long as the service.
-#[derive(Clone, Copy)]
+/// SECURITY_ATTRIBUTES the instances are made with; the descriptor it points to lives as long as the service.
 struct SendAttributes(SECURITY_ATTRIBUTES);
-unsafe impl Send for SendAttributes {}
+
+/// An instance of the pipe, handed to the lane that keeps it.
+struct SendHandle(OwnedHandle);
+unsafe impl Send for SendHandle {}
 
 /// Serves until `stop` signals: checks the device, makes the lanes' pipe and the host's listener, then pairs each host
 /// connection with an idle lane. `ready` is called once both exist.
@@ -608,17 +685,25 @@ pub fn serve(settings: Settings, stop: HANDLE, stopping: Arc<AtomicBool>, ready:
 		return Err(format!("vsock port {PORT} can't be listened on (Winsock error {})", unsafe { WSAGetLastError() }));
 	}
 
+	// Every instance the lanes use, made here before anything is served: the first only if the name is free, so
+	// the bridge never serves on a pipe someone else made, and all of them kept until the service stops, so the
+	// name never goes free while it runs.
+	let mut instances = Vec::new();
+	for index in 0..LANES {
+		instances.push(SendHandle(instance(&attributes.0, index == 0)?));
+	}
+	if !non_blocking(listener.0) {
+		return Err(format!("vsock port {PORT}'s listener can't be made non-blocking"));
+	}
+
 	let stop_raw = stop.0 as usize;
 	let mut lanes = Vec::new();
-	for index in 0..LANES {
+	for pipe in instances {
 		let (pool, settings, stopping) = (pool.clone(), settings.clone(), stopping.clone());
 		lanes.push(std::thread::spawn(move || {
-			lane(pool, settings, attributes, HANDLE(stop_raw as *mut core::ffi::c_void), index == 0, stopping)
+			let pipe = pipe;
+			lane(pool, settings, pipe.0, HANDLE(stop_raw as *mut core::ffi::c_void), stopping)
 		}));
-		if index == 0 {
-			// The first instance, made with FILE_FLAG_FIRST_PIPE_INSTANCE, before the others.
-			std::thread::sleep(Duration::from_millis(200));
-		}
 	}
 	ready();
 	log(&format!("serving vsock port {PORT} for {}", settings.launcher));
@@ -628,14 +713,18 @@ pub fn serve(settings: Settings, stop: HANDLE, stopping: Arc<AtomicBool>, ready:
 		let (pool, stopping) = (pool.clone(), stopping.clone());
 		std::thread::spawn(move || {
 			while !stopping.load(Ordering::SeqCst) {
+				match socket_ready(listening, false) {
+					Some(true) => {}
+					Some(false) => continue,
+					None => {
+						std::thread::sleep(SOCKET_WAIT);
+						continue;
+					}
+				}
 				let mut peer = SockaddrVm::default();
 				let mut length = std::mem::size_of::<SockaddrVm>() as i32;
 				let accepted = unsafe { accept(listening, &mut peer, &mut length) };
 				if accepted == INVALID_SOCKET {
-					if stopping.load(Ordering::SeqCst) {
-						break;
-					}
-					std::thread::sleep(Duration::from_millis(100));
 					continue;
 				}
 				let host = VsockSocket(accepted);
@@ -643,7 +732,7 @@ pub fn serve(settings: Settings, stop: HANDLE, stopping: Arc<AtomicBool>, ready:
 					log(&format!("refused a vsock connection from CID {}", peer.cid));
 					continue;
 				}
-				match pool.take(PAIR_WAIT) {
+				match pool.take(PAIR_WAIT, &stopping) {
 					Some(lane) => {
 						*lane.paired.lock().unwrap_or_else(|e| e.into_inner()) = Some(host);
 						unsafe {
@@ -660,8 +749,9 @@ pub fn serve(settings: Settings, stop: HANDLE, stopping: Arc<AtomicBool>, ready:
 		WaitForMultipleObjects(&[stop], false, INFINITE);
 	}
 	stopping.store(true, Ordering::SeqCst);
-	drop(listener);
+	pool.more.notify_all();
 	let _ = accepter.join();
+	drop(listener);
 	for lane in lanes {
 		let _ = lane.join();
 	}
