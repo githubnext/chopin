@@ -161,15 +161,17 @@ export function credentialFormContract(name: string, factory: StorageFactory) {
 					...repositoryLogin,
 					ciphertext: local(),
 				});
+				// A change of its deadline or state keeps the sealed password storage keeps.
 				expect(
-					await refused(
-						storage.repositoryLogins.put(lease, {
-							...stored,
-							ciphertext: underVault(form),
-							revision: 2,
-						}, 1),
-					),
-				).toBeInstanceOf(CredentialFormFenced);
+					await storage.repositoryLogins.put(lease, {
+						...stored,
+						ciphertext: underVault(form),
+						revision: 2,
+					}, 1),
+				).toBe(true);
+				expect((await storage.repositoryLogins.get(stored.role))?.ciphertext).toEqual(
+					stored.ciphertext,
+				);
 
 				// A machine's database login: no release seals a new one, but the column is fenced too,
 				// and a write that keeps the value it read goes through.

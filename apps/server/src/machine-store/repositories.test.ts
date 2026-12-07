@@ -451,13 +451,16 @@ describe("repository database logins", () => {
 		expect([again.login, again.password]).toEqual([first.login, first.password]);
 	});
 
-	test("move a launch's login off a form being retired, opened for its role and sealed afresh, so it still opens with the same password", async () => {
-		let { storage, stores, paired, launch, now, lease, server } = await setup();
+	/**
+	 * A launch's login sealed with SESSION_ENCRYPTION_KEY, that form being retired, and a process
+	 * sealing under Key Vault that moves it (`moveStored`).
+	 */
+	async function retiringLocal() {
+		let world = await setup();
+		let { storage, paired, launch, now, lease, server } = world;
 		let laptop = await paired("doc-1");
 		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
-		let first = await stores.open(planner);
-		let [before] = await storage.repositoryLogins.list();
-		expect(credentialForm(before!.ciphertext)).toBe("local");
+		let first = await world.stores.open(planner);
 		let kept = new Map<string, Uint8Array>();
 		let key: CredentialVault["key"] = {
 			id: keyVaultKeyId(
@@ -489,6 +492,23 @@ describe("repository database logins", () => {
 			live: async () => true,
 		});
 		await storage.credentialForms.retire("local");
+		/** Moves the login as the job would, from what it reads now. */
+		let move = async () => {
+			let [value] = await storage.credentialForms.unmoved(
+				"repository_logins.ciphertext",
+				["local"],
+				undefined,
+				10,
+			);
+			return sealing.moveStored({ ...value!, column: "repository_logins.ciphertext" });
+		};
+		return { ...world, planner, first, sealing, move };
+	}
+
+	test("move a launch's login off a form being retired, opened for its role and sealed afresh, so it still opens with the same password", async () => {
+		let { storage, planner, first, sealing } = await retiringLocal();
+		let [before] = await storage.repositoryLogins.list();
+		expect(credentialForm(before!.ciphertext)).toBe("local");
 		let [value] = await storage.credentialForms.unmoved(
 			"repository_logins.ciphertext",
 			["local"],
@@ -507,6 +527,29 @@ describe("repository database logins", () => {
 		expect(after!.revision).toBe(before!.revision);
 		let again = await sealing.open(planner);
 		expect([again.login, again.password]).toEqual([first.login, first.password]);
+	});
+
+	test("keep a launch's login moved, and hand it out, where a move lands between a renewal's read and its new deadline", async () => {
+		let { storage, sealing, planner, first, move } = await retiringLocal();
+		let put = storage.repositoryLogins.put.bind(storage.repositoryLogins);
+		storage.repositoryLogins.put = async (...args) => {
+			storage.repositoryLogins.put = put;
+			expect(await move()).toBe("moved");
+			return put(...args);
+		};
+		// The renewal read the login before the move, and hands it to the server after: the same password.
+		let again = await sealing.open(planner);
+		expect([again.login, again.password]).toEqual([first.login, first.password]);
+		let [after] = await storage.repositoryLogins.list();
+		expect(credentialForm(after!.ciphertext)).toStartWith("kv:");
+		expect(
+			await storage.credentialForms.unmoved(
+				"repository_logins.ciphertext",
+				["local"],
+				undefined,
+				10,
+			),
+		).toEqual([]);
 	});
 
 	test("set nothing on the database server once this process's writer lease was stopped while the login was read again, its lease still in hand", async () => {

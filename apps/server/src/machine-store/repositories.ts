@@ -313,11 +313,15 @@ export class RepositoryStores {
 			: "lost";
 	}
 
-	/** Whether storage still keeps `record`'s login live, for its machine, with its password. */
-	async #stillLive(record: StoredRepositoryLogin): Promise<boolean> {
+	/**
+	 * Whether storage still keeps `record`'s login live, for its machine, with `password`, its
+	 * password: sealed afresh by a move meanwhile (`moveStored`), it is still the same password.
+	 */
+	async #stillLive(record: StoredRepositoryLogin, password: string): Promise<boolean> {
 		let now = await this.#options.storage.repositoryLogins.get(record.role);
-		return !!now && now.state === "live" && now.machineId === record.machineId
-			&& Buffer.from(now.ciphertext).equals(record.ciphertext);
+		if (!now || now.state !== "live" || now.machineId !== record.machineId) return false;
+		return Buffer.from(now.ciphertext).equals(record.ciphertext)
+			|| await this.#password(now) === password;
 	}
 
 	/** Whether this process still holds the writer lease. */
@@ -481,7 +485,7 @@ export class RepositoryStores {
 			}
 			let set = await whileStill("repository-login", {
 				// Storage still keeps this login live, for this machine, with this password.
-				stored: () => this.#stillLive(record),
+				stored: () => this.#stillLive(record, password),
 				writer: () => this.#holdsLease(),
 				current: () => true,
 			}, () =>
@@ -523,7 +527,7 @@ export class RepositoryStores {
 			let set = await whileStill(
 				"repository-login",
 				{
-					stored: () => this.#stillLive(record),
+					stored: () => this.#stillLive(record, password),
 					writer: () => this.#holdsLease(),
 					current: () => true,
 				},
