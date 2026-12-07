@@ -34,6 +34,7 @@ import {
 
 import type { exportLexicalTreeToMdast, importMdastTreeToLexical } from "@mdxeditor/editor";
 
+import { linkDetectionPlugin } from "./link-detection";
 import { CONTAINER_EXPORT_VISITORS, CONTAINER_IMPORT_VISITORS } from "./nodes/container-visitors";
 import { CONTAINER_NODES } from "./nodes/containers";
 import { COLUMN_NODES } from "./nodes/columns";
@@ -309,7 +310,9 @@ export function plugins({ core: withCore = true } = {}): RealmPlugin[] {
 		headingsPlugin(),
 		listsPlugin(),
 		quotePlugin(),
-		linkPlugin(),
+		// Its detection of bare addresses takes time that grows with the square of a line's length.
+		linkPlugin({ disableAutoLink: true }),
+		linkDetectionPlugin(),
 		thematicBreakPlugin(),
 		jsxPlugin(),
 		tablePlugin(),
