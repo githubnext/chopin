@@ -565,6 +565,7 @@ let conversationRuntime = createConversationRuntime({
 	decide,
 	server: () => server,
 	unavailable: id => archivingChannels.has(id) || deletingChannels.has(id),
+	plannerAway: id => !!plannerAttachments && !plannerAttachments.attached(id),
 	researchJobs: () => researchBriefJobs,
 });
 
@@ -4978,6 +4979,9 @@ if (config.agent && config.harness === "remote") {
 		announceModel(channelId);
 		// Settlements that waited for a Planner can run now, and so can the messages waiting in line.
 		if (planner.state === "attached") {
+			// Background jobs that found its machine away run now, and only now.
+			let opened = Rooms.get(channelId)?.plan;
+			if (opened) conversationRuntime.machineAttached(opened);
 			void ownerAvailable(channelId).catch(err =>
 				console.error("chopin: could not wake work after a Planner attached -", err)
 			);

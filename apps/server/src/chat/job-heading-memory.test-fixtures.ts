@@ -12,6 +12,7 @@ export async function headingMemory(
 	conversationPlan = true,
 	agent = true,
 	call?: { name: string; input: Record<string, unknown> },
+	options: { plannerAway?: (id: string) => boolean } = {},
 ) {
 	let opened = await openPlan();
 	let plan = opened.plan;
@@ -27,6 +28,7 @@ export async function headingMemory(
 		},
 		server: () => opened.server,
 		unavailable: () => false,
+		...(options.plannerAway ? { plannerAway: options.plannerAway } : {}),
 		interpret: input =>
 			interpretMessage({
 				...input,
