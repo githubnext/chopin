@@ -472,6 +472,168 @@ export function agentBinaryFingerprint(command: string[], sandbox: Sandbox): str
 	return parts.length ? parts.join("|") : undefined;
 }
 
+type ProbeOutcome =
+	| { ok: true; uses: string[]; binary: string | undefined }
+	| { ok: false; error: string; stale?: true };
+
+/**
+ * Tracks an agent's cached identity and hosted-service declarations keyed by the binary fingerprint
+ * captured BEFORE spawning the probe. If the executable or staged tools change mid-probe, the stale
+ * probe result is discarded (never stamped with the new fingerprint) and re-probed before any run
+ * relies on it.
+ */
+export function createAgentUsesTracker(options: {
+	command: string[];
+	env: Record<string, string>;
+	directory: string;
+	program: string;
+	sandbox: Sandbox;
+	url: string;
+	getToken: () => string | undefined;
+	probe?: typeof checkAgent;
+	report?: typeof reportAgent;
+	fingerprint?: () => string | undefined;
+}) {
+	let { command, env, directory, program, sandbox, url, getToken } = options;
+	let probe = options.probe ?? checkAgent;
+	let report = options.report ?? reportAgent;
+	let fingerprint = options.fingerprint ?? (() => agentBinaryFingerprint(command, sandbox));
+	let latestAgent: CachedAgent | undefined;
+	let confirmedProbe: { binary: string | undefined; uses: string[] } | undefined;
+	let activeProbe: { binary: string | undefined; done: Promise<ProbeOutcome> } | undefined;
+
+	let rememberAgent = async (
+		agent: AgentInfo,
+		token?: string,
+		probedBinary?: string,
+	) => {
+		let current = fingerprint();
+		// If the binary changed while the process ran, discard this reply rather than labelling
+		// the old declaration with the new fingerprint.
+		if (current !== probedBinary) return;
+		let tag = probedBinary;
+		let next: CachedAgent = { ...agent, ...(tag === undefined ? {} : { binary: tag }) };
+		latestAgent = next;
+		confirmedProbe = { binary: tag, uses: next.uses ?? [] };
+		let before = (await readConfig(directory)).agents?.[program];
+		let sameConfig = before?.name === next.name && before?.version === next.version
+			&& sameStrings(before?.uses, next.uses) && before?.binary === next.binary;
+		if (!sameConfig && fingerprint() === tag) {
+			await updateConfig(directory, value => {
+				value.agents = { ...value.agents, [program]: next };
+			}).catch(() => {});
+		}
+		let sameReported = before?.name === agent.name && before?.version === agent.version;
+		if (token && !sameReported) {
+			await report(url, token, {
+				name: agent.name,
+				...(agent.version === undefined ? {} : { version: agent.version }),
+			});
+		}
+	};
+
+	let runProbe = (token: string | undefined, signal: AbortSignal): Promise<ProbeOutcome> => {
+		let binary = fingerprint();
+		let entry: { binary: string | undefined; done: Promise<ProbeOutcome> } | undefined;
+		let done = (async (): Promise<ProbeOutcome> => {
+			try {
+				let probedUses: string[] | undefined;
+				let failure = await probe(command, {
+					cwd: checkFolder(directory),
+					// In a sandbox, as a run's agent starts: with nothing of the machine's GitHub setup.
+					env: withoutGitHub({ ...env }),
+					timeoutMs: 30_000,
+					signal,
+					sandbox,
+					onInfo: agent => {
+						background("remember the agent", rememberAgent(agent, token, binary));
+					},
+					onUses: uses => {
+						probedUses = uses;
+						if (fingerprint() === binary) confirmedProbe = { binary, uses };
+					},
+				});
+				if (failure) return { ok: false, error: failure.how };
+				if (fingerprint() !== binary) {
+					if (confirmedProbe && confirmedProbe.binary === binary) confirmedProbe = undefined;
+					return { ok: false, stale: true, error: "agent binary changed during declaration probe" };
+				}
+				let uses = probedUses ?? [];
+				confirmedProbe = { binary, uses };
+				return { ok: true, uses, binary };
+			} catch (error) {
+				return {
+					ok: false,
+					error: error instanceof Error ? error.message : String(error),
+				};
+			} finally {
+				if (activeProbe === entry) activeProbe = undefined;
+			}
+		})();
+		entry = { binary, done };
+		activeProbe = entry;
+		return done;
+	};
+
+	let resolveUses = async (
+		signal: AbortSignal,
+		probeSignal: AbortSignal = signal,
+	): Promise<readonly string[]> => {
+		for (let attempt = 0; attempt < 3; attempt++) {
+			let binary = fingerprint();
+			if (confirmedProbe && confirmedProbe.binary === binary) {
+				return confirmedProbe.uses;
+			}
+			let cached = latestAgent ?? (await readConfig(directory)).agents?.[program];
+			if (cached && binary !== undefined && cached.binary === binary) {
+				return cached.uses ?? [];
+			}
+			if (signal.aborted) throw signal.reason;
+			let pending = activeProbe && activeProbe.binary === binary
+				? activeProbe.done
+				: runProbe(getToken(), probeSignal);
+			let rejectOnAbort!: (reason: unknown) => void;
+			let aborting = new Promise<never>((_resolve, reject) => {
+				rejectOnAbort = reject;
+			});
+			let onAbort = () => rejectOnAbort(signal.reason);
+			signal.addEventListener("abort", onAbort, { once: true });
+			let outcome: ProbeOutcome;
+			try {
+				outcome = await Promise.race([pending, aborting]);
+			} finally {
+				signal.removeEventListener("abort", onAbort);
+			}
+			let after = fingerprint();
+			if (after !== binary || (!outcome.ok && outcome.stale)) {
+				if (confirmedProbe && confirmedProbe.binary !== after) confirmedProbe = undefined;
+				continue;
+			}
+			if (!outcome.ok) {
+				throw new Error(
+					`Couldn't confirm which hosted services the agent declares (${outcome.error}).`,
+				);
+			}
+			return outcome.uses;
+		}
+		throw new Error(
+			"Couldn't confirm which hosted services the agent declares (agent binary kept changing during probe).",
+		);
+	};
+
+	return {
+		fingerprint,
+		rememberAgent,
+		recordConfirmed(binary: string | undefined, uses: string[]) {
+			if (fingerprint() === binary) confirmedProbe = { binary, uses };
+		},
+		probeAgent(token: string, signal: AbortSignal) {
+			background("ask the agent its name", runProbe(token, signal));
+		},
+		resolveUses,
+	};
+}
+
 /**
  * `init` stages a pool machine's image: it takes nothing that pairs, names the machine or
  * installs a service, which its boot's `connect` does.
@@ -1031,117 +1193,30 @@ export async function connect(
 	 * Keep the agent's name and version, as it answered ACP initialize, for the next connection to
 	 * send; told to Chopin at once when this one is connected, as at its first job.
 	 */
-	type ProbeOutcome =
-		| { ok: true; uses: string[]; binary: string | undefined }
-		| { ok: false; error: string };
-	let latestAgent: CachedAgent | undefined;
-	let confirmedProbe: { binary: string | undefined; uses: string[] } | undefined;
-	let activeProbe: { binary: string | undefined; done: Promise<ProbeOutcome> } | undefined;
-	let rememberAgent = async (agent: AgentInfo, token?: string) => {
-		let binary = agentBinaryFingerprint(command, sandbox);
-		let next: CachedAgent = { ...agent, ...(binary === undefined ? {} : { binary }) };
-		latestAgent = next;
-		confirmedProbe = { binary, uses: next.uses ?? [] };
-		let before = (await readConfig(directory)).agents?.[program];
-		let sameConfig = before?.name === next.name && before?.version === next.version
-			&& sameStrings(before?.uses, next.uses) && before?.binary === next.binary;
-		if (!sameConfig) {
-			await updateConfig(directory, value => {
-				value.agents = { ...value.agents, [program]: next };
-			}).catch(() => {});
-		}
-		let sameReported = before?.name === agent.name && before?.version === agent.version;
-		if (token && !sameReported) {
-			await reportAgent(url, token, {
-				name: agent.name,
-				...(agent.version === undefined ? {} : { version: agent.version }),
-			});
-		}
-	};
-	let runProbe = (token: string | undefined, signal: AbortSignal): Promise<ProbeOutcome> => {
-		let binary = agentBinaryFingerprint(command, sandbox);
-		let entry: { binary: string | undefined; done: Promise<ProbeOutcome> } | undefined;
-		let done = (async (): Promise<ProbeOutcome> => {
-			try {
-				let probedUses: string[] | undefined;
-				let failure = await checkAgent(command, {
-					cwd: checkFolder(directory),
-					// In a sandbox, as a run's agent starts: with nothing of the machine's GitHub setup.
-					env: withoutGitHub({ ...env }),
-					timeoutMs: 30_000,
-					signal,
-					sandbox,
-					onInfo: agent => {
-						background("remember the agent", rememberAgent(agent, token));
-					},
-					onUses: uses => {
-						probedUses = uses;
-						confirmedProbe = { binary, uses };
-					},
-				});
-				return failure
-					? { ok: false, error: failure.how }
-					: { ok: true, uses: probedUses ?? [], binary };
-			} catch (error) {
-				return {
-					ok: false,
-					error: error instanceof Error ? error.message : String(error),
-				};
-			} finally {
-				if (activeProbe === entry) activeProbe = undefined;
-			}
-		})();
-		entry = { binary, done };
-		activeProbe = entry;
-		return done;
-	};
-	let probeAgent = (token: string, signal: AbortSignal) => {
-		background("ask the agent its name", runProbe(token, signal));
-	};
-	let resolveAgentUses = async (signal: AbortSignal): Promise<readonly string[]> => {
-		let binary = agentBinaryFingerprint(command, sandbox);
-		if (confirmedProbe && (binary === undefined || confirmedProbe.binary === binary)) {
-			return confirmedProbe.uses;
-		}
-		let cached = latestAgent ?? (await readConfig(directory)).agents?.[program];
-		if (cached && binary !== undefined && cached.binary === binary) return cached.uses ?? [];
-		if (signal.aborted) throw signal.reason;
-		let pending = activeProbe && activeProbe.binary === binary
-			? activeProbe.done
-			: runProbe(connectionToken, abort.signal);
-		let rejectOnAbort!: (reason: unknown) => void;
-		let aborting = new Promise<never>((_resolve, reject) => {
-			rejectOnAbort = reject;
-		});
-		let onAbort = () => rejectOnAbort(signal.reason);
-		signal.addEventListener("abort", onAbort, { once: true });
-		let outcome: ProbeOutcome;
-		try {
-			outcome = await Promise.race([pending, aborting]);
-		} finally {
-			signal.removeEventListener("abort", onAbort);
-		}
-		if (!outcome.ok) {
-			throw new Error(
-				`Couldn't confirm which hosted services the agent declares (${outcome.error}).`,
-			);
-		}
-		return outcome.uses;
-	};
+	let agentTracker = createAgentUsesTracker({
+		command,
+		env,
+		directory,
+		program,
+		sandbox,
+		url,
+		getToken: () => connectionToken,
+	});
 	// The service's install checks its agent once connected; a machine about to pair checks first, so
 	// a pairing key isn't spent on an agent that can't start or isn't signed in. One that fails lets
 	// go of the sandboxes and the base dir before it says so.
 	try {
 		if (installing && !await machineToken(directory, url)) {
-			let binary = agentBinaryFingerprint(command, sandbox);
+			let binary = agentTracker.fingerprint();
 			let failed = await checkAgent(command, {
 				cwd: checkFolder(directory),
 				env: withoutGitHub({ ...env }),
 				timeoutMs: 30_000,
 				sandbox,
-				onInfo: agent => background("remember the agent", rememberAgent(agent)),
+				onInfo: agent =>
+					background("remember the agent", agentTracker.rememberAgent(agent, undefined, binary)),
 				onUses: uses => {
-					confirmedProbe = { binary, uses };
+					agentTracker.recordConfirmed(binary, uses);
 				},
 			});
 			if (failed) {
@@ -1417,7 +1492,9 @@ export async function connect(
 					};
 					// A connect that only proves it reaches Chopin leaves at once: its service's install checks
 					// the agent instead.
-					if (!installing) probeAgent(connectionToken, AbortSignal.any([abort.signal, signal]));
+					if (!installing) {
+						agentTracker.probeAgent(connectionToken, AbortSignal.any([abort.signal, signal]));
+					}
 					if (!announced) {
 						output.connected();
 						output.say(output.style.dim(sandboxLabel(report)));
@@ -1442,10 +1519,14 @@ export async function connect(
 				run: async (api, kind, claim) => {
 					going++;
 					try {
+						let runBinary = agentTracker.fingerprint();
 						return await runWork(api, kind, claim, {
 							onAgent: agent =>
-								background("remember the agent", rememberAgent(agent, connectionToken)),
-							uses: resolveAgentUses,
+								background(
+									"remember the agent",
+									agentTracker.rememberAgent(agent, connectionToken, runBinary),
+								),
+							uses: runSignal => agentTracker.resolveUses(runSignal, abort.signal),
 							checkouts,
 							directory,
 							command,
