@@ -18,10 +18,13 @@ import { parseArgs, UsageError } from "./args";
 import {
 	connectorMessage,
 	forget,
+	machineHelperKeyPending,
+	machinePairedWithoutHelper,
 	machineToken,
 	machineTokenToUse,
 	pair,
 	pairedServers,
+	pairingFailure,
 	poolKey,
 	register,
 	registerPendingImageKey,
@@ -30,7 +33,9 @@ import {
 	runAgentsIn,
 	secureState,
 	SELF,
+	snapshotPairingEnabled,
 	type StateAccess,
+	untrustedHelperError,
 	vmIdentity,
 	watchState,
 } from "./machine";
@@ -980,16 +985,7 @@ export async function connect(
 	let installFrom = given ? given.installFrom : installFolder(parsed.options.get("install-from"));
 	/** Where a Linux pool image keeps its snapshot tools and its image helper (`--snapshot-root` …). */
 	let image = given ? given.image : poolImageArguments(parsed);
-	// Pairing, the helper key's registration and guest machines' stops trust what answers at the
-	// helper's socket, saved in config.json, which the pool user can change: only a socket root could
-	// have placed is asked, and none is otherwise. init stages an image whose socket may come only at
-	// its boot.
 	let helper = image?.imageHelper;
-	if (!preparing && helper !== undefined && !(injected.trustHelper ?? trustedHelper)(helper)) {
-		throw new Error(
-			`The image helper's socket ${helper} isn't there, or isn't one only root could have placed, so nothing was paired or started. It must be a socket root owns that only root and the socket's group can open, at its real path, in folders only root can change. Start the helper, or make the image again with ${SELF} init --image-helper SOCKET.`,
-		);
-	}
 	// What a prepared image staged is what this chopin finds, or nothing is paired.
 	/**
 	 * What `init` staged for the settings this runs on: a prepared image's boot, or the service it
@@ -1073,6 +1069,35 @@ export async function connect(
 				+ "nothing changed. A pool machine is connected once, as it first boots.",
 		);
 	}
+	// Pairing, the helper key's registration, build OOM pinning and guest machines trust what answers
+	// at the helper's socket, saved in config.json, which the pool user can change: only a socket root
+	// could have placed is asked, and none is otherwise. A prepared pool image must also pair and run
+	// when Chopin has snapshot images off for this OS (where the helper socket is stopped): then no
+	// helper path is used, and fail closed if Chopin cannot be asked.
+	let activeHelper: string | undefined = helper;
+	let activeImage: PoolImage | undefined = image;
+	let pairedWithoutHelper = false;
+	if (!preparing && helper !== undefined) {
+		if (await machinePairedWithoutHelper(directory, url)) {
+			activeHelper = undefined;
+			activeImage = undefined;
+			pairedWithoutHelper = true;
+		} else if (!(injected.trustHelper ?? trustedHelper)(helper)) {
+			if (await machineHelperKeyPending(directory, url)) {
+				throw untrustedHelperError(helper);
+			}
+			let snapshotsOn: boolean;
+			try {
+				snapshotsOn = await snapshotPairingEnabled(url, new AbortController().signal);
+			} catch (error) {
+				throw pairingFailure(error, url);
+			}
+			if (snapshotsOn) throw untrustedHelperError(helper);
+			activeHelper = undefined;
+			activeImage = undefined;
+			pairedWithoutHelper = true;
+		}
+	}
 	let program = basename(command[programAt(command)] ?? "");
 	/** This connection's token, once it has registered, to tell Chopin about the agent later. */
 	let connectionToken: string | undefined;
@@ -1123,9 +1148,9 @@ export async function connect(
 			sharesChanged: () => sharesChanged?.(),
 			// Where the pool image's helper runs, it pins each build's out-of-memory score, so nothing in
 			// its sandbox can lower it.
-			...helper === undefined
+			...activeHelper === undefined
 				? {}
-				: { pin: (pid: number, startTime: number) => pinOom(helper, pid, startTime) },
+				: { pin: (pid: number, startTime: number) => pinOom(activeHelper, pid, startTime) },
 		});
 		if ("reason" in cap) uncapped = cap.detail;
 		else closeCap = cap.close;
@@ -1355,9 +1380,9 @@ export async function connect(
 		// A pool machine pairs only with its VM's attested identity or a pool pairing key.
 		if (!stored && !attestPairing && !poolPairing) poolKey();
 		let audience = attestPairing;
-		let helperPath = image?.imageHelper;
+		let helperPath = activeHelper;
 		let snapshotTools = !installing && plannerCommand.length && report.engine === "mxc"
-			? hostSnapshotPaths(image)
+			? hostSnapshotPaths(activeImage)
 			: undefined;
 		// Where Chopin's keys are handed to the engine: a private folder in memory, emptied of what a
 		// connector stopped part way left there.
@@ -1371,6 +1396,8 @@ export async function connect(
 				directory,
 				output,
 				signal: abort.signal,
+				...pairedWithoutHelper ? { withoutHelper: true } : {},
+				...activeHelper === undefined && helper !== undefined ? { untrustedHelper: helper } : {},
 				...poolPairing ? { pool: poolPairing } : {},
 				...audience
 					? {
@@ -1422,8 +1449,8 @@ export async function connect(
 				&& process.platform === "linux"
 				&& capabilities.some(label => label.startsWith("image:"))
 			? await poolGuests({
-				guestSize: image?.guestSize,
-				snapshotRoot: image?.snapshotRoot,
+				guestSize: activeImage?.guestSize,
+				snapshotRoot: activeImage?.snapshotRoot,
 				directory,
 				helper: helperPath,
 				size: poolSize(capabilities) ?? pool.host.processors,
@@ -1443,7 +1470,7 @@ export async function connect(
 			? poolBaseBuilder({
 				url,
 				machine,
-				image,
+				image: activeImage,
 				capabilities,
 				sandbox,
 				output,

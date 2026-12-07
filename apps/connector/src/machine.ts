@@ -193,6 +193,7 @@ type Server = {
 	rotate?: true;
 	previous?: string;
 	helperKeyPending?: true;
+	withoutHelper?: true;
 };
 type Stored = { servers: Record<string, Server> };
 
@@ -584,6 +585,23 @@ export async function machineToken(directory: string, origin: string) {
 	return (await stored(directory)).servers[origin]?.token;
 }
 
+/** Whether this machine paired with `origin` without a pool image helper (snapshot images off). */
+export async function machinePairedWithoutHelper(directory: string, origin: string) {
+	return (await stored(directory)).servers[origin]?.withoutHelper === true;
+}
+
+/** Whether this machine paired through a pool image helper and still owes its key registration. */
+export async function machineHelperKeyPending(directory: string, origin: string) {
+	return (await stored(directory)).servers[origin]?.helperKeyPending === true;
+}
+
+/** Refusal when `helper` is required for snapshot images on this OS but absent or untrusted. */
+export function untrustedHelperError(helper: string) {
+	return new Error(
+		`The image helper's socket ${helper} isn't there, or isn't one only root could have placed, so nothing was paired or started. It must be a socket root owns that only root and the socket's group can open, at its real path, in folders only root can change. Start the helper, or make the image again with ${SELF} init --image-helper SOCKET.`,
+	);
+}
+
 /**
  * What this process says of its agents on every request: nothing but while a `connect` that found
  * they run in sandboxes of their own here goes on, for Chopin hands its work and credentials only to
@@ -693,11 +711,18 @@ export async function pair(options: {
 		helperPath?: string | undefined;
 		resourceId?: string | undefined;
 	};
+	/** Record in `machine.json` that this machine paired without using a saved pool image helper. */
+	withoutHelper?: boolean;
+	/** Saved helper path that was untrusted or absent at startup; refused if snapshots turn on mid-connect. */
+	untrustedHelper?: string | undefined;
 }) {
 	let attestation = options.attestation;
 	let image = attestation && await snapshotPairingEnabled(options.url, options.signal)
 		? attestation
 		: undefined;
+	if (image && options.untrustedHelper !== undefined) {
+		throw untrustedHelperError(options.untrustedHelper);
+	}
 	let legacy = image ? undefined : await attestation?.legacy();
 	try {
 		return await pairOnce(options, legacy, image);
@@ -707,7 +732,7 @@ export async function pair(options: {
 }
 
 /** What stopped a pairing, in words that say what to do next. */
-function pairingFailure(error: unknown, url: string) {
+export function pairingFailure(error: unknown, url: string) {
 	let again = "then run this command again.";
 	if (!(error instanceof ConnectorError) && classifyConnectorError(error) === "retry") {
 		let cause = error instanceof Error ? errorLine(error) : "no answer";
@@ -719,7 +744,7 @@ function pairingFailure(error: unknown, url: string) {
 	return error;
 }
 
-async function snapshotPairingEnabled(url: string, signal: AbortSignal) {
+export async function snapshotPairingEnabled(url: string, signal: AbortSignal) {
 	let { ok, status, value: version } = await imageRequest(url, "version", signal);
 	if (!ok) throw new Error(`Can't check pairing support at ${url} (HTTP ${status}).`);
 	if (!version) {
@@ -1367,6 +1392,7 @@ async function pairOnce(
 			label: options.label,
 			pool: true as const,
 			...image ? { helperKeyPending: true as const } : {},
+			...!image && options.withoutHelper ? { withoutHelper: true as const } : {},
 		};
 	});
 	return token;

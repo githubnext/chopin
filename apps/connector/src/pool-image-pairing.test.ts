@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -98,7 +99,7 @@ async function poolImage(options: {
 	let calls: Call[] = [];
 	let pairChallenge: ReturnType<typeof envelope> | undefined;
 	let keyChallenges: Array<ReturnType<typeof envelope>> = [];
-	let interrupt: () => void;
+	let interrupt: (() => void) | undefined;
 	let chopin = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
@@ -110,7 +111,7 @@ async function poolImage(options: {
 				});
 				server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
 				server.setRequestHandler(CallToolRequestSchema, ({ params }) => {
-					if (params.name === "wait_for_work") interrupt();
+					if (params.name === "wait_for_work") interrupt?.();
 					return { content: [{ type: "text", text: "{}" }] };
 				});
 				let transport = new WebStandardStreamableHTTPServerTransport({
@@ -168,6 +169,9 @@ async function poolImage(options: {
 		keyChallenges,
 		socketPath,
 		pairChallenge: () => pairChallenge,
+		onWait: (handler: () => void) => {
+			interrupt = handler;
+		},
 		stored: () => readFile(join(home, "machine.json"), "utf8"),
 		/**
 		 * `chopin connect` at the VM's first boot, through the image helper at `helper` with this VM's
@@ -380,8 +384,8 @@ test.skipIf(process.platform !== "linux")(
 test.skipIf(process.platform !== "linux").each(
 	[
 		["", "Make the image again with chopin init --image-helper SOCKET", [VERSION_PATH]],
-		// A socket that isn't there is no helper only root could have placed: nothing is asked.
-		["missing", "isn't there, or isn't one only root could have placed", []],
+		// A socket that isn't there is refused once Chopin reports snapshot images on for this OS.
+		["missing", "isn't there, or isn't one only root could have placed", [VERSION_PATH]],
 	] as const,
 )(
 	"advertised snapshot pairing fails closed without a usable helper (%s)",
@@ -935,3 +939,217 @@ test.skipIf(process.platform !== "linux").each(
 		KEY_PATH,
 	]);
 });
+
+test.skipIf(process.platform !== "linux").each(
+	[
+		["snapshotImages false", { snapshotImages: false }],
+		["snapshotImages off for Linux", { snapshotImages: true, snapshotImagesOs: ["windows"] }],
+	] as const,
+)(
+	"a prepared image with an absent helper socket pairs and starts as a service when snapshot images are off (%s)",
+	async (_label, versionReply) => {
+		let home = await mkdtemp(join(tmpdir(), "chopin-off-mode-"));
+		cleanup.push(() => rm(home, { recursive: true, force: true }));
+		let missingHelper = join(home, "images.sock.stopped");
+		let versionCalls = 0;
+		let image = await poolImage({
+			version: () => {
+				versionCalls++;
+				return Response.json(versionReply);
+			},
+		});
+		await writeFile(
+			join(home, "config.json"),
+			JSON.stringify({
+				connect: {
+					server: image.url,
+					command: [process.execPath, "--version"],
+					planners: [],
+					plannerCommand: [process.execPath, "--version"],
+					pool: true,
+					capabilities: ["image:v1"],
+					env: {},
+					image: {
+						imageHelper: missingHelper,
+						snapshotRoot: join(home, "missing-snapshot-root"),
+						snapshotImageBytes: 64 * 1024 ** 3,
+					},
+					prepared: { version: VERSION, mxc: { version: "1.1.0", sha256: "" }, tools: [] },
+				},
+			}),
+		);
+		let runConnect = async (args: string[], env: Record<string, string>) => {
+			let child = Bun.spawn(
+				[process.execPath, "--no-env-file", CONNECTOR, "connect", ...args],
+				{
+					env: { ...process.env, CHOPIN_URL: image.url, CHOPIN_HOME: home, ...env },
+					stdout: "pipe",
+					stderr: "pipe",
+					timeout: 7_000,
+					killSignal: "SIGKILL",
+				},
+			);
+			cleanup.push(() => child.kill("SIGKILL"));
+			let stopped = false;
+			image.onWait(() => {
+				if (stopped) return;
+				stopped = true;
+				child.kill("SIGINT");
+			});
+			let [code, stdout, stderr] = await Promise.all([
+				child.exited,
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+			]);
+			return { code, stdout, stderr };
+		};
+		// First boot pairs with the pool key and connects cleanly despite the stopped helper socket.
+		let first = await runConnect(
+			["--capability", "size:8"],
+			{ CHOPIN_POOL_KEY: `chopin_pk_${"K".repeat(43)}` },
+		);
+		expect(first.code, first.stderr).toBe(0);
+		expect(first.stdout).toContain("✓ Connected.");
+		expect(versionCalls).toBe(1);
+		expect(image.calls.map(call => call.path)).toEqual([
+			VERSION_PATH,
+			PAIR_PATH,
+			"/api/connector/machine-store",
+			CONNECTION_PATH,
+		]);
+		let machine = JSON.parse(await readFile(join(home, "machine.json"), "utf8"));
+		expect(machine.servers[image.url].withoutHelper).toBe(true);
+		expect(machine.servers[image.url].helperKeyPending).toBeUndefined();
+		// Prepared image config keeps its saved imageHelper so the same image works in both modes.
+		let config = JSON.parse(await readFile(join(home, "config.json"), "utf8"));
+		expect(config.connect.image.imageHelper).toBe(missingHelper);
+		// Subsequent --service start (running what --install-service saves) reads withoutHelper from
+		// machine.json: needs no helper socket, does not fail on hostSnapshotPaths or pinOom, and makes
+		// no /api/connector/version call.
+		await writeFile(
+			join(home, "config.json"),
+			JSON.stringify({
+				...config,
+				service: {
+					executable: process.execPath,
+					directory: home,
+					version: VERSION,
+					installedAt: 1,
+					settings: config.connect,
+				},
+			}),
+		);
+		image.calls.length = 0;
+		versionCalls = 0;
+		let serviceRun = await runConnect(["--service"], { CHOPIN_POOL_KEY: "" });
+		expect(serviceRun.code, serviceRun.stderr).toBe(0);
+		expect(serviceRun.stdout).toContain("✓ Connected.");
+		expect(versionCalls).toBe(0);
+		expect(image.calls.map(call => call.path)).toEqual([
+			"/api/connector/machine-store",
+			CONNECTION_PATH,
+		]);
+	},
+);
+
+test.skipIf(process.platform !== "linux").each(
+	[
+		["HTTP 503", () => new Response("unavailable", { status: 503 }), "HTTP 503"],
+		["invalid JSON", () => new Response("{not-json", { status: 200 }), "invalid server version"],
+		[
+			"invalid snapshotImagesOs",
+			() => Response.json({ snapshotImages: true, snapshotImagesOs: [42] }),
+			"invalid snapshot OS list",
+		],
+	] as const,
+)(
+	"an absent helper fails closed when Chopin's snapshot mode cannot be determined (%s)",
+	async (_label, version, message) => {
+		let image = await poolImage({ version });
+		let result = await image.connect([], {}, { helper: `${image.socketPath}.missing` });
+		expect(result.code).toBe(1);
+		expect(result.stderr).toContain(message);
+		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH]);
+		expect(image.helperRequests).toEqual([]);
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"Chopin turning snapshot images on mid-connect after an off answer refuses pairing without calling an untrusted helper",
+	async () => {
+		let home = await mkdtemp(join(tmpdir(), "chopin-flip-"));
+		cleanup.push(() => rm(home, { recursive: true, force: true }));
+		let untrustedPath = join(home, "untrusted-helper.sock");
+		// Start with a non-socket file at the helper path (fails trustHelper); even if an attacker
+		// swaps in a listening Unix socket between the two /api/connector/version checks, connect
+		// must never call it or pair.
+		await writeFile(untrustedPath, "not a socket");
+		let untrustedRequests = 0;
+		let versionChecks = 0;
+		let swappedListener: ReturnType<typeof createServer> | undefined;
+		let image = await poolImage({
+			version: () => {
+				versionChecks++;
+				if (versionChecks === 1) {
+					// Swap the non-socket file for an attacker-controlled listening socket right as the
+					// initial off answer returns, before pair() runs its own /api/connector/version check.
+					void rm(untrustedPath, { force: true }).then(() => {
+						swappedListener = createServer(socket => {
+							untrustedRequests++;
+							socket.end(helperReply({ op: "identity-token" }));
+						});
+						swappedListener.listen(untrustedPath);
+					});
+					return Response.json({ snapshotImages: false });
+				}
+				return Response.json({ snapshotImages: true, snapshotImagesOs: ["linux"] });
+			},
+		});
+		let child = Bun.spawn(
+			[
+				process.execPath,
+				"--no-env-file",
+				CONNECTOR,
+				"connect",
+				"--attest",
+				"https://management.azure.com/",
+				"--capability",
+				"size:8",
+				"--image-helper",
+				untrustedPath,
+				"--pool-resource-id",
+				RESOURCE_ID,
+				"--",
+				process.execPath,
+				"--version",
+			],
+			{
+				env: {
+					...process.env,
+					CHOPIN_URL: image.url,
+					CHOPIN_HOME: home,
+					CHOPIN_POOL_KEY: "",
+				},
+				stdout: "pipe",
+				stderr: "pipe",
+				timeout: 7_000,
+				killSignal: "SIGKILL",
+			},
+		);
+		cleanup.push(() => child.kill("SIGKILL"));
+		let [code, _stdout, stderr] = await Promise.all([
+			child.exited,
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+		]);
+		if (swappedListener) {
+			await new Promise<void>(resolve => swappedListener!.close(() => resolve()));
+		}
+		expect(code).toBe(1);
+		expect(stderr).toContain("isn't there, or isn't one only root could have placed");
+		expect(versionChecks).toBe(2);
+		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH, VERSION_PATH]);
+		expect(untrustedRequests).toBe(0);
+		expect(existsSync(join(home, "machine.json"))).toBe(false);
+	},
+);
