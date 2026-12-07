@@ -664,17 +664,23 @@ export class Sessions {
 	/** Each person's end, after another process recorded GitHub refusing them, under way (`recheckRefusals`). */
 	readonly #endingRefused = new Map<string, Promise<void>>();
 	/**
-	 * Logins held here whose person's refusal storage is ending now (`revokedAtGitHub`), with how many
-	 * of those ends are under way: storage may already have deleted one, so none is served meanwhile.
+	 * People whose refusal storage is ending now (`revokedAtGitHub`), with how many of those ends are
+	 * under way: storage may already have deleted a login of theirs, so none held here is served
+	 * meanwhile, one that joins this process meanwhile too.
 	 */
 	readonly #refusing = new Map<string, number>();
 	/**
-	 * Logins held here whose person's refusal storage was ending when that delete failed without an
-	 * answer (`revokedAtGitHub`): storage may have deleted them all the same, so none is served until
-	 * storage is read again (`#recheckRefusals`). Each with its person, and when what was minted on
-	 * their word ends.
+	 * People whose refusal storage was ending when that delete failed without an answer
+	 * (`revokedAtGitHub`): storage may have deleted logins of theirs all the same, or may yet, so none
+	 * held here is served until an end of theirs begun since gets storage's answer (`#recheckRefusals`
+	 * makes this one again). Each with that end, and how many ends had begun here as it failed.
 	 */
-	readonly #unanswered = new Map<string, { userId: string; before: Date }>();
+	readonly #unanswered = new Map<
+		string,
+		{ before: Date; notAfter: Date | undefined; failedAt: number }
+	>();
+	/** How many ends of refused people (`revokedAtGitHub`) have begun here. */
+	#endsBegun = 0;
 	/** The `recheckRefusals` under way. */
 	#rechecking: Promise<void> | undefined;
 	/** Where GitHub couldn't say about a pending refusal: how often in a row, and not before when again. */
@@ -4168,7 +4174,8 @@ export class Sessions {
 		let fence = this.#fence();
 		// None is served from before storage may delete it until it is out of memory, or storage answers
 		// that it keeps it.
-		for (let id of held) this.#refusing.set(id, (this.#refusing.get(id) ?? 0) + 1);
+		let begun = ++this.#endsBegun;
+		this.#refusing.set(userId, (this.#refusing.get(userId) ?? 0) + 1);
 		let answered = false;
 		let retired: MemorySession[];
 		try {
@@ -4181,26 +4188,23 @@ export class Sessions {
 			// writer ended it, too.
 			retired = [...deleted, ...absent].flatMap(id => this.#retire(id) ?? []);
 		} finally {
-			for (let id of held) {
-				let ends = this.#refusing.get(id)! - 1;
-				if (ends > 0) this.#refusing.set(id, ends);
-				else this.#refusing.delete(id);
-				// Storage answered for each: deleted, kept no more, or kept. Without an answer, the delete may
-				// have landed all the same.
-				if (answered) this.#unanswered.delete(id);
-				else this.#unanswered.set(id, { userId, before });
+			let ends = this.#refusing.get(userId)! - 1;
+			if (ends > 0) this.#refusing.set(userId, ends);
+			else this.#refusing.delete(userId);
+			// Storage answered for each held, as it stood once any write to it under way had finished:
+			// deleted, kept no more, or kept. That settles an earlier end that got no answer, unless a
+			// login of theirs joined this process meanwhile, which it wasn't asked about. Without an
+			// answer, the delete may land all the same.
+			let unanswered = this.#unanswered.get(userId);
+			let joined = [...this.#sessions.values()].some(current =>
+				current.session.userId === userId && !current.source && !held.includes(current.session.id)
+			);
+			if (!answered) {
+				this.#unanswered.set(userId, { before, notAfter, failedAt: this.#endsBegun });
+			} else if (unanswered && unanswered.failedAt < begun && !joined) {
+				this.#unanswered.delete(userId);
 			}
 		}
-		await this.#toldRefused(retired, before);
-	}
-
-	/** Whether login `id` is being ended as its person's refusal, or may have been (`revokedAtGitHub`). */
-	#refusedNow(id: string): boolean {
-		return this.#refusing.has(id) || this.#unanswered.has(id);
-	}
-
-	/** Tells that each of `retired`, ended as GitHub refused its person, ended (`revokedAtGitHub`). */
-	async #toldRefused(retired: readonly MemorySession[], before: Date): Promise<void> {
 		await Promise.all(retired.map(async held => {
 			let id = held.session.id;
 			try {
@@ -4216,6 +4220,12 @@ export class Sessions {
 				);
 			}
 		}));
+	}
+
+	/** Whether login `id` is being ended as its person's refusal, or may have been (`revokedAtGitHub`). */
+	#refusedNow(id: string): boolean {
+		let userId = this.#sessions.get(id)?.session.userId;
+		return userId !== undefined && (this.#refusing.has(userId) || this.#unanswered.has(userId));
 	}
 
 	/**
@@ -4240,8 +4250,8 @@ export class Sessions {
 	 * Reads which of the people this process holds browser logins of GitHub refused, as another
 	 * process recorded it, and ends those logins here (`revokedAtGitHub`). Run every
 	 * `REFUSAL_RECHECK_MS`, so, while storage answers, no login is used much longer than that after
-	 * another process records its person's refusal. First, each login a refusal's delete got no answer
-	 * for is read again: one storage keeps no more ends here, as that refusal's; one it keeps serves again.
+	 * another process records its person's refusal. An end whose delete got no answer is made again
+	 * (`#unanswered`), as this recheck's where they are refused now.
 	 */
 	recheckRefusals(): Promise<void> {
 		let rechecking = this.#recheckRefusals().finally(() => {
@@ -4252,27 +4262,26 @@ export class Sessions {
 	}
 
 	async #recheckRefusals(): Promise<void> {
-		for (let [id, unanswered] of this.#unanswered) {
-			let stored = await this.#storage.sessions.get(id, this.#clock());
-			// Another end of theirs answered, or failed, meanwhile: that stands.
-			if (this.#unanswered.get(id) !== unanswered) continue;
-			this.#unanswered.delete(id);
-			if (stored) continue;
-			let retired = this.#retire(id);
-			if (retired) await this.#toldRefused([retired], unanswered.before);
-		}
 		let people = new Set<string>();
 		for (let current of this.#sessions.values()) {
 			if (!current.source && this.isLive(current.session.id)) people.add(current.session.userId);
 		}
+		let unanswered = [...this.#unanswered].map(([userId, end]) => ({ userId, ...end }));
+		for (let { userId } of unanswered) people.add(userId);
 		if (people.size === 0) return;
 		let foundAt = this.#clock();
-		for (let userId of (await this.#storage.githubRefusals.refusedAmong([...people])).keys()) {
+		let refused = await this.#storage.githubRefusals.refusedAmong([...people]);
+		for (
+			let { userId, before, notAfter } of [
+				...[...refused.keys()].map(userId => ({ userId, before: foundAt, notAfter: undefined })),
+				...unanswered,
+			]
+		) {
 			// Each person's end runs on its own, so one stalled holds up no other, nor the next recheck,
 			// which leaves a person whose end is still under way to it. Where storage couldn't end theirs,
 			// the next recheck asks again.
 			if (this.#endingRefused.has(userId)) continue;
-			let ending = this.revokedAtGitHub(userId, foundAt).catch(error =>
+			let ending = this.revokedAtGitHub(userId, before, notAfter).catch(error =>
 				console.warn(
 					"[sessions] could not end the sign-ins of a person GitHub refused -",
 					error instanceof Error ? error.message : String(error),

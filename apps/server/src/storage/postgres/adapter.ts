@@ -1262,17 +1262,23 @@ export class PostgresStorage implements StorageAdapter {
 						WHERE user_id = ${userId}
 						FOR SHARE
 					`;
-					let deleted: string[] = [];
+					let until: Date | null = null;
 					if (refusal?.refusedAt) {
-						// The logins as stored, held too: those the refusal covers end.
 						let refusedAt = new Date(refusal.refusedAt);
-						let until = notAfter && notAfter < refusedAt ? notAfter : refusedAt;
-						deleted = (await transaction<{ id: string }[]>`
-							SELECT id FROM web_sessions
-							WHERE user_id = ${userId} AND created_at <= ${until}
-							FOR UPDATE
-						`).map(row => row.id);
+						until = notAfter && notAfter < refusedAt ? notAfter : refusedAt;
 					}
+					// The logins as stored, held too, in one order: those the refusal covers, which end, and
+					// those asked about. What it says of each comes after any write to it under way has
+					// finished, such as an earlier delete of it whose answer was lost.
+					let locked = await transaction<{ id: string; covered: boolean | null }[]>`
+						SELECT id, user_id = ${userId} AND created_at <= ${until}::timestamptz AS covered
+						FROM web_sessions
+						WHERE (user_id = ${userId} AND created_at <= ${until}::timestamptz)
+							OR id = ANY(${[...held]}::text[])
+						ORDER BY id
+						FOR UPDATE
+					`;
+					let deleted = locked.filter(row => row.covered).map(row => row.id);
 					if (deleted.length > 0) {
 						await transaction`
 							UPDATE agent_state
@@ -1281,10 +1287,7 @@ export class PostgresStorage implements StorageAdapter {
 						`;
 						await transaction`DELETE FROM web_sessions WHERE id = ANY(${deleted})`;
 					}
-					let kept = held.length === 0 ? [] : await transaction<{ id: string }[]>`
-						SELECT id FROM web_sessions WHERE id = ANY(${[...held]})
-					`;
-					let present = new Set(kept.map(row => row.id));
+					let present = new Set(locked.map(row => row.id));
 					let absent = held.filter(id => !deleted.includes(id) && !present.has(id));
 					return { deleted, absent };
 				})),

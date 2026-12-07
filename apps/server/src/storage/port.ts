@@ -542,8 +542,9 @@ export interface SessionStore {
 	 * Deletes every login of `userId`'s that GitHub's refusal of them covers, begun no later than it
 	 * was recorded, only while that refusal still stands, checked in the same transaction, so a
 	 * sign-in that ends the refusal meanwhile keeps every login. With `notAfter`, only logins begun by
-	 * then too. Returns the ids it deleted, and those of `held` storage keeps no more. With `lease`,
-	 * only while that lease is held; past it, it deletes nothing and throws unavailable.
+	 * then too. Returns the ids it deleted, and those of `held` storage keeps no more, as it keeps them
+	 * once any write to them under way, such as an earlier delete whose answer was lost, has finished.
+	 * With `lease`, only while that lease is held; past it, it deletes nothing and throws unavailable.
 	 */
 	deleteRefusedOf(
 		userId: string,
