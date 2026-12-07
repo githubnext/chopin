@@ -274,6 +274,32 @@ describe("a launch's installation token", () => {
 		expect((await signs.mint({ kind: "mcp", repository: SCORE }, asked)).token).toBe("ghs_3");
 	});
 
+	it("for mcp launches hands out nothing when the token asked for again also came back too late, and asks afresh next time", async () => {
+		let given = github();
+		let writeToken = given.app.writeToken;
+		let late = 2;
+		given.app.writeToken = async (installation, repository, permissions) => {
+			let token = await writeToken(installation, repository, permissions);
+			// GitHub answered at once, and its answer arrived after a 56-minute suspend, twice.
+			if (late-- > 0) given.clock.now += 56 * 60_000;
+			return token;
+		};
+		let signs = signer(given);
+		let asked = { pull_requests: "write", metadata: "read" } as const;
+		let waiting = [
+			signs.mint({ kind: "mcp", repository: SCORE }, asked),
+			signs.mint({ kind: "mcp", repository: SCORE }, asked),
+		];
+		for (let each of waiting) {
+			let error = await each.then(() => undefined, (err: unknown) => err);
+			expect(error).toMatchObject({
+				status: 503,
+				message: "GitHub's installation token came back too late to use, twice. Try again.",
+			});
+		}
+		expect((await signs.mint({ kind: "mcp", repository: SCORE }, asked)).token).toBe("ghs_3");
+	});
+
 	it("for a git launch is minted anew each time: the git proxy keeps its own, and asks again once GitHub stops taking one", async () => {
 		let given = github();
 		let signs = signer(given);
