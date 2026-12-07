@@ -259,7 +259,7 @@ describe("the base builds Chopin wants", () => {
 				return base && { base, due: clock.now - base.recordedAt.getTime() >= BASE_REFRESH_MS };
 			},
 			() => clock.now,
-			async () => storage.retryLeft,
+			async () => storage.retryLeft === undefined ? undefined : { leftMs: storage.retryLeft },
 		);
 		return { wanted, clock, storage };
 	}

@@ -3517,6 +3517,82 @@ test("a push after the writer changes is built 15 minutes after a build that lef
 		expect((await other.ask("/api/connector/base-build")).status).toBe(200);
 	}));
 
+for (let loss of ["revoked", "spent, not revoked"] as const) {
+	test(`a build whose builder was lost (${loss}) is asked for again at once after the writer changes, even once its lease's time has passed`, () =>
+		withImds(async fixture => {
+			let storage = new MemoryStorage();
+			let firstLease = (await storage.leases.acquire("writer", "first", 10 ** 9))!;
+			let first = await builderPool(fixture, { shared: { storage, lease: firstLease } });
+			let { machine, ask } = await first.builder("vm-builder", crypto.randomUUID());
+			await first.context.runtime.requestBase(machine.id, first.context.documentId);
+			expect((await ask("/api/connector/base-build")).status).toBe(200);
+			if (loss === "revoked") {
+				let revoked = await send(first.context, "POST", `/api/pool/machines/${machine.id}/revoke`, {
+					body: {},
+					cookie: first.context.alice.cookie,
+				});
+				expect(revoked.status).toBe(200);
+				for (
+					let tries = 0;
+					first.context.runtime.runnerState(machine.id)?.closeWhy !== "gone" && tries < 100;
+					tries++
+				) await Bun.sleep(5);
+				await Bun.sleep(5);
+			} else {
+				// Its machine went away and was spent while its lease was open.
+				expect(await storage.machines.spend(firstLease, machine.id, new Date())).toBe(true);
+			}
+			// The writer changes after the lost build's lease would have run out.
+			await storage.leases.release(firstLease);
+			let nextLease = (await storage.leases.acquire("writer", "next", 10 ** 9))!;
+			let next = await builderPool(fixture, { shared: { storage, lease: nextLease } });
+			let other = await next.builder("vm-next", crypto.randomUUID());
+			next.context.clock.offset = 61 * 60_000;
+			await next.context.runtime.requestBase(other.machine.id, next.context.documentId);
+			expect((await other.ask("/api/connector/base-build")).status).toBe(200);
+		}));
+}
+
+test("a push's build that left no base, whose writer stopped before storage stopped wanting it, waits out the hour on the next writer", () =>
+	withImds(async fixture => {
+		let storage = new MemoryStorage();
+		let firstLease = (await storage.leases.acquire("writer", "first", 10 ** 9))!;
+		let first = await builderPool(fixture, { shared: { storage, lease: firstLease } });
+		await storage.machines.baseAsked(firstLease, {
+			repositoryId: "repo",
+			os: "linux",
+			image: IMAGE,
+			repositoryOwner: "org",
+			repositoryName: "repo",
+			askedAt: new Date(),
+		});
+		expect(
+			await first.context.runtime.recordBasePush({ id: "repo", owner: "org", name: "repo" }, PUSH),
+		).toBe(1);
+		let { ask } = await first.builder("vm-builder", crypto.randomUUID());
+		let job = await (await ask("/api/connector/base-build")).json();
+		// The writer stops before storage is told the push's revision was built.
+		storage.machines.fulfilBase = async () => {
+			throw new Error("the writer stopped");
+		};
+		expect(
+			(await ask("/api/connector/base-build/result", { lease: job.leaseId, failed: true })).status,
+		)
+			.toBe(204);
+		await Bun.sleep(5);
+		await storage.leases.release(firstLease);
+		let nextLease = (await storage.leases.acquire("writer", "next", 10 ** 9))!;
+		let next = await builderPool(fixture, { shared: { storage, lease: nextLease } });
+		let other = await next.builder("vm-next", crypto.randomUUID());
+		// Its revision is still wanted, but it isn't a new push: not again within the hour.
+		next.context.clock.offset = 15 * 60_000;
+		await next.context.runtime.sweep();
+		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
+		next.context.clock.offset = 61 * 60_000;
+		await next.context.runtime.sweep();
+		expect((await other.ask("/api/connector/base-build")).status).toBe(200);
+	}));
+
 test("the daily pass builds a base a Planner asked for this week, and none asked for only before then", () =>
 	withImds(async fixture => {
 		let { context, builder } = await builderPool(fixture);
