@@ -2264,6 +2264,12 @@ export type Room = {
 		sessionId: string | undefined,
 		caller: KeptCaller,
 	) => Promise<boolean | undefined>;
+	/**
+	 * Asks for the document's Planner for a waiting message's sender, as the line does as it resumes
+	 * (`queued-message`): for an MCP caller's kept instruction that finds nothing starting its machine
+	 * once its caller is known to stand, as after a restart that held it before anything asked.
+	 */
+	askPlanner?: (userId: string) => Promise<void>;
 	activeOwner?: () => Promise<ActiveOwnerBinding | undefined>;
 	/** Saves the Chat. */
 	persist: (chat?: () => Pick<Chat, "entries" | "initiativePaused">) => Promise<void>;
@@ -3022,27 +3028,45 @@ export function holdRunningTurn(chat: Chat, hold: () => () => void): void {
  * now stays, and is asked about again as it would start.
  */
 export async function letGoEndedCallers(context: Room): Promise<void> {
-	let { chat, room, server } = context;
+	let { chat } = context;
 	for (let item of chat.queue.filter(waiting => waiting.caller)) {
-		let stands = context.callerStands
-			? await context.callerStands(item.userId, item.sessionId, item.caller!).catch(() => undefined)
-			: false;
+		let stands = await callerStanding(context, item);
 		// Started, or let go, by another call meanwhile.
 		if (stands !== false || chat.closed || !chat.queue.includes(item)) continue;
-		chat.queue.splice(chat.queue.indexOf(item), 1);
-		let entry = chat.entries.find(value => value.id === item.entry);
-		if (entry) {
-			leave(entry);
-			announce(server, room, entry);
-		}
-		item.delivered?.("access");
-		settleItem(item);
-		reline(context);
-		await postNotice(context, unread(item.handle, CALLER_ENDED), undefined, ulid()).catch(err =>
-			console.error("[chat] could not say that a waiting message was not read:", err)
-		);
-		await forgetRow(context, item.entry);
+		await letGoUnread(context, item, CALLER_ENDED);
 	}
+}
+
+/**
+ * Whether a kept MCP caller's instruction's caller still stands (`callerStands`): `undefined` where
+ * that can't be told now, and false where no process here can ask.
+ */
+async function callerStanding(context: Room, item: Queued): Promise<boolean | undefined> {
+	if (!context.callerStands) return false;
+	return await context.callerStands(item.userId, item.sessionId, item.caller!).catch(() =>
+		undefined
+	);
+}
+
+/**
+ * Lets a waiting message go without starting it: it leaves the line, Chat says why its sender's
+ * message wasn't read (`unread`), and its row is forgotten once that is said.
+ */
+async function letGoUnread(context: Room, item: Queued, reason: string): Promise<void> {
+	let { chat, room, server } = context;
+	chat.queue.splice(chat.queue.indexOf(item), 1);
+	let entry = chat.entries.find(value => value.id === item.entry);
+	if (entry) {
+		leave(entry);
+		announce(server, room, entry);
+	}
+	item.delivered?.("access");
+	settleItem(item);
+	reline(context);
+	await postNotice(context, unread(item.handle, reason), undefined, ulid()).catch(err =>
+		console.error("[chat] could not say that a waiting message was not read:", err)
+	);
+	await forgetRow(context, item.entry);
 }
 
 /**
@@ -7102,16 +7126,51 @@ async function startQueued(
 		}
 		// A person's message still being saved goes ahead of an orchestrated instruction.
 		if (item.orchestrated && chat.lining) return "held";
+		// An MCP caller's kept instruction asks first whether its caller still stands, whatever its
+		// machine is doing: one whose caller ended is let go, saying so, and one whose caller can't be
+		// told about now is held and asked about again (`hold`), rather than ended for a machine nothing
+		// could ask for on its behalf meanwhile, as after a restart.
+		if (item.caller) {
+			let first = await callerStanding(context, item);
+			if (chat.closed) return "closed";
+			if (chat.queue.find(waiting => !held(chat, waiting)) !== item) continue;
+			if (first === undefined) {
+				await hold(context, item);
+				continue;
+			}
+			if (!first) {
+				release(context, item.userId);
+				await letGoUnread(context, item, CALLER_ENDED);
+				continue;
+			}
+			// Known to stand again: it waits as any other does.
+			release(context, item.userId);
+		}
 		let refused = await context.plannerNotAttached?.();
+		// Its caller stands and nothing is starting its machine, as when a restart held it before
+		// anything asked for one: it asks for its machine itself, as the line does as it resumes.
+		if (refused?.reason === "no-machine" && item.caller && context.askPlanner) {
+			await context.askPlanner(item.userId).catch(err =>
+				console.error("[chat] could not ask for a waiting instruction's machine:", err)
+			);
+			if (chat.closed) return "closed";
+			refused = await context.plannerNotAttached?.();
+		}
 		if (refused) {
 			// What waits for its machine ends once nothing is starting it, or once its hour is up, as
-			// the start stands now.
+			// the start stands now. A kept instruction held while its caller can't be told about waits
+			// for its own turn in line to ask for its machine, unless its hour is up.
 			let at = Date.now();
 			let ends = endsMachineWait(refused);
+			let unknown = new Set(
+				chat.queue.filter(waiting => waiting.caller && held(chat, waiting)).map(waiting =>
+					waiting.entry
+				),
+			);
 			await endWaitingForMachine(
 				context,
 				machineDidntStart(ends ? refused : undefined),
-				entry => ends || machineWaitOver(entry, at),
+				entry => (ends && !unknown.has(entry.id)) || machineWaitOver(entry, at),
 			);
 			return "held";
 		}
@@ -7126,13 +7185,8 @@ async function startQueued(
 			? await context.signedIn(item.userId, item.sessionId).catch(() => undefined)
 			: "live";
 		// An MCP caller's instruction kept for its machine starts only while its caller still stands
-		// (`KeptCaller`), read last: never where that can't be asked.
-		let stands = !item.caller
-			|| (context.callerStands
-				? await context.callerStands(item.userId, item.sessionId, item.caller).catch(() =>
-					undefined
-				)
-				: false);
+		// (`KeptCaller`), read again last: never where that can't be asked.
+		let stands = !item.caller || await callerStanding(context, item);
 		if (chat.closed) return "closed";
 		if (startsHeld) return "held";
 		// Edited, taken out or started by another call meanwhile: the line is read again.

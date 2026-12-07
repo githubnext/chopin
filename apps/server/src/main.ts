@@ -1164,6 +1164,19 @@ function conversation(
 		signedIn: (userId, sessionId) => senderSignedIn(storage, userId, sessionId, new Date()),
 		// An MCP caller's instruction kept for its machine starts only while its caller still stands.
 		callerStands: keptCallerStands(hostedAuth),
+		// One whose caller is known to stand again, with nothing starting its machine, asks for it as
+		// the line does as it resumes (`resumeLine`).
+		...(plannerAttachments
+			? {
+				askPlanner: async (userId: string) => {
+					let channelId = room.parentChannelId ?? room.id;
+					await experiments?.plannerAsked(channelId, "queued-message", userId);
+					void pendingSystemInstructions.requested(channelId, hostedAuth.clock()).catch(err =>
+						console.error("chopin: could not hand an automatic instruction to the Planner -", err)
+					);
+				},
+			}
+			: {}),
 		persist: chat => Service.persist(opened, chat),
 		...(room.parentChannelId
 			? {
