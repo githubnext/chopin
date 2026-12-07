@@ -983,3 +983,47 @@ test("a Retry's row that couldn't be let go as its turn ended is let go by the C
 	Chat.resume(next.context);
 	await until(() => next.line.rows.size === 0);
 });
+
+test("a Retry whose own row can't be written leaves its message's old row to be let go as the line is resumed", async () => {
+	let h = harness();
+	starting(h);
+	let ask = member("@chopin draft it");
+	await Chat.send(h.context, speaking("ana"), ask);
+	let remove = h.line.delete.bind(h.line);
+	h.line.delete = async () => {
+		throw new Error("the row can't be deleted now");
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await Chat.endWaitingForMachine(h.context, DIDNT_START);
+		h.line.delete = remove;
+		// The machine is back; its sender asks again, and the Retry's own row can't be written.
+		h.context.plannerNotAttached = undefined;
+		h.context.steers = () => false;
+		let put = h.line.put.bind(h.line);
+		h.line.put = async () => {
+			throw new Error("the row can't be written now");
+		};
+		await Chat.retry(h.context, speaking("ana"), retrying(ask.requestId));
+		h.line.put = put;
+		await until(() => !h.chat.busy);
+		// Resumed: the old row goes.
+		Chat.resume(h.context);
+		await until(() => h.line.rows.size === 0);
+	} finally {
+		logged.mockRestore();
+		h.line.delete = remove;
+	}
+});
+
+test("a row written and let go as its turn ends leaves nothing kept for it", async () => {
+	let h = harness();
+	starting(h);
+	await Chat.send(h.context, speaking("ana"), member("@chopin draft it"));
+	attach(h);
+	await until(() => h.prompts.length === 1);
+	h.emit("session.idle");
+	await until(() => !h.chat.busy && h.line.rows.size === 0);
+	await Bun.sleep(10);
+	expect(h.chat.rowWrites?.size ?? 0).toBe(0);
+});
