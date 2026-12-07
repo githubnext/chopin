@@ -2869,11 +2869,19 @@ async function markRunning(
 		// Marked as running whether or not its row is kept: without one, a process that dies before
 		// the turn saves anything leaves the next one to say its reply was cut off, never nothing.
 		await keepRow(context, runningRow(context, entry, member, handle, text, sessionId));
+		let wasUnconfirmed = !!entry.unconfirmed;
 		markEntry(context, entry);
 		// Saved now, not with whatever the turn saves next: a reply may save nothing until it ends.
-		await context.persist().catch(err =>
-			console.error("[chat] could not save that a message's turn is running:", err)
+		let saved = await context.persist().then(
+			() => true,
+			err => {
+				console.error("[chat] could not save that a message's turn is running:", err);
+				return false;
+			},
 		);
+		// Said maybe unread before, as its caller's retry starts its turn: everyone is told it no
+		// longer is, once that is saved.
+		if (saved && wasUnconfirmed) announce(context.server, context.room, entry);
 	}
 	// A message started from the line was marked as its start was saved.
 	if (!entry.turnRunning) markEntry(context, entry);
@@ -3422,10 +3430,18 @@ async function deliver(
 			if (way?.ended && taken) {
 				tookGiven(context, [taken], way.ended.reached);
 				// That end was saved already: this is saved now, so a process that takes over finds it so.
-				await context.persist().catch(err =>
-					console.error("[chat] could not save what a turn took after it ended:", err)
+				let saved = await context.persist().then(
+					() => true,
+					err => {
+						console.error("[chat] could not save what a turn took after it ended:", err);
+						return false;
+					},
 				);
-			} else (chat.givenTaken ??= new Set()).add(message.entry);
+				// Read by a turn that got to its end, and saved so, it reached one; else what is, or was last,
+				// saved says it may not have been read.
+				return saved && way.ended.reached ? "reached" : "unknown";
+			}
+			(chat.givenTaken ??= new Set()).add(message.entry);
 			return "reached";
 		} catch (err) {
 			console.error("[chat] a message could not be given to the running turn:", err);
