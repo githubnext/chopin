@@ -37,6 +37,7 @@ import {
 	$getSelection,
 	$isElementNode,
 	$isLineBreakNode,
+	$isNodeSelection,
 	$isRangeSelection,
 	$isTextNode,
 	$setSelection,
@@ -264,7 +265,12 @@ function unwrapAll(paragraph: ElementNode): void {
 		}
 		child = next;
 	}
-	if (!$isRangeSelection(selection)) return;
+	if (!$isRangeSelection(selection)) {
+		// Kept as it was, but for the links gone.
+		if ($isNodeSelection(selection)) { for (let link of unwrapped) selection.delete(link.key); }
+		$setSelection(selection);
+		return;
+	}
 	// How many more nodes the paragraph holds before the place that was `at` than it did.
 	let grown = (at: number) =>
 		unwrapped.reduce((sum, link) => link.at < at ? sum + link.count - 1 : sum, 0);

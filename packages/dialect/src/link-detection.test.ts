@@ -11,11 +11,13 @@ import {
 } from "@lexical/link";
 import {
 	$createLineBreakNode,
+	$createNodeSelection,
 	$createParagraphNode,
 	$createRangeSelection,
 	$createTextNode,
 	$getRoot,
 	$getSelection,
+	$isNodeSelection,
 	$isRangeSelection,
 	$setSelection,
 } from "lexical";
@@ -612,4 +614,32 @@ it("makes each link of more pieces than a paragraph links in text, with the care
 		.toEqual({ ...unchanged, caret: "paragraph:201" });
 	expect(unwrapped((_, paragraph) => at(paragraph.getKey(), 4, "element")))
 		.toEqual({ ...unchanged, caret: "paragraph:352" });
+
+	// A selection of nodes elsewhere stays.
+	let linking = editor();
+	linking.update(() => {
+		let other = $createParagraphNode().append($createTextNode("Other."));
+		let paragraph = $createParagraphNode();
+		$getRoot().append(other, paragraph);
+		append(
+			paragraph,
+			Array.from({ length: 130 }, (_, i) => ["ab", i % 2 ? "bold" : "italic", "https://e.fg"]),
+		);
+		let selection = $createNodeSelection();
+		selection.add(other.getKey());
+		$setSelection(selection);
+	}, { discrete: true });
+	expect(
+		linking.getEditorState().read(() => {
+			let selection = $getSelection();
+			return {
+				links: $getRoot().getAllTextNodes().filter(node =>
+					$isAutoLinkNode(node.getParent())
+				).length,
+				selected: $isNodeSelection(selection)
+					? selection.getNodes().map(node => node.getTextContent())
+					: [],
+			};
+		}),
+	).toEqual({ links: 0, selected: ["Other."] });
 });
