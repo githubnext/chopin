@@ -346,6 +346,7 @@ export function prepareSnapshotWake(
 				base.machineId,
 				state?.head?.signerMachineId,
 				state?.rollback?.record.signerMachineId,
+				fork?.record.signerMachineId,
 			]),
 		].filter(signer => signer !== undefined),
 		...(restore ? { rollback: { head: state!.head!.generation } } : {}),
