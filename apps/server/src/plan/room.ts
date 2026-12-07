@@ -787,11 +787,11 @@ export async function catchUpProjected(
 			throw new Error("caught-up plan source does not match its Yjs checkpoint");
 		}
 	}
-	for (let item of options.journal) {
-		Y.applyUpdate(target.doc, item.update, REMOTE);
-		await settle();
-	}
 	if (options.journal.length > 0) {
+		let merged = options.journal.length === 1
+			? options.journal[0]!.update
+			: Y.mergeUpdates(options.journal.map(item => item.update));
+		Y.applyUpdate(target.doc, merged, REMOTE);
 		await settle();
 		projected = project(target);
 	}
