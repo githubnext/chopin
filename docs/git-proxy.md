@@ -6,15 +6,15 @@ The proxy serves fetches (`git-upload-pack`), pushes (`git-receive-pack`) under 
 
 ## How the proxy works
 
-The git proxy is a separate process. It speaks git's smart HTTP protocol and Git LFS batch downloads at `<origin>/git/<owner>/<repo>`, so a launch on a pool machine can fetch and push its own repository without holding any GitHub write credential.
+The git proxy is a separate process. It speaks git's smart HTTP protocol and Git LFS batch downloads at `APP_ORIGIN/git/OWNER/REPO` (where `APP_ORIGIN` is Chopin's origin and `OWNER/REPO` is the repository), so a launch on a pool machine can fetch and push its own repository without holding any GitHub write credential.
 
 For each request, the proxy does the following:
 
 1. Matches the request exactly: `GET …/info/refs?service=git-upload-pack`, `POST …/git-upload-pack` (`application/x-git-upload-pack-request`), `GET …/info/refs?service=git-receive-pack`, `POST …/git-receive-pack` (`application/x-git-receive-pack-request`), or `POST …/info/lfs/objects/batch` (`application/vnd.git-lfs+json` with `"operation": "download"` only). The repository path may end with nothing, `.git`, or `/`. Any other path is an unknown repository path.
 2. Reads the launch's git token from the `Authorization` header, as a bearer token or as the password of Basic credentials, and verifies its signature with the git audience's public keys. The launch's machine gets that token by exchanging the launch's credential for `APP_ORIGIN/git` ([Launch tokens by token exchange](authentication.md#launch-tokens-by-token-exchange)).
 3. Asks Chopin's server whether the token's launch is still live: its Planner or run, its machine and the machine's token, its document, the person it acts for, and that person's push access to the repository. The server answers from its own records on every request, names the launch's repository by its GitHub node ID, and reports whether the run is read-only (prototype `spike` runs can't push), its recorded base branch, and whether workflow edits are allowed (`GITHUB_APP_WORKFLOW_REPOSITORIES`).
-4. Gets an installation token for that repository from Chopin's signer, the one part of Chopin that mints installation tokens for launches: read-only for fetches and LFS downloads, and write (`contents: write`, adding `workflows: write` only when the signer confirms the repository's current canonical GitHub name is listed in `GITHUB_APP_WORKFLOW_REPOSITORIES` and the installation grants it) for pushes. The signer mints a token of its own for each ask, for the repository's GitHub ID, and refuses a token whose answer from GitHub isn't exactly the one asked for. The proxy keeps it for that person until 5 minutes before it expires, or until GitHub stops taking it, and then asks for a new one. Once GitHub mints a token, Chopin's server reads the launch's records again. It revokes the token and refuses the request if they show that the launch, its machine, or its person ended, or if the same server process ended one of them after it first checked the launch.
-5. For pushes (`git-receive-pack`), parses the pkt-line command list without buffering the packfile, enforces branch protection (`branches/{b}` + `rules/branches/{b}`, needing only `contents`/`metadata` read) and Chopin's compare-and-swap branch-ownership rules (`document_refs` and `prBranches`), acquires server-signed hold tokens, streams the pack to a generation-unique staging ref under `refs/chopin/staging/`, verifies `.github/workflows` through the non-recursive Git Trees API unless workflow edits are allowed, forwards compare-and-swap commands or `PATCH force: false` fast-forwards to GitHub, settles ownership strictly from GitHub's confirmed `report-status`, and deletes the staging ref. A startup and periodic sweep cleans up staging refs left behind by crashed pushes while skipping active holds.
+4. Requests a repository installation token from Chopin's signer (read-only for fetches and LFS downloads; `contents: write` plus `workflows: write` when `GITHUB_APP_WORKFLOW_REPOSITORIES` lists the canonical repository name and the installation grants it for pushes). The signer mints a token by GitHub repository ID and refuses mismatched responses; the proxy caches it for that person until 5 minutes before expiry or upstream refusal. After GitHub mints a token, Chopin rechecks the launch records and revokes the token immediately if the launch, machine, or user ended (or if the same server process ended one of them after its first check).
+5. For pushes (`git-receive-pack`), parses pkt-line commands without buffering the packfile, enforces branch protection (`branches/BRANCH` + `rules/branches/BRANCH`, needing only `contents`/`metadata` read) and Chopin compare-and-swap ownership (`document_refs` and `prBranches`), acquires server-signed hold tokens, streams the pack to a generation-unique staging ref under `refs/chopin/staging/`, verifies `.github/workflows` through the non-recursive Git Trees API unless workflow edits are allowed, forwards compare-and-swap commands or `PATCH force: false` fast-forwards to GitHub, settles ownership strictly from GitHub's `report-status`, and deletes the staging ref (a startup and periodic sweep cleans orphaned staging refs while skipping active holds).
 6. Asks Chopin's server the same launch-access question again right before calling GitHub, so neither a kept token nor a slow request body stands in for the answer.
 7. Sends requests to GitHub at the name GitHub gives that node ID now, never carrying the client's `Authorization` or `Cookie` headers, and never following redirects.
 8. Streams GitHub's answer to the client without buffering large packs.
@@ -22,7 +22,7 @@ For each request, the proxy does the following:
 Each check reads Chopin's records as they are at that moment, within these bounds:
 
 - A fetch that already streams when its launch ends finishes. The launch's next request is refused.
-- A Git LFS batch download checks launch access again right before returning GitHub's object-scoped download URLs (and refuses any reply echoing an installation token); once returned, those pre-signed URLs stay valid until GitHub's own expiry.
+- A Git LFS batch download checks launch access again right before returning GitHub's object-scoped download URLs (and refuses any reply echoing an installation token); after they're returned, those pre-signed URLs stay valid until GitHub's own expiry.
 - A person removed from Chopin's admission is refused within 30 seconds, as at `/mcp`.
 - A person who can no longer push to the repository on GitHub is refused within 30 seconds: Chopin keeps GitHub's answer about their access for that long.
 
@@ -151,11 +151,11 @@ When the proxy refuses a request, it answers with plain text. git shows that tex
 The proxy applies the following limits:
 
 - The proxy takes at most 256 requests at once, across every launch. It checks this before it asks Chopin's server or GitHub anything, and answers `503` past it.
-- Once Chopin's server has admitted a request, its launch has at most 4 git requests in flight at once.
+- After Chopin's server admits a request, its launch has at most 4 git requests in flight at once.
 - GitHub has 60 seconds to answer a request's headers, and a whole request to GitHub ends after 60 minutes. Past either, the client gets `504`, or its answer stops where it is.
 - A client that disconnects cancels its request to GitHub, whether or not GitHub has answered yet.
-- A fetch request's body is at most 64 MiB once decoded, and at most 16 MiB as gzip.
-- A push request's body is at most 2 GiB once decoded (512 MiB as gzip), with at most 30 pushes per minute and 50 branches created per launch.
+- A fetch request's body is at most 64 MiB after decoding, and at most 16 MiB as gzip.
+- A push request's body is at most 2 GiB after decoding (512 MiB as gzip), with at most 30 pushes per minute and 50 branches created per launch.
 - A Git LFS batch request is at most 2 MiB JSON and allows `"operation": "download"` only.
 - A client has 2 minutes to send a fetch request's body.
 - A protocol version 2 fetch request must start with one of the read-only commands `ls-refs`, `fetch`, `object-info`, or `bundle-uri`. The proxy checks the command before GitHub sees any of the request.

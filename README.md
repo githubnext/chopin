@@ -176,7 +176,7 @@ Keep these boundaries in mind when running Chopin:
 
 Browse the guides by role.
 
-### Using Chopin
+### Use Chopin
 
 The following table lists guides for people collaborating in Chopin or connecting a coding agent:
 
@@ -185,28 +185,30 @@ The following table lists guides for people collaborating in Chopin or connectin
 | Chat, Planner pacing, `/research`, and offers                                | [Chat, the Planner, and research](docs/chat.md)            |
 | Raise, compare, and settle Decisions                                         | [Decisions](docs/decisions.md)                             |
 | Run codebase investigations on the pool                                      | [Codebase investigations](docs/investigations.md)          |
-| Turn approved plans into tracked builds                                      | [Building from a plan](docs/implementation-lifecycle.md)   |
+| Turn approved plans into tracked builds                                      | [Build from a plan](docs/implementation-lifecycle.md)      |
 | Connect a coding agent (Claude Code, Codex, Copilot CLI, or Atomic) over MCP | [Connect a coding agent over MCP](docs/local-agent-mcp.md) |
 | Look up what each MCP tool takes, returns, and refuses                       | [Chopin MCP tool reference](docs/mcp-tools.md)             |
 
-### Operating Chopin
+### Operate Chopin
 
 The following table lists guides for deploying, securing, and operating a Chopin server and runner pool:
 
-| Topic                                                 | Document                                                   |
-| ----------------------------------------------------- | ---------------------------------------------------------- |
-| Deploy and operate a Chopin server                    | [Self-hosting](docs/self-hosting.md)                       |
-| Configure GitHub sign-in and allowlists               | [Authentication and authorization](docs/authentication.md) |
-| Let pool runners push as Chopin's GitHub App          | [GitHub App identity](docs/github-app-identity.md)         |
-| Operate the hosted runner pool (`chopin` CLI)         | [Hosted runner pool and `chopin` CLI](docs/chopin-cli.md)  |
-| Sign or verify pool signed objects                    | [Pool signed objects](docs/pool-signed-objects.md)         |
-| Pool VM isolation (Linux MXC versus Windows sessions) | [Isolated agent sessions](docs/sessions/README.md)         |
-| Linux pool sandboxes (MXC and AppArmor)               | [Linux pool sandboxes (MXC)](docs/sessions/linux.md)       |
-| Windows pool sessions (MXC and session helper)        | [Windows pool sessions (MXC)](docs/sessions/windows.md)    |
-| Overlap restarts with zero downtime                   | [Deploys nobody can see](docs/zero-downtime-deploys.md)    |
-| Serve pool launches' git through Chopin               | [The git proxy](docs/git-proxy.md)                         |
+| Topic                                                 | Document                                                                   |
+| ----------------------------------------------------- | -------------------------------------------------------------------------- |
+| Deploy and operate a Chopin server                    | [Self-hosting](docs/self-hosting.md)                                       |
+| Configure GitHub sign-in and allowlists               | [Authentication and authorization](docs/authentication.md)                 |
+| Let pool runners push as Chopin's GitHub App          | [GitHub App identity](docs/github-app-identity.md)                         |
+| Operate the hosted runner pool (`chopin` CLI)         | [Hosted runner pool and `chopin` CLI](docs/chopin-cli.md)                  |
+| Pair Azure pool machines for snapshot images          | [Pair Azure pool machines for snapshot images](docs/pool-image-pairing.md) |
+| Build repository bases on pool builders               | [Build repository bases on pool builders](docs/pool-image-bases.md)        |
+| Sign or verify pool signed objects                    | [Pool signed objects](docs/pool-signed-objects.md)                         |
+| Pool VM isolation (Linux MXC versus Windows sessions) | [Isolated agent sessions](docs/sessions/README.md)                         |
+| Linux pool sandboxes (MXC and AppArmor)               | [Linux pool sandboxes (MXC)](docs/sessions/linux.md)                       |
+| Windows pool sessions (MXC and session helper)        | [Windows pool sessions (MXC)](docs/sessions/windows.md)                    |
+| Overlap restarts with zero downtime                   | [Deploys nobody can see](docs/zero-downtime-deploys.md)                    |
+| Serve pool launches' git through Chopin               | [The git proxy](docs/git-proxy.md)                                         |
 
-### Contributing and architecture
+### Architecture and contribution
 
 The following table lists guides for contributors working on Chopin's codebase, design system, and releases:
 
@@ -245,7 +247,7 @@ Run `bun run e2e:browsers` once to install Chromium. On Linux, Chromium also nee
 bun run e2e:deps
 ```
 
-To see what it would install without changing anything, run `bun run e2e:deps -- --dry-run`. It lists the missing packages and exits `1` while any are missing; once they're installed, it says `All system dependencies are installed.` and exits `0`.
+To see what it would install without changing anything, run `bun run e2e:deps -- --dry-run`. It lists the missing packages and exits `1` while any are missing; after they're installed, it says `All system dependencies are installed.` and exits `0`.
 
 The end-to-end (E2E) suite builds the web app and starts temporary PostgreSQL databases and Chopin servers automatically. For the full contributor guide, see [Working on Chopin](AGENTS.md).
 
