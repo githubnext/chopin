@@ -470,16 +470,21 @@ for (
 			await using machine = await setup(systemd);
 			let before = listening();
 			let serving = machine.serve();
-			await machine.waiting();
-			let sigint = onSigint(before);
-			expect(sigint.serving).toHaveLength(1);
-			process.emit(signal);
-			let end = await ended(serving);
-			// Its own Ctrl-C listener is gone: what stays is the second Ctrl-C's alone.
-			expect(sigint.after()).toEqual({ left: [], added: 1 });
-			expect(end).toBe("returned");
-			expect(machine.tools.at(-1)).toBe("disconnect_workspace");
-			expect(listening()).toEqual(before);
+			let sigint: ReturnType<typeof onSigint> | undefined;
+			try {
+				await machine.waiting();
+				sigint = onSigint(before);
+				expect(sigint.serving).toHaveLength(1);
+				process.emit(signal);
+				let end = await ended(serving);
+				// Its own Ctrl-C listener is gone: what stays is the second Ctrl-C's alone.
+				expect(sigint.after()).toEqual({ left: [], added: 1 });
+				expect(end).toBe("returned");
+				expect(machine.tools.at(-1)).toBe("disconnect_workspace");
+				expect(listening()).toEqual(before);
+			} finally {
+				(sigint ?? onSigint(before)).after();
+			}
 		},
 		20_000,
 	);
@@ -491,15 +496,20 @@ test.skipIf(process.platform === "win32")(
 		await using machine = await setup(systemd);
 		let before = listening();
 		let serving = machine.serve();
-		await machine.waiting();
-		let sigint = onSigint(before);
-		let failure = new Error("a timer's callback failed");
-		process.emit("unhandledRejection", failure, Promise.resolve());
-		let end = await ended(serving);
-		expect(sigint.after()).toEqual({ left: [], added: 0 });
-		expect(end).toBe(failure);
-		expect(machine.tools.at(-1)).toBe("disconnect_workspace");
-		expect(listening()).toEqual(before);
+		let sigint: ReturnType<typeof onSigint> | undefined;
+		try {
+			await machine.waiting();
+			sigint = onSigint(before);
+			let failure = new Error("a timer's callback failed");
+			process.emit("unhandledRejection", failure, Promise.resolve());
+			let end = await ended(serving);
+			expect(sigint.after()).toEqual({ left: [], added: 0 });
+			expect(end).toBe(failure);
+			expect(machine.tools.at(-1)).toBe("disconnect_workspace");
+			expect(listening()).toEqual(before);
+		} finally {
+			(sigint ?? onSigint(before)).after();
+		}
 	},
 	20_000,
 );
@@ -511,21 +521,26 @@ test.skipIf(process.platform === "win32")(
 		let before = listening();
 		let opened = false;
 		let serving = machine.serve({ state: trusting(() => opened ? "write" : "none") });
-		await machine.waiting();
-		let sigint = onSigint(before);
-		// Others are let in once it serves; its next check of the folder, within 5 s, finds it.
-		opened = true;
-		let end = await Promise.race([
-			serving.then(() => "returned", (error: unknown) => error),
-			Bun.sleep(15_000).then(() => "still serving"),
-		]);
-		expect(end).toBeInstanceOf(Error);
-		expect((end as Error).message).toStartWith(
-			`Other Windows accounts could change ${machine.directory}`,
-		);
-		expect(sigint.after()).toEqual({ left: [], added: 0 });
-		expect(machine.tools.at(-1)).toBe("disconnect_workspace");
-		expect(listening()).toEqual(before);
+		let sigint: ReturnType<typeof onSigint> | undefined;
+		try {
+			await machine.waiting();
+			sigint = onSigint(before);
+			// Others are let in once it serves; its next check of the folder, within 5 s, finds it.
+			opened = true;
+			let end = await Promise.race([
+				serving.then(() => "returned", (error: unknown) => error),
+				Bun.sleep(15_000).then(() => "still serving"),
+			]);
+			expect(end).toBeInstanceOf(Error);
+			expect((end as Error).message).toStartWith(
+				`Other Windows accounts could change ${machine.directory}`,
+			);
+			expect(sigint.after()).toEqual({ left: [], added: 0 });
+			expect(machine.tools.at(-1)).toBe("disconnect_workspace");
+			expect(listening()).toEqual(before);
+		} finally {
+			(sigint ?? onSigint(before)).after();
+		}
 	},
 	30_000,
 );
