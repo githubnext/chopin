@@ -250,10 +250,14 @@ type Converted = {
 		tree: Root;
 		/** Where each block is, when a change to plain paragraphs can be converted block by block. */
 		blocks?: Block[];
+		/** The line each block starts and ends on, as parsing the whole source found them. */
+		lines?: Array<{ start: number; end: number }>;
 		/** Every link and image URL, as often as each appears, with `blocks`. */
 		urls?: Map<string, number>;
 	};
 	digests?: string[];
+	/** Each block's lines and node, once a reader asked (`blockLines`). */
+	blockLines?: BlockLine[];
 	/** Set when this state was converted from `from`'s, changing only the blocks at `indices`. */
 	changed?: { from: Converted; indices: number[] };
 };
@@ -436,9 +440,14 @@ function parsedOf(converted: Converted): NonNullable<Converted["parsed"]> {
 				&& (next ? separated(block.end, next.start) : source.slice(block.end) === "\n");
 		}
 	}
+	let lines = children.map(child => {
+		let start = child.position?.start.line ?? 1;
+		return { start, end: child.position?.end.line ?? start };
+	});
 	converted.parsed = {
 		tree: withoutPositions(tree),
 		...(blocks ? { blocks, urls: urlCounts(children) } : {}),
+		lines,
 	};
 	return converted.parsed;
 }
@@ -550,6 +559,39 @@ function blockwise(state: EditorState, tracked: Changes): Converted | undefined 
 /** Canonical MDX for the current shared state. Throws if it is not valid. */
 export function project(target: Document): string {
 	return conversion(target).source;
+}
+
+/** A top-level block of a document's MDX: the lines it starts and ends on, and the block as parsed. */
+export type BlockLine = { start: number; end: number; node: RootContent };
+
+/**
+ * Each top-level block of `project(target)`, with the lines parsing it puts the block on: from what
+ * its conversion already parsed, so a document typing keeps converted is read without parsing it
+ * again. A block converted on its own (`blockwise`) has its lines counted from where it is.
+ */
+export function blockLines(target: Document): readonly BlockLine[] {
+	let converted = conversion(target);
+	if (converted.blockLines) return converted.blockLines;
+	let parsed = parsedOf(converted);
+	let spans = parsed.lines ?? linesOf(converted.source, parsed.blocks!);
+	converted.blockLines = parsed.tree.children.map((node, index) => ({ ...spans[index]!, node }));
+	return converted.blockLines;
+}
+
+/** The lines `spans`, in order, start and end on in `source`: one more than the newlines before. */
+function linesOf(source: string, spans: readonly Block[]): Array<{ start: number; end: number }> {
+	let line = 1;
+	let counted = 0;
+	let at = (offset: number) => {
+		for (
+			let next = source.indexOf("\n", counted);
+			next !== -1 && next < offset;
+			next = source.indexOf("\n", next + 1)
+		) line++;
+		counted = Math.max(counted, offset);
+		return line;
+	};
+	return spans.map(span => ({ start: at(span.start), end: at(span.end) }));
 }
 
 /** The current state's tree, shared with every reader: read it, never change it. */

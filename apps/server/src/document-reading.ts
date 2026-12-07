@@ -161,15 +161,42 @@ function flatten(node: RootContent | Heading): string {
 
 let latest: { source: string; parts: Structure[] } | undefined;
 
+/** The most sources whose blocks `knownBlocks` keeps. */
+const KNOWN = 16;
+
+/** Blocks given for a source, newest last, so reading it parses none of it. */
+const known = new Map<string, Structure[]>();
+
+/** A top-level block of a source: the lines it starts and ends on, and the block as parsed. */
+export type SourceBlock = { start: number; end: number; node: RootContent };
+
+function part({ start, end, node }: SourceBlock): Structure {
+	if (node.type !== "heading") return { start, end };
+	return { start, end, heading: { depth: node.depth, title: oneLine(flatten(node), 100) } };
+}
+
+/**
+ * Where the top-level blocks of `source` are, as parsing it gives them, for a reader of it to take
+ * instead of parsing it: a live document's, from what its conversion already parsed. The last
+ * `KNOWN` sources given are kept.
+ */
+export function knownBlocks(source: string, blocks: readonly SourceBlock[]): void {
+	known.delete(source);
+	known.set(source, blocks.map(part));
+	if (known.size > KNOWN) known.delete(known.keys().next().value!);
+}
+
 /** The top-level blocks of `source`; the last one is kept, as a document is read in parts. */
 function structure(source: string): Structure[] {
 	if (latest?.source === source) return latest.parts;
-	let parts = parse(source).children.map((node): Structure => {
-		let start = node.position?.start.line ?? 1;
-		let end = node.position?.end.line ?? start;
-		if (node.type !== "heading") return { start, end };
-		return { start, end, heading: { depth: node.depth, title: oneLine(flatten(node), 100) } };
-	});
+	let parts = known.get(source)
+		?? parse(source).children.map(node =>
+			part({
+				start: node.position?.start.line ?? 1,
+				end: node.position?.end.line ?? node.position?.start.line ?? 1,
+				node,
+			})
+		);
 	latest = { source, parts };
 	return parts;
 }
@@ -268,9 +295,10 @@ export function documentText(input: DocumentText): string {
 		: [];
 	let blocks = input.blocks ? `, ${input.blocks.length} blocks` : "";
 
+	let count = characters(input.source);
 	let render = (window: Window): string => {
 		let out = input.fields.map(([name, value]) => `${name}: ${oneLine(value, FIELD_CHARS)}`);
-		out.push(`size: ${characters(input.source)} characters, ${total} lines${blocks}`);
+		out.push(`size: ${count} characters, ${total} lines${blocks}`);
 		out.push(
 			total === 0
 				? "lines: none, the document is empty"
