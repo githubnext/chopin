@@ -29,13 +29,20 @@ afterEach(async () => {
 	cleanups = [];
 });
 
-/** A launcher of its own on a unix socket, keeping credentials in a fresh root-only tmpfs folder. */
-function launcher() {
+/**
+ * A launcher of its own on a unix socket, keeping credentials in a fresh root-only tmpfs folder, and
+ * the launch ids it accepts in `accepted` (a fresh folder unless given, as one of a later boot is).
+ */
+function launcher(accepted = mkdtempSync(join(tmpdir(), "chopin-accepted-"))) {
 	let root = mkdtempSync("/dev/shm/chopin-launcher-");
 	let socket = join(root, "launcher.sock");
-	let served = serveLauncher({ socket, root });
-	cleanups.push(() => served.close(), () => rmSync(root, { recursive: true, force: true }));
-	return { root, socket };
+	let served = serveLauncher({ socket, root, accepted });
+	cleanups.push(
+		() => served.close(),
+		() => rmSync(root, { recursive: true, force: true }),
+		() => rmSync(accepted, { recursive: true, force: true }),
+	);
+	return { root, socket, accepted, close: () => served.close() };
 }
 
 async function channel(socketPath: string, options?: { timeoutMs?: number }) {
@@ -122,6 +129,32 @@ describe.skipIf(!linux)("the guest launcher", () => {
 		expect(new Set([a.pid, b.pid, c.pid]).size).toBe(1);
 		expect((await one.list()).length).toBe(1);
 		await one.signal("same", "SIGKILL");
+	});
+
+	test("a launch id an earlier launcher of this boot accepted is never started again, even by a launcher that never ran it", async () => {
+		let first = launcher();
+		let one = await channel(first.socket);
+		await one.start("once", sh("echo started; sleep 30"));
+		await one.signal("once", "SIGKILL");
+		// The launcher ends with its launch, as one systemd restarts; the next one has none of its memory.
+		one.close();
+		await first.close();
+		let second = launcher(first.accepted);
+		let two = await channel(second.socket);
+		let again = await two.start("once", sh("echo again")).catch(error => error);
+		expect(again.refusal).toBe("ended");
+		expect(await two.list()).toEqual([]);
+		// Another id starts as ever, and a program that couldn't start leaves its id free to try again,
+		// in this launcher or the next.
+		let other = await two.start("other", sh("true"));
+		expect(other.pid).toBeGreaterThan(0);
+		let missing = { argv: ["/no/such/program"], env: {}, cwd: "/" };
+		expect((await two.start("retry", missing).catch(error => error)).refusal).toBe("spawn-failed");
+		two.close();
+		await second.close();
+		let third = await channel(launcher(first.accepted).socket);
+		expect((await third.start("retry", sh("true"))).pid).toBeGreaterThan(0);
+		expect((await third.start("other", sh("true")).catch(error => error)).refusal).toBe("ended");
 	});
 
 	test("output the launcher no longer holds is reported lost, then the rest arrives", async () => {
@@ -413,7 +446,11 @@ describe.skipIf(!linux)("the guest launcher", () => {
 		if (statfsSync(disk).type === TMPFS_MAGIC) return;
 		let socketFolder = mkdtempSync("/dev/shm/chopin-launcher-");
 		cleanups.push(() => rmSync(socketFolder, { recursive: true, force: true }));
-		let served = serveLauncher({ socket: join(socketFolder, "launcher.sock"), root: disk });
+		let served = serveLauncher({
+			socket: join(socketFolder, "launcher.sock"),
+			root: disk,
+			accepted: socketFolder,
+		});
 		cleanups.push(() => served.close());
 		let client = await channel(join(socketFolder, "launcher.sock"));
 		let error = await client.put("x", "planner", new TextEncoder().encode("secret")).catch(error =>

@@ -173,11 +173,20 @@ function bootId() {
 }
 
 /**
+ * Where the launcher writes down each launch id it accepts, one folder per boot: outside the
+ * service's own runtime folder, which systemd empties at each restart, and on the guest's /run, which
+ * a reboot empties and a restored checkpoint keeps.
+ */
+export const ACCEPTED_ROOT = "/run/chopin-launcher";
+
+/**
  * Starts the launcher on the unix socket `socket`, keeping credentials under `root`, which must be a
- * tmpfs; the guest's `systemd-socket-proxyd` passes each vsock connection to it.
+ * tmpfs; the guest's `systemd-socket-proxyd` passes each vsock connection to it. Each launch id it
+ * accepts is written down under `accepted` for this boot before its process may start, so neither it
+ * nor a later launcher of this boot (one systemd restarted) starts that id again.
  */
 export function serveLauncher(
-	options: { socket: string; root?: string; log?: (line: string) => void },
+	options: { socket: string; root?: string; accepted?: string; log?: (line: string) => void },
 ) {
 	let root = options.root ?? CREDENTIALS_ROOT;
 	let log = options.log ?? (() => {});
@@ -185,6 +194,18 @@ export function serveLauncher(
 	/** Launches that ended or were forgotten: their ids never come back, and get no credentials. */
 	let finished = new Set<string>();
 	let boot = bootId();
+	let accepted = join(options.accepted ?? ACCEPTED_ROOT, boot || "unknown-boot");
+	mkdirSync(accepted, { recursive: true, mode: 0o700 });
+	let kept = lstatSync(accepted);
+	if (
+		!kept.isDirectory() || kept.uid !== process.getuid?.() || (kept.mode & 0o022) !== 0
+	) {
+		throw new Error(
+			`${accepted} isn't a folder of the launcher's own that no other account can change, so it can't write down the launches it starts.`,
+		);
+	}
+	/** Where `launch`, accepted in this boot, is written down. */
+	let record = (launch: string) => join(accepted, launch);
 
 	let folder = (launch: string) => credentialFolder(launch, root);
 
@@ -245,6 +266,13 @@ export function serveLauncher(
 				`Launch ${request.launch} was forgotten; start it under a new id.`,
 			);
 		}
+		// Accepted by an earlier launcher of this boot, which may have run it: never run twice.
+		if (!launch && existsSync(record(request.launch))) {
+			throw new Refused(
+				"ended",
+				`Launch ${request.launch} was started before this launcher started; start it under a new id.`,
+			);
+		}
 		if (launch) {
 			try {
 				await launch.started;
@@ -253,6 +281,23 @@ export function serveLauncher(
 				return start(request);
 			}
 			return { id: request.id, ok: true, launch: state(launch) };
+		}
+		// Written down before its process may start: a launcher that dies after this never leaves it to
+		// the next one to start again.
+		try {
+			writeFileSync(record(request.launch), "", { flag: "wx", mode: 0o600 });
+		} catch (error) {
+			throw (error as NodeJS.ErrnoException).code === "EEXIST"
+				? new Refused(
+					"ended",
+					`Launch ${request.launch} was already started; start it under a new id.`,
+				)
+				: new Refused(
+					"failed",
+					`Couldn't write down launch ${request.launch}, so it wasn't started: ${
+						(error as NodeJS.ErrnoException).code ?? String(error)
+					}`,
+				);
 		}
 		let child = spawn(request.argv[0]!, request.argv.slice(1), {
 			cwd: request.cwd,
@@ -281,6 +326,8 @@ export function serveLauncher(
 			await started;
 		} catch (error) {
 			launches.delete(current.id);
+			// Nothing ran: the id is free to start again.
+			rmSync(record(current.id), { force: true });
 			throw new Refused(
 				"spawn-failed",
 				`Couldn't start ${request.argv[0]}: ${

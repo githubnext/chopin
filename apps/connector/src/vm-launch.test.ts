@@ -72,7 +72,7 @@ function relay(path: string, to: string, answer: Answer) {
 function guest(options: { answer?: Answer; holdFirst?: number } = {}) {
 	let root = mkdtempSync("/dev/shm/chopin-guest-launch-");
 	let path = join(root, "launcher.sock");
-	let served = serveLauncher({ socket: path, root });
+	let served = serveLauncher({ socket: path, root, accepted: join(root, "accepted") });
 	let relayed = options.answer && relay(join(root, "relay.sock"), path, options.answer);
 	let sockets: Socket[] = [];
 	let launchers: GuestLauncher[] = [];
@@ -106,7 +106,7 @@ function guest(options: { answer?: Answer; holdFirst?: number } = {}) {
 			for (let socket of sockets) socket.destroy();
 			await served.close();
 			rmSync(path, { force: true });
-			served = serveLauncher({ socket: path, root });
+			served = serveLauncher({ socket: path, root, accepted: join(root, "accepted") });
 		},
 	};
 }

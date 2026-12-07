@@ -70,7 +70,7 @@ function helper(
 ) {
 	let root = mkdtempSync("/dev/shm/chopin-vm-session-");
 	let launcherSocket = join(root, "launcher.sock");
-	let served = serveLauncher({ socket: launcherSocket, root });
+	let served = serveLauncher({ socket: launcherSocket, root, accepted: join(root, "accepted") });
 	let folder = mkdtempSync(join(tmpdir(), "chopin-helper-"));
 	let path = join(folder, "helper.sock");
 	let asked: Array<Record<string, unknown>> = [];
