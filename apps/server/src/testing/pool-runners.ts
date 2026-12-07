@@ -263,17 +263,23 @@ export async function poolServer(opts: {
 			body?: unknown;
 			token?: string;
 			login?: string;
-			headers?: Record<string, string>;
+			/** Headers to send, where one given as undefined isn't sent. */
+			headers?: Record<string, string | undefined>;
 			signal?: AbortSignal;
 		} = {},
 	) => {
-		let headers: Record<string, string> = {
-			origin: auth.config.origin,
-			[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOLS.max),
-			[CONNECTOR_VERSION_HEADER]: "dev",
-			...MICROVMS,
-			...o.headers,
-		};
+		let headers: Record<string, string> = {};
+		for (
+			let [name, value] of Object.entries({
+				origin: auth.config.origin,
+				[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOLS.max),
+				[CONNECTOR_VERSION_HEADER]: "dev",
+				...MICROVMS,
+				...o.headers,
+			})
+		) {
+			if (value !== undefined) headers[name] = value;
+		}
 		if (o.token) headers.authorization = `Bearer ${o.token}`;
 		if (o.login) headers.cookie = cookies.get(o.login)!;
 		if (o.body !== undefined) headers["content-type"] = "application/json";
@@ -298,6 +304,7 @@ export async function poolServer(opts: {
 	) => {
 		let { machine, token } = await machines.pairPool(label);
 		let draining = false;
+		let launchesApart = true;
 		// As the pairing routes do: the capabilities it was made with are known from its pairing.
 		await storage.machines.reportCapabilities(machine.id, caps.split(","));
 		let base: Record<string, string> = {
@@ -306,9 +313,11 @@ export async function poolServer(opts: {
 			[CONNECTOR_CAPABILITIES_HEADER]: caps,
 		};
 		let reported = resources ? resourcesHeaders(resources) : {};
-		// Its connector says it drains (an update, a reimage) on every request while `draining`.
+		// Its connector says it drains (an update, a reimage) on every request while `draining`, and
+		// runs launches apart (the guests header) while `launchesApart`.
 		let headersNow = () => ({
 			...base,
+			...launchesApart ? {} : { [CONNECTOR_GUESTS_HEADER]: undefined },
 			...reported,
 			...draining ? { [CONNECTOR_DRAINING_HEADER]: "1" } : {},
 		});
@@ -336,6 +345,13 @@ export async function poolServer(opts: {
 			},
 			setDraining: (value: boolean) => {
 				draining = value;
+			},
+			/**
+			 * Its connector says from its next request on that it runs launches apart, or, with `false`,
+			 * says nothing of it, as one whose sandbox no longer does after an update.
+			 */
+			setLaunchesApart: (value: boolean) => {
+				launchesApart = value;
 			},
 			/**
 			 * Its connector reports `report` as its resources from its next request on, or none, as one
