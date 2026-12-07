@@ -4306,6 +4306,138 @@ describe("the pool", () => {
 		expect(await wake(null)).not.toHaveProperty("memory");
 	});
 
+	it("gives the waking runner whose consumed memory image wasn't restored the generation's disk-only record, with every check of a wake", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(7)),
+		});
+		let { first, second, send, channel, storage } = world;
+		let signing = world.auth.config.snapshotImages!.signing;
+		await savePoolImage(world, store.objects);
+		await second.poll([]);
+		await withMemory(world);
+		let head = (await storage.machines.snapshotGenerations(channel.id))!.generations.at(-1)!;
+		let wake = async (memoryRefused?: unknown) =>
+			send("/api/connector/snapshot-store", {
+				bearer: second.token,
+				headers: CONNECTOR,
+				body: {
+					planner: await second.credential(),
+					runner: MEMORY_RUNNER,
+					...(memoryRefused === undefined ? {} : { memoryRefused }),
+				},
+			});
+		let resumed = await (await wake()).json();
+		expect(resumed.memory).toMatchObject({ resume: "memory" });
+		// The helper refused the image, or its restore didn't answer: the same wake asked again, saying so.
+		for (let code of ["digest-mismatch", "restore-timeout"]) {
+			let answer = await wake({ generation: head.generation, code });
+			expect(answer.status, code).toBe(200);
+			let fallback = await answer.json();
+			expect(fallback.memory, code).toMatchObject({ resume: "disk", reason: { code: "consumed" } });
+			expect(fallback.memory, code).not.toHaveProperty("key");
+			// The lease keeps its one write key for its sleep.
+			expect(fallback.memory.writeKey, code).toEqual(resumed.memory.writeKey);
+			let fields =
+				verifySigned(fallback.record, trustedKeys([signing.publicKey]), "record", Date.now())
+					.fields;
+			expect(fields, code).toMatchObject({
+				document: channel.id,
+				generation: head.generation,
+				digest: head.digest,
+			});
+			expect(fields, code).not.toHaveProperty("attested");
+		}
+		// Of another generation: refused, nothing handed out.
+		let stale = await wake({ generation: head.generation + 1, code: "restore-failed" });
+		expect(stale.status).toBe(409);
+		expect(await stale.json()).toMatchObject({ error: "snapshot-generation-stale" });
+		// A refusal nobody defined is a malformed request.
+		expect((await wake({ generation: head.generation, code: "it-broke" })).status).toBe(400);
+		// Every check of a wake holds: a signer of the files revoked refuses it whole.
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		await storage.machines.revokeSnapshotSigner(lease, first.id, new Date());
+		let revoked = await wake({ generation: head.generation, code: "restore-failed" });
+		expect(revoked.status).toBe(409);
+		expect(await revoked.json()).toMatchObject({ error: "snapshot-signer-revoked" });
+	});
+
+	it("resumes nothing on a wake that says its memory wasn't restored, though that wake consumes the image", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(7)),
+		});
+		let { second, send, channel, storage } = world;
+		let signing = world.auth.config.snapshotImages!.signing;
+		await savePoolImage(world, store.objects);
+		await second.poll([]);
+		await withMemory(world);
+		let head = (await storage.machines.snapshotGenerations(channel.id))!.generations.at(-1)!;
+		let wake = async (memoryRefused?: unknown) =>
+			(await send("/api/connector/snapshot-store", {
+				bearer: second.token,
+				headers: CONNECTOR,
+				body: {
+					planner: await second.credential(),
+					runner: MEMORY_RUNNER,
+					...(memoryRefused === undefined ? {} : { memoryRefused }),
+				},
+			})).json();
+		let answer = await wake({ generation: head.generation, code: "restore-failed" });
+		expect(answer.memory).toMatchObject({ resume: "disk", reason: { code: "consumed" } });
+		expect(answer.memory).not.toHaveProperty("key");
+		let fields =
+			verifySigned(answer.record, trustedKeys([signing.publicKey]), "record", Date.now()).fields;
+		expect(fields).not.toHaveProperty("attested");
+		// Consumed all the same: no later wake resumes it.
+		expect((await wake()).memory).toMatchObject({ resume: "disk", reason: { code: "consumed" } });
+	});
+
+	it("writes and consumes nothing for a refused restore reported of another generation, so the next wake still resumes the image", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(7)),
+		});
+		let { second, send, channel, storage } = world;
+		await savePoolImage(world, store.objects);
+		await second.poll([]);
+		let memory = await withMemory(world);
+		let head = (await storage.machines.snapshotGenerations(channel.id))!.generations.at(-1)!;
+		let wake = async (memoryRefused?: unknown) =>
+			send("/api/connector/snapshot-store", {
+				bearer: second.token,
+				headers: CONNECTOR,
+				body: {
+					planner: await second.credential(),
+					runner: MEMORY_RUNNER,
+					...(memoryRefused === undefined ? {} : { memoryRefused }),
+				},
+			});
+		// Before any wake consumed the image: a report of another generation is refused, and changes nothing.
+		let stale = await wake({ generation: head.generation + 1, code: "restore-failed" });
+		expect(stale.status).toBe(409);
+		expect(await stale.json()).toMatchObject({ error: "snapshot-generation-stale" });
+		let kept = await storage.machines.snapshotKeysToRewrap("none", 1_000);
+		expect(kept.filter(key => key.purpose === "memory").map(key => key.version)).toContain(
+			memory.written.version,
+		);
+		// The next wake resumes the image with its key.
+		let resumed = await (await wake()).json();
+		expect(resumed.memory).toMatchObject({
+			resume: "memory",
+			key: {
+				version: memory.written.version,
+				key: Buffer.from(memory.written.key).toString("base64url"),
+			},
+		});
+	});
+
 	it("records the memory image a runner saved at sleep under the key its wake issued, and the next runner resumes it with exactly that key", async () => {
 		let store = fakeSnapshotStore();
 		let world = await pooled(undefined, {
