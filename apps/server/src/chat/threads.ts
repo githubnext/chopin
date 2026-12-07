@@ -296,12 +296,16 @@ async function ensureLoaded(
 		return state;
 	}
 	state.loading ??= (async () => {
-		let [sessionState, storedThreads, rows] = await Promise.all([
+		let [sessionState, storedThreads] = await Promise.all([
 			persistence.store.getSessionState(context.room),
 			persistence.store.listThreads(context.room),
-			// What each thread's waiting messages need, kept apart from their entries.
-			context.auth?.storage?.chatQueue?.list(context.room) ?? Promise.resolve([]),
 		]);
+		let needsQueue = storedThreads.some(record => !state.threads.has(record.rootId));
+		// What each thread's waiting messages need, kept apart from their entries; skip when no
+		// unloaded threads exist.
+		let rows = needsQueue
+			? await (context.auth?.storage?.chatQueue?.list(context.room) ?? Promise.resolve([]))
+			: [];
 		if (sessionState) {
 			state.entryForks = structuredClone(sessionState.entryForks);
 			state.atomicEntries = sessionState.atomicEntries

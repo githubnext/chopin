@@ -66,6 +66,8 @@ export async function admit(
 	options: {
 		deleting?: (channelId: string) => boolean;
 		readOnly?: (channelId: string) => boolean;
+		channelEpoch?: (channelId: string) => number;
+		now?: () => number;
 	} = {},
 ): Promise<Admission> {
 	try {
@@ -83,6 +85,10 @@ export async function admit(
 		let id = (url.searchParams.get("channel") || "").toLowerCase();
 		if (!isChannelId(id)) return { status: 400, reason: "bad channel" };
 		if (options.deleting?.(id)) return { status: 404, reason: "channel not found" };
+		// Capture mutation epoch BEFORE reading storage so any concurrent archive/delete/rename
+		// invalidates the carried snapshot even if it lands before `askAccess` returns.
+		let epochBefore = options.channelEpoch?.(id);
+		let readAt = options.now?.() ?? performance.now();
 		let channel = await auth.storage.channels.get(id);
 		if (!channel) return { status: 404, reason: "channel not found" };
 		let access = await auth.sessions.use(
@@ -110,6 +116,12 @@ export async function admit(
 			return { status: 401, reason: "authentication required" };
 		}
 		let canManage = repository.permissions.push || repository.permissions.admin;
+		let openChannel = epochBefore !== undefined
+				&& options.channelEpoch!(channel.id) === epochBefore
+				&& !options.deleting?.(channel.id)
+				&& !options.readOnly?.(channel.id)
+			? { channel, epoch: epochBefore, at: readAt }
+			: undefined;
 		return {
 			data: {
 				room: channel.id,
@@ -122,6 +134,7 @@ export async function admit(
 					? { channelArchivedAt: channel.archivedAt.toISOString() }
 					: {}),
 				...(channel.fullWidth ? { channelFullWidth: true as const } : {}),
+				...(openChannel ? { openChannel } : {}),
 				handle: actor ? actor.id : session.user.login,
 				...(actor
 					? { actor }

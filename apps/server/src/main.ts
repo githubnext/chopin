@@ -1,3 +1,9 @@
+import {
+	ChannelMutationEpochs,
+	freshOpenChannel,
+	takeOpenChannel,
+	trackChannelMutations,
+} from "./socket/open-channel";
 import { registerImplementationRoutes } from "./tasks/routes";
 import { CredentialSealer, UNWRAPPED_FOR_MS } from "./auth/sealing";
 import { CredentialMoves } from "./auth/credential-moves";
@@ -338,6 +344,8 @@ const decide = await openDecisions(config);
 await checkAppKey(config.auth.app);
 harnessFor(config);
 const storage = createStorage(config.storage);
+const channelEpochs = new ChannelMutationEpochs();
+trackChannelMutations(storage, channelEpochs);
 const documentHistory = new DocumentHistory(storage);
 const router = new Router();
 
@@ -2277,6 +2285,7 @@ let runnersSaid = new Map<string, string>();
 
 /** Tell everyone in the document the OS its runner runs and how far that runner has come. */
 function announceRunner(channelId: string): void {
+	channelEpochs.mark(channelId);
 	if (!experiments || !Rooms.get(channelId)) {
 		runnersSaid.delete(channelId);
 		return;
@@ -2493,7 +2502,14 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 						console.error("chopin: could not read the pictures of a document's people -", err);
 						return [];
 					});
-				let currentChannel = await storage.channels.get(room.id);
+				// One-shot consumption of this socket's admitted channel snapshot when no channel mutation
+				// landed since admission; any archive, delete, rename, or subsequent open reads fresh.
+				let currentChannel = takeOpenChannel(ws.data, {
+					epochs: channelEpochs,
+					deleting: id => deletingChannels.has(id),
+					archiving: id => archivingChannels.has(id),
+					recentlyDeleted: id => !!documentDeletion.recent(id),
+				}) ?? await storage.channels.get(room.id);
 				if (!currentChannel) throw new Error("document is unavailable");
 				applyChannelAccess(ws, currentChannel, ws.data.canManage);
 				announceAlone(room);
@@ -3364,6 +3380,17 @@ function scheduleAuthorization(ws: Socket): void {
 async function validateOpenedSocket(ws: Socket): Promise<void> {
 	// One that joined as a delete began hears of it with the room, once it commits.
 	if (deletingChannels.has(ws.data.room)) return;
+	// If no channel mutation occurred between `/ws` admission and `Rooms.join(ws)`, the admitted
+	// snapshot already applied to `ws.data` is current; otherwise clear it and re-read from storage.
+	let carried = freshOpenChannel(ws.data.openChannel, ws.data.room, {
+		epochs: channelEpochs,
+		repositoryId: ws.data.repositoryId,
+		deleting: id => deletingChannels.has(id),
+		archiving: id => archivingChannels.has(id),
+		recentlyDeleted: id => !!documentDeletion.recent(id),
+	});
+	if (carried) return;
+	ws.data.openChannel = undefined;
 	let channel = await storage.channels.get(ws.data.room);
 	if (deletingChannels.has(ws.data.room)) return;
 	if (!channel || channel.repositoryId !== ws.data.repositoryId) {
@@ -3488,6 +3515,7 @@ async function route(
 		let outcome = await admit(req, url, hostedAuth, {
 			deleting: channelId => deletingChannels.has(channelId),
 			readOnly: channelId => archivingChannels.has(channelId),
+			channelEpoch: channelId => channelEpochs.epoch(channelId),
 		});
 		if ("status" in outcome) return refused(outcome);
 		let build = buildOf(url.searchParams.get(BUILD_PARAM));
@@ -4236,6 +4264,7 @@ function announceCatalogue(channel: Pick<ChannelRecord, "id" | "repositoryId">):
 }
 
 function announceChannel(channel: ChannelRecord): void {
+	channelEpochs.mark(channel.id);
 	// A machine running its Planner hears a new address on its next Planner poll; wake that poll.
 	experiments?.connections.wake(channel.repositoryId);
 	announceCatalogue(channel);
@@ -4278,6 +4307,7 @@ async function archiveChannelLocked(channelId: string, now: Date) {
 		throw new StorageError("missing", `channel ${channelId} is being deleted`);
 	}
 	archivingChannels.add(channelId);
+	channelEpochs.mark(channelId);
 	let room = Rooms.get(channelId);
 	for (let ws of room?.members.values() ?? []) {
 		ws.data.canEdit = false;
@@ -4314,6 +4344,7 @@ async function archiveChannelLocked(channelId: string, now: Date) {
 		void Service.announceCatalogueUnanswered(server, storage, result.channel);
 		return result;
 	} catch (err) {
+		channelEpochs.mark(channelId);
 		summaryCoordinator?.resume(channelId);
 		for (let ws of room?.members.values() ?? []) ws.data.canEdit = ws.data.canManage;
 		throw err;
@@ -4350,6 +4381,7 @@ async function restoreChannelLocked(channelId: string, now: Date) {
 	if (deletingChannels.has(channelId)) {
 		throw new StorageError("missing", `channel ${channelId} is being deleted`);
 	}
+	channelEpochs.mark(channelId);
 	let result = await withDocumentLock(
 		channelId,
 		() => storage.channels.restore({ id: channelId, now }),
@@ -4421,6 +4453,7 @@ async function deletableChildren(document: ChannelRecord): Promise<string[]> {
  * among them) and its investigations and prototypes on machines.
  */
 async function stopForDeletion(channelId: string): Promise<void> {
+	channelEpochs.mark(channelId);
 	let room = Rooms.get(channelId);
 	for (let ws of room?.members.values() ?? []) {
 		ws.data.canEdit = false;
@@ -4494,6 +4527,7 @@ async function resumeAfterDeletion(ids: string[]): Promise<void> {
 /** After the commit: every socket on the documents hears who deleted them, and every sidebar. */
 function announceDeleted(deleted: ChannelRecord[], by: Deleter): void {
 	for (let channel of deleted) {
+		channelEpochs.mark(channel.id);
 		let room = Rooms.get(channel.id);
 		for (let ws of room?.members.values() ?? []) {
 			tell(ws, { kind: "session:deleted", ts: 0, channelId: channel.id, by: by.login });
