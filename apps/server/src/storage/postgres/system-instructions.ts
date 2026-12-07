@@ -8,7 +8,11 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 	constructor(
 		private sql: SQL,
 		private run: <T>(action: string, execute: () => Promise<T>) => Promise<T>,
-		private fence: (transaction: TransactionSQL, lease: Lease) => Promise<void>,
+		private fence: (
+			transaction: TransactionSQL,
+			lease: Lease,
+			mode?: "exclusive" | "shared",
+		) => Promise<void>,
 	) {}
 
 	keep(lease: Lease, input: PendingSystemInstruction, limit: number) {
@@ -86,20 +90,44 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 	}
 
 	allow(lease: Lease, channelId: string, before: Date) {
-		return this.run("let system instructions reach the Planner", () =>
-			this.sql.begin(async db => {
-				await this.fence(db, lease);
-				await db`
-				UPDATE planner_system_instructions SET eligible = true
+		return this.run("let system instructions reach the Planner", async () => {
+			// Skip opening a fenced transaction when no ineligible row awaits this document.
+			let [pending] = await this.sql`
+				SELECT 1 FROM planner_system_instructions
 				WHERE channel_id = ${channelId} AND queued_at < ${before} AND NOT delivered AND NOT eligible
+				LIMIT 1
 			`;
-			}));
+			if (!pending) return;
+			await this.sql.begin(async db => {
+				await this.fence(db, lease, "shared");
+				await db`
+					SELECT pg_advisory_xact_lock(hashtext('planner_system_instructions'), hashtext(${channelId}))
+				`;
+				await db`
+					UPDATE planner_system_instructions SET eligible = true
+					WHERE channel_id = ${channelId} AND queued_at < ${before} AND NOT delivered AND NOT eligible
+				`;
+			});
+		});
 	}
 
 	claim(lease: Lease, input: Parameters<SystemInstructionStore["claim"]>[1]) {
-		return this.run("claim a system instruction for the Planner", () =>
-			this.sql.begin(async db => {
-				await this.fence(db, lease);
+		return this.run("claim a system instruction for the Planner", async () => {
+			// Skip opening a fenced transaction when no eligible claimable row awaits this document.
+			let [pending] = await this.sql`
+				SELECT 1 FROM planner_system_instructions
+				WHERE channel_id = ${input.channelId} AND NOT delivered AND eligible
+					AND expires_at > ${input.now}
+					AND (claimed_until IS NULL OR claimed_until <= ${input.now}
+						OR claim_fence <> ${lease.fencing})
+				LIMIT 1
+			`;
+			if (!pending) return undefined;
+			return this.sql.begin(async db => {
+				await this.fence(db, lease, "shared");
+				await db`
+					SELECT pg_advisory_xact_lock(hashtext('planner_system_instructions'), hashtext(${input.channelId}))
+				`;
 				let [row] = await db<{
 					id: string;
 					key: string;
@@ -132,7 +160,8 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 						? JSON.parse(row.instruction) as Body
 						: row.instruction,
 				};
-			}));
+			});
+		});
 	}
 
 	sending(lease: Lease, channelId: string, id: string, token: string, now: Date) {
@@ -140,7 +169,10 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 			"record that a system instruction is being sent",
 			() =>
 				this.sql.begin(async db => {
-					await this.fence(db, lease);
+					await this.fence(db, lease, "shared");
+					await db`
+						SELECT pg_advisory_xact_lock(hashtext('planner_system_instructions'), hashtext(${channelId}))
+					`;
 					let marked = await db`
 				UPDATE planner_system_instructions SET sending = true
 				WHERE channel_id = ${channelId} AND entry_id = ${id} AND claim_token = ${token}
@@ -164,7 +196,10 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 			"settle a system instruction for the Planner",
 			() =>
 				this.sql.begin(async db => {
-					await this.fence(db, lease);
+					await this.fence(db, lease, "shared");
+					await db`
+						SELECT pg_advisory_xact_lock(hashtext('planner_system_instructions'), hashtext(${channelId}))
+					`;
 					await db`
 				UPDATE planner_system_instructions
 				SET delivered = ${delivered}, sending = sending AND ${delivered},

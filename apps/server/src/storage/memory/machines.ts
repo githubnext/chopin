@@ -32,6 +32,7 @@ import type {
 	PoolKeyChallenge,
 	PoolOs,
 	SnapshotAccess,
+	SnapshotAttachState,
 	SnapshotBase,
 	SnapshotChange,
 	SnapshotDeployment,
@@ -732,6 +733,28 @@ export class MemoryMachineStore implements MachineStore {
 				: {},
 		);
 		return true;
+	}
+	async snapshotAttachState(
+		document: string,
+		machineId: string,
+	): Promise<SnapshotAttachState | undefined> {
+		let chain = this.snapshotChain(document);
+		if (!chain) return undefined;
+		let state = this.#snapshotState.get(document);
+		let current = this.#machines.get(machineId);
+		if (current?.owner.kind !== "pool" || current.lease?.document !== document) current = undefined;
+		return {
+			chain,
+			state: structuredClone(state),
+			machine: current && {
+				id: current.id,
+				owner: structuredClone(current.owner),
+				...(current.revokedAt ? { revokedAt: new Date(current.revokedAt) } : {}),
+				...(current.spentAt ? { spentAt: new Date(current.spentAt) } : {}),
+				...(current.lease ? { lease: structuredClone(current.lease) } : {}),
+				...(current.snapshotMode ? { snapshotMode: { ...current.snapshotMode } } : {}),
+			},
+		};
 	}
 	async editSnapshots<T>(
 		lease: Lease,

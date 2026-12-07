@@ -667,6 +667,18 @@ export type SnapshotView = {
 };
 
 /**
+ * Snapshot chain, saved state, and pool runner snapshot eligibility read lock-free for attach
+ * preflight and reconnect checks that do not mutate snapshot records.
+ */
+export type SnapshotAttachState = {
+	chain: string;
+	state: SnapshotState | undefined;
+	machine:
+		| Pick<StoredMachine, "id" | "owner" | "revokedAt" | "spentAt" | "lease" | "snapshotMode">
+		| undefined;
+};
+
+/**
  * A memory key version as issued to a runner: its key as kept, and `snapshotId`, the image's place in the
  * document's snapshot storage (`memory/<snapshotId>/`), issued with it.
  */

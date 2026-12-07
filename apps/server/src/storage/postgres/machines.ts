@@ -33,6 +33,7 @@ import type {
 	PoolKeyChallenge,
 	PoolOs,
 	SnapshotAccess,
+	SnapshotAttachState,
 	SnapshotBase,
 	SnapshotChange,
 	SnapshotDeployment,
@@ -1306,6 +1307,70 @@ export class PostgresMachineStore implements MachineStore {
 				`;
 				return updated.length > 0;
 			}));
+	}
+	snapshotAttachState(
+		document: string,
+		machineId: string,
+	): Promise<SnapshotAttachState | undefined> {
+		return this.run("read snapshot attach state", async () => {
+			let [row] = await this.sql<
+				{
+					reset: Date | null;
+					snapshotState: SnapshotState | string | null;
+					machineId: string | null;
+					revokedAt: Date | string | null;
+					spentAt: Date | string | null;
+					snapshotModeChain: string | null;
+					snapshotMode: "image" | "legacy" | null;
+					runnerKey: string | null;
+					leasedDocument: string | null;
+					leasedTo: string | null;
+					leasedAt: Date | string | null;
+				}[]
+			>`
+				SELECT
+					c.planner_reset_at AS reset,
+					s.state AS "snapshotState",
+					m.id AS "machineId",
+					m.revoked_at AS "revokedAt",
+					m.spent_at AS "spentAt",
+					m.snapshot_mode_chain AS "snapshotModeChain",
+					m.snapshot_mode AS "snapshotMode",
+					m.runner_key AS "runnerKey",
+					m.leased_document AS "leasedDocument",
+					m.leased_to AS "leasedTo",
+					m.leased_at AS "leasedAt"
+				FROM channels c
+				LEFT JOIN snapshot_state s ON s.document = c.id
+				LEFT JOIN machines m ON m.id = ${machineId} AND m.leased_document = c.id AND m.kind = 'pool'
+				WHERE c.id = ${document} AND c.archived_at IS NULL
+			`;
+			if (!row) return undefined;
+			let chain = `planner-${row.reset ? new Date(row.reset).getTime() : 0}`;
+			let state = row.snapshotState === null ? undefined : parsed(row.snapshotState);
+			let foundMachine: SnapshotAttachState["machine"] = row.machineId === null
+				? undefined
+				: {
+					id: row.machineId,
+					owner: { kind: "pool" },
+					...(row.revokedAt ? { revokedAt: new Date(row.revokedAt) } : {}),
+					...(row.spentAt ? { spentAt: new Date(row.spentAt) } : {}),
+					...(row.snapshotMode && row.snapshotModeChain
+						? { snapshotMode: { chain: row.snapshotModeChain, kind: row.snapshotMode } }
+						: {}),
+					...(row.runnerKey && row.leasedDocument && row.leasedTo && row.leasedAt
+						? {
+							lease: {
+								key: row.runnerKey,
+								document: row.leasedDocument,
+								userId: row.leasedTo,
+								at: new Date(row.leasedAt),
+							},
+						}
+						: {}),
+				};
+			return { chain, state, machine: foundMachine };
+		});
 	}
 	editSnapshots<T>(
 		lease: Lease,

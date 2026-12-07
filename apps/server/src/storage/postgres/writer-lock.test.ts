@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { SQL } from "bun";
 import { describe, expect, it } from "bun:test";
 
@@ -14,6 +15,42 @@ let url = process.env.TEST_DATABASE_URL;
 /** Resolves `promise`'s value, or "still waiting" once `ms` pass first. */
 function within<T>(promise: Promise<T>, ms: number): Promise<T | "still waiting"> {
 	return Promise.race([promise, Bun.sleep(ms).then(() => "still waiting" as const)]);
+}
+
+/** Holds a two-int advisory lock `(hashtext(namespace), hashtext(key))` until release is called. */
+async function holdKeyLock(sql: SQL, namespace: string, key: string) {
+	let release = Promise.withResolvers<void>();
+	let locked = Promise.withResolvers<void>();
+	let held = sql.begin(async transaction => {
+		await transaction`SELECT pg_advisory_xact_lock(hashtext(${namespace}), hashtext(${key}))`;
+		locked.resolve();
+		await release.promise;
+	});
+	await locked.promise;
+	return async () => {
+		release.resolve();
+		await held;
+	};
+}
+
+/** Holds the writer lease's exclusive advisory lock until release is called. */
+async function holdLeaseExclusive(sql: SQL, leaseName: string) {
+	let release = Promise.withResolvers<void>();
+	let locked = Promise.withResolvers<void>();
+	let held = sql.begin(async transaction => {
+		await transaction`SELECT pg_advisory_xact_lock(2043237433, hashtext(${leaseName}))`;
+		locked.resolve();
+		await release.promise;
+	});
+	await locked.promise;
+	return async () => {
+		release.resolve();
+		await held;
+	};
+}
+
+function copilotKey(seed: string): string {
+	return createHash("sha256").update(contractId(seed)).digest("hex");
 }
 
 /** Holds a channel's row in another session until the returned release is called. */
@@ -298,6 +335,203 @@ if (url) {
 				expect(taken?.fencing).toBe(lease.fencing + 1);
 				// Under the old lease, nothing more is written.
 				await expect(commit(second)).rejects.toThrow();
+			} finally {
+				await release?.();
+				await storage.close();
+				await sql.close();
+			}
+		});
+
+		it("reads snapshotAttachState and skips empty system-instruction allow/claim without waiting on the writer lease lock", async () => {
+			let { storage, lease, userId, first } = await twoDocuments();
+			let sql = new SQL(url);
+			let release: (() => Promise<void>) | undefined;
+			try {
+				let machines = new Machines(storage, () => new Date(), { key: new Uint8Array(32).fill(9) });
+				let { machine: pooled } = await machines.pairPool(
+					`pool-snap-${crypto.randomUUID().slice(0, 8)}`,
+				);
+				await storage.machines.lease(
+					lease,
+					pooled.id,
+					{ key: runnerKey(first, userId), document: first, userId },
+					new Date(),
+				);
+				release = await holdLeaseExclusive(sql, lease.name);
+				let now = new Date();
+				expect(await within(storage.machines.snapshotAttachState(first, pooled.id), 2_000))
+					.toMatchObject({ chain: "planner-0", machine: { id: pooled.id } });
+				expect(await within(storage.systemInstructions.allow(lease, first, now), 2_000))
+					.toBeUndefined();
+				expect(
+					await within(
+						storage.systemInstructions.claim(lease, {
+							channelId: first,
+							now,
+							token: "empty-claim",
+							until: new Date(now.getTime() + 30_000),
+						}),
+						2_000,
+					),
+				).toBeUndefined();
+			} finally {
+				await release?.();
+				await storage.close();
+				await sql.close();
+			}
+		});
+
+		it("uses distinct advisory lock namespaces for copilot_answers and planner_system_instructions", async () => {
+			let sql = new SQL(url);
+			try {
+				let [row] = await sql<
+					{ copilot: number; sysinst: number; loginRests: number }[]
+				>`
+					SELECT
+						hashtext('copilot_answers') AS copilot,
+						hashtext('planner_system_instructions') AS sysinst,
+						hashtext('login_rests') AS "loginRests"
+				`;
+				let ids = [2043237433, row!.copilot, row!.sysinst, row!.loginRests];
+				expect(new Set(ids).size).toBe(ids.length);
+			} finally {
+				await sql.close();
+			}
+		});
+
+		it("writes another Copilot answer key while one key waits on its lock, serializes put and delete on an absent key, and fences takeover", async () => {
+			let { storage, lease } = await twoDocuments();
+			let sql = new SQL(url);
+			let release: (() => Promise<void>) | undefined;
+			try {
+				let keyA = copilotKey("copilot-a");
+				let keyB = copilotKey("copilot-b");
+				let absent = copilotKey("copilot-absent");
+				let now = new Date();
+				let later = new Date(now.getTime() + 60_000);
+				let answer = (key: string) => ({
+					key,
+					access: "access" as const,
+					answeredAt: now,
+					expiresAt: later,
+				});
+
+				// One key's put waits on its key lock while another key's put and delete complete.
+				release = await holdKeyLock(sql, "copilot_answers", keyA);
+				let waitingA = storage.copilotAnswers.put(lease, answer(keyA));
+				await lockWaiters(sql, 1);
+				expect(await within(storage.copilotAnswers.put(lease, answer(keyB)), 2_000))
+					.toBeUndefined();
+				expect(await within(storage.copilotAnswers.delete(lease, keyB), 2_000)).toBeUndefined();
+				// Takeover waits for the shared copilotAnswers.put in flight (holding storage_leases FOR KEY SHARE).
+				await sql`UPDATE storage_leases SET expires_at = clock_timestamp() WHERE name = ${lease.name}`;
+				let takeover = storage.leases.acquire(lease.name, contractId("other-copilot"), 60_000);
+				await lockWaiters(sql, 2);
+				expect(await within(takeover, 500)).toBe("still waiting");
+				await release();
+				release = undefined;
+				await waitingA;
+				let successor = await takeover;
+				expect(successor?.fencing).toBe(lease.fencing + 1);
+				expect((await storage.copilotAnswers.get(keyA))?.access).toBe("access");
+				expect(await storage.copilotAnswers.get(keyB)).toBeUndefined();
+				// Under the old lease, nothing more is written or deleted.
+				await expect(storage.copilotAnswers.put(lease, answer(keyB))).rejects.toThrow();
+				await expect(storage.copilotAnswers.delete(lease, keyA)).rejects.toThrow();
+				expect((await storage.copilotAnswers.get(keyA))?.access).toBe("access");
+
+				// Put and delete on the same absent key both serialize on the per-key advisory lock.
+				release = await holdKeyLock(sql, "copilot_answers", absent);
+				let putAbsent = storage.copilotAnswers.put(successor!, answer(absent));
+				let delAbsent = storage.copilotAnswers.delete(successor!, absent);
+				await lockWaiters(sql, 2);
+				expect(await within(putAbsent, 300)).toBe("still waiting");
+				expect(await within(delAbsent, 300)).toBe("still waiting");
+				await release();
+				release = undefined;
+				await Promise.all([putAbsent, delAbsent]);
+			} finally {
+				await release?.();
+				await storage.close();
+				await sql.close();
+			}
+		});
+
+		it("runs per-channel system-instruction allow/claim beside another document and serializes against archive and takeover", async () => {
+			let { storage, lease, userId, first, second, commit } = await twoDocuments();
+			let sql = new SQL(url);
+			let release: (() => Promise<void>) | undefined;
+			try {
+				let now = Date.now();
+				let item = (channelId: string, id: string) => ({
+					channelId,
+					id,
+					key: id,
+					queuedAt: new Date(now),
+					expiresAt: new Date(now + 60_000),
+					instruction: { userId, handle: "octocat", text: `Work on ${id}` },
+				});
+				expect(await storage.systemInstructions.keep(lease, item(first, "i1"), 10)).toEqual({
+					result: "kept",
+					expired: false,
+				});
+				expect(await storage.systemInstructions.keep(lease, item(second, "i2"), 10)).toEqual({
+					result: "kept",
+					expired: false,
+				});
+
+				// Holding first's channel lock blocks allow(first), while allow(second), claim(second),
+				// and commit(second) all run concurrently.
+				release = await holdKeyLock(sql, "planner_system_instructions", first);
+				let allowFirst = storage.systemInstructions.allow(lease, first, new Date(now + 10));
+				await lockWaiters(sql, 1);
+				expect(
+					await within(storage.systemInstructions.allow(lease, second, new Date(now + 10)), 2_000),
+				).toBeUndefined();
+				let claimedSecond = await within(
+					storage.systemInstructions.claim(lease, {
+						channelId: second,
+						now: new Date(now + 10),
+						token: "tok-second",
+						until: new Date(now + 30_000),
+					}),
+					2_000,
+				);
+				expect(claimedSecond).toMatchObject({ id: "i2" });
+				expect(await within(commit(second), 2_000)).toMatchObject({ revision: 1 });
+
+				// Archive (exclusive) waits for the shared allow(first) in flight.
+				let archiving = storage.channels.archive({ id: first, now: new Date(now + 20), lease });
+				await lockWaiters(sql, 2);
+				expect(await within(archiving, 400)).toBe("still waiting");
+				await release();
+				release = undefined;
+				await allowFirst;
+				await archiving;
+				expect(await storage.systemInstructions.seen(first, "i1", new Date(now + 20))).toBe(false);
+
+				// Takeover waits for a shared sending() in flight, and stale lease writes fail after.
+				release = await holdKeyLock(sql, "planner_system_instructions", second);
+				let sending = storage.systemInstructions.sending(
+					lease,
+					second,
+					"i2",
+					"tok-second",
+					new Date(now + 20),
+				);
+				await lockWaiters(sql, 1);
+				await sql`UPDATE storage_leases SET expires_at = clock_timestamp() WHERE name = ${lease.name}`;
+				let takeover = storage.leases.acquire(lease.name, contractId("other-sysinst"), 60_000);
+				await lockWaiters(sql, 2);
+				expect(await within(takeover, 400)).toBe("still waiting");
+				await release();
+				release = undefined;
+				expect(await sending).toBe(true);
+				let successor = await takeover;
+				expect(successor?.fencing).toBe(lease.fencing + 1);
+				await expect(
+					storage.systemInstructions.settle(lease, second, "i2", "tok-second", "delivered"),
+				).rejects.toThrow();
 			} finally {
 				await release?.();
 				await storage.close();
