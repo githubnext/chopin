@@ -233,18 +233,30 @@ Avoid these implementation mistakes when adding or editing jobs:
 - Calling `publish()`'s `commit()` zero or two times, or broadcasting before committing.
 - Calling `storage.jobs.enqueue()` directly instead of `JobService`.
 
+## Chat research offers and group turn-taking
+
+Under `CONVERSATION_PLAN=on` and group automatic participation, the server's helper classifier enforces these internal limits and thresholds:
+
+- **Group turn-taking payload:** Solo replies skip the helper model. Group checks send the latest message, up to 10 recent messages, a short document excerpt, and up to four open decision questions (24,000 characters max).
+- **Research-offer admission thresholds:** Explicit requests (≥90% explicit intent) require ≥70% external suitability; implied opportunities require ≥80% external suitability. Every offer also requires sufficient significance, clear subject, source evidence, and an unresolved question. Message diagnostics display exact scores, thresholds, and a retry control.
+
 ## Test background jobs
 
 Inject mock engines rather than calling live models. Cover strict codecs, public and private isolation, progress stages, citation validation, retries, claim loss, and shutdown. Run the job, research, and repository verification suites:
 
 ```bash
-bun test apps/server/src/jobs apps/server/src/research
+bun test packages/draft apps/server/src/conversation-plan apps/server/src/jobs apps/server/src/research
 bun test
 bun run test:postgres
 bun run types
 bun run ci
+bun run build
 bun run e2e
+bun --bun node_modules/@playwright/test/cli.js test --config e2e/source/playwright.config.ts research-offers.native.ts
+E2E_RESEARCH_OFFERS=1 bun run e2e research-conversation.e2e.ts --project chromium --workers 1
 ```
+
+Mock classifier fixtures test mechanics (sign-in, live sync, persistence, brief editing, and dismissal); live model checks are still needed to evaluate classification quality on real language.
 
 The primary background job implementation files live at these paths:
 
