@@ -130,6 +130,10 @@ function fakeHelper(
 			return "S-1-5-21-1-2-3-9000";
 		},
 		async attach(request) {
+			// A helper from before `endWithOwner` refuses the field, as it refuses any it doesn't know.
+			if (request.endWithOwner && !watch.status) {
+				throw new HelperRefused("malformed", "endWithOwner isn't a field of attach.");
+			}
 			log.push(
 				`attach ${request.agentUserName} to ${request.proxyPort}${
 					request.endWithOwner ? " ending with its owner" : ""
@@ -327,7 +331,10 @@ describe.skipIf(process.platform === "win32")("a Windows guest's launcher", () =
 	test("a launch runs in a session of its own that joins the work group before it signs in, reaches only its host's proxy, and goes once it ends and is forgotten", async () => {
 		let log: Log = [];
 		let host = await hostProxy();
-		let { client, forwarder, secrets } = await windowsLauncher(log);
+		// A session helper that ends launches with their launcher, as one from #1721 on does.
+		let { client, forwarder, secrets } = await windowsLauncher(log, {
+			watch: { status: true, echo: true },
+		});
 		await client.start(
 			"planner-1",
 			sh("echo hello; read line; echo got $line", {
@@ -661,6 +668,12 @@ describe.skipIf(process.platform === "win32")("a Windows guest's launcher", () =
 		expect(refused.refusal).toBe("not-tmpfs");
 		expect(refused.message).toContain("doesn't end a launch when its launcher exits");
 		expect(log.some(line => line.startsWith("provision"))).toBe(false);
+		// A launch without credentials starts all the same, its attach not asking what the helper can't do.
+		await client.start("build-1", sh("true"));
+		await hear(client, "build-1").ended;
+		expect(log.filter(line => line.startsWith("attach "))).toEqual([
+			expect.stringMatching(/^attach A1 to \d+$/),
+		]);
 	});
 
 	test("a removed credential serves nothing under the same name, and the names go only once the launch is forgotten", async () => {
