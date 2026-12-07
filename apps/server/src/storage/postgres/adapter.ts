@@ -3134,25 +3134,6 @@ export class PostgresStorage implements StorageAdapter {
 				DELETE FROM channel_updates
 				WHERE channel_id = ${input.channelId} AND sequence <= ${input.throughSequence}
 			`;
-				// Typing leaves the sidecar's own copy of where threads are, and of its counters, as last
-				// written whole (`thread-rows.ts`). A checkpoint stores the document as committed, so it
-				// brings that copy there too: a release before 114 reads them as of this, at worst.
-				await transaction`
-				UPDATE channel_state
-				SET
-					sidecar = CASE
-						WHEN sidecar_core IS NOT NULL AND transcript_revision = ${revision}
-							AND ${core ?? null}::jsonb IS NOT NULL
-						THEN ${core ?? null}::jsonb
-						ELSE ${whole}::jsonb
-					END,
-					sidecar_core = CASE
-						WHEN sidecar_core IS NOT NULL AND transcript_revision = ${revision}
-						THEN coalesce(${core ?? null}::jsonb, sidecar_core)
-						ELSE sidecar_core
-					END
-				WHERE channel_id = ${input.channelId} AND threads_revision = ${revision}
-			`;
 			});
 		});
 	}
