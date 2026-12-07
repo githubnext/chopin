@@ -442,12 +442,16 @@ impl Platform for WindowsPlatform {
 		(id.0 != 0).then_some(id.0)
 	}
 
-	fn start_relay(&self, compartment: u32, port: u16, secret: &str, owner: &str) -> Result<(), String> {
+	fn start_relay(&self, compartment: u32, port: u16, secret: &str, owner: &str) -> Result<u64, String> {
 		self.relays.start(compartment, port, secret, owner)
 	}
 
 	fn stop_relay(&self, compartment: u32) {
 		self.relays.stop(compartment);
+	}
+
+	fn stop_relay_started(&self, compartment: u32, number: u64) {
+		self.relays.stop_started(compartment, number);
 	}
 
 	fn group_sid(&self, name: &str) -> Option<String> {

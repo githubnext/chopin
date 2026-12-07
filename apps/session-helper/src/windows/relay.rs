@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::windows::io::{AsRawSocket, FromRawSocket};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -79,8 +79,11 @@ struct Relay {
 
 #[derive(Default)]
 pub struct Relays {
-	running: Mutex<HashMap<u32, Relay>>,
+	/// Each compartment's relay, with the number its start answered.
+	running: Mutex<HashMap<u32, (u64, Relay)>>,
 	total_conns: Arc<AtomicUsize>,
+	/// How many relays were started: each start's number, so no two starts answer the same.
+	started: AtomicU64,
 }
 
 impl Drop for Relays {
@@ -647,7 +650,9 @@ where
 }
 
 impl Relays {
-	pub fn start(&self, compartment: u32, port: u16, secret: &str, owner: &str) -> Result<(), String> {
+	/// Starts the relay of `compartment`, after stopping any it ran, and answers its number, which no other start
+	/// answers (`stop_started`).
+	pub fn start(&self, compartment: u32, port: u16, secret: &str, owner: &str) -> Result<u64, String> {
 		self.stop(compartment);
 		let line = format!("{LAUNCH_LINE}{secret}\n");
 		let owner = owner.to_string();
@@ -672,29 +677,47 @@ impl Relays {
 			self.total_conns.clone(),
 			None,
 		)?;
-		self.running.lock().map_err(|_| "The relays' lock is broken.")?.insert(compartment, relay);
-		Ok(())
+		let number = self.started.fetch_add(1, Ordering::SeqCst) + 1;
+		self.running.lock().map_err(|_| "The relays' lock is broken.")?.insert(compartment, (number, relay));
+		Ok(number)
 	}
 
 	pub fn stop(&self, compartment: u32) {
 		let relay = self.running.lock().ok().and_then(|mut running| running.remove(&compartment));
-		if let Some(mut relay) = relay {
-			relay.stopped.store(true, Ordering::SeqCst);
-			if let Some(thread) = relay.thread.take() {
-				let _ = thread.join();
+		if let Some((_, relay)) = relay {
+			end(relay);
+		}
+	}
+
+	/// Stops the relay of `compartment` only if it is the one the start that answered `number` made: never one
+	/// started since, for another launch the compartment's id was given to.
+	pub fn stop_started(&self, compartment: u32, number: u64) {
+		let relay = self.running.lock().ok().and_then(|mut running| {
+			if running.get(&compartment).is_some_and(|(started, _)| *started == number) {
+				running.remove(&compartment)
+			} else {
+				None
 			}
+		});
+		if let Some((_, relay)) = relay {
+			end(relay);
 		}
 	}
 
 	pub fn stop_all(&self) {
-		let all: Vec<Relay> =
+		let all: Vec<(u64, Relay)> =
 			self.running.lock().map(|mut running| running.drain().map(|(_, r)| r).collect()).unwrap_or_default();
-		for mut relay in all {
-			relay.stopped.store(true, Ordering::SeqCst);
-			if let Some(thread) = relay.thread.take() {
-				let _ = thread.join();
-			}
+		for (_, relay) in all {
+			end(relay);
 		}
+	}
+}
+
+/// Stops `relay` and waits until its thread, and every socket it held, is gone.
+fn end(mut relay: Relay) {
+	relay.stopped.store(true, Ordering::SeqCst);
+	if let Some(thread) = relay.thread.take() {
+		let _ = thread.join();
 	}
 }
 
@@ -707,6 +730,18 @@ mod tests {
 		if let Some(thread) = relay.thread.take() {
 			thread.join().unwrap();
 		}
+	}
+
+	#[test]
+	fn a_relay_is_stopped_by_the_number_its_own_start_answered_never_by_an_earlier_one() {
+		let relays = Relays::default();
+		let first = relays.start(HOST_COMPARTMENT, 0, "test-secret", "owner").unwrap();
+		let second = relays.start(HOST_COMPARTMENT, 0, "test-secret", "owner").unwrap();
+		assert_ne!(first, second);
+		relays.stop_started(HOST_COMPARTMENT, first);
+		assert!(relays.running.lock().unwrap().contains_key(&HOST_COMPARTMENT));
+		relays.stop_started(HOST_COMPARTMENT, second);
+		assert!(relays.running.lock().unwrap().is_empty());
 	}
 
 	#[test]
