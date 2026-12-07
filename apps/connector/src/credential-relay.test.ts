@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
-import { request as httpRequest } from "node:http";
+import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -877,6 +878,191 @@ ws.addEventListener("error", () => process.exit(1));
 		} finally {
 			await relay.close();
 			await upstream.stop(true);
+		}
+	});
+
+	test("Planner relay rejects unoffered subprotocol or extension negotiation with 502 and destroys upstream", async () => {
+		let mode: "bad-proto" | "bad-ext" | "bad-upgrade" = "bad-proto";
+		let peerEnded = 0;
+		let sockets: Array<import("node:stream").Duplex> = [];
+		let server = createHttpServer();
+		server.on("upgrade", (req, socket) => {
+			sockets.push(socket);
+			let key = req.headers["sec-websocket-key"] ?? "";
+			let accept = createHash("sha1")
+				.update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+				.digest("base64");
+			let counted = false;
+			let markDone = () => {
+				if (counted) return;
+				counted = true;
+				peerEnded++;
+				socket.destroy();
+			};
+			socket.once("end", markDone);
+			socket.once("close", markDone);
+			socket.on("data", () => {});
+			let extra = mode === "bad-proto"
+				? "Sec-WebSocket-Protocol: evil.other.v9\r\n"
+				: mode === "bad-ext"
+				? "Sec-WebSocket-Extensions: permessage-deflate\r\n"
+				: "";
+			let upgradeVal = mode === "bad-upgrade" ? "not-websocket" : "websocket";
+			socket.write(
+				`HTTP/1.1 101 Switching Protocols\r\nUpgrade: ${upgradeVal}\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${extra}\r\n`,
+			);
+		});
+		await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+		let port = (server.address() as { port: number }).port;
+		let relay = startAiRelay();
+		try {
+			let p = relay.openPlanner!({
+				origin: `http://127.0.0.1:${port}`,
+				token: () => "chopin_p_real",
+			});
+			for (let nextMode of ["bad-proto", "bad-ext", "bad-upgrade"] as const) {
+				mode = nextMode;
+				let res = await rawUpgrade(p.hostUrl, {
+					Authorization: `Bearer ${p.standIn}`,
+					"Sec-WebSocket-Protocol": "chopin.agent.v1",
+				});
+				expect(res.status).toBe(502);
+				expect(res.protocol).toBeUndefined();
+			}
+			await Bun.sleep(40);
+			expect(peerEnded).toBe(3);
+			p.close();
+		} finally {
+			for (let s of sockets) s.destroy();
+			await relay.close();
+			server.closeAllConnections?.();
+			await new Promise<void>(resolve => server.close(() => resolve()));
+		}
+	});
+
+	test("Planner relay keeps slot until upstream TCP closes, enforces forced-close deadline, destroys immediately on launch close, and bounds slow-peer buffering", async () => {
+		let pauseUpstream = false;
+		let upstreamClosed = 0;
+		let openSockets: Array<import("node:stream").Duplex> = [];
+		let server = createHttpServer();
+		server.on("upgrade", (req, socket) => {
+			let key = req.headers["sec-websocket-key"] ?? "";
+			let accept = createHash("sha1")
+				.update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+				.digest("base64");
+			openSockets.push(socket);
+			let counted = false;
+			let markClosed = () => {
+				if (counted) return;
+				counted = true;
+				upstreamClosed++;
+				socket.destroy();
+			};
+			socket.once("end", markClosed);
+			socket.once("close", markClosed);
+			socket.once("error", markClosed);
+			socket.write(
+				`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nSec-WebSocket-Protocol: chopin.agent.v1\r\n\r\n`,
+			);
+			// Intentionally ignore client close frames so TCP stays open until relay forces destroy!
+			if (pauseUpstream) socket.pause();
+			else socket.on("data", () => {});
+		});
+		await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+		let port = (server.address() as { port: number }).port;
+		let relay = startAiRelay();
+		try {
+			// 1. Stalled upstream close: slot stays held until forced closeTimeoutMs destroys the TCP socket
+			let p = relay.openPlanner!({
+				origin: `http://127.0.0.1:${port}`,
+				token: () => "chopin_p_real",
+				maxSockets: 1,
+				closeTimeoutMs: 120,
+			});
+			await new Promise<void>((resolve, reject) => {
+				let ws = connectWs(p.hostUrl.replace(/^http:/, "ws:"), {
+					protocols: ["chopin.agent.v1"],
+					headers: { Authorization: `Bearer ${p.standIn}` },
+				});
+				ws.addEventListener("open", () => ws.close(1000, "done"));
+				ws.addEventListener("close", () => resolve());
+				ws.addEventListener("error", reject);
+			});
+			// Immediately after client close, upstream TCP is still open -> slot MUST stay held (429)!
+			let duringDrain = await rawUpgrade(p.hostUrl, {
+				Authorization: `Bearer ${p.standIn}`,
+				"Sec-WebSocket-Protocol": "chopin.agent.v1",
+			});
+			expect(duringDrain.status).toBe(429);
+
+			// After forced closeTimeoutMs, upstream TCP is destroyed and the slot is released (101)!
+			await Bun.sleep(180);
+			expect(upstreamClosed).toBe(1);
+			let afterDeadline = await rawUpgrade(p.hostUrl, {
+				Authorization: `Bearer ${p.standIn}`,
+				"Sec-WebSocket-Protocol": "chopin.agent.v1",
+			});
+			expect(afterDeadline.status).toBe(101);
+			await Bun.sleep(180);
+
+			// 2. Launch termination (p.close()) destroys upstream immediately without waiting for closeTimeoutMs
+			let pFast = relay.openPlanner!({
+				origin: `http://127.0.0.1:${port}`,
+				token: () => "chopin_p_real",
+				maxSockets: 1,
+				closeTimeoutMs: 5_000,
+			});
+			let beforeFast = upstreamClosed;
+			await new Promise<void>((resolve, reject) => {
+				let ws = connectWs(pFast.hostUrl.replace(/^http:/, "ws:"), {
+					protocols: ["chopin.agent.v1"],
+					headers: { Authorization: `Bearer ${pFast.standIn}` },
+				});
+				ws.addEventListener("open", () => pFast.close());
+				ws.addEventListener("close", () => resolve());
+				ws.addEventListener("error", reject);
+			});
+			await Bun.sleep(50);
+			expect(upstreamClosed).toBe(beforeFast + 1);
+
+			// 3. Stalled upstream peer triggers bounded-queue close (1011) and releases slot without unbounded buffering
+			pauseUpstream = true;
+			let pBounded = relay.openPlanner!({
+				origin: `http://127.0.0.1:${port}`,
+				token: () => "chopin_p_real",
+				maxSockets: 1,
+				maxQueueBytes: 4096,
+			});
+			let closeCode = await new Promise<number>((resolve, reject) => {
+				let ws = connectWs(pBounded.hostUrl.replace(/^http:/, "ws:"), {
+					protocols: ["chopin.agent.v1"],
+					headers: { Authorization: `Bearer ${pBounded.standIn}` },
+				});
+				let chunk = "x".repeat(64 * 1024);
+				ws.addEventListener("open", () => {
+					for (let i = 0; i < 64 && ws.readyState === 1; i++) {
+						ws.send(chunk);
+					}
+				});
+				ws.addEventListener("close", ev => resolve(ev.code));
+				ws.addEventListener("error", () => resolve(1006));
+				setTimeout(() => reject(new Error("expected backpressure close")), 3_000);
+			});
+			expect(closeCode).toBe(1011);
+			await Bun.sleep(50);
+			pauseUpstream = false;
+			let afterBackpressure = await rawUpgrade(pBounded.hostUrl, {
+				Authorization: `Bearer ${pBounded.standIn}`,
+				"Sec-WebSocket-Protocol": "chopin.agent.v1",
+			});
+			expect(afterBackpressure.status).toBe(101);
+			p.close();
+			pBounded.close();
+		} finally {
+			for (let s of openSockets) s.destroy();
+			await relay.close();
+			server.closeAllConnections?.();
+			await new Promise<void>(resolve => server.close(() => resolve()));
 		}
 	});
 });
