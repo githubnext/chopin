@@ -1,4 +1,5 @@
 import { expect } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
 import { AGENT_VERSION } from "@chopin/agent-link";
 import {
 	CONNECTOR_CAPABILITIES_HEADER,
@@ -16,6 +17,7 @@ import { Machines } from "../auth/machines";
 import { Sessions } from "../auth/session";
 import { MachinePlanners } from "../harness/remote/machine-planners";
 import { CONNECTOR_PROTOCOLS, registerExperimentRoutes } from "../experiments/routes";
+import { signer } from "../experiments/pool-signed";
 import { MICROVMS } from "./microvms";
 import { testLease } from "../storage/contract-support";
 import { storedMachineMay } from "./machine-may";
@@ -90,6 +92,8 @@ export async function poolServer(opts: {
 	onMachineEndedAi?: (id: string) => void;
 	/** POOL_RUNNER_RELEASE_MINUTES, in milliseconds. */
 	poolRunnerReleaseMs?: number;
+	/** SNAPSHOT_IMAGES enabled, so Linux runners use their 5-minute fast-wake idle time. */
+	snapshotImages?: boolean;
 	/** What GitHub answers a browser login's refresh with. */
 	refresh?: (refreshToken: string) => Promise<GitHubTokenGrant>;
 } = {}) {
@@ -140,6 +144,15 @@ export async function poolServer(opts: {
 	let runtime!: ReturnType<typeof registerExperimentRoutes>;
 	let cleanups: Array<() => unknown> = [];
 
+	let snapshotImages = opts.snapshotImages
+		? {
+			signing: signer(
+				generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" })
+					.toString(),
+			),
+			openssl: "openssl",
+		}
+		: undefined;
 	let start = () => {
 		let ownLease = lease;
 		machines = new Machines(storage, clock, {
@@ -175,6 +188,7 @@ export async function poolServer(opts: {
 			},
 		} as never);
 		cleanups.push(server.stop);
+		// Each process's routes reach only its own links, as two processes over one database do.
 		let own = server;
 		router = new Router();
 		runtime = registerExperimentRoutes(
@@ -183,7 +197,11 @@ export async function poolServer(opts: {
 				...auth,
 				clock,
 				machines,
-				config: { ...auth.config, operators: new Set(["member"]) },
+				config: {
+					...auth.config,
+					operators: new Set(["member"]),
+					...(snapshotImages ? { snapshotImages } : {}),
+				},
 			} as never,
 			{
 				lease: () => ownLease,

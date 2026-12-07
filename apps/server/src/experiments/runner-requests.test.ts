@@ -3,8 +3,11 @@ import { AGENT_FEATURES } from "@chopin/agent-link";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { poolServer } from "../testing/pool-runners";
 import { type LeaseCause, mayLease } from "./lease-cause";
-import { PLANNER_IDLE_MS } from "./routes";
-import { POOL_RUNNER_RECOVERY_MS, POOL_RUNNER_START_DEADLINE_MS } from "./runner-machine";
+import {
+	POOL_RUNNER_RECOVERY_MS,
+	POOL_RUNNER_RELEASE_MS,
+	POOL_RUNNER_START_DEADLINE_MS,
+} from "./runner-machine";
 import { FOCUS_KEEPALIVE_MS, TYPING_WAKE_EXPIRY_MS } from "./view-activity";
 
 const LINUX = "os:linux,arch:x64,size:8";
@@ -244,7 +247,7 @@ test("typing turned down keeps no earlier request alive past its idle time", asy
 		await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 		expect(await env.runtime.plannerStarting(doc)).toMatchObject({ waiting: expect.any(Number) });
 		// Just before its idle time, someone types: the request is already made, so typing adds nothing.
-		env.advance(PLANNER_IDLE_MS - 1_000);
+		env.advance(POOL_RUNNER_RELEASE_MS.windows - 1_000);
 		await env.runtime.plannerAsked(doc, "composer-typing", "U_member");
 		env.advance(2_000);
 		await env.runtime.sweep();
@@ -307,7 +310,7 @@ test("focus keeps no request waiting for a machine alive", async () => {
 		await env.connectPool("pool-windows", "os:windows,arch:x64,size:8");
 		await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 		expect(await env.runtime.plannerStarting(doc)).toMatchObject({ waiting: expect.any(Number) });
-		for (let at = 0; at <= PLANNER_IDLE_MS; at += 60_000) {
+		for (let at = 0; at <= POOL_RUNNER_RELEASE_MS.windows; at += 60_000) {
 			env.advance(60_000);
 			await env.runtime.plannerFocused(doc);
 			await env.runtime.sweep();
@@ -406,7 +409,7 @@ test("a waiting message still gets a runner after the document has been idle", a
 			createdAt: new Date(env.now()),
 		});
 		await env.runtime.plannerAsked(doc, "queued-message", "U_member");
-		env.advance(PLANNER_IDLE_MS + 1_000);
+		env.advance(POOL_RUNNER_RELEASE_MS.windows + 1_000);
 		await env.runtime.sweep();
 		let first = await env.connectPool("pool-1", LINUX);
 		let second = await env.connectPool("pool-2", LINUX);

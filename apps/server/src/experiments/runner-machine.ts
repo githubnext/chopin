@@ -27,13 +27,44 @@
  * and a restart starts each again (`restore`).
  */
 
+import { poolLabels } from "./pool-labels";
+import type { RunnerOs } from "@chopin/protocol/pool-size";
+
 /**
- * How long a runner stays with nothing of its document to do before it is released, unless an
- * operator sets another (`POOL_RUNNER_RELEASE_MINUTES`, passed to `step` as `releaseMs`): a Devin
- * session's sleep, at the 30 minutes Devin gives machines that are slow to wake. The next message
- * wakes it on a runner, from what it saved.
+ * How long a runner of each OS stays with nothing of its document to do before it is released
+ * when snapshot images (`SNAPSHOT_IMAGES`) are on, as a Devin session sleeps: "Devin sleeps
+ * automatically after 5 minutes of inactivity by default. Some sessions, such as those on Windows
+ * or GPU machines, may sleep after 30 minutes of inactivity instead." The next message wakes it on
+ * a runner, from what it saved.
  */
-export const POOL_RUNNER_RELEASE_MS = 30 * 60_000;
+export const POOL_RUNNER_RELEASE_MS: Readonly<Record<RunnerOs, number>> = Object.freeze({
+	linux: 5 * 60_000,
+	windows: 30 * 60_000,
+});
+/**
+ * A runner's release time (passed to `step` as `releaseMs`): an operator's
+ * `POOL_RUNNER_RELEASE_MINUTES` where one is set, for every OS alike, as Devin's enterprise timeout
+ * "applies to every session type"; else `POOL_RUNNER_RELEASE_MS[os]` when snapshot images
+ * (`fastWake`) are on, or `POOL_RUNNER_RELEASE_MS.windows` (30 minutes) while they are off so
+ * runners without fast snapshot wake don't sleep after 5 minutes.
+ */
+export function releaseMsFor(os: RunnerOs, operatorMs?: number, fastWake = true): number {
+	return operatorMs ?? (fastWake ? POOL_RUNNER_RELEASE_MS[os] : POOL_RUNNER_RELEASE_MS.windows);
+}
+/**
+ * A runner's release time from its machine's capability labels as its connection gave them now
+ * (`releaseMsFor`). A machine with no connection now, or whose labels name no OS, gets the longest
+ * time, Windows's: nothing is placed on a machine without an OS label, and a machine away closes as
+ * lost before any release time passes, so neither is ever released sooner than it would be.
+ */
+export function runnerReleaseTime(
+	capabilities: readonly string[] | undefined,
+	operatorMs?: number,
+	fastWake = true,
+): number {
+	let labels = poolLabels(capabilities);
+	return releaseMsFor(labels.ok ? labels.labels.os : "windows", operatorMs, fastWake);
+}
 /**
  * How long after its lease a runner takes new work, so no document keeps an old image for long.
  * Past it, the runner closes: it starts nothing new, what runs there (a turn, a build, an
@@ -235,8 +266,8 @@ export type RunnerEvent =
 	| { type: "drained" }
 	| { type: "tick" }
 	/**
-	 * Its document went unused: nobody has had it open, and its Planner has answered nobody, for
-	 * `PLANNER_IDLE_MS` (`plannersIdle`).
+	 * Its document went unused: nobody has had it open, and its Planner has answered nobody, for its
+	 * runner's release time (`plannersIdle`).
 	 */
 	| { type: "unused" }
 	/**
@@ -845,7 +876,7 @@ export function step(
 	from: RunnerState,
 	event: RunnerEvent,
 	now: number,
-	releaseMs = POOL_RUNNER_RELEASE_MS,
+	releaseMs = POOL_RUNNER_RELEASE_MS.linux,
 	mono = now,
 ): { state: RunnerState; effects: RunnerEffect[] } {
 	let state: RunnerState = {

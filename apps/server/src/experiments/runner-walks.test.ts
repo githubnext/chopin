@@ -594,7 +594,7 @@ describe("PoolRunner walks through the real server", () => {
 								env.advance(
 									(prev.pstate.d1 === "dirty" && prev.at.p1 === r
 										? POOL_RUNNER_UNSAVED_MS
-										: POOL_RUNNER_RELEASE_MS) + 1_000,
+										: POOL_RUNNER_RELEASE_MS.windows) + 1_000,
 								);
 								await settle(r);
 								break;
