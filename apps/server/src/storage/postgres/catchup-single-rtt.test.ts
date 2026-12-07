@@ -1021,4 +1021,249 @@ run("PostgresStorage.collaboration.catchUp single-round-trip collapse", () => {
 		},
 		60_000,
 	);
+
+	it("enforces strict pre-bind input and worst-case escaped output bounds on both sides of the threshold", async () => {
+		let { storage, proxy, direct } = await freshStorage();
+		let now = new Date("2026-12-07T15:00:00.000Z");
+		let lease = (await storage.leases.acquire("chopin:writer", "bound-owner", 60_000))!;
+		let user = await storage.users.put({
+			id: "u-bound",
+			login: "boundbot",
+			avatarUrl: "https://example.test/boundbot.png",
+			now,
+		});
+		let channel = await storage.channels.create({
+			id: "doc-bound-thresholds",
+			repositoryId: "repo-bound",
+			repositoryOwner: "org",
+			repositoryName: "repo",
+			title: "Bounds Doc",
+			createdBy: user.id,
+			now,
+		});
+
+		let epoch = "ep-bound-1";
+		let baseSidecar = {
+			documentSeq: 1,
+			revision: 1,
+			transcriptSeq: 1,
+			transcript: [{ id: "m1", text: "init", seq: 1 }],
+			threads: [{ id: "t1", note: "init" }],
+		};
+		let init = await storage.collaboration.replace({
+			channelId: channel.id,
+			expectedRevision: 0,
+			operationId: "op-b1",
+			generation: "gb1",
+			epoch,
+			source: "# Bounds\n",
+			sourceHash: "hb1",
+			document: new Uint8Array([1, 2, 3]),
+			sidecar: baseSidecar,
+			now,
+			lease,
+		});
+		let baseEntries = (await storage.collaboration.transcriptEntries(channel.id, init.revision))!;
+		let smallDigests = new Map(
+			baseEntries.map(row => [row.id, { ord: row.ord, digest: row.digest }]),
+		);
+
+		// Commit escape-heavy strings (ASCII control chars, quotes, backslashes, lone surrogates)
+		// plus a 240-byte binary update whose PostgreSQL base64 output includes multiple `\n` breaks.
+		let escapeHeavy = "\x01\x02\x03\x04\x05\x1f\"'\\lone\uD800".repeat(25);
+		let multiLineBinaryUpdate = new Uint8Array(240);
+		for (let i = 0; i < multiLineBinaryUpdate.length; i++) multiLineBinaryUpdate[i] = i & 0xff;
+		let nextSidecar = {
+			documentSeq: 2,
+			revision: 2,
+			transcriptSeq: 2,
+			transcript: [
+				{ id: "m1", text: "init", seq: 1 },
+				{ id: "m2", text: escapeHeavy, seq: 2 },
+			],
+			threads: [{ id: "t1", note: escapeHeavy }],
+		};
+		await storage.collaboration.commit({
+			channelId: channel.id,
+			expectedRevision: init.revision,
+			operationId: "op-b2",
+			epoch,
+			update: multiLineBinaryUpdate,
+			sidecar: nextSidecar,
+			events: [],
+			now,
+			lease,
+		});
+
+		let smallCursor: PreReadCursor = {
+			revision: init.revision,
+			sequence: init.sequence,
+			epoch,
+			throughSequence: init.sequence,
+			transcriptDigests: smallDigests,
+		};
+		let reference = await referenceCatchUp(direct, storage, channel.id, smallCursor, now, false);
+		expect(reference.kind).toBe("delta");
+
+		// Measure both raw stored lengths and the strict worst-case escaped output bound.
+		let [sizes] = await direct<{ rawBytes: string; strictBound: string }[]>`
+			SELECT
+				(
+					coalesce((SELECT SUM(octet_length(record)::bigint) FROM channel_threads WHERE channel_id = ${channel.id}), 0)
+					+ coalesce((SELECT SUM(octet_length(id)::bigint + octet_length(digest)::bigint + octet_length(entry)::bigint) FROM chat_entries WHERE channel_id = ${channel.id}), 0)
+					+ coalesce((SELECT SUM(octet_length(update)::bigint) FROM channel_updates WHERE channel_id = ${channel.id} AND sequence > ${init.sequence}), 0)
+				) AS "rawBytes",
+				(
+					6
+					+ coalesce((SELECT SUM(octet_length(record)::bigint * 6 + 8) FROM channel_threads WHERE channel_id = ${channel.id}), 0)
+					+ coalesce((
+						SELECT SUM(
+							(octet_length(id)::bigint + octet_length(digest)::bigint) * 6
+							+ CASE WHEN id = 'm1' THEN 0 ELSE octet_length(entry)::bigint * 6 END
+							+ 80
+						)
+						FROM chat_entries WHERE channel_id = ${channel.id}
+					), 0)
+					+ coalesce((
+						SELECT SUM(
+							(octet_length(channel_id)::bigint + octet_length(epoch)::bigint) * 6
+							+ (((octet_length(update)::bigint + 2) / 3) * 4)
+							+ ((((octet_length(update)::bigint + 2) / 3) * 4) / 76) * 2
+							+ 140
+						)
+						FROM channel_updates WHERE channel_id = ${channel.id} AND sequence > ${init.sequence}
+					), 0)
+				) AS "strictBound"
+		`;
+		let rawBytes = Number(sizes!.rawBytes);
+		let strictBound = Number(sizes!.strictBound);
+		expect(strictBound).toBeGreaterThan(rawBytes * 3);
+
+		// 1. Escape-heavy output: just OVER strict bound (still well above raw bytes!) falls back
+		// row-wise (> 2 RTTs) with identical output; just AT/UNDER strict bound stays 1 RTT.
+		let justOverOutput = new PostgresStorage(proxy.url, {
+			connections: 1,
+			catchUpAggregateMaxBytes: strictBound - 1,
+		});
+		let justUnderOutput = new PostgresStorage(proxy.url, {
+			connections: 1,
+			catchUpAggregateMaxBytes: strictBound,
+		});
+		try {
+			// Warm prepared statement on justUnderOutput before measuring exact RTT.
+			await justUnderOutput.collaboration.catchUp(
+				"warmup-bound",
+				{ revision: 1, sequence: 1, epoch, throughSequence: 1 },
+				now,
+				false,
+			);
+
+			proxy.reset();
+			let fallbackRes = await justOverOutput.collaboration.catchUp(
+				channel.id,
+				smallCursor,
+				now,
+				false,
+			);
+			expect(proxy.roundTrips()).toBeGreaterThan(2);
+			expect(fallbackRes).toEqual(reference);
+
+			proxy.reset();
+			let fastRes = await justUnderOutput.collaboration.catchUp(
+				channel.id,
+				smallCursor,
+				now,
+				false,
+			);
+			expect(proxy.roundTrips()).toBe(1);
+			expect(fastRes).toEqual(reference);
+		} finally {
+			await justOverOutput.close();
+			await justUnderOutput.close();
+		}
+
+		// 2. Oversized input cursor digest map where the stored output easily fits in budget:
+		// 2a. Over input count (`size > maxRows`) skips the CTE and uses complete row-wise read.
+		// 2b. Over pre-bind input byte bound (`worstInputBytes > maxBytes`) skips the CTE too.
+		let generousOutputBudget = strictBound + 512;
+		let inputCountLimited = new PostgresStorage(proxy.url, {
+			connections: 1,
+			catchUpAggregateMaxRows: 5,
+			catchUpAggregateMaxBytes: generousOutputBudget,
+		});
+		let inputBytesLimited = new PostgresStorage(proxy.url, {
+			connections: 1,
+			catchUpAggregateMaxRows: 100,
+			catchUpAggregateMaxBytes: generousOutputBudget,
+		});
+		try {
+			await inputCountLimited.collaboration.catchUp(
+				"warmup-input-count",
+				{ revision: 1, sequence: 1, epoch, throughSequence: 1 },
+				now,
+				false,
+			);
+			await inputBytesLimited.collaboration.catchUp(
+				"warmup-input-bytes",
+				{ revision: 1, sequence: 1, epoch, throughSequence: 1 },
+				now,
+				false,
+			);
+
+			// Confirm the stored output itself fits in 1 RTT with the small cursor under both limits.
+			proxy.reset();
+			expect(
+				await inputCountLimited.collaboration.catchUp(channel.id, smallCursor, now, false),
+			).toEqual(reference);
+			expect(proxy.roundTrips()).toBe(1);
+
+			proxy.reset();
+			expect(
+				await inputBytesLimited.collaboration.catchUp(channel.id, smallCursor, now, false),
+			).toEqual(reference);
+			expect(proxy.roundTrips()).toBe(1);
+
+			// 2a. Oversized cursor by count (6 entries > maxRows 5), stored output only has 4 rows.
+			let manyDigests = new Map(smallDigests);
+			for (let i = 0; i < 5; i++) {
+				manyDigests.set(`stale-${i}`, { ord: 10 + i, digest: `d-${i}` });
+			}
+			let overCountCursor: PreReadCursor = { ...smallCursor, transcriptDigests: manyDigests };
+			proxy.reset();
+			let overCountRes = await inputCountLimited.collaboration.catchUp(
+				channel.id,
+				overCountCursor,
+				now,
+				false,
+			);
+			expect(proxy.roundTrips()).toBeGreaterThan(2);
+			expect(overCountRes).toEqual(reference);
+			expect(overCountCursor.transcriptDigests?.size).toBe(6);
+
+			// 2b. Oversized cursor by encoded bytes (only 2 entries, long stale key exceeds budget),
+			// while stored output easily fits within `generousOutputBudget`.
+			let wideDigests = new Map(smallDigests);
+			wideDigests.set("stale-" + "x".repeat(Math.ceil(generousOutputBudget / 6) + 16), {
+				ord: 99,
+				digest: "d-wide",
+			});
+			let overInputBytesCursor: PreReadCursor = {
+				...smallCursor,
+				transcriptDigests: wideDigests,
+			};
+			proxy.reset();
+			let overInputBytesRes = await inputBytesLimited.collaboration.catchUp(
+				channel.id,
+				overInputBytesCursor,
+				now,
+				false,
+			);
+			expect(proxy.roundTrips()).toBeGreaterThan(2);
+			expect(overInputBytesRes).toEqual(reference);
+			expect(overInputBytesCursor.transcriptDigests?.size).toBe(2);
+		} finally {
+			await inputCountLimited.close();
+			await inputBytesLimited.close();
+		}
+	});
 });
