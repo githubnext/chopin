@@ -2,13 +2,17 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, win32 } from "node:path";
+import type { Duplex } from "node:stream";
 import { background, later } from "./background";
-import type { Forwarder } from "./guest-forwarder";
-import type { LaunchPlatform } from "./guest-launcher";
+import { type Forwarder, startForwarder } from "./guest-forwarder";
+import { guestLauncher, type LaunchPlatform } from "./guest-launcher";
+import { serveLanes } from "./guest-lanes";
 import { windowsWorkPath } from "./guest-protocol";
 import { checkOwnFolder, makePrivateFolder } from "./windows-acl";
-import { inJob, type SessionHelper } from "./windows-helper";
-import type { FolderAccess } from "./windows-sandbox";
+import { inJob, type SessionHelper, sessionHelper } from "./windows-helper";
+import { installedWxcExec } from "./windows-mxc";
+import { openTrustedPipe, PipeStream, trustedLocalService } from "./windows-pipe";
+import { type FolderAccess, icaclsFolders } from "./windows-sandbox";
 import {
 	type AgentUser,
 	type Session,
@@ -21,6 +25,21 @@ import {
 
 /** Where a Windows guest's launcher writes down the launch ids it accepts, one folder per boot. */
 export const WINDOWS_ACCEPTED_ROOT = "C:\\ProgramData\\chopin-guest\\launcher";
+
+/** The launcher's state: its sessions' records and the lock their provisions take turns by. */
+export const WINDOWS_LAUNCHER_STATE = `${WINDOWS_ACCEPTED_ROOT}\\state`;
+
+/** Where the guest's setup installs the launcher, the bridge and MXC, which only administrators change. */
+export const WINDOWS_GUEST_TOOLS = "C:\\Program Files\\Chopin\\guest";
+
+/**
+ * The pipe the guest's bridge serves lanes on, which carry the host's connections to the launcher;
+ * the bridge's service, its program, and the SID of its service, which owns the pipe.
+ */
+export const LANE_PIPE = "\\\\.\\pipe\\chopin-guest-launcher";
+export const BRIDGE_SERVICE = "ChopinGuestBridge";
+export const BRIDGE_PROGRAM = `${WINDOWS_GUEST_TOOLS}\\chopin-guest-bridge.exe`;
+export const BRIDGE_SID = "S-1-5-80-2474300742-88980291-1742570303-4175324640-1920377932";
 
 /** The folder a Windows guest's launches work in, which every launch's account may change. */
 export const WINDOWS_GUEST_WORK = "C:\\chopin-work";
@@ -216,4 +235,37 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 		},
 		credentials: false,
 	};
+}
+
+/** A lane to the guest's bridge, opened once its server is the bridge's service, as the bridge runs. */
+export async function openBridgeLane(): Promise<Duplex> {
+	let handle = openTrustedPipe(
+		LANE_PIPE,
+		BRIDGE_SERVICE,
+		server => trustedLocalService(server, BRIDGE_PROGRAM, BRIDGE_SID),
+	);
+	return new PipeStream(handle);
+}
+
+if (import.meta.main) {
+	let wxcExec = installedWxcExec(WINDOWS_GUEST_TOOLS, "x64");
+	if (!wxcExec) {
+		console.error(
+			`chopin-guest-launcher: the pinned wxc-exec.exe isn't in ${WINDOWS_GUEST_TOOLS}, so no launch can start.`,
+		);
+		process.exit(1);
+	}
+	let forwarder = await startForwarder();
+	let launcher = guestLauncher({
+		accepted: WINDOWS_ACCEPTED_ROOT,
+		log: line => console.error(line),
+		platform: windowsPlatform({
+			state: WINDOWS_LAUNCHER_STATE,
+			wxcExec,
+			helper: sessionHelper(),
+			forwarder,
+			folders: icaclsFolders(),
+		}),
+	});
+	serveLanes({ open: openBridgeLane, serve: launcher.serve, log: line => console.error(line) });
 }
