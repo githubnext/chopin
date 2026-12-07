@@ -586,7 +586,11 @@ impl Store for RegistryStore {
 			return Err(format!("The helper couldn't read {key} ({}).", status.0));
 		}
 		let handle = OwnedKey(handle);
-		Ok(read_handle_text(handle.0, "Namespace")?.as_deref() == Some(namespace))
+		// A record without its namespace is one that can't be told: never taken for gone.
+		match read_handle_text(handle.0, "Namespace")? {
+			Some(found) => Ok(found == namespace),
+			None => Err(format!("{key} has no namespace.")),
+		}
 	}
 
 	fn keep_owner_ended(&self, sid: &str) -> Result<(), String> {
@@ -863,6 +867,21 @@ mod tests {
 		assert!(store.update_if_match("E3-M6", "ns-alpha", &detached).unwrap());
 		assert_eq!(read_registry_text(HKEY_CURRENT_USER, &key, "Secret").unwrap(), None);
 		assert_eq!(read_registry_text(HKEY_CURRENT_USER, &boot, "Secret").unwrap(), None);
+	}
+
+	#[test]
+	fn a_record_is_there_or_not_by_its_namespace_and_one_without_it_cant_be_told() {
+		let (_guard, store) = test_store("has-record");
+		assert_eq!(store.has_record("E3-M6", "ns-alpha"), Ok(false));
+		store.create(&live_record("E3-M6")).unwrap();
+		assert_eq!(store.has_record("E3-M6", "ns-alpha"), Ok(true));
+		assert_eq!(store.has_record("E3-M6", "ns-other"), Ok(false));
+		// Its key there without its namespace: never taken for gone.
+		let key = format!("{}\\Records\\E3-M6", store.base);
+		let status =
+			unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(&key), &HSTRING::from("Namespace")) };
+		assert_eq!(status, ERROR_SUCCESS);
+		assert!(store.has_record("E3-M6", "ns-alpha").is_err());
 	}
 
 	#[test]
