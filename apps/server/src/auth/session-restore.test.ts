@@ -117,8 +117,10 @@ async function restarted() {
 		revoked,
 		next,
 		id: issued.id,
-		/** Its browser's request, restoring the login. */
+		/** Its browser's request, restoring the login and answered with it as it then is. */
 		browse: () => next.authenticate(request),
+		/** Its browser's request restoring the login alone, waiting on no renewal of it (`named`). */
+		restore: () => next.named(request),
 		/** The writer's retry of the login Key Vault couldn't open. */
 		retry: () => next.restoreSealed(new Set([issued.id])),
 		/** Its access token due, as a minute before it expires. */
@@ -152,18 +154,19 @@ describe("a browser's restore of a login this process opened meanwhile", () => {
 		let login = await restarted();
 		// The browser's restore reads the login after the retry opened it, and a renewal asked GitHub.
 		let reading = holdNext(login.storage.sessions, "get");
-		let browsing = login.browse();
+		let restoring = login.restore();
 		await reading.entered;
 		expect(await login.retry()).toBe(1);
 		login.due();
 		let answering = login.gh.holdNext();
 		let renewing = login.next.resolve(login.id);
 		await answering.entered;
+		// The restore lands, then GitHub answers.
 		reading.open();
-		await Bun.sleep(20);
+		expect(await restoring).toBe(login.id);
 		answering.open();
 		expect((await renewing)?.access.token).toBe("ghu_1");
-		expect((await browsing)?.access.token).toBe("ghu_1");
+		expect((await login.browse())?.access.token).toBe("ghu_1");
 		await login.next.revocations();
 		expect(login.revoked).toEqual([]);
 		expect((await login.storage.sessions.get(login.id, login.clock()))?.credentials?.revision)
