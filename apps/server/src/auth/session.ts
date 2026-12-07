@@ -714,7 +714,7 @@ export class Sessions {
 	readonly #signingOut = new Set<string>();
 	/** How many times this process has finished signing someone out everywhere. */
 	#everywhereCount = 0;
-	/** How many logins this process has ended (`#forget`). */
+	/** How many logins this process has ended (`#ended`). */
 	#endings = 0;
 	/**
 	 * The logins ended here while a restore of every stored login runs (`restoreSealed`), each by the
@@ -2134,18 +2134,27 @@ export class Sessions {
 
 	/**
 	 * Forgets what this process kept of a login besides its credentials: its sign-out and its rests.
-	 * Every login that ends here passes through it in the same step as it leaves memory.
+	 * Every login that ends here while this process holds it passes through it in the same step as it
+	 * leaves memory.
 	 */
 	#forget(id: string): void {
-		let ending = ++this.#endings;
-		if (this.#restoring.length) {
-			if (this.#endedHere.size >= ENDED_KEPT) this.#endedLost = ending;
-			else this.#endedHere.set(id, ending);
-		}
+		this.#ended(id);
 		this.#held.delete(id);
 		this.#signingOut.delete(id);
 		this.#owedSignOuts.delete(id);
 		this.#rests.delete(id);
+	}
+
+	/**
+	 * Login `id` ended here (`#endings`): as it leaves memory (`#forget`), or as its delete from
+	 * storage is done where this process didn't hold it, before its delete under way (`#pendingDeletes`)
+	 * clears. A restore that began before keeps it from being held (`restoreSealed`).
+	 */
+	#ended(id: string): void {
+		let ending = ++this.#endings;
+		if (!this.#restoring.length) return;
+		if (this.#endedHere.size >= ENDED_KEPT) this.#endedLost = ending;
+		else this.#endedHere.set(id, ending);
 	}
 
 	/**
@@ -4390,6 +4399,7 @@ export class Sessions {
 						this.#fence(),
 						this.#pendingDeletes.get(id) ?? at,
 					);
+				this.#ended(id);
 				this.#pendingDeletes.delete(id);
 				this.#options.onDeleted?.(id, ended);
 			} catch (err) {
@@ -4526,6 +4536,7 @@ export class Sessions {
 			}
 			for (let [id, at] of this.#pendingDeletes) {
 				await this.#storage.sessions.delete(id, this.#fence(), at);
+				this.#ended(id);
 				this.#pendingDeletes.delete(id);
 				this.#options.onDeleted?.(id);
 			}
