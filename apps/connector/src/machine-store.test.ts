@@ -93,7 +93,7 @@ function installing(version: string): AdapterInstaller {
 }
 
 const fakeInstall: AdapterInstaller = async root => {
-	await installing("0.10.31")(root);
+	await installing("0.11.0-alpha.1")(root);
 	mkdirSync(join(root, "node_modules", "pg"), { recursive: true });
 	writeFileSync(join(root, "node_modules", "pg", "package.json"), "{}");
 };
@@ -282,8 +282,12 @@ describe("the database for agent sessions on the connector", () => {
 
 	test("the adapter an install asks npm for is one exact release in range, with no character cmd.exe or a shell reads", () => {
 		expect(STORE_ADAPTER_SPEC).toBe(`${MACHINE_STORE_ADAPTER}@${STORE_ADAPTER_VERSION}`);
-		expect(STORE_ADAPTER_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+		expect(STORE_ADAPTER_VERSION).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
 		expect(Bun.semver.satisfies(STORE_ADAPTER_VERSION, STORE_ADAPTER_RANGE)).toBe(true);
+		expect(Bun.semver.satisfies("0.11.0-alpha.2", STORE_ADAPTER_RANGE)).toBe(true);
+		expect(Bun.semver.satisfies("0.11.0", STORE_ADAPTER_RANGE)).toBe(true);
+		expect(Bun.semver.satisfies("0.10.31", STORE_ADAPTER_RANGE)).toBe(false);
+		expect(Bun.semver.satisfies("0.12.0", STORE_ADAPTER_RANGE)).toBe(false);
 		expect(STORE_ADAPTER_SPEC).not.toMatch(/[\^~<>=|&%!"'()*\s]/);
 	});
 
@@ -325,21 +329,21 @@ describe("the database for agent sessions on the connector", () => {
 		await installing("0.10.21")(root);
 		writeFileSync(join(root, "stale.txt"), "left by the earlier install");
 		// An install that leaves no release in range is refused and leaves the cache as it was.
-		await expect(storeAdapter(directory, installing("0.11.0"))).rejects.toThrow(
+		await expect(storeAdapter(directory, installing("0.12.0"))).rejects.toThrow(
 			`left no ${STORE_ADAPTER_SPEC}`,
 		);
 		await expect(storeAdapter(directory, async () => {
 			throw new Error("npm install failed: network");
 		})).rejects.toThrow("network");
 		expect(version()).toBe("0.10.21");
-		expect(await storeAdapter(directory, installing("0.10.31"))).toBe(root);
-		expect(version()).toBe("0.10.31");
+		expect(await storeAdapter(directory, installing("0.11.0-alpha.1"))).toBe(root);
+		expect(version()).toBe("0.11.0-alpha.1");
 		expect(existsSync(join(root, "stale.txt"))).toBe(false);
 		let installs = 0;
 		expect(
 			await storeAdapter(directory, async staging => {
 				installs++;
-				await installing("0.10.31")(staging);
+				await installing("0.11.0-alpha.1")(staging);
 			}),
 		).toBe(root);
 		expect(installs).toBe(0);
