@@ -1514,9 +1514,12 @@ test("an instruction meant for the running turn that goes in line behind a messa
 		entrySaved.resolve();
 		await placeSaving.promise;
 		// The running turn ends and its persistence fails, closing the Chat while lineUpSaved is saving
-		// the instruction's place in line; the place save then lands.
+		// the instruction's place in line; the caller stays pending until the place save lands.
 		h.emit("session.idle");
 		await until(() => h.chat.closed);
+		expect(
+			await Promise.race([invoking.then(() => "answered"), Bun.sleep(20).then(() => "waiting")]),
+		).toBe("waiting");
 		placeSaved.resolve();
 		expect(await invoking).toMatchObject({ kind: "invoked" });
 	} finally {
@@ -1530,6 +1533,10 @@ test("an instruction meant for the running turn that goes in line behind a messa
 	await until(() => next.prompts.length === 1);
 	next.emit("session.idle");
 	await until(() => next.prompts.some(prompt => prompt.includes(instruction)));
+	next.emit("session.idle");
+	await until(() => !next.chat.busy);
+	await Bun.sleep(10);
+	expect(next.chat.queue).toEqual([]);
 	expect(next.prompts.filter(prompt => prompt.includes(instruction))).toHaveLength(1);
 });
 
