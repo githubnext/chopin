@@ -3673,6 +3673,8 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 			await other.pollWork(1000);
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "none" });
 			expect(env.notices.map(([, text]) => text)).toContain(DROPPED);
+			// The line's recovery time decided it: its runner, which heard later, isn't gone yet.
+			expect(env.runtime.runnerState(m1.id).gone).toBeUndefined();
 			// Its machine back soon after is told its Planner moved, not to go on with it.
 			elapsed = POOL_RUNNER_RECOVERY_MS + 1_000;
 			await m1.reconnect();
@@ -3688,15 +3690,16 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 		}
 	});
 
-	it("a VM whose connector comes back from a restart unable to run launches apart isn't waited for, as it never went: its idle Planner moves off at once", async () => {
+	it("a VM whose connection hands over to a new one unable to run launches apart isn't waited for, as it never went: its idle Planner moves off at once", async () => {
 		let env = await poolServer();
 		try {
 			let doc = env.channel.id;
 			let { m1 } = await idleAfterTurn(env, true);
 			let other = await env.connectPool("pool-other");
 			await other.pollWork();
-			// Its connector restarts after an update whose sandbox no longer runs launches apart: its
-			// new connection opens before its old one ends, so the VM is never without one.
+			// A new connection of its connector, whose sandbox no longer runs launches apart, opens
+			// before its old one ends, as when the boot's one-shot connection hands over to its
+			// service's: the VM is never without a connection.
 			m1.setLaunchesApart(false);
 			await m1.restartConnector();
 			await Bun.sleep(30);
@@ -3749,8 +3752,9 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 			await idleAfterTurn(env, true, m1);
 			let other = await env.connectPool("pool-other");
 			await other.pollWork();
-			// Well within the recovery time of its first leaving, its connector restarts unable to run
-			// launches apart: the Planner moves off as soon as the other machine is heard from.
+			// Well within the recovery time of its first leaving, its connection hands over to a new one
+			// unable to run launches apart: the Planner moves off as soon as the other machine is heard
+			// from.
 			m1.setLaunchesApart(false);
 			await m1.restartConnector();
 			await Bun.sleep(30);
