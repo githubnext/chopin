@@ -1003,6 +1003,15 @@ if (url) {
 					};
 					expect(await read("sidecar")).toEqual(sidecar(3, 9, [thread("a"), thread("b")]));
 					expect(await read("sidecar_core")).toEqual(sidecar(3, 9, [thread("a"), thread("b")]));
+					// Rolled forward again before any release saved the document: the sidecar, as raised.
+					let forward = new PostgresStorage(own);
+					try {
+						let reopened = (await forward.collaboration.load(channelId, new Date()))!;
+						expect(reopened.sidecar).toEqual(sidecar(3, 9, [thread("a"), thread("b")]));
+						expect(reopened.threadsCurrent).toBeUndefined();
+					} finally {
+						await forward.close();
+					}
 					await sql.unsafe(drop!);
 					expect(await read("sidecar")).toEqual(sidecar(3, 9, [thread("a"), thread("b")]));
 					let [left] = await sql<{ count: number }[]>`

@@ -175,7 +175,7 @@ Checkpoints need no changes, and upgrading again later re-applies migration `062
 
 Migration `114_channel_threads` only adds a table and columns. Typing moves threads in their rows and leaves the sidecar's own copy of where they sit, and of the document's `revision` and `documentSeq`, as of the last whole save or checkpoint. A whole save happens on every Chat save, comment, and Planner change, and a checkpoint at least every 30 seconds while edits flow. A server that stops cleanly saves every open document whole. Every thread's content (its notes, status, and who resolved it) is always in the sidecar.
 
-A release without 114's code opens every document from its sidecar. It reads thread positions as of the last whole save or checkpoint, and re-anchors threads as it opens. After a crash, the sidecar's `revision` can be behind what agents already read: that release would count up from it and could hand out a revision number again for other content. Before such a release starts, stop every Chopin server and run this transaction. For each document a release with 114 saved, it sets the sidecar's `revision` one past the newer of its own and the one beside the rows, so an agent holding either re-reads the document. It also sets the sidecar's `documentSeq` to the newer of the two:
+A release without 114's code opens every document from its sidecar. It reads thread positions as of the last whole save or checkpoint, and re-anchors threads as it opens. After a crash, the sidecar's `revision` can be behind what agents already read: that release would count up from it and could hand out a revision number again for other content. Before such a release starts, stop every Chopin server and run this transaction. For each document a release with 114 saved, it sets the sidecar's `revision` one past the newer of its own and the one beside the rows, so an agent holding either re-reads the document. It also sets the sidecar's `documentSeq` to the newer of the two, and marks the rows behind it, so a later release reads the sidecar as raised even if no release saves the document in between:
 
 ```sql
 BEGIN;
@@ -203,7 +203,8 @@ SET
 			substring(sidecar_core #>> '{}' from '^\{"version":1,"revision":[0-9]+,"documentSeq":([0-9]+)')::bigint,
 			document_seq
 		)
-	)) END
+	)) END,
+	threads_revision = NULL
 WHERE plan_revision IS NOT NULL
 	AND jsonb_typeof(sidecar) = 'string'
 	AND sidecar #>> '{}' ~ '^\{"version":1,"revision":[0-9]+,"documentSeq":[0-9]+';
