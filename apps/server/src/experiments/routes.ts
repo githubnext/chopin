@@ -1810,6 +1810,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			console.error("chopin: could not revoke a spent runner's credentials -", refused.reason);
 			return false;
 		}
+		stopEpochs.delete(machineId);
 		return true;
 	}
 	/**
@@ -1823,6 +1824,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function endRunnerPlanner(machineId: string, documentId: string): Promise<boolean> {
 		let id = plannerItem(documentId);
 		runnerStops.set(id, machineId);
+		bumpStopEpoch(machineId, documentId);
 		try {
 			await endLaunchCopy(machineId, { kind: "planner", id, documentId });
 		} catch (error) {
@@ -2602,6 +2604,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let idleChecking = new Set<string>();
 	/**
+	 * Monotonic stop counter per `(machineId, documentId)`: incremented whenever a Planner on
+	 * `machineId` is stopped or yielded (`stopPlanners`, `endRunnerPlanner`, `endPoolCopy`). A poll
+	 * records each offer's epoch before its awaits and drops any offer whose epoch moved or whose
+	 * placement ended before the poll responds, even after `idleStopping`/`runnerStops` clear.
+	 */
+	let stopSeq = 0;
+	let stopEpochs = new Map<string, Map<string, number>>();
+	function stopEpochOf(machineId: string, documentId: string): number {
+		return stopEpochs.get(machineId)?.get(documentId) ?? 0;
+	}
+	function bumpStopEpoch(machineId: string, documentId: string) {
+		let byDoc = stopEpochs.get(machineId) ?? new Map<string, number>();
+		byDoc.set(documentId, ++stopSeq);
+		stopEpochs.set(machineId, byDoc);
+	}
+	/**
 	 * Why each machine's Planner backend keeps failing to start, as its connector last said, by
 	 * document id and then machine id. A document's people read it from the second launch in a
 	 * row, while the connector is still trying; the backend attaching, the connector saying it
@@ -3106,21 +3124,32 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * each for whom it is held, while its connector runs launches apart (the guests header). Never
 	 * one whose Planner another machine holds.
 	 */
-	async function plannerDocuments(connection: Connection): Promise<PlannerAssignment[]> {
+	async function plannerDocuments(
+		connection: Connection,
+	): Promise<Array<PlannerAssignment & { epoch: number }>> {
 		if (!isPool(connection) || !runsPlanners(connection) || !connection.about?.guests) return [];
-		let documents: Array<PlannerAssignment & { repositoryId: string; requester: string }> = [];
+		let documents: Array<
+			PlannerAssignment & { repositoryId: string; requester: string; epoch: number }
+		> = [];
 		let seen = new Set<string>();
 		/** Ask for a document's Planner, placed here for `requester`. */
 		let add = async (channel: ChannelRecord, requester: string) => {
-			// Never one whose yield began here: its link is closed and its copy ends next.
+			// Never one whose stop or yield began here: its link is closed and its copy ends next.
 			if (seen.has(channel.id) || !offerable(connection.machineId, channel.id)) return;
+			let epoch = stopEpochOf(connection.machineId, channel.id);
+			let url = new URL(await documentUrl(channel, auth.storage.channels), auth.config.origin).href;
+			if (
+				seen.has(channel.id) || !offerable(connection.machineId, channel.id)
+				|| stopEpochOf(connection.machineId, channel.id) !== epoch
+			) return;
 			seen.add(channel.id);
 			documents.push({
 				id: channel.id,
-				url: new URL(await documentUrl(channel, auth.storage.channels), auth.config.origin).href,
+				url,
 				repositoryId: channel.repositoryId,
 				// Whose it is here, as its credentials will say.
 				requester: plannerRequester(connection.machineId, channel) ?? requester,
+				epoch,
 			});
 		};
 		for (let documentId of inUse.keys()) {
@@ -3156,19 +3185,31 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				drainingKeeps(connection.machineId, document.id) || runner === document.id
 			);
 		}
-		let told = new Map(dispatched.get(connection.machineId));
+		// Drop any candidate whose stop or yield started while `plannerDocuments` awaited storage, so
+		// it isn't written back into `dispatched`.
+		let live = () =>
+			documents.filter(document =>
+				offerable(connection.machineId, document.id)
+				&& stopEpochOf(connection.machineId, document.id) === document.epoch
+			);
+		documents = live();
+		let snapshot = Array.from(dispatched.get(connection.machineId) ?? []);
 		let wanted = new Set(documents.map(document => document.id));
-		for (let [documentId, repositoryId] of told) {
+		let removed: string[] = [];
+		for (let [documentId, repositoryId] of snapshot) {
 			if (!serves(connection, repositoryId) || wanted.has(documentId)) continue;
 			// No longer asked, as another account now holds it: a credential it got stops working.
 			await withdrawPlanner(connection.machineId, documentId);
 			forgetStartFailure(documentId, connection.machineId);
-			told.delete(documentId);
+			removed.push(documentId);
 		}
+		documents = live();
+		let told = dispatched.get(connection.machineId) ?? new Map<string, string>();
+		for (let documentId of removed) told.delete(documentId);
 		for (let document of documents) told.set(document.id, document.repositoryId);
 		if (told.size) dispatched.set(connection.machineId, told);
 		else dispatched.delete(connection.machineId);
-		return documents.map(({ id, url }) => ({ id, url }));
+		return documents.map(({ id, url, epoch }) => ({ id, url, epoch }));
 	}
 
 	/** The top document of `documentId` (itself, or its parent), unless it is gone or archived. */
@@ -3290,12 +3331,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			lastWork.set(channel.id, now);
 		}
 		let holder = options.attachments?.()?.holding(channel.id);
-		if (holder?.attached) {
+		// While an idle stop is withdrawing this copy, its attachment is about to close, so record the
+		// new request instead of treating the departing copy as still serving it.
+		if (holder?.attached && !idleStopping.has(channel.id)) {
 			let moving = await runnerTurnHeld(channel.id, by ?? channel.createdBy);
 			holder = options.attachments?.()?.holding(channel.id);
 			if (!moving && holder?.attached) return;
 		}
-		if (holder?.disconnected) return;
+		if (holder?.disconnected && !idleStopping.has(channel.id)) return;
 		if (
 			cause !== "queued-message" && cause !== "composer-typing"
 			&& stalledSince(channel.id) !== undefined
@@ -3595,8 +3638,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				} finally {
 					idleStopping.delete(documentId);
 				}
-				// Someone who asked for it while it stopped gets it placed again now.
+				// Someone who asked for it while it stopped gets it placed again now, and any live runner
+				// still open for the document clears its stale `unused` mark so it stays open for them.
 				if (inUse.has(documentId)) {
+					await connections.locked("pool", async () => {
+						for (let [runner, state] of Array.from(runnerStates ?? [])) {
+							if (runnerDocument(state) !== documentId) continue;
+							await runnerEvent(runner, { type: "focused" });
+						}
+					});
 					let channel = await auth.storage.channels.get(documentId);
 					if (channel) connections.wake(channel.repositoryId);
 					options.plannerStatus?.(documentId);
@@ -3637,6 +3687,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Whether to stop at all is decided here, after the last wait before anything changes, so a
 		// caller that gives up keeps all it had.
 		if (!decide()) return;
+		if (documentId) bumpStopEpoch(machineId, documentId);
 		// Why each stopped is recorded before storage is waited on: a connector that asks while its
 		// credentials are being forgotten must already be told.
 		let stopping: Array<[string, string]> = [];
@@ -3644,6 +3695,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			for (let [id, repositoryId] of told) {
 				if (keep(id, repositoryId)) continue;
 				told.delete(id);
+				bumpStopEpoch(machineId, id);
 				let reason = message(label);
 				let reasons = stopReasons.get(machineId) ?? new Map<string, string>();
 				reasons.set(id, reason);
@@ -4073,6 +4125,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			);
 		}
 		if (defaults.get(item.documentId) === machineId) defaults.delete(item.documentId);
+		bumpStopEpoch(machineId, item.documentId);
 		// Its connector hears it yielded, so it removes what the Planner kept there.
 		let told = yieldedOn.get(machineId) ?? new Set<string>();
 		told.add(item.documentId);
@@ -10706,14 +10759,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					// A pool machine takes what it can from the pool's line, the Planners it asks for
 					// placed as it asks.
 					await admitPool(connection);
-					let planners = await plannerDocuments(connection);
-					if (await admitPool(connection)) planners = await plannerDocuments(connection);
+					let gathered = await plannerDocuments(connection);
+					if (await admitPool(connection)) gathered = await plannerDocuments(connection);
 					// Checked again just before it answers, and before anything is taken as told: a token
 					// replaced meanwhile gets no answer, and what it would have been told waits for the next.
 					({ machine } = await connector(token));
-					// Nor one whose stop began while this answer was read: nothing is awaited from here to the
-					// answer, so none is offered while its old copy ends.
-					planners = planners.filter(value => offerable(connection.machineId, value.id));
+					// Nor one whose stop began or completed while this answer was read: nothing is awaited
+					// from here to the answer, so no stale offer goes out or clears a stop reason.
+					let planners = gathered
+						.filter(value =>
+							offerable(connection.machineId, value.id)
+							&& stopEpochOf(connection.machineId, value.id) === value.epoch
+							&& dispatched.get(connection.machineId)?.has(value.id) === true
+						)
+						.map(({ id, url }) => ({ id, url }));
 					let told = toldUrls.get(connection.id) ?? new Map<string, string>();
 					toldUrls.set(connection.id, told);
 					// A document renamed since this connection was told about it is a change too.

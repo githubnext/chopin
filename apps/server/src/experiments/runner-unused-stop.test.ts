@@ -196,61 +196,69 @@ describe("an unused document's Planner stop, racing a turn", () => {
 		60_000,
 	);
 
-	it(
-		"doesn't offer the Planner in a poll whose answer was being read as its runner's stop began, and says why it stopped",
-		async () => {
-			let env = await poolServer({ snapshotImages: true });
-			try {
-				let { machine } = await plannerAndBuild(env);
-				// The poll lists the Planner, then reads the machine once more (`connector`) before it answers.
-				let channels = env.storage.channels;
-				let getChannel = channels.get.bind(channels);
-				let listed = false;
-				channels.get = (async (id: string) => {
-					if (id === env.channel.id) listed = true;
-					return getChannel(id);
-				}) as never;
-				let machines = env.storage.machines;
-				let getMachine = machines.get.bind(machines);
-				let reached!: () => void;
-				let held = new Promise<void>(resolve => {
-					reached = resolve;
-				});
-				let release!: () => void;
-				let gate = new Promise<void>(resolve => {
-					release = resolve;
-				});
-				let armed = true;
-				machines.get = (async (id: string) => {
-					if (
-						armed && listed && id === machine.id && /\bconnector\b/.test(new Error().stack ?? "")
-					) {
-						armed = false;
-						channels.get = getChannel;
-						reached();
-						await gate;
+	for (let timing of ["during-withdrawal", "after-withdrawal"] as const) {
+		it(
+			`doesn't offer the Planner in a poll whose answer was being read (${timing}), and says why it stopped`,
+			async () => {
+				let env = await poolServer({ snapshotImages: true });
+				try {
+					let { machine } = await plannerAndBuild(env);
+					// The poll lists the Planner, then reads the machine once more (`connector`) before it answers.
+					let channels = env.storage.channels;
+					let getChannel = channels.get.bind(channels);
+					let listed = false;
+					channels.get = (async (id: string) => {
+						if (id === env.channel.id) listed = true;
+						return getChannel(id);
+					}) as never;
+					let machines = env.storage.machines;
+					let getMachine = machines.get.bind(machines);
+					let reached!: () => void;
+					let held = new Promise<void>(resolve => {
+						reached = resolve;
+					});
+					let release!: () => void;
+					let gate = new Promise<void>(resolve => {
+						release = resolve;
+					});
+					let armed = true;
+					machines.get = (async (id: string) => {
+						if (
+							armed && listed && id === machine.id && /\bconnector\b/.test(new Error().stack ?? "")
+						) {
+							armed = false;
+							channels.get = getChannel;
+							reached();
+							await gate;
+						}
+						return getMachine(id);
+					}) as never;
+					let polled = machine.poll([], 5_000);
+					await held;
+					// Meanwhile the document goes unused, and its stop withdraws the Planner's copy.
+					env.advance(IDLE_MS + 1_000);
+					let withdrawal = holdWithdrawal(env);
+					let sweep = env.runtime.sweep();
+					await withdrawal.held;
+					if (timing === "after-withdrawal") {
+						withdrawal.release();
+						await sweep;
 					}
-					return getMachine(id);
-				}) as never;
-				let polled = machine.poll([], 5_000);
-				await held;
-				// Meanwhile the document goes unused, and its runner's stop withdraws the Planner's copy.
-				env.advance(IDLE_MS + 1_000);
-				let withdrawal = holdWithdrawal(env);
-				let sweep = env.runtime.sweep();
-				await withdrawal.held;
-				release();
-				let answer = await polled;
-				expect(answer.planners ?? []).toEqual([]);
-				expect(answer.stopped?.[env.channel.id]).toEqual(expect.any(String));
-				withdrawal.release();
-				await sweep;
-			} finally {
-				await env.cleanup();
-			}
-		},
-		60_000,
-	);
+					release();
+					let answer = await polled;
+					expect(answer.planners ?? []).toEqual([]);
+					expect(answer.stopped?.[env.channel.id]).toEqual(expect.any(String));
+					if (timing === "during-withdrawal") {
+						withdrawal.release();
+						await sweep;
+					}
+				} finally {
+					await env.cleanup();
+				}
+			},
+			60_000,
+		);
+	}
 
 	it(
 		"keeps a document whose attached Planner starts a turn while the sweep judges it, and judges it again only after another idle time",
