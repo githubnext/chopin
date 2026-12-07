@@ -10,7 +10,11 @@
 export class TwoClockMoment {
 	/** When it was, by the monotonic clock. */
 	readonly steady: number;
-	readonly #wall: number;
+	/**
+	 * When it was, by the wall clock: what a deadline reckoned on the wall clock is counted from, so
+	 * that the two are one reading.
+	 */
+	readonly wall: number;
 	readonly #clock: () => number;
 	readonly #monotonic: () => number;
 
@@ -21,13 +25,13 @@ export class TwoClockMoment {
 	constructor(clock: () => number = Date.now, monotonic: () => number = () => performance.now()) {
 		this.#clock = clock;
 		this.#monotonic = monotonic;
-		this.#wall = clock();
+		this.wall = clock();
 		this.steady = monotonic();
 	}
 
 	/** How much of `ms` from this moment is left, by whichever clock has less: zero or less once past. */
 	left(ms: number): number {
 		let steady = this.steady + ms - this.#monotonic();
-		return Math.min(this.#wall + ms - this.#clock(), steady);
+		return Math.min(this.wall + ms - this.#clock(), steady);
 	}
 }

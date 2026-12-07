@@ -196,6 +196,28 @@ describe("the server's managed identity", () => {
 			expect([how, await token("https://vault.azure.net")]).toEqual([how, "second"]);
 		}
 	});
+
+	it("counts a token's time from one reading of the wall clock, so a step just after it can't stretch the token's keeping", async () => {
+		let asked = Date.parse("2026-12-05T12:00:00Z");
+		let steady = 0;
+		let reads = 0;
+		let answers = [
+			Response.json({ access_token: "first", expires_on: String(asked / 1000 + 600) }),
+			Response.json({ access_token: "second", expires_on: String(asked / 1000 + 3600) }),
+		];
+		let token = managedIdentityToken({
+			env: {},
+			// Set back an hour right after its first reading, then running on.
+			clock: () => reads++ === 0 ? asked : asked - 60 * 60_000 + steady,
+			monotonic: () => steady,
+			fetch: async () => answers.shift()!,
+		});
+		expect(await token("https://vault.azure.net")).toBe("first");
+		steady = 5 * 60_000 - 1;
+		expect(await token("https://vault.azure.net")).toBe("first");
+		steady = 5 * 60_000;
+		expect(await token("https://vault.azure.net")).toBe("second");
+	});
 });
 
 describe("a key in Key Vault", () => {
