@@ -2482,33 +2482,31 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 						return [];
 					});
 				let currentChannel = await storage.channels.get(room.id);
-				if (currentChannel) applyChannelAccess(ws, currentChannel, ws.data.canManage);
+				if (!currentChannel) throw new Error("document is unavailable");
+				applyChannelAccess(ws, currentChannel, ws.data.canManage);
 				announceAlone(room);
 				implementations?.track(room.id);
 				let parent = room.parentChannelId;
-				// Who the document names but the room does not hold, ahead of the frames that name them,
-				// only while the socket is still here and after its access has been applied.
-				await presentAfterAccess(
-					reading,
-					() => here() && room.plan === opened,
-					people => present(ws, people),
-				);
+				let current = () =>
+					!cutting && Rooms.get(room.id) === room && room.plan === opened
+					&& !room.closing && !deletingChannels.has(room.id)
+					&& !ws.data.closed && ws.data.room === room.id
+					&& room.members.get(ws.data.client) === ws;
 				let greeted = await greetJoinedPlan(
 					opened,
 					ws,
 					frame,
 					!!config.conversationPlan,
 					// A cut begun meanwhile reads no history: the process is handing its rooms over.
-					() =>
-						!cutting && Rooms.get(room.id) === room && room.plan === opened
-						&& !room.closing && !deletingChannels.has(room.id)
-						&& !ws.data.closed && ws.data.room === room.id
-						&& room.members.get(ws.data.client) === ws,
+					current,
 					// A child's threads are worked on by its root's Chat.
 					parent
 						? { working: thread => Chat.workingFor(Rooms.get(parent)?.plan?.chat, thread, room.id) }
 						: undefined,
 					!!answered,
+					// Who the document names but the room does not hold, ahead of the history frames
+					// that name them, after `plan:open` and access application, only while still here.
+					() => presentAfterAccess(reading, current, people => present(ws, people)),
 				);
 				// A socket or room gone while the greeting waited is sent nothing more.
 				if (!greeted) return;
