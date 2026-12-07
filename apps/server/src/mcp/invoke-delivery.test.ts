@@ -882,16 +882,20 @@ test("an instruction given to a turn whose session is still opening as its Chat 
 	call.reopen(next);
 	call.restart();
 	await until(() => !next.chat.busy);
+	let before = next.frames.length;
 	expect(await call.invoke()).toMatchObject({ kind: "invoked" });
 	await until(() => next.prompts.some(prompt => prompt.includes(instruction)));
 	await Bun.sleep(10);
 	expect(next.prompts.filter(prompt => prompt.includes(instruction))).toHaveLength(1);
 	expect(call.posted()).toHaveLength(1);
 	expect(next.chat.entries.find(entry => entry.id === id)?.unconfirmed).toBeUndefined();
+	// Everyone in the room is told so, as its turn's start is saved.
 	let shown = next.frames
+		.slice(before)
 		.filter(frame => frame.kind === "chat:message")
 		.map(frame => frame.entry as Wire.Entry)
 		.filter(entry => entry.id === id);
+	expect(shown.at(-1)).toBeDefined();
 	expect(shown.at(-1)?.unconfirmed).toBeUndefined();
 });
 
@@ -1300,6 +1304,85 @@ test("an instruction in line whose start is saved as its Chat closes lets its ca
 	expect(settled).toBe(1);
 	expect(h.prompts).toHaveLength(1);
 });
+
+/**
+ * An instruction its caller was told, as its Chat closed, that no turn read it, then said maybe unread
+ * in the Chat opened next (`next`), whose saves `stored` keeps; its caller (`call`) now asks there.
+ */
+async function saidMaybeUnread(instruction: string) {
+	let h = harness();
+	let call = keyed(h, instruction);
+	let opening = Promise.withResolvers<void>();
+	let open = h.context.openPlannerSession!;
+	h.context.openPlannerSession = async (...args) => {
+		await opening.promise;
+		return open(...args);
+	};
+	let saved = structuredClone(h.chat.entries);
+	h.context.persist = async () => {
+		saved = structuredClone(h.chat.entries);
+	};
+	try {
+		await Chat.send(h.context, socket(), member("@chopin first turn"));
+		await until(() => !!h.chat.steering);
+		let first = call.invoke();
+		await until(() => h.chat.deliveries?.size === 1);
+		let closing = Chat.close(h.chat);
+		expect(await first).toEqual(UNAVAILABLE);
+		opening.resolve();
+		await closing;
+		await h.context.persist();
+	} finally {
+		opening.resolve();
+	}
+	let next = await reopened({ ...h, chat: { ...h.chat, entries: saved } } as typeof h);
+	let id = call.posted()[0]!.id;
+	call.reopen(next);
+	call.restart();
+	let store = { saved: structuredClone(next.chat.entries) };
+	next.context.persist = async () => {
+		store.saved = structuredClone(next.chat.entries);
+	};
+	return { next, call, id, store };
+}
+
+for (let how of ["its settlement can't be saved", "that turn didn't get to its end"] as const) {
+	test(`an instruction retried under its key, whose turn's machine says it took it only after that turn ended, where ${how}, is told it may have been read`, async () => {
+		let { next, call, id, store } = await saidMaybeUnread("Read this when you can.");
+		await Chat.send(next.context, socket(), member("@chopin a new turn"));
+		await until(() => next.prompts.length === 1);
+		let steering = Promise.withResolvers<void>();
+		let accepted = Promise.withResolvers<void>();
+		next.chat.agent!.steer = async () => {
+			steering.resolve();
+			await accepted.promise;
+		};
+		let logged = spyOn(console, "error").mockImplementation(() => {});
+		let invoking = call.invoke();
+		try {
+			await steering.promise;
+			if (how === "that turn didn't get to its end") {
+				next.emit("session.error", { message: "503 Service Unavailable" });
+			} else next.emit("session.idle");
+			await until(() => !next.chat.busy);
+			if (how === "its settlement can't be saved") {
+				next.context.persist = async () => {
+					throw new Error("the transcript can't be written now");
+				};
+			}
+		} finally {
+			accepted.resolve();
+		}
+		try {
+			expect(await invoking).toEqual({ ...UNAVAILABLE, message: UNCONFIRMED });
+		} finally {
+			logged.mockRestore();
+		}
+		// What was last saved says it may not have been read, as its caller was told.
+		let again = Chat.restore(structuredClone(store.saved), false, await next.line.list("room"));
+		expect(again.entries.find(entry => entry.id === id)?.unconfirmed).toBe(true);
+	});
+}
 
 /**
  * Asserts the call waits on a hand-off the Chat holds, then that `shutdown` tells it its instruction
